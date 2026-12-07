@@ -556,6 +556,82 @@ test('F13: without receipts left to release, a start recovered where MCP was nev
   assert.equal(JSON.parse(refusals[0].payload).code, 'MCP_UNAVAILABLE');
 });
 
+/**
+ * F1: a stored direct MCP start of issues 10 and 20 whose automatic start took its receipts and stopped before
+ * dispatching anything; returns a function that lets the stopped claim's lease lapse.
+ */
+async function interruptBeforeFirstDispatch(): Promise<() => Promise<void>> {
+  await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-1', expectedRevision: 0, dependsOnPlans: [planA] });
+  await implement({ useEpic: false, autoMerge: false, runUltrafix: false });
+  core.uninstallPlanPrerequisiteStarts();
+  await land(planA);
+  const request = (await core.getPendingPlanStart(planB))!;
+  const row = await database('task_drafts').where({ draft_id: planB }).first('pending_start');
+  const claimed = (claimedAt: number) => JSON.stringify({ ...JSON.parse(row.pending_start),
+    claim: { id: 'claim-zero', claimedAt: new Date(claimedAt).toISOString(), pendingIssues: [10, 20], executionId: null } });
+  await database('task_drafts').where({ draft_id: planB }).update({ pending_start: claimed(Date.now()) });
+  let stopped = false;
+  onDispatch = async () => { stopped = true; await new Promise(() => {}); };
+  void runStoredMcpStart(planB, request, { claimId: 'claim-zero', recovered: false });
+  for (let attempt = 0; attempt < 100 && !stopped; attempt++) await settle();
+  assert.equal(stopped, true);
+  onDispatch = null;
+  assert.deepEqual(dispatches, []);
+  for (const issue of [10, 20]) {
+    assert.ok(await database('mcp_records').where({ kind: 'issue_execution', id: `${planB}:${issue}` }).first(), `the interrupted call holds issue ${issue}'s receipt`);
+  }
+  return async () => {
+    const lapsed = Date.now() - core.PLAN_START_CLAIM_LEASE_MS - 1000;
+    await database('task_drafts').where({ draft_id: planB }).update({ pending_start: claimed(lapsed) });
+    // The interrupted call was accepted as long ago as its claim was taken.
+    await database('mcp_operations').where({ idempotency_key: 'plan-start-claim-zero' }).update({ accepted_at: lapsed });
+  };
+}
+
+test('F1: a direct MCP start interrupted before any dispatch releases its receipts when recovered, so the plan can be started again', async () => {
+  const lapse = await interruptBeforeFirstDispatch();
+  await lapse();
+  assert.equal(await core.startWaitingPlan(planB), 'refused', 'the interrupted call\'s unknown outcome is reported as a refusal');
+  assert.deepEqual(dispatches, []);
+  assert.equal(await core.getPlanStartClaim(planB), null);
+  for (const issue of [10, 20]) {
+    assert.equal(await database('mcp_records').where({ kind: 'issue_execution', id: `${planB}:${issue}` }).first(), undefined,
+      `the receipt of never-dispatched issue ${issue} is released`);
+  }
+  assert.equal((await database('repository_events').where({ domain: 'plan', type: 'start_refused' })).length, 1);
+  // The owner starts the plan again: nothing refuses it as already requested.
+  await call('implement_plan', { repository, planId: planB, idempotencyKey: 'start-b-again', issues: [10, 20], models, useEpic: false, autoMerge: false, runUltrafix: false });
+  assert.deepEqual(dispatches, [10, 20]);
+});
+
+test('F1: a zero-dispatch recovery keeps a receipt that belongs to another operation', async () => {
+  const lapse = await interruptBeforeFirstDispatch();
+  await lapse();
+  const foreign = JSON.stringify({ operationId: 'another-operation' });
+  await database('mcp_records').where({ kind: 'issue_execution', id: `${planB}:20` }).update({ value: foreign });
+  assert.equal(await core.startWaitingPlan(planB), 'refused');
+  assert.equal(await database('mcp_records').where({ kind: 'issue_execution', id: `${planB}:10` }).first(), undefined);
+  assert.equal((await database('mcp_records').where({ kind: 'issue_execution', id: `${planB}:20` }).first())?.value, foreign);
+});
+
+test('F1: a zero-dispatch recovery where MCP was never initialized is deferred while its receipts cannot be released', async () => {
+  const lapse = await interruptBeforeFirstDispatch();
+  await lapse();
+  setMcpStartContext(async () => null);
+  assert.equal(await core.startWaitingPlan(planB), 'deferred');
+  assert.equal((await core.getPlanStartClaim(planB))?.id, 'claim-zero', 'the claim, and the release it owes, stays stored');
+  assert.ok(await database('mcp_records').where({ kind: 'issue_execution', id: `${planB}:10` }).first());
+  assert.deepEqual(await database('repository_events').where({ domain: 'plan', type: 'start_refused' }).select('payload'), []);
+  // Once a store exists the receipts are released before the refusal is recorded.
+  setMcpStartContext(async () => ({ deps, catalog: tools, active: false }));
+  assert.equal(await core.startWaitingPlan(planB), 'refused');
+  assert.equal(await database('mcp_records').where({ kind: 'issue_execution', id: `${planB}:10` }).first(), undefined);
+  assert.equal(await database('mcp_records').where({ kind: 'issue_execution', id: `${planB}:20` }).first(), undefined);
+  setMcpStartContext(async () => ({ deps, catalog: tools }));
+  await call('implement_plan', { repository, planId: planB, idempotencyKey: 'start-b-again', issues: [10, 20], models, useEpic: false, autoMerge: false, runUltrafix: false });
+  assert.deepEqual(dispatches, [10, 20]);
+});
+
 test('a start refused after the waiting branch admitted it lets the plan\'s prerequisites change again', async () => {
   await call('update_plan', { repository, planId: planB, idempotencyKey: 'deps-b-1', expectedRevision: 0, dependsOnPlans: [planA] });
   await land(planA);
@@ -703,11 +779,11 @@ test('the REST plan route saves the setting and refuses generate_and_start witho
   const noChaining = await put({ dependsOnPlans: [planA], onPrerequisitesLanded: 'generate_and_start', executionSettings: { models } });
   assert.equal((noChaining.body as { code: string }).code, 'PLAN_EXECUTION_SETTINGS_REQUIRED');
   // Policies the REST start cannot run are refused, not saved and dropped when the plan starts.
-  for (const unsupported of [{ epicExecution: 'parallel' }, { epicAdvanceOn: 'terminal' }]) {
+  for (const unsupported of [{ epicExecution: 'parallel' }, { epicExecution: 'graph', epicAdvanceOn: 'terminal' }]) {
     const refused = await put({ dependsOnPlans: [planA], onPrerequisitesLanded: 'generate_and_start', executionSettings: { models, useEpic: true, ...unsupported } });
     assert.equal(refused.statusCode, 400);
     assert.equal((refused.body as { code: string }).code, 'PLAN_DEFERRED_GENERATION_INVALID');
-    assert.match((refused.body as { error: string }).error, /not supported from the Planner or REST/);
+    assert.match((refused.body as { error: string }).error, /not supported/);
   }
   const saved = await put({ dependsOnPlans: [planA], onPrerequisitesLanded: 'generate_and_start', executionSettings: { models, useEpic: true } });
   assert.equal(saved.statusCode, 200);
@@ -716,4 +792,39 @@ test('the REST plan route saves the setting and refuses generate_and_start witho
   assert.equal(config.useEpic, true);
   assert.deepEqual(config.executionModels, models);
   assert.equal(config.deferredStartRequestedBy.source, 'rest');
+});
+
+for (const epicAdvanceOn of ['merged', 'terminal'] as const) {
+  test(`generate_and_start through REST: a sequential epic saved to advance on ${epicAdvanceOn} starts with that policy`, async () => {
+    core.setPlanStartRunner(restRunner);
+    await insertFollowUpPlan();
+    // The published issues carry the model they were planned with (no instance default model in this test).
+    core.setDeferredGenerationDependencies({ publish: async (draftId, userId, correlationId) => {
+      const result = await stubPublish(draftId, userId, correlationId);
+      await database('plan_issues').where({ draft_id: draftId }).update(models[0]);
+      return result;
+    } });
+    const routes = (await import('../routes/plannerRoutes.js')).createPlannerRoutes({ db: database, repositoryScope: async (value: string) => value } as never);
+    const res = response();
+    await routes.updateDraft({ params: { id: planD }, user: { id: 'user', login: 'octo' }, body: { dependsOnPlans: [planA], onPrerequisitesLanded: 'generate_and_start',
+      executionSettings: { models, useEpic: true, epicExecution: 'sequential', epicAdvanceOn } } } as never, res as never);
+    assert.equal(res.statusCode, 200);
+    await land(planA);
+    await core.deferredPlanGenerationIdle();
+    await settle();
+    assert.deepEqual(await database('repository_events').where({ domain: 'plan', type: 'start_refused' }).select('payload'), []);
+    assert.equal((await database('plan_issues').where({ draft_id: planD, issue_number: 30 }).first()).status, 'processing', 'the epic head is dispatched');
+    const queue = await core.getEpicExecutionQueue(planD);
+    assert.deepEqual(queue?.issues, [30, 40]);
+    assert.equal(queue?.advanceOn, epicAdvanceOn, 'the stored advancement policy reaches the queue');
+  });
+}
+
+test('the REST implement route keeps its default advancement when the request omits epicAdvanceOn', async () => {
+  const handler = createImplementIssueHandler({ verifyOwnership: (id, userId, fields) => verifyDraftOwnership(database, id, userId, fields) });
+  const res = response();
+  await handler({ params: { id: planB, issueNumber: '10' }, user: { id: 'user', login: 'octo' },
+    body: { agent_alias: 'test', model_name: 'model', useEpic: true, acknowledgePreflight: true } } as never, res as never);
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+  assert.equal((await core.getEpicExecutionQueue(planB))?.advanceOn, 'terminal');
 });

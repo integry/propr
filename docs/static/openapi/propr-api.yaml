@@ -14750,6 +14750,12 @@ components:
           type: integer
           minimum: 1
           maximum: 20
+        epicAdvanceOn:
+          description: "When a sequential epic starts its next issue: `terminal` (default) once the previous one ends in any way, `merged` only once it merges. Epics only; a graph advances only on merge."
+          type: string
+          enum:
+            - merged
+            - terminal
         max_cost_usd:
           type: number
           minimum: 0
@@ -19143,7 +19149,7 @@ components:
             - generate
             - generate_and_start
         executionSettings:
-          description: "The settings a `generate_and_start` plan starts with; replaces the stored ones. The REST start runs an epic in sequence or as a graph and advances it only on merge: `epicExecution` `parallel` and `epicAdvanceOn` `terminal` are refused with `PLAN_DEFERRED_GENERATION_INVALID`."
+          description: "The settings a `generate_and_start` plan starts with; replaces the stored ones. The REST start runs an epic in sequence or as a graph: a sequential epic advances as `epicAdvanceOn` says (on any terminal outcome when omitted), a graph only on merge. `epicExecution` `parallel`, and `epicAdvanceOn` `terminal` with a graph, are refused with `PLAN_DEFERRED_GENERATION_INVALID`."
           $ref: "#/components/schemas/PlanDeferredExecutionSettings"
       additionalProperties: {}
       description: Fields of a plan to change; omitted fields keep their value.

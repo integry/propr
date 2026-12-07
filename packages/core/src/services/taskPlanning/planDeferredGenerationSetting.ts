@@ -76,6 +76,11 @@ export interface DeferredMarker {
      * (it is deduplicated) without retrying the failed step.
      */
     notificationPending?: boolean;
+    /**
+     * For `publishing`: when the publication was claimed (or reclaimed by a recovery). A claim older than
+     * the publication lease is one whose process stopped: the recovery sweep reconciles what it published.
+     */
+    publishingAt?: string;
     /** For `start_requested` and after: when the start was stored (it names the start's refusal, if any). */
     requestedAt?: string;
     /**
@@ -313,17 +318,18 @@ async function assertDeferredGenerationAllowed(trx: Knex, draftId: string, { row
 }
 
 /**
- * The REST start (the execution-queue route) runs an epic in sequence or as a graph and advances it only on
- * merge: a policy it cannot run is refused when saved rather than dropped when the plan starts.
+ * The REST start (the execution-queue route) runs an epic in sequence or as a graph; a sequential epic
+ * advances as `epicAdvanceOn` says (on any terminal outcome when omitted), a graph only on merge. A policy
+ * it cannot run is refused when saved rather than dropped when the plan starts.
  */
 function assertRestStartable(settings: DeferredExecutionSettings): void {
     if (settings.epicExecution === 'parallel') {
         throw new PlanDeferredGenerationError('PLAN_DEFERRED_GENERATION_INVALID',
             'executionSettings.epicExecution "parallel" is not supported from the Planner or REST: use "sequential" or "graph", or save the setting through MCP.', 400);
     }
-    if (settings.epicAdvanceOn === 'terminal') {
+    if (settings.epicExecution === 'graph' && settings.epicAdvanceOn === 'terminal') {
         throw new PlanDeferredGenerationError('PLAN_DEFERRED_GENERATION_INVALID',
-            'executionSettings.epicAdvanceOn "terminal" is not supported from the Planner or REST, which advance an epic only on merge: omit it or use "merged", or save the setting through MCP.', 400);
+            'executionSettings.epicAdvanceOn "terminal" is not supported with epicExecution "graph", which advances only on merge: omit it or use "merged".', 400);
     }
 }
 

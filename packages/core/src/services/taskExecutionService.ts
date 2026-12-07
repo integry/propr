@@ -19,6 +19,7 @@ import { syncPlanDependencyLinks, type PlanDependencyLinksResult } from './planD
 import { syncEpicTrackingIssue } from './taskPlanning/epicTrackingIssue.js';
 import { DEPENDENCY_LINKS_READBACK_KEY } from './taskPlanning/planDependencyReadback.js';
 import { lockPlanRow } from './taskPlanning/planStartAdmission.js';
+import { createPlanIssue } from '../config/planIssueManager.js';
 import { withCurrentDeferredConfig } from './taskPlanning/planDeferredGenerationSetting.js';
 
 // Re-export Epic PR functions from separate module
@@ -197,7 +198,18 @@ async function validateAndPrepareDraft(
   };
 }
 
-export async function executeDraft(draftId: string, userId: string, correlationId?: string): Promise<ExecutionResult> {
+/** An issue an interrupted publication already created for the plan item at `index` (see `ExecuteDraftOptions.adopt`). */
+export interface AdoptedPublishedIssue { index: number; number: number; url: string; title: string }
+
+export interface ExecuteDraftOptions {
+  /**
+   * Resuming a publication that was interrupted: the items at these indexes already have their GitHub issue,
+   * which is taken as created (its `plan_issues` row is recorded if missing) instead of being created again.
+   */
+  adopt?: readonly AdoptedPublishedIssue[];
+}
+
+export async function executeDraft(draftId: string, userId: string, correlationId?: string, options: ExecuteDraftOptions = {}): Promise<ExecutionResult> {
   const correlatedLogger = correlationId ? logger.withCorrelation(correlationId) : logger;
   const eventPublisher = getEventPublisher();
 
@@ -259,8 +271,20 @@ export async function executeDraft(draftId: string, userId: string, correlationI
 
   correlatedLogger.info({ draftId, taskCount: planJson.length }, 'Creating GitHub issues');
 
+  const adopted = new Map((options.adopt ?? []).map(issue => [issue.index, issue]));
   for (let i = 0; i < planJson.length; i++) {
     const task = planJson[i];
+
+    const existing = adopted.get(i);
+    if (existing) {
+      // Created by the interrupted publication: never created twice.
+      await adoptPublishedIssue(draftId, draft.repository, existing, contextConfig);
+      results.push({ number: existing.number, url: existing.url, title: existing.title });
+      planJson[i].issue_number = existing.number;
+      planJson[i].issue_url = existing.url;
+      correlatedLogger.info({ draftId, taskIndex: i + 1, issueNumber: existing.number }, 'Adopted the issue an interrupted publication created');
+      continue;
+    }
 
     const result = await processTaskAndCreateIssue({
       octokit,
@@ -330,7 +354,7 @@ export async function executeDraft(draftId: string, userId: string, correlationI
       });
     }
 
-    if (i < planJson.length - 1) {
+    if (i < planJson.length - 1 && !adopted.has(i + 1)) {
       await sleep(1000);
     }
   }
@@ -401,4 +425,16 @@ export async function executeDraft(draftId: string, userId: string, correlationI
   }, 'Draft execution completed');
 
   return { success: results.length > 0, results };
+}
+
+/** Records the `plan_issues` row of an adopted issue unless the interrupted publication already recorded it. */
+async function adoptPublishedIssue(draftId: string, repository: string, issue: AdoptedPublishedIssue, contextConfig: TaskExecutionContextConfig): Promise<void> {
+  const recorded = await db!('plan_issues').where({ draft_id: draftId, issue_number: issue.number }).first('id');
+  if (recorded) return;
+  const runUltrafix = contextConfig.runUltrafix === true;
+  await createPlanIssue({
+    draft_id: draftId, repository, issue_number: issue.number, run_ultrafix: runUltrafix ? true : null,
+    ultrafix_goal: runUltrafix ? contextConfig.ultrafixGoal ?? null : null,
+    ultrafix_max_cycles: runUltrafix ? contextConfig.ultrafixMaxCycles ?? null : null,
+  });
 }

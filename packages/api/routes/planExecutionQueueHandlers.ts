@@ -60,7 +60,9 @@ export async function runQueueRemainingStart(params: {
   const contextConfig = parseContextConfig(params.contextConfig);
   const { useEpic, autoMerge } = await queueStartSettings(draftId, body, contextConfig);
   const preflight = restStartPreflight({ draftId, repository, mode: useEpic ? 'sequential' : 'auto-merge', body });
-  const result = await enqueueRemainingBehindRunning({ draftId, repository, useEpic, autoMerge, contextConfig, preflight: preflight.run });
+  // A stored deferred start carries the epic's saved advancement policy; absent keeps the default (any terminal outcome).
+  const advanceOn = body.epicAdvanceOn === 'merged' || body.epicAdvanceOn === 'terminal' ? body.epicAdvanceOn : undefined;
+  const result = await enqueueRemainingBehindRunning({ draftId, repository, useEpic, autoMerge, contextConfig, preflight: preflight.run, advanceOn });
   return preflight.finish({ ...result, queue: summarizeEpicQueue(await getEpicExecutionQueue(draftId)) }, params.actor) as Promise<Record<string, unknown>>;
 }
 

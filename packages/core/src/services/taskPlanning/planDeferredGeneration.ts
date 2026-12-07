@@ -19,7 +19,9 @@
  * last step this chain completed, so a chain stopped by a process restart resumes from that step
  * (the recovery sweep) and never repeats one: a plan whose generation never started is generated; a
  * generated `generate_and_start` plan that was not published is published and started; a published
- * one whose start was not requested is started. A failed step stops the chain where it failed, leaves
+ * one whose start was not requested is started; a publication whose process stopped (the plan still `executing`
+ * once its claim's lease lapsed) is reconciled with the issues it had created and finished without creating
+ * one twice (`recoverInterruptedPublication`). A failed step stops the chain where it failed, leaves
  * the plan as that step leaves it, and sends one Inbox notification naming the step and the reason
  * (owed in the marker until it is recorded, so the sweep delivers one that could not be recorded then).
  * A step whose work committed before the marker recorded it is recorded from the plan's state by the
@@ -42,6 +44,7 @@ import { planLabel } from './epicQueueBlockedNotify.js';
 import { lockPlanRow } from './planStartAdmission.js';
 import { selectSweepWindow } from './planSweepCursor.js';
 import { startWaitingPlan, type PlanStartRequest, type PlanStartRunner, type PlanStartSource, type WaitingStartOutcome } from './planWaitingStart.js';
+import { matchPublishedIssues, readPublicationEvidence, type DeferredPublicationEvidence } from './planDeferredPublicationEvidence.js';
 import {
     hasPlanItems, markerOf, MARKER_KEY, parseConfig, REQUESTER_KEY, SETTING_KEY, settingOf, storedDeferredExecutionSettings,
     type DeferredExecutionSettings, type DeferredMarker, type DeferredStartRequester, type OnPrerequisitesLanded,
@@ -52,9 +55,21 @@ export * from './planDeferredGenerationSetting.js';
 /** Generates the plan of the given run: on success the plan is at `review` with its items (as `generatePlan` leaves it). */
 export type DeferredPlanGenerator = (input: { draftId: string; runId: string; repository: string; baseBranch: string | null; importing: boolean }) => Promise<void>;
 
-/** Publishes the plan's items as GitHub issues (the REST publication, `executeDraft`). */
-export type DeferredPlanPublisher = (draftId: string, userId: string, correlationId: string) =>
+/** An issue an interrupted publication already created for the plan item at `index`: taken as created, not created again. */
+export interface DeferredAdoptedIssue { index: number; number: number; url: string; title: string }
+
+/**
+ * Publishes the plan's items as GitHub issues (the REST publication, `executeDraft`). `resume.adopt` names the
+ * items an interrupted publication already published: their issues are taken as created, never created again.
+ */
+export type DeferredPlanPublisher = (draftId: string, userId: string, correlationId: string, resume?: { adopt: DeferredAdoptedIssue[] }) =>
     Promise<{ success: boolean; results?: unknown[] }>;
+
+/**
+ * How long a publication claim belongs to the process that took it. A plan still `executing` under the chain's
+ * `publishing` step after this long was left by a process that stopped: the recovery sweep reconciles it.
+ */
+export const DEFERRED_PUBLICATION_LEASE_MS = 30 * 60_000;
 
 export interface DeferredGenerationOptions {
     database?: Knex;
@@ -63,6 +78,8 @@ export interface DeferredGenerationOptions {
     generate?: DeferredPlanGenerator;
     /** Overrides the publisher (tests). */
     publish?: DeferredPlanPublisher;
+    /** Overrides how an interrupted publication's evidence is read (tests). */
+    publicationEvidence?: DeferredPublicationEvidence;
     /** Overrides the registered start runner (tests). */
     run?: PlanStartRunner;
     now?: () => number;
@@ -79,11 +96,15 @@ const advancing = new Set<string>();
 
 let generatorOverride: DeferredPlanGenerator | null = null;
 let publisherOverride: DeferredPlanPublisher | null = null;
+let evidenceOverride: DeferredPublicationEvidence | null = null;
 
-/** Replaces the default generator and publisher of this process (tests); null restores the defaults. */
-export function setDeferredGenerationDependencies(deps: { generate?: DeferredPlanGenerator | null; publish?: DeferredPlanPublisher | null }): void {
+/** Replaces the default generator, publisher and publication evidence of this process (tests); null restores the defaults. */
+export function setDeferredGenerationDependencies(deps: {
+    generate?: DeferredPlanGenerator | null; publish?: DeferredPlanPublisher | null; publicationEvidence?: DeferredPublicationEvidence | null;
+}): void {
     if (deps.generate !== undefined) generatorOverride = deps.generate;
     if (deps.publish !== undefined) publisherOverride = deps.publish;
+    if (deps.publicationEvidence !== undefined) evidenceOverride = deps.publicationEvidence;
 }
 
 /** The default generator: the repository at the base branch head, then `generatePlan` under the planner abort context. */
@@ -101,9 +122,9 @@ const defaultGenerator: DeferredPlanGenerator = async ({ draftId, runId, reposit
     await runWithPlannerAbortContext(draftId, runId, () => generatePlan({ draftId, worktreePath, githubToken: authToken, correlationId: runId, runId }));
 };
 
-const defaultPublisher: DeferredPlanPublisher = async (draftId, userId, correlationId) => {
+const defaultPublisher: DeferredPlanPublisher = async (draftId, userId, correlationId, resume) => {
     const { executeDraft } = await import('../taskExecutionService.js');
-    return executeDraft(draftId, userId, correlationId);
+    return executeDraft(draftId, userId, correlationId, resume ? { adopt: resume.adopt } : {});
 };
 
 /**
@@ -180,6 +201,8 @@ async function laterStep(draft: DraftRow, setting: OnPrerequisitesLanded, marker
         const published = await finishPublication(draft, marker, null, context);
         return published === 'published' || published === 'moved' ? {} : { done: published };
     }
+    // The publication's process stopped while the plan was `executing` (before or during `executeDraft`).
+    if (marker?.step === 'publishing' && draft.status === 'executing') return await recoverInterruptedPublication(draft, marker, context);
     if (marker?.step === 'published' && executed && setting === 'generate_and_start') return { done: await requestDeferredStart(draft, marker, context) };
     if (marker?.step === 'start_requested') return { done: await reconcileRequestedStart(draft, marker, context.database) };
     return null;
@@ -336,16 +359,24 @@ async function notifyGenerated(draft: DraftRow, marker: DeferredMarker, { databa
 
 /** `generate_and_start`: publishes the generated plan through `executeDraft`. */
 async function publishDeferredPlan(draft: DraftRow, marker: DeferredMarker, options: DeferredGenerationOptions & { database: Knex; log: Log }): Promise<DeferredGenerationOutcome | 'published' | 'moved'> {
+    const { database } = options;
+    const draftId = draft.draft_id;
+    // The claim: `review` → `executing`, as a REST publication claims it, dated for its lease. A publication whose
+    // process stops before it is recorded is reconciled by the sweep once the lease lapses (`recoverInterruptedPublication`).
+    const publishing: DeferredMarker = { ...marker, step: 'publishing', publishingAt: new Date((options.now ?? Date.now)()).toISOString() };
+    if (!(await updateMarker(database, { draftId, from: { context_config: draft.context_config, status: 'review' }, marker: publishing, extra: { status: 'executing' } }))) return 'in_progress';
+    return runPublication(draft, publishing, [], options);
+}
+
+/** Runs the publisher under a `publishing` claim (adopting the issues an interrupted run created), then records its outcome. */
+async function runPublication(draft: DraftRow, publishing: DeferredMarker, adopt: DeferredAdoptedIssue[],
+    options: DeferredGenerationOptions & { database: Knex; log: Log }): Promise<'published' | 'publish_failed' | 'in_progress' | 'moved'> {
     const { database, log } = options;
     const draftId = draft.draft_id;
-    // The claim: `review` → `executing`, as a REST publication claims it. A publication interrupted during
-    // `executeDraft` (its issues may exist) is never repeated by the sweep: the plan stays at `executing`.
-    const publishing: DeferredMarker = { ...marker, step: 'publishing' };
-    if (!(await updateMarker(database, { draftId, from: { context_config: draft.context_config, status: 'review' }, marker: publishing, extra: { status: 'executing' } }))) return 'in_progress';
     const publish = options.publish ?? publisherOverride ?? defaultPublisher;
     let failure: string | null = null;
     try {
-        const result = await publish(draftId, String(draft.user_id), marker.runId);
+        const result = await publish(draftId, String(draft.user_id), publishing.runId, ...(adopt.length ? [{ adopt }] : []));
         if (!result.success) failure = 'No issue could be created on GitHub.';
     } catch (error) {
         failure = (error as Error)?.message || String(error);
@@ -353,6 +384,59 @@ async function publishDeferredPlan(draft: DraftRow, marker: DeferredMarker, opti
     const after = await readDraft(database, draftId);
     if (!after) return 'publish_failed';
     return finishPublication(after, publishing, failure, { database, log });
+}
+
+/**
+ * A publication whose process stopped while the plan was `executing` under this chain's `publishing` step:
+ * before `executeDraft` began, or after it created some issues. Once the claim's lease has lapsed (no process
+ * runs it any more), the issues it created are read back (`readPublicationEvidence`) and matched to the plan
+ * items, the claim is taken again (compare-and-swap) and the publication finishes: the matched items' issues
+ * are adopted, only the others are created. Evidence that cannot be read leaves the claim for a later sweep;
+ * an issue of this plan that matches no item stops the chain at publish (nothing more is created), with one
+ * notification naming the issues, and returns the plan to Review.
+ *
+ * Unavoidable: an issue GitHub created whose response never reached the process, and that GitHub does not
+ * list yet when the evidence is read, cannot be seen; the label listing narrows that window to its indexing delay.
+ */
+async function recoverInterruptedPublication(draft: DraftRow, marker: DeferredMarker, context: StepContext): Promise<StepResult> {
+    const { database, log } = context;
+    const draftId = draft.draft_id;
+    const now = (context.now ?? Date.now)();
+    const claimedAt = Date.parse(marker.publishingAt ?? '');
+    if (Number.isFinite(claimedAt) && now - claimedAt < DEFERRED_PUBLICATION_LEASE_MS) return null;
+    const readEvidence = context.publicationEvidence ?? evidenceOverride ?? readPublicationEvidence;
+    let match: ReturnType<typeof matchPublishedIssues>;
+    try {
+        const evidence = await readEvidence({ database, draftId, repository: String(draft.repository), since: Number.isFinite(claimedAt) ? marker.publishingAt! : null });
+        match = matchPublishedIssues(parsePlanItems(draft.plan_json), evidence);
+    } catch (error) {
+        log.warn({ draftId, error: (error as Error)?.message ?? String(error) }, 'Could not read what an interrupted deferred publication created; it is reconciled by a later sweep');
+        return { done: 'in_progress' };
+    }
+    if (!match.ok) {
+        const reason = `The publication was interrupted after creating ${match.unmatched.map(number => `#${number}`).join(', ')}, which no longer match the plan's items; nothing more was published.`;
+        const stopped: DeferredMarker = { ...marker, step: 'stopped', failedStep: 'publish', reason, notificationPending: true };
+        const stored = await updateMarker(database, { draftId, from: { context_config: draft.context_config, status: 'executing' }, marker: stopped, extra: { status: 'review' } });
+        if (!stored) return { done: 'in_progress' };
+        log.warn({ draftId, unmatched: match.unmatched }, 'An interrupted deferred publication cannot be reconciled with the plan items');
+        await deliverFailureNotification({ ...draft, status: 'review', context_config: stored }, stopped, { database, log });
+        return { done: 'publish_failed' };
+    }
+    const publishing: DeferredMarker = { ...marker, publishingAt: new Date(now).toISOString() };
+    if (!(await updateMarker(database, { draftId, from: { context_config: draft.context_config, status: 'executing' }, marker: publishing }))) return { done: 'in_progress' };
+    log.info({ draftId, adopted: match.adopt.map(issue => issue.number) }, 'Resuming a deferred publication its process left: publishing the items it had not');
+    const published = await runPublication({ ...draft, context_config: JSON.stringify({ ...parseConfig(draft.context_config), [MARKER_KEY]: publishing }) },
+        publishing, match.adopt, context);
+    return published === 'published' || published === 'moved' ? {} : { done: published };
+}
+
+function parsePlanItems(raw: unknown): Array<{ title?: unknown }> {
+    try {
+        const parsed = typeof raw === 'string' ? JSON.parse(raw) as unknown : raw;
+        return Array.isArray(parsed) ? parsed as Array<{ title?: unknown }> : [];
+    } catch {
+        return [];
+    }
 }
 
 /**
@@ -457,9 +541,9 @@ function startArgs(source: PlanStartSource, { repository, planId, issues }: { re
     const { models, ...rest } = settings;
     const defined = Object.fromEntries(Object.entries(rest).filter(([, value]) => value !== undefined && value !== null));
     if (source === 'mcp') return { repository, planId, issues, models, ...defined };
-    // The REST start advances an epic on merge, its only policy, and takes no advance key; the save refuses
-    // the policies it cannot run (parallel, terminal), so nothing else is dropped here.
-    if (defined.epicAdvanceOn === 'merged') delete defined.epicAdvanceOn;
+    // The REST start applies `epicAdvanceOn` to the epic it creates (a sequential one; a graph advances on merge only,
+    // and the save refuses a graph with any other policy). It is meaningless without an epic, so it is not passed then.
+    if (defined.useEpic !== true) delete defined.epicAdvanceOn;
     return { models, ...defined };
 }
 
@@ -483,6 +567,7 @@ const SWEEP_LIMIT = 10;
  * one is notified (`generate`) or published and started (`generate_and_start`), a published one is started.
  * A step whose work committed before the step was recorded (a generated plan still marked `generating`,
  * a published one still marked `publishing`) is recorded from the plan's state, never run again; a
+ * publication left `executing` by a stopped process is finished from what it had published; a
  * requested start's outcome is recorded once it is known, and an owed failure notification is delivered.
  */
 export async function advanceReadyDeferredPlans(options: DeferredGenerationOptions = {}): Promise<Record<string, DeferredGenerationOutcome>> {
@@ -503,6 +588,8 @@ export async function advanceReadyDeferredPlans(options: DeferredGenerationOptio
                 .where('context_config', 'like', `%"step":"generated"%`).orWhere('context_config', 'like', `%"step":"generating"%`)))
             .orWhere(draft => draft.where('status', 'executed').where(step => step
                 .where('context_config', 'like', `%"step":"published"%`).orWhere('context_config', 'like', `%"step":"publishing"%`)))
+            // A publication whose process may have stopped (reconciled once its claim's lease lapses).
+            .orWhere(draft => draft.where('status', 'executing').where('context_config', 'like', `%"step":"publishing"%`))
             // A requested start that ran, was refused or was withdrawn after the chain stopped watching it.
             .orWhere(draft => draft.whereNull('pending_start').where('context_config', 'like', `%"step":"start_requested"%`))))));
     const outcomes: Record<string, DeferredGenerationOutcome> = {};

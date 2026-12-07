@@ -1046,6 +1046,8 @@ export interface ImplementPlanIssueRequest {
   epicOnComplete?: "none" | "review" | "merge";
   epicExecution?: "sequential" | "graph";
   maxParallel?: number;
+  /** When a sequential epic starts its next issue: `terminal` (default) once the previous one ends in any way, `merged` only once it merges. Epics only; a graph advances only on merge. */
+  epicAdvanceOn?: "merged" | "terminal";
   max_cost_usd?: number;
   /** Plan spend ceiling in USD, stored on the plan before the start; null or 0 clears it. A plan whose spend already reached its ceiling is refused (409 `PLAN_SPEND_CEILING_REACHED`). */
   maxPlanCostUsd?: number | null;
@@ -2529,7 +2531,7 @@ export interface UpdatePlannerDraftRequest {
   dependsOnPlans?: string[];
   /** What happens when the last prerequisite lands, for a plan with a brief and no items: `none`, `generate` or `generate_and_start`. Either of the last two needs prerequisites; `generate_and_start` needs `executionSettings` (given now or stored) with `useEpic` or `autoMerge`, since the start chains every issue. */
   onPrerequisitesLanded?: "none" | "generate" | "generate_and_start";
-  /** The settings a `generate_and_start` plan starts with; replaces the stored ones. The REST start runs an epic in sequence or as a graph and advances it only on merge: `epicExecution` `parallel` and `epicAdvanceOn` `terminal` are refused with `PLAN_DEFERRED_GENERATION_INVALID`. */
+  /** The settings a `generate_and_start` plan starts with; replaces the stored ones. The REST start runs an epic in sequence or as a graph: a sequential epic advances as `epicAdvanceOn` says (on any terminal outcome when omitted), a graph only on merge. `epicExecution` `parallel`, and `epicAdvanceOn` `terminal` with a graph, are refused with `PLAN_DEFERRED_GENERATION_INVALID`. */
   executionSettings?: PlanDeferredExecutionSettings;
   [key: string]: unknown;
 }

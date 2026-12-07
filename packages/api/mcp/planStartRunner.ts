@@ -36,7 +36,10 @@ export function setMcpStartContext(resolver: (() => Promise<McpStartContext | nu
  * only those: the execution receipts its interrupted run took for them are released (they were never
  * dispatched, and would refuse any new start of them), and the call is made for them alone, under a
  * key of its own per remaining set. A refusal of it names the issues that did start and the ones that
- * did not, whose receipts stay released so they can be started again. The receipts are released
+ * did not, whose receipts stay released so they can be started again. A recovered start with no
+ * dispatch evidence (nothing it selected was dispatched) releases, the same way, the receipts an
+ * unfinished call of its claim took for its still-pending issues before its replay reports the
+ * interrupted call's unknown outcome as a refusal, so the plan can be started again. The receipts are released
  * before the start is authorized again, so a start refused because MCP is off or the grant that asked
  * was revoked still leaves those issues free to start; the refused start itself dispatches nothing.
  * Releasing them needs the MCP store, which a process where MCP was never initialized (it is off) does
@@ -48,9 +51,15 @@ export async function runStoredMcpStart(draftId: string, request: PlanStartReque
   const context = resolveContext ? await resolveContext() : null;
   const grantId = request.requestedBy.grantId;
   const remaining = execution.remainingIssues?.length ? execution.remainingIssues : null;
+  // A recovered start with no dispatch evidence (`remainingIssues` absent) left every selected issue it did not
+  // dispatch: the receipts an unfinished call of this claim took for those still pending are released too, or a
+  // refusal of the replay (an unknown outcome) would leave them refusing every later start.
+  const releasable = remaining ?? (execution.recovered && grantId ? await pendingSelectedIssues(context?.deps.db ?? db, draftId, request) : null);
   // Claim-owned cleanup matched on the stored owner, grant and claim: it needs no authorization, and runs before any refusal.
-  if (remaining && grantId) {
-    const owner = { ownerId: request.requestedBy.userId, grantId, draftId, claimId: execution.claimId, issues: remaining };
+  if (releasable?.length && grantId) {
+    const owner = { ownerId: request.requestedBy.userId, grantId, draftId, claimId: execution.claimId, issues: releasable,
+      // Without dispatch evidence only a call that did not complete can hold receipts of issues it never dispatched.
+      unfinishedOnly: !remaining };
     if (!context) {
       if (await mayHoldInterruptedReceipts(owner)) throw planStartDeferral('MCP is not initialized in this process, so the receipts the interrupted start left cannot be released yet.');
     } else {
@@ -113,13 +122,29 @@ function startedBefore(request: PlanStartRequest, remaining: number[]): string {
   return `The start was interrupted after starting ${list(started) || 'some issues'}; ${list(remaining)} did not start and can be started again: `;
 }
 
-interface InterruptedReceipts { ownerId: string; grantId: string; draftId: string; claimId: string; issues: number[] }
+/** The issues a stored `implement_plan` call selects that are still pending (not dispatched). */
+async function pendingSelectedIssues(database: Knex, draftId: string, request: PlanStartRequest): Promise<number[]> {
+  const selected = Array.isArray(request.args.issues)
+    ? (request.args.issues as unknown[]).map(Number).filter(issue => Number.isInteger(issue) && issue > 0) : [];
+  if (!selected.length) return [];
+  const rows = await database('plan_issues').where({ draft_id: draftId, status: 'pending' }).whereIn('issue_number', selected)
+    .orderBy('issue_number').select('issue_number') as Array<{ issue_number: number }>;
+  return rows.map(row => Number(row.issue_number));
+}
+
+interface InterruptedReceipts {
+  ownerId: string; grantId: string; draftId: string; claimId: string; issues: number[];
+  /** Only calls that did not complete own releasable receipts (a recovered start with no dispatch evidence). */
+  unfinishedOnly?: boolean;
+}
 
 /** The ids of the calls made for this claim under the stored owner and grant. */
-async function claimOperations(database: Knex, { ownerId, grantId, claimId }: InterruptedReceipts): Promise<Set<string>> {
+async function claimOperations(database: Knex, { ownerId, grantId, claimId, unfinishedOnly }: InterruptedReceipts): Promise<Set<string>> {
   const prefix = `plan-start-${claimId}`;
-  const operations = await database('mcp_operations').where({ owner_id: ownerId, grant_id: grantId })
-    .where('idempotency_key', 'like', `${prefix}%`).select('id', 'idempotency_key') as Array<{ id: string; idempotency_key: string }>;
+  const query = database('mcp_operations').where({ owner_id: ownerId, grant_id: grantId })
+    .where('idempotency_key', 'like', `${prefix}%`);
+  if (unfinishedOnly) query.whereNot('state', 'completed');
+  const operations = await query.select('id', 'idempotency_key') as Array<{ id: string; idempotency_key: string }>;
   return new Set(operations.filter(operation => operation.idempotency_key === prefix || operation.idempotency_key.startsWith(`${prefix}.`))
     .map(operation => operation.id));
 }

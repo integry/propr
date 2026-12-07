@@ -64,7 +64,12 @@ const SWEEP_BATCH = 10;
 const SWEEP_RECHECK_MS = 5 * 60 * 1000;
 /** Candidates read per query while the sweep pages through them. */
 const SWEEP_PAGE = 200;
-/** Epics finalized (and plans without an epic updated) longer ago than this are no longer checked. */
+/**
+ * Plans without an epic updated longer ago than this are no longer checked. Finalized epic plans
+ * have no such window: an epic PR may stay open for review indefinitely before someone merges it,
+ * and a landing missed then must still be recorded (bounded batches and the recheck interval keep
+ * the cost per sweep fixed however many old candidates there are).
+ */
 const SWEEP_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 const lastChecked = new Map<string, number>();
 
@@ -74,12 +79,11 @@ let sweepCursor: SweepPosition | null = null;
 
 interface SweepCandidate { draft_id: string; repository: string; context_config: unknown; finalized_at: number }
 
-async function sweepCandidates(database: Knex, windowStart: number, after: SweepPosition | null): Promise<SweepCandidate[]> {
+async function sweepCandidates(database: Knex, after: SweepPosition | null): Promise<SweepCandidate[]> {
     const query = database('task_drafts')
         .join('epic_execution_queues', 'epic_execution_queues.draft_id', 'task_drafts.draft_id')
         .whereNull('task_drafts.landed_at')
         .whereNotNull('epic_execution_queues.finalized_at')
-        .where('epic_execution_queues.finalized_at', '>=', windowStart)
         .where('epic_execution_queues.use_epic', true);
     if (after) {
         query.where(position => position
@@ -270,7 +274,7 @@ export async function reconcilePlanLandings(options: ReconcilePlanLandingsOption
     sweep: while (checked < SWEEP_BATCH) {
         let page: SweepCandidate[];
         try {
-            page = await sweepCandidates(database, windowStart, position);
+            page = await sweepCandidates(database, position);
         } catch (error) {
             log.warn({ error: (error as Error).message }, 'Could not read finalized epic plans for the landing sweep');
             break;

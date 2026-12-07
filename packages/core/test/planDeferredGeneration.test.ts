@@ -22,11 +22,22 @@ await mock.module('../src/utils/eventPublisher.js', { namedExports: {
 } });
 
 // A stubbed GitHub for the real publication: every issue POST creates the next issue number.
-let createdIssues: Array<{ title: string; labels: string[] }> = [];
+let createdIssues: Array<{ title: string; labels: string[]; createdAt?: string }> = [];
 let failIssueCreation = false;
+let failIssueListing = false;
 let onIssueCreated: (() => Promise<void>) | null = null;
+const listedIssue = (issue: { title: string; createdAt?: string }, index: number) => ({ number: 101 + index, title: issue.title,
+    html_url: `https://github.com/acme/app/issues/${101 + index}`, created_at: issue.createdAt ?? new Date().toISOString() });
 const octokit = {
     request: async (route: string, parameters: Record<string, unknown>) => {
+        if (route === 'GET /repos/{owner}/{repo}/issues') {
+            if (failIssueListing) throw Object.assign(new Error('API rate limit exceeded'), { status: 403 });
+            return { data: Number(parameters.page ?? 1) === 1 ? createdIssues.map(listedIssue) : [] };
+        }
+        if (route === 'GET /repos/{owner}/{repo}/issues/{issue_number}') {
+            const index = Number(parameters.issue_number) - 101;
+            return { data: createdIssues[index] ? listedIssue(createdIssues[index], index) : {} };
+        }
         if (route === 'POST /repos/{owner}/{repo}/issues') {
             if (failIssueCreation) throw Object.assign(new Error('Validation Failed'), { status: 422 });
             createdIssues.push({ title: String(parameters.title), labels: parameters.labels as string[] });
@@ -105,6 +116,7 @@ beforeEach(async () => {
     generationError = null;
     createdIssues = [];
     failIssueCreation = false;
+    failIssueListing = false;
     onIssueCreated = null;
     await database('task_drafts').insert([
         { draft_id: A, user_id: OWNER, repository: 'acme/lib', name: 'Plan A', status: 'executed', context_config: '{}' },
@@ -185,14 +197,23 @@ test('a REST requester stores the execution-queue start body with the settings i
     await land();
     assert.equal(started.length, 1);
     assert.equal(started[0].request.source, 'rest');
-    // `merged` is the REST start's only advance policy, so it needs no key; the scheduling is kept.
-    assert.deepEqual(started[0].request.args, { models: [{ agent_alias: 'claude', model_name: 'opus' }], useEpic: true, epicExecution: 'sequential', autoMerge: false, maxPlanCostUsd: 20 });
+    // The saved advance policy reaches the REST start, which applies it to the epic it creates.
+    assert.deepEqual(started[0].request.args, { models: [{ agent_alias: 'claude', model_name: 'opus' }], useEpic: true, epicExecution: 'sequential', epicAdvanceOn: 'merged', autoMerge: false, maxPlanCostUsd: 20 });
+});
+
+test('a REST requester saving a sequential epic that advances on any outcome keeps that policy for the start', async () => {
+    const REST_REQUESTER = { source: 'rest' as const, userId: OWNER, login: 'octo', membershipSource: 'local' as const };
+    await save({ onPrerequisitesLanded: 'generate_and_start', executionSettings: { ...SETTINGS, epicExecution: 'sequential', epicAdvanceOn: 'terminal' },
+        requestedBy: REST_REQUESTER, requireChaining: true });
+    await land();
+    assert.equal(started.length, 1);
+    assert.equal(started[0].request.args.epicAdvanceOn, 'terminal');
 });
 
 test('a REST requester cannot save policies the REST start cannot run, and nothing is stored', async () => {
     const REST_REQUESTER = { source: 'rest' as const, userId: OWNER, login: 'octo', membershipSource: 'local' as const };
     const before = (await plan()).context_config;
-    for (const executionSettings of [{ ...SETTINGS, epicExecution: 'parallel' as const }, { ...SETTINGS, epicExecution: 'sequential' as const, epicAdvanceOn: 'terminal' as const }]) {
+    for (const executionSettings of [{ ...SETTINGS, epicExecution: 'parallel' as const }, { ...SETTINGS, epicExecution: 'graph' as const, epicAdvanceOn: 'terminal' as const }]) {
         await assert.rejects(save({ onPrerequisitesLanded: 'generate_and_start', executionSettings, requestedBy: REST_REQUESTER, requireChaining: true }),
             { code: 'PLAN_DEFERRED_GENERATION_INVALID', status: 400 });
     }
@@ -391,6 +412,88 @@ test('a stop after executeDraft committed and before the published step was reco
     assert.equal(started.length, 1, 'the automatic start still runs');
     assert.deepEqual(started[0].request.args.issues, [101, 102]);
     assert.equal((await progress())?.step, 'done');
+});
+
+/** F4: the publication claim as the chain takes it (`executing`, marker `publishing` dated `claimedAt`); its process then stopped. */
+async function interruptedPublication(claimedAt: number): Promise<void> {
+    await save({ onPrerequisitesLanded: 'generate_and_start', executionSettings: SETTINGS, requestedBy: MCP_REQUESTER });
+    deferred.uninstallDeferredPlanGeneration();
+    await recordPlanLanding({ draftId: A, baseBranch: null, epicPrNumber: null, mergeSha: null }, { database, log });
+    const config = JSON.parse((await plan()).context_config);
+    await database('task_drafts').where({ draft_id: B }).update({
+        status: 'executing', plan_json: JSON.stringify(ITEMS),
+        context_config: JSON.stringify({ ...config, deferredGeneration: { runId: 'run-stopped', step: 'publishing', publishingAt: new Date(claimedAt).toISOString() } }),
+    });
+}
+const lapsed = () => Date.now() + deferred.DEFERRED_PUBLICATION_LEASE_MS + 1000;
+
+test('F4: a stop after the publication claim and before executeDraft began is published and started once the claim lapses', async () => {
+    await interruptedPublication(Date.now());
+    // While the claim's lease runs, its process may still be publishing: nothing is done.
+    await deferred.advanceReadyDeferredPlans({ database, log });
+    assert.equal((await plan()).status, 'executing');
+    assert.equal(createdIssues.length, 0);
+    const outcomes = await deferred.advanceReadyDeferredPlans({ database, log, now: lapsed });
+    assert.equal(outcomes[B], 'started');
+    assert.deepEqual(createdIssues.map(issue => issue.title), ['First task', 'Second task']);
+    assert.equal((await plan()).status, 'executed');
+    assert.equal(started.length, 1);
+    assert.deepEqual(started[0].request.args.issues, [101, 102]);
+    assert.equal((await progress())?.step, 'done');
+    await deferred.advanceReadyDeferredPlans({ database, log, now: lapsed });
+    assert.equal(createdIssues.length, 2, 'published once');
+});
+
+test('F4: a publication stopped after creating some issues is finished without creating them again', async () => {
+    const claimedAt = Date.now() - 1000;
+    await interruptedPublication(claimedAt);
+    // The first issue was created and recorded before the process stopped.
+    createdIssues.push({ title: 'First task', labels: ['propr-planned'], createdAt: new Date(claimedAt + 10).toISOString() });
+    await database('plan_issues').insert({ draft_id: B, repository: 'acme/app', issue_number: 101, status: 'pending' });
+    const outcomes = await deferred.advanceReadyDeferredPlans({ database, log, now: lapsed });
+    assert.equal(outcomes[B], 'started');
+    assert.deepEqual(createdIssues.map(issue => issue.title), ['First task', 'Second task'], 'only the item still owed is created');
+    const issues = (await database('plan_issues').where({ draft_id: B }).orderBy('issue_number').select('issue_number')).map(row => row.issue_number);
+    assert.deepEqual(issues, [101, 102]);
+    assert.deepEqual(JSON.parse((await plan()).plan_json).map((item: { issue_number: number }) => item.issue_number), [101, 102]);
+    assert.deepEqual(started[0].request.args.issues, [101, 102]);
+});
+
+test('F4: an issue created on GitHub whose row was never recorded is adopted, not created again', async () => {
+    const claimedAt = Date.now() - 1000;
+    await interruptedPublication(claimedAt);
+    // An earlier planned issue (before the claim) with the same title is not this publication's.
+    createdIssues.push({ title: 'Second task', labels: ['propr-planned'], createdAt: new Date(claimedAt - 60_000).toISOString() });
+    // The process stopped right after GitHub created the first issue, before its row was recorded.
+    createdIssues.push({ title: 'First task', labels: ['propr-planned'], createdAt: new Date(claimedAt + 10).toISOString() });
+    assert.equal(await deferred.advanceDeferredPlan(B, { database, log, now: lapsed }), 'started');
+    assert.deepEqual(createdIssues.map(issue => issue.title), ['Second task', 'First task', 'Second task']);
+    const issues = (await database('plan_issues').where({ draft_id: B }).orderBy('issue_number').select('issue_number')).map(row => row.issue_number);
+    assert.deepEqual(issues, [102, 103], 'the adopted issue is recorded; the earlier one is not taken');
+    assert.deepEqual(started[0].request.args.issues, [102, 103]);
+});
+
+test('F4: evidence that cannot be read leaves the interrupted publication for a later sweep; a plan issue matching no item stops it', async () => {
+    const claimedAt = Date.now() - 1000;
+    await interruptedPublication(claimedAt);
+    createdIssues.push({ title: 'First task (edited)', labels: ['propr-planned'], createdAt: new Date(claimedAt + 10).toISOString() });
+    await database('plan_issues').insert({ draft_id: B, repository: 'acme/app', issue_number: 101, status: 'pending' });
+    failIssueListing = true;
+    assert.equal(await deferred.advanceDeferredPlan(B, { database, log, now: lapsed }), 'in_progress');
+    assert.equal((await plan()).status, 'executing');
+    assert.equal((await progress())?.step, 'publishing');
+    failIssueListing = false;
+    assert.equal(await deferred.advanceDeferredPlan(B, { database, log, now: lapsed }), 'publish_failed');
+    const row = await plan();
+    assert.equal(row.status, 'review');
+    assert.equal(createdIssues.length, 1, 'nothing more is created');
+    assert.equal(started.length, 0);
+    const sent = await notifications();
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].body, /#101/);
+    await deferred.advanceReadyDeferredPlans({ database, log, now: lapsed });
+    assert.equal(createdIssues.length, 1);
+    assert.equal((await notifications()).length, 1);
 });
 
 test('a prerequisite added between the readiness check and the generation claim holds the generation', async () => {

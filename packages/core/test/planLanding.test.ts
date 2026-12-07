@@ -377,6 +377,22 @@ test('the sweep leaves merged plans without an epic outside its window alone', a
     assert.equal((await draft(FLAT_PLAN)).landed_at, null);
 });
 
+test('the sweep records the missed landing of an epic plan finalized long ago', async () => {
+    // The queue finished 90 days ago; the epic PR stayed open for review and was merged without a webhook.
+    const now = Date.now();
+    await database('epic_execution_queues').insert({ draft_id: EPIC_PLAN, execution_id: 'exec-1', repository: REPOSITORY,
+        issues: JSON.stringify([101, 102]), cursor: 2, status: 'completed', created_at: 1, updated_at: 1, finalized_at: now - 90 * 24 * 60 * 60 * 1000 });
+    const lookups: number[] = [];
+    const lookupPullRequest = async (_repository: string, prNumber: number) => {
+        lookups.push(prNumber);
+        return { merged: true, mergeSha: 'late-sha', mergedAt: '2026-12-06T15:00:00Z', baseBranch: 'release/2.0' };
+    };
+    assert.deepEqual(await reconcilePlanLandings({ database, log, lookupPullRequest, now: () => now }), { checked: 1, landed: 1 });
+    assert.deepEqual(lookups, [EPIC_PR]);
+    assert.equal((await draft(EPIC_PLAN)).landed_merge_sha, 'late-sha');
+    assert.equal((await landedEvents()).length, 1);
+});
+
 test('the recovery sweep lands an epic plan known only by its recorded epic PR number', async () => {
     await database('task_drafts').where({ draft_id: EPIC_PLAN })
         .update({ context_config: JSON.stringify({ epicPrNumber: EPIC_PR, baseBranch: 'release/2.0' }) });
