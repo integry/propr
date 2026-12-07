@@ -20,7 +20,12 @@ import type { MachinesApi } from '../packages/core/src/agents/runtime/fly/api.js
 import { agentRunners, effectiveAdmissionRunnerRef, effectiveAgentRunnerLimitOf } from '../packages/core/src/agents/runtime/registry.js';
 import { setAgentRunnerDefinitions } from '../packages/core/src/agents/runtime/runtimeSelection.js';
 import { admitAgentExecution, agentAdmissionKeys, type AdmissionRunnerHooks, type AgentExecutionHold } from '../packages/core/src/agents/agentRunAdmission.js';
-import { AgentRunnerAtLimitError, AgentRunnerUsage } from '../packages/core/src/agents/agentRunnerUsage.js';
+import { AgentRunnerAtLimitError, AgentRunnerUsage, AgentRunnerUsageLostError, type AgentRunnerUsageGone } from '../packages/core/src/agents/agentRunnerUsage.js';
+import { FlyRunnerCapacity } from '../packages/core/src/agents/runtime/fly/flyRunnerCapacity.js';
+import { startFlyLogin } from '../packages/core/src/agents/runtime/fly/flyLogin.js';
+import { buildLayer, DEFAULT_FLY_PACKAGE_IMAGE_TIMINGS } from '../packages/core/src/agents/runtime/fly/imageBuilder.js';
+import { createWithinMachineLimit } from '../packages/core/src/agents/runtime/fly/machineLimit.js';
+import type { FlyConfig } from '../packages/core/src/agents/runtime/fly/config.js';
 import type { AgentAdmissionNesting } from '../packages/core/src/agents/agentRunNesting.js';
 import { FakeSpriteOrganization } from './helpers/fakeSprites.ts';
 
@@ -165,7 +170,6 @@ test('an admitted Fly run\'s Machine is charged to its holder; a Machine kept pa
     const released: string[] = [];
     const usage: FlyMachineUsage = {
         async take(name, { force }) { taken.push({ name, force }); return () => { released.push(name); }; },
-        async limited() { return true; },
     };
     let gone = false;
     const api = { gone: async () => gone, destroy: async () => {}, find: async () => undefined } as unknown as MachinesApi;
@@ -380,4 +384,182 @@ test('a nested Fly run charged under its parent\'s runner slot takes its own Mac
     } finally {
         usage.close();
     }
+});
+
+test('a usage entry is adopted and freed only by a worker of the Fly app its Machine lives in', integration, async () => {
+    const instance = 'fly-scoped';
+    // Worker A keeps a Machine of app A, then stops.
+    const workerA = new AgentRunnerUsage({ instance, runner: 'fly-machines', limit: () => 1, scope: () => 'app-a', client: redis, leaseMs: 200, pollMs: 10 });
+    await workerA.take('propr-kept', { force: true });
+    workerA.close();
+    await delay(400);
+    // Worker B, misconfigured with app B under the same runner, finds nothing of that name in its own app.
+    let appB = 'app-b';
+    const workerB = new AgentRunnerUsage({ instance, runner: 'fly-machines', limit: () => 1, scope: () => appB, client: redis, leaseMs: 200, pollMs: 10 });
+    const checkedB: string[] = [];
+    try {
+        workerB.reconcileWith(async name => { checkedB.push(name); return true; }, 50);
+        await delay(400);
+        assert.deepEqual(checkedB, [], 'never adopted, never checked through another app');
+        assert.equal(await workerB.count(), 1, 'still counted: absence in app B proves nothing about app A');
+        // A worker of app A adopts it; the check is asked about app A.
+        const workerC = new AgentRunnerUsage({ instance, runner: 'fly-machines', limit: () => 1, scope: () => 'app-a', client: redis, leaseMs: 200, pollMs: 10 });
+        const checkedC: Array<[string, string]> = [];
+        let gone = false;
+        try {
+            workerC.reconcileWith(async (name, _at, scope) => { checkedC.push([name, scope]); return gone; }, 50);
+            const end = Date.now() + 5000;
+            while (!checkedC.length) { assert.ok(Date.now() < end); await delay(10); }
+            assert.deepEqual(checkedC[0], ['propr-kept', 'app-a']);
+        } finally { workerC.close(); }
+        // Worker C stops while Fly still reports the Machine; worker B is reconfigured to serve app A.
+        appB = 'app-a';
+        await delay(400);
+        // Worker B now adopts the entry and frees it once Fly (in app A) confirms it gone.
+        const end = Date.now() + 5000;
+        while (await workerB.count()) { assert.ok(Date.now() < end, 'freed by a worker of its own app'); await delay(10); }
+        assert.deepEqual(checkedB, ['propr-kept']);
+    } finally { workerB.close(); }
+});
+
+test('an adopter serving another Fly app lets the entry go rather than checking it there', integration, async () => {
+    const instance = 'fly-rescoped';
+    const owner = new AgentRunnerUsage({ instance, runner: 'fly-machines', limit: () => 1, scope: () => 'app-a', client: redis, leaseMs: 200, pollMs: 10 });
+    await owner.take('propr-kept', { force: true });
+    owner.close();
+    await delay(400);
+    let app = 'app-a';
+    const checked: string[] = [];
+    const adopter = new AgentRunnerUsage({ instance, runner: 'fly-machines', limit: () => 1, scope: () => app, client: redis, leaseMs: 200, pollMs: 10 });
+    try {
+        adopter.reconcileWith(async name => { checked.push(name); return false; }, 50);
+        const end = Date.now() + 5000;
+        while (!checked.length) { assert.ok(Date.now() < end); await delay(10); }
+        app = 'app-b';
+        const seen = checked.length;
+        await delay(400);
+        assert.ok(checked.length <= seen + 1, 'no longer checked once this worker serves another app');
+        assert.equal(await adopter.count(), 1);
+    } finally { adopter.close(); }
+});
+
+test('the Fly reconciler searches only the entry\'s own app', async () => {
+    let reconcile: AgentRunnerUsageGone | undefined;
+    const ledger = { take: async () => Object.assign(() => {}, { confirm: async () => {} }), reconcileWith: (gone: AgentRunnerUsageGone) => { reconcile = gone; } };
+    const env = { PROPR_FLY_API_TOKEN: 'token', PROPR_FLY_APP: 'app-b', PROPR_FLY_IMAGE: 'registry.fly.io/agents:latest' };
+    const finds: string[] = [];
+    const api = { find: async (name: string) => { finds.push(name); return undefined; }, gone: async () => true };
+    const capacity = new FlyRunnerCapacity(env, { id: 'fly-machines' }, ledger, () => api);
+    capacity.usage();
+    assert.ok(reconcile);
+    await assert.rejects(reconcile('propr-kept', 0, 'app-a'), /Fly app app-a, not app-b/);
+    assert.deepEqual(finds, [], 'absence in app B is never looked up for an app A Machine');
+    assert.equal(await reconcile('propr-kept', 0, 'app-b'), true);
+    assert.deepEqual(finds, ['propr-kept']);
+});
+
+test('a worker that stalled past its usage lease cannot renew, confirm or remove the entry another worker took over', integration, async () => {
+    const instance = 'fly-fenced';
+    // Renewal runs every second at the earliest: a 200 ms lease lapses first, as if worker A were suspended.
+    const workerA = new AgentRunnerUsage({ instance, runner: 'fly-machines', limit: () => 1, scope: () => 'agents', client: redis, leaseMs: 200, pollMs: 10 });
+    const workerB = new AgentRunnerUsage({ instance, runner: 'fly-machines', limit: () => 1, scope: () => 'agents', client: redis, leaseMs: 200, pollMs: 10 });
+    try {
+        const login = await workerA.take('propr-login-1');
+        await login.confirm();
+        await delay(300);
+        // Worker B adopts the expired entry and keeps it while Fly still may create the Machine.
+        let gone = false;
+        workerB.reconcileWith(async () => gone, 50);
+        await delay(200);
+        assert.equal(await workerB.count(), 1);
+        // Worker A resumes: its reservation is no longer its own, so it creates nothing.
+        await assert.rejects(login.confirm(), AgentRunnerUsageLostError);
+        login();
+        assert.equal(await workerB.count(), 1, 'the stale owner\'s release does not free the adopter\'s entry');
+        // Fly confirms nothing exists: the adopter frees it; the stale owner's renewal never brings it back.
+        gone = true;
+        const end = Date.now() + 5000;
+        while (await workerB.count()) { assert.ok(Date.now() < end); await delay(10); }
+        const other = await workerB.take('propr-login-2');
+        await delay(1300);
+        assert.equal(await workerB.count(), 1, 'only the new reservation counts: no renewal recreated the old one');
+        other();
+    } finally {
+        workerA.close();
+        workerB.close();
+    }
+});
+
+test('a removed usage entry is not recreated by its owner\'s renewal, and its owner cannot confirm it', integration, async () => {
+    const instance = 'fly-removed';
+    const usage = new AgentRunnerUsage({ instance, runner: 'fly-machines', limit: () => 1, scope: () => 'agents', client: redis, leaseMs: 3000, pollMs: 10 });
+    try {
+        const entry = await usage.take('propr-build-1');
+        await redis.eval(`redis.call('ZREM', KEYS[1], ARGV[1]); redis.call('HDEL', KEYS[2], ARGV[1])`, 2,
+            `${agentAdmissionKeys(instance)[0].replace(/:holders$/, '')}:usage:fly-machines`,
+            `${agentAdmissionKeys(instance)[0].replace(/:holders$/, '')}:usage:fly-machines:owners`, 'propr-build-1');
+        await assert.rejects(entry.confirm(), AgentRunnerUsageLostError);
+        await delay(1200);
+        assert.equal(await usage.count(), 0);
+        entry();
+    } finally { usage.close(); }
+});
+
+/** A usage set whose reservations this worker has lost: `confirm` rejects as after another worker's takeover. */
+function lostUsage(taken: string[] = []): FlyMachineUsage {
+    return {
+        async take(name) {
+            taken.push(name);
+            return Object.assign(() => {}, { confirm: async () => { throw new AgentRunnerUsageLostError('fly-machines', name); } });
+        },
+    };
+}
+
+test('a login or build Machine is not created once its capacity slot was lost', async () => {
+    const created: string[] = [];
+    const api = { create: async (launch: { name: string }) => { created.push(launch.name); return 'm-1'; }, find: async () => undefined, gone: async () => true,
+        destroy: async () => {}, exec: async () => ({ stdout: '', exit_code: 0 }) } as unknown as MachinesApi;
+    const config: FlyConfig = { token: 'token', app: 'agents', image: 'registry.fly.io/agents:latest', bootTimeout: 2000, credentialRetention: 1,
+        maxMachines: undefined, region: undefined, guest: { cpu_kind: 'shared', cpus: 1, memory_mb: 1024 }, usage: lostUsage() };
+    await assert.rejects(startFlyLogin(api, config, { agentType: 'claude', command: ['claude', 'auth', 'login'], directories: ['/home/node/.claude'],
+        signal: new AbortController().signal }), AgentRunnerUsageLostError);
+    await assert.rejects(buildLayer({ options: { api, config, packages: ['jq'], signal: new AbortController().signal, run: 'run' },
+        timings: DEFAULT_FLY_PACKAGE_IMAGE_TIMINGS, baseImage: 'registry.fly.io/agents:latest', target: '/tmp/unused-layer' }), AgentRunnerUsageLostError);
+    assert.deepEqual(created, [], 'no create request is sent under a lost slot');
+    // Each retried create confirms again: a slot lost while Fly refused for its machine limit sends nothing more.
+    await assert.rejects(createWithinMachineLimit(api, { name: 'propr-x' } as never, { context: {}, beforeCreate: async () => {
+        throw new AgentRunnerUsageLostError('fly-machines', 'propr-x');
+    } }), AgentRunnerUsageLostError);
+    assert.deepEqual(created, []);
+});
+
+test('a Machine kept past its run is counted while the runner is unlimited, so a limit set later counts it', integration, async () => {
+    const instance = 'fly-unlimited';
+    let limit: number | undefined;
+    const runner = { id: 'fly-machines', refreshLimit: () => limit };
+    const usage = new AgentRunnerUsage({ instance, runner: 'fly-machines', limit: () => limit, scope: () => 'agents', client: redis, pollMs: 10 });
+    const api = { gone: async () => false, destroy: async () => {}, find: async () => undefined } as unknown as MachinesApi;
+    const config = { app: 'agents', maxMachines: undefined, credentialRetention: 0, usage };
+    try {
+        // An admitted run with no limit at all keeps its Machine for recovery, as does a login Machine.
+        const run = (await admit(instance, runner))!;
+        const slot = new FlyMachineSlot(api, config, 'propr-run', { run: 'run', holder: true });
+        await slot.acquire(AbortSignal.timeout(1000));
+        await slot.releaseUndeleted('machine-1');
+        await run.finish();
+        const login = new FlyMachineSlot(api, config, 'propr-login-1', { run: 'agent-login' });
+        await login.acquire(AbortSignal.timeout(1000));
+        await login.releaseUndeleted('machine-2');
+        assert.equal(await usage.count(), 2, 'both counted although no limit applied');
+        // The operator sets a limit of two while both Machines remain: the next run waits.
+        limit = 2;
+        const reasons: string[] = [];
+        const cancel = new AbortController();
+        const waiting = admit(instance, runner, { signal: cancel.signal, onWaiting: reason => reasons.push(reason) });
+        const end = Date.now() + 5000;
+        while (!reasons.length) { assert.ok(Date.now() < end); await delay(10); }
+        assert.deepEqual(reasons, ['runner_limit']);
+        cancel.abort(new Error('cancelled'));
+        await assert.rejects(waiting);
+    } finally { usage.close(); }
 });

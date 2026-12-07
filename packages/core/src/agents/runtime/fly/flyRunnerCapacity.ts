@@ -37,13 +37,21 @@ export class FlyRunnerCapacity {
         if (!this.ledger) {
             const admission = resolveAgentRunAdmission();
             if (!admission) return undefined;
-            this.ledger = new AgentRunnerUsage({ instance: admission.instance, runner: this.runner.id, limit: () => this.effectiveLimit() });
+            // Entries are bound to the Fly app their Machine lives in: only a worker of that app adopts them.
+            this.ledger = new AgentRunnerUsage({ instance: admission.instance, runner: this.runner.id, limit: () => this.effectiveLimit(),
+                scope: () => flyConfig(this.environment).app });
         }
-        // Every worker serving the runner takes over the entries of stopped ones.
+        // Every worker serving the runner takes over the entries of stopped ones (of its own app).
         if (!this.reconciling && this.api && this.ledger.reconcileWith) {
             this.reconciling = true;
             const api = this.api;
-            this.ledger.reconcileWith((name, adoptedAt) => flyMachineNameGone(api(), name, adoptedAt));
+            this.ledger.reconcileWith(async (name, adoptedAt, app) => {
+                // Absence in another app proves nothing: only the entry's own app is searched, and the
+                // Machines client is built for the app now configured, so a changed app is no evidence.
+                const current = flyConfig(this.environment).app;
+                if (app !== current) throw new Error(`Usage entry ${name} belongs to Fly app ${app}, not ${current}; not checked here`);
+                return flyMachineNameGone(api(), name, adoptedAt);
+            });
         }
         return this.ledger;
     }

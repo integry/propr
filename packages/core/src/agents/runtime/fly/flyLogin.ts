@@ -141,7 +141,8 @@ export async function startFlyLogin(api: MachinesApi, config: FlyConfig, request
             processes: [{ user: 'root', ignore_app_secrets: true, entrypoint: ['/bin/sh', '-c'], cmd: [flyLoginRelayScript(request)] }], files: [],
         } };
         request.onProgress?.(`Starting a Fly Machine from ${config.image} for the login…`);
-        try { id = await slot.create(() => api.create(launch)); }
+        // A slot this worker lost while stalled (its entry taken over) creates nothing.
+        try { id = await slot.create(async () => { await slot.confirm(); return api.create(launch); }); }
         catch (error) {
             if (machineLimitRefusal(error)) {
                 throw new RemoteLoginCapacityError('Fly refused the login Machine: the organization is at its machine limit (the Free Plan allows 3 Machines). '

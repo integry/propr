@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import logger from '../../../utils/logger.js';
-import { AgentRunnerAtLimitError } from '../../agentRunnerUsage.js';
+import { AgentRunnerAtLimitError, AgentRunnerUsageLostError } from '../../agentRunnerUsage.js';
 import { AgentRuntimePackageUnavailableError } from '../agentRuntimePackageIndex.js';
 import { agentRuntimePackagesLogFields } from '../agentRuntimePackageProfile.js';
 import { startupStep } from '../startupStep.js';
@@ -123,9 +123,11 @@ export class FlyPackageImages {
             return (await startupStep(signal, () => pending)).image;
         } catch (error) {
             if (signal.aborted || error instanceof FlyPackageImageError || error instanceof AgentRuntimePackageUnavailableError) throw error;
-            // A nested run's build refused at the runner limit is no build failure: nothing backs off.
-            if (error instanceof AgentRunnerAtLimitError) {
-                logger.info({ ...fields }, 'Fly runner is at its limit for a nested run\'s build Machine; installing agent runtime packages at Fly Machine start');
+            // A nested run's build refused at the runner limit, or a build whose slot this worker lost before its
+            // create was sent, is no build failure: nothing backs off.
+            const refusal = buildCapacityRefusal(error);
+            if (refusal) {
+                logger.info({ ...fields }, `${refusal}; installing agent runtime packages at Fly Machine start`);
                 return;
             }
             // A failed shared preparation was logged and backed off once, by `startPreparation`.
@@ -172,7 +174,7 @@ export class FlyPackageImages {
         }, error => {
             if (images.get(key) === entry) images.delete(key);
             if (error instanceof FlyPackageInstallFailure) installFailures.set(key, { message: error.message, at: Date.now() });
-            else if (!(error instanceof FlyPackageImageError || error instanceof AgentRuntimePackageUnavailableError || error instanceof AgentRunnerAtLimitError)) this.backOff(options, configured, key, error);
+            else if (!(error instanceof FlyPackageImageError || error instanceof AgentRuntimePackageUnavailableError || buildCapacityRefusal(error))) this.backOff(options, configured, key, error);
             // In the same callback as the entry removal: no run can start a build in between.
             if (error instanceof FlyBuilderCleanupError) {
                 logger.warn({ run: options.run, machine: error.builder.id ?? null, name: error.builder.name },
@@ -393,8 +395,9 @@ interface AgentMachineCreate {
     /**
      * The run's capacity slot. A refused create (no Machine exists) gives it up before preparing the
      * replacement image, whose build Machine may need that slot, and takes it again before the next create.
+     * `confirm` is awaited before each create request (see `FlyMachineSlot.confirm`).
      */
-    slot: { release(): void; reacquire(): Promise<void> };
+    slot: { release(): void; reacquire(): Promise<void>; confirm(): Promise<void> };
     /** False once the run is stopping: no second create. */
     mayRetry(): boolean;
     /** Called immediately before each create request: the boot window of that attempt starts here. */
@@ -414,7 +417,8 @@ export async function createAgentMachine({ api, images, prepared, options, state
     }
     catch (error) {
         // The organization's machine limit says nothing about the image: keep it, and fail with the limit error.
-        if (error instanceof FlyMachineLimitError || machineLimitRefusal(error)) throw error;
+        // A lost capacity slot sent no create: nothing was refused for the image either.
+        if (error instanceof FlyMachineLimitError || machineLimitRefusal(error) || error instanceof AgentRunnerUsageLostError) throw error;
         const derived = state.selection.derived;
         if (!derived || !images) throw error;
         images.invalidate(derived);
@@ -436,7 +440,7 @@ export async function createAgentMachine({ api, images, prepared, options, state
     /** One create, retried while Fly refuses it for the organization's machine limit; each attempt gets its own boot window. */
     function create() {
         return createWithinMachineLimit(api, prepared.launch, { signal: options.signal, context: { app: options.config.app, run: options.run },
-            onBootStart, onAttempt, mayRetry });
+            onBootStart, onAttempt, beforeCreate: () => slot.confirm(), mayRetry });
     }
 
     /**
@@ -449,6 +453,16 @@ export async function createAgentMachine({ api, images, prepared, options, state
             'Launched the agent Fly Machine from the derived image');
         return machine;
     }
+}
+
+/**
+ * A build that sent no create for want of capacity: refused at the runner limit (a nested run's build), or its slot
+ * lost before the create (this worker stalled past its lease). Neither is a build failure, so nothing backs off.
+ */
+function buildCapacityRefusal(error: unknown): string | undefined {
+    if (error instanceof AgentRunnerAtLimitError) return 'Fly runner is at its limit for a nested run\'s build Machine';
+    if (error instanceof AgentRunnerUsageLostError) return 'Fly build Machine capacity slot was lost before its create';
+    return undefined;
 }
 
 /** Test seam: forget cached images and failures. */

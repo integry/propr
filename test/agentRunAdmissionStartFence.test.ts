@@ -8,7 +8,7 @@ import { RUN } from '../packages/core/src/agents/runtime/fly/wrapper.ts';
 import { removeSpriteExecution } from '../packages/core/src/agents/runtime/sprites/spritesAdmission.ts';
 import { spriteInbox } from '../packages/core/src/agents/runtime/sprites/spritesRun.ts';
 import type { AgentExecutionAdmission } from '../packages/core/src/agents/runtime/types.ts';
-import { AgentRunnerAtLimitError } from '../packages/core/src/agents/agentRunnerUsage.ts';
+import { AgentRunnerAtLimitError, AgentRunnerUsageLostError } from '../packages/core/src/agents/agentRunnerUsage.ts';
 import { WORKSPACE_TRANSPORT_RESULT_DIR as RESULT, WORKSPACE_TRANSPORT_SCRIPT } from '../packages/core/src/git/workspaceTransportScript.ts';
 import { closeConnection } from '../packages/core/src/db/connection.ts';
 import { FakeSprites } from './helpers/fakeSprites.ts';
@@ -97,7 +97,6 @@ test('a nested Fly run charged under its parent\'s runner slot takes its own usa
             if (full && refuse) throw new AgentRunnerAtLimitError('fly-machines', 1);
             return () => {};
         },
-        async limited() { return true; },
     };
     // A top-level admitted run: its holder is its slot, no usage entry.
     let events: string[] = [];
@@ -128,6 +127,21 @@ test('a nested Fly run charged under its parent\'s runner slot takes its own usa
     await run.release?.();
     assert.equal(taken.length, 2);
     assert.ok(events.includes('create'));
+});
+
+test('a nested Fly run whose usage entry was taken over while it stalled creates no Machine', async () => {
+    const usage = {
+        async take(name: string) {
+            return Object.assign(() => {}, { confirm: async () => { throw new AgentRunnerUsageLostError('fly-machines', name); } });
+        },
+    };
+    const events: string[] = [];
+    const api = new InertMachines(events);
+    const runtime = new FlyMachinesRuntime(api, flyEnv, async () => [], { usage });
+    const run = runtime.start(flySpec(), { executionAdmission: { ...admission(events, () => true), runnerShared: true } });
+    await assert.rejects(run.wait(), AgentRunnerUsageLostError);
+    await run.release?.();
+    assert.ok(!events.includes('create'), 'no create request under a lost entry');
 });
 
 function spriteSpec() {

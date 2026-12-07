@@ -74,7 +74,7 @@ interface AgentCreate {
  */
 export function createFlyAgentMachine({ api, images, prepared, dispatch: { slot, signal, selectOptions, image }, mayRetry, onAttempt, onBootStart }: AgentCreate) {
     return slot.create(() => createAgentMachine({ api, images, prepared, options: selectOptions, state: image,
-        slot: { release: () => slot.releaseUnused(), reacquire: () => slot.acquire(signal) }, mayRetry, onAttempt, onBootStart }));
+        slot: { release: () => slot.releaseUnused(), reacquire: () => slot.acquire(signal), confirm: () => slot.confirm() }, mayRetry, onAttempt, onBootStart }));
 }
 
 /** The Fly-specific compute usage fields: the capacity queue (with a cap) and the derived-image wait (with packages). */

@@ -17,19 +17,23 @@ import type { FlyConfig } from './config.js';
  */
 export interface FlyMachineUsage {
     /**
-     * Records Machine `name` against the runner's limit until the returned release is called. A
-     * forced entry never waits: the Machine exists already, or the run creating it holds an admission
-     * holder that its Machine is charged to.
+     * Records Machine `name` of Fly app `scope` against the runner's limit until the returned release is called,
+     * whatever the limit now (an unlimited runner still records it, so a limit set later counts it). A forced
+     * entry never waits: the Machine exists already, or the run creating it holds an admission holder that its
+     * Machine is charged to. The release's `confirm` (see `AgentRunnerUsageRelease.confirm`) is awaited before
+     * each create request made under the entry.
      */
-    take(name: string, options: { force?: boolean; refuse?: boolean; signal?: AbortSignal }): Promise<() => void>;
-    /** Whether a limit applies now; an unlimited runner tracks no Machine past its run. */
-    limited(): Promise<boolean>;
+    take(name: string, options: { force?: boolean; refuse?: boolean; scope?: string; signal?: AbortSignal }): Promise<FlyMachineSlotRelease>;
 }
+
+/** A capacity slot's release; `confirm`, where present, throws once the slot is no longer this worker's. */
+export type FlyMachineSlotRelease = (() => void) & { confirm?(): Promise<void> };
 
 /** Takes a capacity slot for Machine `name`: an entry of the shared usage set, or else this process's FIFO slot. */
 export function takeFlyMachineSlot(config: Pick<FlyConfig, 'app' | 'maxMachines' | 'usage'>, name: string, signal: AbortSignal,
-    { force = false, refuse = false, run }: { force?: boolean; refuse?: boolean; run?: string } = {}): Promise<() => void> {
-    if (config.usage) return config.usage.take(name, { force, refuse, signal });
+    { force = false, refuse = false, run }: { force?: boolean; refuse?: boolean; run?: string } = {}): Promise<FlyMachineSlotRelease> {
+    // Bound to the app the Machine is created in: only a worker of that app may confirm it gone.
+    if (config.usage) return config.usage.take(name, { force, refuse, scope: config.app, signal });
     return acquireFlyMachineSlot(config.app, config.maxMachines, signal, run);
 }
 
@@ -150,7 +154,7 @@ export async function deleteFlyMachine(api: MachinesApi, machine: string, contex
 
 interface UndeletedMachine {
     config: Pick<FlyConfig, 'app' | 'maxMachines' | 'credentialRetention' | 'usage'>;
-    /** Whether the slot counts against a limit; without one it is freed at once. Defaults to whether `PROPR_FLY_MACHINES_MAX` is set. */
+    /** Whether the slot counts against a limit; without one it is freed at once. Defaults to whether `PROPR_FLY_MACHINES_MAX` is set; an entry of the shared usage set always counts. */
     counted?: boolean;
     /** The run's Machine ID, when create returned one. */
     machine?: string;
@@ -214,7 +218,7 @@ export function flySlotCharge(admission: { runnerShared?: boolean } | undefined,
  * admission holder; a Machine it leaves behind takes an entry of the runner's usage set before the holder goes.
  */
 export class FlyMachineSlot {
-    private release?: () => void;
+    private release?: FlyMachineSlotRelease;
     /** A create whose response was lost and not adopted (its lookup failed, or found nothing yet): a Machine may exist without an ID. */
     private createUnconfirmed = false;
     /** Time spent waiting for the slot, including any wait to take it again after `releaseUnused`. */
@@ -237,9 +241,10 @@ export class FlyMachineSlot {
     /** Under a holder, gives a Machine that may outlive the run its own usage entry (forced: it exists already). */
     private async countPastHolder(machine: string | undefined) {
         const usage = this.config.usage!;
-        if (this.counted || !await usage.limited().catch(() => true)) return;
+        // Counted whatever the limit now: a limit set while the Machine remains must still count it.
+        if (this.counted) return;
         try {
-            this.release = await usage.take(this.launchName, { force: true });
+            this.release = await usage.take(this.launchName, { force: true, scope: this.config.app });
             this.counted = true;
         } catch (err) {
             logger.warn({ app: this.config.app, run: this.run, machine, err }, 'Could not count a Fly Machine kept past its run against the runner limit');
@@ -253,6 +258,16 @@ export class FlyMachineSlot {
         const queuedAt = Date.now();
         this.release = await takeFlyMachineSlot(this.config, this.launchName, signal, { force: this.charge.force, refuse: this.charge.refuse, run: this.run });
         this.queueMs += Date.now() - queuedAt;
+    }
+
+    /**
+     * Throws (`AgentRunnerUsageLostError`) once the slot's usage entry is no longer this worker's: it stalled past
+     * the entry's lease and another worker took the entry over, or removed it. Awaited immediately before each
+     * create request, so a stalled worker never creates a Machine its slot no longer counts. A slot held through an
+     * admission holder is fenced by the holder's start gate instead; a per-process slot needs no fence.
+     */
+    async confirm() {
+        await this.release?.confirm?.();
     }
 
     /**
@@ -297,15 +312,15 @@ export class FlyMachineSlot {
         const undeleted = { config: this.config, machine, createUnconfirmed: this.createUnconfirmed, launchName: this.launchName, run: this.run };
         const usage = this.config.usage;
         if (!usage) { releaseUndeletedFlyMachineSlot(release, this.api, undeleted); return; }
-        const counted = await usage.limited().catch(() => true);
+        // Counted whatever the limit now: a limit set while the Machine remains must still count it.
         if (this.underHolder && !this.counted) {
-            if (!counted || (!machine && !this.createUnconfirmed)) return;
+            if (!machine && !this.createUnconfirmed) return;
             this.release = release;
             await this.countPastHolder(machine);
             if (!this.counted) { this.release = undefined; return; }
             release = this.release;
             this.release = undefined;
         }
-        releaseUndeletedFlyMachineSlot(release, this.api, { ...undeleted, counted: counted || this.counted });
+        releaseUndeletedFlyMachineSlot(release, this.api, { ...undeleted, counted: true });
     }
 }

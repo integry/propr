@@ -34,6 +34,13 @@ export function agentAdmissionRunnerUsageKey(instance: string, runner: string): 
     return `${agentAdmissionKeys(instance)[0].replace(/:holders$/, '')}:usage:${runner}`;
 }
 
+/** Hash beside a runner's usage set (same hash tag) of `member -> JSON { scope, token }`: the provider scope the
+ * entry's resource lives in (the Fly app), which is the only place its absence can be confirmed, and the fencing
+ * token of the entry's current owner, which renewal, removal and the pre-create confirmation require. */
+export function agentAdmissionRunnerUsageOwnersKey(instance: string, runner: string): string {
+    return `${agentAdmissionRunnerUsageKey(instance, runner)}:owners`;
+}
+
 /** Hash of `token -> JSON detail` beside the admission keys (same hash tag): the
  * alias, runner, task and wait reason of each waiting or admitted token, which
  * the bare waiting-set members and the holder records do not carry. Read by
