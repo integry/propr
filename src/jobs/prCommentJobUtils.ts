@@ -156,19 +156,23 @@ export interface PromptOptions {
     commandMode?: string;
     /** Formatted section of AI review comments gathered for /fix */
     reviewCommentsSection?: string;
-    /** Bound `/scope` decisions the fix must respect, with the newer authorized requests that can supersede them (see `formatScopeDecisionsForFix`). */
-    scopeDecisionsSection?: string; visualPreviewSettings?: VisualPreviewSettings;
+    /**
+     * `scopeDecisionsSection`: bound `/scope` decisions the fix must respect, with the newer authorized requests that can supersede them
+     * (see `formatScopeDecisionsForFix`). `scopeExclusionsSection`: issue and plan exclusions to respect (`formatScopeExclusionsForFix`),
+     * rendered before the scope decisions, which override them.
+     */
+    scopeDecisionsSection?: string; visualPreviewSettings?: VisualPreviewSettings; scopeExclusionsSection?: string;
 }
 
 export function buildPrompt(options: PromptOptions): string {
-    const { pullRequestNumber, combinedCommentBody, commentHistory, originalTaskSpec, repoOwner, repoName, commentCount, commandMode, reviewCommentsSection, scopeDecisionsSection, visualPreviewSettings } = options;
+    const { pullRequestNumber, combinedCommentBody, commentHistory, originalTaskSpec, repoOwner, repoName, commentCount, commandMode, reviewCommentsSection, scopeDecisionsSection, scopeExclusionsSection, visualPreviewSettings } = options;
     const environmentRepairInstructions = getFixEnvironmentRepairInstructions(commandMode);
     const visualPreviewInstructions = visualPreviewSettings ? buildVisualPreviewPrompt(visualPreviewSettings) : '';
     return `You are working on pull request #${pullRequestNumber} to apply follow-up changes.
 
 **New Request${commentCount > 1 ? 's' : ''}:**
 ${combinedCommentBody.replace(/^/gm, '> ')}
-${reviewCommentsSection ? `\n${reviewCommentsSection}\n` : ''}${scopeDecisionsSection ? `\n${scopeDecisionsSection}` : ''}
+${reviewCommentsSection ? `\n${reviewCommentsSection}\n` : ''}${scopeExclusionsSection ? `\n${scopeExclusionsSection}` : ''}${scopeDecisionsSection ? `\n${scopeDecisionsSection}` : ''}
 ${commentHistory}${originalTaskSpec ? `**Immutable Original PR Objective:**\n${originalTaskSpec}\n` : ''}
 
 **CRITICAL INSTRUCTIONS:**

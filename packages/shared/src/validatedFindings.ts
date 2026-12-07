@@ -10,8 +10,13 @@ import { DECLINE_MARKER } from './declinedFindings.js';
  */
 export const VALIDATION_MARKER = 'PROPR_VALIDATED:';
 
-/** The verdicts a validation run may give a finding. */
-export const VALIDATION_VERDICTS = ['confirmed', 'not_reproduced', 'not_testable'] as const;
+/**
+ * The verdicts a validation run may give a finding. `out_of_scope`: the
+ * finding falls under a scope exclusion (the issue's "Out of scope" or
+ * "Non-goals" section, the plan's constraints, or a `/scope` decision) and no
+ * exception applies; it wins over a reproduction.
+ */
+export const VALIDATION_VERDICTS = ['confirmed', 'not_reproduced', 'not_testable', 'out_of_scope'] as const;
 
 export type ValidationVerdict = typeof VALIDATION_VERDICTS[number];
 

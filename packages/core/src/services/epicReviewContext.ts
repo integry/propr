@@ -48,7 +48,8 @@ export interface EpicReviewContext {
     prNumber: number;
     epicBranch: string;
     headSha: string | null;
-    plan: { draftId: string; name: string | null };
+    /** `brief`: the plan brief (`task_drafts.initial_prompt`); absent when the draft row has none. */
+    plan: { draftId: string; name: string | null; brief?: string };
     /** One entry per plan issue, in publication order. */
     issues: EpicReviewIssue[];
     /** True only when every issue is `merged` or `skipped`. */
@@ -78,6 +79,7 @@ export interface EpicReviewDraftRow {
     name?: string | null;
     context_config?: unknown;
     plan_json?: unknown;
+    initial_prompt?: string | null;
 }
 
 /** The `plan_issues` columns the context reads. */
@@ -256,7 +258,7 @@ export function buildEpicReviewContext(input: EpicReviewContextInput): EpicRevie
         prNumber: input.pullRequest.number,
         epicBranch: input.pullRequest.headBranch,
         headSha: input.pullRequest.headSha,
-        plan: { draftId: input.draft.draft_id, name: input.draft.name ?? null },
+        plan: { draftId: input.draft.draft_id, name: input.draft.name ?? null, ...(input.draft.initial_prompt && { brief: input.draft.initial_prompt }) },
         issues,
         complete: allSettled(issues.map(issue => issue.progress)),
         previousReviewHeadSha: input.previousReviewHeadSha,
@@ -307,7 +309,7 @@ async function loadEpicPlanRows(
     }
     const draftIds = database('plan_issues').where({ repository, issue_number: firstIssue }).whereNotNull('draft_id').distinct('draft_id');
     const drafts = await database('task_drafts').where({ repository }).whereIn('draft_id', draftIds)
-        .select('draft_id', 'name', 'context_config', 'plan_json') as EpicReviewDraftRow[];
+        .select('draft_id', 'name', 'context_config', 'plan_json', 'initial_prompt') as EpicReviewDraftRow[];
     const selection = selectEpicReviewDraft(epicBranch, drafts);
     if (!selection.draft) {
         logger.debug({ ...log, firstIssue, reason: selection.reason }, 'Epic review context: plan not found');
