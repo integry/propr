@@ -753,30 +753,40 @@ test('two Docker-backed runners on different daemons share the ledger without a 
     assert.equal(east.alive.size + west.alive.size, 0);
 });
 
-test('workers on the nested-v1 and runners-v1 admission protocols refuse to share a ledger', integration, async () => {
+test('workers on the nested-v1, runners-v1 and runners-v2 admission protocols refuse to share a ledger', integration, async () => {
     const { runtime, removed } = lifecycle();
     const { admissionConfigurationIdentity, admissionConfigurationState, ADMISSION_PROTOCOL } = await import('../packages/core/src/agents/agentRunAdmissionConfigState.js');
-    assert.equal(ADMISSION_PROTOCOL, 'runners-v1');
-    // New workers meet a ledger initialized by nested-v1 workers: refused, even with a higher generation, before touching holders.
+    // runners-v2 counts the runner's usage set (Fly build and retained Machines), which a runners-v1
+    // acquire ignores: the two must never admit against the same ledger.
+    assert.equal(ADMISSION_PROTOCOL, 'runners-v2');
     const config = { instance: 'runners-protocol', limit: 1 };
     const [holders, configKey] = agentAdmissionKeys(config.instance);
-    const nestedV1 = JSON.stringify({ limit: 1, daemon: 'propr-agent-admission/nested-v1/test' });
-    await redis.set(configKey, nestedV1);
-    await redis.hset(holders, 'nested-v1-owner', JSON.stringify({ state: 'running', deadline: 0, id: 'old-container' }));
-    for (const next of [config, { ...config, generation: 1 }]) await assert.rejects(prepareAdmittedAgent(['run', 'agent'], { client: redis, docker: runtime, config: next }), /mismatch/);
-    assert.deepEqual(removed, []);
-    assert.equal(admissionConfigurationState(nestedV1, { limit: 1, generation: 0 }, 1).status, 'mismatch');
-    // Old workers meet a ledger initialized by runners-v1 workers: the comparisons nested-v1
-    // makes before touching holders (acquire: the whole identity; recovery: the daemon field) both refuse.
-    const nestedV1Checks = `local config = redis.call('GET', KEYS[1])
+    const older = {
+        'nested-v1': (generation: number) => JSON.stringify({ limit: 1, daemon: 'propr-agent-admission/nested-v1/test', ...(generation ? { generation } : {}) }),
+        'runners-v1': (generation: number) => JSON.stringify({ limit: 1, daemon: 'propr-agent-admission/runners-v1/ledger', ...(generation ? { generation } : {}) }),
+    };
+    // The comparisons both older protocols make before touching holders
+    // (acquire: the whole identity; recovery: the daemon field, even across a generation bump).
+    const olderChecks = `local config = redis.call('GET', KEYS[1])
 if ARGV[1] == 'acquire' and config ~= ARGV[2] then return 'refused' end
 if ARGV[1] == 'expired' and config ~= ARGV[2] and cjson.decode(config).daemon ~= cjson.decode(ARGV[2]).daemon then return 'refused' end
 return 'accepted'`;
-    await redis.set(configKey, admissionConfigurationIdentity({ limit: 1 }));
-    for (const generation of [0, 5]) {
-        const oldIdentity = JSON.stringify({ limit: 1, daemon: 'propr-agent-admission/nested-v1/test', ...(generation ? { generation } : {}) });
-        for (const op of ['acquire', 'expired']) assert.equal(await redis.eval(nestedV1Checks, 1, configKey, op, oldIdentity), 'refused', `${op} at generation ${generation}`);
+    for (const [protocol, identity] of Object.entries(older)) {
+        // New workers meet a ledger initialized by older workers: refused, even with a higher generation, before touching holders.
+        await redis.del(holders, configKey);
+        await redis.set(configKey, identity(0));
+        await redis.hset(holders, `${protocol}-owner`, JSON.stringify({ state: 'running', deadline: 0, id: 'old-execution', runner: 'docker' }));
+        for (const next of [config, { ...config, generation: 1 }]) await assert.rejects(prepareAdmittedAgent(['run', 'agent'], { client: redis, docker: runtime, config: next }), /mismatch/, protocol);
+        assert.deepEqual(removed, [], protocol);
+        assert.ok(await redis.hget(holders, `${protocol}-owner`), protocol);
+        assert.equal(admissionConfigurationState(identity(0), { limit: 1, generation: 0 }, 1).status, 'mismatch', protocol);
+        // Older workers meet a ledger initialized by runners-v2 workers: both their checks refuse.
+        await redis.set(configKey, admissionConfigurationIdentity({ limit: 1 }));
+        for (const generation of [0, 5]) {
+            for (const op of ['acquire', 'expired']) assert.equal(await redis.eval(olderChecks, 1, configKey, op, identity(generation)), 'refused', `${protocol} ${op} at generation ${generation}`);
+        }
     }
+    await redis.del(holders, configKey);
 });
 
 test('runAgent takes the holder for a dispatch-boundary runtime; it attaches before starting and releases after the runner confirms', integration, async () => {

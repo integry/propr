@@ -148,8 +148,8 @@ if op == 'expired' then
   if config and config ~= ARGV[4] then
     local old, next = cjson.decode(config), cjson.decode(ARGV[4])
     -- The daemon field carries the admission protocol. Legacy recovery
-    -- performs this same comparison, so it cannot recover runners-v1 holders,
-    -- even with a higher generation. Protocol changes require a stopped drain.
+    -- (nested-v1, runners-v1) performs this same comparison, so it cannot recover
+    -- holders of a newer protocol, even with a higher generation. Protocol changes require a stopped drain.
     -- Runner identities live beside it (KEYS[4]) and never change with a generation.
     if old.daemon ~= next.daemon or (next.generation or 0) <= (old.generation or 0) then
       return redis.error_reply('Agent admission configuration/daemon mismatch; stale generation or unsupported daemon change')
