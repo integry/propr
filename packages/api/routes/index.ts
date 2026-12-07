@@ -37,6 +37,7 @@ export { createUserRepoPreferencesRoutes } from './userRepoPreferencesRoutes.js'
 export { createAgentRuntimeRoutes } from './agentRuntimeRoutes.js';
 export { createNotificationRoutes } from './notificationRoutes.js';
 export { createAdminRoutes } from './adminRoutes.js';
+export { createRunnerRoutes } from './runnerRoutes.js';
 export {
   createHostedFleetRoutes,
   isHostedFleetControlEnabled,

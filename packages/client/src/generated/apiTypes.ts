@@ -2067,6 +2067,97 @@ export interface QueueRemainingRequest {
   [key: string]: unknown;
 }
 
+/** A remote runner. Never carries its enrolment token or token hash. */
+export interface RemoteRunner {
+  /** Runner id; shares the runner id syntax of `agent_runners`. */
+  id: string;
+  name: string;
+  kind: string;
+  /** `pending` until the runner enrols, `active` after, `revoked` for good. */
+  state: "pending" | "active" | "revoked";
+  /** `SHA256:<base64>` of the enrolled public key; null until enrolment. */
+  publicKeyFingerprint: string | null;
+  /** Expiry of the outstanding enrolment token; null when none is outstanding. */
+  enrolmentTokenExpiresAt: string | null;
+  lastSeenAt: string | null;
+  /** What the runner last reported about its capacity. */
+  reportedCapacity: {
+    [key: string]: unknown;
+  } | null;
+  labels: string[];
+  /** Plugin that provisioned this runner, if a provider plugin did. */
+  providerPlugin: string | null;
+  providerMachineId: string | null;
+  createdByUserId: string | null;
+  enrolledAt: string | null;
+  revokedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  [key: string]: unknown;
+}
+
+/** Create a runner. */
+export interface RemoteRunnerCreateRequest {
+  name: string;
+  /** Runner id (lowercase letters, digits and hyphens, starting with a letter); generated when omitted. Built-in runner ids are refused. */
+  id?: string;
+  /** Runner kind; default `remote`. */
+  kind?: string;
+  labels?: string[];
+  /** Enrolment token lifetime in seconds; default 3600 (one hour), at most one day. */
+  expiresInSeconds?: number;
+}
+
+/** A runner's enrolment exchange. */
+export interface RemoteRunnerEnrolRequest {
+  /** The one-time enrolment token. */
+  token: string;
+  /** The runner's Ed25519 public key, as SPKI PEM or base64 SPKI DER. */
+  publicKey: string;
+}
+
+/** The result of a runner's enrolment. */
+export interface RemoteRunnerEnrolment {
+  runnerId: string;
+  /** The instance host key (Ed25519, SPKI PEM) the runner pins. */
+  hostKey: string;
+  /** `SHA256:<base64>` of the host key. */
+  hostKeyFingerprint: string;
+}
+
+/** A one-time enrolment token. */
+export interface RemoteRunnerEnrolmentToken {
+  /** One-time enrolment token (`prre_<runner id>.<secret>`). Shown only in this response. */
+  token: string;
+  expiresAt: string;
+}
+
+/** Every runner of this instance. */
+export interface RemoteRunnerList {
+  runners: RemoteRunner[];
+}
+
+/** Result of revoking a runner. */
+export interface RemoteRunnerRevocation {
+  runner: RemoteRunner;
+  /** Live connections of the runner this API process closed. */
+  closedConnections: number;
+  /** Admission ledger holders on this runner that were fenced. */
+  fencedHolders: number;
+}
+
+/** Issue a new enrolment token. */
+export interface RemoteRunnerTokenRequest {
+  /** Enrolment token lifetime in seconds; default 3600 (one hour), at most one day. */
+  expiresInSeconds?: number;
+}
+
+/** A pending runner and its one-time enrolment token. */
+export interface RemoteRunnerWithToken {
+  runner: RemoteRunner;
+  enrolment: RemoteRunnerEnrolmentToken;
+}
+
 /** One durable repository change event. */
 export interface RepositoryEvent {
   /** Resumes immediately after this event. */

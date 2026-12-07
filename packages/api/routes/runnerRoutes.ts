@@ -1,0 +1,123 @@
+import type { Request, Response } from 'express';
+import type { Knex } from 'knex';
+import { db, RemoteRunnerError, RemoteRunnerService } from '@propr/core';
+import type { FlatRequest } from '../requestTypes.js';
+import type { GitHubUser } from '../authTypes.js';
+
+interface RunnerRoutesDeps {
+    database?: Knex;
+    service?: RemoteRunnerService;
+}
+
+function requestActor(req: Request, res: Response): GitHubUser | null {
+    if (!req.user) {
+        res.status(401).json({ error: 'Authentication required' });
+        return null;
+    }
+    return req.user;
+}
+
+function sendRunnerError(error: unknown, res: Response, fallback: string): void {
+    if (error instanceof RemoteRunnerError) {
+        res.status(error.status).json({ error: error.message, code: error.code });
+        return;
+    }
+    console.error(`${fallback}:`, error);
+    res.status(500).json({ error: fallback });
+}
+
+/** `expiresInSeconds` from a request body, as milliseconds; undefined for the default. */
+function tokenTtl(body: unknown): number | undefined | null {
+    const value = (body as { expiresInSeconds?: unknown } | undefined)?.expiresInSeconds;
+    if (value === undefined || value === null) return undefined;
+    return typeof value === 'number' && Number.isFinite(value) ? value * 1000 : null;
+}
+
+const INVALID_TTL = { error: 'expiresInSeconds must be a number of seconds', code: 'INVALID_ENROLMENT_TOKEN_TTL' };
+
+/**
+ * Remote runner administration (create, list, rotate the enrolment token,
+ * revoke, delete) and the runner's own enrolment exchange.
+ */
+export function createRunnerRoutes({ database = db, service }: RunnerRoutesDeps = {}) {
+    const runners = service ?? new RemoteRunnerService({ database });
+
+    async function list(_req: Request, res: Response): Promise<void> {
+        try {
+            res.json({ runners: await runners.listRunners() });
+        } catch (error) {
+            sendRunnerError(error, res, 'Could not list runners');
+        }
+    }
+
+    async function create(req: Request, res: Response): Promise<void> {
+        const actor = requestActor(req, res);
+        if (!actor) return;
+        const body = (req.body ?? {}) as Record<string, unknown>;
+        const ttl = tokenTtl(body);
+        if (ttl === null) {
+            res.status(400).json(INVALID_TTL);
+            return;
+        }
+        try {
+            const result = await runners.createRunner(actor, {
+                name: typeof body.name === 'string' ? body.name : '',
+                id: body.id as string | undefined,
+                kind: body.kind as string | undefined,
+                labels: body.labels as string[] | undefined,
+                tokenTtlMs: ttl
+            });
+            res.status(201).json(result);
+        } catch (error) {
+            sendRunnerError(error, res, 'Could not create the runner');
+        }
+    }
+
+    async function rotateEnrolmentToken(req: FlatRequest, res: Response): Promise<void> {
+        const actor = requestActor(req, res);
+        if (!actor) return;
+        const ttl = tokenTtl(req.body);
+        if (ttl === null) {
+            res.status(400).json(INVALID_TTL);
+            return;
+        }
+        try {
+            res.json(await runners.rotateEnrolmentToken(actor, req.params.runnerId, { tokenTtlMs: ttl }));
+        } catch (error) {
+            sendRunnerError(error, res, 'Could not rotate the enrolment token');
+        }
+    }
+
+    async function revoke(req: FlatRequest, res: Response): Promise<void> {
+        const actor = requestActor(req, res);
+        if (!actor) return;
+        try {
+            res.json(await runners.revokeRunner(actor, req.params.runnerId));
+        } catch (error) {
+            sendRunnerError(error, res, 'Could not revoke the runner');
+        }
+    }
+
+    async function remove(req: FlatRequest, res: Response): Promise<void> {
+        const actor = requestActor(req, res);
+        if (!actor) return;
+        try {
+            await runners.deleteRunner(actor, req.params.runnerId);
+            res.status(204).end();
+        } catch (error) {
+            sendRunnerError(error, res, 'Could not delete the runner');
+        }
+    }
+
+    /** Unauthenticated: the one-time enrolment token in the body is the credential. */
+    async function enrol(req: Request, res: Response): Promise<void> {
+        const body = (req.body ?? {}) as Record<string, unknown>;
+        try {
+            res.json(await runners.enrol({ token: body.token, publicKey: body.publicKey }));
+        } catch (error) {
+            sendRunnerError(error, res, 'Runner enrolment failed');
+        }
+    }
+
+    return { list, create, rotateEnrolmentToken, revoke, remove, enrol };
+}

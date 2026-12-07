@@ -124,6 +124,9 @@ export interface AdmissionOptions {
     pollMs?: number;
     /** Parent link for a nested execution. Defaults to the async context (`runWithAgentAdmissionParent`). */
     nesting?: AgentAdmissionNesting;
+    /** Id of the runner executing this launch, recorded on the holder so revoking that runner fences it.
+     * Shorthand for `runner: { id }` (no runner limit); ignored when `runner` is given. */
+    runnerId?: string;
 }
 export interface AdmittedAgent {
     args: string[];
@@ -134,7 +137,7 @@ export interface AdmittedAgent {
 }
 
 /** Options of a runtime-neutral admission (`admitAgentExecution`). */
-export interface AgentExecutionAdmissionOptions extends Omit<AdmissionOptions, 'createArgs' | 'docker' | 'extraEnvVars' | 'cwd' | 'runner'> {
+export interface AgentExecutionAdmissionOptions extends Omit<AdmissionOptions, 'createArgs' | 'docker' | 'extraEnvVars' | 'cwd' | 'runner' | 'runnerId'> {
     runner: AdmissionRunnerRef;
     hooks: AdmissionRunnerHooks;
     /**
@@ -157,7 +160,7 @@ function checkAdmissionAbort(signal: AbortSignal): void {
     if (error) throw error;
 }
 
-function createAdmissionClient(): Redis {
+export function createAdmissionClient(): Redis {
     const client = new Redis({
         host: process.env.REDIS_HOST || 'redis', port: Number(process.env.REDIS_PORT || 6379),
         connectTimeout: 5000, commandTimeout: 5000, maxRetriesPerRequest: 1,
@@ -460,7 +463,7 @@ export async function prepareAdmittedAgent(args: string[], options: AdmissionOpt
     if (!config) return null;
     const environment = { ...process.env, ...options.extraEnvVars };
     const docker = options.docker ?? admissionDocker(environment, options.cwd);
-    const runner = options.runner ?? DEFAULT_ADMISSION_RUNNER;
+    const runner = options.runner ?? (options.runnerId ? { id: options.runnerId } : DEFAULT_ADMISSION_RUNNER);
     const hold = await admitAgentExecution({ ...options, config, runner, hooks: dockerAdmissionHooks(docker) });
     if (!hold) return null;
     try {
