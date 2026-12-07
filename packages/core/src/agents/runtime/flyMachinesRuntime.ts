@@ -14,7 +14,7 @@ import { extensionLaunchRefusal } from './extensionCapabilities.js';
 import { MAX_PROVIDER_OUTPUT_BYTES } from '../impl/utils/boundedProviderOutput.js';
 import { LazyOutputStreams, type AgentRunOptions } from './dockerRuntime.js';
 import { MachinesClient, type MachinesApi } from './fly/api.js';
-import { FlyMachineSlot } from './fly/capacity.js';
+import { FlyMachineSlot, flySlotCharge } from './fly/capacity.js';
 import { flyConfig, type FlyConfig } from './fly/config.js';
 import { flyTaskLiveness } from './fly/flyLiveness.js';
 import { FlyRunnerCapacity, type FlyMachinesRunner, type FlyRunnerUsage } from './fly/flyRunnerCapacity.js';
@@ -66,7 +66,7 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
         options: FlyPackageImages | { images?: FlyPackageImages; runner?: FlyMachinesRunner; usage?: FlyRunnerUsage } = {}) {
         const settings = options instanceof FlyPackageImages ? { images: options } : options;
         this.images = 'images' in settings ? settings.images : client ? undefined : new FlyPackageImages();
-        this.limits = new FlyRunnerCapacity(environment, settings.runner, settings.usage);
+        this.limits = new FlyRunnerCapacity(environment, settings.runner, settings.usage, () => this.client ?? new MachinesClient(flyConfig(this.environment)));
     }
 
     /** Inferred from `PROPR_FLY_MACHINES_MAX` (unlimited without it); see `FlyRunnerCapacity.capacity`. */
@@ -135,9 +135,8 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
         let workspaceSafeToDestroy = !hasWorkspaceResult;
         let credentialsPending = !!prepared.credentialPath;
         let keepLocalBundle = false;
-        // An admitted run's agent Machine is charged to its admission holder, which the ledger's per-runner limit bounds.
-        const admitted = !!options.executionAdmission && !!config.usage;
-        const slot = new FlyMachineSlot(api, config, prepared.launch.name, { run: spec.name, holder: admitted });
+        const { admitted, nestedShared } = flySlotCharge(options.executionAdmission, config);
+        const slot = new FlyMachineSlot(api, config, prepared.launch.name, { run: spec.name, holder: admitted, refuse: nestedShared });
         const machineLocation = () => `Fly app ${config.app}, Machine ${id}, ${RUN}/workspace`;
         const credentialRecovery = () => `Recover credentials from Fly app ${config.app}, Machine ${id}, ${prepared.credentialPath}`;
         let destroyed: Promise<void> | undefined;
@@ -191,7 +190,7 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
             // Compute time for every Fly run is measured from here: waiting for a derived image (or a
             // shared build that then failed) and for a capacity slot are part of the run, each its own field.
             const dispatchedAt = Date.now();
-            const dispatch = await dispatchFlyRun({ images: this.images, loadPackages: this.loadPackages, api, config, prepared, signal, run: spec.name, slot, admitted })
+            const dispatch = await dispatchFlyRun({ images: this.images, loadPackages: this.loadPackages, api, config, prepared, signal, run: spec.name, slot, admitted, nestedShared })
                 .catch(beforeCreation);
             let agentStartedAt: number | undefined;
             let installs = new FlyStartInstalls(spec.name, dispatch.image.selection.install, prepared.packageServers);

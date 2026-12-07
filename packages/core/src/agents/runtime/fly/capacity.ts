@@ -21,14 +21,15 @@ export interface FlyMachineUsage {
      * forced entry never waits: the Machine exists already, or the run creating it holds an admission
      * holder that its Machine is charged to.
      */
-    take(name: string, options: { force?: boolean; signal?: AbortSignal }): Promise<() => void>;
+    take(name: string, options: { force?: boolean; refuse?: boolean; signal?: AbortSignal }): Promise<() => void>;
     /** Whether a limit applies now; an unlimited runner tracks no Machine past its run. */
     limited(): Promise<boolean>;
 }
 
 /** Takes a capacity slot for Machine `name`: an entry of the shared usage set, or else this process's FIFO slot. */
-export function takeFlyMachineSlot(config: Pick<FlyConfig, 'app' | 'maxMachines' | 'usage'>, name: string, signal: AbortSignal, { force = false, run }: { force?: boolean; run?: string } = {}): Promise<() => void> {
-    if (config.usage) return config.usage.take(name, { force, signal });
+export function takeFlyMachineSlot(config: Pick<FlyConfig, 'app' | 'maxMachines' | 'usage'>, name: string, signal: AbortSignal,
+    { force = false, refuse = false, run }: { force?: boolean; refuse?: boolean; run?: string } = {}): Promise<() => void> {
+    if (config.usage) return config.usage.take(name, { force, refuse, signal });
     return acquireFlyMachineSlot(config.app, config.maxMachines, signal, run);
 }
 
@@ -122,6 +123,18 @@ export function releaseSlotWhenGone(release: () => void, confirmGone: () => Prom
 }
 
 /**
+ * Whether the Machine launched under `name` (agent, build or login: each records its name as `propr_run_id`) is
+ * gone, for a usage entry adopted from a stopped worker at `adoptedAt`. A Machine found is gone once Fly reports
+ * it destroyed. None found counts only after the lost-create window from the adoption, as a create the stopped
+ * worker sent may not be listed yet. A failed lookup throws: it is not evidence of absence.
+ */
+export async function flyMachineNameGone(api: Pick<MachinesApi, 'find' | 'gone'>, name: string, adoptedAt: number): Promise<boolean> {
+    const machine = await api.find(name);
+    if (machine) return api.gone(machine);
+    return Date.now() - adoptedAt >= retainedMachineChecks.lostCreateWindowMs;
+}
+
+/**
  * Deletes a Machine, agent or build. A 404 counts as deleted (see `MachinesClient.destroy`), and so does a failed
  * deletion once Fly confirms the Machine gone (deleted elsewhere, reclaimed, or a deletion whose response was
  * lost), which also ends the caller's retries. Otherwise the deletion's error is thrown and the slot stays held.
@@ -176,6 +189,22 @@ export interface FlyMachineSlotCharge {
     holder?: boolean;
     /** Never waits for capacity (a build Machine of a run that holds an admission holder). */
     force?: boolean;
+    /**
+     * Refuses at once (`AgentRunnerAtLimitError`) instead of waiting when the runner is full: a nested run charged
+     * under its parent's slot on this runner takes its own entry, and waiting could deadlock on that parent.
+     */
+    refuse?: boolean;
+}
+
+/**
+ * How a run's Machines are charged while the shared ledger counts them. An admitted run's agent Machine is charged
+ * to its admission holder, which the per-runner limit bounds (`admitted`). A nested run charged under its parent's
+ * slot on this runner was admitted without that limit (`nestedShared`): its Machine, and any build Machine it starts,
+ * takes its own usage entry, refused at once when the runner is full, as waiting could deadlock on the parent.
+ */
+export function flySlotCharge(admission: { runnerShared?: boolean } | undefined, config: Pick<FlyConfig, 'usage'>) {
+    if (!admission || !config.usage) return { admitted: false, nestedShared: false };
+    return { admitted: !admission.runnerShared, nestedShared: !!admission.runnerShared };
 }
 
 /**
@@ -222,7 +251,7 @@ export class FlyMachineSlot {
         if (this.release) return;
         if (this.underHolder) { this.release = () => {}; return; }
         const queuedAt = Date.now();
-        this.release = await takeFlyMachineSlot(this.config, this.launchName, signal, { force: this.charge.force, run: this.run });
+        this.release = await takeFlyMachineSlot(this.config, this.launchName, signal, { force: this.charge.force, refuse: this.charge.refuse, run: this.run });
         this.queueMs += Date.now() - queuedAt;
     }
 

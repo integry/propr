@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import logger from '../../../utils/logger.js';
+import { AgentRunnerAtLimitError } from '../../agentRunnerUsage.js';
 import { AgentRuntimePackageUnavailableError } from '../agentRuntimePackageIndex.js';
 import { agentRuntimePackagesLogFields } from '../agentRuntimePackageProfile.js';
 import { startupStep } from '../startupStep.js';
@@ -122,6 +123,11 @@ export class FlyPackageImages {
             return (await startupStep(signal, () => pending)).image;
         } catch (error) {
             if (signal.aborted || error instanceof FlyPackageImageError || error instanceof AgentRuntimePackageUnavailableError) throw error;
+            // A nested run's build refused at the runner limit is no build failure: nothing backs off.
+            if (error instanceof AgentRunnerAtLimitError) {
+                logger.info({ ...fields }, 'Fly runner is at its limit for a nested run\'s build Machine; installing agent runtime packages at Fly Machine start');
+                return;
+            }
             // A failed shared preparation was logged and backed off once, by `startPreparation`.
             if (preparationFailures.has(error as object)) return;
             failures.set(configured, Date.now());
@@ -166,7 +172,7 @@ export class FlyPackageImages {
         }, error => {
             if (images.get(key) === entry) images.delete(key);
             if (error instanceof FlyPackageInstallFailure) installFailures.set(key, { message: error.message, at: Date.now() });
-            else if (!(error instanceof FlyPackageImageError || error instanceof AgentRuntimePackageUnavailableError)) this.backOff(options, configured, key, error);
+            else if (!(error instanceof FlyPackageImageError || error instanceof AgentRuntimePackageUnavailableError || error instanceof AgentRunnerAtLimitError)) this.backOff(options, configured, key, error);
             // In the same callback as the entry removal: no run can start a build in between.
             if (error instanceof FlyBuilderCleanupError) {
                 logger.warn({ run: options.run, machine: error.builder.id ?? null, name: error.builder.name },

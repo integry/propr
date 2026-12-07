@@ -408,6 +408,11 @@ export interface AgentExecutionAdmission {
     /** The runner the holder is charged to. */
     readonly runner: string;
     /**
+     * A nested execution charged under its parent's slot on the same runner. The runner limit was not
+     * applied to it, so the provider resources it creates take their own, separately counted capacity.
+     */
+    readonly runnerShared?: boolean;
+    /**
      * Records the execution handle on the holder. Call it before the execution
      * can start (after reserving the provider resource, before the agent runs);
      * it rejects when the holder was lost, and the run must then not start.

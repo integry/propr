@@ -15,12 +15,13 @@ import { DockerRuntime } from '../packages/core/src/agents/runtime/dockerRuntime
 import { FlyMachinesRuntime } from '../packages/core/src/agents/runtime/flyMachinesRuntime.js';
 import { SpritesRuntime } from '../packages/core/src/agents/runtime/spritesRuntime.js';
 import { SpriteInventory } from '../packages/core/src/agents/runtime/sprites/spritesInventory.js';
-import { FlyMachineSlot, type FlyMachineUsage } from '../packages/core/src/agents/runtime/fly/capacity.js';
+import { FlyMachineSlot, flyMachineNameGone, retainedMachineChecks, type FlyMachineUsage } from '../packages/core/src/agents/runtime/fly/capacity.js';
 import type { MachinesApi } from '../packages/core/src/agents/runtime/fly/api.js';
 import { agentRunners, effectiveAdmissionRunnerRef, effectiveAgentRunnerLimitOf } from '../packages/core/src/agents/runtime/registry.js';
 import { setAgentRunnerDefinitions } from '../packages/core/src/agents/runtime/runtimeSelection.js';
 import { admitAgentExecution, agentAdmissionKeys, type AdmissionRunnerHooks, type AgentExecutionHold } from '../packages/core/src/agents/agentRunAdmission.js';
-import { AgentRunnerUsage } from '../packages/core/src/agents/agentRunnerUsage.js';
+import { AgentRunnerAtLimitError, AgentRunnerUsage } from '../packages/core/src/agents/agentRunnerUsage.js';
+import type { AgentAdmissionNesting } from '../packages/core/src/agents/agentRunNesting.js';
 import { FakeSpriteOrganization } from './helpers/fakeSprites.ts';
 
 const GIB = 1024 ** 3;
@@ -198,8 +199,8 @@ function hooks(identity: string): AdmissionRunnerHooks {
     return { identity: async () => identity, assertEmpty: async () => {}, remove: async () => {} };
 }
 
-async function admit(instance: string, runner: { id: string; refreshLimit: () => number | undefined }, options: { signal?: AbortSignal; onWaiting?: (reason: string) => void } = {}) {
-    return admitAgentExecution({ config: { instance, limit: 10 }, runner, hooks: hooks(`${runner.id}:identity`), client: redis, pollMs: 10, ownRemoval: 'caller', ...options });
+async function admit(instance: string, runner: { id: string; refreshLimit: () => number | undefined }, options: { signal?: AbortSignal; onWaiting?: (reason: string) => void; nesting?: AgentAdmissionNesting } = {}) {
+    return admitAgentExecution({ config: { instance, limit: 10 }, runner, hooks: hooks(`${runner.id}:identity`), client: redis, pollMs: 10, ownRemoval: 'caller', nesting: {}, ...options });
 }
 
 test('lowering a runner limit below its running count stops no run and admits none until the count is under it', integration, async () => {
@@ -285,4 +286,98 @@ test('the Fly Machines limit is shared through the ledger: build and kept Machin
         workerB.close();
     }
     assert.equal(await redis.hlen(agentAdmissionKeys(instance)[0]), 0);
+});
+
+test('a usage entry whose worker stopped keeps counting until another worker adopts it and Fly confirms its Machine gone', integration, async () => {
+    const instance = 'fly-adopted';
+    const runner = { id: 'fly-machines', refreshLimit: () => 1 };
+    // Worker A keeps a Machine past its run for recovery, then stops (its renewals end with it).
+    const workerA = new AgentRunnerUsage({ instance, runner: 'fly-machines', limit: () => 1, client: redis, leaseMs: 200, pollMs: 10 });
+    await workerA.take('propr-kept', { force: true });
+    workerA.close();
+    await delay(400);
+    // Its lease has expired, but the Machine may still exist: the entry still fills the runner.
+    const workerB = new AgentRunnerUsage({ instance, runner: 'fly-machines', limit: () => 1, client: redis, leaseMs: 200, pollMs: 10 });
+    try {
+        assert.equal(await workerB.count(), 1);
+        const reasons: string[] = [];
+        let admitted: AgentExecutionHold | null | undefined;
+        const waiting = admit(instance, runner, { onWaiting: reason => reasons.push(reason) }).then(hold => { admitted = hold; return hold; });
+        const end = Date.now() + 5000;
+        while (!reasons.length) { assert.ok(Date.now() < end); await delay(10); }
+        assert.deepEqual(reasons, ['runner_limit']);
+        // Worker B adopts the entry and renews it while Fly still reports the Machine.
+        let gone = false;
+        const checked: string[] = [];
+        workerB.reconcileWith(async name => { checked.push(name); return gone; }, 50);
+        while (!checked.length) { assert.ok(Date.now() < end); await delay(10); }
+        await delay(400);
+        assert.equal(admitted, undefined, 'an adopted entry counts for as long as its Machine exists');
+        assert.equal(await workerB.count(), 1);
+        assert.deepEqual(await redis.zrangebyscore(`${agentAdmissionKeys(instance)[0].replace(/:holders$/, '')}:usage:fly-machines`, '-inf', Date.now() - 1000), [], 'renewed by its adopter');
+        // Fly confirms it gone: the adopter frees it and the waiting run is admitted.
+        gone = true;
+        const hold = (await waiting)!;
+        assert.equal(await workerB.count(), 0);
+        await hold.finish();
+    } finally {
+        workerB.close();
+    }
+});
+
+test('an adopted Fly Machine counts as gone only once Fly reports it destroyed, or none is found after the lost-create window', async () => {
+    const window = retainedMachineChecks.lostCreateWindowMs;
+    let found: string | undefined = 'machine-1';
+    let destroyed = false;
+    const api = { find: async () => found, gone: async () => destroyed } as Pick<MachinesApi, 'find' | 'gone'>;
+    assert.equal(await flyMachineNameGone(api, 'propr-kept', Date.now()), false);
+    destroyed = true;
+    assert.equal(await flyMachineNameGone(api, 'propr-kept', Date.now()), true);
+    found = undefined;
+    assert.equal(await flyMachineNameGone(api, 'propr-kept', Date.now()), false, 'a create still in flight may not be listed yet');
+    assert.equal(await flyMachineNameGone(api, 'propr-kept', Date.now() - window), true);
+    const failing = { find: async () => { throw new Error('Fly unavailable'); }, gone: async () => true } as Pick<MachinesApi, 'find' | 'gone'>;
+    await assert.rejects(flyMachineNameGone(failing, 'propr-kept', 0), /Fly unavailable/, 'a failed lookup is no evidence of absence');
+});
+
+test('a nested Fly run charged under its parent\'s runner slot takes its own Machine capacity, refused at once when the runner is full', integration, async () => {
+    const instance = 'fly-nested';
+    let limit = 1;
+    const runner = { id: 'fly-machines', refreshLimit: () => limit };
+    const usage = new AgentRunnerUsage({ instance, runner: 'fly-machines', limit: () => limit, client: redis, pollMs: 10 });
+    const api = { gone: async () => true, destroy: async () => {}, find: async () => undefined } as unknown as MachinesApi;
+    const config = { app: 'agents', maxMachines: 1, credentialRetention: 0, usage };
+    try {
+        const parent = (await admit(instance, runner, { nesting: { register: 'goal:parent' } }))!;
+        assert.equal(parent.runnerShared, false);
+        // Same runner: admitted under the parent's slot, without the runner limit.
+        const child = (await admit(instance, runner, { nesting: { parent: 'goal:parent' } }))!;
+        assert.equal(child.runnerShared, true);
+        // Another runner's child is charged to that runner's own limit, not shared.
+        const other = (await admit(instance, { id: 'sprites', refreshLimit: () => 5 }, { nesting: { parent: 'goal:parent' } }))!;
+        assert.equal(other.runnerShared, false);
+        await other.finish();
+        // The parent's Machine fills the runner: the child's Machine is refused, not created and not queued behind its parent.
+        const slot = new FlyMachineSlot(api, config, 'propr-child', { run: 'child', holder: !child.runnerShared, refuse: child.runnerShared });
+        await assert.rejects(slot.acquire(AbortSignal.timeout(5000)), AgentRunnerAtLimitError);
+        assert.equal(await usage.count(), 0);
+        // With room, the child's Machine is counted beside its parent's holder, so the next top-level run waits.
+        limit = 2;
+        await slot.acquire(AbortSignal.timeout(5000));
+        assert.equal(await usage.count(), 1);
+        const reasons: string[] = [];
+        const cancel = new AbortController();
+        const waiting = admit(instance, runner, { signal: cancel.signal, onWaiting: reason => reasons.push(reason) });
+        const end = Date.now() + 5000;
+        while (!reasons.length) { assert.ok(Date.now() < end); await delay(10); }
+        assert.deepEqual(reasons, ['runner_limit']);
+        cancel.abort(new Error('cancelled'));
+        await assert.rejects(waiting);
+        await slot.destroy('machine-child');
+        while (await usage.count()) { assert.ok(Date.now() < end + 5000); await delay(10); }
+        await child.finish();
+        await parent.finish();
+    } finally {
+        usage.close();
+    }
 });

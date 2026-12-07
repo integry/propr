@@ -96,6 +96,12 @@ export interface SelectOptions {
      * capacity: the run's holder already reserved the slot its agent Machine takes after the build.
      */
     admitted?: boolean;
+    /**
+     * A nested run charged under its parent's slot on the same runner: it reserved no capacity of its own, so a
+     * build Machine it starts takes its own entry, refused at once when the runner is full (waiting could deadlock
+     * on the parent). The refused build is not a build failure: the run installs at Machine start instead.
+     */
+    nestedShared?: boolean;
 }
 
 /** How long a build may take from create: boot, install, snapshot and the layer download, which the deadline bounds as well. */
@@ -122,7 +128,7 @@ export async function buildLayer({ options, timings, baseImage, target, publishe
     // The build Machine counts against PROPR_FLY_MACHINES_MAX for as long as it may exist. The build is
     // shared, so no single run's cancellation ends the wait; the slot is freed once Fly confirms it gone.
     // Counted from before its create until Fly confirms it gone; forced (no wait) under the run's admission holder.
-    const slot = new FlyMachineSlot(options.api, config, name, { run: name, force: options.admitted });
+    const slot = new FlyMachineSlot(options.api, config, name, { run: name, force: options.admitted, refuse: options.nestedShared });
     await slot.acquire(AbortSignal.any([]));
     activeBuilders.add(name);
     let held = true;

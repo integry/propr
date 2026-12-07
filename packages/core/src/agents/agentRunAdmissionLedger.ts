@@ -25,8 +25,11 @@ export function agentAdmissionRunnersKey(instance: string): string {
  * provider resources that occupy its capacity without an admission holder:
  * Fly build Machines and Machines kept past their run. Members are resource
  * names scored by their lease deadline (Redis time, ms); the owning process
- * renews them, and an expired entry no longer counts. The admission acquire
- * counts live entries against the runner limit, so every worker sees them. */
+ * renews them. Every entry counts, expired or not: an expired entry (its owner
+ * stopped) is adopted by another worker, which renews it and removes it only
+ * once the provider confirms the resource gone (`AgentRunnerUsage.reconcile`).
+ * The admission acquire counts the entries against the runner limit, so every
+ * worker sees them. */
 export function agentAdmissionRunnerUsageKey(instance: string, runner: string): string {
     return `${agentAdmissionKeys(instance)[0].replace(/:holders$/, '')}:usage:${runner}`;
 }

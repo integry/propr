@@ -3,8 +3,9 @@
  * (`scope -> holder token`), runner identities hash (`runner id -> identity`),
  * and optionally the acquiring runner's usage set (`agentAdmissionRunnerUsageKey`:
  * provider resources without a holder, such as Fly build Machines and Machines
- * kept past their run, each scored by its lease deadline). Live usage entries
- * count against the runner limit beside its holders.
+ * kept past their run, each scored by its lease deadline). Every usage entry,
+ * expired or not, counts against the runner limit beside its holders: an
+ * expired one is removed only once the provider confirms its resource gone.
  * ARGV: op, token, lease ms, extra (configuration identity, execution handle,
  * or the runner id to fence), global limit, alias, alias ceiling, parent
  * scope, scope to register, maximum nesting depth, nested executions per
@@ -27,7 +28,9 @@
  * 0 a holder is recovering, 1 admitted, 2 global limit, 3 alias ceiling,
  * 4 admitted as nested, 5 nesting depth exceeded, 6 nested count exceeded,
  * 7 nested cross-alias ceiling refusal, 8 runner limit, 9 nested cross-runner
- * limit refusal.
+ * limit refusal, 10 admitted as nested and charged under the parent's slot on
+ * the same runner (`runnerShared`: the runner limit was not applied to it, so
+ * any provider resource it creates must take its own capacity).
  *
  * Expired replies: {token, handle, runner, ...} for every holder to remove.
  * Fence replies: 0 unknown holder, 2 finished normally while nested executions
@@ -99,7 +102,7 @@ if op == 'acquire' then
     if alias ~= '' and r.alias == alias and not r.shared then same = same + 1 end
     if r.runner == runner and not r.runnerShared then onRunner = onRunner + 1 end
   end
-  if KEYS[5] then onRunner = onRunner + redis.call('ZCOUNT', KEYS[5], '(' .. now, '+inf') end
+  if KEYS[5] then onRunner = onRunner + redis.call('ZCARD', KEYS[5]) end
   local record = {deadline=now+tonumber(ARGV[3]), state='reserved', runner=runner}
   if alias ~= '' then record.alias = alias end
   local result = 1
@@ -113,9 +116,9 @@ if op == 'acquire' then
     if alias ~= '' and parent.alias == alias then record.shared = true
     elseif ceiling and same >= ceiling then return 7 end
     -- Same runner: charged under the parent's runner slot. Another runner: its limit applies, refused at once.
-    if parent.runner == runner then record.runnerShared = true
-    elseif runnerLimit and onRunner >= runnerLimit then return 9 end
     result = 4
+    if parent.runner == runner then record.runnerShared = true; result = 10
+    elseif runnerLimit and onRunner >= runnerLimit then return 9 end
   else
     if top >= tonumber(ARGV[5]) then return 2 end
     if ceiling and same >= ceiling then return 3 end

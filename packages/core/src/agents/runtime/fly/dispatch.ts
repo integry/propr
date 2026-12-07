@@ -17,6 +17,8 @@ interface DispatchInput {
     slot: FlyMachineSlot;
     /** The run holds an admission holder in the shared ledger (see `SelectOptions.admitted`). */
     admitted?: boolean;
+    /** A nested run charged under its parent's slot on this runner (see `SelectOptions.nestedShared`). */
+    nestedShared?: boolean;
 }
 
 /** What a Fly run has before it creates its agent Machine. */
@@ -37,7 +39,7 @@ export interface FlyDispatch {
  * the start-time install), then wait for a capacity slot. The slot comes last, after any build Machine
  * this run needed is confirmed gone, so a run never holds a build Machine and its agent Machine at once.
  */
-export async function dispatchFlyRun({ images, loadPackages, api, config, prepared, signal, run, slot, admitted }: DispatchInput): Promise<FlyDispatch> {
+export async function dispatchFlyRun({ images, loadPackages, api, config, prepared, signal, run, slot, admitted, nestedShared }: DispatchInput): Promise<FlyDispatch> {
     const startedAt = Date.now();
     // Read for every run, so a Settings change applies to the next Machine. An unreadable
     // or invalid list fails the run rather than starting it without its packages.
@@ -45,7 +47,7 @@ export async function dispatchFlyRun({ images, loadPackages, api, config, prepar
     // Shared by concurrent runs and continuing without this one: a cancelled run stops waiting for it at once,
     // while the leftovers it found keep their capacity slots until they are gone.
     if (images) await startupStep(signal, () => images.reconcileLeftovers(api, config));
-    const selectOptions: SelectOptions = { api, config, packages: configured, signal, run, checkAvailability: loadPackages.checkAvailability, ...(admitted && { admitted }) };
+    const selectOptions: SelectOptions = { api, config, packages: configured, signal, run, checkAvailability: loadPackages.checkAvailability, ...(admitted && { admitted }), ...(nestedShared && { nestedShared }) };
     // The index check runs only when this selection installs the list (a build, or the start-time install).
     const selection = await selectFlyPackageImage(images, prepared, selectOptions);
     const image = { selection, imageWaitMs: Date.now() - startedAt };
