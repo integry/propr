@@ -134,21 +134,25 @@ verify_node_sudo() {
     esac
 }
 
-# Playwright Chromium's native dependencies for the Ubuntu 26.04 Sprite base.
-# Keep the libraries and fonts in the clean checkpoint. Repositories select
-# their own Playwright version and download its matching browser as node.
+# Playwright Chromium's native dependencies for the Ubuntu 26.04 Sprite base,
+# plus ffmpeg for H.264 MP4/GIF previews and shrinking recordings under the
+# publication caps. Keep the libraries, fonts and ffmpeg in the clean
+# checkpoint. Repositories select their own Playwright version and download its
+# matching browser as node. Dockerfile.agent installs the same set for Fly
+# Machines and local Docker.
 install_chromium_dependencies() {
-    command -v apt-get >/dev/null 2>&1 || { log "apt-get is unavailable; visual previews on this Sprite will be unavailable"; return 0; }
-    log "installing system libraries and fonts for Playwright Chromium previews"
+    command -v apt-get >/dev/null 2>&1 || { log "Warning: apt-get is unavailable; visual previews on this Sprite will be unavailable"; return 0; }
+    log "installing system libraries, fonts and ffmpeg for Playwright Chromium previews"
     if ! DEBIAN_FRONTEND=noninteractive apt-get update -qq >&2 \
         || ! DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            ffmpeg \
             fontconfig fonts-dejavu-core fonts-liberation fonts-noto-color-emoji \
             libasound2t64 libatk-bridge2.0-0t64 \
             libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2 \
             libfontconfig1 libfreetype6 libgbm1 libglib2.0-0t64 libnspr4 libnss3 \
             libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 \
             libxfixes3 libxkbcommon0 libxrandr2 >&2; then
-        log "Chromium libraries could not be installed; visual previews on this Sprite will be unavailable"
+        log "Warning: Chromium libraries and ffmpeg could not be installed; visual previews on this Sprite will be unavailable"
         return 0
     fi
 
@@ -158,6 +162,36 @@ install_chromium_dependencies() {
         case "$sans_serif" in :?*|0:?*) return 0 ;; esac
     fi
     log "Warning: could not verify a proportional sans-serif font for Chromium previews (${sans_serif:-no match})"
+}
+
+# Shared libraries headless Chromium cannot start without; a sample of the list
+# above that covers each package group (NSS, GBM/DRM, X11, ATK, ALSA, CUPS).
+CHROMIUM_PROBE_LIBRARIES="libnss3.so libnspr4.so libgbm.so.1 libdrm.so.2 libX11.so.6 libxkbcommon.so.0 libatk-bridge-2.0.so.0 libasound.so.2 libcups.so.2 libpango-1.0.so.0"
+
+# Reports what visual previews this Sprite can produce, as one machine-readable
+# line the worker records for the runtime capability report, plus a Warning
+# line (surfaced in the worker log) for each missing piece. Never fails setup.
+report_visual_preview_tools() {
+    local chromium=available ffmpeg=available missing="" lib cached
+    cached="$(ldconfig -p 2>/dev/null | awk 'NR > 1 { print $1 }')" || cached=""
+    for lib in $CHROMIUM_PROBE_LIBRARIES; do
+        grep -qxF "$lib" <<<"$cached" || missing="$missing $lib"
+    done
+    if [ -n "$missing" ]; then
+        chromium=unavailable
+        log "Warning: headless Chromium cannot start on this Sprite; missing shared libraries:$missing"
+    fi
+    if ! command -v ffmpeg >/dev/null 2>&1; then
+        ffmpeg=unavailable
+        log "Warning: ffmpeg is not installed on this Sprite; video previews cannot be encoded as MP4 or GIF"
+    elif ! ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc=duration=1:size=64x64:rate=5 \
+        -c:v libx264 -pix_fmt yuv420p -f mp4 -y /tmp/propr-ffmpeg-check.mp4 >&2 \
+        || [ ! -s /tmp/propr-ffmpeg-check.mp4 ]; then
+        ffmpeg=unavailable
+        log "Warning: ffmpeg on this Sprite cannot encode H.264 MP4; video previews cannot be encoded"
+    fi
+    rm -f /tmp/propr-ffmpeg-check.mp4
+    log "visual preview tools: chromium=$chromium ffmpeg=$ffmpeg"
 }
 
 # openssh-server for the per-run ProPR MCP reverse forward (scripts/sprites-mcp-forward.sh).
@@ -300,6 +334,7 @@ install -m 0644 "$source_dir/extension-stdio-bridge.mjs" /opt/propr/extension-st
 
 # Refresh apt once for both Chromium and the ProPR MCP reverse forward.
 install_chromium_dependencies
+report_visual_preview_tools
 install_forward_sshd
 disable_system_sshd
 ensure_forward_user

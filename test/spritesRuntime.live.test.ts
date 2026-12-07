@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 
 const token = process.env.PROPR_SPRITES_LIVE_TOKEN;
-test('real Sprite provisions all pinned CLIs, captures a Chromium preview as node and restores between clone runs', {
+test('real Sprite provisions all pinned CLIs, captures a Chromium preview and encodes H.264 with ffmpeg as node and restores between clone runs', {
     skip: !token && 'set PROPR_SPRITES_LIVE_TOKEN', timeout: 30 * 60_000,
 }, async t => {
     process.env.SPRITES_CLIENT_SIGNALS ??= '0';
@@ -87,6 +87,11 @@ test('real Sprite provisions all pinned CLIs, captures a Chromium preview as nod
             })().catch(error => { console.error(error); process.exitCode = 1; });
 JS
             test -s .propr/previews/chromium.png
+            # Video previews: setup installs ffmpeg with an H.264 encoder (#4115).
+            ffmpeg -version | head -n 1
+            ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc=duration=1:size=320x240:rate=10 \
+                -c:v libx264 -pix_fmt yuv420p -movflags +faststart .propr/previews/ffmpeg.mp4
+            test -s .propr/previews/ffmpeg.mp4
             ` : ''}
             ${provider === 'antigravity' ? `test -z "$PROPR_ANTIGRAVITY_SOURCE_CONFIG"
             test ! -w "/opt/propr/run/source/0/${oauth}"

@@ -33,6 +33,7 @@ import { getHostConfig, loadOrchestrator } from "../orchestrator/index.js";
 import type { OrchestratorConfig, OrchestratorModule } from "../orchestrator/index.js";
 import { upsertEnvVars } from "../utils/envFile.js";
 import { checkIdleShutdown } from "./idleShutdownCheck.js";
+import { checkVisualPreviewTools, VISUAL_PREVIEW_TOOLS_CHECK_NAME } from "./visualPreviewToolsCheck.js";
 import { printOutput } from "../utils/index.js";
 import { localImagePresent, validateAgents, validateAgentFilter, validAgentTypes, agentRowsToChecks, probeAntigravityToken, getAgentTankUsage, loadConfiguredPiAgents, checkStackAgentHealth, resolvePiValidationProvider, type AgentCell, type AgentValidationRow, type AgentTankUsage } from "./agentValidation.js";
 import type { PiAgentHealthCheck } from "./piConfiguredAgentCheck.js";
@@ -525,6 +526,13 @@ export async function runChecks(options: RunChecksOptions = {}): Promise<ChecksO
     for (const [key] of imageEntries) {
       const result = computed.get(key);
       if (result) results.push(result);
+    }
+
+    // Visual previews need Chromium's system libraries and ffmpeg in the agent image (#4115).
+    const agentTag = cfg.images.agent;
+    if (agentTag && localImagePresent(orch, agentTag)) {
+      options.onPending?.({ name: VISUAL_PREVIEW_TOOLS_CHECK_NAME, group: "Images" });
+      emit(await checkVisualPreviewTools(agentTag, (args, opts) => orch.dockerAsync(args, opts), options.signal));
     }
   }
 

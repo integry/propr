@@ -263,7 +263,8 @@ test('Sprite setup accepts an explicit sudo denial and refuses grants or unknown
 });
 
 test('Sprite setup continues and warns when Chromium apt update or install fails', () => {
-    const warning = 'ProPR Sprite setup: Chromium libraries could not be installed; visual previews on this Sprite will be unavailable';
+    // The Warning: prefix makes the worker log it (spritesProvisioning.ts) instead of it only reaching setup stderr.
+    const warning = 'ProPR Sprite setup: Warning: Chromium libraries and ffmpeg could not be installed; visual previews on this Sprite will be unavailable';
     for (const failure of ['update', 'install']) {
         const result = spawnSync('bash', ['-c', `
             source scripts/sprites-agent-setup.sh
@@ -297,7 +298,7 @@ test('Sprite setup installs proportional fonts and warns when sans-serif does no
             install_chromium_dependencies
         `], { env: { ...process.env, FONT_MATCH: fontMatch }, encoding: 'utf8' });
         assert.equal(result.status, 0, result.stderr);
-        for (const pkg of ['fontconfig', 'fonts-dejavu-core', 'fonts-liberation', 'fonts-noto-color-emoji']) {
+        for (const pkg of ['ffmpeg', 'fontconfig', 'fonts-dejavu-core', 'fonts-liberation', 'fonts-noto-color-emoji', 'libnss3', 'libgbm1']) {
             assert.ok(result.stderr.split('\n').includes(`installed ${pkg}`), `expected to install ${pkg}`);
         }
         assert.equal(result.stderr.includes('Warning: could not verify a proportional sans-serif font'), warns, result.stderr);
@@ -311,7 +312,69 @@ test('Sprite setup skips Chromium installation when apt-get is missing', () => {
         install_chromium_dependencies
     `], { encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stderr, /apt-get is unavailable; visual previews on this Sprite will be unavailable/);
+    assert.match(result.stderr, /Warning: apt-get is unavailable; visual previews on this Sprite will be unavailable/);
+});
+
+test('Sprite setup reports Chromium and ffmpeg availability for the capability report', () => {
+    const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'sprite-preview-probe-'));
+    try {
+        const probe = (libraries: string[], ffmpeg: 'encodes' | 'no-h264' | 'missing') => {
+            fs.writeFileSync(path.join(bin, 'ldconfig'), `#!/bin/sh\necho "${libraries.length} libs found in cache"\n`
+                + libraries.map(lib => `printf '\\t%s (libc6,x86-64) => /lib/%s\\n' ${lib} ${lib}`).join('\n') + '\n');
+            fs.chmodSync(path.join(bin, 'ldconfig'), 0o755);
+            fs.rmSync(path.join(bin, 'ffmpeg'), { force: true });
+            if (ffmpeg !== 'missing') {
+                fs.writeFileSync(path.join(bin, 'ffmpeg'), ffmpeg === 'encodes' ? '#!/bin/sh\nfor last; do :; done\nprintf x > "$last"\n' : '#!/bin/sh\nexit 1\n');
+                fs.chmodSync(path.join(bin, 'ffmpeg'), 0o755);
+            }
+            const result = spawnSync('bash', ['-c', 'source scripts/sprites-agent-setup.sh; report_visual_preview_tools'],
+                { env: { ...process.env, PATH: `${bin}:/usr/bin:/bin` }, encoding: 'utf8' });
+            assert.equal(result.status, 0, result.stderr);
+            return result.stderr.trim().split('\n');
+        };
+        const all = execFileSync('bash', ['-c', 'source scripts/sprites-agent-setup.sh; echo $CHROMIUM_PROBE_LIBRARIES'], { encoding: 'utf8' }).trim().split(' ');
+        assert.ok(all.includes('libnss3.so') && all.includes('libgbm.so.1'));
+        assert.deepEqual(probe(all, 'encodes'), ['ProPR Sprite setup: visual preview tools: chromium=available ffmpeg=available']);
+
+        const noGbm = probe(all.filter(lib => lib !== 'libgbm.so.1'), 'missing');
+        assert.deepEqual(noGbm, [
+            'ProPR Sprite setup: Warning: headless Chromium cannot start on this Sprite; missing shared libraries: libgbm.so.1',
+            'ProPR Sprite setup: Warning: ffmpeg is not installed on this Sprite; video previews cannot be encoded as MP4 or GIF',
+            'ProPR Sprite setup: visual preview tools: chromium=unavailable ffmpeg=unavailable',
+        ]);
+        assert.deepEqual(probe(all, 'no-h264'), [
+            'ProPR Sprite setup: Warning: ffmpeg on this Sprite cannot encode H.264 MP4; video previews cannot be encoded',
+            'ProPR Sprite setup: visual preview tools: chromium=available ffmpeg=unavailable',
+        ]);
+    } finally { fs.rmSync(bin, { recursive: true, force: true }); }
+});
+
+test('provisioning records the Sprite setup preview probe where the API capability report reads it', async () => {
+    const { readSpriteVisualPreviewProbe } = await import('../packages/core/src/agents/runtime/visualPreviewTools.ts');
+    const dataDir = fs.mkdtempSync(path.join(markerDir, 'preview-probe-'));
+    const saved = process.env.DATA_DIR;
+    process.env.DATA_DIR = dataDir;
+    const { runtime, client, builder } = fixture();
+    client.setup = sprite => {
+        const exec = sprite.execFile.bind(sprite);
+        sprite.execFile = async (cmd, args, options) => {
+            if (args.some(arg => arg.endsWith('sprites-agent-setup.sh'))) {
+                return { exitCode: 0, stdout: '', stderr: 'ProPR Sprite setup: Warning: ffmpeg is not installed on this Sprite; video previews cannot be encoded as MP4 or GIF\n'
+                    + 'ProPR Sprite setup: visual preview tools: chromium=available ffmpeg=unavailable\n' };
+            }
+            return exec(cmd, args, options);
+        };
+    };
+    try {
+        const run = runtime.start(builder.build());
+        await run.wait();
+        await run.release!();
+        const probe = readSpriteVisualPreviewProbe({ DATA_DIR: dataDir });
+        assert.deepEqual([probe?.chromium, probe?.ffmpeg], ['available', 'unavailable']);
+    } finally {
+        await runtime.close();
+        if (saved === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = saved;
+    }
 });
 
 test('setup failure reports the stderr tail and retains the SDK error', async () => {

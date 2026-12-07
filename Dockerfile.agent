@@ -50,6 +50,39 @@ ARG PROCPS_VERSION_PREFIX=2:4.0.2-3
 ARG PYTHON3_VERSION_PREFIX=3.11.2-1
 ARG RIPGREP_VERSION_PREFIX=13.0.0-4
 ARG TINI_VERSION_PREFIX=0.19.0-1
+# Visual previews (#4115): the system libraries and fonts Playwright's headless
+# Chromium needs (the list scripts/sprites-agent-setup.sh installs on Sprites,
+# under bookworm's package names) and ffmpeg for H.264 MP4/GIF encoding and
+# shrinking recordings. Repositories still download their own Playwright
+# browser build; the image only supplies what that browser links against.
+# One `package=version-prefix` per word, pinned like the ARGs above.
+ARG VISUAL_PREVIEW_APT_VERSION_PREFIXES="\
+ffmpeg=7:5.1. \
+fonts-liberation=1:1.07.4-11 \
+fonts-noto-color-emoji=2.042-0+deb12u \
+libasound2=1.2.8-1 \
+libatk-bridge2.0-0=2.46.0-5 \
+libatk1.0-0=2.46.0-5 \
+libatspi2.0-0=2.46.0-5 \
+libcairo2=1.16.0-7 \
+libcups2=2.4.2-3+deb12u \
+libdbus-1-3=1.14. \
+libdrm2=2.4.114-1 \
+libfontconfig1=2.14.1-4 \
+libfreetype6=2.12.1+dfsg-5+deb12u \
+libgbm1=22.3.6-1+deb12u \
+libglib2.0-0=2.74.6-2+deb12u \
+libnspr4=2:4.35-1 \
+libnss3=2:3.87.1-1+deb12u \
+libpango-1.0-0=1.50.12+ds-1 \
+libx11-6=2:1.8.4-2+deb12u \
+libxcb1=1.15-1 \
+libxcomposite1=1:0.4.5-1 \
+libxdamage1=1:1.1.6-1 \
+libxext6=2:1.3.4-1 \
+libxfixes3=1:6.0.0-2 \
+libxkbcommon0=1.5.0-1 \
+libxrandr2=2:1.5.2-2"
 ARG GITHUBCLI_KEYRING_SHA256=6084d5d7bd8e288441e0e94fc6275570895da18e6751f70f057485dc2d1a811b
 
 # GitHub publishes this keyring as a binary .gpg file; no dearmor step is needed.
@@ -97,6 +130,10 @@ RUN set -eu; \
     && python3_apt="$(apt_version_arg python3 "$PYTHON3_VERSION_PREFIX")" \
     && ripgrep_apt="$(apt_version_arg ripgrep "$RIPGREP_VERSION_PREFIX")" \
     && tini_apt="$(apt_version_arg tini "$TINI_VERSION_PREFIX")" \
+    && visual_preview_apt="" \
+    && for spec in $VISUAL_PREVIEW_APT_VERSION_PREFIXES; do \
+        visual_preview_apt="$visual_preview_apt $(apt_version_arg "${spec%%=*}" "${spec#*=}")" || exit 1; \
+    done \
     && apt-get install -y --allow-downgrades --no-install-recommends \
         "$bash_apt" \
         "$build_essential_apt" \
@@ -109,6 +146,11 @@ RUN set -eu; \
         "$python3_apt" \
         "$ripgrep_apt" \
         "$tini_apt" \
+        $visual_preview_apt \
+    && ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc=duration=1:size=64x64:rate=5 \
+        -c:v libx264 -pix_fmt yuv420p -f mp4 -y /tmp/propr-ffmpeg-check.mp4 \
+    && test -s /tmp/propr-ffmpeg-check.mp4 \
+    && rm -f /tmp/propr-ffmpeg-check.mp4 \
     && ln -sf "$(command -v gosu)" /usr/local/bin/su-exec \
     && rm -rf /var/lib/apt/lists/*
 
@@ -368,7 +410,8 @@ LABEL dev.propr.agent-bundle="true" \
       dev.propr.agent.opencode.version="${OPENCODE_CLI_VERSION}" \
       dev.propr.agent.vibe.version="${VIBE_CLI_VERSION}" \
       dev.propr.agent.pi.version="${PI_CLI_VERSION}" \
-      dev.propr.agent-tank.version="${AGENT_TANK_CLI_VERSION}"
+      dev.propr.agent-tank.version="${AGENT_TANK_CLI_VERSION}" \
+      dev.propr.agent.visual-previews="chromium-libraries,ffmpeg"
 
 COPY --from=agent-image-build / /
 

@@ -294,6 +294,15 @@ To check idle wake, close the UI, wait until `fly machine list --app "$APP"` sho
 
 When tearing down an installation with idle shutdown enabled, find the ID of the stop token (named `propr idle stop` when created by the CLI) with `fly tokens list --app "$APP"` and run `fly tokens revoke <id>` before destroying the app. The deploy token stays active after app deletion.
 
+### Visual previews on Fly runtimes
+
+[Visual previews](../features/visual-previews.md) need a headless browser, and video previews also need `ffmpeg`. Preview files come back from both runtimes; what differs is what each runtime provides:
+
+- **Fly Machines.** The published `propr/agent` image includes Chromium's system libraries, the fonts it renders with and `ffmpeg` from 0.9.5 on. Each repository installs its own Playwright browser build during the run, so the image does not ship a browser. Images built from `Dockerfile.agent` by the **Build Fly agent image** workflow include the same set. A custom `PROPR_FLY_IMAGE` needs them too: Chromium's system libraries (the `VISUAL_PREVIEW_APT_VERSION_PREFIXES` list in `Dockerfile.agent`) and `ffmpeg` with libx264. Without them, runs finish without previews. Adding the libraries as instance runtime packages works, but with a Docker Hub image they install again at every Machine start.
+- **Sprites.** Sprite setup installs the same libraries and `ffmpeg` in one apt step and keeps them in the clean checkpoint. If that step fails, setup continues without previews. The worker logs a `ProPR Sprite setup: Warning:` line, and the next Sprite retries the install.
+
+`propr admission` (and `GET /api/agent-run-admission`, MCP `get_agent_run_admission`) reports whether image and video previews are available on the default runtime and why not. On Sprites it shows the result of the latest Sprite setup. On Fly Machines it is judged from `PROPR_FLY_IMAGE`: a published image older than 0.9.5 reports previews unavailable, and a custom image reports them unknown with the list of what it needs.
+
 ### Extensions on Fly runtimes
 
 Agents on Sprites and Fly Machines get these extensions:

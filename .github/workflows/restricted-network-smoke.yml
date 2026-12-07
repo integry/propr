@@ -32,6 +32,7 @@ on:
       - 'scripts/*-entrypoint.sh'
       - 'scripts/build-images.sh'
       - 'scripts/check-image-whiteouts.sh'
+      - 'scripts/verify-agent-image-previews.sh'
       - 'Dockerfile.agent'
       - 'test/egressProxyContainerSmoke.test.ts'
       - 'test/agentProviderEgress.test.ts'
@@ -92,6 +93,14 @@ jobs:
         # Only for the image built here: published images before 0.9.1 still carry them.
         if: inputs.agent_image == ''
         run: ./scripts/check-image-whiteouts.sh "$PROPR_TEST_AGENT_IMAGE"
+
+      - name: Agent image runs ffmpeg and headless Chromium for visual previews
+        # Screenshots need Chromium's system libraries; video also needs ffmpeg (#4115).
+        # Only for the image built here: published images before 0.9.5 do not ship them.
+        if: inputs.agent_image == ''
+        env:
+          AGENT_TAG: ${{ env.PROPR_TEST_AGENT_IMAGE }}
+        run: ./scripts/verify-agent-image-previews.sh
 
       - name: Proxy, socket mount and bridge in a real container
         run: npx tsx --test test/egressProxyContainerSmoke.test.ts

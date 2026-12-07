@@ -80,6 +80,23 @@ When enabled, the implementation agent evaluates the completed change:
 - Captures focus on the change rather than generic application screens and must not contain credentials, personal data, or unrelated content.
 - If capture is blocked, the agent can recommend the concrete browser, emulator, or media tool that should be added to the agent image.
 
+### What the agent environment needs
+
+Screenshots and recordings need headless Chromium's system libraries (NSS, GBM, X11, ATK, ALSA, CUPS, Pango and their fonts). Video previews also need `ffmpeg` with an H.264 encoder: the agent uses it to encode MP4 or GIF and to shrink a recording under the publication limits. Without `ffmpeg`, a recording stays in Playwright's WebM at best. Each repository installs its own Playwright browser build during the run, so the agent environment supplies only what that browser links against.
+
+| Runtime | What it includes |
+| --- | --- |
+| Docker and Fly Machines with the published `propr/agent` image | From 0.9.5: Chromium's system libraries, fonts and `ffmpeg`. Older images have neither, so headless Chromium cannot start. |
+| Sprites | Sprite setup installs the same libraries and `ffmpeg`. If that apt step fails, setup continues and the worker logs a warning. |
+| A custom agent image (an agent's own Docker image, or `PROPR_FLY_IMAGE`) | Whatever you install. Add the `VISUAL_PREVIEW_APT_VERSION_PREFIXES` package list from `Dockerfile.agent` (Debian bookworm names) and `ffmpeg`. |
+
+To check before a run fails silently:
+
+- `propr doctor` runs the local agent image offline and reports **Visual preview tools**: missing Chromium libraries or a missing `ffmpeg`.
+- `propr admission` shows **Visual previews: images …, video …** for the default runtime, with the reason when they are unavailable or unknown. On Sprites this is the result of the latest Sprite setup. See [Fly runtimes](../tutorials/setup-fly.md#visual-previews-on-fly-runtimes).
+
+When capture is blocked anyway, the agent records the missing tool in the manifest's `toolSuggestions`.
+
 Agents generate media under the transient `.propr/previews/` runtime directory and may use `.propr/preview-src/` for preview-only source material. Optional titles, descriptions, and tool recommendations are recorded in `.propr/previews/manifest.json`. Before committing, ProPR copies accepted files to worker-owned temporary storage and removes both runtime directories from the worktree. A second safeguard at the commit boundary excludes them from work output, so preview artifacts are never included in the implementation commit.
 
 Supported image formats are PNG, JPEG, GIF, SVG, and WebP. Supported video formats are MP4, MOV, and WebM; H.264 MP4 is the most broadly compatible choice. GitHub inline publication limits and original-evidence staging limits are separate, as described below.
