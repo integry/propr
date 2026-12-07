@@ -7,11 +7,9 @@ import {
   FlyUpdateApiError,
   buildFlyMachineImageUpdate,
   buildFlyMachineRollback,
-  compareStableVersions,
   createFlyMachineUpdateClient,
   flyMachineAppImage,
   flyMachinePreviousImage,
-  isStableVersion,
   normalizeStableVersion,
   proprAppImage,
   proprAppImageExists,
@@ -30,6 +28,7 @@ import {
 import type { FlyUpdateRecord, UpdateStore } from './updateStore.js';
 
 export type { RunningWorkCheck } from './restartGate.js';
+export { reconcileFlyUpdateAtBoot } from './reconcileAtBoot.js';
 
 /**
  * One-click update of a Fly deployment to a newer ProPR release (#4118). The
@@ -368,13 +367,13 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
   };
 
   /** Records the operation, then switches the Machine; a refused switch is recorded as failed and lets held work start again. */
-  const switchMachine = async (
-    client: FlyMachineUpdateClient,
-    record: FlyUpdateRecord,
-    body: Parameters<FlyMachineUpdateClient['updateMachine']>[0],
-    hold: RestartHold,
-    failure: string,
-  ): Promise<void> => {
+  const switchMachine = async ({ client, record, body, hold, failure }: {
+    client: FlyMachineUpdateClient;
+    record: FlyUpdateRecord;
+    body: Parameters<FlyMachineUpdateClient['updateMachine']>[0];
+    hold: RestartHold;
+    failure: string;
+  }): Promise<void> => {
     // Recorded before the switch: Fly stops this process right after it accepts the new config.
     deps.store.writeRecord(record);
     machineRead = null;
@@ -442,7 +441,7 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
       startedAt: new Date(now()).toISOString(),
     };
     try {
-      await switchMachine(client, record, update.body, hold, 'Switching the Machine image failed');
+      await switchMachine({ client, record, body: update.body, hold, failure: 'Switching the Machine image failed' });
     } catch (error) {
       await dropGuard();
       throw error;
@@ -469,61 +468,9 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
       toVersion: proprImageVersion(update.toImage),
       startedAt: new Date(now()).toISOString(),
     };
-    await switchMachine(client, record, update.body, hold, 'Rolling back the Machine image failed');
+    await switchMachine({ client, record, body: update.body, hold, failure: 'Rolling back the Machine image failed' });
     return record;
   };
 
   return { status, saveToken, removeToken: () => deps.store.removeToken(), start, rollback };
-}
-
-/**
- * Run once at boot: confirm an update (or rollback) the previous process
- * started, and notice when the Machine was put back on an older image, which
- * is what a Fly dashboard **Deploy** from a repository whose fly.toml still
- * pins the old release does. (A database a newer version migrated refuses to
- * start before this runs; see DatabaseNewerThanCodeError.)
- */
-export function reconcileFlyUpdateAtBoot(
-  store: Pick<UpdateStore, 'readRecord' | 'writeRecord'>,
-  options: { currentVersion?: string; now?: () => number; log?: (message: string) => void } = {},
-): FlyUpdateRecord | null {
-  const record = store.readRecord();
-  if (!record) return null;
-  const currentVersion = options.currentVersion ?? PROPR_VERSION;
-  const finishedAt = new Date((options.now ?? Date.now)()).toISOString();
-  const log = options.log ?? (message => console.warn(message));
-  const pending = record.phase === 'restarting' || record.phase === 'rolling_back';
-  const target = record.toVersion;
-  if (pending && target && target === currentVersion) {
-    const next: FlyUpdateRecord = {
-      ...record,
-      phase: record.phase === 'restarting' ? 'completed' : 'rolled_back',
-      finishedAt,
-      message: record.phase === 'restarting' ? `Updated to ${currentVersion}.` : `Rolled back to ${currentVersion}.`,
-    };
-    store.writeRecord(next);
-    return next;
-  }
-  // Back on the image the update replaced: the new image never came up and the rollback guard (or the CLI) switched back.
-  if (record.phase === 'restarting' && record.fromVersion && record.fromVersion === currentVersion && target !== currentVersion) {
-    const next: FlyUpdateRecord = {
-      ...record,
-      phase: 'failed',
-      finishedAt,
-      message: `The update to ${target ?? record.toImage} did not come up; the Machine was rolled back to ${currentVersion}.`,
-    };
-    store.writeRecord(next);
-    return next;
-  }
-  if (record.phase === 'completed' && target && isStableVersion(target) && isStableVersion(currentVersion)
-    && compareStableVersions(currentVersion, target) < 0) {
-    const message = `This Machine was updated to ProPR ${target} from Settings, but now runs ${currentVersion}: `
-      + 'a Deploy from the Fly dashboard (or fly deploy) used a fly.toml that pins an older image. '
-      + FLY_UPDATE_PIN_NOTE;
-    log(`[update] ${message}`);
-    const next: FlyUpdateRecord = { ...record, phase: 'replaced', finishedAt, message };
-    store.writeRecord(next);
-    return next;
-  }
-  return record;
 }

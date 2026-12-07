@@ -92,7 +92,8 @@ export function rollbackGuardServices(config: JsonRecord | undefined): { service
   return {
     port: http[0].internal_port as number,
     services: http.map(service => {
-      const { checks: _checks, ...rest } = service;
+      const rest: JsonRecord = { ...service };
+      delete rest.checks;
       return { ...rest, autostop: 'off', autostart: false, min_machines_running: 0 };
     }),
   };
