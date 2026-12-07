@@ -1,5 +1,5 @@
 import { API_BASE_URL, apiFetch, handleApiResponse } from './apiClient';
-import type { DraftListItem, PlanPrerequisite, PlanWaitingStart } from './plannerTypes';
+import type { DraftListItem, OnPrerequisitesLanded, PlanDeferredExecutionSettings, PlanPrerequisite, PlanWaitingStart } from './plannerTypes';
 
 /** Replaces the plan's prerequisites (the plans that must land before it starts); returns them as stored. */
 export const updatePlanPrerequisites = async (draftId: string, planIds: string[]): Promise<PlanPrerequisite[]> => {
@@ -30,4 +30,22 @@ export const listPrerequisiteCandidates = async (): Promise<DraftListItem[]> => 
   await handleApiResponse(response);
   const body = await response.json() as { drafts?: DraftListItem[] };
   return body.drafts ?? [];
+};
+
+/**
+ * Saves what happens when the plan's last prerequisite lands (and the settings a `generate_and_start` plan starts
+ * with); returns the setting and the settings as stored. A refusal (no prerequisites, no execution settings) throws.
+ */
+export const updatePlanDeferredGeneration = async (draftId: string, change: {
+  onPrerequisitesLanded: OnPrerequisitesLanded; executionSettings?: PlanDeferredExecutionSettings;
+}): Promise<{ onPrerequisitesLanded: OnPrerequisitesLanded; executionSettings: PlanDeferredExecutionSettings | null }> => {
+  const response = await apiFetch(`${API_BASE_URL}/api/planner/drafts/${draftId}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(change),
+    credentials: 'include',
+  });
+  await handleApiResponse(response);
+  const body = await response.json() as { onPrerequisitesLanded?: OnPrerequisitesLanded; executionSettings?: PlanDeferredExecutionSettings | null };
+  return { onPrerequisitesLanded: body.onPrerequisitesLanded ?? 'none', executionSettings: body.executionSettings ?? null };
 };

@@ -1258,6 +1258,34 @@ export interface PlanBaseBranchRefusal {
   baseBranch: string;
 }
 
+/** The settings a `generate_and_start` plan starts with once generated and published: the settings of a start, without an issue list (every generated issue is started). Stored in the plan's execution settings. */
+export interface PlanDeferredExecutionSettings {
+  models: {
+    agent_alias: string;
+    model_name: string;
+  }[];
+  useEpic?: boolean;
+  autoMerge?: boolean;
+  epicExecution?: "sequential" | "parallel" | "graph";
+  maxParallel?: number;
+  epicAdvanceOn?: "merged" | "terminal";
+  epicOnComplete?: "none" | "review" | "merge";
+  runUltrafix?: boolean;
+  ultrafixGoal?: number;
+  ultrafixMaxCycles?: number;
+  ultrafixValidation?: "off" | "static" | "on_stall";
+  maxPlanCostUsd?: number;
+}
+
+/** How far the deferred generation of the plan got. */
+export interface PlanDeferredGenerationProgress {
+  runId: string;
+  /** The last step the chain completed; `stopped` when a step failed. */
+  step: "generating" | "generated" | "publishing" | "published" | "start_requested" | "done" | "stopped";
+  failedStep?: "generation" | "publish" | "start";
+  reason?: string;
+}
+
 /** A refused start of a plan issue: by the preflight, by the plan spend ceiling, by a base branch that could not be created, or by the plan or queue state. */
 export type PlanImplementRefusal = PlanStartRefusal | PlanSpendCeilingRefusal | PlanBaseBranchRefusal;
 
@@ -1339,7 +1367,7 @@ export interface PlanPrerequisite {
 /** A refused prerequisite change or plan deletion. */
 export interface PlanPrerequisiteRefusal {
   error: string;
-  code: "PLAN_PREREQUISITE_SELF" | "PLAN_PREREQUISITE_CYCLE" | "PLAN_PREREQUISITE_NOT_FOUND" | "PLAN_PREREQUISITE_LIMIT" | "PLAN_ALREADY_STARTED" | "PLAN_START_IN_PROGRESS" | "PLAN_HAS_DEPENDENTS";
+  code: "PLAN_PREREQUISITE_SELF" | "PLAN_PREREQUISITE_CYCLE" | "PLAN_PREREQUISITE_NOT_FOUND" | "PLAN_PREREQUISITE_LIMIT" | "PLAN_ALREADY_STARTED" | "PLAN_START_IN_PROGRESS" | "PLAN_HAS_DEPENDENTS" | "PLAN_DEFERRED_GENERATION_INVALID" | "PLAN_DEFERRED_GENERATION_NO_PREREQUISITES" | "PLAN_DEFERRED_GENERATION_NOT_DRAFT" | "PLAN_EXECUTION_SETTINGS_REQUIRED";
   /** `cycle` (plan ids, from this plan back to it) for a cycle, `planIds` for unknown plans, `dependents` for a refused deletion. */
   details?: {
     [key: string]: unknown;
@@ -1464,6 +1492,12 @@ export interface PlannerDraft {
   dependsOnPlans: PlanPrerequisite[];
   /** The start stored while a prerequisite had not landed; null when the plan is not waiting. */
   waitingStart: PlanWaitingStart | null;
+  /** What happens when the last prerequisite lands: `none`, `generate` (generated and left at review) or `generate_and_start` (generated, published and started). */
+  onPrerequisitesLanded: "none" | "generate" | "generate_and_start";
+  /** The stored settings a `generate_and_start` plan starts with; null when no models are stored. */
+  executionSettings: PlanDeferredExecutionSettings | null;
+  /** How far the deferred generation got; null before it ran. */
+  deferredGeneration: PlanDeferredGenerationProgress | null;
   [key: string]: unknown;
 }
 
@@ -2491,6 +2525,10 @@ export interface UpdatePlannerDraftRequest {
   status?: string;
   /** Replaces the plan's prerequisites: ids of your plans (any repository) that must land before this plan starts. `[]` clears them. Only while the plan has not started. */
   dependsOnPlans?: string[];
+  /** What happens when the last prerequisite lands, for a plan with a brief and no items: `none`, `generate` or `generate_and_start`. Either of the last two needs prerequisites; `generate_and_start` needs `executionSettings` (given now or stored) with `useEpic` or `autoMerge`, since the start chains every issue. */
+  onPrerequisitesLanded?: "none" | "generate" | "generate_and_start";
+  /** The settings a `generate_and_start` plan starts with; replaces the stored ones. */
+  executionSettings?: PlanDeferredExecutionSettings;
   [key: string]: unknown;
 }
 
@@ -2578,7 +2616,7 @@ export interface RepositoryEventsQuery {
   fromStart?: "true" | "false";
   /** Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`, `plan`, `task`. */
   domains?: string;
-  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `landed`, `waiting`, `start_refused`, `queued`, `failed`, `cancelled`. */
+  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `landed`, `waiting`, `start_refused`, `generation_started`, `generated`, `generation_failed`, `queued`, `failed`, `cancelled`. */
   types?: string;
   /** Only events of this pull request number. */
   pullRequest?: number;
@@ -2621,7 +2659,7 @@ export interface RepositoryEventsWaitQuery {
   fromStart?: "true" | "false";
   /** Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`, `plan`, `task`. */
   domains?: string;
-  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `landed`, `waiting`, `start_refused`, `queued`, `failed`, `cancelled`. */
+  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `landed`, `waiting`, `start_refused`, `generation_started`, `generated`, `generation_failed`, `queued`, `failed`, `cancelled`. */
   types?: string;
   /** Only events of this pull request number. */
   pullRequest?: number;

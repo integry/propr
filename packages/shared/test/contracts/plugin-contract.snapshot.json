@@ -1064,6 +1064,20 @@
         "reason": "string",
         "source": "string"
       },
+      "plan.generation_started": {
+        "runId": "string",
+        "onPrerequisitesLanded": "string"
+      },
+      "plan.generated": {
+        "runId": "string",
+        "onPrerequisitesLanded": "string",
+        "itemCount": "number"
+      },
+      "plan.generation_failed": {
+        "runId": "string",
+        "onPrerequisitesLanded": "string",
+        "reason": "string"
+      },
       "task.queued": {
         "taskId": "string",
         "kind": "\"automation\" | \"follow-up\" | \"implementation\" | \"merge-conflict\" | \"review\"",

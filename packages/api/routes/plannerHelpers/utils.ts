@@ -4,7 +4,7 @@ import { recordPlannerStop } from './executionStop.js';
  */
 
 import { Knex } from 'knex';
-import { generatePlan, PlanImportInputError, getEventPublisher, parseGenerationTrace, buildDraftUpdateTraceSnapshot, runWithPlannerAbortContext } from '@propr/core';
+import { generatePlan, getSafePlannerFailureMessage, getEventPublisher, parseGenerationTrace, buildDraftUpdateTraceSnapshot, runWithPlannerAbortContext } from '@propr/core';
 import type { DraftUpdateGenerationTrace } from '@propr/shared';
 import type { GenerateRequestBody, BackgroundGenerationOptions } from './types.js';
 import { VALID_GRANULARITIES } from './validation.js';
@@ -15,21 +15,8 @@ export interface BackgroundGenerationDependencies {
 }
 
 const FAILURE_PERSIST_ATTEMPTS = 3;
-const RESTRICTED_PLANNER_FAILURE = 'Plan generation failed. Detailed diagnostics are available in server logs.';
-const SAFE_PLANNER_FAILURE_CLASSES: Array<{ pattern: RegExp; summary: string }> = [
-  { pattern: /\b(timeout|timed out|deadline)\b/i, summary: 'Plan generation timed out.' },
-  { pattern: /\b(rate limit|quota|too many requests)\b/i, summary: 'The plan generation service is rate limited. Please try again later.' },
-  { pattern: /(?<![\\/])\b(?:o?auth(?:enticat(?:e|ed|ion)|orization)?|unauthori[sz]ed|forbidden|credentials?|session expired)\b(?![\\/])/i, summary: 'Plan generation could not authenticate with a required service.' },
-  { pattern: /\b(cancelled|canceled|aborted)\b/i, summary: 'Plan generation was cancelled.' },
-];
-
-export function getSafePlannerFailureMessage(error: unknown): string {
-  if (error instanceof PlanImportInputError) return error.message;
-  const detail = error instanceof Error ? error.message.trim() : '';
-  if (!detail) return RESTRICTED_PLANNER_FAILURE;
-  return SAFE_PLANNER_FAILURE_CLASSES.find(({ pattern }) => pattern.test(detail))?.summary
-    ?? RESTRICTED_PLANNER_FAILURE;
-}
+// Shared with the deferred generation in core, which reports the same summary to the plan owner.
+export { getSafePlannerFailureMessage };
 
 /** Select the request override, then the model persisted on the draft, then the global default. */
 export function selectRefinementModel(

@@ -51,7 +51,9 @@ import {
 } from './plannerExecutionSettings.js';
 export { buildUpdatedExecutionConfig, mergeExecutionContextConfig } from './plannerExecutionSettings.js';
 import { resolveEpicOnComplete } from '@propr/shared';
-import { linkTodosToDraft, pauseDraft, resumeDraft, reconcilePlanIssueRefinement, readPlanPreflight, listPlanPrerequisites, readPlanWaitingState, setPlanPrerequisites, assertPlanDeletable, PlanPrerequisiteError } from '@propr/core';
+import { linkTodosToDraft, pauseDraft, resumeDraft, reconcilePlanIssueRefinement, readPlanPreflight, listPlanPrerequisites, readPlanWaitingState, setPlanPrerequisites, assertPlanDeletable, PlanPrerequisiteError, PlanDeferredGenerationError } from '@propr/core';
+import { restStartRequester } from './planWaitingStartGate.js';
+import { deferredGenerationFields, parseDeferredGenerationUpdate } from './planDeferredGenerationUpdate.js';
 import { isDemoMode } from '../demoMode.js';
 import { timeApiStage } from '../apiPerformanceTiming.js';
 import { attachCreator, projectCreator, rememberCreator } from '../services/creatorProjection.js';
@@ -92,6 +94,7 @@ function parsePrerequisiteIds(value: unknown): string[] | undefined | Error {
 
 /** Answers a refused prerequisite change or deletion with its status, code and details; false for any other error. */
 function sendPrerequisiteError(res: Response, error: unknown): boolean {
+  if (error instanceof PlanDeferredGenerationError) { res.status(error.status).json({ error: error.message, code: error.code }); return true; }
   if (!(error instanceof PlanPrerequisiteError)) return false;
   res.status(error.status).json({ error: error.message, code: error.code, ...(error.details ? { details: error.details } : {}) });
   return true;
@@ -259,6 +262,7 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
       parsedDraft.landedAt = draft.landed_at ?? null;
       parsedDraft.dependsOnPlans = await listPlanPrerequisites(draft.draft_id, { database: db! });
       parsedDraft.waitingStart = await readPlanWaitingState(draft.draft_id, { database: db! });
+      Object.assign(parsedDraft, deferredGenerationFields(draft.context_config));
 
       res.json(parsedDraft);
     } catch (error) {
@@ -281,6 +285,7 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
       const { plan_json, context_config, status, name, chat_history, initial_prompt, dependsOnPlans } = req.body;
       const prerequisiteIds = parsePrerequisiteIds(dependsOnPlans);
       if (prerequisiteIds instanceof Error) { res.status(400).json({ error: prerequisiteIds.message }); return; }
+      const applyDeferredGeneration = parseDeferredGenerationUpdate(req.body, { source: 'rest', ...restStartRequester(req) });
       const updateData: Record<string, unknown> = { updated_at: db!.fn.now() };
       if (Array.isArray(plan_json)) {
         const prepared = preparePlanForStorage(plan_json);
@@ -301,11 +306,14 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
         await trx('task_drafts').where({ draft_id: req.params.id }).update(updateData);
         // A caller may add only plans it can read: its own.
         if (prerequisiteIds) await setPlanPrerequisites(req.params.id, prerequisiteIds, { database: trx, canRead: candidate => candidate.user_id === req.user!.id });
+        // The setting, or a check of the prerequisite change against the stored one (a deferred plan keeps a prerequisite).
+        await applyDeferredGeneration(trx, req.params.id, Boolean(prerequisiteIds));
       });
       const updated = await db!('task_drafts').where({ draft_id: req.params.id }).first();
       if (updated) {
         const responseData: Record<string, unknown> & { task_title?: string } = { ...updated }; responseData.task_title = updated.name;
         responseData.dependsOnPlans = await listPlanPrerequisites(req.params.id, { database: db! });
+        Object.assign(responseData, deferredGenerationFields(updated.context_config));
         res.json(responseData);
       } else { res.json(updated); }
     } catch (error) {

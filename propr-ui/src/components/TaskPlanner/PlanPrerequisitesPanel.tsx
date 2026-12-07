@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { cancelPlanWaitingStart, listPrerequisiteCandidates, updatePlanPrerequisites } from '../../api/planPrerequisitesApi';
-import type { DraftListItem, PlanPrerequisite, PlanWaitingStart } from '../../api/plannerTypes';
+import type { DraftListItem, PlannerDraft, OnPrerequisitesLanded, PlanDeferredExecutionSettings, PlanDeferredGenerationProgress, PlanPrerequisite, PlanWaitingStart } from '../../api/plannerTypes';
+import { PlanDeferredGenerationChoice } from './PlanDeferredGenerationChoice';
 
 interface PlanPrerequisitesPanelProps {
   draftId: string;
@@ -11,6 +12,15 @@ interface PlanPrerequisitesPanelProps {
   isReadOnly?: boolean;
   /** Called after a change was saved or the waiting start was cancelled, so the plan is read again. */
   onChanged?: () => void;
+  /** What happens when the last prerequisite lands; the choice is shown next to the prerequisites when given. */
+  deferredGeneration?: {
+    value: OnPrerequisitesLanded;
+    executionSettings: PlanDeferredExecutionSettings | null;
+    progress?: PlanDeferredGenerationProgress | null;
+    /** The plan has a brief and no items yet. */
+    canChoose: boolean;
+    defaultModel?: string | null;
+  };
 }
 
 const planLabel = (plan: { name: string | null; planId: string }) => plan.name?.trim() || plan.planId.slice(0, 8);
@@ -41,7 +51,7 @@ export const PlanWaitingStartNotice: React.FC<{ waitingStart: PlanWaitingStart |
  * plan starts, controls to add one of the user's plans or remove one.
  */
 export const PlanPrerequisitesPanel: React.FC<PlanPrerequisitesPanelProps> = ({
-  draftId, prerequisites, waitingStart, canEdit, isReadOnly = false, onChanged,
+  draftId, prerequisites, waitingStart, canEdit, isReadOnly = false, onChanged, deferredGeneration,
 }) => {
   const [current, setCurrent] = useState(prerequisites);
   const [waiting, setWaiting] = useState(waitingStart);
@@ -122,6 +132,11 @@ export const PlanPrerequisitesPanel: React.FC<PlanPrerequisitesPanelProps> = ({
       ) : (
         <p className="text-xs text-slate-500">This plan starts without waiting for other plans.</p>
       )}
+      {deferredGeneration && (current.length > 0 || deferredGeneration.value !== 'none') && (
+        <PlanDeferredGenerationChoice draftId={draftId} value={deferredGeneration.value} executionSettings={deferredGeneration.executionSettings}
+          progress={deferredGeneration.progress} canChoose={deferredGeneration.canChoose && current.length > 0} isReadOnly={isReadOnly}
+          defaultModel={deferredGeneration.defaultModel} onSaved={() => onChanged?.()} />
+      )}
       {editable && !adding && (
         <button type="button" onClick={() => setAdding(true)}
           className="self-start rounded border border-slate-300 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50">
@@ -145,6 +160,26 @@ export const PlanPrerequisitesPanel: React.FC<PlanPrerequisitesPanelProps> = ({
       )}
       {error && <p role="alert" className="text-xs text-red-700">{error}</p>}
     </section>
+  );
+};
+
+/**
+ * A saved draft's prerequisites, under its brief in the setup screen, with the choice of what happens when the
+ * last one lands: wait only, generate the plan then, or generate, publish and start it. Nothing for a new plan.
+ */
+export const DraftPrerequisitesPanel: React.FC<{ draft?: PlannerDraft; hidden?: boolean; isReadOnly: boolean; busy?: boolean; defaultModel?: string | null }> = ({
+  draft, hidden = false, isReadOnly, busy = false, defaultModel,
+}) => {
+  const prerequisites = useMemo(() => draft?.dependsOnPlans ?? [], [draft?.dependsOnPlans]);
+  if (!draft || hidden) return null;
+  const canChoose = (draft.status ?? 'draft') === 'draft' && Boolean(draft.initial_prompt?.trim());
+  return (
+    <div className="mt-4 px-4 md:px-0">
+      <PlanPrerequisitesPanel draftId={draft.draft_id} prerequisites={prerequisites} waitingStart={draft.waitingStart ?? null}
+        canEdit={draft.status === 'draft'} isReadOnly={isReadOnly || busy}
+        deferredGeneration={{ value: draft.onPrerequisitesLanded ?? 'none', executionSettings: draft.executionSettings ?? null,
+          progress: draft.deferredGeneration ?? null, canChoose, defaultModel: defaultModel?.includes(':') ? defaultModel : null }} />
+    </div>
   );
 };
 

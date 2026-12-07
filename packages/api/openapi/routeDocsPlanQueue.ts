@@ -27,7 +27,7 @@ export const PLAN_QUEUE_ROUTE_DOCS: Record<string, RouteDoc> = {
   'GET /api/planner/drafts/:id': {
     operationId: 'getPlannerDraft',
     summary: 'Read a plan',
-    description: 'The plan draft with its parsed plan and configuration, and `spend`: what the plan has cost so far (planning, implementation attempts and pull request work, per issue, with `lowerBound` set while a linked task is running or has no recorded cost). MCP `get_plan` returns the same `spend` object. `spendCeiling` is the spend ceiling that applies (the plan\'s `maxPlanCostUsd`, else the instance `default_max_plan_cost_usd`) with the spend, and `pause_reason` is `spend_ceiling` (with `pause_details`) when the ceiling paused the plan, null for a manual pause. For a published plan that has not finished, `preflight` lists the errors and warnings an epic or auto-merge start of its pending issues would report. `dependsOnPlans` lists the plans that must land before this one starts (each with `name`, `repository` and `landedAt`); `waitingStart` is the start stored while one of them had not landed, or null.',
+    description: 'The plan draft with its parsed plan and configuration, and `spend`: what the plan has cost so far (planning, implementation attempts and pull request work, per issue, with `lowerBound` set while a linked task is running or has no recorded cost). MCP `get_plan` returns the same `spend` object. `spendCeiling` is the spend ceiling that applies (the plan\'s `maxPlanCostUsd`, else the instance `default_max_plan_cost_usd`) with the spend, and `pause_reason` is `spend_ceiling` (with `pause_details`) when the ceiling paused the plan, null for a manual pause. For a published plan that has not finished, `preflight` lists the errors and warnings an epic or auto-merge start of its pending issues would report. `dependsOnPlans` lists the plans that must land before this one starts (each with `name`, `repository` and `landedAt`); `waitingStart` is the start stored while one of them had not landed, or null. `onPrerequisitesLanded` says what happens when the last of them lands (`none`, `generate`, `generate_and_start`), `executionSettings` holds the stored settings a `generate_and_start` plan starts with, and `deferredGeneration` how far that chain got.',
     tags: ['Planner'],
     pathParams: { id: PLAN_ID },
     responses: {
@@ -40,16 +40,16 @@ export const PLAN_QUEUE_ROUTE_DOCS: Record<string, RouteDoc> = {
   'PUT /api/planner/drafts/:id': {
     operationId: 'updatePlannerDraft',
     summary: 'Update a plan',
-    description: 'Changes the given fields of the plan. `dependsOnPlans` replaces its prerequisites, the plans that must land before it starts; they may be in other repositories and must be your own plans. They can be changed until the plan starts. A plan cannot depend on itself (400 `PLAN_PREREQUISITE_SELF`), and a change that would create a cycle is refused (409 `PLAN_PREREQUISITE_CYCLE` with `details.cycle`); nothing is changed then.',
+    description: 'Changes the given fields of the plan. `dependsOnPlans` replaces its prerequisites, the plans that must land before it starts; they may be in other repositories and must be your own plans. They can be changed until the plan starts. A plan cannot depend on itself (400 `PLAN_PREREQUISITE_SELF`), and a change that would create a cycle is refused (409 `PLAN_PREREQUISITE_CYCLE` with `details.cycle`); nothing is changed then. `onPrerequisitesLanded` marks a plan with a brief and no items for generation when its last prerequisite lands: `generate` generates it and leaves it at review with one Inbox notification; `generate_and_start` also publishes it and starts every issue with `executionSettings`, through the execution-queue start (preflight and the spend ceiling apply). Refused: either value without prerequisites, or removing the last prerequisite of such a plan (409 `PLAN_DEFERRED_GENERATION_NO_PREREQUISITES`); either value on a plan that already has items (409 `PLAN_DEFERRED_GENERATION_NOT_DRAFT`); `generate_and_start` without stored execution settings, or with neither `useEpic` nor `autoMerge` (400 `PLAN_EXECUTION_SETTINGS_REQUIRED`); invalid execution settings (400 `PLAN_DEFERRED_GENERATION_INVALID`).',
     tags: ['Planner'],
     pathParams: { id: PLAN_ID },
     requestBody: { schema: UpdatePlannerDraftRequest },
     responses: {
-      200: { description: 'The plan after the update, with `dependsOnPlans`.' },
-      400: { description: 'A field is invalid, or the plan would depend on itself.', schema: PlanPrerequisiteRefusal },
+      200: { description: 'The plan after the update, with `dependsOnPlans`, `onPrerequisitesLanded`, `executionSettings` and `deferredGeneration`.' },
+      400: { description: 'A field is invalid, the plan would depend on itself, or `generate_and_start` lacks execution settings.', schema: PlanPrerequisiteRefusal },
       403: { description: 'The plan belongs to another user.' },
       404: { description: 'The plan, or a prerequisite plan, does not exist or is not yours.', schema: PlanPrerequisiteRefusal },
-      409: { description: 'Refused: a cycle (`PLAN_PREREQUISITE_CYCLE`), the plan has started (`PLAN_ALREADY_STARTED`), or a start of it is under way (`PLAN_START_IN_PROGRESS`).', schema: PlanPrerequisiteRefusal },
+      409: { description: 'Refused: a cycle (`PLAN_PREREQUISITE_CYCLE`), the plan has started (`PLAN_ALREADY_STARTED`), a start of it is under way (`PLAN_START_IN_PROGRESS`), or a deferred generation setting the plan does not allow (`PLAN_DEFERRED_GENERATION_NO_PREREQUISITES`, `PLAN_DEFERRED_GENERATION_NOT_DRAFT`).', schema: PlanPrerequisiteRefusal },
     },
   },
   'DELETE /api/planner/drafts/:id': {

@@ -515,6 +515,40 @@ available. `cancel_plan_start` does not cancel a start that is
 already running. When every prerequisite has already landed,
 `implement_plan` behaves exactly as without prerequisites.
 
+**Generating a plan when its prerequisites land.** `create_plan` and
+`update_plan` accept `onPrerequisitesLanded` for a plan with a prompt and no
+items: `none` (default), `generate` (when the last prerequisite lands the plan
+is generated against the base branch head and left at `review`, with one Inbox
+notification) or `generate_and_start` (generated, published like
+`publish_plan`, then started like `implement_plan` for every generated issue).
+`generate_and_start` needs `executionSettings`, given in the same call or
+stored before: `models` (1 to 4) and the other `implement_plan` options
+(`useEpic`, `autoMerge`, `epicExecution`, `maxParallel`, `epicAdvanceOn`,
+`epicOnComplete`, `runUltrafix`, `ultrafixGoal`, `ultrafixMaxCycles`,
+`ultrafixValidation`, `maxPlanCostUsd`), without `issues`. They are stored in
+the plan's execution settings. Refused: either value without `dependsOnPlans`,
+or a `dependsOnPlans: []` that would leave such a plan without prerequisites
+(`PLAN_DEFERRED_GENERATION_NO_PREREQUISITES`); either value on a plan without a
+prompt or that already has items (`PLAN_DEFERRED_GENERATION_NOT_DRAFT`);
+`generate_and_start` without execution settings
+(`PLAN_EXECUTION_SETTINGS_REQUIRED`). `get_plan` returns `onPrerequisitesLanded`,
+`executionSettings` (null without models) and `deferredGeneration`: null before
+the chain ran, else its `runId` and `step` (`generating`, `generated`,
+`publishing`, `published`, `start_requested`, `done`, or `stopped` with
+`failedStep` and `reason`).
+
+The start runs `implement_plan` again as you, under the grant that saved the
+setting, exactly as a waiting start does: scopes, the preflight, the spend
+ceiling and the pause rules apply then. Each step writes a `plan` event:
+`generation_started`, `generated` (`itemCount`) or `generation_failed`
+(`reason`). A failed step stops the chain and sends one Inbox notification
+naming it: a failed generation leaves the plan `failed` and publishes nothing;
+a failed publication starts nothing; a refused start (`plan` / `start_refused`)
+leaves the issues published and nothing started. Nothing is retried. The
+recovery sweep resumes a chain a stop interrupted from its last completed step:
+it generates a plan whose generation never started, and publishes and starts a
+generated plan that was not published, without generating it twice.
+
 With `implement_plan` and `useEpic: true`, `epicExecution` defaults to
 `"sequential"`. Exactly the selected issue numbers run in publication order
 (`plan_issues.id`), regardless of their order in the request. The first issue

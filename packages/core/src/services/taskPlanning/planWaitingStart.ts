@@ -52,6 +52,11 @@ export interface PlanStartRequest {
     requestedBy: { userId: string; login?: string | null; grantId?: string | null; grant?: unknown; membershipSource?: string | null };
     /** ISO timestamp, set when the request is stored. */
     requestedAt?: string;
+    /**
+     * Set when the request was not made by a start call but stored by the deferred generation of a
+     * `generate_and_start` plan once it was generated and published; a refusal names that step.
+     */
+    origin?: 'generate_and_start';
 }
 
 /** The waiting state the plan surfaces report; null when the plan is not waiting. */
@@ -462,7 +467,7 @@ async function recordStartRefusal({ draftId, draft, request, claimedRaw, error, 
     log.warn({ draftId, code, reason }, 'The automatic start of a waiting plan was refused');
     const userId = typeof draft.user_id === 'string' && draft.user_id ? draft.user_id : request.requestedBy.userId;
     const refusal = { key: `plan-start-refused:${draftId}:${request.requestedAt ?? ''}`, code, reason, source: request.source, userId,
-        refusedAt: new Date().toISOString() };
+        refusedAt: new Date().toISOString(), ...(request.origin ? { origin: request.origin } : {}) };
     await database.transaction(async trx => {
         await storeStartRefusal(trx, draftId, refusal);
         await releaseClaim(draftId, claimedRaw, trx);

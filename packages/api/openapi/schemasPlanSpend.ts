@@ -73,6 +73,30 @@ export const PlanWaitingStart = component('PlanWaitingStart', z.object({
   issues: z.array(z.number().int()).nullable().describe('The issues the stored start selects; null when it names none (an execution-queue start queues every pending issue).'),
 }), 'A start stored while a prerequisite plan had not landed. It runs, through the path it was requested on, when the last prerequisite lands.');
 
+export const PlanDeferredExecutionSettings = component('PlanDeferredExecutionSettings', z.object({
+  models: z.array(z.object({ agent_alias: z.string(), model_name: z.string() })).min(1).max(4),
+  useEpic: z.boolean().optional(),
+  autoMerge: z.boolean().optional(),
+  epicExecution: z.enum(['sequential', 'parallel', 'graph']).optional(),
+  maxParallel: z.number().int().min(1).max(20).optional(),
+  epicAdvanceOn: z.enum(['merged', 'terminal']).optional(),
+  epicOnComplete: z.enum(['none', 'review', 'merge']).optional(),
+  runUltrafix: z.boolean().optional(),
+  ultrafixGoal: z.number().int().min(1).max(10).optional(),
+  ultrafixMaxCycles: z.number().int().min(1).max(10).optional(),
+  ultrafixValidation: z.enum(['off', 'static', 'on_stall']).optional(),
+  maxPlanCostUsd: z.number().positive().optional(),
+}), 'The settings a `generate_and_start` plan starts with once generated and published: the settings of a start, without an issue list (every generated issue is started). Stored in the plan\'s execution settings.');
+
+export const PlanDeferredGenerationProgress = component('PlanDeferredGenerationProgress', z.object({
+  runId: z.string(),
+  step: z.enum(['generating', 'generated', 'publishing', 'published', 'start_requested', 'done', 'stopped']).describe('The last step the chain completed; `stopped` when a step failed.'),
+  failedStep: z.enum(['generation', 'publish', 'start']).optional(),
+  reason: z.string().optional(),
+}), 'How far the deferred generation of the plan got.');
+
+const onPrerequisitesLanded = z.enum(['none', 'generate', 'generate_and_start']);
+
 export const PlannerDraft = component('PlannerDraft', z.object({
   draft_id: z.string(), repository: z.string(), name: z.string().nullable(),
   status: z.string(),
@@ -85,6 +109,9 @@ export const PlannerDraft = component('PlannerDraft', z.object({
   landedAt: z.string().nullable().describe('When the plan\'s work reached its base branch (its epic pull request merged, or, without an epic, its last issue merged); null while it has not.'),
   dependsOnPlans: z.array(PlanPrerequisite).describe('The plans that must land before this plan starts, with whether each has landed.'),
   waitingStart: PlanWaitingStart.nullable().describe('The start stored while a prerequisite had not landed; null when the plan is not waiting.'),
+  onPrerequisitesLanded: onPrerequisitesLanded.describe('What happens when the last prerequisite lands: `none`, `generate` (generated and left at review) or `generate_and_start` (generated, published and started).'),
+  executionSettings: PlanDeferredExecutionSettings.nullable().describe('The stored settings a `generate_and_start` plan starts with; null when no models are stored.'),
+  deferredGeneration: PlanDeferredGenerationProgress.nullable().describe('How far the deferred generation got; null before it ran.'),
 }).loose(), 'A plan draft with its parsed plan, configuration, spend and, once published, its start preflight.');
 
 export const PlanPauseState = component('PlanPauseState', z.object({
@@ -143,11 +170,15 @@ export const UpdatePlannerDraftRequest = component('UpdatePlannerDraftRequest', 
   status: z.string().optional(),
   dependsOnPlans: z.array(z.uuid()).max(20).optional()
     .describe('Replaces the plan\'s prerequisites: ids of your plans (any repository) that must land before this plan starts. `[]` clears them. Only while the plan has not started.'),
+  onPrerequisitesLanded: onPrerequisitesLanded.optional()
+    .describe('What happens when the last prerequisite lands, for a plan with a brief and no items: `none`, `generate` or `generate_and_start`. Either of the last two needs prerequisites; `generate_and_start` needs `executionSettings` (given now or stored) with `useEpic` or `autoMerge`, since the start chains every issue.'),
+  executionSettings: PlanDeferredExecutionSettings.optional().describe('The settings a `generate_and_start` plan starts with; replaces the stored ones.'),
 }).loose(), 'Fields of a plan to change; omitted fields keep their value.');
 
 export const PlanPrerequisiteRefusal = component('PlanPrerequisiteRefusal', z.object({
   error: z.string(),
-  code: z.enum(['PLAN_PREREQUISITE_SELF', 'PLAN_PREREQUISITE_CYCLE', 'PLAN_PREREQUISITE_NOT_FOUND', 'PLAN_PREREQUISITE_LIMIT', 'PLAN_ALREADY_STARTED', 'PLAN_START_IN_PROGRESS', 'PLAN_HAS_DEPENDENTS']),
+  code: z.enum(['PLAN_PREREQUISITE_SELF', 'PLAN_PREREQUISITE_CYCLE', 'PLAN_PREREQUISITE_NOT_FOUND', 'PLAN_PREREQUISITE_LIMIT', 'PLAN_ALREADY_STARTED', 'PLAN_START_IN_PROGRESS', 'PLAN_HAS_DEPENDENTS',
+    'PLAN_DEFERRED_GENERATION_INVALID', 'PLAN_DEFERRED_GENERATION_NO_PREREQUISITES', 'PLAN_DEFERRED_GENERATION_NOT_DRAFT', 'PLAN_EXECUTION_SETTINGS_REQUIRED']),
   details: z.record(z.string(), z.unknown()).optional().describe('`cycle` (plan ids, from this plan back to it) for a cycle, `planIds` for unknown plans, `dependents` for a refused deletion.'),
 }), 'A refused prerequisite change or plan deletion.');
 
