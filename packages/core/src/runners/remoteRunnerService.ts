@@ -428,17 +428,33 @@ export class RemoteRunnerService {
     }
 
     /**
-     * Delete a runner (administrator action). A runner that ever enrolled is
+     * Delete a runner (administrator action). A runner that never enrolled is
+     * deleted only while it still has no key: the delete is conditional on
+     * that, so an enrolment committing concurrently makes it miss rather than
+     * remove an enrolled identity unfenced. A runner that ever enrolled is
      * revoked (or, if already revoked, fenced again) first, so its connections
      * close and its holders are fenced before the record goes; when fencing
      * fails the record stays, revoked.
      */
     async deleteRunner(actor: InstanceAuditParty, id: string): Promise<void> {
-        const existing = await this.requireRow(this.database, id);
-        if (existing.public_key) await this.revokeRunner(actor, id);
+        const deletedUnenrolled = await this.database.transaction(async trx => {
+            const row = await this.requireRow(trx, id);
+            if (row.public_key) return false;
+            // Enrolment sets the key in the same update that activates the
+            // runner, so a null key here means no identity can be lost.
+            const removed = await trx('runners').where({ id }).whereNull('public_key').delete();
+            if (removed !== 1) return false;
+            await writeInstanceAudit(trx, { actor, target: runnerParty(row), action: 'runner_deleted' });
+            return true;
+        });
+        if (deletedUnenrolled) return;
+        // Revocation is terminal and moves the runner out of `pending`, so no
+        // enrolment can follow it; fencing failure throws and keeps the record.
+        await this.revokeRunner(actor, id);
         await this.database.transaction(async trx => {
             const row = await this.requireRow(trx, id);
-            await trx('runners').where({ id }).delete();
+            const removed = await trx('runners').where({ id, state: 'revoked' }).delete();
+            if (removed !== 1) throw new RemoteRunnerError('Runner not found', 404, 'RUNNER_NOT_FOUND');
             await writeInstanceAudit(trx, { actor, target: runnerParty(row), action: 'runner_deleted' });
         });
     }

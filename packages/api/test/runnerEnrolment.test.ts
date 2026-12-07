@@ -236,6 +236,72 @@ describe('runner revocation', () => {
         assert.deepEqual(await auditActions(), ['runner_created', 'runner_enrolled', 'runner_revoked', 'runner_deleted']);
         await refusedWith(service.deleteRunner(admin, 'gone'), 'RUNNER_NOT_FOUND');
     });
+
+    test('deleting a pending runner removes it without fencing and its token stops working', async () => {
+        const { enrolment } = await service.createRunner(admin, { name: 'Unused', id: 'unused' });
+        await service.deleteRunner(admin, 'unused');
+        assert.equal(await service.getRunner('unused'), null);
+        assert.deepEqual(fenced, []);
+        assert.deepEqual(await auditActions(), ['runner_created', 'runner_deleted']);
+        await refusedWith(service.enrol({ token: enrolment.token, publicKey: runnerKeys().publicKey }), 'ENROLMENT_TOKEN_INVALID');
+    });
+
+    test('an enrolment that commits after deletion reads the pending row is revoked and fenced before the row goes', async () => {
+        const { enrolment } = await service.createRunner(admin, { name: 'Racing', id: 'racing' });
+        const keys = runnerKeys();
+        // A second service on the same database plays the concurrent enrolment:
+        // it enrols between deletion's read of the pending row and its delete,
+        // which is what a read-committed database allows.
+        const enroller = new RemoteRunnerService({ database, environment, now: () => clock });
+        const original = (service as unknown as { row: (trx: Knex, id: string) => Promise<unknown> }).row.bind(service);
+        let raced = false;
+        (service as unknown as { row: (trx: Knex, id: string) => Promise<unknown> }).row = async (trx, id) => {
+            const snapshot = await original(trx, id);
+            if (!raced) {
+                raced = true;
+                // Apply the enrolment's committed effect inside deletion's
+                // window, then hand deletion its stale pending snapshot.
+                await trx('runners').where({ id, state: 'pending' }).update({
+                    public_key: keys.publicKey,
+                    public_key_fingerprint: 'racing-fingerprint',
+                    state: 'active',
+                    enrolment_token_hash: null,
+                    enrolment_token_expires_at: null,
+                    enrolled_at: new Date(clock).toISOString()
+                });
+            }
+            return snapshot;
+        };
+        await service.deleteRunner(admin, 'racing');
+        assert.equal(raced, true);
+        assert.equal(await service.getRunner('racing'), null);
+        assert.deepEqual(fenced, ['racing']);
+        assert.deepEqual(await auditActions(), ['runner_created', 'runner_revoked', 'runner_deleted']);
+        await refusedWith(enroller.enrol({ token: enrolment.token, publicKey: keys.publicKey }), 'ENROLMENT_TOKEN_INVALID');
+    });
+
+    test('a pending runner that enrolled under a racing deletion stays revoked when fencing fails', async () => {
+        const failing = new RemoteRunnerService({
+            database, environment, now: () => clock,
+            fenceHolders: async () => { throw new Error('Redis unavailable'); }
+        });
+        await failing.createRunner(admin, { name: 'Kept', id: 'kept' });
+        const keys = runnerKeys();
+        const original = (failing as unknown as { row: (trx: Knex, id: string) => Promise<unknown> }).row.bind(failing);
+        let raced = false;
+        (failing as unknown as { row: (trx: Knex, id: string) => Promise<unknown> }).row = async (trx, id) => {
+            const snapshot = await original(trx, id);
+            if (!raced) {
+                raced = true;
+                await trx('runners').where({ id, state: 'pending' }).update({
+                    public_key: keys.publicKey, state: 'active', enrolment_token_hash: null, enrolment_token_expires_at: null
+                });
+            }
+            return snapshot;
+        };
+        await refusedWith(failing.deleteRunner(admin, 'kept'), 'RUNNER_FENCE_FAILED');
+        assert.equal((await failing.getRunner('kept'))?.state, 'revoked');
+    });
 });
 
 describe('provisioned runners', () => {
