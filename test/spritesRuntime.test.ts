@@ -346,7 +346,22 @@ test('Sprite setup reports Chromium and ffmpeg availability for the capability r
             'ProPR Sprite setup: Warning: ffmpeg on this Sprite cannot encode H.264 MP4; video previews cannot be encoded',
             'ProPR Sprite setup: visual preview tools: chromium=available ffmpeg=unavailable',
         ]);
+
+        // A library outside the old sample (installed as libxcomposite1) is still checked.
+        assert.deepEqual(probe(all.filter(lib => lib !== 'libXcomposite.so.1'), 'encodes'), [
+            'ProPR Sprite setup: Warning: headless Chromium cannot start on this Sprite; missing shared libraries: libXcomposite.so.1',
+            'ProPR Sprite setup: visual preview tools: chromium=unavailable ffmpeg=available',
+        ]);
     } finally { fs.rmSync(bin, { recursive: true, force: true }); }
+});
+
+test('Sprite setup and propr doctor probe the same complete Chromium library set', async () => {
+    const { CHROMIUM_PROBE_LIBRARIES } = await import('../packages/cli/src/commands/visualPreviewToolsCheck.ts');
+    const sprite = execFileSync('bash', ['-c', 'source scripts/sprites-agent-setup.sh; echo $CHROMIUM_PROBE_LIBRARIES'], { encoding: 'utf8' }).trim().split(/\s+/);
+    assert.deepEqual([...sprite].sort(), [...CHROMIUM_PROBE_LIBRARIES].sort());
+    for (const lib of ['libXcomposite.so.1', 'libXdamage.so.1', 'libXrandr.so.2', 'libXext.so.6', 'libXfixes.so.3', 'libxcb.so.1', 'libatspi.so.0', 'libdbus-1.so.3', 'libexpat.so.1', 'libudev.so.1']) {
+        assert.ok(sprite.includes(lib), `expected the Sprite probe to check ${lib}`);
+    }
 });
 
 test('provisioning records the Sprite setup preview probe where the API capability report reads it', async () => {

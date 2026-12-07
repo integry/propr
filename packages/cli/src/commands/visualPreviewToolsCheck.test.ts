@@ -64,3 +64,24 @@ test("the probe script reports missing libraries and ffmpeg from the image's own
     rmSync(bin, { recursive: true, force: true });
   }
 });
+
+test("the probe checks every Chromium library, not a sample: a missing libXcomposite is reported", () => {
+  for (const lib of ["libXcomposite.so.1", "libXdamage.so.1", "libXrandr.so.2", "libatspi.so.0", "libexpat.so.1", "libudev.so.1"]) {
+    assert.ok(CHROMIUM_PROBE_LIBRARIES.includes(lib), `expected the probe to check ${lib}`);
+  }
+  const bin = mkdtempSync(join(tmpdir(), "propr-preview-probe-"));
+  try {
+    const present = CHROMIUM_PROBE_LIBRARIES.filter((lib) => lib !== "libXcomposite.so.1");
+    writeFileSync(join(bin, "ldconfig"), `#!/bin/sh\necho "${present.length} libs found in cache"\n${present.map((lib) => `printf '\\t%s (libc6,x86-64) => /lib/%s\\n' ${lib} ${lib}`).join("\n")}\n`);
+    chmodSync(join(bin, "ldconfig"), 0o755);
+    writeFileSync(join(bin, "ffmpeg"), "#!/bin/sh\nfor last; do :; done\nprintf x > \"$last\"\n");
+    chmodSync(join(bin, "ffmpeg"), 0o755);
+    const run = spawnSync("/bin/sh", ["-c", VISUAL_PREVIEW_PROBE_SCRIPT], { env: { PATH: `${bin}:/usr/bin:/bin` }, encoding: "utf8" });
+    assert.equal(run.stdout, "missing-libraries: libXcomposite.so.1\nffmpeg=available\n", run.stderr);
+    const result = visualPreviewToolsResult(IMAGE, { status: 0, stdout: run.stdout, stderr: "" });
+    assert.equal(result.status, "warn");
+    assert.match(result.detail, /missing libXcomposite\.so\.1/);
+  } finally {
+    rmSync(bin, { recursive: true, force: true });
+  }
+});

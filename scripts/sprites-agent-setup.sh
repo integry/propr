@@ -164,9 +164,17 @@ install_chromium_dependencies() {
     log "Warning: could not verify a proportional sans-serif font for Chromium previews (${sans_serif:-no match})"
 }
 
-# Shared libraries headless Chromium cannot start without; a sample of the list
-# above that covers each package group (NSS, GBM/DRM, X11, ATK, ALSA, CUPS).
-CHROMIUM_PROBE_LIBRARIES="libnss3.so libnspr4.so libgbm.so.1 libdrm.so.2 libX11.so.6 libxkbcommon.so.0 libatk-bridge-2.0.so.0 libasound.so.2 libcups.so.2 libpango-1.0.so.0"
+# Every shared library headless Chromium links against (its own NEEDED entries
+# plus those of the library packages above, one or more sonames per package,
+# and libexpat/libudev from the base system); a missing one means
+# Chromium cannot start. Keep in step with CHROMIUM_PROBE_LIBRARIES in
+# packages/cli/src/commands/visualPreviewToolsCheck.ts.
+CHROMIUM_PROBE_LIBRARIES="libasound.so.2 libatk-bridge-2.0.so.0 libatk-1.0.so.0 libatspi.so.0 libcairo.so.2 \
+libcups.so.2 libdbus-1.so.3 libdrm.so.2 libfontconfig.so.1 libfreetype.so.6 \
+libgbm.so.1 libglib-2.0.so.0 libgobject-2.0.so.0 libgio-2.0.so.0 \
+libnspr4.so libplc4.so libplds4.so libnss3.so libnssutil3.so libsmime3.so \
+libpango-1.0.so.0 libX11.so.6 libxcb.so.1 libXcomposite.so.1 libXdamage.so.1 \
+libXext.so.6 libXfixes.so.3 libxkbcommon.so.0 libXrandr.so.2 libexpat.so.1 libudev.so.1"
 
 # Reports what visual previews this Sprite can produce, as one machine-readable
 # line the worker records for the runtime capability report, plus a Warning
