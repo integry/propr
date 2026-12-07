@@ -34,7 +34,7 @@ import { bundledDockerAvailable } from './agentTankBundledTransport.js';
 import {
     evaluateBundledAvailability,
     PROBEABLE_CLAUDE_STATUSES,
-    resetRemoteBundledProbes,
+    remoteSnapshotMaxAgeMs, resetRemoteBundledProbes,
     runRemoteBundledProbes,
     type BundledAgentTankAvailability,
 } from './agentTankBundledRemote.js';
@@ -548,7 +548,7 @@ async function runBundledAgentTank(options: { operator?: boolean } = {}): Promis
             Object.assign(measured.aliases, result.aliases);
             for (const provider of Object.keys(agents)) measured.measuredAt[provider] = result.measuredAt;
         }
-        return { ...measured, retained: retainCachedEntries(cached, run.retained) };
+        return { ...measured, retained: retainCachedEntries(cached, run.retained, remoteSnapshotMaxAgeMs(), Date.now()) };
     }
     return run.skipped ? SKIPPED : undefined;
 }
@@ -566,7 +566,7 @@ export function getCachedBundledStatuses(options: { maxAgeMs?: number } = {}): R
  * runtime is left out instead of hiding the entries measured just now.
  */
 export function getBundledStatusesForDelta(): Record<string, AgentStatusResponse> | undefined {
-    return cached ? freshEntries(cached, DELTA_FRESHNESS_MS, Date.now()) : undefined;
+    return freshEntries(cached, DELTA_FRESHNESS_MS, Date.now());
 }
 
 /**
@@ -662,14 +662,16 @@ export async function refreshBundledStatuses(
         ? [new Promise<typeof pending>(resolve => { timer = setTimeout(() => resolve(pending), timeoutMs()); })] : [])])
         .finally(() => clearTimeout(timer));
     lastRefreshDeferred = outcome === pending || outcome === SKIPPED;
-    if (outcome === pending) {
-        if (!cached) lastProbeIssue ??= 'The first usage probe is still starting its Sprite or Machine; usage appears once it finishes.';
-        return options.force ? undefined : cached?.agents;
-    }
-    // Nothing ran: a forced caller asked for a new measurement and did not get
-    // one; anyone else gets the snapshot already held.
-    if (outcome === SKIPPED) return options.force ? undefined : cached?.agents;
-    return outcome?.agents;
+    if (outcome !== pending && outcome !== SKIPPED) return outcome?.agents;
+    // Nothing new was measured (no probe started, or one is still running): a
+    // forced caller asked for a new measurement and did not get one; anyone else
+    // gets the entries held, but only within the remote polling cadence - never
+    // an expired measurement indefinitely while no probe can run.
+    const held = freshEntries(cached, Math.max(cacheTtlMs(), remoteSnapshotMaxAgeMs()), Date.now());
+    if (outcome === pending && !held) lastProbeIssue ??= cached
+        ? 'The last usage measurement expired; a new usage probe is still running and usage reappears once it finishes.'
+        : 'The first usage probe is still starting its Sprite or Machine; usage appears once it finishes.';
+    return options.force ? undefined : held;
 }
 
 /** Fire-and-forget refresh used by hot paths that must not await a container. */

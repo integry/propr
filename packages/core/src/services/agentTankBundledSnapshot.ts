@@ -51,14 +51,19 @@ export function entryCapturedAt(snapshot: CachedSnapshot, provider: string): num
 
 /**
  * Keep the cached entry of each account (provider -> alias) the run did not
- * measure, as long as it still belongs to the same configured account.
+ * measure, as long as it still belongs to the same configured account and was
+ * measured within `maxAgeMs`: an account that has gone unmeasured for longer is
+ * dropped rather than carried forward indefinitely.
  */
-export function retainCachedEntries(cached: CachedSnapshot | undefined, retained: Record<string, string>): RetainedEntries {
+export function retainCachedEntries(
+    cached: CachedSnapshot | undefined, retained: Record<string, string>, maxAgeMs: number, now: number,
+): RetainedEntries {
     const kept: RetainedEntries = { agents: {}, aliases: {}, capturedAt: {} };
     if (!cached) return kept;
     for (const [provider, alias] of Object.entries(retained)) {
         const status = cached.agents[provider];
         if (!status || cached.aliases[provider] !== alias) continue;
+        if (now - entryCapturedAt(cached, provider) > maxAgeMs) continue;
         kept.agents[provider] = status;
         kept.aliases[provider] = alias;
         kept.capturedAt[provider] = entryCapturedAt(cached, provider);
@@ -79,9 +84,10 @@ export function toCachedSnapshot(result: MeasuredRun, now: number): CachedSnapsh
 
 /**
  * The entries measured within `maxAgeMs`: the snapshot itself when all are, so
- * readers can tell an unchanged one; undefined when none are.
+ * readers can tell an unchanged one; undefined when none are (or there is no snapshot).
  */
-export function freshEntries(snapshot: CachedSnapshot, maxAgeMs: number, now: number): Record<string, AgentStatusResponse> | undefined {
+export function freshEntries(snapshot: CachedSnapshot | undefined, maxAgeMs: number, now: number): Record<string, AgentStatusResponse> | undefined {
+    if (!snapshot) return undefined;
     const providers = Object.keys(snapshot.agents);
     if (providers.length === 0) return now - snapshot.capturedAt <= maxAgeMs ? snapshot.agents : undefined;
     const fresh = providers.filter(provider => now - entryCapturedAt(snapshot, provider) <= maxAgeMs);

@@ -66,6 +66,17 @@ function positiveEnv(name: string, fallback: number, allowZero = false): number 
     return Number.isFinite(parsed) && (parsed > 0 || (allowZero && parsed === 0)) ? parsed : fallback;
 }
 
+/**
+ * The oldest remote measurement still handed out while no new probe can run
+ * (interval, no capacity, idle drain): one probe interval plus one probe's time
+ * bound, the age a measurement reaches between two probes that do run. Past it
+ * the measurement no longer describes current usage and readers get nothing.
+ */
+export function remoteSnapshotMaxAgeMs(): number {
+    return positiveEnv('AGENT_TANK_REMOTE_MIN_INTERVAL_MS', DEFAULT_REMOTE_MIN_INTERVAL_MS, true)
+        + positiveEnv('AGENT_TANK_REMOTE_TIMEOUT_MS', DEFAULT_REMOTE_TIMEOUT_MS);
+}
+
 /** Test seam. */
 export function resetRemoteBundledProbes(): void {
     startedAt.clear();

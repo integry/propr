@@ -59,7 +59,7 @@ const { setIdleShutdownPendingForTests } = await import('../packages/core/src/id
 const { registerAgentRuntime } = await import('../packages/core/src/agents/runtime/registry.js');
 const { startSpriteLogin } = await import('../packages/core/src/agents/runtime/sprites/spritesLogin.js');
 const { startFlyLogin } = await import('../packages/core/src/agents/runtime/fly/flyLogin.js');
-const { REMOTE_FILE_READ_SCRIPT, REMOTE_FILE_WRITE_SCRIPT } = await import('../packages/core/src/agents/runtime/remoteLogin.js');
+const { REMOTE_FILE_READ_SCRIPT, REMOTE_FILE_WRITE_SCRIPT, RemoteLoginCapacityError } = await import('../packages/core/src/agents/runtime/remoteLogin.js');
 type MachinesApi = import('../packages/core/src/agents/runtime/fly/api.js').MachinesApi;
 type MachineLaunch = import('../packages/core/src/agents/runtime/fly/api.js').MachineLaunch;
 type FlyConfig = import('../packages/core/src/agents/runtime/fly/config.js').FlyConfig;
@@ -220,6 +220,7 @@ afterEach(() => {
     clearBundledAgentTankCache();
     delete process.env.PROPR_SPRITES_TOKEN;
     delete process.env.AGENT_TANK_REMOTE_MIN_INTERVAL_MS;
+    delete process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS;
 });
 
 test('on Sprites the probe runs on the login Sprite with the credentials copied in and returns parsed statuses', async () => {
@@ -414,6 +415,97 @@ test('a runtime whose probe fails keeps its cached entry while another runtime r
     configuredAgents = [configuredAgents[0], agent({ alias: 'codex-work', type: 'codex', configPath: codexHome })];
     assert.deepEqual(Object.keys(await refreshBundledStatuses({ force: true }) ?? {}), ['claude']);
     assert.equal(getBundledStatusForAlias('codex-work', { maxAgeMs: 60 * 60_000 }), undefined);
+});
+
+/** A Fly Machines backend whose capacity can run out: while `full`, every probe is skipped for capacity. */
+function flyWithCapacity(api: MachinesApi) {
+    const state = { full: false };
+    const fly = flyConfig();
+    const backend = (runtime: string) => ({ runtime, start: (request: Parameters<typeof startFlyLogin>[2]) => {
+        if (state.full) throw new RemoteLoginCapacityError('All 3 Machines (PROPR_FLY_MACHINES_MAX) are in use.');
+        return startFlyLogin(api, fly, request, { pollMs: 1 });
+    } });
+    return { state, backend };
+}
+
+test('while capacity stays exhausted an expired measurement is served only within the polling cadence', async (t) => {
+    // One 15 min probe interval plus the default 10 min probe bound: 25 min.
+    process.env.AGENT_TANK_REMOTE_MIN_INTERVAL_MS = String(15 * 60_000);
+    let clock = 1_000_000_000_000;
+    t.mock.method(Date, 'now', () => clock);
+    const { api, calls } = machinesStub();
+    const { state, backend } = flyWithCapacity(api);
+    setBundledTransportDependencies({ dockerAvailable: () => false, runtimeOf: async () => 'fly-machines', remoteBackend: backend });
+
+    const first = await refreshBundledStatuses();
+    assert.ok(first?.claude && first.codex);
+    state.full = true;
+
+    clock += 20 * 60_000;
+    assert.deepEqual(await refreshBundledStatuses(), first, 'inside the polling cadence the last measurement still stands');
+    assert.match(getBundledAgentTankProbeIssue() ?? '', /waits for free fly-machines capacity/);
+
+    for (const minutes of [6, 60, 30 * 24 * 60]) {
+        clock += minutes * 60_000;
+        assert.equal(await refreshBundledStatuses(), undefined, `an expired measurement is not served ${minutes} min later`);
+        assert.match(getBundledAgentTankProbeIssue() ?? '', /waits for free fly-machines capacity/);
+    }
+    assert.equal(calls.created.length, 1, 'no Machine started after capacity ran out');
+});
+
+test('while a remote probe is still running an expired measurement is not served', async (t) => {
+    process.env.AGENT_TANK_REMOTE_MIN_INTERVAL_MS = String(15 * 60_000);
+    process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS = '20';
+    let clock = 1_000_000_000_000;
+    t.mock.method(Date, 'now', () => clock);
+    const stub = spriteStub();
+    useSprites(stub);
+    const first = await refreshBundledStatuses();
+    assert.ok(first);
+
+    // The next Sprite takes a long time to provision.
+    let release!: () => void;
+    const provisioned = new Promise<void>(resolve => { release = resolve; });
+    const acquire = stub.pool.acquire;
+    stub.pool.acquire = async (...args) => { await provisioned; return acquire(...args); };
+
+    clock += 20 * 60_000;
+    assert.deepEqual(await refreshBundledStatuses(), first, 'inside the polling cadence the last measurement still stands');
+    clock += 6 * 60_000;
+    assert.equal(await refreshBundledStatuses(), undefined, 'past it the expired measurement is not served');
+    assert.equal(stub.calls.acquired.length, 1, 'still the one probe in flight');
+
+    // The probe finishes: its measurement is served.
+    delete process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS;
+    release();
+    assert.deepEqual(await refreshBundledStatuses(), first);
+    assert.equal(stub.calls.acquired.length, 2);
+});
+
+test('an account left unmeasured past the polling cadence is dropped, not carried forward', async (t) => {
+    process.env.AGENT_TANK_REMOTE_MIN_INTERVAL_MS = String(15 * 60_000);
+    let clock = 1_000_000_000_000;
+    t.mock.method(Date, 'now', () => clock);
+    const stub = spriteStub();
+    const { api } = machinesStub();
+    const { state, backend } = flyWithCapacity(api);
+    setBundledTransportDependencies({
+        dockerAvailable: () => false,
+        runtimeOf: async agentConfig => agentConfig.type === 'codex' ? 'fly-machines' : 'sprites',
+        remoteBackend: runtime => runtime === 'fly-machines' ? backend(runtime) : { runtime, start: request => startSpriteLogin(stub.pool, request) },
+    });
+
+    const codex = { name: 'codex', usage: { fiveHour: { percentUsed: 3 } }, error: null };
+    const claude = { name: 'claude', usage: { session: { percent: 42 } }, error: null };
+    assert.deepEqual(await refreshBundledStatuses(), { claude, codex });
+    state.full = true;
+
+    clock += 16 * 60_000;
+    assert.deepEqual(await refreshBundledStatuses(), { claude, codex }, 'Codex is kept within the polling cadence');
+    clock += 16 * 60_000;
+    assert.deepEqual(await refreshBundledStatuses(), { claude }, 'Codex, unmeasured for 32 min, is dropped');
+    assert.equal(stub.calls.acquired.length, 3, 'Claude was measured each time');
+    assert.equal(getBundledStatusForAlias('codex', { maxAgeMs: Number.MAX_SAFE_INTEGER }), undefined);
 });
 
 test('no remote probe starts while the instance drains for an idle stop', async () => {
