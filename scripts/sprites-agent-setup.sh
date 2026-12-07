@@ -162,6 +162,11 @@ install_chromium_dependencies() {
     log "Warning: could not verify a proportional sans-serif font for Chromium previews (${sans_serif:-no match})"
 }
 
+# Download limits for install_static_ffmpeg (seconds): one attempt, and the
+# window in which curl may start another.
+FFMPEG_ATTEMPT_MAX_SECONDS=240
+FFMPEG_RETRY_WINDOW_SECONDS=120
+
 # The static ffmpeg build Dockerfile.agent's ffmpeg-static stage installs
 # (H.264 MP4/GIF previews and shrinking recordings under the publication caps),
 # from the same FFMPEG_STATIC_* pins, checked against the pinned SHA-256 before
@@ -180,7 +185,15 @@ install_static_ffmpeg() {
     log "installing static ffmpeg $version"
     work="$(mktemp -d)"
     url="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/$release/$archive.tar.xz"
-    if ! curl --fail --show-error --silent --location --connect-timeout 20 --max-time 600 --retry 5 --retry-all-errors \
+    # The worker gives this whole script 20 minutes (spritesProvisioning.ts), and
+    # the steps after this one still have to run. Each attempt is capped by
+    # --max-time and a stalled transfer (under 16 KiB/s for 30 s) is cut short;
+    # curl starts no new attempt once --retry-max-time has passed, so the
+    # download gives up within FFMPEG_RETRY_WINDOW_SECONDS +
+    # FFMPEG_ATTEMPT_MAX_SECONDS (6 minutes) and falls through to the warning below.
+    if ! curl --fail --show-error --silent --location --connect-timeout 20 \
+            --max-time "$FFMPEG_ATTEMPT_MAX_SECONDS" --speed-limit 16384 --speed-time 30 \
+            --retry 3 --retry-delay 2 --retry-max-time "$FFMPEG_RETRY_WINDOW_SECONDS" --retry-all-errors \
             -o "$work/ffmpeg.tar.xz" "$url" >&2; then
         log "Warning: static ffmpeg $version could not be downloaded; video previews on this Sprite will be unavailable"
     elif ! echo "$sha256  $work/ffmpeg.tar.xz" | sha256sum -c - >&2; then

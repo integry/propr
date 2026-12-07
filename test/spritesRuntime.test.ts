@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -353,6 +353,55 @@ with tarfile.open(out, 'w:xz') as tar:
         assert.match(arm.stderr, /Warning: the pinned static ffmpeg is x86_64 only; video previews on this aarch64 Sprite will be unavailable/);
         assert.doesNotMatch(arm.stderr, /^curl /m);
     } finally {
+        fs.rmSync(work, { recursive: true, force: true });
+    }
+});
+
+test('Sprite setup bounds the static ffmpeg download well inside the setup timeout, then warns and continues', async () => {
+    const setup = fs.readFileSync('scripts/sprites-agent-setup.sh', 'utf8');
+    const value = (name: string) => Number(setup.match(new RegExp(`^${name}=(\\d+)$`, 'm'))?.[1]);
+    const attempt = value('FFMPEG_ATTEMPT_MAX_SECONDS'), window = value('FFMPEG_RETRY_WINDOW_SECONDS');
+    // Worst case (an attempt starting as the retry window closes) leaves most of the worker's 20-minute setup timeout.
+    assert.ok(attempt > 0 && window > 0 && attempt + window <= 6 * 60, `${attempt} + ${window}`);
+    const provisioning = fs.readFileSync('packages/core/src/agents/runtime/sprites/spritesProvisioning.ts', 'utf8');
+    assert.match(provisioning, /'\/sprites-agent-setup\.sh', dir\],\s*\{ signal, timeout: 20 \* 60_000 \}/);
+
+    // A server that accepts the connection and never answers: real curl with shortened limits.
+    const net = await import('node:net');
+    const sockets: import('node:net').Socket[] = [];
+    const server = net.createServer(socket => { sockets.push(socket); });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), 'sprite-ffmpeg-stall-'));
+    try {
+        const { port } = server.address() as import('node:net').AddressInfo;
+        const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/_proxy$/i.test(name)));
+        const started = Date.now();
+        const result = await new Promise<{ status: number | null; stdout: string; stderr: string }>(resolve => {
+            const child = spawn('bash', ['-c', `
+                source scripts/sprites-agent-setup.sh
+                uname() { echo x86_64; }
+                FFMPEG_ATTEMPT_MAX_SECONDS=2 FFMPEG_RETRY_WINDOW_SECONDS=3
+                curl() { echo "curl $*" >&2; command curl "\${@:1:$#-1}" "$STALL_URL"; }
+                install_static_ffmpeg n9.9-1-gabc autobuild-2026-11-30-12-45 ffmpeg-n9.9-1-gabc-linux64-gpl-9.9 "$(printf '0%.0s' {1..64})" "$TARGET"
+                echo 'setup continued'
+            `], { env: { ...env, STALL_URL: `http://127.0.0.1:${port}/ffmpeg.tar.xz`, TARGET: path.join(work, 'ffmpeg') } });
+            let stdout = '', stderr = '';
+            child.stdout.on('data', chunk => { stdout += chunk; });
+            child.stderr.on('data', chunk => { stderr += chunk; });
+            child.on('close', status => resolve({ status, stdout, stderr }));
+        });
+        const elapsed = (Date.now() - started) / 1000;
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(result.stdout.trim(), 'setup continued');
+        assert.match(result.stderr, /Warning: static ffmpeg n9\.9-1-gabc could not be downloaded; video previews on this Sprite will be unavailable/);
+        assert.match(result.stderr, /--max-time 2 .*--retry-max-time 3 /);
+        // Stalled attempts were retried, and all of them ended within window + one attempt (+ slack).
+        assert.ok(sockets.length >= 2, `${sockets.length} connection(s)\n${result.stderr}`);
+        assert.ok(elapsed < 3 + 2 + 4, `${elapsed}s`);
+        assert.equal(fs.existsSync(path.join(work, 'ffmpeg')), false);
+    } finally {
+        for (const socket of sockets) socket.destroy();
+        server.close();
         fs.rmSync(work, { recursive: true, force: true });
     }
 });
