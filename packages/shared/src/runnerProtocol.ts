@@ -14,8 +14,10 @@
  * `truncated` marker covering the dropped range.
  *
  * Self-fencing: every run has a lease the instance renews. A lapsed lease
- * makes the runner stop and remove the run on its own and report it in its
- * next `hello` (and at once when the channel is up).
+ * makes the runner stop and remove the run on its own and report it at once
+ * when the channel is up. The report is kept on disk and repeated in every
+ * `hello` until the instance acknowledges it (`reaped-ack`) or welcomes a
+ * `hello` that carried it.
  */
 import type { DockerRenderableRunSpec } from './agentRunDocker.js';
 
@@ -217,7 +219,10 @@ export type RunnerOperation = keyof RunnerRequestMap;
 export type RunnerRequest = RunnerRequestMap[RunnerOperation]['request'];
 export type RunnerResult<Op extends RunnerOperation> = RunnerRequestMap[Op]['result'];
 
-/** Bytes of one connection through a run's loopback forward, in either direction. */
+/**
+ * Bytes of one connection through a run's loopback forward, in either
+ * direction. A forward id is unique across all of a runner's runs.
+ */
 export interface RunnerForwardMessage {
     type: 'forward';
     forwardId: string;
@@ -252,6 +257,8 @@ export type InstanceToRunnerMessage =
     | { type: 'refused'; message: string }
     | { type: 'request'; id: number; request: RunnerRequest }
     | { type: 'ack'; runId: string; offset: number }
+    /** Confirms receipt of a `run-reaped` report, so the runner stops repeating it. */
+    | { type: 'reaped-ack'; runId: string; reapedAt: number }
     | RunnerForwardMessage;
 
 export type RunnerProtocolNegotiation =
@@ -337,7 +344,7 @@ export function createInProcessRunnerChannelPair(): { runner: RunnerSideChannel;
 }
 
 const RUNNER_MESSAGE_TYPES = new Set(['hello', 'response', 'event', 'run-reaped', 'forward']);
-const INSTANCE_MESSAGE_TYPES = new Set(['welcome', 'refused', 'request', 'ack', 'forward']);
+const INSTANCE_MESSAGE_TYPES = new Set(['welcome', 'refused', 'request', 'ack', 'reaped-ack', 'forward']);
 
 function hasType(value: unknown, types: Set<string>): boolean {
     return typeof value === 'object' && value !== null && typeof (value as { type?: unknown }).type === 'string'

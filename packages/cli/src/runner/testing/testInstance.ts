@@ -27,6 +27,8 @@ export interface TestInstanceOptions {
   resume?: Record<string, number>;
   /** Omit the `resume` offsets from `welcome`, as an instance that lost its unacknowledged events would. */
   replayFromAck?: boolean;
+  /** Acknowledge `run-reaped` reports (default true). */
+  ackReaped?: boolean;
 }
 
 export class TestInstance {
@@ -88,6 +90,9 @@ export class TestInstance {
       }
       case "run-reaped":
         this.reaped.push(message.report);
+        if (this.options.ackReaped !== false) {
+          this.channel.send({ type: "reaped-ack", runId: message.report.runId, reapedAt: message.report.reapedAt });
+        }
         return;
       case "forward":
         this.forwards.push(message);

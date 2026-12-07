@@ -4,6 +4,7 @@
  * child process (locally or through `ssh`).
  */
 import type { Readable, Writable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import { isInstanceToRunnerMessage, type RunnerSideChannel } from "@propr/shared";
 
 export function createStreamRunnerChannel(input: Readable, output: Writable): RunnerSideChannel {
@@ -11,6 +12,8 @@ export function createStreamRunnerChannel(input: Readable, output: Writable): Ru
   const closeListeners: Array<(reason: string) => void> = [];
   let closed = false;
   let pending = "";
+  // Decodes across chunk boundaries: a UTF-8 sequence split between two chunks is kept until it is whole.
+  const decoder = new StringDecoder("utf8");
 
   const shut = (reason: string) => {
     if (closed) return;
@@ -19,7 +22,7 @@ export function createStreamRunnerChannel(input: Readable, output: Writable): Ru
     for (const listener of closeListeners) listener(reason);
   };
   const onData = (chunk: Buffer | string) => {
-    pending += chunk.toString();
+    pending += typeof chunk === "string" ? chunk : decoder.write(chunk);
     let newline = pending.indexOf("\n");
     while (newline >= 0) {
       const line = pending.slice(0, newline).trim();

@@ -56,17 +56,22 @@ export async function runRunnerProcess(options: RunnerProcessOptions): Promise<v
   await runner.start();
   options.onRunner?.(runner);
   const closed = new Promise<void>((resolve) => options.channel.onClose(() => resolve()));
+  let connectError: unknown;
   try {
     await runner.connect(options.channel);
     options.log(`Runner ${options.runnerId} connected`);
+    await closed;
   } catch (error) {
-    await runner.shutdown();
-    throw error;
+    // A failed handshake (refused, or the channel closed first) does not abandon adopted runs:
+    // their leases are still enforced below before the process gives up.
+    connectError = error;
   }
-  await closed;
-  options.log(`Channel closed; enforcing leases until ${runner.activeRunIds.length} run(s) end`);
+  if (runner.activeRunIds.length > 0) {
+    options.log(`${connectError ? "Connection failed" : "Channel closed"}; enforcing leases until ${runner.activeRunIds.length} run(s) end`);
+  }
   while (runner.activeRunIds.length > 0) await new Promise(resolve => setTimeout(resolve, IDLE_CHECK_MS));
   await runner.shutdown();
+  if (connectError !== undefined) throw connectError;
 }
 
 export interface RunnerCommandDependencies {

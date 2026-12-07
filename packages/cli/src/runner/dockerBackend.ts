@@ -18,6 +18,9 @@ import {
 const COMMAND_TIMEOUT_MS = 60_000;
 const SAMPLE_TIMEOUT_MS = 10_000;
 const COPY_LIMIT_BYTES = 512 * 1024 * 1024 + 64 * 1024;
+const START_CONFIRM_TIMEOUT_MS = 60_000;
+const START_POLL_MS = 100;
+const CLIENT_STDERR_TAIL_BYTES = 4 * 1024;
 
 export interface DockerCommandResult {
   code: number | null;
@@ -68,23 +71,36 @@ function failure(args: string[], result: DockerCommandResult): Error {
   return new Error(`docker ${args[0]} failed: ${result.stderr.trim() || `exit ${result.code}`}`);
 }
 
-function attachProcess(args: string[], handlers: BackendOutputHandlers, stdin?: Uint8Array): BackendAttachment {
+/** An attachment through a Docker client process, which keeps how that client ended. */
+export interface DockerClientAttachment extends BackendAttachment {
+  /** The client's exit status once it ended: its code, its spawn error, and the tail of its stderr. */
+  readonly outcome: Promise<{ code: number | null; error?: string; stderrTail: string }>;
+}
+
+/** Spawns an attached Docker client (`docker start --attach`, `docker attach`); injectable for tests. */
+export type DockerAttachSpawner = (args: string[], handlers: BackendOutputHandlers, stdin?: Uint8Array) => DockerClientAttachment;
+
+export const spawnDockerAttachment: DockerAttachSpawner = (args, handlers, stdin) => {
   const child = spawn("docker", args, { stdio: ["pipe", "pipe", "pipe"] });
+  let stderrTail = "";
   child.stdout.on("data", (chunk: Buffer) => handlers.onStdout(chunk));
-  child.stderr.on("data", (chunk: Buffer) => handlers.onStderr(chunk));
+  child.stderr.on("data", (chunk: Buffer) => {
+    stderrTail = (stderrTail + chunk.toString("utf8")).slice(-CLIENT_STDERR_TAIL_BYTES);
+    handlers.onStderr(chunk);
+  });
   child.stdin.on("error", () => undefined);
   if (stdin) child.stdin.end(Buffer.from(stdin));
   else child.stdin.end();
-  const ended = new Promise<void>((resolve) => {
-    child.on("close", () => resolve());
-    child.on("error", () => resolve());
+  const outcome = new Promise<{ code: number | null; error?: string; stderrTail: string }>((resolve) => {
+    child.on("close", (code) => resolve({ code, stderrTail }));
+    child.on("error", (error) => resolve({ code: null, error: error.message, stderrTail }));
   });
-  return { ended, detach: () => { child.kill("SIGTERM"); } };
-}
+  return { ended: outcome.then(() => undefined), outcome, detach: () => { child.kill("SIGTERM"); } };
+};
 
 interface DockerInspectJson {
   Name?: string;
-  State?: { Running?: boolean; ExitCode?: number; Status?: string };
+  State?: { Running?: boolean; ExitCode?: number; Status?: string; Error?: string };
   Config?: { Labels?: Record<string, string> | null };
 }
 
@@ -99,6 +115,9 @@ export function parseDockerInspect(json: string): BackendContainer | null {
     labels: value.Config?.Labels ?? {},
     running,
     exitCode: exited && typeof value.State?.ExitCode === "number" ? value.State.ExitCode : null,
+    // A container whose start failed (say, its entrypoint does not exist) stays `created`, with the error recorded.
+    started: running || (value.State?.Status !== undefined && value.State.Status !== "created"),
+    ...(value.State?.Error ? { error: value.State.Error } : {}),
   };
 }
 
@@ -125,7 +144,11 @@ export function parseDockerInfo(json: string): BackendEngineInfo {
 }
 
 export class DockerRunnerBackend implements RunnerExecutionBackend {
-  constructor(private readonly docker: DockerCommandRunner = runDockerCommand) {}
+  constructor(
+    private readonly docker: DockerCommandRunner = runDockerCommand,
+    private readonly spawnAttached: DockerAttachSpawner = spawnDockerAttachment,
+    private readonly startPollMs = START_POLL_MS,
+  ) {}
 
   async info(): Promise<BackendEngineInfo> {
     const args = ["info", "--format", "{{json .}}"];
@@ -164,12 +187,41 @@ export class DockerRunnerBackend implements RunnerExecutionBackend {
     if (result.code !== 0) throw failure(args, result);
   }
 
+  /**
+   * Starts the container attached, and resolves only once the engine shows
+   * it started: `docker start --attach` exits with the container's own
+   * status, so its exit code alone cannot tell a failed start from a run
+   * that started and exited at once. A container still `created` after the
+   * client ended (or carrying the engine's start error) did not start: that
+   * rejects with the engine's error or the client's stderr.
+   */
   async start(container: string, handlers: BackendOutputHandlers, stdin?: Uint8Array): Promise<BackendAttachment> {
-    return attachProcess(["start", "--attach", ...(stdin ? ["--interactive"] : []), container], handlers, stdin);
+    const attachment = this.spawnAttached(["start", "--attach", ...(stdin ? ["--interactive"] : []), container], handlers, stdin);
+    let clientEnded = false;
+    void attachment.ended.then(() => { clientEnded = true; });
+    const deadline = Date.now() + START_CONFIRM_TIMEOUT_MS;
+    for (;;) {
+      await Promise.race([attachment.ended, new Promise(resolve => setTimeout(resolve, this.startPollMs))]);
+      const ended = clientEnded;
+      // An inspection that failed outright says nothing yet; a missing container means it is gone.
+      const state = await this.inspect(container).catch(() => undefined);
+      if (state?.started) return attachment;
+      if (state?.error || ended || state === null) {
+        attachment.detach();
+        const outcome = ended ? await attachment.outcome : null;
+        const reason = state?.error || outcome?.error || outcome?.stderrTail.trim()
+          || (state ? `exit ${outcome?.code ?? "unknown"}` : "the container no longer exists");
+        throw new Error(`docker start failed: ${reason}`);
+      }
+      if (Date.now() > deadline) {
+        attachment.detach();
+        throw new Error(`docker start failed: ${container} did not start within ${START_CONFIRM_TIMEOUT_MS / 1000}s`);
+      }
+    }
   }
 
   async attach(container: string, handlers: BackendOutputHandlers): Promise<BackendAttachment> {
-    return attachProcess(["attach", "--no-stdin", "--sig-proxy=false", container], handlers);
+    return this.spawnAttached(["attach", "--no-stdin", "--sig-proxy=false", container], handlers);
   }
 
   async stop(container: string, signal: string, timeoutSeconds: number): Promise<void> {

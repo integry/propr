@@ -6,11 +6,11 @@ import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { Command } from "commander";
 import { RUNNER_PROTOCOL_VERSION, createInProcessRunnerChannelPair, type RunnerRunSpec } from "@propr/shared";
-import type { ProprRunner } from "../runner/runner.js";
+import { ProprRunner } from "../runner/runner.js";
 import { createStreamRunnerChannel } from "../runner/stdioChannel.js";
 import { DockerSimulator } from "../runner/testing/dockerSimulator.js";
 import { TestInstance } from "../runner/testing/testInstance.js";
-import { createRunnerCommand } from "./runnerCommands.js";
+import { createRunnerCommand, runRunnerProcess } from "./runnerCommands.js";
 
 const IMAGE = `ghcr.io/integry/propr-agent@sha256:${"e".repeat(64)}`;
 
@@ -119,4 +119,47 @@ test("the stdio transport carries one JSON message per line in both directions",
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(closedWith, "input ended");
   assert.equal(channel.closed, true);
+});
+
+test("the stdio transport keeps a UTF-8 character split across chunks intact", async () => {
+  const input = new PassThrough();
+  const channel = createStreamRunnerChannel(input, new PassThrough());
+  const received: unknown[] = [];
+  channel.onMessage(message => received.push(message));
+  const line = Buffer.from(`${JSON.stringify({ type: "refused", message: "zażółć — 日本 🚀" })}\n`, "utf8");
+  // Split inside every multi-byte sequence: one byte per chunk.
+  for (const byte of line) input.write(Buffer.from([byte]));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(received, [{ type: "refused", message: "zażółć — 日本 🚀" }]);
+});
+
+test("a failed handshake after a restart still enforces the leases of adopted runs before exiting", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "propr-runner-cmd-"));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const simulator = new DockerSimulator();
+  simulator.images.set(IMAGE, "amd64");
+  simulator.program = () => undefined;
+  // An earlier runner process left a running run with a live lease.
+  const earlier = new ProprRunner({ runnerId: "laptop", stateDir, backend: simulator, sampleIntervalMs: 0, leaseCheckMs: 10 });
+  await earlier.start();
+  const first = createInProcessRunnerChannelPair();
+  const firstInstance = new TestInstance(first.instance);
+  await earlier.connect(first.runner);
+  const { container } = await firstInstance.request<"start">({ op: "start", runId: "adopted", spec, files: [], leaseMs: 200 });
+  await earlier.shutdown();
+
+  // The restarted process adopts it, then its channel closes before the instance welcomes it.
+  const pair = createInProcessRunnerChannelPair();
+  pair.instance.onMessage((message) => { if (message.type === "hello") pair.instance.close("instance went away"); });
+  const logs: string[] = [];
+  let adopted: string[] = [];
+  const running = runRunnerProcess({
+    runnerId: "laptop", stateDir, spoolCapBytes: 1024 * 1024, graceMs: 50, backend: simulator, channel: pair.runner,
+    log: line => logs.push(line), onRunner: runner => { adopted = runner.activeRunIds; }, sampleIntervalMs: 0, leaseCheckMs: 10,
+  });
+  await assert.rejects(running, /Channel closed before the instance welcomed the runner/);
+  assert.deepEqual(adopted, ["adopted"]);
+  assert.equal(simulator.containers.has(container), false, "the adopted run was reaped when its lease lapsed");
+  assert.ok(logs.some(line => line.includes("Connection failed; enforcing leases")));
+  assert.deepEqual(readdirSync(join(stateDir, "runs")), []);
 });

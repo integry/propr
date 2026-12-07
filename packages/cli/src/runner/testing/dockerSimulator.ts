@@ -65,6 +65,14 @@ export class DockerSimulator implements RunnerExecutionBackend {
   program?: (container: SimulatedContainer, simulator: DockerSimulator) => void;
   /** Architecture a pulled image gets. */
   pulledArchitecture = "amd64";
+  /** Awaited before a `create` takes effect (a slow engine). */
+  beforeCreate?: () => Promise<void>;
+  /** Awaited before an `inspect` answers. */
+  beforeInspect?: () => Promise<void>;
+  /** The next this-many removals fail as an unreachable engine would. */
+  failRemovals = 0;
+  /** When set, `start` fails with this engine error and the container stays `created`. */
+  startError?: string;
   private readonly attachments = new Map<string, Set<Attachment>>();
   private readonly execs = new Set<{ kill(): void }>();
 
@@ -80,6 +88,7 @@ export class DockerSimulator implements RunnerExecutionBackend {
   }
 
   async create(args: string[]): Promise<void> {
+    await this.beforeCreate?.();
     this.operations.push(`create ${args.join(" ")}`);
     const labels: Record<string, string> = {};
     const env: Record<string, string> = {};
@@ -121,6 +130,7 @@ export class DockerSimulator implements RunnerExecutionBackend {
   async start(container: string, handlers: BackendOutputHandlers, stdin?: Uint8Array): Promise<BackendAttachment> {
     const target = this.require(container);
     if (target.state !== "created") throw new Error(`docker start failed: ${container} already started`);
+    if (this.startError) throw new Error(`docker start failed: ${this.startError}`);
     target.state = "running";
     if (stdin) target.stdin = Buffer.from(stdin);
     const attachment = this.attachTo(container, handlers);
@@ -164,9 +174,12 @@ export class DockerSimulator implements RunnerExecutionBackend {
   }
 
   async inspect(container: string): Promise<BackendContainer | null> {
+    await this.beforeInspect?.();
     const target = this.containers.get(container);
     if (!target) return null;
-    return { name: target.name, labels: { ...target.labels }, running: target.state === "running", exitCode: target.exitCode };
+    return {
+      name: target.name, labels: { ...target.labels }, running: target.state === "running", exitCode: target.exitCode, started: target.state !== "created",
+    };
   }
 
   async stats(container: string): Promise<ComputeUsageSample | null> {
@@ -215,6 +228,11 @@ export class DockerSimulator implements RunnerExecutionBackend {
   }
 
   async remove(container: string): Promise<void> {
+    if (this.failRemovals > 0) {
+      this.failRemovals--;
+      this.operations.push(`rm-failed ${container}`);
+      throw new Error("docker rm failed: Cannot connect to the Docker daemon");
+    }
     this.operations.push(`rm ${container}`);
     const target = this.containers.get(container);
     if (target?.state === "running") { target.state = "exited"; target.exitCode = 137; }

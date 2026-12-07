@@ -47,6 +47,10 @@ export interface BackendContainer {
   running: boolean;
   /** Null while the container has not exited. */
   exitCode: number | null;
+  /** Whether the container's process ever started (false while it is only created, or its start failed). */
+  started?: boolean;
+  /** The engine's error from a failed start, when it recorded one. */
+  error?: string;
 }
 
 export interface RunnerExecutionBackend {

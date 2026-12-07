@@ -17,6 +17,8 @@ import { TestInstance, eventually } from "./testing/testInstance.js";
 
 const IMAGE = `ghcr.io/integry/propr-agent@sha256:${"a".repeat(64)}`;
 const TOKEN = "ghs_repository_token_value";
+/** The container name runner-1 (serving instance-abc) gives a run. */
+const containerOf = (runId: string) => runnerContainerName({ runnerId: "runner-1", instanceHash: "instance-abc" }, runId);
 
 function cloneSpec(overrides: Partial<RunnerRunSpec> = {}): RunnerRunSpec {
   return {
@@ -142,7 +144,7 @@ test("a run streams lifecycle, startup and output events with byte offsets, and 
     simulator.exit(container.name, 0);
   };
   const started = await h.instance.request<"start">({ op: "start", runId: "run-1", spec: cloneSpec(), files: [], admissionToken: "admission-secret" });
-  assert.equal(started.container, runnerContainerName("run-1"));
+  assert.equal(started.container, containerOf("run-1"));
   await h.instance.waitFor(() => h.instance.runEvents("run-1").some(event => event.kind === "lifecycle" && event.state === "exited"));
 
   const events = h.instance.runEvents("run-1");
@@ -236,7 +238,7 @@ test("after a dropped channel the runner resumes where the instance stands, with
   const h = await harness(t, {}, { autoAck: false });
   h.simulator.program = () => undefined;
   await h.instance.request<"start">({ op: "start", runId: "run-1", spec: cloneSpec(), files: [] });
-  const container = runnerContainerName("run-1");
+  const container = containerOf("run-1");
   const produced: string[] = [];
   const write = (line: string) => { produced.push(line); h.simulator.emit(container, "stdout", line); };
   for (let index = 0; index < 5; index++) write(`before ${index}\n`);
@@ -262,7 +264,7 @@ test("after a dropped channel an instance that kept only acknowledged events get
   const h = await harness(t, {}, { autoAck: false });
   h.simulator.program = () => undefined;
   await h.instance.request<"start">({ op: "start", runId: "run-1", spec: cloneSpec(), files: [] });
-  const container = runnerContainerName("run-1");
+  const container = containerOf("run-1");
   const produced: string[] = [];
   const write = (line: string) => { produced.push(line); h.simulator.emit(container, "stdout", line); };
   for (let index = 0; index < 6; index++) write(`line ${index}\n`);
@@ -288,7 +290,7 @@ test("a slow instance gets events within the send window; the spool holds the re
   const h = await harness(t, { sendWindowBytes: 2048 }, { autoAck: false });
   h.simulator.program = () => undefined;
   await h.instance.request<"start">({ op: "start", runId: "run-1", spec: cloneSpec(), files: [] });
-  const container = runnerContainerName("run-1");
+  const container = containerOf("run-1");
   const produced: string[] = [];
   for (let index = 0; index < 100; index++) {
     const line = `${index}:${"y".repeat(100)}\n`;
@@ -316,7 +318,7 @@ test("past the spool cap the stream carries an explicit truncation marker", asyn
   h.instance.ack("run-1", startedAt);
   await eventually(() => h.runner["runs"].get("run-1")!.spool.ackedOffset === startedAt, 2000, "ack");
   h.drop();
-  const container = runnerContainerName("run-1");
+  const container = containerOf("run-1");
   for (let index = 0; index < 200; index++) h.simulator.emit(container, "stdout", `${index}:${"z".repeat(200)}\n`);
 
   const resumed = await h.reconnect({ resume: { "run-1": startedAt } });
@@ -342,14 +344,14 @@ test("when a lease lapses the runner stops and removes the run on its own and re
   t.after(() => clearInterval(renew));
 
   await h.instance.waitFor(() => h.instance.reaped.some(report => report.runId === "abandoned"), 3000, "reap report");
-  assert.equal(h.simulator.containers.has(runnerContainerName("abandoned")), false);
+  assert.equal(h.simulator.containers.has(containerOf("abandoned")), false);
   assert.equal(existsSync(join(h.stateDir, "runs", "abandoned")), false);
   const report = h.instance.reaped.find(entry => entry.runId === "abandoned")!;
   assert.equal(report.reason, "lease-expired");
   assert.equal(report.whileDown, false);
-  assert.ok(h.simulator.operations.includes(`stop SIGTERM ${runnerContainerName("abandoned")}`));
+  assert.ok(h.simulator.operations.includes(`stop SIGTERM ${containerOf("abandoned")}`));
   // A renewed lease keeps its run.
-  assert.equal(h.simulator.containers.get(runnerContainerName("renewed"))?.state, "running");
+  assert.equal(h.simulator.containers.get(containerOf("renewed"))?.state, "running");
 });
 
 test("a run survives a dropped channel for the grace window; past it the run is reaped and reported on reconnect", async (t) => {
@@ -360,14 +362,14 @@ test("a run survives a dropped channel for the grace window; past it the run is 
   h.drop();
   await new Promise(resolve => setTimeout(resolve, 100));
   // Within the grace window both runs are alive although their 50 ms leases passed.
-  assert.equal(h.simulator.containers.get(runnerContainerName("lapsed"))?.state, "running");
+  assert.equal(h.simulator.containers.get(containerOf("lapsed"))?.state, "running");
   const early = await h.reconnect();
   await early.hello;
   await early.request<"renew-lease">({ op: "renew-lease", runId: "reattached", leaseMs: 10_000 });
   h.drop();
 
-  await eventually(() => !h.simulator.containers.has(runnerContainerName("lapsed")), 3000, "lapsed run removed");
-  assert.equal(h.simulator.containers.get(runnerContainerName("reattached"))?.state, "running");
+  await eventually(() => !h.simulator.containers.has(containerOf("lapsed")), 3000, "lapsed run removed");
+  assert.equal(h.simulator.containers.get(containerOf("reattached"))?.state, "running");
   const later = await h.reconnect();
   const hello = await later.hello;
   assert.deepEqual(hello.reaped.map(report => [report.runId, report.reason, report.whileDown]), [["lapsed", "lease-expired", false]]);
@@ -388,14 +390,14 @@ test("a restarted runner finds its containers by label and reaps those whose lea
   await simulator.create(["--name", "someone-else", "--label", `${RUNNER_CONTAINER_LABELS.runner}=runner-2`, IMAGE]);
   await first.runner.shutdown();
   await new Promise(resolve => setTimeout(resolve, 150));
-  assert.equal(simulator.containers.get(runnerContainerName("expires"))?.state, "running", "nothing reaps while the runner is down");
+  assert.equal(simulator.containers.get(containerOf("expires"))?.state, "running", "nothing reaps while the runner is down");
 
   const restarted = new ProprRunner({ ...first.options, stateDir, backend: simulator });
   t.after(() => restarted.shutdown());
   await restarted.start();
-  assert.equal(simulator.containers.has(runnerContainerName("expires")), false);
+  assert.equal(simulator.containers.has(containerOf("expires")), false);
   assert.equal(existsSync(join(stateDir, "runs", "expires")), false);
-  assert.equal(simulator.containers.get(runnerContainerName("survives"))?.state, "running");
+  assert.equal(simulator.containers.get(containerOf("survives"))?.state, "running");
   assert.ok(simulator.containers.has("someone-else"));
   assert.deepEqual(restarted.activeRunIds, ["survives"]);
 
@@ -406,7 +408,7 @@ test("a restarted runner finds its containers by label and reaps those whose lea
   assert.deepEqual(hello.reaped.map(report => [report.runId, report.whileDown]), [["expires", true]]);
   assert.deepEqual(hello.runs.map(run => run.runId), ["survives"]);
   // The adopted run keeps streaming.
-  simulator.emit(runnerContainerName("survives"), "stdout", "still here\n");
+  simulator.emit(containerOf("survives"), "stdout", "still here\n");
   await instance.waitFor(() => instance.output("survives").includes("still here\n"));
 });
 
@@ -451,7 +453,7 @@ test("stop signals the run and reports its exit code; inspect reflects it", asyn
   const h = await harness(t);
   h.simulator.program = () => undefined;
   await h.instance.request<"start">({ op: "start", runId: "run-1", spec: cloneSpec({ stdin: true }), files: [], stdinBase64: Buffer.from("prompt on stdin").toString("base64") });
-  assert.equal(h.simulator.containers.get(runnerContainerName("run-1"))!.stdin?.toString("utf8"), "prompt on stdin");
+  assert.equal(h.simulator.containers.get(containerOf("run-1"))!.stdin?.toString("utf8"), "prompt on stdin");
   assert.equal((await h.instance.request<"inspect">({ op: "inspect", runId: "run-1" })).running, true);
   assert.deepEqual(await h.instance.request<"stop">({ op: "stop", runId: "run-1", signal: "SIGTERM", timeoutMs: 1000 }), { exitCode: 143 });
   const inspection = await h.instance.request<"inspect">({ op: "inspect", runId: "run-1" });
@@ -467,4 +469,156 @@ test("a missing image is pulled at start with its progress as startup steps", as
   await h.instance.request<"start">({ op: "start", runId: "run-1", spec: cloneSpec({ profile: { image } }), files: [] });
   const pull = h.instance.runEvents("run-1").flatMap(event => event.kind === "startup" && event.step === "pull" ? [event.status] : []);
   assert.deepEqual(pull, ["started", "progress", "progress", "completed"]);
+});
+
+test("runners sharing a Docker engine never remove each other's containers", async (t) => {
+  const simulator = new DockerSimulator();
+  simulator.program = () => undefined;
+  const a = await harness(t, { backend: simulator });
+  const b = await harness(t, { backend: simulator, runnerId: "runner-2" });
+  const nameB = b.runner.containerName("task-42");
+  assert.notEqual(nameB, containerOf("task-42"), "names are namespaced by runner");
+
+  // Both runners run their own task-42 side by side.
+  await a.instance.request<"start">({ op: "start", runId: "task-42", spec: cloneSpec(), files: [] });
+  await b.instance.request<"start">({ op: "start", runId: "task-42", spec: cloneSpec(), files: [] });
+  assert.equal(simulator.containers.get(containerOf("task-42"))?.state, "running");
+  assert.equal(simulator.containers.get(nameB)?.state, "running");
+  await b.instance.request<"remove">({ op: "remove", runId: "task-42" });
+  assert.equal(simulator.containers.get(containerOf("task-42"))?.state, "running", "runner-2's removal leaves runner-1's run");
+
+  // A container already holding the name is not runner-2's: its failed create does not remove it...
+  await simulator.create(["--name", nameB, "--label", `${RUNNER_CONTAINER_LABELS.runner}=someone-else`, IMAGE]);
+  const squatted = simulator.operations.length;
+  await assert.rejects(b.instance.request<"start">({ op: "start", runId: "task-42", spec: cloneSpec(), files: [] }), /is in use/);
+  assert.ok(simulator.containers.has(nameB), "a failed create removes nothing");
+  // ...and neither does removing a run runner-2 does not track.
+  assert.deepEqual(await b.instance.request<"remove">({ op: "remove", runId: "task-42" }), { removed: false });
+  assert.ok(simulator.containers.has(nameB));
+  assert.ok(!simulator.operations.slice(squatted).includes(`rm ${nameB}`), "runner-2 never tried to remove it");
+  assert.equal(simulator.containers.get(containerOf("task-42"))?.state, "running");
+});
+
+test("a forward id is unique across runs, so replies cannot reach another run's connection", async (t) => {
+  const h = await harness(t);
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "run-a", spec: cloneSpec(), files: [] });
+  await h.instance.request<"start">({ op: "start", runId: "run-b", spec: cloneSpec(), files: [] });
+  await h.instance.request<"open-forward">({ op: "open-forward", runId: "run-a", forwardId: "mcp", port: 0 });
+  await assert.rejects(h.instance.request<"open-forward">({ op: "open-forward", runId: "run-b", forwardId: "mcp", port: 0 }), /Forward mcp is already open/);
+  const other = await h.instance.request<"open-forward">({ op: "open-forward", runId: "run-b", forwardId: "mcp-b", port: 0 });
+  assert.ok(other.port > 0);
+});
+
+test("a failed removal at lease expiry is retried until the run is gone, and the lease cannot be renewed meanwhile", async (t) => {
+  const h = await harness(t);
+  h.simulator.program = () => undefined;
+  const rejections: unknown[] = [];
+  const onRejection = (reason: unknown) => { rejections.push(reason); };
+  process.on("unhandledRejection", onRejection);
+  t.after(() => process.off("unhandledRejection", onRejection));
+  await h.instance.request<"start">({ op: "start", runId: "flaky", spec: cloneSpec(), files: [], leaseMs: 30 });
+  h.simulator.failRemovals = 2;
+  await eventually(() => h.simulator.operations.filter(op => op === `rm-failed ${containerOf("flaky")}`).length === 2, 3000, "two failed removals");
+  await assert.rejects(h.instance.request<"renew-lease">({ op: "renew-lease", runId: "flaky", leaseMs: 60_000 }), /being removed/);
+  await h.instance.waitFor(() => h.instance.reaped.some(report => report.runId === "flaky"), 3000, "reap report");
+  assert.equal(h.simulator.containers.has(containerOf("flaky")), false);
+  assert.deepEqual(h.runner.activeRunIds, []);
+  assert.deepEqual(rejections, []);
+});
+
+test("a failed explicit removal keeps the run tracked and under lease enforcement", async (t) => {
+  const h = await harness(t);
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "kept", spec: cloneSpec(), files: [], leaseMs: 60_000 });
+  h.simulator.failRemovals = 1;
+  await assert.rejects(h.instance.request<"remove">({ op: "remove", runId: "kept" }), /Cannot connect/);
+  assert.deepEqual(h.runner.activeRunIds, ["kept"]);
+  // Still the runner's: output streams, and a lapsed lease reaps it.
+  h.simulator.emit(containerOf("kept"), "stdout", "after the failed removal\n");
+  await h.instance.waitFor(() => h.instance.output("kept").includes("after the failed removal"));
+  await h.instance.request<"renew-lease">({ op: "renew-lease", runId: "kept", leaseMs: 20 });
+  await h.instance.waitFor(() => h.instance.reaped.some(report => report.runId === "kept"), 3000, "reap report");
+  assert.equal(h.simulator.containers.has(containerOf("kept")), false);
+});
+
+test("a run removed while its container is being created never starts, and its late container is removed", async (t) => {
+  const h = await harness(t);
+  h.simulator.program = () => undefined;
+  let release!: () => void;
+  h.simulator.beforeCreate = () => new Promise(resolve => { release = resolve; });
+  const starting = h.instance.request<"start">({ op: "start", runId: "racing", spec: cloneSpec(), files: [] });
+  await eventually(() => release !== undefined, 2000, "create pending");
+  assert.deepEqual(await h.instance.request<"remove">({ op: "remove", runId: "racing" }), { removed: true });
+  h.simulator.beforeCreate = undefined;
+  release();
+  await assert.rejects(starting, /removed while it was starting/);
+  await eventually(() => !h.simulator.containers.has(containerOf("racing")), 2000, "late container removed");
+  assert.ok(!h.simulator.operations.some(op => op.startsWith("cp ")));
+  assert.deepEqual(h.runner.activeRunIds, []);
+  assert.deepEqual(readdirSync(join(h.stateDir, "runs")), []);
+});
+
+test("a run whose lease lapses while its container is being created never starts", async (t) => {
+  const h = await harness(t);
+  h.simulator.program = () => { throw new Error("must not start"); };
+  let release!: () => void;
+  h.simulator.beforeCreate = () => new Promise(resolve => { release = resolve; });
+  const starting = h.instance.request<"start">({ op: "start", runId: "slow", spec: cloneSpec(), files: [], leaseMs: 20 });
+  await h.instance.waitFor(() => h.instance.reaped.some(report => report.runId === "slow"), 3000, "reap report");
+  h.simulator.beforeCreate = undefined;
+  release();
+  await assert.rejects(starting, /removed while it was starting/);
+  await eventually(() => !h.simulator.containers.has(containerOf("slow")), 2000, "late container removed");
+  assert.deepEqual(h.runner.activeRunIds, []);
+});
+
+test("a response finishing after a reconnect never reaches the new connection", async (t) => {
+  const h = await harness(t);
+  let release!: () => void;
+  h.simulator.beforeInspect = () => new Promise(resolve => { release = resolve; });
+  // Connection A asks; its inspection is still pending when A drops.
+  void h.instance.request<"inspect">({ op: "inspect", runId: "anything" }).catch(() => undefined);
+  await eventually(() => release !== undefined, 2000, "inspect pending");
+  h.drop();
+  h.simulator.beforeInspect = undefined;
+  const b = await h.reconnect();
+  const responses: unknown[] = [];
+  b.channel.onMessage(message => { if (message.type === "response") responses.push(message); });
+  release();
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.deepEqual(responses, [], "A's response is not delivered to B");
+  // B's own request 1 gets its own answer.
+  const capabilities = await b.request<"capabilities">({ op: "capabilities" });
+  assert.equal(capabilities.runnerId, "runner-1");
+});
+
+test("a reap reported while connected is repeated on reconnect until the instance acknowledges it", async (t) => {
+  const h = await harness(t, {}, { ackReaped: false });
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "lost", spec: cloneSpec(), files: [], leaseMs: 20 });
+  await h.instance.waitFor(() => h.instance.reaped.some(report => report.runId === "lost"), 3000, "live report");
+  // The instance never confirmed it (its channel dropped with the report in flight).
+  assert.deepEqual(h.runner.pendingReapedRuns.map(report => report.runId), ["lost"]);
+  h.drop();
+  const next = await h.reconnect();
+  assert.deepEqual((await next.hello).reaped.map(report => report.runId), ["lost"]);
+  // Welcomed with it: not repeated again.
+  const again = await h.reconnect();
+  assert.deepEqual((await again.hello).reaped, []);
+
+  // An acknowledged live report is not repeated either.
+  await again.request<"start">({ op: "start", runId: "acked", spec: cloneSpec(), files: [], leaseMs: 20 });
+  await again.waitFor(() => again.reaped.some(report => report.runId === "acked"), 3000, "live report");
+  await eventually(() => h.runner.pendingReapedRuns.length === 0, 2000, "acknowledged");
+  const last = await h.reconnect();
+  assert.deepEqual((await last.hello).reaped, []);
+});
+
+test("a container Docker could not start is reported as a failed start and removed", async (t) => {
+  const h = await harness(t);
+  h.simulator.startError = 'exec: "claude": executable file not found in $PATH';
+  await assert.rejects(h.instance.request<"start">({ op: "start", runId: "broken", spec: cloneSpec(), files: [] }), /executable file not found/);
+  assert.equal(h.simulator.containers.has(containerOf("broken")), false);
+  assert.deepEqual(h.runner.activeRunIds, []);
 });
