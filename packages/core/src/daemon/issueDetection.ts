@@ -222,7 +222,8 @@ export async function processDetectedIssue(
         return { status: 'ignored', reason: 'user_not_allowed' };
     }
 
-    // An epic's tracking issue is never work, even when someone labels it.
+    // An epic's tracking issue is never work, even when someone labels it. An undecidable lookup
+    // throws before the dedupe window, so the delivery is redelivered / repolled, not discarded.
     if (await isEpicTrackingIssue(repoFullName, issue.number, { log: correlatedLogger })) {
         correlatedLogger.info({ issueNumber: issue.number, repository: repoFullName }, 'Issue is an epic tracking issue, skipping');
         return { status: 'ignored', reason: 'epic_tracking_issue' };

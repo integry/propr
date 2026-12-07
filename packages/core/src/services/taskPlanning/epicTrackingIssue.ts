@@ -368,9 +368,10 @@ export async function syncEpicTrackingIssue(
  * A plan of this repository whose creation is still pending (GitHub may have created the issue
  * while storing its number failed) is checked too: the issue is read from GitHub and, when it
  * carries that plan's marker and was created since the attempt, it is adopted as the plan's
- * tracking issue. While such a creation is pending and the issue cannot be read, the issue is
- * treated as a tracking issue (fails closed), since starting work on the whole epic is worse than
- * a skipped trigger. Otherwise fails open.
+ * tracking issue. While such a creation is pending and the issue cannot be read, the answer is
+ * unknown: an {@link EpicTrackingIssueLookupError} is thrown so the intake starts no work yet
+ * leaves the delivery unsettled (the relay redelivers it, the poller comes back), instead of
+ * discarding a trigger that may be on ordinary work. Otherwise fails open.
  */
 export async function isEpicTrackingIssue(
     repository: string, issueNumber: number,
@@ -400,7 +401,21 @@ export async function isEpicTrackingIssue(
     return await matchPendingCreation(repository, issueNumber, pending, { database, log, request });
 }
 
-/** Reads the issue and adopts it when it is a pending creation's tracking issue; true also when it cannot be read. */
+/**
+ * Whether an issue is an epic tracking issue could not be decided: a plan of the repository has an
+ * unrecorded tracking issue creation and the issue could not be read. Retryable, not a verdict.
+ */
+export class EpicTrackingIssueLookupError extends Error {
+    constructor(readonly repository: string, readonly issueNumber: number, options?: { cause?: unknown }) {
+        super(`Could not tell whether ${repository}#${issueNumber} is an epic tracking issue (an unrecorded creation is pending); retry the delivery`, options);
+        this.name = 'EpicTrackingIssueLookupError';
+    }
+}
+
+/**
+ * Reads the issue and adopts it when it is a pending creation's tracking issue. Throws
+ * {@link EpicTrackingIssueLookupError} when it cannot be read.
+ */
 async function matchPendingCreation(
     repository: string, issueNumber: number, pending: ReadonlyArray<{ draftId: string; since: number }>,
     { database, log, request }: { database: Knex; log: Log; request?: TrackingIssueRequest },
@@ -412,8 +427,8 @@ async function matchPendingCreation(
         issue = (response.data ?? {}) as typeof issue;
     } catch (error) {
         log.warn({ repository, issueNumber, error: (error as Error)?.message },
-            'An epic tracking issue creation is unrecorded and the issue could not be read; treating it as the tracking issue');
-        return true;
+            'An epic tracking issue creation is unrecorded and the issue could not be read; leaving the intake for a retry');
+        throw new EpicTrackingIssueLookupError(repository, issueNumber, { cause: error });
     }
     if (issue.pull_request || typeof issue.body !== 'string') return false;
     const createdAt = typeof issue.created_at === 'string' ? Date.parse(issue.created_at) : NaN;

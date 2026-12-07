@@ -168,7 +168,7 @@ export async function processIssueCommentCommand(payload: IssueCommentEvent, cor
   const author = comment.user.login;
   const matched = await resolveCommentPluginCommand({ body: comment.body, repository, target: 'issue', author, number: issue.number });
   if (matched.status === 'none') return IGNORED;
-  // An epic's tracking issue is never work: no command on it starts anything.
+  // An epic's tracking issue is never work: no command on it starts anything. An undecidable lookup throws (retried), it is not ignored.
   if (await (deps.isTrackingIssue ?? isEpicTrackingIssue)(repository, issue.number)) return { status: 'ignored', reason: 'epic_tracking_issue' };
 
   // The trigger access rules of comment commands.

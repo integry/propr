@@ -18,7 +18,7 @@ export const CLAIM_KEY = 'epicTrackingIssueClaim';
  * an issue the plan does not know. Cleared once the number is stored, or when GitHub refused the creation.
  */
 export const CREATION_PENDING_KEY = 'epicTrackingIssueCreation';
-/** The tracking issue of a landed plan was closed (or no longer exists): the closure is no longer owed. */
+/** The tracking issue of a landed plan was closed (or GitHub answered 410 Gone for it): the closure is no longer owed. */
 export const CLOSED_KEY = 'epicTrackingIssueClosed';
 
 export function parseContext(value: unknown): Record<string, unknown> {

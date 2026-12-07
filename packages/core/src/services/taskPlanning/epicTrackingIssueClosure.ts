@@ -82,10 +82,10 @@ export async function closeEpicTrackingIssueOnLanding(
                 }),
             });
         } catch (error) {
-            const status = errorStatus(error);
-            if (status !== 404 && status !== 410) throw error;
-            // The issue was deleted or transferred: there is nothing left to close.
-            log.warn({ draftId: landing.draftId, trackingIssue, status }, 'The epic tracking issue of a landed plan no longer exists; not closing it');
+            // Only 410 Gone proves the issue was deleted. A 404 can as well mean the installation lost
+            // access to the repository for a while, so it keeps the closure owed for the sweep.
+            if (errorStatus(error) !== 410) throw error;
+            log.warn({ draftId: landing.draftId, trackingIssue, status: 410 }, 'The epic tracking issue of a landed plan was deleted; not closing it');
             await markClosed(database, landing.draftId);
             return false;
         }

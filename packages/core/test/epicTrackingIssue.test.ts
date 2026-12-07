@@ -48,7 +48,7 @@ await mock.module('../src/plugins/pluginCommands.js', { namedExports: {
 } });
 
 const {
-    ensureEpicTrackingIssue, syncEpicTrackingIssue, isEpicTrackingIssue, buildEpicTrackingIssueBody, summarizeEpicBrief,
+    ensureEpicTrackingIssue, syncEpicTrackingIssue, isEpicTrackingIssue, buildEpicTrackingIssueBody, summarizeEpicBrief, EpicTrackingIssueLookupError,
 } = await import('../src/services/taskPlanning/epicTrackingIssue.js');
 const { registerEpicTrackingIssueLandingSubscriber, reconcileEpicTrackingIssueClosures } = await import('../src/services/taskPlanning/epicTrackingIssueClosure.js');
 const { updatePlanIssueByPR } = await import('../src/config/planIssueManager.js');
@@ -221,6 +221,44 @@ test('a closure GitHub fails on stays owed: the sweep closes it although the lan
     calls = [];
     assert.deepEqual(await reconcileEpicTrackingIssueClosures({ database, request, log, now: () => Date.now() + 2 * 60 * 60 * 1000 }), { checked: 0, closed: 0 });
     assert.deepEqual(calls, []);
+});
+
+test('a closure answered 404 stays owed (access may be lost for a while); only 410 Gone settles it', async () => {
+    await ensureEpicTrackingIssue(target, { database, request, log, enabled: true });
+    calls = [];
+    registerEpicTrackingIssueLandingSubscriber();
+    let patchStatus: number | null = 404;
+    respond = (route, parameters) => route === 'PATCH /repos/{owner}/{repo}/issues/{issue_number}' && patchStatus !== null
+        ? Promise.reject(httpError(patchStatus)) : defaultResponder(route, parameters);
+
+    assert.deepEqual(await recordEpicPullRequestLanding({
+        repository: REPOSITORY, prNumber: 500, headBranch: '101-epic-checkout-abc', baseBranch: 'main',
+        merged: true, mergeSha: 'sha', mergedAt: '2026-12-07T00:00:00Z',
+    }, { database, log }), [PLAN]);
+    assert.equal(routes('PATCH /repos/{owner}/{repo}/issues/{issue_number}').length, 1);
+    assert.equal((await storedContext()).epicTrackingIssueClosed, undefined, 'a 404 keeps the closure owed');
+
+    // The sweep answered 404 again: still owed.
+    let hour = 1;
+    const sweep = () => reconcileEpicTrackingIssueClosures({ database, request, log, now: () => Date.now() + hour++ * 60 * 60 * 1000 });
+    assert.deepEqual(await sweep(), { checked: 1, closed: 0 });
+    assert.equal((await storedContext()).epicTrackingIssueClosed, undefined);
+
+    // Access restored: the sweep closes it.
+    patchStatus = null;
+    calls = [];
+    assert.deepEqual(await sweep(), { checked: 1, closed: 1 });
+    assert.deepEqual(routes('PATCH /repos/{owner}/{repo}/issues/{issue_number}').map(call => call.parameters.state), ['closed']);
+    assert.equal((await storedContext()).epicTrackingIssueClosed, true);
+
+    // A deleted issue (410 Gone) settles the obligation without closing anything.
+    await database('task_drafts').where({ draft_id: PLAN }).update({
+        context_config: JSON.stringify({ ...(await storedContext()), epicTrackingIssueClosed: undefined }),
+    });
+    patchStatus = 410;
+    assert.deepEqual(await sweep(), { checked: 1, closed: 0 });
+    assert.equal((await storedContext()).epicTrackingIssueClosed, true);
+    assert.deepEqual(await sweep(), { checked: 0, closed: 0 });
 });
 
 test('a created tracking issue whose number was not stored is found again, not created twice', async () => {
@@ -414,12 +452,54 @@ test('a created tracking issue whose number was not stored starts no task at int
     assert.equal(enqueue.mock.callCount(), 0);
     assert.equal(routes('POST /repos/{owner}/{repo}/issues').length, 1, 'nothing is created at intake');
 
-    // Other issues of the repository are still work; an unreadable issue is not, while the creation is pending.
+    // Other issues of the repository are still work; an unreadable issue is undecided (retried), not excluded.
     await database('task_drafts').where({ draft_id: PLAN }).update({ context_config: pendingContext });
     assert.equal(await isEpicTrackingIssue(REPOSITORY, 101, { database, request, log }), false);
     const failing = async () => { throw httpError(502); };
-    assert.equal(await isEpicTrackingIssue(REPOSITORY, TRACKING, { database, request: failing, log }), true);
+    for (const number of [TRACKING, 101]) {
+        await assert.rejects(isEpicTrackingIssue(REPOSITORY, number, { database, request: failing, log }), EpicTrackingIssueLookupError);
+    }
     assert.equal((await storedContext()).epicTrackingIssue, undefined, 'nothing is adopted without reading the issue');
+});
+
+test('an unreadable issue while a tracking issue creation is pending leaves an ordinary trigger for a retry, not ignored', async () => {
+    await database('task_drafts').where({ draft_id: PLAN }).update({
+        context_config: JSON.stringify({ epicTrackingIssueCreation: { since: Date.now() } }),
+    });
+    let reachable = false;
+    respond = (route, parameters) => {
+        if (route === 'GET /repos/{owner}/{repo}/issues/{issue_number}') {
+            if (!reachable) return Promise.reject(httpError(502));
+            return Promise.resolve({ data: { number: parameters.issue_number, body: 'ordinary work', created_at: new Date().toISOString() } });
+        }
+        return defaultResponder(route, parameters);
+    };
+    // Sanity: the pending creation is what the guard sees.
+    await assert.rejects(isEpicTrackingIssue(REPOSITORY, 101, { database, request, log }), EpicTrackingIssueLookupError);
+
+    // Label intake on an ordinary issue: the delivery is not settled as a tracking issue (it throws, so it is redelivered / repolled).
+    const redis = { set: async () => { throw new Error('intake must stop before its dedupe window'); }, get: async () => null, eval: async () => 0 };
+    const detected = {
+        id: 1, number: 101, title: 'x', url: 'u', repoOwner: 'acme', repoName: 'repo', labels: ['AI'],
+        createdAt: '', updatedAt: '', triggeredBy: 'someone', source: 'webhook' as const,
+    };
+    await assert.rejects(processDetectedIssue(detected, 'c', redis as never), EpicTrackingIssueLookupError);
+
+    // Comment intake on an ordinary issue: likewise retried, and nothing is enqueued.
+    const enqueue = mock.fn(async () => null);
+    const payload = {
+        action: 'created',
+        repository: { name: 'repo', owner: { login: 'acme' }, full_name: REPOSITORY },
+        issue: { number: 101 },
+        comment: { id: 1, body: '/implement please', user: { login: 'someone', type: 'User' } },
+    } as unknown as IssueCommentEvent;
+    const lookup = (repository: string, number: number) => isEpicTrackingIssue(repository, number, { database, request, log });
+    await assert.rejects(processIssueCommentCommand(payload, 'c', { redis: redis as never, enqueue, isTrackingIssue: lookup }), EpicTrackingIssueLookupError);
+    assert.equal(enqueue.mock.callCount(), 0);
+
+    // Once GitHub answers, the retry finds ordinary work.
+    reachable = true;
+    assert.equal(await isEpicTrackingIssue(REPOSITORY, 101, { database, request, log }), false);
 });
 
 test('the epic PR body links the tracking issue', () => {
