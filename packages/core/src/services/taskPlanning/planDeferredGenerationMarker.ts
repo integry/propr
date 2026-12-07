@@ -1,0 +1,170 @@
+/**
+ * The record of the deferred-generation chain (`planDeferredGeneration`): reading the plan, the marker
+ * in `context_config.deferredGeneration` and its compare-and-swap updates, the notifications a failed
+ * step owes (kept owed in the marker until recorded), and the outcome of a requested start read from
+ * the plan's durable start state.
+ */
+import type { Knex } from 'knex';
+import type logger from '../../utils/logger.js';
+import { planLabel, repositoryNotificationsEnabled } from './epicQueueBlockedNotify.js';
+import { lockPlanRow } from './planStartAdmission.js';
+import { parseStartRefusals } from './planStartRefusal.js';
+import { markerOf, MARKER_KEY, parseConfig, type DeferredMarker } from './planDeferredGenerationSetting.js';
+import type { WaitingStartOutcome } from './planWaitingStart.js';
+
+export type Log = Pick<typeof logger, 'info' | 'warn'>;
+
+export type DraftRow = {
+    draft_id: string; repository?: string | null; user_id?: string | null; name?: string | null; status?: string | null;
+    context_config?: unknown; initial_prompt?: string | null; plan_json?: unknown; generation_trace?: unknown; pending_start?: unknown;
+};
+
+const DRAFT_COLUMNS = ['draft_id', 'repository', 'user_id', 'name', 'status', 'context_config', 'initial_prompt', 'plan_json', 'generation_trace', 'pending_start'];
+
+export async function readDraft(database: Knex, draftId: string): Promise<DraftRow | undefined> {
+    return database('task_drafts').where({ draft_id: draftId }).first(DRAFT_COLUMNS) as Promise<DraftRow | undefined>;
+}
+
+/**
+ * Records the chain's step (compare-and-swap on the plan's context and status as read), with `extra`
+ * column updates; returns the stored context, or null when the plan changed meanwhile.
+ */
+export async function updateMarker(database: Knex, { draftId, from, marker, extra = {} }: {
+    draftId: string; from: { context_config: unknown; status?: string }; marker: DeferredMarker; extra?: Record<string, unknown>;
+}): Promise<string | null> {
+    const config = JSON.stringify({ ...parseConfig(from.context_config), [MARKER_KEY]: marker });
+    const query = database('task_drafts').where({ draft_id: draftId, context_config: from.context_config as string });
+    if (from.status) query.where({ status: from.status });
+    return Number(await query.update({ context_config: config, ...extra, updated_at: database.fn.now() })) === 1 ? config : null;
+}
+
+/**
+ * Replaces the chain's marker when it is still `expected` (compare-and-swap on the marker alone, under
+ * the plan row's lock), keeping the rest of the context as it is now: used where other writers (the
+ * start, a settings change) may have changed the plan's context since it was read.
+ */
+export async function replaceMarker(database: Knex, draftId: string, expected: DeferredMarker, next: DeferredMarker): Promise<boolean> {
+    return database.transaction(async trx => {
+        const row = await lockPlanRow<{ context_config?: unknown }>(trx, draftId, ['context_config']);
+        if (!row) return false;
+        const config = parseConfig(row.context_config);
+        const current = markerOf(config);
+        if (!current || !sameMarker(current, expected)) return false;
+        await trx('task_drafts').where({ draft_id: draftId }).update({ context_config: JSON.stringify({ ...config, [MARKER_KEY]: next }), updated_at: trx.fn.now() });
+        return true;
+    });
+}
+
+function sameMarker(left: DeferredMarker, right: DeferredMarker): boolean {
+    const canonical = (marker: DeferredMarker) => JSON.stringify(Object.entries(marker).filter(([, value]) => value !== undefined)
+        .sort(([a], [b]) => a.localeCompare(b)));
+    return canonical(left) === canonical(right);
+}
+
+/** The notification a failed step owes, named after the step. */
+export function failureNotification(draft: DraftRow, marker: DeferredMarker): Parameters<typeof notify>[2] {
+    const draftId = draft.draft_id;
+    const plan = planLabel(draft, 'Your plan');
+    const reason = marker.reason ?? 'unknown reason.';
+    if (marker.failedStep === 'generation') {
+        return {
+            key: `plan-generation-failed:${draftId}:${marker.runId}`, severity: 'warning', event: 'plan.generation_failed',
+            title: 'Plan generation failed after its prerequisites landed',
+            body: `${plan} was to be generated when its prerequisite plans landed, but the generation step failed: ${reason} `
+                + 'Nothing was published. Generate the plan again from the Planner once the cause is fixed.',
+        };
+    }
+    if (marker.failedStep === 'publish') {
+        return {
+            key: `plan-publish-failed:${draftId}:${marker.runId}`, severity: 'warning', event: 'plan.publish_failed',
+            title: 'Generated plan was not published',
+            body: `${plan} was generated after its prerequisite plans landed, but the publish step failed: ${reason} `
+                + 'Nothing was started. Review the plan and publish or start it from the Planner.',
+        };
+    }
+    return {
+        key: `plan-start-failed:${draftId}:${marker.runId}`, severity: 'warning', event: 'plan.start_refused',
+        title: 'Generated plan did not start', body: `${plan} was generated and published, but the start step failed: ${reason} Start it from the Planner.`,
+    };
+}
+
+/**
+ * Records the notification a stopped chain owes (deduplicated on its key) and then removes the
+ * obligation from the marker; one that cannot be recorded now stays owed and the sweep delivers it.
+ */
+export async function deliverFailureNotification(draft: DraftRow, marker: DeferredMarker, { database, log }: { database: Knex; log: Log }): Promise<boolean> {
+    if (!(await notify(database, draft, failureNotification(draft, marker), log))) return false;
+    const delivered: DeferredMarker = { ...marker };
+    delete delivered.notificationPending;
+    // Compare-and-swap on the marker: a chain that moved on meanwhile is left as it is.
+    await replaceMarker(database, draft.draft_id, marker, delivered);
+    return true;
+}
+
+/** The deduplication key of the refusal the waiting-start path records for a start stored at `requestedAt`. */
+const refusalKey = (draftId: string, requestedAt: string) => `plan-start-refused:${draftId}:${requestedAt}`;
+
+/** The reason of the refusal recorded for the start stored at `requestedAt`: owed on the plan, or journaled; null when there is none. */
+export async function findStartRefusal(database: Knex, draft: DraftRow, requestedAt: string): Promise<{ reason: string } | null> {
+    const key = refusalKey(draft.draft_id, requestedAt);
+    const row = await database('task_drafts').where({ draft_id: draft.draft_id }).first('start_refusals') as { start_refusals?: unknown } | undefined;
+    const owed = parseStartRefusals(row?.start_refusals).find(entry => entry.key === key);
+    if (owed) return { reason: owed.reason };
+    if (!draft.repository) return null;
+    const event = await database('repository_events').where({ repository: draft.repository, dedupe_key: key }).first('payload') as { payload?: unknown } | undefined;
+    if (!event) return null;
+    const reason = parseConfig(event.payload).reason;
+    return { reason: typeof reason === 'string' && reason ? reason : 'The start was refused.' };
+}
+
+/** `stopped` at the start step: the waiting-start refusal path owes (and delivers) its notification, so none is owed here. */
+export function refusedMarker(marker: DeferredMarker, refusal: { reason: string } | null): DeferredMarker {
+    const stopped: DeferredMarker = { ...marker, step: 'stopped', failedStep: 'start', reason: (refusal?.reason ?? 'The start was refused.').slice(0, 1000) };
+    delete stopped.notificationPending;
+    return stopped;
+}
+
+/**
+ * The outcome of a requested start the chain did not see finish (it ran later, in the waiting-start
+ * sweep, or this process stopped first), from the plan's durable start state: still stored is still
+ * pending; a recorded refusal is `stopped`; a dispatched issue or an execution queue is `done`; with
+ * neither, the stored start was withdrawn before it ran (`stopped`).
+ */
+export async function reconcileRequestedStart(draft: DraftRow, marker: DeferredMarker, database: Knex): Promise<WaitingStartOutcome | 'in_progress'> {
+    if (draft.pending_start) return 'in_progress';
+    const draftId = draft.draft_id;
+    const refusal = marker.requestedAt ? await findStartRefusal(database, draft, marker.requestedAt) : null;
+    if (refusal) {
+        await replaceMarker(database, draftId, marker, refusedMarker(marker, refusal));
+        return 'refused';
+    }
+    const dispatched = await database('plan_issues').where({ draft_id: draftId }).whereNot('status', 'pending').first('id');
+    const queued = await database('epic_execution_queues').where({ draft_id: draftId }).first('execution_id');
+    if (dispatched || queued) {
+        await replaceMarker(database, draftId, marker, { ...marker, step: 'done' });
+        return 'started';
+    }
+    await replaceMarker(database, draftId, marker,
+        { ...marker, step: 'stopped', failedStep: 'start', reason: 'The stored start was withdrawn before it ran; nothing was started.' });
+    return 'not_waiting';
+}
+
+/** Records one Inbox notification to the plan owner (deduplicated on `key`); true once recorded or not owed. */
+export async function notify(database: Knex, draft: DraftRow, notification: { key: string; severity: 'info' | 'warning'; event: string; title: string; body: string }, log: Log): Promise<boolean> {
+    if (!draft.repository || !draft.user_id) return true;
+    try {
+        if (!(await repositoryNotificationsEnabled(draft.repository))) return true;
+        const { NotificationService } = await import('../notificationService.js');
+        await new NotificationService({ database }).createNotificationEvent({
+            deduplicationKey: notification.key, kind: 'plan', severity: notification.severity,
+            target: { type: 'plan', repository: draft.repository, draftId: draft.draft_id },
+            title: notification.title, body: notification.body, actions: ['dismiss'],
+            metadata: { event: notification.event },
+            occurredAt: new Date().toISOString(),
+        }, [{ userId: draft.user_id, pushEnabled: true }]);
+        return true;
+    } catch (error) {
+        log.warn({ draftId: draft.draft_id, error: (error as Error)?.message ?? String(error) }, 'Failed to notify the owner of a deferred plan');
+        return false;
+    }
+}

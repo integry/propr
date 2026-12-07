@@ -56,7 +56,11 @@ export class PlanDeferredGenerationError extends Error {
     }
 }
 
-/** The steps the marker records: the last one this chain completed (`stopped`: a step failed). */
+/**
+ * The steps the marker records: the last one this chain completed (`stopped`: a step failed).
+ * `start_requested`: the start is stored and has not run yet; `done`: the chain completed (a `generate`
+ * plan was notified, a `generate_and_start` plan's start ran).
+ */
 export type DeferredStep = 'generating' | 'generated' | 'publishing' | 'published' | 'start_requested' | 'done' | 'stopped';
 
 export interface DeferredMarker {
@@ -66,6 +70,14 @@ export interface DeferredMarker {
     /** For `stopped`: which step failed and why. */
     failedStep?: 'generation' | 'publish' | 'start';
     reason?: string;
+    /**
+     * For `stopped`: the failure notification is owed. Stored with the failure and removed once the
+     * notification is recorded, so the recovery sweep delivers one that could not be recorded then
+     * (it is deduplicated) without retrying the failed step.
+     */
+    notificationPending?: boolean;
+    /** For `start_requested` and after: when the start was stored (it names the start's refusal, if any). */
+    requestedAt?: string;
 }
 
 /** The context_config key of the setting, of the marker and of the requester. */
@@ -177,10 +189,19 @@ function withinIntegerRange(value: number | undefined, maximum: number): boolean
     return value === undefined || (Number.isInteger(value) && value >= 1 && value <= maximum);
 }
 
-/** The execution-settings keys of `context_config` the stored settings are written to. */
+/**
+ * Every execution-settings key of `context_config` the stored settings are written to: a supplied
+ * value replaces them all, so an option it omits is cleared rather than kept from the previous value.
+ */
+export const EXECUTION_SETTINGS_KEYS = [
+    'executionModels', 'useEpic', 'autoMerge', 'epicExecution', 'maxParallel', 'epicAdvanceOn', 'epicOnComplete',
+    'runUltrafix', 'ultrafixGoal', 'ultrafixMaxCycles', 'ultrafixValidation', 'maxPlanCostUsd',
+] as const;
+
+/** The execution-settings keys of `context_config` for the stored settings, with every key they omit cleared. */
 function executionSettingsConfig(settings: DeferredExecutionSettings): Config {
     const { models, ...rest } = settings;
-    const cleared: Config = { epicExecution: undefined, maxParallel: undefined, epicAdvanceOn: undefined };
+    const cleared: Config = Object.fromEntries(EXECUTION_SETTINGS_KEYS.map(key => [key, undefined]));
     return { ...cleared, ...rest, executionModels: models };
 }
 

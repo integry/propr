@@ -1,5 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import type { InstanceCatalogAgent } from '@propr/shared';
 import { updatePlanDeferredGeneration } from '../../api/planPrerequisitesApi';
+import { getModelDisplayName } from '../../utils/modelDisplay';
 import type { OnPrerequisitesLanded, PlanDeferredExecutionSettings, PlanDeferredGenerationProgress } from '../../api/plannerTypes';
 
 interface PlanDeferredGenerationChoiceProps {
@@ -12,6 +14,8 @@ interface PlanDeferredGenerationChoiceProps {
   isReadOnly?: boolean;
   /** `agent:model` a new set of execution settings starts with when none are stored. */
   defaultModel?: string | null;
+  /** The instance's agents and their models, offered by their display names. */
+  agents?: InstanceCatalogAgent[];
   onSaved?: (value: OnPrerequisitesLanded) => void;
 }
 
@@ -23,13 +27,30 @@ const CHOICES: Array<{ value: OnPrerequisitesLanded; label: string; hint: string
 
 const PROGRESS_LABELS: Record<PlanDeferredGenerationProgress['step'], string> = {
   generating: 'Generating now.', generated: 'Generated.', publishing: 'Publishing now.', published: 'Published.',
-  start_requested: 'Generated, published and started.', done: 'Generated and ready for review.', stopped: 'Stopped.',
+  start_requested: 'Generated and published. Start requested; it has not run yet.', done: 'Generated and ready for review.', stopped: 'Stopped.',
 };
 
-const modelLabel = (settings: PlanDeferredExecutionSettings | null, fallback?: string | null) =>
+/** What the chain's last step means; `done` is a start that ran for `generate_and_start`. */
+const progressLabel = (step: PlanDeferredGenerationProgress['step'], setting: OnPrerequisitesLanded) =>
+  step === 'done' && setting === 'generate_and_start' ? 'Generated, published and started.' : PROGRESS_LABELS[step];
+
+/** The selection value (an internal `agent:model` key, never shown) of the stored model, else of the default. */
+const modelValue = (settings: PlanDeferredExecutionSettings | null, fallback?: string | null) =>
   settings?.models[0] ? `${settings.models[0].agent_alias}:${settings.models[0].model_name}` : fallback ?? '';
 
-/** Parses `agent:model` into a model selection; null when either part is missing. */
+/** The models offered: every enabled agent's models by display name, plus the current value when the catalog lacks it. */
+function modelOptions(agents: InstanceCatalogAgent[], current: string): Array<{ value: string; label: string }> {
+  const enabled = agents.filter(agent => agent.enabled);
+  const options = enabled.flatMap(agent => (agent.supportedModels ?? []).map(model => ({
+    value: `${agent.alias}:${model}`,
+    label: enabled.length > 1 ? `${getModelDisplayName(model)} (${agent.alias})` : getModelDisplayName(model),
+  })));
+  const selection = parseModel(current);
+  if (selection && !options.some(option => option.value === current)) options.unshift({ value: current, label: getModelDisplayName(selection.model_name) });
+  return options;
+}
+
+/** Parses an `agent:model` selection value; null when either part is missing. */
 function parseModel(value: string): { agent_alias: string; model_name: string } | null {
   const separator = value.indexOf(':');
   const agent = value.slice(0, separator).trim();
@@ -43,11 +64,12 @@ function parseModel(value: string): { agent_alias: string; model_name: string } 
  * the start uses (the start chains every issue, so one of them is on).
  */
 export const PlanDeferredGenerationChoice: React.FC<PlanDeferredGenerationChoiceProps> = ({
-  draftId, value, executionSettings, progress, canChoose, isReadOnly = false, defaultModel, onSaved,
+  draftId, value, executionSettings, progress, canChoose, isReadOnly = false, defaultModel, agents = [], onSaved,
 }) => {
   const [current, setCurrent] = useState(value);
   const [selected, setSelected] = useState(value);
-  const [model, setModel] = useState(modelLabel(executionSettings, defaultModel));
+  const [model, setModel] = useState(modelValue(executionSettings, defaultModel));
+  const options = useMemo(() => modelOptions(agents, model), [agents, model]);
   const [useEpic, setUseEpic] = useState(executionSettings ? executionSettings.useEpic === true : true);
   const [autoMerge, setAutoMerge] = useState(executionSettings?.autoMerge === true);
   const [busy, setBusy] = useState(false);
@@ -61,7 +83,7 @@ export const PlanDeferredGenerationChoice: React.FC<PlanDeferredGenerationChoice
     let settings: PlanDeferredExecutionSettings | undefined;
     if (next === 'generate_and_start') {
       const selection = parseModel(model);
-      if (!selection) { setError('Enter the model as agent:model.'); return; }
+      if (!selection) { setError('Choose the model the start uses.'); return; }
       if (!useEpic && !autoMerge) { setError('Turn on the epic or auto-merge: the start chains every issue.'); return; }
       settings = { ...(executionSettings ?? {}), models: [selection], useEpic, autoMerge };
     }
@@ -103,8 +125,11 @@ export const PlanDeferredGenerationChoice: React.FC<PlanDeferredGenerationChoice
       {selected === 'generate_and_start' && (
         <form className="flex flex-wrap items-center gap-2" onSubmit={event => { event.preventDefault(); void save('generate_and_start'); }}>
           <label htmlFor={`plan-deferred-model-${draftId}`} className="text-slate-600">Start with model</label>
-          <input id={`plan-deferred-model-${draftId}`} value={model} onChange={event => setModel(event.target.value)} placeholder="agent:model"
-            className="w-44 rounded border border-slate-300 px-2 py-1 text-xs" />
+          <select id={`plan-deferred-model-${draftId}`} value={model} onChange={event => setModel(event.target.value)}
+            className="max-w-xs rounded border border-slate-300 px-2 py-1 text-xs">
+            {!model && <option value="">{options.length ? 'Choose a model…' : 'No models available'}</option>}
+            {options.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+          </select>
           <label className="flex items-center gap-1"><input type="checkbox" checked={useEpic} onChange={event => setUseEpic(event.target.checked)} className="h-3 w-3" />Epic</label>
           <label className="flex items-center gap-1"><input type="checkbox" checked={autoMerge} onChange={event => setAutoMerge(event.target.checked)} className="h-3 w-3" />Auto-merge</label>
           <button type="submit" className="rounded border border-slate-300 px-2 py-1 font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50">
@@ -114,7 +139,7 @@ export const PlanDeferredGenerationChoice: React.FC<PlanDeferredGenerationChoice
       )}
       {progress && current !== 'none' && (
         <p className="text-slate-600" data-testid="plan-deferred-generation-progress">
-          {PROGRESS_LABELS[progress.step]}{progress.step === 'stopped' && progress.failedStep ? ` The ${progress.failedStep} step failed: ${progress.reason ?? ''}` : ''}
+          {progressLabel(progress.step, current)}{progress.step === 'stopped' && progress.failedStep ? ` The ${progress.failedStep} step failed: ${progress.reason ?? ''}` : ''}
         </p>
       )}
       {error && <p role="alert" className="text-red-700">{error}</p>}

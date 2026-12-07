@@ -1280,7 +1280,7 @@ export interface PlanDeferredExecutionSettings {
 /** How far the deferred generation of the plan got. */
 export interface PlanDeferredGenerationProgress {
   runId: string;
-  /** The last step the chain completed; `stopped` when a step failed. */
+  /** The last step the chain completed: `start_requested` while the start is stored and has not run, `done` once a `generate` plan was notified or a `generate_and_start` start ran, `stopped` when a step failed (a refused start included). */
   step: "generating" | "generated" | "publishing" | "published" | "start_requested" | "done" | "stopped";
   failedStep?: "generation" | "publish" | "start";
   reason?: string;

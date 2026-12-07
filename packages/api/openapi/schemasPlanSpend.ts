@@ -90,7 +90,7 @@ export const PlanDeferredExecutionSettings = component('PlanDeferredExecutionSet
 
 export const PlanDeferredGenerationProgress = component('PlanDeferredGenerationProgress', z.object({
   runId: z.string(),
-  step: z.enum(['generating', 'generated', 'publishing', 'published', 'start_requested', 'done', 'stopped']).describe('The last step the chain completed; `stopped` when a step failed.'),
+  step: z.enum(['generating', 'generated', 'publishing', 'published', 'start_requested', 'done', 'stopped']).describe('The last step the chain completed: `start_requested` while the start is stored and has not run, `done` once a `generate` plan was notified or a `generate_and_start` start ran, `stopped` when a step failed (a refused start included).'),
   failedStep: z.enum(['generation', 'publish', 'start']).optional(),
   reason: z.string().optional(),
 }), 'How far the deferred generation of the plan got.');

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import type { InstanceCatalogAgent } from '@propr/shared';
 import { cancelPlanWaitingStart, listPrerequisiteCandidates, updatePlanPrerequisites } from '../../api/planPrerequisitesApi';
 import type { DraftListItem, PlannerDraft, OnPrerequisitesLanded, PlanDeferredExecutionSettings, PlanDeferredGenerationProgress, PlanPrerequisite, PlanWaitingStart } from '../../api/plannerTypes';
 import { PlanDeferredGenerationChoice } from './PlanDeferredGenerationChoice';
@@ -20,6 +21,8 @@ interface PlanPrerequisitesPanelProps {
     /** The plan has a brief and no items yet. */
     canChoose: boolean;
     defaultModel?: string | null;
+    /** The models the start can use, offered by their display names. */
+    agents?: InstanceCatalogAgent[];
   };
 }
 
@@ -135,7 +138,7 @@ export const PlanPrerequisitesPanel: React.FC<PlanPrerequisitesPanelProps> = ({
       {deferredGeneration && (current.length > 0 || deferredGeneration.value !== 'none') && (
         <PlanDeferredGenerationChoice draftId={draftId} value={deferredGeneration.value} executionSettings={deferredGeneration.executionSettings}
           progress={deferredGeneration.progress} canChoose={deferredGeneration.canChoose && current.length > 0} isReadOnly={isReadOnly}
-          defaultModel={deferredGeneration.defaultModel} onSaved={() => onChanged?.()} />
+          defaultModel={deferredGeneration.defaultModel} agents={deferredGeneration.agents} onSaved={() => onChanged?.()} />
       )}
       {editable && !adding && (
         <button type="button" onClick={() => setAdding(true)}
@@ -167,8 +170,8 @@ export const PlanPrerequisitesPanel: React.FC<PlanPrerequisitesPanelProps> = ({
  * A saved draft's prerequisites, under its brief in the setup screen, with the choice of what happens when the
  * last one lands: wait only, generate the plan then, or generate, publish and start it. Nothing for a new plan.
  */
-export const DraftPrerequisitesPanel: React.FC<{ draft?: PlannerDraft; hidden?: boolean; isReadOnly: boolean; busy?: boolean; defaultModel?: string | null }> = ({
-  draft, hidden = false, isReadOnly, busy = false, defaultModel,
+export const DraftPrerequisitesPanel: React.FC<{ draft?: PlannerDraft; hidden?: boolean; isReadOnly: boolean; busy?: boolean; defaultModel?: string | null; agents?: InstanceCatalogAgent[] }> = ({
+  draft, hidden = false, isReadOnly, busy = false, defaultModel, agents,
 }) => {
   const prerequisites = useMemo(() => draft?.dependsOnPlans ?? [], [draft?.dependsOnPlans]);
   if (!draft || hidden) return null;
@@ -178,7 +181,7 @@ export const DraftPrerequisitesPanel: React.FC<{ draft?: PlannerDraft; hidden?: 
       <PlanPrerequisitesPanel draftId={draft.draft_id} prerequisites={prerequisites} waitingStart={draft.waitingStart ?? null}
         canEdit={draft.status === 'draft'} isReadOnly={isReadOnly || busy}
         deferredGeneration={{ value: draft.onPrerequisitesLanded ?? 'none', executionSettings: draft.executionSettings ?? null,
-          progress: draft.deferredGeneration ?? null, canChoose, defaultModel: defaultModel?.includes(':') ? defaultModel : null }} />
+          progress: draft.deferredGeneration ?? null, canChoose, defaultModel: defaultModel?.includes(':') ? defaultModel : null, agents }} />
     </div>
   );
 };

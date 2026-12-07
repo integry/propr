@@ -156,6 +156,7 @@ test('generate_and_start: the plan is generated, published through executeDraft 
     assert.deepEqual(started[0].request.args, { repository: 'acme/app', planId: B, issues: [101, 102],
         models: [{ agent_alias: 'claude', model_name: 'opus' }], useEpic: true, epicExecution: 'graph', autoMerge: false, maxPlanCostUsd: 20 });
     assert.equal(row.pending_start, null, 'the start was run and released');
+    assert.equal(deferred.readPlanDeferredGeneration(row.context_config).progress?.step, 'done', 'the start ran');
     assert.equal((await notifications()).length, 0, 'no notification for a chain that completed');
     // The execution settings are stored in the execution-settings keys of context_config.
     const config = JSON.parse(row.context_config);
@@ -227,6 +228,11 @@ test('a preflight error after generation: the issues are published, nothing star
     const refused = await events('start_refused');
     assert.equal(refused.length, 1);
     assert.equal(JSON.parse(refused[0].payload).code, 'PREFLIGHT_FAILED');
+    // The plan does not read as started: the start step stopped, with the refusal's reason.
+    const progress = deferred.readPlanDeferredGeneration(row.context_config).progress;
+    assert.equal(progress?.step, 'stopped');
+    assert.equal(progress?.failedStep, 'start');
+    assert.match(progress?.reason ?? '', /preflight found 1 error/);
 });
 
 test('the setting is refused without stored execution settings, without prerequisites, or on a plan that already has items', async () => {
@@ -285,4 +291,203 @@ test('the sweep generates a deferred plan whose landing hook never ran, once', a
     assert.equal(generations.length, 1);
     assert.equal((await plan()).status, 'review');
     assert.equal((await notifications()).length, 1);
+});
+
+/** The chain's marker, as the plan surfaces report it. */
+/** Notification events are immutable: count only those recorded from now on. */
+const countNotificationsFromNow = async () => {
+    await new Promise(resolve => setTimeout(resolve, 5));
+    testStartedAt = new Date().toISOString();
+    await new Promise(resolve => setTimeout(resolve, 5));
+};
+const progress = async () => deferred.readPlanDeferredGeneration((await plan()).context_config).progress;
+
+test('a stop after generatePlan committed and before the generated step was recorded is recovered without generating twice', async () => {
+    for (const setting of ['generate', 'generate_and_start'] as const) {
+        await countNotificationsFromNow();
+        await database('repository_events').delete();
+        await database('plan_issues').where({ draft_id: B }).delete();
+        await database('task_drafts').where({ draft_id: B }).update({ status: 'draft', plan_json: null, generation_trace: null, pending_start: null,
+            context_config: '{"baseBranch":"main"}' });
+        started = [];
+        createdIssues = [];
+        generations = [];
+        await save({ onPrerequisitesLanded: setting, ...(setting === 'generate_and_start' ? { executionSettings: SETTINGS } : {}), requestedBy: MCP_REQUESTER });
+        deferred.uninstallDeferredPlanGeneration();
+        await recordPlanLanding({ draftId: A, baseBranch: null, epicPrNumber: null, mergeSha: null }, { database, log });
+        // The state generatePlan's completion commit leaves (Review, this run's trace and items) with the marker still at `generating`.
+        const config = JSON.parse((await plan()).context_config);
+        await database('task_drafts').where({ draft_id: B }).update({
+            status: 'review', plan_json: JSON.stringify(ITEMS), generation_trace: JSON.stringify({ runId: 'run-stopped', steps: [] }),
+            context_config: JSON.stringify({ ...config, deferredGeneration: { runId: 'run-stopped', step: 'generating', startedAt: new Date().toISOString() } }),
+        });
+        const outcomes = await deferred.advanceReadyDeferredPlans({ database, log });
+        assert.equal(outcomes[B], setting === 'generate' ? 'generated' : 'started', setting);
+        assert.equal(generations.length, 0, 'not generated again');
+        assert.equal((await events('generated')).length, 1);
+        if (setting === 'generate') {
+            assert.equal((await notifications()).length, 1, 'the ready-for-review notification is sent');
+            assert.equal((await progress())?.step, 'done');
+        } else {
+            assert.equal(createdIssues.length, 2);
+            assert.equal(started.length, 1);
+        }
+        await deferred.advanceReadyDeferredPlans({ database, log });
+        assert.equal(generations.length, 0);
+        assert.equal(started.length, setting === 'generate' ? 0 : 1);
+        deferred.installDeferredPlanGeneration();
+    }
+});
+
+test('a stop after executeDraft committed and before the published step was recorded is recovered without publishing twice', async () => {
+    await save({ onPrerequisitesLanded: 'generate_and_start', executionSettings: SETTINGS, requestedBy: MCP_REQUESTER });
+    deferred.uninstallDeferredPlanGeneration();
+    await recordPlanLanding({ draftId: A, baseBranch: null, epicPrNumber: null, mergeSha: null }, { database, log });
+    // The publication claim as the chain takes it, then the real executeDraft commits (`executed`): the process stops before the marker update.
+    const config = JSON.parse((await plan()).context_config);
+    await database('task_drafts').where({ draft_id: B }).update({
+        status: 'executing', plan_json: JSON.stringify(ITEMS),
+        context_config: JSON.stringify({ ...config, deferredGeneration: { runId: 'run-stopped', step: 'publishing' } }),
+    });
+    const { executeDraft } = await import('../src/services/taskExecutionService.js');
+    await executeDraft(B, OWNER, 'run-stopped');
+    assert.equal((await plan()).status, 'executed');
+    assert.equal((await progress())?.step, 'publishing');
+    const outcomes = await deferred.advanceReadyDeferredPlans({ database, log });
+    assert.equal(outcomes[B], 'started');
+    assert.equal(createdIssues.length, 2, 'not published again');
+    assert.equal(started.length, 1, 'the automatic start still runs');
+    assert.deepEqual(started[0].request.args.issues, [101, 102]);
+    assert.equal((await progress())?.step, 'done');
+});
+
+test('a prerequisite added between the readiness check and the generation claim holds the generation', async () => {
+    const C = 'cccccccc-3333-4333-8333-333333333333';
+    await database('task_drafts').insert({ draft_id: C, user_id: OWNER, repository: 'acme/lib', name: 'Plan C', status: 'review', context_config: '{}' });
+    await save({ onPrerequisitesLanded: 'generate', requestedBy: MCP_REQUESTER });
+    deferred.uninstallDeferredPlanGeneration();
+    await recordPlanLanding({ draftId: A, baseBranch: null, epicPrNumber: null, mergeSha: null }, { database, log });
+    // The prerequisite change commits after the chain read every prerequisite as landed, before its claim transaction.
+    let changed = false;
+    const interleaved = new Proxy(database, {
+        apply: (target, thisArg, args) => Reflect.apply(target, thisArg, args),
+        get(target, property, receiver) {
+            if (property !== 'transaction') return Reflect.get(target, property, receiver);
+            return async (work: (trx: unknown) => unknown) => {
+                if (!changed) {
+                    changed = true;
+                    await prerequisites.setPlanPrerequisites(B, [C], { canRead: () => true });
+                }
+                return target.transaction(work as never);
+            };
+        },
+    });
+    assert.equal(await deferred.advanceDeferredPlan(B, { database: interleaved, log }), 'not_ready');
+    assert.equal(changed, true);
+    assert.equal(generations.length, 0, 'not generated before the new prerequisite lands');
+    const row = await plan();
+    assert.equal(row.status, 'draft');
+    assert.equal(deferred.readPlanDeferredGeneration(row.context_config).progress, null);
+    // Once it lands, the plan is generated.
+    await recordPlanLanding({ draftId: C, baseBranch: null, epicPrNumber: null, mergeSha: null }, { database, log });
+    assert.equal(await deferred.advanceDeferredPlan(B, { database, log }), 'generated');
+    assert.equal(generations.length, 1);
+});
+
+test('replacing the execution settings clears every option the replacement omits', async () => {
+    await save({ onPrerequisitesLanded: 'generate_and_start', requestedBy: MCP_REQUESTER, executionSettings: {
+        ...SETTINGS, autoMerge: true, maxParallel: 3, epicAdvanceOn: 'terminal', epicOnComplete: 'merge',
+        runUltrafix: true, ultrafixGoal: 8, ultrafixMaxCycles: 4, ultrafixValidation: 'static' } });
+    const replaced = await save({ onPrerequisitesLanded: 'generate_and_start', requestedBy: MCP_REQUESTER,
+        executionSettings: { models: [{ agent_alias: 'claude', model_name: 'sonnet' }], useEpic: true } });
+    assert.deepEqual(replaced.executionSettings, { models: [{ agent_alias: 'claude', model_name: 'sonnet' }], useEpic: true });
+    const config = JSON.parse((await plan()).context_config);
+    for (const key of ['autoMerge', 'epicExecution', 'maxParallel', 'epicAdvanceOn', 'epicOnComplete', 'runUltrafix', 'ultrafixGoal', 'ultrafixMaxCycles', 'ultrafixValidation', 'maxPlanCostUsd']) {
+        assert.equal(key in config, false, `${key} is cleared`);
+    }
+    assert.equal(config.baseBranch, 'main', 'unrelated configuration is kept');
+    // The start uses the replacement only.
+    await land();
+    assert.deepEqual(started[0].request.args, { repository: 'acme/app', planId: B, issues: [101, 102], models: [{ agent_alias: 'claude', model_name: 'sonnet' }], useEpic: true });
+});
+
+test('a failure notification that cannot be recorded stays owed and the sweep delivers it once, without retrying the step', async () => {
+    const outage = async (on: boolean) => database.raw(on
+        ? `CREATE TRIGGER notifications_down BEFORE INSERT ON notification_events BEGIN SELECT RAISE(ABORT, 'notifications down'); END`
+        : 'DROP TRIGGER IF EXISTS notifications_down');
+    try {
+        // Generation failure.
+        await save({ onPrerequisitesLanded: 'generate_and_start', executionSettings: SETTINGS, requestedBy: MCP_REQUESTER });
+        generationError = new Error('The LLM request timed out');
+        await outage(true);
+        await land();
+        assert.equal((await notifications()).length, 0);
+        assert.equal((await progress())?.step, 'stopped');
+        assert.equal(JSON.parse((await plan()).context_config).deferredGeneration.notificationPending, true);
+        await deferred.advanceReadyDeferredPlans({ database, log });
+        assert.equal((await notifications()).length, 0, 'still down');
+        await outage(false);
+        generationError = null;
+        await deferred.advanceReadyDeferredPlans({ database, log });
+        const sent = await notifications();
+        assert.equal(sent.length, 1);
+        assert.match(sent[0].body, /generation step failed: Plan generation timed out\./);
+        assert.equal(JSON.parse((await plan()).context_config).deferredGeneration.notificationPending, undefined);
+        await deferred.advanceReadyDeferredPlans({ database, log });
+        assert.equal((await notifications()).length, 1);
+        assert.equal(generations.length, 1, 'the generation is not retried');
+
+        // Publication failure.
+        await countNotificationsFromNow();
+        await database('task_drafts').where({ draft_id: B }).update({ status: 'draft', plan_json: null, generation_trace: null, context_config: '{"baseBranch":"main"}' });
+        await save({ onPrerequisitesLanded: 'generate_and_start', executionSettings: SETTINGS, requestedBy: MCP_REQUESTER });
+        failIssueCreation = true;
+        await outage(true);
+        await deferred.advanceDeferredPlan(B, { database, log });
+        assert.equal((await notifications()).length, 0);
+        assert.equal((await progress())?.failedStep, 'publish');
+        await outage(false);
+        failIssueCreation = false;
+        await deferred.advanceReadyDeferredPlans({ database, log });
+        const published = await notifications();
+        assert.equal(published.length, 1);
+        assert.match(published[0].body, /publish step failed/);
+        assert.equal(createdIssues.length, 0, 'the publication is not retried');
+        assert.equal(started.length, 0);
+    } finally {
+        await outage(false);
+    }
+});
+
+test('a start that has not run yet reads as requested, and its later outcome (refused or started) is recorded by the sweep', async () => {
+    await save({ onPrerequisitesLanded: 'generate_and_start', executionSettings: SETTINGS, requestedBy: MCP_REQUESTER });
+    // No runner in this process: the start stays stored.
+    waiting.setPlanStartRunner(null);
+    await land();
+    assert.equal((await progress())?.step, 'start_requested');
+    assert.notEqual((await plan()).pending_start, null);
+    // The waiting-start sweep refuses it later.
+    refuseWith = Object.assign(new Error('The plan start preflight found 1 error (MISSING_ACCEPTANCE_CRITERIA); nothing was started.'), { code: 'PREFLIGHT_FAILED' });
+    waiting.setPlanStartRunner(runner);
+    assert.deepEqual(await waiting.startReadyWaitingPlans({ database, log }), { started: 0, refused: 1 });
+    assert.equal((await progress())?.step, 'start_requested', 'not seen by the chain yet');
+    await deferred.advanceReadyDeferredPlans({ database, log });
+    const refused = await progress();
+    assert.equal(refused?.step, 'stopped');
+    assert.equal(refused?.failedStep, 'start');
+    assert.match(refused?.reason ?? '', /preflight found 1 error/);
+    assert.equal((await notifications()).length, 1, 'the refusal path notified once; nothing more is owed');
+
+    // Started later: the start dispatched an issue.
+    await database('task_drafts').where({ draft_id: B }).update({
+        context_config: JSON.stringify({ ...JSON.parse((await plan()).context_config), deferredGeneration: { runId: 'r', step: 'start_requested', requestedAt: 'x' } }),
+    });
+    await deferred.advanceReadyDeferredPlans({ database, log });
+    assert.equal((await progress())?.step, 'stopped', 'no start evidence: withdrawn');
+    await database('plan_issues').where({ draft_id: B, issue_number: 101 }).update({ status: 'in_progress' });
+    await database('task_drafts').where({ draft_id: B }).update({
+        context_config: JSON.stringify({ ...JSON.parse((await plan()).context_config), deferredGeneration: { runId: 'r', step: 'start_requested', requestedAt: 'x' } }),
+    });
+    await deferred.advanceReadyDeferredPlans({ database, log });
+    assert.equal((await progress())?.step, 'done');
 });

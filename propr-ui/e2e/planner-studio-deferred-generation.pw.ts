@@ -45,7 +45,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
     await expect(choice).toBeVisible();
     await expect(page.getByTestId('plan-prerequisite')).toContainText('Billing SDK');
     await choice.getByText('Generate and start').click();
-    await page.getByLabel('Start with model').fill('claude:claude-opus-5-5');
+    await page.getByLabel('Start with model').selectOption({ label: 'Claude Opus 5.5' });
     await page.getByTestId('plan-deferred-generation').scrollIntoViewIfNeeded();
     await capture(page, `plan-deferred-generation-${viewport.width}`);
     await page.getByRole('button', { name: 'Save' }).click();

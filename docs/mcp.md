@@ -526,7 +526,8 @@ stored before: `models` (1 to 4) and the other `implement_plan` options
 (`useEpic`, `autoMerge`, `epicExecution`, `maxParallel`, `epicAdvanceOn`,
 `epicOnComplete`, `runUltrafix`, `ultrafixGoal`, `ultrafixMaxCycles`,
 `ultrafixValidation`, `maxPlanCostUsd`), without `issues`. They are stored in
-the plan's execution settings. Refused: either value without `dependsOnPlans`,
+the plan's execution settings; a later `executionSettings` replaces them all,
+so an option it omits is cleared. Refused: either value without `dependsOnPlans`,
 or a `dependsOnPlans: []` that would leave such a plan without prerequisites
 (`PLAN_DEFERRED_GENERATION_NO_PREREQUISITES`); either value on a plan without a
 prompt or that already has items (`PLAN_DEFERRED_GENERATION_NOT_DRAFT`);
@@ -534,8 +535,10 @@ prompt or that already has items (`PLAN_DEFERRED_GENERATION_NOT_DRAFT`);
 (`PLAN_EXECUTION_SETTINGS_REQUIRED`). `get_plan` returns `onPrerequisitesLanded`,
 `executionSettings` (null without models) and `deferredGeneration`: null before
 the chain ran, else its `runId` and `step` (`generating`, `generated`,
-`publishing`, `published`, `start_requested`, `done`, or `stopped` with
-`failedStep` and `reason`).
+`publishing`, `published`, `start_requested` (the start is stored and has not
+run yet), `done` (a `generate` plan was notified, or a `generate_and_start`
+plan's start ran), or `stopped` with `failedStep` and `reason`; a refused start
+is `stopped` with `failedStep: "start"`).
 
 The start runs `implement_plan` again as you, under the grant that saved the
 setting, exactly as a waiting start does: scopes, the preflight, the spend
@@ -544,10 +547,14 @@ ceiling and the pause rules apply then. Each step writes a `plan` event:
 (`reason`). A failed step stops the chain and sends one Inbox notification
 naming it: a failed generation leaves the plan `failed` and publishes nothing;
 a failed publication starts nothing; a refused start (`plan` / `start_refused`)
-leaves the issues published and nothing started. Nothing is retried. The
-recovery sweep resumes a chain a stop interrupted from its last completed step:
-it generates a plan whose generation never started, and publishes and starts a
-generated plan that was not published, without generating it twice.
+leaves the issues published and nothing started. Nothing is retried. A
+failure notification that could not be recorded stays owed and the recovery
+sweep delivers it, without retrying the step. The recovery sweep resumes a
+chain a stop interrupted from its last completed step: it generates a plan
+whose generation never started, and publishes and starts a generated plan that
+was not published, without generating it twice. A generation or publication
+that completed just before the stop is recorded from the plan's state and not
+run again; a start that ran or was refused later is recorded once known.
 
 With `implement_plan` and `useEpic: true`, `epicExecution` defaults to
 `"sequential"`. Exactly the selected issue numbers run in publication order

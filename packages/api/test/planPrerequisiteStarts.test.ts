@@ -654,7 +654,7 @@ test('generate_and_start through MCP: when the prerequisite lands the plan is ge
     [[30, 'test', 'model', true, 4], [40, 'test', 'model', true, 4]]);
   const plan = (await call('get_plan', { repository, planId: planD })).data as Record<string, unknown>;
   assert.equal(plan.onPrerequisitesLanded, 'generate_and_start');
-  assert.equal((plan.deferredGeneration as { step: string }).step, 'start_requested');
+  assert.equal((plan.deferredGeneration as { step: string }).step, 'done', 'the start ran');
   assert.equal(plan.waitingStart, null);
   const events = await database('repository_events').where({ domain: 'plan', plan_id: planD }).orderBy('seq').select('type');
   assert.deepEqual(events.map(event => event.type), ['generation_started', 'generated']);

@@ -15577,7 +15577,7 @@ components:
             - start_requested
             - done
             - stopped
-          description: The last step the chain completed; `stopped` when a step failed.
+          description: "The last step the chain completed: `start_requested` while the start is stored and has not run, `done` once a `generate` plan was notified or a `generate_and_start` start ran, `stopped` when a step failed (a refused start included)."
         failedStep:
           type: string
           enum:
