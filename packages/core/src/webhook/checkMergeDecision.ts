@@ -54,7 +54,8 @@ const NOT_REQUESTED_REASONS: ReadonlySet<AutoMergeEligibilityReason> = new Set([
 /**
  * Reasons decided before the evaluation read the PR's labels, so the refusal is
  * an auto-merge decision only when the PR or its linked issue requests auto-merge.
- * Every other eligibility refusal comes after a label was found.
+ * Every other eligibility refusal comes after a label was found, except
+ * `linked_issue_unavailable`, which journals the unreadable lookup itself.
  */
 const DECIDED_BEFORE_LABELS: ReadonlySet<AutoMergeEligibilityReason> = new Set([
     'ultrafix_active', 'ultrafix_failed', 'ultrafix_state_unavailable', 'ultrafix_not_succeeded',
@@ -76,14 +77,15 @@ async function autoMergeRequested(ctx: CheckMergeContext, pr: AutoMergeRequestFa
 /**
  * Journal an eligibility refusal, transient ones included (Ultrafix still active, a state,
  * plan or review that could not be read), and return its outcome. A PR that never requested
- * auto-merge is no decision; neither is one whose request is unknown (`linked_issue_unavailable`).
+ * auto-merge is no decision. A linked issue whose labels cannot be read (`linked_issue_unavailable`)
+ * is journaled with that reason: the evaluation declined to merge without knowing whether
+ * auto-merge was requested, and the event records why.
  */
 export async function refuseForEligibility(
     ctx: CheckMergeContext, pr: AutoMergeRequestFacts & { headSha: string },
     { eligibility, reason }: { eligibility: Exclude<AutoMergeEligibility, 'eligible'>; reason: AutoMergeEligibilityReason },
 ): Promise<AutoMergeEvaluationOutcome> {
-    const requestKnown = !NOT_REQUESTED_REASONS.has(reason) && reason !== 'linked_issue_unavailable';
-    if (requestKnown && (!DECIDED_BEFORE_LABELS.has(reason) || await autoMergeRequested(ctx, pr))) {
+    if (!NOT_REQUESTED_REASONS.has(reason) && (!DECIDED_BEFORE_LABELS.has(reason) || await autoMergeRequested(ctx, pr))) {
         await recordCheckMergeDecision({ ...ctx, headSha: pr.headSha }, { arm: false, reason }, 'refused');
     }
     return eligibilityRefusalOutcome(eligibility);

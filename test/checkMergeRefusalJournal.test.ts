@@ -5,9 +5,10 @@ import { beforeEach, mock, test } from 'node:test';
  * Issue #4105 (AC8): every refusal of ProPR's direct merge of a PR that requests
  * auto-merge writes an `auto_merge_decision` event with its reason, transient
  * refusals included: an active Ultrafix loop, a review of the head that cannot
- * be read, a draft PR and active or queued ProPR work. A PR that never
- * requested auto-merge records nothing. Runs the real handler and eligibility
- * evaluation with the PR, CI and queue facts stubbed.
+ * be read, a linked issue whose labels cannot be read, a draft PR and active
+ * or queued ProPR work. A PR that never requested auto-merge records nothing.
+ * Runs the real handler and eligibility evaluation with the PR, CI and queue
+ * facts stubbed.
  */
 const log = { info() {}, warn() {}, error() {}, debug() {}, withCorrelation: () => log };
 await mock.module('../packages/core/src/utils/logger.js', { defaultExport: log });
@@ -112,20 +113,42 @@ test('active or queued ProPR work on an eligible PR is a journaled refusal', asy
     assert.deepEqual(recorded(), refused('propr_work_active'));
 });
 
-test('a PR that never requested auto-merge, or whose request cannot be read, records no decision on these paths', async () => {
+test('a PR that never requested auto-merge records no decision on these paths', async () => {
     const open = { ...pr.info };
-    for (const issueLabel of [false, null]) {
-        for (const refusal of [
-            { hasActiveUltrafixLoop: true },
-            { isDraft: true },
-            { ultrafixCompletionStatus: 'failed', ultrafixCompletedAt: '2026-12-07T06:46:59.000Z' },
-            {},
-        ]) {
-            pr.info = { ...open, ...refusal };
-            pr.issueLabel = issueLabel;
-            await evaluate();
-            assert.equal(mergePR.mock.callCount(), 0);
-        }
+    for (const refusal of [
+        { hasActiveUltrafixLoop: true },
+        { isDraft: true },
+        { ultrafixCompletionStatus: 'failed', ultrafixCompletedAt: '2026-12-07T06:46:59.000Z' },
+        {},
+    ]) {
+        pr.info = { ...open, ...refusal };
+        pr.issueLabel = false;
+        await evaluate();
+        assert.equal(mergePR.mock.callCount(), 0);
+    }
+    assert.equal(recordAutoMergeDecisionEvent.mock.callCount(), 0);
+});
+
+test('a linked issue whose labels cannot be read is a journaled refusal with linked_issue_unavailable', async () => {
+    pr.issueLabel = null;
+    assert.equal(await evaluate(), 'inconclusive');
+    assert.equal(mergePR.mock.callCount(), 0);
+    assert.deepEqual(recorded(), refused('linked_issue_unavailable'));
+});
+
+test('a refusal decided before the labels, whose linked issue cannot be read, records no decision', async () => {
+    // The reason (an Ultrafix loop or a draft) is not about the lookup, and whether the
+    // PR requests auto-merge is unknown, so it is not journaled as an auto-merge decision.
+    const open = { ...pr.info };
+    for (const refusal of [
+        { hasActiveUltrafixLoop: true },
+        { isDraft: true },
+        { ultrafixCompletionStatus: 'failed', ultrafixCompletedAt: '2026-12-07T06:46:59.000Z' },
+    ]) {
+        pr.info = { ...open, ...refusal };
+        pr.issueLabel = null;
+        await evaluate();
+        assert.equal(mergePR.mock.callCount(), 0);
     }
     assert.equal(recordAutoMergeDecisionEvent.mock.callCount(), 0);
 });
