@@ -39,8 +39,13 @@ export function parseFlyMachineInspection(stdout: string): FlyMachineInspection 
 }
 
 async function inspectAgentMachine(api: MachinesApi, id: string): Promise<FlyMachineInspection | undefined> {
-    const result = await api.exec(id, [...helper, 'inspect'], AbortSignal.timeout(30_000)).catch(() => undefined);
-    return result?.exit_code === 0 ? parseFlyMachineInspection(result.stdout) : undefined;
+    // Any failure, including a client without exec, leaves the Machine uninspectable.
+    try {
+        const result = await api.exec(id, [...helper, 'inspect'], AbortSignal.timeout(30_000));
+        return result?.exit_code === 0 ? parseFlyMachineInspection(result.stdout) : undefined;
+    } catch {
+        return undefined;
+    }
 }
 
 /**

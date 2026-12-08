@@ -63,8 +63,10 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
     }
 
     async inspectTaskLiveness(taskId: string): Promise<AgentRunLiveness> {
+        // An injected client needs no Fly credentials; the app name only labels recovery logs.
+        if (this.client) return inspectFlyTaskLiveness(this.client, this.environment.PROPR_FLY_APP ?? '', taskId);
         const config = flyConfig(this.environment);
-        return inspectFlyTaskLiveness(this.client ?? new MachinesClient(config), config.app, taskId);
+        return inspectFlyTaskLiveness(new MachinesClient(config), config.app, taskId);
     }
 
     /**
