@@ -174,26 +174,29 @@ function orphanFixture(inspection: string | Error) {
 
 test('recovery tells a working agent Machine from one only waiting for its lost worker', async () => {
     // Recently probed (or not inspectable): a worker may still drive it.
-    for (const inspection of ['running\n3\n0', 'exited 0\n30\n0', 'running\n600', new Error('exec failed')]) {
+    for (const inspection of ['running\n3\n0\n0', 'exited 0\n30\n0\n1', 'running\n600\n0', new Error('exec failed')]) {
         const { runtime, calls } = orphanFixture(inspection);
         assert.equal(await runtime.inspectTaskLiveness('task-1'), 'running');
         assert.deepEqual(calls, []);
     }
     // Orphaned without unreturned credentials: destroyed, and the task retries.
-    for (const inspection of ['exited 0\n600\n0', 'running\n600\n0', 'install-failed\n600\n0']) {
+    for (const inspection of ['exited 0\n600\n0\n0', 'running\n600\n0\n0', 'install-failed\n600\n0\n0']) {
         const { runtime, calls } = orphanFixture(inspection);
         assert.equal(await runtime.inspectTaskLiveness('task-1'), 'stopped');
         assert.deepEqual(calls, ['destroy orphan']);
     }
-    // Orphaned with unreturned credentials: the agent is stopped first, then the guest keeps them for its retention window.
-    let orphan = orphanFixture('running\n600\n1');
-    assert.equal(await orphan.runtime.inspectTaskLiveness('task-1'), 'running');
-    assert.deepEqual(orphan.calls, ['SIGALRM orphan']);
-    orphan = orphanFixture('exited 137\n600\n1');
-    assert.equal(await orphan.runtime.inspectTaskLiveness('task-1'), 'stopped');
-    assert.deepEqual(orphan.calls, []);
+    // Orphaned with unreturned credentials or a kept workspace result: the agent is stopped first,
+    // then the guest keeps them for its retention window while the task retries.
+    for (const kept of ['1\n0', '0\n1', '1\n1']) {
+        let orphan = orphanFixture('running\n600\n' + kept);
+        assert.equal(await orphan.runtime.inspectTaskLiveness('task-1'), 'running');
+        assert.deepEqual(orphan.calls, ['SIGALRM orphan']);
+        orphan = orphanFixture('exited 137\n600\n' + kept);
+        assert.equal(await orphan.runtime.inspectTaskLiveness('task-1'), 'stopped');
+        assert.deepEqual(orphan.calls, []);
+    }
     // A failed deletion is checked again on the next recovery attempt.
-    orphan = orphanFixture('exited 0\n600\n0');
+    const orphan = orphanFixture('exited 0\n600\n0\n0');
     orphan.api.destroy = async () => { throw new Error('HTTP 503'); };
     assert.equal(await orphan.runtime.inspectTaskLiveness('task-1'), 'running');
 });
@@ -205,7 +208,7 @@ test('a run this process still drives is never treated as orphaned', async () =>
     const exec = api.exec.bind(api);
     let inspected = 0;
     api.exec = async (id, args) => {
-        if (args[3] === 'inspect') { inspected++; return { stdout: 'running\n600\n0', exit_code: 0 }; }
+        if (args[3] === 'inspect') { inspected++; return { stdout: 'running\n600\n0\n0', exit_code: 0 }; }
         return exec(id, args);
     };
     const run = runtime.start(builder.build());
@@ -220,7 +223,7 @@ test('a run this process still drives is never treated as orphaned', async () =>
 
 test('a task whose worker was killed mid-run is retried and its finished Machine removed', async () => {
     // The killed worker's Machine: its agent finished (stop_reason end_turn) and nobody probed it since.
-    const { api, runtime, builder, calls } = orphanFixture('exited 0\n900\n0');
+    const { api, runtime, builder, calls } = orphanFixture('exited 0\n900\n0\n0');
     // Recovery no longer reschedules forever: the orphan is destroyed and the task runs again.
     assert.equal(await runtime.inspectTaskLiveness('task'), 'stopped');
     assert.deepEqual(calls, ['destroy orphan']);
@@ -241,15 +244,24 @@ test('the guest reports worker contact to recovery and ends an orphaned agent it
     fs.writeFileSync(root + '/stderr', '');
     const old = new Date(Date.now() - 600_000);
     fs.utimesSync(root + '/status', old, old);
-    const [state, idle, credentials] = mode('inspect');
+    const [state, idle, credentials, workspace] = mode('inspect');
     assert.equal(state, 'exited 0');
     assert.ok(Number(idle) >= 590);
     assert.equal(credentials, '0');
+    assert.equal(workspace, '0');
     assert.equal(Number(mode('inspect')[1]) >= 590, true, 'recovery inspection is not worker contact');
     mode('probe');
     assert.ok(Number(mode('inspect')[1]) < 5, 'a worker probe is contact');
     fs.writeFileSync(root + '/credential-pending', '');
-    assert.equal(mode('inspect')[2], '1');
+    assert.deepEqual(mode('inspect').slice(2), ['1', '0']);
+    // A workspace result the guest keeps for recovery: an uncollected bundle, or one whose
+    // collection failed after credentials were acknowledged (credential-pending renamed).
+    fs.mkdirSync(root + '/workspace');
+    fs.writeFileSync(root + '/workspace/result.bundle', '');
+    assert.deepEqual(mode('inspect').slice(2), ['1', '1']);
+    fs.rmSync(root + '/workspace/result.bundle');
+    fs.renameSync(root + '/credential-pending', root + '/workspace-pending');
+    assert.deepEqual(mode('inspect').slice(2), ['0', '1']);
     execFileSync('python3', ['-I', '-c', guest + `
 status('running')
 contact()

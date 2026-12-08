@@ -297,10 +297,12 @@ if __name__ == '__main__':
         print(sum((run / s).stat().st_size for s in ('stdout', 'stderr')) if state == 'running' else 0)
     elif mode == 'inspect':
         # Recovery after a lost worker: the status, seconds since the worker's
-        # last contact (or the last status change) and unreturned credentials.
+        # last contact (or the last status change), unreturned credentials, and
+        # a workspace result wait_for_retrieval keeps for recovery.
         print((run / 'status').read_text().strip())
         print(max(0, int(time.time() - last_contact())))
         print(1 if (run / 'credential-pending').exists() else 0)
+        print(1 if (run / 'workspace' / 'result.bundle').exists() or (run / 'workspace-pending').exists() else 0)
     elif mode == 'size':
         contact()
         try:

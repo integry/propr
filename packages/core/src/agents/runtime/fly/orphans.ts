@@ -3,6 +3,7 @@ import type { AgentRunLiveness } from '../types.js';
 import type { MachinesApi } from './api.js';
 import { helper } from './launch.js';
 import { POLL_FAILURE_TOLERANCE } from './startInstalls.js';
+import { RUN } from './wrapper.js';
 
 /**
  * Recovery after a lost control plane. A Fly agent Machine stays `started` after its agent exits,
@@ -27,12 +28,14 @@ export interface FlyMachineInspection {
     idleMs: number;
     /** The agent ran with credentials that have not been written back yet. */
     credentialPending: boolean;
+    /** The guest keeps a workspace result (a bundle, or one a worker failed to collect) for its retention window. */
+    workspaceRetained: boolean;
 }
 
 export function parseFlyMachineInspection(stdout: string): FlyMachineInspection | undefined {
-    const match = /^(ready|running|installing|install-failed|exited \d{1,3})\n(\d+)\n([01])$/.exec(stdout.trim());
+    const match = /^(ready|running|installing|install-failed|exited \d{1,3})\n(\d+)\n([01])\n([01])$/.exec(stdout.trim());
     if (!match) return;
-    return { state: match[1], idleMs: Number(match[2]) * 1000, credentialPending: match[3] === '1' };
+    return { state: match[1], idleMs: Number(match[2]) * 1000, credentialPending: match[3] === '1', workspaceRetained: match[4] === '1' };
 }
 
 async function inspectAgentMachine(api: MachinesApi, id: string): Promise<FlyMachineInspection | undefined> {
@@ -43,10 +46,11 @@ async function inspectAgentMachine(api: MachinesApi, id: string): Promise<FlyMac
 /**
  * Recovery's liveness for a `started` agent Machine of `taskId`. It is `running` while a worker
  * drives it (or may still be: recently probed, or not inspectable). An orphaned Machine is ended:
- * - without unreturned credentials it is destroyed, freeing its capacity slot, and the task retries;
- * - with unreturned credentials a running agent is stopped (SIGALRM ends the agent's process group
- *   and keeps the guest's files), and the exited guest is left to its credential retention window,
- *   after which it stops and auto-destroys, while the task retries.
+ * - without unreturned credentials or a kept workspace result it is destroyed, freeing its capacity
+ *   slot, and the task retries;
+ * - otherwise a running agent is stopped (SIGALRM ends the agent's process group and keeps the
+ *   guest's files), and the exited guest is left to its retention window, after which it stops and
+ *   auto-destroys, while the task retries. Losing the worker does not make those results disposable.
  */
 export async function recoverFlyAgentMachine(api: MachinesApi, id: string, context: { app: string; taskId: string }): Promise<'running' | 'stopped'> {
     if (owned.has(id)) return 'running';
@@ -54,7 +58,7 @@ export async function recoverFlyAgentMachine(api: MachinesApi, id: string, conte
     if (!inspection || inspection.idleMs < ORPHANED_MACHINE_IDLE_MS) return 'running';
     const exited = inspection.state.startsWith('exited') || inspection.state === 'install-failed';
     const details = { ...context, machine: id, status: inspection.state, idleMs: inspection.idleMs };
-    if (!inspection.credentialPending) {
+    if (!inspection.credentialPending && !inspection.workspaceRetained) {
         try { await api.destroy(id); }
         catch (error) {
             logger.warn({ ...details, err: error }, 'Could not destroy an orphaned Fly agent Machine; recovery will check it again');
@@ -68,11 +72,15 @@ export async function recoverFlyAgentMachine(api: MachinesApi, id: string, conte
     if (!exited) {
         try { await api.signal(id, 'SIGALRM'); }
         catch (error) { logger.warn({ ...details, err: error }, 'Could not stop the agent on an orphaned Fly Machine'); }
-        logger.warn(details, 'Stopping the agent on an orphaned Fly Machine; its credentials are kept for recovery');
+        logger.warn(details, 'Stopping the agent on an orphaned Fly Machine; its files are kept for recovery');
         return 'running';
     }
+    const kept = [
+        ...(inspection.credentialPending ? ['unreturned credentials'] : []),
+        ...(inspection.workspaceRetained ? [`a workspace result at ${RUN}/workspace`] : []),
+    ].join(' and ');
     logger.warn(details,
-        `Orphaned Fly agent Machine holds unreturned credentials. Recover them from Fly app ${context.app}, Machine ${id} before it auto-destroys; the task will be retried`);
+        `Orphaned Fly agent Machine holds ${kept}. Recover from Fly app ${context.app}, Machine ${id} before it auto-destroys; the task will be retried`);
     return 'stopped';
 }
 
