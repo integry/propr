@@ -150,6 +150,8 @@ export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCap
     commandMode?: 'default' | 'review' | 'fix' | 'validate' | 'switch' | 'use' | 'ultrafix';
     /** Explicit model selections from /review or /use commands */
     requestedModels?: string[];
+    /** Model chosen by /use or /switch for this run; it beats the pull request's model label. */
+    llmOverride?: string | null;
     /** Extra instructions from the slash command body */
     commandInstructions?: string;
     /** GitHub comment that established the queued command context. */

@@ -130,7 +130,11 @@ function applyCommandComment(jobData: CommentJobData, comment: UnprocessedCommen
 }
 
 function applyModelOverride(jobData: CommentJobData, latestCommandComment: UnprocessedComment | undefined, latestOverrideComment: ModelOverride | undefined): void {
-    if (latestOverrideComment?.llmOverride !== undefined) jobData.llm = latestOverrideComment.llmOverride;
+    if (latestOverrideComment?.llmOverride !== undefined) {
+        jobData.llm = latestOverrideComment.llmOverride;
+        // An explicit /use or /switch model beats the pull request's model label.
+        if (latestOverrideComment.llmOverride) jobData.llmOverride = latestOverrideComment.llmOverride;
+    }
     if (
         latestCommandComment?.commandMode === 'review'
         && !latestCommandComment.requestedModels?.length
@@ -165,4 +169,62 @@ export function applyPendingCommentCommandContext(jobData: CommentJobData, comme
         queuedCommandCommentCreatedAt: queuedCommandChronology?.createdAt,
         overrideCommentId: latestOverrideComment?.id,
     }, 'Applied command context from pending batched comment');
+}
+
+/** The model the queued job was enqueued with by /use or /switch, if any. */
+function queuedJobModelOverride(jobData: CommentJobData): string | undefined {
+    if (jobData.llmOverride) return jobData.llmOverride;
+    if ((jobData.commandMode === 'use' || jobData.commandMode === 'switch') && jobData.commandCommentId !== undefined) {
+        return jobData.requestedModels?.[0] ?? jobData.llm ?? undefined;
+    }
+    return undefined;
+}
+
+export interface ModelOverridePartition {
+    /** Comments this run handles: every one of them asks for the same model (or none). */
+    commentsToProcess: UnprocessedComment[];
+    /** Comments that ask for a different /use or /switch model, left for a later run. */
+    deferredComments: UnprocessedComment[];
+    /** The model this run's comments asked for, if any. */
+    modelOverride?: string;
+}
+
+/**
+ * One agent run serves one model. When a batch holds comments that ask for
+ * different /use or /switch models, the run keeps the first model asked for
+ * (the queued command's, then the batch's in arrival order) and defers the
+ * first comment asking for another model, with every comment after it, to a
+ * later run, instead of running them all on a single model.
+ */
+export function partitionCommentsByModelOverride(
+    jobData: CommentJobData,
+    commentsToProcess: UnprocessedComment[],
+    pickedUpComments: UnprocessedComment[],
+): ModelOverridePartition {
+    const pickedUpIds = new Set(pickedUpComments.map(comment => comment.id));
+    let modelOverride = queuedJobModelOverride(jobData);
+    let splitIndex = -1;
+    for (let index = 0; index < commentsToProcess.length; index++) {
+        const comment = commentsToProcess[index];
+        const requested = comment.llmOverride || undefined;
+        if (!requested) continue;
+        if (modelOverride === undefined) {
+            modelOverride = requested;
+            continue;
+        }
+        // Only comments claimed from the pending list can be handed back to it.
+        if (requested !== modelOverride && pickedUpIds.has(comment.id)) {
+            splitIndex = index;
+            break;
+        }
+    }
+    if (splitIndex < 0) return { commentsToProcess, deferredComments: [], modelOverride };
+    const kept = commentsToProcess.slice(0, splitIndex);
+    const rest = commentsToProcess.slice(splitIndex);
+    // The job's own comments stay with it even if they trail a deferred one.
+    return {
+        commentsToProcess: [...kept, ...rest.filter(comment => !pickedUpIds.has(comment.id))],
+        deferredComments: rest.filter(comment => pickedUpIds.has(comment.id)),
+        modelOverride,
+    };
 }

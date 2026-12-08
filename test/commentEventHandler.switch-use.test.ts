@@ -203,7 +203,7 @@ const { processCommentEvent, handleCommentDeleted, handleCommentEdited, setUltra
 );
 const { closeConnection } = await import('../packages/core/src/db/connection.js');
 const { shutdownQueue } = await import('../packages/core/src/queue/taskQueue.js');
-const { applyPendingCommentCommandContext } = await import(
+const { applyPendingCommentCommandContext, partitionCommentsByModelOverride } = await import(
     '../src/jobs/prPendingComments.js'
 );
 
@@ -905,6 +905,32 @@ describe('commentEventHandler — commandMode serialization in job data', () => 
         assert.deepStrictEqual(jobData.requestedModels, [CANONICAL_SONNET_MODEL]);
         assert.strictEqual(jobData.commandCommentCreatedAt, event.comment.created_at);
         assert.strictEqual(jobData.commandCommentType, 'issue');
+    });
+
+    test('/use carries its model as llmOverride on the job and on its comment (#4147)', async () => {
+        mockOctokit.request.mock.mockImplementation(async () => ({
+            data: { head: { ref: 'feature-branch' }, labels: [{ name: 'AI' }, { name: 'llm-sonnet' }] },
+        }));
+        const event = createPRCommentEvent('/use opus\nDo something');
+
+        await processCommentEvent(event, 'issue_comment', 'corr-use-override', createTestConfig());
+
+        assert.strictEqual(mockQueueAdd.mock.callCount(), 1);
+        const jobData = mockQueueAdd.mock.calls[0].arguments[1] as { llm: string; llmOverride: string; comments: Array<{ llmOverride?: string }> };
+        assert.strictEqual(jobData.llm, CANONICAL_OPUS_MODEL);
+        assert.strictEqual(jobData.llmOverride, CANONICAL_OPUS_MODEL, 'the /use model beats the PR model label downstream');
+        assert.strictEqual(jobData.comments[0].llmOverride, CANONICAL_OPUS_MODEL, 'a replay of the comment keeps its model');
+    });
+
+    test('a plain follow-up carries no llmOverride', async () => {
+        const event = createPRCommentEvent('/review');
+
+        await processCommentEvent(event, 'issue_comment', 'corr-no-override', createTestConfig());
+
+        assert.strictEqual(mockQueueAdd.mock.callCount(), 1);
+        const jobData = mockQueueAdd.mock.calls[0].arguments[1] as { llmOverride?: string; comments: Array<{ llmOverride?: string }> };
+        assert.strictEqual(jobData.llmOverride, undefined);
+        assert.strictEqual(jobData.comments[0].llmOverride, undefined);
     });
 
     test('/review job includes requestedModels from command args', async () => {
@@ -1859,6 +1885,7 @@ describe('applyPendingCommentCommandContext', () => {
         assert.strictEqual(jobData.commandMode, 'fix');
         assert.strictEqual(jobData.commandInstructions, 'Fix the auth bug');
         assert.strictEqual(jobData.llm, 'claude-opus-4-6');
+        assert.strictEqual((jobData as { llmOverride?: string }).llmOverride, 'claude-opus-4-6', 'the override beats the PR model label');
     });
 
     test('promotes a /use override when a later model-less /review becomes active', () => {
@@ -1939,5 +1966,63 @@ describe('applyPendingCommentCommandContext', () => {
         assert.strictEqual(jobData.commandMode, 'review');
         assert.strictEqual(jobData.llm, 'claude-opus-4-6');
         assert.deepStrictEqual(jobData.requestedModels, ['claude-opus-4-6']);
+    });
+});
+
+describe('partitionCommentsByModelOverride (#4147)', () => {
+    const comment = (id: number, llmOverride?: string) => ({
+        id, body: `comment ${id}`, author: 'alice', type: 'issue' as const,
+        ...(llmOverride ? { commandMode: 'use' as const, requestedModels: [llmOverride], llmOverride } : {}),
+    });
+    const job = (extra: Record<string, unknown> = {}) => ({
+        pullRequestNumber: 42, repoOwner: 'testowner', repoName: 'testrepo', correlationId: 'corr-partition', ...extra,
+    });
+
+    test('keeps a batch whose comments all ask for the same model, or none', () => {
+        const own = comment(1, 'antigravity-flash38');
+        const pending = [comment(2), comment(3, 'antigravity-flash38')];
+        const result = partitionCommentsByModelOverride(
+            job({ commandMode: 'use', commandCommentId: 1, llm: 'antigravity-flash38', llmOverride: 'antigravity-flash38' }),
+            [own, ...pending], pending,
+        );
+        assert.deepStrictEqual(result.commentsToProcess.map(c => c.id), [1, 2, 3]);
+        assert.deepStrictEqual(result.deferredComments, []);
+        assert.strictEqual(result.modelOverride, 'antigravity-flash38');
+    });
+
+    test('defers the first comment asking for another model, and everything after it', () => {
+        const own = comment(1, 'antigravity-flash38');
+        const pending = [comment(2), comment(3, 'codex-astra'), comment(4), comment(5, 'antigravity-flash38')];
+        const result = partitionCommentsByModelOverride(
+            job({ commandMode: 'use', commandCommentId: 1, llm: 'antigravity-flash38', llmOverride: 'antigravity-flash38' }),
+            [own, ...pending], pending,
+        );
+        assert.deepStrictEqual(result.commentsToProcess.map(c => c.id), [1, 2]);
+        assert.deepStrictEqual(result.deferredComments.map(c => c.id), [3, 4, 5]);
+        assert.strictEqual(result.modelOverride, 'antigravity-flash38');
+    });
+
+    test('a plain job takes the first pending /use model and defers a different one', () => {
+        const own = comment(1);
+        const pending = [comment(2, 'codex-astra'), comment(3, 'antigravity-flash38')];
+        const result = partitionCommentsByModelOverride(job({ commandMode: 'default', llm: 'claude-opus55' }), [own, ...pending], pending);
+        assert.deepStrictEqual(result.commentsToProcess.map(c => c.id), [1, 2]);
+        assert.deepStrictEqual(result.deferredComments.map(c => c.id), [3]);
+        assert.strictEqual(result.modelOverride, 'codex-astra');
+    });
+
+    test('a /use job queued before llmOverride existed still names its model', () => {
+        const own = comment(1);
+        const result = partitionCommentsByModelOverride(
+            job({ commandMode: 'use', commandCommentId: 1, llm: 'antigravity-flash38', requestedModels: ['antigravity-flash38'] }),
+            [own], [],
+        );
+        assert.strictEqual(result.modelOverride, 'antigravity-flash38');
+    });
+
+    test('a plain batch has no model override', () => {
+        const result = partitionCommentsByModelOverride(job({ commandMode: 'default', llm: 'claude-opus55' }), [comment(1), comment(2)], [comment(2)]);
+        assert.strictEqual(result.modelOverride, undefined);
+        assert.deepStrictEqual(result.deferredComments, []);
     });
 });

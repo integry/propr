@@ -24,6 +24,7 @@ import {
     handleJobError, cleanupJob, toClaudeResult, buildStartingWorkCommentBody
 } from './prCommentJobUtils.js';
 import { pickUpPendingCommentsWithClaim, applyPendingCommentCommandContext, restorePendingComments } from './prPendingComments.js';
+import { partitionCommentsByModelOverride } from './prCommentCommandContext.js';
 import { executeReviewProcessing, type PRJobContext } from './prCommentReviewJob.js';
 import { applyWorkflowCostCap, pullRequestRunCostCapTarget, withRunCostCap } from './runCostCap.js';
 import { workflowReportsBlockers } from './blockedRunText.js';
@@ -84,7 +85,10 @@ interface ValidationResult {
 
 
 
-async function initializePRJobContext(job: Job<CommentJobData>): Promise<PRJobContext & { pickedUpComments: UnprocessedComment[]; originalUltrafixMeta: CommentJobData['ultrafixMeta'] }> {
+/** A /use or /switch model chosen for this run; it beats the pull request's model label. */
+type ModelOverrideContext = { llmOverride?: string | null };
+
+async function initializePRJobContext(job: Job<CommentJobData>): Promise<PRJobContext & ModelOverrideContext & { pickedUpComments: UnprocessedComment[]; originalUltrafixMeta: CommentJobData['ultrafixMeta'] }> {
     const { pullRequestNumber, commentId, commentBody, commentAuthor, comments, repoOwner, repoName, correlationId, ultrafixMeta: originalUltrafixMeta } = job.data;
     const correlatedLogger = logger.withCorrelation(correlationId);
 
@@ -99,16 +103,48 @@ async function initializePRJobContext(job: Job<CommentJobData>): Promise<PRJobCo
     const isBatchJob = !!comments && Array.isArray(comments);
     const initialComments: UnprocessedComment[] = isBatchJob ? [...comments] : [{ id: commentId!, body: commentBody!, author: commentAuthor!, type: 'issue' as const }];
     // A plugin command runs alone: its instruction and library additions are its own, never other comments'.
-    const { commentsToProcess, pickedUpComments } = job.data.pluginCommand
+    const claimed = job.data.pluginCommand
         ? { commentsToProcess: initialComments, pickedUpComments: [] as UnprocessedComment[] }
         : await pickUpPendingCommentsWithClaim(initialComments, { repoOwner, repoName, pullRequestNumber, correlatedLogger, redisClient });
+    const { commentsToProcess, pickedUpComments, modelOverride } = await deferCommentsForOtherModels(job.data, claimed, { repoOwner, repoName, pullRequestNumber, correlatedLogger });
     applyPendingCommentCommandContext(job.data, commentsToProcess, correlatedLogger);
-    const { branchName: jobBranchName, llm: jobLlm } = job.data;
+    // Jobs queued before llmOverride existed still carry their /use model in the command fields.
+    if (!job.data.llmOverride && modelOverride) {
+        job.data.llmOverride = modelOverride;
+        job.data.llm = modelOverride;
+    }
+    const { branchName: jobBranchName, llm: jobLlm, llmOverride } = job.data;
     const jobRequest = { commandMode: job.data.commandMode, ultrafixMeta: job.data.ultrafixMeta, pluginCommand: job.data.pluginCommand };
-    return { pullRequestNumber, jobBranchName, repoOwner, repoName, llm: jobLlm, correlationId, correlatedLogger, primaryProcessingLabels, isBatchJob, commentsToProcess, pickedUpComments, originalUltrafixMeta, jobRequest };
+    return { pullRequestNumber, jobBranchName, repoOwner, repoName, llm: jobLlm, llmOverride, correlationId, correlatedLogger, primaryProcessingLabels, isBatchJob, commentsToProcess, pickedUpComments, originalUltrafixMeta, jobRequest };
 }
 
-async function validatePRAndComments(octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>, context: PRJobContext & { llm: string | null | undefined }): Promise<ValidationResult> {
+/**
+ * Hand comments that ask for a different /use or /switch model than this run
+ * back to the pending list; the cleanup's pending-comment follow-up runs them
+ * on their own model.
+ */
+async function deferCommentsForOtherModels(
+    jobData: CommentJobData,
+    claimed: { commentsToProcess: UnprocessedComment[]; pickedUpComments: UnprocessedComment[] },
+    options: { repoOwner: string; repoName: string; pullRequestNumber: number; correlatedLogger: Logger },
+): Promise<{ commentsToProcess: UnprocessedComment[]; pickedUpComments: UnprocessedComment[]; modelOverride?: string }> {
+    const partition = partitionCommentsByModelOverride(jobData, claimed.commentsToProcess, claimed.pickedUpComments);
+    if (partition.deferredComments.length === 0) return { ...claimed, modelOverride: partition.modelOverride };
+    const { repoOwner, repoName, pullRequestNumber, correlatedLogger } = options;
+    await restorePendingComments(partition.deferredComments, { repoOwner, repoName, pullRequestNumber, redisClient });
+    const deferredIds = new Set(partition.deferredComments.map(comment => comment.id));
+    correlatedLogger.info({
+        pullRequestNumber, modelOverride: partition.modelOverride,
+        deferredCommentIds: [...deferredIds], deferredModels: [...new Set(partition.deferredComments.map(comment => comment.llmOverride).filter(Boolean))],
+    }, 'Batch mixes /use models; deferring comments for another model to a separate run');
+    return {
+        commentsToProcess: partition.commentsToProcess,
+        pickedUpComments: claimed.pickedUpComments.filter(comment => !deferredIds.has(comment.id)),
+        modelOverride: partition.modelOverride,
+    };
+}
+
+async function validatePRAndComments(octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>, context: PRJobContext & ModelOverrideContext & { llm: string | null | undefined }): Promise<ValidationResult> {
     const { commentsToProcess, pullRequestNumber, repoOwner, repoName, primaryProcessingLabels, correlatedLogger, llm: initialLlm } = context;
     const prData = await octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
         owner: repoOwner, repo: repoName, pull_number: pullRequestNumber,
@@ -126,10 +162,18 @@ async function validatePRAndComments(octokit: Awaited<ReturnType<typeof getAuthe
     if (validatedComments.length === 0) return { skip: true, reason: 'all_comments_deleted' };
     // A processing label (e.g. 'AI') opts the PR in; without one only explicit requests run.
     if (!await pullRequestJobAllowed(prData.data.labels, primaryProcessingLabels, { data: context.jobRequest ?? {}, comments: validatedComments, correlationId: context.correlationId })) return { skip: true, reason: 'missing_required_label' };
-    const llm = extractModelFromLabels(prData.data.labels, initialLlm, pullRequestNumber, correlatedLogger);
+    // A /use or /switch model chosen for this run beats the pull request's model label.
+    const llm = context.llmOverride
+        ? logModelOverride(context.llmOverride, pullRequestNumber, correlatedLogger)
+        : extractModelFromLabels(prData.data.labels, initialLlm, pullRequestNumber, correlatedLogger);
     const unprocessedComments = filterUnprocessedComments(validatedComments, prCommentsForValidation, botUsername, { pullRequestNumber, correlatedLogger });
     if (unprocessedComments.length === 0) return { skip: true, reason: 'already_processed' };
     return { skip: false, prData, validatedComments, unprocessedComments, llm, prCommentsForValidation };
+}
+
+function logModelOverride(llmOverride: string, pullRequestNumber: number, correlatedLogger: Logger): string {
+    correlatedLogger.info({ pullRequestNumber, llmOverride }, 'Using model requested by /use or /switch instead of the PR label');
+    return llmOverride;
 }
 
 function checkTerminalStateAfterExecution(currentState: { state: string } | null, taskId: string, correlatedLogger: Logger): void {
