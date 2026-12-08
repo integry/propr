@@ -153,7 +153,8 @@ test('Antigravity execution lets agy read the prompt from non-TTY stdin', () => 
         assert.ok(!args.includes('--yolo'));
         assert.ok(!args.includes('--skip-trust'));
         assert.ok(args.includes('--model'));
-        assert.equal(args[args.indexOf('--model') + 1], 'gemini-4-hydrogen-medium');
+        assert.equal(args[args.indexOf('--model') + 1], 'gemini-4-hydrogen');
+        assert.equal(args[args.indexOf('--effort') + 1], 'medium');
     });
 });
 
@@ -1136,7 +1137,8 @@ test('Antigravity analysis inherits reasoning only when enabled', async t => {
             const build = internals.buildRunSpec.bind(agent);
             t.mock.method(internals, 'buildRunSpec', params => { args = renderDockerRunArgs(build(params)); throw new Error('captured launch'); });
             await agent.analyze('test', { model, useConfiguredReasoningLevel: inherit, reasoningLevel: explicit, suppressLlmLog: true });
-            assert.equal(args[args.indexOf('--model') + 1], `gemini-3.8-flash-${explicit ?? (inherit ? 'high' : 'medium')}`);
+            assert.equal(args[args.indexOf('--model') + 1], 'gemini-3.8-flash');
+            assert.equal(args[args.indexOf('--effort') + 1], explicit ?? (inherit ? 'high' : 'medium'));
         }
     }
 });

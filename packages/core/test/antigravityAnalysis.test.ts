@@ -90,7 +90,8 @@ test('analysis runs retired Flash defaults on Gemini 3.8 Flash with their saved 
             for (const identity of [cli, `Gemini 3.8 Flash (${effort === 'low' ? 'High' : 'Low'})`]) {
                 reportedModel = identity;
                 const result = await retained.analyze('test', { model: saved, suppressLlmLog: true });
-                assert.equal(launchedArgs[launchedArgs.indexOf('--model') + 1], cli);
+                assert.equal(launchedArgs[launchedArgs.indexOf('--model') + 1], 'gemini-3.8-flash');
+                assert.equal(launchedArgs[launchedArgs.indexOf('--effort') + 1], effort);
                 assert.equal(result.success, identity === cli);
             }
         }
@@ -103,12 +104,14 @@ test('analysis honors configured defaultModel and falls back to Gemini 4 Hydroge
     reportedModel = 'gemini-4-neon-medium';
     const defaultResult = await withDefault.analyze('test', { suppressLlmLog: true });
     assert.equal(defaultResult.success, true);
-    assert.equal(launchedArgs[launchedArgs.indexOf('--model') + 1], 'gemini-4-neon-medium');
+    assert.equal(launchedArgs[launchedArgs.indexOf('--model') + 1], 'gemini-4-neon');
+    assert.equal(launchedArgs[launchedArgs.indexOf('--effort') + 1], 'medium');
 
     const withoutDefault = new AntigravityAgent({ id: 'no-default', alias: 'antigravity', type: 'antigravity', enabled: true,
         configPath: '~/.gemini', dockerImage: 'propr/agent:latest', supportedModels: ['antigravity-gemini-4-hydrogen'] });
     reportedModel = 'gemini-4-hydrogen-medium';
     const fallbackResult = await withoutDefault.analyze('test', { suppressLlmLog: true });
     assert.equal(fallbackResult.success, true);
-    assert.equal(launchedArgs[launchedArgs.indexOf('--model') + 1], 'gemini-4-hydrogen-medium');
+    assert.equal(launchedArgs[launchedArgs.indexOf('--model') + 1], 'gemini-4-hydrogen');
+    assert.equal(launchedArgs[launchedArgs.indexOf('--effort') + 1], 'medium');
 });

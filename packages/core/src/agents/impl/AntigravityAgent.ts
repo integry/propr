@@ -21,7 +21,7 @@ import { parseAntigravityJsonl, normalizeAntigravityModelId, type AntigravityOut
 import { buildAntigravityConversationLog, hasAntigravityStreamToolSteps } from './utils/antigravityConversationLog.js';
 import { cleanupAntigravityTranscript, createAntigravityTranscriptPath } from './utils/antigravityTranscriptPaths.js';
 import { estimateTokens } from '../../utils/tokenCalculation.js';
-import { antigravityModelIdsMatch, antigravityReportedIdentity, getAntigravityCompatibilityRoute, toAntigravityCliModelId } from './antigravityModelIds.js';
+import { antigravityCliModelArgs, antigravityModelIdsMatch, antigravityReportedIdentity, getAntigravityCompatibilityRoute, toAntigravityCliModelId } from './antigravityModelIds.js';
 import { resolveAntigravityProtocolError } from './utils/antigravityProtocol.js';
 import { executeAntigravityNativeGoal } from './antigravityNativeGoal.js';
 import fs from 'fs';
@@ -506,12 +506,13 @@ export class AntigravityAgent implements Agent {
         // skills must not consume instead of the conversation.
         if (executionMode === 'goal' && !nativeGoalLaunch) cliArgs.push('--disable-slash-commands');
         if (modelName) {
-            // Convert ProPR's namespaced id (e.g. 'antigravity-gpt-oss-120b')
-            // to the Antigravity CLI's native model name. Passing the prefixed id
-            // makes `agy` fall back to its default model.
-            const cleanModelName = toAntigravityCliModelId(modelName, params.reasoningLevel);
-            cliArgs.push('--model', cleanModelName);
-            logger.info({ issueNumber, requestedModel: cleanModelName, originalModel: modelName, agentAlias: this.config.alias }, 'Model specified for Antigravity agent');
+            // Convert ProPR's namespaced id (e.g. 'antigravity-gemini-3.8-flash')
+            // to the CLI's base model plus a separate `--effort`. Every launch
+            // path (implementation, follow-up, goal, review/analysis, context
+            // scout) builds its argv here.
+            const modelArgs = antigravityCliModelArgs(modelName, params.reasoningLevel);
+            cliArgs.push(...modelArgs);
+            logger.info({ issueNumber, requestedModel: modelArgs[1], requestedEffort: modelArgs[3], originalModel: modelName, agentAlias: this.config.alias }, 'Model specified for Antigravity agent');
         } else { logger.debug({ issueNumber, agentAlias: this.config.alias }, 'No model specified, Antigravity agent will use default'); }
         if (executionMode === 'goal' && resumeConversationId) cliArgs.push('--conversation', resumeConversationId);
         logger.info({ issueNumber, agentAlias: this.config.alias }, 'Docker args built for Antigravity agent');

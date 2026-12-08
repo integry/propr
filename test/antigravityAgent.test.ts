@@ -119,7 +119,9 @@ describe('AntigravityAgent Docker args', () => {
             // Model must be the canonical external ID, never the namespaced id.
             const modelIdx = args.indexOf('--model');
             assert.ok(modelIdx >= 0, '--model flag should be present');
-            assert.strictEqual(args[modelIdx + 1], 'gemini-3.8-flash-high');
+            // agy 1.5.x takes the base model plus a separate --effort.
+            assert.strictEqual(args[modelIdx + 1], 'gemini-3.8-flash');
+            assert.strictEqual(args[args.indexOf('--effort') + 1], 'high');
             assert.ok(!args.includes('antigravity-gemini-3.8-flash'), 'prefixed id must not be passed to the CLI');
         } finally {
             fs.rmSync(tempHome, { recursive: true, force: true });
