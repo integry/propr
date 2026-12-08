@@ -42,7 +42,7 @@ export interface MachinesApi {
     gone(id: string): Promise<boolean>;
     /** The ID of the Machine created with this unique launch name, or undefined when Fly lists none. Throws when the lookup fails. */
     find(name: string): Promise<string | undefined>;
-    listTaskMachines?(taskId: string): Promise<{ state?: string }[]>;
+    listTaskMachines?(taskId: string): Promise<{ id?: string; state?: string }[]>;
     /**
      * Every Machine of the app whose name starts with `prefix`, with its state and creation time.
      * Optional for test doubles; without it Machines an earlier worker process left are not found.
@@ -186,7 +186,7 @@ export class MachinesClient implements MachinesApi {
 
     async listTaskMachines(taskId: string) {
         const response = await this.request('GET', this.url + '?summary=true&metadata.propr_task_id=' + encodeURIComponent(taskId));
-        return await response.json() as { state?: string }[];
+        return await response.json() as { id?: string; state?: string }[];
     }
 
     async list(prefix: string, { includeDeleted = false }: { includeDeleted?: boolean } = {}) {

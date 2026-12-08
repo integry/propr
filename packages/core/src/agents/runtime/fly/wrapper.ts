@@ -8,6 +8,12 @@ export const AGENT = '/opt/propr/fly-agent.json';
 /** Where the wrapper finds the package server installer and its input; it records the outcome next to them. */
 export const PACKAGE_SERVERS = { installer: '/opt/propr/fly-package-servers.py', spec: RUN + '/package-servers.json',
     result: RUN + '/package-servers-result', read: RUN + '/package-servers-read' } as const;
+/**
+ * The guest ends a running agent itself when its worker has not probed it for this long: a live
+ * worker probes every few seconds and gives up after `POLL_FAILURE_TOLERANCE`, so only a lost
+ * control plane leaves a Machine this long without contact. The run's own time limit still applies.
+ */
+export const GUEST_ORPHAN_TIMEOUT_MS = 5 * 60_000;
 export const wrapper = String.raw`
 import base64, errno, fnmatch, gzip, hashlib, json, os, pwd, re, signal, stat, subprocess, sys, tarfile, threading, time
 from pathlib import Path
@@ -66,6 +72,25 @@ def run_install(spec):
         output, _ = child.communicate()
         code = 'timeout'
     return {'ms': round((time.monotonic() - started) * 1000), 'code': code, 'tail': output[-4096:].decode('utf8', 'replace')}
+
+def contact():
+    # The worker's status probes and output reads. Recovery's inspection does
+    # not count: it tells a worker still collecting from an orphaned Machine.
+    (run / 'seen').touch()
+
+def last_contact():
+    seen = [run / 'seen', run / 'status']
+    return max(p.stat().st_mtime for p in seen if p.exists())
+
+def wait_agent(child, limit, orphan):
+    # The agent's exit code, or None once the time limit passes or the worker
+    # has not been in contact for the orphan window.
+    while True:
+        try:
+            return child.wait(timeout=max(0, min(5, limit - time.monotonic())))
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= limit or time.time() - last_contact() >= orphan:
+                return None
 
 def write_json(name, value):
     tmp = run / (name + '.tmp')
@@ -191,11 +216,12 @@ def launch():
         secrets = sorted(filter(None, secrets), key=len, reverse=True)
         for stream in ('stdout', 'stderr'):
             threading.Thread(target=live, args=(stream, secrets, done), daemon=True).start()
-        # Backstop for a lost worker. Its normal execution deadline signals us
-        # first, allowing the clone wrapper to finish its snapshot.
-        try:
-            code = child.wait(timeout=data['timeout'] / 1000 + 120)
-        except subprocess.TimeoutExpired:
+        # Backstops for a lost worker: the run's time limit, and no status probe
+        # for the orphan window. A live worker probes every few seconds and its
+        # normal execution deadline signals us first, allowing the clone wrapper
+        # to finish its snapshot.
+        code = wait_agent(child, time.monotonic() + data['timeout'] / 1000 + 120, data.get('orphanTimeout', 300000) / 1000)
+        if code is None:
             child.terminate()
             try:
                 code = child.wait(timeout=15)
@@ -265,15 +291,24 @@ if __name__ == '__main__':
     elif mode == 'export':
         export(sys.argv[2])
     elif mode == 'probe':
+        contact()
         state = (run / 'status').read_text().strip()
         print(state)
         print(sum((run / s).stat().st_size for s in ('stdout', 'stderr')) if state == 'running' else 0)
+    elif mode == 'inspect':
+        # Recovery after a lost worker: the status, seconds since the worker's
+        # last contact (or the last status change) and unreturned credentials.
+        print((run / 'status').read_text().strip())
+        print(max(0, int(time.time() - last_contact())))
+        print(1 if (run / 'credential-pending').exists() else 0)
     elif mode == 'size':
+        contact()
         try:
             print(os.stat(sys.argv[2]).st_size)
         except FileNotFoundError:
             sys.exit(44)
     elif mode == 'chunk':
+        contact()
         os.utime(run, None)
         with open(sys.argv[2], 'rb') as f:
             f.seek(int(sys.argv[3]))

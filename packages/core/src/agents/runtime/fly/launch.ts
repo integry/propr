@@ -13,7 +13,7 @@ import type { AgentRunMount, AgentRunSpec } from '../types.js';
 import { AGENT_WORKSPACE_PATH } from '../agentRunSpec.js';
 import type { MachineLaunch, MachinesApi } from './api.js';
 import type { FlyConfig } from './config.js';
-import { RUN, AGENT, WRAPPER, PACKAGE_SERVERS, wrapper } from './wrapper.js';
+import { RUN, AGENT, WRAPPER, PACKAGE_SERVERS, GUEST_ORPHAN_TIMEOUT_MS, wrapper } from './wrapper.js';
 import { PACKAGE_SERVER_INSTALLER, packageServerInstallSpec, type RemotePackageInstall } from '../../../extensions/remotePackageServers.js';
 import { FLY_PATH as PATH, flyPackageInstallSpec } from './packages.js';
 import { PI_REMOTE_SOURCE_DIR, isRemoteAgentType, isRemotePromptMount, readRemotePromptFile, remoteRuntimeHome, unsupportedRemoteRunMount,
@@ -229,7 +229,7 @@ export function prepareLaunch(spec: AgentRunSpec, options: AgentRunOptions, conf
     add(WRAPPER, wrapper, 0o644);
     const command = prepareProviderCommand(spec, clone, provider, add);
     const credentialPath = returning.length ? returning.map(storePath).join(', ') : undefined;
-    add(RUN + '/input', JSON.stringify({ command, transportEnv, owned, backupTmpfs, credentialPath, bootTimeout: config.bootTimeout, credentialRetention: config.credentialRetention, timeout: options.timeout ?? 300_000, directories: [...directories], extensions: extensionStaged.skills, secrets }));
+    add(RUN + '/input', JSON.stringify({ command, transportEnv, owned, backupTmpfs, credentialPath, bootTimeout: config.bootTimeout, credentialRetention: config.credentialRetention, orphanTimeout: GUEST_ORPHAN_TIMEOUT_MS, timeout: options.timeout ?? 300_000, directories: [...directories], extensions: extensionStaged.skills, secrets }));
     add(RUN + '/stdin', options.stdinData ?? '');
     const name = 'propr-' + randomUUID();
     const launch: MachineLaunch = { name, skip_service_registration: true, skip_secrets: true, region: config.region, config: {

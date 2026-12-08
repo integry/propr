@@ -1,0 +1,106 @@
+import logger from '../../../utils/logger.js';
+import type { AgentRunLiveness } from '../types.js';
+import type { MachinesApi } from './api.js';
+import { helper } from './launch.js';
+import { POLL_FAILURE_TOLERANCE } from './startInstalls.js';
+
+/**
+ * Recovery after a lost control plane. A Fly agent Machine stays `started` after its agent exits,
+ * waiting for the launching worker to collect its output, so Machine state alone cannot tell a
+ * working agent from one whose result nobody will ever collect. The guest records when its worker
+ * last probed it; a Machine nobody has probed for this long has lost its worker.
+ */
+export const ORPHANED_MACHINE_IDLE_MS = Math.max(120_000, 8 * POLL_FAILURE_TOLERANCE);
+
+/** Agent Machines a run in this process is driving: never orphaned, whatever the guest reports. */
+const owned = new Set<string>();
+
+export function ownFlyMachine(id: string): () => void {
+    owned.add(id);
+    return () => { owned.delete(id); };
+}
+
+export interface FlyMachineInspection {
+    /** The wrapper status: `ready`, `installing`, `install-failed`, `running` or `exited <code>`. */
+    state: string;
+    /** Time since the worker last probed or read the Machine, or since the status last changed. */
+    idleMs: number;
+    /** The agent ran with credentials that have not been written back yet. */
+    credentialPending: boolean;
+}
+
+export function parseFlyMachineInspection(stdout: string): FlyMachineInspection | undefined {
+    const match = /^(ready|running|installing|install-failed|exited \d{1,3})\n(\d+)\n([01])$/.exec(stdout.trim());
+    if (!match) return;
+    return { state: match[1], idleMs: Number(match[2]) * 1000, credentialPending: match[3] === '1' };
+}
+
+async function inspectAgentMachine(api: MachinesApi, id: string): Promise<FlyMachineInspection | undefined> {
+    const result = await api.exec(id, [...helper, 'inspect'], AbortSignal.timeout(30_000)).catch(() => undefined);
+    return result?.exit_code === 0 ? parseFlyMachineInspection(result.stdout) : undefined;
+}
+
+/**
+ * Recovery's liveness for a `started` agent Machine of `taskId`. It is `running` while a worker
+ * drives it (or may still be: recently probed, or not inspectable). An orphaned Machine is ended:
+ * - without unreturned credentials it is destroyed, freeing its capacity slot, and the task retries;
+ * - with unreturned credentials a running agent is stopped (SIGALRM ends the agent's process group
+ *   and keeps the guest's files), and the exited guest is left to its credential retention window,
+ *   after which it stops and auto-destroys, while the task retries.
+ */
+export async function recoverFlyAgentMachine(api: MachinesApi, id: string, context: { app: string; taskId: string }): Promise<'running' | 'stopped'> {
+    if (owned.has(id)) return 'running';
+    const inspection = await inspectAgentMachine(api, id);
+    if (!inspection || inspection.idleMs < ORPHANED_MACHINE_IDLE_MS) return 'running';
+    const exited = inspection.state.startsWith('exited') || inspection.state === 'install-failed';
+    const details = { ...context, machine: id, status: inspection.state, idleMs: inspection.idleMs };
+    if (!inspection.credentialPending) {
+        try { await api.destroy(id); }
+        catch (error) {
+            logger.warn({ ...details, err: error }, 'Could not destroy an orphaned Fly agent Machine; recovery will check it again');
+            return 'running';
+        }
+        logger.warn(details, exited
+            ? 'Destroyed an orphaned Fly agent Machine whose agent finished after its worker was lost; the task will be retried'
+            : 'Destroyed an orphaned Fly agent Machine whose worker was lost; the task will be retried');
+        return 'stopped';
+    }
+    if (!exited) {
+        try { await api.signal(id, 'SIGALRM'); }
+        catch (error) { logger.warn({ ...details, err: error }, 'Could not stop the agent on an orphaned Fly Machine'); }
+        logger.warn(details, 'Stopping the agent on an orphaned Fly Machine; its credentials are kept for recovery');
+        return 'running';
+    }
+    logger.warn(details,
+        `Orphaned Fly agent Machine holds unreturned credentials. Recover them from Fly app ${context.app}, Machine ${id} before it auto-destroys; the task will be retried`);
+    return 'stopped';
+}
+
+const LIVE_MACHINE_STATES = new Set([
+    'pending', 'creating', 'created', 'starting', 'started', 'stopping', 'restarting', 'migrating',
+    'suspending', 'suspended', 'replacing', 'updating', 'destroying',
+]);
+const STOPPED_MACHINE_STATES = new Set(['stopped', 'archived', 'failed', 'launch_failed']);
+
+/** Recovery's view of a task's agent Machines, found by their exact task metadata. */
+export async function inspectFlyTaskLiveness(api: MachinesApi, app: string, taskId: string): Promise<AgentRunLiveness> {
+    const machines = await api.listTaskMachines?.(taskId);
+    if (!Array.isArray(machines)) return 'unavailable';
+    let liveness: AgentRunLiveness = 'not_found';
+    for (const machine of machines) {
+        const state = machine.state ?? '';
+        if (LIVE_MACHINE_STATES.has(state)) {
+            // A started Machine may only be waiting for a lost worker to collect it.
+            const recovered = state === 'started' && typeof machine.id === 'string'
+                ? await recoverFlyAgentMachine(api, machine.id, { app, taskId })
+                : 'running';
+            if (recovered === 'running') return 'running';
+            if (liveness === 'not_found') liveness = 'stopped';
+        } else if (STOPPED_MACHINE_STATES.has(state)) {
+            if (liveness === 'not_found') liveness = 'stopped';
+        } else if (state !== 'destroyed') {
+            liveness = 'unavailable';
+        }
+    }
+    return liveness;
+}

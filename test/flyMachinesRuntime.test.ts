@@ -152,6 +152,122 @@ test('inspects live and stopped Machines by exact task metadata', async t => {
     await assert.rejects(runtime.inspectTaskLiveness('follow-up:task/1'), /HTTP 503/);
 });
 
+/** A started agent Machine of a task whose guest answers recovery's inspection with `inspection`. */
+function orphanFixture(inspection: string | Error) {
+    const { api, runtime, builder } = fixture();
+    const calls: string[] = [];
+    const machines = [{ id: 'orphan', state: 'started' }];
+    api.listTaskMachines = async () => machines.filter(() => !calls.includes('destroy orphan'));
+    const exec = api.exec.bind(api);
+    api.exec = async (id, args) => {
+        if (id !== 'orphan') return exec(id, args);
+        assert.deepEqual(args.slice(0, 4), ['/usr/bin/python3', '-I', '/opt/propr/fly-run.py', 'inspect']);
+        if (inspection instanceof Error) throw inspection;
+        return { stdout: inspection, exit_code: 0 };
+    };
+    const destroy = api.destroy.bind(api);
+    api.destroy = async (id?: string) => { calls.push('destroy ' + id); if (id !== 'orphan') await destroy(); };
+    const signal = api.signal.bind(api);
+    api.signal = async (id, sig) => { calls.push(sig + ' ' + id); if (id !== 'orphan') await signal(id, sig); };
+    return { api, runtime, builder, calls };
+}
+
+test('recovery tells a working agent Machine from one only waiting for its lost worker', async () => {
+    // Recently probed (or not inspectable): a worker may still drive it.
+    for (const inspection of ['running\n3\n0', 'exited 0\n30\n0', 'running\n600', new Error('exec failed')]) {
+        const { runtime, calls } = orphanFixture(inspection);
+        assert.equal(await runtime.inspectTaskLiveness('task-1'), 'running');
+        assert.deepEqual(calls, []);
+    }
+    // Orphaned without unreturned credentials: destroyed, and the task retries.
+    for (const inspection of ['exited 0\n600\n0', 'running\n600\n0', 'install-failed\n600\n0']) {
+        const { runtime, calls } = orphanFixture(inspection);
+        assert.equal(await runtime.inspectTaskLiveness('task-1'), 'stopped');
+        assert.deepEqual(calls, ['destroy orphan']);
+    }
+    // Orphaned with unreturned credentials: the agent is stopped first, then the guest keeps them for its retention window.
+    let orphan = orphanFixture('running\n600\n1');
+    assert.equal(await orphan.runtime.inspectTaskLiveness('task-1'), 'running');
+    assert.deepEqual(orphan.calls, ['SIGALRM orphan']);
+    orphan = orphanFixture('exited 137\n600\n1');
+    assert.equal(await orphan.runtime.inspectTaskLiveness('task-1'), 'stopped');
+    assert.deepEqual(orphan.calls, []);
+    // A failed deletion is checked again on the next recovery attempt.
+    orphan = orphanFixture('exited 0\n600\n0');
+    orphan.api.destroy = async () => { throw new Error('HTTP 503'); };
+    assert.equal(await orphan.runtime.inspectTaskLiveness('task-1'), 'running');
+});
+
+test('a run this process still drives is never treated as orphaned', async () => {
+    const { api, runtime, builder } = fixture();
+    api.status = 'running';
+    api.listTaskMachines = async () => [{ id: 'machine', state: 'started' }];
+    const exec = api.exec.bind(api);
+    let inspected = 0;
+    api.exec = async (id, args) => {
+        if (args[3] === 'inspect') { inspected++; return { stdout: 'running\n600\n0', exit_code: 0 }; }
+        return exec(id, args);
+    };
+    const run = runtime.start(builder.build());
+    await api.probing.promise;
+    assert.equal(await runtime.inspectTaskLiveness('task'), 'running');
+    assert.equal(inspected, 0);
+    assert.equal(api.destroyed, 0);
+    api.status = 'exited 0';
+    await run.wait();
+    await run.release!();
+});
+
+test('a task whose worker was killed mid-run is retried and its finished Machine removed', async () => {
+    // The killed worker's Machine: its agent finished (stop_reason end_turn) and nobody probed it since.
+    const { api, runtime, builder, calls } = orphanFixture('exited 0\n900\n0');
+    // Recovery no longer reschedules forever: the orphan is destroyed and the task runs again.
+    assert.equal(await runtime.inspectTaskLiveness('task'), 'stopped');
+    assert.deepEqual(calls, ['destroy orphan']);
+    assert.equal(await runtime.inspectTaskLiveness('task'), 'not_found');
+    const run = runtime.start(builder.build(), { taskId: 'task' });
+    assert.equal((await run.wait()).exitCode, 0);
+    await run.release!();
+    assert.equal(api.destroyed, 1, 'the retry destroys its own Machine');
+});
+
+test('the guest reports worker contact to recovery and ends an orphaned agent itself', t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fly-orphan-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const guest = wrapper.replaceAll(RUN, root);
+    const mode = (name: string) => execFileSync('python3', ['-I', '-c', guest, name], { encoding: 'utf8' }).trim().split('\n');
+    fs.writeFileSync(root + '/status', 'exited 0\n');
+    fs.writeFileSync(root + '/stdout', '');
+    fs.writeFileSync(root + '/stderr', '');
+    const old = new Date(Date.now() - 600_000);
+    fs.utimesSync(root + '/status', old, old);
+    const [state, idle, credentials] = mode('inspect');
+    assert.equal(state, 'exited 0');
+    assert.ok(Number(idle) >= 590);
+    assert.equal(credentials, '0');
+    assert.equal(Number(mode('inspect')[1]) >= 590, true, 'recovery inspection is not worker contact');
+    mode('probe');
+    assert.ok(Number(mode('inspect')[1]) < 5, 'a worker probe is contact');
+    fs.writeFileSync(root + '/credential-pending', '');
+    assert.equal(mode('inspect')[2], '1');
+    execFileSync('python3', ['-I', '-c', guest + `
+status('running')
+contact()
+assert wait_agent(subprocess.Popen(['true']), time.monotonic() + 30, 60) == 0
+agent = subprocess.Popen(['sleep', '30'])
+old = time.time() - 120
+for name in ('seen', 'status'):
+    os.utime(run / name, (old, old))
+started = time.monotonic()
+assert wait_agent(agent, time.monotonic() + 30, 60) is None
+contact()
+assert wait_agent(agent, time.monotonic() + 0.2, 60) is None
+assert time.monotonic() - started < 10
+agent.kill()
+agent.wait()
+`, 'test']);
+});
+
 test('returned provider JSON retains numeric usage and tuning values while masking credentials', async () => {
     const { runtime, api, builder } = fixture();
     builder.env('MAX_THINKING_TOKENS', '1024').env('CLAUDE_CODE_MAX_OUTPUT_TOKENS', '32000')

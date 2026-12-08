@@ -23,6 +23,7 @@ import { prepareLaunch, unsupportedFlyAgentType, unsupportedFlyMount } from './f
 import { flyCliVersionRefusal } from './fly/flyCliVersions.js';
 import { RUN } from './fly/wrapper.js';
 import { probe, waitForExit } from './fly/exitPoll.js';
+import { inspectFlyTaskLiveness, ownFlyMachine } from './fly/orphans.js';
 import { FlyStartInstalls, POLL_FAILURE_TOLERANCE } from './fly/startInstalls.js';
 import type { AgentRuntimePackageLoader } from './agentRuntimePackageIndex.js';
 import { remoteRuntimePackageSource } from './agentRuntimeRemotePackages.js';
@@ -37,12 +38,6 @@ export const flyLoginSupported = (type: AgentType): boolean => isRemoteAgentType
 
 // Operator catalog executables are not part of the Fly image contract: those servers stay refused (explicit) or dropped (auto-applied).
 const FLY_EXTENSION_CAPABILITIES = Object.freeze({ skills: true, remoteMcp: true, packageMcp: true, catalogMcp: false });
-
-const LIVE_MACHINE_STATES = new Set([
-    'pending', 'creating', 'created', 'starting', 'started', 'stopping', 'restarting', 'migrating',
-    'suspending', 'suspended', 'replacing', 'updating', 'destroying',
-]);
-const STOPPED_MACHINE_STATES = new Set(['stopped', 'archived', 'failed', 'launch_failed']);
 
 export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, ExecutionResult> {
     readonly kind = 'fly-machines';
@@ -68,20 +63,8 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
     }
 
     async inspectTaskLiveness(taskId: string): Promise<AgentRunLiveness> {
-        const api = this.client ?? new MachinesClient(flyConfig(this.environment));
-        const machines = await api.listTaskMachines?.(taskId);
-        if (!Array.isArray(machines)) return 'unavailable';
-        let liveness: AgentRunLiveness = 'not_found';
-        for (const machine of machines) {
-            const state = machine.state ?? '';
-            if (LIVE_MACHINE_STATES.has(state)) return 'running';
-            if (STOPPED_MACHINE_STATES.has(state)) {
-                if (liveness === 'not_found') liveness = 'stopped';
-            } else if (state !== 'destroyed') {
-                liveness = 'unavailable';
-            }
-        }
-        return liveness;
+        const config = flyConfig(this.environment);
+        return inspectFlyTaskLiveness(this.client ?? new MachinesClient(config), config.app, taskId);
     }
 
     /**
@@ -153,6 +136,7 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
                 return destroyed ??= retryCleanup(machine, 'destroy', () => slot.destroy(machine));
         };
         let mayHaveStarted = false;
+        let disown = () => {};
         const requestStop = (signal: NodeJS.Signals = 'SIGTERM', grace = 10_000) => {
             if (exited || stopping || settled) return false;
             stopping = credentialsPending && signal === 'SIGKILL' ? 'SIGTERM' : signal;
@@ -295,6 +279,8 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
                     // Each create attempt starts its own boot window; its provider timestamps can only move it earlier.
                     mayRetry: () => !stopping && !external.aborted, onAttempt: () => { bootStart = Date.now(); },
                     onBootStart: timestamp => { bootStart = Math.min(bootStart, timestamp); } });
+                // Recovery in this process never treats a Machine it is still driving as orphaned.
+                disown = ownFlyMachine(id);
                 // A retry after a refused derived image may have selected the start-time install instead.
                 installs = new FlyStartInstalls(spec.name, dispatch.image.selection.install, prepared.packageServers);
                 void api.logs(id, display, logs.signal).catch(() => {});
@@ -385,6 +371,7 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
         };
         const result = execute().finally(async () => {
             settled = true;
+            disown();
             clearTimeout(graceTimer);
             clearTimeout(timeoutTimer);
             external.removeEventListener('abort', abort);
