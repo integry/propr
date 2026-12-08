@@ -176,6 +176,16 @@ Licensed under the MIT License (verified from the published npm package
 metadata of the package and its @earendil-works dependencies).
 Source: https://github.com/earendil-works/pi
 
+## FFmpeg (installed in propr/agent image and on Sprites)
+
+A static GPL build from FFmpeg-Builds (it includes libx264 and other GPL
+libraries), installed as `/usr/local/bin/ffmpeg` for visual previews.
+Licensed under the GNU General Public License, version 3 or later. The
+build's license text is in the image at `/usr/share/licenses/ffmpeg/LICENSE.txt`.
+The pinned release and archive are the `FFMPEG_STATIC_*` ARGs in
+`Dockerfile.agent`.
+Source: https://ffmpeg.org/ and https://github.com/FFmpeg-Builds/FFmpeg-Builds
+
 ---
 
 ## Apache License 2.0 (full text)

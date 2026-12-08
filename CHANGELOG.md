@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Visual previews on Fly and local Docker.** The agent image now includes
+  headless Chromium's system libraries and fonts (the list Sprite setup
+  installs) and a static `ffmpeg` with libx264, so screenshots and H.264
+  MP4/GIF recordings work on Fly Machines and local Docker. `ffmpeg` is a
+  pinned FFmpeg-Builds release checked against a SHA-256 committed in
+  `Dockerfile.agent`, not Debian's package, which would add about 420 MiB.
+  Sprite setup installs the same checksum-verified binary and logs a warning
+  when the libraries or `ffmpeg` cannot be installed. `propr admission`
+  and `propr doctor` report whether image and video previews are available, so
+  a failed install or a custom `PROPR_FLY_IMAGE` without them shows the reason. (#4115)
+
 - **`ProPR review` status on pull requests.** After every review ProPR
   publishes its result on the reviewed commit as a `ProPR review` check run,
   or a commit status when the GitHub App may not create check runs: success

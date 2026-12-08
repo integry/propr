@@ -167,4 +167,7 @@ test("the runtime section says when restricted runs are refused and how MCP is r
   assert.deepEqual(formatRuntimeLines(docker).slice(0, 2), ["Agent runtime: docker (default) · instance network mode open", "  Restricted runs: enforced by egress-proxy-socket."]);
   assert.deepEqual(formatRuntimeLines(null, "Unknown agent runtime \"sprites\""), ["Agent runtime: unavailable: Unknown agent runtime \"sprites\""]);
   assert.deepEqual(formatRuntimeLines(undefined), [], "an older server without the section adds nothing");
+  assert.ok(!formatRuntimeLines(refusing).some((line) => line.includes("Visual previews")), "an older server without visual previews adds no line");
+  const previews = { ...refusing, visualPreviews: { images: "available" as const, video: "unavailable" as const, source: "sprite-setup" as const, reason: "The Sprite is missing ffmpeg." } };
+  assert.equal(formatRuntimeLines(previews).at(-1), "  Visual previews: images available, video unavailable. The Sprite is missing ffmpeg.");
 });

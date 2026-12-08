@@ -76,6 +76,13 @@ export interface AdmissionRuntime {
     unavailable?: string;
   };
   mcp: { transport: "private-network" | "reachable-url" | "ssh-reverse-forward" | "unavailable"; reason: string };
+  /** Absent from servers older than the visual preview capability. */
+  visualPreviews?: {
+    images: "available" | "unavailable" | "unknown";
+    video: "available" | "unavailable" | "unknown";
+    source: "agent-image" | "sprite-setup";
+    reason: string;
+  };
 }
 
 export async function getAgentRunAdmission(client?: ApiClient): Promise<AgentRunAdmissionReport> {

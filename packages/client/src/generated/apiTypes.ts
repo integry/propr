@@ -184,6 +184,16 @@ export interface AgentRunAdmissionRuntime {
     transport: "private-network" | "reachable-url" | "ssh-reverse-forward" | "unavailable";
     reason: string;
   };
+  /** Whether runs on this runtime can capture visual previews. */
+  visualPreviews: {
+    /** Screenshots: headless Chromium's system libraries are present. */
+    images: "available" | "unavailable" | "unknown";
+    /** Recordings: Chromium can start and ffmpeg can encode H.264 MP4. */
+    video: "available" | "unavailable" | "unknown";
+    /** agent-image: judged from the configured agent image; sprite-setup: reported by the latest Sprite setup. */
+    source: "agent-image" | "sprite-setup";
+    reason: string;
+  };
 }
 
 /** Admitted executions by state. */

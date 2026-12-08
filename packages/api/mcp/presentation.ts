@@ -138,6 +138,17 @@ function admissionSummary(result: Args): string {
 /** Appended when the default runtime refuses restricted runs, or its capabilities are unknown. */
 function runtimeSummary(result: Args): string {
   if (result.runtimeUnavailable) return ` Agent runtime unavailable: ${result.runtimeUnavailable}`;
+  return `${networkSummary(result)}${visualPreviewSummary(result)}`;
+}
+
+/** Appended when the runtime is known to lack what screenshots or recordings need. */
+function visualPreviewSummary(result: Args): string {
+  const previews = result.runtime?.visualPreviews;
+  if (!previews || (previews.images !== 'unavailable' && previews.video !== 'unavailable')) return '';
+  return ` Visual previews: images ${previews.images}, video ${previews.video}. ${previews.reason}`;
+}
+
+function networkSummary(result: Args): string {
   const network = result.runtime?.network;
   if (!network || network.restrictedRuns !== 'refused') return '';
   const runtime = result.runtime.runtime;
