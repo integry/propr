@@ -7,7 +7,8 @@ import { createListBlockedEventsHandler, createRetryQueueIssueHandler, createSki
 import path from 'path';
 import fs from 'fs-extra';
 import crypto from 'crypto';
-import { validatePagination, validateRepository, validateEnum, validateUUID, ALLOWED_EXTENSIONS } from './validation.js';
+import { validatePagination, validateRepository, validateEnum, validateUUID } from './validation.js';
+import { validateAttachmentUpload, wrapAttachmentUploadMiddleware } from './attachmentUploadFilter.js';
 import {
   checkDbAndAuth,
   sendCheckError,
@@ -61,26 +62,18 @@ import { attachCreator, projectCreator, rememberCreator } from '../services/crea
 const uploadDir = path.join(process.cwd(), 'temp_uploads');
 fs.ensureDirSync(uploadDir);
 
-const ALLOWED_MIME_TYPES = ['text/plain', 'text/markdown', 'text/csv', 'application/json', 'application/pdf', 'image/png', 'image/jpeg', 'image/gif', 'image/webp'];
-
 const upload = multer({
   dest: uploadDir,
   limits: { fileSize: 10 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
-    if (file.originalname.includes('..') || file.originalname.includes('/') || file.originalname.includes('\\'))
-      return cb(new Error('Invalid filename'));
-    if (file.originalname.length > 255)
-      return cb(new Error('Filename is too long (max 255 characters)'));
-    const ext = path.extname(file.originalname).toLowerCase();
-    if (ext && !ALLOWED_EXTENSIONS.includes(ext as typeof ALLOWED_EXTENSIONS[number]))
-      return cb(new Error(`File type not allowed. Allowed types: ${ALLOWED_EXTENSIONS.join(', ')}`));
-    if (!ALLOWED_MIME_TYPES.includes(file.mimetype))
-      return cb(new Error(`MIME type not allowed. Allowed types: ${ALLOWED_MIME_TYPES.join(', ')}`));
+    const check = validateAttachmentUpload(file);
+    if (!check.valid) return cb(new Error(check.error));
+    file.mimetype = check.normalizedMimeType;
     cb(null, true);
   },
 });
 
-export const attachmentUpload = upload.single('file');
+export const attachmentUpload = wrapAttachmentUploadMiddleware(upload.single('file'));
 export const goalAttachmentUpload = upload.array('files', 10);
 
 /** `dependsOnPlans` of a plan update: plan ids, or undefined when the field is absent; an Error when it is malformed. */

@@ -286,9 +286,16 @@ export function validateFileUpload(file: {
     }
   }
 
-  // Validate MIME type
-  if (file.mimetype && !ALLOWED_MIME_TYPES.includes(file.mimetype as typeof ALLOWED_MIME_TYPES[number])) {
-    return { valid: false, error: `File type not allowed. Allowed types: ${ALLOWED_MIME_TYPES.join(', ')}` };
+  // Validate MIME type (allowing generic browser MIME types like application/octet-stream for allowed text extensions)
+  if (file.mimetype) {
+    const baseMime = file.mimetype.split(';')[0].trim().toLowerCase();
+    const aliased = baseMime === 'text/x-markdown' ? 'text/markdown' : baseMime;
+    const ext = file.originalname ? getFileExtension(file.originalname) : null;
+    const isGenericAllowedText = (aliased === '' || aliased === 'application/octet-stream')
+      && ext !== null && ['.md', '.txt', '.log', '.csv', '.json'].includes(ext);
+    if (!isGenericAllowedText && !ALLOWED_MIME_TYPES.includes(aliased as typeof ALLOWED_MIME_TYPES[number])) {
+      return { valid: false, error: `File type not allowed. Allowed types: ${ALLOWED_MIME_TYPES.join(', ')}` };
+    }
   }
 
   return { valid: true };
