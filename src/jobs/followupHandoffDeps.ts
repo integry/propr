@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import {
     getAuthenticatedOctokit, getStateManager, inspectTaskContainerLivenessForTask, logger, TaskStates,
 } from '@propr/core';
-import type { UnprocessedComment } from '@propr/core';
+import type { ProviderAgentRuntime, UnprocessedComment } from '@propr/core';
 import type { PRProcessingLockRedisClient } from './prProcessingLock.js';
 import { restorePendingComments, withdrawPendingComments } from './prPendingComments.js';
 import { createFollowupHandoffGitOps, type FollowupHandoffGitOps } from './followupHandoffGitOps.js';
@@ -20,13 +20,88 @@ export interface TaskContainerInspection {
     container?: { id: string; name: string } | null;
 }
 
+/** What a liveness probe needs of the handoff: the request's agent label selects the runtime it ran on. */
+export type HandoffLivenessSubject = Pick<FollowupHandoffRecord, 'llm'>;
+
+/**
+ * Liveness of a run whose runtime has no task liveness source. Such a runtime
+ * runs the agent remotely and returns its results only through the worker that
+ * launched it, so an orphaned run cannot touch the retained worktree; the PR
+ * lease still guards against a live writer. Recovery treats it as settled
+ * instead of failing closed (and warning) on every sweep.
+ */
+export const HANDOFF_LIVENESS_UNTRACKED = 'untracked';
+
+/** Liveness that lets recovery or an operator act on the handoff. */
+export function handoffAgentSettled(liveness: string): boolean {
+    return liveness === 'stopped' || liveness === 'not_found' || liveness === HANDOFF_LIVENESS_UNTRACKED;
+}
+
+type LivenessRuntime = Pick<ProviderAgentRuntime, 'kind' | 'inspectTaskLiveness'>;
+
+export interface HandoffLivenessProbes {
+    /** The runtime the handoff's agent ran on. */
+    resolveRuntime?: (subject: HandoffLivenessSubject | undefined, log: LoggerLike) => Promise<LivenessRuntime>;
+    /** Exact task-labelled Docker container inspection, for runs on the local Docker runtime. */
+    inspectDocker?: (taskId: string) => Promise<TaskContainerInspection>;
+}
+
+async function resolveHandoffRuntime(subject: HandoffLivenessSubject | undefined, log: LoggerLike): Promise<LivenessRuntime> {
+    try {
+        // Lazy imports: the agent registry is only needed for the default probe.
+        const { resolvePRCommentRuntime } = await import('./prCommentAgentUtils.js');
+        return await resolvePRCommentRuntime(subject?.llm ?? null, log as unknown as Parameters<typeof resolvePRCommentRuntime>[1]);
+    } catch (error) {
+        // The request's agent can no longer be resolved (e.g. it was removed
+        // since launch): fall back to the instance's default runtime selection.
+        const kind = (process.env.PROPR_AGENT_RUNTIME?.trim() || 'docker').toLowerCase();
+        log.info({ llm: subject?.llm ?? null, runtime: kind, error: (error as Error).message },
+            'Could not resolve the follow-up agent runtime; checking liveness on the instance default runtime');
+        if (kind === 'docker') return { kind };
+        const { getAgentRuntime } = await import('@propr/core');
+        return getAgentRuntime({ runtime: kind });
+    }
+}
+
+/**
+ * Liveness of a handoff's agent on the runtime it actually ran on: exact
+ * task-labelled containers for Docker, the runtime's own task liveness (Fly
+ * Machine or Sprite state) for remote runtimes. A runtime with no liveness
+ * source reports {@link HANDOFF_LIVENESS_UNTRACKED}; one that cannot be
+ * resolved or reached reports `unavailable`, so callers fail closed.
+ */
+export async function inspectHandoffAgentLiveness(
+    taskId: string,
+    subject: HandoffLivenessSubject | undefined,
+    log: LoggerLike,
+    probes: HandoffLivenessProbes = {},
+): Promise<TaskContainerInspection> {
+    let runtime: LivenessRuntime;
+    try {
+        runtime = await (probes.resolveRuntime ?? resolveHandoffRuntime)(subject, log);
+    } catch (error) {
+        log.warn({ taskId, error: (error as Error).message }, 'Could not resolve the agent runtime to check follow-up liveness');
+        return { liveness: 'unavailable', container: null };
+    }
+    if (runtime.kind === 'docker') {
+        return (probes.inspectDocker ?? (id => inspectTaskContainerLivenessForTask(id)))(taskId);
+    }
+    if (!runtime.inspectTaskLiveness) return { liveness: HANDOFF_LIVENESS_UNTRACKED, container: null };
+    try {
+        return { liveness: await runtime.inspectTaskLiveness(taskId), container: null };
+    } catch (error) {
+        log.warn({ taskId, runtime: runtime.kind, error: (error as Error).message }, 'Failed to inspect remote agent liveness for task');
+        return { liveness: 'unavailable', container: null };
+    }
+}
+
 export interface FollowupHandoffRecoveryDeps {
     store?: FollowupHandoffStoreDeps;
     redis?: HandoffRedis;
     log?: LoggerLike;
     stateManager?: HandoffStateManager;
     getOctokit?: () => Promise<HandoffOctokit>;
-    inspectLiveness?: (taskId: string) => Promise<TaskContainerInspection>;
+    inspectLiveness?: (taskId: string, subject?: HandoffLivenessSubject) => Promise<TaskContainerInspection>;
     git?: FollowupHandoffGitOps;
     restoreComments?: (record: FollowupHandoffRecord, comments: UnprocessedComment[]) => Promise<void>;
     /** Removes a cancelled handoff's claimed comments from the pending list again (restored ones included). */
@@ -45,7 +120,7 @@ export interface ResolvedRecoveryDeps {
     log: LoggerLike;
     stateManager: HandoffStateManager;
     getOctokit: () => Promise<HandoffOctokit>;
-    inspectLiveness: (taskId: string) => Promise<TaskContainerInspection>;
+    inspectLiveness: (taskId: string, subject?: HandoffLivenessSubject) => Promise<TaskContainerInspection>;
     git: FollowupHandoffGitOps;
     restoreComments: (record: FollowupHandoffRecord, comments: UnprocessedComment[]) => Promise<void>;
     withdrawRestoredComments: (record: FollowupHandoffRecord, comments: UnprocessedComment[]) => Promise<void>;
@@ -112,7 +187,7 @@ export async function resolveRecoveryDeps(deps: FollowupHandoffRecoveryDeps): Pr
         log,
         stateManager: deps.stateManager ?? getStateManager() as unknown as HandoffStateManager,
         getOctokit,
-        inspectLiveness: deps.inspectLiveness ?? (taskId => inspectTaskContainerLivenessForTask(taskId)),
+        inspectLiveness: deps.inspectLiveness ?? ((taskId, subject) => inspectHandoffAgentLiveness(taskId, subject, log)),
         git,
         restoreComments: deps.restoreComments ?? (async (record, comments) => {
             const { owner, repo } = splitHandoffRepository(record.repository);

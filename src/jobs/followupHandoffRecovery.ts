@@ -5,7 +5,7 @@ import {
     adoptPRProcessingLock, releasePRProcessingLock, startPRProcessingLockHeartbeat,
 } from './prProcessingLock.js';
 import {
-    containerIdentityConflict, recordFailedClosed, resolveRecoveryDeps,
+    containerIdentityConflict, handoffAgentSettled, recordFailedClosed, resolveRecoveryDeps,
     type FollowupHandoffRecoveryDeps, type ResolvedRecoveryDeps,
 } from './followupHandoffDeps.js';
 import {
@@ -139,7 +139,7 @@ export async function recoverInterruptedFollowupHandoffs(
         for (const record of handoffs) {
             summary.inspected += 1;
             try {
-                const inspection = await resolved.inspectLiveness(record.task_id);
+                const inspection = await resolved.inspectLiveness(record.task_id, record);
                 const identityConflict = containerIdentityConflict(record, inspection);
                 if (identityConflict) {
                     summary.failedClosed += 1;
@@ -151,7 +151,7 @@ export async function recoverInterruptedFollowupHandoffs(
                     await reportHandoffOnTaskTimeline({ stateManager: resolved.stateManager, log: resolved.log }, record, 'agent container is still running; waiting');
                     continue;
                 }
-                if (inspection.liveness !== 'stopped' && inspection.liveness !== 'not_found') {
+                if (!handoffAgentSettled(inspection.liveness)) {
                     summary.failedClosed += 1;
                     await recordFailedClosed(record, resolved);
                     continue;
@@ -247,14 +247,14 @@ export async function adoptPredecessorFollowupHandoff(
         // and can publish nothing more; then this writer releases it instead.
         const releasable = await predecessorReleasable(record, resolved, params.currentTaskId);
         if (record.status === HANDOFF_AWAITING_OPERATOR && !releasable) return { blocked: 'predecessor_awaiting_operator' };
-        const inspection = await resolved.inspectLiveness(record.task_id);
+        const inspection = await resolved.inspectLiveness(record.task_id, record);
         const identityConflict = containerIdentityConflict(record, inspection);
         if (identityConflict) {
             await recordFailedClosed(record, resolved, identityConflict);
             return { blocked: 'predecessor_container_identity_mismatch' };
         }
         if (inspection.liveness === 'running') return { blocked: 'predecessor_agent_still_running' };
-        if (inspection.liveness !== 'stopped' && inspection.liveness !== 'not_found') {
+        if (!handoffAgentSettled(inspection.liveness)) {
             await recordFailedClosed(record, resolved);
             return { blocked: 'predecessor_liveness_unavailable' };
         }

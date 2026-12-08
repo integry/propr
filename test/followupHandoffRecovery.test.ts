@@ -56,6 +56,8 @@ const {
     recoverInterruptedFollowupHandoffs, releaseFollowupHandoffRecord, settleFollowupHandoffAfterFailure,
 } = await import('../src/jobs/followupHandoffRecovery.js');
 const { adoptPRProcessingLock } = await import('../src/jobs/prProcessingLock.js');
+const { inspectHandoffAgentLiveness, HANDOFF_LIVENESS_UNTRACKED } = await import('../src/jobs/followupHandoffDeps.js');
+const { FlyMachinesRuntime } = await import('../packages/core/src/agents/runtime/flyMachinesRuntime.ts');
 
 const BRANCH = 'propr/pr-7';
 const KEY = { repository: 'acme/widgets', pull_request: 7 };
@@ -307,6 +309,78 @@ const publishedComments = (h: Harness) => h.octokit.comments.filter(comment => c
 beforeEach(async () => {
     await database(PR_FOLLOWUP_HANDOFFS_TABLE).delete();
     queuedFollowupJobs.length = 0;
+});
+
+/** A Fly Machines runtime whose Machines API lists the given Machine states for the task. */
+function flyRuntimeListing(states: () => Array<string | undefined>, calls: string[]) {
+    return new FlyMachinesRuntime({
+        async listTaskMachines(taskId: string) {
+            calls.push(taskId);
+            return states().map((state, index) => ({ id: `machine-${index}`, state }));
+        },
+    } as never);
+}
+
+const dockerMustNotRun = async () => { throw new Error('docker inspect must not run for a Fly Machines handoff'); };
+
+test('Fly Machines handoff liveness comes from Machine state, never docker inspect', async () => {
+    const calls: string[] = [];
+    let states: Array<string | undefined> = ['started'];
+    const flyRuntime = flyRuntimeListing(() => states, calls);
+    const probes = { resolveRuntime: async () => flyRuntime, inspectDocker: dockerMustNotRun };
+    const inspect = () => inspectHandoffAgentLiveness('task-1', { llm: 'claude' }, silentLog, probes);
+
+    assert.deepEqual(await inspect(), { liveness: 'running', container: null });
+    states = ['stopped'];
+    assert.equal((await inspect()).liveness, 'stopped');
+    states = ['destroyed'];
+    assert.equal((await inspect()).liveness, 'not_found');
+    states = [undefined];
+    assert.equal((await inspect()).liveness, 'unavailable', 'an unknown Machine state fails closed');
+    assert.deepEqual(calls, ['task-1', 'task-1', 'task-1', 'task-1']);
+
+    const unreachable = { resolveRuntime: async () => ({ kind: 'fly-machines', async inspectTaskLiveness(): Promise<never> { throw new Error('HTTP 503'); } }), inspectDocker: dockerMustNotRun };
+    assert.equal((await inspectHandoffAgentLiveness('task-1', { llm: 'claude' }, silentLog, unreachable)).liveness, 'unavailable');
+});
+
+test('a runtime with no liveness source skips the check instead of failing closed', async () => {
+    const warnings: string[] = [];
+    const log = { ...silentLog, warn: (_context: unknown, message: string) => { warnings.push(message); } };
+    const probes = { resolveRuntime: async () => ({ kind: 'custom-remote' }), inspectDocker: dockerMustNotRun };
+    assert.deepEqual(await inspectHandoffAgentLiveness('task-1', { llm: 'claude' }, log, probes),
+        { liveness: HANDOFF_LIVENESS_UNTRACKED, container: null });
+    assert.deepEqual(warnings, []);
+
+    const docker = { resolveRuntime: async () => ({ kind: 'docker' }), inspectDocker: async () => ({ liveness: 'running', container: { id: 'c1', name: 'agent' } }) };
+    assert.equal((await inspectHandoffAgentLiveness('task-1', { llm: 'claude' }, log, docker)).liveness, 'running', 'local runs still use docker');
+});
+
+test('recovery of a Fly Machines run waits for a started Machine and resumes once it stops', async () => {
+    const h = await createHarness();
+    const calls: string[] = [];
+    let states = ['started'];
+    const flyRuntime = flyRuntimeListing(() => states, calls);
+    const deps = {
+        ...h.deps,
+        inspectLiveness: (taskId: string, subject?: { llm: string | null }) => inspectHandoffAgentLiveness(taskId, subject, silentLog,
+            { resolveRuntime: async () => flyRuntime, inspectDocker: dockerMustNotRun }),
+    };
+    await seedHandoff(h);
+    await agentEdit(h);
+
+    const live = await recoverInterruptedFollowupHandoffs(deps);
+    assert.equal(live.skippedLiveAgent, 1);
+    assert.equal(live.failedClosed, 0, 'a live Machine is not a liveness failure');
+    assert.equal(h.counters.commits + h.counters.pushes, 0);
+    const held = await loadFollowupHandoff({ database }, KEY);
+    assert.equal(held?.status, HANDOFF_ACTIVE);
+    assert.equal(held?.status_reason, null, 'no liveness_unavailable diagnostic is recorded');
+
+    states = ['stopped'];
+    const resumed = await recoverInterruptedFollowupHandoffs(deps);
+    assert.equal(resumed.failedClosed, 0);
+    assert.equal(resumed.published, 1);
+    assert.deepEqual(calls, ['task-1', 'task-1']);
 });
 
 test('restart while the agent container is live leaves the handoff and worktree untouched', async () => {
