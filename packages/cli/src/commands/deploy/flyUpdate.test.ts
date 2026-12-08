@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { FLY_PREVIOUS_IMAGE_METADATA_KEY, FLY_ROLE_METADATA_KEY, FLY_ROLLBACK_RESTORE_ENTRY, FLY_ROLLBACK_RESTORE_TOKEN_PATH, FLY_UPDATE_GUARD_ROLE, FLY_UPDATE_TOKEN_ENV, FlyUpdateApiError, buildFlyMachineRollbackSwitch, buildFlyRollbackRestoreAbort, flyRollbackRestorePlan, type FlyMachineImageUpdate, type FlyMachineSnapshot, type IdleBlocker } from "@propr/shared";
+import { FLY_PREVIOUS_IMAGE_METADATA_KEY, FLY_ROLE_METADATA_KEY, FLY_ROLLBACK_RESTORE_ENTRY, FLY_ROLLBACK_RESTORE_TOKEN_PATH, FLY_UPDATE_GUARD_ROLE, FLY_UPDATE_TOKEN_ENV, FlyUpdateApiError, buildFlyMachineRollbackSwitch, buildFlyRollbackRestoreAbort, flyRollbackRestorePlan, proprImageVersion, type FlyMachineImageUpdate, type FlyMachineSnapshot, type IdleBlocker } from "@propr/shared";
 import { RestartInProgressError, runFlyUpdate, selectControlPlaneMachine, type FlyUpdateCliDeps } from "./flyUpdate.js";
 
 /** The instance's restart hold lease. */
 const HOLD_LEASE_MS = 5 * 60_000;
+/** The digest the registry stub resolves every release tag to: an update deploys `tag@digest`. */
+const DIGEST = `sha256:${"0b".repeat(32)}`;
+const PINNED = `docker.io/propr/app:0.10.0@${DIGEST}`;
 
 function controlPlane(image = "docker.io/propr/app:0.9.4", metadata: Record<string, string> = {}): FlyMachineSnapshot {
   return {
@@ -35,7 +38,7 @@ function deps(overrides: Partial<FlyUpdateCliDeps> = {}, machine = controlPlane(
       if (plan) machine.config = buildFlyMachineRollbackSwitch(machine, plan.toImage).body.config;
     },
     latestRelease: async () => ({ version: "0.10.0", releaseNotesUrl: "https://github.com/integry/propr/releases/tag/v0.10.0", publishedAt: null }),
-    imageExists: async () => true,
+    imageDigest: async () => DIGEST,
     shipsRollbackRestore: async () => true,
     healthVersion: async () => { healthCalls += 1; return healthCalls > 1 ? "0.10.0" : "0.9.4"; },
     healthy: async () => true,
@@ -51,14 +54,25 @@ function deps(overrides: Partial<FlyUpdateCliDeps> = {}, machine = controlPlane(
 test("updates only the app container to the latest release and confirms /health", async () => {
   const d = deps();
   const result = await runFlyUpdate({ app: "my-propr" }, d.value);
-  assert.equal(result.toImage, "docker.io/propr/app:0.10.0");
+  assert.equal(result.toImage, PINNED);
   assert.equal(result.confirmed, true);
   const [body] = d.updates;
   assert.equal(body.skip_launch, false);
   const containers = body.config.containers as Array<{ name: string; image: string }>;
-  assert.deepEqual(containers.map((c) => c.image), ["redis:7-alpine", "docker.io/propr/app:0.10.0"]);
+  assert.deepEqual(containers.map((c) => c.image), ["redis:7-alpine", PINNED]);
   assert.equal((body.config.metadata as Record<string, string>)[FLY_PREVIOUS_IMAGE_METADATA_KEY], "docker.io/propr/app:0.9.4");
   assert.ok(d.log.some((line) => line.includes("integry/propr `main`")), "explains the fly.toml pin");
+});
+
+test("deploys the digest the tag pointed to when checked, and records the digest the Machine runs (S1)", async () => {
+  const running = `sha256:${"9f".repeat(32)}`;
+  const machine = { ...controlPlane(), image_ref: { registry: "docker.io", repository: "propr/app", tag: "0.9.4", digest: running } };
+  const d = deps({}, machine);
+  const result = await runFlyUpdate({ app: "my-propr" }, d.value);
+  assert.equal(result.toImage, PINNED);
+  assert.equal(result.fromImage, `docker.io/propr/app:0.9.4@${running}`);
+  assert.equal((d.updates[0].config.metadata as Record<string, string>)[FLY_PREVIOUS_IMAGE_METADATA_KEY], `docker.io/propr/app:0.9.4@${running}`,
+    "a later --rollback returns to the bits that ran, whatever the tag points to by then");
 });
 
 test("refuses a downgrade and a pre-release", async () => {
@@ -106,7 +120,7 @@ test("the hold is the last step before the switch and is kept for the restart; a
 });
 
 test("refuses a release whose image is not published", async () => {
-  const d = deps({ imageExists: async () => false });
+  const d = deps({ imageDigest: async () => null });
   await assert.rejects(runFlyUpdate({ app: "my-propr" }, d.value), /does not exist on Docker Hub/);
 });
 
@@ -273,7 +287,7 @@ test("--dry-run prints the update and rollback plans without creating a secret o
   let secretCalls = 0;
   const d = deps({ ensureUpdateTokenSecret: async () => { secretCalls += 1; return "created"; } });
   const result = await runFlyUpdate({ app: "my-propr", dryRun: true }, d.value);
-  assert.equal(result.toImage, "docker.io/propr/app:0.10.0");
+  assert.equal(result.toImage, PINNED);
   assert.equal(result.confirmed, false);
   assert.equal(d.updates.length, 0);
   assert.equal(secretCalls, 0);
@@ -328,7 +342,7 @@ function sharedApp(image = "docker.io/propr/app:0.9.4") {
 
 function flyMachineVersion(machine: FlyMachineSnapshot): string | null {
   const app = (machine.config?.containers as Array<{ name: string; image: string }>).find((c) => c.name === "app");
-  return app ? app.image.split(":").pop() ?? null : null;
+  return app ? proprImageVersion(app.image) : null;
 }
 
 test("two CLI updates: the one validated on a stale read cannot downgrade the Machine the other updated", async () => {
@@ -339,11 +353,11 @@ test("two CLI updates: the one validated on a stale read cannot downgrade the Ma
   const bWaiting = new Promise<void>((resolve) => { bAtRegistry = resolve; });
   // B read the Machine at 0.9.4 and validated 0.10.0, then waits on the registry while A installs 0.11.0.
   const b = runFlyUpdate({ app: "my-propr", version: "0.10.0" }, app.client({
-    imageExists: async () => { bAtRegistry(); await bChecked; return true; },
+    imageDigest: async () => { bAtRegistry(); await bChecked; return DIGEST; },
   }));
   await bWaiting;
   const a = await runFlyUpdate({ app: "my-propr", version: "0.11.0" }, app.client());
-  assert.equal(a.toImage, "docker.io/propr/app:0.11.0");
+  assert.equal(a.toImage, `docker.io/propr/app:0.11.0@${DIGEST}`);
   assert.equal(app.held(), false, "A's restart released its hold");
   resumeB();
 
@@ -366,7 +380,7 @@ test("an update builds its switch and previous-image record from the Machine rea
   const [body] = d.updates;
   assert.equal((body.config.metadata as Record<string, string>)[FLY_PREVIOUS_IMAGE_METADATA_KEY], "docker.io/propr/app:0.9.5");
   const appContainer = (body.config.containers as Array<{ name: string; image: string; secrets?: Array<{ name: string }> }>).find((c) => c.name === "app");
-  assert.equal(appContainer?.image, "docker.io/propr/app:0.10.0");
+  assert.equal(appContainer?.image, PINNED);
   assert.ok(appContainer?.secrets?.some((s) => s.name === FLY_UPDATE_TOKEN_ENV), "the token secret is listed on the fresh config too");
 });
 
@@ -374,7 +388,7 @@ test("an update whose target was installed meanwhile changes nothing and release
   const reads = [controlPlane("docker.io/propr/app:0.9.4"), controlPlane("docker.io/propr/app:0.10.0")];
   const d = deps({ listMachines: async () => [reads.length > 1 ? reads.shift() as FlyMachineSnapshot : reads[0]] });
   const result = await runFlyUpdate({ app: "my-propr", version: "0.10.0" }, d.value);
-  assert.equal(result.toImage, "docker.io/propr/app:0.10.0");
+  assert.equal(result.toImage, PINNED);
   assert.deepEqual(d.updates, []);
   assert.deepEqual(d.events, ["hold", "release"]);
 });
@@ -434,7 +448,7 @@ test("a switch Fly applied but whose answer was lost is followed through, keepin
     throw lostAnswer();
   };
   const result = await runFlyUpdate({ app: "my-propr" }, d.value);
-  assert.equal(result.toImage, "docker.io/propr/app:0.10.0");
+  assert.equal(result.toImage, PINNED);
   assert.equal(result.confirmed, true);
   assert.deepEqual(d.events, ["hold", "switch"]);
   assert.ok(d.log.some((line) => /did not answer the switch request[\s\S]*now runs docker\.io\/propr\/app:0\.10\.0/.test(line)));

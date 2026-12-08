@@ -13,12 +13,16 @@ function settleRecord(record: FlyUpdateRecord, currentVersion: string, log: (mes
       message: updated ? `Updated to ${currentVersion}.` : `Rolled back to ${currentVersion}.`,
     };
   }
-  // Back on the image the update replaced: the new image never came up and the rollback guard (or the CLI) switched back.
+  // Still (or again) on the image the update replaced.
   if (record.phase === 'restarting' && record.fromVersion && record.fromVersion === currentVersion && target !== currentVersion) {
+    // A rollback's restore-only boot marks the update it undoes; without that mark, nothing was rolled back:
+    // the process stopped after recording the update, before Fly applied (or was even sent) the switch.
     return {
       ...record,
       phase: 'failed',
-      message: `The update to ${target ?? record.toImage} did not come up; the Machine was rolled back to ${currentVersion}.`,
+      message: record.rolledBackAt
+        ? `The update to ${target ?? record.toImage} did not come up; the Machine was rolled back to ${currentVersion}.`
+        : `The update to ${target ?? record.toImage} never took effect: the Machine still runs ${currentVersion}, and no rollback was made (the switch was not applied). Start the update again.`,
     };
   }
   const downgraded = record.phase === 'completed' && target && isStableVersion(target) && isStableVersion(currentVersion)

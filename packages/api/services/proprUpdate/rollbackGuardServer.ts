@@ -128,13 +128,14 @@ export function runRollbackGuardFromEnv(env: NodeJS.ProcessEnv = process.env): S
   const raw = env[ROLLBACK_GUARD_ENV];
   if (!raw) throw new Error(`${ROLLBACK_GUARD_ENV} is not set`);
   const config = JSON.parse(raw) as RollbackGuardConfig;
+  if (!config.tokenSecret) throw new Error(`${ROLLBACK_GUARD_ENV} names no Fly secret for the token`);
   const token = readFileSync(ROLLBACK_GUARD_TOKEN_PATH, 'utf8').trim();
   const client = createFlyMachineUpdateClient({ app: config.app, machineId: config.machineId, token, baseUrl: 'http://_api.internal:4280' });
   const instanceUrl = `http://${config.machineId}.vm.${config.app}.internal:${config.port}/health`;
   const guard = createRollbackGuard({
     config,
     client,
-    token: config.tokenSecret ? { secretName: config.tokenSecret } : { value: token },
+    token: { secretName: config.tokenSecret },
     instanceVersion: async () => {
       const response = await fetch(instanceUrl, { signal: AbortSignal.timeout(4_000) });
       if (!response.ok) return null;

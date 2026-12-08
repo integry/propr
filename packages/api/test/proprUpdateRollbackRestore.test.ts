@@ -108,6 +108,24 @@ describe('the restore-only boot of a rollback (F23)', () => {
     });
   });
 
+  test('a rollback of an update marks it, so the boot on the earlier image reports a rollback, not a switch never made (M2)', async () => {
+    const machine = inRestoreBoot(dashboard());
+    const h = restoreHarness(machine, { status: 'compatible' });
+    h.store.writeRecord({ phase: 'restarting', action: 'update', fromImage: TO, toImage: FROM, fromVersion: '0.9.4', toVersion: '0.10.0', startedAt: '2026-12-07T12:00:00.000Z' });
+    assert.deepEqual(await h.run(), { status: 'switched', database: 'compatible' });
+    assert.equal(h.store.readRecord()?.rolledBackAt, '2026-12-07T12:07:00.000Z');
+    assert.equal(h.store.readRecord()?.phase, 'restarting', 'the boot on the earlier image settles it');
+  });
+
+  test('a new image that failed before it migrated (no record of its own) is told apart as unknown, not as a database that would not start (B1)', async () => {
+    const machine = inRestoreBoot(dashboard());
+    const h = restoreHarness(machine, { status: 'refused', reason: 'what 0.10.0 applied to the database is unknown (no record)', unknown: true });
+    const result = await h.run();
+    assert.equal(result.status, 'aborted');
+    assert.match((result as { reason: string }).reason, /whether 0\.9\.4 starts on the database cannot be told/);
+    assert.doesNotMatch((result as { reason: string }).reason, /would not start/);
+  });
+
   test('a database that cannot be made to fit switches nothing: the Machine is put back as it was, and Settings is told why', async () => {
     const machine = inRestoreBoot(dashboard());
     const h = restoreHarness(machine, { status: 'refused', reason: '0.10.0 applied 1 migration(s) (latest: 002_b.js) and no copy of the database from before is on the volume' });
@@ -148,7 +166,7 @@ describe('the restore-only boot of a rollback (F23)', () => {
     const machine = inRestoreBoot(dashboard());
     const h = restoreHarness(machine, { status: 'compatible' });
     const other = inRestoreBoot(dashboard());
-    other.config = buildFlyRollbackRestoreBoot(dashboard(), { toImage: TO, token: { value: 't' }, requestedAt: '2026-12-07T13:00:00.000Z' }).body.config;
+    other.config = buildFlyRollbackRestoreBoot(dashboard(), { toImage: TO, token: { secretName: 'PROPR_FLY_UPDATE_TOKEN' }, requestedAt: '2026-12-07T13:00:00.000Z' }).body.config;
     const stale = runRollbackRestore({
       plan: flyRollbackRestorePlan(machine.config) as never, log: () => undefined,
       client: { getMachine: async () => other, updateMachine: async () => { throw new Error('must not switch'); } },

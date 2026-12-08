@@ -112,7 +112,7 @@ export { describeDatabaseForRollback, restoreDatabaseForRollbackFrom } from './d
 export { applyDatabaseMigrations, assertDatabaseNotNewerThanCode, DatabaseNewerThanCodeError, describeDatabaseNewerThanCode, findNewerMigrations, listAppliedMigrations, listShippedMigrations, type AppliedMigrationSource, type MigrationDatabase, type MigrationGateOptions } from './db/migrationGate.js';
 export {
     DATABASE_SNAPSHOT_ENV, DatabaseSnapshotError, databaseSnapshotDir, describeRollbackDatabase, readPreMigrationSnapshot, restoreDatabaseBeforeRollback, snapshotDatabaseBeforeMigrations,
-    type PreMigrationSnapshot, type RollbackDatabaseState, type RollbackRestoreOutcome, type SnapshotDatabase, type SnapshotOutcome,
+    type PreMigrationSnapshot, type RollbackDatabaseContext, type RollbackDatabaseState, type RollbackRestoreOutcome, type SnapshotDatabase, type SnapshotOutcome,
 } from './db/databaseSnapshot.js';
 export { installSqliteRetry, retryOnSqliteContention, replayableTransaction, isSqliteContentionError, isSqliteSnapshotConflict, sqliteRetryDelayMs } from './db/sqliteRetry.js';
 export type { SqliteRetryOptions } from './db/sqliteRetry.js';

@@ -984,6 +984,8 @@ export interface FlyUpdateRecord {
   startedAt: string;
   finishedAt?: string;
   message?: string;
+  /** Set on an update when a rollback started switching the Machine back from its image. */
+  rolledBackAt?: string;
 }
 
 /** Start a prepared Fly self-update. */

@@ -3,6 +3,12 @@ import type { UpdateStore } from './updateStore.js';
 
 /** Fly secret `propr deploy fly --idle-shutdown` stores: also an app-scoped deploy token. */
 const FLY_MACHINE_STOP_TOKEN_ENV = 'PROPR_FLY_MACHINE_STOP_TOKEN';
+/**
+ * The Fly app secret a token pasted in Settings is copied to before a guard
+ * or a rollback's restore-only boot needs it: those Machines read it by name,
+ * so its value never appears in a Machine config (S2).
+ */
+export const FLY_SETTINGS_TOKEN_SECRET = 'PROPR_FLY_SETTINGS_TOKEN';
 
 export type FlyTokenSource = 'fly_secret' | 'volume' | 'idle_stop_token';
 
@@ -28,9 +34,27 @@ export function flyTokenCandidates(env: NodeJS.ProcessEnv, store: Pick<UpdateSto
   return candidates;
 }
 
-/** How a Machine started for an update or a rollback gets a token: the Fly secret by name, else its value. */
+/**
+ * The Fly secret a Machine started for an update or a rollback reads the
+ * token from. A token pasted in Settings is read from
+ * {@link FLY_SETTINGS_TOKEN_SECRET}, which must be set first (see
+ * flySelfUpdate.ts): a token value is never handed to a Machine config.
+ */
 export function flyTokenFileSource(candidate: FlyTokenCandidate): FlyRollbackRestoreToken {
   if (candidate.source === 'fly_secret') return { secretName: FLY_UPDATE_TOKEN_ENV };
   if (candidate.source === 'idle_stop_token') return { secretName: FLY_MACHINE_STOP_TOKEN_ENV };
-  return { value: candidate.token };
+  return { secretName: FLY_SETTINGS_TOKEN_SECRET };
+}
+
+/**
+ * Why a pasted token is refused before it is even tried, or null. Fly deploy
+ * tokens (`fly tokens create deploy`) are macaroons (`FlyV1 fm2_…`) that can
+ * be scoped to one app; a personal access token (`fo1_…`, `fly auth token` of
+ * an older account) reaches every app and organization of its user, so it is
+ * never stored.
+ */
+export function flyTokenFormatProblem(token: string, app: string): string | null {
+  const trimmed = token.trim();
+  if (/^(FlyV1\s+)?fm\d_/.test(trimmed)) return null;
+  return `This is not a Fly deploy token: it would reach every app of its account. Create one scoped to this app with \`fly tokens create deploy -a ${app}\` and paste it here.`;
 }

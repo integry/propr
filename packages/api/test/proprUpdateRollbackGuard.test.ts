@@ -61,7 +61,7 @@ function guardHarness(options: { instanceVersion?: string | null; machine?: FlyM
       getMachine: async () => structuredClone(machine),
       updateMachine: async body => { updates.push(body); return { id: machine.id, config: body.config }; },
     },
-    token: { value: 'guard-token' },
+    token: { secretName: 'PROPR_FLY_UPDATE_TOKEN' },
     instanceVersion: async () => version,
     instanceHealthy: async () => healthy,
     now: () => clock,
@@ -99,16 +99,19 @@ describe('rollback guard Machine', () => {
     assert.equal(JSON.parse(env.PROPR_UPDATE_GUARD).port, 4000);
     assert.doesNotMatch(JSON.stringify(built.body), /one-time-key/, 'only the key hash leaves the instance');
 
-    const stored = buildRollbackGuardMachine({ machine: updatedMachine(), token: { value: 'FlyV1 stored' }, config });
-    assert.deepEqual((stored?.body.config as { files: unknown }).files, [{ guest_path: ROLLBACK_GUARD_TOKEN_PATH, raw_value: Buffer.from('FlyV1 stored').toString('base64') }]);
+    // A token pasted in Settings is read from the Fly secret it was copied to: never a value in the config (S2).
+    const stored = buildRollbackGuardMachine({ machine: updatedMachine(), token: { secretName: 'PROPR_FLY_SETTINGS_TOKEN' }, config });
+    assert.deepEqual((stored?.body.config as { files: unknown }).files, [{ guest_path: ROLLBACK_GUARD_TOKEN_PATH, secret_name: 'PROPR_FLY_SETTINGS_TOKEN' }]);
+    assert.equal(JSON.parse((stored?.body.config as { env: Record<string, string> }).env.PROPR_UPDATE_GUARD).tokenSecret, 'PROPR_FLY_SETTINGS_TOKEN');
+    assert.throws(() => buildRollbackGuardMachine({ machine: updatedMachine(), token: { value: 'FlyV1 stored' } as never, config }), /from a Fly secret/);
 
-    assert.equal(buildRollbackGuardMachine({ machine: { id: 'm-123', config: { image: TO } }, token: { value: 'x' }, config }), null);
+    assert.equal(buildRollbackGuardMachine({ machine: { id: 'm-123', config: { image: TO } }, token: { secretName: 'PROPR_FLY_UPDATE_TOKEN' }, config }), null);
   });
 
   test('joins only the service on the port it listens on', () => {
     const metrics = { protocol: 'tcp', internal_port: 9091, ports: [{ port: 9091, handlers: ['http'] }] };
     const machine: FlyMachineSnapshot = { id: 'm-123', config: { image: TO, services: [SERVICE, metrics] } };
-    const built = buildRollbackGuardMachine({ machine, token: { value: 'x' }, config });
+    const built = buildRollbackGuardMachine({ machine, token: { secretName: 'PROPR_FLY_UPDATE_TOKEN' }, config });
     const services = (built?.body.config as { services: Array<{ internal_port: number }> }).services;
     assert.deepEqual(services.map(service => service.internal_port), [4000], 'a port the guard does not answer on would only take traffic from the instance');
   });
@@ -121,7 +124,7 @@ describe('rollback guard Machine', () => {
       waitStarted: async () => { calls.push('wait'); if (startFails) throw new Error('timed out'); },
       destroyMachine: async id => { calls.push(`destroy:${id}`); },
     });
-    const input = { app: 'my-propr', machine: updatedMachine(), fromImage: FROM, toImage: TO, fromVersion: '0.9.4', toVersion: '0.10.0', token: { value: 't' }, now: 0 };
+    const input = { app: 'my-propr', machine: updatedMachine(), fromImage: FROM, toImage: TO, fromVersion: '0.9.4', toVersion: '0.10.0', token: { secretName: 'PROPR_FLY_UPDATE_TOKEN' }, now: 0 };
     const handle = await launchRollbackGuard({ ...input, client: client(false) });
     assert.equal(handle?.machineId, 'guard-1');
     assert.equal(handle?.url, 'https://my-propr.fly.dev');
@@ -147,7 +150,7 @@ describe('rollback guard Machine', () => {
     // in a restore-only boot, and only then switches to the previous image. The previous image needs nothing new.
     assert.equal(g.updates[0].config.image, TO);
     assert.equal(flyRollbackRestorePlan(g.updates[0].config)?.toImage, FROM);
-    assert.deepEqual(g.updates[0].config.files, [{ guest_path: FLY_ROLLBACK_RESTORE_TOKEN_PATH, raw_value: Buffer.from('guard-token').toString('base64') }]);
+    assert.deepEqual(g.updates[0].config.files, [{ guest_path: FLY_ROLLBACK_RESTORE_TOKEN_PATH, secret_name: 'PROPR_FLY_UPDATE_TOKEN' }]);
     const switched = afterRestoreBoot(g.updates[0]);
     assert.equal(switched.config.image, FROM);
     assert.deepEqual(switched.config.metadata, { fly_process_group: 'app' }, 'the recorded previous image is consumed');
@@ -275,6 +278,17 @@ describe('rollback guard Machine', () => {
   });
 });
 
+describe('an update whose switch never happened (M2)', () => {
+  test('the next boot on the same version says the switch was not applied, not that it was rolled back', () => {
+    const store = harness().store;
+    store.writeRecord({ phase: 'restarting', action: 'update', fromImage: FROM, toImage: TO, fromVersion: '0.9.4', toVersion: '0.10.0', startedAt: '2026-12-07T12:00:00.000Z' });
+    const record = reconcileFlyUpdateAtBoot(store, { currentVersion: '0.9.4' });
+    assert.equal(record?.phase, 'failed');
+    assert.match(record?.message ?? '', /never took effect: the Machine still runs 0\.9\.4, and no rollback was made/);
+    assert.doesNotMatch(record?.message ?? '', /rolled back to/);
+  });
+});
+
 describe('update with a rollback guard', () => {
   test('returns the guard to the page; an update whose guard cannot start is not started', async () => {
     const h = harness();
@@ -290,7 +304,8 @@ describe('update with a rollback guard', () => {
 
   test('the process that boots on the previous image after a guard rollback records the failed update', async () => {
     const h = harness({ machine: { id: 'm-123', config: { image: FROM, metadata: {} } } });
-    h.store.writeRecord({ phase: 'restarting', action: 'update', fromImage: FROM, toImage: TO, fromVersion: '0.9.4', toVersion: '0.10.0', startedAt: '2026-12-07T12:00:00.000Z' });
+    // The rollback's restore-only boot marked the update it undid.
+    h.store.writeRecord({ phase: 'restarting', action: 'update', fromImage: FROM, toImage: TO, fromVersion: '0.9.4', toVersion: '0.10.0', startedAt: '2026-12-07T12:00:00.000Z', rolledBackAt: '2026-12-07T12:03:00.000Z' });
     const record = reconcileFlyUpdateAtBoot(h.store, { currentVersion: '0.9.4' });
     assert.equal(record?.phase, 'failed');
     assert.match(record?.message ?? '', /did not come up; the Machine was rolled back to 0\.9\.4/);
@@ -307,7 +322,7 @@ describe('rollback target after `propr deploy fly --update`', () => {
       updateMachine: async (_app, _id, body) => { machine.config = body.config; return machine; },
       waitStarted: async () => undefined,
       latestRelease: async () => ({ version: '0.10.0', releaseNotesUrl: 'https://github.com/integry/propr/releases/tag/v0.10.0', publishedAt: null }),
-      imageExists: async () => true,
+      imageDigest: async () => `sha256:${'0a'.repeat(32)}`,
       shipsRollbackRestore: async () => true,
       healthVersion: async () => '0.10.0',
       healthy: async () => true,

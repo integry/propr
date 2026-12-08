@@ -9,8 +9,10 @@
  * - right before the switch the instance holds new work back and reports
  *   what runs now (`/api/admin/updates/restart-hold`); running work, or an
  *   instance that cannot hold or report it, refuses the restart unless --yes;
- * - the target image must exist on Docker Hub;
- * - the replaced image is recorded in the Machine metadata, and
+ * - the target image must exist on Docker Hub, and is deployed by the digest
+ *   its tag pointed to when checked (`propr/app:X.Y.Z@sha256:…`);
+ * - the replaced image is recorded in the Machine metadata, pinned to the
+ *   digest the Machine runs, and
  *   `--update --rollback` goes back to it without relying on anything in that
  *   (possibly much older) image: the Machine restarts on the image it runs now
  *   in a restore-only boot, which restores the database copy taken before that
@@ -53,6 +55,7 @@ import {
   flyRollbackRestorePlan,
   isFlyUpdateGuardMachine,
   normalizeStableVersion,
+  pinProprAppImage,
   proprAppImage,
   proprImageVersion,
   reconcileFailedFlySwitch,
@@ -82,7 +85,8 @@ export interface FlyUpdateCliDeps {
   updateMachine(app: string, machineId: string, body: FlyMachineImageUpdate["body"]): Promise<FlyMachineSnapshot>;
   waitStarted(app: string, machine: FlyMachineSnapshot): Promise<void>;
   latestRelease(): Promise<ProprRelease | null>;
-  imageExists(version: string): Promise<boolean>;
+  /** The digest `docker.io/propr/app:<version>` points to, or null when it does not exist: the update deploys that digest. */
+  imageDigest(version: string): Promise<string | null>;
   /**
    * Whether `image` (the one the Machine runs) ships the restore-only boot a
    * rollback away from it needs; null when that cannot be told.
@@ -324,9 +328,11 @@ export async function runFlyUpdate(options: FlyUpdateCliOptions, deps: FlyUpdate
       throw new Error(problem.message);
     }
     const version = normalizeStableVersion(target) as string;
-    if (!(await deps.imageExists(version))) throw new Error(`${proprAppImage(version)} does not exist on Docker Hub yet`);
+    const digest = await deps.imageDigest(version);
+    if (!digest) throw new Error(`${proprAppImage(version)} does not exist on Docker Hub yet`);
     targetVersion = version;
-    update = buildFlyMachineImageUpdate(machine, proprAppImage(version));
+    // Pinned to the digest checked now, so the tag being pushed again cannot change what is deployed.
+    update = buildFlyMachineImageUpdate(machine, pinProprAppImage(proprAppImage(version), digest));
     deps.log(`${options.dryRun ? "Would update" : "Updating"} Machine ${machine.id} from ${fromImage} to ${update.toImage}.`);
   }
 

@@ -34,6 +34,13 @@ export interface FlyUpdateRecord {
   finishedAt?: string;
   /** Plain-language outcome or failure; never contains a token. */
   message?: string;
+  /**
+   * When a rollback's restore-only boot started switching the Machine back
+   * from this update's image (set on a `restarting` update): the boot that
+   * then finds the previous version running knows the update was undone,
+   * rather than never applied.
+   */
+  rolledBackAt?: string;
 }
 
 export interface UpdateStore {

@@ -9,8 +9,8 @@ import {
   type FlyMachineSnapshot,
   type FlyMachineUpdateClient,
 } from '@propr/shared';
-import { createFlySelfUpdate } from '../services/proprUpdate/flySelfUpdate.js';
-import { afterRestoreBoot, harness, rejectsWith, type Harness } from './proprUpdateTestHelpers.js';
+import { createFlySelfUpdate, FLY_SETTINGS_TOKEN_SECRET } from '../services/proprUpdate/flySelfUpdate.js';
+import { afterRestoreBoot, harness, pinnedImage, rejectsWith, type Harness } from './proprUpdateTestHelpers.js';
 
 // Importing @propr/core (through the update service) opens its database connection.
 after(async () => { await db.destroy(); });
@@ -39,7 +39,7 @@ describe('Fly self-update: the recovery handle reaches the page before the resta
     assert.deepEqual(h.events, ['guard'], 'only the guard is up: nothing restarts yet');
     assert.equal(prepared.guard?.key, 'one-time-key');
     assert.equal(prepared.guard?.machineId, 'guard-1');
-    assert.deepEqual(prepared.plan, { fromImage: 'docker.io/propr/app:0.9.4', toImage: 'docker.io/propr/app:0.10.0', fromVersion: '0.9.4', toVersion: '0.10.0' });
+    assert.deepEqual(prepared.plan, { fromImage: 'docker.io/propr/app:0.9.4', toImage: pinnedImage('0.10.0'), fromVersion: '0.9.4', toVersion: '0.10.0' });
 
     // As reported: the switch request never settles, so the start never answers.
     let settled = false;
@@ -172,9 +172,11 @@ describe('Fly rollback: the database the previous image starts on (F20, F21)', (
     await createFlySelfUpdate(h.deps).rollback({});
     const boot = h.updates[0].config;
     assert.deepEqual(boot.init, { exec: ['node', FLY_ROLLBACK_RESTORE_ENTRY] });
-    // A token from the volume reaches the boot as a file value, never as an env var.
-    assert.deepEqual(boot.files, [{ guest_path: '/etc/x', raw_value: 'eA==' }, { guest_path: FLY_ROLLBACK_RESTORE_TOKEN_PATH, raw_value: Buffer.from('stored-token').toString('base64') }]);
-    assert.equal(Object.values(boot.env as Record<string, string>).some(value => value.includes('stored-token')), false);
+    // A token from the volume reaches the boot as a Fly secret, by name: its value is nowhere in the Machine config (S2).
+    assert.deepEqual(boot.files, [{ guest_path: '/etc/x', raw_value: 'eA==' }, { guest_path: FLY_ROLLBACK_RESTORE_TOKEN_PATH, secret_name: FLY_SETTINGS_TOKEN_SECRET }]);
+    assert.equal(JSON.stringify(h.updates).includes('stored-token'), false);
+    assert.equal(JSON.stringify(h.updates).includes(Buffer.from('stored-token').toString('base64')), false);
+    assert.equal(h.secrets.get(FLY_SETTINGS_TOKEN_SECRET), 'stored-token');
     const switched = afterRestoreBoot(h.updates[0]).config;
     assert.deepEqual(switched.init, { cmd: ['sh', 'scripts/start.sh'] });
     assert.deepEqual(switched.files, [{ guest_path: '/etc/x', raw_value: 'eA==' }]);

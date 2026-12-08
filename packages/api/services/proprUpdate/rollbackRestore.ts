@@ -37,6 +37,9 @@ import { createUpdateStore, type FlyUpdateRecord, type UpdateStore } from './upd
  *     resumed: a queue still paused, a hold that cannot be read, or Redis
  *     not answering fails this boot (Fly restarts it, and it tries again),
  *     because once the earlier image runs nothing resumes them;
+ *     When the running version failed before it migrated (no record of its
+ *     own), the database is judged against the version rolled back to, and
+ *     fits it when nothing beyond that version's migrations was applied;
  *  3. when the database cannot be made to fit (the copy is missing, or what
  *     the running version applied is unknown), switches nothing: the Machine
  *     is put back as it was before the rollback, and the refusal is recorded
@@ -84,9 +87,10 @@ export async function runRollbackRestore(deps: RollbackRestoreDeps): Promise<Rol
 
   const database = await deps.restoreDatabase();
   if (database.status === 'refused') {
+    const to = proprImageVersion(plan.toImage) ?? plan.toImage;
     const consequence = database.keepFailed
       ? 'so the restore, which would overwrite it, was not made'
-      : `so ${proprImageVersion(plan.toImage) ?? plan.toImage} would not start on the database`;
+      : database.unknown ? `so whether ${to} starts on the database cannot be told` : `so ${to} would not start on the database`;
     const reason = `The rollback to ${plan.toImage} was not made: ${database.reason}, ${consequence}. `
       + `The database is unchanged and the Machine was put back on ${plan.fromImage}.`;
     recordFailure(deps, reason, now);
@@ -107,6 +111,7 @@ export async function runRollbackRestore(deps: RollbackRestoreDeps): Promise<Rol
         + `so the Machine was not switched to ${plan.toImage}; this boot is retried`);
     }
   }
+  markUpdateRolledBack(deps, now);
   const update = buildFlyMachineRollbackSwitch(machine, plan.toImage);
   try {
     await client.updateMachine(update.body);
@@ -115,6 +120,24 @@ export async function runRollbackRestore(deps: RollbackRestoreDeps): Promise<Rol
     if (outcome !== 'switched') throw error;
   }
   return { status: 'switched', database: database.status };
+}
+
+/**
+ * Marks the update this rollback undoes (a `restarting` update to the image
+ * the Machine leaves), so the next boot reports a rollback, not a switch that
+ * never happened. Best effort: the switch goes ahead either way.
+ */
+function markUpdateRolledBack(deps: RollbackRestoreDeps, now: () => number): void {
+  if (!deps.store) return;
+  try {
+    const record = deps.store.readRecord();
+    if (!record || record.phase !== 'restarting' || (record.action ?? 'update') !== 'update' || record.rolledBackAt) return;
+    const leaving = proprImageVersion(deps.plan.fromImage);
+    if (record.toImage !== deps.plan.fromImage && (!leaving || record.toVersion !== leaving)) return;
+    deps.store.writeRecord({ ...record, rolledBackAt: new Date(now()).toISOString() });
+  } catch (error) {
+    (deps.log ?? console.warn)(`could not note the rollback on the update's record: ${(error as Error).message}`);
+  }
 }
 
 /** The refusal, on the rollback's record (or a new one: a rollback from the CLI wrote none). */
@@ -162,7 +185,7 @@ export async function runRollbackRestoreFromEnv(env: NodeJS.ProcessEnv = process
   try {
     return await runRollbackRestore({
       plan, client, store: createUpdateStore(env), log,
-      restoreDatabase: () => core.restoreDatabaseForRollbackFrom(PROPR_VERSION, log),
+      restoreDatabase: () => core.restoreDatabaseForRollbackFrom(PROPR_VERSION, log, proprImageVersion(plan.toImage)),
       releaseHeldWork: () => releaseHeldWorkBeforeSwitch(createDefaultRestartGate({ redis: () => redis, database: core.db }), log),
     });
   } finally {

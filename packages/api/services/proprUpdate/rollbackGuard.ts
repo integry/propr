@@ -86,7 +86,7 @@ export interface RollbackGuardConfig {
   port: number;
   /** Epoch ms after which the guard exits. */
   deadlineAt: number;
-  /** The Fly secret holding the guard's token, which the rollback's restore-only boot reads too; null when the guard got its value. */
+  /** The Fly secret holding the guard's token, which the rollback's restore-only boot reads too. */
   tokenSecret?: string | null;
   /** The image the guard runs; `fromImage` when not set. */
   image?: string;
@@ -154,15 +154,18 @@ export function rollbackGuardServices(config: JsonRecord | undefined): { service
 export function buildRollbackGuardMachine(input: {
   machine: FlyMachineSnapshot;
   config: Omit<RollbackGuardConfig, 'port'>;
-  /** The token the guard rolls back with: a Fly secret by name, or the stored token's value. */
-  token: { secretName: string } | { value: string };
+  /**
+   * The token the guard rolls back with: a Fly secret, by name. Its value is
+   * never put in the guard's config, where `fly machine status -d` (or any
+   * reader of the app's Machines) would show it.
+   */
+  token: { secretName: string };
 }): { body: JsonRecord; port: number } | null {
   const routed = rollbackGuardServices(input.machine.config);
   if (!routed) return null;
-  const config: RollbackGuardConfig = { ...input.config, port: routed.port, tokenSecret: 'secretName' in input.token ? input.token.secretName : null };
-  const tokenFile = 'secretName' in input.token
-    ? { guest_path: ROLLBACK_GUARD_TOKEN_PATH, secret_name: input.token.secretName }
-    : { guest_path: ROLLBACK_GUARD_TOKEN_PATH, raw_value: Buffer.from(input.token.value, 'utf8').toString('base64') };
+  if (!input.token?.secretName) throw new Error('The rollback guard reads its Fly token from a Fly secret; none was named');
+  const config: RollbackGuardConfig = { ...input.config, port: routed.port, tokenSecret: input.token.secretName };
+  const tokenFile = { guest_path: ROLLBACK_GUARD_TOKEN_PATH, secret_name: input.token.secretName };
   return {
     port: routed.port,
     body: {
@@ -188,21 +191,30 @@ export interface FlyAppMachinesClient {
   createMachine(body: JsonRecord): Promise<FlyMachineSnapshot>;
   waitStarted(machine: FlyMachineSnapshot, timeoutSeconds: number): Promise<void>;
   destroyMachine(machineId: string): Promise<void>;
+  /**
+   * Sets the app secret `name` (`POST /v1/apps/<app>/secrets/<name>`), without
+   * a deploy: Machines created or updated later read it by name.
+   */
+  setAppSecret(name: string, value: string): Promise<void>;
+  /** Removes the app secret `name`; nothing when there is none. */
+  deleteAppSecret(name: string): Promise<void>;
 }
 
 export function createFlyAppMachinesClient(options: { app: string; token: string; baseUrl: string; fetchImpl?: typeof fetch }): FlyAppMachinesClient {
   const fetchImpl = options.fetchImpl ?? fetch;
   const authorization = flyTokenAuthorization(options.token);
-  const base = `${options.baseUrl.replace(/\/+$/, '')}/v1/apps/${encodeURIComponent(options.app)}/machines`;
-  const call = async (method: string, path: string, body?: unknown, timeoutMs = 60_000): Promise<string> => {
-    const response = await fetchImpl(`${base}${path}`, {
+  const app = `${options.baseUrl.replace(/\/+$/, '')}/v1/apps/${encodeURIComponent(options.app)}`;
+  const base = `${app}/machines`;
+  const call = async (method: string, path: string, body?: unknown, options: { timeoutMs?: number; root?: string } = {}): Promise<string> => {
+    const { timeoutMs = 60_000, root = base } = options;
+    const response = await fetchImpl(`${root}${path}`, {
       method,
       headers: { Authorization: authorization, Accept: 'application/json', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: AbortSignal.timeout(timeoutMs),
     });
     const text = await response.text().catch(() => '');
-    if (!response.ok) throw new FlyUpdateApiError(response.status, `Fly Machines API ${method} machines${path} failed with HTTP ${response.status}${text.trim() ? `: ${text.trim().slice(0, 200)}` : ''}`);
+    if (!response.ok) throw new FlyUpdateApiError(response.status, `Fly Machines API ${method} ${root === base ? "machines" : ""}${path} failed with HTTP ${response.status}${text.trim() ? `: ${text.trim().slice(0, 200)}` : ''}`);
     return text;
   };
   return {
@@ -214,10 +226,21 @@ export function createFlyAppMachinesClient(options: { app: string; token: string
     async waitStarted(machine, timeoutSeconds) {
       const query = new URLSearchParams({ state: 'started', timeout: String(timeoutSeconds) });
       if (machine.instance_id) query.set('instance_id', machine.instance_id);
-      await call('GET', `/${encodeURIComponent(machine.id)}/wait?${query}`, undefined, (timeoutSeconds + 10) * 1000);
+      await call('GET', `/${encodeURIComponent(machine.id)}/wait?${query}`, undefined, { timeoutMs: (timeoutSeconds + 10) * 1000 });
     },
     async destroyMachine(machineId) {
       await call('DELETE', `/${encodeURIComponent(machineId)}?force=true`);
+    },
+    async setAppSecret(name, value) {
+      // The value goes in the request body only; the error message never carries it (Fly does not echo it).
+      await call('POST', `/secrets/${encodeURIComponent(name)}`, { value }, { timeoutMs: 30_000, root: app });
+    },
+    async deleteAppSecret(name) {
+      try {
+        await call('DELETE', `/secrets/${encodeURIComponent(name)}`, undefined, { timeoutMs: 30_000, root: app });
+      } catch (error) {
+        if (!(error instanceof FlyUpdateApiError && error.status === 404)) throw error;
+      }
     },
   };
 }
@@ -231,7 +254,7 @@ export async function launchRollbackGuard(input: {
   toImage: string;
   fromVersion: string | null;
   toVersion: string | null;
-  token: { secretName: string } | { value: string };
+  token: { secretName: string };
   now: number;
   /** Only watch the rollback to `fromImage` the instance is about to start, from the image it runs (`toImage`). */
   watchRollback?: boolean;

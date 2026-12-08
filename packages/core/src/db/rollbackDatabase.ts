@@ -1,3 +1,5 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { PROPR_VERSION } from '@propr/shared';
 import { db } from './connection.js';
 import { describeRollbackDatabase, restoreDatabaseBeforeRollback, type RollbackDatabaseState, type RollbackRestoreOutcome } from './databaseSnapshot.js';
@@ -16,12 +18,19 @@ function databaseFilename(): string {
     return filename;
 }
 
-/** What a Fly rollback from the running version would do to this database. */
-export function describeDatabaseForRollback(version: string = PROPR_VERSION): Promise<RollbackDatabaseState> {
-    return describeRollbackDatabase({ database: db, dbFilename: databaseFilename(), version });
+/** The migrations this build ships (next to connection.ts, as it migrates from them). */
+const migrationsDirectory = path.join(path.dirname(fileURLToPath(import.meta.url)), 'migrations');
+
+/** What a Fly rollback from the running version (to `rollbackTo`, a version, when known) would do to this database. */
+export function describeDatabaseForRollback(version: string = PROPR_VERSION, rollbackTo: string | null = null): Promise<RollbackDatabaseState> {
+    return describeRollbackDatabase({ database: db, dbFilename: databaseFilename(), version, rollbackTo, directory: migrationsDirectory });
 }
 
-/** Run by a rollback's restore-only boot of the running version: puts the database back as the previous image left it. */
-export function restoreDatabaseForRollbackFrom(version: string = PROPR_VERSION, log?: (message: string) => void): Promise<RollbackRestoreOutcome> {
-    return restoreDatabaseBeforeRollback({ database: db, dbFilename: databaseFilename(), version, log });
+/** Run by a rollback's restore-only boot of the running version: puts the database back as the previous image (`rollbackTo`) left it. */
+export function restoreDatabaseForRollbackFrom(
+    version: string = PROPR_VERSION,
+    log?: (message: string) => void,
+    rollbackTo: string | null = null,
+): Promise<RollbackRestoreOutcome> {
+    return restoreDatabaseBeforeRollback({ database: db, dbFilename: databaseFilename(), version, rollbackTo, directory: migrationsDirectory, log });
 }

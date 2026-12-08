@@ -108,7 +108,7 @@ export function createProprUpdateRoutes(deps: ProprUpdateRouteDeps) {
 
   async function deleteFlyToken(_req: Request, res: Response): Promise<void> {
     try {
-      deps.fly.removeToken();
+      await deps.fly.removeToken();
       res.json(await describe(deps.releases.status()));
     } catch (error) {
       sendError(res, error, 'The Fly token could not be removed');

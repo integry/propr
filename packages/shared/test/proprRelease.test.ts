@@ -18,7 +18,11 @@ import {
   pickLatestStableRelease,
   proprAppImage,
   proprAppImageExists,
+  proprImageDigest,
   proprImageVersion,
+  pinProprAppImage,
+  resolveProprAppImageDigest,
+  flyMachineRunningImage,
   updateTargetProblem,
 } from '../src/proprRelease.js';
 
@@ -121,11 +125,13 @@ test('the restore-only boot keeps the image and gives the command, files and env
     id: 'm1',
     config: { image: 'docker.io/propr/app:0.10.0', init: { cmd: ['node', 'x.js'], swap_size_mb: 512 }, env: { A: '1' }, metadata: {} },
   };
-  const boot = buildFlyRollbackRestoreBoot(machine, { toImage: 'docker.io/propr/app:0.9.4', token: { value: 'FlyV1 é' }, requestedAt: 't' });
+  const boot = buildFlyRollbackRestoreBoot(machine, { toImage: 'docker.io/propr/app:0.9.4', token: { secretName: 'PROPR_FLY_SETTINGS_TOKEN' }, requestedAt: 't' });
   assert.equal(boot.fromImage, 'docker.io/propr/app:0.10.0');
   assert.equal(boot.body.config.image, 'docker.io/propr/app:0.10.0');
   assert.deepEqual(boot.body.config.init, { swap_size_mb: 512, exec: ['node', '/usr/src/app/dist/packages/api/services/proprUpdate/rollbackRestoreMain.js'] });
-  assert.deepEqual(boot.body.config.files, [{ guest_path: '/run/propr-update-rollback/fly-token', raw_value: Buffer.from('FlyV1 é', 'utf8').toString('base64') }]);
+  // The token is read from a Fly secret by name; its value is never part of the config (S2).
+  assert.deepEqual(boot.body.config.files, [{ guest_path: '/run/propr-update-rollback/fly-token', secret_name: 'PROPR_FLY_SETTINGS_TOKEN' }]);
+  assert.throws(() => buildFlyRollbackRestoreBoot(machine, { toImage: 'docker.io/propr/app:0.9.4', token: { value: 'FlyV1 x' } as never, requestedAt: 't' }), /from a Fly secret/);
   assert.deepEqual(flyRollbackRestorePlan(boot.body.config), {
     fromImage: 'docker.io/propr/app:0.10.0', toImage: 'docker.io/propr/app:0.9.4', requestedAt: 't', original: { init: { cmd: ['node', 'x.js'], swap_size_mb: 512 } },
   });
@@ -135,7 +141,7 @@ test('the restore-only boot keeps the image and gives the command, files and env
   assert.deepEqual(again.body.config.files, [{ guest_path: '/run/propr-update-rollback/fly-token', secret_name: 'S' }]);
   const switched = buildFlyMachineRollbackSwitch({ id: 'm1', config: again.body.config }, 'docker.io/propr/app:0.9.4').body.config;
   assert.deepEqual(switched, { image: 'docker.io/propr/app:0.9.4', init: { cmd: ['node', 'x.js'], swap_size_mb: 512 }, env: { A: '1' }, metadata: {} });
-  assert.throws(() => buildFlyRollbackRestoreBoot({ id: 'm', config: { containers: [{ name: 'a', image: 'propr/app:1.0.0' }, { name: 'b', image: 'propr/app:1.0.0' }] } }, { toImage: 'x', token: { value: 'v' }, requestedAt: 't' }), /2 ProPR app containers/);
+  assert.throws(() => buildFlyRollbackRestoreBoot({ id: 'm', config: { containers: [{ name: 'a', image: 'propr/app:1.0.0' }, { name: 'b', image: 'propr/app:1.0.0' }] } }, { toImage: 'x', token: { secretName: 'S' }, requestedAt: 't' }), /2 ProPR app containers/);
 });
 
 test('whether an image ships the restore-only boot: its labels, from Fly or from the registry', async () => {
@@ -189,18 +195,47 @@ test('the Machines API client sends the token and reports an insufficient one wi
   });
 });
 
-test('the registry check asks Docker Hub for the manifest', async () => {
+const DIGEST = `sha256:${'ab'.repeat(32)}`;
+
+test('the registry check asks Docker Hub for the manifest and the digest the tag points to', async () => {
   const urls: string[] = [];
   const fetchImpl = (async (url: string, init?: RequestInit) => {
     urls.push(`${init?.method ?? 'GET'} ${url}`);
     if (new URL(url).hostname === 'auth.docker.io') return new Response(JSON.stringify({ token: 't' }), { status: 200 });
-    return new Response(null, { status: url.endsWith('/0.10.0') ? 200 : 404 });
+    return url.endsWith('/0.10.0')
+      ? new Response(null, { status: 200, headers: { 'Docker-Content-Digest': DIGEST } })
+      : new Response(null, { status: 404 });
   }) as typeof fetch;
   assert.equal(await proprAppImageExists('0.10.0', { fetchImpl }), true);
   assert.equal(await proprAppImageExists('9.9.9', { fetchImpl }), false);
+  assert.equal(await resolveProprAppImageDigest('0.10.0', { fetchImpl }), DIGEST);
+  assert.equal(await resolveProprAppImageDigest('9.9.9', { fetchImpl }), null);
   assert.ok(urls.includes('HEAD https://registry-1.docker.io/v2/propr/app/manifests/0.10.0'));
   const failing = (async () => new Response(null, { status: 503 })) as unknown as typeof fetch;
   await assert.rejects(proprAppImageExists('0.10.0', { fetchImpl: failing }), /HTTP 503/);
+  // A registry that names no digest cannot be pinned: refused, never deployed by tag.
+  const noDigest = (async (url: string) => (new URL(url).hostname === 'auth.docker.io'
+    ? new Response(JSON.stringify({ token: 't' }), { status: 200 })
+    : new Response(null, { status: 200 }))) as typeof fetch;
+  await assert.rejects(resolveProprAppImageDigest('0.10.0', { fetchImpl: noDigest }), /no sha256 digest/);
+});
+
+test('images are pinned by digest: the target, and the image the Machine actually runs (S1)', () => {
+  assert.equal(pinProprAppImage('docker.io/propr/app:0.10.0', DIGEST), `docker.io/propr/app:0.10.0@${DIGEST}`);
+  assert.equal(pinProprAppImage(`docker.io/propr/app:0.10.0@sha256:${'cd'.repeat(32)}`, DIGEST), `docker.io/propr/app:0.10.0@${DIGEST}`);
+  assert.throws(() => pinProprAppImage('docker.io/propr/app:0.10.0', 'latest'), /not a sha256/);
+  assert.equal(proprImageDigest(`docker.io/propr/app:0.10.0@${DIGEST}`), DIGEST);
+  assert.equal(proprImageVersion(`docker.io/propr/app:0.10.0@${DIGEST}`), '0.10.0');
+
+  const running = { id: 'm1', config: { image: 'docker.io/propr/app:0.9.4' }, image_ref: { registry: 'docker.io', repository: 'propr/app', tag: '0.9.4', digest: DIGEST } };
+  assert.equal(flyMachineRunningImage(running), `docker.io/propr/app:0.9.4@${DIGEST}`);
+  assert.equal(flyMachineRunningImage({ ...running, image_ref: { ...running.image_ref, tag: '0.9.3' } }), 'docker.io/propr/app:0.9.4', 'a digest reported for another tag is not used');
+  assert.equal(flyMachineRunningImage({ ...running, image_ref: null }), 'docker.io/propr/app:0.9.4');
+  const target = pinProprAppImage('docker.io/propr/app:0.10.0', `sha256:${'cd'.repeat(32)}`);
+  const update = buildFlyMachineImageUpdate(running, target);
+  assert.equal(update.body.config.image, target);
+  assert.equal(update.fromImage, `docker.io/propr/app:0.9.4@${DIGEST}`);
+  assert.equal((update.body.config.metadata as Record<string, string>)[FLY_PREVIOUS_IMAGE_METADATA_KEY], `docker.io/propr/app:0.9.4@${DIGEST}`, 'a rollback returns to the bits that ran');
 });
 
 test('an unread work source is unknown activity; unread request counters and the setting are not', () => {

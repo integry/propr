@@ -5,7 +5,7 @@ import type { Request, Response } from 'express';
 import { FLY_PREVIOUS_IMAGE_METADATA_KEY } from '@propr/shared';
 import { createFlySelfUpdate, FlyUpdateError, reconcileFlyUpdateAtBoot } from '../services/proprUpdate/flySelfUpdate.js';
 import { createProprUpdateRoutes, escapeErrorText } from '../routes/proprUpdateRoutes.js';
-import { harness, tempStore } from './proprUpdateTestHelpers.js';
+import { harness, pinnedImage, tempStore } from './proprUpdateTestHelpers.js';
 
 // Importing the update services opens @propr/core's database connection; close it so the process exits.
 after(async () => { await db.destroy(); });
@@ -73,7 +73,7 @@ describe('routes', () => {
     await routes.prepareFlyUpdate({ body: {} } as Request, prepared);
     assert.equal(prepared.statusCode, 200);
     assert.deepEqual(prepared.body.guard, { machineId: 'guard-1', url: 'https://my-propr.fly.dev', key: 'one-time-key', expiresAt: (prepared.body.guard as { expiresAt: string }).expiresAt });
-    assert.deepEqual(prepared.body.plan, { fromImage: 'docker.io/propr/app:0.9.4', toImage: 'docker.io/propr/app:0.10.0', fromVersion: '0.9.4', toVersion: '0.10.0' });
+    assert.deepEqual(prepared.body.plan, { fromImage: 'docker.io/propr/app:0.9.4', toImage: pinnedImage('0.10.0'), fromVersion: '0.9.4', toVersion: '0.10.0' });
     assert.deepEqual(h.events, ['guard'], 'nothing held or switched yet');
 
     const started = response();

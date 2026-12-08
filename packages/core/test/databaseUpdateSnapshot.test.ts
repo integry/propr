@@ -423,3 +423,65 @@ describe('a copy that failed leaves the record that B applied nothing, so a roll
         assert.deepEqual(await describeRollbackDatabase({ database: b, dbFilename: f.dbFilename, version: B }), { kind: 'unavailable', migrations: ['002_b.cjs'] });
     });
 });
+
+describe('a new image that fails before it migrates rolls back without a restore (B1)', () => {
+    /** B's boot fails before runMigrations (an import error, a launch stage): it records nothing and migrates nothing. */
+    async function failedBeforeMigrating(previous: 'legacy' | 'recorded') {
+        const f = fixture();
+        const a1 = f.boot(f.releaseA);
+        if (previous === 'legacy') await startLegacyRelease(a1, f.releaseA);
+        else await startRelease(a1, { directory: f.releaseA, dbFilename: f.dbFilename, version: A, env: FLY });
+        await a1('items').insert({ value: 'written by A' });
+        await a1.destroy();
+        const b = f.boot(f.releaseB);
+        return { f, b };
+    }
+
+    for (const previous of ['legacy', 'recorded'] as const) {
+        test(`from ${previous === 'legacy' ? 'a release that recorded nothing' : 'a release that recorded its own boot'}: compatible, and A starts`, async () => {
+            const { f, b } = await failedBeforeMigrating(previous);
+            const context = { database: b, dbFilename: f.dbFilename, version: B, rollbackTo: A, directory: f.releaseB };
+            assert.deepEqual(await describeRollbackDatabase(context), { kind: 'compatible' });
+            const before = readPreMigrationSnapshot(f.dbFilename);
+            assert.deepEqual(await restoreDatabaseBeforeRollback(context), { status: 'compatible' });
+            // A's own record is A's: the rollback from B does not mark it settled.
+            assert.deepEqual(readPreMigrationSnapshot(f.dbFilename), before);
+            await b.destroy();
+            const a2 = f.boot(f.releaseA);
+            await startLegacyRelease(a2, f.releaseA);
+            assert.deepEqual(await a2('items').pluck('value'), ['written by A']);
+        });
+    }
+
+    test('without the version rolled back to, or to a third version, it stays unknown', async () => {
+        const { f, b } = await failedBeforeMigrating('recorded');
+        assert.equal((await describeRollbackDatabase({ database: b, dbFilename: f.dbFilename, version: B })).kind, 'unknown');
+        assert.equal((await describeRollbackDatabase({ database: b, dbFilename: f.dbFilename, version: B, rollbackTo: '0.9.3', directory: f.releaseB })).kind, 'unknown');
+        const legacy = await failedBeforeMigrating('legacy');
+        assert.equal((await describeRollbackDatabase({ database: legacy.b, dbFilename: legacy.f.dbFilename, version: B, rollbackTo: A })).kind, 'unknown',
+            'without the migrations B ships, a database with no record cannot be told');
+    });
+
+    test('migrations beyond the set of the version rolled back to, with no record of B: unknown, and the restore is refused', async () => {
+        const { f, b } = await failedBeforeMigrating('recorded');
+        await applyDatabaseMigrations(b);
+        const outcome = await restoreDatabaseBeforeRollback({ database: b, dbFilename: f.dbFilename, version: B, rollbackTo: A, directory: f.releaseB });
+        assert.equal(outcome.status, 'refused');
+        assert.equal((outcome as { unknown?: boolean }).unknown, true);
+        assert.match((outcome as { reason: string }).reason, /1 migration\(s\) 0\.9\.4 does not ship \(latest: 002_b\.cjs\)/);
+    });
+
+    test('no record and nothing left for B to apply (it may have migrated and lost its record): unknown', async () => {
+        const { f, b } = await failedBeforeMigrating('legacy');
+        await applyDatabaseMigrations(b);
+        const state = await describeRollbackDatabase({ database: b, dbFilename: f.dbFilename, version: B, rollbackTo: A, directory: f.releaseB });
+        assert.equal(state.kind, 'unknown');
+    });
+
+    test('a copy on the volume without its record: unknown', async () => {
+        const { f, b } = await failedBeforeMigrating('legacy');
+        mkdirSync(databaseSnapshotDir(f.dbFilename), { recursive: true });
+        writeFileSync(join(databaseSnapshotDir(f.dbFilename), 'pre-migration-database-abc.sqlite'), '');
+        assert.equal((await describeRollbackDatabase({ database: b, dbFilename: f.dbFilename, version: B, rollbackTo: A, directory: f.releaseB })).kind, 'unknown');
+    });
+});

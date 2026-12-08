@@ -216,12 +216,33 @@ const MANIFEST_ACCEPT = [
   'application/vnd.docker.distribution.manifest.v2+json',
 ].join(', ');
 
+const SHA256_DIGEST = /^sha256:[a-f0-9]{64}$/;
+
+/** The `sha256:` digest an image reference is pinned to, or null (a tag only). */
+export function proprImageDigest(image: string | null | undefined): string | null {
+  const digest = /@(sha256:[a-f0-9]{64})$/.exec(image?.trim() ?? '')?.[1];
+  return digest ?? null;
+}
+
 /**
- * Whether `docker.io/propr/app:<version>` exists: an anonymous pull token,
- * then a manifest HEAD. Resolves false on 404, throws when the registry cannot
- * be asked (so an outage is not mistaken for a missing release).
+ * `image` pinned to `digest` (`docker.io/propr/app:X.Y.Z@sha256:…`): Fly pulls
+ * exactly those bits, whatever the tag points to later. The tag stays for
+ * people (and for the version it names).
  */
-export async function proprAppImageExists(version: string, options: { fetchImpl?: typeof fetch; timeoutMs?: number } = {}): Promise<boolean> {
+export function pinProprAppImage(image: string, digest: string): string {
+  if (!SHA256_DIGEST.test(digest)) throw new Error(`${digest} is not a sha256 image digest`);
+  return `${image.trim().replace(/@sha256:[a-f0-9]+$/i, '')}@${digest}`;
+}
+
+/**
+ * The digest `docker.io/propr/app:<version>` points to now (its manifest, or
+ * the multi-platform index): an anonymous pull token, then a manifest HEAD,
+ * whose `Docker-Content-Digest` names it. An update deploys the image by that
+ * digest, so what was checked is what runs, even if the tag is pushed again.
+ * Resolves null on 404; throws when the registry cannot be asked (an outage
+ * is not a missing release) or names no digest.
+ */
+export async function resolveProprAppImageDigest(version: string, options: { fetchImpl?: typeof fetch; timeoutMs?: number } = {}): Promise<string | null> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const tag = normalizeStableVersion(version);
   if (!tag) throw new Error(`${version} is not a stable ProPR release`);
@@ -235,9 +256,16 @@ export async function proprAppImageExists(version: string, options: { fetchImpl?
     headers: { Authorization: `Bearer ${token}`, Accept: MANIFEST_ACCEPT },
     signal: timeout(),
   });
-  if (manifest.status === 404) return false;
+  if (manifest.status === 404) return null;
   if (!manifest.ok) throw new Error(`Docker Hub manifest check returned HTTP ${manifest.status}`);
-  return true;
+  const digest = manifest.headers.get('docker-content-digest')?.trim().toLowerCase() ?? '';
+  if (!SHA256_DIGEST.test(digest)) throw new Error(`Docker Hub named no sha256 digest for ${proprAppImage(tag)}`);
+  return digest;
+}
+
+/** Whether `docker.io/propr/app:<version>` exists (see {@link resolveProprAppImageDigest}). */
+export async function proprAppImageExists(version: string, options: { fetchImpl?: typeof fetch; timeoutMs?: number } = {}): Promise<boolean> {
+  return (await resolveProprAppImageDigest(version, options)) !== null;
 }
 
 /**
@@ -309,6 +337,25 @@ export function flyMachineAppImage(config: JsonRecord | undefined): string | nul
 }
 
 /**
+ * The ProPR app image a Machine runs, pinned to the digest it actually runs:
+ * its config's image when that names a digest, else that image pinned to the
+ * digest the Machines API reports for it (`image_ref.digest`), so a rollback
+ * to it returns to those bits even if the tag was pushed again since. The
+ * config's image as it is when no digest is reported.
+ */
+export function flyMachineRunningImage(machine: Pick<FlyMachineSnapshot, 'config' | 'image_ref'>): string | null {
+  const image = flyMachineAppImage(machine.config);
+  if (!image || proprImageDigest(image)) return image;
+  const digest = machine.image_ref?.digest?.trim().toLowerCase();
+  const tag = machine.image_ref?.tag?.trim();
+  // A digest reported for another tag (or another repository) is not this image's.
+  if (!digest || !SHA256_DIGEST.test(digest) || (tag && /:([^/:@]+)$/.exec(image)?.[1] !== tag)) return image;
+  const repository = machine.image_ref?.repository?.trim();
+  if (repository && !/(?:^|\/)propr\/app$/.test(repository)) return image;
+  return pinProprAppImage(image, digest);
+}
+
+/**
  * Whether a Machine is an update's rollback guard: it runs the ProPR app
  * image too, but is never the instance an update or a rollback switches.
  */
@@ -347,15 +394,12 @@ export interface FlyRollbackRestorePlan {
   original: JsonRecord;
 }
 
-/** The Fly token the restore-only boot switches the Machine with: a Fly secret by name, or a value. */
-export type FlyRollbackRestoreToken = { secretName: string } | { value: string };
-
-/** Base64 of a string's UTF-8 bytes, without Node's Buffer (this module also runs in browsers). */
-function base64Utf8(value: string): string {
-  let binary = '';
-  for (const byte of new TextEncoder().encode(value)) binary += String.fromCharCode(byte);
-  return btoa(binary);
-}
+/**
+ * The Fly token the restore-only boot switches the Machine with: always a Fly
+ * secret, by name. Its value is never written into a Machine config (`files`
+ * or `env`), where anyone who can read the app's Machines would see it.
+ */
+export type FlyRollbackRestoreToken = { secretName: string };
 
 const RESTORE_TOP_LEVEL_FIELDS = ['init', 'files'] as const;
 const RESTORE_CONTAINER_FIELDS = ['cmd', 'entrypoint', 'exec', 'files'] as const;
@@ -433,7 +477,8 @@ function revertRollbackRestoreBoot(config: JsonRecord): void {
  * The first restart of a rollback: the Machine keeps its image and every
  * other setting, but its ProPR app runs the restore-only boot instead of its
  * command (a dashboard launch keeps its command, whose script starts Redis
- * and then the boot), with the plan in its env and the Fly token as a file. The boot
+ * and then the boot), with the plan in its env and the Fly token as a file
+ * from a Fly secret (by name: the value never appears in the config). The boot
  * restores the database, then switches the Machine to `toImage` with its
  * original command ({@link buildFlyMachineImageUpdate} puts it back), or, if
  * the database cannot be made to fit `toImage`, back to how it was.
@@ -465,9 +510,8 @@ export function buildFlyRollbackRestoreBoot(
     delete slot.record.entrypoint;
     slot.record.exec = entry;
   }
-  const tokenFile = 'secretName' in options.token
-    ? { guest_path: FLY_ROLLBACK_RESTORE_TOKEN_PATH, secret_name: options.token.secretName }
-    : { guest_path: FLY_ROLLBACK_RESTORE_TOKEN_PATH, raw_value: base64Utf8(options.token.value) };
+  if (!options.token?.secretName) throw new Error('The restore-only boot reads its Fly token from a Fly secret; none was named');
+  const tokenFile = { guest_path: FLY_ROLLBACK_RESTORE_TOKEN_PATH, secret_name: options.token.secretName };
   const files = Array.isArray(slot.record.files) ? slot.record.files.filter(file => !isRecord(file) || file.guest_path !== FLY_ROLLBACK_RESTORE_TOKEN_PATH) : [];
   slot.record.files = [...files, tokenFile];
   slot.record.env = { ...(isRecord(slot.record.env) ? slot.record.env : {}), [FLY_ROLLBACK_RESTORE_ENV]: JSON.stringify(plan) };
@@ -503,13 +547,14 @@ export function flyMachineShipsRollbackRestore(machine: FlyMachineSnapshot): boo
  * The Machines API update that switches every ProPR app image in the
  * Machine's config to `toImage` and keeps the rest of the config as it is
  * (Redis, the tunnel sidecar, mounts, services). The image it replaces goes in
- * the metadata so a rollback (or the CLI) can find it. A restore-only boot
- * the config was set up for is undone.
+ * the metadata so a rollback (or the CLI) can find it, pinned to the digest
+ * the Machine runs ({@link flyMachineRunningImage}); `fromImage` is that
+ * pinned image. A restore-only boot the config was set up for is undone.
  */
 export function buildFlyMachineImageUpdate(machine: FlyMachineSnapshot, toImage: string, options: FlyMachineImageUpdateOptions = {}): FlyMachineImageUpdate {
   const config = isRecord(machine.config) ? structuredClone(machine.config) : null;
   if (!config) throw new Error(`Machine ${machine.id} has no config to update`);
-  const fromImage = flyMachineAppImage(config);
+  const fromImage = flyMachineAppImage(config) ? flyMachineRunningImage(machine) : null;
   if (!fromImage) throw new Error(`Machine ${machine.id} does not run the ProPR app image (${PROPR_APP_IMAGE_REPOSITORY}); update it with propr deploy fly instead`);
   // A rollback's restore-only boot never outlives a switch: the app's own command comes back.
   revertRollbackRestoreBoot(config);

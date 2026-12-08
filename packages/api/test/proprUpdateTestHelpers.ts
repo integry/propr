@@ -30,6 +30,11 @@ export function tempStore(env: NodeJS.ProcessEnv): UpdateStore {
   return createUpdateStore(env, join(dir, 'propr-update'));
 }
 
+/** The digest the registry stub resolves every release tag to: an update deploys `tag@digest`. */
+export const TARGET_DIGEST = `sha256:${'0a'.repeat(32)}`;
+/** The image an update to `version` deploys (pinned to {@link TARGET_DIGEST}). */
+export const pinnedImage = (version: string): string => `docker.io/propr/app:${version}@${TARGET_DIGEST}`;
+
 export const release = (version: string): ProprRelease => ({ version, releaseNotesUrl: `https://github.com/integry/propr/releases/tag/v${version}`, publishedAt: null });
 
 export const FLY_ENV = {
@@ -45,8 +50,10 @@ export interface Harness {
   updates: FlyMachineImageUpdate['body'][];
   tokensTried: string[];
   machine: FlyMachineSnapshot;
-  /** What happened, in order: `hold`, `release`, `guard`, `guard-destroyed`, `switch`. */
+  /** What happened, in order: `hold`, `release`, `guard`, `guard-destroyed`, `switch`, `secret-set:<name>`. */
   events: string[];
+  /** The app secrets set through the Machines API. */
+  secrets: Map<string, string>;
 }
 
 export function harness(options: {
@@ -71,6 +78,8 @@ export function harness(options: {
     : options.idleStatus;
   const latest = options.latest === undefined ? '0.10.0' : options.latest;
   const events: string[] = [];
+  /** The app secrets set through the Machines API. */
+  const secrets = new Map<string, string>();
   // The work the gate reads after its hold: the blockers of `idleStatus`, or unknown without one.
   const work = (): RunningWorkCheck => {
     if (!idleStatus) return { blockers: null, unreadable: [] };
@@ -104,13 +113,21 @@ export function harness(options: {
         updateMachine: async body => { if (!accepted.has(token)) deny(); events.push('switch'); updates.push(body); return { id: machine.id, config: body.config }; },
       };
     },
-    imageExists: async () => {
+    imageDigest: async () => {
       if (options.imageExists instanceof Error) throw options.imageExists;
-      return options.imageExists ?? true;
+      return options.imageExists === false ? null : TARGET_DIGEST;
     },
     rollbackDatabase: async () => ({ kind: 'compatible' }),
+    tokenSecrets: {
+      set: async ({ token, name, value }) => {
+        if (!accepted.has(token)) throw new FlyUpdateApiError(403, 'denied');
+        events.push(`secret-set:${name}`);
+        secrets.set(name, value);
+      },
+      remove: async ({ name }) => { events.push(`secret-removed:${name}`); secrets.delete(name); },
+    },
   };
-  return { deps, store, updates, tokensTried, machine, events };
+  return { deps, store, updates, tokensTried, machine, events, secrets };
 }
 
 export async function rejectsWith(promise: Promise<unknown>, code: string): Promise<FlyUpdateError> {

@@ -214,7 +214,7 @@ describe('rollback guard: a rollback Fly did not answer', () => {
         getMachine: async () => structuredClone(machine),
         updateMachine: async body => { calls += 1; await updateMachine(body, machine); return { id: machine.id, config: body.config }; },
       },
-      token: { value: 'guard-token' },
+      token: { secretName: 'PROPR_FLY_UPDATE_TOKEN' },
       instanceVersion: async () => null,
       now: () => Date.parse('2026-12-07T12:06:00.000Z'),
       log: () => undefined,

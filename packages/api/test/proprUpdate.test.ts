@@ -4,10 +4,11 @@ import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { db } from '@propr/core';
 import { FLY_PREVIOUS_IMAGE_METADATA_KEY, FlyUpdateApiError } from '@propr/shared';
+import { FLY_SETTINGS_TOKEN_SECRET, flyTokenFileSource } from '../services/proprUpdate/flyTokens.js';
 import { createReleaseChecker } from '../services/proprUpdate/releaseChecker.js';
 import { createUpdateStore } from '../services/proprUpdate/updateStore.js';
 import { createFlySelfUpdate, reconcileFlyUpdateAtBoot } from '../services/proprUpdate/flySelfUpdate.js';
-import { afterRestoreBoot, harness, prepareAndStart, rejectsWith, release, tempDirs, tempStore } from './proprUpdateTestHelpers.js';
+import { afterRestoreBoot, harness, pinnedImage, prepareAndStart, rejectsWith, release, tempDirs, tempStore } from './proprUpdateTestHelpers.js';
 
 // Importing the update services opens @propr/core's database connection; close it so the process exits.
 after(async () => { await db.destroy(); });
@@ -97,7 +98,8 @@ describe('Fly self-update', () => {
       skip_launch: false,
       region: 'iad',
       config: {
-        image: 'docker.io/propr/app:0.10.0',
+        // Deployed by the digest the tag pointed to when checked (S1).
+        image: pinnedImage('0.10.0'),
         metadata: { fly_process_group: 'app', [FLY_PREVIOUS_IMAGE_METADATA_KEY]: 'docker.io/propr/app:0.9.4' },
       },
     });
@@ -105,6 +107,53 @@ describe('Fly self-update', () => {
     assert.equal(record.fromVersion, '0.9.4');
     assert.equal(record.toVersion, '0.10.0');
     assert.deepEqual(h.store.readRecord(), record);
+  });
+
+  test('records the digest the Machine actually runs, so a rollback returns to those bits (S1)', async () => {
+    const running = `sha256:${'9f'.repeat(32)}`;
+    const h = harness({
+      machine: {
+        id: 'm-123', region: 'iad', config: { image: 'docker.io/propr/app:0.9.4', metadata: { fly_process_group: 'app' } },
+        image_ref: { registry: 'docker.io', repository: 'propr/app', tag: '0.9.4', digest: running },
+      },
+    });
+    const { record } = await prepareAndStart(createFlySelfUpdate(h.deps), {});
+    assert.equal(record.fromImage, `docker.io/propr/app:0.9.4@${running}`);
+    assert.equal(record.toImage, pinnedImage('0.10.0'));
+    assert.equal((h.updates[0].config.metadata as Record<string, string>)[FLY_PREVIOUS_IMAGE_METADATA_KEY], `docker.io/propr/app:0.9.4@${running}`);
+  });
+
+  test('prepare and start deploy the same digest, even when the tag is pushed again in between (S1)', async () => {
+    const h = harness();
+    const update = createFlySelfUpdate(h.deps);
+    const prepared = await update.prepare({});
+    h.deps.imageDigest = async () => `sha256:${'ee'.repeat(32)}`;
+    await update.start({ operationId: prepared.operationId });
+    assert.equal(h.updates[0].config.image, pinnedImage('0.10.0'));
+  });
+
+  test('the switch is built from the Machine read once the restart is held, so a change made meanwhile is kept (M1)', async () => {
+    const h = harness();
+    const update = createFlySelfUpdate(h.deps);
+    const prepared = await update.prepare({});
+    const hold = h.deps.gate.hold;
+    // `fly machine update --vm-memory 2048` while the hold is taken.
+    h.deps.gate.hold = async () => { h.machine.config = { ...h.machine.config, guest: { memory_mb: 2048 } }; return hold(); };
+    await update.start({ operationId: prepared.operationId });
+    assert.deepEqual(h.updates[0].config.guest, { memory_mb: 2048 });
+    assert.equal(h.updates[0].config.image, pinnedImage('0.10.0'));
+  });
+
+  test('a Machine moved to another image while the restart was held is not switched (M1)', async () => {
+    const h = harness();
+    const update = createFlySelfUpdate(h.deps);
+    const prepared = await update.prepare({});
+    const hold = h.deps.gate.hold;
+    h.deps.gate.hold = async () => { h.machine.config = { ...h.machine.config, image: 'docker.io/propr/app:0.9.5' }; return hold(); };
+    await rejectsWith(update.start({ operationId: prepared.operationId }), 'MACHINE_CHANGED');
+    assert.equal(h.updates.length, 0);
+    assert.ok(h.events.includes('release'), 'held work starts again');
+    assert.ok(h.events.includes('guard-destroyed'));
   });
 
   test('refuses a downgrade, the running version and a non-stable release', async () => {
@@ -154,8 +203,8 @@ describe('Fly self-update', () => {
 
     const fallback = harness({ env: { PROPR_FLY_MACHINE_STOP_TOKEN: 'stop-token' }, acceptedTokens: ['stop-token'] });
     await prepareAndStart(createFlySelfUpdate(fallback.deps), {});
-    // Once as it is prepared, once more as it starts (the Machine is read again before the switch).
-    assert.deepEqual(fallback.tokensTried, ['good-token', 'stop-token', 'good-token', 'stop-token']);
+    // Once as it is prepared, once more as it starts, and once more once the restart is held (the switch is built from that read).
+    assert.deepEqual(fallback.tokensTried, ['good-token', 'stop-token', 'good-token', 'stop-token', 'stop-token']);
     assert.equal(fallback.updates.length, 1);
   });
 
@@ -166,15 +215,48 @@ describe('Fly self-update', () => {
   });
 
   test('a pasted token is verified, then stored on the volume and used', async () => {
-    const h = harness({ env: { PROPR_FLY_UPDATE_TOKEN: '' }, acceptedTokens: ['pasted'] });
+    const pasted = 'FlyV1 fm2_pasted';
+    const h = harness({ env: { PROPR_FLY_UPDATE_TOKEN: '' }, acceptedTokens: [pasted] });
     const update = createFlySelfUpdate(h.deps);
-    await rejectsWith(update.saveToken('wrong'), 'TOKEN_INSUFFICIENT');
+    await rejectsWith(update.saveToken('FlyV1 fm2_wrong'), 'TOKEN_INSUFFICIENT');
     assert.equal(h.store.readToken(), null);
-    await update.saveToken('pasted');
-    assert.equal(h.store.readToken(), 'pasted');
+    await update.saveToken(pasted);
+    assert.equal(h.store.readToken(), pasted);
     assert.deepEqual((await update.status()).token, { configured: true, sources: ['volume'] });
     await prepareAndStart(update, {});
     assert.equal(h.updates.length, 1);
+  });
+
+  test('a pasted token reaches Machines only as a Fly secret, and a token that is not a deploy token is refused (S2)', async () => {
+    const pasted = 'FlyV1 fm2_pasted';
+    const h = harness({ env: { PROPR_FLY_UPDATE_TOKEN: '' }, acceptedTokens: [pasted, 'fo1_personal'] });
+    const guards: unknown[] = [];
+    const launch = h.deps.launchGuard!;
+    h.deps.launchGuard = async input => { guards.push(flyTokenFileSource(input.token)); return launch(input); };
+    const update = createFlySelfUpdate(h.deps);
+    const personal = await rejectsWith(update.saveToken('fo1_personal'), 'TOKEN_INSUFFICIENT');
+    assert.match(personal.message, /not a Fly deploy token.*fly tokens create deploy -a my-propr/);
+    assert.deepEqual(h.tokensTried, [], 'a personal token is never even tried');
+    assert.equal(h.store.readToken(), null);
+
+    await update.saveToken(pasted);
+    assert.equal(h.secrets.get(FLY_SETTINGS_TOKEN_SECRET), pasted, 'copied to the app secret Machines read by name');
+    await prepareAndStart(update, {});
+    assert.deepEqual(guards, [{ secretName: FLY_SETTINGS_TOKEN_SECRET }]);
+    assert.equal(JSON.stringify(h.updates).includes('fm2_pasted'), false, 'never in the switched config');
+
+    await update.removeToken();
+    assert.equal(h.store.readToken(), null);
+    assert.equal(h.secrets.has(FLY_SETTINGS_TOKEN_SECRET), false);
+  });
+
+  test('a pasted token that cannot be made a Fly secret is not stored', async () => {
+    const pasted = 'FlyV1 fm2_pasted';
+    const h = harness({ env: { PROPR_FLY_UPDATE_TOKEN: '' }, acceptedTokens: [pasted] });
+    h.deps.tokenSecrets = { set: async () => { throw new FlyUpdateApiError(403, 'denied'); }, remove: async () => undefined };
+    const refused = await rejectsWith(createFlySelfUpdate(h.deps).saveToken(pasted), 'TOKEN_INSUFFICIENT');
+    assert.match(refused.message, /could not be stored as the Fly secret PROPR_FLY_SETTINGS_TOKEN/);
+    assert.equal(h.store.readToken(), null);
   });
 
   test('checks that the target image exists before switching', async () => {

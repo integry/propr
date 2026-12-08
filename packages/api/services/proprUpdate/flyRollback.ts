@@ -36,14 +36,18 @@ export interface FlyRollbackDeps {
   requireContext: () => FlyUpdateContext;
   authorize: (context: FlyUpdateContext) => Promise<{ client: FlyMachineUpdateClient; machine: FlyMachineSnapshot; candidate: FlyTokenCandidate }>;
   launchGuard: RollbackGuardLauncher;
-  rollbackDatabase: () => Promise<RollbackDatabaseState>;
+  /** Makes the token available to Machines as a Fly secret, by name (a token pasted in Settings is copied to one). */
+  ensureTokenSecret: (context: FlyUpdateContext, candidate: FlyTokenCandidate) => Promise<void>;
+  /** What a rollback to the image `target` does to the database. */
+  rollbackDatabase: (target: string) => Promise<RollbackDatabaseState>;
   /** The image the Machine rolls back to (see selectRollbackTarget), or null when it owes none. */
   target: (machine: FlyMachineSnapshot) => string | null;
   /** Holds new work back, records the operation and switches the Machine (see flySelfUpdate.ts). */
   switchMachine: (input: {
     client: FlyMachineUpdateClient;
     record: FlyUpdateRecord;
-    body: FlyMachineImageUpdate['body'];
+    /** The switch, built once the hold is in place (see flySelfUpdate.ts). */
+    body: () => Promise<FlyMachineImageUpdate['body']>;
     applied?: (machine: FlyMachineSnapshot) => boolean;
     confirmed: boolean;
     action: 'update' | 'rollback';
@@ -100,7 +104,8 @@ export function createFlyRollbacks(deps: FlyRollbackDeps) {
     const { machine, candidate } = await deps.authorize(context);
     const restoreDatabase = input.restoreDatabase === true;
     const { target, plan } = planRollback(machine, candidate);
-    requireRollbackDatabase(await deps.rollbackDatabase(), { currentVersion: deps.currentVersion, target, confirmed: restoreDatabase });
+    requireRollbackDatabase(await deps.rollbackDatabase(target), { currentVersion: deps.currentVersion, target, confirmed: restoreDatabase });
+    await deps.ensureTokenSecret(context, candidate);
     let guard: PreparedGuard | null = null;
     try {
       guard = await deps.launchGuard({
@@ -144,16 +149,39 @@ export function createFlyRollbacks(deps: FlyRollbackDeps) {
         await preparedRollbacks.settle(operation, false);
         throw new FlyUpdateError('MACHINE_CHANGED', 409, `Machine ${context.machineId} no longer rolls back from ${operation.plan.fromImage} to ${operation.plan.toImage} as when the rollback was prepared; nothing was changed. Start the rollback again.`);
       }
-      const { target, requestedAt, update, plan } = planned;
+      const { target, requestedAt, plan } = planned;
       const restoreDatabase = operation.plan.restoreDatabase || input.restoreDatabase === true;
-      requireRollbackDatabase(await deps.rollbackDatabase(), { currentVersion: deps.currentVersion, target, confirmed: restoreDatabase });
+      requireRollbackDatabase(await deps.rollbackDatabase(target), { currentVersion: deps.currentVersion, target, confirmed: restoreDatabase });
+      // The restore-only boot reads the token by name (the token may have changed since the rollback was prepared).
+      await deps.ensureTokenSecret(context, candidate);
       // A rollback restarts the Machine just like an update does.
       const record: FlyUpdateRecord = { phase: 'rolling_back', action: 'rollback', ...plan, startedAt: requestedAt };
       const switched = await deps.switchMachine({
-        client, record, body: update.body, confirmed: input.confirmRunningWork === true, action: 'rollback', failure: 'Rolling back the Machine image failed',
+        client, record, confirmed: input.confirmRunningWork === true, action: 'rollback', failure: 'Rolling back the Machine image failed',
         // Either the restore-only boot is set up, or it already ran and switched the Machine.
         applied: shown => flyRollbackRestorePlan(shown.config)?.requestedAt === requestedAt || flyMachineAppImage(shown.config) === target,
         onRequest: () => { sent = 'requested'; }, onRefused: () => { sent = 'refused'; },
+        // Read again once the hold is in place, so a change made to the Machine meanwhile is kept.
+        body: async () => {
+          let fresh: FlyMachineSnapshot;
+          try {
+            fresh = await client.getMachine();
+          } catch (error) {
+            throw new FlyUpdateError('FLY_API_FAILED', 502, `Reading this Machine again before the rollback failed: ${error instanceof Error ? error.message : String(error)}`);
+          }
+          const again = (() => {
+            try {
+              return planRollback(fresh, candidate);
+            } catch {
+              return null;
+            }
+          })();
+          if (!again || again.plan.fromImage !== plan.fromImage || again.plan.toImage !== plan.toImage) {
+            await preparedRollbacks.settle(operation, false);
+            throw new FlyUpdateError('MACHINE_CHANGED', 409, `Machine ${context.machineId} changed while the restart was held: it no longer rolls back from ${plan.fromImage} to ${plan.toImage}; nothing was changed. Start the rollback again.`);
+          }
+          return buildFlyRollbackRestoreBoot(fresh, { toImage: target, token: flyTokenFileSource(candidate), requestedAt }).body;
+        },
       });
       // Also when Fly did not confirm the switch: the guard watches whatever follows.
       await preparedRollbacks.settle(operation, true);
