@@ -45,3 +45,36 @@ export async function holdForRestart(
     return hold;
   }
 }
+
+/**
+ * Holds new work back (see holdForRestart), then builds the switch, which
+ * reads the Machine: an awaited request that can take most of the hold's
+ * time. The time left is checked again once it is built, right before the
+ * switch: a hold that no longer outlasts the switch is released and taken,
+ * work checked, and the switch built, again; one that cannot be kept counts
+ * as a hold that could not be taken (the restart needs confirming). A build
+ * that throws releases the hold.
+ */
+export async function holdAndBuildSwitch<T>(
+  gate: Pick<RestartGate, 'hold'>,
+  confirmed: boolean,
+  action: 'update' | 'rollback',
+  build: () => Promise<T>,
+): Promise<{ hold: RestartHold; body: T }> {
+  for (let attempt = 1; ; attempt += 1) {
+    const hold = await holdForRestart(gate, confirmed, action);
+    let body: T;
+    try {
+      body = await build();
+    } catch (error) {
+      // Nothing was sent: held work may start again at once.
+      await hold.release();
+      throw error;
+    }
+    if (!hold.held || hold.remainingMs() >= RESTART_HOLD_SWITCH_MARGIN_MS) return { hold, body };
+    await hold.release();
+    if (attempt < RESTART_HOLD_ATTEMPTS) continue;
+    requireRunningWorkConfirmed(UNHELD.work, confirmed, action);
+    return { hold: UNHELD, body };
+  }
+}

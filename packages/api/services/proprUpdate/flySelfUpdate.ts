@@ -24,7 +24,7 @@ import type { ReleaseChecker } from './releaseChecker.js';
 import { flyTokenCandidates, flyTokenFileSource, flyTokenFormatProblem, type FlyTokenCandidate, type FlyTokenSource } from './flyTokens.js';
 import { createFlyTokenSecret, machinesApiTokenSecrets, type FlyTokenSecrets } from './flyTokenSecret.js';
 import type { RestartGate } from './restartGate.js';
-import { holdForRestart } from './holdForRestart.js';
+import { holdAndBuildSwitch } from './holdForRestart.js';
 import { createFlyAppMachinesClient, launchRollbackGuard } from './rollbackGuard.js';
 import type { FlyUpdateRecord, UpdateStore } from './updateStore.js';
 import { FlyUpdateError, flyApiFailure as apiFailure } from './flyUpdateError.js';
@@ -309,9 +309,11 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
   };
 
   /**
-   * Holds new work back and checks it, records the operation, then switches
-   * the Machine. Nothing is awaited between the hold's check and the switch
-   * request, so the hold checked is the one in place when Fly is asked.
+   * Holds new work back and checks it, builds the switch from a Machine read
+   * made then, records the operation, then switches the Machine. The hold's
+   * time left is checked after that read (it is taken, and work checked,
+   * again when too little is left), and nothing else is awaited before the
+   * switch request, so the hold checked is the one in place when Fly is asked.
    *
    * A failed request is not a refusal by itself: Fly may have accepted the
    * switch and the answer been lost (this process is the one Fly stops). The
@@ -345,11 +347,10 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
     /** Called once Fly is known to have refused the switch: only then may the caller drop the guard. */
     onRefused?: () => void;
   }): Promise<FlyUpdateRecord> => {
-    const hold = await holdForRestart(deps.gate, confirmed, action);
-    let body: Parameters<FlyMachineUpdateClient['updateMachine']>[0];
+    // The Machine read that builds the switch is awaited after the hold: its time left is checked again after it.
+    const { hold, body } = await holdAndBuildSwitch(deps.gate, confirmed, action, build);
     // Recorded before the switch: Fly stops this process right after it accepts the new config.
     try {
-      body = await build();
       deps.store.writeRecord(record);
     } catch (error) {
       // Nothing was sent: held work may start again at once.

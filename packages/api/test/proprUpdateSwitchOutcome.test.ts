@@ -128,6 +128,80 @@ describe('Fly self-update: the hold must outlast the switch', () => {
   });
 });
 
+/**
+ * Holds with an 80s lease on a test clock, and a Machine read made while a
+ * hold is in place (the one that builds the switch) that takes `readMs` of it,
+ * one value per such read.
+ */
+function slowReadAfterHold(h: Harness, readMs: number[]) {
+  let clock = 0;
+  h.deps.gate.hold = async () => {
+    h.events.push('hold');
+    const expiresAt = clock + 80_000;
+    return {
+      id: `hold-${h.events.length}`, work: { blockers: [], unreadable: [] }, held: true,
+      expiresAt, remainingMs: () => Math.max(0, expiresAt - clock), release: async () => { h.events.push('release'); },
+    };
+  };
+  const createClient = h.deps.createClient;
+  h.deps.createClient = (context, token) => {
+    const client = createClient(context, token);
+    return {
+      ...client,
+      getMachine: async () => {
+        const read = await client.getMachine();
+        if (h.events.at(-1) === 'hold') {
+          h.events.push('read');
+          clock += readMs.shift() ?? 0;
+        }
+        return read;
+      },
+    };
+  };
+}
+
+describe('Fly self-update: the hold is checked again after the Machine read that builds the switch (F38)', () => {
+  const owing = () => ({ id: 'm-123', config: { image: TO, metadata: { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: FROM } } });
+
+  test('an update whose hold runs short during that read takes it, checks work and reads the Machine again before the switch', async () => {
+    const h = harness();
+    slowReadAfterHold(h, [29_000, 1_000]);
+    await prepareAndStart(createFlySelfUpdate(h.deps), {});
+    assert.deepEqual(h.events, ['guard', 'hold', 'read', 'release', 'hold', 'read', 'switch']);
+    assert.equal(h.updates.length, 1);
+  });
+
+  test('an update whose hold cannot be kept through that read is refused without confirmation, and switches once confirmed', async () => {
+    const h = harness();
+    slowReadAfterHold(h, [29_000, 29_000]);
+    const update = createFlySelfUpdate(h.deps);
+    const prepared = await update.prepare({});
+    const refused = await rejectsWith(update.start({ operationId: prepared.operationId }), 'RUNNING_WORK');
+    assert.equal(refused.details.blockers, null);
+    assert.deepEqual(h.events, ['guard', 'hold', 'read', 'release', 'hold', 'read', 'release'], 'no switch was sent');
+    assert.equal(h.updates.length, 0);
+    assert.equal(h.store.readRecord(), null, 'nothing recorded');
+
+    slowReadAfterHold(h, [29_000, 29_000]);
+    await update.start({ operationId: prepared.operationId, confirmRunningWork: true });
+    assert.equal(h.updates.length, 1);
+  });
+
+  test('a rollback whose hold runs short during that read is held and checked again, or refused without confirmation', async () => {
+    const h = harness({ machine: owing() });
+    h.deps.currentVersion = '0.10.0';
+    slowReadAfterHold(h, [29_000, 1_000]);
+    await createFlySelfUpdate(h.deps).rollback({});
+    assert.deepEqual(h.events.filter(event => event !== 'guard'), ['hold', 'read', 'release', 'hold', 'read', 'switch']);
+
+    const short = harness({ machine: owing() });
+    short.deps.currentVersion = '0.10.0';
+    slowReadAfterHold(short, [29_000, 29_000]);
+    await rejectsWith(createFlySelfUpdate(short.deps).rollback({}), 'RUNNING_WORK');
+    assert.equal(short.updates.length, 0);
+  });
+});
+
 /** The harness's Machines API, with a switch request that fails with `error` (after Fly applied it, when `applied`). */
 function failingSwitch(h: Harness, error: unknown, options: { applied: boolean; unreadable?: boolean }) {
   h.deps.createClient = (): FlyMachineUpdateClient => ({
