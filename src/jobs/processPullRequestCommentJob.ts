@@ -261,8 +261,12 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
         // leaves a record that recovery can adopt to finish the owed publication.
         // It is bound to the PR's head/base at launch so recovery fails closed on a
         // retargeted or externally advanced pull request.
+        // The runtime this launch uses is recorded with the handoff (and the
+        // launch refuses any other), so liveness probes never depend on the
+        // label resolving to the same runtime later.
+        const agentRuntime = (await (await import('./prCommentAgentUtils.js')).resolvePRCommentRuntime(llm, correlatedLogger)).kind;
         await recordExecutionHandoff({
-            state, job, ref: { repoOwner, repoName, pullRequestNumber }, taskId, correlationId, publication, llm, lockKey, lockToken,
+            state, job, ref: { repoOwner, repoName, pullRequestNumber }, taskId, correlationId, publication, llm, agentRuntime, lockKey, lockToken,
             binding: { headRef: prData!.data.head?.ref, baseRef: baseBranch }, correlatedLogger,
         });
 
@@ -326,7 +330,7 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
         const { claudeResult, agentType } = await runWithJobAgentCapacity(agentCapacity, () => resolveAndExecuteAgent({
             llm, worktreePath, branchName, prompt,
             pullRequestNumber, repoOwner, repoName, stateManager, correlatedLogger, githubToken: githubToken.token, taskId, redisClient,
-            reasoningLevel: job.data.reasoningLevel, repositoryWorkflow, applyRepositoryWorkflow: true,
+            reasoningLevel: job.data.reasoningLevel, repositoryWorkflow, applyRepositoryWorkflow: true, expectedRuntime: agentRuntime,
             // Bind the launched container's immutable identity to the handoff, so
             // recovery never trusts a different container's evidence for this task.
             onContainerInfo: containerId => markExecutionHandoffContainer(state, containerId),

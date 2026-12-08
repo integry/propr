@@ -312,7 +312,14 @@ export interface AgentExecutionParams {
     onContainerInfo?: (containerId: string, containerName: string) => Promise<void>;
     /** Library items for an implementation follow-up, resolved at launch. */
     extensions?: AgentExtensionRequest;
+    /**
+     * The runtime kind recorded for this launch (the follow-up handoff's). The
+     * launch is refused if the resolved agent would run anywhere else, so the
+     * recorded runtime is always the one liveness probes must ask.
+     */
+    expectedRuntime?: string;
 }
+
 
 export async function resolveAndExecuteAgent(params: AgentExecutionParams): Promise<{ claudeResult: ClaudeCodeResponse; agentType: string }> {
     const { llm, worktreePath, branchName, prompt, pullRequestNumber, repoOwner, repoName, taskId, stateManager, correlatedLogger, githubToken, redisClient, reasoningLevel } = params;
@@ -323,6 +330,13 @@ export async function resolveAndExecuteAgent(params: AgentExecutionParams): Prom
 
     if (!agent) {
         throw new Error(`Agent not found for alias: ${agentAlias}`);
+    }
+    if (params.expectedRuntime !== undefined) {
+        const { resolveAgentRuntimeKind } = await import('@propr/core');
+        const launchRuntime = resolveAgentRuntimeKind(agent.config);
+        if (launchRuntime !== params.expectedRuntime) {
+            throw new Error(`Agent ${agentAlias} would launch on runtime "${launchRuntime}", not the recorded "${params.expectedRuntime}"; the launch is refused`);
+        }
     }
 
     correlatedLogger.info({
