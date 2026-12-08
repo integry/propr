@@ -40,9 +40,21 @@ export interface ProprUpdateStatus {
     lastUpdate: FlyUpdateRecord | null;
     /** The image a rollback would switch back to; null when none is outstanding. */
     rollbackImage: string | null;
+    /** What rolling back to `rollbackImage` does to the database; null without one. */
+    rollbackDatabase: FlyRollbackDatabase | null;
     pinNote: string;
   };
 }
+
+/**
+ * What a rollback does to the database (#4118): nothing, restore the copy
+ * taken before the running version migrated it (discarding later changes), or
+ * nothing it can (that copy is missing, so the rollback is refused).
+ */
+export type FlyRollbackDatabase =
+  | { kind: 'compatible' }
+  | { kind: 'restore'; snapshotTakenAt: string; migrations: string[] }
+  | { kind: 'unavailable'; migrations: string[] };
 
 export interface FlyUpdateAccepted {
   update: FlyUpdateRecord;
@@ -65,6 +77,25 @@ export interface FlyUpdateStarted extends FlyUpdateAccepted {
   guard: FlyRollbackGuard | null;
 }
 
+/** An update checked and guarded but not started: keep `guard` before starting it. */
+export interface FlyUpdatePrepared {
+  operationId: string;
+  plan: { fromImage: string; toImage: string; fromVersion: string | null; toVersion: string };
+  guard: FlyRollbackGuard | null;
+  expiresAt: string;
+  pinNote: string;
+}
+
+/**
+ * The code of a restart request (start, rollback) the instance gave no answer
+ * of its own to: the connection dropped, it timed out, or the Fly proxy (or
+ * the guard) answered for it. Fly stops the instance as it accepts the
+ * switch, so the request may well have been applied: wait for the version.
+ */
+export const NO_ANSWER = 'NO_ANSWER';
+/** Longer than the instance may take to hold new work back, read what runs and ask Fly to switch. */
+const RESTART_REQUEST_TIMEOUT_MS = 4 * 60_000;
+
 /** A refusal the update page acts on: running work to confirm, a token to ask for. */
 export class ProprUpdateError extends Error {
   constructor(message: string, readonly code: string, readonly status: number, readonly blockers: Array<{ signal: string; detail: string }> | null = null) {
@@ -76,6 +107,7 @@ export class ProprUpdateError extends Error {
 const UPDATE_ERROR_CODES = new Set([
   'NOT_FLY', 'AIR_GAPPED', 'NO_RELEASE', 'INVALID_TARGET', 'RUNNING_WORK', 'RESTART_IN_PROGRESS', 'TOKEN_REQUIRED', 'TOKEN_INSUFFICIENT',
   'NOT_PROPR_IMAGE', 'IMAGE_NOT_FOUND', 'REGISTRY_UNAVAILABLE', 'NO_ROLLBACK_IMAGE', 'ROLLBACK_GUARD_FAILED', 'FLY_API_FAILED',
+  'UPDATE_NOT_PREPARED', 'MACHINE_CHANGED', 'DATABASE_RESTORE_REQUIRED', 'DATABASE_INCOMPATIBLE',
 ]);
 
 async function readUpdateResponse<T>(response: Response): Promise<T> {
@@ -108,12 +140,45 @@ export async function saveFlyUpdateToken(token: string): Promise<ProprUpdateStat
   return readUpdateResponse(await apiFetch(`${API_BASE_URL}/api/admin/updates/fly/token`, json('PUT', { token })));
 }
 
-export async function startFlyUpdate(input: { version?: string; confirmRunningWork?: boolean }): Promise<FlyUpdateStarted> {
-  return readUpdateResponse(await apiFetch(`${API_BASE_URL}/api/admin/updates/fly`, json('POST', input)));
+/**
+ * A request that restarts the instance when it is applied. Without an answer
+ * of the instance's own it throws {@link NO_ANSWER}: unlike a refusal, it
+ * says nothing about whether the restart happens.
+ */
+async function sendRestartRequest<T>(url: string, init: RequestInit): Promise<T> {
+  let response: Response;
+  try {
+    response = await apiFetch(url, { ...init, signal: AbortSignal.timeout(RESTART_REQUEST_TIMEOUT_MS) });
+  } catch (error) {
+    throw new ProprUpdateError(`The instance did not answer (${(error as Error).message}); it may be restarting.`, NO_ANSWER, 0);
+  }
+  if (response.status >= 500) {
+    const data = await response.clone().json().catch(() => null) as { code?: unknown } | null;
+    if (typeof data?.code !== 'string' || !UPDATE_ERROR_CODES.has(data.code)) {
+      void response.body?.cancel().catch(() => undefined);
+      throw new ProprUpdateError(`The instance did not answer (HTTP ${response.status}); it may be restarting.`, NO_ANSWER, response.status);
+    }
+  }
+  return readUpdateResponse<T>(response);
 }
 
-export async function rollbackFlyUpdate(input: { confirmRunningWork?: boolean } = {}): Promise<FlyUpdateAccepted> {
-  return readUpdateResponse(await apiFetch(`${API_BASE_URL}/api/admin/updates/fly/rollback`, json('POST', input)));
+/** Checks the update and starts its rollback guard; nothing restarts yet. */
+export async function prepareFlyUpdate(input: { version?: string }): Promise<FlyUpdatePrepared> {
+  return readUpdateResponse(await apiFetch(`${API_BASE_URL}/api/admin/updates/fly/prepare`, json('POST', input)));
+}
+
+/** Switches the Machine for a prepared update; its answer may never arrive (code {@link NO_ANSWER}). */
+export async function startFlyUpdate(input: { operationId: string; confirmRunningWork?: boolean }): Promise<FlyUpdateStarted> {
+  return sendRestartRequest(`${API_BASE_URL}/api/admin/updates/fly`, json('POST', input));
+}
+
+/** Drops a prepared update the administrator did not go on with, and its guard. */
+export async function cancelFlyUpdate(operationId: string): Promise<void> {
+  await readUpdateResponse(await apiFetch(`${API_BASE_URL}/api/admin/updates/fly/prepare?operationId=${encodeURIComponent(operationId)}`, json('DELETE')));
+}
+
+export async function rollbackFlyUpdate(input: { confirmRunningWork?: boolean; restoreDatabase?: boolean } = {}): Promise<FlyUpdateAccepted> {
+  return sendRestartRequest(`${API_BASE_URL}/api/admin/updates/fly/rollback`, json('POST', input));
 }
 
 /**

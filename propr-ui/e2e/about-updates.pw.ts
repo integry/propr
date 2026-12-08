@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type Route } from '@playwright/test';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -9,11 +9,27 @@ const status = {
   updateAvailable: true, checkedAt: '2026-12-07T12:00:00.000Z', error: null,
   fly: {
     supported: true, reason: null, app: 'my-propr', machineId: '148e21dc7d1e48', imageRef: 'docker.io/propr/app:0.9.4', dashboardLaunch: true,
-    token: { configured: false, sources: [] }, lastUpdate: null, rollbackImage: null as string | null, pinNote,
+    token: { configured: false, sources: [] }, lastUpdate: null, rollbackImage: null as string | null,
+    rollbackDatabase: null as null | { kind: string; snapshotTakenAt?: string; migrations: string[] }, pinNote,
   },
 };
+const guard = { machineId: '3d8d9e1c4f6e87', url: 'https://my-propr.fly.dev', key: 'sample-one-time-key', expiresAt: '2099-01-01T00:00:00.000Z' };
 
-async function mockApi(page: Page, initial: typeof status = status) {
+/** The two update requests: prepare (refused until a token is saved), then start. */
+function answerUpdate(route: Route, state: { tokenSaved: boolean; startAnswer?: 'lost'; switched(): void }) {
+  const request = route.request();
+  if (new URL(request.url()).pathname === '/api/admin/updates/fly/prepare') {
+    if (!state.tokenSaved) return route.fulfill({ status: 428, json: { error: 'A Fly deploy token for app my-propr is needed. Create one with `fly tokens create deploy -a my-propr` and paste it here.', code: 'TOKEN_REQUIRED' } });
+    return route.fulfill({ json: { operationId: 'op-1', plan: { fromImage: 'docker.io/propr/app:0.9.4', toImage: 'docker.io/propr/app:0.10.0', fromVersion: '0.9.4', toVersion: '0.10.0' }, guard, expiresAt: '2099-01-01T00:00:00.000Z', pinNote } });
+  }
+  if ((request.postDataJSON() as { operationId?: string } | null)?.operationId !== 'op-1') return route.fulfill({ status: 409, json: { error: 'This update is no longer prepared.', code: 'UPDATE_NOT_PREPARED' } });
+  state.switched();
+  // Fly stops the instance as it accepts the switch: the answer may never reach the page.
+  if (state.startAnswer === 'lost') return route.abort('connectionreset');
+  return route.fulfill({ status: 202, json: { update: { phase: 'restarting', fromImage: 'docker.io/propr/app:0.9.4', toImage: 'docker.io/propr/app:0.10.0', fromVersion: '0.9.4', toVersion: '0.10.0', startedAt: '2026-12-07T12:05:00.000Z' }, guard, pinNote } });
+}
+
+async function mockApi(page: Page, initial: typeof status = status, options: { startAnswer?: 'lost' } = {}) {
   const requests: Array<{ method: string; path: string; body: unknown }> = [];
   let tokenSaved = false;
   let runningVersion = initial.currentVersion;
@@ -31,13 +47,14 @@ async function mockApi(page: Page, initial: typeof status = status) {
         tokenSaved = true;
         return route.fulfill({ json: { ...status, fly: { ...status.fly, token: { configured: true, sources: ['volume'] } } } });
       }
-      if (pathname === '/api/admin/updates/fly') {
-        if (!tokenSaved) return route.fulfill({ status: 428, json: { error: 'A Fly deploy token for app my-propr is needed. Create one with `fly tokens create deploy -a my-propr` and paste it here.', code: 'TOKEN_REQUIRED' } });
-        setTimeout(() => { runningVersion = '0.10.0'; }, 4_000);
-        return route.fulfill({ status: 202, json: { update: { phase: 'restarting', fromImage: 'docker.io/propr/app:0.9.4', toImage: 'docker.io/propr/app:0.10.0', fromVersion: '0.9.4', toVersion: '0.10.0', startedAt: '2026-12-07T12:05:00.000Z' }, pinNote } });
+      if (pathname === '/api/admin/updates/fly/prepare' || pathname === '/api/admin/updates/fly') {
+        return answerUpdate(route, { tokenSaved, startAnswer: options.startAnswer, switched: () => { setTimeout(() => { runningVersion = '0.10.0'; }, 4_000); } });
       }
       if (pathname === '/api/admin/updates/fly/rollback') {
-        const body = request.postDataJSON() as { confirmRunningWork?: boolean } | null;
+        const body = request.postDataJSON() as { confirmRunningWork?: boolean; restoreDatabase?: boolean } | null;
+        if (initial.fly.rollbackDatabase?.kind === 'restore' && !body?.restoreDatabase) {
+          return route.fulfill({ status: 409, json: { error: '0.10.0 applied 1 database migration that 0.9.4 does not have (latest: 20261207020000_add_review_threads.js), so 0.9.4 starts only on the database as it was before the update. Rolling back restores the copy taken 2026-12-07T12:05:00.000Z; changes made since then are discarded (the current database is kept on the volume). Confirm to roll back and restore it.', code: 'DATABASE_RESTORE_REQUIRED' } });
+        }
         if (!body?.confirmRunningWork) return route.fulfill({ status: 409, json: { error: 'The restart would interrupt running work (1 agent run in progress). Wait for it to finish, or confirm to roll back anyway.', code: 'RUNNING_WORK', blockers: [{ signal: 'agent_runs', detail: '1 agent run in progress' }], action: 'rollback' } });
         if (!tokenSaved) return route.fulfill({ status: 403, json: { error: 'The Fly token does not cover app my-propr (HTTP 403); create one with `fly tokens create deploy -a my-propr`', code: 'TOKEN_INSUFFICIENT' } });
         setTimeout(() => { runningVersion = '0.9.4'; }, 4_000);
@@ -91,9 +108,11 @@ test('About & updates shows the available release and updates the Fly Machine wi
   await expect(section.getByText(/Fly is restarting the Machine/)).toBeVisible();
   if (capture) await section.screenshot({ path: path.join(directory, 'about-updates-restarting.png') });
   await expect(section.getByText(/Updated: the instance reports 0\.10\.0/)).toBeVisible({ timeout: 20_000 });
+  // The guard and its key arrive with the prepare, before the switch is asked for.
   expect(requests.map(request => `${request.method} ${request.path}`)).toEqual([
-    'POST /api/admin/updates/fly', 'PUT /api/admin/updates/fly/token', 'POST /api/admin/updates/fly',
+    'POST /api/admin/updates/fly/prepare', 'PUT /api/admin/updates/fly/token', 'POST /api/admin/updates/fly/prepare', 'POST /api/admin/updates/fly',
   ]);
+  expect(requests[3].body).toEqual({ operationId: 'op-1', confirmRunningWork: false });
   expect(healthRequests()).toBe(0);
   if (capture) {
     await section.screenshot({ path: path.join(directory, 'about-updates-done.png') });
@@ -149,4 +168,55 @@ test('A rollback confirms running work and a token, then resumes the rollback', 
     );
     await writeFile(manifestPath, JSON.stringify(manifest, null, 2));
   }
+});
+
+test('An update whose start is never answered still waits for the new version', async ({ page }) => {
+  const { requests } = await mockApi(page, status, { startAnswer: 'lost' });
+  await page.setViewportSize({ width: 1280, height: 1100 });
+  await page.goto('/settings?tab=about');
+  const section = page.getByRole('region', { name: 'About & updates', exact: true });
+  await section.getByRole('button', { name: 'Update to v0.10.0' }).click();
+  await section.getByRole('textbox', { name: 'Fly deploy token' }).fill('FlyV1 sample-token');
+  await section.getByRole('button', { name: 'Save token and update' }).click();
+  await expect(section.getByText(/Updating to 0\.10\.0: Fly is restarting the Machine/)).toBeVisible();
+  await expect(section.getByText(/Updated: the instance reports 0\.10\.0/)).toBeVisible({ timeout: 20_000 });
+  expect(requests.map(request => `${request.method} ${request.path}`).at(-1)).toBe('POST /api/admin/updates/fly');
+});
+
+test('A rollback onto a database the update migrated restores the copy from before, once confirmed', async ({ page }) => {
+  const migrated = {
+    ...status, currentVersion: '0.10.0', updateAvailable: false,
+    fly: {
+      ...status.fly, imageRef: 'docker.io/propr/app:0.10.0', rollbackImage: 'docker.io/propr/app:0.9.4',
+      rollbackDatabase: { kind: 'restore', snapshotTakenAt: '2026-12-07T12:05:00.000Z', migrations: ['20261207020000_add_review_threads.js'] },
+      lastUpdate: { phase: 'completed', action: 'update', fromImage: 'docker.io/propr/app:0.9.4', toImage: 'docker.io/propr/app:0.10.0', fromVersion: '0.9.4', toVersion: '0.10.0', startedAt: '2026-12-07T12:05:00.000Z', finishedAt: '2026-12-07T12:06:00.000Z', message: 'Updated to 0.10.0.' },
+    },
+  } as unknown as typeof status;
+  const { requests } = await mockApi(page, migrated);
+  await page.setViewportSize({ width: 1280, height: 1100 });
+  await page.goto('/settings?tab=about');
+  const section = page.getByRole('region', { name: 'About & updates', exact: true });
+  await expect(section.getByTestId('rollback-database')).toContainText('rolling back restores the copy taken');
+  const capture = Boolean(process.env.PROPR_CAPTURE_PREVIEWS);
+  const directory = path.resolve('../.propr/previews');
+  if (capture) {
+    await mkdir(directory, { recursive: true });
+    await section.screenshot({ path: path.join(directory, 'about-updates-rollback-database-note.png') });
+  }
+  await section.getByRole('button', { name: 'Roll back to 0.9.4' }).click();
+  await expect(section.getByRole('button', { name: 'Roll back and restore the database' })).toBeVisible();
+  if (capture) await section.screenshot({ path: path.join(directory, 'about-updates-rollback-database-confirm.png') });
+  await section.getByRole('button', { name: 'Roll back and restore the database' }).click();
+  await expect(section.getByRole('button', { name: 'Roll back anyway' })).toBeVisible();
+  await section.getByRole('button', { name: 'Roll back anyway' }).click();
+  await section.getByRole('textbox', { name: 'Fly deploy token' }).fill('FlyV1 sample-token');
+  await section.getByRole('button', { name: 'Save token and roll back' }).click();
+  await expect(section.getByText(/Rolled back: the instance reports 0\.9\.4/)).toBeVisible({ timeout: 20_000 });
+  expect(requests.map(request => JSON.stringify(request.body))).toEqual([
+    '{"confirmRunningWork":false}',
+    '{"confirmRunningWork":false,"restoreDatabase":true}',
+    '{"confirmRunningWork":true,"restoreDatabase":true}',
+    '{"token":"FlyV1 sample-token"}',
+    '{"confirmRunningWork":true,"restoreDatabase":true}',
+  ]);
 });

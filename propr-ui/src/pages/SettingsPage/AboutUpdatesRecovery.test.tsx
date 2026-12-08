@@ -1,0 +1,155 @@
+import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
+import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
+import AboutUpdatesSection from './AboutUpdatesSection';
+import * as api from '../../api/proprUpdateApi';
+
+vi.mock('../../api/proprUpdateApi', async () => {
+  const actual = await vi.importActual<typeof import('../../api/proprUpdateApi')>('../../api/proprUpdateApi');
+  return {
+    ProprUpdateError: actual.ProprUpdateError,
+    NO_ANSWER: actual.NO_ANSWER,
+    getProprUpdateStatus: vi.fn(),
+    checkProprUpdateNow: vi.fn(),
+    saveFlyUpdateToken: vi.fn(),
+    prepareFlyUpdate: vi.fn(),
+    startFlyUpdate: vi.fn(),
+    cancelFlyUpdate: vi.fn(),
+    rollbackFlyUpdate: vi.fn(),
+    rollbackThroughGuard: vi.fn(),
+    readRunningVersion: vi.fn(),
+  };
+});
+
+const fly: api.ProprUpdateStatus['fly'] = {
+  supported: true, reason: null, app: 'my-propr', machineId: 'm-123', imageRef: 'docker.io/propr/app:0.9.4', dashboardLaunch: true,
+  token: { configured: true, sources: ['volume'] }, lastUpdate: null, rollbackImage: null, rollbackDatabase: null,
+  pinNote: 'To keep this version on future dashboard deploys, redeploy from an up-to-date integry/propr `main`.',
+};
+const base: api.ProprUpdateStatus = {
+  enabled: true, disabledReason: null, currentVersion: '0.9.4',
+  latest: { version: '0.10.0', releaseNotesUrl: 'https://github.com/integry/propr/releases/tag/v0.10.0', publishedAt: null },
+  updateAvailable: true, checkedAt: '2026-12-07T12:00:00.000Z', error: null, fly,
+};
+const guard = { machineId: 'g-1', url: 'https://my-propr.fly.dev', key: 'one-time-key', expiresAt: new Date(Date.now() + 30 * 60_000).toISOString() };
+const prepared: api.FlyUpdatePrepared = {
+  operationId: 'op-1',
+  plan: { fromImage: 'docker.io/propr/app:0.9.4', toImage: 'docker.io/propr/app:0.10.0', fromVersion: '0.9.4', toVersion: '0.10.0' },
+  guard, expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(), pinNote: fly.pinNote,
+};
+const rolling = { update: { phase: 'rolling_back' as const, action: 'rollback' as const, fromImage: 'docker.io/propr/app:0.10.0', toImage: 'docker.io/propr/app:0.9.4', fromVersion: '0.10.0', toVersion: '0.9.4', startedAt: '2026-12-07T12:06:00.000Z' }, pinNote: '' };
+const noAnswer = () => new api.ProprUpdateError('The instance did not answer (Failed to fetch); it may be restarting.', api.NO_ANSWER, 0);
+const WAIT_KEY = 'propr.flyUpdate.wait';
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  window.sessionStorage.clear();
+  vi.mocked(api.getProprUpdateStatus).mockResolvedValue(base);
+  vi.mocked(api.prepareFlyUpdate).mockResolvedValue(prepared);
+  vi.mocked(api.cancelFlyUpdate).mockResolvedValue(undefined);
+});
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
+
+describe('an update whose start is never answered (Fly stops the instance as it switches)', () => {
+  it('still waits for the new version and offers the guard rollback, with the key it received before the switch', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.mocked(api.startFlyUpdate).mockRejectedValue(noAnswer());
+    vi.mocked(api.readRunningVersion).mockResolvedValue(null);
+    vi.mocked(api.rollbackThroughGuard).mockResolvedValue(rolling);
+    render(<AboutUpdatesSection canUpdate />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Update to v0.10.0' }));
+    await waitFor(() => expect(api.startFlyUpdate).toHaveBeenCalledWith({ operationId: 'op-1', confirmRunningWork: false }));
+    expect(await screen.findByText(/Updating to 0\.10\.0: Fly is restarting the Machine/)).toBeInTheDocument();
+    expect(screen.queryByText(/did not answer/)).toBeNull();
+    await vi.advanceTimersByTimeAsync(5 * 60_000 + 6_000);
+    expect(await screen.findByText(/did not report 0\.10\.0 within five minutes/)).toBeInTheDocument();
+    expect(api.readRunningVersion).toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Roll back to 0.9.4' }));
+    await waitFor(() => expect(api.rollbackThroughGuard).toHaveBeenCalledWith(guard));
+    expect(api.cancelFlyUpdate).not.toHaveBeenCalled();
+  });
+
+  it('keeps the guard across a reload of the page while the instance restarts', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.mocked(api.startFlyUpdate).mockRejectedValue(noAnswer());
+    vi.mocked(api.readRunningVersion).mockResolvedValue(null);
+    const first = render(<AboutUpdatesSection canUpdate />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Update to v0.10.0' }));
+    await waitFor(() => expect(window.sessionStorage.getItem(WAIT_KEY)).not.toBeNull());
+    first.unmount();
+
+    render(<AboutUpdatesSection canUpdate />);
+    expect(await screen.findByText(/Updating to 0\.10\.0: Fly is restarting the Machine/)).toBeInTheDocument();
+    await vi.advanceTimersByTimeAsync(5 * 60_000 + 6_000);
+    expect(await screen.findByRole('button', { name: 'Roll back to 0.9.4' })).toBeInTheDocument();
+  });
+
+  it('forgets the wait once the instance reports the new version', async () => {
+    vi.mocked(api.startFlyUpdate).mockRejectedValue(noAnswer());
+    vi.mocked(api.readRunningVersion).mockResolvedValue('0.10.0');
+    render(<AboutUpdatesSection canUpdate />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Update to v0.10.0' }));
+    expect(await screen.findByText(/Updated: the instance reports 0\.10\.0/, undefined, { timeout: 5000 })).toBeInTheDocument();
+    expect(window.sessionStorage.getItem(WAIT_KEY)).toBeNull();
+  });
+
+  it('a start the instance refused is not waited for, and its guard is dropped', async () => {
+    vi.mocked(api.startFlyUpdate).mockRejectedValue(new api.ProprUpdateError('Machine m-123 now runs docker.io/propr/app:0.10.0; nothing was changed. Start the update again.', 'MACHINE_CHANGED', 409));
+    render(<AboutUpdatesSection canUpdate />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Update to v0.10.0' }));
+    expect(await screen.findByText(/nothing was changed\. Start the update again/)).toBeInTheDocument();
+    expect(api.cancelFlyUpdate).toHaveBeenCalledWith('op-1');
+    expect(api.readRunningVersion).not.toHaveBeenCalled();
+    expect(window.sessionStorage.getItem(WAIT_KEY)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Update to v0.10.0' })).toBeInTheDocument();
+  });
+
+  it('closing the running-work prompt drops the prepared update and its guard', async () => {
+    vi.mocked(api.startFlyUpdate).mockRejectedValue(new api.ProprUpdateError('The restart would interrupt running work.', 'RUNNING_WORK', 409, [{ signal: 'agent_runs', detail: '1 agent run in progress' }]));
+    render(<AboutUpdatesSection canUpdate />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Update to v0.10.0' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Wait' }));
+    expect(api.cancelFlyUpdate).toHaveBeenCalledWith('op-1');
+    expect(window.sessionStorage.getItem(WAIT_KEY)).toBeNull();
+  });
+
+  it('a rollback whose answer never arrives waits for the version it rolls back to', async () => {
+    vi.mocked(api.getProprUpdateStatus).mockResolvedValue({ ...base, currentVersion: '0.10.0', updateAvailable: false, fly: { ...fly, rollbackImage: 'docker.io/propr/app:0.9.4', rollbackDatabase: { kind: 'compatible' } } });
+    vi.mocked(api.rollbackFlyUpdate).mockRejectedValue(noAnswer());
+    vi.mocked(api.readRunningVersion).mockResolvedValue(null);
+    render(<AboutUpdatesSection canUpdate />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Roll back to 0.9.4' }));
+    expect(await screen.findByText(/Rolling back to 0\.9\.4: Fly is restarting the Machine/)).toBeInTheDocument();
+  });
+});
+
+describe('a rollback onto a database the update migrated', () => {
+  const migrated = (database: api.FlyRollbackDatabase): api.ProprUpdateStatus => ({
+    ...base, currentVersion: '0.10.0', updateAvailable: false,
+    fly: { ...fly, rollbackImage: 'docker.io/propr/app:0.9.4', rollbackDatabase: database },
+  });
+
+  it('says the copy from before the update is restored, and asks to confirm before discarding later changes', async () => {
+    vi.mocked(api.getProprUpdateStatus).mockResolvedValue(migrated({ kind: 'restore', snapshotTakenAt: '2026-12-07T12:00:00.000Z', migrations: ['20261207020000_b.js'] }));
+    vi.mocked(api.rollbackFlyUpdate)
+      .mockRejectedValueOnce(new api.ProprUpdateError('0.10.0 applied 1 database migration that 0.9.4 does not have. Confirm to roll back and restore it.', 'DATABASE_RESTORE_REQUIRED', 409))
+      .mockResolvedValueOnce(rolling);
+    vi.mocked(api.readRunningVersion).mockResolvedValue(null);
+    render(<AboutUpdatesSection canUpdate />);
+    expect(await screen.findByTestId('rollback-database')).toHaveTextContent(/0\.10\.0 migrated the database \(1 migration 0\.9\.4 does not have\): rolling back restores the copy taken/);
+    fireEvent.click(screen.getByRole('button', { name: 'Roll back to 0.9.4' }));
+    expect(api.rollbackFlyUpdate).toHaveBeenCalledWith({ confirmRunningWork: false });
+    fireEvent.click(await screen.findByRole('button', { name: 'Roll back and restore the database' }));
+    await waitFor(() => expect(api.rollbackFlyUpdate).toHaveBeenLastCalledWith({ confirmRunningWork: false, restoreDatabase: true }));
+    expect(await screen.findByText(/Rolling back to 0\.9\.4/)).toBeInTheDocument();
+  });
+
+  it('does not offer a rollback the previous version could not start after', async () => {
+    vi.mocked(api.getProprUpdateStatus).mockResolvedValue(migrated({ kind: 'unavailable', migrations: ['20261207020000_b.js'] }));
+    render(<AboutUpdatesSection canUpdate />);
+    expect(await screen.findByTestId('rollback-database')).toHaveTextContent(/Rolling back to 0\.9\.4 is not offered: .*copy taken before the update is missing/);
+    expect(screen.queryByRole('button', { name: /Roll back/ })).toBeNull();
+  });
+});

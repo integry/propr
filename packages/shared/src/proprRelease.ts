@@ -33,6 +33,14 @@ export const FLY_ROLE_METADATA_KEY = 'propr-role';
 export const FLY_UPDATE_GUARD_ROLE = 'update-guard';
 /** The sentence the update page and the CLI show about the repository's fly.toml pin. */
 export const FLY_UPDATE_PIN_NOTE = 'To keep this version on future dashboard deploys, redeploy from an up-to-date integry/propr `main`.';
+/**
+ * Set by a rollback in the ProPR container's env: the version rolled back
+ * from. When that version migrated the database past the image rolled back
+ * to, the image restores, as it boots and before its migration gate, the
+ * copy of the database that version took before migrating (see
+ * `packages/core/src/db/databaseSnapshot.ts`). An update never carries it.
+ */
+export const PROPR_RESTORE_DATABASE_ENV = 'PROPR_UPDATE_RESTORE_DATABASE';
 
 /**
  * Idle-detector signals that mean work an update's restart would interrupt
@@ -275,24 +283,49 @@ export interface FlyMachineImageUpdate {
   toImage: string;
 }
 
+/** `env` with the database restore request set to `restoreFrom`, or removed when null. */
+function withRestoreRequest(env: unknown, restoreFrom: string | null): JsonRecord | undefined {
+  const next: JsonRecord = isRecord(env) ? { ...env } : {};
+  if (restoreFrom) next[PROPR_RESTORE_DATABASE_ENV] = restoreFrom;
+  else delete next[PROPR_RESTORE_DATABASE_ENV];
+  return isRecord(env) || restoreFrom ? next : undefined;
+}
+
+export interface FlyMachineImageUpdateOptions {
+  /** Record the image replaced in the metadata (an update); false for a rollback. */
+  recordPrevious?: boolean;
+  /**
+   * A rollback from this version: the image rolled back to restores the
+   * database copy that version took before migrating, when it cannot start
+   * on the database as it is. Null or omitted: no restore (an update, or a
+   * rollback that needs none), and any earlier request is removed.
+   */
+  restoreDatabaseFrom?: string | null;
+}
+
 /**
  * The Machines API update that switches every ProPR app image in the
  * Machine's config to `toImage` and keeps the rest of the config as it is
  * (Redis, the tunnel sidecar, mounts, services). The image it replaces goes in
  * the metadata so a rollback (or the CLI) can find it.
  */
-export function buildFlyMachineImageUpdate(machine: FlyMachineSnapshot, toImage: string, options: { recordPrevious?: boolean } = {}): FlyMachineImageUpdate {
+export function buildFlyMachineImageUpdate(machine: FlyMachineSnapshot, toImage: string, options: FlyMachineImageUpdateOptions = {}): FlyMachineImageUpdate {
   const config = isRecord(machine.config) ? structuredClone(machine.config) : null;
   if (!config) throw new Error(`Machine ${machine.id} has no config to update`);
   const fromImage = flyMachineAppImage(config);
   if (!fromImage) throw new Error(`Machine ${machine.id} does not run the ProPR app image (${PROPR_APP_IMAGE_REPOSITORY}); update it with propr deploy fly instead`);
-  if (typeof config.image === 'string' && isProprAppImage(config.image)) config.image = toImage;
+  const restoreFrom = options.restoreDatabaseFrom?.trim() || null;
+  if (typeof config.image === 'string' && isProprAppImage(config.image)) {
+    config.image = toImage;
+    const env = withRestoreRequest(config.env, restoreFrom);
+    if (env) config.env = env;
+  }
   if (Array.isArray(config.containers)) {
-    config.containers = config.containers.map(container => (
-      isRecord(container) && typeof container.image === 'string' && isProprAppImage(container.image)
-        ? { ...container, image: toImage }
-        : container
-    ));
+    config.containers = config.containers.map(container => {
+      if (!isRecord(container) || typeof container.image !== 'string' || !isProprAppImage(container.image)) return container;
+      const env = withRestoreRequest(container.env, restoreFrom);
+      return { ...container, image: toImage, ...(env ? { env } : {}) };
+    });
   }
   const metadata = isRecord(config.metadata) ? { ...config.metadata } : {};
   if (options.recordPrevious !== false) metadata[FLY_PREVIOUS_IMAGE_METADATA_KEY] = fromImage;
@@ -307,11 +340,13 @@ export function buildFlyMachineImageUpdate(machine: FlyMachineSnapshot, toImage:
 /**
  * Roll a Machine back to the image recorded before its last self-update. The
  * record is cleared so a second rollback cannot bounce between two images.
+ * `restoreDatabaseFrom` (the version rolled back from) lets the previous
+ * image restore the database copy taken before that version migrated it.
  */
-export function buildFlyMachineRollback(machine: FlyMachineSnapshot): FlyMachineImageUpdate {
+export function buildFlyMachineRollback(machine: FlyMachineSnapshot, options: { restoreDatabaseFrom?: string | null } = {}): FlyMachineImageUpdate {
   const previous = flyMachinePreviousImage(machine.config);
   if (!previous) throw new Error(`Machine ${machine.id} has no recorded previous image to roll back to`);
-  const update = buildFlyMachineImageUpdate(machine, previous, { recordPrevious: false });
+  const update = buildFlyMachineImageUpdate(machine, previous, { recordPrevious: false, restoreDatabaseFrom: options.restoreDatabaseFrom });
   const metadata = { ...(update.body.config.metadata as JsonRecord) };
   delete metadata[FLY_PREVIOUS_IMAGE_METADATA_KEY];
   update.body.config.metadata = metadata;

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { FLY_PREVIOUS_IMAGE_METADATA_KEY, FLY_ROLE_METADATA_KEY, FLY_UPDATE_GUARD_ROLE, FLY_UPDATE_TOKEN_ENV, FlyUpdateApiError, type FlyMachineImageUpdate, type FlyMachineSnapshot, type IdleBlocker } from "@propr/shared";
+import { FLY_PREVIOUS_IMAGE_METADATA_KEY, FLY_ROLE_METADATA_KEY, PROPR_RESTORE_DATABASE_ENV, FLY_UPDATE_GUARD_ROLE, FLY_UPDATE_TOKEN_ENV, FlyUpdateApiError, type FlyMachineImageUpdate, type FlyMachineSnapshot, type IdleBlocker } from "@propr/shared";
 import { RestartInProgressError, runFlyUpdate, selectControlPlaneMachine, type FlyUpdateCliDeps } from "./flyUpdate.js";
 
 /** The instance's restart hold lease. */
@@ -117,6 +117,13 @@ test("rollback switches back to the recorded image", async () => {
   const result = await runFlyUpdate({ app: "my-propr", rollback: true }, d.value);
   assert.equal(result.toImage, "docker.io/propr/app:0.9.4");
   assert.equal(FLY_PREVIOUS_IMAGE_METADATA_KEY in (d.updates[0].config.metadata as Record<string, string>), false);
+  // 0.10.0 may have migrated the database: 0.9.4 restores the copy taken before it did, if it cannot start on it.
+  const app = (d.updates[0].config.containers as Array<{ name: string; image: string; env?: Record<string, string> }>).find((c) => c.name === "app");
+  assert.equal(app?.image, "docker.io/propr/app:0.9.4");
+  assert.deepEqual(app?.env, { [PROPR_RESTORE_DATABASE_ENV]: "0.10.0" });
+  const redis = (d.updates[0].config.containers as Array<{ name: string; env?: unknown }>).find((c) => c.name === "redis");
+  assert.equal(redis?.env, undefined, "only the ProPR container gets the request");
+  assert.ok(d.log.some((line) => /If 0\.10\.0 migrated the database past 0\.9\.4, the copy taken before it did is restored/.test(line)));
 });
 
 test("a Machine that never reports the new version points at rollback", async () => {

@@ -36,7 +36,11 @@ import {
  *    a body too large to replay is forwarded over the private network;
  *  - rolls the instance back to the previous image on
  *    `POST /api/updates/fly/guard/rollback` with the one-time key the
- *    administrator's update request returned (only its hash is stored here);
+ *    administrator's prepare request returned, before the switch (only its
+ *    hash is stored here). The rollback names the update's version in the
+ *    Machine's env: if the new image migrated the database before failing,
+ *    the previous image restores the copy taken before it did, as it boots
+ *    (see packages/core/src/db/databaseSnapshot.ts);
  *  - refuses when the update came up (the rollback in Settings applies then)
  *    or the Machine no longer runs the update's image;
  *  - reads the Machine when its rollback request fails, since Fly may have
@@ -312,9 +316,11 @@ export function createRollbackGuard(deps: RollbackGuardDeps): RollbackGuard {
     if (image !== config.toImage) {
       return { status: 409, body: { code: 'MACHINE_CHANGED', error: `Machine ${config.machineId} no longer runs ${config.toImage}; nothing was changed.` } };
     }
+    // The update's image may have migrated the database before it failed: the previous image restores the copy it took first.
+    const restoreDatabaseFrom = config.toVersion;
     const update = flyMachinePreviousImage(machine.config) === config.fromImage
-      ? buildFlyMachineRollback(machine)
-      : buildFlyMachineImageUpdate(machine, config.fromImage, { recordPrevious: false });
+      ? buildFlyMachineRollback(machine, { restoreDatabaseFrom })
+      : buildFlyMachineImageUpdate(machine, config.fromImage, { recordPrevious: false, restoreDatabaseFrom });
     try {
       await deps.client.updateMachine(update.body);
     } catch (error) {

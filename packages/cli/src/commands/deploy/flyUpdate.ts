@@ -11,7 +11,10 @@
  *   instance that cannot hold or report it, refuses the restart unless --yes;
  * - the target image must exist on Docker Hub;
  * - the replaced image is recorded in the Machine metadata, and
- *   `--update --rollback` switches back to it;
+ *   `--update --rollback` switches back to it, naming the version it leaves
+ *   so that the previous image, as it boots, restores the database copy taken
+ *   before that version migrated it when it cannot start on the database as
+ *   it is (packages/core/src/db/databaseSnapshot.ts);
  * - once the hold is in place the Machine is read again and the update is
  *   checked and built from that read: another update may have switched it
  *   since the first read (its hold had ended), and a snapshot from before
@@ -206,7 +209,7 @@ async function rereadForSwitch(
   if (!fromImage) throw new Error(`Machine ${machineId} no longer runs the ProPR app image; nothing was changed`);
   let update: FlyMachineImageUpdate;
   if (targetVersion === null) {
-    update = buildFlyMachineRollback(machine);
+    update = buildFlyMachineRollback(machine, { restoreDatabaseFrom: proprImageVersion(fromImage) });
     if (update.toImage !== planned.toImage || update.fromImage !== planned.fromImage) {
       throw new Error(`Machine ${machineId} changed while the rollback was being prepared (it now runs ${update.fromImage} and would roll back to ${update.toImage}); nothing was changed. Run the command again.`);
     }
@@ -234,8 +237,12 @@ export async function runFlyUpdate(options: FlyUpdateCliOptions, deps: FlyUpdate
   /** The release an update installs; null for a rollback. */
   let targetVersion: string | null = null;
   if (options.rollback) {
-    update = buildFlyMachineRollback(machine);
+    const leaving = proprImageVersion(fromImage);
+    update = buildFlyMachineRollback(machine, { restoreDatabaseFrom: leaving });
     deps.log(`${options.dryRun ? "Would roll" : "Rolling"} Machine ${machine.id} back from ${update.fromImage} to ${update.toImage}.`);
+    if (leaving) {
+      deps.log(`If ${leaving} migrated the database past ${proprImageVersion(update.toImage) ?? update.toImage}, the copy taken before it did is restored as the Machine starts: changes made since are discarded (the current database is kept on the volume).`);
+    }
   } else {
     let target = options.version?.trim();
     if (!target) {

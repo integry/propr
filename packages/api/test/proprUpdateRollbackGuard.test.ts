@@ -5,6 +5,7 @@ import { after, describe, test } from 'node:test';
 import { db } from '@propr/core';
 import {
   FLY_PREVIOUS_IMAGE_METADATA_KEY,
+  PROPR_RESTORE_DATABASE_ENV,
   buildFlyMachineImageUpdate,
   type FlyMachineImageUpdate,
   type FlyMachineSnapshot,
@@ -23,7 +24,7 @@ import {
 } from '../services/proprUpdate/rollbackGuard.js';
 import { createFlySelfUpdate, reconcileFlyUpdateAtBoot } from '../services/proprUpdate/flySelfUpdate.js';
 import { runFlyUpdate } from '../../cli/src/commands/deploy/flyUpdate.js';
-import { harness, rejectsWith } from './proprUpdateTestHelpers.js';
+import { harness, prepareAndStart, rejectsWith } from './proprUpdateTestHelpers.js';
 
 // Importing @propr/core (through the update service) opens its database connection.
 after(async () => { await db.destroy(); });
@@ -130,6 +131,8 @@ describe('rollback guard Machine', () => {
     assert.equal(g.updates.length, 1);
     assert.equal(g.updates[0].config.image, FROM);
     assert.deepEqual(g.updates[0].config.metadata, { fly_process_group: 'app' }, 'the recorded previous image is consumed');
+    // The update may have migrated the database before it failed: the previous image restores the copy taken before, if needed.
+    assert.deepEqual(g.updates[0].config.env, { [PROPR_RESTORE_DATABASE_ENV]: '0.10.0' });
 
     // A retry gets the same answer and switches nothing again.
     const retry = await g.guard.handle({ method: 'POST', path: '/api/updates/fly/guard/rollback', body: { key: 'one-time-key' } });
@@ -253,13 +256,13 @@ describe('rollback guard Machine', () => {
 describe('update with a rollback guard', () => {
   test('returns the guard to the page; an update whose guard cannot start is not started', async () => {
     const h = harness();
-    const started = await createFlySelfUpdate(h.deps).start({});
+    const started = await prepareAndStart(createFlySelfUpdate(h.deps), {});
     assert.deepEqual(started.guard, { machineId: 'guard-1', url: 'https://my-propr.fly.dev', key: 'one-time-key', expiresAt: started.guard?.expiresAt });
     assert.equal(JSON.stringify(h.store.readRecord()).includes('one-time-key'), false, 'the key is never stored');
 
     const failing = harness();
     failing.deps.launchGuard = async () => { throw new Error('HTTP 422'); };
-    await rejectsWith(createFlySelfUpdate(failing.deps).start({}), 'ROLLBACK_GUARD_FAILED');
+    await rejectsWith(prepareAndStart(createFlySelfUpdate(failing.deps), {}), 'ROLLBACK_GUARD_FAILED');
     assert.deepEqual(failing.events, [], 'no hold, no switch');
   });
 

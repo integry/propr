@@ -10,6 +10,8 @@ export function createProprUpdateRouteEntries(routes: ReturnType<typeof createPr
     // Restarting the instance into another image is a runtime change.
     ['put', '/api/admin/updates/fly/token', requireManageRuntime, routes.putFlyToken],
     ['delete', '/api/admin/updates/fly/token', requireManageRuntime, routes.deleteFlyToken],
+    ['post', '/api/admin/updates/fly/prepare', requireManageRuntime, routes.prepareFlyUpdate],
+    ['delete', '/api/admin/updates/fly/prepare', requireManageRuntime, routes.cancelFlyUpdate],
     ['post', '/api/admin/updates/fly', requireManageRuntime, routes.startFlyUpdate],
     ['post', '/api/admin/updates/fly/rollback', requireManageRuntime, routes.rollbackFlyUpdate],
     ['post', '/api/admin/updates/restart-hold', requireManageRuntime, routes.holdRestart],

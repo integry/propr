@@ -863,6 +863,20 @@ export interface ExtensionSelection {
   revision: number;
 }
 
+/** What a rollback from the running version does to the database. */
+export type FlyRollbackDatabase = {
+  kind: "compatible";
+} | {
+  kind: "restore";
+  /** When the running version copied the database, right before migrating it. */
+  snapshotTakenAt: string;
+  /** Migrations applied since, which the image rolled back to does not have. */
+  migrations: string[];
+} | {
+  kind: "unavailable";
+  migrations: string[];
+};
+
 /** A short-lived Machine on the previous image that rolls the instance back if the new image never comes up. */
 export interface FlyRollbackGuard {
   /** The guard Machine; address it with the `fly-force-instance-id` header. */
@@ -879,11 +893,41 @@ export interface FlyRollbackGuard {
 export interface FlyRollbackRequest {
   /** Restart even though work is running (it is interrupted as on any restart). */
   confirmRunningWork?: boolean;
+  /** Restore the database copy taken before the update when the image rolled back to cannot start on the migrated database (`fly.rollbackDatabase.kind` is `restore`). Changes made since are discarded. */
+  restoreDatabase?: boolean;
 }
 
 /** Fly accepted the new Machine config and restarts the Machine. Poll `GET /api/admin/updates` until `currentVersion` reports the new version. */
 export interface FlyUpdateAccepted {
   update: FlyUpdateRecord;
+  pinNote: string;
+}
+
+/** The prepared update is gone (or was already). */
+export interface FlyUpdateCancelled {
+  prepared: boolean;
+}
+
+/** Prepare a Fly self-update. */
+export interface FlyUpdatePrepareRequest {
+  /** Stable release to install; the latest when omitted. Never older than the running version. */
+  version?: string;
+}
+
+/** The update was checked and its rollback guard started; nothing restarted yet. */
+export interface FlyUpdatePrepared {
+  /** Names the update for `POST /api/admin/updates/fly` (and `DELETE /api/admin/updates/fly/prepare`). */
+  operationId: string;
+  plan: {
+    fromImage: string;
+    toImage: string;
+    fromVersion: string | null;
+    toVersion: string;
+  };
+  /** Keep it before starting the update: the answer to the start may never arrive (Fly stops the instance as it switches). Null when the instance has no HTTP service the guard could answer on. */
+  guard: FlyRollbackGuard | null;
+  /** When the prepared update lapses unless started; its guard is then removed. */
+  expiresAt: string;
   pinNote: string;
 }
 
@@ -902,10 +946,10 @@ export interface FlyUpdateRecord {
   message?: string;
 }
 
-/** Start a Fly self-update. */
+/** Start a prepared Fly self-update. */
 export interface FlyUpdateRequest {
-  /** Stable release to install; the latest when omitted. Never older than the running version. */
-  version?: string;
+  /** The `operationId` that `POST /api/admin/updates/fly/prepare` returned. */
+  operationId: string;
   /** Restart even though work is running (it is interrupted as on any restart). */
   confirmRunningWork?: boolean;
 }
@@ -913,7 +957,7 @@ export interface FlyUpdateRequest {
 /** Fly accepted the update and restarts the Machine. Poll `GET /api/admin/updates` until `currentVersion` reports the new version; if it never does, roll back through `guard`. */
 export interface FlyUpdateStarted {
   update: FlyUpdateRecord;
-  /** Null when the instance has no HTTP service the guard could answer on. */
+  /** The guard the prepare returned; null when the instance has no HTTP service the guard could answer on. */
   guard: FlyRollbackGuard | null;
   pinNote: string;
 }
@@ -2182,6 +2226,8 @@ export interface ProprUpdateStatus {
     lastUpdate: FlyUpdateRecord | null;
     /** The image a rollback switches back to, chosen as the rollback chooses it: the previous image in the Machine metadata (written by an update from Settings or `propr deploy fly --update`), else what the last record still owes; null when none (a completed rollback consumed it). */
     rollbackImage: string | null;
+    /** What rolling back to `rollbackImage` does to the database; null without a rollback image or when it could not be read. */
+    rollbackDatabase: FlyRollbackDatabase | null;
     pinNote: string;
   };
 }
@@ -2658,6 +2704,12 @@ export interface UpdatePlannerDraftRequest {
   /** The settings a `generate_and_start` plan starts with; replaces the stored ones. The REST start runs an epic in sequence or as a graph: a sequential epic advances as `epicAdvanceOn` says (on any terminal outcome when omitted), a graph only on merge. `epicExecution` `parallel`, and `epicAdvanceOn` `terminal` with a graph, are refused with `PLAN_DEFERRED_GENERATION_INVALID`. */
   executionSettings?: PlanDeferredExecutionSettings;
   [key: string]: unknown;
+}
+
+/** Query parameters of `cancelFlyUpdate`. */
+export interface FlyUpdateCancelQuery {
+  /** The `operationId` the prepare returned. */
+  operationId: string;
 }
 
 /** Query parameters of `deleteTask`, `deleteTaskLegacyPath`. */

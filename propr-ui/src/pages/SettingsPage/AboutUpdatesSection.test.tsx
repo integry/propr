@@ -9,10 +9,13 @@ vi.mock('../../api/proprUpdateApi', async () => {
   const actual = await vi.importActual<typeof import('../../api/proprUpdateApi')>('../../api/proprUpdateApi');
   return {
     ProprUpdateError: actual.ProprUpdateError,
+    NO_ANSWER: actual.NO_ANSWER,
     getProprUpdateStatus: vi.fn(),
     checkProprUpdateNow: vi.fn(),
     saveFlyUpdateToken: vi.fn(),
+    prepareFlyUpdate: vi.fn(),
     startFlyUpdate: vi.fn(),
+    cancelFlyUpdate: vi.fn(),
     rollbackFlyUpdate: vi.fn(),
     rollbackThroughGuard: vi.fn(),
     readRunningVersion: vi.fn(),
@@ -21,7 +24,7 @@ vi.mock('../../api/proprUpdateApi', async () => {
 
 const fly: api.ProprUpdateStatus['fly'] = {
   supported: true, reason: null, app: 'my-propr', machineId: 'm-123', imageRef: 'docker.io/propr/app:0.9.4', dashboardLaunch: true,
-  token: { configured: false, sources: [] }, lastUpdate: null, rollbackImage: null,
+  token: { configured: false, sources: [] }, lastUpdate: null, rollbackImage: null, rollbackDatabase: null,
   pinNote: 'To keep this version on future dashboard deploys, redeploy from an up-to-date integry/propr `main`.',
 };
 const base: api.ProprUpdateStatus = {
@@ -31,9 +34,19 @@ const base: api.ProprUpdateStatus = {
 };
 const admin = { id: 'admin', username: 'admin', role: 'admin', permissions: ['instance.manage_settings', 'instance.manage_runtime'] } as CurrentUser;
 
+const guard = { machineId: 'g-1', url: 'https://my-propr.fly.dev', key: 'one-time-key', expiresAt: new Date(Date.now() + 30 * 60_000).toISOString() };
+const prepared: api.FlyUpdatePrepared = {
+  operationId: 'op-1',
+  plan: { fromImage: 'docker.io/propr/app:0.9.4', toImage: 'docker.io/propr/app:0.10.0', fromVersion: '0.9.4', toVersion: '0.10.0' },
+  guard, expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(), pinNote: fly.pinNote,
+};
+
 beforeEach(() => {
   vi.resetAllMocks();
+  window.sessionStorage.clear();
   vi.mocked(api.getProprUpdateStatus).mockResolvedValue(base);
+  vi.mocked(api.prepareFlyUpdate).mockResolvedValue(prepared);
+  vi.mocked(api.cancelFlyUpdate).mockResolvedValue(undefined);
 });
 afterEach(() => {
   cleanup();
@@ -62,8 +75,10 @@ describe('About & updates', () => {
   });
 
   it('asks for a token, then confirms running work, then waits for the instance to report the new version', async () => {
-    vi.mocked(api.startFlyUpdate)
+    vi.mocked(api.prepareFlyUpdate)
       .mockRejectedValueOnce(new api.ProprUpdateError('A Fly deploy token for app my-propr is needed.', 'TOKEN_REQUIRED', 428))
+      .mockResolvedValue({ ...prepared, guard: null });
+    vi.mocked(api.startFlyUpdate)
       .mockRejectedValueOnce(new api.ProprUpdateError('The restart would interrupt running work.', 'RUNNING_WORK', 409, [{ signal: 'agent_runs', detail: '1 agent run in progress' }]))
       .mockResolvedValueOnce({ update: { phase: 'restarting', fromImage: 'docker.io/propr/app:0.9.4', toImage: 'docker.io/propr/app:0.10.0', fromVersion: '0.9.4', toVersion: '0.10.0', startedAt: '2026-12-07T12:00:00.000Z' }, guard: null, pinNote: fly.pinNote });
     vi.mocked(api.saveFlyUpdateToken).mockResolvedValue({ ...base, fly: { ...fly, token: { configured: true, sources: ['volume'] } } });
@@ -77,13 +92,16 @@ describe('About & updates', () => {
     expect(api.saveFlyUpdateToken).toHaveBeenCalledWith('FlyV1 abc');
 
     fireEvent.click(screen.getByRole('button', { name: 'Update anyway' }));
-    await waitFor(() => expect(api.startFlyUpdate).toHaveBeenLastCalledWith({ version: '0.10.0', confirmRunningWork: true }));
+    await waitFor(() => expect(api.startFlyUpdate).toHaveBeenLastCalledWith({ operationId: 'op-1', confirmRunningWork: true }));
+    // The confirmation resumes the update already prepared: no second guard.
+    expect(api.prepareFlyUpdate).toHaveBeenCalledTimes(2);
+    expect(api.prepareFlyUpdate).toHaveBeenLastCalledWith({ version: '0.10.0' });
+    expect(api.cancelFlyUpdate).not.toHaveBeenCalled();
     expect(await screen.findByText(/Fly is restarting the Machine/)).toBeInTheDocument();
     expect(await screen.findByText(/Updated: the instance reports 0\.10\.0/, undefined, { timeout: 5000 })).toBeInTheDocument();
   });
 
   describe('when the new image never comes up', () => {
-    const guard = { machineId: 'g-1', url: 'https://my-propr.fly.dev', key: 'one-time-key', expiresAt: '2026-12-07T12:30:00.000Z' };
     const started = { update: { phase: 'restarting' as const, action: 'update' as const, fromImage: 'docker.io/propr/app:0.9.4', toImage: 'docker.io/propr/app:0.10.0', fromVersion: '0.9.4', toVersion: '0.10.0', startedAt: '2026-12-07T12:00:00.000Z' }, guard, pinNote: fly.pinNote };
     const rolling = { update: { phase: 'rolling_back' as const, action: 'rollback' as const, fromImage: 'docker.io/propr/app:0.10.0', toImage: 'docker.io/propr/app:0.9.4', fromVersion: '0.10.0', toVersion: '0.9.4', startedAt: '2026-12-07T12:06:00.000Z' }, pinNote: '' };
 

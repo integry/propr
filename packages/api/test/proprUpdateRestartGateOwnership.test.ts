@@ -195,7 +195,12 @@ describe('restart gate: one hold at a time, released only by its owner', () => {
   test('an update during another update\'s hold is refused before it switches', async () => {
     const h = harness();
     h.deps.gate.hold = async () => { h.events.push('hold'); throw new RestartHoldActiveError(null); };
-    await rejectsWith(createFlySelfUpdate(h.deps).start({}), 'RESTART_IN_PROGRESS');
+    const update = createFlySelfUpdate(h.deps);
+    const prepared = await update.prepare({});
+    await rejectsWith(update.start({ operationId: prepared.operationId }), 'RESTART_IN_PROGRESS');
+    // Not switched, and still prepared for a retry once the other restart is over.
+    assert.deepEqual(h.events, ['guard', 'hold']);
+    await update.cancel(prepared.operationId);
     assert.deepEqual(h.events, ['guard', 'hold', 'guard-destroyed']);
   });
 

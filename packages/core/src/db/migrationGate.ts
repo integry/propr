@@ -108,17 +108,31 @@ export class DatabaseNewerThanCodeError extends Error {
     }
 }
 
+/** The migration files `directory` ships, by name. */
+export async function listShippedMigrations(directory: string): Promise<string[]> {
+    return (await readdir(directory)).filter(name => MIGRATION_FILE.test(name)).sort();
+}
+
+/** The migrations the database records as applied, in application order; none for a blank database. */
+export async function listAppliedMigrations(
+    database: AppliedMigrationSource,
+    tableName = 'knex_migrations',
+): Promise<string[]> {
+    // A blank database has no migration table yet; knex creates it on first run.
+    if (!(await database.schema.hasTable(tableName))) return [];
+    return (await database.select('name').from(tableName)).map(row => row.name);
+}
+
 /** Applied migration names that are missing from `directory`, in application order. */
 export async function findNewerMigrations(
     database: AppliedMigrationSource,
     directory: string,
     tableName = 'knex_migrations',
 ): Promise<string[]> {
-    // A blank database has no migration table yet; knex creates it on first run.
-    if (!(await database.schema.hasTable(tableName))) return [];
-    const shipped = new Set((await readdir(directory)).filter(name => MIGRATION_FILE.test(name)));
-    const applied = await database.select('name').from(tableName);
-    return applied.map(row => row.name).filter(name => !shipped.has(name));
+    const applied = await listAppliedMigrations(database, tableName);
+    if (applied.length === 0) return [];
+    const shipped = new Set(await listShippedMigrations(directory));
+    return applied.filter(name => !shipped.has(name));
 }
 
 /** Refuse to migrate a database that a newer ProPR version already upgraded. */

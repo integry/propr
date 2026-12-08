@@ -12,7 +12,7 @@ import {
 import { createRestartGate, type RestartGateDeps, type RestartHold } from '../services/proprUpdate/restartGate.js';
 import { createFlySelfUpdate, reconcileFlyUpdateAtBoot } from '../services/proprUpdate/flySelfUpdate.js';
 import { createRollbackGuard, hashRollbackKey, type RollbackGuardConfig } from '../services/proprUpdate/rollbackGuard.js';
-import { harness, rejectsWith, type Harness } from './proprUpdateTestHelpers.js';
+import { harness, prepareAndStart, rejectsWith, type Harness } from './proprUpdateTestHelpers.js';
 
 // Importing @propr/core opens its database connection.
 after(async () => { await db.destroy(); });
@@ -72,7 +72,7 @@ describe('restart gate: a check never outlasts its hold', () => {
     const h = harness();
     const g = slowGate({ leaseMs: 400, onDaemonStatus: () => sleep(1_000) });
     h.deps.gate = g.gate;
-    await rejectsWith(createFlySelfUpdate(h.deps).start({}), 'RUNNING_WORK');
+    await rejectsWith(prepareAndStart(createFlySelfUpdate(h.deps), {}), 'RUNNING_WORK');
     assert.equal(h.updates.length, 0);
     assert.deepEqual(g.pausedQueues(), []);
   });
@@ -109,19 +109,21 @@ describe('Fly self-update: the hold must outlast the switch', () => {
     const h = harness();
     const left = [1_000, 5 * 60_000];
     h.deps.gate.hold = async () => stubHold(h, left.shift() as number);
-    await createFlySelfUpdate(h.deps).start({});
+    await prepareAndStart(createFlySelfUpdate(h.deps), {});
     assert.deepEqual(h.events, ['guard', 'hold', 'release', 'hold', 'switch']);
   });
 
   test('a hold that cannot be kept until the switch needs confirming, like one that could not be taken', async () => {
     const h = harness();
     h.deps.gate.hold = async () => stubHold(h, 1_000);
-    const refused = await rejectsWith(createFlySelfUpdate(h.deps).start({}), 'RUNNING_WORK');
+    const update = createFlySelfUpdate(h.deps);
+    const prepared = await update.prepare({});
+    const refused = await rejectsWith(update.start({ operationId: prepared.operationId }), 'RUNNING_WORK');
     assert.equal(refused.details.blockers, null);
-    assert.deepEqual(h.events, ['guard', 'hold', 'release', 'hold', 'release', 'guard-destroyed']);
+    assert.deepEqual(h.events, ['guard', 'hold', 'release', 'hold', 'release']);
     assert.equal(h.updates.length, 0);
 
-    await createFlySelfUpdate(h.deps).start({ confirmRunningWork: true });
+    await update.start({ operationId: prepared.operationId, confirmRunningWork: true });
     assert.equal(h.updates.length, 1);
   });
 });
@@ -149,7 +151,7 @@ describe('Fly self-update: a switch Fly did not answer is not taken for a refuse
     // As reported: Fly accepted the new config, then the client's timeout fired.
     const h = harness();
     failingSwitch(h, lostAnswer(), { applied: true });
-    const started = await createFlySelfUpdate(h.deps).start({});
+    const started = await prepareAndStart(createFlySelfUpdate(h.deps), {});
     assert.equal(started.guard?.machineId, 'guard-1', 'the page can still roll back an image that never comes up');
     assert.deepEqual(h.events, ['guard', 'hold', 'switch'], 'neither the hold nor the guard is let go');
     assert.equal(started.record.phase, 'restarting');
@@ -168,7 +170,7 @@ describe('Fly self-update: a switch Fly did not answer is not taken for a refuse
     for (const { error, unreadable } of cases) {
       const h = harness();
       failingSwitch(h, error, { applied: false, unreadable });
-      const started = await createFlySelfUpdate(h.deps).start({});
+      const started = await prepareAndStart(createFlySelfUpdate(h.deps), {});
       assert.equal(started.guard?.machineId, 'guard-1');
       assert.deepEqual(h.events, ['guard', 'hold', 'switch']);
       assert.equal(h.store.readRecord()?.phase, 'restarting', 'a later boot on the new image still completes it');
@@ -179,7 +181,7 @@ describe('Fly self-update: a switch Fly did not answer is not taken for a refuse
   test('a switch Fly refused is still recorded as failed, lets held work start again and removes the guard', async () => {
     const h = harness();
     failingSwitch(h, new FlyUpdateApiError(422, 'Fly Machines API POST machine m-123 failed with HTTP 422: invalid config'), { applied: false });
-    await rejectsWith(createFlySelfUpdate(h.deps).start({}), 'FLY_API_FAILED');
+    await rejectsWith(prepareAndStart(createFlySelfUpdate(h.deps), {}), 'FLY_API_FAILED');
     assert.deepEqual(h.events, ['guard', 'hold', 'switch', 'release', 'guard-destroyed']);
     assert.equal(h.store.readRecord()?.phase, 'failed');
   });

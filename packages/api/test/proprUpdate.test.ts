@@ -6,7 +6,7 @@ import { FLY_PREVIOUS_IMAGE_METADATA_KEY, FlyUpdateApiError } from '@propr/share
 import { createReleaseChecker } from '../services/proprUpdate/releaseChecker.js';
 import { createUpdateStore } from '../services/proprUpdate/updateStore.js';
 import { createFlySelfUpdate, reconcileFlyUpdateAtBoot } from '../services/proprUpdate/flySelfUpdate.js';
-import { harness, rejectsWith, release, tempDirs, tempStore } from './proprUpdateTestHelpers.js';
+import { harness, prepareAndStart, rejectsWith, release, tempDirs, tempStore } from './proprUpdateTestHelpers.js';
 
 describe('release check', () => {
   test('caches the latest release and compares it with the running version', async () => {
@@ -86,7 +86,7 @@ describe('update store', () => {
 describe('Fly self-update', () => {
   test('builds the machine update to the latest release and records the old image', async () => {
     const h = harness();
-    const { record, guard } = await createFlySelfUpdate(h.deps).start({});
+    const { record, guard } = await prepareAndStart(createFlySelfUpdate(h.deps), {});
     assert.equal(guard?.machineId, 'guard-1');
     assert.equal(h.updates.length, 1);
     assert.deepEqual(h.updates[0], {
@@ -106,7 +106,7 @@ describe('Fly self-update', () => {
   test('refuses a downgrade, the running version and a non-stable release', async () => {
     const update = createFlySelfUpdate(harness().deps);
     for (const version of ['0.9.3', '0.9.4', '0.10.0-rc.1']) {
-      const error = await rejectsWith(update.start({ version }), 'INVALID_TARGET');
+      const error = await rejectsWith(prepareAndStart(update, { version }), 'INVALID_TARGET');
       assert.equal(error.httpStatus, 400);
     }
   });
@@ -120,40 +120,44 @@ describe('Fly self-update', () => {
       },
     });
     const update = createFlySelfUpdate(h.deps);
-    const error = await rejectsWith(update.start({}), 'RUNNING_WORK');
+    const prepared = await update.prepare({});
+    const error = await rejectsWith(update.start({ operationId: prepared.operationId }), 'RUNNING_WORK');
     assert.equal(error.httpStatus, 409);
     assert.deepEqual(error.details.blockers, [{ signal: 'agent_runs', detail: '1 agent run in progress' }]);
     assert.equal(h.updates.length, 0);
-    await update.start({ confirmRunningWork: true });
+    // The confirmation resumes the same prepared update: its guard (and the key the page holds) stays.
+    await update.start({ operationId: prepared.operationId, confirmRunningWork: true });
     assert.equal(h.updates.length, 1);
+    assert.equal(h.events.filter(event => event === 'guard').length, 1);
   });
 
   test('an unknown running state also needs confirming', async () => {
     const h = harness({ idleStatus: null });
-    await rejectsWith(createFlySelfUpdate(h.deps).start({}), 'RUNNING_WORK');
+    await rejectsWith(prepareAndStart(createFlySelfUpdate(h.deps), {}), 'RUNNING_WORK');
   });
 
   test('asks for a token when none is configured', async () => {
     const h = harness({ env: { PROPR_FLY_UPDATE_TOKEN: '' } });
-    const error = await rejectsWith(createFlySelfUpdate(h.deps).start({}), 'TOKEN_REQUIRED');
+    const error = await rejectsWith(prepareAndStart(createFlySelfUpdate(h.deps), {}), 'TOKEN_REQUIRED');
     assert.equal(error.httpStatus, 428);
     assert.match(error.message, /fly tokens create deploy -a my-propr/);
   });
 
   test('refuses a token that does not cover the app, and falls through to one that does', async () => {
     const denied = harness({ acceptedTokens: [] });
-    await rejectsWith(createFlySelfUpdate(denied.deps).start({}), 'TOKEN_INSUFFICIENT');
+    await rejectsWith(prepareAndStart(createFlySelfUpdate(denied.deps), {}), 'TOKEN_INSUFFICIENT');
     assert.equal(denied.updates.length, 0);
 
     const fallback = harness({ env: { PROPR_FLY_MACHINE_STOP_TOKEN: 'stop-token' }, acceptedTokens: ['stop-token'] });
-    await createFlySelfUpdate(fallback.deps).start({});
-    assert.deepEqual(fallback.tokensTried, ['good-token', 'stop-token']);
+    await prepareAndStart(createFlySelfUpdate(fallback.deps), {});
+    // Once as it is prepared, once more as it starts (the Machine is read again before the switch).
+    assert.deepEqual(fallback.tokensTried, ['good-token', 'stop-token', 'good-token', 'stop-token']);
     assert.equal(fallback.updates.length, 1);
   });
 
   test('never uses the agent-runtime token', async () => {
     const h = harness({ env: { PROPR_FLY_UPDATE_TOKEN: '', FLY_API_TOKEN: 'org-token', PROPR_FLY_AGENT_TOKEN: 'org-token' }, acceptedTokens: ['org-token'] });
-    await rejectsWith(createFlySelfUpdate(h.deps).start({}), 'TOKEN_REQUIRED');
+    await rejectsWith(prepareAndStart(createFlySelfUpdate(h.deps), {}), 'TOKEN_REQUIRED');
     assert.deepEqual(h.tokensTried, []);
   });
 
@@ -165,24 +169,24 @@ describe('Fly self-update', () => {
     await update.saveToken('pasted');
     assert.equal(h.store.readToken(), 'pasted');
     assert.deepEqual((await update.status()).token, { configured: true, sources: ['volume'] });
-    await update.start({});
+    await prepareAndStart(update, {});
     assert.equal(h.updates.length, 1);
   });
 
   test('checks that the target image exists before switching', async () => {
     const missing = harness({ imageExists: false });
-    await rejectsWith(createFlySelfUpdate(missing.deps).start({}), 'IMAGE_NOT_FOUND');
+    await rejectsWith(prepareAndStart(createFlySelfUpdate(missing.deps), {}), 'IMAGE_NOT_FOUND');
     const offline = harness({ imageExists: new Error('ENOTFOUND') });
-    await rejectsWith(createFlySelfUpdate(offline.deps).start({}), 'REGISTRY_UNAVAILABLE');
+    await rejectsWith(prepareAndStart(createFlySelfUpdate(offline.deps), {}), 'REGISTRY_UNAVAILABLE');
     assert.equal(missing.updates.length + offline.updates.length, 0);
   });
 
   test('is not offered off Fly or on an air-gapped deployment', async () => {
     const off = harness({ env: { FLY_APP_NAME: '', FLY_MACHINE_ID: '' } });
     assert.equal((await createFlySelfUpdate(off.deps).status()).supported, false);
-    await rejectsWith(createFlySelfUpdate(off.deps).start({}), 'NOT_FLY');
+    await rejectsWith(prepareAndStart(createFlySelfUpdate(off.deps), {}), 'NOT_FLY');
     const gapped = harness({ env: { PROPR_AIR_GAPPED: '1' } });
-    await rejectsWith(createFlySelfUpdate(gapped.deps).start({}), 'AIR_GAPPED');
+    await rejectsWith(prepareAndStart(createFlySelfUpdate(gapped.deps), {}), 'AIR_GAPPED');
   });
 
   test('rolls back to the image recorded in the Machine metadata', async () => {
@@ -219,7 +223,7 @@ describe('Fly self-update', () => {
       machine: { id: 'm-123', config: { image: 'docker.io/propr/app:0.9.4', metadata: { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: 'docker.io/propr/app:0.9.3' } } },
     });
     const update = createFlySelfUpdate(h.deps);
-    const refused = await rejectsWith(update.start({}), 'RUNNING_WORK');
+    const refused = await rejectsWith(prepareAndStart(update, {}), 'RUNNING_WORK');
     assert.match(refused.message, /could not read database/);
     assert.deepEqual(refused.details.blockers, [{ signal: 'unavailable', detail: 'could not read database' }]);
     await rejectsWith(update.rollback(), 'RUNNING_WORK');
@@ -227,7 +231,7 @@ describe('Fly self-update', () => {
 
     // Unread request counters cannot hide running work.
     const counters = harness({ idleStatus: { ...idleStatus, blockers: [{ signal: 'unavailable', detail: 'could not read API activity from api:1 (no current record)' }] } });
-    await createFlySelfUpdate(counters.deps).start({});
+    await prepareAndStart(createFlySelfUpdate(counters.deps), {});
     assert.equal(counters.updates.length, 1);
   });
 
@@ -295,7 +299,7 @@ describe('Fly self-update', () => {
       getMachine: async () => structuredClone(h.machine),
       updateMachine: async () => { throw new FlyUpdateApiError(500, 'Fly Machines API POST machine m-123 failed with HTTP 500'); },
     });
-    await rejectsWith(createFlySelfUpdate(h.deps).start({}), 'FLY_API_FAILED');
+    await rejectsWith(prepareAndStart(createFlySelfUpdate(h.deps), {}), 'FLY_API_FAILED');
     assert.equal(h.store.readRecord()?.phase, 'failed');
   });
 });

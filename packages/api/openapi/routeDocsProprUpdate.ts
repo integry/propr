@@ -23,6 +23,19 @@ export const FlyUpdateRecord = component('FlyUpdateRecord', z.object({
   message: z.string().optional(),
 }), 'The last Fly self-update or rollback, kept on the data volume.');
 
+const RollbackDatabaseState = component('FlyRollbackDatabase', z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('compatible') }).describe('The image rolled back to starts on the database as it is.'),
+  z.object({
+    kind: z.literal('restore'),
+    snapshotTakenAt: isoDateTime.describe('When the running version copied the database, right before migrating it.'),
+    migrations: z.array(z.string()).describe('Migrations applied since, which the image rolled back to does not have.'),
+  }).describe('The running version migrated the database: the rollback restores the copy taken before (changes since are discarded; the current database is kept on the volume). Confirm with `restoreDatabase`.'),
+  z.object({
+    kind: z.literal('unavailable'),
+    migrations: z.array(z.string()),
+  }).describe('The running version migrated the database and the copy from before is missing: the rollback is refused (`DATABASE_INCOMPATIBLE`).'),
+]), 'What a rollback from the running version does to the database.');
+
 export const ProprUpdateStatus = component('ProprUpdateStatus', z.object({
   enabled: z.boolean().describe('Whether the release check runs. Off with `PROPR_UPDATE_CHECK=off` or `PROPR_AIR_GAPPED=1`.'),
   disabledReason: z.string().nullable(),
@@ -44,6 +57,7 @@ export const ProprUpdateStatus = component('ProprUpdateStatus', z.object({
     }),
     lastUpdate: FlyUpdateRecord.nullable(),
     rollbackImage: z.string().nullable().describe('The image a rollback switches back to, chosen as the rollback chooses it: the previous image in the Machine metadata (written by an update from Settings or `propr deploy fly --update`), else what the last record still owes; null when none (a completed rollback consumed it).'),
+    rollbackDatabase: RollbackDatabaseState.nullable().describe('What rolling back to `rollbackImage` does to the database; null without a rollback image or when it could not be read.'),
     pinNote: z.string(),
   }),
 }), 'Running and latest ProPR version, and the Fly self-update state.');
@@ -52,13 +66,18 @@ export const FlyUpdateTokenRequest = component('FlyUpdateTokenRequest', z.object
   token: z.string().describe('App-scoped deploy token from `fly tokens create deploy -a <app>`. Verified against this Machine, then stored encrypted on the volume.'),
 }).strict(), 'Store the token the Machine updates itself with.');
 
-export const FlyUpdateRequest = component('FlyUpdateRequest', z.object({
+export const FlyUpdatePrepareRequest = component('FlyUpdatePrepareRequest', z.object({
   version: z.string().optional().describe('Stable release to install; the latest when omitted. Never older than the running version.'),
+}).strict(), 'Prepare a Fly self-update.');
+
+export const FlyUpdateRequest = component('FlyUpdateRequest', z.object({
+  operationId: z.string().describe('The `operationId` that `POST /api/admin/updates/fly/prepare` returned.'),
   confirmRunningWork: z.boolean().optional().describe('Restart even though work is running (it is interrupted as on any restart).'),
-}).strict(), 'Start a Fly self-update.');
+}).strict(), 'Start a prepared Fly self-update.');
 
 export const FlyRollbackRequest = component('FlyRollbackRequest', z.object({
   confirmRunningWork: z.boolean().optional().describe('Restart even though work is running (it is interrupted as on any restart).'),
+  restoreDatabase: z.boolean().optional().describe('Restore the database copy taken before the update when the image rolled back to cannot start on the migrated database (`fly.rollbackDatabase.kind` is `restore`). Changes made since are discarded.'),
 }).strict(), 'Roll back a Fly self-update.');
 
 export const FlyUpdateAccepted = component('FlyUpdateAccepted', z.object({
@@ -73,11 +92,32 @@ const RollbackGuardHandle = component('FlyRollbackGuard', z.object({
   expiresAt: isoDateTime.describe('When the guard stops offering the rollback.'),
 }), 'A short-lived Machine on the previous image that rolls the instance back if the new image never comes up.');
 
+export const FlyUpdatePrepared = component('FlyUpdatePrepared', z.object({
+  operationId: z.string().describe('Names the update for `POST /api/admin/updates/fly` (and `DELETE /api/admin/updates/fly/prepare`).'),
+  plan: z.object({
+    fromImage: z.string(),
+    toImage: z.string(),
+    fromVersion: z.string().nullable(),
+    toVersion: z.string(),
+  }),
+  guard: RollbackGuardHandle.nullable().describe('Keep it before starting the update: the answer to the start may never arrive (Fly stops the instance as it switches). Null when the instance has no HTTP service the guard could answer on.'),
+  expiresAt: isoDateTime.describe('When the prepared update lapses unless started; its guard is then removed.'),
+  pinNote: z.string(),
+}), 'The update was checked and its rollback guard started; nothing restarted yet.');
+
 export const FlyUpdateStarted = component('FlyUpdateStarted', z.object({
   update: FlyUpdateRecord,
-  guard: RollbackGuardHandle.nullable().describe('Null when the instance has no HTTP service the guard could answer on.'),
+  guard: RollbackGuardHandle.nullable().describe('The guard the prepare returned; null when the instance has no HTTP service the guard could answer on.'),
   pinNote: z.string(),
 }), 'Fly accepted the update and restarts the Machine. Poll `GET /api/admin/updates` until `currentVersion` reports the new version; if it never does, roll back through `guard`.');
+
+export const FlyUpdateCancelQuery = querySet('FlyUpdateCancelQuery', z.object({
+  operationId: z.string().describe('The `operationId` the prepare returned.'),
+}));
+
+export const FlyUpdateCancelled = component('FlyUpdateCancelled', z.object({
+  prepared: z.boolean(),
+}), 'The prepared update is gone (or was already).');
 
 const IdleBlockerSchema = z.object({ signal: z.string(), detail: z.string() });
 
@@ -136,33 +176,60 @@ export const PROPR_UPDATE_ROUTE_DOCS: Record<string, RouteDoc> = {
     tags: ['Administration'],
     responses: { 200: { description: 'The stored token was removed.', schema: ProprUpdateStatus } },
   },
-  'POST /api/admin/updates/fly': {
-    operationId: 'startFlyUpdate',
-    summary: 'Update this Fly Machine to a newer ProPR release',
-    description: 'Checks that the target is a newer stable release, that the token covers the app and that the image exists, starts the rollback guard Machine, holds new work back and checks that none is running (unless confirmed), records the current image for rollback, then switches the Machine image through the Machines API. A switch request Fly does not answer (a timeout, a lost connection) is checked against the Machine: while it may still switch, the update is answered as started, with `update.message` saying so, and the guard and the hold on new work stay.',
+  'POST /api/admin/updates/fly/prepare': {
+    operationId: 'prepareFlyUpdate',
+    summary: 'Prepare an update of this Fly Machine to a newer ProPR release',
+    description: 'Checks that the target is a newer stable release, that the token covers the app and that the image exists, then starts the rollback guard Machine and returns it with its one-time key. Nothing restarts. Keep the guard, then start the update with `POST /api/admin/updates/fly`: Fly stops the instance as it accepts the switch, so the answer to that request may never arrive. A prepared update that is not started within ten minutes lapses and its guard is removed.',
     tags: ['Administration'],
-    requestBody: { schema: FlyUpdateRequest },
+    requestBody: { schema: FlyUpdatePrepareRequest },
     responses: {
-      202: { description: 'Fly accepted the update and restarts the Machine, or did not answer and may still (`update.message` says so).', schema: FlyUpdateStarted },
+      200: { description: 'The update is prepared and its guard is up.', schema: FlyUpdatePrepared },
       400: { description: 'Not a newer stable release (`INVALID_TARGET`) or an invalid body.' },
       403: TOKEN_ERRORS[403],
-      409: { description: 'Running work needs confirming (`RUNNING_WORK`), another update or rollback is restarting the instance (`RESTART_IN_PROGRESS`), the image does not exist (`IMAGE_NOT_FOUND`), or not on Fly (`NOT_FLY`).' },
+      409: { description: 'The image does not exist (`IMAGE_NOT_FOUND`), the Machine does not run the ProPR image (`NOT_PROPR_IMAGE`), or not on Fly (`NOT_FLY`).' },
       428: { description: 'No Fly token is configured; code `TOKEN_REQUIRED`.' },
       502: { description: 'The Machines API or the registry failed, or the rollback guard could not be started (`ROLLBACK_GUARD_FAILED`).' },
       503: { description: 'The latest release could not be read; code `NO_RELEASE`.' },
     },
   },
+  'DELETE /api/admin/updates/fly/prepare': {
+    operationId: 'cancelFlyUpdate',
+    summary: 'Drop a prepared update that will not be started',
+    description: 'Removes its rollback guard. Nothing happens when the update lapsed, was cancelled or was started.',
+    tags: ['Administration'],
+    query: FlyUpdateCancelQuery,
+    responses: {
+      200: { description: 'The prepared update is gone.', schema: FlyUpdateCancelled },
+      400: { description: 'No `operationId`.' },
+      409: { description: 'The update is being started; code `RESTART_IN_PROGRESS`.' },
+    },
+  },
+  'POST /api/admin/updates/fly': {
+    operationId: 'startFlyUpdate',
+    summary: 'Start a prepared update of this Fly Machine',
+    description: 'Reads the Machine again (it must still run the image the update was prepared from), holds new work back and checks that none is running (unless confirmed), records the current image for rollback, then switches the Machine image through the Machines API. A refusal before the switch (running work, another restart) keeps the update prepared for a retry. A switch request Fly does not answer (a timeout, a lost connection) is checked against the Machine: while it may still switch, the update is answered as started, with `update.message` saying so, and the guard and the hold on new work stay. The answer may also never arrive, when Fly stops the instance first: poll `GET /api/admin/updates` as after a 202.',
+    tags: ['Administration'],
+    requestBody: { schema: FlyUpdateRequest },
+    responses: {
+      202: { description: 'Fly accepted the update and restarts the Machine, or did not answer and may still (`update.message` says so).', schema: FlyUpdateStarted },
+      400: { description: 'An invalid body.' },
+      403: TOKEN_ERRORS[403],
+      409: { description: 'Running work needs confirming (`RUNNING_WORK`), another update or rollback is restarting the instance (`RESTART_IN_PROGRESS`), the update is not prepared (`UPDATE_NOT_PREPARED`: it lapsed, was cancelled or started), the Machine changed since it was prepared (`MACHINE_CHANGED`), or not on Fly (`NOT_FLY`).' },
+      428: { description: 'No Fly token is configured; code `TOKEN_REQUIRED`.' },
+      502: { description: 'Fly refused the switch; code `FLY_API_FAILED`.' },
+    },
+  },
   'POST /api/admin/updates/fly/rollback': {
     operationId: 'rollbackFlyUpdate',
     summary: 'Roll this Fly Machine back to the image it ran before the last update',
-    description: 'Refuses while work is running (unless confirmed), like an update. A completed rollback consumes its target, so a second rollback does not switch back to the image just rolled back from.',
+    description: 'Refuses while work is running (unless confirmed), like an update. A completed rollback consumes its target, so a second rollback does not switch back to the image just rolled back from. When the running version migrated the database past the image rolled back to, that image starts only on the copy of the database taken before the update: the rollback asks it to restore that copy as it boots, once confirmed with `restoreDatabase` (changes made since are discarded; the current database is kept on the volume).',
     tags: ['Administration'],
     requestBody: { schema: FlyRollbackRequest },
     responses: {
       202: { description: 'Fly accepted the rollback and restarts the Machine, or did not answer and may still (`update.message` says so).', schema: FlyUpdateAccepted },
       400: { description: 'An invalid body.' },
       403: TOKEN_ERRORS[403],
-      409: { description: 'Running work needs confirming (`RUNNING_WORK`), another update or rollback is restarting the instance (`RESTART_IN_PROGRESS`), no rollback target is outstanding (`NO_ROLLBACK_IMAGE`), or not on Fly.' },
+      409: { description: 'Running work needs confirming (`RUNNING_WORK`), the database copy from before the update must be restored and that needs confirming (`DATABASE_RESTORE_REQUIRED`) or is missing (`DATABASE_INCOMPATIBLE`), another update or rollback is restarting the instance (`RESTART_IN_PROGRESS`), no rollback target is outstanding (`NO_ROLLBACK_IMAGE`), or not on Fly.' },
       428: { description: 'No Fly token is configured; code `TOKEN_REQUIRED`.' },
       502: TOKEN_ERRORS[502],
     },

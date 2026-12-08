@@ -41,19 +41,59 @@ describe('routes', () => {
     const h = harness();
     const routes = createProprUpdateRoutes({ releases: h.deps.releases as never, fly: createFlySelfUpdate(h.deps), gate: h.deps.gate });
     const res = response();
-    await routes.startFlyUpdate({ body: { version: '0.9.0' } } as Request, res);
+    await routes.prepareFlyUpdate({ body: { version: '0.9.0' } } as Request, res);
     assert.equal(res.statusCode, 400);
     assert.equal(res.body.code, 'INVALID_TARGET');
 
     const bad = response();
-    await routes.startFlyUpdate({ body: { version: 1 } } as unknown as Request, bad);
+    await routes.prepareFlyUpdate({ body: { version: 1 } } as unknown as Request, bad);
     assert.equal(bad.statusCode, 400);
     assert.equal(bad.body.code, 'INVALID_INPUT');
 
-    const ok = response();
-    await routes.startFlyUpdate({ body: {} } as Request, ok);
-    assert.equal(ok.statusCode, 202);
-    assert.match(String(ok.body.pinNote), /integry\/propr `main`/);
+    // The switch needs a prepared update: there is no way to start one without first receiving its guard.
+    const unprepared = response();
+    await routes.startFlyUpdate({ body: { version: '0.10.0' } } as Request, unprepared);
+    assert.equal(unprepared.statusCode, 400);
+    assert.equal(unprepared.body.code, 'INVALID_INPUT');
+    const unknown = response();
+    await routes.startFlyUpdate({ body: { operationId: 'not-prepared' } } as Request, unknown);
+    assert.equal(unknown.statusCode, 409);
+    assert.equal(unknown.body.code, 'UPDATE_NOT_PREPARED');
+    assert.equal(h.updates.length, 0);
+  });
+
+  test('prepare answers with the guard and its key before anything restarts; start then switches', async () => {
+    const h = harness();
+    const routes = createProprUpdateRoutes({ releases: h.deps.releases as never, fly: createFlySelfUpdate(h.deps), gate: h.deps.gate });
+    const prepared = response();
+    await routes.prepareFlyUpdate({ body: {} } as Request, prepared);
+    assert.equal(prepared.statusCode, 200);
+    assert.deepEqual(prepared.body.guard, { machineId: 'guard-1', url: 'https://my-propr.fly.dev', key: 'one-time-key', expiresAt: (prepared.body.guard as { expiresAt: string }).expiresAt });
+    assert.deepEqual(prepared.body.plan, { fromImage: 'docker.io/propr/app:0.9.4', toImage: 'docker.io/propr/app:0.10.0', fromVersion: '0.9.4', toVersion: '0.10.0' });
+    assert.deepEqual(h.events, ['guard'], 'nothing held or switched yet');
+
+    const started = response();
+    await routes.startFlyUpdate({ body: { operationId: prepared.body.operationId } } as Request, started);
+    assert.equal(started.statusCode, 202);
+    assert.match(String(started.body.pinNote), /integry\/propr `main`/);
+    assert.deepEqual(h.events, ['guard', 'hold', 'switch']);
+  });
+
+  test('cancel drops a prepared update and its guard', async () => {
+    const h = harness();
+    const routes = createProprUpdateRoutes({ releases: h.deps.releases as never, fly: createFlySelfUpdate(h.deps), gate: h.deps.gate });
+    const prepared = response();
+    await routes.prepareFlyUpdate({ body: {} } as Request, prepared);
+    const missing = response();
+    await routes.cancelFlyUpdate({ query: {} } as unknown as Request, missing);
+    assert.equal(missing.statusCode, 400);
+    const cancelled = response();
+    await routes.cancelFlyUpdate({ query: { operationId: prepared.body.operationId } } as unknown as Request, cancelled);
+    assert.deepEqual(cancelled.body, { prepared: false });
+    assert.deepEqual(h.events, ['guard', 'guard-destroyed']);
+    const started = response();
+    await routes.startFlyUpdate({ body: { operationId: prepared.body.operationId } } as Request, started);
+    assert.equal(started.body.code, 'UPDATE_NOT_PREPARED');
   });
 
   test('escape HTML meta-characters in exception text and details', async () => {
@@ -64,7 +104,7 @@ describe('routes', () => {
     } };
     const routes = createProprUpdateRoutes({ releases: h.deps.releases as never, fly, gate: h.deps.gate });
     const res = response();
-    await routes.startFlyUpdate({ body: {} } as Request, res);
+    await routes.startFlyUpdate({ body: { operationId: 'op-1' } } as Request, res);
     assert.equal(res.statusCode, 502);
     assert.equal(res.body.code, 'FLY_API_FAILED');
     assert.equal(res.body.error, 'Update failed: &lt;script&gt;x&lt;/script&gt;');
@@ -82,6 +122,9 @@ describe('routes', () => {
     const bad = response();
     await routes.rollbackFlyUpdate({ body: { confirmRunningWork: 'yes' } } as unknown as Request, bad);
     assert.equal(bad.statusCode, 400);
+    const badRestore = response();
+    await routes.rollbackFlyUpdate({ body: { restoreDatabase: 'yes' } } as unknown as Request, badRestore);
+    assert.equal(badRestore.statusCode, 400);
     const refused = response();
     await routes.rollbackFlyUpdate({ body: {} } as Request, refused);
     assert.equal(refused.statusCode, 409);

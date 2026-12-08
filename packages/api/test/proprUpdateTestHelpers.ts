@@ -13,7 +13,9 @@ import {
 } from '@propr/shared';
 import { createReleaseChecker } from '../services/proprUpdate/releaseChecker.js';
 import { createUpdateStore, type UpdateStore } from '../services/proprUpdate/updateStore.js';
-import { FlyUpdateError, type FlySelfUpdateDeps, type RunningWorkCheck } from '../services/proprUpdate/flySelfUpdate.js';
+import {
+  FlyUpdateError, type FlySelfUpdate, type FlySelfUpdateDeps, type RunningWorkCheck, type StartedFlyUpdate,
+} from '../services/proprUpdate/flySelfUpdate.js';
 import type { RestartGate } from '../services/proprUpdate/restartGate.js';
 
 export const tempDirs: string[] = [];
@@ -103,6 +105,7 @@ export function harness(options: {
       if (options.imageExists instanceof Error) throw options.imageExists;
       return options.imageExists ?? true;
     },
+    rollbackDatabase: async () => ({ kind: 'compatible' }),
   };
   return { deps, store, updates, tokensTried, machine, events };
 }
@@ -113,4 +116,10 @@ export async function rejectsWith(promise: Promise<unknown>, code: string): Prom
   assert.ok(caught instanceof FlyUpdateError, `expected FlyUpdateError ${code}, got ${String(caught)}`);
   assert.equal(caught.code, code);
   return caught;
+}
+
+/** An update from Settings: prepare (the checks and the guard), then start (the switch). */
+export async function prepareAndStart(update: FlySelfUpdate, input: { version?: string; confirmRunningWork?: boolean } = {}): Promise<StartedFlyUpdate> {
+  const prepared = await update.prepare({ version: input.version });
+  return update.start({ operationId: prepared.operationId, confirmRunningWork: input.confirmRunningWork });
 }

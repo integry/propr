@@ -115,32 +115,63 @@ export function createProprUpdateRoutes(deps: ProprUpdateRouteDeps) {
     }
   }
 
-  async function startFlyUpdate(req: Request, res: Response): Promise<void> {
+  /** Checks the update and starts its rollback guard; the page keeps the guard before it asks for the switch. */
+  async function prepareFlyUpdate(req: Request, res: Response): Promise<void> {
     const body = (req.body ?? {}) as Record<string, unknown>;
-    const unknown = Object.keys(body).filter(key => key !== 'version' && key !== 'confirmRunningWork');
-    if (unknown.length > 0
-      || (body.version !== undefined && typeof body.version !== 'string')
-      || (body.confirmRunningWork !== undefined && typeof body.confirmRunningWork !== 'boolean')) {
-      res.status(400).json({ error: 'Body must be { version?: string, confirmRunningWork?: boolean }', code: 'INVALID_INPUT' });
+    if (Object.keys(body).some(key => key !== 'version') || (body.version !== undefined && typeof body.version !== 'string')) {
+      res.status(400).json({ error: 'Body must be { version?: string }', code: 'INVALID_INPUT' });
       return;
     }
     try {
-      const started = await deps.fly.start({ version: body.version as string | undefined, confirmRunningWork: body.confirmRunningWork === true });
+      const prepared = await deps.fly.prepare({ version: body.version as string | undefined });
+      res.json({ ...prepared, pinNote: FLY_UPDATE_PIN_NOTE });
+    } catch (error) {
+      sendError(res, error, 'The update could not be prepared');
+    }
+  }
+
+  async function startFlyUpdate(req: Request, res: Response): Promise<void> {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const unknown = Object.keys(body).filter(key => key !== 'operationId' && key !== 'confirmRunningWork');
+    if (unknown.length > 0
+      || typeof body.operationId !== 'string' || !body.operationId
+      || (body.confirmRunningWork !== undefined && typeof body.confirmRunningWork !== 'boolean')) {
+      res.status(400).json({ error: 'Body must be { operationId: string, confirmRunningWork?: boolean } (prepare the update first)', code: 'INVALID_INPUT' });
+      return;
+    }
+    try {
+      const started = await deps.fly.start({ operationId: body.operationId, confirmRunningWork: body.confirmRunningWork === true });
       res.status(202).json({ update: started.record, guard: started.guard, pinNote: FLY_UPDATE_PIN_NOTE });
     } catch (error) {
       sendError(res, error, 'The update could not be started');
     }
   }
 
-  async function rollbackFlyUpdate(req: Request, res: Response): Promise<void> {
-    const body = (req.body ?? {}) as Record<string, unknown>;
-    if (Object.keys(body).some(key => key !== 'confirmRunningWork')
-      || (body.confirmRunningWork !== undefined && typeof body.confirmRunningWork !== 'boolean')) {
-      res.status(400).json({ error: 'Body must be { confirmRunningWork?: boolean }', code: 'INVALID_INPUT' });
+  /** Drops a prepared update that will not be started (the administrator cancelled a prompt), and its guard. */
+  async function cancelFlyUpdate(req: Request, res: Response): Promise<void> {
+    const operationId = req.query?.operationId;
+    if (typeof operationId !== 'string' || !operationId) {
+      res.status(400).json({ error: 'Query must name the update: ?operationId=<id from prepare>', code: 'INVALID_INPUT' });
       return;
     }
     try {
-      const record = await deps.fly.rollback({ confirmRunningWork: body.confirmRunningWork === true });
+      await deps.fly.cancel(operationId);
+      res.json({ prepared: false });
+    } catch (error) {
+      sendError(res, error, 'The prepared update could not be cancelled');
+    }
+  }
+
+  async function rollbackFlyUpdate(req: Request, res: Response): Promise<void> {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    if (Object.keys(body).some(key => key !== 'confirmRunningWork' && key !== 'restoreDatabase')
+      || (body.confirmRunningWork !== undefined && typeof body.confirmRunningWork !== 'boolean')
+      || (body.restoreDatabase !== undefined && typeof body.restoreDatabase !== 'boolean')) {
+      res.status(400).json({ error: 'Body must be { confirmRunningWork?: boolean, restoreDatabase?: boolean }', code: 'INVALID_INPUT' });
+      return;
+    }
+    try {
+      const record = await deps.fly.rollback({ confirmRunningWork: body.confirmRunningWork === true, restoreDatabase: body.restoreDatabase === true });
       res.status(202).json({ update: record, pinNote: FLY_UPDATE_PIN_NOTE });
     } catch (error) {
       sendError(res, error, 'The rollback could not be started');
@@ -187,5 +218,7 @@ export function createProprUpdateRoutes(deps: ProprUpdateRouteDeps) {
     }
   }
 
-  return { getStatus, checkNow, putFlyToken, deleteFlyToken, startFlyUpdate, rollbackFlyUpdate, holdRestart, releaseRestartHold };
+  return {
+    getStatus, checkNow, putFlyToken, deleteFlyToken, prepareFlyUpdate, startFlyUpdate, cancelFlyUpdate, rollbackFlyUpdate, holdRestart, releaseRestartHold,
+  };
 }

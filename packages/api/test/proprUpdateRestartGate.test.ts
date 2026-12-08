@@ -4,7 +4,7 @@ import { db, emptyIdleSignals, type IdleSignals } from '@propr/core';
 import { FLY_PREVIOUS_IMAGE_METADATA_KEY, FlyUpdateApiError, type IdleShutdownStatus } from '@propr/shared';
 import { RestartHoldUnreadableError, createRestartGate, type RestartGateDeps } from '../services/proprUpdate/restartGate.js';
 import { createFlySelfUpdate } from '../services/proprUpdate/flySelfUpdate.js';
-import { harness, rejectsWith } from './proprUpdateTestHelpers.js';
+import { harness, prepareAndStart, rejectsWith } from './proprUpdateTestHelpers.js';
 
 // Importing @propr/core opens its database connection.
 after(async () => { await db.destroy(); });
@@ -230,13 +230,26 @@ describe('restart gate', () => {
 describe('Fly self-update holds new work right before the switch', () => {
   test('the update checks work after every other step, immediately before switching', async () => {
     const h = harness();
-    await createFlySelfUpdate(h.deps).start({});
+    await prepareAndStart(createFlySelfUpdate(h.deps), {});
     assert.deepEqual(h.events, ['guard', 'hold', 'switch']);
   });
 
-  test('a refusal for running work lets held work start again and removes the guard', async () => {
+  test('a refusal for running work lets held work start again and keeps the guard for the confirmed retry', async () => {
     const h = harness({ idleStatus: null });
-    await rejectsWith(createFlySelfUpdate(h.deps).start({}), 'RUNNING_WORK');
+    const update = createFlySelfUpdate(h.deps);
+    const prepared = await update.prepare({});
+    await rejectsWith(update.start({ operationId: prepared.operationId }), 'RUNNING_WORK');
+    assert.deepEqual(h.events, ['guard', 'hold', 'release']);
+    await update.start({ operationId: prepared.operationId, confirmRunningWork: true });
+    assert.deepEqual(h.events, ['guard', 'hold', 'release', 'hold', 'switch']);
+  });
+
+  test('a refusal the administrator does not confirm is cancelled, which removes the guard', async () => {
+    const h = harness({ idleStatus: null });
+    const update = createFlySelfUpdate(h.deps);
+    const prepared = await update.prepare({});
+    await rejectsWith(update.start({ operationId: prepared.operationId }), 'RUNNING_WORK');
+    await update.cancel(prepared.operationId);
     assert.deepEqual(h.events, ['guard', 'hold', 'release', 'guard-destroyed']);
   });
 
@@ -246,7 +259,7 @@ describe('Fly self-update holds new work right before the switch', () => {
       getMachine: async () => structuredClone(h.machine),
       updateMachine: async () => { throw new FlyUpdateApiError(500, 'Fly Machines API POST machine m-123 failed with HTTP 500'); },
     });
-    await rejectsWith(createFlySelfUpdate(h.deps).start({}), 'FLY_API_FAILED');
+    await rejectsWith(prepareAndStart(createFlySelfUpdate(h.deps), {}), 'FLY_API_FAILED');
     assert.deepEqual(h.events, ['guard', 'hold', 'release', 'guard-destroyed']);
   });
 

@@ -1,20 +1,24 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  cancelFlyUpdate,
   checkProprUpdateNow,
   getProprUpdateStatus,
+  NO_ANSWER,
+  prepareFlyUpdate,
   ProprUpdateError,
   readRunningVersion,
   rollbackFlyUpdate,
   rollbackThroughGuard,
   saveFlyUpdateToken,
   startFlyUpdate,
-  type FlyRollbackGuard,
+  type FlyUpdatePrepared,
   type FlyUpdateRecord,
   type ProprUpdateStatus,
 } from '../../api/proprUpdateApi';
 import { SettingsField, SettingsSection, SettingsStatus, type SettingsStatusTone } from './SettingsLayout';
 import { SETTINGS_CONTROL } from './settingsStyles';
 import SecretInput from './SecretInput';
+import { forgetWait, recallWait, rememberWait, type GuardRecovery, type UpdateWait } from './flyUpdateWait';
 import { formatDateTime } from '../../utils/dateFormat';
 
 /** How long to wait for the instance to report the new version after Fly restarts the Machine. */
@@ -24,16 +28,20 @@ const UPDATE_POLL_INTERVAL_MS = 3_000;
 const PRIMARY_BUTTON = 'touch-hit rounded bg-primary-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-primary-700 disabled:cursor-not-allowed disabled:opacity-50';
 const SECONDARY_BUTTON = 'touch-hit rounded border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50';
 type UpdateAction = 'update' | 'rollback';
-/** The operation a token or running-work prompt resumes, so a rollback never turns into an update. */
-interface PendingAction { action: UpdateAction; confirmRunningWork: boolean }
+/**
+ * The operation a token or confirmation prompt resumes, so a rollback never
+ * turns into an update; an update resumes the update already prepared (its guard).
+ */
+interface PendingAction { action: UpdateAction; confirmRunningWork: boolean; restoreDatabase?: boolean; prepared?: FlyUpdatePrepared }
 type Progress =
   | { kind: 'idle' }
   | { kind: 'token'; reason: string; pending: PendingAction }
-  | { kind: 'confirm'; message: string; blockers: Array<{ signal: string; detail: string }> | null; pending: PendingAction }
+  | { kind: 'confirm'; confirms: 'running_work' | 'database'; message: string; blockers: Array<{ signal: string; detail: string }> | null; pending: PendingAction }
   | { kind: 'restarting' | 'done' | 'timeout'; target: string; action: UpdateAction; recovery?: GuardRecovery };
 
-/** How the page rolls back an update whose image never comes up: through the guard Machine, to the version it replaced. */
-interface GuardRecovery { guard: FlyRollbackGuard; fromVersion: string }
+
+/** A request whose answer the restart cut off: it may have been applied. */
+const noAnswer = (reason: unknown) => reason instanceof ProprUpdateError && reason.code === NO_ANSWER;
 
 function headerState(status: ProprUpdateStatus | null, error: string | null): { tone: SettingsStatusTone; label: string } {
   if (error && !status) return { tone: 'error', label: 'Unavailable' };
@@ -48,7 +56,7 @@ function versionFromImage(image: string | null | undefined): string | null {
   return /:(\d+\.\d+\.\d+)(?:@|$)/.exec(image ?? '')?.[1] ?? null;
 }
 
-/** The update or rollback, its refusals (token, running work) and the wait for the instance to report the new version. */
+/** The update or rollback, its refusals (token, running work, database) and the wait for the instance to report the new version. */
 function useUpdateFlow() {
   const [status, setStatus] = useState<ProprUpdateStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -58,20 +66,15 @@ function useUpdateFlow() {
 
   const reload = useCallback(() => getProprUpdateStatus().then(value => { if (!cancelled.current) setStatus(value); }), []);
 
-  useEffect(() => {
-    cancelled.current = false;
-    reload().catch((reason: Error) => { if (!cancelled.current) setError(reason.message); });
-    return () => { cancelled.current = true; };
-  }, [reload]);
-
-  const waitForVersion = useCallback(async (target: string, action: UpdateAction, recovery?: GuardRecovery) => {
+  const waitForVersion = useCallback(async (target: string, action: UpdateAction, recovery?: GuardRecovery, deadline = Date.now() + UPDATE_HEALTH_TIMEOUT_MS) => {
     setProgress({ kind: 'restarting', target, action, recovery });
-    const deadline = Date.now() + UPDATE_HEALTH_TIMEOUT_MS;
     while (!cancelled.current) {
       await new Promise(resolve => setTimeout(resolve, UPDATE_POLL_INTERVAL_MS));
       const version = await readRunningVersion();
       const finished = version === target ? 'done' : Date.now() >= deadline ? 'timeout' : null;
       if (finished) {
+        // Kept past a timeout: the guard still offers the rollback after a reload.
+        if (finished === 'done' && action === 'update') forgetWait();
         setProgress({ kind: finished, target, action, recovery });
         reload().catch(() => undefined);
         return;
@@ -79,14 +82,31 @@ function useUpdateFlow() {
     }
   }, [reload]);
 
-  const refuse = (reason: unknown, pending: PendingAction | null) => {
+  useEffect(() => {
+    cancelled.current = false;
+    reload().catch((reason: Error) => { if (!cancelled.current) setError(reason.message); });
+    // A reload while an update restarts the instance: keep waiting, with the guard.
+    const wait = recallWait();
+    if (wait) void waitForVersion(wait.target, 'update', wait.recovery, wait.deadline);
+    return () => { cancelled.current = true; };
+  }, [reload, waitForVersion]);
+
+  /** Turns a refusal into the prompt that resumes `pending`; false when it is only an error to show. */
+  const refuse = (reason: unknown, pending: PendingAction | null): boolean => {
     if (pending && reason instanceof ProprUpdateError && (reason.code === 'TOKEN_REQUIRED' || reason.code === 'TOKEN_INSUFFICIENT')) {
       setProgress({ kind: 'token', reason: reason.message, pending });
-    } else if (pending && reason instanceof ProprUpdateError && reason.code === 'RUNNING_WORK') {
-      setProgress({ kind: 'confirm', message: reason.message, blockers: reason.blockers, pending });
-    } else {
-      setError((reason as Error).message);
+      return true;
     }
+    if (pending && reason instanceof ProprUpdateError && reason.code === 'RUNNING_WORK') {
+      setProgress({ kind: 'confirm', confirms: 'running_work', message: reason.message, blockers: reason.blockers, pending });
+      return true;
+    }
+    if (pending?.action === 'rollback' && reason instanceof ProprUpdateError && reason.code === 'DATABASE_RESTORE_REQUIRED') {
+      setProgress({ kind: 'confirm', confirms: 'database', message: reason.message, blockers: null, pending });
+      return true;
+    }
+    setError((reason as Error).message);
+    return false;
   };
 
   /** Runs `action` with the busy flag and error reset; refusals of `pending` become prompts that resume it. */
@@ -102,14 +122,53 @@ function useUpdateFlow() {
     }
   };
 
-  const update = (confirmRunningWork = false) => run(async () => {
-    const version = status?.latest?.version;
-    if (!version) return;
-    const accepted = await startFlyUpdate({ version, confirmRunningWork });
-    const fromVersion = accepted.update.fromVersion ?? versionFromImage(accepted.update.fromImage);
-    const recovery = accepted.guard && fromVersion ? { guard: accepted.guard, fromVersion } : undefined;
-    void waitForVersion(accepted.update.toVersion ?? version, 'update', recovery);
+  /** Drops an update that was prepared and will not be started now, with its guard. */
+  const drop = (prepared: FlyUpdatePrepared | undefined) => {
+    if (prepared) void cancelFlyUpdate(prepared.operationId).catch(() => undefined);
+  };
+
+  /**
+   * Prepares the update (its guard comes up; nothing restarts), keeps the
+   * guard, then asks for the switch. A start with no answer of the
+   * instance's own may have switched it: wait for the version all the same.
+   */
+  const update = (confirmRunningWork = false, prepared?: FlyUpdatePrepared) => run(async () => {
+    let ready = prepared;
+    if (!ready) {
+      const version = status?.latest?.version;
+      if (!version) return;
+      ready = await prepareFlyUpdate({ version });
+    }
+    const fromVersion = ready.plan.fromVersion ?? versionFromImage(ready.plan.fromImage);
+    const recovery = ready.guard && fromVersion ? { guard: ready.guard, fromVersion } : undefined;
+    const wait: UpdateWait = { target: ready.plan.toVersion, deadline: Date.now() + UPDATE_HEALTH_TIMEOUT_MS, recovery };
+    rememberWait(wait);
+    try {
+      await startFlyUpdate({ operationId: ready.operationId, confirmRunningWork });
+    } catch (reason) {
+      if (!noAnswer(reason)) {
+        forgetWait();
+        // Not started: a prompt resumes this prepared update; otherwise its guard goes.
+        if (!refuse(reason, { action: 'update', confirmRunningWork, prepared: ready })) {
+          drop(ready);
+          setProgress({ kind: 'idle' });
+        }
+        return;
+      }
+    }
+    void waitForVersion(wait.target, 'update', wait.recovery, wait.deadline);
   }, { action: 'update', confirmRunningWork });
+
+  /** Rolls back through the instance; with no answer of its own, it may be restarting into `expected` already. */
+  const rollbackInstance = async (input: { confirmRunningWork: boolean; restoreDatabase?: boolean }, expected: string | null) => {
+    try {
+      const accepted = await rollbackFlyUpdate(input.restoreDatabase ? input : { confirmRunningWork: input.confirmRunningWork });
+      void waitForVersion(accepted.update.toVersion ?? versionFromImage(accepted.update.toImage) ?? expected ?? '', 'rollback');
+    } catch (reason) {
+      if (!noAnswer(reason) || !expected) throw reason;
+      void waitForVersion(expected, 'rollback');
+    }
+  };
 
   /**
    * One-click recovery when the new image never came up: the guard Machine
@@ -119,21 +178,30 @@ function useUpdateFlow() {
   const rollbackUnbooted = (recovery: GuardRecovery) => run(async () => {
     try {
       const accepted = await rollbackThroughGuard(recovery.guard);
+      forgetWait();
       void waitForVersion(accepted.update.toVersion ?? recovery.fromVersion, 'rollback');
     } catch (reason) {
       if (!(reason instanceof ProprUpdateError) || reason.code !== 'UPDATE_RUNNING') throw reason;
-      const accepted = await rollbackFlyUpdate({ confirmRunningWork: false });
-      void waitForVersion(accepted.update.toVersion ?? versionFromImage(accepted.update.toImage) ?? recovery.fromVersion, 'rollback');
+      forgetWait();
+      await rollbackInstance({ confirmRunningWork: false }, recovery.fromVersion);
     }
   }, { action: 'rollback', confirmRunningWork: false });
 
-  const rollback = (confirmRunningWork = false) => run(async () => {
-    const accepted = await rollbackFlyUpdate({ confirmRunningWork });
-    void waitForVersion(accepted.update.toVersion ?? versionFromImage(accepted.update.toImage) ?? '', 'rollback');
-  }, { action: 'rollback', confirmRunningWork });
+  const rollback = (confirmRunningWork = false, restoreDatabase = false) => run(
+    () => rollbackInstance({ confirmRunningWork, restoreDatabase }, versionFromImage(status?.fly.rollbackImage)),
+    { action: 'rollback', confirmRunningWork, restoreDatabase },
+  );
 
   /** Resumes the operation a prompt interrupted. */
-  const resume = (pending: PendingAction) => (pending.action === 'rollback' ? rollback : update)(pending.confirmRunningWork);
+  const resume = (pending: PendingAction) => (pending.action === 'rollback'
+    ? rollback(pending.confirmRunningWork, pending.restoreDatabase === true)
+    : update(pending.confirmRunningWork, pending.prepared));
+
+  /** Closes a prompt without going on: a prepared update's guard is removed. */
+  const dismiss = (pending: PendingAction) => {
+    drop(pending.prepared);
+    setProgress({ kind: 'idle' });
+  };
 
   const saveTokenAndContinue = async (token: string, pending: PendingAction) => {
     let saved = false;
@@ -147,7 +215,7 @@ function useUpdateFlow() {
 
   const checkNow = () => run(async () => { setStatus(await checkProprUpdateNow()); });
 
-  return { status, error, busy, progress, setProgress, update, saveTokenAndContinue, rollback, rollbackUnbooted, resume, checkNow };
+  return { status, error, busy, progress, update, saveTokenAndContinue, rollback, rollbackUnbooted, resume, dismiss, checkNow };
 }
 
 function VersionSummary({ status }: { status: ProprUpdateStatus | null }) {
@@ -207,7 +275,7 @@ function RunningWorkPrompt({ progress, busy, onConfirm, onCancel }: { progress: 
       )}
       <div className="flex gap-2">
         <button type="button" className={PRIMARY_BUTTON} disabled={busy} onClick={onConfirm}>
-          {progress.pending.action === 'rollback' ? 'Roll back anyway' : 'Update anyway'}
+          {progress.confirms === 'database' ? 'Roll back and restore the database' : progress.pending.action === 'rollback' ? 'Roll back anyway' : 'Update anyway'}
         </button>
         <button type="button" className={SECONDARY_BUTTON} disabled={busy} onClick={onCancel}>Wait</button>
       </div>
@@ -233,7 +301,11 @@ function ProgressMessage({ progress, app, busy, onRollbackUnbooted }: { progress
             <button type="button" className={PRIMARY_BUTTON} disabled={busy} onClick={() => onRollbackUnbooted(progress.recovery as GuardRecovery)}>
               {busy ? 'Rolling back…' : `Roll back to ${progress.recovery.fromVersion}`}
             </button>
-            <p className="mt-1 text-red-700">Works while the instance is down: a temporary Machine on {progress.recovery.fromVersion} switches it back.</p>
+            <p className="mt-1 text-red-700">
+              Works while the instance is down: a temporary Machine on {progress.recovery.fromVersion} switches it back. If {progress.target} already
+              migrated the database, {progress.recovery.fromVersion} restores the copy taken before the update as it starts (changes since are discarded;
+              the migrated database is kept on the volume).
+            </p>
           </div>
         )}
         {progress.action === 'update' && (
@@ -283,14 +355,30 @@ function MachineSummary({ fly }: { fly: ProprUpdateStatus['fly'] }) {
   );
 }
 
+/** What rolling back does to the database, said before the administrator asks for it. */
+function RollbackDatabaseNote({ fly, current }: { fly: ProprUpdateStatus['fly']; current: string }) {
+  const database = fly.rollbackDatabase;
+  const target = versionFromImage(fly.rollbackImage) ?? fly.rollbackImage;
+  if (!database || database.kind === 'compatible') return null;
+  const migrated = `${current} migrated the database (${database.migrations.length} migration${database.migrations.length === 1 ? '' : 's'} ${target} does not have)`;
+  if (database.kind === 'unavailable') {
+    return <p className="text-red-700" data-testid="rollback-database">Rolling back to {target} is not offered: {migrated}, and the copy taken before the update is missing, so {target} would not start.</p>;
+  }
+  return (
+    <p className="text-amber-800" data-testid="rollback-database">
+      {migrated}: rolling back restores the copy taken {formatDateTime(database.snapshotTakenAt) || database.snapshotTakenAt}, before the update.
+      Changes made since are discarded (the current database is kept on the volume).
+    </p>
+  );
+}
+
 function FlyUpdatePanel({ flow, canUpdate }: { flow: ReturnType<typeof useUpdateFlow>; canUpdate: boolean }) {
-  const { status, busy, progress, setProgress } = flow;
+  const { status, busy, progress } = flow;
   if (!status?.fly.supported) return null;
   const { fly } = status;
   const app = fly.app ?? '<app>';
   const last = fly.lastUpdate;
   const { offerUpdate, offerRollback } = panelActions(status, progress, canUpdate);
-  const idle = () => setProgress({ kind: 'idle' });
   return (
     <div className="max-w-2xl space-y-4 text-[12px] leading-5" data-testid="fly-update">
       <p className="text-sm font-medium text-slate-900">Update on Fly</p>
@@ -302,14 +390,20 @@ function FlyUpdatePanel({ flow, canUpdate }: { flow: ReturnType<typeof useUpdate
       )}
       {status.updateAvailable && !canUpdate && <p className="text-slate-600">An administrator who manages the runtime can update this instance.</p>}
       {progress.kind === 'token' && (
-        <TokenPrompt reason={progress.reason} app={app} action={progress.pending.action} busy={busy} onSave={token => void flow.saveTokenAndContinue(token, progress.pending)} onCancel={idle} />
+        <TokenPrompt reason={progress.reason} app={app} action={progress.pending.action} busy={busy} onSave={token => void flow.saveTokenAndContinue(token, progress.pending)} onCancel={() => flow.dismiss(progress.pending)} />
       )}
       {progress.kind === 'confirm' && (
-        <RunningWorkPrompt progress={progress} busy={busy} onConfirm={() => void flow.resume({ ...progress.pending, confirmRunningWork: true })} onCancel={idle} />
+        <RunningWorkPrompt
+          progress={progress}
+          busy={busy}
+          onConfirm={() => void flow.resume(progress.confirms === 'database' ? { ...progress.pending, restoreDatabase: true } : { ...progress.pending, confirmRunningWork: true })}
+          onCancel={() => flow.dismiss(progress.pending)}
+        />
       )}
       <ProgressMessage progress={progress} app={app} busy={busy} onRollbackUnbooted={recovery => void flow.rollbackUnbooted(recovery)} />
       {last && <LastUpdate record={last} />}
-      {offerRollback && fly.rollbackImage && (
+      {offerRollback && fly.rollbackImage && <RollbackDatabaseNote fly={fly} current={status.currentVersion} />}
+      {offerRollback && fly.rollbackImage && fly.rollbackDatabase?.kind !== 'unavailable' && (
         <button type="button" className={SECONDARY_BUTTON} disabled={busy} onClick={() => void flow.rollback()}>
           Roll back to {versionFromImage(fly.rollbackImage) ?? fly.rollbackImage}
         </button>
