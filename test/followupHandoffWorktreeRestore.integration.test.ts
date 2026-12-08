@@ -34,6 +34,7 @@ const { recordFollowupHandoff, advanceFollowupHandoff, loadFollowupHandoff, HAND
 const { up } = await import('../packages/core/src/db/migrations/20261017000000_add_pr_followup_handoffs.js');
 const { trustManagedGitDirectories, createHooklessGit, createWorktreeFromExistingBranch } = await import('@propr/core');
 await up(db);
+await (await import('../packages/core/src/db/migrations/20261208000000_add_pr_followup_handoff_agent_runtime.js')).up(db);
 
 const BRANCH = 'propr/pr-9';
 const git = (cwd: string, ...args: string[]) => execFileSync('git', [

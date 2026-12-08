@@ -20,8 +20,20 @@ export interface TaskContainerInspection {
     container?: { id: string; name: string } | null;
 }
 
-/** What a liveness probe needs of the handoff: the request's agent label selects the runtime it ran on. */
-export type HandoffLivenessSubject = Pick<FollowupHandoffRecord, 'llm'>;
+/** What a liveness probe needs of the handoff: the runtime its agent was launched on. */
+export type HandoffLivenessSubject = Pick<FollowupHandoffRecord, 'agent_runtime'> & Partial<Pick<FollowupHandoffRecord, 'container_id'>>;
+
+/**
+ * The runtime kind the handoff's agent was launched on, or null when it
+ * cannot be established. Rows recorded before launch runtimes were persisted
+ * carry none; of those, only a bound container identity proves the launch
+ * runtime, because only the local Docker executor reports one.
+ */
+export function handoffLaunchRuntime(subject: HandoffLivenessSubject | undefined): string | null {
+    const recorded = subject?.agent_runtime?.trim();
+    if (recorded) return recorded;
+    return subject?.container_id ? 'docker' : null;
+}
 
 /**
  * Liveness of a run whose runtime has no task liveness source. Such a runtime
@@ -40,35 +52,27 @@ export function handoffAgentSettled(liveness: string): boolean {
 type LivenessRuntime = Pick<ProviderAgentRuntime, 'kind' | 'inspectTaskLiveness'>;
 
 export interface HandoffLivenessProbes {
-    /** The runtime the handoff's agent ran on. */
-    resolveRuntime?: (subject: HandoffLivenessSubject | undefined, log: LoggerLike) => Promise<LivenessRuntime>;
+    /** The registered runtime of the given kind. */
+    getRuntime?: (kind: string) => Promise<LivenessRuntime>;
     /** Exact task-labelled Docker container inspection, for runs on the local Docker runtime. */
     inspectDocker?: (taskId: string) => Promise<TaskContainerInspection>;
 }
 
-async function resolveHandoffRuntime(subject: HandoffLivenessSubject | undefined, log: LoggerLike): Promise<LivenessRuntime> {
-    try {
-        // Lazy imports: the agent registry is only needed for the default probe.
-        const { resolvePRCommentRuntime } = await import('./prCommentAgentUtils.js');
-        return await resolvePRCommentRuntime(subject?.llm ?? null, log as unknown as Parameters<typeof resolvePRCommentRuntime>[1]);
-    } catch (error) {
-        // The request's agent can no longer be resolved (e.g. it was removed
-        // since launch): fall back to the instance's default runtime selection.
-        const kind = (process.env.PROPR_AGENT_RUNTIME?.trim() || 'docker').toLowerCase();
-        log.info({ llm: subject?.llm ?? null, runtime: kind, error: (error as Error).message },
-            'Could not resolve the follow-up agent runtime; checking liveness on the instance default runtime');
-        if (kind === 'docker') return { kind };
-        const { getAgentRuntime } = await import('@propr/core');
-        return getAgentRuntime({ runtime: kind });
-    }
+async function registeredRuntime(kind: string): Promise<LivenessRuntime> {
+    // Lazy import: test suites replace @propr/core with enumerated mocks.
+    const { getAgentRuntime } = await import('@propr/core');
+    return getAgentRuntime({ runtime: kind });
 }
 
 /**
- * Liveness of a handoff's agent on the runtime it actually ran on: exact
+ * Liveness of a handoff's agent on the runtime recorded at its launch: exact
  * task-labelled containers for Docker, the runtime's own task liveness (Fly
  * Machine or Sprite state) for remote runtimes. A runtime with no liveness
  * source reports {@link HANDOFF_LIVENESS_UNTRACKED}; one that cannot be
- * resolved or reached reports `unavailable`, so callers fail closed.
+ * established, resolved or reached reports `unavailable`, so callers fail
+ * closed. The runtime is never re-derived from the agent label or instance
+ * default: either can change after launch, and absence from a different
+ * runtime is no evidence that the launched agent stopped.
  */
 export async function inspectHandoffAgentLiveness(
     taskId: string,
@@ -76,15 +80,27 @@ export async function inspectHandoffAgentLiveness(
     log: LoggerLike,
     probes: HandoffLivenessProbes = {},
 ): Promise<TaskContainerInspection> {
-    let runtime: LivenessRuntime;
-    try {
-        runtime = await (probes.resolveRuntime ?? resolveHandoffRuntime)(subject, log);
-    } catch (error) {
-        log.warn({ taskId, error: (error as Error).message }, 'Could not resolve the agent runtime to check follow-up liveness');
+    const kind = handoffLaunchRuntime(subject);
+    if (!kind) {
+        // A row recorded before launch runtimes were persisted, with no Docker
+        // container bound: its runtime cannot be established, so no runtime's
+        // absence evidence settles it.
+        log.warn({ taskId }, 'The follow-up handoff records no launch runtime; its agent liveness cannot be established');
         return { liveness: 'unavailable', container: null };
     }
-    if (runtime.kind === 'docker') {
+    if (kind === 'docker') {
         return (probes.inspectDocker ?? (id => inspectTaskContainerLivenessForTask(id)))(taskId);
+    }
+    let runtime: LivenessRuntime;
+    try {
+        runtime = await (probes.getRuntime ?? registeredRuntime)(kind);
+    } catch (error) {
+        log.warn({ taskId, runtime: kind, error: (error as Error).message }, 'The follow-up agent\'s launch runtime is not available to check its liveness');
+        return { liveness: 'unavailable', container: null };
+    }
+    if (runtime.kind !== kind) {
+        log.warn({ taskId, runtime: kind, resolved: runtime.kind }, 'The follow-up agent\'s launch runtime resolved to a different runtime; failing closed');
+        return { liveness: 'unavailable', container: null };
     }
     if (!runtime.inspectTaskLiveness) return { liveness: HANDOFF_LIVENESS_UNTRACKED, container: null };
     try {
