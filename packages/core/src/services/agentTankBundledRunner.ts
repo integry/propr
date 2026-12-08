@@ -21,8 +21,8 @@ import {
     settleClaudeHostRefresh,
     type ClaudeOAuthRefreshStatus,
 } from './agentTankClaudeOAuthRefresh.js';
-import { parseAgentTankStatusMap, type AgentStatusResponse } from './agentTankTypes.js';
-import { buildBundledUsageView, noteUnmeasured, outstandingProbeIssue, recordLastKnown, resetLastKnown, type BundledUsageView } from './agentTankBundledLastKnown.js';
+import { parseAgentTankStatusMap, toProprAgent, type AgentStatusResponse } from './agentTankTypes.js';
+import { buildBundledUsageView, describesConfiguredAccount, noteUnmeasured, outstandingProbeIssue, recordLastKnown, resetLastKnown, type BundledUsageView } from './agentTankBundledLastKnown.js';
 
 export type { BundledUsageView };
 import {
@@ -30,7 +30,7 @@ import {
     type BundledRunResult, type CachedSnapshot, type MeasuredRun,
 } from './agentTankBundledSnapshot.js';
 import { bundledDockerAvailable } from './agentTankBundledTransport.js';
-import { collectBundledAgents, resolveAgentImage, type BundledCredentialSource } from './agentTankBundledSources.js';
+import { collectBundledAgents, configuredBundledAccounts, resolveAgentImage, type BundledCredentialSource } from './agentTankBundledSources.js';
 import { backendSharesHostFilesystem, buildCredentialMountArgs, missingBindSources, mountField } from './agentTankBundledMounts.js';
 
 export { missingBindSources };
@@ -568,9 +568,21 @@ export async function refreshBundledStatuses(
  * The Usage display's view in bundled mode (see `buildBundledUsageView`): the
  * last measurement of an account the latest refresh left out stays on display,
  * marked stale, with the probe issue alongside it. Never used for capacity.
+ *
+ * Each row is checked against the configuration now, not the one the last
+ * probe saw: a cached or kept measurement of an account since removed or
+ * replaced is never shown as that provider's usage.
  */
-export function getBundledUsageView(current: Record<string, AgentStatusResponse> | undefined): Promise<BundledUsageView> {
-    return buildBundledUsageView(current, lastProbeIssue ?? (inFlight ? PROBE_RUNNING_ISSUE : undefined));
+export async function getBundledUsageView(current: Record<string, AgentStatusResponse> | undefined): Promise<BundledUsageView> {
+    const accounts = await configuredBundledAccounts().catch(error => {
+        logger.debug({ error: (error as Error).message }, 'Could not read the agent configuration for the usage view');
+        return undefined;
+    });
+    const replaced = new Set(Object.entries(cached?.aliases ?? {})
+        .filter(([provider, alias]) => accounts && !describesConfiguredAccount(provider, alias, accounts))
+        .map(([provider]) => toProprAgent(provider)));
+    const shown = current && Object.fromEntries(Object.entries(current).filter(([name]) => !replaced.has(name)));
+    return buildBundledUsageView(shown, lastProbeIssue ?? (inFlight ? PROBE_RUNNING_ISSUE : undefined), accounts);
 }
 
 /** Fire-and-forget refresh used by hot paths that must not await a container. */

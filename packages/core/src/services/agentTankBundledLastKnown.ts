@@ -200,6 +200,26 @@ export function resetLastKnown(): void {
     loading = undefined;
 }
 
+/** The accounts configured now, per provider (see `configuredBundledAccounts`). */
+export interface ConfiguredAccounts {
+    /** Provider -> the alias a probe inspects now (the first enabled one with usable credentials). */
+    selected: Record<string, string>;
+    /** Provider -> every enabled alias, whether or not its credentials are readable right now. */
+    enabled: Record<string, string[]>;
+}
+
+/**
+ * Whether a measurement of `alias` still describes `provider`'s configured
+ * account. A provider whose probe would inspect another alias has had its
+ * account replaced; one with no inspectable alias keeps the measurement only
+ * while `alias` is still enabled (its credentials may be unreadable for now).
+ */
+export function describesConfiguredAccount(provider: string, alias: string, accounts: ConfiguredAccounts): boolean {
+    const selected = accounts.selected[provider];
+    if (selected !== undefined) return selected === alias;
+    return accounts.enabled[provider]?.includes(alias) ?? false;
+}
+
 /** What the Usage display shows in bundled mode: current entries plus the last measurement of every other account. */
 export interface BundledUsageView {
     /** ProPR agent name -> status: current where measured, otherwise the last known measurement. */
@@ -227,9 +247,14 @@ function joinReasons(reasons: Set<string>): string | undefined {
  * failed or answered with an error, even while the capacity cache still holds
  * an earlier entry for it: only a new measurement makes a row current again.
  * `issue` is the probe's reason; each such account's own reason comes with it.
+ *
+ * `accounts` is the configuration now: a kept measurement of an account since
+ * removed or replaced is not shown, even when no probe has run since the
+ * change (after a restart, or while every probe skips or fails). Without it
+ * (the configuration could not be read) every kept measurement is shown.
  */
 export async function buildBundledUsageView(
-    current: Record<string, AgentStatusResponse> | undefined, issue: string | undefined,
+    current: Record<string, AgentStatusResponse> | undefined, issue: string | undefined, accounts?: ConfiguredAccounts,
 ): Promise<BundledUsageView> {
     const view: BundledUsageView = { agents: {}, measuredAt: {}, stale: [] };
     const reasons = new Set<string>();
@@ -237,6 +262,7 @@ export async function buildBundledUsageView(
     const problemOf: Record<string, string> = Object.fromEntries(
         Object.entries(problems).map(([provider, problem]) => [toProprAgent(provider), problem]));
     for (const [provider, entry] of Object.entries(await readLastKnown(Date.now()))) {
+        if (accounts && !describesConfiguredAccount(provider, entry.alias, accounts)) continue;
         const name = toProprAgent(provider);
         view.measuredAt[name] = new Date(entry.measuredAt).toISOString();
         const status = current?.[name];

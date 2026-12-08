@@ -886,6 +886,77 @@ test('the usage view never shows an account that is no longer configured', async
     assert.deepEqual(view.stale, []);
 });
 
+test('after a restart a replaced account\'s row is not shown while every probe is refused for capacity', async (t) => {
+    let clock = 1_000_000_000_000;
+    t.mock.method(Date, 'now', () => clock);
+    const saved = new Map<string, string>();
+    setLastKnownStore({ load: async () => saved.get('last-known'), save: async value => { saved.set('last-known', value); } });
+    const { api } = machinesStub();
+    const { state, backend } = flyWithCapacity(api);
+    setBundledTransportDependencies({ dockerAvailable: () => false, runtimeOf: async () => 'fly-machines', remoteBackend: backend });
+    const before = await usageView();
+    assert.deepEqual(Object.keys(before.agents).sort(), ['claude', 'codex']);
+    assert.equal(JSON.parse(saved.get('last-known')!).entries.codex.alias, 'codex');
+
+    // Codex is now another account; the control plane restarts while no Machine is free.
+    configuredAgents = [configuredAgents[0], agent({ alias: 'codex-new', type: 'codex', configPath: codexHome })];
+    clearBundledAgentTankCache();
+    state.full = true;
+    clock += 5 * 60_000;
+    assert.equal(await refreshBundledStatuses({ force: true, operator: true }), undefined, 'every probe is refused');
+    const view = await getBundledUsageView(readBundledStatusesWithoutWaiting());
+    assert.deepEqual(Object.keys(view.agents), ['claude'], 'the former Codex account is not shown as Codex');
+    assert.deepEqual(view.stale, ['claude']);
+    assert.equal(view.measuredAt.codex, undefined);
+    assert.match(view.detail ?? '', /waits for free fly-machines capacity/);
+
+    // Codex removed outright: likewise gone, without any probe having run.
+    configuredAgents = [configuredAgents[0]];
+    assert.deepEqual(Object.keys((await usageView()).agents), ['claude']);
+});
+
+test('a replaced account\'s cached entry is not shown as current while the next probe is refused', async (t) => {
+    let clock = 1_000_000_000_000;
+    t.mock.method(Date, 'now', () => clock);
+    const { api } = machinesStub();
+    const { state, backend } = flyWithCapacity(api);
+    setBundledTransportDependencies({ dockerAvailable: () => false, runtimeOf: async () => 'fly-machines', remoteBackend: backend });
+    assert.deepEqual(Object.keys((await usageView()).agents).sort(), ['claude', 'codex']);
+
+    // Within the polling cadence the capacity cache still holds the old Codex account's entry.
+    configuredAgents = [configuredAgents[0], agent({ alias: 'codex-new', type: 'codex', configPath: codexHome })];
+    state.full = true;
+    clock += 61_000;
+    const held = await refreshBundledStatuses();
+    assert.ok(held?.codex, 'the cache still holds the previous account\'s entry');
+    const view = await getBundledUsageView(normalizeAgentTankAgents(held!));
+    assert.deepEqual(Object.keys(view.agents), ['claude']);
+    assert.equal(getBundledStatusForAlias('codex-new'), undefined, 'capacity reads never answer for the new account either');
+});
+
+test('an account whose credentials are unreadable for now keeps its row, stale, while every probe is refused', async (t) => {
+    let clock = 1_000_000_000_000;
+    t.mock.method(Date, 'now', () => clock);
+    const saved = new Map<string, string>();
+    setLastKnownStore({ load: async () => saved.get('last-known'), save: async value => { saved.set('last-known', value); } });
+    const { api } = machinesStub();
+    const { state, backend } = flyWithCapacity(api);
+    setBundledTransportDependencies({ dockerAvailable: () => false, runtimeOf: async () => 'fly-machines', remoteBackend: backend });
+    const before = await usageView();
+
+    // Same Codex account, but its credential directory cannot be seen right now.
+    const previous = process.env.PROPR_CONTAINERIZED;
+    process.env.PROPR_CONTAINERIZED = '0';
+    t.after(() => { if (previous === undefined) delete process.env.PROPR_CONTAINERIZED; else process.env.PROPR_CONTAINERIZED = previous; });
+    configuredAgents = [configuredAgents[0], agent({ alias: 'codex', type: 'codex', configPath: path.join(root, 'codex-unmounted') })];
+    clearBundledAgentTankCache();
+    state.full = true;
+    clock += 5 * 60_000;
+    const view = await usageView();
+    assert.deepEqual(view.agents.codex, before.agents.codex, 'the account is still configured: its last row stays');
+    assert.deepEqual(view.stale.sort(), ['claude', 'codex']);
+});
+
 test('a provider error keeps that provider\'s last successful row and time, stale, with the error alongside', async (t) => {
     let clock = 1_000_000_000_000;
     t.mock.method(Date, 'now', () => clock);

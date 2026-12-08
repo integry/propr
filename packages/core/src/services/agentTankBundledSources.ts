@@ -11,6 +11,7 @@ import type { AgentConfig } from '../agents/types.js';
 import { toAgentTankAgent } from './agentTankTypes.js';
 import { credentialSourceIsUsable } from './agentTankBundledMounts.js';
 import type { BundledAgentTankEntry } from './agentTankBundledConfig.js';
+import type { ConfiguredAccounts } from './agentTankBundledLastKnown.js';
 
 /**
  * Agent Tank only knows these three providers (`SUPPORTED_PROVIDERS` upstream).
@@ -74,9 +75,9 @@ export async function resolveAgentImage(): Promise<string> {
     return readManagedAgentPin()?.image ?? 'propr/agent:latest';
 }
 
-/** Build the credential sources for every eligible enabled agent. */
-export async function collectBundledAgents(): Promise<BundledCredentialSource[]> {
-    const agents = (await loadAgents()).filter(agent => agent.enabled);
+/** Build the credential sources for every eligible enabled agent (`configured`: the agents to choose from). */
+export async function collectBundledAgents(configured?: AgentConfig[]): Promise<BundledCredentialSource[]> {
+    const agents = (configured ?? await loadAgents()).filter(agent => agent.enabled);
     const sources: BundledCredentialSource[] = [];
     const seen = new Set<string>();
 
@@ -102,4 +103,23 @@ export async function collectBundledAgents(): Promise<BundledCredentialSource[]>
     }
 
     return sources;
+}
+
+/**
+ * Which account each provider's usage row describes now: the alias a probe
+ * would inspect, and every enabled alias of the provider. An enabled account
+ * whose credentials are unreadable at the moment is still configured, so its
+ * last measurement is kept; one removed or replaced is not.
+ */
+export async function configuredBundledAccounts(): Promise<ConfiguredAccounts> {
+    const agents = await loadAgents();
+    const enabled: Record<string, string[]> = {};
+    for (const agent of agents) {
+        if (!agent.enabled) continue;
+        const provider = toAgentTankAgent(agent.type);
+        if (BUNDLED_SUPPORTED_TANK_AGENTS.has(provider)) (enabled[provider] ??= []).push(agent.alias);
+    }
+    const selected = Object.fromEntries((await collectBundledAgents(agents))
+        .map(source => [source.entry.provider, source.entry.alias]));
+    return { selected, enabled };
 }
