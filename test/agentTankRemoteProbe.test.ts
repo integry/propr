@@ -562,6 +562,33 @@ test('no remote probe starts while the instance drains for an idle stop', async 
     assert.equal(stub.calls.acquired.length, 0);
 });
 
+test('no remote probe starts when an idle drain begins while a Claude token refresh is awaited', async (t) => {
+    writeClaudeCredentials('sk-ant-oat01-expired-access', Date.now() - 60_000);
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let refreshStarted!: () => void;
+    const started = new Promise<void>(resolve => { refreshStarted = resolve; });
+    t.mock.method(globalThis, 'fetch', async () => {
+        refreshStarted();
+        await held;
+        return new Response(JSON.stringify({ access_token: 'sk-ant-oat01-rotated-access', refresh_token: 'sk-ant-ort01-rotated-refresh', expires_in: 3600 }),
+            { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+    const stub = spriteStub();
+    useSprites(stub);
+
+    const refresh = refreshBundledStatuses({ force: true });
+    await started;
+    setIdleShutdownPendingForTests(true);
+    release();
+
+    assert.equal(await refresh, undefined);
+    assert.equal(stub.calls.acquired.length, 0, 'the backend never started');
+    // The rotated token is still persisted in the store for the next probe.
+    const stored = JSON.parse(fs.readFileSync(path.join(claudeHome, '.credentials.json'), 'utf8'));
+    assert.equal(stored.claudeAiOauth.accessToken, 'sk-ant-oat01-rotated-access');
+});
+
 test('an expired Claude token is refreshed in the store on the volume, without Docker, before it is copied', async (t) => {
     writeClaudeCredentials('sk-ant-oat01-expired-access', Date.now() - 60_000);
     const tokenRequests: string[] = [];

@@ -106,12 +106,15 @@ type GroupOutcome =
     | { status: 'skipped'; issue?: string }
     | { status: 'failed'; issue: string };
 
+function drainingForIdleStop(runtime: string): boolean {
+    if (!isIdleShutdownPending()) return false;
+    logger.debug({ runtime }, 'Remote Agent Tank probe skipped: the instance is draining for an idle stop');
+    return true;
+}
+
 async function runGroup(backend: RemoteAgentTankBackend, group: BundledRemoteSource[], operator: boolean): Promise<GroupOutcome> {
     const { runtime } = backend;
-    if (isIdleShutdownPending()) {
-        logger.debug({ runtime }, 'Remote Agent Tank probe skipped: the instance is draining for an idle stop');
-        return { status: 'skipped' };
-    }
+    if (drainingForIdleStop(runtime)) return { status: 'skipped' };
     const last = startedAt.get(runtime);
     if (!operator && last !== undefined && Date.now() - last < positiveEnv('AGENT_TANK_REMOTE_MIN_INTERVAL_MS', DEFAULT_REMOTE_MIN_INTERVAL_MS, true)) {
         logger.debug({ runtime }, 'Remote Agent Tank probe skipped: the last one started too recently');
@@ -125,6 +128,8 @@ async function runGroup(backend: RemoteAgentTankBackend, group: BundledRemoteSou
         sources.push(source);
     }
     if (sources.length === 0) return { status: 'ok', stdout: '', aliases: {} };
+    // A drain may have begun while a Claude token refresh was awaited: nothing starts after it.
+    if (drainingForIdleStop(runtime)) return { status: 'skipped' };
 
     startedAt.set(runtime, Date.now());
     const outcome = await runRemoteAgentTankProbe(backend, sources.map(source => ({
