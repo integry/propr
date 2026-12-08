@@ -146,7 +146,7 @@ test('whether an image ships the restore-only boot: its labels, from Fly or from
   const requests: string[] = [];
   const fetchImpl = (async (url: string) => {
     requests.push(url);
-    if (url.startsWith('https://auth.docker.io')) return Response.json({ token: 'pull' });
+    if (new URL(url).hostname === 'auth.docker.io') return Response.json({ token: 'pull' });
     if (url.endsWith('/manifests/0.10.0')) return Response.json({ manifests: [{ digest: 'sha256:arm', platform: { os: 'linux', architecture: 'arm64' } }, { digest: 'sha256:amd', platform: { os: 'linux', architecture: 'amd64' } }] });
     if (url.endsWith('/manifests/sha256:amd')) return Response.json({ config: { digest: 'sha256:cfg' } });
     if (url.endsWith('/blobs/sha256:cfg')) return Response.json({ config: { Labels: { 'dev.propr.rollback-restore': '1', n: 2 } } });
@@ -193,7 +193,7 @@ test('the registry check asks Docker Hub for the manifest', async () => {
   const urls: string[] = [];
   const fetchImpl = (async (url: string, init?: RequestInit) => {
     urls.push(`${init?.method ?? 'GET'} ${url}`);
-    if (url.startsWith('https://auth.docker.io/')) return new Response(JSON.stringify({ token: 't' }), { status: 200 });
+    if (new URL(url).hostname === 'auth.docker.io') return new Response(JSON.stringify({ token: 't' }), { status: 200 });
     return new Response(null, { status: url.endsWith('/0.10.0') ? 200 : 404 });
   }) as typeof fetch;
   assert.equal(await proprAppImageExists('0.10.0', { fetchImpl }), true);
