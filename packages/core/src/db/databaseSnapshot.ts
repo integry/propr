@@ -289,7 +289,7 @@ export async function snapshotDatabaseBeforeMigrations(context: DatabaseSnapshot
         id, file, takenAt: new Date((context.now ?? Date.now)()).toISOString(), takenBy: context.version, migrations: applied, pending,
         ...(baselineUnknown ? { baselineUnknown } : {}),
     });
-    const lost = existing ? null : lostProvenance(context.dbFilename, context.version, applied.length, pending.length, bootedBefore);
+    const lost = existing ? null : lostProvenance(context.dbFilename, context.version, { applied: applied.length, pending: pending.length }, bootedBefore);
     if (lost) return recordWithoutCopy(context, record(null, lost), 'provenance_lost');
     const reason = applied.length === 0 ? 'new_database' : pending.length === 0 ? 'nothing_pending' : snapshotsDisabled(env) ? 'disabled' : null;
     if (reason) return recordWithoutCopy(context, record(null), reason);
@@ -361,7 +361,12 @@ function isOwnRecord(existing: PreMigrationSnapshot, context: { version: string 
  * (the first update from a release that recorded nothing) is as the previous
  * version left it.
  */
-function lostProvenance(dbFilename: string, version: string, applied: number, pending: number, bootedBefore: boolean): string | null {
+function lostProvenance(
+    dbFilename: string,
+    version: string,
+    { applied, pending }: { applied: number; pending: number },
+    bootedBefore: boolean,
+): string | null {
     if (applied === 0) return null;
     const dir = databaseSnapshotDir(dbFilename);
     if (existsSync(path.join(dir, MANIFEST_FILE))) return 'the record of the migrations the database had before this version started is unreadable';
