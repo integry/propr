@@ -58,6 +58,12 @@ export interface RemoteBundledRun {
      * the latest one, so the runner keeps it instead of dropping it.
      */
     retained: Record<string, string>;
+    /**
+     * Provider key -> why its runtime produced nothing (no free capacity, a
+     * failed probe), for each retained account whose runtime gave a reason.
+     * The Usage display marks those rows stale with this reason alongside.
+     */
+    unmeasured: Record<string, string>;
     /** Why a runtime produced nothing, for Settings and `propr doctor`. */
     issue?: string;
 }
@@ -175,14 +181,17 @@ export async function runRemoteBundledProbes(
     }
     if (groups.size === 0) logger.warn({ reason: [...issues].join(' ') }, 'Bundled Agent Tank cannot run here');
 
-    const run: RemoteBundledRun = { results: [], skipped: false, retained: {} };
+    const run: RemoteBundledRun = { results: [], skipped: false, retained: {}, unmeasured: {} };
     for (const group of groups.values()) {
         const outcome = await runGroup(group.backend, group.sources, operator);
         if (outcome.status === 'ok') run.results.push({ stdout: outcome.stdout, aliases: outcome.aliases, measuredAt: Date.now() });
         else {
             if (outcome.status === 'skipped') run.skipped = true;
             if (outcome.issue) issues.add(outcome.issue);
-            for (const source of group.sources) run.retained[source.entry.provider] = source.entry.alias;
+            for (const source of group.sources) {
+                run.retained[source.entry.provider] = source.entry.alias;
+                if (outcome.issue) run.unmeasured[source.entry.provider] = outcome.issue;
+            }
         }
     }
     if (issues.size) run.issue = [...issues].join(' ');

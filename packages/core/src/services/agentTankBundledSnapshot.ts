@@ -47,6 +47,8 @@ export type MeasuredRun = BundledRunResult & {
     measuredAt?: Record<string, number>;
     /** Provider -> alias of every account the run covered, measured or not (default: the measured ones). */
     configured?: Record<string, string>;
+    /** Provider -> why the run could not measure that account (its runtime skipped or failed). */
+    unmeasured?: Record<string, string>;
 };
 
 /** When `provider`'s entry in `snapshot` was measured. */

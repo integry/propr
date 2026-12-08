@@ -15,7 +15,7 @@
 import logger from '../utils/logger.js';
 import { failFastRedisConfig, withFailFastRedis } from '../utils/failFastRedis.js';
 import { entryCapturedAt, type CachedSnapshot } from './agentTankBundledSnapshot.js';
-import { toProprAgent, type AgentStatusResponse } from './agentTankTypes.js';
+import { isUsableAgentTankStatus, toProprAgent, type AgentStatusResponse } from './agentTankTypes.js';
 
 /** How long a measurement stays on display while no new one arrives. */
 export const DEFAULT_LAST_KNOWN_MAX_AGE_MS = 24 * 60 * 60_000;
@@ -54,6 +54,13 @@ export function redisLastKnownStore(env: NodeJS.ProcessEnv = process.env): LastK
 }
 
 let entries: Record<string, LastKnownEntry> = {};
+/**
+ * Provider -> why its latest probe attempt measured nothing usable (its
+ * runtime skipped for capacity or failed, or Agent Tank answered with an
+ * error). Cleared only once that provider is measured again; until then its
+ * row is shown stale even while the capacity cache still holds it.
+ */
+let problems: Record<string, string> = {};
 /** Whether this process has recorded a measurement itself (it then decides which accounts exist). */
 let recordedHere = false;
 let loading: Promise<void> | undefined;
@@ -109,18 +116,51 @@ function persist(): void {
     });
 }
 
+/** What a completed refresh measured, and which accounts it could not. */
+export interface ProbeOutcome {
+    /** Provider -> status of each account this run measured (not entries it retained). */
+    agents: Record<string, AgentStatusResponse>;
+    /** Provider -> why the runtime of an account this run did not measure produced nothing. */
+    unmeasured?: Record<string, string>;
+}
+
+function providerProblem(provider: string, status: AgentStatusResponse): string {
+    const reason = status.error || 'it returned no usage data';
+    return `Agent Tank could not read ${toProprAgent(provider)} usage: ${reason}`;
+}
+
+/** Note accounts a run left unmeasured with a reason; their rows stay stale until they are measured. */
+export function noteUnmeasured(unmeasured: Record<string, string> | undefined): void {
+    Object.assign(problems, unmeasured ?? {});
+}
+
 /**
- * Record a successful run. `configured` (provider -> alias) names every account
+ * Record a completed run. `configured` (provider -> alias) names every account
  * the run covered, measured or not: an account no longer configured, or now
- * configured with different credentials, loses its earlier measurement.
+ * configured with different credentials, loses its earlier measurement. Only a
+ * usable status replaces an account's last measurement: an error answer keeps
+ * the previous one and its time, with the error noted as the account's issue.
+ *
+ * The persisted entries are loaded first, so the first refresh after a restart
+ * merges with them instead of overwriting an account it could not measure.
  */
-export function recordLastKnown(snapshot: CachedSnapshot, configured: Record<string, string>, now: number): void {
+export async function recordLastKnown(
+    snapshot: CachedSnapshot, configured: Record<string, string>, now: number, outcome: ProbeOutcome,
+): Promise<void> {
+    await ensureLoaded();
     const next: Record<string, LastKnownEntry> = {};
     const maxAge = lastKnownMaxAgeMs();
     for (const [provider, entry] of Object.entries(entries)) {
         if (configured[provider] === entry.alias && now - entry.measuredAt <= maxAge) next[provider] = entry;
     }
+    noteUnmeasured(outcome.unmeasured);
+    for (const [provider, status] of Object.entries(outcome.agents)) {
+        if (isUsableAgentTankStatus(status)) delete problems[provider];
+        else problems[provider] = providerProblem(provider, status);
+    }
+    problems = Object.fromEntries(Object.entries(problems).filter(([provider]) => configured[provider] !== undefined));
     for (const [provider, status] of Object.entries(snapshot.agents)) {
+        if (!isUsableAgentTankStatus(status)) continue;
         const alias = snapshot.aliases[provider] ?? configured[provider];
         if (alias === undefined) continue;
         const measuredAt = entryCapturedAt(snapshot, provider);
@@ -131,6 +171,12 @@ export function recordLastKnown(snapshot: CachedSnapshot, configured: Record<str
     entries = next;
     recordedHere = true;
     persist();
+}
+
+/** The outstanding per-account issues, joined; undefined once every account is measured again. */
+export function outstandingProbeIssue(): string | undefined {
+    const issues = [...new Set(Object.values(problems))];
+    return issues.length > 0 ? issues.join(' ') : undefined;
 }
 
 /** Every account's last measurement within the display limit, seeded from the store after a restart. */
@@ -149,6 +195,7 @@ export function setLastKnownStore(next: LastKnownStore | null | undefined): void
 /** Forget what this process holds, as a restart would; the store keeps its copy. */
 export function resetLastKnown(): void {
     entries = {};
+    problems = {};
     recordedHere = false;
     loading = undefined;
 }
@@ -165,24 +212,50 @@ export interface BundledUsageView {
     detail?: string;
 }
 
+/** Drop a reason that another one already contains (a run's issue joins its runtimes' reasons). */
+function joinReasons(reasons: Set<string>): string | undefined {
+    const kept = [...reasons].filter(reason => ![...reasons].some(other => other !== reason && other.includes(reason)));
+    return kept.length > 0 ? kept.join(' ') : undefined;
+}
+
 /**
  * `current` is the normalized answer of the refresh just made (undefined when
  * it measured nothing). An account it leaves out - skipped for capacity, still
  * running, failed, or past the polling cadence - keeps its last successful
  * measurement for up to a day, marked stale, so the display never blanks
- * because one probe could not run. `issue` is the probe's reason.
+ * because one probe could not run. So does an account whose latest probe
+ * failed or answered with an error, even while the capacity cache still holds
+ * an earlier entry for it: only a new measurement makes a row current again.
+ * `issue` is the probe's reason; each such account's own reason comes with it.
  */
 export async function buildBundledUsageView(
     current: Record<string, AgentStatusResponse> | undefined, issue: string | undefined,
 ): Promise<BundledUsageView> {
     const view: BundledUsageView = { agents: {}, measuredAt: {}, stale: [] };
+    const reasons = new Set<string>();
+    let unexplained = false;
+    const problemOf: Record<string, string> = Object.fromEntries(
+        Object.entries(problems).map(([provider, problem]) => [toProprAgent(provider), problem]));
     for (const [provider, entry] of Object.entries(await readLastKnown(Date.now()))) {
         const name = toProprAgent(provider);
-        view.agents[name] = { ...entry.status, name: toProprAgent(entry.status.name || provider) };
         view.measuredAt[name] = new Date(entry.measuredAt).toISOString();
-        if (!current?.[name]) view.stale.push(name);
+        const status = current?.[name];
+        if (status && isUsableAgentTankStatus(status) && !problemOf[name]) {
+            view.agents[name] = status;
+            continue;
+        }
+        view.agents[name] = { ...entry.status, name: toProprAgent(entry.status.name || provider) };
+        view.stale.push(name);
+        if (problemOf[name]) reasons.add(problemOf[name]);
+        else unexplained = true;
     }
-    Object.assign(view.agents, current ?? {});
-    if (issue && (view.stale.length > 0 || Object.keys(view.agents).length === 0)) view.detail = issue;
+    for (const [name, status] of Object.entries(current ?? {})) {
+        if (view.agents[name]) continue;
+        view.agents[name] = status;
+        if (problemOf[name]) reasons.add(problemOf[name]);
+    }
+    if (issue && (unexplained || Object.keys(view.agents).length === 0)) reasons.add(issue);
+    const detail = joinReasons(reasons);
+    if (detail) view.detail = detail;
     return view;
 }

@@ -104,10 +104,14 @@ function agent(overrides: Partial<AgentConfig>): AgentConfig {
         configPath: claudeHome, supportedModels: [], ...overrides } as AgentConfig;
 }
 
+/** Provider -> the status Agent Tank answers instead of its usage (an error answer); reset before each test. */
+const providerAnswers: Record<string, object> = {};
+
 /** What Agent Tank prints for the providers in a config, so the output follows what was copied in. */
 function agentTankOutput(config: { agents: Array<{ provider: string; id: string }> }): string {
     const usage: Record<string, object> = { claude: { session: { percent: 42 } }, codex: { fiveHour: { percentUsed: 3 } } };
-    return 'Agent Tank 0.10.0\n' + JSON.stringify(Object.fromEntries(config.agents.map(entry => [entry.id, { name: entry.id, usage: usage[entry.provider] ?? {} }])));
+    return 'Agent Tank 0.10.0\n' + JSON.stringify(Object.fromEntries(config.agents.map(entry =>
+        [entry.id, { name: entry.id, usage: usage[entry.provider] ?? {}, ...providerAnswers[entry.provider] }])));
 }
 
 // ---- a stubbed Sprite: files written by the agent user, then Agent Tank ----
@@ -213,6 +217,7 @@ function useSprites(stub: ReturnType<typeof spriteStub>): void {
 beforeEach(() => {
     // Never the instance's Redis: a test that wants persistence installs its own store.
     setLastKnownStore(null);
+    for (const provider of Object.keys(providerAnswers)) delete providerAnswers[provider];
     resetClaudeOAuthRefreshState();
     clearBundledAgentTankCache();
     dockerRuns.length = 0;
@@ -879,6 +884,135 @@ test('the usage view never shows an account that is no longer configured', async
     assert.deepEqual(Object.keys(view.agents), ['claude']);
     assert.deepEqual(view.stale, []);
 });
+
+test('a provider error keeps that provider\'s last successful row and time, stale, with the error alongside', async (t) => {
+    let clock = 1_000_000_000_000;
+    t.mock.method(Date, 'now', () => clock);
+    const saved = new Map<string, string>();
+    setLastKnownStore({ load: async () => saved.get('last-known'), save: async value => { saved.set('last-known', value); } });
+    useSprites(spriteStub());
+
+    const fresh = await usageView();
+    const firstAt = new Date(clock).toISOString();
+    assert.deepEqual(fresh.stale, []);
+
+    // Agent Tank answers for Claude, but with an error and no usage; Codex is measured.
+    providerAnswers.claude = { usage: {}, error: 'Timeout waiting for usage data' };
+    clock += 2 * 60_000;
+    const view = await usageView();
+    assert.deepEqual(view.agents.claude, fresh.agents.claude, 'the last successful Claude numbers stay');
+    assert.equal(view.measuredAt.claude, firstAt, 'with the time they were measured');
+    assert.deepEqual(view.agents.codex, fresh.agents.codex);
+    assert.equal(view.measuredAt.codex, new Date(clock).toISOString(), 'Codex is a new measurement');
+    assert.deepEqual(view.stale, ['claude']);
+    assert.match(view.detail ?? '', /claude usage: Timeout waiting for usage data/);
+    assert.match(getBundledAgentTankProbeIssue() ?? '', /Timeout waiting for usage data/);
+    const persisted = JSON.parse(saved.get('last-known')!).entries;
+    assert.deepEqual(persisted.claude.status.usage, { session: { percent: 42 } }, 'the persisted row is not overwritten either');
+    assert.equal(persisted.claude.measuredAt, Date.parse(firstAt));
+
+    // Still within the cache TTL: the error stands until Claude is measured again.
+    assert.deepEqual((await usageView()).stale, ['claude']);
+
+    delete providerAnswers.claude;
+    clock += 61_000;
+    const recovered = await usageView();
+    assert.deepEqual(recovered.stale, []);
+    assert.equal(recovered.measuredAt.claude, new Date(clock).toISOString());
+    assert.equal(recovered.detail, undefined);
+    assert.equal(getBundledAgentTankProbeIssue(), undefined);
+});
+
+/** Claude on Sprites, Codex on Fly Machines whose capacity can run out. */
+function useSpritesAndFlyWithCapacity(stub: ReturnType<typeof spriteStub>, api: MachinesApi) {
+    const fly = flyWithCapacity(api);
+    setBundledTransportDependencies({
+        dockerAvailable: () => false,
+        runtimeOf: async agentConfig => agentConfig.type === 'codex' ? 'fly-machines' : 'sprites',
+        remoteBackend: runtime => runtime === 'fly-machines' ? fly.backend(runtime) : { runtime, start: request => startSpriteLogin(stub.pool, request) },
+    });
+    return fly.state;
+}
+
+test('a row a partial refresh left unmeasured is stale with its runtime\'s issue until that runtime measures it again', async (t) => {
+    let clock = 1_000_000_000_000;
+    t.mock.method(Date, 'now', () => clock);
+    const stub = spriteStub();
+    const { api } = machinesStub();
+    const state = useSpritesAndFlyWithCapacity(stub, api);
+
+    const fresh = await usageView();
+    const codexAt = fresh.measuredAt.codex;
+    state.full = true;
+
+    // Claude is measured again; Codex is still within the polling cadence, so the capacity cache holds it.
+    clock += 61_000;
+    assert.ok((await refreshBundledStatuses({ force: true }))?.codex, 'capacity reads still get the kept entry');
+    const partial = await usageView();
+    assert.deepEqual(partial.stale, ['codex'], 'a retained row is not presented as current');
+    assert.equal(partial.measuredAt.codex, codexAt);
+    assert.equal(partial.measuredAt.claude, new Date(clock).toISOString());
+    assert.match(partial.detail ?? '', /waits for free fly-machines capacity/, 'the Fly issue survives the Claude success');
+    assert.match(getBundledAgentTankProbeIssue() ?? '', /waits for free fly-machines capacity/);
+
+    // Past the polling cadence the row is still stale, and still says why.
+    clock += 20 * 60_000;
+    const later = await usageView();
+    assert.deepEqual(later.stale, ['codex']);
+    assert.match(later.detail ?? '', /waits for free fly-machines capacity/);
+
+    // A failed Fly probe replaces the reason; the row stays stale.
+    state.full = false;
+    const create = api.create.bind(api);
+    api.create = async () => { throw new Error('Fly API unavailable'); };
+    clock += 61_000;
+    const failed = await usageView();
+    assert.deepEqual(failed.stale, ['codex']);
+    assert.match(failed.detail ?? '', /usage probe on fly-machines failed/);
+
+    // Codex is measured again: current, and the issue is gone.
+    api.create = create;
+    clock += 61_000;
+    const recovered = await usageView();
+    assert.deepEqual(recovered.stale, []);
+    assert.equal(recovered.detail, undefined);
+    assert.equal(getBundledAgentTankProbeIssue(), undefined);
+});
+
+for (const outcome of ['skipped for capacity', 'failed'] as const) {
+    test(`after a restart a refresh that measures one runtime keeps the persisted row of another that ${outcome}`, async (t) => {
+        let clock = 1_000_000_000_000;
+        t.mock.method(Date, 'now', () => clock);
+        const saved = new Map<string, string>();
+        setLastKnownStore({ load: async () => saved.get('last-known'), save: async value => { saved.set('last-known', value); } });
+        const stub = spriteStub();
+        const { api } = machinesStub();
+        const state = useSpritesAndFlyWithCapacity(stub, api);
+        const before = await usageView();
+        assert.deepEqual(Object.keys(before.agents).sort(), ['claude', 'codex']);
+
+        // A control-plane restart; the first refresh measures Claude, while the Fly probe cannot run.
+        clearBundledAgentTankCache();
+        if (outcome === 'failed') api.create = async () => { throw new Error('Fly API unavailable'); };
+        else state.full = true;
+        clock += 5 * 60_000;
+        const after = await usageView();
+        assert.deepEqual(after.agents.codex, before.agents.codex, 'the persisted Codex row comes back');
+        assert.equal(after.measuredAt.codex, before.measuredAt.codex);
+        assert.equal(after.measuredAt.claude, new Date(clock).toISOString());
+        assert.deepEqual(after.stale, ['codex']);
+        assert.match(after.detail ?? '', outcome === 'failed' ? /usage probe on fly-machines failed/ : /waits for free fly-machines capacity/);
+        assert.deepEqual(Object.keys(JSON.parse(saved.get('last-known')!).entries).sort(), ['claude', 'codex'],
+            'the saved snapshot still has Codex');
+
+        // Restarted again with Codex no longer configured: the persisted row is filtered out.
+        clearBundledAgentTankCache();
+        configuredAgents = [configuredAgents[0]];
+        clock += 61_000;
+        assert.deepEqual(Object.keys((await usageView()).agents), ['claude']);
+        assert.deepEqual(Object.keys(JSON.parse(saved.get('last-known')!).entries), ['claude']);
+    });
+}
 
 test('no remote probe starts while the instance drains for an idle stop', async () => {
     const stub = spriteStub();

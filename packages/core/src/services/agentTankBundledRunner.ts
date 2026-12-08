@@ -26,7 +26,7 @@ import {
     type ClaudeOAuthRefreshStatus,
 } from './agentTankClaudeOAuthRefresh.js';
 import { parseAgentTankStatusMap, toAgentTankAgent, type AgentStatusResponse } from './agentTankTypes.js';
-import { buildBundledUsageView, recordLastKnown, resetLastKnown, type BundledUsageView } from './agentTankBundledLastKnown.js';
+import { buildBundledUsageView, noteUnmeasured, outstandingProbeIssue, recordLastKnown, resetLastKnown, type BundledUsageView } from './agentTankBundledLastKnown.js';
 
 export type { BundledUsageView };
 import {
@@ -519,9 +519,10 @@ async function runBundledAgentTank(options: { operator?: boolean } = {}): Promis
         return {
             ...measured,
             retained: retainCachedEntries(cached, run.retained, remoteSnapshotMaxAgeMs(), Date.now()),
-            configured: { ...run.retained, ...measured.aliases },
+            configured: { ...run.retained, ...measured.aliases }, unmeasured: run.unmeasured,
         };
     }
+    noteUnmeasured(run.unmeasured); // Nothing measured: those accounts show stale with their reason.
     return run.skipped ? SKIPPED : undefined;
 }
 
@@ -613,15 +614,15 @@ export async function refreshBundledStatuses(
         // Decided before the run starts, so the first caller already gets the bounded wait.
         inFlightRemote = !bundledDockerAvailable();
         inFlight = runBundledAgentTank({ operator: options.operator })
-            .then(result => {
+            .then(async result => {
                 // Only replace the cache on success: a transient container failure
                 // should not blank out a perfectly good recent snapshot, and a
                 // runtime left unmeasured in this run keeps its own entry.
                 if (result && result !== SKIPPED) {
                     const now = Date.now();
                     cached = toCachedSnapshot(result, now);
-                    recordLastKnown(cached, result.configured ?? cached.aliases, now);
-                    lastProbeIssue = undefined;
+                    await recordLastKnown(cached, result.configured ?? cached.aliases, now, result);
+                    lastProbeIssue = outstandingProbeIssue(); // kept until the affected accounts recover
                     return { agents: cached.agents, aliases: cached.aliases };
                 }
                 return result;
