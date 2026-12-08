@@ -83,6 +83,12 @@ export const AgentRunAdmissionRuntime = component('AgentRunAdmissionRuntime', z.
     transport: z.enum(['private-network', 'reachable-url', 'ssh-reverse-forward', 'unavailable']).describe('How runs granted ProPR MCP reach it on this runtime.'),
     reason: z.string(),
   }),
+  visualPreviews: z.object({
+    images: z.enum(['available', 'unavailable', 'unknown']).describe('Screenshots: headless Chromium\'s system libraries are present.'),
+    video: z.enum(['available', 'unavailable', 'unknown']).describe('Recordings: Chromium can start and ffmpeg can encode H.264 MP4.'),
+    source: z.enum(['agent-image', 'sprite-setup']).describe('agent-image: judged from the configured agent image; sprite-setup: reported by the latest Sprite setup.'),
+    reason: z.string(),
+  }).describe('Whether runs on this runtime can capture visual previews.'),
 }), 'What the default agent runtime can enforce. Admission refuses a run whose spec needs a capability its runtime lacks.');
 
 export const AgentRunAdmissionReport = component('AgentRunAdmissionReport', z.object({

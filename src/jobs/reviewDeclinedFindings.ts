@@ -22,9 +22,10 @@
  */
 
 import type { Logger } from 'pino';
-import { isDeclineReason, topLevelMarkerLineIndexes, type DeclineReason } from '@propr/shared';
+import { isRecordedDeclineReason, topLevelMarkerLineIndexes, type RecordedDeclineReason } from '@propr/shared';
 import { footerMarkerLines } from './reviewFollowupRequests.js';
 import { parseStructuredReview } from './reviewOutputParser.js';
+import { OUT_OF_SCOPE_DECLINE_LABEL } from './reviewScopeExclusionsSection.js';
 
 export interface DeclineSourceComment {
     id: number;
@@ -39,7 +40,7 @@ export interface ReviewDeclinedFinding {
     /** The fix summary comment that declined the finding. */
     summaryCommentId: number;
     declinedAt: string;
-    reason: DeclineReason;
+    reason: RecordedDeclineReason;
     explanation: string;
     /** From the original review; absent when that comment is unavailable or no longer names the finding. */
     title?: string;
@@ -58,7 +59,7 @@ const MISSING_EXPLANATION_PLACEHOLDER = 'No explanation was given.';
 const SECTION_HEADING = /^##[ \t]+Declined Findings[ \t]*$/i;
 const SECTION_ITEM = /^- \*\*(F[1-9]\d*)\*\* \(`([a-z_]+)`\):[ \t]*(.*)$/;
 
-interface DeclineMarker { findingId: string; reviewCommentId: number; reason: DeclineReason }
+interface DeclineMarker { findingId: string; reviewCommentId: number; reason: RecordedDeclineReason }
 
 /** The decline markers of a comment's trailing completion footer; markers anywhere else are ignored. */
 function footerMarkers(body: string): DeclineMarker[] {
@@ -66,7 +67,7 @@ function footerMarkers(body: string): DeclineMarker[] {
     for (const line of footerMarkerLines(body)) {
         const match = DECLINE_MARKER_LINE.exec(line);
         const reviewCommentId = match ? Number(match[2]) : NaN;
-        if (!match || !isDeclineReason(match[3]) || !Number.isSafeInteger(reviewCommentId)) continue;
+        if (!match || !isRecordedDeclineReason(match[3]) || !Number.isSafeInteger(reviewCommentId)) continue;
         found.push({ findingId: match[1], reviewCommentId, reason: match[3] });
     }
     return found;
@@ -179,9 +180,12 @@ function formatDecline(decline: ReviewDeclinedFinding): string {
     const source = decline.title
         ? `review comment ${decline.reviewCommentId}`
         : `review comment ${decline.reviewCommentId}, which is no longer available`;
-    const lines = [`- ${heading} — declined as \`${decline.reason}\` (${source}; fix summary comment ${decline.summaryCommentId})`];
+    const outOfScope = decline.reason === 'out_of_scope';
+    const lines = [outOfScope
+        ? `- ${heading} — ${OUT_OF_SCOPE_DECLINE_LABEL} by a finding validation (${source}; validation comment ${decline.summaryCommentId})`
+        : `- ${heading} — declined as \`${decline.reason}\` (${source}; fix summary comment ${decline.summaryCommentId})`];
     if (decline.requiredBehavior) lines.push(`  - Required behavior: ${bound(decline.requiredBehavior, MAX_REQUIRED_BEHAVIOR_CHARS)}`);
-    lines.push(`  - Fix agent's explanation: ${bound(decline.explanation, MAX_EXPLANATION_CHARS)}`);
+    lines.push(`  - ${outOfScope ? 'Exclusion it falls under, per the validation' : 'Fix agent\'s explanation'}: ${bound(decline.explanation, MAX_EXPLANATION_CHARS)}`);
     return lines.join('\n');
 }
 

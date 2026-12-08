@@ -7,15 +7,16 @@ import { resolveEpicTitleGenerationModel } from './epicTitleModel.js';
 import { getEventPublisher } from '../utils/eventPublisher.js';
 import { loadSummarizationSettings } from '../config/configManager.js';
 import { resolveConfiguredModel } from '../config/configuredModel.js';
-import {
-  processTaskAndCreateIssue,
-  type PlanTask,
-  type CreatedIssue
-} from './githubIssueService.js';
+import { type PlanTask, type CreatedIssue } from './githubIssueService.js';
+import { publishPlanTask, type PublishFailure } from './taskExecutionPublishTask.js';
 import type { TaskDraftConfig } from './planning/planningTypes.js';
 import { normalizePlanItems } from '@propr/shared';
 import { recordPlanIssueDependencies } from '../config/planIssueDependencies.js';
 import { syncPlanDependencyLinks, type PlanDependencyLinksResult } from './planDependencyLinks.js';
+import { syncEpicTrackingIssue } from './taskPlanning/epicTrackingIssue.js';
+import { DEPENDENCY_LINKS_READBACK_KEY } from './taskPlanning/planDependencyReadback.js';
+import { lockPlanRow } from './taskPlanning/planStartAdmission.js';
+import { withCurrentDeferredConfig } from './taskPlanning/planDeferredGenerationSetting.js';
 
 // Re-export Epic PR functions from separate module
 export {
@@ -61,6 +62,8 @@ type TaskExecutionContextConfig = Partial<TaskDraftConfig> & {
   executedAt?: string;
   /** GitHub "blocked by" links of the last publication; absent for a plan without dependencies. */
   dependencyLinks?: PlanDependencyLinksResult;
+  /** A successful read-back of a plan published without dependencies (see planDependencyReadback); a publication drops it. */
+  dependencyLinksReadback?: unknown;
 };
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -191,6 +194,23 @@ async function validateAndPrepareDraft(
   };
 }
 
+/** Creates the GitHub issue of each plan item in order. */
+async function publishPlanTasks(context: Omit<Parameters<typeof publishPlanTask>[0], 'task' | 'taskIndex'> & { planJson: PlanTask[] }): Promise<void> {
+  const { planJson } = context;
+  for (let i = 0; i < planJson.length; i++) {
+    const issue = await publishPlanTask({ ...context, task: planJson[i], taskIndex: i });
+    if (issue) {
+      // Update the task with issue information
+      planJson[i].issue_number = issue.number;
+      planJson[i].issue_url = issue.url;
+    }
+
+    if (i < planJson.length - 1) {
+      await sleep(1000);
+    }
+  }
+}
+
 export async function executeDraft(draftId: string, userId: string, correlationId?: string): Promise<ExecutionResult> {
   const correlatedLogger = correlationId ? logger.withCorrelation(correlationId) : logger;
   const eventPublisher = getEventPublisher();
@@ -249,87 +269,18 @@ export async function executeDraft(draftId: string, userId: string, correlationI
 
   const octokit = await getAuthenticatedOctokit();
   const results: CreatedIssue[] = [];
-  const failures: Array<{ taskIndex: number; title: string; error: string }> = [];
+  const failures: PublishFailure[] = [];
 
   correlatedLogger.info({ draftId, taskCount: planJson.length }, 'Creating GitHub issues');
 
-  for (let i = 0; i < planJson.length; i++) {
-    const task = planJson[i];
-
-    const result = await processTaskAndCreateIssue({
-      octokit,
-      owner,
-      repoName,
-      task,
-      taskIndex: i,
-      draftId,
-      repository: draft.repository,
-      runUltrafix: contextConfig.runUltrafix === true ? true : undefined,
-      ultrafixGoal: contextConfig.runUltrafix === true ? contextConfig.ultrafixGoal ?? null : undefined,
-      ultrafixMaxCycles: contextConfig.runUltrafix === true ? contextConfig.ultrafixMaxCycles ?? null : undefined,
-      correlatedLogger,
-      correlationId
-    });
-
-    if (result.success && result.issue) {
-      results.push(result.issue);
-      // Update the task with issue information
-      planJson[i].issue_number = result.issue.number;
-      planJson[i].issue_url = result.issue.url;
-
-      // Emit progress event after each successful issue creation
-      await eventPublisher.publishDraftUpdate({
-        draftId,
-        step: 'execution',
-        status: 'in_progress',
-        data: {
-          createdCount: results.length,
-          totalCount,
-          failedCount: failures.length,
-          lastCreatedIssue: {
-            number: result.issue.number,
-            url: result.issue.url,
-            title: result.issue.title
-          }
-        }
-      });
-    } else {
-      failures.push({
-        taskIndex: i,
-        title: task.title,
-        error: result.error || 'Unknown error'
-      });
-      correlatedLogger.warn({
-        draftId,
-        taskIndex: i + 1,
-        taskTitle: task.title,
-        error: result.error
-      }, 'Task failed, continuing with remaining tasks');
-
-      // Emit progress event on failure as well
-      await eventPublisher.publishDraftUpdate({
-        draftId,
-        step: 'execution',
-        status: 'in_progress',
-        data: {
-          createdCount: results.length,
-          totalCount,
-          failedCount: failures.length,
-          lastFailedTask: {
-            index: i,
-            title: task.title,
-            error: result.error || 'Unknown error'
-          }
-        }
-      });
-    }
-
-    if (i < planJson.length - 1) {
-      await sleep(1000);
-    }
-  }
+  await publishPlanTasks({
+    octokit, owner, repoName, draftId, repository: draft.repository, contextConfig, planJson, totalCount,
+    results, failures, eventPublisher, correlatedLogger, correlationId,
+  });
 
   const updatedConfig = buildExecutionContextConfig(contextConfig, results, failures);
+  // A new publication writes its own links: an earlier read-back no longer vouches for the stored dependencies.
+  delete updatedConfig[DEPENDENCY_LINKS_READBACK_KEY];
 
   // Prerequisites resolve to issue numbers only once every issue exists.
   await recordPlanIssueDependencies(draftId, planJson);
@@ -352,14 +303,22 @@ export async function executeDraft(draftId: string, userId: string, correlationI
     correlatedLogger.warn({ draftId, err: (linkError as Error).message }, 'Failed to sync GitHub dependency links');
   }
 
-  await db!('task_drafts')
-    .where({ draft_id: draftId })
-    .update({
-      status: 'executed',
-      plan_json: JSON.stringify(planJson),
-      context_config: JSON.stringify(updatedConfig),
-      updated_at: db!.fn.now()
-    });
+  // The context was read when the publication began: a deferred-generation setting saved meanwhile
+  // (turning the automation off) and the chain's marker are kept as they are now, not restored from it.
+  await db!.transaction(async trx => {
+    const current = await lockPlanRow<{ context_config?: unknown }>(trx, draftId, ['context_config']);
+    await trx('task_drafts')
+      .where({ draft_id: draftId })
+      .update({
+        status: 'executed',
+        plan_json: JSON.stringify(planJson),
+        context_config: JSON.stringify(withCurrentDeferredConfig(updatedConfig as Record<string, unknown>, current?.context_config)),
+        updated_at: trx.fn.now()
+      });
+  });
+
+  // Issues published after an epic plan started join its tracking issue (no-op without one).
+  if (results.length > 0) await syncEpicTrackingIssue(draftId, { log: correlatedLogger });
 
   // Emit completion event
   await eventPublisher.publishDraftUpdate({

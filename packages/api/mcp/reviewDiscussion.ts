@@ -89,7 +89,7 @@ export async function readNewestComments(
 }
 
 /** The worker's `/fix` only gathers reviews this recent; older ones offer nothing to select. */
-const FIX_REVIEW_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
+export const FIX_REVIEW_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
 
 export async function projectDiscussionComment(deps: ToolDeps, comment: ReviewComment, target: { repository: string; pullRequest: number; head: string; bodyOffset: number }): Promise<Record<string, unknown>> {
   const body = comment.body || '';

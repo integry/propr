@@ -14,6 +14,7 @@ import type { CleanupVerdict } from '../services/withdrawalCleanup.js';
 import { hasStaleTriggerLabels, readTriggerApplicationEvidence, staleTriggerMarkers, type TriggerEvidence } from './triggerApplicationEvidence.js';
 import { skipAgentIntake, type AgentIntakeBlocker } from '../intake/agentIntakeReadiness.js';
 import type { DeliveryDisposition } from '../intake/routingWebSocketProtocol.js';
+import { isEpicTrackingIssue } from '../services/taskPlanning/epicTrackingIssue.js';
 import { claimPendingIssueCommand, issueCommandJobFields, carryClaimedIssueCommand, type ClaimedIssueCommand } from '../plugins/issueCommandIntent.js';
 
 export type { DetectedIssue };
@@ -219,6 +220,13 @@ export async function processDetectedIssue(
 
     if (!authorizeTrigger(issue, repoFullName, correlatedLogger)) {
         return { status: 'ignored', reason: 'user_not_allowed' };
+    }
+
+    // An epic's tracking issue is never work, even when someone labels it. An undecidable lookup
+    // throws before the dedupe window, so the delivery is redelivered / repolled, not discarded.
+    if (await isEpicTrackingIssue(repoFullName, issue.number, { log: correlatedLogger })) {
+        correlatedLogger.info({ issueNumber: issue.number, repository: repoFullName }, 'Issue is an epic tracking issue, skipping');
+        return { status: 'ignored', reason: 'epic_tracking_issue' };
     }
 
     const blocker = await readBlocker?.();

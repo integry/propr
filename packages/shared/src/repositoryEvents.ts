@@ -35,8 +35,16 @@ export type EpicQueueEventType = (typeof EPIC_QUEUE_EVENT_TYPES)[number];
 export const PLAN_ISSUE_EVENT_TYPES = ['status_changed'] as const;
 export type PlanIssueEventType = (typeof PLAN_ISSUE_EVENT_TYPES)[number];
 
-/** Plan-level events; the entity is the plan (draft) id. */
-export const PLAN_EVENT_TYPES = ['preflight_acknowledged', 'paused'] as const;
+/**
+ * Plan-level events; the entity is the plan (draft) id.
+ * `landed`: the plan's work reached its base branch (its epic pull request merged, or, without an
+ * epic, its last issue merged). Written once per plan.
+ * `waiting`: a start was requested while a prerequisite plan has not landed; it was stored, not dispatched.
+ * `start_refused`: the automatic start of a waiting plan was refused (preflight, spend ceiling, …).
+ * `generation_started`, `generated`, `generation_failed`: the deferred generation of a plan whose
+ * `onPrerequisitesLanded` setting asks for it, run when its last prerequisite landed.
+ */
+export const PLAN_EVENT_TYPES = ['preflight_acknowledged', 'paused', 'landed', 'waiting', 'start_refused', 'generation_started', 'generated', 'generation_failed'] as const;
 export type PlanEventType = (typeof PLAN_EVENT_TYPES)[number];
 
 export const TASK_EVENT_TYPES = ['queued', 'started', 'completed', 'failed', 'cancelled'] as const;
@@ -109,6 +117,61 @@ export interface UltrafixEndedEventPayload {
   /** The loop's own short completion reason, capped in length. */
   reason: string | null;
   workEpoch: number;
+}
+
+/** Payload of `plan` / `landed`. */
+export interface PlanLandedEventPayload {
+  /** The branch the work landed in; null means the repository default branch. */
+  baseBranch: string | null;
+  /** The epic pull request that landed the plan; null for a plan without an epic. */
+  epicPrNumber: number | null;
+  /** The epic pull request's merge commit, when known. */
+  mergeSha: string | null;
+}
+
+/** Payload of `plan` / `waiting`. */
+export interface PlanWaitingEventPayload {
+  /** Ids of the prerequisite plans in this plan's repository that had not landed when the start was stored. */
+  waitingFor: string[];
+  /** How many unlanded prerequisite plans are in other repositories; counted only, their ids are not exposed. */
+  waitingForElsewhere: number;
+  /** Where the start was requested: `mcp` (implement_plan) or `rest` (execution-queue start). */
+  source: string;
+  /** Whether this start replaced one already stored. */
+  replaced: boolean;
+}
+
+/** Payload of `plan` / `start_refused`. */
+export interface PlanStartRefusedEventPayload {
+  /** The refusal's error code (for example `PREFLIGHT_FAILED`), or `START_FAILED` when it has none. */
+  code: string;
+  /** Why the start was refused. */
+  reason: string;
+  source: string;
+}
+
+/** Payload of `plan` / `generation_started`. */
+export interface PlanGenerationStartedEventPayload {
+  /** The generation run id (also the plan's `generation_trace.runId`). */
+  runId: string;
+  /** The plan's `onPrerequisitesLanded` setting: `generate` or `generate_and_start`. */
+  onPrerequisitesLanded: string;
+}
+
+/** Payload of `plan` / `generated`. */
+export interface PlanGeneratedEventPayload {
+  runId: string;
+  onPrerequisitesLanded: string;
+  /** How many plan items the generation produced. */
+  itemCount: number;
+}
+
+/** Payload of `plan` / `generation_failed`. */
+export interface PlanGenerationFailedEventPayload {
+  runId: string;
+  onPrerequisitesLanded: string;
+  /** Why the generation failed (the same safe summary the plan's generation trace shows). */
+  reason: string;
 }
 
 /** Payload of `epic_queue` / `advanced`. */

@@ -102,6 +102,27 @@ When a linked issue has an **Acceptance criteria** list, the review prompt lists
 
 The reviewer verifies every listed criterion against the diff, and each unmet criterion is a merge blocker with category `requirement` whose title names its id, prefix included.
 
+#### Out of scope sections and plan constraints
+
+An issue can state what it leaves out. When a linked issue's body has a section headed **Out of scope** or **Non-goals** (any heading level, case-insensitive; a trailing colon, emphasis or a hyphen instead of a space does not matter), the review prompt repeats that section's text in a **Binding scope exclusions** section, right after the original objective and before the authorized follow-up requests. The full issue text stays in the objective as before. For example:
+
+```markdown
+## Out of scope
+
+- Races between concurrent processes and crashes at one exact point. Do not add locks, leases or recovery paths for them.
+```
+
+When the linked issue belongs to a [plan](./planning.md#scope-exclusions-and-plan-constraints), the sections of the plan brief headed **Constraints**, **Out of scope** or **Non-goals** are added too, as plan-wide exclusions; the rest of the brief is not. An [epic pull request](#epic-pull-requests) gets the plan brief's sections and the exclusions of every plan issue in the epic, read from each issue's current body on GitHub (the plan item's text is used only when that read fails). ProPR reads the sections by heading from the issue body and the plan brief each time it builds a prompt; nothing is stored and no model summarises them. A section is cut after 4,000 characters.
+
+Fixed rules for the reviewer go with the section, and a `pr_review_prompt` override does not replace them:
+
+- A finding that falls under an exclusion is not a merge blocker. The reviewer reports it as an `S#` suggestion that names the exclusion it falls under, and it does not lower the score.
+- An exclusion never covers a failure of an acceptance criterion, a security or authorization defect, data loss or corruption on the normal, single-process path, or a regression in behaviour that existed before the pull request. Such findings stay blockers.
+- Everything the exclusions do not cover is judged as before: the objective is a scope anchor, not an exhaustive list of correctness invariants.
+- A [`/scope`](#scope) decision or authorized follow-up request is newer than the issue and the plan, and overrides a conflicting exclusion. The prompt lists it after the exclusions.
+
+This applies to every review of the pull request: `/review`, each [`/ultrafix`](#ultrafix) review cycle, and epic reviews. The same text reaches `/fix`, follow-up and Ultrafix fix runs as **Scope exclusions and plan constraints** to respect, so a fix does not build what the issue or plan excludes, and [`/validate`](#validate) may demote a finding as `out_of_scope`. A pull request whose linked issues and plan have no such section gets exactly the prompt it got before.
+
 **Settings → AI models & reasoning → Review prompt** (`pr_review_prompt`) replaces the built-in review guidance. The field is prefilled with the built-in default; clear it to restore that default. Whatever the guidance says, the required output sections (Overall Evaluation, Findings, Score) are always appended.
 
 #### Epic pull requests
@@ -429,14 +450,38 @@ message: `PROPR_VALIDATED: <id> | <verdict> | <what was run and what happened>`.
 | `confirmed` | The failure was demonstrated | The finding stays open. A later `/fix` that selects it receives the reproduction in its prompt. |
 | `not_reproduced` | A genuine attempt did not show the failure | The finding is declined with reason `not_reproduced` and the evidence as its explanation (see [Declining a finding](#declining-a-finding)): a bare `/fix` leaves it out, and the next review sees it in its declined findings. |
 | `not_testable` | The finding is about requirements, scope or code structure | The finding stays open, unchanged. |
+| `out_of_scope` | The finding falls under a scope exclusion and none of the exceptions applies | The finding is declined with reason `out_of_scope`, the evidence naming the exclusion: a bare `/fix` leaves it out, and the next review is told it was demoted and may raise it again only as a suggestion. |
+
+The run receives the same scope exclusions as the review (each linked issue's
+**Out of scope** / **Non-goals** sections and the plan brief's constraints, see
+[Out of scope sections and plan constraints](#out-of-scope-sections-and-plan-constraints))
+and the `/scope` decisions recorded on the pull request, which are newer and
+override a conflicting exclusion. When the issue or plan has exclusions, the
+run also receives every authorized follow-up request completed on the pull
+request, newest first, since each is newer than the issue and the plan: work a
+follow-up puts back in scope is never `out_of_scope`, with or without a
+`/scope` decision. Without such exclusions, the decisions come with every
+authorized follow-up request completed after the oldest of them, since a newer
+request supersedes a conflicting older decision. A finding can be both reproducible and out of
+scope: `out_of_scope` wins. The exceptions are the same as in reviews: an
+acceptance-criterion failure, a security or authorization defect, data loss or
+corruption on the normal, single-process path, or a regression is never
+`out_of_scope`. When the pull request has no exclusion and no `/scope`
+decision, an `out_of_scope` line is ignored and the finding stays open.
 
 ProPR posts a **Finding validation** comment listing each finding with its
 verdict and evidence. A `not_reproduced` finding also appears under
 **Declined Findings** with its hidden decline marker, so every rule for declined
 findings applies: a reviewer may raise it again only with new evidence (a
-concrete reproduction), and `/fix F3` selects it again explicitly. A finding
+concrete reproduction), and `/fix F3` selects it again explicitly. An
+`out_of_scope` finding is shown the same way; the next review's declined
+findings section marks it as demoted, and its rules say it may be raised again
+only as an `S#` suggestion that names the exclusion, unless a newer `/scope`
+decision or follow-up request puts the work back in scope. A finding
 without a valid verdict line, or every finding of a run that fails, stays open
 and unchanged.
+
+MCP clients post the same command with the `validate_review_findings` tool, which checks the named finding ids before posting, accepts an optional `expectedHead`, and returns a receipt whose `get_operation` reports each finding's verdict and evidence once the run ends.
 
 ### `/scope`
 
@@ -457,6 +502,7 @@ The decision is the text after `/scope` on the command line plus any lines below
 `/scope` starts no agent run and queues nothing. ProPR replies with a short acknowledgement that quotes the decision. The reply binds the decision to the comment as it reads at that moment, the same binding a completed follow-up request gets (see [`/review`](#review)). From then on:
 
 - Every review, manual or an [`/ultrafix`](#ultrafix) cycle, lists the decision under the authorized follow-up requests, marked as a scope decision, with the same precedence rules: newest first, and a decision that explicitly changes an original requirement supersedes it.
+- A decision overrides a conflicting **Out of scope** or **Non-goals** section of the issue, or a constraint of its plan (see [Out of scope sections and plan constraints](#out-of-scope-sections-and-plan-constraints)): it is newer, and reviews list it after the exclusions.
 - Every follow-up or `/fix` run receives the decision in its prompt as a constraint to respect, not as work to do. A newer conflicting request supersedes it there just as in reviews, whether that request is a later `/scope`, a later follow-up ProPR completed, or the run's own request, so the run also receives the completed follow-ups posted after the decision. They are context only: a `/fix` run still implements only the records it selected.
 
 Editing a `/scope` comment after ProPR acknowledged it unbinds the decision: reviews stop seeing it, and ProPR replies once to say so. The edited comment is not recorded again; post a new `/scope` comment to record the changed decision. A `/scope` comment that was never recorded, such as one refused for having no text, is recorded when you edit it to add the decision.
@@ -464,6 +510,8 @@ Editing a `/scope` comment after ProPR acknowledged it unbinds the decision: rev
 `/scope` follows the same author rules as `/fix` (see [Who Can Trigger Commands](#who-can-trigger-commands)), and does not need a processing label. A `/scope` with no text is refused with a reply that explains the usage, and a refused author gets the same treatment as for any other command (for example the assignment gate's notice). A refused `/scope` records nothing.
 
 The acknowledgement is posted from the webhook intake. A `/scope` comment read only by comment polling is skipped rather than run as a follow-up, so it is not recorded until a webhook delivery reaches ProPR.
+
+MCP clients record a decision with the `record_scope_decision` tool, which posts the same `/scope` command and returns a receipt that completes when ProPR's acknowledgement is posted (or fails with the refusal reason). `get_pull_request_discussion` marks `/scope` comments whose decision is in force with `scopeDecision: true`.
 
 ## Model Routing
 
@@ -585,7 +633,7 @@ A loop can run a [`/validate`](#validate) run between a review and the fix it ca
 | `static` | Every cycle, for the selected findings whose evidence carries no `executed:` provenance label (the reviewer only traced or proposed them). When every selected finding was executed, no validation runs. |
 | `on_stall` | Only once the loop's [stall count](#stall-stop) is 2 or more, for all selected findings. |
 
-- Findings judged `not_reproduced` are declined and are not sent to the fix. Every rule for declined findings applies: the next review sees them, a finding raised again must be implemented (it is never sent to validation again), and repeated disputes end the loop with `findings_disputed`.
+- Findings judged `not_reproduced` or `out_of_scope` are declined and are not sent to the fix. Every rule for declined findings applies: the next review sees them, a finding raised again must be implemented (it is never sent to validation again), and repeated disputes end the loop with `findings_disputed`.
 - If the validation declines every selected finding, the loop skips the fix and goes straight to the next review. Otherwise the fix runs on the remaining findings.
 - A loop that starts on reviews already pending when `/ultrafix` is posted applies the same rule to its first fix: under `static`, the first step is a validation when a pending finding has no `executed:` evidence, and the fix otherwise. A new loop has no stall count, so `on_stall` starts with the fix.
 - If the validation run fails, the loop continues with the fix on all selected findings.

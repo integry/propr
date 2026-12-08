@@ -9,6 +9,7 @@ import { up as parallel } from '../src/db/migrations/20261003030000_add_epic_que
 import { up as recovery } from '../src/db/migrations/20261003040000_add_epic_queue_recovery_intent.js';
 import { up as issueStates } from '../src/db/migrations/20261112130000_add_epic_queue_issue_states.js';
 import { up as graph } from '../src/db/migrations/20261112140000_add_epic_queue_graph.js';
+import { up as externalBlockers } from '../src/db/migrations/20261206030000_add_epic_queue_external_blockers.js';
 import { up as blockedEvents } from '../src/db/migrations/20261113000000_add_epic_queue_blocked_events.js';
 
 /**
@@ -64,7 +65,7 @@ await database.schema.createTable('tasks', table => {
 await database.schema.createTable('task_history', table => {
   table.increments('history_id'); table.string('task_id'); table.string('state');
 });
-for (const migrate of [up, finalization, useEpic, parallel, recovery, issueStates, graph, blockedEvents]) await migrate(database);
+for (const migrate of [up, finalization, useEpic, parallel, recovery, issueStates, graph, externalBlockers, blockedEvents]) await migrate(database);
 // Delivery is covered by epicQueueBlockedNotify.test.ts; here it is recorded and marked delivered.
 setEpicQueueBlockedEventDelivery(async ids => {
   delivered.push(...ids);

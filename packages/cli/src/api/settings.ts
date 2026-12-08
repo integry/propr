@@ -98,6 +98,10 @@ export interface SystemSettings extends Partial<TokenOutlierSettings> {
   followup_requires_assignment: boolean;
   /** Publish each review result as a `ProPR review` check run or commit status (default true). */
   review_status_check_enabled?: boolean;
+  /** Graph epics read the GitHub "blocked by" links of unstarted issues back (default true). */
+  plan_dependency_links_readback?: boolean;
+  /** Starting an epic plan creates a GitHub tracking issue with the plan's issues as sub-issues (default false). */
+  epic_tracking_issue_enabled?: boolean;
 
   /**
    * Global reasoning effort/level for supported GPT and Claude agents.
@@ -297,6 +301,10 @@ export interface UpdateSettingsOptions extends Partial<TokenOutlierSettings> {
   dashboard_summary_enabled?: boolean;
   followup_requires_assignment?: boolean;
   review_status_check_enabled?: boolean;
+  /** Graph epics read the GitHub "blocked by" links of unstarted issues back (default true). */
+  plan_dependency_links_readback?: boolean;
+  /** Starting an epic plan creates a GitHub tracking issue with the plan's issues as sub-issues (default false). */
+  epic_tracking_issue_enabled?: boolean;
 
   /**
    * Global reasoning effort/level for supported GPT and Claude agents.
@@ -439,6 +447,8 @@ export const VALID_SETTING_KEYS: SettingKey[] = [
   "dashboard_summary_enabled",
   "followup_requires_assignment",
   "review_status_check_enabled",
+  "plan_dependency_links_readback",
+  "epic_tracking_issue_enabled",
   "model_reasoning_level",
   "pr_review_model",
   "pr_review_prompt",
@@ -656,6 +666,8 @@ export function parseSettingValue(key: SettingKey, value: string): number | stri
     case "dashboard_summary_enabled":
     case "followup_requires_assignment":
     case "review_status_check_enabled":
+    case "plan_dependency_links_readback":
+    case "epic_tracking_issue_enabled":
     case "auto_resolve_merge_conflicts":
     case "pr_review_context_enabled": {
       const lower = value.toLowerCase();

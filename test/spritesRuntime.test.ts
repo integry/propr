@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -263,7 +263,8 @@ test('Sprite setup accepts an explicit sudo denial and refuses grants or unknown
 });
 
 test('Sprite setup continues and warns when Chromium apt update or install fails', () => {
-    const warning = 'ProPR Sprite setup: Chromium libraries could not be installed; visual previews on this Sprite will be unavailable';
+    // The Warning: prefix makes the worker log it (spritesProvisioning.ts) instead of it only reaching setup stderr.
+    const warning = 'ProPR Sprite setup: Warning: Chromium libraries could not be installed; visual previews on this Sprite will be unavailable';
     for (const failure of ['update', 'install']) {
         const result = spawnSync('bash', ['-c', `
             source scripts/sprites-agent-setup.sh
@@ -297,11 +298,129 @@ test('Sprite setup installs proportional fonts and warns when sans-serif does no
             install_chromium_dependencies
         `], { env: { ...process.env, FONT_MATCH: fontMatch }, encoding: 'utf8' });
         assert.equal(result.status, 0, result.stderr);
-        for (const pkg of ['fontconfig', 'fonts-dejavu-core', 'fonts-liberation', 'fonts-noto-color-emoji']) {
+        for (const pkg of ['fontconfig', 'fonts-dejavu-core', 'fonts-liberation', 'fonts-noto-color-emoji', 'libnss3', 'libgbm1']) {
             assert.ok(result.stderr.split('\n').includes(`installed ${pkg}`), `expected to install ${pkg}`);
         }
+        // ffmpeg is the pinned static build (install_static_ffmpeg), not the distribution's package.
+        assert.ok(!result.stderr.split('\n').includes('installed ffmpeg'), result.stderr);
         assert.equal(result.stderr.includes('Warning: could not verify a proportional sans-serif font'), warns, result.stderr);
     }
+});
+
+test('Sprite setup installs the pinned static ffmpeg only when its SHA-256 matches, and never fails setup', () => {
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), 'sprite-static-ffmpeg-'));
+    try {
+        const version = 'n9.9-1-gabc';
+        const archive = `ffmpeg-${version}-linux64-gpl-9.9`;
+        const tarball = path.join(work, 'fixture.tar.xz');
+        execFileSync('python3', ['-I', '-c', `
+import io, sys, tarfile
+archive, version, out = sys.argv[1:]
+data = ('#!/bin/sh\\necho "ffmpeg version ' + version + '-20261130 Copyright"\\n').encode()
+with tarfile.open(out, 'w:xz') as tar:
+    info = tarfile.TarInfo(archive + '/bin/ffmpeg'); info.size = len(data); info.mode = 0o755
+    tar.addfile(info, io.BytesIO(data))
+`, archive, version, tarball]);
+        const sha256 = execFileSync('sha256sum', [tarball], { encoding: 'utf8' }).split(' ')[0];
+        const run = (checksum: string, machine = 'x86_64') => {
+            const target = path.join(work, `ffmpeg-${checksum.slice(0, 8)}-${machine}`);
+            const result = spawnSync('bash', ['-c', `
+                source scripts/sprites-agent-setup.sh
+                uname() { echo "$MACHINE"; }
+                curl() { echo "curl $*" >&2; while [ "$1" != -o ]; do shift; done; cp "$FIXTURE" "$2"; }
+                install_static_ffmpeg "$VERSION" autobuild-2026-11-30-12-45 "$ARCHIVE" "$SHA" "$TARGET"
+                install_static_ffmpeg "$VERSION" autobuild-2026-11-30-12-45 "$ARCHIVE" "$SHA" "$TARGET"
+                echo 'setup continued'
+            `], { env: { ...process.env, MACHINE: machine, FIXTURE: tarball, VERSION: version, ARCHIVE: archive, SHA: checksum, TARGET: target }, encoding: 'utf8' });
+            assert.equal(result.status, 0, result.stderr);
+            assert.equal(result.stdout.trim(), 'setup continued');
+            return { stderr: result.stderr, installed: fs.existsSync(target) };
+        };
+
+        const ok = run(sha256);
+        assert.ok(ok.installed, ok.stderr);
+        // The second call finds the pinned version installed and downloads nothing.
+        const downloads = ok.stderr.split('\n').filter(line => line.startsWith('curl '));
+        assert.equal(downloads.length, 1, ok.stderr);
+        assert.ok(downloads[0].includes(`https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/${archive}.tar.xz`), downloads[0]);
+
+        const mismatch = run('0'.repeat(64));
+        assert.equal(mismatch.installed, false);
+        assert.match(mismatch.stderr, /Warning: static ffmpeg n9\.9-1-gabc archive checksum mismatch; video previews on this Sprite will be unavailable/);
+
+        const arm = run(sha256, 'aarch64');
+        assert.equal(arm.installed, false);
+        assert.match(arm.stderr, /Warning: the pinned static ffmpeg is x86_64 only; video previews on this aarch64 Sprite will be unavailable/);
+        assert.doesNotMatch(arm.stderr, /^curl /m);
+    } finally {
+        fs.rmSync(work, { recursive: true, force: true });
+    }
+});
+
+test('Sprite setup bounds the static ffmpeg download well inside the setup timeout, then warns and continues', async () => {
+    const setup = fs.readFileSync('scripts/sprites-agent-setup.sh', 'utf8');
+    const value = (name: string) => Number(setup.match(new RegExp(`^${name}=(\\d+)$`, 'm'))?.[1]);
+    const attempt = value('FFMPEG_ATTEMPT_MAX_SECONDS'), window = value('FFMPEG_RETRY_WINDOW_SECONDS');
+    // Worst case (an attempt starting as the retry window closes) leaves most of the worker's 20-minute setup timeout.
+    assert.ok(attempt > 0 && window > 0 && attempt + window <= 6 * 60, `${attempt} + ${window}`);
+    const provisioning = fs.readFileSync('packages/core/src/agents/runtime/sprites/spritesProvisioning.ts', 'utf8');
+    assert.match(provisioning, /'\/sprites-agent-setup\.sh', dir\],\s*\{ signal, timeout: 20 \* 60_000 \}/);
+
+    // A server that accepts the connection and never answers: real curl with shortened limits.
+    const net = await import('node:net');
+    const sockets: import('node:net').Socket[] = [];
+    const server = net.createServer(socket => { sockets.push(socket); });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), 'sprite-ffmpeg-stall-'));
+    try {
+        const { port } = server.address() as import('node:net').AddressInfo;
+        const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/_proxy$/i.test(name)));
+        const started = Date.now();
+        const result = await new Promise<{ status: number | null; stdout: string; stderr: string }>(resolve => {
+            const child = spawn('bash', ['-c', `
+                source scripts/sprites-agent-setup.sh
+                uname() { echo x86_64; }
+                FFMPEG_ATTEMPT_MAX_SECONDS=2 FFMPEG_RETRY_WINDOW_SECONDS=3
+                curl() { echo "curl $*" >&2; command curl "\${@:1:$#-1}" "$STALL_URL"; }
+                install_static_ffmpeg n9.9-1-gabc autobuild-2026-11-30-12-45 ffmpeg-n9.9-1-gabc-linux64-gpl-9.9 "$(printf '0%.0s' {1..64})" "$TARGET"
+                echo 'setup continued'
+            `], { env: { ...env, STALL_URL: `http://127.0.0.1:${port}/ffmpeg.tar.xz`, TARGET: path.join(work, 'ffmpeg') } });
+            let stdout = '', stderr = '';
+            child.stdout.on('data', chunk => { stdout += chunk; });
+            child.stderr.on('data', chunk => { stderr += chunk; });
+            child.on('close', status => resolve({ status, stdout, stderr }));
+        });
+        const elapsed = (Date.now() - started) / 1000;
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(result.stdout.trim(), 'setup continued');
+        assert.match(result.stderr, /Warning: static ffmpeg n9\.9-1-gabc could not be downloaded; video previews on this Sprite will be unavailable/);
+        assert.match(result.stderr, /--max-time 2 .*--retry-max-time 3 /);
+        // Stalled attempts were retried, and all of them ended within window + one attempt (+ slack).
+        assert.ok(sockets.length >= 2, `${sockets.length} connection(s)\n${result.stderr}`);
+        assert.ok(elapsed < 3 + 2 + 4, `${elapsed}s`);
+        assert.equal(fs.existsSync(path.join(work, 'ffmpeg')), false);
+    } finally {
+        for (const socket of sockets) socket.destroy();
+        server.close();
+        fs.rmSync(work, { recursive: true, force: true });
+    }
+});
+
+test('Sprite setup downloads the static ffmpeg Dockerfile.agent pins, from the same URL', async () => {
+    const { readSpritesCliPins } = await import('../packages/core/src/agents/runtime/sprites/spritesProvisioning.ts');
+    const pins = readSpritesCliPins();
+    const dockerfile = fs.readFileSync('Dockerfile.agent', 'utf8');
+    const setup = fs.readFileSync('scripts/sprites-agent-setup.sh', 'utf8');
+    assert.match(pins.FFMPEG_STATIC_SHA256, /^[a-f0-9]{64}$/);
+    assert.match(pins.FFMPEG_STATIC_RELEASE, /^autobuild-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}$/, 'a tagged release, never latest');
+    assert.ok(pins.FFMPEG_STATIC_ARCHIVE.startsWith(`ffmpeg-${pins.FFMPEG_STATIC_VERSION}-linux64-gpl-`), pins.FFMPEG_STATIC_ARCHIVE);
+    const dockerUrl = dockerfile.match(/^ARG FFMPEG_STATIC_URL=(.+)$/m)![1];
+    assert.equal(dockerUrl, 'https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/${FFMPEG_STATIC_RELEASE}/${FFMPEG_STATIC_ARCHIVE}.tar.xz');
+    assert.ok(setup.includes('url="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/$release/$archive.tar.xz"'));
+    assert.match(setup, /\ninstall_static_ffmpeg "\$FFMPEG_STATIC_VERSION" "\$FFMPEG_STATIC_RELEASE" "\$FFMPEG_STATIC_ARCHIVE" "\$FFMPEG_STATIC_SHA256"\nreport_visual_preview_tools\n/);
+    // Debian's ffmpeg package is not installed in either place.
+    assert.doesNotMatch(dockerfile, /^ffmpeg=/m);
+    assert.doesNotMatch(setup, /apt-get install[^;]*\bffmpeg\b/);
 });
 
 test('Sprite setup skips Chromium installation when apt-get is missing', () => {
@@ -311,7 +430,84 @@ test('Sprite setup skips Chromium installation when apt-get is missing', () => {
         install_chromium_dependencies
     `], { encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stderr, /apt-get is unavailable; visual previews on this Sprite will be unavailable/);
+    assert.match(result.stderr, /Warning: apt-get is unavailable; visual previews on this Sprite will be unavailable/);
+});
+
+test('Sprite setup reports Chromium and ffmpeg availability for the capability report', () => {
+    const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'sprite-preview-probe-'));
+    try {
+        const probe = (libraries: string[], ffmpeg: 'encodes' | 'no-h264' | 'missing') => {
+            fs.writeFileSync(path.join(bin, 'ldconfig'), `#!/bin/sh\necho "${libraries.length} libs found in cache"\n`
+                + libraries.map(lib => `printf '\\t%s (libc6,x86-64) => /lib/%s\\n' ${lib} ${lib}`).join('\n') + '\n');
+            fs.chmodSync(path.join(bin, 'ldconfig'), 0o755);
+            fs.rmSync(path.join(bin, 'ffmpeg'), { force: true });
+            if (ffmpeg !== 'missing') {
+                fs.writeFileSync(path.join(bin, 'ffmpeg'), ffmpeg === 'encodes' ? '#!/bin/sh\nfor last; do :; done\nprintf x > "$last"\n' : '#!/bin/sh\nexit 1\n');
+                fs.chmodSync(path.join(bin, 'ffmpeg'), 0o755);
+            }
+            const result = spawnSync('bash', ['-c', 'source scripts/sprites-agent-setup.sh; report_visual_preview_tools'],
+                { env: { ...process.env, PATH: `${bin}:/usr/bin:/bin` }, encoding: 'utf8' });
+            assert.equal(result.status, 0, result.stderr);
+            return result.stderr.trim().split('\n');
+        };
+        const all = execFileSync('bash', ['-c', 'source scripts/sprites-agent-setup.sh; echo $CHROMIUM_PROBE_LIBRARIES'], { encoding: 'utf8' }).trim().split(' ');
+        assert.ok(all.includes('libnss3.so') && all.includes('libgbm.so.1'));
+        assert.deepEqual(probe(all, 'encodes'), ['ProPR Sprite setup: visual preview tools: chromium=available ffmpeg=available']);
+
+        const noGbm = probe(all.filter(lib => lib !== 'libgbm.so.1'), 'missing');
+        assert.deepEqual(noGbm, [
+            'ProPR Sprite setup: Warning: headless Chromium cannot start on this Sprite; missing shared libraries: libgbm.so.1',
+            'ProPR Sprite setup: Warning: ffmpeg is not installed on this Sprite; video previews cannot be encoded as MP4 or GIF',
+            'ProPR Sprite setup: visual preview tools: chromium=unavailable ffmpeg=unavailable',
+        ]);
+        assert.deepEqual(probe(all, 'no-h264'), [
+            'ProPR Sprite setup: Warning: ffmpeg on this Sprite cannot encode H.264 MP4; video previews cannot be encoded',
+            'ProPR Sprite setup: visual preview tools: chromium=available ffmpeg=unavailable',
+        ]);
+
+        // A library outside the old sample (installed as libxcomposite1) is still checked.
+        assert.deepEqual(probe(all.filter(lib => lib !== 'libXcomposite.so.1'), 'encodes'), [
+            'ProPR Sprite setup: Warning: headless Chromium cannot start on this Sprite; missing shared libraries: libXcomposite.so.1',
+            'ProPR Sprite setup: visual preview tools: chromium=unavailable ffmpeg=available',
+        ]);
+    } finally { fs.rmSync(bin, { recursive: true, force: true }); }
+});
+
+test('Sprite setup and propr doctor probe the same complete Chromium library set', async () => {
+    const { CHROMIUM_PROBE_LIBRARIES } = await import('../packages/cli/src/commands/visualPreviewToolsCheck.ts');
+    const sprite = execFileSync('bash', ['-c', 'source scripts/sprites-agent-setup.sh; echo $CHROMIUM_PROBE_LIBRARIES'], { encoding: 'utf8' }).trim().split(/\s+/);
+    assert.deepEqual([...sprite].sort(), [...CHROMIUM_PROBE_LIBRARIES].sort());
+    for (const lib of ['libXcomposite.so.1', 'libXdamage.so.1', 'libXrandr.so.2', 'libXext.so.6', 'libXfixes.so.3', 'libxcb.so.1', 'libatspi.so.0', 'libdbus-1.so.3', 'libexpat.so.1', 'libudev.so.1']) {
+        assert.ok(sprite.includes(lib), `expected the Sprite probe to check ${lib}`);
+    }
+});
+
+test('provisioning records the Sprite setup preview probe where the API capability report reads it', async () => {
+    const { readSpriteVisualPreviewProbe } = await import('../packages/core/src/agents/runtime/visualPreviewTools.ts');
+    const dataDir = fs.mkdtempSync(path.join(markerDir, 'preview-probe-'));
+    const saved = process.env.DATA_DIR;
+    process.env.DATA_DIR = dataDir;
+    const { runtime, client, builder } = fixture();
+    client.setup = sprite => {
+        const exec = sprite.execFile.bind(sprite);
+        sprite.execFile = async (cmd, args, options) => {
+            if (args.some(arg => arg.endsWith('sprites-agent-setup.sh'))) {
+                return { exitCode: 0, stdout: '', stderr: 'ProPR Sprite setup: Warning: ffmpeg is not installed on this Sprite; video previews cannot be encoded as MP4 or GIF\n'
+                    + 'ProPR Sprite setup: visual preview tools: chromium=available ffmpeg=unavailable\n' };
+            }
+            return exec(cmd, args, options);
+        };
+    };
+    try {
+        const run = runtime.start(builder.build());
+        await run.wait();
+        await run.release!();
+        const probe = readSpriteVisualPreviewProbe({ DATA_DIR: dataDir });
+        assert.deepEqual([probe?.chromium, probe?.ffmpeg], ['available', 'unavailable']);
+    } finally {
+        await runtime.close();
+        if (saved === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = saved;
+    }
 });
 
 test('setup failure reports the stderr tail and retains the SDK error', async () => {

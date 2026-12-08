@@ -242,6 +242,8 @@ export interface PlanExecutionQueue {
     waitingOn?: number[];
     /** Prerequisites skipped without releasing their dependents: this issue starts once they are skipped as satisfied. */
     waitingOnSkipped?: number[];
+    /** Graph epics: open issues outside the plan (GitHub "blocked by" links) this issue waits for; `blockedReason` explains it. */
+    waitingOnExternal?: Array<{ repository: string; number: number }>;
     /** A skipped graph issue: whether its dependents may start. */
     skipSatisfiesDependents?: boolean;
   }>;

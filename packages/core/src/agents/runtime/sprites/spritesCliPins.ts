@@ -8,7 +8,9 @@ const pinNames = ['CLAUDE_CLI_VERSION', 'CODEX_CLI_VERSION', 'ANTIGRAVITY_CLI_VE
     // OpenCode, and Mistral Vibe on its uv-managed Python (the image's uv and interpreter pins).
     'OPENCODE_CLI_VERSION', 'PI_CLI_VERSION', 'VIBE_CLI_VERSION', 'VIBE_PYTHON_VERSION', 'UV_VERSION',
     // Agent Tank, for the bundled usage probe that runs on a Sprite when the instance has no Docker daemon.
-    'AGENT_TANK_CLI_VERSION'] as const;
+    'AGENT_TANK_CLI_VERSION',
+    // The static ffmpeg for video previews (Dockerfile.agent's ffmpeg-static stage).
+    'FFMPEG_STATIC_VERSION', 'FFMPEG_STATIC_RELEASE', 'FFMPEG_STATIC_ARCHIVE', 'FFMPEG_STATIC_SHA256'] as const;
 export type SpritesCliPins = Record<typeof pinNames[number], string>;
 
 const pinsByRoot = new Map<string, SpritesCliPins>();

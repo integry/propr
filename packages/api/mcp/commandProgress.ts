@@ -4,6 +4,16 @@ import { isUltrafixCommandTool } from './ultrafix.js';
 
 export const PICKUP_DEADLINE_MS = 10 * 60 * 1000;
 
+/**
+ * Tools that post a pull request comment the normal event intake acts on. Their
+ * receipts are followed through the comment: the task that picked it up or, for
+ * `record_scope_decision`, ProPR's acknowledgement of it.
+ */
+export const COMMAND_RECEIPT_TOOLS: readonly string[] = [
+  'review_pull_request', 'fix_review_findings', 'validate_review_findings', 'run_ultrafix', 'start_ultrafix',
+  'resolve_merge_conflicts', 'record_scope_decision', 'comment_on_pull_request',
+];
+
 export const COMMAND_NOT_PICKED_UP_FAILURE = {
   code: 'COMMAND_NOT_PICKED_UP',
   stage: 'queue',
@@ -126,7 +136,8 @@ export async function detectPickup(db: Knex, input: {
     query.whereRaw(`json_type(${data}, '$.ultrafixMeta.workEpoch') = 'integer'`);
   } else {
     const mode = input.tool === 'review_pull_request' ? 'review'
-      : input.tool === 'fix_review_findings' ? 'fix' : 'default';
+      : input.tool === 'fix_review_findings' ? 'fix'
+      : input.tool === 'validate_review_findings' ? 'validate' : 'default';
     query.whereRaw(`COALESCE(json_extract(${data}, '$.commandMode'), 'default') = ?`, [mode]);
   }
   return query.orderBy('created_at', 'desc').first('task_id', 'pr_number', 'initial_job_data', 'created_at');
@@ -292,7 +303,13 @@ export function summarizeLifecycle(tool: string, lifecycle: Record<string, unkno
   const names: Record<string, string> = {
     review_pull_request: 'Pull request review', fix_review_findings: 'Review fix',
     comment_on_pull_request: 'Pull request comment', resolve_merge_conflicts: 'Merge conflict resolution',
+    validate_review_findings: 'Finding validation', record_scope_decision: 'Scope decision',
   };
+  if (tool === 'record_scope_decision') {
+    if (state === 'completed') return 'Scope decision was recorded: ProPR posted its acknowledgement, so later reviews and fixes respect it.';
+    if (state === 'failed') return 'Scope decision was refused and not recorded.';
+    if (state === 'accepted') return 'Scope decision was posted and is waiting for ProPR to acknowledge it.';
+  }
   const subject = names[tool] ?? 'Operation';
   if (state === 'accepted') return `${subject} was accepted and is waiting to start.`;
   if (state === 'running') return `${subject} was picked up by a worker and is running.`;

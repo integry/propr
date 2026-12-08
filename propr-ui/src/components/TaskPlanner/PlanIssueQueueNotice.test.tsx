@@ -10,6 +10,20 @@ const state = (overrides: Partial<PlanExecutionQueueIssue>): PlanExecutionQueueI
 });
 
 describe('PlanIssueQueueNotice', () => {
+  it('explains a graph issue held by an open issue outside the plan, also on a read-only plan', () => {
+    const reason = 'Waiting on acme/infra#7 outside this plan (a GitHub "blocked by" link); it starts once that issue is closed.';
+    const external = state({ schedule: 'waiting', blockedReason: reason, waitingOnExternal: [{ repository: 'acme/infra', number: 7 }] });
+    const onAction = vi.fn();
+    const { unmount } = render(<PlanIssueQueueNotice onAction={onAction} state={external} />);
+    expect(screen.getByTestId('plan-queue-waiting-external')).toHaveTextContent(reason);
+    fireEvent.click(screen.getByTestId('plan-queue-skip'));
+    expect(onAction).toHaveBeenCalledWith('skip');
+    unmount();
+    render(<PlanIssueQueueNotice state={external} />);
+    expect(screen.getByTestId('plan-queue-waiting-external')).toHaveTextContent('acme/infra#7');
+    expect(screen.queryByTestId('plan-queue-skip')).toBeNull();
+  });
+
   it('shows which blocker holds the issue and why, with retry and skip', () => {
     const onAction = vi.fn();
     render(<PlanIssueQueueNotice onAction={onAction} state={state({ state: 'blocked', schedule: 'blocked', blockedKind: 'closed_unmerged',

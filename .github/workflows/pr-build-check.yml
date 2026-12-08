@@ -556,12 +556,14 @@ jobs:
               scripts/ci-runner-evidence.sh \
               scripts/ci-rootless-preflight.sh \
               scripts/smoke-check-app-agent-build-context.sh \
+              scripts/smoke-check-app-mcp-skill.sh \
               scripts/smoke-check-app-plugins.sh \
               scripts/smoke-check-app-sharp.sh \
               scripts/smoke-test-images.sh \
               scripts/smoke-test-preview-agent-image.sh \
               scripts/smoke-test-preview-runtime-images.sh \
               scripts/smoke-test-sqlite-startup.sh \
+              scripts/verify-agent-image-previews.sh \
               scripts/verify-agent-tank-image.sh \
               scripts/verify-antigravity-image.sh
           } > >(tee -a build_log.txt) 2>&1

@@ -213,6 +213,7 @@ function refusingRuntime(): AgentRuntimeCapabilityReport {
       refusal: 'Agent runtime "remote" cannot enforce the restricted network policy: restricted runs are refused instead of running with open networking.',
     },
     mcp: { transport: 'reachable-url', reason: 'Agent runtime "remote" cannot join a private network; runs reach ProPR MCP at a reachable URL with their per-run grant token.' },
+    visualPreviews: { images: 'available', video: 'available', source: 'agent-image', reason: 'propr/agent:0.9.5 includes Chromium\'s system libraries and ffmpeg.' },
   };
 }
 
@@ -246,6 +247,19 @@ test('the report shows which runs the default runtime refuses, in REST and the M
   const conditionalSummary = presentResult(conditionalTool, {}, (await conditionalTool.run({ principal, args: {} } as never)).data as never, { instanceId: 'example', origin: 'https://propr.example' }).summary;
   assert.match(conditionalSummary, /Restricted networking is the default \(not enforced\), but agent runtime "remote" cannot enforce it: runs whose effective policy remains restricted will be refused\.$/);
   assert.doesNotMatch(conditionalSummary, /runs are refused\./);
+  assert.doesNotMatch(summary, /Visual previews/, 'available preview tools add nothing to the summary');
+  assert.equal(body.runtime?.visualPreviews.images, 'available');
+
+  const noPreviews = refusingRuntime();
+  noPreviews.visualPreviews = { images: 'unavailable', video: 'unavailable', source: 'sprite-setup', reason: 'The Sprite set up at 2026-12-07T00:00:00.000Z is missing Chromium\'s system libraries.' };
+  const missing: McpTool[] = [];
+  addAdmissionTools(missing, {
+    db, taskQueue, redisClient, policy: { repository: async () => undefined },
+    agentRunAdmissionSnapshot: async () => enabledSnapshot(), agentRuntimeCapabilityReport: async () => noPreviews,
+  } as unknown as ToolDeps);
+  const missingTool = missing.find(candidate => candidate.name === AGENT_RUN_ADMISSION_TOOL)!;
+  const missingSummary = presentResult(missingTool, {}, (await missingTool.run({ principal, args: {} } as never)).data as never, { instanceId: 'example', origin: 'https://propr.example' }).summary;
+  assert.match(missingSummary, /runs are refused\. Visual previews: images unavailable, video unavailable\. The Sprite set up at .* is missing Chromium's system libraries\.$/);
 });
 
 test('an unresolvable runtime selection is reported without failing the report; other errors stay generic', async () => {

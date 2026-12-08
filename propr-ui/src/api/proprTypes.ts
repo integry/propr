@@ -244,6 +244,7 @@ export interface SystemSettings {
   followup_requires_assignment?: boolean;
   /** Publish each review result as a `ProPR review` check run or commit status (default true). */
   review_status_check_enabled?: boolean;
+  plan_dependency_links_readback?: boolean;
   model_reasoning_level?: string;
   pr_review_model?: string;
   pr_review_prompt?: string;

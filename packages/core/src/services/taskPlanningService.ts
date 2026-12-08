@@ -17,6 +17,8 @@ import { loadSettings } from '../config/configManager.js';
 import { resolveConfiguredModel } from '../config/configuredModel.js';
 import { buildPlanImportSource } from './taskPlanning/planImport.js';
 import { AgentRegistry } from '../agents/AgentRegistry.js';
+import { lockPlanRow } from './taskPlanning/planStartAdmission.js';
+import { withCurrentDeferredConfig } from './taskPlanning/planDeferredGenerationSetting.js';
 
 // Re-export everything from the taskPlanning module
 export * from './taskPlanning/index.js';
@@ -59,12 +61,25 @@ export async function persistGenerationCompletion(options: GenerationCompletionO
   const { database, draftId, runId, expectedTrace, updates } = options;
   if (parseGenerationTrace(expectedTrace).runId !== runId) return false;
 
-  const query = database('task_drafts').where({
+  const complete = async (trx: Knex, values: Record<string, unknown>) => Number(await trx('task_drafts').where({
     draft_id: draftId,
     status: 'generating',
     generation_trace: expectedTrace,
+  }).update({ ...values, plan_cause: 'generation' })) === 1;
+  if (typeof updates.context_config !== 'string') return complete(database, updates);
+  // The context was read when the generation began: a deferred-generation setting saved meanwhile
+  // (turning the automation off) and the chain's marker are kept as they are now, not restored from it.
+  return database.transaction(async trx => {
+    const row = await lockPlanRow<{ context_config?: unknown }>(trx, draftId, ['context_config']);
+    if (!row) return false;
+    let next: Record<string, unknown>;
+    try {
+      next = JSON.parse(updates.context_config as string) as Record<string, unknown>;
+    } catch {
+      return complete(trx, updates);
+    }
+    return complete(trx, { ...updates, context_config: JSON.stringify(withCurrentDeferredConfig(next, row.context_config)) });
   });
-  return Number(await query.update({ ...updates, plan_cause: 'generation' })) === 1;
 }
 
 function calculateMaxImageBytesForPlanning(tokenLimit: number, imageCount: number): number | undefined {

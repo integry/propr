@@ -16,6 +16,7 @@ import { startupStep } from '../startupStep.js';
 import { checkAgentRuntimePackagesBeforeInstall } from '../agentRuntimePackageIndex.js';
 import { installSpriteRuntimePackages, type SpritePackageSource } from './spritesPackageBase.js';
 import { agentRuntimePackagesDigest } from '../agentRuntimePackageProfile.js';
+import { reportSpriteSetupOutput } from './spritesSetupOutput.js';
 
 export { startupStep, SpritePoolCapacityError, readSpritesCliPins, type Slot, type SpritesCliPins };
 
@@ -101,9 +102,7 @@ export class SpritePool {
             const pins = Object.entries(readSpritesCliPins()).map(([name, value]) => `${name}=${value}`);
             const { stderr } = await step(() => sprite.execFile('sudo', ['-n', 'env', ...pins, '/bin/bash', dir + '/sprites-agent-setup.sh', dir],
                 { signal, timeout: 20 * 60_000 }));
-            const warningPrefix = 'ProPR Sprite setup: Warning: ';
-            stderr.toString().split('\n').filter(line => line.startsWith(warningPrefix))
-                .forEach(line => logger.warn({ sprite: sprite.name }, line.slice(warningPrefix.length)));
+            reportSpriteSetupOutput(sprite.name, stderr.toString());
             // Instance runtime packages go into the clean checkpoint, so every run on this Sprite has them.
             const packageInstallMs = await installSpriteRuntimePackages(this.loadPackages, sprite, packages, signal);
             // Package MCP servers go into the clean checkpoint too, after the runtime packages they may need.
