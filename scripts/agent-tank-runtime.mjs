@@ -4,17 +4,23 @@ import { spawnSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+// The remote probe (Sprites, Fly Machines) applies the same allowlists in
+// packages/core/src/services/agentTankBundledConfig.ts; test/agentTankRemoteProbe.test.ts
+// compares the two, so change both together.
+export const PROVIDER_FILES = Object.freeze({
+  claude: ['.credentials.json'],
+  codex: ['auth.json'],
+  agy: ['antigravity-cli/antigravity-oauth-token', 'antigravity-cli/cache/onboarding.json'],
+});
+export const CLAUDE_PROFILE_KEYS = Object.freeze(['hasCompletedOnboarding', 'lastOnboardingVersion', 'oauthAccount', 'userID']);
+
 export function prepareAgentTankRuntime(configFile) {
   const config = JSON.parse(readFileSync(configFile, 'utf8'));
   const root = mkdtempSync(join(dirname(configFile), 'runtime-'));
   chmodSync(root, 0o700);
   try {
     config.agents = config.agents.map((entry, index) => {
-      const filenames = {
-        claude: ['.credentials.json'],
-        codex: ['auth.json'],
-        agy: ['antigravity-cli/antigravity-oauth-token', 'antigravity-cli/cache/onboarding.json'],
-      }[entry.provider];
+      const filenames = PROVIDER_FILES[entry.provider];
       if (!filenames) return entry;
       const home = join(root, String(index));
       mkdirSync(home, { mode: 0o700 });
@@ -34,8 +40,7 @@ export function prepareAgentTankRuntime(configFile) {
         const profilePath = join(entry.configPath, '.claude.json');
         if (existsSync(profilePath)) {
           const profile = JSON.parse(readFileSync(profilePath, 'utf8'));
-          const allowed = ['hasCompletedOnboarding', 'lastOnboardingVersion', 'oauthAccount', 'userID'];
-          const privateProfile = Object.fromEntries(allowed.filter(key => key in profile).map(key => [key, profile[key]]));
+          const privateProfile = Object.fromEntries(CLAUDE_PROFILE_KEYS.filter(key => key in profile).map(key => [key, profile[key]]));
           writeFileSync(join(home, '.claude.json'), JSON.stringify(privateProfile), { mode: 0o600 });
         }
       }

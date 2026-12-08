@@ -42,8 +42,11 @@ export interface FlyLoginOptions {
 export function flyLoginRelayScript(request: Pick<RemoteLoginRequest, 'command' | 'environment' | 'directories' | 'files'>): string {
     const directories = request.directories.map(assertRemoteLoginPath);
     // Uploaded files arrive root-owned with the Machine; hand them and the directories Fly created for them to the agent user.
-    const files = remoteLoginFiles(request).map(file => file.path);
-    const owned = [...remoteLoginFileDirectories(files), ...files];
+    // Fly does not reliably apply the requested mode (credential copies arrived 0755), so set it here as well.
+    const uploads = remoteLoginFiles(request);
+    const files = uploads.map(file => file.path);
+    const created = remoteLoginFileDirectories(files);
+    const owned = [...created, ...files];
     const cli = ['/usr/local/bin/su-exec', 'node', 'env', '-i', ...remoteLoginEnvironment(request, FLY_LOGIN_PATH), ...request.command]
         .map(shellQuote).join(' ');
     // `script` cannot copy a size from its FIFO stdin, so size the PTY before
@@ -57,6 +60,8 @@ export function flyLoginRelayScript(request: Pick<RemoteLoginRequest, 'command' 
         `mkfifo ${d}/in`,
         `: > ${d}/out`,
         ...(owned.length ? [`chown node:node ${owned.map(shellQuote).join(' ')}`] : []),
+        ...(created.length ? [`chmod 700 ${created.map(shellQuote).join(' ')}`] : []),
+        ...uploads.map(file => `chmod ${file.mode} ${shellQuote(file.path)}`),
         ...(directories.length ? [`/usr/local/bin/su-exec node mkdir -p -m 700 ${directories.map(shellQuote).join(' ')}`] : []),
         `timeout ${LOGIN_HARD_LIMIT_SECONDS} script -qfec ${shellQuote(login)} ${d}/out < ${d}/in > /dev/null 2>&1 &`,
         'pid=$!',

@@ -1,9 +1,16 @@
 /**
  * The Agent Tank config both bundled paths generate: the Docker probe in
  * `agentTankBundledRunner.ts` and the remote probe in `agentTankRemoteProbe.ts`.
- * One builder keeps the two from drifting apart. In particular neither sets
- * `claudeApi`: Claude is read through its CLI's `/usage` in a pseudo-terminal,
- * Agent Tank's default, like every other provider.
+ * One builder keeps the two from drifting apart.
+ *
+ * The Docker probe hands {@link buildBundledAgentTankConfig}'s output to
+ * `scripts/agent-tank-runtime.mjs` inside the agent image, which copies the
+ * allowlisted credential files into private homes and turns on `claudeApi`
+ * when a Claude account is probed. A Sprite or Fly Machine has no such script
+ * (Sprites carry only the CLIs), so the remote probe applies the same policy
+ * itself through the constants and {@link buildRuntimeAgentTankConfig} below.
+ * `test/agentTankRemoteProbe.test.ts` runs the script and the remote probe on
+ * the same stores and requires the same files, modes and config.
  */
 
 /** One entry of the generated Agent Tank `agents` array. */
@@ -15,6 +22,33 @@ export interface BundledAgentTankEntry {
     /** Container path holding that provider's credentials. */
     configPath: string;
 }
+
+/**
+ * The only files Agent Tank reads per provider, relative to the config home:
+ * `PROVIDER_FILES` of `scripts/agent-tank-runtime.mjs`. Sessions, SQLite
+ * databases, MCP servers and plugins are never copied.
+ */
+export const AGENT_TANK_PROVIDER_FILES: Readonly<Record<string, readonly string[]>> = Object.freeze({
+    claude: ['.credentials.json'],
+    codex: ['auth.json'],
+    agy: ['antigravity-cli/antigravity-oauth-token', 'antigravity-cli/cache/onboarding.json'],
+});
+
+/** Keys of `.claude.json` kept for Claude (`CLAUDE_PROFILE_KEYS` of `scripts/agent-tank-runtime.mjs`). */
+export const AGENT_TANK_CLAUDE_PROFILE_KEYS: readonly string[] = Object.freeze(['hasCompletedOnboarding', 'lastOnboardingVersion', 'oauthAccount', 'userID']);
+
+/**
+ * Environment the agent image gives Agent Tank and the CLIs it spawns on the
+ * Docker path (the image's `ENV` plus the `docker run -e` values) that a
+ * remote command started with `env -i` would otherwise lack. Without
+ * `AGY_CLI_DISABLE_AUTO_UPDATE`, Antigravity replaces its own binary while
+ * Agent Tank waits for its prompt, and the probe fails with "Process exited
+ * during spawn".
+ */
+export const AGENT_TANK_RUNTIME_ENVIRONMENT: Readonly<Record<string, string>> = Object.freeze({
+    AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
+    PROPR_AGENT_TYPE: 'agent-tank',
+});
 
 /**
  * ONE OF TWO PLACES that know the Agent Tank config file schema (the other is
@@ -42,4 +76,16 @@ export function buildBundledAgentTankConfig(entries: BundledAgentTankEntry[]): s
         // deliberately does not exist inside the agent image.
         dockerAccess: false,
     }, null, 2);
+}
+
+/**
+ * The config Agent Tank actually runs with: {@link buildBundledAgentTankConfig}
+ * after `scripts/agent-tank-runtime.mjs` has prepared it. Like the script, it
+ * sets `claudeApi` whenever a Claude account is probed: in these sandboxes
+ * the Claude CLI's `/usage` in a pseudo-terminal times out or returns no windows.
+ */
+export function buildRuntimeAgentTankConfig(entries: BundledAgentTankEntry[]): string {
+    const config = JSON.parse(buildBundledAgentTankConfig(entries)) as Record<string, unknown>;
+    if (entries.some(entry => entry.provider === 'claude')) config.claudeApi = true;
+    return JSON.stringify(config);
 }

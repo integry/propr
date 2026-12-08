@@ -11,8 +11,9 @@
  * Credentials travel the way the Docker probe's `agent-tank-runtime.mjs`
  * copies them: only the files Agent Tank reads, from the managed credential
  * store on this instance's volume, written for the agent user as private
- * copies. Nothing the probe does (a token Claude refreshes, Codex's SQLite
- * state) comes back: the store is refreshed in-process before the probe, so
+ * (0600) copies, with the same config and the agent image's environment
+ * (see `agentTankBundledConfig.ts`). Nothing the probe does (a token Claude
+ * refreshes, Codex's SQLite state) comes back: the store is refreshed in-process before the probe, so
  * the copies are already current.
  */
 
@@ -26,27 +27,19 @@ import {
     type RemoteLoginRequest,
 } from '../agents/runtime/remoteLogin.js';
 import type { AgentType } from '../agents/types.js';
-import { buildBundledAgentTankConfig, type BundledAgentTankEntry } from './agentTankBundledConfig.js';
+import {
+    AGENT_TANK_CLAUDE_PROFILE_KEYS,
+    AGENT_TANK_PROVIDER_FILES,
+    AGENT_TANK_RUNTIME_ENVIRONMENT,
+    buildRuntimeAgentTankConfig,
+    type BundledAgentTankEntry,
+} from './agentTankBundledConfig.js';
 import logger from '../utils/logger.js';
 
 /** Where the probe's config, credential copies and output live on the Sprite or Machine. */
 export const REMOTE_AGENT_TANK_DIR = `${REMOTE_LOGIN_HOME}/.propr-agent-tank`;
 const CONFIG_FILE = `${REMOTE_AGENT_TANK_DIR}/config.json`;
 const OUTPUT_FILE = `${REMOTE_AGENT_TANK_DIR}/status.json`;
-
-/**
- * The only files Agent Tank reads per provider: the same allowlist as
- * `scripts/agent-tank-runtime.mjs` (sessions, SQLite databases, MCP servers
- * and plugins never leave the store).
- */
-const PROVIDER_FILES: Readonly<Record<string, readonly string[]>> = Object.freeze({
-    claude: ['.credentials.json'],
-    codex: ['auth.json'],
-    agy: ['antigravity-cli/antigravity-oauth-token', 'antigravity-cli/cache/onboarding.json'],
-});
-
-/** Keys of `.claude.json` Agent Tank needs to identify the account. */
-const CLAUDE_PROFILE_KEYS = ['hasCompletedOnboarding', 'lastOnboardingVersion', 'oauthAccount', 'userID'];
 
 /** Credential and profile files are small; anything larger is not one. */
 const MAX_FILE_BYTES = 1024 * 1024;
@@ -93,22 +86,23 @@ export function prepareRemoteAgentTankFiles(sources: readonly RemoteAgentTankSou
     const aliases: Record<string, string> = {};
     const entries: BundledAgentTankEntry[] = [];
     sources.forEach(source => {
-        const allowed = PROVIDER_FILES[source.provider];
+        const allowed = AGENT_TANK_PROVIDER_FILES[source.provider];
         if (!allowed || aliases[source.provider]) return;
         const home = `${REMOTE_AGENT_TANK_DIR}/${entries.length}`;
         const copied: RemoteLoginFile[] = [];
         for (const relative of allowed) {
             const read = readRegularFileInside(source.hostPath, relative, MAX_FILE_BYTES);
             if (!read || read === 'oversized') continue;
-            copied.push({ path: path.posix.join(home, relative), content: read.content });
+            // Private to the agent user, like the Docker probe's copies (mode 0600 is the default).
+            copied.push({ path: path.posix.join(home, relative), content: read.content, mode: 0o600 });
         }
         if (source.provider === 'claude') {
             const profile = readRegularFileInside(source.hostPath, '.claude.json', MAX_FILE_BYTES);
             if (profile && profile !== 'oversized') {
                 try {
                     const parsed = JSON.parse(profile.content.toString('utf8')) as Record<string, unknown>;
-                    const kept = Object.fromEntries(CLAUDE_PROFILE_KEYS.filter(key => key in parsed).map(key => [key, parsed[key]]));
-                    copied.push({ path: `${home}/.claude.json`, content: Buffer.from(JSON.stringify(kept)) });
+                    const kept = Object.fromEntries(AGENT_TANK_CLAUDE_PROFILE_KEYS.filter(key => key in parsed).map(key => [key, parsed[key]]));
+                    copied.push({ path: `${home}/.claude.json`, content: Buffer.from(JSON.stringify(kept)), mode: 0o600 });
                 } catch {
                     logger.debug({ agentAlias: source.alias }, 'Claude profile is not JSON; probing without it');
                 }
@@ -124,12 +118,9 @@ export function prepareRemoteAgentTankFiles(sources: readonly RemoteAgentTankSou
         entries.push({ provider: source.provider, alias: source.alias, configPath: home });
     });
     if (entries.length === 0) return { files: [], aliases };
-    // The Docker probe's config builder: Claude, like every provider, is read
-    // through its CLI's `/usage` in a pseudo-terminal, never Agent Tank's
-    // `claudeApi` mode. The CLIs are on the Sprite (provisioning installs them)
-    // and in the Fly Machine image; `.claude.json`'s account fields sit in the
-    // config home the CLI reads them from.
-    files.push({ path: CONFIG_FILE, content: Buffer.from(buildBundledAgentTankConfig(entries)) });
+    // The config `scripts/agent-tank-runtime.mjs` gives Agent Tank on the
+    // Docker path, `claudeApi` included whenever Claude is probed.
+    files.push({ path: CONFIG_FILE, content: Buffer.from(buildRuntimeAgentTankConfig(entries)), mode: 0o600 });
     return { files, aliases };
 }
 
@@ -164,6 +155,8 @@ export async function runRemoteAgentTankProbe(
         probe = await backend.start({
             agentType,
             command: remoteAgentTankCommand(),
+            // The agent image's environment, as on the Docker path (the runtime starts the command with `env -i`).
+            environment: AGENT_TANK_RUNTIME_ENVIRONMENT,
             directories: [REMOTE_AGENT_TANK_DIR],
             files: prepared.files,
             signal: controller.signal,

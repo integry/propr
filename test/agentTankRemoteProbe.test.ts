@@ -54,7 +54,10 @@ const {
 } = await import('../packages/core/src/services/agentTankBundledRunner.js');
 const { setBundledTransportDependencies, NO_DOCKER_DAEMON_REASON } = await import('../packages/core/src/services/agentTankBundledTransport.js');
 const { REMOTE_AGENT_TANK_DIR, prepareRemoteAgentTankFiles } = await import('../packages/core/src/services/agentTankRemoteProbe.js');
-const { buildBundledAgentTankConfig } = await import('../packages/core/src/services/agentTankBundledConfig.js');
+const {
+    AGENT_TANK_CLAUDE_PROFILE_KEYS, AGENT_TANK_PROVIDER_FILES, buildBundledAgentTankConfig,
+} = await import('../packages/core/src/services/agentTankBundledConfig.js');
+const runtimeScript = await import('../scripts/agent-tank-runtime.mjs');
 const { resetClaudeOAuthRefreshState } = await import('../packages/core/src/services/agentTankClaudeOAuthRefresh.js');
 const { setIdleShutdownPendingForTests } = await import('../packages/core/src/idle/idleShutdownListener.js');
 const { registerAgentRuntime } = await import('../packages/core/src/agents/runtime/registry.js');
@@ -74,8 +77,11 @@ const b64 = (value: string | Buffer) => Buffer.from(value).toString('base64');
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-remote-tank-'));
 const claudeHome = path.join(root, 'claude');
 const codexHome = path.join(root, 'codex');
+const agyHome = path.join(root, 'agy');
 fs.mkdirSync(claudeHome);
 fs.mkdirSync(codexHome);
+fs.mkdirSync(path.join(agyHome, 'antigravity-cli', 'cache'), { recursive: true });
+fs.mkdirSync(path.join(agyHome, 'config'), { recursive: true });
 
 const FRESH_ACCESS = 'sk-ant-oat01-fresh-access-token';
 
@@ -208,6 +214,10 @@ beforeEach(() => {
     fs.writeFileSync(path.join(claudeHome, 'history.jsonl'), 'private session history\n');
     fs.writeFileSync(path.join(codexHome, 'auth.json'), JSON.stringify({ tokens: { access_token: 'codex-access-token-value' } }));
     fs.writeFileSync(path.join(codexHome, 'history.jsonl'), 'private codex history\n');
+    fs.writeFileSync(path.join(agyHome, 'antigravity-cli', 'antigravity-oauth-token'), 'agy-oauth-token-value');
+    fs.writeFileSync(path.join(agyHome, 'antigravity-cli', 'cache', 'onboarding.json'), JSON.stringify({ completed: true }));
+    fs.writeFileSync(path.join(agyHome, 'antigravity-cli', 'conversation_summaries.db'), 'private agy conversations');
+    fs.writeFileSync(path.join(agyHome, 'config', 'config.json'), JSON.stringify({ private: true }));
     configuredAgents = [
         agent({ alias: 'claude', type: 'claude', configPath: claudeHome }),
         agent({ alias: 'codex', type: 'codex', configPath: codexHome }),
@@ -258,6 +268,7 @@ test('on Sprites the probe runs on the login Sprite with the credentials copied 
             { provider: 'codex', id: 'codex', configPath: `${REMOTE_AGENT_TANK_DIR}/1` },
         ],
         dockerAccess: false,
+        claudeApi: true,
     });
     // Agent Tank itself, as the agent user, its JSON written to a file instead of the terminal.
     const spawned = stub.calls.spawned[0];
@@ -267,22 +278,56 @@ test('on Sprites the probe runs on the login Sprite with the credentials copied 
     assert.deepEqual(getBundledStatusForAlias('codex'), { name: 'codex', usage: { fiveHour: { percentUsed: 3 } }, error: null });
 });
 
-test('the remote config never enables Agent Tank\'s Claude API mode and matches the Docker probe\'s config', () => {
-    // Claude is read through its CLI's /usage like on the Docker path, never the OAuth usage API.
-    const sources = [
+/** Every file under `dir`, relative to it, with its mode and content. */
+function snapshotTree(dir: string): Record<string, { mode: number; content: string }> {
+    const tree: Record<string, { mode: number; content: string }> = {};
+    for (const entry of fs.readdirSync(dir, { recursive: true, withFileTypes: true })) {
+        if (!entry.isFile()) continue;
+        const file = path.join(entry.parentPath, entry.name);
+        tree[path.relative(dir, file)] = { mode: fs.statSync(file).mode & 0o777, content: fs.readFileSync(file, 'utf8') };
+    }
+    return tree;
+}
+
+test('the remote probe prepares what scripts/agent-tank-runtime.mjs prepares on the Docker path: same claudeApi, files and modes', () => {
+    // One allowlist for both paths.
+    assert.deepEqual(AGENT_TANK_PROVIDER_FILES, runtimeScript.PROVIDER_FILES);
+    assert.deepEqual(AGENT_TANK_CLAUDE_PROFILE_KEYS, runtimeScript.CLAUDE_PROFILE_KEYS);
+
+    const all = [
         { provider: 'claude', agentType: 'claude' as const, alias: 'claude', hostPath: claudeHome },
         { provider: 'codex', agentType: 'codex' as const, alias: 'codex', hostPath: codexHome },
+        { provider: 'agy', agentType: 'antigravity' as const, alias: 'agy', hostPath: agyHome },
     ];
-    for (const selection of [sources, sources.slice(0, 1)]) {
-        const { files } = prepareRemoteAgentTankFiles(selection);
-        const config = files.find(file => file.path === CONFIG_FILE);
-        assert.ok(config, 'a config is written');
-        const parsed = JSON.parse(config.content.toString('utf8')) as Record<string, unknown>;
-        assert.equal('claudeApi' in parsed, false);
-        assert.doesNotMatch(config.content.toString('utf8'), /claudeApi/);
-        assert.equal(config.content.toString('utf8'), buildBundledAgentTankConfig(selection.map((source, index) => ({
-            provider: source.provider, alias: source.alias, configPath: `${REMOTE_AGENT_TANK_DIR}/${index}`,
+    for (const sources of [all, all.slice(0, 1), all.slice(1), all.slice(2)]) {
+        // The Docker path: the runner's config with the stores mounted, prepared by the image's runtime script.
+        const dockerDir = fs.mkdtempSync(path.join(root, 'docker-'));
+        const dockerConfigFile = path.join(dockerDir, 'config.json');
+        fs.writeFileSync(dockerConfigFile, buildBundledAgentTankConfig(sources.map(source => ({
+            provider: source.provider, alias: source.alias, configPath: source.hostPath,
         }))));
+        runtimeScript.prepareAgentTankRuntime(dockerConfigFile);
+        const dockerConfig = JSON.parse(fs.readFileSync(dockerConfigFile, 'utf8')) as {
+            agents: Array<{ provider: string; configPath: string }>; claudeApi?: boolean;
+        };
+
+        const { files } = prepareRemoteAgentTankFiles(sources);
+        const remoteConfig = JSON.parse(files.find(file => file.path === CONFIG_FILE)!.content.toString('utf8')) as typeof dockerConfig;
+
+        assert.equal(remoteConfig.claudeApi, dockerConfig.claudeApi, `claudeApi for ${sources.map(s => s.provider)}`);
+        assert.equal(remoteConfig.claudeApi, sources.some(source => source.provider === 'claude') ? true : undefined);
+        const strip = (config: typeof dockerConfig) => ({ ...config, agents: config.agents.map(({ configPath: _path, ...entry }) => entry) });
+        assert.deepEqual(strip(remoteConfig), strip(dockerConfig));
+
+        dockerConfig.agents.forEach((dockerEntry, index) => {
+            const remoteHome = remoteConfig.agents[index].configPath;
+            const remoteTree = Object.fromEntries(files.filter(file => file.path.startsWith(remoteHome + '/')).map(file => [
+                path.posix.relative(remoteHome, file.path),
+                { mode: file.mode ?? 0o600, content: file.content.toString('utf8') },
+            ]));
+            assert.deepEqual(remoteTree, snapshotTree(dockerEntry.configPath), `${dockerEntry.provider} gets the same private copies`);
+        });
+        fs.rmSync(dockerDir, { recursive: true, force: true });
     }
 });
 
@@ -311,8 +356,54 @@ test('on Fly Machines the probe runs in a Machine with the credentials as Machin
     const relay = launch.config.processes[0].cmd[0];
     assert.match(relay, /chown node:node '\/home\/node\/\.propr-agent-tank' '\/home\/node\/\.propr-agent-tank\/0'/);
     assert.ok(relay.indexOf('chown node:node') < relay.indexOf('script -qfec'));
+    // Fly does not reliably apply the file mode: the relay makes every copy 0600 and its directories 0700 itself.
+    for (const file of launch.config.files) {
+        const chmod = relay.indexOf(`chmod 600 '${file.guest_path}'`);
+        assert.ok(chmod >= 0 && chmod < relay.indexOf('script -qfec'), `${file.guest_path} is made private before Agent Tank starts`);
+    }
+    assert.match(relay, /chmod 700 '\/home\/node\/\.propr-agent-tank' '\/home\/node\/\.propr-agent-tank\/0' '\/home\/node\/\.propr-agent-tank\/1'/);
     assert.match(relay, /agent-tank --once --json --config/);
     assert.deepEqual(calls.destroyed, ['m-probe'], 'the probe Machine is destroyed');
+});
+
+test('Antigravity starts remotely the way it does in the Docker probe: same files, auto-update off, the image environment', async () => {
+    configuredAgents = [agent({ alias: 'agy', type: 'antigravity', configPath: agyHome })];
+    const agyFiles = [
+        `${REMOTE_AGENT_TANK_DIR}/0/antigravity-cli/antigravity-oauth-token`,
+        `${REMOTE_AGENT_TANK_DIR}/0/antigravity-cli/cache/onboarding.json`,
+    ];
+
+    // Fly Machines.
+    const fly = machinesStub();
+    useFly(fly.api, flyConfig());
+    assert.ok(await refreshBundledStatuses({ force: true }));
+    const [launch] = fly.calls.created;
+    assert.deepEqual(launch.config.files.map(file => file.guest_path).sort(), [...agyFiles, CONFIG_FILE].sort(),
+        'only the token and onboarding state travel, not conversations or the CLI config');
+    assert.equal(fly.files.get(agyFiles[0])!.toString(), 'agy-oauth-token-value');
+    assert.deepEqual(JSON.parse(fly.files.get(CONFIG_FILE)!.toString()), {
+        agents: [{ provider: 'agy', id: 'agy', configPath: `${REMOTE_AGENT_TANK_DIR}/0` }], dockerAccess: false,
+    });
+    const relay = launch.config.processes[0].cmd[0];
+    // Without it Antigravity replaces its own binary during startup and Agent Tank reports
+    // "Process exited during spawn before handlers were attached".
+    assert.match(relay, /'AGY_CLI_DISABLE_AUTO_UPDATE=true'/);
+    assert.match(relay, /'PROPR_AGENT_TYPE=agent-tank'/);
+    assert.ok(relay.includes('HOME=/home/node'));
+    for (const file of agyFiles) assert.ok(relay.includes(`chmod 600 '${file}'`));
+    assert.match(relay, /chmod 700 [^\n]*'\/home\/node\/\.propr-agent-tank\/0\/antigravity-cli\/cache'/);
+
+    // Sprites.
+    clearBundledAgentTankCache();
+    const sprite = spriteStub();
+    useSprites(sprite);
+    assert.ok(await refreshBundledStatuses({ force: true }));
+    assert.deepEqual([...sprite.files.keys()].filter(file => file !== OUTPUT_FILE).sort(), [...agyFiles, CONFIG_FILE].sort());
+    const writes = sprite.calls.exec.filter(args => args.includes(REMOTE_FILE_WRITE_SCRIPT));
+    assert.ok(writes.every(args => args[args.length - 1] === '600'), 'written 0600');
+    const spawned = sprite.calls.spawned[0].join(' ');
+    assert.ok(spawned.includes('AGY_CLI_DISABLE_AUTO_UPDATE=true'));
+    assert.ok(spawned.includes('PROPR_AGENT_TYPE=agent-tank'));
 });
 
 test('a Fly probe never takes the last free Machine: it is skipped and the reason is reported', async () => {
