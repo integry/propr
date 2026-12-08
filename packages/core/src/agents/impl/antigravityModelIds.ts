@@ -29,11 +29,11 @@ type AntigravityCliSelection =
     | { custom: true; modelId: string }
     | { custom: false; model: ModelInfo; level: ModelReasoningLevel; levels: readonly ModelReasoningLevel[] };
 
-function resolveAntigravityCliSelection(modelName: string, reasoningLevel?: ModelReasoningLevel): AntigravityCliSelection {
+function resolveAntigravityCliSelection(modelName: string, reasoningLevel?: ModelReasoningLevel, catalog: readonly ModelInfo[] = ANTIGRAVITY_MODELS): AntigravityCliSelection {
     const route = getAntigravityCompatibilityRoute(modelName);
     const modelId = route?.model ?? modelName.replace(/^antigravity:/, '');
     reasoningLevel ??= route?.effort;
-    const model = ANTIGRAVITY_MODELS.find(candidate => candidate.id === modelId);
+    const model = catalog.find(candidate => candidate.id === modelId);
     // Explicitly configured custom IDs are passed through without catalog effort encoding.
     if (!model) return { custom: true, modelId: modelId.replace(/^antigravity-/, '') };
 
@@ -49,9 +49,10 @@ function resolveAntigravityCliSelection(modelName: string, reasoningLevel?: Mode
 }
 
 /**
- * The effort-qualified model identity (`gemini-3.8-flash-medium`) that
- * Antigravity reports for a run. Used to match reported models; launches use
- * {@link antigravityCliModelArgs}, because `agy --model` does not accept it.
+ * The effort-qualified model identity (`gemini-3.8-flash-medium`) of a
+ * catalog model at a reasoning level, in the form Antigravity reports it.
+ * Launches use {@link antigravityCliModelArgs}, because `agy --model` does not
+ * accept it; run identities are checked against {@link antigravityRequestedCliModel}.
  */
 export function toAntigravityCliModelId(modelName: string, reasoningLevel?: ModelReasoningLevel): string {
     const selection = resolveAntigravityCliSelection(modelName, reasoningLevel);
@@ -60,23 +61,55 @@ export function toAntigravityCliModelId(modelName: string, reasoningLevel?: Mode
     return base ? `${base}-${selection.level}` : antigravityDisplayModelId(selection.model, selection.level);
 }
 
+/** The model and reasoning effort an Antigravity launch passes to `agy`. */
+export interface AntigravityCliModel {
+    /** `--model` value: the CLI's base model name, never effort-suffixed. */
+    model?: string;
+    /** `--effort` value, only for catalog models that declare `cliEffort`. */
+    effort?: ModelReasoningLevel;
+    /** The catalog level that was resolved but not passed, because the model takes no `--effort`. */
+    omittedEffort?: ModelReasoningLevel;
+}
+
 /**
- * The `agy` launch arguments that select a model and reasoning effort.
+ * Resolves the `agy` model selection for a ProPR model at a reasoning level.
+ * This is the single argument builder for every Antigravity launch.
  *
- * Antigravity CLI 1.5.x takes the base model in `--model` and the reasoning
- * variant in `--effort` (`low|medium|high|xhigh|max`). An effort-suffixed ID
- * such as `gemini-3.8-flash-medium` fails with "model ... is not recognized as
- * a known model". `--effort` is omitted, never empty, when the model has a
- * single level or is a custom model the catalog does not describe; the CLI
- * then uses that model's default level.
+ * Antigravity CLI 1.5.x takes the base model in `--model`; an effort-suffixed
+ * ID such as `gemini-3.8-flash-medium` fails as an unknown model. `--effort`
+ * is accepted only by some models, decided by the signed-in account's model
+ * list: `--model gemini-3.8-flash --effort medium` fails with "--effort is not
+ * supported for model". A base model without `--effort` always runs, at the
+ * model's default level. So `--effort` is passed only when the catalog entry
+ * declares `cliEffort`, and is never empty. `catalog` is for tests.
  */
-export function antigravityCliModelArgs(modelName: string, reasoningLevel?: ModelReasoningLevel): string[] {
-    const selection = resolveAntigravityCliSelection(modelName, reasoningLevel);
-    if (selection.custom) return selection.modelId ? ['--model', selection.modelId] : [];
-    const base = antigravityCliModelBase(selection.model) ?? selection.model.shortName;
-    return selection.levels.length > 1 && selection.level
-        ? ['--model', base, '--effort', selection.level]
-        : ['--model', base];
+export function resolveAntigravityCliModel(modelName: string, reasoningLevel?: ModelReasoningLevel, catalog: readonly ModelInfo[] = ANTIGRAVITY_MODELS): AntigravityCliModel {
+    const selection = resolveAntigravityCliSelection(modelName, reasoningLevel, catalog);
+    if (selection.custom) return selection.modelId ? { model: selection.modelId } : {};
+    const model = antigravityCliModelBase(selection.model) ?? selection.model.shortName;
+    if (!selection.level) return { model };
+    return selection.model.cliEffort ? { model, effort: selection.level } : { model, omittedEffort: selection.level };
+}
+
+/** `--model <base>`, plus `--effort <level>` only when one was resolved; never an empty value. */
+export function formatAntigravityCliModelArgs({ model, effort }: AntigravityCliModel): string[] {
+    if (!model) return [];
+    return effort ? ['--model', model, '--effort', effort] : ['--model', model];
+}
+
+/** The `agy` launch arguments (`--model <base>` and, when supported, `--effort <level>`). */
+export function antigravityCliModelArgs(modelName: string, reasoningLevel?: ModelReasoningLevel, catalog?: readonly ModelInfo[]): string[] {
+    return formatAntigravityCliModelArgs(resolveAntigravityCliModel(modelName, reasoningLevel, catalog));
+}
+
+/**
+ * The model identity a launch asked agy for, to check against the identity
+ * the run reports: `<base>-<effort>` when `--effort` was passed, otherwise the
+ * bare base, which matches whatever default level agy picked.
+ */
+export function antigravityRequestedCliModel(modelName: string, reasoningLevel?: ModelReasoningLevel, catalog?: readonly ModelInfo[]): string | undefined {
+    const { model, effort } = resolveAntigravityCliModel(modelName, reasoningLevel, catalog);
+    return model && effort ? `${model}-${effort}` : model;
 }
 
 /** Preserve the effort reported by the provider independently of catalog identity. */

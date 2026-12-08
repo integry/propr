@@ -21,7 +21,7 @@ import { parseAntigravityJsonl, normalizeAntigravityModelId, type AntigravityOut
 import { buildAntigravityConversationLog, hasAntigravityStreamToolSteps } from './utils/antigravityConversationLog.js';
 import { cleanupAntigravityTranscript, createAntigravityTranscriptPath } from './utils/antigravityTranscriptPaths.js';
 import { estimateTokens } from '../../utils/tokenCalculation.js';
-import { antigravityCliModelArgs, antigravityModelIdsMatch, antigravityReportedIdentity, getAntigravityCompatibilityRoute, toAntigravityCliModelId } from './antigravityModelIds.js';
+import { antigravityModelIdsMatch, antigravityReportedIdentity, antigravityRequestedCliModel, formatAntigravityCliModelArgs, getAntigravityCompatibilityRoute, resolveAntigravityCliModel } from './antigravityModelIds.js';
 import { resolveAntigravityProtocolError } from './utils/antigravityProtocol.js';
 import { executeAntigravityNativeGoal } from './antigravityNativeGoal.js';
 import fs from 'fs';
@@ -111,7 +111,7 @@ export class AntigravityAgent implements Agent {
             const worktreeGitContent = verifyWorktreeStructure(worktreePath, issueRef.number);
             const { githubToken, gitMountArgs } = await prepareAgentGitAccess(options);
             const reasoningLevel = await this.resolveReasoningLevel(options.reasoningLevel, effectiveModel);
-            const requestedCliModel = effectiveModel ? toAntigravityCliModelId(effectiveModel, reasoningLevel) : undefined;
+            const requestedCliModel = effectiveModel ? antigravityRequestedCliModel(effectiveModel, reasoningLevel) : undefined;
             const runSpec = this.buildRunSpec({ worktreePath, githubToken, gitMountArgs, modelName: effectiveModel, reasoningLevel, issueNumber: issueRef.number, environment, taskId, transcriptPath, toolPolicy: options.toolPolicy, streamOutput: true });
 
             const { result, usageMetrics } = await executeWithUsageTracking(
@@ -158,7 +158,7 @@ export class AntigravityAgent implements Agent {
                     });
                 },
                 model: model ? normalizeAntigravityModelId(model) : 'unknown',
-                requestedCliModel: model ? toAntigravityCliModelId(model, reasoningLevel) : undefined,
+                requestedCliModel: model ? antigravityRequestedCliModel(model, reasoningLevel) : undefined,
                 timeoutMs: this.timeoutMs,
             });
             if (response.success) verifyWorktreePostExecution(worktreePath, issueRef.number, worktreeGitContent);
@@ -394,7 +394,7 @@ export class AntigravityAgent implements Agent {
             const reasoningLevel = useConfiguredReasoningLevel
                 ? await this.resolveReasoningLevel(requestedReasoningLevel, effectiveModel)
                 : requestedReasoningLevel;
-            const requestedCliModel = toAntigravityCliModelId(effectiveModel, reasoningLevel);
+            const requestedCliModel = antigravityRequestedCliModel(effectiveModel, reasoningLevel);
             const runSpec = this.buildRunSpec({ worktreePath: readOnlyWorkspacePath || '/tmp/antigravity-analysis', ...await prepareAnalysisGitAccess(options, readOnlyWorkspacePath || '/tmp/antigravity-analysis', this.config), modelName: effectiveModel, reasoningLevel, issueNumber: 0, taskId, executionType, readOnlyWorkspace: !!readOnlyWorkspacePath, repositoryInspection: !!readOnlyWorkspacePath && allowReadOnlyCommands, printTimeoutMs: effectiveTimeoutMs });
 
             runSpec.workspace.kind = readOnlyWorkspacePath ? 'repository' : 'scratch';
@@ -507,12 +507,12 @@ export class AntigravityAgent implements Agent {
         if (executionMode === 'goal' && !nativeGoalLaunch) cliArgs.push('--disable-slash-commands');
         if (modelName) {
             // Convert ProPR's namespaced id (e.g. 'antigravity-gemini-3.8-flash')
-            // to the CLI's base model plus a separate `--effort`. Every launch
-            // path (implementation, follow-up, goal, review/analysis, context
-            // scout) builds its argv here.
-            const modelArgs = antigravityCliModelArgs(modelName, params.reasoningLevel);
-            cliArgs.push(...modelArgs);
-            logger.info({ issueNumber, requestedModel: modelArgs[1], requestedEffort: modelArgs[3], originalModel: modelName, agentAlias: this.config.alias }, 'Model specified for Antigravity agent');
+            // to the CLI's base model, plus `--effort` only for models that
+            // accept it. Every launch path (implementation, follow-up, goal,
+            // review/analysis, context scout) builds its argv here.
+            const cli = resolveAntigravityCliModel(modelName, params.reasoningLevel);
+            cliArgs.push(...formatAntigravityCliModelArgs(cli));
+            logger.info({ issueNumber, requestedModel: cli.model, requestedEffort: cli.effort, omittedEffort: cli.omittedEffort, originalModel: modelName, agentAlias: this.config.alias }, cli.omittedEffort ? 'Model specified for Antigravity agent; it takes no --effort, so agy uses its default level' : 'Model specified for Antigravity agent');
         } else { logger.debug({ issueNumber, agentAlias: this.config.alias }, 'No model specified, Antigravity agent will use default'); }
         if (executionMode === 'goal' && resumeConversationId) cliArgs.push('--conversation', resumeConversationId);
         logger.info({ issueNumber, agentAlias: this.config.alias }, 'Docker args built for Antigravity agent');

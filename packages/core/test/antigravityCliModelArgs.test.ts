@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { after, test } from 'node:test';
-import { ANTIGRAVITY_COMPATIBILITY_ALIASES, ANTIGRAVITY_COMPATIBILITY_ROUTES, ANTIGRAVITY_MODELS, REASONING_LEVELS, type ModelReasoningLevel } from '@propr/shared';
-import { antigravityCliModelArgs, toAntigravityCliModelId } from '../src/agents/impl/antigravityModelIds.js';
+import { ANTIGRAVITY_COMPATIBILITY_ALIASES, ANTIGRAVITY_COMPATIBILITY_ROUTES, ANTIGRAVITY_MODELS, REASONING_LEVELS, type ModelInfo, type ModelReasoningLevel } from '@propr/shared';
+import { antigravityCliModelArgs, antigravityRequestedCliModel, toAntigravityCliModelId } from '../src/agents/impl/antigravityModelIds.js';
 import { AntigravityAgent } from '../src/agents/impl/AntigravityAgent.js';
 import { renderDockerRunArgs } from '../src/agents/runtime/dockerRunArgs.js';
 import type { AgentRunSpec } from '../src/agents/runtime/types.js';
@@ -81,26 +81,45 @@ test('the recorded model catalog is from the pinned agy binary and lists its eff
     assert.equal(cliModelIds.has('claude-opus-5-5-xhigh'), false);
 });
 
-test('every catalog model launches as its base model plus a valid, non-empty --effort', () => {
+// A catalog in which Claude Opus 5.5 declares `--effort` support, to check
+// the effort-capable launch form. No pinned catalog entry is confirmed yet.
+const OPUS = 'antigravity-claude-opus-5.5';
+const withEffortModel = (id: string): ModelInfo[] => ANTIGRAVITY_MODELS.map(model => model.id === id ? { ...model, cliEffort: true } : model);
+
+test('no catalog model passes --effort until a signed-in agy run confirms it', () => {
+    // agy 1.5.15 rejects `--model gemini-3.8-flash --effort medium`:
+    // "--effort is not supported for model". Support depends on the signed-in
+    // account's model list, so nothing in the catalog is confirmed offline.
+    assert.deepEqual(ANTIGRAVITY_MODELS.filter(model => model.cliEffort).map(model => model.id), []);
+});
+
+test('every catalog model launches as its base model, with --effort only when the catalog declares it', () => {
     const requests: Array<ModelReasoningLevel | undefined> = [undefined, ...REASONING_LEVELS];
     for (const model of ANTIGRAVITY_MODELS) {
-        for (const saved of [model.id, `antigravity:${model.id}`]) {
-            for (const requested of requests) {
-                const context = `${saved} @ ${requested ?? 'default'}`;
-                const args = antigravityCliModelArgs(saved, requested);
-                for (const flag of args.filter(arg => arg.startsWith('--'))) {
-                    assert.ok(helpFlags.has(flag), `${context}: ${flag} is not an agy ${PINNED_VERSION} flag`);
+        // Each model as shipped, and as if it declared `--effort` support.
+        for (const catalog of [ANTIGRAVITY_MODELS, withEffortModel(model.id)]) {
+            const declared = catalog.find(candidate => candidate.id === model.id)!.cliEffort === true;
+            for (const saved of [model.id, `antigravity:${model.id}`]) {
+                for (const requested of requests) {
+                    const context = `${saved} @ ${requested ?? 'default'}${declared ? ' (declares --effort)' : ''}`;
+                    const args = antigravityCliModelArgs(saved, requested, catalog);
+                    for (const flag of args.filter(arg => arg.startsWith('--'))) {
+                        assert.ok(helpFlags.has(flag), `${context}: ${flag} is not an agy ${PINNED_VERSION} flag`);
+                    }
+                    const { model: cliModel, effort } = assertCliContract(args, context);
+                    assert.ok(cliModel, `${context}: catalog models are always selected explicitly`);
+                    assertInCliCatalog(cliModel, effort, context);
+                    if (!declared) assert.equal(effort, undefined, `${context}: undeclared models never get --effort`);
+                    // The identity checked against the run's reported model is
+                    // exactly what was launched: `<base>-<effort>` or the bare base.
+                    assert.equal(antigravityRequestedCliModel(saved, requested, catalog), effort ? `${cliModel}-${effort}` : cliModel, context);
+                    // The effort-qualified identity agy reports is a CLI model ID.
+                    const identity = toAntigravityCliModelId(saved, requested);
+                    if (!NOT_IN_BUILT_IN_CATALOG.has(cliModel)) {
+                        assert.ok(cliModelIds.has(identity), `${context}: agy ${PINNED_VERSION} does not list the reported identity ${identity}`);
+                    }
+                    assert.equal(identity.replace(EFFORT_SUFFIX, ''), cliModel, context);
                 }
-                const { model: cliModel, effort } = assertCliContract(args, context);
-                assert.ok(cliModel, `${context}: catalog models are always selected explicitly`);
-                assertInCliCatalog(cliModel, effort, context);
-                // The reported identity (matched against the stream's init model)
-                // is the same base and effort the launch requested, and a CLI model ID.
-                const identity = toAntigravityCliModelId(saved, requested);
-                if (!NOT_IN_BUILT_IN_CATALOG.has(cliModel)) {
-                    assert.ok(cliModelIds.has(identity), `${context}: agy ${PINNED_VERSION} does not list the reported identity ${identity}`);
-                }
-                assert.equal(effort ? `${cliModel}-${effort}` : cliModel, effort ? identity : identity.replace(EFFORT_SUFFIX, ''), context);
             }
         }
     }
@@ -120,19 +139,33 @@ test('saved selections of retired and effort-suffixed models launch as a model t
     }
 });
 
-test('Gemini 3.8 Flash at medium launches as --model gemini-3.8-flash --effort medium', () => {
-    // Regression: agy 1.5.15 rejected `--model "gemini-3.8-flash-medium" --effort ""`.
-    assert.deepEqual(antigravityCliModelArgs('antigravity-gemini-3.8-flash', 'medium'), ['--model', 'gemini-3.8-flash', '--effort', 'medium']);
-    assert.deepEqual(antigravityCliModelArgs('antigravity-gemini-3.8-flash'), ['--model', 'gemini-3.8-flash', '--effort', 'medium']);
-    assert.deepEqual(antigravityCliModelArgs('antigravity-gemini-3.8-flash', 'auto'), ['--model', 'gemini-3.8-flash', '--effort', 'medium']);
-    // Retired and effort-suffixed saved selections keep their effort.
-    assert.deepEqual(antigravityCliModelArgs('antigravity-gemini-3.7-flash-high'), ['--model', 'gemini-3.8-flash', '--effort', 'high']);
-    assert.deepEqual(antigravityCliModelArgs('antigravity:antigravity-claude-opus-5.5', 'high'), ['--model', 'claude-opus-5-5', '--effort', 'high']);
+test('Gemini 3.8 Flash launches as --model gemini-3.8-flash with no --effort', () => {
+    // Regressions: agy 1.5.15 rejected `--model "gemini-3.8-flash-medium" --effort ""`
+    // as an unknown model, and `--model gemini-3.8-flash --effort medium` with
+    // "--effort is not supported for model".
+    for (const requested of [undefined, ...REASONING_LEVELS]) {
+        assert.deepEqual(antigravityCliModelArgs('antigravity-gemini-3.8-flash', requested), ['--model', 'gemini-3.8-flash'], requested ?? 'default');
+    }
+    assert.deepEqual(antigravityCliModelArgs('antigravity:antigravity-gemini-3.8-flash', 'high'), ['--model', 'gemini-3.8-flash']);
+    // Retired and effort-suffixed saved selections run on the base model too.
+    assert.deepEqual(antigravityCliModelArgs('antigravity-gemini-3.7-flash-high'), ['--model', 'gemini-3.8-flash']);
+    assert.equal(antigravityRequestedCliModel('antigravity-gemini-3.8-flash', 'medium'), 'gemini-3.8-flash');
+});
+
+test('an effort-capable model launches as --model <base> --effort <level>', () => {
+    const catalog = withEffortModel(OPUS);
+    assert.deepEqual(antigravityCliModelArgs(OPUS, 'high', catalog), ['--model', 'claude-opus-5-5', '--effort', 'high']);
+    assert.deepEqual(antigravityCliModelArgs(`antigravity:${OPUS}`, 'low', catalog), ['--model', 'claude-opus-5-5', '--effort', 'low']);
+    assert.deepEqual(antigravityCliModelArgs(OPUS, undefined, catalog), ['--model', 'claude-opus-5-5', '--effort', 'medium']);
+    assert.equal(antigravityRequestedCliModel(OPUS, 'high', catalog), 'claude-opus-5-5-high');
     // Unsupported requests step down to the closest offered level.
-    assert.deepEqual(antigravityCliModelArgs('antigravity-gemini-4-carbon', 'xhigh'), ['--model', 'gemini-4-carbon', '--effort', 'high']);
+    assert.deepEqual(antigravityCliModelArgs('antigravity-gemini-4-carbon', 'xhigh', withEffortModel('antigravity-gemini-4-carbon')), ['--model', 'gemini-4-carbon', '--effort', 'high']);
+    // Without the declaration the same request omits --effort.
+    assert.deepEqual(antigravityCliModelArgs(OPUS, 'high'), ['--model', 'claude-opus-5-5']);
 });
 
 test('single-level and custom models omit --effort instead of passing it empty', () => {
+    assert.deepEqual(antigravityCliModelArgs('antigravity-gpt-oss-120b', 'high', withEffortModel('antigravity-gpt-oss-120b')), ['--model', 'gpt-oss-120b', '--effort', 'medium']);
     assert.deepEqual(antigravityCliModelArgs('antigravity-gpt-oss-120b', 'high'), ['--model', 'gpt-oss-120b']);
     assert.deepEqual(antigravityCliModelArgs('custom-preview-model', 'high'), ['--model', 'custom-preview-model']);
     assert.deepEqual(antigravityCliModelArgs('antigravity:custom-preview-model'), ['--model', 'custom-preview-model']);
@@ -149,22 +182,41 @@ function createAgent(): AntigravityAgent {
 
 type RunSpecBuilder = { buildRunSpec(params: Record<string, unknown>): AgentRunSpec };
 
-test('every Antigravity launch path passes the base model and a separate --effort', () => {
-    const agent = createAgent() as unknown as RunSpecBuilder;
-    const base = { worktreePath: '/tmp/worktree', githubToken: 'token', issueNumber: 7, modelName: 'antigravity-gemini-3.8-flash', reasoningLevel: 'medium' };
-    const paths: Record<string, Record<string, unknown>> = {
+function launchPaths(modelName: string, reasoningLevel: ModelReasoningLevel): Record<string, Record<string, unknown>> {
+    const base = { worktreePath: '/tmp/worktree', githubToken: 'token', issueNumber: 7, modelName, reasoningLevel };
+    return {
         'implementation / follow-up': { ...base, streamOutput: true },
         'native goal launch': { ...base, executionMode: 'goal', nativeGoalLaunch: true },
         'native goal resume': { ...base, executionMode: 'goal', resumeConversationId: 'conversation-1' },
         'review / analysis': { ...base, issueNumber: 0, executionType: 'analysis' },
         'context scout': { ...base, issueNumber: 0, readOnlyWorkspace: true, repositoryInspection: true },
     };
-    for (const [name, params] of Object.entries(paths)) {
+}
+
+test('every Antigravity launch path runs Gemini 3.8 Flash as --model gemini-3.8-flash with no --effort', () => {
+    const agent = createAgent() as unknown as RunSpecBuilder;
+    for (const [name, params] of Object.entries(launchPaths('antigravity-gemini-3.8-flash', 'medium'))) {
         const args = renderDockerRunArgs(agent.buildRunSpec(params));
         const { model, effort } = assertCliContract(args, name);
         assertInCliCatalog(model ?? '', effort, name);
         assert.equal(model, 'gemini-3.8-flash', name);
-        assert.equal(effort, 'medium', name);
+        assert.equal(args.includes('--effort'), false, `${name}: Gemini 3.8 Flash takes no --effort`);
         assert.equal(args.includes('gemini-3.8-flash-medium'), false, `${name}: no effort-suffixed model ID`);
     }
+});
+
+test('every Antigravity launch path passes --effort for a model that declares it', () => {
+    const agent = createAgent() as unknown as RunSpecBuilder;
+    // buildRunSpec reads the shipped catalog; declare support on its entry for this test.
+    const opus = ANTIGRAVITY_MODELS.find(model => model.id === OPUS)!;
+    opus.cliEffort = true;
+    try {
+        for (const [name, params] of Object.entries(launchPaths(OPUS, 'high'))) {
+            const args = renderDockerRunArgs(agent.buildRunSpec(params));
+            const { model, effort } = assertCliContract(args, name);
+            assertInCliCatalog(model ?? '', effort, name);
+            assert.equal(model, 'claude-opus-5-5', name);
+            assert.equal(effort, 'high', name);
+        }
+    } finally { delete opus.cliEffort; }
 });
