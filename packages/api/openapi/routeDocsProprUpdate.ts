@@ -83,8 +83,8 @@ const IdleBlockerSchema = z.object({ signal: z.string(), detail: z.string() });
 
 export const RestartHoldStatus = component('RestartHoldStatus', z.object({
   holdId: z.string().nullable().describe('This hold; `DELETE ?holdId=` releases it (and no later hold). Null when nothing is held.'),
-  held: z.boolean().describe('Whether new work is held back (every work queue paused); false when the hold could not be taken.'),
-  expiresAt: isoDateTime.nullable().describe('When the hold lapses on its own unless the restart (or `DELETE`) releases it first.'),
+  held: z.boolean().describe('Whether new work is held back (every work queue paused); false when the hold could not be taken, or lapsed while running work was read.'),
+  expiresAt: isoDateTime.nullable().describe('When the hold lapses on its own unless the restart (or `DELETE`) releases it first. Running work is read within the first half of the lease; switch the Machine only while enough of it is left, and take the hold again otherwise.'),
   blockers: z.array(IdleBlockerSchema).nullable().describe('Work running now, read after the hold; null when it could not be read.'),
   unreadable: z.array(IdleBlockerSchema).describe('Work sources that could not be read.'),
 }), 'The restart hold `propr deploy fly --update` takes before it switches the Machine.');
@@ -139,11 +139,11 @@ export const PROPR_UPDATE_ROUTE_DOCS: Record<string, RouteDoc> = {
   'POST /api/admin/updates/fly': {
     operationId: 'startFlyUpdate',
     summary: 'Update this Fly Machine to a newer ProPR release',
-    description: 'Checks that the target is a newer stable release, that the token covers the app and that the image exists, starts the rollback guard Machine, holds new work back and checks that none is running (unless confirmed), records the current image for rollback, then switches the Machine image through the Machines API.',
+    description: 'Checks that the target is a newer stable release, that the token covers the app and that the image exists, starts the rollback guard Machine, holds new work back and checks that none is running (unless confirmed), records the current image for rollback, then switches the Machine image through the Machines API. A switch request Fly does not answer (a timeout, a lost connection) is checked against the Machine: while it may still switch, the update is answered as started, with `update.message` saying so, and the guard and the hold on new work stay.',
     tags: ['Administration'],
     requestBody: { schema: FlyUpdateRequest },
     responses: {
-      202: { description: 'Fly accepted the update and restarts the Machine.', schema: FlyUpdateStarted },
+      202: { description: 'Fly accepted the update and restarts the Machine, or did not answer and may still (`update.message` says so).', schema: FlyUpdateStarted },
       400: { description: 'Not a newer stable release (`INVALID_TARGET`) or an invalid body.' },
       403: TOKEN_ERRORS[403],
       409: { description: 'Running work needs confirming (`RUNNING_WORK`), another update or rollback is restarting the instance (`RESTART_IN_PROGRESS`), the image does not exist (`IMAGE_NOT_FOUND`), or not on Fly (`NOT_FLY`).' },
@@ -159,7 +159,7 @@ export const PROPR_UPDATE_ROUTE_DOCS: Record<string, RouteDoc> = {
     tags: ['Administration'],
     requestBody: { schema: FlyRollbackRequest },
     responses: {
-      202: { description: 'Fly accepted the rollback and restarts the Machine.', schema: FlyUpdateAccepted },
+      202: { description: 'Fly accepted the rollback and restarts the Machine, or did not answer and may still (`update.message` says so).', schema: FlyUpdateAccepted },
       400: { description: 'An invalid body.' },
       403: TOKEN_ERRORS[403],
       409: { description: 'Running work needs confirming (`RUNNING_WORK`), another update or rollback is restarting the instance (`RESTART_IN_PROGRESS`), no rollback target is outstanding (`NO_ROLLBACK_IMAGE`), or not on Fly.' },

@@ -332,6 +332,46 @@ export class FlyUpdateApiError extends Error {
   }
 }
 
+/**
+ * How much of the instance's restart hold must be left when the Machine is
+ * switched: the Machines API call may take its whole 30 s timeout, and new
+ * work must stay held back until Fly stops the instance after accepting it.
+ */
+export const RESTART_HOLD_SWITCH_MARGIN_MS = 60_000;
+
+/**
+ * Whether a failed Machines API call is a definitive refusal: Fly answered
+ * with an error status, so the change was not made. A timeout, a lost
+ * connection, an unreadable answer or a gateway error (502, 504: the request
+ * may have reached the Machines API, which may still apply it) says nothing
+ * about the change: it may have been made.
+ */
+export function isDefinitiveFlyRefusal(error: unknown): boolean {
+  return error instanceof FlyUpdateApiError && error.status >= 400 && error.status !== 502 && error.status !== 504;
+}
+
+/** What a Machine switch whose request failed did; see {@link reconcileFailedFlySwitch}. */
+export type FlySwitchOutcome = 'switched' | 'refused' | 'unknown';
+
+/**
+ * What a Machine switch to `toImage` whose request failed did, read from the
+ * Machine: `switched` when it now runs `toImage` (Fly accepted the switch and
+ * the answer was lost), `refused` when it does not and Fly refused the
+ * request, `unknown` when it does not (or cannot be read) and Fly never
+ * answered. An unknown switch may still be applied, so whatever protects or
+ * recovers it (the restart hold, the rollback guard, the pending record) is
+ * kept rather than released.
+ */
+export async function reconcileFailedFlySwitch(
+  error: unknown,
+  readMachine: () => Promise<FlyMachineSnapshot | null | undefined>,
+  toImage: string,
+): Promise<{ outcome: FlySwitchOutcome; machine: FlyMachineSnapshot | null }> {
+  const machine = (await readMachine().catch(() => null)) ?? null;
+  if (machine && flyMachineAppImage(machine.config) === toImage) return { outcome: 'switched', machine };
+  return { outcome: isDefinitiveFlyRefusal(error) ? 'refused' : 'unknown', machine };
+}
+
 /** The two Machines API calls a self-update needs, scoped to one Machine. */
 export interface FlyMachineUpdateClient {
   getMachine(): Promise<FlyMachineSnapshot>;

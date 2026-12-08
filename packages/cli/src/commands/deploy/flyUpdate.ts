@@ -16,6 +16,13 @@
  *   checked and built from that read: another update may have switched it
  *   since the first read (its hold had ended), and a snapshot from before
  *   would downgrade it and record the wrong previous image;
+ * - the switch is made only while the hold has time left to outlast it; a
+ *   hold that lapsed (or is about to) while the Machine was read is taken,
+ *   and running work checked, again;
+ * - a switch request that fails without Fly refusing it (a timeout, a lost
+ *   connection) may have been applied: the Machine is read to tell, and while
+ *   it may still switch, the hold stays (the restarted instance or its lease
+ *   ends it);
  * - after the restart, /health must report the new version;
  * - --dry-run prints the plan and changes nothing.
  */
@@ -23,6 +30,7 @@
 import {
   FLY_UPDATE_PIN_NOTE,
   FLY_UPDATE_TOKEN_ENV,
+  RESTART_HOLD_SWITCH_MARGIN_MS,
   buildFlyMachineImageUpdate,
   buildFlyMachineRollback,
   flyMachineAppImage,
@@ -31,6 +39,7 @@ import {
   normalizeStableVersion,
   proprAppImage,
   proprImageVersion,
+  reconcileFailedFlySwitch,
   updateTargetProblem,
   type FlyMachineImageUpdate,
   type FlyMachineSnapshot,
@@ -80,6 +89,8 @@ export interface FlyUpdateCliDeps {
 export interface RestartHoldResult {
   /** Whether new work is held back. */
   held: boolean;
+  /** When the hold lapses on its own, on this machine's clock (epoch ms); null when nothing is held. */
+  expiresAt: number | null;
   /** Work running now; null when (some of) it could not be read. */
   blockers: IdleBlocker[] | null;
   /** Let held work start again: the restart is not happening. */
@@ -140,6 +151,25 @@ export function withUpdateTokenSecret(body: FlyMachineImageUpdate["body"]): FlyM
       }),
     },
   };
+}
+
+/** How often a hold that lapsed before the switch is taken again. */
+const RESTART_HOLD_ATTEMPTS = 3;
+
+/** Why the restart is refused with this hold (unless --yes), or null when it may go ahead. */
+function holdRefusal(options: FlyUpdateCliOptions, url: string, hold: RestartHoldResult | null): string | null {
+  if (options.yes) return null;
+  if (!hold || !hold.held) {
+    return `New work on ${url} could not be held back for the restart (sign in with \`propr login\` as an instance administrator; an instance older than this CLI cannot), so the restart could interrupt work. Pass --yes to restart anyway.`;
+  }
+  if (hold.blockers === null) return `What is running on ${url} could not be read, so the restart could interrupt work. Pass --yes to restart anyway.`;
+  if (hold.blockers.length > 0) return `The restart would interrupt running work (${hold.blockers.map((blocker) => blocker.detail).join("; ")}). Wait for it to finish, or pass --yes.`;
+  return null;
+}
+
+/** Whether a hold no longer has the time left to outlast the switch (new work could start before Fly stops the instance). */
+function holdLapsing(hold: RestartHoldResult | null, now: number): boolean {
+  return !!hold?.held && (hold.expiresAt === null || hold.expiresAt - now < RESTART_HOLD_SWITCH_MARGIN_MS);
 }
 
 async function waitForVersion(deps: FlyUpdateCliDeps, url: string, version: string | null, timeoutMs: number): Promise<boolean> {
@@ -248,50 +278,77 @@ export async function runFlyUpdate(options: FlyUpdateCliOptions, deps: FlyUpdate
     withSecret = secret !== "unavailable";
   }
 
-  // Last step before the switch: the instance stops new work from starting, then reports what runs now.
-  // An earlier status is no authorization: work may have started since it was published.
-  const hold = await deps.holdRestart(url).catch((error: unknown) => {
-    if (error instanceof RestartInProgressError) throw error;
-    return null;
-  });
-  if (!options.yes) {
-    const refusal = !hold || !hold.held
-      ? `New work on ${url} could not be held back for the restart (sign in with \`propr login\` as an instance administrator; an instance older than this CLI cannot), so the restart could interrupt work. Pass --yes to restart anyway.`
-      : hold.blockers === null
-        ? `What is running on ${url} could not be read, so the restart could interrupt work. Pass --yes to restart anyway.`
-        : hold.blockers.length > 0
-          ? `The restart would interrupt running work (${hold.blockers.map((blocker) => blocker.detail).join("; ")}). Wait for it to finish, or pass --yes.`
-          : null;
+  const now = deps.now ?? Date.now;
+  let hold: RestartHoldResult | null = null;
+  let fresh: { update: FlyMachineImageUpdate; body: FlyMachineImageUpdate["body"] } | null = null;
+  for (let attempt = 1; ; attempt += 1) {
+    // Last steps before the switch: the instance stops new work from starting, then reports what runs now.
+    // An earlier status is no authorization: work may have started since it was published.
+    hold = await deps.holdRestart(url).catch((error: unknown) => {
+      if (error instanceof RestartInProgressError) throw error;
+      return null;
+    });
+    const refusal = holdRefusal(options, url, hold);
     if (refusal) {
       await hold?.release().catch(() => undefined);
       throw new Error(refusal);
     }
-  }
 
-  // The first read (and the checks made on it) predates the hold: another update may have switched the
-  // Machine since, its hold already ended. Check and build the switch from the Machine as it is now.
-  let fresh: { update: FlyMachineImageUpdate; body: FlyMachineImageUpdate["body"] } | null;
-  try {
-    fresh = await rereadForSwitch(options, deps, machine.id, update, targetVersion, withSecret);
-  } catch (error) {
+    // The first read (and the checks made on it) predates the hold: another update may have switched the
+    // Machine since, its hold already ended. Check and build the switch from the Machine as it is now.
+    try {
+      fresh = await rereadForSwitch(options, deps, machine.id, update, targetVersion, withSecret);
+    } catch (error) {
+      await hold?.release().catch(() => undefined);
+      throw error;
+    }
+    if (!fresh) {
+      await hold?.release().catch(() => undefined);
+      return { machineId: machine.id, fromImage: update.toImage, toImage: update.toImage, confirmed: true };
+    }
+    // Right before the switch: the hold must still be in place, with time to outlast it.
+    if (!holdLapsing(hold, now())) break;
     await hold?.release().catch(() => undefined);
-    throw error;
-  }
-  if (!fresh) {
-    await hold?.release().catch(() => undefined);
-    return { machineId: machine.id, fromImage: update.toImage, toImage: update.toImage, confirmed: true };
+    if (attempt < RESTART_HOLD_ATTEMPTS) {
+      deps.log(`The hold on new work at ${url} lapsed (or was about to) before the switch; holding new work back and checking it again.`);
+      continue;
+    }
+    // It could not be kept until the switch: no better than a hold that could not be taken.
+    hold = null;
+    if (!options.yes) {
+      throw new Error(`New work on ${url} could not be held back until the switch (the hold lapsed ${RESTART_HOLD_ATTEMPTS} times before the Machine was switched), so the restart could interrupt work. Nothing was changed; run the command again, or pass --yes to restart anyway.`);
+    }
+    break;
   }
   update = fresh.update;
 
   let updated: FlyMachineSnapshot;
   try {
     updated = await deps.updateMachine(options.app, machine.id, fresh.body);
+    // Accepted: the instance that boots after the restart lets held work start again.
+    deps.log("Fly accepted the new config; the Machine is restarting (migrations run on boot).");
   } catch (error) {
-    await hold?.release().catch(() => undefined);
-    throw error;
+    // A failed request is not a refusal by itself: Fly may have accepted the switch and the answer been lost.
+    const settled = await reconcileFailedFlySwitch(
+      error,
+      async () => (await deps.listMachines(options.app)).find((candidate) => candidate.id === machine.id),
+      update.toImage,
+    );
+    if (settled.outcome === "refused") {
+      await hold?.release().catch(() => undefined);
+      throw error;
+    }
+    const reason = error instanceof Error ? error.message : String(error);
+    if (settled.outcome === "unknown" || !settled.machine) {
+      // It may still switch: the hold stays, and the restarted instance (or the hold's lease) lets held work start again.
+      const recovery = options.rollback
+        ? `check \`fly logs --app ${options.app}\``
+        : `if it switched and does not come up, roll back with \`propr deploy fly --update --rollback --app ${options.app}\``;
+      throw new Error(`Fly did not confirm the switch of Machine ${machine.id} to ${update.toImage} (${reason}), and the Machine does not show it yet: it may still restart on it. Check \`fly status --app ${options.app}\`; ${recovery}.`);
+    }
+    deps.log(`Fly did not answer the switch request (${reason}), but Machine ${machine.id} now runs ${update.toImage}; it is restarting (migrations run on boot).`);
+    updated = settled.machine;
   }
-  // Accepted: the instance that boots after the restart lets held work start again.
-  deps.log("Fly accepted the new config; the Machine is restarting (migrations run on boot).");
   await deps.waitStarted(options.app, updated);
   const expected = proprImageVersion(update.toImage);
   const confirmed = await waitForVersion(deps, url, expected, healthTimeoutMs);

@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { FLY_PREVIOUS_IMAGE_METADATA_KEY, FLY_ROLE_METADATA_KEY, FLY_UPDATE_GUARD_ROLE, FLY_UPDATE_TOKEN_ENV, type FlyMachineImageUpdate, type FlyMachineSnapshot, type IdleBlocker } from "@propr/shared";
+import { FLY_PREVIOUS_IMAGE_METADATA_KEY, FLY_ROLE_METADATA_KEY, FLY_UPDATE_GUARD_ROLE, FLY_UPDATE_TOKEN_ENV, FlyUpdateApiError, type FlyMachineImageUpdate, type FlyMachineSnapshot, type IdleBlocker } from "@propr/shared";
 import { RestartInProgressError, runFlyUpdate, selectControlPlaneMachine, type FlyUpdateCliDeps } from "./flyUpdate.js";
+
+/** The instance's restart hold lease. */
+const HOLD_LEASE_MS = 5 * 60_000;
 
 function controlPlane(image = "docker.io/propr/app:0.9.4", metadata: Record<string, string> = {}): FlyMachineSnapshot {
   return {
@@ -31,7 +34,7 @@ function deps(overrides: Partial<FlyUpdateCliDeps> = {}, machine = controlPlane(
     imageExists: async () => true,
     healthVersion: async () => { healthCalls += 1; return healthCalls > 1 ? "0.10.0" : "0.9.4"; },
     runningWork: async () => [],
-    holdRestart: async () => { events.push("hold"); return { held: true, blockers: [], release: async () => { events.push("release"); } }; },
+    holdRestart: async () => { events.push("hold"); return { held: true, expiresAt: Date.now() + HOLD_LEASE_MS, blockers: [], release: async () => { events.push("release"); } }; },
     sleep: async () => {},
     log: (line) => log.push(line),
     ...overrides,
@@ -60,12 +63,12 @@ test("refuses a downgrade and a pre-release", async () => {
 test("refuses while work is running or unreadable, unless --yes", async () => {
   const released: string[] = [];
   const busyBlockers: IdleBlocker[] = [{ signal: "agent_runs", detail: "1 agent run in progress" }];
-  const busyHold = { held: true, blockers: busyBlockers, release: async () => { released.push("busy"); } };
+  const busyHold = { held: true, expiresAt: Date.now() + HOLD_LEASE_MS, blockers: busyBlockers, release: async () => { released.push("busy"); } };
   const busy = deps({ holdRestart: async () => busyHold });
   await assert.rejects(runFlyUpdate({ app: "my-propr" }, busy.value), /1 agent run in progress/);
   assert.equal(busy.updates.length, 0);
   assert.deepEqual(released, ["busy"], "a refusal lets held work start again");
-  const unknown = deps({ holdRestart: async () => ({ held: true, blockers: null, release: async () => {} }) });
+  const unknown = deps({ holdRestart: async () => ({ held: true, expiresAt: Date.now() + HOLD_LEASE_MS, blockers: null, release: async () => {} }) });
   await assert.rejects(runFlyUpdate({ app: "my-propr" }, unknown.value), /--yes/);
   await runFlyUpdate({ app: "my-propr", yes: true }, busy.value);
   assert.equal(busy.updates.length, 1);
@@ -75,7 +78,7 @@ test("an earlier empty status does not authorize the restart: the hold reads wor
   // The published status says nothing runs; a task started since. Only the hold's live read sees it.
   const d = deps({
     runningWork: async () => [],
-    holdRestart: async () => ({ held: true, blockers: [{ signal: "agent_runs", detail: "1 active agent run" }], release: async () => {} }),
+    holdRestart: async () => ({ held: true, expiresAt: Date.now() + HOLD_LEASE_MS, blockers: [{ signal: "agent_runs", detail: "1 active agent run" }], release: async () => {} }),
   });
   await assert.rejects(runFlyUpdate({ app: "my-propr" }, d.value), /1 active agent run/);
   assert.equal(d.updates.length, 0);
@@ -91,7 +94,7 @@ test("the hold is the last step before the switch and is kept for the restart; a
   await runFlyUpdate({ app: "my-propr" }, d.value);
   assert.deepEqual(d.events, ["hold", "switch"]);
 
-  const refused = deps({ updateMachine: async () => { throw new Error("HTTP 500"); } });
+  const refused = deps({ updateMachine: async () => { throw new FlyUpdateApiError(500, "Fly Machines API POST machine m-cp failed with HTTP 500"); } });
   await assert.rejects(runFlyUpdate({ app: "my-propr" }, refused.value), /HTTP 500/);
   assert.deepEqual(refused.events, ["hold", "release"]);
 });
@@ -222,7 +225,7 @@ function sharedApp(image = "docker.io/propr/app:0.9.4") {
     holdRestart: async () => {
       if (held) throw new RestartInProgressError("Another update or rollback is restarting the instance.");
       held = true;
-      return { held: true, blockers: [], release: async () => { held = false; } };
+      return { held: true, expiresAt: Date.now() + HOLD_LEASE_MS, blockers: [], release: async () => { held = false; } };
     },
     ...overrides,
   });
@@ -292,4 +295,62 @@ test("a rollback whose target changed since it was read is refused and releases 
   await assert.rejects(runFlyUpdate({ app: "my-propr", rollback: true }, d.value), /changed while the rollback was being prepared/);
   assert.deepEqual(d.updates, []);
   assert.deepEqual(d.events, ["hold", "release"]);
+});
+
+/** A restart hold with `leftMs` until it lapses, recorded in `d.events`. */
+function holdWith(d: ReturnType<typeof deps>, leftMs: number, blockers: IdleBlocker[] = []) {
+  d.events.push("hold");
+  return { held: true, expiresAt: Date.now() + leftMs, blockers, release: async () => { d.events.push("release"); } };
+}
+
+test("a hold that lapsed (or is about to) while the Machine was read is taken, and work checked, again before the switch", async () => {
+  const d = deps();
+  const left = [10_000, HOLD_LEASE_MS];
+  d.value.holdRestart = async () => holdWith(d, left.shift() as number);
+  await runFlyUpdate({ app: "my-propr" }, d.value);
+  assert.deepEqual(d.events, ["hold", "release", "hold", "switch"]);
+
+  // The second check sees work that started meanwhile.
+  const busy = deps();
+  const checks = [() => holdWith(busy, 10_000), () => holdWith(busy, HOLD_LEASE_MS, [{ signal: "agent_runs", detail: "1 active agent run" }])];
+  busy.value.holdRestart = async () => (checks.shift() as () => ReturnType<typeof holdWith>)();
+  await assert.rejects(runFlyUpdate({ app: "my-propr" }, busy.value), /1 active agent run/);
+  assert.deepEqual(busy.updates, []);
+});
+
+test("a hold that keeps lapsing before the switch refuses without --yes and changes nothing", async () => {
+  const d = deps();
+  d.value.holdRestart = async () => holdWith(d, 10_000);
+  await assert.rejects(runFlyUpdate({ app: "my-propr" }, d.value), /could not be held back until the switch[\s\S]*--yes/);
+  assert.deepEqual(d.updates, []);
+  assert.deepEqual(d.events, ["hold", "release", "hold", "release", "hold", "release"]);
+  await runFlyUpdate({ app: "my-propr", yes: true }, d.value);
+  assert.equal(d.updates.length, 1);
+});
+
+const lostAnswer = () => new DOMException("The operation was aborted due to timeout", "TimeoutError");
+
+test("a switch Fly applied but whose answer was lost is followed through, keeping the hold for the restart", async () => {
+  let machine = controlPlane();
+  const d = deps({ listMachines: async () => [structuredClone(machine)] });
+  d.value.updateMachine = async (_app, _id, body) => {
+    d.events.push("switch");
+    d.updates.push(body);
+    machine = { ...machine, config: structuredClone(body.config) };
+    throw lostAnswer();
+  };
+  const result = await runFlyUpdate({ app: "my-propr" }, d.value);
+  assert.equal(result.toImage, "docker.io/propr/app:0.10.0");
+  assert.equal(result.confirmed, true);
+  assert.deepEqual(d.events, ["hold", "switch"]);
+  assert.ok(d.log.some((line) => /did not answer the switch request[\s\S]*now runs docker\.io\/propr\/app:0\.10\.0/.test(line)));
+});
+
+test("a switch Fly never answered that the Machine does not show keeps the hold and says how to recover", async () => {
+  for (const error of [lostAnswer(), new TypeError("fetch failed"), new FlyUpdateApiError(504, "Fly Machines API POST machine m-cp failed with HTTP 504")]) {
+    const d = deps();
+    d.value.updateMachine = async () => { d.events.push("switch"); throw error; };
+    await assert.rejects(runFlyUpdate({ app: "my-propr" }, d.value), /did not confirm the switch[\s\S]*fly status --app my-propr[\s\S]*--update --rollback --app my-propr/);
+    assert.deepEqual(d.events, ["hold", "switch"], "the hold stays: the Machine may still restart");
+  }
 });

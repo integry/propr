@@ -4,6 +4,7 @@ import {
   PROPR_AIR_GAPPED_ENV,
   PROPR_APP_IMAGE_REPOSITORY,
   PROPR_VERSION,
+  RESTART_HOLD_SWITCH_MARGIN_MS,
   FlyUpdateApiError,
   buildFlyMachineImageUpdate,
   buildFlyMachineRollback,
@@ -14,6 +15,7 @@ import {
   proprAppImage,
   proprAppImageExists,
   proprImageVersion,
+  reconcileFailedFlySwitch,
   updateTargetProblem,
   type FlyMachineSnapshot,
   type FlyMachineUpdateClient,
@@ -48,6 +50,12 @@ export const FLY_INTERNAL_MACHINES_API_URL = 'http://_api.internal:4280';
 
 /** How long a read of this Machine's config (for the rollback target shown in Settings) is reused. */
 const MACHINE_READ_TTL_MS = 60_000;
+/** How often a restart hold that lapsed before the switch is taken again. */
+const RESTART_HOLD_ATTEMPTS = 2;
+/** A hold that could not be kept until the switch: no better than one that could not be taken. */
+const UNHELD: RestartHold = {
+  id: null, work: { blockers: null, unreadable: [] }, held: false, expiresAt: null, remainingMs: () => 0, release: async () => undefined,
+};
 
 export interface FlyUpdateContext {
   app: string;
@@ -356,45 +364,77 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
    * Holds new work back, then checks what runs now (after every other await of
    * the operation, right before the switch). A refusal releases the hold.
    * Refused while another update or rollback holds the restart: that one may
-   * be switching the Machine right now.
+   * be switching the Machine right now. A hold without the time left to
+   * outlast the switch (it lapsed, or is about to) no longer keeps new work
+   * from starting: it is taken, and work checked, again; one that cannot be
+   * kept counts as a hold that could not be taken (the restart needs confirming).
    */
   const holdForRestart = async (confirmed: boolean, action: 'update' | 'rollback'): Promise<RestartHold> => {
-    let hold: RestartHold;
-    try {
-      hold = await deps.gate.hold();
-    } catch (error) {
-      if (error instanceof RestartHoldActiveError) throw new FlyUpdateError('RESTART_IN_PROGRESS', 409, error.message);
-      throw error;
+    for (let attempt = 1; ; attempt += 1) {
+      let hold: RestartHold;
+      try {
+        hold = await deps.gate.hold();
+      } catch (error) {
+        if (error instanceof RestartHoldActiveError) throw new FlyUpdateError('RESTART_IN_PROGRESS', 409, error.message);
+        throw error;
+      }
+      if (hold.held && hold.remainingMs() < RESTART_HOLD_SWITCH_MARGIN_MS) {
+        await hold.release();
+        if (attempt < RESTART_HOLD_ATTEMPTS) continue;
+        hold = UNHELD;
+      }
+      try {
+        requireRunningWorkConfirmed(hold.work, confirmed, action);
+      } catch (error) {
+        await hold.release();
+        throw error;
+      }
+      return hold;
     }
-    try {
-      requireRunningWorkConfirmed(hold.work, confirmed, action);
-    } catch (error) {
-      await hold.release();
-      throw error;
-    }
-    return hold;
   };
 
-  /** Records the operation, then switches the Machine; a refused switch is recorded as failed and lets held work start again. */
-  const switchMachine = async ({ client, record, body, hold, failure }: {
+  /**
+   * Holds new work back and checks it, records the operation, then switches
+   * the Machine. Nothing is awaited between the hold's check and the switch
+   * request, so the hold checked is the one in place when Fly is asked.
+   *
+   * A failed request is not a refusal by itself: Fly may have accepted the
+   * switch and the answer been lost (this process is the one Fly stops). The
+   * Machine is read to tell. A switch Fly refused is recorded as failed and
+   * lets held work start again (throws). A switch the Machine shows, or one
+   * that may still happen, keeps the pending record (confirmed at boot) and
+   * the hold (released by the restarted process, or by its lease when no
+   * restart follows); the record is returned, with a message when unconfirmed.
+   */
+  const switchMachine = async ({ client, record, body, confirmed, action, failure }: {
     client: FlyMachineUpdateClient;
     record: FlyUpdateRecord;
     body: Parameters<FlyMachineUpdateClient['updateMachine']>[0];
-    hold: RestartHold;
+    confirmed: boolean;
+    action: 'update' | 'rollback';
     failure: string;
-  }): Promise<void> => {
+  }): Promise<FlyUpdateRecord> => {
+    const hold = await holdForRestart(confirmed, action);
     // Recorded before the switch: Fly stops this process right after it accepts the new config.
     deps.store.writeRecord(record);
     machineRead = null;
     try {
       await client.updateMachine(body);
+      return record;
     } catch (error) {
-      const refused = apiFailure(error, failure);
-      deps.store.writeRecord({ ...record, phase: 'failed', finishedAt: new Date(now()).toISOString(), message: refused.message });
-      await hold.release();
-      throw refused;
+      const { outcome } = await reconcileFailedFlySwitch(error, () => client.getMachine(), record.toImage);
+      if (outcome === 'switched') return record;
+      if (outcome === 'refused') {
+        const refused = apiFailure(error, failure);
+        deps.store.writeRecord({ ...record, phase: 'failed', finishedAt: new Date(now()).toISOString(), message: refused.message });
+        await hold.release();
+        throw refused;
+      }
+      const reason = error instanceof Error ? error.message : String(error);
+      const pending: FlyUpdateRecord = { ...record, message: `Fly did not confirm the switch (${reason}); the Machine may still restart on ${record.toImage}.` };
+      deps.store.writeRecord(pending);
+      return pending;
     }
-    // Accepted: the process that boots after the restart releases the hold (see RestartGate.releaseLeftoverHold).
   };
 
   const start = async (input: StartFlyUpdateInput): Promise<StartedFlyUpdate> => {
@@ -431,30 +471,20 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
     } catch (error) {
       throw new FlyUpdateError('ROLLBACK_GUARD_FAILED', 502, `The rollback guard Machine could not be started, so the update was not started: ${error instanceof Error ? error.message : String(error)}`);
     }
-    const dropGuard = async () => { await guard?.destroy().catch(() => undefined); };
-
-    let hold: RestartHold;
-    try {
-      hold = await holdForRestart(input.confirmRunningWork === true, 'update');
-    } catch (error) {
-      await dropGuard();
-      throw error;
-    }
-    const record: FlyUpdateRecord = {
-      phase: 'restarting',
-      action: 'update',
-      fromImage: update.fromImage,
-      toImage: update.toImage,
-      fromVersion,
-      toVersion: version,
-      startedAt: new Date(now()).toISOString(),
+    const planned: FlyUpdateRecord = {
+      phase: 'restarting', action: 'update', fromImage: update.fromImage, toImage: update.toImage,
+      fromVersion, toVersion: version, startedAt: new Date(now()).toISOString(),
     };
+    let record: FlyUpdateRecord;
     try {
-      await switchMachine({ client, record, body: update.body, hold, failure: 'Switching the Machine image failed' });
+      const confirmed = input.confirmRunningWork === true;
+      record = await switchMachine({ client, record: planned, body: update.body, confirmed, action: 'update', failure: 'Switching the Machine image failed' });
     } catch (error) {
-      await dropGuard();
+      // Not started, or refused by Fly: the Machine keeps its image, so the guard has nothing to roll back.
+      await guard?.destroy().catch(() => undefined);
       throw error;
     }
+    // Also when Fly did not confirm the switch: the guard stays, so a new image that never comes up can still be rolled back.
     return { record, guard: guard?.handle ?? null };
   };
 
@@ -467,18 +497,12 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
       ? buildFlyMachineRollback(machine)
       : buildFlyMachineImageUpdate(machine, target, { recordPrevious: false });
     // A rollback restarts the Machine just like an update does.
-    const hold = await holdForRestart(input.confirmRunningWork === true, 'rollback');
     const record: FlyUpdateRecord = {
-      phase: 'rolling_back',
-      action: 'rollback',
-      fromImage: update.fromImage,
-      toImage: update.toImage,
-      fromVersion: proprImageVersion(update.fromImage),
-      toVersion: proprImageVersion(update.toImage),
-      startedAt: new Date(now()).toISOString(),
+      phase: 'rolling_back', action: 'rollback', fromImage: update.fromImage, toImage: update.toImage,
+      fromVersion: proprImageVersion(update.fromImage), toVersion: proprImageVersion(update.toImage), startedAt: new Date(now()).toISOString(),
     };
-    await switchMachine({ client, record, body: update.body, hold, failure: 'Rolling back the Machine image failed' });
-    return record;
+    const confirmed = input.confirmRunningWork === true;
+    return switchMachine({ client, record, body: update.body, confirmed, action: 'rollback', failure: 'Rolling back the Machine image failed' });
   };
 
   return { status, saveToken, removeToken: () => deps.store.removeToken(), start, rollback };

@@ -57,3 +57,17 @@ test("a hold another update owns is reported, not taken for an instance without 
   const busy = (async () => new Response(JSON.stringify({ error: "Another update or rollback is restarting the instance.", code: "RESTART_IN_PROGRESS" }), { status: 409 })) as typeof fetch;
   await assert.rejects(holdRestart("https://my-propr.fly.dev", "gh-token", { fetchImpl: busy }), RestartInProgressError);
 });
+
+test("the hold's expiry is carried over, on this machine's clock", async () => {
+  // The instance's clock runs ten minutes ahead of this one; its hold has five minutes left.
+  const server = NOW + 10 * 60_000;
+  const answer = (headers: Record<string, string>, body: Record<string, unknown> = {}) => (async () => new Response(JSON.stringify({
+    holdId: "hold-1", held: true, expiresAt: new Date(server + 5 * 60_000).toISOString(), blockers: [], unreadable: [], ...body,
+  }), { status: 200, headers })) as typeof fetch;
+  const skewed = await holdRestart("https://my-propr.fly.dev", "gh-token", { fetchImpl: answer({ Date: new Date(server).toUTCString() }), now: () => NOW });
+  assert.equal(skewed?.expiresAt, NOW + 5 * 60_000 - 1_000, "five minutes from now here, a second early for the header's resolution");
+  const undated = await holdRestart("https://my-propr.fly.dev", "gh-token", { fetchImpl: answer({}), now: () => NOW });
+  assert.equal(undated?.expiresAt, server + 5 * 60_000, "as reported, without the instance's clock");
+  const unheld = await holdRestart("https://my-propr.fly.dev", "gh-token", { fetchImpl: answer({}, { holdId: null, held: false, expiresAt: null }), now: () => NOW });
+  assert.equal(unheld?.expiresAt, null);
+});

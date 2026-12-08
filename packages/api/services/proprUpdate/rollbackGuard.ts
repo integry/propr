@@ -12,6 +12,7 @@ import {
   flyMachinePreviousImage,
   flyPublicUrl,
   flyTokenAuthorization,
+  reconcileFailedFlySwitch,
   type FlyMachineSnapshot,
   type FlyMachineUpdateClient,
 } from '@propr/shared';
@@ -38,6 +39,9 @@ import {
  *    administrator's update request returned (only its hash is stored here);
  *  - refuses when the update came up (the rollback in Settings applies then)
  *    or the Machine no longer runs the update's image;
+ *  - reads the Machine when its rollback request fails, since Fly may have
+ *    applied it and the answer been lost: a rollback the Machine shows is
+ *    reported as done, also to a retry after an unconfirmed attempt;
  *  - answers 503 only when the instance cannot be reached (it is restarting);
  *  - exits once the instance reports the new version, once a rollback it ran
  *    reports the previous one, or at its deadline; `auto_destroy` then removes it.
@@ -274,6 +278,8 @@ export function createRollbackGuard(deps: RollbackGuardDeps): RollbackGuard {
   const now = deps.now ?? Date.now;
   const log = deps.log ?? (message => console.log(`[update-guard] ${message}`));
   let rollback: { startedAt: string } | null = null;
+  /** A rollback request Fly never answered: the Machine may have been rolled back all the same. */
+  let unconfirmed = false;
   let inFlight: Promise<{ status: number; body: unknown }> | null = null;
 
   const rollbackRecord = (startedAt: string) => ({
@@ -282,6 +288,12 @@ export function createRollbackGuard(deps: RollbackGuardDeps): RollbackGuard {
     fromVersion: config.toVersion, toVersion: config.fromVersion,
     startedAt,
   });
+
+  const rolledBack = (): { status: number; body: unknown } => {
+    rollback = { startedAt: new Date(now()).toISOString() };
+    log(`rolled Machine ${config.machineId} back from ${config.toImage} to ${config.fromImage}`);
+    return { status: 202, body: { update: rollbackRecord(rollback.startedAt) } };
+  };
 
   const rollBack = async (): Promise<{ status: number; body: unknown }> => {
     if (rollback) return { status: 202, body: { update: rollbackRecord(rollback.startedAt) } };
@@ -294,7 +306,10 @@ export function createRollbackGuard(deps: RollbackGuardDeps): RollbackGuard {
     } catch (error) {
       return { status: 502, body: { code: 'FLY_API_FAILED', error: `Reading the Machine failed: ${(error as Error).message}` } };
     }
-    if (flyMachineAppImage(machine.config) !== config.toImage) {
+    const image = flyMachineAppImage(machine.config);
+    // An earlier request Fly did not confirm was applied after all.
+    if (unconfirmed && image === config.fromImage) return rolledBack();
+    if (image !== config.toImage) {
       return { status: 409, body: { code: 'MACHINE_CHANGED', error: `Machine ${config.machineId} no longer runs ${config.toImage}; nothing was changed.` } };
     }
     const update = flyMachinePreviousImage(machine.config) === config.fromImage
@@ -303,11 +318,15 @@ export function createRollbackGuard(deps: RollbackGuardDeps): RollbackGuard {
     try {
       await deps.client.updateMachine(update.body);
     } catch (error) {
-      return { status: 502, body: { code: 'FLY_API_FAILED', error: `Rolling back the Machine image failed: ${(error as Error).message}` } };
+      // Not a refusal by itself: Fly may have rolled the Machine back and the answer been lost.
+      const { outcome } = await reconcileFailedFlySwitch(error, () => deps.client.getMachine(), config.fromImage);
+      if (outcome === 'switched') return rolledBack();
+      const reason = (error as Error).message;
+      if (outcome === 'refused') return { status: 502, body: { code: 'FLY_API_FAILED', error: `Rolling back the Machine image failed: ${reason}` } };
+      unconfirmed = true;
+      return { status: 502, body: { code: 'FLY_API_FAILED', error: `Fly did not confirm the rollback (${reason}); the Machine may still switch back. Retry to check.` } };
     }
-    rollback = { startedAt: new Date(now()).toISOString() };
-    log(`rolled Machine ${config.machineId} back from ${config.toImage} to ${config.fromImage}`);
-    return { status: 202, body: { update: rollbackRecord(rollback.startedAt) } };
+    return rolledBack();
   };
 
   return {

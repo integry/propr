@@ -38,6 +38,12 @@ import {
  *
  * The hold has a lease: when neither a restart nor a release follows (the CLI
  * stopped between its check and the switch), the queues resume by themselves.
+ * The check uses at most half of it (a read still outstanding then is
+ * abandoned and the work is unknown), so a hold is returned with time left
+ * for the switch. A hold released while its check ran (its lease lapsed) is
+ * not returned as held: new work may have started since, so the check vouches
+ * for nothing. Callers check {@link RestartHold.remainingMs} right before they
+ * switch the Machine, and take the hold again when too little is left.
  *
  * One hold at a time: while a hold is in place another is refused (it would
  * resume the first one's queues while its owner switches the Machine), and
@@ -62,6 +68,8 @@ export interface RestartHold {
   held: boolean;
   /** When the hold lapses on its own (epoch ms); null when nothing is held. */
   expiresAt: number | null;
+  /** How long this hold stays in place (ms): 0 once it lapsed or was released, and when nothing is held. */
+  remainingMs(): number;
   /** Let held work start again (the restart is not happening). Releases this hold only; idempotent. */
   release(): Promise<void>;
 }
@@ -167,6 +175,8 @@ function parseHold(raw: string | null): HoldRecord | null {
 interface HoldEntry {
   id: string;
   record: HoldRecord;
+  /** When the lease ends (epoch ms): the timer releases the hold then. */
+  expiresAt: number;
   timer: NodeJS.Timeout | null;
   /** False while the queues are still being paused: nobody holds the id yet. */
   acquired: boolean;
@@ -323,7 +333,8 @@ export function createRestartGate(deps: RestartGateDeps): RestartGate {
       }
       await deps.store.write(JSON.stringify(record));
       entry.acquired = true;
-      entry.timer = setTimeout(() => { void releaseHold(entry.id).catch(() => undefined); }, leaseMs);
+      // The lease ends when the hold says it does (`expiresAt`), not a lease after the queues were paused.
+      entry.timer = setTimeout(() => { void releaseHold(entry.id).catch(() => undefined); }, Math.max(0, entry.expiresAt - now()));
       entry.timer.unref?.();
       return true;
     } catch (error) {
@@ -335,22 +346,52 @@ export function createRestartGate(deps: RestartGateDeps): RestartGate {
     }
   });
 
+  /** Time left on a hold: none unless it is still the hold in place. */
+  const remaining = (entry: HoldEntry): number => (current === entry && entry.acquired ? Math.max(0, entry.expiresAt - now()) : 0);
+
+  /**
+   * Running work, read by `deadline`: a read still outstanding then is
+   * abandoned and the work is unknown, so the check never outlasts the hold
+   * it is made under.
+   */
+  const evaluateBy = async (deadline: number): Promise<RunningWorkCheck> => {
+    const unknown: RunningWorkCheck = { blockers: null, unreadable: [] };
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<RunningWorkCheck>(resolve => { timer = setTimeout(() => resolve(unknown), Math.max(0, deadline - now())); });
+    try {
+      return await Promise.race([evaluate().catch(() => unknown), late]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const notHeld = (): RestartHold => ({
+    id: null, work: { blockers: null, unreadable: [] }, held: false, expiresAt: null, remainingMs: () => 0, release: async () => undefined,
+  });
+
   const hold = async (): Promise<RestartHold> => {
     // Refused while another hold is in place, before anything is paused or resumed: that hold's
     // check already ran and its owner may be switching the Machine now.
-    if (current) throw new RestartHoldActiveError(current.acquired ? Date.parse(current.record.expiresAt) : null);
+    if (current) throw new RestartHoldActiveError(current.acquired ? current.expiresAt : null);
     const heldAt = now();
     const entry: HoldEntry = {
       id: randomUUID(),
       record: { holder, heldAt: new Date(heldAt).toISOString(), expiresAt: new Date(heldAt + leaseMs).toISOString(), queues: [] },
+      expiresAt: heldAt + leaseMs,
       timer: null,
       acquired: false,
     };
     current = entry;
-    const held = await acquire(entry);
-    if (!held) return { id: null, work: { blockers: null, unreadable: [] }, held, expiresAt: null, release: async () => undefined };
-    const work = await evaluate().catch((): RunningWorkCheck => ({ blockers: null, unreadable: [] }));
-    return { id: entry.id, work, held, expiresAt: heldAt + leaseMs, release: () => releaseHold(entry.id) };
+    if (!(await acquire(entry))) return notHeld();
+    // Half the lease at most: the rest is left for the switch.
+    const work = await evaluateBy(entry.expiresAt - leaseMs / 2);
+    if (remaining(entry) === 0) {
+      // Released while running work was read (its lease lapsed): its queues may have resumed and new work
+      // started since, so this check vouches for nothing. Whatever this hold still holds is let go.
+      await releaseHold(entry.id);
+      return notHeld();
+    }
+    return { id: entry.id, work, held: true, expiresAt: entry.expiresAt, remainingMs: () => remaining(entry), release: () => releaseHold(entry.id) };
   };
 
   const scheduleLeftoverRetry = (): void => {

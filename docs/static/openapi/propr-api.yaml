@@ -979,7 +979,7 @@ paths:
       operationId: startFlyUpdate
       summary: Update this Fly Machine to a newer ProPR release
       description: |-
-        Checks that the target is a newer stable release, that the token covers the app and that the image exists, starts the rollback guard Machine, holds new work back and checks that none is running (unless confirmed), records the current image for rollback, then switches the Machine image through the Machines API.
+        Checks that the target is a newer stable release, that the token covers the app and that the image exists, starts the rollback guard Machine, holds new work back and checks that none is running (unless confirmed), records the current image for rollback, then switches the Machine image through the Machines API. A switch request Fly does not answer (a timeout, a lost connection) is checked against the Machine: while it may still switch, the update is answered as started, with `update.message` saying so, and the guard and the hold on new work stay.
 
         Requires the `instance.manage_runtime` instance permission.
       tags:
@@ -995,7 +995,7 @@ paths:
               $ref: "#/components/schemas/FlyUpdateRequest"
       responses:
         "202":
-          description: Fly accepted the update and restarts the Machine.
+          description: Fly accepted the update and restarts the Machine, or did not answer and may still (`update.message` says so).
           content:
             application/json:
               schema:
@@ -1064,7 +1064,7 @@ paths:
               $ref: "#/components/schemas/FlyRollbackRequest"
       responses:
         "202":
-          description: Fly accepted the rollback and restarts the Machine.
+          description: Fly accepted the rollback and restarts the Machine, or did not answer and may still (`update.message` says so).
           content:
             application/json:
               schema:
@@ -18883,13 +18883,13 @@ components:
             - "null"
         held:
           type: boolean
-          description: Whether new work is held back (every work queue paused); false when the hold could not be taken.
+          description: Whether new work is held back (every work queue paused); false when the hold could not be taken, or lapsed while running work was read.
         expiresAt:
           anyOf:
             - type: string
               format: date-time
             - type: "null"
-          description: When the hold lapses on its own unless the restart (or `DELETE`) releases it first.
+          description: When the hold lapses on its own unless the restart (or `DELETE`) releases it first. Running work is read within the first half of the lease; switch the Machine only while enough of it is left, and take the hold again otherwise.
         blockers:
           anyOf:
             - type: array

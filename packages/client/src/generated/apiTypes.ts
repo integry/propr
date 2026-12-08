@@ -2302,9 +2302,9 @@ export interface RestartHoldReleased {
 export interface RestartHoldStatus {
   /** This hold; `DELETE ?holdId=` releases it (and no later hold). Null when nothing is held. */
   holdId: string | null;
-  /** Whether new work is held back (every work queue paused); false when the hold could not be taken. */
+  /** Whether new work is held back (every work queue paused); false when the hold could not be taken, or lapsed while running work was read. */
   held: boolean;
-  /** When the hold lapses on its own unless the restart (or `DELETE`) releases it first. */
+  /** When the hold lapses on its own unless the restart (or `DELETE`) releases it first. Running work is read within the first half of the lease; switch the Machine only while enough of it is left, and take the hold again otherwise. */
   expiresAt: string | null;
   /** Work running now, read after the hold; null when it could not be read. */
   blockers: {

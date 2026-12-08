@@ -53,6 +53,20 @@ export async function readRunningWork(
 }
 
 /**
+ * When a hold the instance reports lapses, on this machine's clock: its
+ * `expiresAt`, moved by how far the instance's clock (the response's `Date`)
+ * is from this one, so a skewed local clock neither trusts a lapsed hold nor
+ * gives up a live one. The header counts whole seconds, so the result is
+ * taken a second early. Null when the instance reports no expiry.
+ */
+export function localHoldExpiry(expiresAt: unknown, serverDate: string | null, receivedAt: number): number | null {
+  const at = typeof expiresAt === "string" ? Date.parse(expiresAt) : Number.NaN;
+  if (!Number.isFinite(at)) return null;
+  const server = serverDate ? Date.parse(serverDate) : Number.NaN;
+  return Number.isFinite(server) ? at - (server - receivedAt) - 1_000 : at;
+}
+
+/**
  * The instance's restart hold (`POST /api/admin/updates/restart-hold`): new
  * work is held back, then what runs now is read. Null when the instance
  * cannot (not signed in, or a release without the endpoint). Throws
@@ -61,7 +75,7 @@ export async function readRunningWork(
 export async function holdRestart(
   url: string,
   githubToken: string | undefined,
-  options: { fetchImpl?: typeof fetch } = {},
+  options: { fetchImpl?: typeof fetch; now?: () => number } = {},
 ): Promise<RestartHoldResult | null> {
   if (!githubToken) return null;
   const fetchImpl = options.fetchImpl ?? fetch;
@@ -73,6 +87,7 @@ export async function holdRestart(
     body: "{}",
     signal: AbortSignal.timeout(60_000),
   });
+  const receivedAt = (options.now ?? Date.now)();
   if (!response.ok) {
     const refusal = await response.json().catch(() => null) as { error?: unknown; code?: unknown } | null;
     if (response.status === 409 && refusal?.code === "RESTART_IN_PROGRESS") {
@@ -80,10 +95,11 @@ export async function holdRestart(
     }
     return null;
   }
-  const body = await response.json() as { holdId?: unknown; held?: unknown; blockers?: unknown; unreadable?: unknown };
+  const body = await response.json() as { holdId?: unknown; held?: unknown; expiresAt?: unknown; blockers?: unknown; unreadable?: unknown };
   const unreadable = Array.isArray(body.unreadable) ? body.unreadable : [];
   return {
     held: body.held === true,
+    expiresAt: body.held === true ? localHoldExpiry(body.expiresAt, response.headers.get("date"), receivedAt) : null,
     blockers: unreadable.length > 0 || !Array.isArray(body.blockers) ? null : body.blockers as IdleBlocker[],
     async release() {
       // Only this hold: a later one another update took is not this CLI's to release.
