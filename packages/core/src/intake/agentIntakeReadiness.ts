@@ -7,6 +7,7 @@ const reasons = {
     agent_credentials_missing: 'no enabled agent has usable credentials',
     default_model_missing: 'no default model is configured for a runnable agent',
     worker_unavailable: 'no worker has reported agent readiness',
+    worker_starting: 'the worker is still starting',
 };
 
 export type AgentIntakeBlocker = keyof typeof reasons;
@@ -45,7 +46,23 @@ export async function readAgentIntakeBlocker(redis: Pick<Redis, 'zrangebyscore'>
     if (observed.has('default_model_missing')) return 'default_model_missing';
     if (observed.has('agent_credentials_missing')) return 'agent_credentials_missing';
     if (observed.has('runtime_unavailable')) return 'runtime_unavailable';
+    if (observed.has('worker_unavailable')) return 'worker_unavailable';
+    // Every live worker is still on its first readiness evaluation.
+    if (observed.has('worker_starting')) return 'worker_starting';
     return 'worker_unavailable';
+}
+
+/**
+ * The blocker that should make intake skip a delivery. A worker that has not
+ * finished its first readiness evaluation is no reason to drop work: intake
+ * queues it, and the worker holds the job until it reports `ready`.
+ */
+export function agentIntakeSkipBlocker(blocker: AgentIntakeBlocker | null | undefined): AgentIntakeBlocker | null {
+    return blocker && blocker !== 'worker_starting' ? blocker : null;
+}
+
+export async function readAgentIntakeSkipBlocker(redis: Pick<Redis, 'zrangebyscore'>): Promise<AgentIntakeBlocker | null> {
+    return agentIntakeSkipBlocker(await readAgentIntakeBlocker(redis));
 }
 
 export async function skipAgentIntake(
