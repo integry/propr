@@ -188,7 +188,7 @@ test('startup Docker failure is reported once per process', async () => {
     process.env.PATH = bin;
     try {
         // An agent runs on Docker, so its mounts are needed and the failure is reported.
-        const docker = { dockerRuntimeSelected: async () => true };
+        const docker = { dockerRuntimeSelected: async () => true, dockerHandoffPending: async () => false, liveTaskRuntimes: async () => [null] };
         resetWorktreeReclamationProbeForTests();
         await Promise.all([probeWorktreeReclamationDocker(docker), probeWorktreeReclamationDocker(docker)]);
         await probeWorktreeReclamationDocker(docker);
@@ -211,23 +211,31 @@ test('worktree liveness consults Docker only when a Docker-runtime run may hold 
     const dockerMounts = [{ source: '/tmp/git-processor/worktrees/owner/repo/task', service: false }];
     let inspected = 0;
     const inspectDocker = async () => { inspected++; return dockerMounts; };
-    // Fly Machines/Sprites only: remote agents work on a copy, Docker is never asked.
+    const none = { dockerHandoffPending: async () => false, liveTaskRuntimes: async () => [] as Array<string | null>, inspectDocker };
+    // No live work: an enabled Docker agent alone never asks Docker.
+    let selectionRead = 0;
+    assert.deepEqual(await coreWorktreeMountSources({ ...none, dockerRuntimeSelected: async () => { selectionRead++; return true; } }), []);
+    assert.equal(selectionRead, 0);
+    // Live tasks launched on Fly Machines/Sprites work on a copy, even with a Docker agent enabled.
     assert.deepEqual(await coreWorktreeMountSources({
-        dockerRuntimeSelected: async () => false, dockerHandoffPending: async () => false, inspectDocker,
+        ...none, dockerRuntimeSelected: async () => true, liveTaskRuntimes: async () => ['fly-machines', 'sprites'],
     }), []);
     assert.equal(inspected, 0);
-    // An agent on Docker, or an unreleased follow-up launched on Docker, needs its container mounts.
-    assert.deepEqual(await coreWorktreeMountSources({ dockerRuntimeSelected: async () => true, inspectDocker }), dockerMounts);
-    assert.deepEqual(await coreWorktreeMountSources({
-        dockerRuntimeSelected: async () => false, dockerHandoffPending: async () => true, inspectDocker,
-    }), dockerMounts);
-    assert.equal(inspected, 2);
-    // An unreadable runtime selection fails closed instead of skipping Docker.
-    await assert.rejects(worktreeDockerAuthorityRequired({ dockerRuntimeSelected: async () => { throw new Error('db down'); } }),
+    // A live task launched on Docker (or an unknown runtime), or an unreleased follow-up launched on Docker, needs container mounts.
+    assert.deepEqual(await coreWorktreeMountSources({ ...none, dockerRuntimeSelected: async () => false, liveTaskRuntimes: async () => ['docker'] }), dockerMounts);
+    assert.deepEqual(await coreWorktreeMountSources({ ...none, dockerRuntimeSelected: async () => false, liveTaskRuntimes: async () => ['custom'] }), dockerMounts);
+    assert.deepEqual(await coreWorktreeMountSources({ ...none, dockerHandoffPending: async () => true }), dockerMounts);
+    assert.equal(inspected, 3);
+    // A live task with no recorded launch falls back to the configured selection.
+    assert.deepEqual(await coreWorktreeMountSources({ ...none, dockerRuntimeSelected: async () => false, liveTaskRuntimes: async () => [null] }), []);
+    assert.deepEqual(await coreWorktreeMountSources({ ...none, dockerRuntimeSelected: async () => true, liveTaskRuntimes: async () => [null] }), dockerMounts);
+    assert.equal(inspected, 4);
+    // Unreadable records fail closed instead of skipping Docker.
+    await assert.rejects(worktreeDockerAuthorityRequired({ ...none, liveTaskRuntimes: async () => [null], dockerRuntimeSelected: async () => { throw new Error('db down'); } }),
         /Could not determine which agent runtimes may use worktrees: db down/);
-    await assert.rejects(coreWorktreeMountSources({ dockerRuntimeSelected: async () => false,
-        dockerHandoffPending: async () => { throw new Error('no table'); }, inspectDocker }), /no table/);
-    assert.equal(inspected, 2);
+    await assert.rejects(coreWorktreeMountSources({ ...none, liveTaskRuntimes: async () => { throw new Error('no tasks table'); } }), /no tasks table/);
+    await assert.rejects(coreWorktreeMountSources({ ...none, dockerHandoffPending: async () => { throw new Error('no table'); } }), /no table/);
+    assert.equal(inspected, 4);
 });
 
 test('the startup Docker probe stays silent when no run needs Docker', async () => {
@@ -237,7 +245,8 @@ test('the startup Docker probe stays silent when no run needs Docker', async () 
     const info = mock.method(logger, 'info', () => undefined);
     try {
         resetWorktreeReclamationProbeForTests();
-        await coreProbe({ dockerRuntimeSelected: async () => false, dockerHandoffPending: async () => false });
+        // An enabled Docker agent with no live work does not need Docker.
+        await coreProbe({ dockerRuntimeSelected: async () => true, dockerHandoffPending: async () => false, liveTaskRuntimes: async () => [] });
         assert.deepEqual(coreWarnings, []);
     } finally {
         warn.mock.restore(); info.mock.restore();
