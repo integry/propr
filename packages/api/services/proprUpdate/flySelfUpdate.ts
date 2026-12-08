@@ -4,7 +4,6 @@ import {
   PROPR_AIR_GAPPED_ENV,
   PROPR_APP_IMAGE_REPOSITORY,
   PROPR_VERSION,
-  RESTART_HOLD_SWITCH_MARGIN_MS,
   FlyUpdateApiError,
   buildFlyMachineImageUpdate,
   FlyPreviousImageUnpinnedError,
@@ -24,10 +23,11 @@ import {
 import type { ReleaseChecker } from './releaseChecker.js';
 import { flyTokenCandidates, flyTokenFileSource, flyTokenFormatProblem, type FlyTokenCandidate, type FlyTokenSource } from './flyTokens.js';
 import { createFlyTokenSecret, machinesApiTokenSecrets, type FlyTokenSecrets } from './flyTokenSecret.js';
-import { RestartHoldActiveError, type RestartGate, type RestartHold } from './restartGate.js';
+import type { RestartGate } from './restartGate.js';
+import { holdForRestart } from './holdForRestart.js';
 import { createFlyAppMachinesClient, launchRollbackGuard } from './rollbackGuard.js';
 import type { FlyUpdateRecord, UpdateStore } from './updateStore.js';
-import { FlyUpdateError, requireRunningWorkConfirmed } from './flyUpdateError.js';
+import { FlyUpdateError } from './flyUpdateError.js';
 import { createPreparedUpdates, type FlyUpdatePlan, type PreparedFlyRollback, type PreparedFlyUpdate, type PreparedGuard, type PrepareFlyRollbackInput, type PrepareFlyUpdateInput, type RollbackFlyUpdateInput, type StartedFlyRollback, type StartedFlyUpdate, type StartFlyUpdateInput } from './preparedUpdates.js';
 import { createFlyRollbacks } from './flyRollback.js';
 import { selectRollbackTarget } from './rollbackTarget.js';
@@ -68,13 +68,6 @@ const MACHINE_READ_TTL_MS = 60_000;
  * for as long as the page waits for the new version, and longer.
  */
 export const PREPARED_UPDATE_TTL_MS = 10 * 60_000;
-/** How often a restart hold that lapsed before the switch is taken again. */
-const RESTART_HOLD_ATTEMPTS = 2;
-/** A hold that could not be kept until the switch: no better than one that could not be taken. */
-const UNHELD: RestartHold = {
-  id: null, work: { blockers: null, unreadable: [] }, held: false, expiresAt: null, remainingMs: () => 0, release: async () => undefined,
-};
-
 export interface FlyUpdateContext {
   app: string;
   machineId: string;
@@ -325,39 +318,6 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
   };
 
   /**
-   * Holds new work back, then checks what runs now (after every other await of
-   * the operation, right before the switch). A refusal releases the hold.
-   * Refused while another update or rollback holds the restart: that one may
-   * be switching the Machine right now. A hold without the time left to
-   * outlast the switch (it lapsed, or is about to) no longer keeps new work
-   * from starting: it is taken, and work checked, again; one that cannot be
-   * kept counts as a hold that could not be taken (the restart needs confirming).
-   */
-  const holdForRestart = async (confirmed: boolean, action: 'update' | 'rollback'): Promise<RestartHold> => {
-    for (let attempt = 1; ; attempt += 1) {
-      let hold: RestartHold;
-      try {
-        hold = await deps.gate.hold();
-      } catch (error) {
-        if (error instanceof RestartHoldActiveError) throw new FlyUpdateError('RESTART_IN_PROGRESS', 409, error.message);
-        throw error;
-      }
-      if (hold.held && hold.remainingMs() < RESTART_HOLD_SWITCH_MARGIN_MS) {
-        await hold.release();
-        if (attempt < RESTART_HOLD_ATTEMPTS) continue;
-        hold = UNHELD;
-      }
-      try {
-        requireRunningWorkConfirmed(hold.work, confirmed, action);
-      } catch (error) {
-        await hold.release();
-        throw error;
-      }
-      return hold;
-    }
-  };
-
-  /**
    * Holds new work back and checks it, records the operation, then switches
    * the Machine. Nothing is awaited between the hold's check and the switch
    * request, so the hold checked is the one in place when Fly is asked.
@@ -394,7 +354,7 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
     /** Called once Fly is known to have refused the switch: only then may the caller drop the guard. */
     onRefused?: () => void;
   }): Promise<FlyUpdateRecord> => {
-    const hold = await holdForRestart(confirmed, action);
+    const hold = await holdForRestart(deps.gate, confirmed, action);
     let body: Parameters<FlyMachineUpdateClient['updateMachine']>[0];
     // Recorded before the switch: Fly stops this process right after it accepts the new config.
     try {
