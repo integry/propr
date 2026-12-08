@@ -31,6 +31,7 @@ import type { AgentWatchdogTrip } from '../../claude/docker/agentActivityWatchdo
 import { buildAntigravityRunSpec } from './utils/antigravityDockerArgsBuilder.js';
 import { readBoundedProviderOutputFile } from './utils/boundedProviderOutput.js';
 import { detectAntigravityPrintTimeout } from './utils/antigravityPrintTimeout.js';
+import { describeAntigravityRunFailure, extractAntigravityFailureDetail, stripAntigravityEntrypointPreamble } from './utils/antigravityFailureDetail.js';
 import { antigravityRunLoginFailure, inspectAntigravityCredentials, resolveAntigravityLoginFailure } from './utils/antigravityCredentialCheck.js';
 
 // Re-export UsageLimitError for convenience
@@ -70,8 +71,9 @@ function resolveAntigravityEvidenceConflict(stdoutModel: string | undefined, tra
     return undefined;
 }
 
-function formatAnalysisFailure(protocolError: string | undefined, stderr: string, loginFailure?: string): string {
-    return `Analysis failed: ${loginFailure || protocolError || stderr || 'No result returned'}`;
+/** Entrypoint output on stderr (a missing GH_TOKEN, say) never stands in for the provider's failure. */
+function formatAnalysisFailure(protocolError: string | undefined, result: { stderr: string; exitCode: number | null }, loginFailure?: string): string {
+    return `Analysis failed: ${loginFailure || protocolError || describeAntigravityRunFailure(result)}`;
 }
 
 type AntigravityRunParams = { toolPolicy?: AgentTaskOptions['toolPolicy']; gitMountArgs?: string[]; worktreePath: string; githubToken: string; modelName?: string; reasoningLevel?: ModelReasoningLevel; issueNumber: number; environment?: Record<string, string>; taskId?: string; executionType?: string; transcriptPath?: string; readOnlyWorkspace?: boolean; repositoryInspection?: boolean; executionMode?: 'task' | 'goal'; resumeConversationId?: string; nativeGoalLaunch?: boolean; printTimeoutMs?: number; streamOutput?: boolean };
@@ -224,7 +226,7 @@ export class AntigravityAgent implements Agent {
     }
 
     // A print timeout names its own cause; otherwise prefer a login failure, then stderr.
-    private resolveRunError(result: { stdout: string; stderr: string; exitCode: number | null }, executionError: string | undefined, printTimedOut: boolean): string { return (printTimedOut && executionError) || antigravityRunLoginFailure(result, this.getHostConfigPath(), this.config.envVars) || result.stderr || executionError || 'Antigravity execution failed'; }
+    private resolveRunError(result: { stdout: string; stderr: string; exitCode: number | null }, executionError: string | undefined, printTimedOut: boolean): string { return (printTimedOut && executionError) || antigravityRunLoginFailure(result, this.getHostConfigPath(), this.config.envVars) || extractAntigravityFailureDetail(result.stderr) || executionError || describeAntigravityRunFailure(result); }
     private async resolveSessionOutput(stdout: string, transcriptPath?: string, taskId?: string) {
         const parsedOutput = parseAntigravityJsonl(stdout);
         const sessionOutput = await this.readTransientSessionOutput(transcriptPath, parsedOutput.sessionId, taskId);
@@ -407,7 +409,9 @@ export class AntigravityAgent implements Agent {
                 { timeoutMs: ANALYSIS_AGENT_TANK_TIMEOUT_MS, alias: this.config.alias, skipUsageTracking: options?.skipUsageTracking }
             );
             const executionTimeMs = Date.now() - startTime;
-            const { summary, tokenUsage, sessionId, modelUsed, reportedModel, terminalStatus, protocolError, hasStreamEnvelopes } = parseAntigravityJsonl(result.stdout);
+            const { summary: rawSummary, tokenUsage, sessionId, modelUsed, reportedModel, terminalStatus, protocolError, hasStreamEnvelopes } = parseAntigravityJsonl(result.stdout);
+            // A wrapper or entrypoint line merged into stdout is neither the answer nor proof of one.
+            const summary = stripAntigravityEntrypointPreamble(rawSummary);
             const modelIdentity = resolveAntigravityModelIdentity(reportedModel ?? modelUsed, effectiveModel, hasStreamEnvelopes, requestedCliModel); const resolvedModel = modelIdentity.modelUsed;
             const resolvedProtocolError = resolveAntigravityAnalysisError(result, { terminalStatus, protocolError, hasStreamEnvelopes }, modelIdentity.error);
 
@@ -434,7 +438,8 @@ export class AntigravityAgent implements Agent {
                 return { response: analysisText, modelUsed: resolvedModel, executionTimeMs, success: true,
                     tokenUsage: antigravityTokenUsage, sessionId };
             }
-            return { response: '', modelUsed: resolvedModel, executionTimeMs, success: false, error: formatAnalysisFailure(resolvedProtocolError, result.stderr, antigravityRunLoginFailure(result, this.getHostConfigPath(), this.config.envVars)) };
+            logger.warn({ agentAlias: this.config.alias, exitCode: result.exitCode, timedOut: result.timedOut, protocolError: resolvedProtocolError, stderrTail: result.stderr?.slice(-4000) }, 'Antigravity analysis failed');
+            return { response: '', modelUsed: resolvedModel, executionTimeMs, success: false, error: formatAnalysisFailure(resolvedProtocolError, result, antigravityRunLoginFailure(result, this.getHostConfigPath(), this.config.envVars)) };
         } catch (error) {
             const executionTimeMs = Date.now() - startTime;
             const err = error as Error;

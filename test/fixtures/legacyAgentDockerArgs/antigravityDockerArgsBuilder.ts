@@ -61,9 +61,10 @@ function buildWorkspaceMountArgs(
 }
 
 function buildCredentialArgs(repositoryInspection: boolean, githubToken: string): string[] {
-    return repositoryInspection
-        ? []
-        : ['-e', `GH_TOKEN=${githubToken}`, '-e', `GITHUB_TOKEN=${githubToken}`];
+    return [
+        ...(repositoryInspection ? [] : ['-e', `GH_TOKEN=${githubToken}`, '-e', `GITHUB_TOKEN=${githubToken}`]),
+        ...(repositoryInspection || !githubToken ? ['-e', 'PROPR_GITHUB_ACCESS=none'] : []),
+    ];
 }
 
 function buildRepositoryInspectionArgs(repositoryInspection: boolean): string[] {
