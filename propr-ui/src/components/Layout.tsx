@@ -213,14 +213,14 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
           <SidebarNavigation state={navigationState} permissions={navigationPermissions} navRef={usageFit.navRef} dense={usageFit.compact} />
           {/* Usage and account information stay at the bottom, with metadata
               last. mt-auto absorbs the space below navigation. When the window
-              is too short for every item, Usage folds to one line first. */}
+              is too short for every item, Usage steps down to one row per provider. */}
           <div ref={usageFit.bottomRef} className="mt-auto flex flex-none flex-col">
           {(isDemoMode || canManageAgents) && (
             <div ref={usageFit.usageRef} className="flex-none">
               <AgentTankSidebar
                 allowManualRefresh={!isDemoMode}
                 scrollable={Boolean(desktop)}
-                layout={usageFit.compact ? 'line' : 'panel'}
+                layout={usageFit.usageLayout}
                 className="desktop-sidebar-usage"
               />
             </div>

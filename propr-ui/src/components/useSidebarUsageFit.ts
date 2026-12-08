@@ -4,9 +4,18 @@ import { SIDEBAR_DENSE_ROW_SAVING_REM, SIDEBAR_ROW_ATTRIBUTE } from './SidebarNa
 /** Rounding slack, so a sub-pixel difference never flips the layout back and forth. */
 const SLACK_PX = 1;
 
+/**
+ * The desktop Usage block's layouts, largest first. The smallest is one
+ * collapsed row per provider; the desktop sidebar never folds every provider
+ * into a single line (that summary is only for the mobile menu).
+ */
+export type SidebarUsageLayout = 'panel' | 'rows';
+
 export interface SidebarUsageFit {
-  /** Whether the Usage block is folded to its one-line summary to give the navigation room. */
+  /** Whether Usage shows compact provider rows (and the navigation dense rows) to give the navigation room. */
   compact: boolean;
+  /** The AgentTankSidebar layout to render: the full panel, or one collapsed row per provider. */
+  usageLayout: SidebarUsageLayout;
   /** The sidebar column, the navigation scroller and the usage block, for measuring. */
   columnRef: (element: HTMLElement | null) => void;
   navRef: (element: HTMLElement | null) => void;
@@ -16,10 +25,12 @@ export interface SidebarUsageFit {
 
 /**
  * Every sidebar item stays on screen: when the navigation does not fit above
- * the Usage block (a 720px or 768px tall window), Usage folds to one line
- * first and the navigation rows tighten. Both return once the column has
- * room for them, so a taller window shows the full block. Whatever still does not fit scrolls, with a visible
- * scrollbar (see SidebarNavigation).
+ * the Usage block (a 720px or 768px tall window), Usage steps down to one
+ * collapsed row per provider and the navigation rows tighten. That is the
+ * furthest it goes: providers are never folded into one line. Both return once
+ * the column has room for them, so a taller window shows the full block.
+ * Whatever still does not fit scrolls, with a visible scrollbar (see
+ * SidebarNavigation).
  */
 export function useSidebarUsageFit(): SidebarUsageFit {
   const [compact, setCompact] = useState(false);
@@ -78,5 +89,5 @@ export function useSidebarUsageFit(): SidebarUsageFit {
     return () => observer.disconnect();
   }, [evaluate, observed, compact]);
 
-  return { compact, ...refs };
+  return { compact, usageLayout: compact ? 'rows' : 'panel', ...refs };
 }
