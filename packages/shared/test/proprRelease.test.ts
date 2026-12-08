@@ -5,6 +5,7 @@ import {
   FLY_PREVIOUS_IMAGE_METADATA_KEY,
   FlyUpdateApiError,
   buildFlyMachineImageUpdate,
+  FlyPreviousImageUnpinnedError,
   buildFlyMachineRollbackSwitch,
   buildFlyRollbackRestoreBoot,
   flyMachineShipsRollbackRestore,
@@ -73,16 +74,17 @@ test('a single-container Machine (dashboard launch) gets the new image and recor
   const machine = {
     id: 'm1', region: 'iad',
     config: { image: 'docker.io/propr/app:0.9.4', env: { A: '1' }, metadata: { fly_process_group: 'app' } },
+    image_ref: { registry: 'docker.io', repository: 'propr/app', tag: '0.9.4', digest: DIGEST },
   };
   const update = buildFlyMachineImageUpdate(machine, 'docker.io/propr/app:0.10.0');
-  assert.equal(update.fromImage, 'docker.io/propr/app:0.9.4');
+  assert.equal(update.fromImage, `docker.io/propr/app:0.9.4@${DIGEST}`);
   assert.deepEqual(update.body, {
     skip_launch: false,
     region: 'iad',
     config: {
       image: 'docker.io/propr/app:0.10.0',
       env: { A: '1' },
-      metadata: { fly_process_group: 'app', [FLY_PREVIOUS_IMAGE_METADATA_KEY]: 'docker.io/propr/app:0.9.4' },
+      metadata: { fly_process_group: 'app', [FLY_PREVIOUS_IMAGE_METADATA_KEY]: `docker.io/propr/app:0.9.4@${DIGEST}` },
     },
   });
   // The input is not mutated.
@@ -99,6 +101,7 @@ test('a multi-container Machine (propr deploy fly) only switches the app contain
         { name: 'tunnel', image: 'cloudflare/cloudflared:2024.12.2' },
       ],
     },
+    image_ref: { registry: 'docker.io', repository: 'propr/app', tag: '0.9.4', digest: DIGEST },
   };
   assert.equal(flyMachineAppImage(machine.config), 'docker.io/propr/app:0.9.4');
   const { body } = buildFlyMachineImageUpdate(machine, 'docker.io/propr/app:0.10.0');
@@ -236,6 +239,31 @@ test('images are pinned by digest: the target, and the image the Machine actuall
   assert.equal(update.body.config.image, target);
   assert.equal(update.fromImage, `docker.io/propr/app:0.9.4@${DIGEST}`);
   assert.equal((update.body.config.metadata as Record<string, string>)[FLY_PREVIOUS_IMAGE_METADATA_KEY], `docker.io/propr/app:0.9.4@${DIGEST}`, 'a rollback returns to the bits that ran');
+});
+
+test('an update never records an image the Machine runs without its digest as the one to roll back to (F35)', () => {
+  const target = pinProprAppImage('docker.io/propr/app:0.10.0', `sha256:${'cd'.repeat(32)}`);
+  const unpinned = [
+    { id: 'm1', config: { image: 'docker.io/propr/app:0.9.4', metadata: {} } },
+    { id: 'm1', config: { image: 'docker.io/propr/app:0.9.4', metadata: {} }, image_ref: null },
+    // A digest Fly reports for another tag, or for another repository, is not this image's.
+    { id: 'm1', config: { image: 'docker.io/propr/app:0.9.4', metadata: {} }, image_ref: { repository: 'propr/app', tag: '0.9.3', digest: DIGEST } },
+    { id: 'm1', config: { image: 'docker.io/propr/app:0.9.4', metadata: {} }, image_ref: { repository: 'someone/else', tag: '0.9.4', digest: DIGEST } },
+    { id: 'm1', config: { image: 'docker.io/propr/app:0.9.4', metadata: {} }, image_ref: { repository: 'propr/app', tag: '0.9.4', digest: 'latest' } },
+  ];
+  for (const machine of unpinned) {
+    assert.throws(() => buildFlyMachineImageUpdate(machine, target), (error: unknown) => {
+      assert.ok(error instanceof FlyPreviousImageUnpinnedError);
+      assert.equal(error.image, 'docker.io/propr/app:0.9.4');
+      assert.match(error.message, /fly machine update m1 --image docker\.io\/propr\/app:0\.9\.4@<digest>/);
+      return true;
+    });
+  }
+  // The image already pinned in the config is the one recorded.
+  const pinned = `docker.io/propr/app:0.9.4@${DIGEST}`;
+  assert.equal((buildFlyMachineImageUpdate({ id: 'm1', config: { image: pinned } }, target).body.config.metadata as Record<string, string>)[FLY_PREVIOUS_IMAGE_METADATA_KEY], pinned);
+  // A rollback switch records nothing, so it needs no digest of the image it leaves.
+  assert.equal(buildFlyMachineRollbackSwitch(unpinned[0], pinned).body.config.image, pinned);
 });
 
 test('an unread work source is unknown activity; unread request counters and the setting are not', () => {

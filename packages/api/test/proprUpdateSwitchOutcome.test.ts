@@ -12,7 +12,7 @@ import {
 import { createRestartGate, type RestartGateDeps, type RestartHold } from '../services/proprUpdate/restartGate.js';
 import { createFlySelfUpdate, reconcileFlyUpdateAtBoot } from '../services/proprUpdate/flySelfUpdate.js';
 import { createRollbackGuard, hashRollbackKey, type RollbackGuardConfig } from '../services/proprUpdate/rollbackGuard.js';
-import { harness, prepareAndStart, rejectsWith, type Harness } from './proprUpdateTestHelpers.js';
+import { asRead, harness, prepareAndStart, rejectsWith, type Harness } from './proprUpdateTestHelpers.js';
 
 // Importing @propr/core opens its database connection.
 after(async () => { await db.destroy(); });
@@ -133,7 +133,7 @@ function failingSwitch(h: Harness, error: unknown, options: { applied: boolean; 
   h.deps.createClient = (): FlyMachineUpdateClient => ({
     getMachine: async () => {
       if (options.unreadable && h.events.includes('switch')) throw new TypeError('fetch failed');
-      return structuredClone(h.machine);
+      return asRead(h.machine);
     },
     updateMachine: async body => {
       h.events.push('switch');

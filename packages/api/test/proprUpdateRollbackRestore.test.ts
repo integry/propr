@@ -14,7 +14,7 @@ import {
   type FlyMachineSnapshot,
 } from '@propr/shared';
 import { releaseHeldWorkBeforeSwitch, runRollbackRestore } from '../services/proprUpdate/rollbackRestore.js';
-import { tempStore } from './proprUpdateTestHelpers.js';
+import { asRead, tempStore } from './proprUpdateTestHelpers.js';
 
 // Importing @propr/core opens its database connection.
 after(async () => { await db.destroy(); });
@@ -84,7 +84,7 @@ describe('the restore-only boot of a rollback (F23)', () => {
     assert.equal(flyRollbackRestorePlan(boot)?.toImage, TO);
 
     // An update over a Machine left in the restore-only boot gets the app's own command back, too.
-    const update = buildFlyMachineImageUpdate({ id: 'm-123', config: boot }, 'docker.io/propr/app:0.11.0').body.config as typeof boot;
+    const update = buildFlyMachineImageUpdate(asRead({ id: 'm-123', config: boot }), 'docker.io/propr/app:0.11.0').body.config as typeof boot;
     assert.deepEqual(update.containers[1], { ...(containers().config?.containers as Array<Record<string, unknown>>)[1], image: 'docker.io/propr/app:0.11.0' });
   });
 

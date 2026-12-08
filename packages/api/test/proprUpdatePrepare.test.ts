@@ -10,7 +10,7 @@ import {
   type FlyMachineUpdateClient,
 } from '@propr/shared';
 import { createFlySelfUpdate, FLY_SETTINGS_TOKEN_SECRET } from '../services/proprUpdate/flySelfUpdate.js';
-import { afterRestoreBoot, harness, pinnedImage, rejectsWith, type Harness } from './proprUpdateTestHelpers.js';
+import { afterRestoreBoot, asRead, harness, runningImage, pinnedImage, rejectsWith, type Harness } from './proprUpdateTestHelpers.js';
 
 // Importing @propr/core (through the update service) opens its database connection.
 after(async () => { await db.destroy(); });
@@ -20,7 +20,7 @@ const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 /** A Machines API whose switch Fly applies and then never answers: Fly stops the process that asked. */
 function switchThatStopsThisProcess(h: Harness): void {
   h.deps.createClient = (): FlyMachineUpdateClient => ({
-    getMachine: async () => structuredClone(h.machine),
+    getMachine: async () => asRead(h.machine),
     updateMachine: async body => {
       h.events.push('switch');
       h.updates.push(body);
@@ -39,7 +39,7 @@ describe('Fly self-update: the recovery handle reaches the page before the resta
     assert.deepEqual(h.events, ['guard'], 'only the guard is up: nothing restarts yet');
     assert.equal(prepared.guard?.key, 'one-time-key');
     assert.equal(prepared.guard?.machineId, 'guard-1');
-    assert.deepEqual(prepared.plan, { fromImage: 'docker.io/propr/app:0.9.4', toImage: pinnedImage('0.10.0'), fromVersion: '0.9.4', toVersion: '0.10.0' });
+    assert.deepEqual(prepared.plan, { fromImage: runningImage('0.9.4'), toImage: pinnedImage('0.10.0'), fromVersion: '0.9.4', toVersion: '0.10.0' });
 
     // As reported: the switch request never settles, so the start never answers.
     let settled = false;
@@ -107,7 +107,7 @@ describe('Fly self-update: the recovery handle reaches the page before the resta
     const prepared = await update.prepare({});
     h.machine.config = { ...h.machine.config, metadata: { fly_process_group: 'app', changed: 'since' } };
     await update.start({ operationId: prepared.operationId });
-    assert.deepEqual(h.updates[0].config.metadata, { fly_process_group: 'app', changed: 'since', [FLY_PREVIOUS_IMAGE_METADATA_KEY]: 'docker.io/propr/app:0.9.4' });
+    assert.deepEqual(h.updates[0].config.metadata, { fly_process_group: 'app', changed: 'since', [FLY_PREVIOUS_IMAGE_METADATA_KEY]: runningImage('0.9.4') });
   });
 });
 

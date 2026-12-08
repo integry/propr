@@ -341,7 +341,8 @@ export function flyMachineAppImage(config: JsonRecord | undefined): string | nul
  * its config's image when that names a digest, else that image pinned to the
  * digest the Machines API reports for it (`image_ref.digest`), so a rollback
  * to it returns to those bits even if the tag was pushed again since. The
- * config's image as it is when no digest is reported.
+ * config's image as it is when no digest is reported (an update then refuses
+ * to record it, see {@link buildFlyMachineImageUpdate}).
  */
 export function flyMachineRunningImage(machine: Pick<FlyMachineSnapshot, 'config' | 'image_ref'>): string | null {
   const image = flyMachineAppImage(machine.config);
@@ -376,6 +377,22 @@ export interface FlyMachineImageUpdate {
   body: { config: JsonRecord; skip_launch: false; region?: string };
   fromImage: string;
   toImage: string;
+}
+
+/**
+ * Thrown when an update would record, as the image to roll back to, an image
+ * not pinned to the digest the Machine runs: a tag alone can be pushed again,
+ * and a rollback to it would start other bits than the ones that ran. Fly
+ * reported no digest for the running image (`image_ref.digest`), or one for
+ * another image, and its config names none.
+ */
+export class FlyPreviousImageUnpinnedError extends Error {
+  constructor(readonly machineId: string, readonly image: string) {
+    super(`The digest of the image Machine ${machineId} runs (${image}) could not be read from Fly, so the image to roll back to cannot be recorded exactly `
+      + '(a tag can be pushed again with other contents); nothing was changed. '
+      + `Pin the Machine to the image it runs first: read its digest with \`fly image show\`, run \`fly machine update ${machineId} --image ${image}@<digest>\`, then update again.`);
+    this.name = 'FlyPreviousImageUnpinnedError';
+  }
 }
 
 export interface FlyMachineImageUpdateOptions {
@@ -549,13 +566,17 @@ export function flyMachineShipsRollbackRestore(machine: FlyMachineSnapshot): boo
  * (Redis, the tunnel sidecar, mounts, services). The image it replaces goes in
  * the metadata so a rollback (or the CLI) can find it, pinned to the digest
  * the Machine runs ({@link flyMachineRunningImage}); `fromImage` is that
- * pinned image. A restore-only boot the config was set up for is undone.
+ * pinned image; without that digest an update is refused
+ * ({@link FlyPreviousImageUnpinnedError}). A restore-only boot the config was
+ * set up for is undone.
  */
 export function buildFlyMachineImageUpdate(machine: FlyMachineSnapshot, toImage: string, options: FlyMachineImageUpdateOptions = {}): FlyMachineImageUpdate {
   const config = isRecord(machine.config) ? structuredClone(machine.config) : null;
   if (!config) throw new Error(`Machine ${machine.id} has no config to update`);
   const fromImage = flyMachineAppImage(config) ? flyMachineRunningImage(machine) : null;
   if (!fromImage) throw new Error(`Machine ${machine.id} does not run the ProPR app image (${PROPR_APP_IMAGE_REPOSITORY}); update it with propr deploy fly instead`);
+  // The image recorded for a rollback must be the bits that run now, never a tag that may move.
+  if (options.recordPrevious !== false && !proprImageDigest(fromImage)) throw new FlyPreviousImageUnpinnedError(machine.id, fromImage);
   // A rollback's restore-only boot never outlives a switch: the app's own command comes back.
   revertRollbackRestoreBoot(config);
   if (typeof config.image === 'string' && isProprAppImage(config.image)) config.image = toImage;

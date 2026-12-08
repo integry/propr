@@ -27,7 +27,7 @@ import {
 import { serveRollbackGuard } from '../services/proprUpdate/rollbackGuardServer.js';
 import { createFlySelfUpdate, reconcileFlyUpdateAtBoot } from '../services/proprUpdate/flySelfUpdate.js';
 import { runFlyUpdate } from '../../cli/src/commands/deploy/flyUpdate.js';
-import { afterRestoreBoot, harness, prepareAndStart, rejectsWith } from './proprUpdateTestHelpers.js';
+import { afterRestoreBoot, asRead, harness, prepareAndStart, rejectsWith, runningImage } from './proprUpdateTestHelpers.js';
 
 // Importing @propr/core (through the update service) opens its database connection.
 after(async () => { await db.destroy(); });
@@ -316,7 +316,9 @@ describe('update with a rollback guard', () => {
 describe('rollback target after `propr deploy fly --update`', () => {
   test('Settings offers the rollback the CLI recorded, and the rollback switches to that same image', async () => {
     // The CLI updates the Machine; it writes the previous image to the Machine metadata only, no volume record.
-    const machine: FlyMachineSnapshot = { id: 'm-123', region: 'iad', state: 'started', config: { image: FROM, metadata: { fly_process_group: 'app' } } };
+    const machine: FlyMachineSnapshot = asRead({ id: 'm-123', region: 'iad', state: 'started', config: { image: FROM, metadata: { fly_process_group: 'app' } } });
+    // Recorded as the digest the Machine ran (S1), not as its tag.
+    const ran = runningImage('0.9.4');
     await runFlyUpdate({ app: 'my-propr', yes: true }, {
       listMachines: async () => [machine],
       updateMachine: async (_app, _id, body) => { machine.config = body.config; return machine; },
@@ -330,17 +332,17 @@ describe('rollback target after `propr deploy fly --update`', () => {
       holdRestart: async () => null,
       log: () => undefined,
     });
-    assert.equal((machine.config?.metadata as Record<string, string>)[FLY_PREVIOUS_IMAGE_METADATA_KEY], FROM);
+    assert.equal((machine.config?.metadata as Record<string, string>)[FLY_PREVIOUS_IMAGE_METADATA_KEY], ran);
 
     // The restarted instance has no volume record; boot reconciliation finds nothing to do.
-    const h = harness({ machine });
+    const h = harness({ machine: { id: machine.id, region: machine.region, state: machine.state, config: machine.config } });
     h.deps.currentVersion = '0.10.0';
     assert.equal(reconcileFlyUpdateAtBoot(h.store, { currentVersion: '0.10.0' }), null);
     const update = createFlySelfUpdate(h.deps);
-    assert.equal((await update.status()).rollbackImage, FROM);
+    assert.equal((await update.status()).rollbackImage, ran);
     const { record } = await update.rollback();
-    assert.equal(record.toImage, FROM);
-    assert.equal(afterRestoreBoot(h.updates[0]).config.image, FROM);
+    assert.equal(record.toImage, ran);
+    assert.equal(afterRestoreBoot(h.updates[0]).config.image, ran);
   });
 
   test('an older volume record does not show a different target than the metadata the rollback uses', async () => {
@@ -356,12 +358,12 @@ describe('rollback target after `propr deploy fly --update`', () => {
   test('without a readable Machine, the record alone decides', async () => {
     const h = harness({ env: { PROPR_FLY_UPDATE_TOKEN: '' } });
     h.store.writeRecord(buildRecord());
-    assert.equal((await createFlySelfUpdate(h.deps).status()).rollbackImage, FROM);
+    assert.equal((await createFlySelfUpdate(h.deps).status()).rollbackImage, runningImage('0.9.4'));
   });
 });
 
 function buildRecord() {
-  const update = buildFlyMachineImageUpdate({ id: 'm-123', config: { image: FROM } }, TO);
+  const update = buildFlyMachineImageUpdate(asRead({ id: 'm-123', config: { image: FROM } }), TO);
   return { phase: 'completed' as const, action: 'update' as const, fromImage: update.fromImage, toImage: update.toImage, fromVersion: '0.9.4', toVersion: '0.10.0', startedAt: '2026-12-07T12:00:00.000Z' };
 }
 

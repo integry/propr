@@ -8,7 +8,9 @@ import {
   FlyUpdateApiError,
   buildFlyMachineRollbackSwitch,
   classifyUpdateRunningWork,
+  flyMachineAppImage,
   flyRollbackRestorePlan,
+  proprImageDigest,
   type FlyMachineImageUpdate,
   type FlyMachineSnapshot,
   type FlyMachineUpdateClient,
@@ -34,6 +36,24 @@ export function tempStore(env: NodeJS.ProcessEnv): UpdateStore {
 export const TARGET_DIGEST = `sha256:${'0a'.repeat(32)}`;
 /** The image an update to `version` deploys (pinned to {@link TARGET_DIGEST}). */
 export const pinnedImage = (version: string): string => `docker.io/propr/app:${version}@${TARGET_DIGEST}`;
+
+/** The digest the Machines API reports for the image a Machine runs (`image_ref.digest`), as Fly does. */
+export const RUNNING_DIGEST = `sha256:${'0b'.repeat(32)}`;
+/** The image a Machine running `version` is recorded as by an update: pinned to {@link RUNNING_DIGEST}. */
+export const runningImage = (version: string): string => `docker.io/propr/app:${version}@${RUNNING_DIGEST}`;
+
+/**
+ * The Machine as the Machines API reads it: with the `image_ref` Fly reports
+ * for the image its config names (tag and {@link RUNNING_DIGEST}), unless the
+ * fixture sets its own (`image_ref: null`: Fly reported no digest).
+ */
+export function asRead(machine: FlyMachineSnapshot): FlyMachineSnapshot {
+  const read = structuredClone(machine);
+  if ('image_ref' in read) return read;
+  const image = flyMachineAppImage(read.config);
+  const tag = image ? /:([^/:@]+)(?:@sha256:[a-f0-9]+)?$/.exec(image)?.[1] : undefined;
+  return tag ? { ...read, image_ref: { registry: 'docker.io', repository: 'propr/app', tag, digest: proprImageDigest(image) ?? RUNNING_DIGEST } } : read;
+}
 
 export const release = (version: string): ProprRelease => ({ version, releaseNotesUrl: `https://github.com/integry/propr/releases/tag/v${version}`, publishedAt: null });
 
@@ -109,7 +129,7 @@ export function harness(options: {
     createClient: (_context, token): FlyMachineUpdateClient => {
       const deny = () => { throw new FlyUpdateApiError(403, `the Fly token does not cover app ${FLY_ENV.FLY_APP_NAME} (HTTP 403)`); };
       return {
-        getMachine: async () => { tokensTried.push(token); if (!accepted.has(token)) deny(); return structuredClone(machine); },
+        getMachine: async () => { tokensTried.push(token); if (!accepted.has(token)) deny(); return asRead(machine); },
         updateMachine: async body => { if (!accepted.has(token)) deny(); events.push('switch'); updates.push(body); return { id: machine.id, config: body.config }; },
       };
     },

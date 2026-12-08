@@ -8,7 +8,7 @@ import { FLY_SETTINGS_TOKEN_SECRET, flyTokenFileSource } from '../services/propr
 import { createReleaseChecker } from '../services/proprUpdate/releaseChecker.js';
 import { createUpdateStore } from '../services/proprUpdate/updateStore.js';
 import { createFlySelfUpdate, reconcileFlyUpdateAtBoot } from '../services/proprUpdate/flySelfUpdate.js';
-import { afterRestoreBoot, harness, pinnedImage, prepareAndStart, rejectsWith, release, tempDirs, tempStore } from './proprUpdateTestHelpers.js';
+import { afterRestoreBoot, asRead, harness, runningImage, pinnedImage, prepareAndStart, rejectsWith, release, tempDirs, tempStore } from './proprUpdateTestHelpers.js';
 
 // Importing the update services opens @propr/core's database connection; close it so the process exits.
 after(async () => { await db.destroy(); });
@@ -100,7 +100,7 @@ describe('Fly self-update', () => {
       config: {
         // Deployed by the digest the tag pointed to when checked (S1).
         image: pinnedImage('0.10.0'),
-        metadata: { fly_process_group: 'app', [FLY_PREVIOUS_IMAGE_METADATA_KEY]: 'docker.io/propr/app:0.9.4' },
+        metadata: { fly_process_group: 'app', [FLY_PREVIOUS_IMAGE_METADATA_KEY]: runningImage('0.9.4') },
       },
     });
     assert.equal(record.phase, 'restarting');
@@ -121,6 +121,21 @@ describe('Fly self-update', () => {
     assert.equal(record.fromImage, `docker.io/propr/app:0.9.4@${running}`);
     assert.equal(record.toImage, pinnedImage('0.10.0'));
     assert.equal((h.updates[0].config.metadata as Record<string, string>)[FLY_PREVIOUS_IMAGE_METADATA_KEY], `docker.io/propr/app:0.9.4@${running}`);
+  });
+
+  test('refuses to prepare an update when the digest the Machine runs cannot be read: a tag never becomes the rollback target (F35)', async () => {
+    for (const image_ref of [null, { registry: 'docker.io', repository: 'propr/app', tag: '0.9.3', digest: `sha256:${'9f'.repeat(32)}` }]) {
+      const h = harness({ machine: { id: 'm-123', region: 'iad', config: { image: 'docker.io/propr/app:0.9.4', metadata: { fly_process_group: 'app' } }, image_ref } });
+      const update = createFlySelfUpdate(h.deps);
+      const error = await rejectsWith(update.prepare({}), 'PREVIOUS_IMAGE_UNPINNED');
+      assert.equal(error.httpStatus, 409);
+      assert.match(error.message, /fly machine update m-123 --image docker\.io\/propr\/app:0\.9\.4@<digest>/);
+      // Refused before anything outside this process changed: no guard, no secret, no hold, no switch, no record.
+      assert.deepEqual(h.events, []);
+      assert.equal(h.updates.length, 0);
+      assert.equal(h.store.readRecord(), null);
+      assert.equal((await update.status()).rollbackImage, null);
+    }
   });
 
   test('prepare and start deploy the same digest, even when the tag is pushed again in between (S1)', async () => {
@@ -388,7 +403,7 @@ describe('Fly self-update', () => {
   test('a failed switch is recorded as failed', async () => {
     const h = harness();
     h.deps.createClient = () => ({
-      getMachine: async () => structuredClone(h.machine),
+      getMachine: async () => asRead(h.machine),
       updateMachine: async () => { throw new FlyUpdateApiError(500, 'Fly Machines API POST machine m-123 failed with HTTP 500'); },
     });
     await rejectsWith(prepareAndStart(createFlySelfUpdate(h.deps), {}), 'FLY_API_FAILED');

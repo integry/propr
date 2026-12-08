@@ -9,11 +9,18 @@ const HOLD_LEASE_MS = 5 * 60_000;
 const DIGEST = `sha256:${"0b".repeat(32)}`;
 const PINNED = `docker.io/propr/app:0.10.0@${DIGEST}`;
 
+/** The digest the Machines API reports for the image the Machine runs (`image_ref.digest`), as Fly does. */
+const RUNNING_DIGEST = `sha256:${"0c".repeat(32)}`;
+/** The image an update records as the one to roll back to: the one the Machine ran, pinned to {@link RUNNING_DIGEST}. */
+const RAN = `docker.io/propr/app:0.9.4@${RUNNING_DIGEST}`;
+
 function controlPlane(image = "docker.io/propr/app:0.9.4", metadata: Record<string, string> = {}): FlyMachineSnapshot {
+  const tag = /:([^/:@]+)(?:@sha256:[a-f0-9]+)?$/.exec(image)?.[1];
   return {
     id: "m-cp",
     region: "iad",
     state: "started",
+    image_ref: { registry: "docker.io", repository: "propr/app", tag, digest: /@(sha256:[a-f0-9]{64})$/.exec(image)?.[1] ?? RUNNING_DIGEST },
     config: {
       containers: [
         { name: "redis", image: "redis:7-alpine" },
@@ -60,7 +67,7 @@ test("updates only the app container to the latest release and confirms /health"
   assert.equal(body.skip_launch, false);
   const containers = body.config.containers as Array<{ name: string; image: string }>;
   assert.deepEqual(containers.map((c) => c.image), ["redis:7-alpine", PINNED]);
-  assert.equal((body.config.metadata as Record<string, string>)[FLY_PREVIOUS_IMAGE_METADATA_KEY], "docker.io/propr/app:0.9.4");
+  assert.equal((body.config.metadata as Record<string, string>)[FLY_PREVIOUS_IMAGE_METADATA_KEY], RAN);
   assert.ok(d.log.some((line) => line.includes("integry/propr `main`")), "explains the fly.toml pin");
 });
 
@@ -73,6 +80,17 @@ test("deploys the digest the tag pointed to when checked, and records the digest
   assert.equal(result.fromImage, `docker.io/propr/app:0.9.4@${running}`);
   assert.equal((d.updates[0].config.metadata as Record<string, string>)[FLY_PREVIOUS_IMAGE_METADATA_KEY], `docker.io/propr/app:0.9.4@${running}`,
     "a later --rollback returns to the bits that ran, whatever the tag points to by then");
+});
+
+test("refuses an update when the digest the Machine runs cannot be read, so a tag never becomes the rollback target (F35)", async () => {
+  for (const image_ref of [null, { registry: "docker.io", repository: "propr/app", tag: "0.9.3", digest: `sha256:${"9f".repeat(32)}` }]) {
+    const d = deps({}, { ...controlPlane(), image_ref });
+    await assert.rejects(runFlyUpdate({ app: "my-propr", yes: true }, d.value), /could not be read from Fly.*fly machine update m-cp --image docker\.io\/propr\/app:0\.9\.4@<digest>/s);
+    assert.deepEqual(d.events, [], "nothing was held or switched");
+    assert.equal(d.updates.length, 0);
+    // Also in a dry run: it would be refused the same way.
+    await assert.rejects(runFlyUpdate({ app: "my-propr", dryRun: true }, d.value), /could not be read from Fly/);
+  }
 });
 
 test("refuses a downgrade and a pre-release", async () => {
@@ -364,7 +382,7 @@ test("two CLI updates: the one validated on a stale read cannot downgrade the Ma
   await assert.rejects(b, /switched to docker\.io\/propr\/app:0\.11\.0[\s\S]*never downgrades/);
   assert.equal(app.updates.length, 1, "only A switched the Machine");
   assert.equal(flyMachineVersion(app.machine()), "0.11.0");
-  assert.equal((app.machine().config?.metadata as Record<string, string>)[FLY_PREVIOUS_IMAGE_METADATA_KEY], "docker.io/propr/app:0.9.4");
+  assert.equal((app.machine().config?.metadata as Record<string, string>)[FLY_PREVIOUS_IMAGE_METADATA_KEY], RAN);
   assert.equal(app.held(), false, "B's refusal released its hold");
 });
 
@@ -376,9 +394,9 @@ test("an update builds its switch and previous-image record from the Machine rea
     ensureUpdateTokenSecret: async () => "existing",
   });
   const result = await runFlyUpdate({ app: "my-propr", version: "0.10.0" }, d.value);
-  assert.equal(result.fromImage, "docker.io/propr/app:0.9.5");
+  assert.equal(result.fromImage, `docker.io/propr/app:0.9.5@${RUNNING_DIGEST}`);
   const [body] = d.updates;
-  assert.equal((body.config.metadata as Record<string, string>)[FLY_PREVIOUS_IMAGE_METADATA_KEY], "docker.io/propr/app:0.9.5");
+  assert.equal((body.config.metadata as Record<string, string>)[FLY_PREVIOUS_IMAGE_METADATA_KEY], `docker.io/propr/app:0.9.5@${RUNNING_DIGEST}`);
   const appContainer = (body.config.containers as Array<{ name: string; image: string; secrets?: Array<{ name: string }> }>).find((c) => c.name === "app");
   assert.equal(appContainer?.image, PINNED);
   assert.ok(appContainer?.secrets?.some((s) => s.name === FLY_UPDATE_TOKEN_ENV), "the token secret is listed on the fresh config too");

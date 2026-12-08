@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { legacyReleaseMigrations } from './legacyReleaseMigrations.js';
 import { listAppliedMigrations, listShippedMigrations, type AppliedMigrationSource } from './migrationGate.js';
 
 /**
@@ -30,8 +31,10 @@ import { listAppliedMigrations, listShippedMigrations, type AppliedMigrationSour
  *    no record of the running version's own boot, the database is judged
  *    against the migrations the version rolled back to ships, as that version
  *    recorded them when it booted here (every boot on a Fly Machine records
- *    them, in `migration-inventories.json`); without that inventory (a
- *    release that predates it) the rollback is refused as unknown;
+ *    them, in `migration-inventories.json`), or, for a release published
+ *    before those records, as its release tag ships them
+ *    (legacyReleaseMigrations.ts); without either the rollback is refused as
+ *    unknown;
  *  - the restore runs in the version rolled back FROM, never in the one rolled
  *    back to, which may be an image published before any of this existed:
  *    a rollback first restarts the Machine on its current image in a
@@ -441,11 +444,12 @@ export interface RollbackDatabaseContext extends Pick<DatabaseSnapshotContext, '
  * database is judged against the migration set of the version rolled back
  * to instead, as that version recorded it when it booted here (its
  * inventory, or its own record: what it found plus what it applied, as the
- * migration gate ran first). Every migration applied is in that set: it
- * starts on the database as it is, `compatible`. Otherwise, without the
- * version rolled back to, without its recorded set (a release that predates
- * the inventory), or with a record of a third version: `unknown`, never
- * guessed.
+ * migration gate ran first), or for a release published before those
+ * records, as its release tag ships it ({@link legacyReleaseMigrations}).
+ * Every migration applied is in that set: it starts on the database as it
+ * is, `compatible`. Otherwise, without the version rolled back to, without
+ * its set (a version neither recorded here nor listed), or with a record of
+ * a third version: `unknown`, never guessed.
  */
 export async function describeRollbackDatabase(context: RollbackDatabaseContext): Promise<RollbackDatabaseState> {
     const snapshot = readPreMigrationSnapshot(context.dbFilename);
@@ -467,7 +471,10 @@ async function describeBeforeOwnRecord(context: RollbackDatabaseContext, snapsho
     if (snapshot && snapshot.takenBy !== target) {
         return { kind: 'unknown', reason: `the record on the volume is from ${snapshot.takenBy}, not from the running ${context.version} or from ${target}, the version rolled back to` };
     }
-    const inventory = readMigrationInventory(context.dbFilename, target) ?? (snapshot ? [...snapshot.migrations, ...snapshot.pending] : null);
+    // As the version rolled back to recorded it here; for a release that predates those records, as its release tag ships it.
+    const inventory = readMigrationInventory(context.dbFilename, target)
+        ?? (snapshot ? [...snapshot.migrations, ...snapshot.pending] : null)
+        ?? legacyReleaseMigrations(target);
     if (!inventory) return { kind: 'unknown', reason: `${missing}, and no record of the migrations ${target}, the version rolled back to, ships is on it` };
     const known = new Set(inventory);
     const beyond = (await listAppliedMigrations(context.database)).filter(name => !known.has(name));

@@ -4,7 +4,7 @@ import { db, emptyIdleSignals, type IdleSignals } from '@propr/core';
 import { FLY_PREVIOUS_IMAGE_METADATA_KEY, FlyUpdateApiError, type IdleShutdownStatus } from '@propr/shared';
 import { RestartHoldUnreadableError, createRestartGate, type RestartGateDeps } from '../services/proprUpdate/restartGate.js';
 import { createFlySelfUpdate } from '../services/proprUpdate/flySelfUpdate.js';
-import { harness, prepareAndStart, rejectsWith } from './proprUpdateTestHelpers.js';
+import { asRead, harness, prepareAndStart, rejectsWith } from './proprUpdateTestHelpers.js';
 
 // Importing @propr/core opens its database connection.
 after(async () => { await db.destroy(); });
@@ -256,7 +256,7 @@ describe('Fly self-update holds new work right before the switch', () => {
   test('a switch Fly refuses lets held work start again', async () => {
     const h = harness();
     h.deps.createClient = () => ({
-      getMachine: async () => structuredClone(h.machine),
+      getMachine: async () => asRead(h.machine),
       updateMachine: async () => { throw new FlyUpdateApiError(500, 'Fly Machines API POST machine m-123 failed with HTTP 500'); },
     });
     await rejectsWith(prepareAndStart(createFlySelfUpdate(h.deps), {}), 'FLY_API_FAILED');

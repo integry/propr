@@ -7,6 +7,7 @@ import {
   RESTART_HOLD_SWITCH_MARGIN_MS,
   FlyUpdateApiError,
   buildFlyMachineImageUpdate,
+  FlyPreviousImageUnpinnedError,
   createFlyMachineUpdateClient,
   flyMachineAppImage,
   flyMachineRunningImage,
@@ -467,7 +468,14 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
     if (!digest) throw new FlyUpdateError('IMAGE_NOT_FOUND', 409, `${proprAppImage(version)} does not exist in the registry yet.`);
 
     // Pinned to the digest checked now: start deploys these bits even if the tag is pushed again meanwhile.
-    const update = buildFlyMachineImageUpdate(machine, pinProprAppImage(proprAppImage(version), digest));
+    let update: ReturnType<typeof buildFlyMachineImageUpdate>;
+    try {
+      update = buildFlyMachineImageUpdate(machine, pinProprAppImage(proprAppImage(version), digest));
+    } catch (error) {
+      // The image to roll back to must be the bits that run now: never recorded as a tag that may move.
+      if (error instanceof FlyPreviousImageUnpinnedError) throw new FlyUpdateError('PREVIOUS_IMAGE_UNPINNED', 409, error.message, { image: error.image });
+      throw error;
+    }
     const plan: FlyUpdatePlan = {
       fromImage: update.fromImage, toImage: update.toImage, fromVersion: proprImageVersion(update.fromImage) ?? currentVersion, toVersion: version,
     };
