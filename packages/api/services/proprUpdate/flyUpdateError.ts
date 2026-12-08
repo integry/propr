@@ -1,3 +1,4 @@
+import { FlyUpdateApiError } from '@propr/shared';
 import type { RunningWorkCheck } from './restartGate.js';
 
 /** Why a Fly self-update or rollback was refused; the HTTP status and code the routes answer with. */
@@ -52,4 +53,14 @@ export function requireRunningWorkConfirmed(work: RunningWorkCheck, confirmed: b
   const sentence = parts.join(', and ');
   const message = `${sentence.charAt(0).toUpperCase()}${sentence.slice(1)}. Wait for it to finish, or confirm to ${verb} anyway.`;
   throw new FlyUpdateError('RUNNING_WORK', 409, message, { blockers: [...work.blockers, ...work.unreadable], action });
+}
+
+/** A failed Machines API call as the refusal the routes answer with: a denied token, or Fly's own failure of `action`. */
+export function flyApiFailure(error: unknown, action: string): FlyUpdateError {
+  if (error instanceof FlyUpdateError) return error;
+  if (error instanceof FlyUpdateApiError && (error.status === 401 || error.status === 403)) {
+    return new FlyUpdateError('TOKEN_INSUFFICIENT', 403, error.message);
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return new FlyUpdateError('FLY_API_FAILED', 502, `${action}: ${message}`);
 }

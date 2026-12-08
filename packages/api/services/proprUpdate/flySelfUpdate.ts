@@ -27,7 +27,7 @@ import type { RestartGate } from './restartGate.js';
 import { holdForRestart } from './holdForRestart.js';
 import { createFlyAppMachinesClient, launchRollbackGuard } from './rollbackGuard.js';
 import type { FlyUpdateRecord, UpdateStore } from './updateStore.js';
-import { FlyUpdateError } from './flyUpdateError.js';
+import { FlyUpdateError, flyApiFailure as apiFailure } from './flyUpdateError.js';
 import { createPreparedUpdates, type FlyUpdatePlan, type PreparedFlyRollback, type PreparedFlyUpdate, type PreparedGuard, type PrepareFlyRollbackInput, type PrepareFlyUpdateInput, type RollbackFlyUpdateInput, type StartedFlyRollback, type StartedFlyUpdate, type StartFlyUpdateInput } from './preparedUpdates.js';
 import { createFlyRollbacks } from './flyRollback.js';
 import { selectRollbackTarget } from './rollbackTarget.js';
@@ -174,15 +174,6 @@ export interface FlySelfUpdate {
   rollback(input?: RollbackFlyUpdateInput): Promise<StartedFlyRollback>;
 }
 
-
-function apiFailure(error: unknown, action: string): FlyUpdateError {
-  if (error instanceof FlyUpdateError) return error;
-  if (error instanceof FlyUpdateApiError && (error.status === 401 || error.status === 403)) {
-    return new FlyUpdateError('TOKEN_INSUFFICIENT', 403, error.message);
-  }
-  const message = error instanceof Error ? error.message : String(error);
-  return new FlyUpdateError('FLY_API_FAILED', 502, `${action}: ${message}`);
-}
 
 export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
   const env = () => deps.env ?? process.env;
