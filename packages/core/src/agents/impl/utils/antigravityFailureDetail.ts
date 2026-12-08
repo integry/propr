@@ -103,19 +103,21 @@ function isMarkerLine(line: string): boolean {
  * it, for parsing before the model's answer is extracted.
  *
  * The entrypoint prints {@link ANTIGRAVITY_AGENT_START_MARKER} right before agy
- * starts, so everything after its first occurrence in stdout is agy's own
- * output and is kept verbatim, even text that looks like an entrypoint line.
- * When the marker is in stderr instead, stdout was never merged with the
- * entrypoint's diagnostics and is returned unchanged. Only output from an
+ * starts. When the marker is in stderr, stdout was never merged with the
+ * entrypoint's diagnostics and is returned unchanged, even if the model quotes
+ * the marker itself. Otherwise everything after its first occurrence in stdout
+ * is agy's own output and is kept verbatim, even text that looks like an
+ * entrypoint line. Only output from an
  * image older than the marker falls back to dropping known leading entrypoint
  * lines; JSON lines never match them, so structured responses stay intact.
  */
 export function stripAntigravityEntrypointOutput(stdout: string, stderr?: string): string {
     if (!stdout) return stdout;
+    // Checked first: with the marker in stderr, a marker line in stdout is the model quoting it.
+    if (stderr && stderr.replace(/\r\n?/g, '\n').split('\n').some(isMarkerLine)) return stdout;
     const lines = stdout.split('\n');
     const markerIndex = lines.findIndex(isMarkerLine);
     if (markerIndex >= 0) return lines.slice(markerIndex + 1).join('\n');
-    if (stderr && stderr.replace(/\r\n?/g, '\n').split('\n').some(isMarkerLine)) return stdout;
     let start = 0;
     while (start < lines.length && (!lines[start].trim() || isEntrypointLine(lines[start].trim()))) start++;
     return start === 0 ? stdout : lines.slice(start).join('\n');

@@ -129,6 +129,16 @@ test('a plain-text review that quotes an entrypoint diagnostic keeps it when the
     }
 });
 
+test('a plain-text review quoting the launch marker stays whole when the real marker went to stderr', async () => {
+    const answer = ['## Summary', 'The entrypoint now prints a launch marker.', '', '```', ANTIGRAVITY_AGENT_START_MARKER, '```', '', '## Findings', 'None.'].join('\n');
+    for (const runtime of RUNTIMES) {
+        nextResult = { stdout: answer, stderr: [...ENTRYPOINT_PREAMBLE, ANTIGRAVITY_AGENT_START_MARKER].join('\n'), exitCode: 0 };
+        const result = await remoteAgent(runtime).analyze('Review this pull request', reviewOptions);
+        assert.equal(result.success, true, runtime);
+        assert.equal(result.response, answer);
+    }
+});
+
 test('merged stdout is cut at the launch marker, not filtered into the answer', async () => {
     for (const runtime of RUNTIMES) {
         nextResult = { stdout: [...ENTRYPOINT_PREAMBLE, ANTIGRAVITY_AGENT_START_MARKER, MODEL_WARNING_ANSWER].join('\n'), stderr: '', exitCode: 0 };
