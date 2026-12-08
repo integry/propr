@@ -27,9 +27,7 @@ import { RestartHoldActiveError, type RestartGate, type RestartHold } from './re
 import { createFlyAppMachinesClient, launchRollbackGuard } from './rollbackGuard.js';
 import type { FlyUpdateRecord, UpdateStore } from './updateStore.js';
 import { FlyUpdateError, requireRunningWorkConfirmed } from './flyUpdateError.js';
-import {
-  createPreparedUpdates, type FlyUpdatePlan, type PreparedFlyUpdate, type PreparedGuard, type PrepareFlyUpdateInput, type StartedFlyRollback, type StartedFlyUpdate, type StartFlyUpdateInput,
-} from './preparedUpdates.js';
+import { createPreparedUpdates, type FlyUpdatePlan, type PreparedFlyUpdate, type PreparedGuard, type PrepareFlyUpdateInput, type StartedFlyRollback, type StartedFlyUpdate, type StartFlyUpdateInput } from './preparedUpdates.js';
 import { requireRollbackDatabase } from './rollbackDatabase.js';
 
 export type { RunningWorkCheck } from './restartGate.js';

@@ -3,7 +3,7 @@
  * Machine config's `init.exec` from the image the instance ran before an
  * update; never imported by the API.
  */
-import { runRollbackGuardFromEnv } from './rollbackGuard.js';
+import { runRollbackGuardFromEnv } from './rollbackGuardServer.js';
 
 try {
   runRollbackGuardFromEnv();

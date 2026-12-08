@@ -21,10 +21,10 @@ import {
   createRollbackGuard,
   hashRollbackKey,
   launchRollbackGuard,
-  serveRollbackGuard,
   type FlyAppMachinesClient,
   type RollbackGuardConfig,
 } from '../services/proprUpdate/rollbackGuard.js';
+import { serveRollbackGuard } from '../services/proprUpdate/rollbackGuardServer.js';
 import { createFlySelfUpdate, reconcileFlyUpdateAtBoot } from '../services/proprUpdate/flySelfUpdate.js';
 import { runFlyUpdate } from '../../cli/src/commands/deploy/flyUpdate.js';
 import { afterRestoreBoot, harness, prepareAndStart, rejectsWith } from './proprUpdateTestHelpers.js';
