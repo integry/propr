@@ -13,8 +13,12 @@ import { setPersistedConfig } from './fixtures/persistedConfig.js';
  * These tests run the real processor (processPullRequestCommentJob) with the
  * real pending-comment command context, validation and model selection,
  * against the real WorkerStateManager and a migrated SQLite database. GitHub,
- * Redis, the queue, the worktree and the agent launch are in memory; the
- * launch records the model it was given and the agent that model belongs to.
+ * Redis, the queue and the worktree are in memory. The agent launch is real
+ * too: resolveAndExecuteAgent resolves the model label through the agent
+ * registry (three configured agents: Claude, Codex and Antigravity) and calls
+ * the chosen agent's executeTask, which is the only stubbed part. Each stub
+ * records the model it received, so the tests observe which agent production
+ * routing actually launched.
  */
 
 const root = await mkdtemp(path.join(tmpdir(), 'pr-comment-use-model-'));
@@ -157,12 +161,45 @@ await mock.module('@propr/core', { namedExports: {
 } });
 
 const noOp = async () => {};
-/** The agent a model belongs to, as the configured agents would resolve it. */
-const agentFor = (model: string) => model.startsWith('antigravity-') ? 'antigravity' : model.startsWith('codex-') ? 'codex' : 'claude';
-/** Each agent launch: the model it ran and the agent behind it. */
-let launches: Array<{ llm: string | null | undefined; agent: string; prompt: string }> = [];
+/** Each agent launch, recorded by the configured agent whose executeTask ran: its alias and the model it received. */
+let launches: Array<{ agent: string; model: string; prompt: string }> = [];
+
+/**
+ * The configured agents. Only executeTask is stubbed; the registry lookup, the
+ * label resolution (`llm-claude-opus55` → claude-opus-5-5, and so on) and the
+ * choice of agent are production code.
+ */
+function configuredAgent(alias: string, type: string, model: string) {
+    return {
+        config: { alias, type, enabled: true, defaultModel: model, supportedModels: [model] },
+        executeTask: async (options: { model: string; prompt: string }) => {
+            launches.push({ agent: alias, model: options.model, prompt: options.prompt });
+            return {
+                success: true, sessionId: 'session-1', conversationId: 'conversation-1', executionTimeMs: 1,
+                modelUsed: options.model, summary: 'Applied the follow-up.', modifiedFiles: ['src/app.ts'], conversationLog: [],
+            };
+        },
+    };
+}
+const agents = [
+    configuredAgent('claude', 'claude', 'claude-opus-5-5'),
+    configuredAgent('codex', 'codex', 'gpt-6.2-astra'),
+    configuredAgent('antigravity', 'antigravity', 'antigravity-gemini-3.8-flash'),
+];
+const registry = core.AgentRegistry.getInstance();
+mock.method(registry, 'ensureInitialized', async () => undefined);
+mock.method(registry, 'getAllAgents', () => agents);
+mock.method(registry, 'getAgentByAlias', (alias: string) => agents.find(agent => agent.config.alias === alias));
+mock.method(registry, 'getDefaultAgent', () => agents[0]);
+/** The launches as agent and model, for assertions. */
+const launched = () => launches.map(({ agent, model }) => ({ agent, model }));
+const CLAUDE = { agent: 'claude', model: 'claude-opus-5-5' };
+const ANTIGRAVITY = { agent: 'antigravity', model: 'antigravity-gemini-3.8-flash' };
+const CODEX = { agent: 'codex', model: 'gpt-6.2-astra' };
 /** The model each completion receipt reported under Implementation Details. */
 let reportedModels: Array<string | null | undefined> = [];
+/** The model the agent result carried into the completion receipt. */
+let executedModels: Array<string | null | undefined> = [];
 /** Comments waiting in the PR's pending list, claimed by the next run. */
 let pendingList: Array<Record<string, unknown>> = [];
 let restored: Array<Record<string, unknown>> = [];
@@ -231,23 +268,12 @@ const modules: Record<string, Record<string, unknown>> = {
     issueJobHelpers: { localizeContentImages: async (body: string) => body },
     prCommentAgentUtils: {
         generateSummaryTitle: async () => 'Follow-up',
-        resolvePRCommentModelName: async (llm: string) => llm,
-        resolvePRCommentRuntime: async () => ({ kind: 'docker' }),
-        resolveAndExecuteAgent: async ({ llm, prompt }: { llm: string | null | undefined; prompt: string }) => {
-            const agent = agentFor(llm ?? '');
-            launches.push({ llm, agent, prompt });
-            return {
-                agentType: agent,
-                claudeResult: {
-                    success: true, sessionId: 'session-1', conversationId: 'conversation-1', executionTime: 1,
-                    model: llm, summary: 'Applied the follow-up.', modifiedFiles: ['src/app.ts'],
-                },
-            };
-        },
+        // Model resolution, runtime resolution and resolveAndExecuteAgent stay real.
     },
     prCommentPostExecution: {
-        handlePostExecution: async ({ llm }: { llm: string | null | undefined }) => {
+        handlePostExecution: async ({ llm, state }: { llm: string | null | undefined; state: { claudeResult: { model?: string } } }) => {
             reportedModels.push(llm);
+            executedModels.push(state.claudeResult.model);
             return { commitHash: 'c0ffee1234567', partial: false };
         },
     },
@@ -313,6 +339,7 @@ beforeEach(async () => {
     queued.clear();
     launches = [];
     reportedModels = [];
+    executedModels = [];
     pendingList = [];
     restored = [];
     failRestore = false;
@@ -328,10 +355,11 @@ describe('/use on a pull request labelled with another model (#4147)', () => {
         const result = await run(jobFor(request));
 
         assert.equal(result.status, 'complete');
-        assert.deepEqual(launches.map(({ llm, agent }) => ({ llm, agent })), [{ llm: 'antigravity-flash38', agent: 'antigravity' }],
-            'the run launches on the /use model, not the llm-claude-opus55 label');
+        assert.deepEqual(launched(), [ANTIGRAVITY],
+            'only the Antigravity agent runs, on the /use model; the llm-claude-opus55 label\'s Claude agent is not invoked');
         assert.ok(launches[0].prompt.includes('Make the header sticky.'));
         assert.deepEqual(reportedModels, ['antigravity-flash38'], 'Implementation Details report the /use model');
+        assert.deepEqual(executedModels, ['antigravity-gemini-3.8-flash']);
         assert.deepEqual(github.pr.labels.map(label => label.name), ['AI', 'llm-claude-opus55'], '/use leaves the label alone');
     });
 
@@ -340,8 +368,9 @@ describe('/use on a pull request labelled with another model (#4147)', () => {
 
         assert.equal((await run(jobFor(request))).status, 'complete');
 
-        assert.deepEqual(launches.map(({ llm, agent }) => ({ llm, agent })), [{ llm: 'claude-opus55', agent: 'claude' }]);
+        assert.deepEqual(launched(), [CLAUDE]);
         assert.deepEqual(reportedModels, ['claude-opus55']);
+        assert.deepEqual(executedModels, ['claude-opus-5-5']);
     });
 
     test('a /use comment batched behind a plain follow-up runs the batch on the /use model', async () => {
@@ -351,7 +380,7 @@ describe('/use on a pull request labelled with another model (#4147)', () => {
 
         assert.equal((await run(jobFor(plain))).status, 'complete');
 
-        assert.deepEqual(launches.map(({ llm, agent }) => ({ llm, agent })), [{ llm: 'antigravity-flash38', agent: 'antigravity' }]);
+        assert.deepEqual(launched(), [ANTIGRAVITY]);
         assert.deepEqual(startedRequests(), [[plain.id, use.id]]);
         assert.deepEqual(restored, []);
     });
@@ -364,7 +393,7 @@ describe('/use on a pull request labelled with another model (#4147)', () => {
 
         assert.equal((await run(jobFor(first))).status, 'complete');
 
-        assert.deepEqual(launches.map(({ llm, agent }) => ({ llm, agent })), [{ llm: 'antigravity-flash38', agent: 'antigravity' }]);
+        assert.deepEqual(launched(), [ANTIGRAVITY]);
         assert.deepEqual(startedRequests(), [[first.id, plain.id]], 'a plain comment joins the run; the other model\'s request does not');
         assert.deepEqual(restored.map(comment => comment.id), [second.id], 'the other model\'s request goes back to the pending list');
 
@@ -373,12 +402,10 @@ describe('/use on a pull request labelled with another model (#4147)', () => {
         assert.ok(drain, 'the cleanup queues a follow-up for the deferred request');
         assert.equal((await run(drain)).status, 'complete');
 
-        assert.deepEqual(launches.map(({ llm, agent }) => ({ llm, agent })), [
-            { llm: 'antigravity-flash38', agent: 'antigravity' },
-            { llm: 'codex-astra', agent: 'codex' },
-        ]);
+        assert.deepEqual(launched(), [ANTIGRAVITY, CODEX]);
         assert.deepEqual(startedRequests(), [[first.id, plain.id], [second.id]]);
         assert.deepEqual(reportedModels, ['antigravity-flash38', 'codex-astra']);
+        assert.deepEqual(executedModels, ['antigravity-gemini-3.8-flash', 'gpt-6.2-astra']);
     });
 
     test('a deleted /use comment batched with a plain follow-up no longer chooses the model', async () => {
@@ -390,7 +417,7 @@ describe('/use on a pull request labelled with another model (#4147)', () => {
 
         assert.equal((await run(jobFor(plain))).status, 'complete');
 
-        assert.deepEqual(launches.map(({ llm, agent }) => ({ llm, agent })), [{ llm: 'claude-opus55', agent: 'claude' }],
+        assert.deepEqual(launched(), [CLAUDE],
             'the surviving plain follow-up runs on the label model');
         assert.deepEqual(startedRequests(), [[plain.id]]);
         assert.deepEqual(reportedModels, ['claude-opus55']);
@@ -404,7 +431,7 @@ describe('/use on a pull request labelled with another model (#4147)', () => {
 
         assert.equal((await run(jobFor(use))).status, 'complete');
 
-        assert.deepEqual(launches.map(({ llm, agent }) => ({ llm, agent })), [{ llm: 'claude-opus55', agent: 'claude' }]);
+        assert.deepEqual(launched(), [CLAUDE]);
         assert.deepEqual(startedRequests(), [[plain.id]]);
     });
 
@@ -428,17 +455,14 @@ describe('/use on a pull request labelled with another model (#4147)', () => {
         assert.equal((await run(job)).status, 'complete');
 
         assert.equal(job.data.claimedPendingComments, undefined, 'the retry takes the kept comments off the job');
-        assert.deepEqual(launches.map(({ llm, agent }) => ({ llm, agent })), [{ llm: 'antigravity-flash38', agent: 'antigravity' }]);
+        assert.deepEqual(launched(), [ANTIGRAVITY]);
         assert.deepEqual(startedRequests(), [[first.id, plain.id]]);
         assert.deepEqual(restored.map(comment => comment.id), [second.id]);
 
         const drain = [...queued.values()].find(queuedJob => queuedJob.name === 'processPullRequestComment');
         assert.ok(drain, 'the cleanup queues a follow-up for the deferred request');
         assert.equal((await run(drain)).status, 'complete');
-        assert.deepEqual(launches.map(({ llm, agent }) => ({ llm, agent })), [
-            { llm: 'antigravity-flash38', agent: 'antigravity' },
-            { llm: 'codex-astra', agent: 'codex' },
-        ]);
+        assert.deepEqual(launched(), [ANTIGRAVITY, CODEX]);
         assert.deepEqual(startedRequests(), [[first.id, plain.id], [second.id]]);
     });
 });
