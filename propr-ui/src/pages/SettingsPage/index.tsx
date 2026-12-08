@@ -313,8 +313,7 @@ const AdminSettingsPage: React.FC = () => {
           settings={agentTankSettings}
           onChange={handleAgentTankChange}
           onBlur={triggerSettingsSave}
-          isAvailable={agentTankAvailable}
-          isCheckingStatus={agentTankCheckingStatus}
+          isAvailable={agentTankAvailable} isCheckingStatus={agentTankCheckingStatus}
         />
       )
     },
