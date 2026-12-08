@@ -149,7 +149,7 @@ test('A rollback confirms running work and a token, then resumes the rollback', 
   await section.getByRole('textbox', { name: 'Fly deploy token' }).fill('FlyV1 sample-token');
   if (capture) await section.screenshot({ path: path.join(directory, 'about-updates-rollback-token.png') });
   await section.getByRole('button', { name: 'Save token and roll back' }).click();
-  await expect(section.getByText(/Rolled back: the instance reports 0\.9\.4/)).toBeVisible({ timeout: 20_000 });
+  await expect(section.getByText(/Rolled back: the Machine runs 0\.9\.4 and answers/)).toBeVisible({ timeout: 20_000 });
   expect(requests.map(request => `${request.method} ${request.path} ${JSON.stringify(request.body)}`)).toEqual([
     'POST /api/admin/updates/fly/rollback {"confirmRunningWork":false}',
     'POST /api/admin/updates/fly/rollback {"confirmRunningWork":true}',
@@ -164,7 +164,7 @@ test('A rollback confirms running work and a token, then resumes the rollback', 
     manifest.previews.push(
       { path: '.propr/previews/about-updates-rollback-confirm.png', title: 'Rollback: running work', description: 'A rollback restarts the Machine, so it now asks to confirm running work, with a Roll back anyway button (sample data).' },
       { path: '.propr/previews/about-updates-rollback-token.png', title: 'Rollback: token prompt', description: 'A token refusal during a rollback keeps the rollback: the prompt offers Save token and roll back (sample value, masked).' },
-      { path: '.propr/previews/about-updates-rollback-done.png', title: 'Rollback confirmed', description: 'The rollback is confirmed once the instance reports 0.9.4 through /api/admin/updates.' },
+      { path: '.propr/previews/about-updates-rollback-done.png', title: 'Rollback confirmed', description: 'With no guard Machine in the answer, the rollback is confirmed once the instance reports 0.9.4 through /api/admin/updates.' },
     );
     await writeFile(manifestPath, JSON.stringify(manifest, null, 2));
   }
@@ -211,7 +211,7 @@ test('A rollback onto a database the update migrated restores the copy from befo
   await section.getByRole('button', { name: 'Roll back anyway' }).click();
   await section.getByRole('textbox', { name: 'Fly deploy token' }).fill('FlyV1 sample-token');
   await section.getByRole('button', { name: 'Save token and roll back' }).click();
-  await expect(section.getByText(/Rolled back: the instance reports 0\.9\.4/)).toBeVisible({ timeout: 20_000 });
+  await expect(section.getByText(/Rolled back: the Machine runs 0\.9\.4 and answers/)).toBeVisible({ timeout: 20_000 });
   expect(requests.map(request => JSON.stringify(request.body))).toEqual([
     '{"confirmRunningWork":false}',
     '{"confirmRunningWork":false,"restoreDatabase":true}',
