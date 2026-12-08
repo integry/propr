@@ -21,7 +21,10 @@ process.env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
 const handoffDb = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
 await handoffDb.schema.createTable('pr_followup_handoffs', table => {
     table.string('worktree_path'); table.string('status'); table.string('phase');
+    table.string('agent_runtime'); table.string('container_id');
 });
+// Worktree liveness reads the agent runtime selection to decide whether Docker mounts matter.
+await handoffDb.schema.createTable('system_configs', table => { table.string('key'); table.text('value'); });
 await mock.module('../packages/core/src/db/connection.js', { namedExports: { db: handoffDb } });
 const { cleanupExistingBranch, addWorktreeWithoutTracking, removeStaleWorktreeRegistration,
     clearMissingWorktreeRegistration, releaseBranchFromSettledWorktree } =
@@ -315,6 +318,65 @@ test('the idle sweep removes only idle, unreferenced, unmounted worktrees whose 
     assert.deepEqual(result.removed, [idle]);
     for (const kept of [referenced, mounted, dirty, recent]) assert.equal(await fs.pathExists(kept), true, kept);
     assert.equal(await fs.pathExists(idle), false);
+});
+
+test('a Fly Machines-only instance reclaims a finished follow-up worktree without Docker and keeps a running task\'s', async () => {
+    const { worktreeMountSources } = await import('../packages/core/src/git/worktreeMounts.js');
+    const { default: logger } = await import('../packages/core/src/utils/logger.js');
+    const previousRuntime = process.env.PROPR_AGENT_RUNTIME;
+    process.env.PROPR_AGENT_RUNTIME = 'fly-machines';
+    await handoffDb('system_configs').insert({ key: 'agents', value: JSON.stringify([{ alias: 'claude', enabled: true }]) });
+    // No Docker daemon: any Docker query fails, and is recorded.
+    const docker = path.join(bin, 'docker');
+    const dockerCalls = path.join(root, `fly-docker-calls-${serial}`);
+    await fs.writeFile(docker, `#!/bin/sh\necho "$1" >> '${dockerCalls}'\necho 'failed to connect to the docker API at unix:///var/run/docker.sock' >&2\nexit 1\n`, { mode: 0o755 });
+    const warnings: string[] = [];
+    const warn = mock.method(logger, 'warn', (_context: unknown, message: string) => { warnings.push(message); });
+    try {
+        const base = path.join(root, 'worktrees', `fly-${serial}`);
+        const place = async (name: string) => {
+            const moved = path.join(base, 'owner', repoName, name);
+            worktree = moved;
+            await finishedTask(name);
+            const admin = (await fs.readFile(path.join(moved, '.git'), 'utf8')).trim().slice('gitdir: '.length);
+            for (const file of [moved, path.join(admin, 'HEAD'), path.join(admin, 'index'), path.join(admin, 'logs', 'HEAD')]) {
+                await fs.utimes(file, new Date(0), new Date(0)).catch(() => undefined);
+            }
+            return moved;
+        };
+        const followup = await place('followup');
+        const running = await place('running');
+        // The follow-up ran on Fly Machines and finished; its handoff is released.
+        await handoffDb('pr_followup_handoffs').insert({ worktree_path: followup, status: 'released', phase: 'published', agent_runtime: 'fly-machines' });
+        const result = await sweepIdleWorktrees({
+            worktreesBasePath: base, minIdleHours: 24,
+            // ProPR's record of active work: the running task's checkout.
+            protectedPaths: async () => [running],
+            mountedPaths: () => worktreeMountSources(),
+        });
+        assert.deepEqual(result.removed, [followup]);
+        assert.equal(await fs.pathExists(followup), false);
+        assert.equal(await fs.pathExists(running), true);
+
+        // Job-end cleanup of a finished Fly follow-up also removes its worktree.
+        worktree = path.join(base, 'owner', repoName, 'job-end');
+        await finishedTask('job-end');
+        await cleanupWorktree(repo, worktree, 'job-end', { success: true, retentionStrategy: 'always_delete' });
+        assert.equal(await fs.pathExists(worktree), false);
+
+        assert.equal(await fs.pathExists(dockerCalls), false, 'Docker is never queried');
+        assert.deepEqual(warnings.filter(message => /docker|liveness authority|mount authority/i.test(message)), []);
+
+        // A follow-up still pending on Docker brings Docker liveness back, failing closed.
+        await handoffDb('pr_followup_handoffs').insert({ worktree_path: path.join(base, 'other'), status: 'active', phase: 'running', agent_runtime: 'docker' });
+        await assert.rejects(worktreeMountSources(), /docker ps failed/);
+    } finally {
+        warn.mock.restore();
+        await fs.writeFile(docker, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+        await handoffDb('pr_followup_handoffs').delete();
+        await handoffDb('system_configs').delete();
+        if (previousRuntime === undefined) delete process.env.PROPR_AGENT_RUNTIME; else process.env.PROPR_AGENT_RUNTIME = previousRuntime;
+    }
 });
 
 test('the idle sweep removes nothing when liveness cannot be read', async () => {

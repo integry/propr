@@ -51,10 +51,83 @@ export async function runningContainerMountSources(executeDockerCommand: DockerQ
 }
 
 
+/** What decides whether worktree liveness needs Docker; injectable for tests. */
+export interface WorktreeDockerAuthorityDeps {
+    /** Whether any enabled agent (or the instance default) runs on the Docker runtime. */
+    dockerRuntimeSelected?: () => Promise<boolean>;
+    /** Whether an unreleased follow-up handoff was launched on Docker. */
+    dockerHandoffPending?: () => Promise<boolean>;
+}
+
+async function configuredDockerRuntime(): Promise<boolean> {
+    // Lazy imports: worktree helpers load without the config store or agent registry.
+    const [{ getConfigStrict }, { agentRuntimeUsage }] = await Promise.all([
+        import('../config/configStore.js'),
+        import('../agents/runtime/agentRuntimePackageProfile.js'),
+    ]);
+    // Strict: a failed read must not look like "no agents" and silently skip Docker.
+    const agents = await getConfigStrict<Parameters<typeof agentRuntimeUsage>[0]>('agents', []);
+    return (await agentRuntimeUsage(Array.isArray(agents) ? agents : [])).docker;
+}
+
+async function pendingDockerHandoff(): Promise<boolean> {
+    const { db } = await import('../db/connection.js');
+    // Handoffs recorded before launch runtimes were persisted prove a Docker
+    // launch only through a bound container (only Docker reports one).
+    return !!await db('pr_followup_handoffs').whereNot('status', 'released')
+        .where(query => query.where('agent_runtime', 'docker')
+            .orWhere(legacy => legacy.whereNull('agent_runtime').whereNotNull('container_id')))
+        .first('worktree_path');
+}
+
+/**
+ * Whether worktree liveness must consult Docker container mounts. Only runs
+ * on the local Docker runtime bind-mount worktrees; Fly Machines and Sprites
+ * agents work on a copy, so their worktrees are pinned only by ProPR's own
+ * records of active work. Docker is needed while any agent selects it (an
+ * unknown or custom runtime counts as Docker) or an unreleased follow-up was
+ * launched on it. Throws when the selection cannot be read, so callers fail closed.
+ */
+export async function worktreeDockerAuthorityRequired(deps: WorktreeDockerAuthorityDeps = {}): Promise<boolean> {
+    try {
+        if (await (deps.dockerRuntimeSelected ?? configuredDockerRuntime)()) return true;
+        return await (deps.dockerHandoffPending ?? pendingDockerHandoff)();
+    } catch (error) {
+        throw new Error(`Could not determine which agent runtimes may use worktrees: ${(error as Error).message}`);
+    }
+}
+
+/**
+ * Host paths that running agents may be using: Docker container mounts when a
+ * Docker-runtime run may hold a worktree, otherwise none (remote runtimes
+ * never mount local worktrees). Throws when that cannot be established.
+ */
+export async function worktreeMountSources(
+    deps: WorktreeDockerAuthorityDeps & { inspectDocker?: () => Promise<WorktreeMount[]> } = {},
+): Promise<WorktreeMount[]> {
+    if (!await worktreeDockerAuthorityRequired(deps)) return [];
+    return (deps.inspectDocker ?? (() => runningContainerMountSources()))();
+}
+
 let startupProbe: Promise<void> | undefined;
-/** A process-level diagnostic; each removal still refreshes Docker authority. */
-export function probeWorktreeReclamationDocker(): Promise<void> {
-    return startupProbe ??= runningContainerMountSources().then(() => undefined).catch(error => {
-        logger.warn({ error: (error as Error).message }, 'Worktree reclamation disabled: Docker unavailable; provide the Docker CLI on PATH and access to its socket');
-    });
+/** A process-level diagnostic; each removal still refreshes liveness authority. Silent when no run needs Docker. */
+export function probeWorktreeReclamationDocker(deps: WorktreeDockerAuthorityDeps = {}): Promise<void> {
+    return startupProbe ??= (async () => {
+        try {
+            if (!await worktreeDockerAuthorityRequired(deps)) {
+                logger.info('No agent runs on the Docker runtime; worktree liveness uses ProPR task records, not Docker mounts');
+                return;
+            }
+        } catch {
+            // Undetermined runtime selection: probe Docker, which may be needed.
+        }
+        await runningContainerMountSources().then(() => undefined).catch(error => {
+            logger.warn({ error: (error as Error).message }, 'Worktree reclamation disabled: Docker unavailable; provide the Docker CLI on PATH and access to its socket');
+        });
+    })();
+}
+
+/** Tests only: forget the memoized startup probe. */
+export function resetWorktreeReclamationProbeForTests(): void {
+    startupProbe = undefined;
 }

@@ -19,12 +19,17 @@ const warnings: string[] = [];
 const warningContexts: unknown[] = [];
 const dockerCalls: string[][] = [];
 let dockerResponse = { exitCode: 0, stdout: '', stderr: '' };
-const { runningContainerMountSources: inspectMounts } = await import('../packages/core/src/git/worktreeMounts.js');
+let sweepOptions: { mountedPaths?: unknown } | undefined;
+const { runningContainerMountSources: inspectMounts, worktreeMountSources: coreWorktreeMountSources,
+    worktreeDockerAuthorityRequired, probeWorktreeReclamationDocker: coreProbe, resetWorktreeReclamationProbeForTests } =
+    await import('../packages/core/src/git/worktreeMounts.js');
+const worktreeMountSources = () => coreWorktreeMountSources();
 const { resolveRepositoryWorktreeRoot } = await import('../packages/core/src/git/repositoryPaths.js');
 await mock.module('@propr/core', { namedExports: {
     db: database, probeWorktreeReclamationDocker: async () => {},
     logger: { warn: (_context: unknown, message: string) => { warnings.push(message); warningContexts.push(_context); } },
-    sweepIdleWorktrees: async () => { sweeps++; return { removed: [], kept: 0, skipped: 0 }; },
+    sweepIdleWorktrees: async (options: { mountedPaths?: unknown }) => { sweeps++; sweepOptions = options; return { removed: [], kept: 0, skipped: 0 }; },
+    worktreeMountSources,
     runningContainerMountSources: () => inspectMounts(async (_command, args) => {
         dockerCalls.push(args); return dockerResponse;
     }), resolveRepositoryWorktreeRoot,
@@ -40,7 +45,7 @@ after(async () => {
 beforeEach(async () => {
     delete process.env.WORKTREE_RETENTION_HOURS;
     delete process.env.WORKTREE_SWEEP_INTERVAL_MS;
-    sweeps = 0; warnings.length = 0; warningContexts.length = 0; dockerCalls.length = 0;
+    sweeps = 0; sweepOptions = undefined; warnings.length = 0; warningContexts.length = 0; dockerCalls.length = 0;
     dockerResponse = { exitCode: 0, stdout: '', stderr: '' };
     for (const table of ['goals', 'pr_followup_handoffs', 'tasks', 'task_history']) await database(table).delete();
 });
@@ -182,13 +187,60 @@ test('startup Docker failure is reported once per process', async () => {
     const warning = mock.method(coreLogger, 'warn', () => {});
     process.env.PATH = bin;
     try {
-        await Promise.all([probeWorktreeReclamationDocker(), probeWorktreeReclamationDocker()]);
-        await probeWorktreeReclamationDocker();
+        // An agent runs on Docker, so its mounts are needed and the failure is reported.
+        const docker = { dockerRuntimeSelected: async () => true };
+        resetWorktreeReclamationProbeForTests();
+        await Promise.all([probeWorktreeReclamationDocker(docker), probeWorktreeReclamationDocker(docker)]);
+        await probeWorktreeReclamationDocker(docker);
         assert.equal(warning.mock.callCount(), 1);
         assert.match(String(warning.mock.calls[0].arguments[1]), /Worktree reclamation disabled: Docker unavailable/);
     } finally {
         process.env.PATH = previous;
         warning.mock.restore();
         await fs.rm(bin, { recursive: true });
+    }
+});
+
+test('the daemon sweep asks the runtime-aware mount authority, not Docker directly', async () => {
+    process.env.WORKTREE_RETENTION_HOURS = '1';
+    await sweepWorktrees();
+    assert.equal(sweepOptions?.mountedPaths, worktreeMountSources);
+});
+
+test('worktree liveness consults Docker only when a Docker-runtime run may hold a worktree', async () => {
+    const dockerMounts = [{ source: '/tmp/git-processor/worktrees/owner/repo/task', service: false }];
+    let inspected = 0;
+    const inspectDocker = async () => { inspected++; return dockerMounts; };
+    // Fly Machines/Sprites only: remote agents work on a copy, Docker is never asked.
+    assert.deepEqual(await coreWorktreeMountSources({
+        dockerRuntimeSelected: async () => false, dockerHandoffPending: async () => false, inspectDocker,
+    }), []);
+    assert.equal(inspected, 0);
+    // An agent on Docker, or an unreleased follow-up launched on Docker, needs its container mounts.
+    assert.deepEqual(await coreWorktreeMountSources({ dockerRuntimeSelected: async () => true, inspectDocker }), dockerMounts);
+    assert.deepEqual(await coreWorktreeMountSources({
+        dockerRuntimeSelected: async () => false, dockerHandoffPending: async () => true, inspectDocker,
+    }), dockerMounts);
+    assert.equal(inspected, 2);
+    // An unreadable runtime selection fails closed instead of skipping Docker.
+    await assert.rejects(worktreeDockerAuthorityRequired({ dockerRuntimeSelected: async () => { throw new Error('db down'); } }),
+        /Could not determine which agent runtimes may use worktrees: db down/);
+    await assert.rejects(coreWorktreeMountSources({ dockerRuntimeSelected: async () => false,
+        dockerHandoffPending: async () => { throw new Error('no table'); }, inspectDocker }), /no table/);
+    assert.equal(inspected, 2);
+});
+
+test('the startup Docker probe stays silent when no run needs Docker', async () => {
+    const { default: logger } = await import('../packages/core/src/utils/logger.js');
+    const coreWarnings: string[] = [];
+    const warn = mock.method(logger, 'warn', (_context: unknown, message: string) => { coreWarnings.push(message); });
+    const info = mock.method(logger, 'info', () => undefined);
+    try {
+        resetWorktreeReclamationProbeForTests();
+        await coreProbe({ dockerRuntimeSelected: async () => false, dockerHandoffPending: async () => false });
+        assert.deepEqual(coreWarnings, []);
+    } finally {
+        warn.mock.restore(); info.mock.restore();
+        resetWorktreeReclamationProbeForTests();
     }
 });

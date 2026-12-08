@@ -1,4 +1,4 @@
-import { db, logger, probeWorktreeReclamationDocker, sweepIdleWorktrees, runningContainerMountSources, resolveRepositoryWorktreeRoot, type WorktreeSweepResult } from '@propr/core';
+import { db, logger, probeWorktreeReclamationDocker, sweepIdleWorktrees, runningContainerMountSources, worktreeMountSources, resolveRepositoryWorktreeRoot, type WorktreeSweepResult } from '@propr/core';
 import { HANDOFF_RELEASED, PR_FOLLOWUP_HANDOFFS_TABLE } from '../jobs/followupHandoffStore.js';
 import { trustManagedGitDirectoriesAtStartup } from '../gitDirectoryTrust.js';
 
@@ -57,7 +57,9 @@ export async function sweepWorktrees(): Promise<WorktreeSweepResult | null> {
                 reportDiagnostics = false;
                 return referencedWorktreePaths(db, report);
             },
-            mountedPaths: runningContainerMountSources,
+            // Docker mounts only when a Docker-runtime run may hold a worktree;
+            // Fly Machines and Sprites agents work on a copy of it.
+            mountedPaths: worktreeMountSources,
         });
     } catch (error) {
         logger.warn({ error: (error as Error).message }, 'Skipped idle worktree sweep: could not confirm which worktrees are in use');

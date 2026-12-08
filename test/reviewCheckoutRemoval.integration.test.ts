@@ -28,6 +28,8 @@ const handoffDb = knex({ client: 'better-sqlite3', connection: { filename: ':mem
 await handoffDb.schema.createTable('pr_followup_handoffs', table => {
     table.string('worktree_path'); table.string('status'); table.string('phase');
 });
+// Worktree liveness reads the agent runtime selection to decide whether Docker mounts matter.
+await handoffDb.schema.createTable('system_configs', table => { table.string('key'); table.text('value'); });
 await mock.module('../packages/core/src/db/connection.js', { namedExports: { db: handoffDb } });
 
 const { cleanupWorktree } = await import('../packages/core/src/git/worktreeOperations.js');
