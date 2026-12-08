@@ -202,3 +202,94 @@ test("another update's hold refuses the switch, even with --yes", async () => {
   await assert.rejects(runFlyUpdate({ app: "my-propr", yes: true }, d.value), RestartInProgressError);
   assert.deepEqual(d.updates, []);
 });
+
+/** One Fly app shared by two CLI processes: the Machine they both update and the instance's one restart hold. */
+function sharedApp(image = "docker.io/propr/app:0.9.4") {
+  let machine = controlPlane(image);
+  let held = false;
+  const updates: Array<FlyMachineImageUpdate["body"]> = [];
+  const client = (overrides: Partial<FlyUpdateCliDeps> = {}): FlyUpdateCliDeps => ({
+    ...deps().value,
+    listMachines: async () => [structuredClone(machine)],
+    updateMachine: async (_app, id, body) => {
+      updates.push(body);
+      machine = { ...machine, config: structuredClone(body.config) };
+      return { id, config: body.config };
+    },
+    // The restarted instance releases the hold at boot.
+    waitStarted: async () => { held = false; },
+    healthVersion: async () => (flyMachineVersion(machine)),
+    holdRestart: async () => {
+      if (held) throw new RestartInProgressError("Another update or rollback is restarting the instance.");
+      held = true;
+      return { held: true, blockers: [], release: async () => { held = false; } };
+    },
+    ...overrides,
+  });
+  return { client, updates, machine: () => machine, held: () => held };
+}
+
+function flyMachineVersion(machine: FlyMachineSnapshot): string | null {
+  const app = (machine.config?.containers as Array<{ name: string; image: string }>).find((c) => c.name === "app");
+  return app ? app.image.split(":").pop() ?? null : null;
+}
+
+test("two CLI updates: the one validated on a stale read cannot downgrade the Machine the other updated", async () => {
+  const app = sharedApp();
+  let resumeB!: () => void;
+  const bChecked = new Promise<void>((resolve) => { resumeB = resolve; });
+  let bAtRegistry!: () => void;
+  const bWaiting = new Promise<void>((resolve) => { bAtRegistry = resolve; });
+  // B read the Machine at 0.9.4 and validated 0.10.0, then waits on the registry while A installs 0.11.0.
+  const b = runFlyUpdate({ app: "my-propr", version: "0.10.0" }, app.client({
+    imageExists: async () => { bAtRegistry(); await bChecked; return true; },
+  }));
+  await bWaiting;
+  const a = await runFlyUpdate({ app: "my-propr", version: "0.11.0" }, app.client());
+  assert.equal(a.toImage, "docker.io/propr/app:0.11.0");
+  assert.equal(app.held(), false, "A's restart released its hold");
+  resumeB();
+
+  await assert.rejects(b, /switched to docker\.io\/propr\/app:0\.11\.0[\s\S]*never downgrades/);
+  assert.equal(app.updates.length, 1, "only A switched the Machine");
+  assert.equal(flyMachineVersion(app.machine()), "0.11.0");
+  assert.equal((app.machine().config?.metadata as Record<string, string>)[FLY_PREVIOUS_IMAGE_METADATA_KEY], "docker.io/propr/app:0.9.4");
+  assert.equal(app.held(), false, "B's refusal released its hold");
+});
+
+test("an update builds its switch and previous-image record from the Machine read after the hold", async () => {
+  // Another update moved the Machine to 0.9.5 between this run's first read and its hold; 0.10.0 is still newer.
+  const reads = [controlPlane("docker.io/propr/app:0.9.4"), controlPlane("docker.io/propr/app:0.9.5")];
+  const d = deps({
+    listMachines: async () => [reads.length > 1 ? reads.shift() as FlyMachineSnapshot : reads[0]],
+    ensureUpdateTokenSecret: async () => "existing",
+  });
+  const result = await runFlyUpdate({ app: "my-propr", version: "0.10.0" }, d.value);
+  assert.equal(result.fromImage, "docker.io/propr/app:0.9.5");
+  const [body] = d.updates;
+  assert.equal((body.config.metadata as Record<string, string>)[FLY_PREVIOUS_IMAGE_METADATA_KEY], "docker.io/propr/app:0.9.5");
+  const appContainer = (body.config.containers as Array<{ name: string; image: string; secrets?: Array<{ name: string }> }>).find((c) => c.name === "app");
+  assert.equal(appContainer?.image, "docker.io/propr/app:0.10.0");
+  assert.ok(appContainer?.secrets?.some((s) => s.name === FLY_UPDATE_TOKEN_ENV), "the token secret is listed on the fresh config too");
+});
+
+test("an update whose target was installed meanwhile changes nothing and releases its hold", async () => {
+  const reads = [controlPlane("docker.io/propr/app:0.9.4"), controlPlane("docker.io/propr/app:0.10.0")];
+  const d = deps({ listMachines: async () => [reads.length > 1 ? reads.shift() as FlyMachineSnapshot : reads[0]] });
+  const result = await runFlyUpdate({ app: "my-propr", version: "0.10.0" }, d.value);
+  assert.equal(result.toImage, "docker.io/propr/app:0.10.0");
+  assert.deepEqual(d.updates, []);
+  assert.deepEqual(d.events, ["hold", "release"]);
+});
+
+test("a rollback whose target changed since it was read is refused and releases its hold", async () => {
+  // Read at 0.10.0 (previous 0.9.4); by the hold another update moved it to 0.11.0 (previous 0.10.0).
+  const reads = [
+    controlPlane("docker.io/propr/app:0.10.0", { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: "docker.io/propr/app:0.9.4" }),
+    controlPlane("docker.io/propr/app:0.11.0", { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: "docker.io/propr/app:0.10.0" }),
+  ];
+  const d = deps({ listMachines: async () => [reads.length > 1 ? reads.shift() as FlyMachineSnapshot : reads[0]] });
+  await assert.rejects(runFlyUpdate({ app: "my-propr", rollback: true }, d.value), /changed while the rollback was being prepared/);
+  assert.deepEqual(d.updates, []);
+  assert.deepEqual(d.events, ["hold", "release"]);
+});

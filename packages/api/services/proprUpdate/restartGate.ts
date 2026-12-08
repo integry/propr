@@ -185,7 +185,8 @@ export function createRestartGate(deps: RestartGateDeps): RestartGate {
   /**
    * The stored hold has not been read since this process started (the boot read failed): queues a hold
    * paused before the restart may still be paused, and nothing in memory says which. Cleared by a read
-   * that succeeds, here or by a new hold's acquisition (which takes the stored queues over).
+   * that succeeds, here, by a new hold's acquisition, or by a write of what is owed (each takes the
+   * stored queues over).
    */
   let leftoverUnread = false;
   let leftoverTimer: NodeJS.Timeout | null = null;
@@ -201,19 +202,32 @@ export function createRestartGate(deps: RestartGateDeps): RestartGate {
   const isLiveForeignHold = (record: HoldRecord | null): boolean =>
     !!record && record.holder !== holder && Date.parse(record.expiresAt) > now();
 
-  /** The stored record: what this gate owes, as a lapsed record any process that boots also resumes. */
-  const persistOwed = async (): Promise<void> => {
+  /**
+   * The stored record: what this gate owes, as a lapsed record any process that boots also resumes.
+   * `accounted` are the queues the caller resumed or still owes. A queue the stored record names
+   * beyond those was paused by a hold this gate never read (the boot read and this acquisition's
+   * read failed, or an earlier write was lost): clearing or replacing the record would forget it,
+   * so it is taken over as owed and returned for the caller to resume.
+   */
+  const persistOwed = async (accounted: ReadonlySet<string>): Promise<string[]> => {
     try {
+      const stored = parseHold(await deps.store.read());
       // Another process's live hold is its own; this gate keeps its debt in memory and retries.
-      if (isLiveForeignHold(parseHold(await deps.store.read()))) return;
+      if (isLiveForeignHold(stored)) return [];
+      // Read: what a hold before this process's restart left is in hand now.
+      leftoverUnread = false;
+      const adopted = (stored?.queues ?? []).filter(name => !accounted.has(name) && !owed.has(name));
+      for (const name of adopted) owed.add(name);
       if (owed.size === 0) {
         await deps.store.clear();
-        return;
+        return [];
       }
       const at = new Date(now()).toISOString();
       await deps.store.write(JSON.stringify({ holder, heldAt: at, expiresAt: at, queues: [...owed] } satisfies HoldRecord));
+      return adopted;
     } catch {
       // The retry below still runs; the next successful write records what is owed.
+      return [];
     }
   };
 
@@ -236,17 +250,25 @@ export function createRestartGate(deps: RestartGateDeps): RestartGate {
   const settle = async (names: readonly string[]): Promise<ResumeOutcome> => {
     const resumed: string[] = [];
     const pending: string[] = [];
-    for (const name of new Set([...names, ...owed])) {
-      try {
-        await deps.queues.resume(name);
-        owed.delete(name);
-        resumed.push(name);
-      } catch {
-        owed.add(name);
-        pending.push(name);
+    const accounted = new Set<string>();
+    let batch: Iterable<string> = new Set([...names, ...owed]);
+    for (;;) {
+      for (const name of batch) {
+        accounted.add(name);
+        try {
+          await deps.queues.resume(name);
+          owed.delete(name);
+          resumed.push(name);
+        } catch {
+          owed.add(name);
+          pending.push(name);
+        }
       }
+      // Queues the stored record names that this gate did not know of are recorded as owed, then resumed.
+      const adopted = await persistOwed(accounted);
+      if (adopted.length === 0) break;
+      batch = adopted;
     }
-    await persistOwed();
     scheduleRetry();
     return { resumed, pending };
   };

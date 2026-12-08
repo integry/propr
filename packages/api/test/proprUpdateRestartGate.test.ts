@@ -176,6 +176,55 @@ describe('restart gate', () => {
     assert.equal(g.paused.get('tasks'), true);
     assert.equal(JSON.parse(g.stored() as string).holder, 'other-host');
   });
+
+  /** The previous process's hold (paused queues), and a store whose first `failures` reads fail. */
+  function leftoverWithFailingReads(record: { holder: string; expiresAt: number }, failures: number) {
+    const g = gateHarness({ queues: { tasks: true, builds: true } });
+    g.setStored(JSON.stringify({ holder: record.holder, heldAt: new Date(NOW - 60_000).toISOString(), expiresAt: new Date(record.expiresAt).toISOString(), queues: ['tasks', 'builds'] }));
+    const read = g.deps.store.read;
+    let left = failures;
+    g.deps.store.read = async () => {
+      if (left > 0) {
+        left -= 1;
+        throw new Error('connection reset');
+      }
+      return read();
+    };
+    return g;
+  }
+
+  test('a hold whose own read fails after a failed boot read does not clear the leftover hold: its queues resume', async () => {
+    // Boot read fails, the acquisition's read fails, the cleanup read after the failed acquisition succeeds.
+    const g = leftoverWithFailingReads({ holder: 'm-123', expiresAt: NOW + 60_000 }, 2);
+    const gate = createRestartGate({ ...g.deps, retryMs: 60_000 });
+    await assert.rejects(gate.releaseLeftoverHold(), RestartHoldUnreadableError);
+    const hold = await gate.hold();
+    assert.equal(hold.held, false);
+    assert.equal(g.paused.get('tasks'), false, 'the leftover hold\'s queues are resumed, not forgotten');
+    assert.equal(g.paused.get('builds'), false);
+    assert.equal(g.stored(), null, 'cleared only once its queues resumed');
+  });
+
+  test('a lapsed leftover hold read only by a failed acquisition\'s cleanup stays recorded while a resume fails', async () => {
+    const g = leftoverWithFailingReads({ holder: 'other-host', expiresAt: NOW - 1_000 }, 2);
+    let failBuilds = true;
+    const resume = g.deps.queues.resume;
+    g.deps.queues.resume = async name => {
+      if (name === 'builds' && failBuilds) throw new Error('Redis went away');
+      await resume(name);
+    };
+    const gate = createRestartGate({ ...g.deps, retryMs: 5 });
+    await assert.rejects(gate.releaseLeftoverHold(), RestartHoldUnreadableError);
+    assert.equal((await gate.hold()).held, false);
+    assert.equal(g.paused.get('tasks'), false);
+    assert.equal(g.paused.get('builds'), true);
+    assert.deepEqual(JSON.parse(g.stored() as string).queues, ['builds'], 'the queue still owed a resume stays recorded');
+
+    failBuilds = false;
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(g.paused.get('builds'), false, 'retried until it resumes');
+    assert.equal(g.stored(), null);
+  });
 });
 
 describe('Fly self-update holds new work right before the switch', () => {

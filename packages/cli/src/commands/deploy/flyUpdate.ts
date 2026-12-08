@@ -12,6 +12,10 @@
  * - the target image must exist on Docker Hub;
  * - the replaced image is recorded in the Machine metadata, and
  *   `--update --rollback` switches back to it;
+ * - once the hold is in place the Machine is read again and the update is
+ *   checked and built from that read: another update may have switched it
+ *   since the first read (its hold had ended), and a snapshot from before
+ *   would downgrade it and record the wrong previous image;
  * - after the restart, /health must report the new version;
  * - --dry-run prints the plan and changes nothing.
  */
@@ -150,6 +154,45 @@ async function waitForVersion(deps: FlyUpdateCliDeps, url: string, version: stri
   }
 }
 
+/**
+ * Reads the Machine again once the hold is in place and builds the switch
+ * from that read, so the image it replaces (and records as the previous one)
+ * is the image the Machine runs now. An update is checked again against that
+ * image: never a downgrade, and nothing to do when the target already runs
+ * (null). A rollback is refused when its target changed since it was
+ * announced.
+ */
+async function rereadForSwitch(
+  options: FlyUpdateCliOptions,
+  deps: FlyUpdateCliDeps,
+  machineId: string,
+  planned: FlyMachineImageUpdate,
+  targetVersion: string | null,
+  withSecret: boolean,
+): Promise<{ update: FlyMachineImageUpdate; body: FlyMachineImageUpdate["body"] } | null> {
+  const machine = (await deps.listMachines(options.app)).find((candidate) => candidate.id === machineId);
+  if (!machine) throw new Error(`Machine ${machineId} is no longer in ${options.app}; nothing was changed`);
+  const fromImage = flyMachineAppImage(machine.config);
+  if (!fromImage) throw new Error(`Machine ${machineId} no longer runs the ProPR app image; nothing was changed`);
+  let update: FlyMachineImageUpdate;
+  if (targetVersion === null) {
+    update = buildFlyMachineRollback(machine);
+    if (update.toImage !== planned.toImage || update.fromImage !== planned.fromImage) {
+      throw new Error(`Machine ${machineId} changed while the rollback was being prepared (it now runs ${update.fromImage} and would roll back to ${update.toImage}); nothing was changed. Run the command again.`);
+    }
+  } else {
+    const problem = updateTargetProblem(proprImageVersion(fromImage), targetVersion);
+    if (problem?.code === "same_version") {
+      deps.log(`Machine ${machineId} was switched to ${fromImage} meanwhile; nothing to update.`);
+      return null;
+    }
+    if (problem) throw new Error(`Machine ${machineId} was switched to ${fromImage} while the update was being prepared: ${problem.message}. Nothing was changed.`);
+    update = buildFlyMachineImageUpdate(machine, planned.toImage);
+    if (update.fromImage !== planned.fromImage) deps.log(`Machine ${machineId} now runs ${update.fromImage}; updating it from there to ${update.toImage}.`);
+  }
+  return { update, body: withSecret ? withUpdateTokenSecret(update.body) : update.body };
+}
+
 export async function runFlyUpdate(options: FlyUpdateCliOptions, deps: FlyUpdateCliDeps, healthTimeoutMs = 5 * 60_000): Promise<FlyUpdateCliResult> {
   const url = flyPublicUrl(options.app);
   const machine = selectControlPlaneMachine(await deps.listMachines(options.app), options.machine);
@@ -158,6 +201,8 @@ export async function runFlyUpdate(options: FlyUpdateCliOptions, deps: FlyUpdate
   const runningVersion = proprImageVersion(fromImage);
 
   let update: FlyMachineImageUpdate;
+  /** The release an update installs; null for a rollback. */
+  let targetVersion: string | null = null;
   if (options.rollback) {
     update = buildFlyMachineRollback(machine);
     deps.log(`${options.dryRun ? "Would roll" : "Rolling"} Machine ${machine.id} back from ${update.fromImage} to ${update.toImage}.`);
@@ -179,6 +224,7 @@ export async function runFlyUpdate(options: FlyUpdateCliOptions, deps: FlyUpdate
     }
     const version = normalizeStableVersion(target) as string;
     if (!(await deps.imageExists(version))) throw new Error(`${proprAppImage(version)} does not exist on Docker Hub yet`);
+    targetVersion = version;
     update = buildFlyMachineImageUpdate(machine, proprAppImage(version));
     deps.log(`${options.dryRun ? "Would update" : "Updating"} Machine ${machine.id} from ${fromImage} to ${update.toImage}.`);
   }
@@ -194,12 +240,12 @@ export async function runFlyUpdate(options: FlyUpdateCliOptions, deps: FlyUpdate
     return { machineId: machine.id, fromImage: update.fromImage, toImage: update.toImage, confirmed: false };
   }
 
-  let body = update.body;
+  let withSecret = false;
   if (deps.ensureUpdateTokenSecret) {
     // A staged secret: it restarts nothing, and the next run finds it.
     const secret = await deps.ensureUpdateTokenSecret(options.app).catch(() => "unavailable" as const);
     if (secret === "created") deps.log(`Created an app-scoped deploy token for one-click updates from Settings (secret ${FLY_UPDATE_TOKEN_ENV}).`);
-    if (secret !== "unavailable") body = withUpdateTokenSecret(body);
+    withSecret = secret !== "unavailable";
   }
 
   // Last step before the switch: the instance stops new work from starting, then reports what runs now.
@@ -222,9 +268,24 @@ export async function runFlyUpdate(options: FlyUpdateCliOptions, deps: FlyUpdate
     }
   }
 
+  // The first read (and the checks made on it) predates the hold: another update may have switched the
+  // Machine since, its hold already ended. Check and build the switch from the Machine as it is now.
+  let fresh: { update: FlyMachineImageUpdate; body: FlyMachineImageUpdate["body"] } | null;
+  try {
+    fresh = await rereadForSwitch(options, deps, machine.id, update, targetVersion, withSecret);
+  } catch (error) {
+    await hold?.release().catch(() => undefined);
+    throw error;
+  }
+  if (!fresh) {
+    await hold?.release().catch(() => undefined);
+    return { machineId: machine.id, fromImage: update.toImage, toImage: update.toImage, confirmed: true };
+  }
+  update = fresh.update;
+
   let updated: FlyMachineSnapshot;
   try {
-    updated = await deps.updateMachine(options.app, machine.id, body);
+    updated = await deps.updateMachine(options.app, machine.id, fresh.body);
   } catch (error) {
     await hold?.release().catch(() => undefined);
     throw error;
