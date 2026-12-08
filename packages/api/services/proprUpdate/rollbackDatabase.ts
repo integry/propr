@@ -8,8 +8,10 @@ import { FlyUpdateError } from './flyUpdateError.js';
  * the database as it is, or when the copy taken before the update can be
  * restored and the administrator `confirmed` that (restoring discards later
  * changes); the restore itself is done by the rollback's restore-only boot.
- * Refused when the copy is missing, or when what the running version applied
- * is unknown (its record is missing): never assumed compatible.
+ * Refused when the copy is missing, or when whether the version rolled back to
+ * starts cannot be established (what the running version applied, or what the
+ * version rolled back to ships, is unknown; or the database it started on was
+ * already past the version rolled back to): never assumed compatible.
  */
 export function requireRollbackDatabase(
   database: RollbackDatabaseState,
@@ -18,7 +20,7 @@ export function requireRollbackDatabase(
   if (database.kind === 'compatible') return;
   const to = proprImageVersion(input.target) ?? input.target;
   if (database.kind === 'unknown') {
-    throw new FlyUpdateError('DATABASE_INCOMPATIBLE', 409, `Whether ${to} can start on the database is unknown: ${database.reason}, so what ${input.currentVersion} applied to it cannot be told. Nothing was changed: a rollback could leave the Machine unable to start.`);
+    throw new FlyUpdateError('DATABASE_INCOMPATIBLE', 409, `Whether ${to} can start on the database cannot be established: ${database.reason}. Nothing was changed: a rollback could leave the Machine unable to start.`);
   }
   const count = database.migrations.length;
   const changed = `${input.currentVersion} applied ${count} database migration${count === 1 ? '' : 's'} that ${to} does not have (latest: ${[...database.migrations].sort().at(-1)}), so ${to} starts only on the database as it was before the update`;

@@ -158,7 +158,7 @@ describe('Fly rollback: the database the previous image starts on (F20, F21)', (
     const update = createFlySelfUpdate(h.deps);
     assert.equal((await update.status()).rollbackDatabase?.kind, 'unknown');
     const refused = await rejectsWith(update.rollback({ restoreDatabase: true, confirmRunningWork: true }), 'DATABASE_INCOMPATIBLE');
-    assert.match(refused.message, /Whether 0\.9\.4 can start on the database is unknown/);
+    assert.match(refused.message, /Whether 0\.9\.4 can start on the database cannot be established/);
     assert.equal(h.updates.length, 0);
     assert.deepEqual(h.events, []);
   });
