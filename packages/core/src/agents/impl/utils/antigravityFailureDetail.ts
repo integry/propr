@@ -89,6 +89,11 @@ export function describeAntigravityRunFailure(result: { stderr?: string; exitCod
             : `Antigravity CLI exited with code ${result.exitCode} without an error message`);
 }
 
+/** An analysis failure message. Entrypoint output on stderr (a missing GH_TOKEN, say) never stands in for the provider's failure. */
+export function formatAntigravityAnalysisFailure(protocolError: string | undefined, result: { stderr?: string; exitCode: number | null }, loginFailure?: string): string {
+    return `Analysis failed: ${loginFailure || protocolError || describeAntigravityRunFailure(result)}`;
+}
+
 /**
  * Plain-text analysis output without entrypoint lines that a runtime merged
  * into stdout ahead of the answer. Only leading lines are dropped, so the
