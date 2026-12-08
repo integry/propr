@@ -95,13 +95,58 @@ test('env at boot matches what propr deploy fly sets for the same app', () => {
 
 test('the entry runs Redis with the CLI flags and starts the launch entry', () => {
     const script = read(FLY_LAUNCH_ENTRYPOINT);
-    assert.ok(script.includes(`--bind 127.0.0.1 --port "$redis_port" --dir "$redis_dir" ${FLY_REDIS_PERSISTENCE_FLAGS} &`));
+    assert.ok(script.includes(`--bind 127.0.0.1 --port "$redis_port" --dir "$redis_dir" ${FLY_REDIS_PERSISTENCE_FLAGS} "$@" &`));
     assert.match(script, /^node dist\/src\/flyLaunch\.js &$/m);
     for (const path of configPaths) assert.ok(read(path).includes(`  app = ${JSON.stringify(FLY_LAUNCH_PROCESS_COMMAND)}\n`), path);
     const dockerfile = read(FLY_LAUNCH_DOCKERFILE);
     assert.match(dockerfile, new RegExp(`COPY ${FLY_LAUNCH_ENTRYPOINT} \\./${FLY_LAUNCH_ENTRYPOINT}`));
-    assert.match(dockerfile, /apk add --no-cache [^\n]* valkey valkey-cli/);
+    assert.match(dockerfile, /apk add --no-cache [^\n]* valkey valkey-cli valkey-lua /);
 });
+
+test('the entry loads the Valkey Lua module when the image has it, and the image build checks EVAL (#4131)', () => {
+    const script = read(FLY_LAUNCH_ENTRYPOINT);
+    assert.match(script, /^lua_module=\/usr\/lib\/valkey\/modules\/lua\.so$/m);
+    assert.match(script, /^\[ -f "\$lua_module" \] && set -- --loadmodule "\$lua_module"$/m);
+    const dockerfile = read(FLY_LAUNCH_DOCKERFILE);
+    const copy = dockerfile.indexOf(`COPY ${FLY_LAUNCH_ENTRYPOINT} `);
+    const check = dockerfile.indexOf(`sh ${FLY_LAUNCH_ENTRYPOINT} --check-redis`);
+    assert.ok(copy >= 0 && check > copy, 'the build runs the Redis check after copying the entry');
+});
+
+const stubValkey = (dir: string, evalReply: string): NodeJS.ProcessEnv => {
+    const bin = join(dir, 'bin');
+    mkdirSync(bin);
+    // valkey-server stays up until killed; valkey-cli answers PING and EVAL, and SHUTDOWN stops the server.
+    writeFileSync(join(bin, 'valkey-server'), `#!/bin/sh\necho "$@" > "${dir}/server-args"\necho $$ > "${dir}/server-pid"\nexec sleep 30\n`, { mode: 0o755 });
+    writeFileSync(join(bin, 'valkey-cli'), [
+        '#!/bin/sh',
+        'case "$*" in',
+        '  *" ping") echo PONG ;;',
+        `  *" EVAL return 1 0") echo ${JSON.stringify(evalReply)} ;;`,
+        `  *" shutdown nosave") kill "$(cat "${dir}/server-pid")" ;;`,
+        '  *) echo unexpected "$*" >&2; exit 2 ;;',
+        'esac',
+        '',
+    ].join('\n'), { mode: 0o755 });
+    return { ...process.env, PATH: `${bin}:${process.env.PATH}`, DATA_DIR: join(dir, 'data'), REDIS_PORT: '6390' };
+};
+
+for (const [reply, status] of [['1', 0], ["ERR Could not find scripting engine 'lua'", 1]] as const) {
+    test(`--check-redis exits ${status} when EVAL replies ${JSON.stringify(reply)} and does not start ProPR`, () => {
+        const dir = mkdtempSync(join(tmpdir(), 'fly-launch-check-'));
+        try {
+            const result = spawnSync('sh', [FLY_LAUNCH_ENTRYPOINT, '--check-redis'], {
+                cwd: new URL('.', root).pathname, env: stubValkey(dir, reply), encoding: 'utf8', timeout: 20_000,
+            });
+            assert.equal(result.status, status, result.stderr);
+            if (status) assert.match(result.stderr, /cannot run Lua scripts/);
+            assert.doesNotMatch(result.stderr, /flyLaunch\.js/);
+            assert.match(readFileSync(join(dir, 'server-args'), 'utf8'), new RegExp(`--port 6390 --dir ${join(dir, 'data', 'redis')} ${FLY_REDIS_PERSISTENCE_FLAGS}`));
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+}
 
 test('the default process starts the entrypoint and fails if the image is missing it', () => {
     const command = JSON.parse(/^  app = ("[^"]+")$/m.exec(read('fly.toml'))![1]);

@@ -62,7 +62,7 @@ Fly bills Sprites for actual CPU and memory usage. Agents spend much of their ti
 You can launch ProPR from the [Fly dashboard](https://fly.io/dashboard) with **Launch an App → From GitHub**, without installing `flyctl` or the ProPR CLI. Fly pulls the released image from Docker Hub, then ProPR's first-visit setup wizard runs in the browser. The dashboard deploys the version pinned in `fly.toml` on the branch or tag you select. An up-to-date `main` gets the latest release once its image is published.
 
 1. In the Fly dashboard, choose **Launch an App → From GitHub**. Pick `integry/propr`, or paste its URL, `https://github.com/integry/propr`. Select the `main` branch (or a release tag), and choose the organization, app name and region. Leave **Config path** at the default. You don't need a fork; see [When to fork](#when-to-fork). The repository's root `fly.toml` pins the `docker.io/propr/app:<version>` image and configures the `propr_data` 1 GB volume, a shared-CPU 1x Machine with 512 MB and 512 MB of swap (see [Machine size](#machine-size)), the `/health` check and auto-start. The instance generates its secrets on first boot.
-2. **Find the setup code in the logs.** ProPR prints a one-time setup code once per boot. It stores only the code's hash, so it never prints the same code again.
+2. **Find the setup code in the logs.** ProPR issues a one-time setup code once per boot and reprints it every minute until it's claimed, so it stays near the end of the logs even if you open them late. It stores only the code's hash, so a restart issues a new code.
    1. **Where to look.** Open the app's page in the Fly dashboard, then **Live Logs** (`https://fly.io/apps/<app>/monitoring`). Wait until the deploy shows the Machine as started.
    2. **What to look for.** The code sits between two banner lines:
 
@@ -75,7 +75,7 @@ You can launch ProPR from the [Fly dashboard](https://fly.io/dashboard) with **L
 
       If the log view has a search or filter box, type `setup code` to find the line.
    3. **From the CLI.** Run `fly logs -a <app> --no-tail | grep -A1 "setup code"`.
-   4. **If the code isn't there**, for example because the line scrolled away before you opened the logs or the Machine restarted, restart the Machine: the app's **Machines** page → **Restart**, or `fly machine restart -a <app>`. Watch Live Logs for a fresh code. Each restart before the claim issues a new code and invalidates the earlier ones, so always use the **most recent** code.
+   4. **If the code isn't there** after a minute, for example because the Machine restarted or the log view lost its place, restart the Machine: the app's **Machines** page → **Restart**, or `fly machine restart -a <app>`. Watch Live Logs for a fresh code. Each restart before the claim issues a new code and invalidates the earlier ones, so always use the **most recent** code.
    5. **If the log says** `setup at https://<app>.fly.dev/setup was already claimed by a browser; continue there`, setup has been claimed. Continue in the browser that claimed it. If you lost that browser session, see [What the instance keeps on the volume](#what-the-instance-keeps-on-the-volume).
 
    The root `fly.toml` leaves `primary_region` unset, so check the deployed Machine's region in the dashboard. It can differ from the launch form's displayed default.
@@ -321,6 +321,15 @@ The agent card then shows **Ready** when the runtime token is valid, the CLI ver
 To check idle wake, close the UI, wait until `fly machine list --app "$APP"` shows `stopped`, then apply the same labels to another issue. Use Fly’s Machine list to observe the transition to `started`. Visiting the instance yourself would also wake it.
 
 When tearing down an installation with idle shutdown enabled, find the ID of the stop token (named `propr idle stop` when created by the CLI) with `fly tokens list --app "$APP"` and run `fly tokens revoke <id>` before destroying the app. The deploy token stays active after app deletion.
+
+### Visual previews on Fly runtimes
+
+[Visual previews](../features/visual-previews.md) need a headless browser, and video previews also need `ffmpeg`. Preview files come back from both runtimes; what differs is what each runtime provides:
+
+- **Fly Machines.** The published `propr/agent` image includes Chromium's system libraries, the fonts it renders with and a static `ffmpeg` with libx264 from 0.9.5 on. The `ffmpeg` is a pinned, checksum-verified FFmpeg-Builds binary rather than Debian's package, which would add about 420 MiB to every Machine's image. Each repository installs its own Playwright browser build during the run, so the image does not ship a browser. Images built from `Dockerfile.agent` by the **Build Fly agent image** workflow include the same set. A custom `PROPR_FLY_IMAGE` needs them too: Chromium's system libraries (the `VISUAL_PREVIEW_APT_VERSION_PREFIXES` list in `Dockerfile.agent`) and `ffmpeg` with libx264. Without them, runs finish without previews. Adding the libraries as instance runtime packages works, but with a Docker Hub image they install again at every Machine start.
+- **Sprites.** Sprite setup installs the same libraries with apt and the same static `ffmpeg` (the worker passes the `FFMPEG_STATIC_*` pins from `Dockerfile.agent`; the archive must match the pinned SHA-256), and keeps them in the clean checkpoint. The static build is x86_64 only. If either install fails, setup continues without previews. The worker logs a `ProPR Sprite setup: Warning:` line, and the next Sprite retries the install.
+
+`propr admission` (and `GET /api/agent-run-admission`, MCP `get_agent_run_admission`) reports whether image and video previews are available on the default runtime and why not. On Sprites it shows the result of the latest Sprite setup. On Fly Machines it is judged from `PROPR_FLY_IMAGE`: a published image older than 0.9.5 reports previews unavailable, and a custom image reports them unknown with the list of what it needs.
 
 ### Extensions on Fly runtimes
 

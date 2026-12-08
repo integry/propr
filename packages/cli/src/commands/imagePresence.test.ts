@@ -39,7 +39,9 @@ case "$1" in
     is_present "$3" && echo "0123456789ab"
     exit 0 ;;
   manifest) echo '{"Descriptor":{"digest":"${DIGEST}"}}'; exit 0 ;;
-  run) echo "claude version 1.2.3"; exit 0 ;;
+  run)
+    case "$*" in *"--entrypoint /bin/sh"*) printf 'missing-libraries:\nffmpeg=available\n'; exit 0 ;; esac
+    echo "claude version 1.2.3"; exit 0 ;;
 esac
 if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
   ref="$5"
@@ -125,6 +127,9 @@ test("propr check reports pulled digest-pinned images and ordinary tagged images
   assert.deepEqual(find(remote.results, "Image redis"), { name: "Image redis", status: "ok", detail: `${TAGGED_REDIS} (present)`, group: "Images" });
   assert.ok(docker.log().some((line) => line === `image inspect --format {{.Id}} ${PINNED_AGENT}`));
   assert.equal(docker.log().some((line) => line.startsWith("images ")), false);
+  // The present agent image is probed, offline, for what visual previews need.
+  assert.equal(find(remote.results, "Visual preview tools")?.status, "ok");
+  assert.ok(docker.log().some((line) => line.startsWith("run --rm --pull never --network none ") && line.includes(`--entrypoint /bin/sh ${PINNED_AGENT} -c`)));
 });
 
 for (const [label, present, presence] of [
@@ -145,6 +150,7 @@ for (const [label, present, presence] of [
       assert.deepEqual(find(results, "Verify: claude"), {
         name: "Verify: claude", status: "warn", detail: `image ${PINNED_AGENT} not present — skipped`, group: "Agents",
       });
+      assert.equal(find(results, "Visual preview tools"), undefined);
     }
     assert.equal(docker.log().some((line) => line.startsWith("run ")), false);
     assert.equal(docker.log().some((line) => line.startsWith("manifest ")), false);

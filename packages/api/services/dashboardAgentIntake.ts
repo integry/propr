@@ -1,5 +1,5 @@
 import type { Redis } from 'ioredis';
-import { agentIntakePausedMessage, agentIntakeSkipMessage, readAgentIntakeBlocker, readAgentIntakeSkips } from '@propr/core';
+import { agentIntakePausedMessage, agentIntakeSkipMessage, readAgentIntakeSkipBlocker, readAgentIntakeSkips } from '@propr/core';
 
 export interface DashboardAgentIntake {
   message: string;
@@ -7,7 +7,8 @@ export interface DashboardAgentIntake {
 }
 
 export async function readDashboardAgentIntake(redis: Redis, repository: string): Promise<DashboardAgentIntake | undefined> {
-  const blocker = await readAgentIntakeBlocker(redis);
+  // Startup is not a pause: deliveries are queued until the worker is ready.
+  const blocker = await readAgentIntakeSkipBlocker(redis);
   if (!blocker) return;
   const records = (await Promise.all([
     readAgentIntakeSkips(redis, 'issue', 100),

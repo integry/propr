@@ -127,26 +127,45 @@ export async function checkWorkerIntakeReadiness(registry: AgentRegistry): Promi
 
 export function startWorkerIntakeReadiness(redis: Redis, workerId: string) {
     let mainWorkerStarted = false;
-    let readiness: AgentIntakeReadiness = 'worker_unavailable';
+    // Until the first evaluation after the agent registry is loaded and the
+    // main worker runs, any blocker would describe half-loaded configuration.
+    // Report the worker as starting so intake defers work instead of skipping it.
+    let readiness: AgentIntakeReadiness = 'worker_starting';
     let expiresAt = 0;
     let checking: Promise<void> | undefined;
+    let rerun = false;
     let closing = false;
 
-    const refresh = (): void => {
-        if (closing || checking) return;
-        checking = checkWorkerIntakeReadiness(AgentRegistry.getInstance())
+    const evaluate = async (): Promise<AgentIntakeReadiness> => {
+        if (!mainWorkerStarted) return 'worker_starting';
+        return checkWorkerIntakeReadiness(AgentRegistry.getInstance())
             .catch(error => {
                 logger.warn({ error: (error as Error).message }, 'Could not check worker agent readiness');
                 return 'worker_unavailable' as const;
-            })
+            });
+    };
+
+    const refresh = (): void => {
+        if (closing) return;
+        if (checking) {
+            rerun = true;
+            return;
+        }
+        checking = evaluate()
             .then(async checkedReadiness => {
                 if (closing) return;
-                readiness = checkedReadiness === 'ready' && !mainWorkerStarted ? 'worker_unavailable' : checkedReadiness;
+                readiness = checkedReadiness;
                 await publishAgentIntakeReadiness(redis, workerId, readiness);
                 expiresAt = Date.now() + 90_000;
             })
             .catch(error => logger.warn({ error: (error as Error).message }, 'Could not publish worker agent readiness'))
-            .finally(() => { checking = undefined; });
+            .finally(() => {
+                checking = undefined;
+                if (rerun) {
+                    rerun = false;
+                    refresh();
+                }
+            });
     };
     refresh();
     const interval = setInterval(refresh, 30_000);

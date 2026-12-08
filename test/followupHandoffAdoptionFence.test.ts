@@ -6,6 +6,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { up } from '../packages/core/src/db/migrations/20261017000000_add_pr_followup_handoffs.js';
+import { up as addHandoffAgentRuntime } from '../packages/core/src/db/migrations/20261208000000_add_pr_followup_handoff_agent_runtime.js';
 
 /**
  * Review 6230432423 F34: in-line predecessor adoption fences the predecessor's
@@ -21,6 +22,7 @@ import { up } from '../packages/core/src/db/migrations/20261017000000_add_pr_fol
 
 const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
 await up(database);
+await addHandoffAgentRuntime(database);
 const root = await mkdtemp(path.join(tmpdir(), 'followup-handoff-adoption-fence-'));
 
 const silentLog = { debug() {}, info() {}, warn() {}, error() {}, child() { return silentLog; } };

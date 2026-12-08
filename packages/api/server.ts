@@ -89,7 +89,7 @@ import { agentLoginSessionManager } from './services/agentLoginSessionManager.js
 import { checkAndExecuteDelayedReindex } from './routes/indexingQueueHelpers.js';
 import {
   agentIntakePausedMessage,
-  readAgentIntakeBlocker,
+  readAgentIntakeSkipBlocker,
   type AgentIntakeBlocker,
   bootstrapEnvironmentSettings,
   detectBotUsername,
@@ -218,7 +218,8 @@ function getIoRedisClient(): Redis {
   return ioRedisClient;
 }
 
-const readIntakeBlocker = () => readAgentIntakeBlocker(getIoRedisClient());
+// Intake skips only real blockers; deliveries during worker startup are queued.
+const readIntakeBlocker = () => readAgentIntakeSkipBlocker(getIoRedisClient());
 
 const processDetectedIssue = (issue: DetectedIssue, correlationId: string): Promise<void | DeliveryDisposition> =>
   processDetectedIssueBase(issue, correlationId, getIoRedisClient() as unknown as Parameters<typeof processDetectedIssueBase>[2]);

@@ -2,6 +2,7 @@ import type { InstanceNetworkPolicy } from '../../network/networkPolicy.js';
 import { planAgentRunMcpTransport, type AgentRunMcpTransportPlan } from './agentRunMcpTransport.js';
 import { AGENT_RUNTIME_ENV, getAgentRuntime, registeredAgentRuntimes, restrictedNetworkRefusal, runtimeSupportsMcpReachableUrl } from './registry.js';
 import type { AgentRuntimeRestrictedNetworkEnforcement } from './types.js';
+import { readVisualPreviewTools, type VisualPreviewToolsReport } from './visualPreviewTools.js';
 
 /**
  * What the instance's default agent runtime can enforce, for the admission
@@ -45,6 +46,8 @@ export interface AgentRuntimeCapabilityReport {
         unavailable?: string;
     };
     mcp: { transport: AgentRunMcpTransportPlan['transport']; reason: string };
+    /** Whether runs can capture image and video previews (Chromium's system libraries, ffmpeg). */
+    visualPreviews: VisualPreviewToolsReport;
 }
 
 export interface AgentRuntimeCapabilityReportOptions {
@@ -92,5 +95,6 @@ export async function readAgentRuntimeCapabilityReport(options: AgentRuntimeCapa
             ...(unavailable ? { unavailable } : {}),
         },
         mcp: { transport: mcp.transport, reason: mcp.reason },
+        visualPreviews: readVisualPreviewTools(runtime.kind, environment),
     };
 }

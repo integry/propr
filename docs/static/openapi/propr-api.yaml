@@ -12191,6 +12191,38 @@ components:
             - transport
             - reason
           additionalProperties: false
+        visualPreviews:
+          type: object
+          properties:
+            images:
+              type: string
+              enum:
+                - available
+                - unavailable
+                - unknown
+              description: "Screenshots: headless Chromium's system libraries are present."
+            video:
+              type: string
+              enum:
+                - available
+                - unavailable
+                - unknown
+              description: "Recordings: Chromium can start and ffmpeg can encode H.264 MP4."
+            source:
+              type: string
+              enum:
+                - agent-image
+                - sprite-setup
+              description: "agent-image: judged from the configured agent image; sprite-setup: reported by the latest Sprite setup."
+            reason:
+              type: string
+          required:
+            - images
+            - video
+            - source
+            - reason
+          additionalProperties: false
+          description: Whether runs on this runtime can capture visual previews.
       required:
         - runtime
         - selectedBy
@@ -12198,6 +12230,7 @@ components:
         - capabilities
         - network
         - mcp
+        - visualPreviews
       additionalProperties: false
       description: What the default agent runtime can enforce. Admission refuses a run whose spec needs a capability its runtime lacks.
     AgentRunAdmissionStateCounts:
