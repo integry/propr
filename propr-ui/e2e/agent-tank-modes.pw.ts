@@ -179,6 +179,26 @@ test('bundled mode with nothing to monitor is not announced as ready', async ({ 
   await capture(page, 'agent-tank-bundled-nothing-to-monitor');
 });
 
+test('bundled mode that cannot run on this deployment says why', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 1000 });
+  // A Fly-launched instance with the docker runtime selected: no daemon, so the
+  // backend explains it instead of a bare bundled_run_failed.
+  const detail = 'Bundled Agent Tank runs its usage probe in a Docker container for the docker agent runtime, '
+    + 'and no Docker daemon is reachable here (DOCKER_HOST is unset and /var/run/docker.sock does not exist). '
+    + 'Run agents on Sprites or Fly Machines (the probe then runs there), deploy with --legacy-docker, or use an external Agent Tank.';
+  await installFixture(
+    page,
+    { mode: 'bundled', enabled: true, url: 'http://host.docker.internal:3456' },
+    { available: false, reason: 'bundled_unsupported', detail },
+  );
+  await page.goto('/settings?tab=integrations');
+
+  const section = page.getByRole('region', { name: 'LLM usage tracking' });
+  await expect(section.getByRole('status')).toContainText('Bundled Agent Tank unavailable');
+  await expect(section.getByTestId('agent-tank-bundled-reason')).toHaveText(detail);
+  await capture(page, 'agent-tank-bundled-unsupported');
+});
+
 test('bundled mode whose every provider failed is not announced as ready', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 1000 });
   // The bundled run produced a snapshot, but every provider in it carries an
