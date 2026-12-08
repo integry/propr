@@ -6,11 +6,13 @@ import {
   NO_ANSWER,
   prepareFlyUpdate,
   ProprUpdateError,
+  readGuardRollback,
   readRunningVersion,
   rollbackFlyUpdate,
   rollbackThroughGuard,
   saveFlyUpdateToken,
   startFlyUpdate,
+  type FlyRollbackGuard,
   type FlyUpdatePrepared,
   type ProprUpdateStatus,
 } from '../../api/proprUpdateApi';
@@ -37,8 +39,13 @@ type Progress =
   | { kind: 'idle' }
   | { kind: 'token'; reason: string; pending: PendingAction }
   | { kind: 'confirm'; confirms: 'running_work' | 'database'; message: string; blockers: Array<{ signal: string; detail: string }> | null; pending: PendingAction }
-  | { kind: 'restarting' | 'done' | 'timeout'; target: string; action: UpdateAction; recovery?: GuardRecovery; app?: string };
+  | { kind: 'restarting' | 'done' | 'timeout'; target: string; action: UpdateAction; recovery?: GuardRecovery; app?: string }
+  /** A rollback the guard watching it saw refused (the Machine is back on the image it ran). */
+  | { kind: 'failed'; target: string; action: UpdateAction; message: string; app?: string };
 
+
+/** What a wait for a restart keeps: the guard to roll back through, when to give up, the app, and the guard watching a rollback. */
+interface WaitOptions { recovery?: GuardRecovery; deadline?: number; app?: string; watch?: FlyRollbackGuard | null }
 
 /** A request whose answer the restart cut off: it may have been applied. */
 const noAnswer = (reason: unknown) => reason instanceof ProprUpdateError && reason.code === NO_ANSWER;
@@ -62,11 +69,24 @@ function useUpdateFlow() {
 
   const reload = useCallback(() => getProprUpdateStatus().then(value => { if (!cancelled.current) setStatus(value); }), []);
 
-  const waitForVersion = useCallback(async (target: string, action: UpdateAction, recovery?: GuardRecovery, deadline = Date.now() + UPDATE_HEALTH_TIMEOUT_MS, app?: string) => {
+  /**
+   * Waits for the instance to come up on `target`. A rollback with a guard
+   * watching it asks the guard: the image rolled back to may predate the
+   * endpoint the version is read from, so only the guard can tell it is up
+   * (or that the rollback was refused). The version still counts when read.
+   */
+  const waitForVersion = useCallback(async (target: string, action: UpdateAction, options: WaitOptions = {}) => {
+    const { recovery, deadline = Date.now() + UPDATE_HEALTH_TIMEOUT_MS, app, watch } = options;
     setProgress({ kind: 'restarting', target, action, recovery, app });
     while (!cancelled.current) {
       await new Promise(resolve => setTimeout(resolve, UPDATE_POLL_INTERVAL_MS));
-      const version = await readRunningVersion();
+      const watched = watch ? await readGuardRollback(watch) : null;
+      if (watched?.phase === 'failed') {
+        setProgress({ kind: 'failed', target, action, message: watched.message, app });
+        reload().catch(() => undefined);
+        return;
+      }
+      const version = watched?.phase === 'rolled_back' ? target : await readRunningVersion();
       const finished = version === target ? 'done' : Date.now() >= deadline ? 'timeout' : null;
       if (finished) {
         // Kept past a timeout: the guard still offers the rollback after a reload.
@@ -83,7 +103,7 @@ function useUpdateFlow() {
     reload().catch((reason: Error) => { if (!cancelled.current) setError(reason.message); });
     // A reload while an update restarts the instance: keep waiting, with the guard, whether or not the instance answers its status.
     const wait = recallWait();
-    if (wait) void waitForVersion(wait.target, 'update', wait.recovery, wait.deadline, wait.app);
+    if (wait) void waitForVersion(wait.target, 'update', { recovery: wait.recovery, deadline: wait.deadline, app: wait.app });
     return () => { cancelled.current = true; };
   }, [reload, waitForVersion]);
 
@@ -152,14 +172,14 @@ function useUpdateFlow() {
         return;
       }
     }
-    void waitForVersion(wait.target, 'update', wait.recovery, wait.deadline, wait.app);
+    void waitForVersion(wait.target, 'update', { recovery: wait.recovery, deadline: wait.deadline, app: wait.app });
   }, { action: 'update', confirmRunningWork });
 
   /** Rolls back through the instance; with no answer of its own, it may be restarting into `expected` already. */
   const rollbackInstance = async (input: { confirmRunningWork: boolean; restoreDatabase?: boolean }, expected: string | null) => {
     try {
       const accepted = await rollbackFlyUpdate(input.restoreDatabase ? input : { confirmRunningWork: input.confirmRunningWork });
-      void waitForVersion(accepted.update.toVersion ?? versionFromImage(accepted.update.toImage) ?? expected ?? '', 'rollback');
+      void waitForVersion(accepted.update.toVersion ?? versionFromImage(accepted.update.toImage) ?? expected ?? '', 'rollback', { watch: accepted.guard });
     } catch (reason) {
       if (!noAnswer(reason) || !expected) throw reason;
       void waitForVersion(expected, 'rollback');
@@ -175,7 +195,8 @@ function useUpdateFlow() {
     try {
       const accepted = await rollbackThroughGuard(recovery.guard);
       forgetWait();
-      void waitForVersion(accepted.update.toVersion ?? recovery.fromVersion, 'rollback', undefined, undefined, app);
+      // The guard ran the rollback, and outlives it: it tells when the earlier image is up, whatever that image can report.
+      void waitForVersion(accepted.update.toVersion ?? recovery.fromVersion, 'rollback', { app, watch: recovery.guard });
     } catch (reason) {
       if (!(reason instanceof ProprUpdateError) || reason.code !== 'UPDATE_RUNNING') throw reason;
       forgetWait();
@@ -286,7 +307,11 @@ function ProgressMessage({ progress, app, busy, onRollbackUnbooted }: { progress
   }
   if (progress.kind === 'done') {
     const done = progress.action === 'update' ? 'Updated' : 'Rolled back';
-    return <p className="text-emerald-700" role="status">{done}: the instance reports {progress.target}. Reload the page to load the new dashboard.</p>;
+    const reports = progress.action === 'update' ? `the instance reports ${progress.target}` : `the Machine runs ${progress.target} and answers`;
+    return <p className="text-emerald-700" role="status">{done}: {reports}. Reload the page to load the {progress.action === 'update' ? 'new' : 'earlier'} dashboard.</p>;
+  }
+  if (progress.kind === 'failed') {
+    return <p className="rounded border border-red-200 bg-red-50 p-3 text-red-800" role="alert">{progress.message}</p>;
   }
   if (progress.kind === 'timeout') {
     return (
@@ -370,8 +395,8 @@ function FlyUpdateControls({ flow, status, canUpdate, part }: { flow: ReturnType
 }
 
 /** Which progress stays on screen with no status from the instance: an update or rollback it is restarting for. */
-function waitingProgress(progress: Progress): progress is Extract<Progress, { kind: 'restarting' | 'done' | 'timeout' }> {
-  return progress.kind === 'restarting' || progress.kind === 'done' || progress.kind === 'timeout';
+function waitingProgress(progress: Progress): progress is Extract<Progress, { kind: 'restarting' | 'done' | 'timeout' | 'failed' }> {
+  return progress.kind === 'restarting' || progress.kind === 'done' || progress.kind === 'timeout' || progress.kind === 'failed';
 }
 
 /**

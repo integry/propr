@@ -17,6 +17,7 @@ vi.mock('../../api/proprUpdateApi', async () => {
     rollbackFlyUpdate: vi.fn(),
     rollbackThroughGuard: vi.fn(),
     readRunningVersion: vi.fn(),
+    readGuardRollback: vi.fn(),
   };
 });
 
@@ -180,5 +181,55 @@ describe('a rollback onto a database the update migrated', () => {
     render(<AboutUpdatesSection canUpdate />);
     expect(await screen.findByTestId('rollback-database')).toHaveTextContent(/Rolling back to 0\.9\.4 is not offered: whether 0\.9\.4 can start on the database is unknown \(no readable record/);
     expect(screen.queryByRole('button', { name: /Roll back/ })).toBeNull();
+  });
+});
+
+describe('a rollback to a release older than the update endpoints and the version in /health (F26)', () => {
+  const watchGuard = { machineId: 'g-watch', url: 'https://my-propr.fly.dev', key: 'watch-key', expiresAt: new Date(Date.now() + 30 * 60_000).toISOString() };
+  const fromSettings = () => {
+    vi.mocked(api.getProprUpdateStatus).mockResolvedValue({ ...base, currentVersion: '0.10.0', updateAvailable: false, fly: { ...fly, rollbackImage: 'docker.io/propr/app:0.9.4', rollbackDatabase: { kind: 'compatible' } } });
+    vi.mocked(api.rollbackFlyUpdate).mockResolvedValue({ ...rolling, guard: watchGuard });
+    // 0.9.4 has no GET /api/admin/updates: the version is never read.
+    vi.mocked(api.readRunningVersion).mockResolvedValue(null);
+  };
+
+  it('is confirmed by the guard watching it, from the Machine and /health, not by the version', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fromSettings();
+    vi.mocked(api.readGuardRollback)
+      .mockResolvedValueOnce({ phase: 'rolling_back', image: 'docker.io/propr/app:0.10.0' })
+      .mockResolvedValue({ phase: 'rolled_back', image: 'docker.io/propr/app:0.9.4' });
+    render(<AboutUpdatesSection canUpdate />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Roll back to 0.9.4' }));
+    expect(await screen.findByText(/Rolling back to 0\.9\.4: Fly is restarting the Machine/)).toBeInTheDocument();
+    await vi.advanceTimersByTimeAsync(7_000);
+    expect(await screen.findByText(/Rolled back: the Machine runs 0\.9\.4 and answers/)).toBeInTheDocument();
+    expect(api.readGuardRollback).toHaveBeenCalledWith(watchGuard);
+    expect(screen.queryByText(/within five minutes/)).toBeNull();
+  });
+
+  it('shows a rollback the restore-only boot refused as refused, not as a timeout', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fromSettings();
+    vi.mocked(api.readGuardRollback).mockResolvedValue({ phase: 'failed', image: 'docker.io/propr/app:0.10.0', message: 'The rollback to docker.io/propr/app:0.9.4 was not made: the restore-only boot could not make the database fit it.' });
+    render(<AboutUpdatesSection canUpdate />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Roll back to 0.9.4' }));
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(await screen.findByRole('alert')).toHaveTextContent(/rollback to docker\.io\/propr\/app:0\.9\.4 was not made/);
+  });
+
+  it('a rollback the update guard ran is confirmed by that guard', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.mocked(api.startFlyUpdate).mockRejectedValue(noAnswer());
+    vi.mocked(api.readRunningVersion).mockResolvedValue(null);
+    vi.mocked(api.rollbackThroughGuard).mockResolvedValue(rolling);
+    render(<AboutUpdatesSection canUpdate />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Update to v0.10.0' }));
+    await vi.advanceTimersByTimeAsync(5 * 60_000 + 6_000);
+    vi.mocked(api.readGuardRollback).mockResolvedValue({ phase: 'rolled_back', image: 'docker.io/propr/app:0.9.4' });
+    fireEvent.click(await screen.findByRole('button', { name: 'Roll back to 0.9.4' }));
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(await screen.findByText(/Rolled back: the Machine runs 0\.9\.4 and answers/)).toBeInTheDocument();
+    expect(api.readGuardRollback).toHaveBeenCalledWith(guard);
   });
 });

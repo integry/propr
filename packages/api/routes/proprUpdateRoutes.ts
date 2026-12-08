@@ -171,8 +171,9 @@ export function createProprUpdateRoutes(deps: ProprUpdateRouteDeps) {
       return;
     }
     try {
-      const record = await deps.fly.rollback({ confirmRunningWork: body.confirmRunningWork === true, restoreDatabase: body.restoreDatabase === true });
-      res.status(202).json({ update: record, pinNote: FLY_UPDATE_PIN_NOTE });
+      const started = await deps.fly.rollback({ confirmRunningWork: body.confirmRunningWork === true, restoreDatabase: body.restoreDatabase === true });
+      // The guard tells the page how the rollback ended: the image rolled back to may not be able to.
+      res.status(202).json({ update: started.record, guard: started.guard, pinNote: FLY_UPDATE_PIN_NOTE });
     } catch (error) {
       sendError(res, error, 'The rollback could not be started');
     }

@@ -60,6 +60,12 @@ export type FlyRollbackDatabase =
 
 export interface FlyUpdateAccepted {
   update: FlyUpdateRecord;
+  /**
+   * For a rollback the instance started: the guard Machine that watches it,
+   * whose status says how it ended also when the image rolled back to
+   * predates `GET /api/admin/updates` (see {@link readGuardRollback}).
+   */
+  guard?: FlyRollbackGuard | null;
   pinNote: string;
 }
 
@@ -208,6 +214,39 @@ export async function rollbackThroughGuard(guard: FlyRollbackGuard): Promise<Fly
     throw new ProprUpdateError(data?.error ?? `The rollback guard answered HTTP ${response.status}`, data?.code ?? 'GUARD_FAILED', response.status);
   }
   return { update: data.update, pinNote: '' };
+}
+
+/**
+ * How a rollback stands, from the guard Machine that ran or watches it (#4118):
+ * read from the Machines API and the instance's /health answering, so it
+ * holds for an image rolled back to that predates every update endpoint and
+ * the version in /health. Null while the guard cannot be reached or read the Machine.
+ */
+export type GuardRollbackStatus =
+  | { phase: 'rolling_back'; image: string | null }
+  | { phase: 'rolled_back'; image: string }
+  | { phase: 'failed'; image: string | null; message: string };
+
+export async function readGuardRollback(guard: FlyRollbackGuard): Promise<GuardRollbackStatus | null> {
+  try {
+    const response = await fetch(`${guard.url}/api/updates/fly/guard/rollback/status`, {
+      method: 'POST',
+      credentials: 'omit',
+      cache: 'no-store',
+      headers: { 'Content-Type': 'application/json', 'fly-force-instance-id': guard.machineId },
+      body: JSON.stringify({ key: guard.key }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined);
+      return null;
+    }
+    const data = await response.json() as { rollback?: GuardRollbackStatus | null };
+    const phase = data.rollback?.phase;
+    return phase === 'rolling_back' || phase === 'rolled_back' || phase === 'failed' ? data.rollback as GuardRollbackStatus : null;
+  } catch {
+    return null;
+  }
 }
 
 /**

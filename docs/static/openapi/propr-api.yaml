@@ -14805,13 +14805,19 @@ components:
       properties:
         update:
           $ref: "#/components/schemas/FlyUpdateRecord"
+        guard:
+          anyOf:
+            - $ref: "#/components/schemas/FlyRollbackGuard"
+            - type: "null"
+          description: "A guard Machine on the image rolled back from that watches the rollback: `POST <url>/api/updates/fly/guard/rollback/status` with body `{ key }` answers `{ rollback: { phase: rolling_back | rolled_back | failed, image, message? } }` from the Machines API and /health, also when the image rolled back to predates `currentVersion` and this endpoint. Null when it could not start."
         pinNote:
           type: string
       required:
         - update
+        - guard
         - pinNote
       additionalProperties: false
-      description: Fly accepted the new Machine config and restarts the Machine. Poll `GET /api/admin/updates` until `currentVersion` reports the new version.
+      description: Fly accepted the rollback and restarts the Machine. Poll the guard (or, without one, `GET /api/admin/updates`) until the rollback ends.
     FlyUpdateCancelled:
       type: object
       properties:

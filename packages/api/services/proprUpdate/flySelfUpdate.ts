@@ -28,7 +28,7 @@ import { createFlyAppMachinesClient, launchRollbackGuard } from './rollbackGuard
 import type { FlyUpdateRecord, UpdateStore } from './updateStore.js';
 import { FlyUpdateError, requireRunningWorkConfirmed } from './flyUpdateError.js';
 import {
-  createPreparedUpdates, type FlyUpdatePlan, type PreparedFlyUpdate, type PreparedGuard, type PrepareFlyUpdateInput, type StartedFlyUpdate, type StartFlyUpdateInput,
+  createPreparedUpdates, type FlyUpdatePlan, type PreparedFlyUpdate, type PreparedGuard, type PrepareFlyUpdateInput, type StartedFlyRollback, type StartedFlyUpdate, type StartFlyUpdateInput,
 } from './preparedUpdates.js';
 import { requireRollbackDatabase } from './rollbackDatabase.js';
 
@@ -103,6 +103,12 @@ export type RollbackGuardLauncher = (input: {
   toImage: string;
   fromVersion: string | null;
   toVersion: string | null;
+  /**
+   * Only watch the rollback to `fromImage` this instance is about to start
+   * from `toImage` (the guard then runs `toImage`), for the page to learn how
+   * it ended when the image rolled back to cannot say (see rollbackGuard.ts).
+   */
+  watchRollback?: boolean;
 }) => Promise<PreparedGuard | null>;
 
 export interface FlySelfUpdateDeps {
@@ -167,7 +173,7 @@ export interface FlySelfUpdate {
   start(input: StartFlyUpdateInput): Promise<StartedFlyUpdate>;
   /** Drops a prepared update that was not started, and its guard. */
   cancel(operationId: string): Promise<void>;
-  rollback(input?: RollbackFlyUpdateInput): Promise<FlyUpdateRecord>;
+  rollback(input?: RollbackFlyUpdateInput): Promise<StartedFlyRollback>;
 }
 
 
@@ -225,7 +231,7 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
     const handle = await launchRollbackGuard({
       client, app: input.context.app, machine: input.machine, now: now(),
       fromImage: input.fromImage, toImage: input.toImage, fromVersion: input.fromVersion, toVersion: input.toVersion,
-      token: flyTokenFileSource(input.token),
+      token: flyTokenFileSource(input.token), watchRollback: input.watchRollback,
     });
     return handle ? { handle, destroy: () => client.destroyMachine(handle.machineId) } : null;
   });
@@ -507,8 +513,15 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
    * that image itself: the image rolled back to needs nothing it does not
    * have (see rollbackRestore.ts). Checked here first, so a rollback that
    * cannot work, or that discards changes unconfirmed, never starts.
+   *
+   * A guard Machine on the image this instance runs watches the rollback for
+   * the page (see rollbackGuard.ts): the image rolled back to may predate
+   * every endpoint and field the page could ask it. It is started before the
+   * switch (nothing of this instance outlives it) and removed when the
+   * rollback does not start; one that cannot start leaves the page with the
+   * instance's own version to wait for.
    */
-  const rollback = async (input: RollbackFlyUpdateInput = {}): Promise<FlyUpdateRecord> => {
+  const rollback = async (input: RollbackFlyUpdateInput = {}): Promise<StartedFlyRollback> => {
     const context = requireContext();
     const { client, machine, candidate } = await authorize(context);
     const target = selectRollbackTarget(machine.config, deps.store.readRecord());
@@ -527,11 +540,27 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
       fromVersion: proprImageVersion(update.fromImage), toVersion: proprImageVersion(update.toImage), startedAt: requestedAt,
     };
     const confirmed = input.confirmRunningWork === true;
-    return switchMachine({
-      client, record, body: update.body, confirmed, action: 'rollback', failure: 'Rolling back the Machine image failed',
-      // Either the restore-only boot is set up, or it already ran and switched the Machine.
-      applied: shown => flyRollbackRestorePlan(shown.config)?.requestedAt === requestedAt || flyMachineAppImage(shown.config) === target,
-    });
+    let guard: PreparedGuard | null = null;
+    try {
+      guard = await launchGuard({
+        context, machine, token: candidate, fromImage: update.toImage, toImage: update.fromImage,
+        fromVersion: record.toVersion, toVersion: record.fromVersion, watchRollback: true,
+      });
+    } catch (error) {
+      console.warn(`[update] The guard that watches the rollback could not be started (${error instanceof Error ? error.message : String(error)}); the page waits for the instance's version instead.`);
+    }
+    try {
+      const switched = await switchMachine({
+        client, record, body: update.body, confirmed, action: 'rollback', failure: 'Rolling back the Machine image failed',
+        // Either the restore-only boot is set up, or it already ran and switched the Machine.
+        applied: shown => flyRollbackRestorePlan(shown.config)?.requestedAt === requestedAt || flyMachineAppImage(shown.config) === target,
+      });
+      return { record: switched, guard: guard?.handle ?? null };
+    } catch (error) {
+      // Not started: nothing to watch.
+      await guard?.destroy().catch(() => undefined);
+      throw error;
+    }
   };
 
   return { status, saveToken, removeToken: () => deps.store.removeToken(), prepare, start, cancel, rollback };

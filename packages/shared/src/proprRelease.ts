@@ -397,6 +397,26 @@ export function flyRollbackRestorePlan(config: JsonRecord | undefined): FlyRollb
   }
 }
 
+/**
+ * Where a rollback from `fromImage` to `toImage` stands, from the Machine
+ * alone (the Machines API), so it can be told without anything from the
+ * image rolled back to, which may predate every update endpoint and the
+ * version in /health (#4118): `restoring` (the restore-only boot is set up),
+ * `switched` (the Machine runs `toImage` with its own command), `aborted`
+ * (the restore-only boot refused the database and put the Machine back on
+ * `fromImage`), or `changed` (something else replaced it).
+ */
+export type FlyRollbackProgress = 'restoring' | 'switched' | 'aborted' | 'changed';
+
+export function flyRollbackProgress(machine: FlyMachineSnapshot, rollback: { fromImage: string; toImage: string }): FlyRollbackProgress {
+  const plan = flyRollbackRestorePlan(machine.config);
+  if (plan) return plan.toImage === rollback.toImage ? 'restoring' : 'changed';
+  const image = flyMachineAppImage(machine.config);
+  if (image === rollback.toImage) return 'switched';
+  if (image === rollback.fromImage) return 'aborted';
+  return 'changed';
+}
+
 /** Puts back what a restore-only boot replaced in `config` (in place); nothing when it is not set up for one. */
 function revertRollbackRestoreBoot(config: JsonRecord): void {
   const plan = flyRollbackRestorePlan(config);

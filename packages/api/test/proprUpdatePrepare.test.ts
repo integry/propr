@@ -131,7 +131,7 @@ describe('Fly rollback: the database the previous image starts on (F20, F21)', (
     assert.match(refused.message, /restores the copy taken 2026-12-07T12:00:00\.000Z; changes made since then are discarded/);
     assert.deepEqual(h.events, [], 'refused before new work is held back');
 
-    const record = await update.rollback({ restoreDatabase: true });
+    const { record } = await update.rollback({ restoreDatabase: true });
     assert.equal(record.toImage, 'docker.io/propr/app:0.9.4');
     // 0.10.0 restores the database in its restore-only boot (with the app's token secret), then switches to 0.9.4: nothing is asked of 0.9.4.
     const plan = flyRollbackRestorePlan(h.updates[0].config);

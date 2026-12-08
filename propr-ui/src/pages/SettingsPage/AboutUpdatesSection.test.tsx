@@ -19,6 +19,7 @@ vi.mock('../../api/proprUpdateApi', async () => {
     rollbackFlyUpdate: vi.fn(),
     rollbackThroughGuard: vi.fn(),
     readRunningVersion: vi.fn(),
+    readGuardRollback: vi.fn(),
   };
 });
 

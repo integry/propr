@@ -6,6 +6,8 @@ import { db } from '@propr/core';
 import {
   FLY_PREVIOUS_IMAGE_METADATA_KEY,
   FLY_ROLLBACK_RESTORE_TOKEN_PATH,
+  FlyUpdateApiError,
+  buildFlyRollbackRestoreAbort,
   flyRollbackRestorePlan,
   buildFlyMachineImageUpdate,
   type FlyMachineImageUpdate,
@@ -47,22 +49,32 @@ const config: RollbackGuardConfig = {
   keyHash: hashRollbackKey('one-time-key'), port: 4000, deadlineAt: Date.parse('2026-12-07T12:30:00.000Z'),
 };
 
-function guardHarness(options: { instanceVersion?: string | null; machine?: FlyMachineSnapshot; now?: number } = {}) {
+function guardHarness(options: { instanceVersion?: string | null; machine?: FlyMachineSnapshot; now?: number; config?: RollbackGuardConfig; healthy?: boolean } = {}) {
   const updates: FlyMachineImageUpdate['body'][] = [];
-  const machine = options.machine ?? updatedMachine();
+  let machine = options.machine ?? updatedMachine();
   let version = options.instanceVersion ?? null;
+  let healthy = options.healthy ?? false;
+  let clock = options.now ?? Date.parse('2026-12-07T12:06:00.000Z');
   const guard = createRollbackGuard({
-    config,
+    config: options.config ?? config,
     client: {
       getMachine: async () => structuredClone(machine),
       updateMachine: async body => { updates.push(body); return { id: machine.id, config: body.config }; },
     },
     token: { value: 'guard-token' },
     instanceVersion: async () => version,
-    now: () => options.now ?? Date.parse('2026-12-07T12:06:00.000Z'),
+    instanceHealthy: async () => healthy,
+    now: () => clock,
     log: () => undefined,
   });
-  return { guard, updates, setVersion: (value: string | null) => { version = value; } };
+  return {
+    guard, updates,
+    setVersion: (value: string | null) => { version = value; },
+    setHealthy: (value: boolean) => { healthy = value; },
+    setMachine: (value: FlyMachineSnapshot) => { machine = value; },
+    machine: () => machine,
+    advance: (ms: number) => { clock += ms; },
+  };
 }
 
 describe('rollback guard Machine', () => {
@@ -169,9 +181,13 @@ describe('rollback guard Machine', () => {
 
     const rolled = guardHarness();
     await rolled.guard.handle({ method: 'POST', path: '/api/updates/fly/guard/rollback', body: { key: 'one-time-key' } });
-    rolled.setVersion('0.10.0');
-    assert.equal(await rolled.guard.watch(), false);
-    rolled.setVersion('0.9.4');
+    rolled.setMachine({ ...rolled.machine(), state: 'started', config: rolled.updates[0].config });
+    assert.equal(await rolled.guard.watch(), false, 'restoring');
+    // The restore-only boot switched the Machine to 0.9.4, which reports no version: the Machine and /health tell.
+    rolled.setMachine({ ...rolled.machine(), config: afterRestoreBoot(rolled.updates[0]).config });
+    rolled.setHealthy(true);
+    assert.equal(await rolled.guard.watch(), false, 'kept up a minute for the page to read how it ended');
+    rolled.advance(60_000);
     assert.equal(await rolled.guard.watch(), true, 'the rollback came up');
 
     assert.equal(await guardHarness({ now: config.deadlineAt }).guard.watch(), true);
@@ -294,6 +310,7 @@ describe('rollback target after `propr deploy fly --update`', () => {
       imageExists: async () => true,
       shipsRollbackRestore: async () => true,
       healthVersion: async () => '0.10.0',
+      healthy: async () => true,
       runningWork: async () => [],
       holdRestart: async () => null,
       log: () => undefined,
@@ -306,7 +323,7 @@ describe('rollback target after `propr deploy fly --update`', () => {
     assert.equal(reconcileFlyUpdateAtBoot(h.store, { currentVersion: '0.10.0' }), null);
     const update = createFlySelfUpdate(h.deps);
     assert.equal((await update.status()).rollbackImage, FROM);
-    const record = await update.rollback();
+    const { record } = await update.rollback();
     assert.equal(record.toImage, FROM);
     assert.equal(afterRestoreBoot(h.updates[0]).config.image, FROM);
   });
@@ -318,7 +335,7 @@ describe('rollback target after `propr deploy fly --update`', () => {
     h.store.writeRecord({ phase: 'completed', action: 'update', fromImage: FROM, toImage: TO, fromVersion: '0.9.4', toVersion: '0.10.0', startedAt: '2026-12-07T12:00:00.000Z' });
     const update = createFlySelfUpdate(h.deps);
     assert.equal((await update.status()).rollbackImage, TO);
-    assert.equal((await update.rollback()).toImage, TO);
+    assert.equal((await update.rollback()).record.toImage, TO);
   });
 
   test('without a readable Machine, the record alone decides', async () => {
@@ -332,3 +349,77 @@ function buildRecord() {
   const update = buildFlyMachineImageUpdate({ id: 'm-123', config: { image: FROM } }, TO);
   return { phase: 'completed' as const, action: 'update' as const, fromImage: update.fromImage, toImage: update.toImage, fromVersion: '0.9.4', toVersion: '0.10.0', startedAt: '2026-12-07T12:00:00.000Z' };
 }
+
+describe('how a rollback ended, for the page, when the image rolled back to cannot say (F26)', () => {
+  const status = (g: ReturnType<typeof guardHarness>, key = 'one-time-key') =>
+    g.guard.handle({ method: 'POST', path: '/api/updates/fly/guard/rollback/status', body: { key } });
+
+  test('a rollback the guard ran: rolling back, then rolled back once the Machine runs the earlier image, is started and /health answers', async () => {
+    const g = guardHarness();
+    assert.deepEqual((await status(g)).body, { rollback: null }, 'nothing rolled back yet');
+    assert.equal((await status(g, 'wrong')).status, 403);
+    await g.guard.handle({ method: 'POST', path: '/api/updates/fly/guard/rollback', body: { key: 'one-time-key' } });
+    g.setMachine({ ...g.machine(), state: 'started', config: g.updates[0].config });
+    assert.deepEqual((await status(g)).body, { rollback: { phase: 'rolling_back', image: TO } });
+    g.setMachine({ ...g.machine(), state: 'started', config: afterRestoreBoot(g.updates[0]).config });
+    assert.equal(((await status(g)).body as { rollback: { phase: string } }).rollback.phase, 'rolling_back', '/health does not answer yet');
+    g.setHealthy(true);
+    // 0.9.4 reports no version in /health and has no update endpoints: never asked for either.
+    g.setVersion(null);
+    assert.deepEqual((await status(g)).body, { rollback: { phase: 'rolled_back', image: FROM } });
+  });
+
+  test('a restore-only boot that refused the database (the Machine back on the update) is reported as failed', async () => {
+    const g = guardHarness();
+    await g.guard.handle({ method: 'POST', path: '/api/updates/fly/guard/rollback', body: { key: 'one-time-key' } });
+    const restoring = { ...g.machine(), state: 'started', config: g.updates[0].config };
+    g.setMachine({ ...restoring, config: buildFlyRollbackRestoreAbort(restoring).config });
+    const body = (await status(g)).body as { rollback: { phase: string; message: string } };
+    assert.equal(body.rollback.phase, 'failed');
+    assert.match(body.rollback.message, /rollback to docker\.io\/propr\/app:0\.9\.4 was not made/);
+  });
+
+  test('a guard watching a rollback from Settings: not failed before the switch, failed only once the Machine restarted', async () => {
+    const watching: RollbackGuardConfig = { ...config, image: TO, watch: { rollbackStartedAt: '2026-12-07T12:06:00.000Z', instanceId: 'inst-1' } };
+    const g = guardHarness({ config: watching, machine: { ...updatedMachine(), state: 'started', instance_id: 'inst-1' } });
+    // Its POST rollback answers that the rollback is under way; it never switches anything itself.
+    assert.equal((await g.guard.handle({ method: 'POST', path: '/api/updates/fly/guard/rollback', body: { key: 'one-time-key' } })).status, 202);
+    assert.equal(g.updates.length, 0);
+    assert.equal(((await status(g)).body as { rollback: { phase: string } }).rollback.phase, 'rolling_back', 'the instance has not switched yet');
+    g.setMachine({ ...g.machine(), instance_id: 'inst-3' });
+    assert.equal(((await status(g)).body as { rollback: { phase: string } }).rollback.phase, 'failed', 'restarted and back on the update: refused');
+
+    const ok = guardHarness({ config: watching, machine: { ...updatedMachine(), state: 'started', instance_id: 'inst-1' }, healthy: true });
+    ok.setMachine({ ...ok.machine(), instance_id: 'inst-2', config: { image: FROM, services: [SERVICE], metadata: { fly_process_group: 'app' } } });
+    assert.deepEqual((await status(ok)).body, { rollback: { phase: 'rolled_back', image: FROM } });
+  });
+
+  test('the guard a rollback from Settings starts runs the image rolled back from, which has this code', () => {
+    const built = buildRollbackGuardMachine({
+      machine: updatedMachine(),
+      token: { secretName: 'PROPR_FLY_UPDATE_TOKEN' },
+      config: { ...config, image: TO, watch: { rollbackStartedAt: '2026-12-07T12:06:00.000Z', instanceId: null }, port: undefined as never },
+    });
+    assert.equal((built?.body.config as { image: string }).image, TO);
+  });
+
+  test('a rollback from Settings starts that guard before the switch and returns it; a refused rollback removes it', async () => {
+    const machine = { id: 'm-123', config: { image: TO, metadata: { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: FROM } } };
+    const h = harness({ machine });
+    const launched: Array<{ fromImage: string; toImage: string; watchRollback?: boolean }> = [];
+    const launch = h.deps.launchGuard as NonNullable<typeof h.deps.launchGuard>;
+    h.deps.launchGuard = async input => { launched.push(input); return launch(input); };
+    h.deps.currentVersion = '0.10.0';
+    const started = await createFlySelfUpdate(h.deps).rollback();
+    assert.equal(started.guard?.machineId, 'guard-1');
+    assert.deepEqual(launched.map(({ fromImage, toImage, watchRollback }) => ({ fromImage, toImage, watchRollback })), [{ fromImage: FROM, toImage: TO, watchRollback: true }]);
+    assert.deepEqual(h.events, ['guard', 'hold', 'switch']);
+
+    const refused = harness({ machine });
+    refused.deps.currentVersion = '0.10.0';
+    refused.deps.createClient = () => ({ getMachine: async () => machine, updateMachine: async () => { throw new FlyUpdateApiError(422, 'invalid config'); } });
+    await rejectsWith(createFlySelfUpdate(refused.deps).rollback(), 'FLY_API_FAILED');
+    assert.ok(refused.events.includes('guard-destroyed'));
+  });
+});
+

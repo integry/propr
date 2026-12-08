@@ -189,9 +189,11 @@ describe('Fly self-update: a switch Fly did not answer is not taken for a refuse
   test('a rollback Fly applied but whose answer was lost keeps its hold and pending record', async () => {
     const h = harness({ machine: { id: 'm-123', config: { image: TO, metadata: { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: FROM } } } });
     failingSwitch(h, lostAnswer(), { applied: true });
-    const record = await createFlySelfUpdate(h.deps).rollback();
+    const { record, guard } = await createFlySelfUpdate(h.deps).rollback();
     assert.equal(record.phase, 'rolling_back');
-    assert.deepEqual(h.events, ['hold', 'switch']);
+    // The guard watching it stays: the rollback may well be under way.
+    assert.equal(guard?.machineId, 'guard-1');
+    assert.deepEqual(h.events, ['guard', 'hold', 'switch']);
     assert.equal(reconcileFlyUpdateAtBoot(h.store, { currentVersion: '0.9.4' })?.phase, 'rolled_back');
   });
 });

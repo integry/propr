@@ -9,6 +9,7 @@ import {
   createFlyMachineUpdateClient,
   flyMachineAppImage,
   flyPublicUrl,
+  flyRollbackProgress,
   flyRollbackRestorePlan,
   flyTokenAuthorization,
   reconcileFailedFlySwitch,
@@ -48,8 +49,15 @@ import {
  *    applied it and the answer been lost: a rollback the Machine shows is
  *    reported as done, also to a retry after an unconfirmed attempt;
  *  - answers 503 only when the instance cannot be reached (it is restarting);
- *  - exits once the instance reports the new version, once a rollback it ran
- *    reports the previous one, or at its deadline; `auto_destroy` then removes it.
+ *  - tells the page how a rollback it ran (or watches) ended, on
+ *    `POST /api/updates/fly/guard/rollback/status` with the same key, from
+ *    the Machines API and the instance's /health answering: the image rolled
+ *    back to may predate the version in /health and every update endpoint,
+ *    so the page cannot ask it (#4118). A rollback from Settings starts a
+ *    guard of its own on the image it leaves, for this alone;
+ *  - exits once the instance reports the new version, a minute after a
+ *    rollback it ran (or watches) ended, or at its deadline; `auto_destroy`
+ *    then removes it.
  *
  * Only `@propr/shared` and Node built-ins are imported: the guard must start
  * in a few hundred milliseconds and needs neither the database nor Redis.
@@ -82,7 +90,24 @@ export interface RollbackGuardConfig {
   deadlineAt: number;
   /** The Fly secret holding the guard's token, which the rollback's restore-only boot reads too; null when the guard got its value. */
   tokenSecret?: string | null;
+  /** The image the guard runs; `fromImage` when not set. */
+  image?: string;
+  /**
+   * A guard that only watches a rollback the instance itself starts (from
+   * Settings) to `fromImage`: when it was asked for, and the Machine's
+   * instance id before it, so a Machine back on `toImage` counts as a refused
+   * rollback only once it restarted since.
+   */
+  watch?: { rollbackStartedAt: string; instanceId: string | null };
 }
+
+/** How a rollback a guard ran (or watches) stands, for the page. */
+export type GuardRollbackStatus =
+  | { phase: 'rolling_back'; image: string | null }
+  /** The Machine runs the image rolled back to, with its own command, and the instance answers /health. */
+  | { phase: 'rolled_back'; image: string }
+  /** The restore-only boot refused the database (the Machine is back on the image it ran), or something else changed it. */
+  | { phase: 'failed'; image: string | null; message: string };
 
 /** What the update returns to the administrator's page: where the guard is, and the key it accepts. */
 export interface RollbackGuardHandle {
@@ -146,7 +171,7 @@ export function buildRollbackGuardMachine(input: {
       ...(input.machine.region ? { region: input.machine.region } : {}),
       skip_launch: false,
       config: {
-        image: input.config.fromImage,
+        image: input.config.image ?? input.config.fromImage,
         init: { exec: ['node', ROLLBACK_GUARD_ENTRY] },
         env: { [ROLLBACK_GUARD_ENV]: JSON.stringify(config), NODE_ENV: 'production' },
         files: [tokenFile],
@@ -210,6 +235,8 @@ export async function launchRollbackGuard(input: {
   toVersion: string | null;
   token: { secretName: string } | { value: string };
   now: number;
+  /** Only watch the rollback to `fromImage` the instance is about to start, from the image it runs (`toImage`). */
+  watchRollback?: boolean;
 }): Promise<RollbackGuardHandle | null> {
   const key = randomBytes(32).toString('base64url');
   const deadlineAt = input.now + ROLLBACK_GUARD_LIFETIME_MS;
@@ -219,6 +246,9 @@ export async function launchRollbackGuard(input: {
     config: {
       app: input.app, machineId: input.machine.id, fromImage: input.fromImage, toImage: input.toImage,
       fromVersion: input.fromVersion, toVersion: input.toVersion, keyHash: hashRollbackKey(key), deadlineAt,
+      ...(input.watchRollback
+        ? { image: input.toImage, watch: { rollbackStartedAt: new Date(input.now).toISOString(), instanceId: input.machine.instance_id ?? null } }
+        : {}),
     },
   });
   if (!built) return null;
@@ -245,6 +275,8 @@ export interface RollbackGuardDeps {
   token: FlyRollbackRestoreToken;
   /** The version the instance's /health reports, or null while it does not answer. */
   instanceVersion(): Promise<string | null>;
+  /** Whether the instance's /health answers OK, whatever version it is (one older than the version field included). */
+  instanceHealthy?(): Promise<boolean>;
   now?: () => number;
   exit?: () => void;
   log?: (message: string) => void;
@@ -281,12 +313,20 @@ const RESTARTING_ANSWER: RollbackGuardAnswer = {
   headers: { 'Retry-After': '5' },
 };
 
+/** How long a guard stays up after a rollback ended, so the page polling it reads how. */
+export const ROLLBACK_GUARD_LINGER_MS = 60_000;
+
 /** The guard's decisions, without the HTTP server (tested directly). */
 export function createRollbackGuard(deps: RollbackGuardDeps): RollbackGuard {
   const { config } = deps;
   const now = deps.now ?? Date.now;
   const log = deps.log ?? (message => console.log(`[update-guard] ${message}`));
-  let rollback: { startedAt: string } | null = null;
+  let rollback: { startedAt: string } | null = config.watch ? { startedAt: config.watch.rollbackStartedAt } : null;
+  /** The restore-only boot was seen set up (or this guard's own switch to it was accepted). */
+  let restoreSeen = false;
+  /** How the rollback ended, once it did. */
+  let ended: { status: GuardRollbackStatus; at: number } | null = null;
+  const instanceHealthy = deps.instanceHealthy ?? (async () => (await deps.instanceVersion()) !== null);
   /** A rollback request Fly never answered: the Machine may have been rolled back all the same. */
   let unconfirmed = false;
   let inFlight: Promise<{ status: number; body: unknown }> | null = null;
@@ -300,6 +340,7 @@ export function createRollbackGuard(deps: RollbackGuardDeps): RollbackGuard {
 
   const rolledBack = (): { status: number; body: unknown } => {
     rollback = { startedAt: new Date(now()).toISOString() };
+    restoreSeen = true;
     log(`rolled Machine ${config.machineId} back from ${config.toImage} to ${config.fromImage}`);
     return { status: 202, body: { update: rollbackRecord(rollback.startedAt) } };
   };
@@ -340,8 +381,43 @@ export function createRollbackGuard(deps: RollbackGuardDeps): RollbackGuard {
     return rolledBack();
   };
 
+  /** Where the rollback stands, from the Machines API and the instance's /health only; null without one. */
+  const rollbackStatus = async (): Promise<GuardRollbackStatus | null> => {
+    if (!rollback) return null;
+    if (ended) return ended.status;
+    const machine = await deps.client.getMachine();
+    const image = flyMachineAppImage(machine.config);
+    const progress = flyRollbackProgress(machine, { fromImage: config.toImage, toImage: config.fromImage });
+    if (progress === 'restoring') restoreSeen = true;
+    // Before the instance's own switch (a watching guard starts first), the Machine still runs toImage as it did.
+    const restarted = restoreSeen || (!!config.watch?.instanceId && !!machine.instance_id && machine.instance_id !== config.watch.instanceId);
+    let status: GuardRollbackStatus | null = null;
+    if (progress === 'switched' && machine.state === 'started' && await instanceHealthy().catch(() => false)) {
+      status = { phase: 'rolled_back', image: config.fromImage };
+    } else if (progress === 'aborted' && restarted) {
+      status = { phase: 'failed', image, message: `The rollback to ${config.fromImage} was not made: the restore-only boot could not make the database fit it and put the Machine back on ${config.toImage}. Settings → About/Updates and \`fly logs\` say why.` };
+    } else if (progress === 'changed') {
+      status = { phase: 'failed', image, message: `Machine ${config.machineId} no longer runs ${config.toImage} or ${config.fromImage}: something else changed it during the rollback.` };
+    }
+    if (status) {
+      ended = { status, at: now() };
+      log(status.phase === 'rolled_back' ? `Machine ${config.machineId} is back on ${config.fromImage} and answers` : status.message);
+      return status;
+    }
+    return { phase: 'rolling_back', image };
+  };
+
   return {
     async handle(req) {
+      if (req.path === `${ROLLBACK_GUARD_PATH}/rollback/status` && req.method === 'POST') {
+        const key = isRecord(req.body) ? req.body.key : undefined;
+        if (!keyMatches(key, config.keyHash)) return { status: 403, body: { code: 'GUARD_KEY_INVALID', error: 'The rollback key is not the one this update issued.' } };
+        try {
+          return { status: 200, body: { rollback: await rollbackStatus() } };
+        } catch (error) {
+          return { status: 502, body: { code: 'FLY_API_FAILED', error: `Reading the Machine failed: ${(error as Error).message}` } };
+        }
+      }
       if (req.path === ROLLBACK_GUARD_PATH && req.method === 'GET') {
         return { status: 200, body: { guard: true, machineId: config.machineId, fromImage: config.fromImage, toImage: config.toImage, rolledBack: rollback !== null } };
       }
@@ -360,10 +436,18 @@ export function createRollbackGuard(deps: RollbackGuardDeps): RollbackGuard {
         log('deadline reached; exiting');
         return true;
       }
+      if (rollback) {
+        // The image rolled back to may report no version: the Machine and /health tell instead.
+        await rollbackStatus().catch(() => null);
+        if (ended && now() - ended.at >= ROLLBACK_GUARD_LINGER_MS) {
+          log('the rollback ended; exiting');
+          return true;
+        }
+        return false;
+      }
       const version = await deps.instanceVersion().catch(() => null);
-      const settled = rollback ? config.fromVersion : config.toVersion;
-      if (version && settled && version === settled) {
-        log(rollback ? `instance back on ${version}; exiting` : `instance came up on ${version}; exiting`);
+      if (version && config.toVersion && version === config.toVersion) {
+        log(`instance came up on ${version}; exiting`);
         return true;
       }
       return false;
@@ -493,8 +577,15 @@ export function runRollbackGuardFromEnv(env: NodeJS.ProcessEnv = process.env): S
       const body = await response.json().catch(() => ({})) as { version?: unknown };
       return typeof body.version === 'string' ? body.version : null;
     },
+    instanceHealthy: async () => {
+      const response = await fetch(instanceUrl, { signal: AbortSignal.timeout(4_000) });
+      await response.body?.cancel().catch(() => undefined);
+      return response.ok;
+    },
   });
-  console.log(`[update-guard] guarding the update of Machine ${config.machineId} to ${config.toImage}; rollback to ${config.fromImage} until ${new Date(config.deadlineAt).toISOString()}`);
+  console.log(config.watch
+    ? `[update-guard] watching the rollback of Machine ${config.machineId} from ${config.toImage} to ${config.fromImage} until ${new Date(config.deadlineAt).toISOString()}`
+    : `[update-guard] guarding the update of Machine ${config.machineId} to ${config.toImage}; rollback to ${config.fromImage} until ${new Date(config.deadlineAt).toISOString()}`);
   return serveRollbackGuard(guard, {
     port: config.port,
     upstream: { host: `${config.machineId}.vm.${config.app}.internal`, port: config.port },

@@ -900,9 +900,11 @@ export interface FlyRollbackRequest {
   restoreDatabase?: boolean;
 }
 
-/** Fly accepted the new Machine config and restarts the Machine. Poll `GET /api/admin/updates` until `currentVersion` reports the new version. */
+/** Fly accepted the rollback and restarts the Machine. Poll the guard (or, without one, `GET /api/admin/updates`) until the rollback ends. */
 export interface FlyUpdateAccepted {
   update: FlyUpdateRecord;
+  /** A guard Machine on the image rolled back from that watches the rollback: `POST <url>/api/updates/fly/guard/rollback/status` with body `{ key }` answers `{ rollback: { phase: rolling_back | rolled_back | failed, image, message? } }` from the Machines API and /health, also when the image rolled back to predates `currentVersion` and this endpoint. Null when it could not start. */
+  guard: FlyRollbackGuard | null;
   pinNote: string;
 }
 

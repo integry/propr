@@ -267,11 +267,12 @@ describe('Fly self-update holds new work right before the switch', () => {
     const machine = { id: 'm-123', config: { image: 'docker.io/propr/app:0.10.0', metadata: { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: 'docker.io/propr/app:0.9.4' } } };
     const busy = harness({ idleStatus: null, machine });
     await rejectsWith(createFlySelfUpdate(busy.deps).rollback(), 'RUNNING_WORK');
-    assert.deepEqual(busy.events, ['hold', 'release']);
+    // The guard that would watch the rollback starts before the hold, and goes with the refusal.
+    assert.deepEqual(busy.events, ['guard', 'hold', 'release', 'guard-destroyed']);
     assert.equal(busy.tokensTried.length, 1, 'authorized before the hold');
 
     const idle = harness({ machine });
     await createFlySelfUpdate(idle.deps).rollback();
-    assert.deepEqual(idle.events, ['hold', 'switch']);
+    assert.deepEqual(idle.events, ['guard', 'hold', 'switch']);
   });
 });

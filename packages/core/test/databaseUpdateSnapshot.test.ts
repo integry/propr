@@ -248,3 +248,87 @@ describe('a rollback is never authorized without the record of what the running 
         assert.equal((await restoreDatabaseBeforeRollback({ database: b, dbFilename: f.dbFilename, version: B })).status, 'refused');
     });
 });
+
+describe('a restart never turns lost evidence into a record that B applied nothing (F24)', () => {
+    async function migratedByB() {
+        const f = fixture();
+        const a1 = f.boot(f.releaseA);
+        await startRelease(a1, { directory: f.releaseA, dbFilename: f.dbFilename, version: A, env: FLY });
+        await a1.destroy();
+        const b = f.boot(f.releaseB);
+        await startRelease(b, { directory: f.releaseB, dbFilename: f.dbFilename, version: B, env: FLY });
+        return { f, b };
+    }
+    const restartB = (f: ReturnType<typeof fixture>, b: Knex) => startRelease(b, { directory: f.releaseB, dbFilename: f.dbFilename, version: B, env: FLY });
+
+    test('the copy deleted, then B restarts: its record is kept and the rollback stays unavailable', async () => {
+        const { f, b } = await migratedByB();
+        const dir = databaseSnapshotDir(f.dbFilename);
+        for (const name of readdirSync(dir)) if (name.endsWith('.sqlite')) rmSync(join(dir, name));
+        const before = readPreMigrationSnapshot(f.dbFilename);
+        const { snapshot } = await restartB(f, b);
+        assert.equal(snapshot.status, 'kept');
+        assert.equal(readPreMigrationSnapshot(f.dbFilename)?.id, before?.id);
+        assert.deepEqual(readPreMigrationSnapshot(f.dbFilename)?.migrations, ['001_a.cjs']);
+        assert.deepEqual(await describeRollbackDatabase({ database: b, dbFilename: f.dbFilename, version: B }), { kind: 'unavailable', migrations: ['002_b.cjs'] });
+        assert.equal((await restoreDatabaseBeforeRollback({ database: b, dbFilename: f.dbFilename, version: B })).status, 'refused');
+        assert.deepEqual(await columns(b), ['id', 'value', 'extra'], 'nothing was restored');
+    });
+
+    test('the record deleted (its copy left), then B restarts: unknown, also after another restart', async () => {
+        const { f, b } = await migratedByB();
+        rmSync(join(databaseSnapshotDir(f.dbFilename), 'pre-migration-database.json'));
+        const { snapshot } = await restartB(f, b);
+        assert.equal(snapshot.status, 'recorded');
+        assert.equal((snapshot as { reason: string }).reason, 'provenance_lost');
+        assert.equal((await describeRollbackDatabase({ database: b, dbFilename: f.dbFilename, version: B })).kind, 'unknown');
+        assert.equal((await restartB(f, b)).snapshot.status, 'kept');
+        assert.equal((await describeRollbackDatabase({ database: b, dbFilename: f.dbFilename, version: B })).kind, 'unknown');
+        assert.equal((await restoreDatabaseBeforeRollback({ database: b, dbFilename: f.dbFilename, version: B })).status, 'refused');
+        assert.ok(readdirSync(databaseSnapshotDir(f.dbFilename)).some(name => name.endsWith('.sqlite')), 'the orphaned copy is left for a manual recovery');
+    });
+
+    test('the whole record directory deleted, then B restarts: unknown, never compatible', async () => {
+        const { f, b } = await migratedByB();
+        rmSync(databaseSnapshotDir(f.dbFilename), { recursive: true, force: true });
+        await restartB(f, b);
+        assert.equal((await describeRollbackDatabase({ database: b, dbFilename: f.dbFilename, version: B })).kind, 'unknown');
+    });
+
+    test('an unreadable record, then B restarts: unknown', async () => {
+        const { f, b } = await migratedByB();
+        writeFileSync(join(databaseSnapshotDir(f.dbFilename), 'pre-migration-database.json'), '{ not json');
+        await restartB(f, b);
+        assert.equal((await describeRollbackDatabase({ database: b, dbFilename: f.dbFilename, version: B })).kind, 'unknown');
+    });
+
+    test('B migrates partway, loses its record, then restarts with migrations left: no copy of the half-migrated database is trusted', async () => {
+        const { f, b } = await migratedByB();
+        // As if B stopped before 002: the database as B's first boot left it, its record gone, its copy kept.
+        await b.migrate.down();
+        rmSync(join(databaseSnapshotDir(f.dbFilename), 'pre-migration-database.json'));
+        const { snapshot } = await restartB(f, b);
+        assert.equal((snapshot as { reason: string }).reason, 'provenance_lost');
+        assert.equal((await describeRollbackDatabase({ database: b, dbFilename: f.dbFilename, version: B })).kind, 'unknown');
+    });
+
+    test('the first update from a release that recorded nothing still takes its copy; one with nothing to apply is unknown', async () => {
+        const f = fixture();
+        const a1 = f.boot(f.releaseA);
+        await startLegacyRelease(a1, f.releaseA);
+        await a1.destroy();
+        const patch = f.boot(f.releaseA);
+        const recorded = await startRelease(patch, { directory: f.releaseA, dbFilename: f.dbFilename, version: '0.9.5', env: FLY });
+        assert.equal((recorded.snapshot as { reason: string }).reason, 'provenance_lost');
+        assert.equal((await describeRollbackDatabase({ database: patch, dbFilename: f.dbFilename, version: '0.9.5' })).kind, 'unknown');
+        await patch.destroy();
+
+        const g = fixture();
+        const legacy = g.boot(g.releaseA);
+        await startLegacyRelease(legacy, g.releaseA);
+        await legacy.destroy();
+        const b = g.boot(g.releaseB);
+        assert.equal((await startRelease(b, { directory: g.releaseB, dbFilename: g.dbFilename, version: B, env: FLY })).snapshot.status, 'taken');
+        assert.equal((await describeRollbackDatabase({ database: b, dbFilename: g.dbFilename, version: B })).kind, 'restore');
+    });
+});

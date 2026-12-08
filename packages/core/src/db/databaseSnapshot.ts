@@ -59,6 +59,13 @@ export interface PreMigrationSnapshot {
     restoredAt?: string;
     /** A rollback from `takenBy` found the database compatible: nothing was restored. */
     settledAt?: string;
+    /**
+     * Set when `takenBy` booted without the record of what the database had
+     * before it (deleted or unreadable after an earlier boot): `migrations`
+     * is then only what it found, not what it started from, and a rollback
+     * from it is refused as unknown. The reason why.
+     */
+    baselineUnknown?: string;
 }
 
 /** The SQL and migration-table reads the snapshot needs (a Knex instance). */
@@ -102,7 +109,8 @@ export function readPreMigrationSnapshot(dbFilename: string): PreMigrationSnapsh
         const parsed = JSON.parse(readFileSync(file, 'utf8')) as PreMigrationSnapshot;
         const valid = parsed && typeof parsed.id === 'string'
             && (parsed.file === null || (typeof parsed.file === 'string' && path.basename(parsed.file) === parsed.file))
-            && typeof parsed.takenBy === 'string' && typeof parsed.takenAt === 'string' && isNameList(parsed.migrations);
+            && typeof parsed.takenBy === 'string' && typeof parsed.takenAt === 'string' && isNameList(parsed.migrations)
+            && (parsed.baselineUnknown === undefined || typeof parsed.baselineUnknown === 'string');
         return valid ? { ...parsed, pending: isNameList(parsed.pending) ? parsed.pending : [] } : null;
     } catch {
         return null;
@@ -151,10 +159,18 @@ function snapshotsDisabled(env: NodeJS.ProcessEnv): boolean {
     return /^(0|off|false|no)$/i.test(env[DATABASE_SNAPSHOT_ENV]?.trim() ?? '');
 }
 
+/**
+ * Why the provenance was recorded without a copy. `provenance_lost`: the
+ * record of what the database had before this version first booted is gone
+ * (or unreadable), so what it applied is unknown; a copy now would be of the
+ * database as this version may already have migrated it.
+ */
+type RecordReason = 'disabled' | 'new_database' | 'nothing_pending' | 'provenance_lost';
+
 export type SnapshotOutcome =
     | { status: 'skipped'; reason: 'not_fly' }
     /** The provenance was recorded without a copy: nothing to apply, a new database, or copies turned off. */
-    | { status: 'recorded'; reason: 'disabled' | 'new_database' | 'nothing_pending'; snapshot: PreMigrationSnapshot }
+    | { status: 'recorded'; reason: RecordReason; snapshot: PreMigrationSnapshot }
     | { status: 'kept' | 'taken'; snapshot: PreMigrationSnapshot };
 
 /**
@@ -163,7 +179,12 @@ export type SnapshotOutcome =
  * migrations already and this build is about to apply more (unless copies
  * are off). A record this version made on an earlier boot is kept (that boot
  * may have applied some migrations before it stopped, so it alone says what
- * the database had before). Throws {@link DatabaseSnapshotError} when the copy
+ * the database had before), also when its copy is gone: a rollback is then
+ * `unavailable`, never re-derived from the migrated database. When there is
+ * no readable record at all on a database that has migrations, what this
+ * version applied before is only known for a first update from a release
+ * that recorded nothing and has migrations to apply now; otherwise the
+ * record says it is unknown (see {@link lostProvenance}). Throws {@link DatabaseSnapshotError} when the copy
  * cannot be made; a record without a copy that cannot be written is logged:
  * a rollback from this version is then refused as unknown, never guessed.
  */
@@ -175,11 +196,19 @@ export async function snapshotDatabaseBeforeMigrations(context: DatabaseSnapshot
     const pending = (await listShippedMigrations(context.directory)).filter(name => !appliedSet.has(name));
 
     const existing = readPreMigrationSnapshot(context.dbFilename);
-    if (existing && isOwnRecord(existing, context, appliedSet)) return { status: 'kept', snapshot: existing };
+    if (existing && isOwnRecord(existing, context, appliedSet)) {
+        if (existing.file && !existing.restoredAt && !existsSync(path.join(databaseSnapshotDir(context.dbFilename), existing.file))) {
+            (context.log ?? (() => undefined))(`[update] The copy of the database taken before ${context.version} migrated it is gone; its record is kept, and a rollback from this version is refused.`);
+        }
+        return { status: 'kept', snapshot: existing };
+    }
     const id = randomBytes(6).toString('hex');
-    const record = (file: string | null): PreMigrationSnapshot => ({
+    const record = (file: string | null, baselineUnknown?: string): PreMigrationSnapshot => ({
         id, file, takenAt: new Date((context.now ?? Date.now)()).toISOString(), takenBy: context.version, migrations: applied, pending,
+        ...(baselineUnknown ? { baselineUnknown } : {}),
     });
+    const lost = existing ? null : lostProvenance(context.dbFilename, applied.length, pending.length);
+    if (lost) return recordWithoutCopy(context, record(null, lost), 'provenance_lost');
     const reason = applied.length === 0 ? 'new_database' : pending.length === 0 ? 'nothing_pending' : snapshotsDisabled(env) ? 'disabled' : null;
     if (reason) return recordWithoutCopy(context, record(null), reason);
 
@@ -197,18 +226,50 @@ export async function snapshotDatabaseBeforeMigrations(context: DatabaseSnapshot
     return { status: 'taken', snapshot };
 }
 
-/** A record this version made on an earlier boot, still in force: it alone says what the database had before this version migrated. */
-function isOwnRecord(existing: PreMigrationSnapshot, context: { dbFilename: string; version: string }, applied: Set<string>): boolean {
+/**
+ * A record this version made on an earlier boot, still in force: it alone
+ * says what the database had before this version migrated, whether or not
+ * its copy is still there (a missing copy makes a rollback unavailable; a
+ * record made now would claim this version applied nothing).
+ */
+function isOwnRecord(existing: PreMigrationSnapshot, context: { version: string }, applied: Set<string>): boolean {
     return existing.takenBy === context.version && !existing.restoredAt && !existing.settledAt
-        && (existing.file === null || existsSync(path.join(databaseSnapshotDir(context.dbFilename), existing.file)))
         && existing.migrations.every(name => applied.has(name));
+}
+
+/**
+ * Why, with no readable record on the volume, what the booting version
+ * applied before cannot be told (null when it can). A new database has
+ * nothing to tell. Evidence that a record was made here (the record file
+ * unreadable, a copy left without its record) means it was lost: this version
+ * may have migrated on an earlier boot. With nothing to apply, the database
+ * may equally be one this version already migrated before its record was
+ * lost. Only a database with migrations to apply and no trace of any record
+ * (the first update from a release that recorded nothing) is as the previous
+ * version left it.
+ */
+function lostProvenance(dbFilename: string, applied: number, pending: number): string | null {
+    if (applied === 0) return null;
+    const dir = databaseSnapshotDir(dbFilename);
+    if (existsSync(path.join(dir, MANIFEST_FILE))) return 'the record of the migrations the database had before this version started is unreadable';
+    let names: string[] = [];
+    try {
+        names = existsSync(dir) ? readdirSync(dir) : [];
+    } catch {
+        // Not a readable directory: no copy is there, and writing one fails on its own (the boot stops).
+    }
+    if (names.some(name => name.startsWith(SNAPSHOT_PREFIX))) {
+        return 'a copy of the database is on the volume without the record of what it was taken before';
+    }
+    if (pending === 0) return 'no record of the migrations the database had before this version first started is on the volume, and it may have applied them itself';
+    return null;
 }
 
 /** Records the provenance without a copy; one that migrations depend on (copies off) stops the boot if it cannot be written. */
 function recordWithoutCopy(
     context: DatabaseSnapshotContext,
     snapshot: PreMigrationSnapshot,
-    reason: 'disabled' | 'new_database' | 'nothing_pending',
+    reason: RecordReason,
 ): SnapshotOutcome {
     const log = context.log ?? (() => undefined);
     try {
@@ -219,7 +280,11 @@ function recordWithoutCopy(
         log(`[update] Could not record the database's migrations before this boot (${message}); a rollback from this version will be refused.`);
         return { status: 'recorded', reason, snapshot };
     }
-    removeOtherCopies(databaseSnapshotDir(context.dbFilename), SNAPSHOT_PREFIX, null);
+    // A copy left without its record is kept for whoever recovers by hand: nothing here can say what it is.
+    if (reason !== 'provenance_lost') removeOtherCopies(databaseSnapshotDir(context.dbFilename), SNAPSHOT_PREFIX, null);
+    if (reason === 'provenance_lost') {
+        log(`[update] What ${snapshot.takenBy} applied to the database is unknown (${snapshot.baselineUnknown}); a rollback from this version will be refused.`);
+    }
     if (reason === 'disabled') {
         log(`[update] ${DATABASE_SNAPSHOT_ENV}=off: applying ${snapshot.pending.length} migration(s) without a copy; a rollback to the previous image is refused from now on.`);
     }
@@ -251,6 +316,7 @@ export async function describeRollbackDatabase(context: Pick<DatabaseSnapshotCon
     if (snapshot.takenBy !== context.version) {
         return { kind: 'unknown', reason: `the record on the volume is from ${snapshot.takenBy}, not from the running ${context.version}` };
     }
+    if (snapshot.baselineUnknown) return { kind: 'unknown', reason: snapshot.baselineUnknown };
     const before = new Set(snapshot.migrations);
     const migrations = (await listAppliedMigrations(context.database)).filter(name => !before.has(name));
     if (migrations.length === 0) return { kind: 'compatible' };

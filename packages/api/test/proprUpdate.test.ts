@@ -200,7 +200,7 @@ describe('Fly self-update', () => {
         config: { image: 'docker.io/propr/app:0.10.0', metadata: { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: 'docker.io/propr/app:0.9.4' } },
       },
     });
-    const record = await createFlySelfUpdate(h.deps).rollback();
+    const { record } = await createFlySelfUpdate(h.deps).rollback();
     assert.equal(record.phase, 'rolling_back');
     assert.equal(record.toImage, 'docker.io/propr/app:0.9.4');
     // First the restore-only boot on 0.10.0 (the previous-image record stays for a retry), then its switch to 0.9.4.
@@ -288,7 +288,7 @@ describe('Fly self-update', () => {
     });
     const update = createFlySelfUpdate(h.deps);
     assert.equal((await update.status()).rollbackImage, 'docker.io/propr/app:0.9.4');
-    const record = await update.rollback();
+    const { record } = await update.rollback();
     assert.equal(record.toImage, 'docker.io/propr/app:0.9.4');
     assert.equal(afterRestoreBoot(h.updates[0]).config.image, 'docker.io/propr/app:0.9.4');
   });

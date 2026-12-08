@@ -13,7 +13,7 @@ import {
   type FlyMachineImageUpdate,
   type FlyMachineSnapshot,
 } from '@propr/shared';
-import { runRollbackRestore } from '../services/proprUpdate/rollbackRestore.js';
+import { releaseHeldWorkBeforeSwitch, runRollbackRestore } from '../services/proprUpdate/rollbackRestore.js';
 import { tempStore } from './proprUpdateTestHelpers.js';
 
 // Importing @propr/core opens its database connection.
@@ -46,7 +46,7 @@ function inRestoreBoot(machine: FlyMachineSnapshot): FlyMachineSnapshot {
   return { ...machine, config: buildFlyRollbackRestoreBoot(machine, { toImage: TO, token: { secretName: 'PROPR_FLY_UPDATE_TOKEN' }, requestedAt: REQUESTED_AT }).body.config };
 }
 
-function restoreHarness(machine: FlyMachineSnapshot, database: RollbackRestoreOutcome, options: { failSwitch?: unknown } = {}) {
+function restoreHarness(machine: FlyMachineSnapshot, database: RollbackRestoreOutcome, options: { failSwitch?: unknown; failRelease?: Error } = {}) {
   const events: string[] = [];
   const updates: FlyMachineImageUpdate['body'][] = [];
   const store = tempStore({ SESSION_SECRET: 's' });
@@ -64,7 +64,10 @@ function restoreHarness(machine: FlyMachineSnapshot, database: RollbackRestoreOu
       },
     },
     restoreDatabase: async () => { events.push('restore'); return database; },
-    releaseHeldWork: async () => { events.push('release-held-work'); },
+    releaseHeldWork: async () => {
+      events.push('release-held-work');
+      if (options.failRelease) throw options.failRelease;
+    },
   });
   return { run, events, updates, store };
 }
@@ -150,4 +153,35 @@ describe('the restore-only boot of a rollback (F23)', () => {
     const refused = restoreHarness(machine, { status: 'compatible' }, { failSwitch: new FlyUpdateApiError(422, 'invalid config') });
     await assert.rejects(refused.run(), /invalid config/);
   });
+
+  test('held queues not all resumed: the Machine is not switched to the earlier image, and the boot fails to be retried (F25)', async () => {
+    const machine = inRestoreBoot(dashboard());
+    const h = restoreHarness(machine, { status: 'compatible' }, { failRelease: new Error('the queues tasks are still paused') });
+    await assert.rejects(h.run(), /could not be resumed \(the queues tasks are still paused\)[\s\S]*not switched to docker\.io\/propr\/app:0\.9\.4/);
+    assert.deepEqual(h.events, ['restore', 'release-held-work']);
+    assert.equal(h.updates.length, 0);
+    // The retried boot: the database is restored already, the queues resume, then the switch.
+    const retry = restoreHarness(machine, { status: 'compatible' });
+    assert.deepEqual(await retry.run(), { status: 'switched', database: 'compatible' });
+    assert.deepEqual(retry.events, ['restore', 'release-held-work', 'switch']);
+  });
 });
+
+describe('releasing held work before a switch to an earlier image (F25)', () => {
+  test('resolves only when every held queue resumed', async () => {
+    const lines: string[] = [];
+    await releaseHeldWorkBeforeSwitch({ releaseLeftoverHold: async () => ({ resumed: ['tasks'], pending: [] }) }, line => lines.push(line));
+    assert.match(lines.join('\n'), /resumed the queues held for the restart: tasks/);
+    await releaseHeldWorkBeforeSwitch({ releaseLeftoverHold: async () => ({ resumed: [], pending: [] }) }, () => undefined);
+  });
+
+  test('a queue left paused, an unreadable hold, or no answer is not a release', async () => {
+    await assert.rejects(releaseHeldWorkBeforeSwitch({ releaseLeftoverHold: async () => ({ resumed: ['a'], pending: ['tasks'] }) }, () => undefined),
+      /the queues tasks are still paused/);
+    await assert.rejects(releaseHeldWorkBeforeSwitch({ releaseLeftoverHold: async () => { throw new Error('The restart hold could not be read'); } }, () => undefined),
+      /could not be read/);
+    await assert.rejects(releaseHeldWorkBeforeSwitch({ releaseLeftoverHold: () => new Promise(() => undefined) }, () => undefined, 20),
+      /Redis did not answer/);
+  });
+});
+

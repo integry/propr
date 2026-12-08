@@ -30,7 +30,12 @@
  *   connection) may have been applied: the Machine is read to tell, and while
  *   it may still switch, the hold stays (the restarted instance or its lease
  *   ends it);
- * - after the restart, /health must report the new version;
+ * - after an update's restart, /health must report the new version. A
+ *   rollback's target may predate that field (and every update endpoint), so
+ *   a rollback is confirmed from the Machines API instead: the Machine runs
+ *   the previous image with its own command and is started, and /health
+ *   answers; a restore-only boot that refused the database (the Machine is
+ *   back on the image it ran) is reported as such;
  * - --dry-run prints the plan and changes nothing.
  */
 
@@ -44,6 +49,7 @@ import {
   flyMachineAppImage,
   flyMachinePreviousImage,
   flyPublicUrl,
+  flyRollbackProgress,
   flyRollbackRestorePlan,
   isFlyUpdateGuardMachine,
   normalizeStableVersion,
@@ -82,8 +88,10 @@ export interface FlyUpdateCliDeps {
    * rollback away from it needs; null when that cannot be told.
    */
   shipsRollbackRestore(machine: FlyMachineSnapshot, image: string): Promise<boolean | null>;
-  /** The version /health reports, or null when it does not answer. */
+  /** The version /health reports, or null when it does not answer (or reports none). */
   healthVersion(url: string): Promise<string | null>;
+  /** Whether /health answers OK, whatever it reports: every ProPR release has it. */
+  healthy(url: string): Promise<boolean>;
   /** For --dry-run only: work a restart would interrupt, from the published status; null when it cannot be read. */
   runningWork(url: string): Promise<IdleBlocker[] | null>;
   /**
@@ -195,6 +203,38 @@ async function waitForVersion(deps: FlyUpdateCliDeps, url: string, version: stri
   for (;;) {
     const reported = await deps.healthVersion(url).catch(() => null);
     if (reported && (!version || reported === version)) return true;
+    if (now() >= deadline) return false;
+    await sleep(3_000);
+  }
+}
+
+/**
+ * Waits for a rollback to finish, from the Machines API and /health only:
+ * nothing is asked of the image rolled back to beyond answering /health,
+ * which every release does (the version in it, and the update endpoints, are
+ * newer than the images a rollback may go back to). Throws when the
+ * restore-only boot put the Machine back on the image it ran (it refused the
+ * database), or when something else replaced the Machine's image.
+ */
+async function waitForRollback(
+  deps: FlyUpdateCliDeps,
+  input: { app: string; machineId: string; url: string; fromImage: string; toImage: string },
+  timeoutMs: number,
+): Promise<boolean> {
+  const sleep = deps.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const now = deps.now ?? Date.now;
+  const deadline = now() + timeoutMs;
+  for (;;) {
+    const machine = await deps.listMachines(input.app)
+      .then((machines) => machines.find((candidate) => candidate.id === input.machineId) ?? null)
+      .catch(() => null);
+    const progress = machine ? flyRollbackProgress(machine, input) : null;
+    if (progress === "aborted") {
+      throw new Error(`The rollback to ${input.toImage} was not made: the Machine's restore-only boot could not make the database fit it and put the Machine back on ${input.fromImage}. `
+        + `\`fly logs --app ${input.app}\` says why; Settings → About/Updates shows it too.`);
+    }
+    if (progress === "changed") throw new Error(`Machine ${input.machineId} no longer runs ${input.fromImage} or ${input.toImage}: something else changed it during the rollback.`);
+    if (progress === "switched" && machine?.state === "started" && await deps.healthy(input.url).catch(() => false)) return true;
     if (now() >= deadline) return false;
     await sleep(3_000);
   }
@@ -395,17 +435,20 @@ export async function runFlyUpdate(options: FlyUpdateCliOptions, deps: FlyUpdate
   }
   await deps.waitStarted(options.app, updated);
   const expected = proprImageVersion(update.toImage);
+  if (options.rollback) {
+    if (!(await waitForRollback(deps, { app: options.app, machineId: machine.id, url, fromImage: update.fromImage, toImage: update.toImage }, healthTimeoutMs))) {
+      throw new Error(`Machine ${machine.id} did not come up on ${update.toImage} with ${url}/health answering in time; check \`fly logs --app ${options.app}\` `
+        + `(a rollback whose database could not be restored puts the Machine back on ${update.fromImage} and says why).`);
+    }
+    deps.log(`${url} now runs ${update.toImage}.`);
+    return { machineId: machine.id, fromImage: update.fromImage, toImage: update.toImage, confirmed: true };
+  }
   const confirmed = await waitForVersion(deps, url, expected, healthTimeoutMs);
   if (!confirmed) {
-    const recovery = options.rollback
-      ? `check \`fly logs --app ${options.app}\` (a rollback whose database could not be restored puts the Machine back on ${update.fromImage} and says why)`
-      : `roll back with \`propr deploy fly --update --rollback --app ${options.app}\` and check \`fly logs --app ${options.app}\``;
-    throw new Error(`${url}/health did not report ${expected ?? update.toImage} in time; ${recovery}`);
+    throw new Error(`${url}/health did not report ${expected ?? update.toImage} in time; roll back with \`propr deploy fly --update --rollback --app ${options.app}\` and check \`fly logs --app ${options.app}\``);
   }
   deps.log(`${url} now runs ${update.toImage}.`);
-  if (!options.rollback) {
-    deps.log(`The previous image ${update.fromImage} is recorded; \`propr deploy fly --update --rollback --app ${options.app}\` switches back to it.`);
-    deps.log(`Note: the repository's fly.toml may still pin an older image. ${FLY_UPDATE_PIN_NOTE}`);
-  }
+  deps.log(`The previous image ${update.fromImage} is recorded; \`propr deploy fly --update --rollback --app ${options.app}\` switches back to it.`);
+  deps.log(`Note: the repository's fly.toml may still pin an older image. ${FLY_UPDATE_PIN_NOTE}`);
   return { machineId: machine.id, fromImage: update.fromImage, toImage: update.toImage, confirmed };
 }

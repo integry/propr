@@ -84,17 +84,18 @@ export const FlyRollbackRequest = component('FlyRollbackRequest', z.object({
   restoreDatabase: z.boolean().optional().describe('Restore the database copy taken before the update when the image rolled back to cannot start on the migrated database (`fly.rollbackDatabase.kind` is `restore`). Changes made since are discarded.'),
 }).strict(), 'Roll back a Fly self-update.');
 
-export const FlyUpdateAccepted = component('FlyUpdateAccepted', z.object({
-  update: FlyUpdateRecord,
-  pinNote: z.string(),
-}), 'Fly accepted the new Machine config and restarts the Machine. Poll `GET /api/admin/updates` until `currentVersion` reports the new version.');
-
 const RollbackGuardHandle = component('FlyRollbackGuard', z.object({
   machineId: z.string().describe('The guard Machine; address it with the `fly-force-instance-id` header.'),
   url: z.string().describe('The app address the guard answers on (`https://<app>.fly.dev`).'),
   key: z.string().describe('One-time key for `POST <url>/api/updates/fly/guard/rollback` with body `{ key }`. Only its hash leaves this response.'),
   expiresAt: isoDateTime.describe('When the guard stops offering the rollback.'),
 }), 'A short-lived Machine on the previous image that rolls the instance back if the new image never comes up.');
+
+export const FlyUpdateAccepted = component('FlyUpdateAccepted', z.object({
+  update: FlyUpdateRecord,
+  guard: RollbackGuardHandle.nullable().describe('A guard Machine on the image rolled back from that watches the rollback: `POST <url>/api/updates/fly/guard/rollback/status` with body `{ key }` answers `{ rollback: { phase: rolling_back | rolled_back | failed, image, message? } }` from the Machines API and /health, also when the image rolled back to predates `currentVersion` and this endpoint. Null when it could not start.'),
+  pinNote: z.string(),
+}), 'Fly accepted the rollback and restarts the Machine. Poll the guard (or, without one, `GET /api/admin/updates`) until the rollback ends.');
 
 export const FlyUpdatePrepared = component('FlyUpdatePrepared', z.object({
   operationId: z.string().describe('Names the update for `POST /api/admin/updates/fly` (and `DELETE /api/admin/updates/fly/prepare`).'),

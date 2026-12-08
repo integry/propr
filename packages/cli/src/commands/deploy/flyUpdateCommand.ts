@@ -135,6 +135,12 @@ export async function shipsRollbackRestore(
   }
 }
 
+async function readHealthy(url: string): Promise<boolean> {
+  const response = await fetch(`${url}/health`, { signal: AbortSignal.timeout(5_000) });
+  await response.body?.cancel().catch(() => undefined);
+  return response.ok;
+}
+
 async function readHealthVersion(url: string): Promise<string | null> {
   const response = await fetch(`${url}/health`, { signal: AbortSignal.timeout(5_000) });
   if (!response.ok) {
@@ -167,6 +173,7 @@ export async function runFlyUpdateCommand(options: FlyUpdateCommandOptions): Pro
     imageExists: (version) => proprAppImageExists(version),
     shipsRollbackRestore: (machine, image) => shipsRollbackRestore(machine, image),
     healthVersion: readHealthVersion,
+    healthy: readHealthy,
     runningWork: (url) => readRunningWork(url, githubToken),
     holdRestart: (url) => holdRestart(url, githubToken),
     async ensureUpdateTokenSecret(app) {

@@ -35,6 +35,12 @@ export interface StartedFlyUpdate {
   guard: RollbackGuardHandle | null;
 }
 
+/** A rollback the instance started, and the guard that watches it for the page (null when none could start). */
+export interface StartedFlyRollback {
+  record: FlyUpdateRecord;
+  guard: RollbackGuardHandle | null;
+}
+
 /** A started rollback guard Machine, and how to remove it. */
 export interface PreparedGuard {
   handle: RollbackGuardHandle;

@@ -8,7 +8,7 @@ vi.mock('./apiClient', () => ({
     return response;
   },
 }));
-import { NO_ANSWER, ProprUpdateError, cancelFlyUpdate, prepareFlyUpdate, rollbackFlyUpdate, startFlyUpdate } from './proprUpdateApi';
+import { NO_ANSWER, ProprUpdateError, cancelFlyUpdate, prepareFlyUpdate, readGuardRollback, rollbackFlyUpdate, startFlyUpdate } from './proprUpdateApi';
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
@@ -58,3 +58,29 @@ describe('Fly update requests', () => {
     expect(await codeOf(startFlyUpdate({ operationId: 'op-1' }))).toBe('UPDATE_NOT_PREPARED');
   });
 });
+
+describe('how a rollback ended, from its guard (F26)', () => {
+  const guard = { machineId: 'g-1', url: 'https://my-propr.fly.dev', key: 'k', expiresAt: '' };
+
+  it('asks the guard Machine directly, with its key, and never the instance', async () => {
+    const direct = vi.fn().mockResolvedValue(json(200, { rollback: { phase: 'rolled_back', image: 'docker.io/propr/app:0.9.4' } }));
+    vi.stubGlobal('fetch', direct);
+    try {
+      expect(await readGuardRollback(guard)).toEqual({ phase: 'rolled_back', image: 'docker.io/propr/app:0.9.4' });
+      const [url, init] = direct.mock.lastCall as [string, RequestInit];
+      expect(url).toBe('https://my-propr.fly.dev/api/updates/fly/guard/rollback/status');
+      expect((init.headers as Record<string, string>)['fly-force-instance-id']).toBe('g-1');
+      expect(JSON.parse(init.body as string)).toEqual({ key: 'k' });
+      expect(api.fetch).not.toHaveBeenCalled();
+      direct.mockResolvedValueOnce(json(502, { code: 'FLY_API_FAILED' }));
+      expect(await readGuardRollback(guard)).toBeNull();
+      direct.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+      expect(await readGuardRollback(guard)).toBeNull();
+      direct.mockResolvedValueOnce(json(200, { rollback: null }));
+      expect(await readGuardRollback(guard)).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
