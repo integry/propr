@@ -231,7 +231,21 @@ export async function snapshotDatabaseBeforeMigrations(context: DatabaseSnapshot
     const reason = applied.length === 0 ? 'new_database' : pending.length === 0 ? 'nothing_pending' : snapshotsDisabled(env) ? 'disabled' : null;
     if (reason) return recordWithoutCopy(context, record(null), reason);
 
-    const snapshot = record(`${SNAPSHOT_PREFIX}${id}.sqlite`);
+    return copyBeforeMigrating(context, record, `${SNAPSHOT_PREFIX}${id}.sqlite`);
+}
+
+/**
+ * Copies the database before migrations apply and records the copy; a
+ * record that this version stopped before migrating is written first and
+ * stays in place when the copy fails.
+ */
+async function copyBeforeMigrating(
+    context: DatabaseSnapshotContext & { version: string },
+    record: (file: string | null) => PreMigrationSnapshot,
+    file: string,
+): Promise<SnapshotOutcome> {
+    const snapshot = record(file);
+    const { pending } = snapshot;
     const dir = databaseSnapshotDir(context.dbFilename);
     const log = context.log ?? (() => undefined);
     // Recorded before the copy (a small file, written while the copy has not yet used the space): until the
@@ -255,7 +269,7 @@ export async function snapshotDatabaseBeforeMigrations(context: DatabaseSnapshot
     }
     // Only now, with the new copy recorded, is an older one no longer needed.
     removeOtherCopies(dir, SNAPSHOT_PREFIX, snapshot.file);
-    (context.log ?? (() => undefined))(`[update] Copied the database before applying ${pending.length} migration(s); a rollback restores it if needed.`);
+    log(`[update] Copied the database before applying ${pending.length} migration(s); a rollback restores it if needed.`);
     return { status: 'taken', snapshot };
 }
 
