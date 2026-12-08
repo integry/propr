@@ -7,7 +7,7 @@ import { resolveRepositoryWorktreePath } from './repositoryPaths.js';
 import { redactAuthenticatedGitUrl } from './repoBranching.js';
 import { isSalvageRetainedWorktree } from './pushSalvage.js';
 import { detachRetainedWorktree, mountUsesWorktree, removeWorktreeIfDisposable, worktreeRemovalDisabled } from './worktreeReclaim.js';
-import { runningContainerMountSources } from './worktreeMounts.js';
+import { worktreeMountSources } from './worktreeMounts.js';
 
 const WORKTREES_BASE_PATH = process.env.GIT_WORKTREES_BASE_PATH || "/tmp/git-processor/worktrees";
 
@@ -73,8 +73,9 @@ export async function cleanupWorktree(localRepoPath: string, worktreePath: strin
         try {
             const outcome = await removeWorktreeIfDisposable(worktreePath, undefined, async () => {
                 try {
-                    if ((await runningContainerMountSources()).some(mount => mountUsesWorktree(mount, worktreePath))) return false;
-                    // Read after Docker's awaited boundary, on both sides of detach.
+                    // Docker mounts only for Docker-runtime runs; remote agents work on a copy.
+                    if ((await worktreeMountSources()).some(mount => mountUsesWorktree(mount, worktreePath))) return false;
+                    // Read after the mount check's awaited boundary, on both sides of detach.
                     const { db } = await import('../db/connection.js');
                     return !await db('pr_followup_handoffs').whereNot('status', 'released')
                         .where('worktree_path', worktreePath).first('worktree_path');
