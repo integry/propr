@@ -4,6 +4,7 @@ import type { UsageUpdatePayload } from '@propr/shared';
 import { getAgentTankUsage, refreshAgentTank } from '../api/revertApi';
 import type { AgentTankUsageResponse } from '../api/revertApi';
 import AgentTankSidebar, { EXPANDED_AGENTS_STORAGE_KEY } from './AgentTankSidebar';
+import { USAGE_SHOWN_STORAGE_KEY } from './agentTankUsageShown';
 
 vi.mock('../api/revertApi', () => ({
   getAgentTankUsage: vi.fn(),
@@ -64,9 +65,10 @@ const usageResponse = (): AgentTankUsageResponse => ({
   },
 });
 
-// The widget renders nothing until the first fetch resolves.
+// The widget holds its place with a placeholder until the first fetch resolves.
 async function renderSidebarWith(element: React.ReactElement): Promise<HTMLElement> {
   render(element);
+  await waitFor(() => expect(screen.queryByTestId('usage-loading')).not.toBeInTheDocument());
   return (await screen.findByText('Usage')).closest('div')!.parentElement!;
 }
 
@@ -412,5 +414,121 @@ describe('AgentTankSidebar usage refresh', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+// On Fly Machines a usage probe routinely yields to agent runs. The block must
+// never disappear because the latest probe measured nothing.
+describe('AgentTankSidebar when the latest probe measured nothing', () => {
+  const capacityIssue = 'The usage probe waits for free fly-machines capacity so it never delays an agent run. '
+    + 'No Fly Machine is free for the login: 1 of 2 Machines (PROPR_FLY_MACHINES_MAX) exist.';
+
+  it('shows the last known rows greyed, as of when they were measured, with the issue on hover', async () => {
+    const measuredAt = new Date(Date.now() - 12 * 60_000).toISOString();
+    mockGetAgentTankUsage.mockResolvedValue({
+      ...usageResponse(),
+      mode: 'bundled',
+      measuredAt: { claude: measuredAt, codex: measuredAt },
+      stale: ['claude', 'codex'],
+      detail: capacityIssue,
+    });
+
+    await renderSidebar();
+
+    const note = screen.getByTestId('usage-stale-note');
+    expect(note).toHaveTextContent('as of 12m ago');
+    expect(note).toHaveAttribute('title', capacityIssue);
+    const claude = providerRow('Claude').parentElement!;
+    expect(claude).toHaveAttribute('data-stale', 'true');
+    expect(claude).toHaveClass('opacity-50');
+    expect(claude.getAttribute('title')).toBe(`Last measured 12m ago. ${capacityIssue}`);
+    // The numbers themselves are still there.
+    expect(within(providerRow('Codex')).getByText('12%')).toBeInTheDocument();
+  });
+
+  it('greys only the rows the latest probe did not measure', async () => {
+    const now = Date.now();
+    mockGetAgentTankUsage.mockResolvedValue({
+      ...usageResponse(),
+      mode: 'bundled',
+      measuredAt: { claude: new Date(now).toISOString(), codex: new Date(now - 40 * 60_000).toISOString() },
+      stale: ['codex'],
+      detail: capacityIssue,
+    });
+
+    await renderSidebar();
+
+    expect(providerRow('Claude').parentElement).not.toHaveAttribute('data-stale');
+    expect(providerRow('Codex').parentElement).toHaveAttribute('data-stale', 'true');
+    expect(screen.getByTestId('usage-stale-note')).toHaveTextContent('as of 40m ago');
+  });
+
+  it('shows the block with what it waits for when usage was never measured', async () => {
+    mockGetAgentTankUsage.mockResolvedValue({ enabled: true, mode: 'bundled', error: 'bundled_run_failed', detail: capacityIssue });
+
+    await renderSidebar();
+
+    const waiting = screen.getByTestId('usage-waiting');
+    expect(waiting).toHaveTextContent('Waiting for a free Fly Machine to measure usage');
+    expect(waiting).toHaveAttribute('title', capacityIssue);
+    expect(screen.getByRole('button', { name: 'Refresh usage' })).toBeInTheDocument();
+  });
+
+  it('says what it waits for in the compact rows layout too', async () => {
+    mockGetAgentTankUsage.mockResolvedValue({ enabled: true, mode: 'bundled', error: 'bundled_run_failed' });
+
+    render(<AgentTankSidebar layout="rows" />);
+
+    expect(await screen.findByTestId('usage-waiting')).toHaveTextContent('Usage has not been measured yet');
+  });
+
+  it('keeps the block with the issue when a run settled with no rows but a probe issue', async () => {
+    const refreshIssue = 'Claude Code credentials could not be refreshed, so its usage was not measured this time.';
+    mockGetAgentTankUsage.mockResolvedValue({ enabled: true, mode: 'bundled', agents: {}, measuredAt: {}, detail: refreshIssue });
+
+    await renderSidebar();
+
+    const waiting = screen.getByTestId('usage-waiting');
+    expect(waiting).toHaveTextContent('Usage has not been measured yet');
+    expect(waiting).toHaveAttribute('title', refreshIssue);
+  });
+
+  it('stays hidden when there is nothing configured to measure', async () => {
+    mockGetAgentTankUsage.mockResolvedValue({ enabled: true, mode: 'bundled', agents: {}, measuredAt: {} });
+
+    const { container } = render(<AgentTankSidebar />);
+
+    await waitFor(() => expect(mockGetAgentTankUsage).toHaveBeenCalled());
+    await act(async () => { await Promise.resolve(); });
+    expect(container).toBeEmptyDOMElement();
+  });
+});
+
+describe('AgentTankSidebar first read', () => {
+  it('shows the heading with a placeholder while the first read is loading', async () => {
+    let resolveRead!: (value: AgentTankUsageResponse) => void;
+    mockGetAgentTankUsage.mockReturnValue(new Promise(resolve => { resolveRead = resolve; }));
+
+    render(<AgentTankSidebar />);
+
+    const placeholder = screen.getByTestId('usage-loading');
+    expect(placeholder).toHaveTextContent('Usage');
+    expect(placeholder).toHaveAttribute('aria-busy', 'true');
+
+    await act(async () => { resolveRead(usageResponse()); });
+    expect(screen.queryByTestId('usage-loading')).not.toBeInTheDocument();
+    expect(providerRow('Claude')).toBeInTheDocument();
+  });
+
+  it('keeps the placeholder out when the last read showed no usage block', async () => {
+    mockGetAgentTankUsage.mockResolvedValue({ enabled: false });
+    const { unmount } = render(<AgentTankSidebar />);
+    await waitFor(() => expect(window.localStorage.getItem(USAGE_SHOWN_STORAGE_KEY)).toBe('false'));
+    unmount();
+
+    mockGetAgentTankUsage.mockReturnValue(new Promise(() => undefined));
+    render(<AgentTankSidebar />);
+    expect(screen.queryByTestId('usage-loading')).not.toBeInTheDocument();
+    expect(screen.queryByText('Usage')).not.toBeInTheDocument();
   });
 });

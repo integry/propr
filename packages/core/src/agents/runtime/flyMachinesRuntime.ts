@@ -95,6 +95,20 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
         return startFlyLogin(this.client ?? new MachinesClient(config), config, request);
     }
 
+    /**
+     * Destroys the login and usage-probe Machines (`propr-login-*`) that an
+     * earlier or crashed process left behind, so they stop holding
+     * PROPR_FLY_MACHINES_MAX slots until their backstop ends. Run at startup;
+     * each login and probe also sweeps before it takes a slot. Returns how
+     * many were destroyed: 0 when Fly Machines is not configured. Never throws.
+     */
+    async reclaimLeftoverLogins(): Promise<number> {
+        let config: ReturnType<typeof flyConfig>;
+        try { config = flyConfig(this.environment); } catch { return 0; }
+        const { reclaimLeftoverLoginMachines } = await import('./fly/flyLogin.js');
+        return reclaimLeftoverLoginMachines(this.client ?? new MachinesClient(config), config);
+    }
+
     start(spec: AgentRunSpec, options: AgentRunOptions = {}): AgentRunHandle<ExecutionResult> {
         // Library items arrive filtered for this runtime; refuse a launch that still carries a class it cannot apply.
         const extension = extensionLaunchForRun(this.kind, [], { ...options, agentRun: { spec } });

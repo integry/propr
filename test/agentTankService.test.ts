@@ -47,6 +47,8 @@ await mock.module('../packages/core/src/services/agentTankBundledRunner.js', {
             onRefreshBundledStatuses?.();
             return bundledSnapshot;
         },
+        readBundledStatusesWithoutWaiting: () => bundledSnapshot,
+        isBundledRefreshDeferred: () => false,
         scheduleBundledRefresh: () => { scheduledRefreshes += 1; },
     },
 });

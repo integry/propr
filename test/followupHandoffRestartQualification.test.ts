@@ -7,6 +7,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { up } from '../packages/core/src/db/migrations/20261017000000_add_pr_followup_handoffs.js';
+import { up as addHandoffAgentRuntime } from '../packages/core/src/db/migrations/20261208000000_add_pr_followup_handoff_agent_runtime.js';
 
 /**
  * Worker-restart qualification: a follow-up records its durable handoff, holds
@@ -19,6 +20,7 @@ import { up } from '../packages/core/src/db/migrations/20261017000000_add_pr_fol
 
 const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
 await up(database);
+await addHandoffAgentRuntime(database);
 const root = await mkdtemp(path.join(tmpdir(), 'handoff-restart-'));
 after(async () => { await database.destroy(); await rm(root, { recursive: true, force: true }); });
 
@@ -129,7 +131,7 @@ test('a worker restart recovers the persisted handoff and publishes the retained
         worktreePath: wt, localRepoPath: local,
         claimedComments: [{ id: 21, body: 'please adjust', author: 'alice', type: 'issue' }],
         jobData: { pullRequestNumber: 42, repoOwner: 'acme', repoName: 'widgets', correlationId: 'corr-restart' } as never,
-        llm: 'claude', lockKey: LOCK_KEY, lockToken: 'worker-1-token',
+        llm: 'claude', agentRuntime: 'docker', lockKey: LOCK_KEY, lockToken: 'worker-1-token',
     }, { database });
     assert.ok(recorded);
 
@@ -375,7 +377,7 @@ test('same-task redelivery is admitted through the real gate, continues checkpoi
             state: state as never,
             job: { data: { repoOwner: 'acme', repoName: 'widgets', pullRequestNumber: 43 } } as never,
             ref: jobRef, taskId: 'task-rq-1', correlationId: 'corr-rq',
-            publication: publication as never, llm: 'claude',
+            publication: publication as never, llm: 'claude', agentRuntime: 'docker',
             lockKey: LOCK43, lockToken,
             binding: { headRef: BRANCH43, baseRef: 'main' },
             correlatedLogger: silentLog as never,

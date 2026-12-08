@@ -349,7 +349,9 @@ describe('MobileBottomNavigation', () => {
     renderNavigation();
     fireEvent.click(screen.getByRole('button', { name: 'More' }));
 
-    expect(await screen.findByText('API & quota usage')).toBeInTheDocument();
+    // The row holds its place while the first read loads; wait for the read.
+    expect(await screen.findByTestId('usage-summary')).toBeInTheDocument();
+    expect(screen.getByText('API & quota usage')).toBeInTheDocument();
     expect(screen.getByTestId('usage-summary')).toHaveTextContent('Claude 25%');
     // The menu shows only the summary; the bars and refresh live in the Usage sheet.
     expect(screen.queryByText('Session')).not.toBeInTheDocument();
@@ -421,7 +423,9 @@ describe('MobileBottomNavigation', () => {
     renderNavigation('/tasks', vi.fn(), { ...user, permissions: [] }, true);
     fireEvent.click(screen.getByRole('button', { name: 'More' }));
 
-    expect(await screen.findByText('API & quota usage')).toBeInTheDocument();
+    // The row holds its place while the first read loads; wait for the read.
+    expect(await screen.findByTestId('usage-summary')).toBeInTheDocument();
+    expect(screen.getByText('API & quota usage')).toBeInTheDocument();
     expect(screen.getByTestId('usage-summary')).toHaveTextContent('Codex 40%');
     fireEvent.click(screen.getByRole('button', { name: /API & quota usage/ }));
     expect(await screen.findByRole('dialog', { name: 'API & quota usage' })).toBeInTheDocument();

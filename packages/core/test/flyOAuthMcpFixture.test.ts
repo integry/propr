@@ -126,10 +126,20 @@ test('the Fly smoke OAuth fixture signs in, refreshes mid-session and ends its s
   // The request log the smoke dumps on failure: every request once on arrival and once at its end, with the proxy's
   // client address headers, and nothing of a query, header or body (no client id, code or token: all are `fixture_…`).
   await fetch(local(`${ORIGIN}/health?probe=fixture_secret`), { headers: { 'fly-client-ip': '2a09:8280:1::1', 'x-forwarded-for': '203.0.113.7, <script>' } });
-  const raw = await fs.readFile(path.join(root, 'state.json.requests.jsonl'), 'utf8');
+  // The fixture (a separate process) writes a request's end entry on the response's `finish`, which can land after
+  // the client already has the response: wait briefly for the log to settle before comparing starts and ends.
+  const readLog = async () => {
+    const text = await fs.readFile(path.join(root, 'state.json.requests.jsonl'), 'utf8');
+    const entries = text.trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>);
+    return { text, entries, starts: entries.filter(entry => entry.event === 'start'), ends: entries.filter(entry => entry.event === 'end') };
+  };
+  let settled = await readLog();
+  for (let attempt = 0; attempt < 50 && settled.starts.length !== settled.ends.length; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+    settled = await readLog();
+  }
+  const { text: raw, starts, ends } = settled;
   assert.doesNotMatch(raw, /fixture_|Bearer|\?/);
-  const log = raw.trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>);
-  const starts = log.filter(entry => entry.event === 'start'); const ends = log.filter(entry => entry.event === 'end');
   assert.equal(starts.length, ends.length);
   assert.ok(['/authorize', '/token', '/register', '/mcp', '/.well-known/oauth-authorization-server'].every(p => starts.some(entry => entry.path === p)));
   const health = ends.at(-1)!;

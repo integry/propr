@@ -35,6 +35,8 @@ const INITIAL_SETTINGS: AgentTankSettings = { mode: 'disabled', enabled: false, 
 export function useAgentTankSettings(reportError: (message: string | null) => void) {
   const [settings, setSettings] = useState<AgentTankSettings>(INITIAL_SETTINGS);
   const [available, setAvailable] = useState<boolean | null>(null);
+  /** Why bundled mode cannot run or failed, as the backend explains it. */
+  const [unavailableReason, setUnavailableReason] = useState<string | null>(null);
   const [checkingStatus, setCheckingStatus] = useState(false);
 
   /**
@@ -55,8 +57,16 @@ export function useAgentTankSettings(reportError: (message: string | null) => vo
       // selected any more; the newer selection owns these three states.
       if (selection !== selectionRef.current) return;
       getAgentTankStatus()
-        .then(status => { if (selection === selectionRef.current) setAvailable(status.available); })
-        .catch(() => { if (selection === selectionRef.current) setAvailable(false); })
+        .then(status => {
+          if (selection !== selectionRef.current) return;
+          setAvailable(status.available);
+          setUnavailableReason(!status.available && status.detail ? status.detail : null);
+        })
+        .catch(() => {
+          if (selection !== selectionRef.current) return;
+          setAvailable(false);
+          setUnavailableReason(null);
+        })
         .finally(() => { if (selection === selectionRef.current) setCheckingStatus(false); });
     };
     if (delayMs > 0) setTimeout(probe, delayMs); else probe();
@@ -84,6 +94,7 @@ export function useAgentTankSettings(reportError: (message: string | null) => vo
     };
     setSettings(selectionSettings);
     setAvailable(null);
+    setUnavailableReason(null);
     reportError(null);
     // Clearing the URL is an intermediate edit, not a saveable external
     // configuration. Keep the draft (and its selection id) so older writes and
@@ -136,5 +147,5 @@ export function useAgentTankSettings(reportError: (message: string | null) => vo
     });
   }, [probeStatus, reportError]);
 
-  return { settings, available, checkingStatus, adopt, change };
+  return { settings, available, unavailableReason, checkingStatus, adopt, change };
 }

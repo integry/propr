@@ -41,6 +41,8 @@ await mock.module('../packages/core/src/services/agentTankBundledRunner.js', {
         getBundledStatusesForDelta: () => cachedSnapshot,
         getBundledStatusForAlias: (alias: string) => alias === inspectedAlias ? Object.values(cachedSnapshot ?? {})[0] : undefined,
         refreshBundledStatuses: async () => { refreshes += 1; return cachedSnapshot; },
+        readBundledStatusesWithoutWaiting: () => cachedSnapshot,
+        isBundledRefreshDeferred: () => false,
         scheduleBundledRefresh: () => { scheduledRefreshes += 1; },
     },
 });

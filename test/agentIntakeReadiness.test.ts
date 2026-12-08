@@ -34,7 +34,7 @@ const github = {
 const enqueue = mock.fn(async () => {});
 const queuedJobs = new Map<string, { name: string; id: string; data: object; remove: () => Promise<void> }>();
 const queue = {
-    add: enqueue, getActive: async () => [], getWaiting: async () => [],
+    add: enqueue, getActive: async () => [], getWaiting: async () => [], getDelayed: async () => [],
     getJobs: async () => [...queuedJobs.values()],
 };
 const restore = mock.fn(async () => [label.name]);
@@ -55,9 +55,9 @@ await mock.module('../packages/core/src/services/taskIntent.js', { namedExports:
     cancelWithdrawnIntent: async () => undefined,
 } });
 
-const { evaluateWorkerIntakeReadiness, guardWorkerIntake } = await import('../src/workerIntakeReadiness.js');
+const { evaluateWorkerIntakeReadiness, guardWorkerIntake, startWorkerIntakeReadiness } = await import('../src/workerIntakeReadiness.js');
 const { closeConnection, db, loadAllConfigs, initializeWebhookHandler, processWebhookEvent, processDetectedIssue,
-    publishAgentIntakeReadiness, readAgentIntakeBlocker, readAgentIntakeSkips, processCommentEvent,
+    publishAgentIntakeReadiness, readAgentIntakeBlocker, readAgentIntakeSkipBlocker, readAgentIntakeSkips, processCommentEvent,
     handleCommentDeleted, handleCommentEdited, getPendingPrCommentsKey } = await import('@propr/core');
 const { readSkippedIssuesByRepository, recoverSkippedIssues, scanIssueRepository } = await import('../src/daemon/skippedIssueRecovery.js');
 const { pollForPullRequestComments } = await import('../src/polling/prCommentPolling.js');
@@ -171,6 +171,67 @@ test('PR webhooks and polling skip follow-ups before claiming comments or writin
     assert.ok(github.request.mock.calls.every(({ arguments: [route] }) => route.startsWith('GET ')));
     assert.equal(await redis.get('pr-comment-processed:example:widgets:12:501'), null);
     assert.equal((await readAgentIntakeSkips(redis, 'pr')).length, 1);
+});
+
+test('a starting worker reports itself as starting, not with a half-loaded blocker', async () => {
+    await redis.flushall();
+    const readiness = startWorkerIntakeReadiness(redis as never, 'worker:starting');
+    try {
+        await new Promise(resolve => setTimeout(resolve, 20));
+        assert.equal(await readAgentIntakeBlocker(redis), 'worker_starting');
+        assert.equal(await readAgentIntakeSkipBlocker(redis), null);
+        assert.equal(readiness.isReady(), false);
+        // Startup is no intake pause: no dashboard banner.
+        assert.equal(await readDashboardAgentIntake(redis, 'all'), undefined);
+    } finally {
+        await readiness.close();
+    }
+    assert.equal(await readAgentIntakeBlocker(redis), 'worker_unavailable');
+});
+
+test('a finished worker evaluation outranks another worker that is still starting', async () => {
+    await redis.flushall();
+    await publishAgentIntakeReadiness(redis, 'worker:starting', 'worker_starting');
+    await publishAgentIntakeReadiness(redis, 'worker:blocked', 'default_model_missing');
+    assert.equal(await readAgentIntakeSkipBlocker(redis), 'default_model_missing');
+    await publishAgentIntakeReadiness(redis, 'worker:blocked', null);
+    assert.equal(await readAgentIntakeSkipBlocker(redis), null);
+});
+
+test('a PR comment delivered before the first readiness evaluation is processed once the worker is ready', async () => {
+    await redis.flushall();
+    enqueue.mock.resetCalls();
+    await publishAgentIntakeReadiness(redis, 'worker:test', 'worker_starting');
+    const config = {
+        redisClient: redis, readIntakeBlocker: () => readAgentIntakeSkipBlocker(redis),
+        PR_FOLLOWUP_TRIGGER_KEYWORDS: ['!propr'], MODEL_LABEL_PATTERN: '^llm-(.+)$',
+    };
+    const comment = { id: 502, body: '!propr please review the updates', user: issue.user, created_at: issue.updated_at };
+    const pr = { number: issue.number, title: 'Update the documentation', labels: [label], head: { sha: 'head', ref: 'branch' } };
+    const paginate = async (endpoint: string) => {
+        if (endpoint.endsWith('/pulls')) return [pr];
+        if (endpoint.includes('/issues/')) return [comment];
+        return [];
+    };
+    await pollForPullRequestComments({ paginate } as never, repository.full_name, 'poll', config);
+    // Queued rather than skipped.
+    assert.equal((await readAgentIntakeSkips(redis, 'pr')).length, 0);
+    assert.equal(enqueue.mock.callCount(), 1);
+    const [name, data] = enqueue.mock.calls[0]!.arguments as unknown as [string, object];
+    assert.equal(name, 'processPullRequestComment');
+
+    // The worker holds the job until its first evaluation reports ready.
+    const ready = async () => await readAgentIntakeBlocker(redis) === null;
+    let isReady = await ready();
+    const job = { id: 'queued-follow-up', name, token: 'lock', data, moveToDelayed: mock.fn(async () => {}) };
+    const guard = guardWorkerIntake(() => isReady, redis, async () => null);
+    await assert.rejects(guard(job), DelayedError);
+    assert.equal(job.moveToDelayed.mock.callCount(), 1);
+
+    await publishAgentIntakeReadiness(redis, 'worker:test', 'ready');
+    isReady = await ready();
+    assert.equal(await guard(job), null);
+    assert.equal(job.moveToDelayed.mock.callCount(), 1);
 });
 
 for (const eventType of ['issue_comment', 'pull_request_review_comment'] as const) {

@@ -445,3 +445,29 @@ test('follow-up persists the resolved route before the agent executes', async t 
     }
     assert.deepEqual(events, ['persist', 'execute', 'persist', 'execute']);
 });
+
+test('a follow-up launch is refused when the agent would run on a runtime other than the one its handoff recorded', async t => {
+    const registry = AgentRegistry.getInstance();
+    let executions = 0;
+    const agent = {
+        config: { alias: 'claude', type: 'claude', enabled: true, defaultModel: 'claude-sonnet-test', runtime: 'fly-machines' },
+        executeTask: async () => {
+            executions++;
+            return { success: true, modelUsed: 'test', executionTimeMs: 1, summary: 'done', conversationLog: [] };
+        },
+    };
+    t.mock.method(registry, 'ensureInitialized', async () => undefined);
+    t.mock.method(registry, 'getDefaultAgent', () => agent);
+    t.mock.method(registry, 'getAgentByAlias', () => agent);
+    const params = {
+        llm: null, worktreePath: '/tmp/worktree', branchName: 'feature', prompt: 'Fix the PR',
+        pullRequestNumber: 7, repoOwner: 'acme', repoName: 'widget', taskId: 'task-runtime',
+        stateManager: { getTaskState: async () => ({ state: 'processing' }) } as never,
+        correlatedLogger: logger as never, githubToken: 'token', redisClient: {} as never,
+    };
+    // The handoff recorded Docker, but the agent was reconfigured to Fly Machines before launch.
+    await assert.rejects(resolveAndExecuteAgent({ ...params, expectedRuntime: 'docker' }), /would launch on runtime "fly-machines", not the recorded "docker"/);
+    assert.equal(executions, 0, 'no agent runs on an unrecorded runtime');
+    assert.equal((await resolveAndExecuteAgent({ ...params, expectedRuntime: 'fly-machines' })).claudeResult.success, true);
+    assert.equal(executions, 1);
+});

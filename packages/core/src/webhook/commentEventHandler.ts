@@ -1275,9 +1275,9 @@ function resolveLlm(llmFromKeywords: string | null, prLabels: Label[], options: 
  * Build flattened job fields from structured CommandMeta for queue serialization.
  *
  * Note: downstream job processing (processPullRequestCommentJob) only branches
- * on 'review' and 'fix' modes. The 'switch' and 'use' modes intentionally fall
- * through to the default processing path — the model override is already resolved
- * via resolveLlm() before enqueuing, so no special downstream handling is needed.
+ * on 'review' and 'fix' modes. The 'switch' and 'use' modes fall through to the
+ * default processing path; their model travels as `llmOverride`, which the job
+ * prefers over the pull request's model label.
  */
 function buildCommandJobFields(commandMeta: CommandMeta): CommandJobFields {
     const commandMode = commandMeta.mode === 'review'
@@ -1326,6 +1326,10 @@ async function enqueueNewCommentJob(comment: { id: number; created_at: string; u
     const { unprocessedComment, llmFromKeywords } = prepareComment(comment, commentAuthor, eventType, PR_FOLLOWUP_TRIGGER_KEYWORDS);
     const { branchName, prLabels } = prefetchedPRData || await getPRBranchAndLabels(eventType, payload, { owner, repo, prNumber });
     const llm = resolveLlm(llmFromKeywords, prLabels, { modelLabelPattern: MODEL_LABEL_PATTERN, prNumber, correlatedLogger, commandMeta });
+    // The /use or /switch model rides on the comment too, so a batch, handoff
+    // restore or pending-comment drain that replays it keeps the chosen model.
+    const llmOverride = commandMeta ? buildPendingCommandFields(commandMeta).llmOverride : undefined;
+    if (llmOverride) unprocessedComment.llmOverride = llmOverride;
 
     const jobData: CommentJobData = {
         ...(payload.sender?.id === undefined ? {} : { userId: String(payload.sender.id) }),
@@ -1336,6 +1340,7 @@ async function enqueueNewCommentJob(comment: { id: number; created_at: string; u
             commandCommentCreatedAt: comment.created_at,
             commandCommentType: unprocessedComment.type,
         } : {}),
+        ...(llmOverride ? { llmOverride } : {}),
         ...(ultrafixMeta ? { ultrafixMeta } : {}),
         ...(pluginCommand ? { pluginCommand } : {}),
     };

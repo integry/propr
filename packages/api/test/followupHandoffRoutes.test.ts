@@ -7,6 +7,7 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { up as createFollowupHandoffsTable } from '../../core/src/db/migrations/20261017000000_add_pr_followup_handoffs.js';
+import { up as addHandoffAgentRuntime } from '../../core/src/db/migrations/20261208000000_add_pr_followup_handoff_agent_runtime.js';
 import {
   createFollowupHandoffRoutes,
   followupHandoffTargetKey,
@@ -34,6 +35,7 @@ test('the default deps actually import the recovery module and run against the r
   const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
   try {
     await createFollowupHandoffsTable(database);
+    await addHandoffAgentRuntime(database);
     const statuses = await deps.inspectFollowupHandoffs({ store: { database } });
     assert.deepEqual(statuses, [], 'the loaded module answers with the injected empty store');
   } finally {
