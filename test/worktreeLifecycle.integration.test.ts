@@ -335,8 +335,18 @@ test('the idle sweep removes only idle, unreferenced, unmounted worktrees whose 
 });
 
 test('a Fly Machines-only instance reclaims a finished follow-up worktree without Docker and keeps a running task\'s', async () => {
-    const { worktreeMountSources } = await import('../packages/core/src/git/worktreeMounts.js');
+    const { worktreeMountSources, worktreeLivenessSources } = await import('../packages/core/src/git/worktreeMounts.js');
+    const { registerAgentRuntime } = await import('../packages/core/src/agents/runtime/registry.js');
+    const { FlyMachinesRuntime } = await import('../packages/core/src/agents/runtime/flyMachinesRuntime.js');
     const { default: logger } = await import('../packages/core/src/utils/logger.js');
+    // The Fly Machines runtime's own task liveness: the running task's Machine is started,
+    // the finished follow-up's is destroyed.
+    const livenessQueries: string[] = [];
+    const machineStates: Record<string, 'running' | 'not_found' | 'unavailable'> = { 'fly-running': 'running', 'fly-followup': 'not_found' };
+    registerAgentRuntime('fly-machines', () => Object.assign(Object.create(FlyMachinesRuntime.prototype) as InstanceType<typeof FlyMachinesRuntime>, {
+        kind: 'fly-machines',
+        inspectTaskLiveness: async (taskId: string) => { livenessQueries.push(taskId); return machineStates[taskId] ?? 'not_found'; },
+    }));
     const previousRuntime = process.env.PROPR_AGENT_RUNTIME;
     process.env.PROPR_AGENT_RUNTIME = 'fly-machines';
     // The default agent runs on Fly Machines; an enabled Docker agent exists but has no live work.
@@ -347,7 +357,9 @@ test('a Fly Machines-only instance reclaims a finished follow-up worktree withou
         agentAlias: executionRuntime ? 'claude' : 'codex', agentType: 'claude', cliVersion: null, image: 'agent', ...(executionRuntime && { executionRuntime }),
     } });
     // A finished follow-up task and a running task, both launched on Fly Machines.
-    await handoffDb('tasks').insert([{ task_id: 'fly-followup', repository: 'owner/repo' }, { task_id: 'fly-running', repository: 'owner/repo' }]);
+    // The running task works on its own repository; the follow-up's task already finished.
+    const runningRepository = `${repoName}-running`;
+    await handoffDb('tasks').insert([{ task_id: 'fly-followup', repository: `owner/${repoName}` }, { task_id: 'fly-running', repository: `owner/${runningRepository}` }]);
     await handoffDb('task_history').insert([
         { task_id: 'fly-followup', state: 'processing', metadata: runtimeEvent('fly-machines') },
         { task_id: 'fly-followup', state: 'completed', metadata: null },
@@ -361,8 +373,8 @@ test('a Fly Machines-only instance reclaims a finished follow-up worktree withou
     const warn = mock.method(logger, 'warn', (_context: unknown, message: string) => { warnings.push(message); });
     try {
         const base = path.join(root, 'worktrees', `fly-${serial}`);
-        const place = async (name: string) => {
-            const moved = path.join(base, 'owner', repoName, name);
+        const place = async (name: string, repository = repoName) => {
+            const moved = path.join(base, 'owner', repository, name);
             worktree = moved;
             await finishedTask(name);
             const admin = (await fs.readFile(path.join(moved, '.git'), 'utf8')).trim().slice('gitdir: '.length);
@@ -372,18 +384,32 @@ test('a Fly Machines-only instance reclaims a finished follow-up worktree withou
             return moved;
         };
         const followup = await place('followup');
-        const running = await place('running');
+        const running = await place('running', runningRepository);
         // The follow-up ran on Fly Machines and finished; its handoff is released.
         await handoffDb('pr_followup_handoffs').insert({ worktree_path: followup, status: 'released', phase: 'published', agent_runtime: 'fly-machines' });
-        const result = await sweepIdleWorktrees({
+        // Durable protection here is only the handoff records (the released follow-up pins nothing);
+        // the running task is kept by the Fly runtime's task liveness, not by a supplied path.
+        const durable = async () => await handoffDb('pr_followup_handoffs').whereNot('status', 'released').pluck('worktree_path') as string[];
+        const sweep = () => sweepIdleWorktrees({
             worktreesBasePath: base, minIdleHours: 24,
-            // ProPR's record of active work: the running task's checkout.
-            protectedPaths: async () => [running],
-            mountedPaths: () => worktreeMountSources(),
+            protectedPaths: durable,
+            mountedPaths: () => worktreeLivenessSources({ worktreesBasePath: base }),
         });
+        const result = await sweep();
         assert.deepEqual(result.removed, [followup]);
         assert.equal(await fs.pathExists(followup), false);
         assert.equal(await fs.pathExists(running), true);
+        // Only the unfinished Fly task is asked about, on the runtime it was launched on.
+        assert.ok(livenessQueries.length > 0);
+        assert.deepEqual([...new Set(livenessQueries)], ['fly-running']);
+        // Liveness the Fly API cannot report keeps the worktree (fails closed for that task only)...
+        machineStates['fly-running'] = 'unavailable';
+        assert.deepEqual((await sweep()).removed, []);
+        assert.equal(await fs.pathExists(running), true);
+        // ...and once its Machine is gone and the task finishes, the worktree is reclaimed.
+        machineStates['fly-running'] = 'not_found';
+        await handoffDb('task_history').insert({ task_id: 'fly-running', state: 'completed', metadata: null });
+        assert.deepEqual((await sweep()).removed, [running]);
 
         // Job-end cleanup of a finished Fly follow-up also removes its worktree.
         worktree = path.join(base, 'owner', repoName, 'job-end');
@@ -415,6 +441,7 @@ test('a Fly Machines-only instance reclaims a finished follow-up worktree withou
         await assert.rejects(worktreeMountSources(), /docker ps failed/);
     } finally {
         warn.mock.restore();
+        registerAgentRuntime('fly-machines', () => new FlyMachinesRuntime());
         await fs.writeFile(docker, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
         await handoffDb('pr_followup_handoffs').delete();
         await handoffDb('system_configs').delete();

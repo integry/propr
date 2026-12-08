@@ -1,6 +1,8 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import logger from '../utils/logger.js';
+import type { AgentRunLiveness } from '../agents/runtime/types.js';
+import { resolveRepositoryWorktreeRoot } from './repositoryPaths.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -64,6 +66,23 @@ export interface WorktreeDockerAuthorityDeps {
     liveTaskRuntimes?: () => Promise<Array<string | null>>;
 }
 
+/** A task that may still be running, with the runtime its latest agent run recorded (null: none yet). */
+export interface WorktreeTaskRun {
+    taskId: string;
+    repository: string | null;
+    runtime: string | null;
+}
+
+/** What decides which worktrees remote (Fly Machines, Sprites) runs keep alive; injectable for tests. */
+export interface WorktreeRemoteLivenessDeps {
+    /** Every task that may still be running, with its recorded launch runtime. */
+    liveTaskRuns?: () => Promise<WorktreeTaskRun[]>;
+    /** The task liveness reported by the remote runtime its run was launched on. */
+    inspectRemoteTaskLiveness?: (runtime: string, taskId: string) => Promise<AgentRunLiveness>;
+    /** Worktree root that worktree paths resolve under. */
+    worktreesBasePath?: string;
+}
+
 /** Task states after which no agent run of the task can be live. */
 const TERMINAL_TASK_STATES = ['completed', 'failed', 'cancelled'];
 const REMOTE_AGENT_RUNTIMES = ['sprites', 'fly-machines'];
@@ -105,7 +124,7 @@ function recordedLaunchRuntime(metadata: unknown): string | null {
     return typeof runtime === 'string' && runtime.trim() ? runtime.trim().toLowerCase() : 'docker';
 }
 
-async function nonterminalTaskRuntimes(): Promise<Array<string | null>> {
+async function nonterminalTaskRuns(): Promise<WorktreeTaskRun[]> {
     const { db } = await import('../db/connection.js');
     const live = await db('tasks as task')
         .leftJoin('task_history as latest', function () {
@@ -114,12 +133,13 @@ async function nonterminalTaskRuntimes(): Promise<Array<string | null>> {
             ));
         })
         .where(query => query.whereNull('latest.state').orWhereNotIn('latest.state', TERMINAL_TASK_STATES))
-        .pluck('task.task_id') as string[];
+        .select('task.task_id', 'task.repository') as Array<{ task_id: string; repository: string | null }>;
     if (live.length === 0) return [];
+    const ids = live.map(task => task.task_id);
     const runtimes = new Map<string, { historyId: number; runtime: string | null }>();
     // Chunked to stay below SQLite's bound-parameter limit.
-    for (let offset = 0; offset < live.length; offset += 500) {
-        const events = await db('task_history').whereIn('task_id', live.slice(offset, offset + 500))
+    for (let offset = 0; offset < ids.length; offset += 500) {
+        const events = await db('task_history').whereIn('task_id', ids.slice(offset, offset + 500))
             .where('metadata', 'like', '%agent.runtime%')
             .select('task_id', 'history_id', 'metadata') as Array<{ task_id: string; history_id: number; metadata: unknown }>;
         for (const event of events) {
@@ -130,7 +150,11 @@ async function nonterminalTaskRuntimes(): Promise<Array<string | null>> {
             }
         }
     }
-    return live.map(taskId => runtimes.get(taskId)?.runtime ?? null);
+    return live.map(task => ({ taskId: task.task_id, repository: task.repository, runtime: runtimes.get(task.task_id)?.runtime ?? null }));
+}
+
+async function nonterminalTaskRuntimes(): Promise<Array<string | null>> {
+    return (await nonterminalTaskRuns()).map(run => run.runtime);
 }
 
 /**
@@ -167,6 +191,70 @@ export async function worktreeMountSources(
 ): Promise<WorktreeMount[]> {
     if (!await worktreeDockerAuthorityRequired(deps)) return [];
     return (deps.inspectDocker ?? (() => runningContainerMountSources()))();
+}
+
+async function registeredRemoteTaskLiveness(kind: string, taskId: string): Promise<AgentRunLiveness> {
+    // Lazy import: worktree helpers load without the agent runtime registry.
+    const { getAgentRuntime } = await import('../agents/runtime/registry.js');
+    const runtime = getAgentRuntime({ runtime: kind });
+    // Never re-derive the runtime: absence from a different one is no evidence the run stopped.
+    if (runtime.kind !== kind || !runtime.inspectTaskLiveness) return 'unavailable';
+    return runtime.inspectTaskLiveness(taskId);
+}
+
+/**
+ * Repository worktree roots pinned by remote (Fly Machines, Sprites) runs, from
+ * each run's launch runtime liveness (`inspectTaskLiveness`). Remote agents
+ * work on a copy, so only the task's own local work can touch its checkout;
+ * no exact checkout path is recorded, so a run pins its repository root, as
+ * durable task protection does. A run reported live pins it; liveness that
+ * cannot be established (an unreachable or unresolvable runtime) also pins
+ * it, failing closed for that task only. A stopped or absent run releases
+ * nothing by itself: ProPR's durable task records still protect unfinished
+ * tasks. Throws when the task records cannot be read, or when a run that may
+ * be live names no valid repository to scope it to.
+ */
+export async function remoteTaskLivenessSources(deps: WorktreeRemoteLivenessDeps = {}): Promise<WorktreeMount[]> {
+    const runs = await (deps.liveTaskRuns ?? nonterminalTaskRuns)();
+    const root = deps.worktreesBasePath ?? (process.env.GIT_WORKTREES_BASE_PATH || '/tmp/git-processor/worktrees');
+    const inspect = deps.inspectRemoteTaskLiveness ?? registeredRemoteTaskLiveness;
+    const pinned = await Promise.all(runs.filter(run => run.runtime !== null && REMOTE_AGENT_RUNTIMES.includes(run.runtime)).map(async run => {
+        let liveness: AgentRunLiveness;
+        try {
+            liveness = await inspect(run.runtime!, run.taskId);
+        } catch (error) {
+            logger.debug({ taskId: run.taskId, runtime: run.runtime, error: (error as Error).message }, 'Remote task liveness unavailable; its repository worktrees stay protected');
+            liveness = 'unavailable';
+        }
+        if (liveness === 'stopped' || liveness === 'not_found') return [];
+        const [owner, repo, ...rest] = (run.repository ?? '').split('/');
+        try {
+            if (rest.length) throw new Error('Expected owner/repo');
+            return [resolveRepositoryWorktreeRoot(root, owner, repo)];
+        } catch {
+            throw new Error(`Remote task ${run.taskId} is ${liveness} with an invalid repository: ${run.repository}`);
+        }
+    }));
+    return pinned.flat();
+}
+
+/**
+ * Worktree liveness from the runtime each potentially live run was launched
+ * on: Docker container mounts when a Docker-runtime run may hold a worktree,
+ * plus the repository roots of remote runs their runtime reports live (or
+ * cannot report on). Callers combine it with ProPR's durable task records.
+ * Throws when either authority cannot be established.
+ */
+export async function worktreeLivenessSources(
+    deps: WorktreeDockerAuthorityDeps & WorktreeRemoteLivenessDeps & { inspectDocker?: () => Promise<WorktreeMount[]> } = {},
+): Promise<WorktreeMount[]> {
+    // One read of the task records feeds both authorities.
+    const runs = await (deps.liveTaskRuns ?? nonterminalTaskRuns)();
+    const [docker, remote] = await Promise.all([
+        worktreeMountSources({ liveTaskRuntimes: async () => runs.map(run => run.runtime), ...deps }),
+        remoteTaskLivenessSources({ ...deps, liveTaskRuns: async () => runs }),
+    ]);
+    return [...docker, ...remote];
 }
 
 let startupProbe: Promise<void> | undefined;

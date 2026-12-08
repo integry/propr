@@ -21,15 +21,17 @@ const dockerCalls: string[][] = [];
 let dockerResponse = { exitCode: 0, stdout: '', stderr: '' };
 let sweepOptions: { mountedPaths?: unknown } | undefined;
 const { runningContainerMountSources: inspectMounts, worktreeMountSources: coreWorktreeMountSources,
-    worktreeDockerAuthorityRequired, probeWorktreeReclamationDocker: coreProbe, resetWorktreeReclamationProbeForTests } =
+    worktreeDockerAuthorityRequired, probeWorktreeReclamationDocker: coreProbe, resetWorktreeReclamationProbeForTests,
+    worktreeLivenessSources: coreWorktreeLivenessSources, remoteTaskLivenessSources } =
     await import('../packages/core/src/git/worktreeMounts.js');
 const worktreeMountSources = () => coreWorktreeMountSources();
+const worktreeLivenessSources = () => coreWorktreeLivenessSources();
 const { resolveRepositoryWorktreeRoot } = await import('../packages/core/src/git/repositoryPaths.js');
 await mock.module('@propr/core', { namedExports: {
     db: database, probeWorktreeReclamationDocker: async () => {},
     logger: { warn: (_context: unknown, message: string) => { warnings.push(message); warningContexts.push(_context); } },
     sweepIdleWorktrees: async (options: { mountedPaths?: unknown }) => { sweeps++; sweepOptions = options; return { removed: [], kept: 0, skipped: 0 }; },
-    worktreeMountSources,
+    worktreeMountSources, worktreeLivenessSources,
     runningContainerMountSources: () => inspectMounts(async (_command, args) => {
         dockerCalls.push(args); return dockerResponse;
     }), resolveRepositoryWorktreeRoot,
@@ -201,10 +203,53 @@ test('startup Docker failure is reported once per process', async () => {
     }
 });
 
-test('the daemon sweep asks the runtime-aware mount authority, not Docker directly', async () => {
+test('the daemon sweep asks the runtime-aware liveness authority, not Docker directly', async () => {
     process.env.WORKTREE_RETENTION_HOURS = '1';
     await sweepWorktrees();
-    assert.equal(sweepOptions?.mountedPaths, worktreeMountSources);
+    assert.equal(sweepOptions?.mountedPaths, worktreeLivenessSources);
+});
+
+test('remote runs pin their repository worktrees by their launch runtime\'s task liveness', async () => {
+    const root = '/srv/worktrees';
+    const inspected: string[] = [];
+    const states: Record<string, 'running' | 'stopped' | 'not_found' | 'unavailable'> = {
+        live: 'running', done: 'stopped', gone: 'not_found', unknown: 'unavailable',
+    };
+    const inspectRemoteTaskLiveness = async (runtime: string, taskId: string) => {
+        inspected.push(`${runtime}:${taskId}`);
+        if (taskId === 'unreachable') throw new Error('Fly API down');
+        return states[taskId];
+    };
+    const runs = [
+        { taskId: 'live', repository: 'owner/live', runtime: 'fly-machines' },
+        { taskId: 'done', repository: 'owner/done', runtime: 'fly-machines' },
+        { taskId: 'gone', repository: 'owner/gone', runtime: 'sprites' },
+        { taskId: 'unknown', repository: 'owner/unknown', runtime: 'sprites' },
+        { taskId: 'unreachable', repository: 'owner/unreachable', runtime: 'fly-machines' },
+        { taskId: 'local', repository: 'owner/local', runtime: 'docker' },
+        { taskId: 'queued', repository: 'owner/queued', runtime: null },
+    ];
+    // Live runs pin; unavailable liveness fails closed for that task; stopped/absent runs pin nothing.
+    assert.deepEqual(await remoteTaskLivenessSources({ worktreesBasePath: root, liveTaskRuns: async () => runs, inspectRemoteTaskLiveness }),
+        ['owner/live', 'owner/unknown', 'owner/unreachable'].map(repository => path.join(root, repository)));
+    // Only remote runs are asked, each on the runtime recorded at its launch.
+    assert.deepEqual(inspected, ['fly-machines:live', 'fly-machines:done', 'sprites:gone', 'sprites:unknown', 'fly-machines:unreachable']);
+    // A live run with an unusable repository cannot be scoped, so authority fails closed.
+    await assert.rejects(remoteTaskLivenessSources({ worktreesBasePath: root, inspectRemoteTaskLiveness,
+        liveTaskRuns: async () => [{ taskId: 'live', repository: 'not-a-repository', runtime: 'fly-machines' }] }), /invalid repository/);
+    await assert.rejects(remoteTaskLivenessSources({ liveTaskRuns: async () => { throw new Error('no tasks table'); } }), /no tasks table/);
+
+    // Combined authority: one task-record read feeds Docker and remote liveness.
+    let reads = 0;
+    let dockerInspected = 0;
+    const combined = await coreWorktreeLivenessSources({
+        worktreesBasePath: root, inspectRemoteTaskLiveness, dockerHandoffPending: async () => false, dockerRuntimeSelected: async () => true,
+        liveTaskRuns: async () => { reads++; return runs.filter(run => run.runtime === 'fly-machines'); },
+        inspectDocker: async () => { dockerInspected++; return []; },
+    });
+    assert.equal(reads, 1);
+    assert.equal(dockerInspected, 0, 'Fly-only live work never asks Docker');
+    assert.deepEqual(combined, [path.join(root, 'owner/live'), path.join(root, 'owner/unreachable')]);
 });
 
 test('worktree liveness consults Docker only when a Docker-runtime run may hold a worktree', async () => {
