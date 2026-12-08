@@ -12,6 +12,31 @@ function unescapeMarkdownText(value: string): string {
   return value.replace(/\\([\\`*_[\]{}()<>#+.!|])/g, '$1');
 }
 
+const IMAGE_MEDIA_LINE = /^!\[([^\]]*)\]\((https:\/\/github\.com\/user-attachments\/assets\/[A-Za-z0-9_-]+)\)$/;
+const VIDEO_MEDIA_LINE = /^(https:\/\/github\.com\/user-attachments\/assets\/[A-Za-z0-9_-]+)$/;
+
+/**
+ * Read the media line under a preview heading. Videos are published as a bare
+ * attachment URL so GitHub renders its player; bodies published before that
+ * embedded them as image markdown with empty alt text.
+ */
+function parsePublishedMediaLine(line: string): Pick<PublishedVisualPreview, 'type' | 'url'> | null {
+  const imageMedia = IMAGE_MEDIA_LINE.exec(line);
+  if (imageMedia) {
+    const url = trustedGitHubAttachmentUrl(imageMedia[2]);
+    return url ? { type: imageMedia[1].trim() ? 'image' : 'video', url } : null;
+  }
+  const videoMedia = VIDEO_MEDIA_LINE.exec(line.trim());
+  const url = videoMedia ? trustedGitHubAttachmentUrl(videoMedia[1]) : null;
+  return url ? { type: 'video', url } : null;
+}
+
+function isGeneratedNoticeLine(line: string): boolean {
+  return MANAGED_ORIGINAL_LINK_PREFIXES.some(prefix => line.startsWith(prefix))
+    || line.startsWith('The GitHub inline attachment could not be published')
+    || line.startsWith('The preview could not be uploaded to GitHub');
+}
+
 /**
  * Extract only the hosted media emitted by renderVisualPreviewSection. The
  * strict GitHub attachment allowlist keeps PR-authored Markdown from becoming
@@ -29,31 +54,22 @@ export function parsePublishedVisualPreviews(body: unknown): PublishedVisualPrev
     const title = unescapeMarkdownText(lines[index].slice(4).trim()).slice(0, 120);
     let mediaIndex = index + 1;
     while (mediaIndex < lines.length && !lines[mediaIndex].trim()) mediaIndex += 1;
-    const mediaLine = lines[mediaIndex] || '';
-    const imageMedia = /^!\[([^\]]*)\]\((https:\/\/github\.com\/user-attachments\/assets\/[A-Za-z0-9_-]+)\)$/.exec(mediaLine);
-    // Videos are published as a bare attachment URL so GitHub renders its player.
-    const videoMedia = /^(https:\/\/github\.com\/user-attachments\/assets\/[A-Za-z0-9_-]+)$/.exec(mediaLine.trim());
-    if (!title || (!imageMedia && !videoMedia)) continue;
-    // Bodies published before videos used bare URLs embedded them with empty alt text.
-    const type: PublishedVisualPreview['type'] = imageMedia?.[1].trim() ? 'image' : 'video';
-    const url = trustedGitHubAttachmentUrl(imageMedia?.[2] ?? videoMedia?.[1]);
-    if (!url) continue;
+    const media = title ? parsePublishedMediaLine(lines[mediaIndex] || '') : null;
+    if (!media) continue;
 
     const descriptionLines: string[] = [];
     let descriptionIndex = mediaIndex + 1;
     while (descriptionIndex < lines.length && !lines[descriptionIndex].startsWith('### ')) {
       const line = lines[descriptionIndex];
-      if (!MANAGED_ORIGINAL_LINK_PREFIXES.some(prefix => line.startsWith(prefix))
-        && !line.startsWith('The GitHub inline attachment could not be published')
-        && !line.startsWith('The preview could not be uploaded to GitHub')) descriptionLines.push(line);
+      if (!isGeneratedNoticeLine(line)) descriptionLines.push(line);
       descriptionIndex += 1;
     }
     const description = unescapeMarkdownText(descriptionLines.join(' ').replace(/\s+/g, ' ').trim()).slice(0, 300);
     previews.push({
-      type,
+      type: media.type,
       title,
       ...(description ? { description } : {}),
-      url,
+      url: media.url,
     });
     index = descriptionIndex - 1;
   }
