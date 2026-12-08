@@ -134,35 +134,53 @@ export function noteUnmeasured(unmeasured: Record<string, string> | undefined): 
     Object.assign(problems, unmeasured ?? {});
 }
 
+/** Why an enabled account no probe could inspect (no readable credential directory) has no new measurement. */
+function unreadableCredentialsIssue(aliases: string[]): string {
+    return `The credential directory of ${aliases.join(', ')} is not readable right now, so its usage was not measured this time.`;
+}
+
 /**
- * Record a completed run. `configured` (provider -> alias) names every account
- * the run covered, measured or not: an account no longer configured, or now
- * configured with different credentials, loses its earlier measurement. Only a
- * usable status replaces an account's last measurement: an error answer keeps
- * the previous one and its time, with the error noted as the account's issue.
+ * Record a completed run against the accounts configured now (`accounts`, see
+ * `configuredBundledAccounts`), not against the sources the run could read:
+ * an enabled account whose credential directory is temporarily unreadable
+ * keeps its last measurement, marked stale with the reason, and only an
+ * account disabled, deleted or replaced loses it. Without `accounts` (the
+ * configuration could not be read) no account is dropped. Only a usable
+ * status replaces an account's last measurement: an error answer keeps the
+ * previous one and its time, with the error noted as the account's issue.
  *
  * The persisted entries are loaded first, so the first refresh after a restart
  * merges with them instead of overwriting an account it could not measure.
  */
 export async function recordLastKnown(
-    snapshot: CachedSnapshot, configured: Record<string, string>, now: number, outcome: ProbeOutcome,
+    snapshot: CachedSnapshot, accounts: ConfiguredAccounts | undefined, now: number, outcome: ProbeOutcome,
 ): Promise<void> {
     await ensureLoaded();
+    const stillConfigured = (provider: string, alias: string) =>
+        !accounts || describesConfiguredAccount(provider, alias, accounts);
     const next: Record<string, LastKnownEntry> = {};
     const maxAge = lastKnownMaxAgeMs();
     for (const [provider, entry] of Object.entries(entries)) {
-        if (configured[provider] === entry.alias && now - entry.measuredAt <= maxAge) next[provider] = entry;
+        if (stillConfigured(provider, entry.alias) && now - entry.measuredAt <= maxAge) next[provider] = entry;
     }
     noteUnmeasured(outcome.unmeasured);
     for (const [provider, status] of Object.entries(outcome.agents)) {
         if (isUsableAgentTankStatus(status)) delete problems[provider];
         else problems[provider] = providerProblem(provider, status);
     }
-    problems = Object.fromEntries(Object.entries(problems).filter(([provider]) => configured[provider] !== undefined));
+    if (accounts) {
+        for (const [provider, aliases] of Object.entries(accounts.enabled)) {
+            if (accounts.selected[provider] === undefined && aliases.length > 0 && !outcome.agents[provider]) {
+                problems[provider] = unreadableCredentialsIssue(aliases);
+            }
+        }
+        problems = Object.fromEntries(Object.entries(problems)
+            .filter(([provider]) => (accounts.enabled[provider]?.length ?? 0) > 0));
+    }
     for (const [provider, status] of Object.entries(snapshot.agents)) {
         if (!isUsableAgentTankStatus(status)) continue;
-        const alias = snapshot.aliases[provider] ?? configured[provider];
-        if (alias === undefined) continue;
+        const alias = snapshot.aliases[provider];
+        if (alias === undefined || !stillConfigured(provider, alias)) continue;
         const measuredAt = entryCapturedAt(snapshot, provider);
         const previous = next[provider];
         if (previous && previous.alias === alias && previous.measuredAt > measuredAt) continue;

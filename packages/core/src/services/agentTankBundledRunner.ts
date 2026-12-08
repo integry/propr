@@ -247,12 +247,10 @@ async function refreshClaudeCredentials(
 
 async function runDockerProbe(dockerSources: BundledCredentialSource[]): Promise<MeasuredRun | undefined> {
     let sources = dockerSources;
-    // Every account configured for the probe, measured or not: one left out below
-    // keeps its last measurement on display, stale with its reason, instead of
-    // reading as removed from the configuration.
-    const configured = Object.fromEntries(dockerSources.map(source => [source.entry.provider, source.entry.alias]));
+    // An account left out below keeps its last measurement on display, stale
+    // with its reason (see `recordLastKnown`).
     const unmeasured: Record<string, string> = {};
-    const unmeasuredRun = (): MeasuredRun => ({ agents: {}, aliases: {}, configured, unmeasured });
+    const unmeasuredRun = (): MeasuredRun => ({ agents: {}, aliases: {}, unmeasured });
     try {
         const image = await resolveAgentImage();
 
@@ -309,7 +307,7 @@ async function runDockerProbe(dockerSources: BundledCredentialSource[]): Promise
             });
 
             if (result.exitCode === 0) {
-                return { agents: parseBundledAgentTankOutput(result.stdout || ''), aliases, configured, unmeasured };
+                return { agents: parseBundledAgentTankOutput(result.stdout || ''), aliases, unmeasured };
             }
 
             const stderr = result.stderr || '';
@@ -370,7 +368,7 @@ async function runBundledAgentTank(options: { operator?: boolean } = {}): Promis
         return {
             ...measured,
             retained: retainCachedEntries(cached, run.retained, remoteSnapshotMaxAgeMs(), Date.now()),
-            configured: { ...run.retained, ...measured.aliases }, unmeasured: run.unmeasured,
+            unmeasured: run.unmeasured,
         };
     }
     noteUnmeasured(run.unmeasured); // Nothing measured: those accounts show stale with their reason.
@@ -437,7 +435,14 @@ function startBundledRun(options: { operator?: boolean } = {}): Promise<BundledR
             if (result && result !== SKIPPED) {
                 const now = Date.now();
                 cached = toCachedSnapshot(result, now);
-                await recordLastKnown(cached, result.configured ?? cached.aliases, now, result);
+                // Recorded against the enabled accounts, not the sources this run could
+                // read: an account whose credential directory is unreadable for now
+                // keeps its last measurement, stale, instead of reading as removed.
+                const accounts = await configuredBundledAccounts().catch(error => {
+                    logger.debug({ error: (error as Error).message }, 'Could not read the agent configuration to record usage');
+                    return undefined;
+                });
+                await recordLastKnown(cached, accounts, now, result);
                 lastProbeIssue = outstandingProbeIssue(); // kept until the affected accounts recover
                 if (announce.wanted) void announceBundledUsage();
                 return { agents: cached.agents, aliases: cached.aliases };

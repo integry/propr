@@ -614,6 +614,86 @@ test('an account whose bind source the daemon rejects keeps its last measurement
     assert.match(view.detail ?? '', /credential directory of claude is missing on the Docker host/);
 });
 
+/** A store standing in for Redis, so a test can read what was persisted. */
+function memoryLastKnownStore(t: TestContext): { persisted: () => Record<string, { alias: string; measuredAt: number }> } {
+    let saved: string | null = null;
+    setLastKnownStore({ load: async () => saved, save: async value => { saved = value; } });
+    t.after(() => setLastKnownStore(null));
+    return { persisted: () => (saved ? JSON.parse(saved).entries : {}) };
+}
+
+test('an enabled account whose credential directory is missing keeps its last row, stale in the view and the store', async (t) => {
+    let clock = 1_000_000_000_000;
+    t.mock.method(Date, 'now', () => clock);
+    const { persisted } = memoryLastKnownStore(t);
+    const movableCodex = path.join(credentialRoot, 'codex-unreadable');
+    fs.mkdirSync(movableCodex, { recursive: true });
+    t.after(() => fs.rmSync(movableCodex, { recursive: true, force: true }));
+    configuredAgents = [
+        agent({ alias: 'claude', type: 'claude', configPath: claudeHome }),
+        agent({ alias: 'codex', type: 'codex', configPath: movableCodex }),
+    ];
+    const first = await usageViewAfterRefresh();
+    assert.deepEqual(first.stale, []);
+    const codexAt = first.measuredAt.codex;
+
+    // Codex's directory goes away for a while; Claude is still measurable.
+    fs.rmSync(movableCodex, { recursive: true, force: true });
+    clock += 61_000;
+    dockerResult = { ...dockerResult, stdout: JSON.stringify({ claude: JSON.parse(SAMPLE_OUTPUT).claude }) };
+    const view = await usageViewAfterRefresh();
+
+    assert.deepEqual(bindMounts(dockerRuns.at(-1)!), [mountSpec(claudeHome, '/home/node/.claude')]);
+    assert.deepEqual(view.agents.codex, first.agents.codex, 'the last Codex numbers stay');
+    assert.equal(view.measuredAt.codex, codexAt);
+    assert.equal(view.measuredAt.claude, new Date(clock).toISOString());
+    assert.deepEqual(view.stale, ['codex']);
+    assert.match(view.detail ?? '', /credential directory of codex is not readable/);
+    const stored = persisted();
+    assert.equal(stored.codex?.alias, 'codex', 'the persisted snapshot keeps the Codex row');
+    assert.equal(stored.codex?.measuredAt, Date.parse(codexAt));
+    assert.equal(stored.claude?.measuredAt, clock);
+
+    // Disabling the account, unlike an unreadable directory, removes the row.
+    configuredAgents = [configuredAgents[0], { ...configuredAgents[1], enabled: false }];
+    clock += 61_000;
+    const disabled = await usageViewAfterRefresh();
+    assert.equal(disabled.agents.codex, undefined);
+    assert.equal(persisted().codex, undefined);
+});
+
+test('when every credential directory is missing, each enabled account keeps its last row, stale', async (t) => {
+    let clock = 1_000_000_000_000;
+    t.mock.method(Date, 'now', () => clock);
+    const { persisted } = memoryLastKnownStore(t);
+    const movableRoot = fs.mkdtempSync(path.join(credentialRoot, 'unreadable-'));
+    const movableClaude = path.join(movableRoot, 'claude');
+    const movableCodex = path.join(movableRoot, 'codex');
+    fs.mkdirSync(movableClaude);
+    fs.mkdirSync(movableCodex);
+    t.after(() => fs.rmSync(movableRoot, { recursive: true, force: true }));
+    configuredAgents = [
+        agent({ alias: 'claude', type: 'claude', configPath: movableClaude }),
+        agent({ alias: 'codex', type: 'codex', configPath: movableCodex }),
+    ];
+    const first = await usageViewAfterRefresh();
+    assert.deepEqual(first.stale, []);
+
+    fs.rmSync(movableClaude, { recursive: true, force: true });
+    fs.rmSync(movableCodex, { recursive: true, force: true });
+    clock += 61_000;
+    const runsBefore = dockerRuns.length;
+    const view = await usageViewAfterRefresh();
+
+    assert.equal(dockerRuns.length, runsBefore, 'nothing to mount: no container starts');
+    assert.deepEqual(view.agents, first.agents, 'both last measurements stay');
+    assert.deepEqual(view.measuredAt, first.measuredAt);
+    assert.deepEqual([...view.stale].sort(), ['claude', 'codex']);
+    assert.match(view.detail ?? '', /credential directory of claude is not readable/);
+    assert.match(view.detail ?? '', /credential directory of codex is not readable/);
+    assert.deepEqual(Object.keys(persisted()).sort(), ['claude', 'codex']);
+});
+
 test('no container starts when the cooling-down Claude account is the only source', async (t) => {
     configuredAgents = [agent({ alias: 'claude', type: 'claude', configPath: claudeHome })];
     const { tokenRequests } = expireClaudeCredentials(t, () => new Response('{}', { status: 429 }));
