@@ -24,6 +24,7 @@ import {
     handleJobError, cleanupJob, toClaudeResult, buildStartingWorkCommentBody
 } from './prCommentJobUtils.js';
 import { pickUpPendingCommentsWithClaim, applyPendingCommentCommandContext, restorePendingComments } from './prPendingComments.js';
+import { partitionCommentsByModelOverride, selectSurvivingModelOverride, type ModelOverrideRequest } from './prCommentCommandContext.js';
 import { executeReviewProcessing, type PRJobContext } from './prCommentReviewJob.js';
 import { applyWorkflowCostCap, pullRequestRunCostCapTarget, withRunCostCap } from './runCostCap.js';
 import { workflowReportsBlockers } from './blockedRunText.js';
@@ -84,7 +85,16 @@ interface ValidationResult {
 
 
 
-async function initializePRJobContext(job: Job<CommentJobData>): Promise<PRJobContext & { pickedUpComments: UnprocessedComment[]; originalUltrafixMeta: CommentJobData['ultrafixMeta'] }> {
+/** A /use or /switch model chosen for this run; it beats the pull request's model label. */
+type ModelOverrideContext = {
+    llmOverride?: string | null;
+    /** The comments that asked for llmOverride; it holds only while one of them is still to be processed. */
+    modelOverrideRequests?: ModelOverrideRequest[];
+    /** The job's model without any /use or /switch override, the label's fallback when the override lapses. */
+    llmWithoutOverride?: string | null;
+};
+
+async function initializePRJobContext(job: Job<CommentJobData>): Promise<PRJobContext & ModelOverrideContext & { pickedUpComments: UnprocessedComment[]; originalUltrafixMeta: CommentJobData['ultrafixMeta'] }> {
     const { pullRequestNumber, commentId, commentBody, commentAuthor, comments, repoOwner, repoName, correlationId, ultrafixMeta: originalUltrafixMeta } = job.data;
     const correlatedLogger = logger.withCorrelation(correlationId);
 
@@ -99,17 +109,100 @@ async function initializePRJobContext(job: Job<CommentJobData>): Promise<PRJobCo
     const isBatchJob = !!comments && Array.isArray(comments);
     const initialComments: UnprocessedComment[] = isBatchJob ? [...comments] : [{ id: commentId!, body: commentBody!, author: commentAuthor!, type: 'issue' as const }];
     // A plugin command runs alone: its instruction and library additions are its own, never other comments'.
-    const { commentsToProcess, pickedUpComments } = job.data.pluginCommand
+    const claimed = job.data.pluginCommand
         ? { commentsToProcess: initialComments, pickedUpComments: [] as UnprocessedComment[] }
-        : await pickUpPendingCommentsWithClaim(initialComments, { repoOwner, repoName, pullRequestNumber, correlatedLogger, redisClient });
+        : withRetainedClaims(
+            await pickUpPendingCommentsWithClaim(initialComments, { repoOwner, repoName, pullRequestNumber, correlatedLogger, redisClient }),
+            job.data.claimedPendingComments,
+        );
+    const queuedLlm = job.data.llm;
+    const { commentsToProcess, pickedUpComments, modelOverride, modelOverrideRequests } = await deferCommentsForOtherModels(job, claimed, { repoOwner, repoName, pullRequestNumber, correlatedLogger });
+    // A model the queued /use itself set is not the job's model once that request lapses.
+    const llmWithoutOverride = modelOverrideRequests.some(request => request.commentId === job.data.commandCommentId && request.model === queuedLlm) ? null : queuedLlm;
     applyPendingCommentCommandContext(job.data, commentsToProcess, correlatedLogger);
-    const { branchName: jobBranchName, llm: jobLlm } = job.data;
+    // Jobs queued before llmOverride existed still carry their /use model in the command fields.
+    if (!job.data.llmOverride && modelOverride) {
+        job.data.llmOverride = modelOverride;
+        job.data.llm = modelOverride;
+    }
+    const { branchName: jobBranchName, llm: jobLlm, llmOverride } = job.data;
     const jobRequest = { commandMode: job.data.commandMode, ultrafixMeta: job.data.ultrafixMeta, pluginCommand: job.data.pluginCommand };
-    return { pullRequestNumber, jobBranchName, repoOwner, repoName, llm: jobLlm, correlationId, correlatedLogger, primaryProcessingLabels, isBatchJob, commentsToProcess, pickedUpComments, originalUltrafixMeta, jobRequest };
+    return { pullRequestNumber, jobBranchName, repoOwner, repoName, llm: jobLlm, llmOverride, modelOverrideRequests, llmWithoutOverride, correlationId, correlatedLogger, primaryProcessingLabels, isBatchJob, commentsToProcess, pickedUpComments, originalUltrafixMeta, jobRequest };
 }
 
-async function validatePRAndComments(octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>, context: PRJobContext & { llm: string | null | undefined }): Promise<ValidationResult> {
-    const { commentsToProcess, pullRequestNumber, repoOwner, repoName, primaryProcessingLabels, correlatedLogger, llm: initialLlm } = context;
+type ClaimedComments = { commentsToProcess: UnprocessedComment[]; pickedUpComments: UnprocessedComment[] };
+
+/**
+ * Pending comments an earlier attempt claimed but could not hand back are this
+ * attempt's claims too, ahead of the ones it just claimed.
+ */
+function withRetainedClaims(claimed: ClaimedComments, retained: UnprocessedComment[] | undefined): ClaimedComments {
+    if (!retained?.length) return claimed;
+    const claimedIds = new Set(claimed.pickedUpComments.map(comment => comment.id));
+    const ownComments = claimed.commentsToProcess.filter(comment => !claimedIds.has(comment.id));
+    const ownIds = new Set(ownComments.map(comment => comment.id));
+    const seen = new Set<number>();
+    const pickedUpComments = [...retained, ...claimed.pickedUpComments].filter(comment => {
+        if (ownIds.has(comment.id) || seen.has(comment.id)) return false;
+        seen.add(comment.id);
+        return true;
+    });
+    return { commentsToProcess: [...ownComments, ...pickedUpComments], pickedUpComments };
+}
+
+/**
+ * Hand comments that ask for a different /use or /switch model than this run
+ * back to the pending list; the cleanup's pending-comment follow-up runs them
+ * on their own model. If that hand-back fails, every claimed comment is kept in
+ * the job's data before the attempt fails, so the retry claims them again.
+ */
+async function deferCommentsForOtherModels(
+    job: Job<CommentJobData>,
+    claimed: ClaimedComments,
+    options: { repoOwner: string; repoName: string; pullRequestNumber: number; correlatedLogger: Logger },
+): Promise<ClaimedComments & { modelOverride?: string; modelOverrideRequests: ModelOverrideRequest[] }> {
+    const partition = partitionCommentsByModelOverride(job.data, claimed.commentsToProcess, claimed.pickedUpComments);
+    const { modelOverride, modelOverrideRequests } = partition;
+    const { repoOwner, repoName, pullRequestNumber, correlatedLogger } = options;
+    const deferredIds = new Set(partition.deferredComments.map(comment => comment.id));
+    if (deferredIds.size > 0) {
+        try {
+            await restorePendingComments(partition.deferredComments, { repoOwner, repoName, pullRequestNumber, redisClient });
+        } catch (error) {
+            await retainClaimedComments(job, claimed.pickedUpComments, correlatedLogger);
+            throw error;
+        }
+        correlatedLogger.info({
+            pullRequestNumber, modelOverride,
+            deferredCommentIds: [...deferredIds], deferredModels: [...new Set(partition.deferredComments.map(comment => comment.llmOverride).filter(Boolean))],
+        }, 'Batch mixes /use models; deferring comments for another model to a separate run');
+    }
+    // This attempt now holds the retained claims: they run with it or go back to the pending list.
+    if (job.data.claimedPendingComments) {
+        delete job.data.claimedPendingComments;
+        await job.updateData(job.data);
+    }
+    return {
+        commentsToProcess: partition.commentsToProcess,
+        pickedUpComments: claimed.pickedUpComments.filter(comment => !deferredIds.has(comment.id)),
+        modelOverride, modelOverrideRequests,
+    };
+}
+
+/** Keep claimed comments in the job's durable data; the pending list no longer holds them. */
+async function retainClaimedComments(job: Job<CommentJobData>, pickedUpComments: UnprocessedComment[], correlatedLogger: Logger): Promise<void> {
+    if (pickedUpComments.length === 0) return;
+    job.data.claimedPendingComments = pickedUpComments;
+    try {
+        await job.updateData(job.data);
+        correlatedLogger.warn({ commentIds: pickedUpComments.map(comment => comment.id) }, 'Could not return claimed comments to the pending list; kept them on the job for its retry');
+    } catch (error) {
+        correlatedLogger.error({ commentIds: pickedUpComments.map(comment => comment.id), error: (error as Error).message }, 'Could not keep claimed comments for a retry');
+    }
+}
+
+async function validatePRAndComments(octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>, context: PRJobContext & ModelOverrideContext & { llm: string | null | undefined }): Promise<ValidationResult> {
+    const { commentsToProcess, pullRequestNumber, repoOwner, repoName, primaryProcessingLabels, correlatedLogger } = context;
     const prData = await octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
         owner: repoOwner, repo: repoName, pull_number: pullRequestNumber,
         mediaType: { format: 'full' }  // Get body_html with signed image URLs
@@ -126,10 +219,35 @@ async function validatePRAndComments(octokit: Awaited<ReturnType<typeof getAuthe
     if (validatedComments.length === 0) return { skip: true, reason: 'all_comments_deleted' };
     // A processing label (e.g. 'AI') opts the PR in; without one only explicit requests run.
     if (!await pullRequestJobAllowed(prData.data.labels, primaryProcessingLabels, { data: context.jobRequest ?? {}, comments: validatedComments, correlationId: context.correlationId })) return { skip: true, reason: 'missing_required_label' };
-    const llm = extractModelFromLabels(prData.data.labels, initialLlm, pullRequestNumber, correlatedLogger);
     const unprocessedComments = filterUnprocessedComments(validatedComments, prCommentsForValidation, botUsername, { pullRequestNumber, correlatedLogger });
     if (unprocessedComments.length === 0) return { skip: true, reason: 'already_processed' };
+    const llm = resolveRunModel(context, prData.data.labels, unprocessedComments);
     return { skip: false, prData, validatedComments, unprocessedComments, llm, prCommentsForValidation };
+}
+
+/**
+ * A /use or /switch model beats the pull request's model label, but only while
+ * a request that asked for it is still to be processed: a deleted or already
+ * handled /use comment does not choose the model for the comments left.
+ */
+function resolveRunModel(
+    context: ModelOverrideContext & { llm: string | null | undefined; pullRequestNumber: number; correlatedLogger: Logger },
+    labels: Array<{ name: string }>,
+    unprocessedComments: UnprocessedComment[],
+): string | null {
+    const { pullRequestNumber, correlatedLogger } = context;
+    const llmOverride = context.modelOverrideRequests
+        ? selectSurvivingModelOverride(context.modelOverrideRequests, unprocessedComments)
+        : context.llmOverride;
+    if (llmOverride) {
+        correlatedLogger.info({ pullRequestNumber, llmOverride }, 'Using model requested by /use or /switch instead of the PR label');
+        return llmOverride;
+    }
+    if (context.llmOverride) {
+        correlatedLogger.info({ pullRequestNumber, droppedLlmOverride: context.llmOverride }, 'No remaining request asks for the /use or /switch model; using the PR model');
+        return extractModelFromLabels(labels, context.llmWithoutOverride, pullRequestNumber, correlatedLogger);
+    }
+    return extractModelFromLabels(labels, context.llm, pullRequestNumber, correlatedLogger);
 }
 
 function checkTerminalStateAfterExecution(currentState: { state: string } | null, taskId: string, correlatedLogger: Logger): void {

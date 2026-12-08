@@ -130,7 +130,11 @@ function applyCommandComment(jobData: CommentJobData, comment: UnprocessedCommen
 }
 
 function applyModelOverride(jobData: CommentJobData, latestCommandComment: UnprocessedComment | undefined, latestOverrideComment: ModelOverride | undefined): void {
-    if (latestOverrideComment?.llmOverride !== undefined) jobData.llm = latestOverrideComment.llmOverride;
+    if (latestOverrideComment?.llmOverride !== undefined) {
+        jobData.llm = latestOverrideComment.llmOverride;
+        // An explicit /use or /switch model beats the pull request's model label.
+        if (latestOverrideComment.llmOverride) jobData.llmOverride = latestOverrideComment.llmOverride;
+    }
     if (
         latestCommandComment?.commandMode === 'review'
         && !latestCommandComment.requestedModels?.length
@@ -165,4 +169,91 @@ export function applyPendingCommentCommandContext(jobData: CommentJobData, comme
         queuedCommandCommentCreatedAt: queuedCommandChronology?.createdAt,
         overrideCommentId: latestOverrideComment?.id,
     }, 'Applied command context from pending batched comment');
+}
+
+/** The model the queued job was enqueued with by /use or /switch, if any, with the comment that asked for it. */
+function queuedJobModelOverride(jobData: CommentJobData): ModelOverrideRequest | undefined {
+    const model = jobData.llmOverride
+        || ((jobData.commandMode === 'use' || jobData.commandMode === 'switch') && jobData.commandCommentId !== undefined
+            ? jobData.requestedModels?.[0] ?? jobData.llm ?? undefined
+            : undefined);
+    return model ? { model, commentId: jobData.commandCommentId } : undefined;
+}
+
+/** A /use or /switch model and the comment that asked for it. */
+export interface ModelOverrideRequest {
+    model: string;
+    /** The requesting comment; absent only for a job that does not record it. */
+    commentId?: number;
+}
+
+/**
+ * The model the surviving requests ask for. A request whose comment was deleted
+ * or already processed no longer chooses the model for the comments that remain.
+ */
+export function selectSurvivingModelOverride(requests: ModelOverrideRequest[], survivingComments: Pick<UnprocessedComment, 'id'>[]): string | undefined {
+    const survivingIds = new Set(survivingComments.map(comment => comment.id));
+    return requests.find(request => request.commentId === undefined || survivingIds.has(request.commentId))?.model;
+}
+
+export interface ModelOverridePartition {
+    /** Comments this run handles: every one of them asks for the same model (or none). */
+    commentsToProcess: UnprocessedComment[];
+    /** Comments that ask for a different /use or /switch model, left for a later run. */
+    deferredComments: UnprocessedComment[];
+    /** The model this run's comments asked for, if any. */
+    modelOverride?: string;
+    /** Every request for modelOverride in this run, in priority order, each with its comment. */
+    modelOverrideRequests: ModelOverrideRequest[];
+}
+
+function requestsFor(model: string | undefined, queued: ModelOverrideRequest | undefined, comments: UnprocessedComment[]): ModelOverrideRequest[] {
+    if (!model) return [];
+    return [
+        ...(queued?.model === model ? [queued] : []),
+        ...comments.filter(comment => comment.llmOverride === model).map(comment => ({ model, commentId: comment.id })),
+    ];
+}
+
+/**
+ * One agent run serves one model. When a batch holds comments that ask for
+ * different /use or /switch models, the run keeps the first model asked for
+ * (the queued command's, then the batch's in arrival order) and defers the
+ * first comment asking for another model, with every comment after it, to a
+ * later run, instead of running them all on a single model.
+ */
+export function partitionCommentsByModelOverride(
+    jobData: CommentJobData,
+    commentsToProcess: UnprocessedComment[],
+    pickedUpComments: UnprocessedComment[],
+): ModelOverridePartition {
+    const pickedUpIds = new Set(pickedUpComments.map(comment => comment.id));
+    const queued = queuedJobModelOverride(jobData);
+    let modelOverride = queued?.model;
+    let splitIndex = -1;
+    for (let index = 0; index < commentsToProcess.length; index++) {
+        const comment = commentsToProcess[index];
+        const requested = comment.llmOverride || undefined;
+        if (!requested) continue;
+        if (modelOverride === undefined) {
+            modelOverride = requested;
+            continue;
+        }
+        // Only comments claimed from the pending list can be handed back to it.
+        if (requested !== modelOverride && pickedUpIds.has(comment.id)) {
+            splitIndex = index;
+            break;
+        }
+    }
+    if (splitIndex < 0) return { commentsToProcess, deferredComments: [], modelOverride, modelOverrideRequests: requestsFor(modelOverride, queued, commentsToProcess) };
+    const kept = commentsToProcess.slice(0, splitIndex);
+    const rest = commentsToProcess.slice(splitIndex);
+    // The job's own comments stay with it even if they trail a deferred one.
+    const processed = [...kept, ...rest.filter(comment => !pickedUpIds.has(comment.id))];
+    return {
+        commentsToProcess: processed,
+        deferredComments: rest.filter(comment => pickedUpIds.has(comment.id)),
+        modelOverride,
+        modelOverrideRequests: requestsFor(modelOverride, queued, processed),
+    };
 }
