@@ -5,9 +5,10 @@
  * `agentTankBundledRunner.ts`, which decides between the two.
  *
  * Probe costs stay bounded:
- * - the runner's cache and in-flight coalescing apply unchanged;
- * - a runtime starts at most one probe per `AGENT_TANK_REMOTE_MIN_INTERVAL_MS`
- *   (an operator's explicit refresh excepted);
+ * - the runner's cache, refresh cadence and in-flight coalescing apply
+ *   unchanged (a deployment may opt into a least time between two probes per
+ *   runtime with `AGENT_TANK_REMOTE_MIN_INTERVAL_MS`; off by default, and an
+ *   operator's explicit refresh is never held back by it);
  * - a probe never waits for capacity a queued agent run needs (the login
  *   Sprite, or a Fly Machine only while another stays free), it is skipped;
  * - nothing starts while the instance drains for an idle stop.
@@ -23,8 +24,11 @@ import { runRemoteAgentTankProbe, type RemoteAgentTankBackend } from './agentTan
 
 /** A Remote probe may provision its Sprite (minutes) first, so it gets a longer bound than the Docker run. */
 const DEFAULT_REMOTE_TIMEOUT_MS = 10 * 60_000;
-/** A remote probe starts a billable Sprite or Machine; this is the least time between two per runtime. */
-const DEFAULT_REMOTE_MIN_INTERVAL_MS = 15 * 60_000;
+/**
+ * Optional least time between two remote probes per runtime. Off by default:
+ * the existing cache and per-call refreshes set the cadence, as on Docker.
+ */
+const DEFAULT_REMOTE_MIN_INTERVAL_MS = 0;
 
 /** Nothing to refresh, or already refreshed: the probe cannot rotate a token. */
 export const PROBEABLE_CLAUDE_STATUSES: ReadonlySet<ClaudeOAuthRefreshStatus> = new Set<ClaudeOAuthRefreshStatus>([
@@ -46,7 +50,7 @@ export interface RemoteBundledRun {
      * another, so a later, slower one must not make this measurement look newer.
      */
     results: Array<{ stdout: string; aliases: Record<string, string>; measuredAt: number }>;
-    /** At least one runtime started nothing (throttled, no capacity, idle drain). */
+    /** At least one runtime started nothing (no capacity, idle drain, an opted-in interval). */
     skipped: boolean;
     /**
      * Provider key -> alias of each account whose runtime produced no new
@@ -68,8 +72,9 @@ function positiveEnv(name: string, fallback: number, allowZero = false): number 
 
 /**
  * The oldest remote measurement still handed out while no new probe can run
- * (interval, no capacity, idle drain): one probe interval plus one probe's time
- * bound, the age a measurement reaches between two probes that do run. Past it
+ * (no capacity, idle drain, an opted-in interval): any configured probe
+ * interval plus one probe's time bound, the age a measurement reaches between
+ * two probes that do run. Past it
  * the measurement no longer describes current usage and readers get nothing.
  */
 export function remoteSnapshotMaxAgeMs(): number {

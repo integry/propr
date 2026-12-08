@@ -212,7 +212,8 @@ beforeEach(() => {
         agent({ alias: 'claude', type: 'claude', configPath: claudeHome }),
         agent({ alias: 'codex', type: 'codex', configPath: codexHome }),
     ];
-    process.env.AGENT_TANK_REMOTE_MIN_INTERVAL_MS = '0';
+    // The default configuration: no remote probe interval.
+    delete process.env.AGENT_TANK_REMOTE_MIN_INTERVAL_MS;
 });
 
 afterEach(() => {
@@ -330,7 +331,32 @@ test('a Fly probe never takes the last free Machine: it is skipped and the reaso
     assert.equal(getBundledAgentTankProbeIssue(), undefined);
 });
 
-test('remote probes keep the cache and run at most once per interval unless an operator asks', async () => {
+test('by default remote probes keep the existing cache and cadence: each forced and post-call refresh probes again', async (t) => {
+    let clock = 1_000_000_000_000;
+    t.mock.method(Date, 'now', () => clock);
+    const stub = spriteStub();
+    useSprites(stub);
+    const { refreshAgent } = await import('../packages/core/src/services/agentTankService.js');
+
+    const first = await refreshBundledStatuses();
+    assert.ok(first);
+    // Within the cache TTL: the snapshot, nothing started.
+    assert.deepEqual(await refreshBundledStatuses(), first);
+    assert.equal(stub.calls.acquired.length, 1);
+    // A forced (per-call) refresh right after the first probe gets a new measurement.
+    assert.ok(await refreshBundledStatuses({ force: true }));
+    assert.equal(stub.calls.acquired.length, 2);
+    // A post-call measurement is not held back either.
+    await refreshAgent('claude', 1000, 'post-call');
+    assert.equal(stub.calls.acquired.length, 3);
+    // Past the cache TTL an ordinary refresh probes again, minutes after the last one.
+    clock += 61_000;
+    assert.ok(await refreshBundledStatuses());
+    assert.equal(stub.calls.acquired.length, 4);
+    assert.equal(getBundledAgentTankProbeIssue(), undefined);
+});
+
+test('an opted-in remote interval keeps the cache and runs at most once per interval unless an operator asks', async () => {
     process.env.AGENT_TANK_REMOTE_MIN_INTERVAL_MS = String(60 * 60_000);
     const stub = spriteStub();
     useSprites(stub);

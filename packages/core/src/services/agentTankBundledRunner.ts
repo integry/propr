@@ -567,7 +567,7 @@ export function getBundledStatusForAlias(
  * coalescing concurrent callers onto one container run.
  *
  * `operator` marks an explicit refresh by a person (the Settings refresh
- * button): it is not held back by the remote probe interval.
+ * button): it is not held back by an opted-in remote probe interval.
  */
 export async function refreshBundledStatuses(
     options: { force?: boolean; operator?: boolean; phase?: 'pre-call' | 'post-call' } = {}

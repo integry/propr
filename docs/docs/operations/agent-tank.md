@@ -78,7 +78,7 @@ An instance launched on Fly has no Docker daemon (the app image carries the `doc
 
 Only the files Agent Tank reads (Claude's `.credentials.json` and the account fields of `.claude.json`, Codex's `auth.json`, Antigravity's token) are copied from the managed credential store on the volume, as private files of the agent user; the Sprite or Machine is destroyed as soon as the output is read. An expired Claude token is refreshed in-process against that store first, so the rotated token is saved on the volume rather than lost with the sandbox. Every provider, Claude included, is read through its CLI's usage command in a pseudo-terminal, never Agent Tank's Claude API mode: Sprite provisioning installs the `claude`, `codex` and `agy` CLIs, the Fly Machine image already carries them, and Claude's account fields from `.claude.json` sit in the config directory the CLI reads.
 
-To keep costs bounded, the cache and refresh triggers stay the same, and in addition each runtime starts at most one probe per `AGENT_TANK_REMOTE_MIN_INTERVAL_MS` (15 minutes by default; the Settings refresh button is not held back). A probe that finds no free capacity is skipped, not queued, and nothing starts while the instance drains for an idle stop. A `--legacy-docker` Fly deploy runs dockerd in its Machine and keeps using the Docker path.
+To keep costs bounded, the cache, refresh cadence and coalescing of concurrent refreshes stay the same as on Docker. A deployment can additionally set `AGENT_TANK_REMOTE_MIN_INTERVAL_MS` so each runtime starts at most one probe per interval (off by default; the Settings refresh button is not held back). A probe that finds no free capacity is skipped, not queued, and nothing starts while the instance drains for an idle stop. A `--legacy-docker` Fly deploy runs dockerd in its Machine and keeps using the Docker path.
 
 When neither a Docker daemon nor a Sprites / Fly Machines runtime is available, detection does not offer bundled mode, and Settings and `propr doctor` show why instead of a silent `bundled_run_failed`.
 
@@ -153,7 +153,7 @@ Because this is a backend setting rather than a stack container, `propr tank` ta
 - `AGENT_TANK_URL` — initial service URL imported with the mode. Applies to `external` mode only.
 - `AGENT_TANK_BUNDLED_TIMEOUT_MS` — how long a bundled refresh container may run before it is abandoned (default `120000`).
 - `AGENT_TANK_BUNDLED_CACHE_TTL_MS` — how long a bundled snapshot stays fresh before the next refresh starts a container (default `60000`).
-- `AGENT_TANK_REMOTE_MIN_INTERVAL_MS` — without Docker, the least time between two usage probes on a Sprite or Fly Machine per runtime (default `900000`).
+- `AGENT_TANK_REMOTE_MIN_INTERVAL_MS` — without Docker, an optional least time between two usage probes on a Sprite or Fly Machine per runtime (default `0`, off).
 - `AGENT_TANK_REMOTE_TIMEOUT_MS` — how long a probe on a Sprite or Fly Machine may take, provisioning included, before it is abandoned (default `600000`).
 - `ANALYSIS_AGENT_TANK_TIMEOUT_MS` — per-request timeout for the pre/post-call usage probes (kept short so tracking never slows a task).
 
