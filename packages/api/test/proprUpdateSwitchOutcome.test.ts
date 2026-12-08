@@ -255,3 +255,64 @@ describe('rollback guard: a rollback Fly did not answer', () => {
     assert.equal(g.calls(), 2);
   });
 });
+
+/** Makes every record write after the first `allowed` ones fail, as on a volume that filled up meanwhile. */
+function failWritesAfter(h: Harness, allowed: number) {
+  const write = h.store.writeRecord.bind(h.store);
+  let writes = 0;
+  h.store.writeRecord = record => {
+    writes += 1;
+    if (writes > allowed) throw new Error('ENOSPC: no space left on device');
+    write(record);
+  };
+}
+
+describe('Fly self-update: a failed note about an unconfirmed switch does not drop the guard', () => {
+  test('an update whose outcome stays unknown keeps the guard, and its pending record, when the note cannot be written', async () => {
+    const h = harness();
+    failingSwitch(h, lostAnswer(), { applied: false });
+    failWritesAfter(h, 1);
+    const update = createFlySelfUpdate(h.deps);
+    const prepared = await update.prepare({});
+    const started = await update.start({ operationId: prepared.operationId });
+    assert.equal(started.guard?.machineId, 'guard-1', 'the page can still roll back an image that never comes up');
+    assert.deepEqual(h.events, ['guard', 'hold', 'switch'], 'neither the hold nor the guard is let go');
+    assert.equal(h.store.readRecord()?.phase, 'restarting', 'the record written before the switch stays pending');
+    assert.match(started.record.message ?? '', /Fly did not confirm the switch/);
+    // The update is no longer prepared: neither a cancel nor a retry can remove the guard now.
+    await update.cancel(prepared.operationId);
+    await rejectsWith(update.start({ operationId: prepared.operationId }), 'UPDATE_NOT_PREPARED');
+    assert.ok(!h.events.includes('guard-destroyed'));
+  });
+
+  test('a refused update still removes the guard when its failure cannot be recorded', async () => {
+    const h = harness();
+    failingSwitch(h, new FlyUpdateApiError(422, 'Fly Machines API POST machine m-123 failed with HTTP 422: invalid config'), { applied: false });
+    failWritesAfter(h, 1);
+    await assert.rejects(prepareAndStart(createFlySelfUpdate(h.deps), {}), /ENOSPC/);
+    assert.ok(h.events.includes('guard-destroyed'), 'Fly refused it: the Machine keeps its image');
+  });
+
+  test('a prepared rollback whose outcome stays unknown keeps the guard that watches it when the note cannot be written', async () => {
+    const h = harness({ machine: { id: 'm-123', config: { image: TO, metadata: { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: FROM } } } });
+    failingSwitch(h, lostAnswer(), { applied: false });
+    failWritesAfter(h, 1);
+    const update = createFlySelfUpdate(h.deps);
+    const prepared = await update.prepareRollback({});
+    const { record, guard } = await update.rollback({ operationId: prepared.operationId });
+    assert.equal(guard?.machineId, 'guard-1');
+    assert.equal(record.phase, 'rolling_back');
+    assert.equal(h.store.readRecord()?.phase, 'rolling_back');
+    await update.cancel(prepared.operationId);
+    assert.deepEqual(h.events, ['guard', 'hold', 'switch']);
+  });
+
+  test('a rollback prepared and started at once keeps its guard too', async () => {
+    const h = harness({ machine: { id: 'm-123', config: { image: TO, metadata: { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: FROM } } } });
+    failingSwitch(h, lostAnswer(), { applied: false });
+    failWritesAfter(h, 1);
+    const { guard } = await createFlySelfUpdate(h.deps).rollback();
+    assert.equal(guard?.machineId, 'guard-1');
+    assert.deepEqual(h.events, ['guard', 'hold', 'switch']);
+  });
+});

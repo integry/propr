@@ -361,8 +361,10 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
    * that may still happen, keeps the pending record (confirmed at boot) and
    * the hold (released by the restarted process, or by its lease when no
    * restart follows); the record is returned, with a message when unconfirmed.
+   * Writing that message is best-effort: the switch was sent either way, and
+   * a failed write must not read as a refusal to the caller.
    */
-  const switchMachine = async ({ client, record, body, applied, confirmed, action, failure, onRequest }: {
+  const switchMachine = async ({ client, record, body, applied, confirmed, action, failure, onRequest, onRefused }: {
     client: FlyMachineUpdateClient;
     record: FlyUpdateRecord;
     body: Parameters<FlyMachineUpdateClient['updateMachine']>[0];
@@ -371,8 +373,10 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
     confirmed: boolean;
     action: 'update' | 'rollback';
     failure: string;
-    /** Called right before the switch request: what throws after it is a refusal by Fly. */
+    /** Called right before the switch request: from then on Fly may apply it, unless it refused it. */
     onRequest?: () => void;
+    /** Called once Fly is known to have refused the switch: only then may the caller drop the guard. */
+    onRefused?: () => void;
   }): Promise<FlyUpdateRecord> => {
     const hold = await holdForRestart(confirmed, action);
     // Recorded before the switch: Fly stops this process right after it accepts the new config.
@@ -386,6 +390,7 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
       const { outcome } = await reconcileFailedFlySwitch(error, () => client.getMachine(), applied ?? record.toImage);
       if (outcome === 'switched') return record;
       if (outcome === 'refused') {
+        onRefused?.();
         const refused = apiFailure(error, failure);
         deps.store.writeRecord({ ...record, phase: 'failed', finishedAt: new Date(now()).toISOString(), message: refused.message });
         await hold.release();
@@ -393,7 +398,12 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
       }
       const reason = error instanceof Error ? error.message : String(error);
       const pending: FlyUpdateRecord = { ...record, message: `Fly did not confirm the switch (${reason}); the Machine may still restart on ${record.toImage}.` };
-      deps.store.writeRecord(pending);
+      try {
+        deps.store.writeRecord(pending);
+      } catch (writeError) {
+        // The record written before the switch still says it is pending; only the message is lost.
+        console.warn(`[update] The unconfirmed ${action} could not be noted (${writeError instanceof Error ? writeError.message : String(writeError)}); its pending record stays.`);
+      }
       return pending;
     }
   };
@@ -464,7 +474,8 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
       throw new FlyUpdateError('UPDATE_NOT_PREPARED', 409, 'This update was prepared too long ago and lapsed. Start it again.');
     }
     operation.starting = true;
-    let requested = false;
+    // 'requested': Fly may apply the switch, so the guard must stay; 'refused': Fly said no, so it has nothing to roll back.
+    let sent = 'no' as 'no' | 'requested' | 'refused';
     try {
       const context = requireContext();
       const { client, machine } = await authorize(context);
@@ -479,7 +490,8 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
       };
       const record = await switchMachine({
         client, record: planned, body: update.body, confirmed: input.confirmRunningWork === true,
-        action: 'update', failure: 'Switching the Machine image failed', onRequest: () => { requested = true; },
+        action: 'update', failure: 'Switching the Machine image failed',
+        onRequest: () => { sent = 'requested'; }, onRefused: () => { sent = 'refused'; },
       });
       // Also when Fly did not confirm the switch: the guard stays, so a new image that never comes up can still be rolled back.
       await prepared.settle(operation, true);
@@ -487,7 +499,10 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
     } catch (error) {
       operation.starting = false;
       // Refused by Fly: the Machine keeps its image, so the guard has nothing to roll back.
-      if (requested || now() >= operation.expiresAt) await prepared.settle(operation, false);
+      if (sent === 'refused') await prepared.settle(operation, false);
+      // Sent and not refused: Fly may still switch, so the guard stays (and the update cannot be started or cancelled again).
+      else if (sent === 'requested') await prepared.settle(operation, true);
+      else if (now() >= operation.expiresAt) await prepared.settle(operation, false);
       throw error;
     }
   };

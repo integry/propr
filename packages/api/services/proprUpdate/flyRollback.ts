@@ -49,6 +49,7 @@ export interface FlyRollbackDeps {
     action: 'update' | 'rollback';
     failure: string;
     onRequest?: () => void;
+    onRefused?: () => void;
   }) => Promise<FlyUpdateRecord>;
 }
 
@@ -128,7 +129,8 @@ export function createFlyRollbacks(deps: FlyRollbackDeps) {
       throw new FlyUpdateError('UPDATE_NOT_PREPARED', 409, 'This rollback was prepared too long ago and lapsed. Start it again.');
     }
     operation.starting = true;
-    let requested = false;
+    // 'requested': Fly may apply the switch, so the guard must stay to watch it; 'refused': nothing will happen to watch.
+    let sent = 'no' as 'no' | 'requested' | 'refused';
     try {
       const context = deps.requireContext();
       const { client, machine, candidate } = await deps.authorize(context);
@@ -151,7 +153,7 @@ export function createFlyRollbacks(deps: FlyRollbackDeps) {
         client, record, body: update.body, confirmed: input.confirmRunningWork === true, action: 'rollback', failure: 'Rolling back the Machine image failed',
         // Either the restore-only boot is set up, or it already ran and switched the Machine.
         applied: shown => flyRollbackRestorePlan(shown.config)?.requestedAt === requestedAt || flyMachineAppImage(shown.config) === target,
-        onRequest: () => { requested = true; },
+        onRequest: () => { sent = 'requested'; }, onRefused: () => { sent = 'refused'; },
       });
       // Also when Fly did not confirm the switch: the guard watches whatever follows.
       await preparedRollbacks.settle(operation, true);
@@ -159,7 +161,10 @@ export function createFlyRollbacks(deps: FlyRollbackDeps) {
     } catch (error) {
       operation.starting = false;
       // Refused by Fly: the Machine keeps its image, so there is nothing to watch.
-      if (requested || deps.now() >= operation.expiresAt) await preparedRollbacks.settle(operation, false);
+      if (sent === 'refused') await preparedRollbacks.settle(operation, false);
+      // Sent and not refused: Fly may still switch, so the guard stays to watch it.
+      else if (sent === 'requested') await preparedRollbacks.settle(operation, true);
+      else if (deps.now() >= operation.expiresAt) await preparedRollbacks.settle(operation, false);
       throw error;
     }
   };
