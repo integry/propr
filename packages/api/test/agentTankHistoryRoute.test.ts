@@ -24,6 +24,7 @@ await mock.module('@propr/core', {
     loadAgentTankSettings: async () => ({ mode: 'bundled', enabled: true, url: 'http://0.0.0.0:3456' }),
     saveAgentTankSettings: async () => {},
     refreshBundledStatuses: async () => undefined,
+    readBundledStatusesWithoutWaiting: () => undefined,
     getAgentTankStatuses: async () => undefined,
     getBundledUsageView: async () => ({ agents: {}, measuredAt: {}, stale: [] }),
     bundledAgentTankAvailability: async () => ({ usable: false, agents: 0, transports: [] }),

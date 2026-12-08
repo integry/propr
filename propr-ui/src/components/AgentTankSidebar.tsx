@@ -17,6 +17,8 @@ import { useLiveResource } from '../hooks/useLiveResource';
 import { UsageMetricHistoryTrigger } from './usageHistory/UsageMetricHistoryOverlay';
 import { noteAgentTankUsageEnabled } from './usageHistory/useUsageMetricHistory';
 import { describeFreshness, useMinuteClock, type UsageFreshness } from './agentTankUsageFreshness';
+import { UsageLoadingPlaceholder } from './AgentTankUsagePlaceholder';
+import { useRememberUsageShown } from './agentTankUsageShown';
 
 // Which provider rows are expanded is a preference, not session state: someone
 // watching Claude's weekly quotas wants the same rows open after a reload.
@@ -290,6 +292,22 @@ const UsagePanelBody: React.FC<{ freshness: UsageFreshness; scrollable: boolean;
   </div>
 );
 
+// The rows to show, sorted, and how current they are. A probe that has never
+// measured anything (bundled mode) still shows the block, saying what it waits
+// for; rows the latest probe did not measure come from their last measurement.
+// Nothing configured to measure hides it (`freshness` is null).
+function projectUsage(data: AgentTankUsageResponse | null, now: number): {
+  agents: AgentUsageData[];
+  freshness: UsageFreshness | null;
+} {
+  if (!data?.enabled) return { agents: [], freshness: null };
+  const agents = Object.values(data.agents ?? {})
+    .filter(a => a.usage || a.error)
+    .sort((a, b) => getProviderRank(a.name) - getProviderRank(b.name));
+  const freshness = describeFreshness(data, agents, now);
+  return { agents, freshness: agents.length > 0 || freshness.waiting ? freshness : null };
+}
+
 interface AgentTankSidebarProps {
   allowManualRefresh?: boolean;
   className?: string;
@@ -347,19 +365,14 @@ const AgentTankSidebar: React.FC<AgentTankSidebarProps> = ({
   }, [refreshNow]);
 
 
-  // Don't render if disabled or loading
-  if (loading) return null;
-  if (!data?.enabled) return null;
+  const { agents, freshness } = projectUsage(data, now);
+  useRememberUsageShown(!loading && data !== null, freshness !== null);
 
-  const agents = Object.values(data.agents ?? {})
-    .filter(a => a.usage || a.error)
-    .sort((a, b) => getProviderRank(a.name) - getProviderRank(b.name));
-  // A probe that has never measured anything (bundled mode) still shows the
-  // block, saying what it waits for; rows the latest probe did not measure come
-  // from their last measurement. Nothing configured to measure hides it.
-  const freshness = describeFreshness(data, agents, now);
+  // While the first read is in flight, hold the block's place when it was
+  // shown last time; the read (or a pushed socket snapshot) replaces it.
+  if (loading && !data) return <UsageLoadingPlaceholder layout={layout} className={className} />;
+  if (!freshness) return null;
   const { waiting, waitingText } = freshness;
-  if (agents.length === 0 && !waiting) return null;
 
   const expandedAgents = savedExpansion ?? defaultExpansion(agents, expandAll);
   const toggleAgent = (agentName: string) => {

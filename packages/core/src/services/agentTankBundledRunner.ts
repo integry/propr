@@ -12,9 +12,9 @@ import { readManagedAgentPin } from '../agents/managedAgentPin.js';
  * transport stays readable and an upstream schema change is a local edit.
  */
 
-import fs from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import logger from '../utils/logger.js';
+import { getEventPublisher } from '../utils/eventPublisher.js';
 import { executeDockerCommand } from '../claude/docker/dockerExecutor.js';
 import { loadAgents, resolveConfigPath, resolveCodexConfigPath } from '../config/configManager.js';
 import { CONTAINER_CONFIG_PATHS } from '../agents/types.js';
@@ -34,6 +34,9 @@ import {
     type BundledRunResult, type CachedSnapshot, type MeasuredRun,
 } from './agentTankBundledSnapshot.js';
 import { bundledDockerAvailable } from './agentTankBundledTransport.js';
+import { backendSharesHostFilesystem, buildCredentialMountArgs, credentialSourceIsUsable, missingBindSources, mountField } from './agentTankBundledMounts.js';
+
+export { missingBindSources };
 import { buildBundledAgentTankConfig, type BundledAgentTankEntry } from './agentTankBundledConfig.js';
 
 export { buildBundledAgentTankConfig, type BundledAgentTankEntry };
@@ -131,6 +134,10 @@ let inFlightRemote = false;
 let lastProbeIssue: string | undefined;
 /** The last refresh started no probe (remote interval, capacity, idle drain) or was not waited for. */
 let lastRefreshDeferred = false;
+/** When a display read last started a background refresh (see `readBundledStatusesWithoutWaiting`). */
+let lastBackgroundStartAt: number | undefined;
+/** Shown with the last-known rows while a refresh is still measuring and nothing went wrong. */
+const PROBE_RUNNING_ISSUE = 'A usage probe is still running; usage updates when it finishes.';
 
 function timeoutMs(): number {
     const parsed = Number.parseInt(process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS || '', 10);
@@ -161,87 +168,6 @@ function hostCredentialPath(agent: AgentConfig): string | undefined {
             'Skipping agent for bundled Agent Tank: credential path is unavailable');
         return undefined;
     }
-}
-
-/**
- * Whether this process and the Docker daemon share one filesystem namespace.
- *
- * The backend normally runs in its own container against the host daemon, so
- * the two namespaces are different and a host pathname says nothing about what
- * this process can stat.
- */
-function backendSharesHostFilesystem(): boolean {
-    const flag = process.env.PROPR_CONTAINERIZED?.trim().toLowerCase();
-    if (flag === '1' || flag === 'true') return false;
-    if (flag === '0' || flag === 'false') return true;
-    return !fs.existsSync('/.dockerenv');
-}
-
-/**
- * Decide whether a resolved host credential path may be used as a bind source.
- *
- * A local `existsSync` hit is good news in either namespace. A miss only means
- * anything when this process shares the daemon's filesystem: inside the backend
- * container a credential directory that went through the deployment's host
- * mapping (`HOST_CODEX_DIR`, a non-identity `*_CONFIG_PATH`, a managed root that
- * is not mounted here) is perfectly valid for the daemon and simply invisible to
- * us. Discarding it there would silently disable bundled mode - and suppress the
- * detection banner's bundled offer - for a correctly configured install. What we
- * cannot see, the daemon checks for us: credentials are mounted with
- * `--mount type=bind`, which refuses to start the container when the source is
- * missing on the host instead of inventing an empty directory the way `-v` does.
- */
-function credentialSourceIsUsable(agent: AgentConfig, hostPath: string): boolean {
-    if (fs.existsSync(hostPath)) return true;
-    if (backendSharesHostFilesystem()) {
-        logger.debug({ agentAlias: agent.alias },
-            'Skipping agent for bundled Agent Tank: credential directory does not exist');
-        return false;
-    }
-    logger.debug({ agentAlias: agent.alias },
-        'Bundled Agent Tank credential directory is not visible to the backend; letting the Docker daemon resolve it');
-    return true;
-}
-
-/**
- * Render one `--mount` field, quoting the way Docker's CSV parser expects when
- * the value contains a comma or quote (a path may legally contain either, and
- * an unquoted comma would be read as the start of another field).
- */
-function mountField(key: string, value: string): string {
-    return /[",]/.test(value)
-        ? `"${key}=${value.replace(/"/g, '""')}"`
-        : `${key}=${value}`;
-}
-
-/**
- * Read-only bind mounts for every credential source.
- *
- * `--mount` rather than `-v` deliberately: usage inspection must never mutate
- * the credentials the real agent runs depend on, and a missing source must fail
- * the run rather than be created as an empty directory that Agent Tank would
- * report as "no usage" for a perfectly healthy account.
- */
-function buildCredentialMountArgs(sources: BundledCredentialSource[]): string[] {
-    return sources.flatMap(source => ['--mount', [
-        'type=bind',
-        mountField('source', source.hostPath),
-        mountField('target', source.entry.configPath),
-        'readonly',
-    ].join(',')]);
-}
-
-/**
- * Host paths the daemon refused because they do not exist.
- *
- * This is the namespace-correct existence check the backend cannot perform
- * itself, read back out of the daemon's error so one unauthenticated agent
- * drops out of the run instead of taking every other agent's usage with it.
- */
-export function missingBindSources(stderr: string): string[] {
-    return [...stderr.matchAll(/bind source path does not exist:[ \t]*(.*?)\.?[ \t]*$/gm)]
-        .map(match => match[1])
-        .filter(Boolean);
 }
 
 /**
@@ -571,6 +497,68 @@ export function getBundledStatusForAlias(
 }
 
 /**
+ * Start a run, or join the one already in flight. Only a run that measured
+ * something replaces the cache: a transient failure must not blank out a good
+ * recent snapshot, and a runtime left unmeasured keeps its own entry.
+ */
+function startBundledRun(options: { operator?: boolean } = {}): Promise<BundledRunOutcome> {
+    if (inFlight) return inFlight;
+    // Decided before the run starts, so the first caller already gets the bounded wait.
+    inFlightRemote = !bundledDockerAvailable();
+    inFlight = runBundledAgentTank({ operator: options.operator })
+        .then(async result => {
+            if (result && result !== SKIPPED) {
+                const now = Date.now();
+                cached = toCachedSnapshot(result, now);
+                await recordLastKnown(cached, result.configured ?? cached.aliases, now, result);
+                lastProbeIssue = outstandingProbeIssue(); // kept until the affected accounts recover
+                return { agents: cached.agents, aliases: cached.aliases };
+            }
+            return result;
+        })
+        .finally(() => { inFlight = undefined; inFlightRemote = false; });
+    return inFlight;
+}
+
+/** Tell every open sidebar to re-read usage; the shell broadcaster pushes the new snapshot. */
+async function announceBundledUsage(): Promise<void> {
+    try {
+        await getEventPublisher().publishUsageUpdate({ source: 'agent-tank', occurredAt: new Date().toISOString() });
+    } catch (error) {
+        logger.debug({ error: (error as Error).message }, 'Could not announce the bundled Agent Tank refresh');
+    }
+}
+
+/**
+ * Display read that never waits for a probe (the sidebar, `/status`, the usage
+ * watcher). Answers from the entries measured within the cache TTL, or
+ * `undefined` so the Usage view falls back to the last-known entries marked
+ * stale. Once the cache is past its TTL a refresh starts in the background, and
+ * when it measures something a usage update goes out so open sidebars receive
+ * the new snapshot over the socket. Only a manual refresh waits for a probe.
+ *
+ * A background run that measured nothing is not retried before another cache
+ * TTL has passed, so a failing probe is not restarted by every read (each
+ * announcement triggers a read).
+ */
+export function readBundledStatusesWithoutWaiting(): Record<string, AgentStatusResponse> | undefined {
+    const now = Date.now();
+    if (getCachedBundledStatuses()) return freshEntries(cached, cacheTtlMs(), now);
+    if (!inFlight && (lastBackgroundStartAt === undefined || now - lastBackgroundStartAt >= cacheTtlMs())) {
+        lastBackgroundStartAt = now;
+        void startBundledRun()
+            .then(outcome => {
+                lastRefreshDeferred = outcome === SKIPPED;
+                if (outcome && outcome !== SKIPPED) return announceBundledUsage();
+                return undefined;
+            })
+            .catch(error => logger.debug({ error: (error as Error).message }, 'Background bundled Agent Tank refresh failed'));
+    }
+    // Past the TTL nothing is current: the view shows the last-known rows marked stale.
+    return undefined;
+}
+
+/**
  * Return a fresh snapshot, reusing the cache when it is young enough and
  * coalescing concurrent callers onto one container run.
  *
@@ -610,30 +598,12 @@ export async function refreshBundledStatuses(
         const fresh = getCachedBundledStatuses();
         if (fresh) return fresh;
     }
-    if (!inFlight) {
-        // Decided before the run starts, so the first caller already gets the bounded wait.
-        inFlightRemote = !bundledDockerAvailable();
-        inFlight = runBundledAgentTank({ operator: options.operator })
-            .then(async result => {
-                // Only replace the cache on success: a transient container failure
-                // should not blank out a perfectly good recent snapshot, and a
-                // runtime left unmeasured in this run keeps its own entry.
-                if (result && result !== SKIPPED) {
-                    const now = Date.now();
-                    cached = toCachedSnapshot(result, now);
-                    await recordLastKnown(cached, result.configured ?? cached.aliases, now, result);
-                    lastProbeIssue = outstandingProbeIssue(); // kept until the affected accounts recover
-                    return { agents: cached.agents, aliases: cached.aliases };
-                }
-                return result;
-            })
-            .finally(() => { inFlight = undefined; inFlightRemote = false; });
-    }
+    const run = startBundledRun({ operator: options.operator });
     // A remote probe may still be provisioning its Sprite: answer from the
     // cache after the usual bound instead of holding the request for minutes.
     const pending = Symbol('pending');
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const outcome = await Promise.race([inFlight, ...(inFlightRemote
+    const outcome = await Promise.race([run, ...(inFlightRemote
         ? [new Promise<typeof pending>(resolve => { timer = setTimeout(() => resolve(pending), timeoutMs()); })] : [])])
         .finally(() => clearTimeout(timer));
     lastRefreshDeferred = outcome === pending || outcome === SKIPPED;
@@ -655,7 +625,7 @@ export async function refreshBundledStatuses(
  * marked stale, with the probe issue alongside it. Never used for capacity.
  */
 export function getBundledUsageView(current: Record<string, AgentStatusResponse> | undefined): Promise<BundledUsageView> {
-    return buildBundledUsageView(current, lastProbeIssue);
+    return buildBundledUsageView(current, lastProbeIssue ?? (inFlight ? PROBE_RUNNING_ISSUE : undefined));
 }
 
 /** Fire-and-forget refresh used by hot paths that must not await a container. */
@@ -670,6 +640,7 @@ export function clearBundledAgentTankCache(): void {
     inFlightRemote = false;
     lastProbeIssue = undefined;
     lastRefreshDeferred = false;
+    lastBackgroundStartAt = undefined;
     resetRemoteBundledProbes();
     resetLastKnown();
 }

@@ -5,8 +5,11 @@ import {
   getBundledAgentTankProbeIssue,
   hasAgentTankStatuses,
   hasUsableAgentTankStatuses,
+  getBundledUsageView,
   parseAgentTankStatusMap,
-  refreshBundledStatuses
+  readBundledStatusesWithoutWaiting,
+  refreshBundledStatuses,
+  type AgentStatusResponse
 } from '@propr/core';
 import { readAgentTankUsageResponse } from '../services/agentTankUsageResponse.js';
 import { AGENT_TANK_HISTORY_RETENTION_DAYS, AGENT_TANK_MODES, isAgentTankMode, normalizeAgentTankMode } from '@propr/shared';
@@ -34,6 +37,12 @@ const DEFAULT_HISTORY_RANGE_MS = 24 * 60 * 60 * 1000;
 function bundledFailureDetail(): { detail?: string } {
   const detail = getBundledAgentTankProbeIssue();
   return detail ? { detail } : {};
+}
+
+/** The last measured entries (stale), when nothing current is held. */
+async function lastKnownBundledStatuses(): Promise<Record<string, AgentStatusResponse> | undefined> {
+  const view = await getBundledUsageView(undefined);
+  return Object.keys(view.agents).length > 0 ? view.agents : undefined;
 }
 
 /** Epoch ms or an ISO 8601 string; undefined when absent, NaN when unreadable. */
@@ -129,10 +138,13 @@ export function createAgentTankRoutes() {
           return;
         }
         // "Available" for bundled mode means "we can produce a snapshot that
-        // carries at least one provider's usage", which is exactly what a
-        // (cached) refresh answers. Reusing the same call keeps the status
-        // indicator honest instead of asserting health from image presence alone.
-        const agents = await refreshBundledStatuses();
+        // carries at least one provider's usage". It never waits for a probe:
+        // the current entries answer, or the last-known ones once the cache has
+        // expired (a refresh then starts in the background). That keeps the
+        // status indicator honest instead of asserting health from image
+        // presence alone, without holding the request for a remote probe.
+        const current = readBundledStatusesWithoutWaiting();
+        const agents = current ?? await lastKnownBundledStatuses();
         if (!agents) {
           res.json({ available: false, mode: 'bundled', reason: 'bundled_run_failed', ...bundledFailureDetail() });
           return;

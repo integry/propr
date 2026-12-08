@@ -600,6 +600,7 @@ export {
     type BundledAgentTankAvailability,
     parseBundledAgentTankOutput,
     refreshBundledStatuses,
+    readBundledStatusesWithoutWaiting,
     getCachedBundledStatuses,
     getBundledStatusesForDelta,
     getBundledStatusForAlias,

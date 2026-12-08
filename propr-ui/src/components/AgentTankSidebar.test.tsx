@@ -4,6 +4,7 @@ import type { UsageUpdatePayload } from '@propr/shared';
 import { getAgentTankUsage, refreshAgentTank } from '../api/revertApi';
 import type { AgentTankUsageResponse } from '../api/revertApi';
 import AgentTankSidebar, { EXPANDED_AGENTS_STORAGE_KEY } from './AgentTankSidebar';
+import { USAGE_SHOWN_STORAGE_KEY } from './agentTankUsageShown';
 
 vi.mock('../api/revertApi', () => ({
   getAgentTankUsage: vi.fn(),
@@ -64,9 +65,10 @@ const usageResponse = (): AgentTankUsageResponse => ({
   },
 });
 
-// The widget renders nothing until the first fetch resolves.
+// The widget holds its place with a placeholder until the first fetch resolves.
 async function renderSidebarWith(element: React.ReactElement): Promise<HTMLElement> {
   render(element);
+  await waitFor(() => expect(screen.queryByTestId('usage-loading')).not.toBeInTheDocument());
   return (await screen.findByText('Usage')).closest('div')!.parentElement!;
 }
 
@@ -460,5 +462,34 @@ describe('AgentTankSidebar when the latest probe measured nothing', () => {
     await waitFor(() => expect(mockGetAgentTankUsage).toHaveBeenCalled());
     await act(async () => { await Promise.resolve(); });
     expect(container).toBeEmptyDOMElement();
+  });
+});
+
+describe('AgentTankSidebar first read', () => {
+  it('shows the heading with a placeholder while the first read is loading', async () => {
+    let resolveRead!: (value: AgentTankUsageResponse) => void;
+    mockGetAgentTankUsage.mockReturnValue(new Promise(resolve => { resolveRead = resolve; }));
+
+    render(<AgentTankSidebar />);
+
+    const placeholder = screen.getByTestId('usage-loading');
+    expect(placeholder).toHaveTextContent('Usage');
+    expect(placeholder).toHaveAttribute('aria-busy', 'true');
+
+    await act(async () => { resolveRead(usageResponse()); });
+    expect(screen.queryByTestId('usage-loading')).not.toBeInTheDocument();
+    expect(providerRow('Claude')).toBeInTheDocument();
+  });
+
+  it('keeps the placeholder out when the last read showed no usage block', async () => {
+    mockGetAgentTankUsage.mockResolvedValue({ enabled: false });
+    const { unmount } = render(<AgentTankSidebar />);
+    await waitFor(() => expect(window.localStorage.getItem(USAGE_SHOWN_STORAGE_KEY)).toBe('false'));
+    unmount();
+
+    mockGetAgentTankUsage.mockReturnValue(new Promise(() => undefined));
+    render(<AgentTankSidebar />);
+    expect(screen.queryByTestId('usage-loading')).not.toBeInTheDocument();
+    expect(screen.queryByText('Usage')).not.toBeInTheDocument();
   });
 });

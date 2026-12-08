@@ -35,6 +35,7 @@ await mock.module('@propr/core', {
       refreshCalls.push(options);
       return snapshot;
     },
+    readBundledStatusesWithoutWaiting: () => snapshot,
     getAgentTankStatuses: async () => snapshot,
     getBundledUsageView: async (current: Record<string, unknown> | undefined) => ({
       ...lastKnownView,
@@ -107,8 +108,8 @@ test('a bundled snapshot describing a provider stays available', async () => {
   const refresh = responseSpy();
   await routes.postAgentTankRefresh({} as never, refresh as never);
   assert.deepEqual(refresh.body, { success: true });
-  // The status probe reuses the cache; only the operator's refresh forces a run.
-  assert.deepEqual(refreshCalls, [{}, { force: true, operator: true }]);
+  // The status probe never waits for a run; only the operator's refresh does.
+  assert.deepEqual(refreshCalls, [{ force: true, operator: true }]);
 });
 
 test('a bundled snapshot whose every provider failed is not reported as ready', async () => {

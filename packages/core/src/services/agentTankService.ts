@@ -6,6 +6,7 @@ import {
     getBundledStatusForAlias,
     getBundledStatusesForDelta,
     isBundledRefreshDeferred,
+    readBundledStatusesWithoutWaiting,
     refreshBundledStatuses,
     scheduleBundledRefresh,
 } from './agentTankBundledRunner.js';
@@ -248,8 +249,12 @@ async function readAllStatuses(
     const settings = await loadAgentTankSettings();
     if (settings.mode === 'disabled') return undefined;
     if (settings.mode === 'bundled') {
-        // An explicit refresh is a person asking: it is not held back by the remote probe interval.
-        const agents = await refreshBundledStatuses({ force: options.refresh === true, operator: options.refresh === true });
+        // An explicit refresh is a person asking: it waits for the probe and is
+        // not held back by the remote probe interval. Every other read answers
+        // at once and lets a background refresh push the new snapshot.
+        const agents = options.refresh === true
+            ? await refreshBundledStatuses({ force: true, operator: true })
+            : readBundledStatusesWithoutWaiting();
         return agents ? normalizeAgentTankAgents(agents) : undefined;
     }
 
