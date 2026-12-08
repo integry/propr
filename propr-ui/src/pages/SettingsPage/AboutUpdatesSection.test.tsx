@@ -16,6 +16,7 @@ vi.mock('../../api/proprUpdateApi', async () => {
     prepareFlyUpdate: vi.fn(),
     startFlyUpdate: vi.fn(),
     cancelFlyUpdate: vi.fn(),
+    prepareFlyRollback: vi.fn(),
     rollbackFlyUpdate: vi.fn(),
     rollbackThroughGuard: vi.fn(),
     readRunningVersion: vi.fn(),
@@ -33,6 +34,11 @@ const base: api.ProprUpdateStatus = {
   latest: { version: '0.10.0', releaseNotesUrl: 'https://github.com/integry/propr/releases/tag/v0.10.0', publishedAt: null },
   updateAvailable: true, checkedAt: '2026-12-07T12:00:00.000Z', error: null, fly,
 };
+const preparedRollback: api.FlyRollbackPrepared = {
+  operationId: 'rb-1',
+  plan: { fromImage: 'docker.io/propr/app:0.10.0', toImage: 'docker.io/propr/app:0.9.4', fromVersion: '0.10.0', toVersion: '0.9.4' },
+  guard: null, expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(), pinNote: fly.pinNote,
+};
 const admin = { id: 'admin', username: 'admin', role: 'admin', permissions: ['instance.manage_settings', 'instance.manage_runtime'] } as CurrentUser;
 
 const guard = { machineId: 'g-1', url: 'https://my-propr.fly.dev', key: 'one-time-key', expiresAt: new Date(Date.now() + 30 * 60_000).toISOString() };
@@ -47,6 +53,7 @@ beforeEach(() => {
   window.sessionStorage.clear();
   vi.mocked(api.getProprUpdateStatus).mockResolvedValue(base);
   vi.mocked(api.prepareFlyUpdate).mockResolvedValue(prepared);
+  vi.mocked(api.prepareFlyRollback).mockResolvedValue(preparedRollback);
   vi.mocked(api.cancelFlyUpdate).mockResolvedValue(undefined);
 });
 afterEach(() => {
@@ -132,7 +139,7 @@ describe('About & updates', () => {
       vi.mocked(api.rollbackFlyUpdate).mockResolvedValue(rolling);
       await updateUntilTimeout();
       fireEvent.click(screen.getByRole('button', { name: 'Roll back to 0.9.4' }));
-      await waitFor(() => expect(api.rollbackFlyUpdate).toHaveBeenCalledWith({ confirmRunningWork: false }));
+      await waitFor(() => expect(api.rollbackFlyUpdate).toHaveBeenCalledWith({ operationId: 'rb-1', confirmRunningWork: false }));
       expect(await screen.findByText(/Rolling back to 0\.9\.4/)).toBeInTheDocument();
     });
   });
@@ -164,14 +171,17 @@ describe('About & updates', () => {
     render(<AboutUpdatesSection canUpdate />);
     fireEvent.click(await screen.findByRole('button', { name: 'Roll back to 0.9.4' }));
     expect(await screen.findByText('1 agent run in progress')).toBeInTheDocument();
-    expect(api.rollbackFlyUpdate).toHaveBeenLastCalledWith({ confirmRunningWork: false });
+    expect(api.rollbackFlyUpdate).toHaveBeenLastCalledWith({ operationId: 'rb-1', confirmRunningWork: false });
     fireEvent.click(screen.getByRole('button', { name: 'Roll back anyway' }));
-    await waitFor(() => expect(api.rollbackFlyUpdate).toHaveBeenLastCalledWith({ confirmRunningWork: true }));
+    await waitFor(() => expect(api.rollbackFlyUpdate).toHaveBeenLastCalledWith({ operationId: 'rb-1', confirmRunningWork: true }));
 
     fireEvent.change(await screen.findByLabelText('Fly deploy token'), { target: { value: 'FlyV1 abc' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save token and roll back' }));
     await waitFor(() => expect(api.rollbackFlyUpdate).toHaveBeenCalledTimes(3));
-    expect(api.rollbackFlyUpdate).toHaveBeenLastCalledWith({ confirmRunningWork: true });
+    expect(api.rollbackFlyUpdate).toHaveBeenLastCalledWith({ operationId: 'rb-1', confirmRunningWork: true });
+    // Each prompt resumes the rollback already prepared (and its guard), not a new one.
+    expect(api.prepareFlyRollback).toHaveBeenCalledTimes(1);
+    expect(api.cancelFlyUpdate).not.toHaveBeenCalled();
     expect(api.startFlyUpdate).not.toHaveBeenCalled();
     expect(await screen.findByText(/Rolling back to 0\.9\.4/)).toBeInTheDocument();
   });

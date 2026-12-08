@@ -139,6 +139,34 @@ describe('routes', () => {
     assert.equal(ok.statusCode, 202);
   });
 
+  test('rollback prepare answers with the watching guard before any switch; the start names it (F27)', async () => {
+    const h = harness({
+      machine: { id: 'm-123', config: { image: 'docker.io/propr/app:0.10.0', metadata: { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: 'docker.io/propr/app:0.9.4' } } },
+    });
+    h.deps.currentVersion = '0.10.0';
+    const routes = createProprUpdateRoutes({ releases: h.deps.releases as never, fly: createFlySelfUpdate(h.deps), gate: h.deps.gate });
+    const bad = response();
+    await routes.prepareFlyRollback({ body: { confirmRunningWork: true } } as Request, bad);
+    assert.equal(bad.statusCode, 400);
+    const badId = response();
+    await routes.rollbackFlyUpdate({ body: { operationId: 7 } } as unknown as Request, badId);
+    assert.equal(badId.statusCode, 400);
+
+    const prepared = response();
+    await routes.prepareFlyRollback({ body: {} } as Request, prepared);
+    assert.equal(prepared.statusCode, 200);
+    const body = prepared.body as { operationId: string; guard: { machineId: string }; plan: { toImage: string } };
+    assert.equal(body.guard.machineId, 'guard-1');
+    assert.equal(body.plan.toImage, 'docker.io/propr/app:0.9.4');
+    assert.deepEqual(h.events, ['guard'], 'nothing restarted yet');
+
+    const started = response();
+    await routes.rollbackFlyUpdate({ body: { operationId: body.operationId } } as Request, started);
+    assert.equal(started.statusCode, 202);
+    assert.deepEqual(started.body.guard, prepared.body.guard);
+    assert.deepEqual(h.events, ['guard', 'hold', 'switch']);
+  });
+
   test('status never includes a token', async () => {
     const h = harness();
     const routes = createProprUpdateRoutes({ releases: h.deps.releases as never, fly: createFlySelfUpdate(h.deps), gate: h.deps.gate });

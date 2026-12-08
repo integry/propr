@@ -7,11 +7,9 @@ import {
   RESTART_HOLD_SWITCH_MARGIN_MS,
   FlyUpdateApiError,
   buildFlyMachineImageUpdate,
-  buildFlyRollbackRestoreBoot,
   createFlyMachineUpdateClient,
   flyMachineAppImage,
   flyMachinePreviousImage,
-  flyRollbackRestorePlan,
   normalizeStableVersion,
   proprAppImage,
   proprAppImageExists,
@@ -27,13 +25,13 @@ import { RestartHoldActiveError, type RestartGate, type RestartHold } from './re
 import { createFlyAppMachinesClient, launchRollbackGuard } from './rollbackGuard.js';
 import type { FlyUpdateRecord, UpdateStore } from './updateStore.js';
 import { FlyUpdateError, requireRunningWorkConfirmed } from './flyUpdateError.js';
-import { createPreparedUpdates, type FlyUpdatePlan, type PreparedFlyUpdate, type PreparedGuard, type PrepareFlyUpdateInput, type StartedFlyRollback, type StartedFlyUpdate, type StartFlyUpdateInput } from './preparedUpdates.js';
-import { requireRollbackDatabase } from './rollbackDatabase.js';
+import { createPreparedUpdates, type FlyUpdatePlan, type PreparedFlyRollback, type PreparedFlyUpdate, type PreparedGuard, type PrepareFlyRollbackInput, type PrepareFlyUpdateInput, type RollbackFlyUpdateInput, type StartedFlyRollback, type StartedFlyUpdate, type StartFlyUpdateInput } from './preparedUpdates.js';
+import { createFlyRollbacks } from './flyRollback.js';
 
 export type { RunningWorkCheck } from './restartGate.js';
 export { flyTokenCandidates, flyTokenFileSource, type FlyTokenCandidate, type FlyTokenSource } from './flyTokens.js';
 export { FlyUpdateError, requireRunningWorkConfirmed, type FlyUpdateErrorCode } from './flyUpdateError.js';
-export type { FlyUpdatePlan, PreparedFlyUpdate, PrepareFlyUpdateInput, StartedFlyUpdate, StartFlyUpdateInput } from './preparedUpdates.js';
+export type { FlyRollbackPlan, FlyUpdatePlan, PreparedFlyRollback, PreparedFlyUpdate, PrepareFlyRollbackInput, PrepareFlyUpdateInput, RollbackFlyUpdateInput, StartedFlyUpdate, StartFlyUpdateInput } from './preparedUpdates.js';
 export { reconcileFlyUpdateAtBoot } from './reconcileAtBoot.js';
 
 /**
@@ -155,12 +153,6 @@ export interface FlyUpdateStatus {
   pinNote: string;
 }
 
-export interface RollbackFlyUpdateInput {
-  confirmRunningWork?: boolean;
-  /** Restore the database copy taken before the update, when the image rolled back to needs it (discards later changes). */
-  restoreDatabase?: boolean;
-}
-
 export interface FlySelfUpdate {
   status(): Promise<FlyUpdateStatus>;
   saveToken(token: string): Promise<{ source: FlyTokenSource }>;
@@ -169,8 +161,11 @@ export interface FlySelfUpdate {
   prepare(input: PrepareFlyUpdateInput): Promise<PreparedFlyUpdate>;
   /** Switches the Machine for a prepared update. */
   start(input: StartFlyUpdateInput): Promise<StartedFlyUpdate>;
-  /** Drops a prepared update that was not started, and its guard. */
+  /** Drops a prepared update or rollback that was not started, and its guard. */
   cancel(operationId: string): Promise<void>;
+  /** Checks a rollback and starts the guard that watches it; nothing restarts yet. */
+  prepareRollback(input?: PrepareFlyRollbackInput): Promise<PreparedFlyRollback>;
+  /** Switches the Machine for a prepared rollback (prepared first when no `operationId` is given). */
   rollback(input?: RollbackFlyUpdateInput): Promise<StartedFlyRollback>;
 }
 
@@ -499,67 +494,16 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
 
   const cancel = async (operationId: string): Promise<void> => {
     const operation = prepared.get(operationId);
-    if (!operation) return;
+    // Not a prepared update: maybe a prepared rollback (same endpoint for both).
+    if (!operation) return rollbacks.cancel(operationId);
     if (operation.starting) throw new FlyUpdateError('RESTART_IN_PROGRESS', 409, 'The update is being started and can no longer be cancelled.');
     await prepared.settle(operation, false);
   };
 
-  /**
-   * Rolls back to the image the last update replaced. The Machine restarts
-   * on the image it runs now in a restore-only boot, which restores the
-   * database (when this version migrated it) and then switches the Machine to
-   * that image itself: the image rolled back to needs nothing it does not
-   * have (see rollbackRestore.ts). Checked here first, so a rollback that
-   * cannot work, or that discards changes unconfirmed, never starts.
-   *
-   * A guard Machine on the image this instance runs watches the rollback for
-   * the page (see rollbackGuard.ts): the image rolled back to may predate
-   * every endpoint and field the page could ask it. It is started before the
-   * switch (nothing of this instance outlives it) and removed when the
-   * rollback does not start; one that cannot start leaves the page with the
-   * instance's own version to wait for.
-   */
-  const rollback = async (input: RollbackFlyUpdateInput = {}): Promise<StartedFlyRollback> => {
-    const context = requireContext();
-    const { client, machine, candidate } = await authorize(context);
-    const target = selectRollbackTarget(machine.config, deps.store.readRecord());
-    if (!target) throw new FlyUpdateError('NO_ROLLBACK_IMAGE', 409, 'No image from before an update is recorded for this Machine.');
-    requireRollbackDatabase(await rollbackDatabase(), { currentVersion, target, confirmed: input.restoreDatabase === true });
-    const requestedAt = new Date(now()).toISOString();
-    let update: ReturnType<typeof buildFlyRollbackRestoreBoot>;
-    try {
-      update = buildFlyRollbackRestoreBoot(machine, { toImage: target, token: flyTokenFileSource(candidate), requestedAt });
-    } catch (error) {
-      throw new FlyUpdateError('NOT_PROPR_IMAGE', 409, (error as Error).message);
-    }
-    // A rollback restarts the Machine just like an update does.
-    const record: FlyUpdateRecord = {
-      phase: 'rolling_back', action: 'rollback', fromImage: update.fromImage, toImage: update.toImage,
-      fromVersion: proprImageVersion(update.fromImage), toVersion: proprImageVersion(update.toImage), startedAt: requestedAt,
-    };
-    const confirmed = input.confirmRunningWork === true;
-    let guard: PreparedGuard | null = null;
-    try {
-      guard = await launchGuard({
-        context, machine, token: candidate, fromImage: update.toImage, toImage: update.fromImage,
-        fromVersion: record.toVersion, toVersion: record.fromVersion, watchRollback: true,
-      });
-    } catch (error) {
-      console.warn(`[update] The guard that watches the rollback could not be started (${error instanceof Error ? error.message : String(error)}); the page waits for the instance's version instead.`);
-    }
-    try {
-      const switched = await switchMachine({
-        client, record, body: update.body, confirmed, action: 'rollback', failure: 'Rolling back the Machine image failed',
-        // Either the restore-only boot is set up, or it already ran and switched the Machine.
-        applied: shown => flyRollbackRestorePlan(shown.config)?.requestedAt === requestedAt || flyMachineAppImage(shown.config) === target,
-      });
-      return { record: switched, guard: guard?.handle ?? null };
-    } catch (error) {
-      // Not started: nothing to watch.
-      await guard?.destroy().catch(() => undefined);
-      throw error;
-    }
-  };
+  const rollbacks = createFlyRollbacks({
+    currentVersion, now, ttlMs: deps.preparedTtlMs ?? PREPARED_UPDATE_TTL_MS, requireContext, authorize, launchGuard, rollbackDatabase, switchMachine,
+    target: machine => selectRollbackTarget(machine.config, deps.store.readRecord()),
+  });
 
-  return { status, saveToken, removeToken: () => deps.store.removeToken(), prepare, start, cancel, rollback };
+  return { status, saveToken, removeToken: () => deps.store.removeToken(), prepare, start, cancel, prepareRollback: rollbacks.prepare, rollback: rollbacks.rollback };
 }

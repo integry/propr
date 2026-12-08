@@ -892,8 +892,33 @@ export interface FlyRollbackGuard {
   expiresAt: string;
 }
 
+/** Prepare a Fly rollback. */
+export interface FlyRollbackPrepareRequest {
+  /** Restore the database copy taken before the update when the image rolled back to cannot start on the migrated database (`fly.rollbackDatabase.kind` is `restore`). Changes made since are discarded. */
+  restoreDatabase?: boolean;
+}
+
+/** The rollback was checked and its watching guard started; nothing restarted yet. */
+export interface FlyRollbackPrepared {
+  /** Names the rollback for `POST /api/admin/updates/fly/rollback` (and `DELETE /api/admin/updates/fly/prepare`). */
+  operationId: string;
+  plan: {
+    fromImage: string;
+    toImage: string;
+    fromVersion: string | null;
+    toVersion: string | null;
+  };
+  /** The guard Machine that watches the rollback (see `FlyUpdateAccepted.guard`). Keep it before starting the rollback: the answer to the start may never arrive. Null when it could not start. */
+  guard: FlyRollbackGuard | null;
+  /** When the prepared rollback lapses unless started; its guard is then removed. */
+  expiresAt: string;
+  pinNote: string;
+}
+
 /** Roll back a Fly self-update. */
 export interface FlyRollbackRequest {
+  /** The `operationId` that `POST /api/admin/updates/fly/rollback/prepare` returned. Without it the rollback is prepared and started in this request, and its guard arrives only with an answer the restart may cut off. */
+  operationId?: string;
   /** Restart even though work is running (it is interrupted as on any restart). */
   confirmRunningWork?: boolean;
   /** Restore the database copy taken before the update when the image rolled back to cannot start on the migrated database (`fly.rollbackDatabase.kind` is `restore`). Changes made since are discarded. */

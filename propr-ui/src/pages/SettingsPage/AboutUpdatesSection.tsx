@@ -4,6 +4,7 @@ import {
   checkProprUpdateNow,
   getProprUpdateStatus,
   NO_ANSWER,
+  prepareFlyRollback,
   prepareFlyUpdate,
   ProprUpdateError,
   readGuardRollback,
@@ -13,6 +14,7 @@ import {
   saveFlyUpdateToken,
   startFlyUpdate,
   type FlyRollbackGuard,
+  type FlyRollbackPrepared,
   type FlyUpdatePrepared,
   type ProprUpdateStatus,
 } from '../../api/proprUpdateApi';
@@ -32,9 +34,15 @@ const SECONDARY_BUTTON = 'touch-hit rounded border border-slate-300 bg-white px-
 type UpdateAction = 'update' | 'rollback';
 /**
  * The operation a token or confirmation prompt resumes, so a rollback never
- * turns into an update; an update resumes the update already prepared (its guard).
+ * turns into an update; an update or rollback resumes the one already prepared (its guard).
  */
-interface PendingAction { action: UpdateAction; confirmRunningWork: boolean; restoreDatabase?: boolean; prepared?: FlyUpdatePrepared }
+interface PendingAction {
+  action: UpdateAction;
+  confirmRunningWork: boolean;
+  restoreDatabase?: boolean;
+  prepared?: FlyUpdatePrepared;
+  preparedRollback?: FlyRollbackPrepared;
+}
 type Progress =
   | { kind: 'idle' }
   | { kind: 'token'; reason: string; pending: PendingAction }
@@ -138,8 +146,8 @@ function useUpdateFlow() {
     }
   };
 
-  /** Drops an update that was prepared and will not be started now, with its guard. */
-  const drop = (prepared: FlyUpdatePrepared | undefined) => {
+  /** Drops an update or rollback that was prepared and will not be started now, with its guard. */
+  const drop = (prepared: { operationId: string } | undefined) => {
     if (prepared) void cancelFlyUpdate(prepared.operationId).catch(() => undefined);
   };
 
@@ -175,15 +183,35 @@ function useUpdateFlow() {
     void waitForVersion(wait.target, 'update', { recovery: wait.recovery, deadline: wait.deadline, app: wait.app });
   }, { action: 'update', confirmRunningWork });
 
-  /** Rolls back through the instance; with no answer of its own, it may be restarting into `expected` already. */
-  const rollbackInstance = async (input: { confirmRunningWork: boolean; restoreDatabase?: boolean }, expected: string | null) => {
+  /**
+   * Rolls back through the instance. The rollback is prepared first (the
+   * guard watching it comes up; nothing restarts) and that guard kept before
+   * the switch is asked for: a start with no answer of the instance's own may
+   * have switched it, and the image rolled back to may never report its
+   * version, so only the guard can tell the rollback ended.
+   */
+  const rollbackInstance = async (input: { confirmRunningWork: boolean; restoreDatabase?: boolean; prepared?: FlyRollbackPrepared }, expected: string | null) => {
+    const ready = input.prepared ?? await prepareFlyRollback(input.restoreDatabase ? { restoreDatabase: true } : {});
+    let target = ready.plan.toVersion ?? versionFromImage(ready.plan.toImage) ?? expected ?? '';
+    let watch = ready.guard;
     try {
-      const accepted = await rollbackFlyUpdate(input.restoreDatabase ? input : { confirmRunningWork: input.confirmRunningWork });
-      void waitForVersion(accepted.update.toVersion ?? versionFromImage(accepted.update.toImage) ?? expected ?? '', 'rollback', { watch: accepted.guard });
+      const accepted = await rollbackFlyUpdate({
+        operationId: ready.operationId, confirmRunningWork: input.confirmRunningWork, ...(input.restoreDatabase ? { restoreDatabase: true } : {}),
+      });
+      target = accepted.update.toVersion ?? versionFromImage(accepted.update.toImage) ?? target;
+      watch = accepted.guard ?? watch;
     } catch (reason) {
-      if (!noAnswer(reason) || !expected) throw reason;
-      void waitForVersion(expected, 'rollback');
+      if (!noAnswer(reason)) {
+        // Not started: a prompt resumes this prepared rollback; otherwise its guard goes.
+        const pending: PendingAction = { action: 'rollback', confirmRunningWork: input.confirmRunningWork, restoreDatabase: input.restoreDatabase, preparedRollback: ready };
+        if (!refuse(reason, pending)) {
+          drop(ready);
+          setProgress({ kind: 'idle' });
+        }
+        return;
+      }
     }
+    void waitForVersion(target, 'rollback', { watch });
   };
 
   /**
@@ -204,19 +232,19 @@ function useUpdateFlow() {
     }
   }, { action: 'rollback', confirmRunningWork: false });
 
-  const rollback = (confirmRunningWork = false, restoreDatabase = false) => run(
-    () => rollbackInstance({ confirmRunningWork, restoreDatabase }, versionFromImage(status?.fly.rollbackImage)),
+  const rollback = (confirmRunningWork = false, restoreDatabase = false, prepared?: FlyRollbackPrepared) => run(
+    () => rollbackInstance({ confirmRunningWork, restoreDatabase, prepared }, versionFromImage(status?.fly.rollbackImage)),
     { action: 'rollback', confirmRunningWork, restoreDatabase },
   );
 
   /** Resumes the operation a prompt interrupted. */
   const resume = (pending: PendingAction) => (pending.action === 'rollback'
-    ? rollback(pending.confirmRunningWork, pending.restoreDatabase === true)
+    ? rollback(pending.confirmRunningWork, pending.restoreDatabase === true, pending.preparedRollback)
     : update(pending.confirmRunningWork, pending.prepared));
 
-  /** Closes a prompt without going on: a prepared update's guard is removed. */
+  /** Closes a prompt without going on: a prepared update's or rollback's guard is removed. */
   const dismiss = (pending: PendingAction) => {
-    drop(pending.prepared);
+    drop(pending.prepared ?? pending.preparedRollback);
     setProgress({ kind: 'idle' });
   };
 

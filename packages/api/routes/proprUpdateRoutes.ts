@@ -162,16 +162,38 @@ export function createProprUpdateRoutes(deps: ProprUpdateRouteDeps) {
     }
   }
 
-  async function rollbackFlyUpdate(req: Request, res: Response): Promise<void> {
+  /**
+   * Checks a rollback and starts the guard that watches it; nothing restarts.
+   * The page keeps the guard before it asks for the switch: the restart may
+   * cut that answer off, and the image rolled back to may not say it is up.
+   */
+  async function prepareFlyRollback(req: Request, res: Response): Promise<void> {
     const body = (req.body ?? {}) as Record<string, unknown>;
-    if (Object.keys(body).some(key => key !== 'confirmRunningWork' && key !== 'restoreDatabase')
-      || (body.confirmRunningWork !== undefined && typeof body.confirmRunningWork !== 'boolean')
-      || (body.restoreDatabase !== undefined && typeof body.restoreDatabase !== 'boolean')) {
-      res.status(400).json({ error: 'Body must be { confirmRunningWork?: boolean, restoreDatabase?: boolean }', code: 'INVALID_INPUT' });
+    if (Object.keys(body).some(key => key !== 'restoreDatabase') || (body.restoreDatabase !== undefined && typeof body.restoreDatabase !== 'boolean')) {
+      res.status(400).json({ error: 'Body must be { restoreDatabase?: boolean }', code: 'INVALID_INPUT' });
       return;
     }
     try {
-      const started = await deps.fly.rollback({ confirmRunningWork: body.confirmRunningWork === true, restoreDatabase: body.restoreDatabase === true });
+      const prepared = await deps.fly.prepareRollback({ restoreDatabase: body.restoreDatabase === true });
+      res.json({ ...prepared, pinNote: FLY_UPDATE_PIN_NOTE });
+    } catch (error) {
+      sendError(res, error, 'The rollback could not be prepared');
+    }
+  }
+
+  async function rollbackFlyUpdate(req: Request, res: Response): Promise<void> {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    if (Object.keys(body).some(key => key !== 'operationId' && key !== 'confirmRunningWork' && key !== 'restoreDatabase')
+      || (body.operationId !== undefined && (typeof body.operationId !== 'string' || !body.operationId))
+      || (body.confirmRunningWork !== undefined && typeof body.confirmRunningWork !== 'boolean')
+      || (body.restoreDatabase !== undefined && typeof body.restoreDatabase !== 'boolean')) {
+      res.status(400).json({ error: 'Body must be { operationId?: string, confirmRunningWork?: boolean, restoreDatabase?: boolean }', code: 'INVALID_INPUT' });
+      return;
+    }
+    try {
+      const started = await deps.fly.rollback({
+        operationId: body.operationId as string | undefined, confirmRunningWork: body.confirmRunningWork === true, restoreDatabase: body.restoreDatabase === true,
+      });
       // The guard tells the page how the rollback ended: the image rolled back to may not be able to.
       res.status(202).json({ update: started.record, guard: started.guard, pinNote: FLY_UPDATE_PIN_NOTE });
     } catch (error) {
@@ -220,6 +242,6 @@ export function createProprUpdateRoutes(deps: ProprUpdateRouteDeps) {
   }
 
   return {
-    getStatus, checkNow, putFlyToken, deleteFlyToken, prepareFlyUpdate, startFlyUpdate, cancelFlyUpdate, rollbackFlyUpdate, holdRestart, releaseRestartHold,
+    getStatus, checkNow, putFlyToken, deleteFlyToken, prepareFlyUpdate, startFlyUpdate, cancelFlyUpdate, prepareFlyRollback, rollbackFlyUpdate, holdRestart, releaseRestartHold,
   };
 }

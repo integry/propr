@@ -14,6 +14,7 @@ vi.mock('../../api/proprUpdateApi', async () => {
     prepareFlyUpdate: vi.fn(),
     startFlyUpdate: vi.fn(),
     cancelFlyUpdate: vi.fn(),
+    prepareFlyRollback: vi.fn(),
     rollbackFlyUpdate: vi.fn(),
     rollbackThroughGuard: vi.fn(),
     readRunningVersion: vi.fn(),
@@ -38,6 +39,12 @@ const prepared: api.FlyUpdatePrepared = {
   guard, expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(), pinNote: fly.pinNote,
 };
 const rolling = { update: { phase: 'rolling_back' as const, action: 'rollback' as const, fromImage: 'docker.io/propr/app:0.10.0', toImage: 'docker.io/propr/app:0.9.4', fromVersion: '0.10.0', toVersion: '0.9.4', startedAt: '2026-12-07T12:06:00.000Z' }, pinNote: '' };
+const rollbackWatch = { machineId: 'g-watch', url: 'https://my-propr.fly.dev', key: 'watch-key', expiresAt: new Date(Date.now() + 30 * 60_000).toISOString() };
+const preparedRollback: api.FlyRollbackPrepared = {
+  operationId: 'rb-1',
+  plan: { fromImage: 'docker.io/propr/app:0.10.0', toImage: 'docker.io/propr/app:0.9.4', fromVersion: '0.10.0', toVersion: '0.9.4' },
+  guard: rollbackWatch, expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(), pinNote: fly.pinNote,
+};
 const noAnswer = () => new api.ProprUpdateError('The instance did not answer (Failed to fetch); it may be restarting.', api.NO_ANSWER, 0);
 const WAIT_KEY = 'propr.flyUpdate.wait';
 
@@ -46,6 +53,7 @@ beforeEach(() => {
   window.sessionStorage.clear();
   vi.mocked(api.getProprUpdateStatus).mockResolvedValue(base);
   vi.mocked(api.prepareFlyUpdate).mockResolvedValue(prepared);
+  vi.mocked(api.prepareFlyRollback).mockResolvedValue(preparedRollback);
   vi.mocked(api.cancelFlyUpdate).mockResolvedValue(undefined);
 });
 afterEach(() => {
@@ -146,6 +154,36 @@ describe('an update whose start is never answered (Fly stops the instance as it 
     fireEvent.click(await screen.findByRole('button', { name: 'Roll back to 0.9.4' }));
     expect(await screen.findByText(/Rolling back to 0\.9\.4: Fly is restarting the Machine/)).toBeInTheDocument();
   });
+
+  it('a rollback to a release without the update endpoints is confirmed by the guard kept before the switch, though its answer never arrives (F27)', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.mocked(api.getProprUpdateStatus).mockResolvedValue({ ...base, currentVersion: '0.10.0', updateAvailable: false, fly: { ...fly, rollbackImage: 'docker.io/propr/app:0.9.4', rollbackDatabase: { kind: 'compatible' } } });
+    // Fly accepts the restore-only boot and stops the instance before it answers.
+    vi.mocked(api.rollbackFlyUpdate).mockRejectedValue(noAnswer());
+    // 0.9.4 has no GET /api/admin/updates: the version is never read.
+    vi.mocked(api.readRunningVersion).mockResolvedValue(null);
+    vi.mocked(api.readGuardRollback)
+      .mockResolvedValueOnce({ phase: 'rolling_back', image: 'docker.io/propr/app:0.10.0' })
+      .mockResolvedValue({ phase: 'rolled_back', image: 'docker.io/propr/app:0.9.4' });
+    render(<AboutUpdatesSection canUpdate />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Roll back to 0.9.4' }));
+    await waitFor(() => expect(api.rollbackFlyUpdate).toHaveBeenCalledWith({ operationId: 'rb-1', confirmRunningWork: false }));
+    expect(api.prepareFlyRollback).toHaveBeenCalledBefore(vi.mocked(api.rollbackFlyUpdate));
+    await vi.advanceTimersByTimeAsync(7_000);
+    expect(await screen.findByText(/Rolled back: the Machine runs 0\.9\.4 and answers/)).toBeInTheDocument();
+    expect(api.readGuardRollback).toHaveBeenCalledWith(rollbackWatch);
+    expect(api.cancelFlyUpdate).not.toHaveBeenCalled();
+    expect(screen.queryByText(/within five minutes/)).toBeNull();
+  });
+
+  it('a rollback refused before the switch drops its prepared guard', async () => {
+    vi.mocked(api.getProprUpdateStatus).mockResolvedValue({ ...base, currentVersion: '0.10.0', updateAvailable: false, fly: { ...fly, rollbackImage: 'docker.io/propr/app:0.9.4', rollbackDatabase: { kind: 'compatible' } } });
+    vi.mocked(api.rollbackFlyUpdate).mockRejectedValue(new api.ProprUpdateError('Another update or rollback is restarting the instance.', 'RESTART_IN_PROGRESS', 409));
+    render(<AboutUpdatesSection canUpdate />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Roll back to 0.9.4' }));
+    expect(await screen.findByText(/Another update or rollback is restarting/)).toBeInTheDocument();
+    expect(api.cancelFlyUpdate).toHaveBeenCalledWith('rb-1');
+  });
 });
 
 describe('a rollback onto a database the update migrated', () => {
@@ -156,16 +194,18 @@ describe('a rollback onto a database the update migrated', () => {
 
   it('says the copy from before the update is restored, and asks to confirm before discarding later changes', async () => {
     vi.mocked(api.getProprUpdateStatus).mockResolvedValue(migrated({ kind: 'restore', snapshotTakenAt: '2026-12-07T12:00:00.000Z', migrations: ['20261207020000_b.js'] }));
-    vi.mocked(api.rollbackFlyUpdate)
+    vi.mocked(api.prepareFlyRollback)
       .mockRejectedValueOnce(new api.ProprUpdateError('0.10.0 applied 1 database migration that 0.9.4 does not have. Confirm to roll back and restore it.', 'DATABASE_RESTORE_REQUIRED', 409))
-      .mockResolvedValueOnce(rolling);
+      .mockResolvedValueOnce(preparedRollback);
+    vi.mocked(api.rollbackFlyUpdate).mockResolvedValue(rolling);
     vi.mocked(api.readRunningVersion).mockResolvedValue(null);
     render(<AboutUpdatesSection canUpdate />);
     expect(await screen.findByTestId('rollback-database')).toHaveTextContent(/0\.10\.0 migrated the database \(1 migration 0\.9\.4 does not have\): rolling back restores the copy taken/);
     fireEvent.click(screen.getByRole('button', { name: 'Roll back to 0.9.4' }));
-    expect(api.rollbackFlyUpdate).toHaveBeenCalledWith({ confirmRunningWork: false });
+    await waitFor(() => expect(api.prepareFlyRollback).toHaveBeenCalledWith({}));
     fireEvent.click(await screen.findByRole('button', { name: 'Roll back and restore the database' }));
-    await waitFor(() => expect(api.rollbackFlyUpdate).toHaveBeenLastCalledWith({ confirmRunningWork: false, restoreDatabase: true }));
+    await waitFor(() => expect(api.rollbackFlyUpdate).toHaveBeenLastCalledWith({ operationId: 'rb-1', confirmRunningWork: false, restoreDatabase: true }));
+    expect(api.prepareFlyRollback).toHaveBeenLastCalledWith({ restoreDatabase: true });
     expect(await screen.findByText(/Rolling back to 0\.9\.4/)).toBeInTheDocument();
   });
 

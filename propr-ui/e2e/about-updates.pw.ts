@@ -50,11 +50,16 @@ async function mockApi(page: Page, initial: typeof status = status, options: { s
       if (pathname === '/api/admin/updates/fly/prepare' || pathname === '/api/admin/updates/fly') {
         return answerUpdate(route, { tokenSaved, startAnswer: options.startAnswer, switched: () => { setTimeout(() => { runningVersion = '0.10.0'; }, 4_000); } });
       }
-      if (pathname === '/api/admin/updates/fly/rollback') {
-        const body = request.postDataJSON() as { confirmRunningWork?: boolean; restoreDatabase?: boolean } | null;
+      if (pathname === '/api/admin/updates/fly/rollback/prepare') {
+        const body = request.postDataJSON() as { restoreDatabase?: boolean } | null;
         if (initial.fly.rollbackDatabase?.kind === 'restore' && !body?.restoreDatabase) {
           return route.fulfill({ status: 409, json: { error: '0.10.0 applied 1 database migration that 0.9.4 does not have (latest: 20261207020000_add_review_threads.js), so 0.9.4 starts only on the database as it was before the update. Rolling back restores the copy taken 2026-12-07T12:05:00.000Z; changes made since then are discarded (the current database is kept on the volume). Confirm to roll back and restore it.', code: 'DATABASE_RESTORE_REQUIRED' } });
         }
+        return route.fulfill({ json: { operationId: 'rb-1', plan: { fromImage: 'docker.io/propr/app:0.10.0', toImage: 'docker.io/propr/app:0.9.4', fromVersion: '0.10.0', toVersion: '0.9.4' }, guard: null, expiresAt: '2099-01-01T00:00:00.000Z', pinNote } });
+      }
+      if (pathname === '/api/admin/updates/fly/rollback') {
+        const body = request.postDataJSON() as { operationId?: string; confirmRunningWork?: boolean } | null;
+        if (body?.operationId !== 'rb-1') return route.fulfill({ status: 409, json: { error: 'This rollback is no longer prepared.', code: 'UPDATE_NOT_PREPARED' } });
         if (!body?.confirmRunningWork) return route.fulfill({ status: 409, json: { error: 'The restart would interrupt running work (1 agent run in progress). Wait for it to finish, or confirm to roll back anyway.', code: 'RUNNING_WORK', blockers: [{ signal: 'agent_runs', detail: '1 agent run in progress' }], action: 'rollback' } });
         if (!tokenSaved) return route.fulfill({ status: 403, json: { error: 'The Fly token does not cover app my-propr (HTTP 403); create one with `fly tokens create deploy -a my-propr`', code: 'TOKEN_INSUFFICIENT' } });
         setTimeout(() => { runningVersion = '0.9.4'; }, 4_000);
@@ -151,10 +156,12 @@ test('A rollback confirms running work and a token, then resumes the rollback', 
   await section.getByRole('button', { name: 'Save token and roll back' }).click();
   await expect(section.getByText(/Rolled back: the Machine runs 0\.9\.4 and answers/)).toBeVisible({ timeout: 20_000 });
   expect(requests.map(request => `${request.method} ${request.path} ${JSON.stringify(request.body)}`)).toEqual([
-    'POST /api/admin/updates/fly/rollback {"confirmRunningWork":false}',
-    'POST /api/admin/updates/fly/rollback {"confirmRunningWork":true}',
+    // The rollback is prepared once (its watching guard kept before the switch); each prompt resumes it.
+    'POST /api/admin/updates/fly/rollback/prepare {}',
+    'POST /api/admin/updates/fly/rollback {"operationId":"rb-1","confirmRunningWork":false}',
+    'POST /api/admin/updates/fly/rollback {"operationId":"rb-1","confirmRunningWork":true}',
     'PUT /api/admin/updates/fly/token {"token":"FlyV1 sample-token"}',
-    'POST /api/admin/updates/fly/rollback {"confirmRunningWork":true}',
+    'POST /api/admin/updates/fly/rollback {"operationId":"rb-1","confirmRunningWork":true}',
   ]);
   expect(healthRequests()).toBe(0);
   if (capture) {
@@ -213,10 +220,11 @@ test('A rollback onto a database the update migrated restores the copy from befo
   await section.getByRole('button', { name: 'Save token and roll back' }).click();
   await expect(section.getByText(/Rolled back: the Machine runs 0\.9\.4 and answers/)).toBeVisible({ timeout: 20_000 });
   expect(requests.map(request => JSON.stringify(request.body))).toEqual([
-    '{"confirmRunningWork":false}',
-    '{"confirmRunningWork":false,"restoreDatabase":true}',
-    '{"confirmRunningWork":true,"restoreDatabase":true}',
+    '{}',
+    '{"restoreDatabase":true}',
+    '{"operationId":"rb-1","confirmRunningWork":false,"restoreDatabase":true}',
+    '{"operationId":"rb-1","confirmRunningWork":true,"restoreDatabase":true}',
     '{"token":"FlyV1 sample-token"}',
-    '{"confirmRunningWork":true,"restoreDatabase":true}',
+    '{"operationId":"rb-1","confirmRunningWork":true,"restoreDatabase":true}',
   ]);
 });

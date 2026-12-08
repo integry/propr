@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 384
-    documented: 144
+    total: 385
+    documented: 145
     undocumented: 240
 servers:
   - url: "{origin}"
@@ -1108,9 +1108,9 @@ paths:
       x-legacy-error: true
     delete:
       operationId: cancelFlyUpdate
-      summary: Drop a prepared update that will not be started
+      summary: Drop a prepared update or rollback that will not be started
       description: |-
-        Removes its rollback guard. Nothing happens when the update lapsed, was cancelled or was started.
+        Removes its guard. Nothing happens when it lapsed, was cancelled or was started.
 
         Requires the `instance.manage_runtime` instance permission.
       tags:
@@ -1159,7 +1159,7 @@ paths:
       operationId: rollbackFlyUpdate
       summary: Roll this Fly Machine back to the image it ran before the last update
       description: |-
-        Refuses while work is running (unless confirmed), like an update. A completed rollback consumes its target, so a second rollback does not switch back to the image just rolled back from. The rollback needs nothing from the image it goes back to: the Machine first restarts on the image it runs now in a restore-only boot, which restores the copy of the database taken before the update when the running version migrated it (confirmed with `restoreDatabase`; changes made since are discarded and the current database is kept on the volume), resumes held work, then switches the Machine to the earlier image itself. When the database cannot be restored, that boot switches nothing and puts the Machine back as it was, recording why in `lastUpdate`.
+        Starts the rollback `operationId` names (prepare it first to hold its guard before the restart; without one it is prepared here). The Machine is read again: it must still owe the rollback that was prepared (`MACHINE_CHANGED` otherwise). Refuses while work is running (unless confirmed), like an update; such a refusal keeps the rollback prepared for a retry. A completed rollback consumes its target, so a second rollback does not switch back to the image just rolled back from. The rollback needs nothing from the image it goes back to: the Machine first restarts on the image it runs now in a restore-only boot, which restores the copy of the database taken before the update when the running version migrated it (confirmed with `restoreDatabase`; changes made since are discarded and the current database is kept on the volume), resumes held work, then switches the Machine to the earlier image itself. When the database cannot be restored, that boot switches nothing and puts the Machine back as it was, recording why in `lastUpdate`.
 
         Requires the `instance.manage_runtime` instance permission.
       tags:
@@ -1195,7 +1195,70 @@ paths:
               schema:
                 $ref: "#/components/schemas/LegacyError"
         "409":
-          description: Running work needs confirming (`RUNNING_WORK`), the database copy from before the update must be restored and that needs confirming (`DATABASE_RESTORE_REQUIRED`) or is missing, or what the running version applied is unknown (`DATABASE_INCOMPATIBLE`), another update or rollback is restarting the instance (`RESTART_IN_PROGRESS`), no rollback target is outstanding (`NO_ROLLBACK_IMAGE`), or not on Fly.
+          description: "Running work needs confirming (`RUNNING_WORK`), the database copy from before the update must be restored and that needs confirming (`DATABASE_RESTORE_REQUIRED`) or is missing, or what the running version applied is unknown (`DATABASE_INCOMPATIBLE`), another update or rollback is restarting the instance (`RESTART_IN_PROGRESS`), no rollback target is outstanding (`NO_ROLLBACK_IMAGE`), the rollback is not prepared (`UPDATE_NOT_PREPARED`: it lapsed, was cancelled or started), the Machine changed since it was prepared (`MACHINE_CHANGED`), or not on Fly."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "428":
+          description: No Fly token is configured; code `TOKEN_REQUIRED`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "502":
+          description: The Fly Machines API failed; code `FLY_API_FAILED`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_runtime
+      x-legacy-error: true
+  /api/admin/updates/fly/rollback/prepare:
+    post:
+      operationId: prepareFlyRollback
+      summary: Prepare a rollback of this Fly Machine to the image it ran before the last update
+      description: |-
+        Checks that a rollback target is outstanding and what the rollback does to the database (confirmed with `restoreDatabase`), then starts the guard Machine that watches the rollback and returns it with its one-time key. Nothing restarts. Keep the guard, then start the rollback with `POST /api/admin/updates/fly/rollback` and its `operationId`: Fly stops the instance as it accepts the switch, so the answer may never arrive, and the image rolled back to may predate `GET /api/admin/updates`. A prepared rollback that is not started within ten minutes lapses and its guard is removed (`DELETE /api/admin/updates/fly/prepare` drops it sooner).
+
+        Requires the `instance.manage_runtime` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FlyRollbackPrepareRequest"
+      responses:
+        "200":
+          description: The rollback is prepared, watched by `guard` when it could start.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FlyRollbackPrepared"
+        "400":
+          description: An invalid body.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          description: The token does not cover this app; code `TOKEN_INSUFFICIENT`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "409":
+          description: The database copy from before the update must be restored and that needs confirming (`DATABASE_RESTORE_REQUIRED`) or is missing, or what the running version applied is unknown (`DATABASE_INCOMPATIBLE`), no rollback target is outstanding (`NO_ROLLBACK_IMAGE`), or not on Fly.
           content:
             application/json:
               schema:
@@ -14789,9 +14852,66 @@ components:
         - expiresAt
       additionalProperties: false
       description: A short-lived Machine on the previous image that rolls the instance back if the new image never comes up.
+    FlyRollbackPrepareRequest:
+      type: object
+      properties:
+        restoreDatabase:
+          description: Restore the database copy taken before the update when the image rolled back to cannot start on the migrated database (`fly.rollbackDatabase.kind` is `restore`). Changes made since are discarded.
+          type: boolean
+      additionalProperties: false
+      description: Prepare a Fly rollback.
+    FlyRollbackPrepared:
+      type: object
+      properties:
+        operationId:
+          type: string
+          description: Names the rollback for `POST /api/admin/updates/fly/rollback` (and `DELETE /api/admin/updates/fly/prepare`).
+        plan:
+          type: object
+          properties:
+            fromImage:
+              type: string
+            toImage:
+              type: string
+            fromVersion:
+              type:
+                - string
+                - "null"
+            toVersion:
+              type:
+                - string
+                - "null"
+          required:
+            - fromImage
+            - toImage
+            - fromVersion
+            - toVersion
+          additionalProperties: false
+        guard:
+          anyOf:
+            - $ref: "#/components/schemas/FlyRollbackGuard"
+            - type: "null"
+          description: "The guard Machine that watches the rollback (see `FlyUpdateAccepted.guard`). Keep it before starting the rollback: the answer to the start may never arrive. Null when it could not start."
+        expiresAt:
+          type: string
+          format: date-time
+          description: When the prepared rollback lapses unless started; its guard is then removed.
+        pinNote:
+          type: string
+      required:
+        - operationId
+        - plan
+        - guard
+        - expiresAt
+        - pinNote
+      additionalProperties: false
+      description: The rollback was checked and its watching guard started; nothing restarted yet.
     FlyRollbackRequest:
       type: object
       properties:
+        operationId:
+          description: The `operationId` that `POST /api/admin/updates/fly/rollback/prepare` returned. Without it the rollback is prepared and started in this request, and its guard arrives only with an answer the restart may cut off.
+          type: string
         confirmRunningWork:
           description: Restart even though work is running (it is interrupted as on any restart).
           type: boolean

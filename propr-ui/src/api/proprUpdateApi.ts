@@ -95,6 +95,19 @@ export interface FlyUpdatePrepared {
 }
 
 /**
+ * A rollback checked and watched but not started: keep `guard` before
+ * starting it. The answer to the start may never arrive, and the image
+ * rolled back to may predate every endpoint that could say it is up.
+ */
+export interface FlyRollbackPrepared {
+  operationId: string;
+  plan: { fromImage: string; toImage: string; fromVersion: string | null; toVersion: string | null };
+  guard: FlyRollbackGuard | null;
+  expiresAt: string;
+  pinNote: string;
+}
+
+/**
  * The code of a restart request (start, rollback) the instance gave no answer
  * of its own to: the connection dropped, it timed out, or the Fly proxy (or
  * the guard) answered for it. Fly stops the instance as it accepts the
@@ -180,12 +193,18 @@ export async function startFlyUpdate(input: { operationId: string; confirmRunnin
   return sendRestartRequest(`${API_BASE_URL}/api/admin/updates/fly`, json('POST', input));
 }
 
-/** Drops a prepared update the administrator did not go on with, and its guard. */
+/** Drops a prepared update or rollback the administrator did not go on with, and its guard. */
 export async function cancelFlyUpdate(operationId: string): Promise<void> {
   await readUpdateResponse(await apiFetch(`${API_BASE_URL}/api/admin/updates/fly/prepare?operationId=${encodeURIComponent(operationId)}`, json('DELETE')));
 }
 
-export async function rollbackFlyUpdate(input: { confirmRunningWork?: boolean; restoreDatabase?: boolean } = {}): Promise<FlyUpdateAccepted> {
+/** Checks a rollback and starts the guard that watches it; nothing restarts yet. */
+export async function prepareFlyRollback(input: { restoreDatabase?: boolean } = {}): Promise<FlyRollbackPrepared> {
+  return readUpdateResponse(await apiFetch(`${API_BASE_URL}/api/admin/updates/fly/rollback/prepare`, json('POST', input)));
+}
+
+/** Starts a rollback (the prepared one `operationId` names); its answer may never arrive (code {@link NO_ANSWER}). */
+export async function rollbackFlyUpdate(input: { operationId?: string; confirmRunningWork?: boolean; restoreDatabase?: boolean } = {}): Promise<FlyUpdateAccepted> {
   return sendRestartRequest(`${API_BASE_URL}/api/admin/updates/fly/rollback`, json('POST', input));
 }
 

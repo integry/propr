@@ -269,7 +269,8 @@ describe('Fly self-update holds new work right before the switch', () => {
     await rejectsWith(createFlySelfUpdate(busy.deps).rollback(), 'RUNNING_WORK');
     // The guard that would watch the rollback starts before the hold, and goes with the refusal.
     assert.deepEqual(busy.events, ['guard', 'hold', 'release', 'guard-destroyed']);
-    assert.equal(busy.tokensTried.length, 1, 'authorized before the hold');
+    // Authorized when the rollback is prepared, and again right before the hold.
+    assert.equal(busy.tokensTried.length, 2, 'authorized before the hold');
 
     const idle = harness({ machine });
     await createFlySelfUpdate(idle.deps).rollback();

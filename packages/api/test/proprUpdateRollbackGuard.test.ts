@@ -422,4 +422,3 @@ describe('how a rollback ended, for the page, when the image rolled back to cann
     assert.ok(refused.events.includes('guard-destroyed'));
   });
 });
-
