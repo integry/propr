@@ -25,10 +25,10 @@ export interface AgentOption {
 }
 
 // Models recommended for summarization (cost-effective options)
-const RECOMMENDED_SUMMARIZATION_ALIASES = ['haiku55', 'gpt56-luna', 'flash38', 'big-pickle'];
+const RECOMMENDED_SUMMARIZATION_ALIASES = ['haiku55', 'gpt56-luna', 'hydrogen', 'big-pickle'];
 
 // Models recommended for context analysis (fast, cost-effective options)
-const RECOMMENDED_CONTEXT_ANALYSIS_ALIASES = ['haiku55', 'gpt56-luna', 'flash38', 'big-pickle'];
+const RECOMMENDED_CONTEXT_ANALYSIS_ALIASES = ['haiku55', 'gpt56-luna', 'hydrogen', 'big-pickle'];
 
 // Models recommended for plan generation (high capability options)
 const RECOMMENDED_PLAN_GENERATION_ALIASES = ['opus55', 'fable52', 'sonnet55', 'astra', 'hydrogen', 'argon', 'mistral'];

@@ -16,7 +16,7 @@ const configManager = await import('../src/config/configManagerReasoning.js');
 const dockerExecutor = await import('../src/claude/docker/dockerExecutor.js');
 let globalLoads = 0;
 let launchedArgs: string[] = [];
-let reportedModel = 'gemini-3.8-flash-medium';
+let reportedModel = 'gemini-4-carbon-medium';
 await mock.module('../src/config/configManagerReasoning.js', { namedExports: {
     ...configManager,
     loadModelReasoningLevel: async () => { globalLoads++; return 'high'; },
@@ -36,7 +36,7 @@ await mock.module('../src/claude/docker/dockerExecutor.js', { namedExports: {
 const { AntigravityAgent } = await import('../src/agents/impl/AntigravityAgent.js');
 after(async () => { mock.restoreAll(); await db.destroy(); });
 
-const model = 'antigravity-gemini-3.8-flash';
+const model = 'antigravity-gemini-4-carbon';
 function agent(modelReasoningLevels?: AgentConfig['modelReasoningLevels']) {
     return new AntigravityAgent({ id: 'analysis', alias: 'antigravity', type: 'antigravity', enabled: true,
         configPath: '~/.gemini', dockerImage: 'propr/agent:latest', supportedModels: [model], modelReasoningLevels });
@@ -46,7 +46,7 @@ test('analysis ignores global and model reasoning unless inheritance is enabled'
     for (const overrides of [undefined, { [model]: 'high' } as const]) {
         for (const inherit of [undefined, false, true]) {
             globalLoads = 0;
-            reportedModel = `gemini-3.8-flash-${inherit ? 'high' : 'medium'}`;
+            reportedModel = `gemini-4-carbon-${inherit ? 'high' : 'medium'}`;
             const result = await agent(overrides).analyze('test', { model, useConfiguredReasoningLevel: inherit, suppressLlmLog: true });
             assert.equal(result.success, true);
             assert.equal(globalLoads, inherit && !overrides ? 1 : 0);
@@ -57,12 +57,12 @@ test('analysis ignores global and model reasoning unless inheritance is enabled'
 test('analysis detects a reported effort mismatch and preserves explicit overrides', async () => {
     for (const inherit of [undefined, false, true]) {
         globalLoads = 0;
-        reportedModel = 'gemini-3.8-flash-low';
+        reportedModel = 'gemini-4-carbon-low';
         const result = await agent({ [model]: 'low' }).analyze('test', {
             model, reasoningLevel: 'high', useConfiguredReasoningLevel: inherit, suppressLlmLog: true,
         });
         assert.equal(result.success, false);
-        assert.match(result.error!, /requested CLI model "gemini-3.8-flash-high"/);
+        assert.match(result.error!, /requested CLI model "gemini-4-carbon-high"/);
         assert.equal(globalLoads, 0);
     }
 });
@@ -80,14 +80,14 @@ test('analysis launches configured custom models and requires their exact provid
 });
 
 
-test('analysis runs retired Flash defaults on Gemini 3.8 Flash with their saved effort', async () => {
-    for (const version of ['3.6', '3.7']) {
+test('analysis runs retired Flash defaults on Gemini 4 Hydrogen with their saved effort', async () => {
+    for (const version of ['3.6', '3.7', '3.8']) {
         for (const effort of ['low', 'medium', 'high']) {
             const saved = `antigravity-gemini-${version}-flash-${effort}`;
-            const cli = `gemini-3.8-flash-${effort}`;
+            const cli = `gemini-4-hydrogen-${effort}`;
             const retained = new AntigravityAgent({ id: 'retained', alias: 'antigravity', type: 'antigravity', enabled: true,
                 configPath: '~/.gemini', dockerImage: 'propr/agent:latest', supportedModels: [saved], defaultModel: saved });
-            for (const identity of [cli, `Gemini 3.8 Flash (${effort === 'low' ? 'High' : 'Low'})`]) {
+            for (const identity of [cli, `Gemini 4 Hydrogen (${effort === 'low' ? 'High' : 'Low'})`]) {
                 reportedModel = identity;
                 const result = await retained.analyze('test', { model: saved, suppressLlmLog: true });
                 assert.equal(launchedArgs[launchedArgs.indexOf('--model') + 1], cli);

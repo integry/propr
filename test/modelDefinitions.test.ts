@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert';
 import { claudeModelRetirement, currentClaudeModel, isClaudeModelRetired } from '../packages/shared/src/claudeCompatibility.ts';
 import { OPENCODE_RETIRED_MODEL_ALIASES, OPENCODE_RETIRED_MODEL_ROUTES, currentOpenCodeModel, retiredOpenCodeModelLabel } from '../packages/shared/src/openCodeCompatibility.ts';
-import { AGENT_DEFAULTS, AGENT_MODELS, ALL_MODELS, ANTIGRAVITY_MODELS, CLAUDE_MODELS, CODEX_MODELS, MODEL_INFO_MAP, OPENCODE_MODELS, VIBE_MODELS } from '../packages/shared/src/modelDefinitions.ts';
+import { AGENT_DEFAULTS, AGENT_MODELS, ALL_MODELS, ANTIGRAVITY_MODELS, ANTIGRAVITY_RETAINED_MODELS, CLAUDE_MODELS, CODEX_MODELS, MODEL_INFO_MAP, OPENCODE_MODELS, VIBE_MODELS } from '../packages/shared/src/modelDefinitions.ts';
 import { ANTIGRAVITY_COMPATIBILITY_ALIASES, ANTIGRAVITY_COMPATIBILITY_ROUTES, agentSupportsSavedModel, currentAntigravityModel, getModelInfoWithAntigravityCompatibility } from '../packages/shared/src/antigravityCompatibility.ts';
 import { getReasoningLevelsForAgentType } from '../packages/shared/src/reasoningLevels.ts';
 import { buildAgentModelLlmLabel } from '../packages/shared/src/labelUtils.ts';
@@ -251,16 +251,27 @@ test('Codex CLI defaults agree and support every catalog model', () => {
     }
 });
 
-test('Gemini 3.8 Flash is one namespaced Antigravity model with 1M limits', () => {
+test('discontinued Gemini 3.8 Flash is retained for reports but no longer offered or the default', () => {
     const modelId = 'antigravity-gemini-3.8-flash';
-    const model = MODEL_INFO_MAP[modelId];
-    assert.ok(ANTIGRAVITY_MODELS.some(candidate => candidate.id === modelId));
-    assert.strictEqual(model?.githubLabel, 'llm-antigravity-flash38');
-    assert.strictEqual(model?.shortAlias, 'flash38');
-    assert.strictEqual(model?.openRouterId, 'google/gemini-3.8-flash');
-    assert.strictEqual(model?.minAgentVersion, '1.1.25');
-    assert.strictEqual(model?.contextWindow, '1M');
-    assert.strictEqual(model?.maxTokens, 1_000_000);
+    const hydrogen = 'antigravity-gemini-4-hydrogen';
+    for (const models of [ANTIGRAVITY_MODELS, AGENT_MODELS.antigravity, ALL_MODELS]) {
+        assert.ok(!models.some(candidate => candidate.id === modelId));
+    }
+    assert.ok(!AGENT_DEFAULTS.antigravity.defaultModels.includes(modelId));
+    assert.strictEqual(AGENT_DEFAULTS.antigravity.defaultModels[0], hydrogen);
+    assert.strictEqual(MODEL_INFO_MAP[modelId], undefined);
+    const retained = ANTIGRAVITY_RETAINED_MODELS.find(candidate => candidate.id === modelId);
+    assert.strictEqual(retained?.shortName, 'Gemini 3.8 Flash');
+    assert.strictEqual(retained?.githubLabel, 'llm-antigravity-flash38');
+    assert.strictEqual(retained?.shortAlias, 'flash38');
+    assert.strictEqual(currentAntigravityModel(modelId), hydrogen);
+    assert.strictEqual(currentAntigravityModel('antigravity-flash38'), hydrogen);
+    assert.strictEqual(ANTIGRAVITY_COMPATIBILITY_ALIASES['antigravity-flash38'], modelId);
+    for (const effort of ['low', 'medium', 'high'] as const) {
+        assert.deepStrictEqual(ANTIGRAVITY_COMPATIBILITY_ROUTES[`${modelId}-${effort}`], { model: hydrogen, effort });
+        assert.strictEqual(ANTIGRAVITY_COMPATIBILITY_ALIASES[`antigravity-flash38-${effort}`], `${modelId}-${effort}`);
+    }
+    assert.strictEqual(getModelInfoWithAntigravityCompatibility(modelId)?.id, hydrogen);
     assert.strictEqual(AGENT_DEFAULTS.antigravity.defaultCliVersion, AGENT_DEFAULT_VERSIONS.antigravity);
 });
 
@@ -316,10 +327,12 @@ test('Antigravity compatibility routes give Gemini 4 Hydrogen and Neon, and only
     for (const model of ANTIGRAVITY_MODELS.filter(candidate => candidate.id !== hydrogen && candidate.id !== neon)) {
         assert.strictEqual(ANTIGRAVITY_COMPATIBILITY_ROUTES[`${model.id}-xhigh`], undefined, model.id);
     }
-    // Only the two retired families are routed to Hydrogen, and neither gains an XHigh alias.
+    // Only retired Gemini models are routed to Hydrogen, and none gains an XHigh alias.
     assert.ok(!Object.entries(ANTIGRAVITY_COMPATIBILITY_ROUTES).some(([id, route]) =>
-        route.model === hydrogen && !/^(?:antigravity-gemini-4-(?:hydrogen|argon)|antigravity-gemini-3\.1-pro)(?:-|$)/.test(id)));
-    assert.strictEqual(ANTIGRAVITY_COMPATIBILITY_ROUTES['antigravity-gemini-4-argon-xhigh'], undefined);
+        route.model === hydrogen && !/^(?:antigravity-gemini-4-(?:hydrogen|argon)|antigravity-gemini-3\.[678]-flash|antigravity-gemini-3\.1-pro)(?:-|$)/.test(id)));
+    for (const retired of ['antigravity-gemini-4-argon', 'antigravity-gemini-3.8-flash']) {
+        assert.strictEqual(ANTIGRAVITY_COMPATIBILITY_ROUTES[`${retired}-xhigh`], undefined);
+    }
 });
 
 test('Gemini 4 Neon is a new Antigravity model with 1M limits and XHigh effort', () => {
@@ -429,7 +442,6 @@ test('Antigravity offers one model entry with separate supported reasoning choic
         assert.deepStrictEqual(getReasoningLevelsForAgentType('antigravity', model.id), ['low', 'medium', 'high']);
     }
     const expected = [
-        ['antigravity-gemini-3.8-flash', 'flash38'],
         ['antigravity-gemini-4-hydrogen', 'hydrogen'],
         ['antigravity-gemini-4-neon', 'neon'],
         ['antigravity-gemini-4-carbon', 'carbon'],
@@ -444,11 +456,6 @@ test('Antigravity offers one model entry with separate supported reasoning choic
     }
     assert.ok(!ANTIGRAVITY_MODELS.some(model => model.id.includes('4.6-thinking')));
     assert.ok(!ANTIGRAVITY_MODELS.some(model => /-(low|medium|high)$/.test(model.id)));
-    for (const version of ['3.8']) {
-        const modelId = `antigravity-gemini-${version}-flash`;
-        assert.ok(ANTIGRAVITY_MODELS.some(model => model.id === modelId));
-        assert.deepStrictEqual(getReasoningLevelsForAgentType('antigravity', modelId), ['low', 'medium', 'high']);
-    }
     for (const [modelId, levels] of [
         ['antigravity-gpt-oss-120b', ['medium']],
     ] as const) {
@@ -460,18 +467,18 @@ test('Antigravity offers one model entry with separate supported reasoning choic
 });
 
 
-test('retired Gemini 3.6/3.7 Flash stay out of the catalog and route to Gemini 3.8 Flash', () => {
-    const flash = MODEL_INFO_MAP['antigravity-gemini-3.8-flash'];
-    for (const version of ['3.6', '3.7']) {
+test('retired Gemini 3.6/3.7/3.8 Flash stay out of the catalog and route to Gemini 4 Hydrogen', () => {
+    const hydrogen = MODEL_INFO_MAP['antigravity-gemini-4-hydrogen'];
+    for (const version of ['3.6', '3.7', '3.8']) {
         const base = `antigravity-gemini-${version}-flash`;
         for (const models of [ANTIGRAVITY_MODELS, AGENT_MODELS.antigravity, ALL_MODELS]) {
             assert.ok(!models.some(model => model.id === base));
         }
         assert.ok(!AGENT_DEFAULTS.antigravity.defaultModels.includes(base));
         assert.equal(MODEL_INFO_MAP[base], undefined);
-        assert.equal(getModelInfoWithAntigravityCompatibility(base), flash);
+        assert.equal(getModelInfoWithAntigravityCompatibility(base), hydrogen);
         for (const effort of ['low', 'medium', 'high']) {
-            assert.equal(getModelInfoWithAntigravityCompatibility(`${base}-${effort}`), flash);
+            assert.equal(getModelInfoWithAntigravityCompatibility(`${base}-${effort}`), hydrogen);
         }
     }
     assert.equal(getModelInfoWithAntigravityCompatibility('antigravity-gemini-3.5-flash'), undefined);
