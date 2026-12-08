@@ -9,6 +9,7 @@ import {
 import type { MachineLaunch, MachinesApi } from './api.js';
 import { FlyMachineSlot } from './capacity.js';
 import type { FlyConfig } from './config.js';
+import { ownFlyLoginMachine, reclaimLeftoverFlyLoginMachines } from './flyLoginLeftovers.js';
 import { machineLimitRefusal } from './machineLimit.js';
 
 /** Login Machines are named apart from agent (`propr-<uuid>`) and build (`propr-build-`) Machines. */
@@ -19,6 +20,36 @@ export const FLY_LOGIN_DIR = '/run/propr-login';
 const LOGIN_HARD_LIMIT_SECONDS = 20 * 60;
 /** After the CLI exits the Machine waits this long for the credential copy, then stops (and auto-destroys). */
 const COLLECT_WINDOW_SECONDS = 15 * 60;
+/** A non-interactive command's output is read as soon as it exits: its Machine stops this long after. */
+const COMMAND_COLLECT_WINDOW_SECONDS = 60;
+/** Slack for the relay's own setup and Fly's stop and auto-destroy on top of a Machine's backstop. */
+const LIFETIME_SLACK_SECONDS = 60;
+
+/**
+ * The relay's backstop: how long the command may run and how long the Machine
+ * then waits for ProPR to collect its files. An interactive login gets a user's
+ * time; a command with its own `timeLimitMs` (the usage probe) gets that.
+ */
+export function flyLoginLimits(request: Pick<RemoteLoginRequest, 'timeLimitMs'>): { commandSeconds: number; collectSeconds: number } {
+    const limit = request.timeLimitMs;
+    if (limit === undefined || !Number.isFinite(limit) || limit <= 0) return { commandSeconds: LOGIN_HARD_LIMIT_SECONDS, collectSeconds: COLLECT_WINDOW_SECONDS };
+    return { commandSeconds: Math.min(LOGIN_HARD_LIMIT_SECONDS, Math.max(1, Math.ceil(limit / 1000))), collectSeconds: COMMAND_COLLECT_WINDOW_SECONDS };
+}
+
+/** The longest a login or probe Machine can exist: boot, its backstop, and the stop. Past it no live session uses it. */
+export function flyLoginLifetimeMs(config: Pick<FlyConfig, 'bootTimeout'>, request: Pick<RemoteLoginRequest, 'timeLimitMs'>): number {
+    const { commandSeconds, collectSeconds } = flyLoginLimits(request);
+    return config.bootTimeout + (commandSeconds + collectSeconds + LIFETIME_SLACK_SECONDS) * 1000;
+}
+
+/**
+ * Destroys `propr-login-*` Machines an earlier (or crashed) process left: see
+ * `flyLoginLeftovers.ts`. Run at startup and before each login or probe takes
+ * a slot. Never throws.
+ */
+export function reclaimLeftoverLoginMachines(api: MachinesApi, config: Pick<FlyConfig, 'app' | 'bootTimeout'>): Promise<number> {
+    return reclaimLeftoverFlyLoginMachines(api, config, { prefix: FLY_LOGIN_PREFIX, legacyLifetimeMs: flyLoginLifetimeMs(config, {}) });
+}
 const OUTPUT_CHUNK_BYTES = 48 * 1024;
 const FLY_LOGIN_PATH = `${REMOTE_LOGIN_HOME}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`;
 const LIVE_STATES = new Set(['created', 'starting', 'started', 'stopping', 'stopped', 'suspending', 'suspended', 'replacing', 'updating']);
@@ -39,7 +70,8 @@ export interface FlyLoginOptions {
  * input through the Machines exec API; Machines have no interactive console
  * over the public API.
  */
-export function flyLoginRelayScript(request: Pick<RemoteLoginRequest, 'command' | 'environment' | 'directories' | 'files'>): string {
+export function flyLoginRelayScript(request: Pick<RemoteLoginRequest, 'command' | 'environment' | 'directories' | 'files' | 'timeLimitMs'>): string {
+    const { commandSeconds, collectSeconds } = flyLoginLimits(request);
     const directories = request.directories.map(assertRemoteLoginPath);
     // Uploaded files arrive root-owned with the Machine; hand them and the directories Fly created for them to the agent user.
     // Fly does not reliably apply the requested mode (credential copies arrived 0755), so set it here as well.
@@ -63,14 +95,14 @@ export function flyLoginRelayScript(request: Pick<RemoteLoginRequest, 'command' 
         ...(created.length ? [`chmod 700 ${created.map(shellQuote).join(' ')}`] : []),
         ...uploads.map(file => `chmod ${file.mode} ${shellQuote(file.path)}`),
         ...(directories.length ? [`/usr/local/bin/su-exec node mkdir -p -m 700 ${directories.map(shellQuote).join(' ')}`] : []),
-        `timeout ${LOGIN_HARD_LIMIT_SECONDS} script -qfec ${shellQuote(login)} ${d}/out < ${d}/in > /dev/null 2>&1 &`,
+        `timeout ${commandSeconds} script -qfec ${shellQuote(login)} ${d}/out < ${d}/in > /dev/null 2>&1 &`,
         'pid=$!',
         `echo "$pid" > ${d}/pid`,
         `exec 3> ${d}/in`,
         'wait "$pid"; code=$?',
         `echo "$code" > ${d}/exit.tmp && mv ${d}/exit.tmp ${d}/exit`,
         'exec 3>&-',
-        `sleep ${COLLECT_WINDOW_SECONDS}`,
+        `sleep ${collectSeconds}`,
     ].join('\n');
 }
 
@@ -138,6 +170,9 @@ export async function startFlyLogin(api: MachinesApi, config: FlyConfig, request
         if (file.content.includes(config.token)) throw new Error('Refusing to upload the Fly API credential');
         return { guest_path: file.path, mode: parseInt(file.mode, 8), raw_value: file.content.toString('base64') };
     });
+    // A Machine an earlier process left would hold the slot (and a Machine) until its backstop ends.
+    await reclaimLeftoverLoginMachines(api, config);
+    request.signal.throwIfAborted();
     const name = FLY_LOGIN_PREFIX + randomUUID();
     const slot = new FlyMachineSlot(api, config, name, 'agent-login');
     const waitSignal = AbortSignal.any([request.signal, AbortSignal.timeout(slotWaitMs)]);
@@ -148,14 +183,18 @@ export async function startFlyLogin(api: MachinesApi, config: FlyConfig, request
             + `stayed in use for ${Math.round(slotWaitMs / 1000)}s (${(error as Error)?.name ?? 'timeout'}). Wait for a running task to finish and try again.`);
     }
     let id: string | undefined;
+    let disown: (() => void) | undefined;
     try {
         // One deadline for both waits: the local slot and Fly's Machine inventory.
         await waitForFreeMachine(api, config, {
             signal: waitSignal, cancel: request.signal, pollMs: capacityPollMs, waitMs: slotWaitMs, spare: request.spareMachines,
             onWaiting: () => request.onProgress?.(`All ${config.maxMachines} Fly Machines are in use; waiting up to ${Math.round(slotWaitMs / 1000)}s for a free one…`),
         });
+        // Owned (and its lease renewed) before it exists, so no other process's sweep takes it for a leftover.
+        disown = ownFlyLoginMachine(config.app, name);
+        const expiresAt = String(Date.now() + flyLoginLifetimeMs(config, request));
         const launch: MachineLaunch = { name, skip_service_registration: true, skip_secrets: true, region: config.region, config: {
-            image: config.image, guest: config.guest, metadata: { propr_run_id: name }, auto_destroy: true, restart: { policy: 'no' },
+            image: config.image, guest: config.guest, metadata: { propr_run_id: name, propr_expires_at: expiresAt }, auto_destroy: true, restart: { policy: 'no' },
             processes: [{ user: 'root', ignore_app_secrets: true, entrypoint: ['/bin/sh', '-c'], cmd: [flyLoginRelayScript(request)] }], files,
         } };
         request.onProgress?.(`Starting a Fly Machine from ${config.image} for the login…`);
@@ -168,6 +207,7 @@ export async function startFlyLogin(api: MachinesApi, config: FlyConfig, request
             throw error;
         }
     } catch (error) {
+        disown?.();
         slot.releaseUndeleted(id);
         throw error;
     }
@@ -180,6 +220,9 @@ export async function startFlyLogin(api: MachinesApi, config: FlyConfig, request
         catch (error) {
             logger.warn({ app: config.app, machine, err: error }, 'Could not destroy the Fly Machine used for an agent login');
             slot.releaseUndeleted(machine);
+        } finally {
+            // Destroyed, or left to the next sweep (by its deadline, or its lapsed lease).
+            disown?.();
         }
     })();
     const listeners: Array<(chunk: string) => void> = [];

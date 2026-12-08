@@ -37,6 +37,12 @@ export interface RemoteLoginRequest {
      * login Sprite that the task pool never counts, so they ignore it.
      */
     spareMachines?: number;
+    /**
+     * A non-interactive command's own time bound (the Agent Tank probe's
+     * timeout). The Fly relay ends the command after it and stops the Machine
+     * a minute after it exits, instead of an interactive login's limits.
+     */
+    timeLimitMs?: number;
 }
 
 /** One file a remote command finds in place when it starts. */

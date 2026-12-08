@@ -168,6 +168,8 @@ export async function runRemoteAgentTankProbe(
             signal: controller.signal,
             slotWaitMs: PROBE_SLOT_WAIT_MS,
             spareMachines: 1,
+            // The Machine's backstop ends with the probe, not after an interactive login's 15 minutes.
+            timeLimitMs: options.timeoutMs,
         });
         // The terminal carries nothing the probe needs; consume it so nothing buffers.
         probe.onOutput(() => {});

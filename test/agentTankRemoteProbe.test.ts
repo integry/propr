@@ -62,7 +62,9 @@ const { resetClaudeOAuthRefreshState } = await import('../packages/core/src/serv
 const { setIdleShutdownPendingForTests } = await import('../packages/core/src/idle/idleShutdownListener.js');
 const { registerAgentRuntime } = await import('../packages/core/src/agents/runtime/registry.js');
 const { startSpriteLogin } = await import('../packages/core/src/agents/runtime/sprites/spritesLogin.js');
-const { startFlyLogin } = await import('../packages/core/src/agents/runtime/fly/flyLogin.js');
+const { FLY_LOGIN_PREFIX, flyLoginRelayScript, startFlyLogin } = await import('../packages/core/src/agents/runtime/fly/flyLogin.js');
+const { FLY_LOGIN_LEASE, resetFlyLoginLeftovers, setFlyLoginLeaseStore } = await import('../packages/core/src/agents/runtime/fly/flyLoginLeftovers.js');
+const { FlyMachinesRuntime } = await import('../packages/core/src/agents/runtime/flyMachinesRuntime.js');
 const { REMOTE_FILE_READ_SCRIPT, REMOTE_FILE_WRITE_SCRIPT, RemoteLoginCapacityError } = await import('../packages/core/src/agents/runtime/remoteLogin.js');
 type MachinesApi = import('../packages/core/src/agents/runtime/fly/api.js').MachinesApi;
 type MachineLaunch = import('../packages/core/src/agents/runtime/fly/api.js').MachineLaunch;
@@ -231,6 +233,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+    resetFlyLoginLeftovers();
     setBundledTransportDependencies();
     setIdleShutdownPendingForTests(false);
     clearBundledAgentTankCache();
@@ -370,6 +373,107 @@ test('on Fly Machines the probe runs in a Machine with the credentials as Machin
     assert.match(relay, /chmod 700 '\/home\/node\/\.propr-agent-tank' '\/home\/node\/\.propr-agent-tank\/0' '\/home\/node\/\.propr-agent-tank\/1'/);
     assert.match(relay, /agent-tank --once --json --config/);
     assert.deepEqual(calls.destroyed, ['m-probe'], 'the probe Machine is destroyed');
+});
+
+// ---- probe Machines an earlier control plane left behind -------------------
+
+type ListedMachine = { id: string; name: string; state?: string; createdAt?: number; expiresAt?: number };
+
+/** A Fly app holding `existing` Machines; a destroyed one leaves the inventory, a created one joins it. */
+function inventoryStub(existing: ListedMachine[]) {
+    const stub = machinesStub();
+    const inventory = [...existing];
+    const destroyed: string[] = [];
+    stub.api.create = (create => async (launch: MachineLaunch) => {
+        const id = await create(launch);
+        inventory.push({ id, name: launch.name, state: 'started', createdAt: Date.now(), expiresAt: Number(launch.config.metadata.propr_expires_at) });
+        return id;
+    })(stub.api.create.bind(stub.api));
+    stub.api.destroy = async id => {
+        destroyed.push(id);
+        inventory.splice(inventory.findIndex(machine => machine.id === id) >>> 0, 1);
+    };
+    stub.api.list = async prefix => inventory.filter(machine => machine.name.startsWith(prefix));
+    return { ...stub, inventory, destroyed };
+}
+
+/** Leases in Redis: `live` names are renewed by a running process. */
+function leaseStore(live: string[] = []) {
+    const held = new Set<string>(live.map(name => `propr:fly-login-lease:${name}`));
+    return {
+        held,
+        store: {
+            hold: async (key: string) => { held.add(key); },
+            release: async (key: string) => { held.delete(key); },
+            held: async (keys: readonly string[]) => keys.map(key => held.has(key)),
+        },
+    };
+}
+
+test('a probe Machine an earlier control plane left is destroyed before the next probe, which then runs', async () => {
+    // The deploy restarted the control plane 30s into a probe: its Machine still runs the relay's backstop.
+    const leftover = { id: 'm-leftover', name: `${FLY_LOGIN_PREFIX}0f6c1d2e`, state: 'started',
+        createdAt: Date.now() - 2 * FLY_LOGIN_LEASE.ttlMs, expiresAt: Date.now() + 10 * 60_000 };
+    const fly = inventoryStub([leftover, { id: 'm-task', name: 'propr-task', state: 'started' }]);
+    const config = flyConfig({ maxMachines: 3 });
+    // Nothing renews its lease any more: the process that started it is gone.
+    const leases = leaseStore();
+    setFlyLoginLeaseStore(leases.store);
+    useFly(fly.api, config);
+
+    assert.ok(await refreshBundledStatuses({ force: true }), 'the probe runs instead of failing for capacity');
+    assert.equal(getBundledAgentTankProbeIssue(), undefined);
+    assert.deepEqual(fly.destroyed, ['m-leftover', 'm-probe'], 'the leftover goes first; the agent Machine is left alone');
+    assert.equal(fly.calls.created.length, 1);
+    // The new probe's own lease was released with its Machine.
+    assert.deepEqual([...leases.held], []);
+});
+
+test('a leftover login Machine past its deadline is destroyed without Redis, also at startup; a live probe of another process is kept', async () => {
+    setFlyLoginLeaseStore(null);
+    const config = flyConfig({ maxMachines: 2 });
+    const expired = { id: 'm-expired', name: `${FLY_LOGIN_PREFIX}expired`, state: 'started', createdAt: Date.now() - 20 * 60_000, expiresAt: Date.now() - 1 };
+    // Launched before deadlines were recorded: it lives at most as long as an interactive login.
+    const legacy = { id: 'm-legacy', name: `${FLY_LOGIN_PREFIX}legacy`, state: 'started', createdAt: Date.now() - 3 * 60 * 60_000 };
+    const young = { id: 'm-young', name: `${FLY_LOGIN_PREFIX}young`, state: 'started', createdAt: Date.now() - 5_000, expiresAt: Date.now() + 10 * 60_000 };
+    const fly = inventoryStub([expired, legacy, young]);
+    const runtime = new FlyMachinesRuntime(fly.api, {
+        PROPR_FLY_API_TOKEN: config.token, PROPR_FLY_APP: config.app, PROPR_FLY_IMAGE: config.image, PROPR_FLY_MACHINES_MAX: '2',
+    });
+    assert.equal(await runtime.reclaimLeftoverLogins(), 2);
+    assert.deepEqual(fly.destroyed.sort(), ['m-expired', 'm-legacy']);
+    assert.equal(await new FlyMachinesRuntime(fly.api, {}).reclaimLeftoverLogins(), 0, 'nothing to do without Fly Machines');
+
+    // The young Machine may be a worker's probe in progress: with its lease held it is never taken.
+    setFlyLoginLeaseStore(leaseStore([`${config.app}:${young.name}`]).store);
+    useFly(fly.api, config);
+    assert.equal(await refreshBundledStatuses({ force: true }), undefined);
+    assert.deepEqual(fly.destroyed.sort(), ['m-expired', 'm-legacy']);
+    assert.match(getBundledAgentTankProbeIssue() ?? '', /waits for free fly-machines capacity/);
+});
+
+test('the probe Machine\'s backstop follows the probe timeout, not an interactive login\'s 15 minutes', async () => {
+    process.env.AGENT_TANK_REMOTE_TIMEOUT_MS = String(4 * 60_000);
+    try {
+        const fly = inventoryStub([]);
+        const config = flyConfig();
+        useFly(fly.api, config);
+        const before = Date.now();
+        assert.ok(await refreshBundledStatuses({ force: true }));
+        const [launch] = fly.calls.created;
+        const relay = launch.config.processes[0].cmd[0];
+        assert.match(relay, /^timeout 240 script /m);
+        assert.match(relay, /^sleep 60$/m);
+        // The deadline the next process reclaims it by: boot, the backstop and a minute's slack.
+        const expiresAt = Number(launch.config.metadata.propr_expires_at);
+        assert.ok(expiresAt >= before + config.bootTimeout + (240 + 60 + 60) * 1000 && expiresAt <= Date.now() + config.bootTimeout + 360_000);
+    } finally {
+        delete process.env.AGENT_TANK_REMOTE_TIMEOUT_MS;
+    }
+    // An interactive login keeps its limits.
+    const login = flyLoginRelayScript({ command: ['claude', 'auth', 'login'], directories: [] });
+    assert.match(login, /^timeout 1200 script /m);
+    assert.match(login, /^sleep 900$/m);
 });
 
 test('Antigravity starts remotely the way it does in the Docker probe: same files, auto-update off, the image environment', async () => {
