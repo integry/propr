@@ -23,7 +23,7 @@ import { prepareLaunch, unsupportedFlyAgentType, unsupportedFlyMount } from './f
 import { flyCliVersionRefusal } from './fly/flyCliVersions.js';
 import { RUN } from './fly/wrapper.js';
 import { probe, waitForExit } from './fly/exitPoll.js';
-import { inspectFlyTaskLiveness, ownFlyMachine, sweepOrphanedFlyAgentMachines } from './fly/orphans.js';
+import { inspectFlyTaskLiveness, ownFlyMachine, startOrphanedFlyAgentMachineSweeps, sweepOrphanedFlyAgentMachines } from './fly/orphans.js';
 import { FlyStartInstalls, POLL_FAILURE_TOLERANCE } from './fly/startInstalls.js';
 import type { AgentRuntimePackageLoader } from './agentRuntimePackageIndex.js';
 import { remoteRuntimePackageSource } from './agentRuntimeRemotePackages.js';
@@ -63,16 +63,28 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
         return flyCliVersionRefusal(config);
     }
 
+    /** Stops the periodic orphan sweep `initialize` started. */
+    private stopSweeps?: () => void;
+
     /**
      * Worker startup: ends agent Machines an earlier worker process left without anyone to collect them
-     * (see `sweepOrphanedFlyAgentMachines`). Launches sweep again; without Fly settings this does nothing.
+     * (see `sweepOrphanedFlyAgentMachines`), then keeps sweeping periodically until `close`, independent
+     * of which job path picks an interrupted task up again. Launches sweep too; without Fly settings this does nothing.
      */
     async initialize() {
-        if (this.client) return sweepOrphanedFlyAgentMachines(this.client, this.environment.PROPR_FLY_APP ?? '');
-        let config: FlyConfig;
-        try { config = flyConfig(this.environment); }
+        if (this.stopSweeps) return;
+        let config: FlyConfig | undefined;
+        try { config = this.client ? undefined : flyConfig(this.environment); }
         catch { return; }
-        await sweepOrphanedFlyAgentMachines(new MachinesClient(config), config.app);
+        const sweeps = config ? startOrphanedFlyAgentMachineSweeps(new MachinesClient(config), config.app)
+            : startOrphanedFlyAgentMachineSweeps(this.client!, this.environment.PROPR_FLY_APP ?? '');
+        this.stopSweeps = sweeps.stop;
+        await sweeps.first;
+    }
+
+    async close() {
+        this.stopSweeps?.();
+        this.stopSweeps = undefined;
     }
 
     async inspectTaskLiveness(taskId: string): Promise<AgentRunLiveness> {

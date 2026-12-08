@@ -133,6 +133,21 @@ export function sweepOrphanedFlyAgentMachines(api: MachinesApi, app: string): Pr
     return sweep;
 }
 
+/** How often a worker sweeps on its own, so recovery never depends on a later launch or on which job path retries the task. */
+export const ORPHAN_SWEEP_INTERVAL_MS = ORPHANED_MACHINE_IDLE_MS / 2;
+
+/**
+ * Sweeps `app` now and then every `ORPHAN_SWEEP_INTERVAL_MS` until the returned stop function runs.
+ * A failed listing, an uninspectable Machine or a failed destroy is retried by the next sweep, so an
+ * orphan with nothing to keep is gone within about a minute of its worker's last contact, whether or
+ * not the worker launches anything or the interrupted task's recovery inspects it.
+ */
+export function startOrphanedFlyAgentMachineSweeps(api: MachinesApi, app: string): { first: Promise<void>; stop: () => void } {
+    const timer = setInterval(() => { void sweepOrphanedFlyAgentMachines(api, app); }, ORPHAN_SWEEP_INTERVAL_MS);
+    timer.unref();
+    return { first: sweepOrphanedFlyAgentMachines(api, app), stop: () => clearInterval(timer) };
+}
+
 async function checkAgentMachine(api: MachinesApi, app: string, id: string) {
     const { orphanedInMs } = await recover(api, id, { app }, reported);
     if (orphanedInMs === undefined || rechecks.has(id)) return;

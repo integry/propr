@@ -23,7 +23,8 @@ import {
     buildCombinedComment, extractModelFromLabels, fetchAllComments, buildPrompt,
     handleJobError, cleanupJob, toClaudeResult, buildStartingWorkCommentBody
 } from './prCommentJobUtils.js';
-import { pickUpPendingCommentsWithClaim, applyPendingCommentCommandContext, restorePendingComments } from './prPendingComments.js';
+import { restorePendingComments } from './prPendingComments.js';
+import { claimPRCommentBatch } from './prCommentCommandOwnership.js';
 import { executeReviewProcessing, type PRJobContext } from './prCommentReviewJob.js';
 import { applyWorkflowCostCap, pullRequestRunCostCapTarget, withRunCostCap } from './runCostCap.js';
 import { workflowReportsBlockers } from './blockedRunText.js';
@@ -98,11 +99,8 @@ async function initializePRJobContext(job: Job<CommentJobData>): Promise<PRJobCo
     const primaryProcessingLabels = await loadPrimaryProcessingLabels();
     const isBatchJob = !!comments && Array.isArray(comments);
     const initialComments: UnprocessedComment[] = isBatchJob ? [...comments] : [{ id: commentId!, body: commentBody!, author: commentAuthor!, type: 'issue' as const }];
-    // A plugin command runs alone: its instruction and library additions are its own, never other comments'.
-    const { commentsToProcess, pickedUpComments } = job.data.pluginCommand
-        ? { commentsToProcess: initialComments, pickedUpComments: [] as UnprocessedComment[] }
-        : await pickUpPendingCommentsWithClaim(initialComments, { repoOwner, repoName, pullRequestNumber, correlatedLogger, redisClient });
-    applyPendingCommentCommandContext(job.data, commentsToProcess, correlatedLogger);
+    // A batch never takes a comment another command job owns, and a resumed command stays that command.
+    const { commentsToProcess, pickedUpComments } = await claimPRCommentBatch(job, initialComments, { redisClient, correlatedLogger });
     const { branchName: jobBranchName, llm: jobLlm } = job.data;
     const jobRequest = { commandMode: job.data.commandMode, ultrafixMeta: job.data.ultrafixMeta, pluginCommand: job.data.pluginCommand };
     return { pullRequestNumber, jobBranchName, repoOwner, repoName, llm: jobLlm, correlationId, correlatedLogger, primaryProcessingLabels, isBatchJob, commentsToProcess, pickedUpComments, originalUltrafixMeta, jobRequest };

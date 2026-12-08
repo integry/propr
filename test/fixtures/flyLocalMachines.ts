@@ -41,6 +41,8 @@ export class LocalMachines implements MachinesApi {
     machineLimit?: number;
     /** The guest's orphan window, shortened for tests of the guest ending itself. */
     guestOrphanTimeoutMs?: number;
+    /** Listings that fail before one succeeds, like the Machines API right after a control-plane restart. */
+    failLists = 0;
 
     constructor(readonly root: string) {}
 
@@ -131,6 +133,7 @@ export class LocalMachines implements MachinesApi {
     }
 
     async list(prefix: string) {
+        if (this.failLists > 0 && this.failLists--) throw new Error('Fly Machines API GET returned HTTP 503');
         return this.machines().filter(machine => machine.name.startsWith(prefix))
             .map(({ id, name }) => ({ id, name, state: this.gone_(id) ? 'destroyed' : 'started' }));
     }

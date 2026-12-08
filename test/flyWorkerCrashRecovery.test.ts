@@ -1,11 +1,7 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { after, mock, test } from 'node:test';
-import { fileURLToPath } from 'node:url';
 import type { CommentJobData } from '@propr/core';
 
 // Fly Machines runs whose worker process dies, against real guest wrappers (see fixtures/flyLocalMachines.ts).
@@ -28,51 +24,11 @@ const { RUN } = await import('../packages/core/src/agents/runtime/fly/wrapper.ts
 const { closeConnection } = await import('../packages/core/src/db/connection.ts');
 const { LocalMachines, localFlyEnv } = await import('./fixtures/flyLocalMachines.ts');
 const { flyCrashRunSpec } = await import('./fixtures/flyCrashRunSpec.ts');
+const { killWorkerMidRun, machinesRoot, waitFor } = await import('./fixtures/flyCrashHarness.ts');
 
 after(closeConnection);
 
-const workerFixture = fileURLToPath(new URL('./fixtures/flyCrashWorker.ts', import.meta.url));
 const silent = { info() {}, warn() {} } as never;
-
-async function waitFor(condition: () => boolean, what: string, timeoutMs = 60_000) {
-    const deadline = Date.now() + timeoutMs;
-    while (!condition()) {
-        if (Date.now() > deadline) throw new Error('Timed out waiting until ' + what);
-        await new Promise(resolve => setTimeout(resolve, 50));
-    }
-}
-
-function machinesRoot(t: { after(fn: () => void): void }) {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fly-crash-'));
-    const api = new LocalMachines(root);
-    t.after(() => { api.cleanup(); fs.rmSync(root, { recursive: true, force: true }); });
-    return { root, api };
-}
-
-/**
- * A worker process starts the task's agent on a Machine and is SIGKILLed while it drives the running
- * agent, as when the control plane dies. Returns the Machine and the worker's output.
- */
-async function killWorkerMidRun(t: { after(fn: () => void): void }, root: string, api: InstanceType<typeof LocalMachines>, taskId: string, guestOrphanTimeoutMs?: number) {
-    // One process (no tsx CLI wrapper), so SIGKILL ends the worker itself.
-    const args = ['--import', 'tsx', workerFixture, root, taskId, ...(guestOrphanTimeoutMs ? [String(guestOrphanTimeoutMs)] : [])];
-    const worker = spawn(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    let output = '';
-    worker.stdout.on('data', chunk => { output += chunk; });
-    worker.stderr.on('data', chunk => { output += chunk; });
-    const exited = once(worker, 'exit');
-    t.after(() => { worker.kill('SIGKILL'); });
-
-    // The worker creates the Machine, opens the start gate and keeps probing the running agent.
-    let id = '';
-    await waitFor(() => {
-        id = api.machines()[0]?.id ?? '';
-        return !!id && api.status(id) === 'running' && fs.existsSync(path.join(api.runDir(id), 'seen'));
-    }, 'the worker drives a running agent: ' + output);
-    worker.kill('SIGKILL');
-    await exited;
-    return { id, output: () => output };
-}
 
 test('a worker killed mid-run on Fly Machines: recovery ends the orphaned Machine and the task runs again', { timeout: 180_000 }, async t => {
     const { root, api } = machinesRoot(t);
@@ -167,6 +123,7 @@ test('a worker killed during a read-only run: after the restart its orphaned Mac
     // The control plane restarts at once. Its startup sweep finds the Machine in recent contact and checks it again later.
     const restartedAt = Date.now();
     const runtime = new FlyMachinesRuntime(api, { ...localFlyEnv(), PROPR_FLY_MACHINES_MAX: '1' }, async () => []);
+    t.after(() => runtime.close());
     await runtime.initialize();
     assert.equal(api.gone_(id), false, 'a Machine a worker contacted moments ago is not ended');
 
