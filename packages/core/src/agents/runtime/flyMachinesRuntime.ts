@@ -15,7 +15,7 @@ import { MAX_PROVIDER_OUTPUT_BYTES } from '../impl/utils/boundedProviderOutput.j
 import { LazyOutputStreams, type AgentRunOptions } from './dockerRuntime.js';
 import { MachinesClient, type MachinesApi } from './fly/api.js';
 import { FlyMachineSlot } from './fly/capacity.js';
-import { flyConfig } from './fly/config.js';
+import { flyConfig, type FlyConfig } from './fly/config.js';
 import { FlyPackageImages } from './fly/derivedImage.js';
 import { createFlyAgentMachine, dispatchFlyRun, flyDispatchUsage } from './fly/dispatch.js';
 import { applyOutputDiagnostics, OUTPUT_READ_LIMIT, scanFile, WorkspaceFiles } from './fly/files.js';
@@ -23,11 +23,12 @@ import { prepareLaunch, unsupportedFlyAgentType, unsupportedFlyMount } from './f
 import { flyCliVersionRefusal } from './fly/flyCliVersions.js';
 import { RUN } from './fly/wrapper.js';
 import { probe, waitForExit } from './fly/exitPoll.js';
-import { inspectFlyTaskLiveness, ownFlyMachine } from './fly/orphans.js';
+import { inspectFlyTaskLiveness, ownFlyMachine, sweepOrphanedFlyAgentMachines } from './fly/orphans.js';
 import { FlyStartInstalls, POLL_FAILURE_TOLERANCE } from './fly/startInstalls.js';
 import type { AgentRuntimePackageLoader } from './agentRuntimePackageIndex.js';
 import { remoteRuntimePackageSource } from './agentRuntimeRemotePackages.js';
 import { startRunPipeline } from './runPipeline.js';
+import { startupStep } from './startupStep.js';
 import type { AgentRunConfigSelection, AgentRunHandle, AgentRunLiveness, AgentRunSpec, AgentRuntime } from './types.js';
 import type { RemoteLoginProcess, RemoteLoginRequest } from './remoteLogin.js';
 import { isRemoteAgentType } from './remoteRunMounts.js';
@@ -60,6 +61,18 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
         const refusal = unsupportedFlyAgentType(spec.profile.agentType);
         if (refusal) return refusal;
         return flyCliVersionRefusal(config);
+    }
+
+    /**
+     * Worker startup: ends agent Machines an earlier worker process left without anyone to collect them
+     * (see `sweepOrphanedFlyAgentMachines`). Launches sweep again; without Fly settings this does nothing.
+     */
+    async initialize() {
+        if (this.client) return sweepOrphanedFlyAgentMachines(this.client, this.environment.PROPR_FLY_APP ?? '');
+        let config: FlyConfig;
+        try { config = flyConfig(this.environment); }
+        catch { return; }
+        await sweepOrphanedFlyAgentMachines(new MachinesClient(config), config.app);
     }
 
     async inspectTaskLiveness(taskId: string): Promise<AgentRunLiveness> {
@@ -158,6 +171,8 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
             if (stopping) throw new Error('Fly run stopped before creation');
             const signal = AbortSignal.any([external, forced.signal]);
             const beforeCreation = (error: unknown): never => { external.throwIfAborted(); throw stopping ? new Error('Fly run stopped before creation') : error; };
+            // Orphans of a lost worker would otherwise keep their Machines, and Fly capacity, until their guests give up.
+            await startupStep(signal, () => sweepOrphanedFlyAgentMachines(api, config.app)).catch(beforeCreation);
             // Compute time for every Fly run is measured from here: waiting for a derived image (or a
             // shared build that then failed) and for a capacity slot are part of the run, each its own field.
             const dispatchedAt = Date.now();

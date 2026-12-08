@@ -23,6 +23,7 @@ await mock.module('@propr/core', {
 const { evaluatePRCommentPreExecutionRecovery } = await import('../src/jobs/prCommentCollisionRecovery.js');
 const { FlyMachinesRuntime } = await import('../packages/core/src/agents/runtime/flyMachinesRuntime.ts');
 const { ORPHANED_MACHINE_IDLE_MS } = await import('../packages/core/src/agents/runtime/fly/orphans.ts');
+const { machineLimitRetry } = await import('../packages/core/src/agents/runtime/fly/machineLimit.ts');
 const { RUN } = await import('../packages/core/src/agents/runtime/fly/wrapper.ts');
 const { closeConnection } = await import('../packages/core/src/db/connection.ts');
 const { LocalMachines, localFlyEnv } = await import('./fixtures/flyLocalMachines.ts');
@@ -48,11 +49,14 @@ function machinesRoot(t: { after(fn: () => void): void }) {
     return { root, api };
 }
 
-test('a worker killed mid-run on Fly Machines: recovery ends the orphaned Machine and the task runs again', { timeout: 180_000 }, async t => {
-    const { root, api } = machinesRoot(t);
-    const taskId = 'pr-comment-task';
+/**
+ * A worker process starts the task's agent on a Machine and is SIGKILLed while it drives the running
+ * agent, as when the control plane dies. Returns the Machine and the worker's output.
+ */
+async function killWorkerMidRun(t: { after(fn: () => void): void }, root: string, api: InstanceType<typeof LocalMachines>, taskId: string, guestOrphanTimeoutMs?: number) {
     // One process (no tsx CLI wrapper), so SIGKILL ends the worker itself.
-    const worker = spawn(process.execPath, ['--import', 'tsx', workerFixture, root, taskId], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const args = ['--import', 'tsx', workerFixture, root, taskId, ...(guestOrphanTimeoutMs ? [String(guestOrphanTimeoutMs)] : [])];
+    const worker = spawn(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let output = '';
     worker.stdout.on('data', chunk => { output += chunk; });
     worker.stderr.on('data', chunk => { output += chunk; });
@@ -67,11 +71,18 @@ test('a worker killed mid-run on Fly Machines: recovery ends the orphaned Machin
     }, 'the worker drives a running agent: ' + output);
     worker.kill('SIGKILL');
     await exited;
+    return { id, output: () => output };
+}
+
+test('a worker killed mid-run on Fly Machines: recovery ends the orphaned Machine and the task runs again', { timeout: 180_000 }, async t => {
+    const { root, api } = machinesRoot(t);
+    const taskId = 'pr-comment-task';
+    const { id, output } = await killWorkerMidRun(t, root, api, taskId);
     // No worker probes the Machine any more.
     const seen = fs.statSync(path.join(api.runDir(id), 'seen')).mtimeMs;
     await new Promise(resolve => setTimeout(resolve, 1500));
     assert.equal(fs.statSync(path.join(api.runDir(id), 'seen')).mtimeMs, seen);
-    assert.doesNotMatch(output, /^exit /m, 'the worker never settled the run');
+    assert.doesNotMatch(output(), /^exit /m, 'the worker never settled the run');
     assert.equal(api.status(id), 'running', 'the guest keeps running without its worker');
 
     // The agent finishes after its worker is gone. Its Machine stays started, waiting for collection.
@@ -136,4 +147,54 @@ test('recovery keeps a Machine whose workspace result its worker failed to colle
     await waitFor(() => api.gone_(id), 'the guest retention window ends');
     assert.equal(fs.existsSync(path.join(api.dir(id), 'destroyed')), false, 'nothing destroyed it early');
     assert.equal(await runtime.inspectTaskLiveness(taskId), 'not_found');
+});
+
+test('a worker killed during a read-only run: after the restart its orphaned Machine is destroyed within about a minute and the retry gets its slot', { timeout: 180_000 }, async t => {
+    const { root, api } = machinesRoot(t);
+    // Fly has room for one Machine: the retry cannot start while the orphan holds it.
+    api.machineLimit = 1;
+    const retryTimings = { ...machineLimitRetry };
+    Object.assign(machineLimitRetry, { firstDelayMs: 500, maxDelayMs: 1000, totalMs: 150_000 });
+    t.after(() => { Object.assign(machineLimitRetry, retryTimings); });
+    const taskId = 'review-task';
+    const { id } = await killWorkerMidRun(t, root, api, taskId);
+
+    // The review finishes after its worker is gone. It leaves no workspace result and has no credentials to return.
+    fs.writeFileSync(path.join(root, 'finish'), '');
+    await waitFor(() => api.status(id) === 'exited 0', 'the agent exits');
+    assert.equal(fs.existsSync(path.join(api.runDir(id), 'workspace', 'result.bundle')), false);
+
+    // The control plane restarts at once. Its startup sweep finds the Machine in recent contact and checks it again later.
+    const restartedAt = Date.now();
+    const runtime = new FlyMachinesRuntime(api, { ...localFlyEnv(), PROPR_FLY_MACHINES_MAX: '1' }, async () => []);
+    await runtime.initialize();
+    assert.equal(api.gone_(id), false, 'a Machine a worker contacted moments ago is not ended');
+
+    // BullMQ retries the stalled job without inspecting the old task: the retry waits for Fly capacity.
+    const retry = runtime.start(flyCrashRunSpec(), { taskId: 'review-task-retry', timeout: 600_000 });
+    await waitFor(() => api.gone_(id), 'the orphaned Machine is destroyed', 90_000);
+    const goneAfterMs = Date.now() - restartedAt;
+    assert.ok(goneAfterMs <= ORPHANED_MACHINE_IDLE_MS + 15_000, `destroyed ${goneAfterMs} ms after the restart`);
+    assert.ok(fs.existsSync(path.join(api.dir(id), 'destroyed')), 'the worker destroyed it; the guest did not wait out its retrieval window');
+
+    // The retry gets the freed capacity, runs to completion and removes its own Machine.
+    assert.equal((await retry.wait()).exitCode, 0);
+    await retry.release!();
+    const machines = api.machines();
+    assert.equal(machines.length, 2);
+    assert.ok(machines.every(machine => api.gone_(machine.id)), 'no agent Machine is left');
+});
+
+test('an exited guest with nothing to keep ends itself once its lost worker stays out of contact for the orphan window', { timeout: 120_000 }, async t => {
+    const { root, api } = machinesRoot(t);
+    const guestOrphanTimeoutMs = 3000;
+    const { id } = await killWorkerMidRun(t, root, api, 'review-task', guestOrphanTimeoutMs);
+    fs.writeFileSync(path.join(root, 'finish'), '');
+    await waitFor(() => api.status(id) === 'exited 0', 'the agent exits');
+    const exitedAt = Date.now();
+
+    // Nobody sweeps or collects: the guest returns instead of waiting 900 s for retrieval, and auto_destroy removes it.
+    await waitFor(() => api.gone_(id), 'the guest ends itself', 30_000);
+    assert.ok(Date.now() - exitedAt >= guestOrphanTimeoutMs - 1000, 'the guest waited for the orphan window');
+    assert.equal(fs.existsSync(path.join(api.dir(id), 'destroyed')), false, 'nothing destroyed it');
 });

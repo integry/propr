@@ -1074,25 +1074,37 @@ run = Path(sys.argv[2])
 marker = run / 'credential-pending'
 marker.touch()
 with patch('time.monotonic', side_effect=[0, 0, 31]), patch('time.sleep') as sleep:
-    wait_for_retrieval(True, 30)
+    wait_for_retrieval(True, 30, 300)
     sleep.assert_called_once()
 with patch('time.sleep', side_effect=lambda _: marker.unlink()) as sleep:
-    wait_for_retrieval(True, 900)
+    wait_for_retrieval(True, 900, 300)
     sleep.assert_called_once()
 workspace_marker = run / 'workspace-pending'
 workspace_marker.touch()
 with patch('time.time', side_effect=[run.stat().st_mtime, run.stat().st_mtime + 901]), patch('time.sleep') as sleep:
-    wait_for_retrieval(True, 0)
+    wait_for_retrieval(True, 0, 300)
     sleep.assert_called_once()
 workspace_marker.unlink()
+# Only output to read: kept while the worker is in contact, then ended once it has been out of contact for the orphan window.
+seen = run / 'seen'
+seen.touch()
+lost = time.time() - 301
+with patch('time.sleep', side_effect=lambda _: os.utime(seen, (lost, lost))) as sleep:
+    wait_for_retrieval(False, 900, 300)
+    sleep.assert_called_once()
+    assert sleep.call_args.args[0] <= 30
+with patch('time.sleep') as sleep:
+    wait_for_retrieval(False, 900, 300)
+    sleep.assert_not_called()
+seen.unlink()
 bundle = run / 'workspace/result.bundle'
 bundle.touch()
 for credential_pending in (False, True):
     with patch('time.monotonic', side_effect=[0, 0, 7]), patch('time.sleep', side_effect=[None]) as sleep:
-        wait_for_retrieval(credential_pending, 7)
+        wait_for_retrieval(credential_pending, 7, 300)
         sleep.assert_called_once_with(7)
 with patch('time.sleep', side_effect=lambda _: bundle.unlink()) as sleep:
-    wait_for_retrieval(True, 900)
+    wait_for_retrieval(True, 900, 300)
     sleep.assert_called_once()
 `, 'test', root]);
 });

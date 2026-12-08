@@ -1,5 +1,5 @@
 import { enableConfigReadCache, invalidateConfigReadCache, setGitHubRateBudgetStorage, WRITE_GITHUB_RATE_WINDOW } from '@propr/core';
-import { SpritesRuntime, getAgentRuntime, closeAgentRuntimes, preventWithdrawnJob } from '@propr/core';
+import { FlyMachinesRuntime, SpritesRuntime, getAgentRuntime, closeAgentRuntimes, preventWithdrawnJob } from '@propr/core';
 import { prepareWorktreeHost } from './gitDirectoryTrust.js';
 import { waitForDockerApiAtStartup } from './workerDockerReadiness.js';
 import { enforceInstanceNetworkPolicyOutsideRuns } from './jobs/networkEgressSafetyNet.js';
@@ -165,6 +165,12 @@ function initializeSpritesRuntime(): void {
     if (runtime instanceof SpritesRuntime) void runtime.initialize();
 }
 
+// Ends Fly agent Machines an earlier worker process left with nobody to collect them (launches sweep again).
+function initializeFlyMachinesRuntime(): void {
+    const runtime = process.env.PROPR_FLY_APP ? getAgentRuntime({ runtime: 'fly-machines' }) : undefined;
+    if (runtime instanceof FlyMachinesRuntime) void runtime.initialize().catch(() => {});
+}
+
 async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> {
     // Opt-in (Fly legacy Docker): the API is already serving; only the worker
     // waits for a Docker daemon that is still booting.
@@ -182,6 +188,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
     // A malformed or mismatched per-agent admission policy must not leave an agent uncapped.
     await (await import('@propr/core')).validateAgentRunAdmissionPolicy();
     initializeSpritesRuntime();
+    initializeFlyMachinesRuntime();
 
     await bootstrapEnvironmentSettings();
     await loadSettingsFromConfig();

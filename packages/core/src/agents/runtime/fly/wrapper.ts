@@ -12,6 +12,8 @@ export const PACKAGE_SERVERS = { installer: '/opt/propr/fly-package-servers.py',
  * The guest ends a running agent itself when its worker has not probed it for this long: a live
  * worker probes every few seconds and gives up after `POLL_FAILURE_TOLERANCE`, so only a lost
  * control plane leaves a Machine this long without contact. The run's own time limit still applies.
+ * An exited guest with nothing to keep (no workspace result, no unreturned credentials) also exits
+ * then, instead of waiting out its retrieval window, so `auto_destroy` frees its Machine.
  */
 export const GUEST_ORPHAN_TIMEOUT_MS = 5 * 60_000;
 export const wrapper = String.raw`
@@ -232,15 +234,19 @@ def launch():
                 code = child.wait()
         done.set()
     status('exited ' + str(code if code >= 0 else 128 - code))
-    wait_for_retrieval(credential_pending, data['credentialRetention'])
+    wait_for_retrieval(credential_pending, data['credentialRetention'], data.get('orphanTimeout', 300000) / 1000)
 
-def wait_for_retrieval(credential_pending, credential_retention):
+def wait_for_retrieval(credential_pending, credential_retention, orphan):
     deadline = time.monotonic() + credential_retention
     while True:
         if (run / 'workspace' / 'result.bundle').exists() or (credential_pending and (run / 'credential-pending').exists()):
             remaining = deadline - time.monotonic()
-        elif not credential_pending or (run / 'workspace-pending').exists():
+        elif (run / 'workspace-pending').exists():
             remaining = 900 - (time.time() - run.stat().st_mtime)
+        elif not credential_pending:
+            # Only output for the worker to read: once the worker has been out
+            # of contact for the orphan window, nobody will read it.
+            remaining = min(900 - (time.time() - run.stat().st_mtime), orphan - (time.time() - last_contact()))
         else:
             return
         if remaining <= 0:

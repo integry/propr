@@ -12,7 +12,7 @@ import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { MachineLaunch, MachinesApi } from '../../packages/core/src/agents/runtime/fly/api.ts';
+import { MachinesHttpError, type MachineLaunch, type MachinesApi } from '../../packages/core/src/agents/runtime/fly/api.ts';
 import { helper } from '../../packages/core/src/agents/runtime/fly/launch.ts';
 import { AGENT, RUN, WRAPPER, wrapper } from '../../packages/core/src/agents/runtime/fly/wrapper.ts';
 
@@ -37,6 +37,10 @@ print('agent done', flush=True)
 export class LocalMachines implements MachinesApi {
     /** Guest paths whose chunk reads fail, like a lost exec during collection. */
     failReads = new Set<string>();
+    /** Fly's organization machine limit: a create past this many live Machines is refused (HTTP 422). */
+    machineLimit?: number;
+    /** The guest's orphan window, shortened for tests of the guest ending itself. */
+    guestOrphanTimeoutMs?: number;
 
     constructor(readonly root: string) {}
 
@@ -64,6 +68,8 @@ export class LocalMachines implements MachinesApi {
     }
 
     async create(launch: MachineLaunch) {
+        if (this.machineLimit !== undefined && this.machines().filter(machine => !this.gone_(machine.id)).length >= this.machineLimit)
+            throw new MachinesHttpError('POST', 422, 'could not reserve resource for machine: machine limit reached');
         const id = 'local-' + randomUUID().slice(0, 8);
         const dir = this.dir(id);
         fs.mkdirSync(this.runDir(id), { recursive: true });
@@ -74,6 +80,7 @@ export class LocalMachines implements MachinesApi {
         }
         const input = path.join(this.runDir(id), 'input');
         const data = JSON.parse(fs.readFileSync(input, 'utf8'));
+        if (this.guestOrphanTimeoutMs !== undefined) data.orphanTimeout = this.guestOrphanTimeoutMs;
         Object.assign(data, { command: ['/usr/bin/python3', '-I', '-c', AGENT_SCRIPT, dir, this.root], directories: [], owned: [], backupTmpfs: false, extensions: [] });
         fs.writeFileSync(input, JSON.stringify(data));
         fs.writeFileSync(path.join(dir, 'guest.py'), this.guest(id));
@@ -120,7 +127,12 @@ export class LocalMachines implements MachinesApi {
     machines() {
         if (!fs.existsSync(this.root)) return [];
         return fs.readdirSync(this.root).filter(name => fs.existsSync(path.join(this.root, name, 'machine.json')))
-            .map(name => JSON.parse(fs.readFileSync(path.join(this.root, name, 'machine.json'), 'utf8')) as { id: string; taskId?: string });
+            .map(name => JSON.parse(fs.readFileSync(path.join(this.root, name, 'machine.json'), 'utf8')) as { id: string; name: string; taskId?: string });
+    }
+
+    async list(prefix: string) {
+        return this.machines().filter(machine => machine.name.startsWith(prefix))
+            .map(({ id, name }) => ({ id, name, state: this.gone_(id) ? 'destroyed' : 'started' }));
     }
 
     async listTaskMachines(taskId: string) {

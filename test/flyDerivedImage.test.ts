@@ -1316,7 +1316,7 @@ test('build Machines left by an earlier worker process are found by name prefix 
     // Both leftovers held the two slots at first: the run's Machine waited for the old one's deletion.
     assert.deepEqual(api.events.slice(0, 2), ['destroy leftover old1', 'create launch']);
     await first.release!();
-    assert.deepEqual(api.listed, ['propr-build-']);
+    assert.deepEqual(api.listed.filter(prefix => prefix !== 'propr-'), ['propr-build-'], 'launches also look for orphaned agent Machines');
     assert.ok(!api.events.includes('destroy leftover young1'), 'a young build Machine is never deleted');
     // Two runs at once: the young leftover still holds one of the two slots, so they run one after the other.
     const runs = ['a', 'b'].map(name => fly.start(spec(name)));
@@ -1335,7 +1335,7 @@ test('build Machines left by an earlier worker process are found by name prefix 
     assert.equal(api.peak, 2);
     for (const run of parallel) await run.release!();
     // The search runs once per app and worker process.
-    assert.deepEqual(api.listed, ['propr-build-']);
+    assert.deepEqual(api.listed.filter(prefix => prefix !== 'propr-'), ['propr-build-'], 'launches also look for orphaned agent Machines');
 });
 
 test('a run cancelled while startup reconciliation waits for a slot settles at once; reconciliation continues', async () => {
@@ -1359,7 +1359,7 @@ test('a run cancelled while startup reconciliation waits for a slot settles at o
     assert.deepEqual(api.events.slice(0, 2), ['destroy leftover old1', 'create launch']);
     assert.equal(api.peak, 1);
     await next.release!();
-    assert.deepEqual(api.listed, ['propr-build-']);
+    assert.deepEqual(api.listed.filter(prefix => prefix !== 'propr-'), ['propr-build-'], 'launches also look for orphaned agent Machines');
 });
 
 /** The build Machine reports `building`, then its wrapper dies (an OOM kill): probes fail and auto_destroy removes it. */
