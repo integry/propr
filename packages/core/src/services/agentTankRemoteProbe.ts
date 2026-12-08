@@ -68,31 +68,48 @@ export interface RemoteAgentTankBackend {
     start(request: RemoteLoginRequest): Promise<RemoteLoginProcess>;
 }
 
+/**
+ * Provider -> the account preparation left out of the probe (its credential
+ * file is missing, not a regular file or oversized) and why. The account is
+ * still configured: its last measurement is kept and shown stale with the reason.
+ */
+export type RemoteAgentTankSkipped = Record<string, { alias: string; issue: string }>;
+
 export type RemoteAgentTankOutcome =
-    | { status: 'ok'; stdout: string; aliases: Record<string, string> }
+    | { status: 'ok'; stdout: string; aliases: Record<string, string>; skipped: RemoteAgentTankSkipped }
     /** No slot was free: nothing ran, nothing was spent. */
     | { status: 'capacity'; message: string }
     /** No source had credentials to copy. */
-    | { status: 'empty' }
+    | { status: 'empty'; skipped: RemoteAgentTankSkipped }
     | { status: 'failed'; message: string };
 
 interface PreparedProbe {
     files: RemoteLoginFile[];
     aliases: Record<string, string>;
+    skipped: RemoteAgentTankSkipped;
+}
+
+function credentialFileIssue(alias: string, relative: string, oversized: boolean): string {
+    return oversized
+        ? `The credential file ${relative} of ${alias} is larger than ${MAX_FILE_BYTES / (1024 * 1024)} MiB, so its usage was not measured this time.`
+        : `The credential file ${relative} of ${alias} is missing or not a regular file, so its usage was not measured this time.`;
 }
 
 /** The private credential copies and the generated config for `sources`. */
 export function prepareRemoteAgentTankFiles(sources: readonly RemoteAgentTankSource[]): PreparedProbe {
     const files: RemoteLoginFile[] = [];
     const aliases: Record<string, string> = {};
+    const skipped: RemoteAgentTankSkipped = {};
     const entries: BundledAgentTankEntry[] = [];
     sources.forEach(source => {
         const allowed = AGENT_TANK_PROVIDER_FILES[source.provider];
         if (!allowed || aliases[source.provider]) return;
         const home = `${REMOTE_AGENT_TANK_DIR}/${entries.length}`;
         const copied: RemoteLoginFile[] = [];
+        let credentialOversized = false;
         for (const relative of allowed) {
             const read = readRegularFileInside(source.hostPath, relative, MAX_FILE_BYTES);
+            if (read === 'oversized' && relative === allowed[0]) credentialOversized = true;
             if (!read || read === 'oversized') continue;
             // Private to the agent user, like the Docker probe's copies (mode 0600 is the default).
             copied.push({ path: path.posix.join(home, relative), content: read.content, mode: 0o600 });
@@ -110,8 +127,10 @@ export function prepareRemoteAgentTankFiles(sources: readonly RemoteAgentTankSou
             }
         }
         // Without its credential file a provider reports nothing but an error.
+        // The account stays configured: the caller keeps its last measurement, stale with this reason.
         if (!copied.some(file => file.path === path.posix.join(home, allowed[0]))) {
             logger.debug({ agentAlias: source.alias }, 'Skipping agent for remote Agent Tank: no credential file in the store');
+            skipped[source.provider] = { alias: source.alias, issue: credentialFileIssue(source.alias, allowed[0], credentialOversized) };
             return;
         }
         // Without onboarding state agy stops at its first-run wizard and never becomes ready.
@@ -121,13 +140,14 @@ export function prepareRemoteAgentTankFiles(sources: readonly RemoteAgentTankSou
         }
         files.push(...copied);
         aliases[source.provider] = source.alias;
+        delete skipped[source.provider];
         entries.push({ provider: source.provider, alias: source.alias, configPath: home });
     });
-    if (entries.length === 0) return { files: [], aliases };
+    if (entries.length === 0) return { files: [], aliases, skipped };
     // The config `scripts/agent-tank-runtime.mjs` gives Agent Tank on the
     // Docker path, `claudeApi` included whenever Claude is probed.
     files.push({ path: CONFIG_FILE, content: Buffer.from(buildRuntimeAgentTankConfig(entries)), mode: 0o600 });
-    return { files, aliases };
+    return { files, aliases, skipped };
 }
 
 /** The probe command: Agent Tank's JSON goes to a file, so terminal noise never mixes into it. */
@@ -150,7 +170,7 @@ export async function runRemoteAgentTankProbe(
     } catch (error) {
         return { status: 'failed', message: `Could not read the agent credential store: ${(error as Error).message}` };
     }
-    if (prepared.files.length === 0) return { status: 'empty' };
+    if (prepared.files.length === 0) return { status: 'empty', skipped: prepared.skipped };
     const agentType = sources.find(source => prepared.aliases[source.provider] === source.alias)?.agentType ?? sources[0].agentType;
 
     const controller = new AbortController();
@@ -187,7 +207,7 @@ export async function runRemoteAgentTankProbe(
             return { status: 'failed', message: `Agent Tank exited with code ${exitCode} on ${probe.location}` };
         }
         const output = await probe.readFile(OUTPUT_FILE);
-        return { status: 'ok', stdout: output?.toString('utf8') ?? '', aliases: prepared.aliases };
+        return { status: 'ok', stdout: output?.toString('utf8') ?? '', aliases: prepared.aliases, skipped: prepared.skipped };
     } catch (error) {
         if (error instanceof RemoteLoginCapacityError) return { status: 'capacity', message: error.message };
         if (controller.signal.aborted && !probe) {

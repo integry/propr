@@ -32,9 +32,16 @@ export async function readAgentTankUsageResponse(options: { observe?: boolean } 
     return agents ? { enabled: true, mode: settings.mode, agents } : { enabled: true, mode: settings.mode, error: 'unreachable' };
   }
   const view = await getBundledUsageView(agents);
-  if (!agents && Object.keys(view.agents).length === 0) {
+  if (Object.keys(view.agents).length === 0) {
+    // Nothing to show. A run that measured nothing (`agents` is undefined) or
+    // settled empty with a probe issue (`{}`: every configured account was left
+    // out, e.g. a failed Claude pre-refresh) has never measured: the sidebar
+    // keeps the block with the issue. An empty answer without an issue means
+    // nothing is configured to measure.
     const detail = view.detail ?? getBundledAgentTankProbeIssue();
-    return { enabled: true, mode: settings.mode, error: 'bundled_run_failed', ...(detail ? { detail } : {}) };
+    if (!agents || detail) {
+      return { enabled: true, mode: settings.mode, error: 'bundled_run_failed', ...(detail ? { detail } : {}) };
+    }
   }
   return {
     enabled: true,

@@ -454,6 +454,17 @@ describe('AgentTankSidebar when the latest probe measured nothing', () => {
     expect(await screen.findByTestId('usage-summary')).toHaveTextContent('Usage has not been measured yet');
   });
 
+  it('keeps the block with the issue when a run settled with no rows but a probe issue', async () => {
+    const refreshIssue = 'Claude Code credentials could not be refreshed, so its usage was not measured this time.';
+    mockGetAgentTankUsage.mockResolvedValue({ enabled: true, mode: 'bundled', agents: {}, measuredAt: {}, detail: refreshIssue });
+
+    await renderSidebar();
+
+    const waiting = screen.getByTestId('usage-waiting');
+    expect(waiting).toHaveTextContent('Usage has not been measured yet');
+    expect(waiting).toHaveAttribute('title', refreshIssue);
+  });
+
   it('stays hidden when there is nothing configured to measure', async () => {
     mockGetAgentTankUsage.mockResolvedValue({ enabled: true, mode: 'bundled', agents: {}, measuredAt: {} });
 

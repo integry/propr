@@ -51,7 +51,10 @@ export function describeFreshness(data: AgentTankUsageResponse, agents: AgentUsa
     .sort()[0];
   const waitingText = waitingMessage(data.detail);
   return {
-    waiting: agents.length === 0 && data.error === 'bundled_run_failed',
+    // Never measured: the run failed, or (bundled mode) it settled with no rows
+    // but a probe issue, such as a failed Claude pre-refresh before any success.
+    waiting: agents.length === 0
+      && (data.error === 'bundled_run_failed' || (data.mode === 'bundled' && !!data.detail)),
     waitingText,
     issue: data.detail ?? waitingText,
     rowTitle: agent => stale.has(agent)

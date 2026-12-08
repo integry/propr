@@ -166,10 +166,11 @@ async function runGroup(backend: RemoteAgentTankBackend, group: BundledRemoteSou
         provider: source.entry.provider, agentType: source.agent.type, alias: source.entry.alias, hostPath: source.hostPath,
     })), { timeoutMs: positiveEnv('AGENT_TANK_REMOTE_TIMEOUT_MS', DEFAULT_REMOTE_TIMEOUT_MS) });
     switch (outcome.status) {
+        // Accounts the probe could not prepare (no usable credential file) stay configured, unmeasured.
         case 'ok':
-            return { status: 'ok', stdout: outcome.stdout, aliases: outcome.aliases, unprepared };
+            return { status: 'ok', stdout: outcome.stdout, aliases: outcome.aliases, unprepared: { ...unprepared, ...outcome.skipped } };
         case 'empty':
-            return { status: 'ok', stdout: '', aliases: {}, unprepared };
+            return { status: 'ok', stdout: '', aliases: {}, unprepared: { ...unprepared, ...outcome.skipped } };
         case 'capacity':
             // Nothing ran: the next request may try again once a slot is free.
             startedAt.delete(runtime);

@@ -1049,6 +1049,78 @@ test('a Claude row whose token pre-refresh fails stays, stale with its time and 
     assert.equal(recovered.detail, undefined);
 });
 
+const codexCredentialFaults: Array<[string, (file: string) => void, RegExp]> = [
+    ['is missing', file => fs.rmSync(file), /credential file auth\.json of codex is missing or not a regular file/],
+    ['is a symlink', file => {
+        const target = path.join(root, 'codex-auth-elsewhere.json');
+        fs.writeFileSync(target, JSON.stringify({ tokens: { access_token: 'elsewhere' } }));
+        fs.rmSync(file);
+        fs.symlinkSync(target, file);
+    }, /credential file auth\.json of codex is missing or not a regular file/],
+    ['is oversized', file => fs.writeFileSync(file, Buffer.alloc(1024 * 1024 + 1, 0x20)), /credential file auth\.json of codex is larger than 1 MiB/],
+];
+
+for (const [fault, breakFile, reason] of codexCredentialFaults) {
+    test(`a Codex row whose credential file ${fault} while its directory stays keeps its last row, stale with the reason`, async (t) => {
+        let clock = 1_000_000_000_000;
+        t.mock.method(Date, 'now', () => clock);
+        const saved = new Map<string, string>();
+        setLastKnownStore({ load: async () => saved.get('last-known'), save: async value => { saved.set('last-known', value); } });
+        const stub = spriteStub();
+        useSprites(stub);
+        const authFile = path.join(codexHome, 'auth.json');
+        try {
+            const fresh = await usageView();
+            const firstAt = new Date(clock).toISOString();
+            assert.deepEqual(Object.keys(fresh.agents).sort(), ['claude', 'codex']);
+
+            // Preparation leaves Codex out of the probe; Claude is still measured.
+            breakFile(authFile);
+            assert.ok(fs.existsSync(codexHome), 'the Codex store directory is still there');
+            clock += 61_000;
+            const view = await usageView();
+            assert.deepEqual(Object.keys(view.agents).sort(), ['claude', 'codex'], 'the Codex row stays');
+            assert.deepEqual(view.agents.codex, fresh.agents.codex, 'with its last numbers');
+            assert.equal(view.measuredAt.codex, firstAt, 'and the time they were measured');
+            assert.equal(view.measuredAt.claude, new Date(clock).toISOString());
+            assert.deepEqual(view.stale, ['codex']);
+            assert.match(view.detail ?? '', reason);
+            assert.match(getBundledAgentTankProbeIssue() ?? '', reason);
+            const persisted = JSON.parse(saved.get('last-known')!).entries;
+            assert.deepEqual(Object.keys(persisted).sort(), ['claude', 'codex'], 'the saved snapshot keeps Codex');
+            assert.equal(persisted.codex.measuredAt, Date.parse(firstAt));
+
+            // The credential file is back: Codex is current and the reason is gone.
+            fs.rmSync(authFile, { force: true });
+            fs.writeFileSync(authFile, JSON.stringify({ tokens: { access_token: 'codex-access-token-value' } }));
+            clock += 61_000;
+            const recovered = await usageView();
+            assert.deepEqual(recovered.stale, []);
+            assert.equal(recovered.detail, undefined);
+        } finally {
+            fs.rmSync(authFile, { force: true });
+        }
+    });
+}
+
+test('a first run whose only account fails its Claude pre-refresh settles empty with the reason, not as nothing configured', async (t) => {
+    configuredAgents = [configuredAgents[0]];
+    writeClaudeCredentials('sk-ant-oat01-expired-access', Date.now() - 60_000);
+    t.mock.method(globalThis, 'fetch', async () => new Response('{"error":"server_error"}', { status: 500 }));
+    const stub = spriteStub();
+    useSprites(stub);
+
+    assert.equal(readBundledStatusesWithoutWaiting(), undefined, 'nothing measured yet; the run starts in the background');
+    await refreshBundledStatuses(); // joins the background run
+    const cachedRead = readBundledStatusesWithoutWaiting();
+    assert.deepEqual(cachedRead, {}, 'the settled run is an empty map within the TTL');
+    assert.equal(stub.calls.acquired.length, 0, 'no probe started without usable credentials');
+    const view = await getBundledUsageView(normalizeAgentTankAgents(cachedRead!));
+    assert.deepEqual(view.agents, {});
+    assert.match(view.detail ?? '', /Claude Code credentials could not be refreshed/,
+        'the issue travels with the empty view, so the usage response reports it as never measured');
+});
+
 test('a Claude row whose runtime becomes unavailable stays, stale with the reason, while Codex is measured', async (t) => {
     let clock = 1_000_000_000_000;
     t.mock.method(Date, 'now', () => clock);

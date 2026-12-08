@@ -230,3 +230,24 @@ test('a bundled probe that measured nothing keeps the last known rows, marked st
     lastKnownView = { agents: {}, measuredAt: {}, stale: [] };
   }
 });
+
+test('a bundled run that settled empty with a probe issue reads as never measured, not as nothing configured', async () => {
+  const routes = createAgentTankRoutes();
+  // A fresh instance whose only account, Claude, failed its token pre-refresh:
+  // the run settles with an empty map, cached within the TTL, and no row was ever measured.
+  snapshot = {};
+  probeIssue = 'Claude Code credentials could not be refreshed, so its usage was not measured this time.';
+  try {
+    const usage = responseSpy();
+    await routes.getAgentTankUsage({} as never, usage as never);
+    assert.deepEqual(usage.body, { enabled: true, mode: 'bundled', error: 'bundled_run_failed', detail: probeIssue });
+  } finally {
+    probeIssue = undefined;
+  }
+
+  // Nothing configured to measure and no issue: the distinct empty state stays.
+  const empty = responseSpy();
+  await routes.getAgentTankUsage({} as never, empty as never);
+  assert.deepEqual(empty.body, { enabled: true, mode: 'bundled', agents: {}, measuredAt: {} });
+  snapshot = undefined;
+});
