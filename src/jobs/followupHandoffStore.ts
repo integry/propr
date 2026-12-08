@@ -48,6 +48,11 @@ export interface FollowupHandoffRecord {
     claimed_comments: string;
     job_data: string;
     llm: string | null;
+    /**
+     * The agent runtime kind the agent was launched on. Liveness probes ask
+     * only this runtime; null (rows written before it was recorded) fails closed.
+     */
+    agent_runtime?: string | null;
     phase: string;
     /** 1 = agent exited with full success, 0 = stopped short, null = unknown (not exited, or lost). */
     agent_completed?: number | null;
@@ -153,6 +158,8 @@ export interface RecordFollowupHandoffParams {
     claimedComments: UnprocessedComment[];
     jobData: CommentJobData;
     llm: string | null | undefined;
+    /** The runtime kind the agent launches on; the launch refuses any other. */
+    agentRuntime?: string | null;
     lockKey: string;
     lockToken: string;
     startingCommentId?: number;
@@ -198,6 +205,7 @@ export async function recordFollowupHandoff(
         claimed_comments: JSON.stringify(params.claimedComments),
         job_data: JSON.stringify(params.jobData),
         llm: params.llm ?? null,
+        agent_runtime: params.agentRuntime ?? null,
         phase: 'agent_running',
         // Explicit, not omitted: taking over a released row updates only the
         // columns written here, and a predecessor's agent success must never

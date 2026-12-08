@@ -531,7 +531,7 @@ Visual previews are also per-repository and **off by default**. `--preview-types
 ```bash
 propr agent list
 propr agent add my-claude -t claude -m model1,model2 -d model1
-propr agent add test -t antigravity -m antigravity-gemini-4-argon --disabled
+propr agent add test -t antigravity -m antigravity-gemini-4-hydrogen --disabled
 propr agent add opencode -t opencode -m opencode-big-pickle \
   -d opencode-big-pickle --config-path ~/.config/opencode
 propr agent add --file agent-config.json     # From a JSON file (or `-` for stdin)
@@ -625,6 +625,9 @@ Settings keys:
 | `planner_generation_model` | Model for planner generation |
 | `auto_resolve_merge_conflicts` | Automatically resolve merge conflicts |
 | `followup_requires_assignment` | Only people assigned to a pull request may start follow-up work on it; unassigned pull requests are unaffected (default `false`). See [the assignment gate](./assignment.md#the-assignment-gate). |
+| `review_status_check_enabled` | Publish each review result as a `ProPR review` check run or commit status on the reviewed commit (default `true`). Information only; ProPR never gates its own merges on it. See [ProPR Review Status](./review-status-check.md). |
+| `plan_dependency_links_readback` | Graph epics read the GitHub "blocked by" links of their unstarted issues when the plan starts, resumes or retries an issue, and schedule by them (default `true`). See [Planning](./planning.md). |
+| `epic_tracking_issue_enabled` | Starting an epic plan creates a GitHub tracking issue whose sub-issues are the plan's issues; ProPR closes it when the plan lands (default `false`). See [Planning](./planning.md#epic-tracking-issue). |
 | `dashboard_summary_enabled` | Experimental: show AI-generated dashboard activity summaries, made with the summarization model (default `false`) |
 | `model_reasoning_level` | System reasoning preference for Claude, Codex, and Antigravity, resolved against the selected model's supported levels (empty = default effort; model overrides and explicit run / `level-*` selections take precedence). See [Reasoning Levels](./agents-and-models.md#reasoning-levels). |
 | `usage_tips_enabled` | Show daily documentation tips on the dashboard |
@@ -634,9 +637,12 @@ Settings keys:
 | `pr_review_context_model` | Model for read-only PR review context scouting |
 | `pr_review_max_context_tokens` | Legacy absolute PR review input token cap (0 = none) |
 | `pr_review_context_budget_percent` | Review context budget as % of each reviewer's safe input capacity (10–100, steps of 10) |
+| `pr_review_repository_access` | Read-only checkout of the reviewed head for reviewers: `off` (default), `partial` (only when files were omitted from the diff) or `always`; reviews with access take longer and cost more |
 | `ultrafix_rating_goal` | Target quality rating for ultrafix cycles |
 | `ultrafix_max_cycles` | Maximum number of ultrafix cycles |
 | `ultrafix_pause_seconds` | Pause duration between ultrafix cycles |
+| `ultrafix_stall_limit` | Ultrafix reviews in a row without a better score before the loop [stops as stalled](./pr-commands.md#stall-stop) (`0` = off, default `4`) |
+| `ultrafix_validation` | When Ultrafix loops [validate findings before a fix](./pr-commands.md#validation-before-fixes): `off`, `static` or `on_stall` (default) |
 | `ultrafix_escalation_enabled` | Enable [automatic Ultrafix escalation](./pr-commands.md#automatic-escalation) of reasoning level and model (`true`/`false`) |
 | `ultrafix_escalation_models` | Ordered escalation models, a JSON array of model IDs or `agent:model` pairs |
 | `ultrafix_escalation_patience` | Stalled reviews before each escalation step (positive integer) |

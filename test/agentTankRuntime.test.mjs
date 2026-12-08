@@ -85,6 +85,23 @@ test('failed preparation cleans private copies and does not disclose configurati
   assert.equal(existsSync(join(home, 'antigravity-cli/settings.json')), false);
 }));
 
+test('Antigravity with only a token gets onboarding state so agy skips its first-run wizard', () => fixture(root => {
+  const source = join(root, 'agy');
+  mkdirSync(join(source, 'antigravity-cli'), { recursive: true });
+  writeFileSync(join(source, 'antigravity-cli/antigravity-oauth-token'), 'token', { mode: 0o600 });
+  const empty = join(root, 'agy-empty');
+  mkdirSync(empty);
+  const file = join(root, 'config.json');
+  writeFileSync(file, JSON.stringify({ agents: [{ provider: 'agy', configPath: source }, { provider: 'agy', configPath: empty }] }));
+  prepareAgentTankRuntime(file);
+  const [home, emptyHome] = JSON.parse(readFileSync(file, 'utf8')).agents.map(entry => entry.configPath);
+  const onboarding = join(home, 'antigravity-cli/cache/onboarding.json');
+  assert.deepEqual(JSON.parse(readFileSync(onboarding, 'utf8')), { onboardingComplete: true });
+  assert.equal(statSync(onboarding).mode & 0o777, 0o600);
+  assert.equal(existsSync(join(source, 'antigravity-cli/cache')), false, 'the host store is not written');
+  assert.equal(existsSync(join(emptyHome, 'antigravity-cli/cache/onboarding.json')), false, 'no onboarding state without a login');
+}));
+
 test('Claude keeps account onboarding but excludes project commands and MCP settings', () => fixture(root => {
   const source = join(root, 'claude');
   mkdirSync(source);

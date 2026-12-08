@@ -34,6 +34,8 @@ import type {
     GetCheckRunsStatusFn,
 } from './ultrafixLoopContinuation.js';
 import { maybeEnableAutoMerge, postPrComment, removeUltrafixLabel } from './ultrafixLoopGithub.js';
+import { finalizeEpicPullRequest } from './epicPrFinalization.js';
+import { publishUltrafixLoopEndStatus } from './proprReviewStatus.js';
 import { buildUltrafixStopNoticeHeader, stopNoticeExplanation } from './ultrafixStopNotice.js';
 import { LIVE_QUEUE_JOB_STATES, recordUltrafixStepEnqueue } from './ultrafixStepEnqueueMarker.js';
 import { ULTRAFIX_EPIC_INCOMPLETE_REASON } from './ultrafixJournal.js';
@@ -69,6 +71,8 @@ export async function finishUltrafixLoop(input: {
     styleFindingsOnly?: boolean;
     /** Findings raised a third time after a decline: the loop ends with `findings_disputed`. */
     disputedFindings?: readonly UltrafixDisputedFinding[];
+    /** The review score stopped improving for the stall limit: the loop ends with `stalled`. */
+    stalled?: boolean;
     /** Plain-words reason for the stop notice when none of the cases above applies. */
     stopExplanation?: string;
 }): Promise<ContinuationResult> {
@@ -89,11 +93,15 @@ export async function finishUltrafixLoop(input: {
     let finalScore = latestScore;
     let finalCycle = state.cycleCount;
     const outcome: UltrafixOutcome = goalReached ? 'goal_reached' : epicIncomplete ? 'epic_incomplete' : blocked ? 'stopped'
-        : disputed ? 'findings_disputed'
+        : disputed ? 'findings_disputed' : input.stalled ? 'stalled'
         : styleFindingsOnly ? 'style_findings_only' : state.escalation?.exhausted ? 'failed' : 'cycles_exhausted';
     const completionReason = epicIncomplete
         ? `${ULTRAFIX_EPIC_INCOMPLETE_REASON}: ${epicIncomplete.mergedCount} of ${epicIncomplete.totalCount} plan issues merged (${decisionReason})`
         : decisionReason;
+    const epicFinalization = {
+        owner, repo, pullRequestNumber, correlationId: params.correlationId, currentJobId: params.currentJobId,
+        outcome, goal: state.goal, workEpoch,
+    };
     const finishResult = await withUltrafixLabelTransition(redisClient, identity, async () => {
         if (!await isUltrafixAutomaticWorkCurrent(redisClient, identity, workEpoch)) return false;
         const completedState = await completeLoop(redisClient, {
@@ -111,7 +119,11 @@ export async function finishUltrafixLoop(input: {
         finalCycle = completedState.finalCycle ?? finalCycle;
         if (!goalReached) {
             const redact = disputed ? await loadSecretRedaction() : (text: string) => text;
-            const manualReason = stopNoticeExplanation({ ...input, completedAction, epicIncomplete, disputed, redact });
+            const manualReason = stopNoticeExplanation({
+                ...input, completedAction, epicIncomplete, disputed, redact,
+                // The saved state holds the history including the review that stalled.
+                stalled: input.stalled ? completedState : null,
+            });
             await postPrComment({
                 owner,
                 repo,
@@ -124,6 +136,8 @@ export async function finishUltrafixLoop(input: {
             });
             // The loop is over: the label must not keep advertising it as in progress.
             await removeUltrafixLabel(owner, repo, pullRequestNumber, correlatedLogger);
+            // A completed epic's PR: nothing is merged; the plan's policy sends a "needs attention" notification.
+            await finalizeEpicPullRequest({ ...epicFinalization, score: completedState.finalScore }, correlatedLogger);
             return true;
         }
 
@@ -135,9 +149,13 @@ export async function finishUltrafixLoop(input: {
             { owner, repo, pullRequestNumber, correlationId: params.correlationId, currentJobId: params.currentJobId },
             correlatedLogger,
         );
+        // A completed epic's PR: policy `merge` hands it to auto-merge, `review` notifies it is ready.
+        await finalizeEpicPullRequest({ ...epicFinalization, score: completedState.finalScore }, correlatedLogger);
         return true;
     });
     if (!finishResult) return { continued: false, reason: 'ultrafix_superseded' };
+    // The loop is over: the last reviewed head's `ProPR review` status shows the final review.
+    await publishUltrafixLoopEndStatus({ owner, repo, pullRequestNumber, goalReached, redis: redisClient }, { logger: correlatedLogger });
 
     correlatedLogger.info(
         { pullRequestNumber, reason: completionReason, cycleCount: state.cycleCount, finalCycle, goalReached, outcome },
@@ -195,12 +213,13 @@ function ultrafixAdmissionParent(params: UltrafixContinuationParams): string | u
  * Job data of a fix step: the loop's open findings raised again after a decline.
  * A failed state read is thrown, never treated as "none": a fix queued without
  * these findings could decline them again, so no job is queued and the step fails.
+ * A validation step receives them too, to leave them out: it may not decline them.
  */
 async function mustImplementJobData(
     params: UltrafixContinuationParams,
     nextAction: UltrafixAction,
 ): Promise<{ ultrafixMustImplementFindings?: Array<{ sourceCommentId: number; id: string }> }> {
-    if (nextAction !== 'fix') return {};
+    if (nextAction !== 'fix' && nextAction !== 'validate') return {};
     const state = await loadState(params.redisClient, params.owner, params.repo, params.pullRequestNumber);
     const required = mustImplementFindings(state?.findingLifecycle);
     return required.length > 0 ? { ultrafixMustImplementFindings: required } : {};
@@ -225,7 +244,7 @@ export async function enqueueNextStep(
         workEpoch: ultrafixMeta?.workEpoch ?? 0,
         stepNumber,
     });
-    const commandMode = nextAction === 'review' ? 'review' as const : 'fix' as const;
+    const commandMode = nextAction;
     const requestedModels = nextAction === 'review' && ultrafixMeta?.reviewModel
         ? [ultrafixMeta.reviewModel]
         : undefined;

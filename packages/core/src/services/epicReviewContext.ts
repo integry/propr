@@ -48,7 +48,8 @@ export interface EpicReviewContext {
     prNumber: number;
     epicBranch: string;
     headSha: string | null;
-    plan: { draftId: string; name: string | null };
+    /** `brief`: the plan brief (`task_drafts.initial_prompt`); absent when the draft row has none. */
+    plan: { draftId: string; name: string | null; brief?: string };
     /** One entry per plan issue, in publication order. */
     issues: EpicReviewIssue[];
     /** True only when every issue is `merged` or `skipped`. */
@@ -78,6 +79,7 @@ export interface EpicReviewDraftRow {
     name?: string | null;
     context_config?: unknown;
     plan_json?: unknown;
+    initial_prompt?: string | null;
 }
 
 /** The `plan_issues` columns the context reads. */
@@ -256,7 +258,7 @@ export function buildEpicReviewContext(input: EpicReviewContextInput): EpicRevie
         prNumber: input.pullRequest.number,
         epicBranch: input.pullRequest.headBranch,
         headSha: input.pullRequest.headSha,
-        plan: { draftId: input.draft.draft_id, name: input.draft.name ?? null },
+        plan: { draftId: input.draft.draft_id, name: input.draft.name ?? null, ...(input.draft.initial_prompt && { brief: input.draft.initial_prompt }) },
         issues,
         complete: allSettled(issues.map(issue => issue.progress)),
         previousReviewHeadSha: input.previousReviewHeadSha,
@@ -307,7 +309,7 @@ async function loadEpicPlanRows(
     }
     const draftIds = database('plan_issues').where({ repository, issue_number: firstIssue }).whereNotNull('draft_id').distinct('draft_id');
     const drafts = await database('task_drafts').where({ repository }).whereIn('draft_id', draftIds)
-        .select('draft_id', 'name', 'context_config', 'plan_json') as EpicReviewDraftRow[];
+        .select('draft_id', 'name', 'context_config', 'plan_json', 'initial_prompt') as EpicReviewDraftRow[];
     const selection = selectEpicReviewDraft(epicBranch, drafts);
     if (!selection.draft) {
         logger.debug({ ...log, firstIssue, reason: selection.reason }, 'Epic review context: plan not found');
@@ -399,4 +401,39 @@ export async function resolveEpicReviewContext(
             'Epic review context: could not load the plan');
         return null;
     }
+}
+
+/** The plan an epic PR belongs to, as its finalization reads it. */
+export interface EpicPullRequestPlan {
+    draftId: string;
+    name: string | null;
+    /** The plan's owner, when recorded. */
+    userId: string | null;
+    /** The plan's execution settings (`task_drafts.context_config`), parsed. */
+    contextConfig: Record<string, unknown>;
+    /** The plan's epic execution, when it ran with a queue. */
+    executionId: string | null;
+}
+
+/**
+ * The plan of an epic PR, found from its head branch the same way the epic review context
+ * finds it: null when the branch is not an epic branch, no plan holds it, or several plans
+ * match. A failed read throws.
+ */
+export async function resolveEpicPullRequestPlan(
+    repository: string, pullRequest: Pick<EpicReviewPullRequest, 'number' | 'headBranch'>, { database = db }: { database?: Knex } = {},
+): Promise<EpicPullRequestPlan | null> {
+    if (!pullRequest.headBranch || !isEpicBranch(pullRequest.headBranch)) return null;
+    const lookup = await loadEpicPlanRows(database, repository, { ...pullRequest, headSha: null });
+    if (lookup.status !== 'found') return null;
+    const { draft } = lookup.rows;
+    const owner = await database('task_drafts').where({ draft_id: draft.draft_id }).first('user_id') as { user_id?: unknown } | undefined;
+    const queue = await getEpicExecutionQueue(draft.draft_id, { database });
+    return {
+        draftId: draft.draft_id,
+        name: draft.name ?? null,
+        userId: typeof owner?.user_id === 'string' && owner.user_id ? owner.user_id : null,
+        contextConfig: contextConfigOf(draft),
+        executionId: queue?.executionId ?? null,
+    };
 }

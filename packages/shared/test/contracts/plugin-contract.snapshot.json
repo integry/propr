@@ -980,7 +980,7 @@
         "workEpoch": "number"
       },
       "pull_request.ultrafix_ended": {
-        "outcome": "\"cycles_exhausted\" | \"epic_incomplete\" | \"failed\" | \"findings_disputed\" | \"goal_reached\" | \"stopped\" | \"style_findings_only\"",
+        "outcome": "\"cycles_exhausted\" | \"epic_incomplete\" | \"failed\" | \"findings_disputed\" | \"goal_reached\" | \"stalled\" | \"stopped\" | \"style_findings_only\"",
         "finalScore": "number | null",
         "reason": "string | null",
         "workEpoch": "number"
@@ -1019,6 +1019,17 @@
         "fromIssue?": "number",
         "cursor": "number"
       },
+      "epic_queue.finalization_failed": {
+        "step": "string",
+        "prNumber": "number",
+        "error": "string | null"
+      },
+      "epic_queue.finalized": {
+        "prNumber": "number",
+        "result": "\"merged\" | \"needs_attention\" | \"ready_to_merge\"",
+        "outcome": "\"cycles_exhausted\" | \"epic_incomplete\" | \"failed\" | \"findings_disputed\" | \"goal_reached\" | \"stalled\" | \"stopped\" | \"style_findings_only\"",
+        "score": "number | null"
+      },
       "plan_issue.status_changed": {
         "from": "string | null",
         "to": "string"
@@ -1036,6 +1047,36 @@
         "spentUsd": "number",
         "ceilingUsd": "number",
         "source": "string"
+      },
+      "plan.landed": {
+        "baseBranch": "string | null",
+        "epicPrNumber": "number | null",
+        "mergeSha": "string | null"
+      },
+      "plan.waiting": {
+        "waitingFor": "string[]",
+        "waitingForElsewhere": "number",
+        "source": "string",
+        "replaced": "boolean"
+      },
+      "plan.start_refused": {
+        "code": "string",
+        "reason": "string",
+        "source": "string"
+      },
+      "plan.generation_started": {
+        "runId": "string",
+        "onPrerequisitesLanded": "string"
+      },
+      "plan.generated": {
+        "runId": "string",
+        "onPrerequisitesLanded": "string",
+        "itemCount": "number"
+      },
+      "plan.generation_failed": {
+        "runId": "string",
+        "onPrerequisitesLanded": "string",
+        "reason": "string"
       },
       "task.queued": {
         "taskId": "string",

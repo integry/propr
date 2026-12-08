@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { inspectTaskContainerLivenessForTask } from '@propr/core';
+import { logger } from '@propr/core';
 import { adoptPRProcessingLock, releasePRProcessingLock } from './prProcessingLock.js';
 import {
-    containerIdentityConflict, recordFailedClosed, resolveHandoffRedis, resolveRecoveryDeps,
-    type FollowupHandoffRecoveryDeps, type HandoffRedis, type ResolvedRecoveryDeps, type TaskContainerInspection,
+    containerIdentityConflict, handoffAgentSettled, inspectHandoffAgentLiveness, recordFailedClosed, resolveHandoffRedis, resolveRecoveryDeps,
+    type FollowupHandoffRecoveryDeps, type HandoffLivenessSubject, type HandoffRedis, type ResolvedRecoveryDeps, type TaskContainerInspection,
 } from './followupHandoffDeps.js';
+import type { LoggerLike } from './followupHandoffResumeTypes.js';
 import {
     advanceFollowupHandoff, inFollowupHandoffTransaction, loadFollowupHandoff, loadFollowupHandoffs, parseClaimedComments, parseSourceTaskIds,
     recordCancelledClaims, retryOwnsClaims, revokeCancelledClaims,
@@ -259,14 +260,14 @@ export async function releaseFollowupHandoffRecord(
         if (!record) return { released: false, reason: 'not_found' };
         if (!isExpectedAttempt(record)) return { released: false, reason: 'superseded' };
         if (record.status === HANDOFF_RELEASED) return { released: true };
-        const inspection = await resolved.inspectLiveness(record.task_id);
+        const inspection = await resolved.inspectLiveness(record.task_id, record);
         const identityConflict = containerIdentityConflict(record, inspection);
         if (identityConflict) {
             await recordFailedClosed(record, resolved, identityConflict);
             return { released: false, reason: identityConflict };
         }
         if (inspection.liveness === 'running') return { released: false, reason: 'agent_still_running' };
-        if (inspection.liveness !== 'stopped' && inspection.liveness !== 'not_found') {
+        if (!handoffAgentSettled(inspection.liveness)) {
             // Unverifiable liveness refuses even a forced release: a separate
             // explicit stop procedure must settle the agent first.
             return { released: false, reason: 'liveness_unavailable' };
@@ -333,7 +334,7 @@ function handoffNextAction(record: FollowupHandoffRecord, liveness: string): str
     }
     if (record.phase === 'cleanup_pending') return 'publication is complete; automatic recovery retries the branch release';
     if (liveness === 'running') return 'wait for the live agent container to exit';
-    if (liveness !== 'stopped' && liveness !== 'not_found') return 'restore container runtime visibility; recovery fails closed until liveness is known';
+    if (!handoffAgentSettled(liveness)) return 'restore container runtime visibility; recovery fails closed until liveness is known';
     return 'automatic recovery will resume the missing publication phase';
 }
 
@@ -344,14 +345,15 @@ export async function inspectFollowupHandoffs(
 ): Promise<FollowupHandoffStatus[]> {
     const store: FollowupHandoffStoreDeps = deps.store ?? {};
     const inspectLiveness = deps.inspectLiveness
-        ?? ((taskId: string): Promise<TaskContainerInspection> => inspectTaskContainerLivenessForTask(taskId));
+        ?? ((taskId: string, subject?: HandoffLivenessSubject): Promise<TaskContainerInspection> =>
+            inspectHandoffAgentLiveness(taskId, subject, deps.log ?? logger as unknown as LoggerLike));
     const records = key
         ? [await loadFollowupHandoff(store, key)].filter((record): record is FollowupHandoffRecord => Boolean(record))
         : await loadFollowupHandoffs(store);
     const statuses: FollowupHandoffStatus[] = [];
     for (const record of records) {
         const { liveness } = record.status === HANDOFF_ACTIVE
-            ? await inspectLiveness(record.task_id)
+            ? await inspectLiveness(record.task_id, record)
             : { liveness: 'not_checked' };
         statuses.push({
             record, liveness, nextAction: handoffNextAction(record, liveness),

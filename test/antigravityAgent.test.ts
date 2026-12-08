@@ -119,7 +119,9 @@ describe('AntigravityAgent Docker args', () => {
             // Model must be the canonical external ID, never the namespaced id.
             const modelIdx = args.indexOf('--model');
             assert.ok(modelIdx >= 0, '--model flag should be present');
-            assert.strictEqual(args[modelIdx + 1], 'gemini-3.8-flash-high');
+            // agy 1.5.x takes the base model; Gemini 3.8 Flash rejects --effort.
+            assert.strictEqual(args[modelIdx + 1], 'gemini-3.8-flash');
+            assert.ok(!args.includes('--effort'), 'Gemini 3.8 Flash takes no --effort');
             assert.ok(!args.includes('antigravity-gemini-3.8-flash'), 'prefixed id must not be passed to the CLI');
         } finally {
             fs.rmSync(tempHome, { recursive: true, force: true });
@@ -165,7 +167,7 @@ describe('toAntigravityCliModelId', () => {
         }
         // IDs as listed by `agy models` in CLI 1.4.0.
         for (const [id, base] of [
-            ['antigravity-gemini-4-argon', 'gemini-4-argon'],
+            ['antigravity-gemini-4-argon', 'gemini-4-hydrogen'],
             ['antigravity-claude-opus-5.5', 'claude-opus-5-5'],
             ['antigravity-claude-sonnet-5.5', 'claude-sonnet-5-5'],
         ]) {
@@ -228,7 +230,7 @@ describe('toAntigravityCliModelId', () => {
         assert.equal(toAntigravityCliModelId('antigravity-gpt-oss-120b', 'high'), 'gpt-oss-120b-medium');
         assert.equal(toAntigravityCliModelId('antigravity-gemini-3.8-flash'), 'gemini-3.8-flash-medium');
         for (const effort of [undefined, '', 'auto'] as const) {
-            assert.equal(toAntigravityCliModelId('antigravity-gemini-4-argon', effort), 'gemini-4-argon-medium');
+            assert.equal(toAntigravityCliModelId('antigravity-gemini-4-argon', effort), 'gemini-4-hydrogen-medium');
         }
         for (const effort of ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'ultracode', 'auto', '', undefined] as const) {
             assert.equal(toAntigravityCliModelId('antigravity-gpt-oss-120b', effort), 'gpt-oss-120b-medium');
@@ -240,7 +242,6 @@ describe('toAntigravityCliModelId', () => {
             ['antigravity-claude-opus-5.5', 'claude-opus-5-5-high'],
             ['antigravity-claude-sonnet-5.5', 'claude-sonnet-5-5-high'],
             ['antigravity-gemini-3.8-flash', 'gemini-3.8-flash-high'],
-            ['antigravity-gemini-4-argon', 'gemini-4-argon-high'],
         ]) {
             for (const effort of ['high', 'xhigh', 'max', 'ultra', 'ultracode'] as const) {
                 assert.equal(toAntigravityCliModelId(id, effort), expected);
@@ -299,8 +300,10 @@ test('Antigravity maps model reasoning choices to supported CLI efforts', () => 
         assert.equal(toAntigravityCliModelId(flash, level), 'gemini-3.8-flash-high');
     }
     assert.equal(toAntigravityCliModelId(flash, ''), 'gemini-3.8-flash-medium');
-    // CLI 1.4.0 retired Gemini 3.1 Pro; saved selections launch Gemini 4 Argon.
-    assert.equal(toAntigravityCliModelId('antigravity-gemini-3.1-pro', 'medium'), 'gemini-4-argon-medium');
+    // Saved Gemini 3.1 Pro and Argon selections launch Hydrogen.
+    assert.equal(toAntigravityCliModelId('antigravity-gemini-3.1-pro', 'medium'), 'gemini-4-hydrogen-medium');
+    assert.equal(toAntigravityCliModelId('antigravity-argon-high'), 'gemini-4-hydrogen-high');
+    assert.equal(toAntigravityCliModelId('antigravity-pro-low'), 'gemini-4-hydrogen-low');
     assert.equal(toAntigravityCliModelId('antigravity-gpt-oss-120b', 'low'), 'gpt-oss-120b-medium');
     assert.equal(toAntigravityCliModelId('antigravity:antigravity-claude-opus-5.5', 'high'), 'claude-opus-5-5-high');
 });

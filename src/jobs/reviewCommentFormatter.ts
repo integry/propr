@@ -173,6 +173,18 @@ export function effectiveReviewScore(
  *   4. A short instruction and copyable command telling the user about /fix.
  *   5. A hidden HTML marker for machine detection.
  */
+/**
+ * Whether a reviewer that `pr_review_repository_access` asked to give a
+ * read-only checkout of the reviewed head actually had one.
+ */
+export type ReviewRepositoryAccessOutcome = { status: 'granted' } | { status: 'unavailable'; reason: string };
+
+function describeRepositoryAccess(access: ReviewRepositoryAccessOutcome): string {
+    return access.status === 'granted'
+        ? 'Read-only checkout of the reviewed head; the reviewer could read files omitted from the supplied diff'
+        : `Not available for this reviewer (${access.reason}); reviewed from the supplied diff only`;
+}
+
 export function buildReviewComment(
     assignment: ReviewAssignment,
     analysisResult: AnalysisResult,
@@ -190,6 +202,8 @@ export function buildReviewComment(
         ioGuardOmittedFiles?: string[];
         prDiffTruncated?: boolean;
         costUsd?: number | null;
+        /** Set only when repository access was requested for this review. */
+        repositoryAccess?: ReviewRepositoryAccessOutcome;
         hasCurrentCheckFailure?: boolean;
         firstFindingNumber?: number;
         firstSuggestionNumber?: number;
@@ -233,6 +247,9 @@ export function buildReviewComment(
     const omissionReasons = classifyOmittedDiffFiles(omittedDiffFiles, options);
     if (isPartialReview) {
         comment += `* **Review scope:** Partial — ${describePartialReviewScope(omissionReasons, options.prDiffTruncated === true)}\n`;
+    }
+    if (options.repositoryAccess) {
+        comment += `* **Repository access:** ${describeRepositoryAccess(options.repositoryAccess)}\n`;
     }
     if (taskUrl) {
         comment += `\n[View Task](${taskUrl})`;

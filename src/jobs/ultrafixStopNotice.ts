@@ -1,6 +1,7 @@
 import type { ReviewOutputStatus } from './reviewCommentGatherer.js';
 import { disputedFindingsNotice, type UltrafixDisputedFinding } from './ultrafixFindingDisputes.js';
 import type { UltrafixAction, UltrafixLoopState } from './ultrafixOrchestrationService.js';
+import { stalledNotice, type UltrafixStallFields } from './ultrafixStall.js';
 
 /**
  * Shared opening of every "Ultrafix stopped before reaching its goal" comment:
@@ -32,6 +33,8 @@ export function stopNoticeExplanation(input: {
     disputed: readonly UltrafixDisputedFinding[] | null;
     redact: (text: string) => string;
     styleFindingsOnly?: boolean;
+    /** Score history and stall count of a loop ended by the stall stop. */
+    stalled?: UltrafixStallFields | null;
     stopExplanation?: string;
 }): string {
     const { epicIncomplete, disputed } = input;
@@ -43,6 +46,7 @@ export function stopNoticeExplanation(input: {
         return 'The fix step stopped on a blocker it could not resolve, so the loop was stopped instead of counting it as a completed fix. Resolve the blocker described in the fix comment, then restart Ultrafix.';
     }
     if (disputed) return disputedFindingsNotice(disputed, input.redact);
+    if (input.stalled) return stalledNotice(input.stalled);
     if (input.styleFindingsOnly) {
         return 'Only stylistic findings remain, so no further fix was scheduled. Review them manually, or run `/fix` for the ones worth applying.';
     }

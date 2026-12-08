@@ -20,6 +20,7 @@ import { extractModelLabelToken } from './prModelLabelUtils.js';
 import { buildWorkEvidenceMarker, filterRealComments } from '../shared/workEvidenceMarker.js';
 import { formatGitHubActor, REPOSITORY_RELATIVE_SUMMARY_PATHS, type ReasoningLevel } from '@propr/shared';
 import { releasePRProcessingLock } from './prProcessingLock.js';
+import { DISPOSABLE_CHECKOUT_CLEANUP } from './prGitOperations.js';
 import { releaseFollowupCiSuspensionsForTask } from './followupCiSuspension.js';
 import type { CiSuspensionOctokit } from './followupCiSuspensionRuns.js';
 import { schedulePRCommentUsageLimitRetry } from './prCommentUsageLimitRecovery.js';
@@ -155,19 +156,23 @@ export interface PromptOptions {
     commandMode?: string;
     /** Formatted section of AI review comments gathered for /fix */
     reviewCommentsSection?: string;
-    /** Bound `/scope` decisions the fix must respect, with the newer authorized requests that can supersede them (see `formatScopeDecisionsForFix`). */
-    scopeDecisionsSection?: string; visualPreviewSettings?: VisualPreviewSettings;
+    /**
+     * `scopeDecisionsSection`: bound `/scope` decisions the fix must respect, with the newer authorized requests that can supersede them
+     * (see `formatScopeDecisionsForFix`). `scopeExclusionsSection`: issue and plan exclusions to respect (`formatScopeExclusionsForFix`),
+     * rendered before the scope decisions, which override them.
+     */
+    scopeDecisionsSection?: string; visualPreviewSettings?: VisualPreviewSettings; scopeExclusionsSection?: string;
 }
 
 export function buildPrompt(options: PromptOptions): string {
-    const { pullRequestNumber, combinedCommentBody, commentHistory, originalTaskSpec, repoOwner, repoName, commentCount, commandMode, reviewCommentsSection, scopeDecisionsSection, visualPreviewSettings } = options;
+    const { pullRequestNumber, combinedCommentBody, commentHistory, originalTaskSpec, repoOwner, repoName, commentCount, commandMode, reviewCommentsSection, scopeDecisionsSection, scopeExclusionsSection, visualPreviewSettings } = options;
     const environmentRepairInstructions = getFixEnvironmentRepairInstructions(commandMode);
     const visualPreviewInstructions = visualPreviewSettings ? buildVisualPreviewPrompt(visualPreviewSettings) : '';
     return `You are working on pull request #${pullRequestNumber} to apply follow-up changes.
 
 **New Request${commentCount > 1 ? 's' : ''}:**
 ${combinedCommentBody.replace(/^/gm, '> ')}
-${reviewCommentsSection ? `\n${reviewCommentsSection}\n` : ''}${scopeDecisionsSection ? `\n${scopeDecisionsSection}` : ''}
+${reviewCommentsSection ? `\n${reviewCommentsSection}\n` : ''}${scopeExclusionsSection ? `\n${scopeExclusionsSection}` : ''}${scopeDecisionsSection ? `\n${scopeDecisionsSection}` : ''}
 ${commentHistory}${originalTaskSpec ? `**Immutable Original PR Objective:**\n${originalTaskSpec}\n` : ''}
 
 **CRITICAL INSTRUCTIONS:**
@@ -372,7 +377,8 @@ export interface CleanupOptions {
     stateManager: WorkerStateManager; lockKey: string; lockToken: string;
     /** Owner of any follow-up CI suspension released together with the lock. */
     taskId: string; octokit?: CiSuspensionOctokit;
-    localRepoPath: string | undefined; worktreeInfo: WorktreeInfo | undefined;
+    /** `disposableWorktree`: a reviewer read the worktree, so it is removed whatever the outcome or retention strategy. */
+    localRepoPath: string | undefined; worktreeInfo: WorktreeInfo | undefined; disposableWorktree?: boolean;
     repoOwner: string; repoName: string; pullRequestNumber: number;
     jobBranchName: string | undefined; jobLlm: string | null | undefined;
     jobUserId?: string;
@@ -394,10 +400,9 @@ export async function cleanupJob(options: CleanupOptions): Promise<void> {
     // lease while that removal is still running.
     if (localRepoPath && worktreeInfo) {
         try {
-            await cleanupWorktree(localRepoPath, worktreeInfo.worktreePath, worktreeInfo.branchName, {
-                deleteBranch: false, success: options.success ?? true,
-                ...(options.success === false ? { retentionStrategy: 'keep_on_failure' } : {}),
-            });
+            await cleanupWorktree(localRepoPath, worktreeInfo.worktreePath, worktreeInfo.branchName, options.disposableWorktree
+                ? { ...DISPOSABLE_CHECKOUT_CLEANUP }
+                : { deleteBranch: false, success: options.success ?? true, ...(options.success === false ? { retentionStrategy: 'keep_on_failure' } : {}) });
         } catch (cleanupError) {
             correlatedLogger.warn({ error: (cleanupError as Error).message }, 'Failed to cleanup worktree');
         }

@@ -16,7 +16,8 @@ export const GITHUB_APP_PERMISSIONS = {
   issues: 'write',
   pull_requests: 'write',
   metadata: 'read',
-  checks: 'read',
+  // Write lets ProPR publish its `ProPR review` check run; CI reads need only read.
+  checks: 'write',
   statuses: 'read',
   actions: 'write',
 } as const;

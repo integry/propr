@@ -19,7 +19,7 @@ await mock.module('../packages/core/src/webhook/planIssueTracking.js', { namedEx
     handlePlanIssueStatusUpdate: async () => { handlers.push('plan-issue'); }, handlePlanPRUpdate: async () => { handlers.push('plan-pr'); }, handlePlanPRCommentTracking: async () => { handlers.push('plan-comment-count'); }, handlePlanPRCommentActivity: async (_payload: unknown, eventType: string) => { if (eventType.endsWith('comment')) handlers.push('plan-comment-refinement'); },
 } });
 await mock.module('../packages/core/src/webhook/epicPRHandler.js', { namedExports: {
-    handleEpicPRCreationOnMerge: async () => { handlers.push('epic-merge'); }, handleEpicPRLabelCleanup: async () => { handlers.push('epic-cleanup'); },
+    handleEpicPRCreationOnMerge: async () => { handlers.push('epic-merge'); }, handleEpicPRLabelCleanup: async () => { handlers.push('epic-cleanup'); }, settleEpicMergeHandoffOnClose: async () => {},
 } });
 await mock.module('../packages/core/src/webhook/closedPullRequestCi.js', { namedExports: {
     getClosedPullRequestCiRedis: () => ({}), recordClosedPullRequestForCiCancellation: async () => { handlers.push('closed-pr-ci'); },

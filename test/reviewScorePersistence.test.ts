@@ -203,6 +203,29 @@ describe('review score persistence', () => {
         assert.equal(buildReviewScoreInputs([result(reviewBody(9, 0, 0))], { ...context, ultrafix: undefined }, CREATED_AT)[0].goalReached, null);
     });
 
+    test('a partial or incomplete plain /review is stored as not reaching the goal, as the ProPR review status judges it', () => {
+        const plain = { repository: 'acme/repo', pullRequestNumber: 40, taskId: 'review', headSha: 'head1' };
+        const verdicts = (results: ReturnType<typeof result>[]) =>
+            [...new Set(buildReviewScoreInputs(results, plain, CREATED_AT).map(input => input.goalReached))];
+        // Complete: the goal is judged later, against the instance goal.
+        assert.deepEqual(verdicts([result(reviewBody(9, 0, 0), true, { commentId: 12 })]), [null]);
+        // Partial, never posted, or with a reviewer that produced no scored review: never reaches the goal.
+        assert.deepEqual(verdicts([result(reviewBody(9, 0, 0), true, { commentId: 12, isPartial: true })]), [false]);
+        assert.deepEqual(verdicts([result(reviewBody(9, 0, 0), true, {})]), [false]);
+        assert.deepEqual(verdicts([result(reviewBody(9, 0, 0), true, { commentId: 12 }), result('', false, { commentId: 13 })]), [false]);
+    });
+
+    test('a partial review that reports its limitations and meets the goal still does not reach it', () => {
+        const context = { repository: 'acme/repo', pullRequestNumber: 40, taskId: 'ultrafix-review', headSha: null,
+            ultrafix: { ultrafixCycle: 2, ultrafixGoal: 8 } };
+        const response = reviewBody(9, 0, 0).replace('Evaluation.',
+            'Evaluation.\n\nReview limitations: the diff omitted two files, so they were not checked.');
+        const [complete] = buildReviewScoreInputs([result(response, true, { commentId: 12 })], context, CREATED_AT);
+        assert.deepEqual([complete.score, complete.blockerCount, complete.suggestionCount, complete.goalReached], [9, 0, 0, true]);
+        const [partial] = buildReviewScoreInputs([result(response, true, { commentId: 12, isPartial: true })], context, CREATED_AT);
+        assert.deepEqual([partial.score, partial.goalReached], [9, false]);
+    });
+
     test('a job\'s scores are stored in publication order, so the newest posted review is the last row', async () => {
         const context = { repository: 'acme/repo', pullRequestNumber: 40, taskId: 'ultrafix-review', headSha: null,
             ultrafix: { ultrafixCycle: 2, ultrafixGoal: 8 } };

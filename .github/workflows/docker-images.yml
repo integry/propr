@@ -277,6 +277,11 @@ jobs:
           EXPECTED_VERSION: ${{ steps.version.outputs.version }}
         run: npm run images:smoke
 
+      - name: Verify visual preview tools (ffmpeg, headless Chromium) in packaged agent image
+        env:
+          AGENT_TAG: ${{ env.DOCKERHUB_NS }}/agent:${{ steps.version.outputs.version }}
+        run: ./scripts/verify-agent-image-previews.sh
+
       - name: Verify authenticated Antigravity models from packaged agent image
         env:
           AGENT_TAG: ${{ env.DOCKERHUB_NS }}/agent:${{ steps.version.outputs.version }}

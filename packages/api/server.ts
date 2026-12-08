@@ -26,6 +26,7 @@ import { ROUTING_STATUS_REDIS_KEY } from '@propr/shared';
 /* eslint-disable max-lines -- route registration and coordinated shutdown share startup state */
 import express, { Request, Response } from 'express';
 import { mountMcp, mcpResponseHeaders, isMcpEndpointPath } from './mcp/server.js';
+import { installPlanStartRunner } from './services/planStartRunner.js';
 import { getMcpOriginSync, isMcpEnabledSync, invalidateMcpConfigCache, resolveMcpConfig } from './mcp/configResolver.js';
 import { startConnectMcpRegistration, type ConnectRegistrationManager } from './mcp/connectRegistration.js';
 import { getConnectMcpState } from './mcp/tunnelMode.js';
@@ -88,7 +89,7 @@ import { agentLoginSessionManager } from './services/agentLoginSessionManager.js
 import { checkAndExecuteDelayedReindex } from './routes/indexingQueueHelpers.js';
 import {
   agentIntakePausedMessage,
-  readAgentIntakeBlocker,
+  readAgentIntakeSkipBlocker,
   type AgentIntakeBlocker,
   bootstrapEnvironmentSettings,
   detectBotUsername,
@@ -97,6 +98,7 @@ import {
   generateCorrelationId,
   processWebhookEvent,
   initializeWebhookHandler,
+  registerEpicTrackingIssueLandingSubscriber,
   enablePullRequestStatusSync,
   enableConfigReadCache,
   invalidateConfigReadCache,
@@ -115,7 +117,8 @@ import {
   AGENT_RUNTIME_BUILD_QUEUE_NAME,
   notificationService,
   queueSubmissionIntakeEvidence,
-  runMigrations
+  runMigrations,
+  FlyMachinesRuntime
 } from '@propr/core';
 import { initializeUltrafix } from './services/ultrafixInit.js';
 import type { WebhookEventType, DetectedIssue, CommentPayload, CommentEventConfig, CommentEventType, DeliveryDisposition } from '@propr/core';
@@ -216,7 +219,8 @@ function getIoRedisClient(): Redis {
   return ioRedisClient;
 }
 
-const readIntakeBlocker = () => readAgentIntakeBlocker(getIoRedisClient());
+// Intake skips only real blockers; deliveries during worker startup are queued.
+const readIntakeBlocker = () => readAgentIntakeSkipBlocker(getIoRedisClient());
 
 const processDetectedIssue = (issue: DetectedIssue, correlationId: string): Promise<void | DeliveryDisposition> =>
   processDetectedIssueBase(issue, correlationId, getIoRedisClient() as unknown as Parameters<typeof processDetectedIssueBase>[2]);
@@ -456,6 +460,8 @@ export function setupRoutes(): void {
   app.get('/api/instance/extensions/v1/oauth/client-metadata.json', extensionRoutes.clientMetadata);
   // MCP authenticates its own bearer tokens before the shared API guard.
   mountMcp(app, { db, taskQueue, redisClient, runtimeBuildQueue });
+  // Starts plans that wait for prerequisite plans once those land.
+  if (!demoMode) installPlanStartRunner();
   // Worker-only: run-scoped MCP grants for agent containers, authenticated by
   // an HMAC signed with SYSTEM_TASK_SECRET instead of a browser session.
   const agentRunInternalRoutes = createAgentRunInternalRoutes({ database: db });
@@ -758,6 +764,18 @@ function registerFlySetupSessionRoute(flySetupSession?: FlySetupSession): void {
   }
 }
 
+/**
+ * Login and usage-probe Machines a previous control plane left running hold Fly
+ * Machine slots until their backstop ends: destroy them. In the background: the
+ * sweep never throws, and must not hold up startup on the Fly API.
+ */
+function reclaimLeftoverFlyLoginMachines(): void {
+  if (!process.env.PROPR_FLY_APP?.trim()) return;
+  void new FlyMachinesRuntime().reclaimLeftoverLogins().then(reclaimed => {
+    if (reclaimed > 0) console.log(`Destroyed ${reclaimed} Fly login or usage-probe Machine(s) left by an earlier process`);
+  }, () => {});
+}
+
 async function start(options: StartApiServerOptions = {}): Promise<StartedApiServer> {
   try {
     console.log('SQLite persistence is enabled');
@@ -819,6 +837,7 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
         // best-effort orphan sweep must not make the rest of the API unavailable.
         console.warn('Could not sweep orphaned agent login containers:', (error as Error).message);
       }
+      reclaimLeftoverFlyLoginMachines();
     } else {
       console.log('Demo mode: skipped startup config initialization; API config reads use the curated database directly');
     }
@@ -880,6 +899,8 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
         log: { info: (details, message) => console.log(`[idle-shutdown] ${message}`, details) },
       });
       await initializeUltrafix(getIoRedisClient());
+      // A plan that lands here (its epic PR's webhook) closes its epic tracking issue.
+      registerEpicTrackingIssueLandingSubscriber();
       // Register the webhook processors in THIS (API) process ONLY when the API
       // actually serves webhooks — i.e. direct_webhook mode, where this process
       // owns POST /webhook and dispatches deliveries via processWebhookEvent. In

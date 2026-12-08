@@ -13,7 +13,7 @@ export interface MachineLaunch {
     config: {
         image: string;
         guest: FlyConfig['guest'];
-        metadata: { propr_run_id: string; propr_task_id?: string };
+        metadata: { propr_run_id: string; propr_task_id?: string; propr_expires_at?: string };
         auto_destroy: true;
         restart: { policy: 'no' };
         processes: { user: string; entrypoint: string[]; cmd: string[]; ignore_app_secrets: boolean }[];
@@ -30,6 +30,7 @@ interface MachineRecord {
     name: string;
     state?: string;
     created_at?: string;
+    config?: { metadata?: Record<string, unknown> };
     events?: { timestamp: number; type: string }[];
 }
 
@@ -47,8 +48,9 @@ export interface MachinesApi {
      * Every Machine of the app whose name starts with `prefix`, with its state and creation time.
      * Optional for test doubles; without it Machines an earlier worker process left are not found.
      * `includeDeleted` adds destroyed Machines, which Fly leaves out by default (diagnostics only).
+     * `expiresAt` is the deadline a login or probe Machine was launched with (`propr_expires_at` metadata).
      */
-    list?(prefix: string, options?: { includeDeleted?: boolean }): Promise<{ id: string; name: string; state?: string; createdAt?: number }[]>;
+    list?(prefix: string, options?: { includeDeleted?: boolean }): Promise<{ id: string; name: string; state?: string; createdAt?: number; expiresAt?: number }[]>;
     logs(id: string, publish: (message: string) => void, signal: AbortSignal): Promise<void>;
 }
 
@@ -193,7 +195,11 @@ export class MachinesClient implements MachinesApi {
         const response = await this.request('GET', this.url + (includeDeleted ? '?include_deleted=true' : ''));
         const machines = await response.json() as MachineRecord[];
         return machines.filter(m => typeof m.name === 'string' && m.name.startsWith(prefix) && /^[a-zA-Z0-9-]+$/.test(m.id))
-            .map(m => ({ id: m.id, name: m.name, state: m.state, createdAt: m.created_at ? Date.parse(m.created_at) || undefined : undefined }));
+            .map(m => {
+                const expires = Number(m.config?.metadata?.propr_expires_at);
+                return { id: m.id, name: m.name, state: m.state, createdAt: m.created_at ? Date.parse(m.created_at) || undefined : undefined,
+                    ...(Number.isSafeInteger(expires) && expires > 0 && { expiresAt: expires }) };
+            });
     }
 
     async gone(id: string) {

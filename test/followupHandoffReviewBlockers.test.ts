@@ -9,6 +9,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { up } from '../packages/core/src/db/migrations/20261017000000_add_pr_followup_handoffs.js';
+import { up as addHandoffAgentRuntime } from '../packages/core/src/db/migrations/20261208000000_add_pr_followup_handoff_agent_runtime.js';
 
 /**
  * Regressions for review 6228423740 (F9–F14): liveness diagnostics must not
@@ -41,6 +42,7 @@ import { up } from '../packages/core/src/db/migrations/20261017000000_add_pr_fol
 
 const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
 await up(database);
+await addHandoffAgentRuntime(database);
 const root = await mkdtemp(path.join(tmpdir(), 'followup-handoff-blockers-'));
 after(async () => { await database.destroy(); await rm(root, { recursive: true, force: true }); });
 
@@ -342,7 +344,7 @@ async function seedHandoff(h: Harness, overrides: { taskId?: string; binding?: {
         worktreePath: h.fx.wt, localRepoPath: h.fx.local,
         claimedComments: [{ id: 11, body: 'please fix the widget', author: 'alice', type: 'issue' }],
         jobData: { pullRequestNumber: 7, repoOwner: 'acme', repoName: 'widgets', correlationId: 'corr-1', ...overrides.jobData } as never,
-        llm: 'claude',
+        llm: 'claude', agentRuntime: 'docker',
         lockKey: LOCK, lockToken: 'dead-worker-token',
         binding: overrides.binding,
     }, { database });
@@ -484,7 +486,7 @@ test('F10: an unrecordable handoff refuses the agent launch', async () => {
             ref: { repoOwner: 'acme', repoName: 'widgets', pullRequestNumber: 7 },
             taskId: 'task-2', correlationId: 'corr-2',
             publication: { target: { repoOwner: 'acme', repoName: 'widgets', branchName: BRANCH, isFork: false } } as never,
-            llm: 'claude', lockKey: LOCK, lockToken: 'task-2-token',
+            llm: 'claude', agentRuntime: 'docker', lockKey: LOCK, lockToken: 'task-2-token',
             binding: { headRef: BRANCH, baseRef: 'main' },
             correlatedLogger: silentLog as never,
         }),
@@ -1227,7 +1229,7 @@ async function seedCompletedPushed(h: Harness, agentCompleted: number | null) {
         worktreePath: h.fx.wt, localRepoPath: h.fx.local,
         claimedComments: [{ id: 11, body: 'please fix the widget', author: 'alice', type: 'issue', acceptedBodySha256: ACCEPTED_SHA }],
         jobData: { pullRequestNumber: 7, repoOwner: 'acme', repoName: 'widgets', correlationId: 'corr-1' } as never,
-        llm: 'claude', lockKey: LOCK, lockToken: 'dead-worker-token',
+        llm: 'claude', agentRuntime: 'docker', lockKey: LOCK, lockToken: 'dead-worker-token',
     }, { database });
     assert.ok(record);
     await agentEdit(h.fx);
@@ -1346,7 +1348,7 @@ test('F26: a successor replacing a released successful handoff binds no accepted
         worktreePath: h.fx.wt, localRepoPath: h.fx.local,
         claimedComments: [{ id: 12, body: 'and the gadget', author: 'alice', type: 'issue', acceptedBodySha256: ACCEPTED_SHA }],
         jobData: { pullRequestNumber: 7, repoOwner: 'acme', repoName: 'widgets', correlationId: 'corr-2' } as never,
-        llm: 'claude', lockKey: LOCK, lockToken: 'dead-successor-token',
+        llm: 'claude', agentRuntime: 'docker', lockKey: LOCK, lockToken: 'dead-successor-token',
     }, { database });
     assert.ok(successor);
     const stored = await loadFollowupHandoff({ database }, KEY);

@@ -8,7 +8,7 @@ import 'dotenv/config';
 import { Queue, Worker } from 'bullmq';
 import { Redis } from 'ioredis';
 import { GITHUB_ISSUE_QUEUE_NAME, closeStateManager, createWorker, getStateManager, runMigrations } from '@propr/core';
-import { generateCorrelationId, logger, reconcileEpicExecutionQueues, startEgressProxySweeper } from '@propr/core';
+import { generateCorrelationId, installDeferredPlanGeneration, logger, reconcileEpicExecutionQueues, registerEpicTrackingIssueLandingSubscriber, startEgressProxySweeper } from '@propr/core';
 import { AgentRegistry, areAllChecksPassing, getCurrentPRHead, getCheckRunsStatusForRepo } from '@propr/core';
 import { loadAiPrimaryTag, loadSettings, loadSettingsFromConfig, bootstrapEnvironmentSettings, detectBotUsername } from '@propr/core';
 import { setUltrafixDeps, startIdleShutdownListener, validateAttachmentBaseUrlConfig } from '@propr/core';
@@ -311,13 +311,11 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
 
     setUltrafixDeps(createUltrafixDeps());
     logger.info('Ultrafix dependencies initialized for worker');
+    // A plan landing recorded by this worker (the recovery sweep) closes its epic tracking issue.
+    registerEpicTrackingIssueLandingSubscriber();
 
     // Wire up check_run dependencies for ultrafix readiness gating
-    setCheckRunDeps({
-        areAllChecksPassing,
-        getCurrentPRHead,
-        getCheckRunsStatus: getCheckRunsStatusForRepo,
-    });
+    setCheckRunDeps({ areAllChecksPassing, getCurrentPRHead, getCheckRunsStatus: getCheckRunsStatusForRepo });
     logger.info('Check run dependencies initialized for ultrafix');
 
     // --- Real-time Config Subscription Setup ---
@@ -407,6 +405,10 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
         }),
         recoverFollowupHandoffs: () => recoverFollowupHandoffsAndClosedHolds(),
     });
+
+    // Plans set to generate when their prerequisites land are generated in this process when a landing is
+    // recorded here; the epic-queue reconciliation above sweeps for the ones it missed.
+    installDeferredPlanGeneration();
 
     const usageTipsRunner = await startUsageTipsSelectionRunner();
     const egressProxySweeper = startEgressProxySweeper();

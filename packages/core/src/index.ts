@@ -47,6 +47,9 @@ export type { PaginatedOctokitInstance } from './auth/githubAuth.js';
 export { buildAuthPayload, generateAuthToken, verifyAuthToken, AUTH_TOKEN_MAX_AGE_MS, AUTH_TOKEN_MAX_CLOCK_SKEW_MS, signAgentRunGrantRequest } from './auth/systemTaskAuth.js';
 
 export * from './config/configManager.js';
+export * from './config/configManagerReviewStatus.js';
+export * from './config/configManagerPlanDependencyLinks.js';
+export * from './config/configManagerEpicTrackingIssue.js';
 export { enableConfigReadCache, invalidateConfigReadCache } from './config/configStore.js';
 // Note: loadUltrafixRatingGoal, loadUltrafixMaxCycles, loadUltrafixPauseSeconds, loadPrReviewModel
 // are re-exported via configManager.ts (which re-exports from configManagerUltrafix.ts).
@@ -194,11 +197,12 @@ export type { RoutingWebSocketIntakeServiceOptions, RoutingWebSocketStatus, Conn
 // directly from ./intake/routingWebSocketProtocol.js.
 export { handleCommentDeleted, handleCommentEdited, processCommentEvent, dispatchPostedFollowup, setUltrafixDeps } from './webhook/commentEventHandler.js';
 export type { CommentPayload, CommentEventConfig, CommentEventType, UltrafixDeps } from './webhook/commentEventHandler.js';
+export { setEpicPRUltrafixTrigger, getEpicPRUltrafixTrigger, resolveEpicPRUltrafixSettings, epicPRUltrafixStillOwed, type EpicPRUltrafixRequest, type EpicPRUltrafixOutcome, type EpicPRUltrafixTrigger } from './services/epicPRUltrafix.js';
 export * from './webhook/followupAssignmentGate.js';
 export { extractLlmFromKeywords, stripKeywordsFromBody, buildCodeContext, isReviewComment, extractLlmFromLabels } from './webhook/commentEventHelpers.js';
 export { parseSlashCommand, buildCommandMeta } from './webhook/slashCommandParser.js';
-export type { ParsedSlashCommand, SlashCommandName, CommandMeta, ReviewCommandMeta, FixCommandMeta, MergeCommandMeta, UltrafixCommandMeta, ScopeCommandMeta } from './webhook/slashCommandParser.js';
-export { buildScopeAcknowledgement, scopeBodyDigest } from './webhook/scopeCommand.js';
+export type { ParsedSlashCommand, SlashCommandName, CommandMeta, ReviewCommandMeta, FixCommandMeta, ValidateCommandMeta, MergeCommandMeta, UltrafixCommandMeta, ScopeCommandMeta } from './webhook/slashCommandParser.js';
+export { acknowledgedScopeDigests, buildScopeAcknowledgement, scopeBodyDigest, scopeDecisionText } from './webhook/scopeCommand.js';
 export { handlePullRequestConflictDetection, handlePushConflictDetection, handleMergeCommand } from './webhook/mergeConflictDetector.js';
 export type { ConflictDetectionOutcome, ConflictDetectionResult, ConflictSkipReason, HandleMergeCommandOptions } from './webhook/mergeConflictDetector.js';
 export {
@@ -417,7 +421,7 @@ export {
 export { FlyMachinesRuntime } from './agents/runtime/flyMachinesRuntime.js';
 export { SpritesRuntime } from './agents/runtime/spritesRuntime.js';
 export {
-    REMOTE_LOGIN_HOME, REMOTE_LOGIN_SLOT_WAIT_MS, RemoteLoginCapacityError, sizeOpenCodeLoginPty, type RemoteLoginProcess, type RemoteLoginRequest,
+    REMOTE_LOGIN_HOME, REMOTE_LOGIN_SLOT_WAIT_MS, RemoteLoginCapacityError, sizeOpenCodeLoginPty, type RemoteLoginFile, type RemoteLoginProcess, type RemoteLoginRequest,
 } from './agents/runtime/remoteLogin.js';
 export { checkRemoteRuntimeReadiness, type RemoteRuntimeReadiness, type RemoteRuntimeReadinessDeps } from './agents/runtime/remoteRuntimeReadiness.js';
 export {
@@ -432,6 +436,7 @@ export {
 export { OPEN_AGENT_RUN_NETWORK_POLICY, agentRunEgressRules, agentRunNetworkPolicy, withAgentRunNetworkPolicy } from './agents/runtime/agentRunNetworkPolicy.js';
 export { agentRunMcpReachableUrl, agentRunMcpTransportFor, planAgentRunMcpTransport, type AgentRunMcpTransportPlan } from './agents/runtime/agentRunMcpTransport.js';
 export { readAgentRuntimeCapabilityReport, type AgentRuntimeCapabilityReport, type AgentRuntimeCapabilityReportOptions } from './agents/runtime/agentRuntimeCapabilityReport.js';
+export { readVisualPreviewTools, VISUAL_PREVIEW_TOOLS_SINCE, type VisualPreviewToolsReport, type VisualPreviewToolStatus } from './agents/runtime/visualPreviewTools.js';
 export { DOCKER_RESTRICTED_NETWORK_ENFORCEMENT, executeDockerRunWithSpecNetwork } from './agents/runtime/dockerNetwork.js';
 export {
     BindWorkspaceTransport, WORKSPACE_TRANSPORT_ENV, WorkspaceTransportError, createWorkspaceTransport, resolveWorkspaceTransportMode,
@@ -589,14 +594,21 @@ export {
 export { extractAgentTankUsageMetrics } from './services/agentTankUsageMetrics.js';
 export {
     buildBundledAgentTankConfig,
+    bundledAgentTankAvailability,
     canRunBundledAgentTank,
+    getBundledAgentTankProbeIssue,
+    type BundledAgentTankAvailability,
     parseBundledAgentTankOutput,
     refreshBundledStatuses,
+    readBundledStatusesWithoutWaiting,
     getCachedBundledStatuses,
     getBundledStatusesForDelta,
     getBundledStatusForAlias,
+    getBundledUsageView,
+    type BundledUsageView,
     clearBundledAgentTankCache
 } from './services/agentTankBundledRunner.js';
+export { setLastKnownStore as setBundledLastKnownStore, type LastKnownStore as BundledLastKnownStore } from './services/agentTankBundledLastKnown.js';
 export type { BuildOpenCodePromptOptions, OpenCodeDockerArgsParams, OpenCodeEvent, ParsedOpenCodeOutput } from './agents/impl/openCodeUtils.js';
 export { VibeAgent, parseVibeConversationLog, parseVibeOutput } from './agents/impl/VibeAgent.js';
 export { PiAgent, parsePiConversationLog, parsePiOutput, isSuccessfulPiResult } from './agents/impl/PiAgent.js';
@@ -737,6 +749,7 @@ export * from './services/issueRetryRequest.js';
 export * from './services/issueRetryRun.js';
 export { LIVE_OUTPUT_MAX_BYTES, LIVE_OUTPUT_TTL_SECONDS, liveOutputKey, liveOutputMetaKey, writeLiveOutput, LiveOutputLog, type LiveOutputWriteMode } from './agents/impl/utils/liveOutputLog.js';
 export { checkNameMatches, isNonBlockingCheck } from './webhook/nonBlockingChecks.js';
+export { PROPR_REVIEW_CHECK_NAME, PROPR_REVIEW_EXTERNAL_ID_PREFIX, isProprApp, isProprReviewCheckName, isProprReviewCheckRun, isProprReviewStatusContext, rememberProprReviewApp, withoutProprReviewCheckRuns, withoutProprReviewStatuses } from './webhook/proprReviewCheck.js';
 
 export * from './services/usageTips/index.js';
 
@@ -761,7 +774,12 @@ export * from './services/taskIntent.js';
 export * from './services/taskPlanning/epicExecutionQueue.js';
 export * from './services/taskPlanning/planPreflight.js';
 export * from './services/taskPlanning/planPreflightLoad.js';
+export * from './services/taskPlanning/planDependencyReadback.js';
+export * from './services/taskPlanning/epicTrackingIssue.js';
+export * from './services/taskPlanning/epicTrackingIssueClosure.js';
 export * from './services/taskPlanning/planSpendCeiling.js';
+export * from './services/planBaseBranch.js';
+export * from './services/planBaseBranchLookup.js';
 export { notifyPlanSpendCeilingPause, planSpendCeilingNotificationKey } from './services/taskPlanning/planSpendCeilingNotify.js';
 export * from './services/agents/agentDefinitionStore.js';
 export * from './services/agents/agentRunStore.js';
@@ -782,8 +800,27 @@ export * from './services/taskPlanning/epicQueueHumanMerge.js';
 export * from './services/taskPlanning/epicQueueBlockedHead.js';
 export * from './services/taskPlanning/epicQueueActions.js';
 export { deliverEpicQueueBlockedEvents, blockedNotificationKey } from './services/taskPlanning/epicQueueBlockedNotify.js';
+export { recordPendingEpicMergeHandoff, settleEpicMergeHandoff, epicMergeHandoffKey, type PendingEpicMergeHandoff, type EpicMergeHandoffRedis, type EpicMergeHandoffSettlement, type EpicMergeLanding } from './services/taskPlanning/epicMergeHandoff.js';
+export {
+    subscribePlanLanded, clearPlanLandedSubscribers, recordPlanLanding, recordEpicPullRequestLanding, recordNonEpicPlanLanding,
+    planUsesEpic, type PlanLanding, type PlanLandedSubscriber,
+} from './services/taskPlanning/planLanding.js';
+export { reconcilePlanLandings, type LookupLandingPullRequest, type LandingPullRequest } from './services/taskPlanning/planLandingSweep.js';
+export * from './services/taskPlanning/planPrerequisites.js';
+export * from './services/taskPlanning/planWaitingStart.js';
+export * from './services/taskPlanning/planStartAdmission.js';
+export * from './services/taskPlanning/planStartRefusal.js';
+export * from './services/taskPlanning/planDeferredGeneration.js';
+export { getSafePlannerFailureMessage } from './services/planning/plannerFailureMessage.js';
+export {
+    recordEpicPRFinalizationWithRecovery, scheduleEpicFinalizationRetry, recordEpicFinalizationRetry, sweepEpicFinalizationRetries,
+    epicFinalizationRetryField, EPIC_FINALIZATION_RETRY_KEY, EPIC_FINALIZATION_RETRY_SCRIPTS,
+    type EpicFinalizationRetry, type EpicFinalizationRetryRedis, type EpicFinalizationRecoveryRecord,
+} from './services/taskPlanning/epicFinalizationRetry.js';
+export { epicPlanOnComplete, epicFinalizationResult, epicFinalizationNotification, epicFinalizationNotificationKey, recordEpicPRFinalization, type EpicPRFinalizationInput, type EpicPRFinalizationRecord, type EpicFinalizationWrite } from './services/taskPlanning/epicPRFinalization.js';
 export * from './services/reviewScoreStore.js';
 export * from './services/epicReviewContext.js';
+export * from './services/planScopeBriefs.js';
 // The one pull request status computation, its PR body block and its sync.
 export * from './services/pullRequestStatus/index.js';
 // Durable repository change-event journal (pull requests, epic queues, plan issues).
@@ -836,7 +873,7 @@ export * from './extensions/extensionProfileStore.js';
 export { extensionResolutionEvent, type ExtensionResolutionEvent } from './extensions/extensionRunResolution.js';
 export { migrateExtensionProfilesToLibrary, ensureExtensionLibraryMigrated, extensionLibraryMigrationSettled, legacyAutomationExtensionsPending, type ExtensionLibraryMigrationReport } from './extensions/extensionLibraryMigration.js';
 
-export { runningContainerMountSources, probeWorktreeReclamationDocker } from './git/worktreeMounts.js';
+export { runningContainerMountSources, probeWorktreeReclamationDocker, worktreeDockerAuthorityRequired, worktreeMountSources, worktreeLivenessSources, remoteTaskLivenessSources } from './git/worktreeMounts.js';
 export { resolveRepositoryWorktreeRoot } from './git/repositoryPaths.js';
 
 export { validateAgentRunAdmissionPolicy, revalidateAgentRunAdmissionPolicy } from './agents/agentRunAdmissionPolicy.js';
@@ -865,6 +902,7 @@ export { RepositoryRepairRequiredError } from './git/objectRecovery.js';
 
 export {
     agentIntakePausedMessage, agentIntakeSkipMessage, publishAgentIntakeReadiness, readAgentIntakeBlocker,
+    agentIntakeSkipBlocker, readAgentIntakeSkipBlocker,
     skipAgentIntake, readAgentIntakeSkips, clearAgentIntakeIssueSkips,
     type AgentIntakeBlocker, type AgentIntakeReadiness,
 } from './intake/agentIntakeReadiness.js';

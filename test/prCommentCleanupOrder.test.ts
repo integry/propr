@@ -50,6 +50,21 @@ test('failed follow-ups retain their work before releasing the PR lock', async (
     assert.deepEqual(events, ['ci-released', 'worktree-removed', 'lock-released']);
 });
 
+for (const success of [true, false]) test(`a worktree a reviewer read is removed despite the retention strategy (success: ${success})`, async () => {
+    events.length = 0;
+    cleanupOptions.length = 0;
+    await cleanupJob({
+        success, skipPendingCommentFollowup: true, disposableWorktree: true,
+        stateManager: {} as never, lockKey: 'lock:pr:acme:web:42', lockToken: 'token', taskId: 'review-task',
+        localRepoPath: '/repo', worktreeInfo: { worktreePath: '/worktrees/pr-42-review-context', branchName: 'feature' } as never,
+        repoOwner: 'acme', repoName: 'web', pullRequestNumber: 42, jobBranchName: 'feature', jobLlm: null,
+        correlatedLogger: { debug: noOp, info: noOp, warn: noOp, error: noOp } as never, redisClient: {} as never,
+    });
+    // Neither keep_on_failure nor an ambient always_keep retains it.
+    assert.deepEqual(cleanupOptions, [{ deleteBranch: false, success: true, retentionStrategy: 'always_delete' }]);
+    assert.deepEqual(events, ['ci-released', 'worktree-removed', 'lock-released']);
+});
+
 for (const deferred of [false, true]) test(`the PR lock is held until the worktree holding the PR branch is removed (capacity deferred: ${deferred})`, async () => {
     events.length = 0;
     const log = { debug: noOp, info: noOp, warn: noOp, error: noOp };

@@ -29,6 +29,24 @@ const FIX_SUMMARY = {
     id: 700, user: { login: BOT }, created_at: '2026-12-02T00:00:00Z',
     body: `✅ **Changes committed**\n\n${buildDeclinedFindingsSection([DECLINE])}---\n<!-- propr:work-evidence phase=completed trigger-comment-ids=600 -->\n${buildDeclinedFindingMarkers([DECLINE])}`,
 };
+// Issue #4040: a review raising F3 to F5, then a completed `/fix F3 F5` run.
+const { renderPublicReview } = await import('../src/jobs/reviewOutputParser.js');
+const ADDRESSED_REVIEW = {
+    id: 510, user: { login: BOT }, created_at: '2026-12-03T00:00:00Z',
+    body: renderPublicReview([
+        '## Overall Evaluation', 'Evaluation.', '## Actionable Findings',
+        ...[3, 4, 5].flatMap((id, index) => [
+            `### F${index + 1}: Token leaks into logs ${id}`, '- **category:** security',
+            `- **violatedRequirement:** Tokens must never be logged ${id}.`, `- **evidence:** \`src/log.ts:${id}\` — static trace.`,
+            '- **introducedByPR:** true — the PR added logging.', '- **requiredForMerge:** true', `- **minimumCorrection:** Redact token ${id}.`,
+        ]),
+        '## Suggestions and Follow-ups', 'No suggestions.', '## Score', 'Score: 5/10',
+    ].join('\n'), undefined, { firstFindingNumber: 3 })!,
+};
+const ADDRESSED_FIX_SUMMARY = {
+    id: 720, user: { login: BOT }, created_at: '2026-12-04T00:00:00Z',
+    body: '✅ **Applied the requested follow-up changes** in commit 1a2b3c4\n\n> Addressed findings F3, F5\n\n## Summary of Changes\n\nRedacted tokens.\n\n---\n<!-- propr:work-evidence phase=completed trigger-comment-ids=710 -->',
+};
 let allComments: unknown[] = [];
 
 const prData = { data: {
@@ -150,5 +168,22 @@ for (const kind of ['manual', 'ultrafix'] as const) {
         const withoutDeclines = await review(kind);
         assert.ok(!withoutDeclines.includes('**DECLINED FINDINGS'));
         assert.ok(!withoutDeclines.includes(shared.DECLINED_FINDINGS_REVIEW_GUIDANCE));
+    });
+}
+
+for (const kind of ['manual', 'ultrafix'] as const) {
+    test(`a ${kind} review lists the findings a completed fix run addressed since the previous review`, async () => {
+        allComments = [ADDRESSED_REVIEW, ADDRESSED_FIX_SUMMARY];
+        const withAddressed = await review(kind);
+        assert.ok(withAddressed.includes('**FINDINGS ADDRESSED SINCE THE PREVIOUS REVIEW'));
+        assert.ok(withAddressed.includes('- **F3: Token leaks into logs 3** — addressed in commit 1a2b3c4 (review comment 510; fix summary comment 720)'));
+        assert.ok(withAddressed.includes('  - Required behavior: Tokens must never be logged 5.'));
+        assert.ok(withAddressed.includes(shared.ADDRESSED_FINDINGS_REVIEW_GUIDANCE));
+
+        // Only the review, no fix run since: the prompt has neither the section nor its guidance.
+        allComments = [ADDRESSED_REVIEW];
+        const withoutAddressed = await review(kind);
+        assert.ok(!withoutAddressed.includes('FINDINGS ADDRESSED SINCE THE PREVIOUS REVIEW'));
+        assert.ok(!withoutAddressed.includes(shared.ADDRESSED_FINDINGS_REVIEW_GUIDANCE));
     });
 }

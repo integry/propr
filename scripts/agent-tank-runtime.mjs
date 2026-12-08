@@ -4,18 +4,33 @@ import { spawnSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+// The remote probe (Sprites, Fly Machines) applies the same allowlists in
+// packages/core/src/services/agentTankBundledConfig.ts; test/agentTankRemoteProbe.test.ts
+// compares the two, so change both together.
+export const PROVIDER_FILES = Object.freeze({
+  claude: ['.credentials.json'],
+  codex: ['auth.json'],
+  agy: ['antigravity-cli/antigravity-oauth-token', 'antigravity-cli/cache/onboarding.json'],
+  opencode: ['auth.json'],
+});
+export const CLAUDE_PROFILE_KEYS = Object.freeze(['hasCompletedOnboarding', 'lastOnboardingVersion', 'oauthAccount', 'userID']);
+// Signed in but without this file, agy opens its first-run wizard (colour
+// scheme, then Terms of Service and data use) instead of its prompt, and Agent
+// Tank fails with "Timeout waiting for process to become ready". A managed
+// login stores only the token, so when the store has no onboarding state the
+// private copy gets this minimal one (`onboardingComplete` alone is enough).
+export const AGY_ONBOARDING = Object.freeze({
+  path: 'antigravity-cli/cache/onboarding.json',
+  content: '{"onboardingComplete":true}',
+});
+
 export function prepareAgentTankRuntime(configFile) {
   const config = JSON.parse(readFileSync(configFile, 'utf8'));
   const root = mkdtempSync(join(dirname(configFile), 'runtime-'));
   chmodSync(root, 0o700);
   try {
     config.agents = config.agents.map((entry, index) => {
-      const filenames = {
-        claude: ['.credentials.json'],
-        codex: ['auth.json'],
-        agy: ['antigravity-cli/antigravity-oauth-token', 'antigravity-cli/cache/onboarding.json'],
-        opencode: ['auth.json'],
-      }[entry.provider];
+      const filenames = PROVIDER_FILES[entry.provider];
       if (!filenames) return entry;
       const home = join(root, String(index));
       mkdirSync(home, { mode: 0o700 });
@@ -27,6 +42,10 @@ export function prepareAgentTankRuntime(configFile) {
           chmodSync(join(home, filename), 0o600);
         }
       }
+      if (entry.provider === 'agy' && existsSync(join(home, filenames[0])) && !existsSync(join(home, AGY_ONBOARDING.path))) {
+        mkdirSync(dirname(join(home, AGY_ONBOARDING.path)), { recursive: true, mode: 0o700 });
+        writeFileSync(join(home, AGY_ONBOARDING.path), AGY_ONBOARDING.content, { mode: 0o600 });
+      }
       // Do not copy host sessions, SQLite databases, MCP servers, or plugins.
       // Codex creates its own SQLite state here; Claude can keep refreshed
       // credentials here. The --rm container owns and discards every write.
@@ -35,8 +54,7 @@ export function prepareAgentTankRuntime(configFile) {
         const profilePath = join(entry.configPath, '.claude.json');
         if (existsSync(profilePath)) {
           const profile = JSON.parse(readFileSync(profilePath, 'utf8'));
-          const allowed = ['hasCompletedOnboarding', 'lastOnboardingVersion', 'oauthAccount', 'userID'];
-          const privateProfile = Object.fromEntries(allowed.filter(key => key in profile).map(key => [key, profile[key]]));
+          const privateProfile = Object.fromEntries(CLAUDE_PROFILE_KEYS.filter(key => key in profile).map(key => [key, profile[key]]));
           writeFileSync(join(home, '.claude.json'), JSON.stringify(privateProfile), { mode: 0o600 });
         }
       }

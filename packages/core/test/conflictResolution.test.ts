@@ -94,6 +94,7 @@ test('resolves a genuinely conflicted PR branch into a pushed two-parent merge c
   const remoteGit = simpleGit(remote);
   const parents = (await remoteGit.raw(['rev-list', '--parents', '-n', '1', newHead])).trim().split(' ').slice(1);
   assert.deepEqual(parents, [prHead, baseHead], 'merge commit parents are the old PR head and the base head');
+  assert.equal((await remoteGit.raw(['log', '-1', '--format=%B', newHead])).trim(), 'merge: resolve conflicts from main into feature');
 
   const content = await remoteGit.raw(['show', `${newHead}:config.ts`]);
   assert.equal(content, RESOLVED);

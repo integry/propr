@@ -7,6 +7,7 @@ import { db } from '../db/connection.js';
 import { getIssueQueue } from '../queue/taskQueue.js';
 import { getNonBlockingChecksForRepository } from '../daemon/configLoader.js';
 import { isNonBlockingCheck } from './nonBlockingChecks.js';
+import { isProprReviewCheckRun, isProprReviewStatusContext, withoutProprReviewCheckRuns, withoutProprReviewStatuses } from './proprReviewCheck.js';
 
 export interface MergePROptions {
     owner: string;
@@ -215,6 +216,7 @@ interface CommitStatusInfo {
 
 interface CheckRunRecord {
     name?: string;
+    external_id?: string | null;
     status: string;
     conclusion: string | null;
 }
@@ -253,6 +255,12 @@ export interface CheckSignals {
     checkRuns: CheckRunRecord[];
     commitStatus: CommitStatusInfo;
     complete: boolean;
+    /**
+     * ProPR's own `ProPR review` status was on the commit and not passing. It
+     * is left out of `checkRuns` and `commitStatus`, but GitHub still counts it
+     * (a non-required failing status makes the PR `unstable`).
+     */
+    proprReviewNotPassing?: boolean;
 }
 
 /** The read-only part of Octokit the CI readers use; defaults to the App identity. */
@@ -280,12 +288,22 @@ async function fetchCheckSignals(
         throw checkRunsResult.reason;
     }
 
-    const checkRuns: CheckRunRecord[] = checkRunsResult.status === 'fulfilled'
+    // ProPR's own `ProPR review` status is never CI for ProPR (proprReviewCheck.ts).
+    const listedRuns: CheckRunRecord[] = checkRunsResult.status === 'fulfilled'
         ? (checkRunsResult.value.data.check_runs ?? [])
         : [];
-    const commitStatus = commitStatusResult.status === 'fulfilled'
+    const checkRuns = withoutProprReviewCheckRuns(listedRuns);
+    const listedStatus = commitStatusResult.status === 'fulfilled'
         ? commitStatusResult.value
         : { state: 'pending', totalCount: 0, statuses: [] };
+    const ownStatus = withoutProprReviewStatuses({ state: listedStatus.state, statuses: listedStatus.statuses, total: listedStatus.totalCount });
+    const commitStatus: CommitStatusInfo = ownStatus.removed > 0
+        ? { state: ownStatus.state, totalCount: ownStatus.total, statuses: ownStatus.statuses }
+        : listedStatus;
+    const ownEntries = [
+        ...listedRuns.filter(run => isProprReviewCheckRun(run)).map(run => run.status === 'completed' && run.conclusion === 'success'),
+        ...listedStatus.statuses.filter(status => isProprReviewStatusContext(status)).map(status => status.state === 'success'),
+    ];
 
     if (checkRunsResult.status === 'rejected') {
         logger.warn({ owner, repoName, ref, error: (checkRunsResult.reason as Error).message }, 'Failed to get check runs data');
@@ -304,6 +322,7 @@ async function fetchCheckSignals(
         checkRuns,
         commitStatus,
         complete: checkRunsResult.status === 'fulfilled' && commitStatusResult.status === 'fulfilled',
+        ...(ownEntries.some(passed => !passed) ? { proprReviewNotPassing: true } : {}),
     };
 }
 
@@ -515,6 +534,11 @@ export async function clearPRHeadObservation(
 export interface CiMergeReadiness {
     ready: boolean;
     reason: 'checks_passing' | 'checks_not_passing' | 'no_ci' | 'waiting_for_ci' | 'unavailable';
+    /**
+     * ProPR's own `ProPR review` status is on the head and not passing. It never
+     * affects `ready`; it only explains why GitHub may report the PR `unstable`.
+     */
+    proprReviewNotPassing?: boolean;
 }
 
 /** A CI readiness verdict with the blocking/non-blocking summary it was derived from (null without CI signal). */
@@ -597,16 +621,17 @@ export async function getCiMergeReadiness(
     try {
         const signals = await fetchCheckSignals(owner, repoName, ref);
         if (!signals.complete) return { ready: false, reason: 'unavailable' };
+        const ownReviewStatus = signals.proprReviewNotPassing ? { proprReviewNotPassing: true } : {};
         if (hasCheckSignal(signals)) {
             // The PR's head now has CI, so any earlier no-CI observation is over:
             // a later return to that earlier head must wait out a fresh grace period.
             await clearPRHeadObservation(options.observations ?? getUltrafixStateRedis(), { owner, repoName, prNumber });
             const { ready, reason } = classifyCiMergeReadiness(signals, { now, nonBlockingPatterns: await loadNonBlockingChecks(owner, repoName) });
-            return { ready, reason };
+            return { ready, reason, ...ownReviewStatus };
         }
         const observedAt = await observePRHead(options.observations ?? getUltrafixStateRedis(), { owner, repoName, prNumber, headSha: ref }, now);
         const { ready, reason } = classifyCiMergeReadiness(signals, { now, observedAt });
-        return { ready, reason };
+        return { ready, reason, ...ownReviewStatus };
     } catch (error) {
         logger.warn({ owner, repoName, ref, error: (error as Error).message }, 'Failed to check CI merge readiness');
         return { ready: false, reason: 'unavailable' };
@@ -644,6 +669,8 @@ export interface PRAutoMergeInfo {
     hasUltrafixLabel?: boolean;
     hasActiveUltrafixLoop?: boolean;
     ultrafixCompletionStatus?: 'succeeded' | 'failed' | null;
+    /** When the loop reached its terminal state (ISO); a failed loop is lifted only by a later review. */
+    ultrafixCompletedAt?: string | null;
     ultrafixStateUnavailable?: boolean;
     isDraft: boolean;
     baseBranch: string;
@@ -658,6 +685,8 @@ export interface PRAutoMergeInfo {
     headLabel?: string;
     /** GitHub PR state (`open` or `closed`); absent when the PR could not be read. */
     state?: string;
+    /** The PR's current head commit; the auto-merge evaluation reads the review of this head. */
+    headSha?: string;
     /** Set when the PR could not be read; every other field is then a placeholder. */
     unavailable?: boolean;
 }
@@ -805,7 +834,7 @@ export async function getUltrafixLoopState(
     owner: string,
     repoName: string,
     prNumber: number
-): Promise<{ active: boolean; completionStatus: 'succeeded' | 'failed' | null; unavailable?: boolean } | null> {
+): Promise<{ active: boolean; completionStatus: 'succeeded' | 'failed' | null; completedAt?: string | null; unavailable?: boolean } | null> {
     try {
         const [rawState, rawCurrentWorkEpoch] = await getUltrafixStateRedis().mget(
             getUltrafixStateKey(owner, repoName, prNumber),
@@ -813,15 +842,20 @@ export async function getUltrafixLoopState(
         );
         if (!rawState) return null;
 
-        const parsedState = JSON.parse(rawState) as { active?: unknown; completionStatus?: unknown; workEpoch?: unknown };
+        const parsedState = JSON.parse(rawState) as { active?: unknown; completionStatus?: unknown; workEpoch?: unknown; completedAt?: unknown };
         const stateWorkEpoch = typeof parsedState.workEpoch === 'number' ? parsedState.workEpoch : 0;
         const currentWorkEpoch = Number(rawCurrentWorkEpoch ?? '0');
         const isCurrentWorkEpoch = stateWorkEpoch === currentWorkEpoch;
+        const storedCompletion = parsedState.completionStatus === 'succeeded' || parsedState.completionStatus === 'failed'
+            ? parsedState.completionStatus
+            : null;
         return {
             active: parsedState.active === true && isCurrentWorkEpoch,
-            completionStatus: isCurrentWorkEpoch && (parsedState.completionStatus === 'succeeded' || parsedState.completionStatus === 'failed')
-                ? parsedState.completionStatus
-                : null
+            // A manual `/review` or `/fix` raises the work epoch to fence queued automatic work, but a
+            // finished loop's failed result outlives it: only a later loop's result replaces it, so
+            // auto-merge stays blocked until then or until a review of the current head reaches the goal.
+            completionStatus: storedCompletion === 'failed' || isCurrentWorkEpoch ? storedCompletion : null,
+            ...(typeof parsedState.completedAt === 'string' ? { completedAt: parsedState.completedAt } : {}),
         };
     } catch (error) {
         logger.warn({
@@ -858,6 +892,7 @@ export async function getPRAutoMergeInfo(owner: string, repoName: string, prNumb
         const isDraft = prResponse.data.draft ?? false;
         const baseBranch = prResponse.data.base.ref;
         const headBranch = prResponse.data.head.ref;
+        const headSha = typeof prResponse.data.head.sha === 'string' ? prResponse.data.head.sha : undefined;
         const mergeable = typeof prResponse.data.mergeable === 'boolean' ? prResponse.data.mergeable : null;
         const mergeableState = typeof prResponse.data.mergeable_state === 'string'
             ? prResponse.data.mergeable_state
@@ -869,10 +904,12 @@ export async function getPRAutoMergeInfo(owner: string, repoName: string, prNumb
             hasUltrafixLabel,
             hasActiveUltrafixLoop: ultrafixState?.active ?? false,
             ultrafixCompletionStatus: ultrafixState?.completionStatus ?? null,
+            ...(ultrafixState?.completedAt ? { ultrafixCompletedAt: ultrafixState.completedAt } : {}),
             ultrafixStateUnavailable: ultrafixState?.unavailable === true,
             isDraft,
             baseBranch,
             headBranch,
+            ...(headSha ? { headSha } : {}),
             mergeable,
             mergeableState,
             autoMergeArmed: Boolean((prResponse.data as { auto_merge?: unknown }).auto_merge),

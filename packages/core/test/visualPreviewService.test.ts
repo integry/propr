@@ -274,6 +274,45 @@ test('renders hybrid previews only from validated structured publication metadat
   assert.match(safeSection, /exceeds the GitHub attachment limit/);
 });
 
+test('publishes a GitHub video attachment as a bare URL line so GitHub shows its player', () => {
+  const videoEvidence = {
+    taskId: 'task-4133',
+    assets: [
+      {
+        relativePath: '.propr/previews/toggle.mp4', absolutePath: '/staged/toggle.mp4',
+        type: 'video' as const, title: 'Toggling between modes', description: 'Switches modes.', sizeBytes: 9,
+      },
+      {
+        relativePath: '.propr/previews/desktop.png', absolutePath: '/staged/desktop.png',
+        type: 'image' as const, title: 'Desktop', sizeBytes: 7,
+      },
+    ],
+    toolSuggestions: [],
+  };
+  const videoUrl = 'https://github.com/user-attachments/assets/video-asset';
+  const imageUrl = 'https://github.com/user-attachments/assets/image-asset';
+  const published = createPublishedVisualPreviewMetadata(videoEvidence, {
+    taskId: 'task-4133', repository: 'integry/propr', pullRequestNumber: 42,
+    assets: [
+      { assetIndex: 0, relativePath: '.propr/previews/toggle.mp4', githubAttachmentUrl: videoUrl, connectInline: true },
+      { assetIndex: 1, relativePath: '.propr/previews/desktop.png', githubAttachmentUrl: imageUrl },
+    ],
+  });
+  const section = renderVisualPreviewSection(videoEvidence, { published });
+  assert.ok(section.includes(`### Toggling between modes\n\n${videoUrl}\n\nSwitches modes\\.`));
+  assert.match(section, /^https:\/\/github\.com\/user-attachments\/assets\/video-asset$/m);
+  assert.doesNotMatch(section, /!\[[^\]]*\]\(https:\/\/github\.com\/user-attachments\/assets\/video-asset\)/);
+  assert.match(section, /!\[Desktop\]\(https:\/\/github\.com\/user-attachments\/assets\/image-asset\)/);
+  assert.deepEqual(parsePublishedVisualPreviews(section), [
+    { type: 'video', title: 'Toggling between modes', description: 'Switches modes.', url: videoUrl },
+    { type: 'image', title: 'Desktop', url: imageUrl },
+  ]);
+  // Bodies published before this change embedded videos as empty-alt image markdown.
+  const legacy = section.replace(`\n${videoUrl}\n`, `\n![](${videoUrl})\n`);
+  assert.notEqual(legacy, section);
+  assert.deepEqual(parsePublishedVisualPreviews(legacy), parsePublishedVisualPreviews(section));
+});
+
 test('hybrid rendering includes complete recovery guidance for an authentication failure without a managed original', () => {
   const section = renderPublishedAssets([{
     assetIndex: 0,

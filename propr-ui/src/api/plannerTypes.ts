@@ -58,6 +58,64 @@ export interface PlannerDraft {
   pause_reason?: PlanPauseReason | null;
   /** The spend and the ceiling recorded by a spend-ceiling pause. */
   pause_details?: PlanSpendPauseDetails | null;
+  /** The plans that must land before this plan starts. */
+  dependsOnPlans?: PlanPrerequisite[];
+  /** The start stored while a prerequisite had not landed; null when the plan is not waiting. */
+  waitingStart?: PlanWaitingStart | null;
+  /** What happens when the last prerequisite lands: `none`, `generate` or `generate_and_start`. */
+  onPrerequisitesLanded?: OnPrerequisitesLanded;
+  /** The stored settings a `generate_and_start` plan starts with; null when none are stored. */
+  executionSettings?: PlanDeferredExecutionSettings | null;
+  /** How far the deferred generation got; null before it ran. */
+  deferredGeneration?: PlanDeferredGenerationProgress | null;
+}
+
+/** What happens to a plan with a brief and no items when its last prerequisite lands. */
+export type OnPrerequisitesLanded = 'none' | 'generate' | 'generate_and_start';
+
+/** The settings a `generate_and_start` plan starts with: those of a start, without an issue list. */
+export interface PlanDeferredExecutionSettings {
+  models: Array<{ agent_alias: string; model_name: string }>;
+  useEpic?: boolean;
+  autoMerge?: boolean;
+  epicExecution?: 'sequential' | 'parallel' | 'graph';
+  maxParallel?: number;
+  epicAdvanceOn?: 'merged' | 'terminal';
+  epicOnComplete?: 'none' | 'review' | 'merge';
+  runUltrafix?: boolean;
+  ultrafixGoal?: number;
+  ultrafixMaxCycles?: number;
+  ultrafixValidation?: 'off' | 'static' | 'on_stall';
+  maxPlanCostUsd?: number;
+}
+
+/** How far a plan's deferred generation got. */
+export interface PlanDeferredGenerationProgress {
+  runId: string;
+  step: 'generating' | 'generated' | 'publishing' | 'published' | 'start_requested' | 'done' | 'stopped';
+  failedStep?: 'generation' | 'publish' | 'start';
+  reason?: string;
+}
+
+/** A plan that must land before another plan starts. */
+export interface PlanPrerequisite {
+  planId: string;
+  name: string | null;
+  /** `owner/repo`; may differ from the dependent plan's repository. */
+  repository: string;
+  /** When the prerequisite landed in its base branch; null while it has not. */
+  landedAt: string | null;
+}
+
+/** A start requested while a prerequisite had not landed; it runs when the last one lands. */
+export interface PlanWaitingStart {
+  waiting: true;
+  source: 'mcp' | 'rest';
+  requestedAt: string | null;
+  requestedBy: string | null;
+  /** The prerequisites that have not landed yet. */
+  waitingFor: PlanPrerequisite[];
+  issues: number[] | null;
 }
 
 export type PlanPauseReason = 'spend_ceiling' | (string & {});
@@ -210,6 +268,9 @@ export interface ChatMessage {
   timestamp: string;
 }
 
+/** Ultrafix validation mode: when a loop validates findings before a fix. */
+export type UltrafixValidationSetting = 'off' | 'static' | 'on_stall';
+
 export interface DraftContextConfig {
   mode?: 'generate' | 'import';
   baseBranch?: string;
@@ -233,12 +294,16 @@ export interface DraftContextConfig {
   maxPlanCostUsd?: number | null;
   /** Whether to auto-merge individual PRs into the Epic PR */
   autoMerge?: boolean;
+  /** What happens to the epic PR when the epic completes; absent means `none` */
+  epicOnComplete?: EpicOnComplete;
   /** Whether to start ultrafix automatically after PR creation */
   runUltrafix?: boolean;
   /** Optional default ultrafix score goal */
   ultrafixGoal?: number | null;
   /** Optional default ultrafix max loop count */
   ultrafixMaxCycles?: number | null;
+  /** When the plan's Ultrafix loops validate findings before a fix; absent: the instance setting. */
+  ultrafixValidation?: UltrafixValidationSetting | null;
   /** The epic label name (e.g., "base-478-epic-name-abc") - stored after first creation */
   epicLabel?: string;
 }
@@ -328,3 +393,6 @@ export interface RepositoryInfo {
   defaultBranch: string;
   branches: string[];
 }
+
+/** The plan's epic finalization policy: `none` leaves the epic PR a draft; `review` and `merge` mark it ready for review. */
+export type EpicOnComplete = 'none' | 'review' | 'merge';

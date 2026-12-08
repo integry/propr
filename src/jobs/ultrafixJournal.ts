@@ -1,5 +1,6 @@
 import type { UltrafixOutcome } from '@propr/shared';
 import { ULTRAFIX_FINDINGS_DISPUTED_REASON } from './ultrafixFindingDisputes.js';
+import { ULTRAFIX_STALLED_REASON } from './ultrafixStall.js';
 
 /**
  * Journals Ultrafix loop start and end into the repository event journal.
@@ -47,13 +48,14 @@ export const ULTRAFIX_EPIC_INCOMPLETE_REASON = 'Partial epic review met the goal
 /**
  * The coded outcome of a loop that completed with a free-text reason, judged
  * as the continuation judges it: a missed goal is exhausted cycles unless the
- * loop stopped on a blocker, ran out of escalation, or timed out on CI.
+ * loop stopped on a blocker, ran out of escalation, stalled, or timed out on CI.
  */
 export function ultrafixOutcomeFromCompletion(completionStatus: 'succeeded' | 'failed', reason: string | null | undefined): UltrafixOutcome {
     if (completionStatus === 'succeeded') return 'goal_reached';
     const text = reason ?? '';
     if (text.startsWith(ULTRAFIX_EPIC_INCOMPLETE_REASON)) return 'epic_incomplete';
     if (text.startsWith(ULTRAFIX_FINDINGS_DISPUTED_REASON)) return 'findings_disputed';
+    if (text.startsWith(ULTRAFIX_STALLED_REASON)) return 'stalled';
     if (text.startsWith(CI_TIMEOUT_REASON) || /escalation/i.test(text)) return 'failed';
     if (/blocker|stopped by|cancel/i.test(text)) return 'stopped';
     return 'cycles_exhausted';

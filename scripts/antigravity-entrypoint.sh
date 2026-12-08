@@ -8,13 +8,20 @@ set -e
 # after the task returns (see the file). Root-owned; sourced before the task.
 . /opt/propr/privileged-post-task.sh
 
-if [ -z "$GH_TOKEN" ]; then
+if [ "${PROPR_GITHUB_ACCESS:-}" = "none" ]; then
+    # Analysis and repository inspection runs get no GitHub token on purpose;
+    # a warning here would be read as the cause when the agent itself fails.
+    echo "GitHub token not provided to this run (not needed)" >&2
+elif [ -z "$GH_TOKEN" ]; then
     echo "Warning: GH_TOKEN environment variable not set" >&2
     echo "GitHub operations may fail" >&2
 else
     echo "GitHub token detected (using environment variable)" >&2
     echo "GitHub CLI will use GH_TOKEN environment variable for authentication" >&2
 fi
+
+# Kept in sync with ANTIGRAVITY_AGENT_START_MARKER in antigravityFailureDetail.ts.
+ANTIGRAVITY_AGENT_START_MARKER="ProPR: starting the Antigravity CLI"
 
 antigravity_runtime_home="/home/node"
 antigravity_config_dir="/home/node/.gemini"
@@ -293,6 +300,9 @@ run_supervised_task() {
     trap 'forward_signal INT' INT
     trap 'forward_signal HUP' HUP
     set +e
+    # Everything on stderr before this line is entrypoint and setup output; the
+    # worker reads the provider's own failure from what follows it.
+    echo "$ANTIGRAVITY_AGENT_START_MARKER" >&2
     # su-exec and env both exec, so $! is the task itself. The MCP tokens are
     # in the config file only; the agent process does not get them.
     if [ "$(id -u)" = "0" ]; then
@@ -418,8 +428,10 @@ if [ $# -gt 0 ]; then
         # PROPR_EPHEMERAL_STATE), so agy refreshes its token in place and
         # nothing needs writing back; exec hands signals straight to agy.
         cd /home/node/workspace
+        echo "$ANTIGRAVITY_AGENT_START_MARKER" >&2
         exec su-exec node env HOME=/home/node USER=node LOGNAME=node "$@"
     else
+        echo "$ANTIGRAVITY_AGENT_START_MARKER" >&2
         exec "$@"
     fi
 else
