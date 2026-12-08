@@ -96,10 +96,13 @@ test('entrypoint lines merged into stdout neither replace the review nor make a 
         assert.equal(ok.success, true, runtime);
         assert.equal(ok.response, '## Summary\nLooks good.');
 
-        nextResult = { stdout: 'Warning: GH_TOKEN environment variable not set\n', stderr: `${ANTIGRAVITY_AGENT_START_MARKER}\nfatal: agy crashed`, exitCode: 1 };
-        const failed = await remoteAgent(runtime).analyze('Review this pull request', reviewOptions);
-        assert.equal(failed.success, false, runtime);
-        assert.equal(failed.error, 'Analysis failed: fatal: agy crashed');
+        // Merged output from an image with the launch marker, then from one without it.
+        for (const stdout of [`Warning: GH_TOKEN environment variable not set\n${ANTIGRAVITY_AGENT_START_MARKER}\n`, 'Warning: GH_TOKEN environment variable not set\n']) {
+            nextResult = { stdout, stderr: 'fatal: agy crashed', exitCode: 1 };
+            const failed = await remoteAgent(runtime).analyze('Review this pull request', reviewOptions);
+            assert.equal(failed.success, false, runtime);
+            assert.equal(failed.error, 'Analysis failed: fatal: agy crashed');
+        }
     }
 });
 
@@ -107,4 +110,44 @@ test('failure detail keeps provider lines without a marker and drops write-back 
     assert.equal(extractAntigravityFailureDetail('Warning: GH_TOKEN environment variable not set\nRequest failed: 429 quota exhausted'), 'Request failed: 429 quota exhausted');
     assert.equal(extractAntigravityFailureDetail(`setup noise\n${ANTIGRAVITY_AGENT_START_MARKER}\n`), undefined);
     assert.equal(extractAntigravityFailureDetail(''), undefined);
+});
+
+const MODEL_WARNING_ANSWER = 'Warning: GH_TOKEN environment variable not set\n\nThe entrypoint prints this when the review run has no token.';
+
+test('a plain-text review that quotes an entrypoint diagnostic keeps it when the marker went to stderr', async () => {
+    for (const runtime of RUNTIMES) {
+        nextResult = { stdout: MODEL_WARNING_ANSWER, stderr: [...ENTRYPOINT_PREAMBLE, ANTIGRAVITY_AGENT_START_MARKER].join('\n'), exitCode: 0 };
+        const result = await remoteAgent(runtime).analyze('Review this pull request', reviewOptions);
+        assert.equal(result.success, true, runtime);
+        assert.equal(result.response, MODEL_WARNING_ANSWER.trim());
+
+        // The whole answer is the diagnostic line: it is still the model's answer.
+        nextResult = { stdout: 'Warning: GH_TOKEN environment variable not set', stderr: ANTIGRAVITY_AGENT_START_MARKER, exitCode: 0 };
+        const whole = await remoteAgent(runtime).analyze('Review this pull request', reviewOptions);
+        assert.equal(whole.success, true, runtime);
+        assert.equal(whole.response, 'Warning: GH_TOKEN environment variable not set');
+    }
+});
+
+test('merged stdout is cut at the launch marker, not filtered into the answer', async () => {
+    for (const runtime of RUNTIMES) {
+        nextResult = { stdout: [...ENTRYPOINT_PREAMBLE, ANTIGRAVITY_AGENT_START_MARKER, MODEL_WARNING_ANSWER].join('\n'), stderr: '', exitCode: 0 };
+        const result = await remoteAgent(runtime).analyze('Review this pull request', reviewOptions);
+        assert.equal(result.success, true, runtime);
+        assert.equal(result.response, MODEL_WARNING_ANSWER.trim());
+    }
+});
+
+test('a structured assistant response that starts with an entrypoint diagnostic is kept verbatim', async () => {
+    const answer = 'Warning: GH_TOKEN environment variable not set\nGitHub operations may fail\n\nBoth lines come from the entrypoint.';
+    const structured = JSON.stringify({ type: 'message', role: 'assistant', content: answer, timestamp: '2026-12-08T07:00:00Z' });
+    for (const runtime of RUNTIMES) {
+        // Merged wrapper lines from an image older than the marker still precede the JSON.
+        for (const stdout of [structured, `Warning: GH_TOKEN environment variable not set\nGitHub operations may fail\n${structured}`]) {
+            nextResult = { stdout, stderr: '', exitCode: 0 };
+            const result = await remoteAgent(runtime).analyze('Review this pull request', reviewOptions);
+            assert.equal(result.success, true, runtime);
+            assert.equal(result.response, answer);
+        }
+    }
 });

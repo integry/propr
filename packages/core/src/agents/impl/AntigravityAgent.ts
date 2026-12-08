@@ -31,7 +31,7 @@ import type { AgentWatchdogTrip } from '../../claude/docker/agentActivityWatchdo
 import { buildAntigravityRunSpec } from './utils/antigravityDockerArgsBuilder.js';
 import { readBoundedProviderOutputFile } from './utils/boundedProviderOutput.js';
 import { detectAntigravityPrintTimeout } from './utils/antigravityPrintTimeout.js';
-import { describeAntigravityRunFailure, extractAntigravityFailureDetail, formatAntigravityAnalysisFailure, stripAntigravityEntrypointPreamble } from './utils/antigravityFailureDetail.js';
+import { describeAntigravityRunFailure, extractAntigravityFailureDetail, formatAntigravityAnalysisFailure, stripAntigravityEntrypointOutput } from './utils/antigravityFailureDetail.js';
 import { antigravityRunLoginFailure, inspectAntigravityCredentials, resolveAntigravityLoginFailure } from './utils/antigravityCredentialCheck.js';
 
 // Re-export UsageLimitError for convenience
@@ -404,9 +404,9 @@ export class AntigravityAgent implements Agent {
                 { timeoutMs: ANALYSIS_AGENT_TANK_TIMEOUT_MS, alias: this.config.alias, skipUsageTracking: options?.skipUsageTracking }
             );
             const executionTimeMs = Date.now() - startTime;
-            const { summary: rawSummary, tokenUsage, sessionId, modelUsed, reportedModel, terminalStatus, protocolError, hasStreamEnvelopes } = parseAntigravityJsonl(result.stdout);
-            // A wrapper or entrypoint line merged into stdout is neither the answer nor proof of one.
-            const summary = stripAntigravityEntrypointPreamble(rawSummary);
+            // Entrypoint output merged into stdout is neither the answer nor proof of one. It is
+            // removed before parsing, so the model's extracted answer is never filtered.
+            const { summary, tokenUsage, sessionId, modelUsed, reportedModel, terminalStatus, protocolError, hasStreamEnvelopes } = parseAntigravityJsonl(stripAntigravityEntrypointOutput(result.stdout, result.stderr));
             const modelIdentity = resolveAntigravityModelIdentity(reportedModel ?? modelUsed, effectiveModel, hasStreamEnvelopes, requestedCliModel); const resolvedModel = modelIdentity.modelUsed;
             const resolvedProtocolError = resolveAntigravityAnalysisError(result, { terminalStatus, protocolError, hasStreamEnvelopes }, modelIdentity.error);
 
