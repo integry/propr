@@ -357,7 +357,9 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
    * A failed request is not a refusal by itself: Fly may have accepted the
    * switch and the answer been lost (this process is the one Fly stops). The
    * Machine is read to tell. A switch Fly refused is recorded as failed and
-   * lets held work start again (throws). A switch the Machine shows, or one
+   * lets held work start again (throws), as does a record that cannot be
+   * written before the request: the hold is released even when that write,
+   * or the failed record's, throws. A switch the Machine shows, or one
    * that may still happen, keeps the pending record (confirmed at boot) and
    * the hold (released by the restarted process, or by its lease when no
    * restart follows); the record is returned, with a message when unconfirmed.
@@ -380,7 +382,13 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
   }): Promise<FlyUpdateRecord> => {
     const hold = await holdForRestart(confirmed, action);
     // Recorded before the switch: Fly stops this process right after it accepts the new config.
-    deps.store.writeRecord(record);
+    try {
+      deps.store.writeRecord(record);
+    } catch (error) {
+      // Nothing was sent: held work may start again at once.
+      await hold.release();
+      throw error;
+    }
     machineRead = null;
     onRequest?.();
     try {
@@ -392,8 +400,12 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
       if (outcome === 'refused') {
         onRefused?.();
         const refused = apiFailure(error, failure);
-        deps.store.writeRecord({ ...record, phase: 'failed', finishedAt: new Date(now()).toISOString(), message: refused.message });
-        await hold.release();
+        try {
+          deps.store.writeRecord({ ...record, phase: 'failed', finishedAt: new Date(now()).toISOString(), message: refused.message });
+        } finally {
+          // Fly said no, so no restart follows: held work starts again even when the failure cannot be recorded.
+          await hold.release();
+        }
         throw refused;
       }
       const reason = error instanceof Error ? error.message : String(error);
