@@ -895,6 +895,7 @@ export { RepositoryRepairRequiredError } from './git/objectRecovery.js';
 
 export {
     agentIntakePausedMessage, agentIntakeSkipMessage, publishAgentIntakeReadiness, readAgentIntakeBlocker,
+    agentIntakeSkipBlocker, readAgentIntakeSkipBlocker,
     skipAgentIntake, readAgentIntakeSkips, clearAgentIntakeIssueSkips,
     type AgentIntakeBlocker, type AgentIntakeReadiness,
 } from './intake/agentIntakeReadiness.js';

@@ -31,7 +31,7 @@ import {
     setGitHubRateBudgetStorage,
     WRITE_GITHUB_RATE_WINDOW,
     runMigrations,
-    readAgentIntakeBlocker,
+    readAgentIntakeBlocker, readAgentIntakeSkipBlocker, agentIntakeSkipBlocker,
     logger,
     loadAllConfigs,
     reloadConfigs,
@@ -100,7 +100,7 @@ function getCommentConfig(blocker?: AgentIntakeBlocker): CommentEventConfig {
         redisClient,
         PR_FOLLOWUP_TRIGGER_KEYWORDS: getFollowupKeywords(),
         MODEL_LABEL_PATTERN,
-        readIntakeBlocker: blocker ? async () => blocker : () => readAgentIntakeBlocker(redisClient),
+        readIntakeBlocker: blocker ? async () => blocker : () => readAgentIntakeSkipBlocker(redisClient),
         processCommentEvent,
     };
 }
@@ -127,7 +127,8 @@ async function pollForIssues(): Promise<DetectedIssue[]> {
     const allDetectedIssues: DetectedIssue[] = [];
     const repos = getRepos();
     const intakeBlocker = await readAgentIntakeBlocker(redisClient);
-    const readBlocker = () => intakeBlocker ? Promise.resolve(intakeBlocker) : readAgentIntakeBlocker(redisClient);
+    // A worker that is still starting is no reason to skip: the work is queued.
+    const readBlocker = async () => agentIntakeSkipBlocker(intakeBlocker ?? await readAgentIntakeBlocker(redisClient));
     const skipped = intakeBlocker ? undefined : await readSkippedIssuesByRepository(redisClient);
     await reconcileTaskIntentsSafely(redisClient, repos, Boolean(intakeBlocker));
 
@@ -356,7 +357,7 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
         await initializeWebhookHandler({
             issueProcessor: (issue: DetectedIssue, correlationId: string) => processDetectedIssue(issue, correlationId, redisClient),
             commentProcessor: processCommentEventWrapper,
-            readIntakeBlocker: () => readAgentIntakeBlocker(redisClient),
+            readIntakeBlocker: () => readAgentIntakeSkipBlocker(redisClient),
             commentDeletedHandler: handleCommentDeletedWrapper,
             commentEditedHandler: handleCommentEditedWrapper,
             redisClient,
