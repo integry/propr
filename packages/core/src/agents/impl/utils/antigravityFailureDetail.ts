@@ -98,6 +98,10 @@ function isMarkerLine(line: string): boolean {
     return line.trim() === ANTIGRAVITY_AGENT_START_MARKER;
 }
 
+const SETUP_HOOK_START = /^Running ProPR repo setup hook: /;
+const SETUP_HOOK_END = /^ProPR repo setup hook (?:completed$|failed with exit code \d+$)/;
+const SETUP_HOOK_CONTINUE = /^Continuing so the agent can inspect and repair repository setup\/build issues$/;
+
 /**
  * An Antigravity run's stdout without entrypoint output a runtime merged into
  * it, for parsing before the model's answer is extracted.
@@ -105,20 +109,34 @@ function isMarkerLine(line: string): boolean {
  * The entrypoint prints {@link ANTIGRAVITY_AGENT_START_MARKER} right before agy
  * starts. When the marker is in stderr, stdout was never merged with the
  * entrypoint's diagnostics and is returned unchanged, even if the model quotes
- * the marker itself. Otherwise everything after its first occurrence in stdout
- * is agy's own output and is kept verbatim, even text that looks like an
- * entrypoint line. Only output from an
- * image older than the marker falls back to dropping known leading entrypoint
- * lines; JSON lines never match them, so structured responses stay intact.
+ * the marker itself. Otherwise stdout is read only through its leading
+ * preamble: blank lines, known entrypoint lines and the repository setup
+ * hook's output. A marker there ends the preamble and everything after it is
+ * agy's own output, kept verbatim even where it looks like an entrypoint line.
+ * The first other line is the start of the answer, so a marker after it is the
+ * model quoting it (an image older than the marker has none of its own), and
+ * only the known entrypoint lines before it are dropped. JSON lines never
+ * match them, so structured responses stay intact.
  */
 export function stripAntigravityEntrypointOutput(stdout: string, stderr?: string): string {
     if (!stdout) return stdout;
     // Checked first: with the marker in stderr, a marker line in stdout is the model quoting it.
     if (stderr && stderr.replace(/\r\n?/g, '\n').split('\n').some(isMarkerLine)) return stdout;
     const lines = stdout.split('\n');
-    const markerIndex = lines.findIndex(isMarkerLine);
-    if (markerIndex >= 0) return lines.slice(markerIndex + 1).join('\n');
     let start = 0;
-    while (start < lines.length && (!lines[start].trim() || isEntrypointLine(lines[start].trim()))) start++;
+    let inSetupHook = false;
+    for (; start < lines.length; start++) {
+        const line = lines[start].trim();
+        if (line === ANTIGRAVITY_AGENT_START_MARKER) return lines.slice(start + 1).join('\n');
+        if (inSetupHook) {
+            if (SETUP_HOOK_END.test(line)) inSetupHook = false;
+            continue;
+        }
+        if (SETUP_HOOK_START.test(line)) {
+            inSetupHook = true;
+            continue;
+        }
+        if (line && !isEntrypointLine(line) && !SETUP_HOOK_CONTINUE.test(line)) break;
+    }
     return start === 0 ? stdout : lines.slice(start).join('\n');
 }

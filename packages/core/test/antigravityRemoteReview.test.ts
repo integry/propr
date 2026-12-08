@@ -139,12 +139,36 @@ test('a plain-text review quoting the launch marker stays whole when the real ma
     }
 });
 
+test('a plain-text review quoting the launch marker stays whole on an image older than the marker', async () => {
+    const answer = ['## Summary', 'The entrypoint now prints a launch marker.', '', '```', ANTIGRAVITY_AGENT_START_MARKER, '```', '', '## Findings', 'None.'].join('\n');
+    for (const runtime of RUNTIMES) {
+        // Separate streams: the older entrypoint's diagnostics in stderr, with no marker.
+        nextResult = { stdout: answer, stderr: ENTRYPOINT_PREAMBLE.join('\n'), exitCode: 0 };
+        const separate = await remoteAgent(runtime).analyze('Review this pull request', reviewOptions);
+        assert.equal(separate.success, true, runtime);
+        assert.equal(separate.response, answer);
+
+        // Merged streams: the older entrypoint's diagnostics lead stdout and are still dropped.
+        nextResult = { stdout: [...ENTRYPOINT_PREAMBLE, answer].join('\n'), stderr: '', exitCode: 0 };
+        const merged = await remoteAgent(runtime).analyze('Review this pull request', reviewOptions);
+        assert.equal(merged.success, true, runtime);
+        assert.equal(merged.response, answer);
+    }
+});
+
 test('merged stdout is cut at the launch marker, not filtered into the answer', async () => {
     for (const runtime of RUNTIMES) {
         nextResult = { stdout: [...ENTRYPOINT_PREAMBLE, ANTIGRAVITY_AGENT_START_MARKER, MODEL_WARNING_ANSWER].join('\n'), stderr: '', exitCode: 0 };
         const result = await remoteAgent(runtime).analyze('Review this pull request', reviewOptions);
         assert.equal(result.success, true, runtime);
         assert.equal(result.response, MODEL_WARNING_ANSWER.trim());
+
+        // Repository setup output before the marker is part of the preamble, whatever it says.
+        const setup = ['Running ProPR repo setup hook: /home/node/workspace/.propr/setup.sh', 'added 812 packages in 14s', 'ProPR repo setup hook completed'];
+        nextResult = { stdout: [...ENTRYPOINT_PREAMBLE, ...setup, ANTIGRAVITY_AGENT_START_MARKER, MODEL_WARNING_ANSWER].join('\n'), stderr: '', exitCode: 0 };
+        const withSetup = await remoteAgent(runtime).analyze('Review this pull request', reviewOptions);
+        assert.equal(withSetup.success, true, runtime);
+        assert.equal(withSetup.response, MODEL_WARNING_ANSWER.trim());
     }
 });
 
