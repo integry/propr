@@ -32,6 +32,7 @@ on:
       - 'scripts/*-entrypoint.sh'
       - 'scripts/build-images.sh'
       - 'scripts/check-image-whiteouts.sh'
+      - 'scripts/verify-agent-image-previews.sh'
       - 'Dockerfile.agent'
       - 'test/egressProxyContainerSmoke.test.ts'
       - 'test/agentProviderEgress.test.ts'
@@ -87,11 +88,28 @@ jobs:
         # dependency tree installed above feeds the bundled third-party notices.
         run: ./scripts/build-images.sh --sha-only --only agent --platform linux/amd64
 
+      - name: Report the agent image size
+        # Every Fly Machine and Sprite cold start pulls this image, so record its size per build.
+        if: inputs.agent_image == ''
+        run: |
+          bytes="$(docker image inspect --format '{{.Size}}' "$PROPR_TEST_AGENT_IMAGE")"
+          line="Agent image $PROPR_TEST_AGENT_IMAGE: $bytes bytes ($((bytes / 1048576)) MiB uncompressed)"
+          echo "$line"
+          echo "$line" >> "$GITHUB_STEP_SUMMARY"
+
       - name: No agent image layer contains an overlayfs whiteout
         # Rootless, userxattr overlay and OrbStack containerd snapshotters refuse such layers (#3399).
         # Only for the image built here: published images before 0.9.1 still carry them.
         if: inputs.agent_image == ''
         run: ./scripts/check-image-whiteouts.sh "$PROPR_TEST_AGENT_IMAGE"
+
+      - name: Agent image runs ffmpeg and headless Chromium for visual previews
+        # Screenshots need Chromium's system libraries; video also needs ffmpeg (#4115).
+        # Only for the image built here: published images before 0.9.5 do not ship them.
+        if: inputs.agent_image == ''
+        env:
+          AGENT_TAG: ${{ env.PROPR_TEST_AGENT_IMAGE }}
+        run: ./scripts/verify-agent-image-previews.sh
 
       - name: Proxy, socket mount and bridge in a real container
         run: npx tsx --test test/egressProxyContainerSmoke.test.ts

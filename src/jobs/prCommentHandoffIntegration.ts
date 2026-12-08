@@ -45,6 +45,8 @@ export interface RecordExecutionHandoffParams {
     correlationId: string;
     publication: PullRequestPublication;
     llm: string | null | undefined;
+    /** The runtime kind the agent launches on; liveness probes ask only this runtime. */
+    agentRuntime: string;
     lockKey: string;
     lockToken: string;
     /** PR head/base refs at launch; recovery revalidates them before pushing. */
@@ -70,7 +72,7 @@ export async function recordExecutionHandoff(params: RecordExecutionHandoffParam
         correlationId: params.correlationId, target: params.publication.target,
         worktreePath: worktreeInfo.worktreePath, localRepoPath: state.localRepoPath!,
         claimedComments: state.unprocessedComments, jobData: job.data, llm: params.llm,
-        lockKey: params.lockKey, lockToken: params.lockToken,
+        agentRuntime: params.agentRuntime, lockKey: params.lockKey, lockToken: params.lockToken,
         startingCommentId: state.startingWorkComment?.data.id,
         binding: { ...params.binding, headSha: await worktreeHeadSha(worktreeInfo.worktreePath) },
     });
