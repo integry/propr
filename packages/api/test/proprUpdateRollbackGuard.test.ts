@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { createServer, type IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { describe, test } from 'node:test';
+import { after, describe, test } from 'node:test';
+import { db } from '@propr/core';
 import {
   FLY_PREVIOUS_IMAGE_METADATA_KEY,
   buildFlyMachineImageUpdate,
@@ -8,6 +10,7 @@ import {
   type FlyMachineSnapshot,
 } from '@propr/shared';
 import {
+  FLY_REPLAY_MAX_BODY_BYTES,
   ROLLBACK_GUARD_ENTRY,
   ROLLBACK_GUARD_TOKEN_PATH,
   buildRollbackGuardMachine,
@@ -21,6 +24,9 @@ import {
 import { createFlySelfUpdate, reconcileFlyUpdateAtBoot } from '../services/proprUpdate/flySelfUpdate.js';
 import { runFlyUpdate } from '../../cli/src/commands/deploy/flyUpdate.js';
 import { harness, rejectsWith } from './proprUpdateTestHelpers.js';
+
+// Importing @propr/core (through the update service) opens its database connection.
+after(async () => { await db.destroy(); });
 
 const FROM = 'docker.io/propr/app:0.9.4';
 const TO = 'docker.io/propr/app:0.10.0';
@@ -84,6 +90,14 @@ describe('rollback guard Machine', () => {
     assert.equal(buildRollbackGuardMachine({ machine: { id: 'm-123', config: { image: TO } }, token: { value: 'x' }, config }), null);
   });
 
+  test('joins only the service on the port it listens on', () => {
+    const metrics = { protocol: 'tcp', internal_port: 9091, ports: [{ port: 9091, handlers: ['http'] }] };
+    const machine: FlyMachineSnapshot = { id: 'm-123', config: { image: TO, services: [SERVICE, metrics] } };
+    const built = buildRollbackGuardMachine({ machine, token: { value: 'x' }, config });
+    const services = (built?.body.config as { services: Array<{ internal_port: number }> }).services;
+    assert.deepEqual(services.map(service => service.internal_port), [4000], 'a port the guard does not answer on would only take traffic from the instance');
+  });
+
   test('is started and running before the update switches; a guard that never starts is removed', async () => {
     const calls: string[] = [];
     const bodies: Array<Record<string, unknown>> = [];
@@ -135,9 +149,11 @@ describe('rollback guard Machine', () => {
     assert.equal(up.updates.length + moved.updates.length, 0);
   });
 
-  test('turns other requests away and exits once the instance settles or at its deadline', async () => {
+  test('replays ordinary requests to the instance and exits once the instance settles or at its deadline', async () => {
     const g = guardHarness();
-    assert.equal((await g.guard.handle({ method: 'GET', path: '/api/admin/updates', body: null })).status, 503);
+    const ordinary = await g.guard.handle({ method: 'POST', path: '/api/webhooks/github', body: null });
+    assert.equal(ordinary.headers?.['fly-replay'], 'instance=m-123', 'the Fly proxy replays it to the instance');
+    assert.equal(ordinary.status, 503, 'only seen if the proxy cannot replay it');
     assert.equal(await g.guard.watch(), false);
     g.setVersion('0.10.0');
     assert.equal(await g.guard.watch(), true, 'the update came up');
@@ -170,6 +186,66 @@ describe('rollback guard Machine', () => {
     } finally {
       server.closeAllConnections();
       server.close();
+    }
+  });
+
+  test('ordinary traffic reaching the guard while the instance is healthy still reaches the instance', async () => {
+    const received: Array<{ method?: string; url?: string; bytes: number; signature?: string }> = [];
+    const instance = createServer((req: IncomingMessage, res) => {
+      let bytes = 0;
+      req.on('data', (chunk: Buffer) => { bytes += chunk.length; });
+      req.on('end', () => {
+        received.push({ method: req.method, url: req.url, bytes, signature: req.headers['x-hub-signature-256'] as string | undefined });
+        res.writeHead(202, { 'Content-Type': 'application/json', 'X-Instance': 'yes' }).end('{"ok":true}');
+      });
+    });
+    instance.listen(0, '127.0.0.1');
+    await new Promise(resolve => instance.once('listening', resolve));
+    const g = guardHarness();
+    const server = serveRollbackGuard(g.guard, {
+      port: 0, host: '127.0.0.1', watchIntervalMs: 60_000, exit: () => undefined,
+      upstream: { host: '127.0.0.1', port: (instance.address() as AddressInfo).port },
+    });
+    try {
+      await new Promise(resolve => server.once('listening', resolve));
+      const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+      // API calls, preflights and small webhooks: the proxy replays them to the instance.
+      const ordinaryRequests: RequestInit[] = [
+        { method: 'GET' },
+        { method: 'OPTIONS', headers: { Origin: 'https://example.test', 'Access-Control-Request-Method': 'POST' } },
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"action":"opened"}' },
+      ];
+      for (const init of ordinaryRequests) {
+        const response = await fetch(`${base}/api/tasks?limit=5`, init);
+        assert.equal(response.headers.get('fly-replay'), 'instance=m-123', `${init.method} is replayed to the instance`);
+        assert.equal(response.headers.get('access-control-allow-origin'), null, 'the guard does not answer CORS for the instance');
+        await response.arrayBuffer();
+      }
+      assert.equal(received.length, 0, 'replayed by the proxy, not forwarded by the guard');
+
+      // A body the proxy cannot replay is forwarded intact over the private network.
+      const large = Buffer.alloc(FLY_REPLAY_MAX_BODY_BYTES + 10, 'a');
+      const forwarded = await fetch(`${base}/api/webhooks/github?x=1`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': 'sha256=abc' }, body: large,
+      });
+      assert.equal(forwarded.status, 202);
+      assert.equal(forwarded.headers.get('x-instance'), 'yes');
+      assert.equal(forwarded.headers.get('fly-replay'), null);
+      assert.deepEqual(await forwarded.json(), { ok: true });
+      assert.deepEqual(received, [{ method: 'POST', url: '/api/webhooks/github?x=1', bytes: large.length, signature: 'sha256=abc' }]);
+
+      // The instance is down (restarting): only then the guard answers that it is.
+      instance.closeAllConnections();
+      await new Promise(resolve => instance.close(resolve));
+      const down = await fetch(`${base}/api/webhooks/github`, { method: 'POST', body: large });
+      assert.equal(down.status, 503);
+      assert.equal(down.headers.get('retry-after'), '5');
+    } finally {
+      server.closeAllConnections();
+      server.close();
+      instance.closeAllConnections();
+      instance.close();
     }
   });
 });

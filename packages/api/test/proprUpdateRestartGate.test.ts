@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { after, describe, test } from 'node:test';
 import { db, emptyIdleSignals, type IdleSignals } from '@propr/core';
 import { FLY_PREVIOUS_IMAGE_METADATA_KEY, FlyUpdateApiError, type IdleShutdownStatus } from '@propr/shared';
-import { createRestartGate, type RestartGateDeps } from '../services/proprUpdate/restartGate.js';
+import { RestartHoldUnreadableError, createRestartGate, type RestartGateDeps } from '../services/proprUpdate/restartGate.js';
 import { createFlySelfUpdate } from '../services/proprUpdate/flySelfUpdate.js';
 import { harness, rejectsWith } from './proprUpdateTestHelpers.js';
 
@@ -134,6 +134,47 @@ describe('restart gate', () => {
     other.setStored(JSON.stringify({ holder: 'other-host', heldAt: new Date(NOW).toISOString(), expiresAt: new Date(NOW + 60_000).toISOString(), queues: ['tasks'] }));
     assert.deepEqual(await createRestartGate(other.deps).releaseLeftoverHold(), { resumed: [], pending: [] });
     assert.equal(other.paused.get('tasks'), true);
+  });
+
+  test('a boot read that fails is not taken for an absent hold: it is retried until the held queues resume', async () => {
+    const g = gateHarness({ queues: { tasks: true, builds: true } });
+    g.setStored(JSON.stringify({ holder: 'm-123', heldAt: new Date(NOW).toISOString(), expiresAt: new Date(NOW + 60_000).toISOString(), queues: ['tasks', 'builds'] }));
+    const read = g.deps.store.read;
+    let failures = 2;
+    g.deps.store.read = async () => {
+      if (failures > 0) {
+        failures -= 1;
+        throw new Error('Redis is loading the dataset in memory');
+      }
+      return read();
+    };
+    const gate = createRestartGate({ ...g.deps, retryMs: 5 });
+    // Startup learns that the hold could not be read, rather than an empty result.
+    await assert.rejects(gate.releaseLeftoverHold(), (error: Error) => error instanceof RestartHoldUnreadableError && /Redis is loading/.test(error.message));
+    assert.equal(g.paused.get('tasks'), true);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.equal(failures, 0, 'read again after the failure, and again after a second one');
+    assert.equal(g.paused.get('tasks'), false);
+    assert.equal(g.paused.get('builds'), false);
+    assert.equal(g.stored(), null);
+  });
+
+  test('a failed boot read leaves a live hold of another API process alone when it is read again', async () => {
+    const g = gateHarness({ queues: { tasks: true } });
+    g.setStored(JSON.stringify({ holder: 'other-host', heldAt: new Date(NOW).toISOString(), expiresAt: new Date(NOW + 60_000).toISOString(), queues: ['tasks'] }));
+    const read = g.deps.store.read;
+    let failed = false;
+    g.deps.store.read = async () => {
+      if (!failed) {
+        failed = true;
+        throw new Error('connection reset');
+      }
+      return read();
+    };
+    await assert.rejects(createRestartGate({ ...g.deps, retryMs: 5 }).releaseLeftoverHold(), RestartHoldUnreadableError);
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(g.paused.get('tasks'), true);
+    assert.equal(JSON.parse(g.stored() as string).holder, 'other-host');
   });
 });
 

@@ -1,6 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { createServer, request, type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import {
   FLY_ROLE_METADATA_KEY,
   FLY_UPDATE_GUARD_ROLE,
@@ -23,15 +23,22 @@ import {
  * instance starts a small, short-lived Machine in the same app from the image
  * it runs now (known to boot), which:
  *
- *  - joins the app's HTTP service without health checks, so the Fly proxy can
- *    reach it while the instance is down; the page addresses it directly with
- *    the `fly-force-instance-id` header, at the app's public address;
+ *  - joins the app's HTTP service (the one on the instance's port) without
+ *    health checks, so the Fly proxy can reach it while the instance is down;
+ *    the page addresses it directly with the `fly-force-instance-id` header,
+ *    at the app's public address;
+ *  - sends every other request on to the instance: joining the service makes
+ *    the proxy balance ordinary traffic onto the guard too, also while the
+ *    instance is healthy (before the switch, or when the update is refused).
+ *    The guard answers with `fly-replay: instance=<id>`, so the proxy replays
+ *    it to the instance as if it had gone there (WebSocket upgrades included);
+ *    a body too large to replay is forwarded over the private network;
  *  - rolls the instance back to the previous image on
  *    `POST /api/updates/fly/guard/rollback` with the one-time key the
  *    administrator's update request returned (only its hash is stored here);
  *  - refuses when the update came up (the rollback in Settings applies then)
  *    or the Machine no longer runs the update's image;
- *  - turns every other request away with 503 (the instance is restarting);
+ *  - answers 503 only when the instance cannot be reached (it is restarting);
  *  - exits once the instance reports the new version, once a rollback it ran
  *    reports the previous one, or at its deadline; `auto_destroy` then removes it.
  *
@@ -45,6 +52,8 @@ export const ROLLBACK_GUARD_ENV = 'PROPR_UPDATE_GUARD';
 export const ROLLBACK_GUARD_ENTRY = '/usr/src/app/dist/packages/api/services/proprUpdate/rollbackGuardMain.js';
 export const ROLLBACK_GUARD_TOKEN_PATH = '/run/propr-update-guard/fly-token';
 export const ROLLBACK_GUARD_ROLE = FLY_UPDATE_GUARD_ROLE;
+/** The largest request body the Fly proxy replays (`fly-replay`); a larger one is forwarded by the guard itself. */
+export const FLY_REPLAY_MAX_BODY_BYTES = 1024 * 1024;
 /** How long the guard offers a rollback after the switch. The page gives up waiting after five minutes. */
 export const ROLLBACK_GUARD_LIFETIME_MS = 30 * 60_000;
 
@@ -86,14 +95,20 @@ function keyMatches(key: unknown, keyHash: string): boolean {
 type JsonRecord = Record<string, unknown>;
 const isRecord = (value: unknown): value is JsonRecord => typeof value === 'object' && value !== null && !Array.isArray(value);
 
-/** The instance's HTTP services, without health checks or autostop, so the proxy routes to the guard while the instance is down. */
+/**
+ * The instance's HTTP services on the port the guard listens on, without
+ * health checks or autostop, so the proxy routes to the guard while the
+ * instance is down. A service on another port is left out: the guard could
+ * not answer there, so it would only take traffic from the instance.
+ */
 export function rollbackGuardServices(config: JsonRecord | undefined): { services: JsonRecord[]; port: number } | null {
   const services = Array.isArray(config?.services) ? config.services.filter(isRecord) : [];
   const http = services.filter(service => typeof service.internal_port === 'number');
   if (http.length === 0) return null;
+  const port = http[0].internal_port as number;
   return {
-    port: http[0].internal_port as number,
-    services: http.map(service => {
+    port,
+    services: http.filter(service => service.internal_port === port).map(service => {
       const rest: JsonRecord = { ...service };
       delete rest.checks;
       return { ...rest, autostop: 'off', autostart: false, min_machines_running: 0 };
@@ -222,11 +237,36 @@ export interface RollbackGuardDeps {
   log?: (message: string) => void;
 }
 
+export interface RollbackGuardAnswer {
+  status: number;
+  body: unknown;
+  headers?: Record<string, string>;
+}
+
 export interface RollbackGuard {
-  handle(req: { method: string; path: string; body: unknown }): Promise<{ status: number; body: unknown }>;
+  /** Guard requests are answered here; every other request is replayed to the instance. */
+  handle(req: { method: string; path: string; body: unknown }): Promise<RollbackGuardAnswer>;
   /** One watch step; resolves true when the guard is done. */
   watch(): Promise<boolean>;
 }
+
+/** Whether a request is for the guard itself; every other one belongs to the instance. */
+export function isRollbackGuardPath(path: string): boolean {
+  return path === ROLLBACK_GUARD_PATH || path.startsWith(`${ROLLBACK_GUARD_PATH}/`);
+}
+
+/** The Fly proxy cannot replay a body over 1 MB, or one of unknown length. */
+export function exceedsFlyReplayBody(headers: IncomingHttpHeaders): boolean {
+  if (headers['transfer-encoding'] !== undefined) return true;
+  const length = Number(headers['content-length'] ?? 0);
+  return !Number.isFinite(length) || length > FLY_REPLAY_MAX_BODY_BYTES;
+}
+
+const RESTARTING_ANSWER: RollbackGuardAnswer = {
+  status: 503,
+  body: { error: 'ProPR is restarting for an update; retry shortly.' },
+  headers: { 'Retry-After': '5' },
+};
 
 /** The guard's decisions, without the HTTP server (tested directly). */
 export function createRollbackGuard(deps: RollbackGuardDeps): RollbackGuard {
@@ -282,7 +322,8 @@ export function createRollbackGuard(deps: RollbackGuardDeps): RollbackGuard {
         inFlight ??= rollBack().finally(() => { inFlight = null; });
         return inFlight;
       }
-      return { status: 503, body: { error: 'ProPR is restarting for an update; retry shortly.' } };
+      // Not the guard's: the proxy replays it to the instance. The 503 is only seen if it does not.
+      return { ...RESTARTING_ANSWER, headers: { ...RESTARTING_ANSWER.headers, 'fly-replay': `instance=${config.machineId}` } };
     },
     async watch() {
       if (now() >= config.deadlineAt) {
@@ -307,6 +348,40 @@ const CORS_HEADERS = {
   'Access-Control-Max-Age': '600',
 };
 
+/** Headers that describe one connection, not the request: never forwarded. */
+const HOP_BY_HOP = ['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'te', 'trailer', 'upgrade'];
+
+function withoutHopByHop(headers: IncomingHttpHeaders): IncomingHttpHeaders {
+  const kept: IncomingHttpHeaders = { ...headers };
+  for (const name of HOP_BY_HOP) delete kept[name];
+  return kept;
+}
+
+function sendAnswer(res: ServerResponse, answer: RollbackGuardAnswer, extra: Record<string, string> = {}): void {
+  res.writeHead(answer.status, { ...extra, 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...answer.headers });
+  res.end(JSON.stringify(answer.body));
+}
+
+/** Forwards a request the proxy cannot replay to the instance over the private network; 503 when it is unreachable. */
+function forwardToInstance(req: IncomingMessage, res: ServerResponse, upstream: { host: string; port: number }): void {
+  const outgoing = request({
+    host: upstream.host,
+    port: upstream.port,
+    method: req.method,
+    path: req.url,
+    headers: withoutHopByHop(req.headers),
+  }, answer => {
+    res.writeHead(answer.statusCode ?? 502, withoutHopByHop(answer.headers));
+    answer.pipe(res);
+  });
+  outgoing.setTimeout(120_000, () => outgoing.destroy(new Error('the instance did not answer')));
+  outgoing.on('error', () => {
+    if (res.headersSent) res.destroy();
+    else sendAnswer(res, RESTARTING_ANSWER);
+  });
+  req.pipe(outgoing);
+}
+
 async function readBody(req: IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
   let size = 0;
@@ -322,24 +397,36 @@ async function readBody(req: IncomingMessage): Promise<unknown> {
   }
 }
 
-/** Serves the guard on its port and runs the watch until it is done. */
-export function serveRollbackGuard(guard: RollbackGuard, options: { port: number; host?: string; watchIntervalMs?: number; exit: () => void }): Server {
+/**
+ * Serves the guard on its port and runs the watch until it is done. Requests
+ * for the instance are replayed to it by the Fly proxy; one whose body the
+ * proxy cannot replay is forwarded to `upstream` (the instance) directly.
+ */
+export function serveRollbackGuard(guard: RollbackGuard, options: {
+  port: number;
+  host?: string;
+  upstream?: { host: string; port: number };
+  watchIntervalMs?: number;
+  exit: () => void;
+}): Server {
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     void (async () => {
       const path = (req.url ?? '/').split('?')[0];
+      if (!isRollbackGuardPath(path)) {
+        // The instance's own CORS, content and limits apply: the guard does not answer for it.
+        if (options.upstream && exceedsFlyReplayBody(req.headers)) {
+          forwardToInstance(req, res, options.upstream);
+          return;
+        }
+        sendAnswer(res, await guard.handle({ method: req.method ?? 'GET', path, body: null }));
+        return;
+      }
       if (req.method === 'OPTIONS') {
         res.writeHead(204, CORS_HEADERS).end();
         return;
       }
       const body = req.method === 'POST' ? await readBody(req) : null;
-      const answer = await guard.handle({ method: req.method ?? 'GET', path, body });
-      res.writeHead(answer.status, {
-        ...CORS_HEADERS,
-        'Content-Type': 'application/json',
-        'Cache-Control': 'no-store',
-        ...(answer.status === 503 ? { 'Retry-After': '5' } : {}),
-      });
-      res.end(JSON.stringify(answer.body));
+      sendAnswer(res, await guard.handle({ method: req.method ?? 'GET', path, body }), CORS_HEADERS);
     })().catch(() => {
       if (!res.headersSent) res.writeHead(500, CORS_HEADERS);
       res.end();
@@ -377,5 +464,9 @@ export function runRollbackGuardFromEnv(env: NodeJS.ProcessEnv = process.env): S
     },
   });
   console.log(`[update-guard] guarding the update of Machine ${config.machineId} to ${config.toImage}; rollback to ${config.fromImage} until ${new Date(config.deadlineAt).toISOString()}`);
-  return serveRollbackGuard(guard, { port: config.port, exit: () => process.exit(0) });
+  return serveRollbackGuard(guard, {
+    port: config.port,
+    upstream: { host: `${config.machineId}.vm.${config.app}.internal`, port: config.port },
+    exit: () => process.exit(0),
+  });
 }

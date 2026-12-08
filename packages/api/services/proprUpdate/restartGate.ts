@@ -82,7 +82,11 @@ export interface RestartGate {
   hold(): Promise<RestartHold>;
   /** Release the hold with this id, if it is still the one in place; retries resumes still owed. */
   release(holdId: string): Promise<void>;
-  /** At boot: resume what a hold taken before this process's restart still holds. */
+  /**
+   * At boot: resume what a hold taken before this process's restart still
+   * holds. Rejects with {@link RestartHoldUnreadableError} when the stored
+   * hold cannot be read; the read is then retried until it succeeds.
+   */
   releaseLeftoverHold(): Promise<ResumeOutcome>;
 }
 
@@ -91,6 +95,14 @@ export class RestartHoldActiveError extends Error {
   constructor(readonly expiresAt: number | null) {
     super('Another update or rollback is restarting the instance and holds new work back. Wait for it to finish, or for its hold to lapse.');
     this.name = 'RestartHoldActiveError';
+  }
+}
+
+/** The stored hold could not be read (Redis unavailable): queues it paused may still be paused, so it is read again later. */
+export class RestartHoldUnreadableError extends Error {
+  constructor(cause: unknown, readonly retryMs: number) {
+    super(`The restart hold could not be read (retrying every ${Math.round(retryMs / 1000)} s): ${cause instanceof Error ? cause.message : String(cause)}`);
+    this.name = 'RestartHoldUnreadableError';
   }
 }
 
@@ -170,6 +182,13 @@ export function createRestartGate(deps: RestartGateDeps): RestartGate {
   /** Queues paused by a released hold whose resume failed: still owed a resume, and recorded in the store. */
   const owed = new Set<string>();
   let retryTimer: NodeJS.Timeout | null = null;
+  /**
+   * The stored hold has not been read since this process started (the boot read failed): queues a hold
+   * paused before the restart may still be paused, and nothing in memory says which. Cleared by a read
+   * that succeeds, here or by a new hold's acquisition (which takes the stored queues over).
+   */
+  let leftoverUnread = false;
+  let leftoverTimer: NodeJS.Timeout | null = null;
 
   // Everything that pauses, resumes or rewrites the stored record runs one at a time.
   let tail: Promise<unknown> = Promise.resolve();
@@ -262,6 +281,8 @@ export function createRestartGate(deps: RestartGateDeps): RestartGate {
     const { record } = entry;
     try {
       const stored = parseHold(await deps.store.read());
+      // Read: whatever a hold before the restart left is taken over below.
+      leftoverUnread = false;
       if (stored && isLiveForeignHold(stored)) throw new RestartHoldActiveError(Date.parse(stored.expiresAt));
       // Queues an earlier hold left paused (a failed resume, or a restart that has not resumed them yet) are
       // paused already, so the loop below would skip them: this hold takes them over and resumes them on release.
@@ -310,10 +331,33 @@ export function createRestartGate(deps: RestartGateDeps): RestartGate {
     return { id: entry.id, work, held, expiresAt: heldAt + leaseMs, release: () => releaseHold(entry.id) };
   };
 
+  const scheduleLeftoverRetry = (): void => {
+    if (!leftoverUnread || leftoverTimer) return;
+    leftoverTimer = setTimeout(() => {
+      leftoverTimer = null;
+      if (leftoverUnread) void releaseLeftoverHold().catch(() => undefined);
+    }, retryMs);
+    leftoverTimer.unref?.();
+  };
+
   const releaseLeftoverHold = (): Promise<ResumeOutcome> => exclusive(async () => {
-    // A hold this process took since it started owns the stored record.
-    if (current) return { resumed: [], pending: [] };
-    const record = parseHold(await deps.store.read().catch(() => null));
+    // A hold this process took since it started owns the stored record; one still being acquired may
+    // fail to read it, so a read still owed is tried again after it.
+    if (current) {
+      scheduleLeftoverRetry();
+      return { resumed: [], pending: [] };
+    }
+    let raw: string | null;
+    try {
+      raw = await deps.store.read();
+    } catch (error) {
+      // Unavailable is not absent: the record may name queues paused for the restart.
+      leftoverUnread = true;
+      scheduleLeftoverRetry();
+      throw new RestartHoldUnreadableError(error, retryMs);
+    }
+    leftoverUnread = false;
+    const record = parseHold(raw);
     // Another API process's live hold (not a Fly all-in-one) is left to it and to its lease.
     if (isLiveForeignHold(record)) return { resumed: [], pending: [] };
     if (!record && owed.size === 0) return { resumed: [], pending: [] };
