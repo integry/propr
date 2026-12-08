@@ -242,6 +242,30 @@ describe('a rollback is never authorized without the record of what the running 
         assert.equal((await describeRollbackDatabase({ database: b, dbFilename: f.dbFilename, version: '0.10.1' })).kind, 'unknown');
     });
 
+    test('the database cannot be kept before the restore (F32): the restore is refused and nothing is overwritten', async () => {
+        const { f, b } = await migratedByB(FLY);
+        await b('items').insert({ value: 'written by B', extra: 'x' });
+        const before = readPreMigrationSnapshot(f.dbFilename) as { id: string; file: string };
+        // The kept copy cannot be written (here: a directory where its temporary file goes, as a full volume would fail it).
+        mkdirSync(join(databaseSnapshotDir(f.dbFilename), `.rolled-back-database-${before.id}.sqlite.tmp`));
+        let opened = 0;
+        const outcome = await restoreDatabaseBeforeRollback({
+            database: b, dbFilename: f.dbFilename, version: B,
+            open: () => { opened++; return { backup: async () => assert.fail('the destructive restore ran'), close: () => undefined }; },
+        });
+        assert.equal(outcome.status, 'refused');
+        assert.equal((outcome as { keepFailed?: boolean }).keepFailed, true);
+        assert.match((outcome as { reason: string }).reason, /database 0\.10\.0 left could not be kept on the volume/);
+        assert.equal(opened, 0, 'the copy from before the update was never opened to restore');
+        assert.deepEqual(await columns(b), ['id', 'value', 'extra'], 'the database is unchanged');
+        assert.deepEqual(await b('items').pluck('value'), ['written by A', 'written by B']);
+        const after = readPreMigrationSnapshot(f.dbFilename);
+        assert.equal(after?.restoredAt, undefined);
+        assert.ok(existsSync(join(databaseSnapshotDir(f.dbFilename), before.file)), 'the copy from before stays for a later attempt');
+        assert.deepEqual(await describeRollbackDatabase({ database: b, dbFilename: f.dbFilename, version: B }),
+            { kind: 'restore', snapshotTakenAt: (after as { takenAt: string }).takenAt, migrations: ['002_b.cjs'] });
+    });
+
     test('a missing copy with its record kept is unavailable, and nothing is restored', async () => {
         const { f, b } = await migratedByB(FLY);
         const dir = databaseSnapshotDir(f.dbFilename);

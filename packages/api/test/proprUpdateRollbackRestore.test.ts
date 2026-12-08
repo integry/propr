@@ -122,6 +122,19 @@ describe('the restore-only boot of a rollback (F23)', () => {
     assert.match(record?.message ?? '', /rollback to docker\.io\/propr\/app:0\.9\.4 was not made: 0\.10\.0 applied 1 migration.*Machine was put back on docker\.io\/propr\/app:0\.10\.0/);
   });
 
+  test('a database that could not be kept before the restore (F32) switches nothing, and Settings says nothing was overwritten', async () => {
+    const machine = inRestoreBoot(dashboard());
+    const h = restoreHarness(machine, { status: 'refused', keepFailed: true, reason: 'the database 0.10.0 left could not be kept on the volume before restoring the copy from before it migrated (SQLITE_FULL)' });
+    h.store.writeRecord({ phase: 'rolling_back', action: 'rollback', fromImage: FROM, toImage: TO, fromVersion: '0.10.0', toVersion: '0.9.4', startedAt: REQUESTED_AT });
+    const result = await h.run();
+    assert.equal(result.status, 'aborted');
+    assert.deepEqual(h.events, ['restore', 'switch']);
+    assert.deepEqual(h.updates[0].config, dashboard().config);
+    const message = h.store.readRecord()?.message ?? '';
+    assert.match(message, /was not made: the database 0\.10\.0 left could not be kept .*SQLITE_FULL\), so the restore, which would overwrite it, was not made\. The database is unchanged/);
+    assert.doesNotMatch(message, /would not start/);
+  });
+
   test('a refusal after a rollback the CLI started (no record on the volume) is recorded too', async () => {
     const h = restoreHarness(inRestoreBoot(containers()), { status: 'refused', reason: 'what 0.10.0 applied to the database is unknown (no record)' });
     await h.run();

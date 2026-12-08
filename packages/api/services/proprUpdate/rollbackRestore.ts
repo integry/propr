@@ -84,7 +84,10 @@ export async function runRollbackRestore(deps: RollbackRestoreDeps): Promise<Rol
 
   const database = await deps.restoreDatabase();
   if (database.status === 'refused') {
-    const reason = `The rollback to ${plan.toImage} was not made: ${database.reason}, so ${proprImageVersion(plan.toImage) ?? plan.toImage} would not start on the database. `
+    const consequence = database.keepFailed
+      ? 'so the restore, which would overwrite it, was not made'
+      : `so ${proprImageVersion(plan.toImage) ?? plan.toImage} would not start on the database`;
+    const reason = `The rollback to ${plan.toImage} was not made: ${database.reason}, ${consequence}. `
       + `The database is unchanged and the Machine was put back on ${plan.fromImage}.`;
     recordFailure(deps, reason, now);
     log(reason);

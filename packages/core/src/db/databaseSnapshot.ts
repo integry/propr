@@ -376,9 +376,13 @@ export async function describeRollbackDatabase(context: Pick<DatabaseSnapshotCon
 export type RollbackRestoreOutcome =
     /** Nothing to restore: the version rolled back to starts on the database as it is. */
     | { status: 'compatible' }
-    | { status: 'restored'; snapshot: PreMigrationSnapshot; undone: string[]; kept: string | null }
-    /** The version rolled back to could not start on the database, and nothing here can change that. */
-    | { status: 'refused'; reason: string };
+    /** `kept`: where the database the restore replaced is kept; a restore never runs without it. */
+    | { status: 'restored'; snapshot: PreMigrationSnapshot; undone: string[]; kept: string }
+    /**
+     * The version rolled back to could not start on the database, and nothing here can change that;
+     * or (`keepFailed`) the database could not be kept before the restore, so it was left as it is.
+     */
+    | { status: 'refused'; reason: string; keepFailed?: true };
 
 interface SqliteFile { backup(destination: string): Promise<unknown>; close(): void }
 type SqliteOpener = (filename: string) => SqliteFile;
@@ -416,14 +420,20 @@ export async function restoreDatabaseBeforeRollback(
     const snapshot = readPreMigrationSnapshot(context.dbFilename) as PreMigrationSnapshot & { file: string };
     const dir = databaseSnapshotDir(context.dbFilename);
     const source = path.join(dir, snapshot.file);
-    // What the rolled-back version left is kept, so nothing it wrote is lost for good.
-    let kept: string | null = `${KEPT_PREFIX}${snapshot.id}.sqlite`;
+    // What the rolled-back version left is kept first, so nothing it wrote is lost for good:
+    // the rollback was asked for on that promise, so without the copy nothing is overwritten.
+    const kept = `${KEPT_PREFIX}${snapshot.id}.sqlite`;
     try {
         await copyDatabase(context.database, dir, kept);
+    } catch (error) {
+        const reason = `the database ${context.version} left could not be kept on the volume before restoring the copy from before it migrated (${error instanceof Error ? error.message : String(error)})`;
+        log(`[update] ${reason}; the restore is refused and the database is unchanged.`);
+        return { status: 'refused', reason, keepFailed: true };
+    }
+    try {
         removeOtherCopies(dir, KEPT_PREFIX, kept);
     } catch (error) {
-        kept = null;
-        log(`[update] The database could not be kept before the restore (${error instanceof Error ? error.message : String(error)}); restoring anyway, as the rollback asked.`);
+        log(`[update] Older kept databases could not be removed (${error instanceof Error ? error.message : String(error)}).`);
     }
     const copy = (context.open ?? openReadonly)(source);
     try {
@@ -434,6 +444,6 @@ export async function restoreDatabaseBeforeRollback(
     writeManifest(context.dbFilename, { ...snapshot, restoredAt: at });
     rmSync(source, { force: true });
     log(`[update] Restored the database as it was before ${context.version} migrated it (copy taken ${snapshot.takenAt}; it undoes ${state.migrations.length} migration(s), latest: ${latest}). `
-        + (kept ? `The database ${context.version} left is kept at ${path.join(dir, kept)}.` : 'The database it replaced could not be kept.'));
-    return { status: 'restored', snapshot, undone: state.migrations, kept: kept ? path.join(dir, kept) : null };
+        + `The database ${context.version} left is kept at ${path.join(dir, kept)}.`);
+    return { status: 'restored', snapshot, undone: state.migrations, kept: path.join(dir, kept) };
 }
