@@ -1,4 +1,3 @@
-import { readManagedAgentPin } from '../agents/managedAgentPin.js';
 /**
  * Bundled Agent Tank transport.
  *
@@ -16,16 +15,13 @@ import { randomBytes } from 'node:crypto';
 import logger from '../utils/logger.js';
 import { getEventPublisher } from '../utils/eventPublisher.js';
 import { executeDockerCommand } from '../claude/docker/dockerExecutor.js';
-import { loadAgents, resolveConfigPath, resolveCodexConfigPath } from '../config/configManager.js';
-import { CONTAINER_CONFIG_PATHS } from '../agents/types.js';
-import type { AgentConfig } from '../agents/types.js';
 import {
     buildClaudeRefreshScript,
     ensureFreshClaudeCredentials,
     settleClaudeHostRefresh,
     type ClaudeOAuthRefreshStatus,
 } from './agentTankClaudeOAuthRefresh.js';
-import { parseAgentTankStatusMap, toAgentTankAgent, type AgentStatusResponse } from './agentTankTypes.js';
+import { parseAgentTankStatusMap, type AgentStatusResponse } from './agentTankTypes.js';
 import { buildBundledUsageView, noteUnmeasured, outstandingProbeIssue, recordLastKnown, resetLastKnown, type BundledUsageView } from './agentTankBundledLastKnown.js';
 
 export type { BundledUsageView };
@@ -34,7 +30,8 @@ import {
     type BundledRunResult, type CachedSnapshot, type MeasuredRun,
 } from './agentTankBundledSnapshot.js';
 import { bundledDockerAvailable } from './agentTankBundledTransport.js';
-import { backendSharesHostFilesystem, buildCredentialMountArgs, credentialSourceIsUsable, missingBindSources, mountField } from './agentTankBundledMounts.js';
+import { collectBundledAgents, resolveAgentImage, type BundledCredentialSource } from './agentTankBundledSources.js';
+import { backendSharesHostFilesystem, buildCredentialMountArgs, missingBindSources, mountField } from './agentTankBundledMounts.js';
 
 export { missingBindSources };
 import { buildBundledAgentTankConfig, type BundledAgentTankEntry } from './agentTankBundledConfig.js';
@@ -101,26 +98,6 @@ const CONFIG_BOOTSTRAP = [
     'exec node /home/node/agent-tank-runtime.mjs "$1" --run',
 ].join('; ');
 
-/**
- * Agent Tank only knows these three providers (`SUPPORTED_PROVIDERS` upstream).
- * OpenCode and Vibe have no usage endpoint to read, so including them would
- * make the whole run exit non-zero on an "Unsupported agent provider" error.
- */
-const BUNDLED_SUPPORTED_TANK_AGENTS = new Set(['claude', 'codex', 'agy']);
-
-/** A generated config entry together with the bind source that feeds it. */
-interface BundledCredentialSource {
-    /** The configured agent the credentials belong to (decides the runtime a remote probe uses). */
-    agent: AgentConfig;
-    /**
-     * Credential directory as the *Docker daemon* sees it - the deployment's
-     * host mapping, which is not necessarily a path in this process's
-     * filesystem (see `credentialSourceIsUsable`).
-     */
-    hostPath: string;
-    entry: BundledAgentTankEntry;
-}
-
 /** A run that started nothing (remote probe throttled, capacity busy, idle drain): the cache stays as it is. */
 const SKIPPED = 'skipped' as const;
 type BundledRunOutcome = MeasuredRun | undefined | typeof SKIPPED;
@@ -158,27 +135,6 @@ function cacheTtlMs(): number {
 }
 
 /**
- * Resolve the host path that holds this agent's credentials.
- *
- * Codex has its own resolver because its portable `~/.codex` default has to be
- * mapped through the launcher's host mapping rather than expanded against the
- * backend container's HOME. Reusing the agent runtime's own resolvers is what
- * guarantees bundled Agent Tank inspects exactly the credentials the agent
- * itself would use - not a lookalike directory.
- */
-function hostCredentialPath(agent: AgentConfig): string | undefined {
-    try {
-        return agent.type === 'codex'
-            ? resolveCodexConfigPath(agent.configPath)
-            : resolveConfigPath(agent.configPath);
-    } catch (error) {
-        logger.debug({ agentAlias: agent.alias, error: (error as Error).message },
-            'Skipping agent for bundled Agent Tank: credential path is unavailable');
-        return undefined;
-    }
-}
-
-/**
  * ONE OF TWO PLACES that know the Agent Tank output schema. Agent Tank 0.10
  * `--once --json` prints `{ providers: [...] }` in its canonical shape, keyed
  * here by the pinned `id`; 0.9.x printed a bare map keyed by agent id, and an
@@ -200,57 +156,6 @@ export function parseBundledAgentTankOutput(stdout: string): Record<string, Agen
         return {};
     }
     return parseAgentTankStatusMap(parsed);
-}
-
-/**
- * Resolve the image to run Agent Tank in: the exact one the agent registry is
- * already using, so bundled Agent Tank always matches the CLI versions the
- * agents actually run with.
- */
-async function resolveAgentImage(): Promise<string> {
-    try {
-        const { AgentRegistry } = await import('../agents/AgentRegistry.js');
-        const registry = AgentRegistry.getInstance();
-        // Sidebar polling can run before the API has initialized its registry.
-        // Wait for the configured runtime instead of probing an unrelated tag.
-        await registry.ensureInitialized();
-        const configured = registry.getAllAgents().find(agent => agent.config.dockerImage)?.config.dockerImage;
-        if (configured) return configured;
-    } catch (error) {
-        logger.debug({ error: (error as Error).message },
-            'Agent registry unavailable for bundled Agent Tank; using the bundled image name');
-    }
-    return readManagedAgentPin()?.image ?? 'propr/agent:latest';
-}
-
-/** Build the credential sources for every eligible enabled agent. */
-async function collectBundledAgents(): Promise<BundledCredentialSource[]> {
-    const agents = (await loadAgents()).filter(agent => agent.enabled);
-    const sources: BundledCredentialSource[] = [];
-    const seen = new Set<string>();
-
-    for (const agent of agents) {
-        const provider = toAgentTankAgent(agent.type);
-        if (!BUNDLED_SUPPORTED_TANK_AGENTS.has(provider)) continue;
-        // Agent Tank tracks a provider, not a ProPR alias. If two aliases share a
-        // provider we can only report one; the first enabled one wins, matching
-        // how the sidebar already groups by provider. Which alias won is recorded
-        // on the entry so an alias-specific reader cannot mistake this account's
-        // usage for another account of the same provider.
-        if (seen.has(provider)) continue;
-        const hostPath = hostCredentialPath(agent);
-        const containerConfigPath = CONTAINER_CONFIG_PATHS[agent.type];
-        if (!hostPath || !containerConfigPath) continue;
-        if (!credentialSourceIsUsable(agent, hostPath)) continue;
-        seen.add(provider);
-        sources.push({
-            agent,
-            hostPath,
-            entry: { provider, alias: agent.alias, configPath: containerConfigPath },
-        });
-    }
-
-    return sources;
 }
 
 export type { BundledAgentTankAvailability };
