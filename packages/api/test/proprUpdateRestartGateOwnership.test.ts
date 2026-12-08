@@ -208,6 +208,8 @@ describe('restart gate: one hold at a time, released only by its owner', () => {
       const out = { statusCode: 200, body: {} as Record<string, unknown> };
       return Object.assign(out, {
         status(code: number) { out.statusCode = code; return this; },
+        type() { return this; },
+        set() { return this; },
         json(body: Record<string, unknown>) { out.body = body; return this; },
       }) as unknown as Response & typeof out;
     };

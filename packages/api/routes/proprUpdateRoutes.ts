@@ -21,16 +21,41 @@ export interface ProprUpdateStatusResponse extends ReleaseCheckStatus {
   fly: FlyUpdateStatus;
 }
 
+const HTML_META_ENTITIES: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;' };
+
+/**
+ * Error text can carry upstream exception messages (the Fly Machines API,
+ * Docker Hub), so HTML meta-characters are escaped before they reach a
+ * response and can never be read back as markup.
+ */
+export function escapeErrorText(value: string): string {
+  return value.replace(/[&<>]/g, c => HTML_META_ENTITIES[c] ?? c);
+}
+
+function escapeDetails(value: unknown): unknown {
+  if (typeof value === 'string') return escapeErrorText(value);
+  if (Array.isArray(value)) return value.map(escapeDetails);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, entry]) => [key, escapeDetails(entry)]));
+  }
+  return value;
+}
+
+function sendErrorJson(res: Response, status: number, body: Record<string, unknown>): void {
+  res.status(status).type('application/json').set('X-Content-Type-Options', 'nosniff').json(body);
+}
+
 function sendError(res: Response, error: unknown, fallback: string): void {
   if (error instanceof FlyUpdateError) {
-    res.status(error.httpStatus).json({ error: error.message, code: error.code, ...error.details });
+    const details = escapeDetails(error.details) as Record<string, unknown>;
+    sendErrorJson(res, error.httpStatus, { ...details, error: escapeErrorText(error.message), code: error.code });
     return;
   }
   if (error instanceof RestartHoldActiveError) {
-    res.status(409).json({ error: error.message, code: 'RESTART_IN_PROGRESS' });
+    sendErrorJson(res, 409, { error: escapeErrorText(error.message), code: 'RESTART_IN_PROGRESS' });
     return;
   }
-  res.status(500).json({ error: fallback, code: 'UPDATE_FAILED' });
+  sendErrorJson(res, 500, { error: fallback, code: 'UPDATE_FAILED' });
 }
 
 export function createProprUpdateRoutes(deps: ProprUpdateRouteDeps) {

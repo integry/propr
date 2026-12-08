@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import type { Request, Response } from 'express';
 import { FLY_PREVIOUS_IMAGE_METADATA_KEY } from '@propr/shared';
-import { createFlySelfUpdate, reconcileFlyUpdateAtBoot } from '../services/proprUpdate/flySelfUpdate.js';
-import { createProprUpdateRoutes } from '../routes/proprUpdateRoutes.js';
+import { createFlySelfUpdate, FlyUpdateError, reconcileFlyUpdateAtBoot } from '../services/proprUpdate/flySelfUpdate.js';
+import { createProprUpdateRoutes, escapeErrorText } from '../routes/proprUpdateRoutes.js';
 import { harness, tempStore } from './proprUpdateTestHelpers.js';
 
 describe('boot reconciliation', () => {
@@ -28,9 +28,11 @@ describe('boot reconciliation', () => {
 
 describe('routes', () => {
   function response() {
-    const res = { statusCode: 200, body: undefined as unknown };
+    const res = { statusCode: 200, body: undefined as unknown, headers: {} as Record<string, string> };
     return Object.assign(res, {
       status(code: number) { res.statusCode = code; return this; },
+      type(value: string) { res.headers['content-type'] = value; return this; },
+      set(name: string, value: string) { res.headers[name.toLowerCase()] = value; return this; },
       json(body: unknown) { res.body = body; return this; },
     }) as unknown as Response & { statusCode: number; body: Record<string, unknown> };
   }
@@ -52,6 +54,23 @@ describe('routes', () => {
     await routes.startFlyUpdate({ body: {} } as Request, ok);
     assert.equal(ok.statusCode, 202);
     assert.match(String(ok.body.pinNote), /integry\/propr `main`/);
+  });
+
+  test('escape HTML meta-characters in exception text and details', async () => {
+    assert.equal(escapeErrorText('<img src=x onerror=alert(1)> & more'), '&lt;img src=x onerror=alert(1)&gt; &amp; more');
+    const h = harness();
+    const fly = { ...createFlySelfUpdate(h.deps), start: async () => {
+      throw new FlyUpdateError('FLY_API_FAILED', 502, 'Update failed: <script>x</script>', { blockers: [{ detail: '<b>job</b>' }] });
+    } };
+    const routes = createProprUpdateRoutes({ releases: h.deps.releases as never, fly, gate: h.deps.gate });
+    const res = response();
+    await routes.startFlyUpdate({ body: {} } as Request, res);
+    assert.equal(res.statusCode, 502);
+    assert.equal(res.body.code, 'FLY_API_FAILED');
+    assert.equal(res.body.error, 'Update failed: &lt;script&gt;x&lt;/script&gt;');
+    assert.deepEqual(res.body.blockers, [{ detail: '&lt;b&gt;job&lt;/b&gt;' }]);
+    assert.equal(res.headers['content-type'], 'application/json');
+    assert.equal(res.headers['x-content-type-options'], 'nosniff');
   });
 
   test('rollback validates its body and passes the confirmation through', async () => {
