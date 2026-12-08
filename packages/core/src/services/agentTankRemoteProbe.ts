@@ -28,6 +28,7 @@ import {
 } from '../agents/runtime/remoteLogin.js';
 import type { AgentType } from '../agents/types.js';
 import {
+    AGENT_TANK_AGY_ONBOARDING,
     AGENT_TANK_CLAUDE_PROFILE_KEYS,
     AGENT_TANK_PROVIDER_FILES,
     AGENT_TANK_RUNTIME_ENVIRONMENT,
@@ -112,6 +113,11 @@ export function prepareRemoteAgentTankFiles(sources: readonly RemoteAgentTankSou
         if (!copied.some(file => file.path === path.posix.join(home, allowed[0]))) {
             logger.debug({ agentAlias: source.alias }, 'Skipping agent for remote Agent Tank: no credential file in the store');
             return;
+        }
+        // Without onboarding state agy stops at its first-run wizard and never becomes ready.
+        const onboarding = path.posix.join(home, AGENT_TANK_AGY_ONBOARDING.path);
+        if (source.provider === 'agy' && !copied.some(file => file.path === onboarding)) {
+            copied.push({ path: onboarding, content: Buffer.from(AGENT_TANK_AGY_ONBOARDING.content), mode: 0o600 });
         }
         files.push(...copied);
         aliases[source.provider] = source.alias;

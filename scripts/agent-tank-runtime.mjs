@@ -13,6 +13,15 @@ export const PROVIDER_FILES = Object.freeze({
   agy: ['antigravity-cli/antigravity-oauth-token', 'antigravity-cli/cache/onboarding.json'],
 });
 export const CLAUDE_PROFILE_KEYS = Object.freeze(['hasCompletedOnboarding', 'lastOnboardingVersion', 'oauthAccount', 'userID']);
+// Signed in but without this file, agy opens its first-run wizard (colour
+// scheme, then Terms of Service and data use) instead of its prompt, and Agent
+// Tank fails with "Timeout waiting for process to become ready". A managed
+// login stores only the token, so when the store has no onboarding state the
+// private copy gets this minimal one (`onboardingComplete` alone is enough).
+export const AGY_ONBOARDING = Object.freeze({
+  path: 'antigravity-cli/cache/onboarding.json',
+  content: '{"onboardingComplete":true}',
+});
 
 export function prepareAgentTankRuntime(configFile) {
   const config = JSON.parse(readFileSync(configFile, 'utf8'));
@@ -31,6 +40,10 @@ export function prepareAgentTankRuntime(configFile) {
           copyFileSync(source, join(home, filename));
           chmodSync(join(home, filename), 0o600);
         }
+      }
+      if (entry.provider === 'agy' && existsSync(join(home, filenames[0])) && !existsSync(join(home, AGY_ONBOARDING.path))) {
+        mkdirSync(dirname(join(home, AGY_ONBOARDING.path)), { recursive: true, mode: 0o700 });
+        writeFileSync(join(home, AGY_ONBOARDING.path), AGY_ONBOARDING.content, { mode: 0o600 });
       }
       // Do not copy host sessions, SQLite databases, MCP servers, or plugins.
       // Codex creates its own SQLite state here; Claude can keep refreshed

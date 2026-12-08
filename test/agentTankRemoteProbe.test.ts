@@ -55,7 +55,7 @@ const {
 const { setBundledTransportDependencies, NO_DOCKER_DAEMON_REASON } = await import('../packages/core/src/services/agentTankBundledTransport.js');
 const { REMOTE_AGENT_TANK_DIR, prepareRemoteAgentTankFiles } = await import('../packages/core/src/services/agentTankRemoteProbe.js');
 const {
-    AGENT_TANK_CLAUDE_PROFILE_KEYS, AGENT_TANK_PROVIDER_FILES, buildBundledAgentTankConfig,
+    AGENT_TANK_AGY_ONBOARDING, AGENT_TANK_CLAUDE_PROFILE_KEYS, AGENT_TANK_PROVIDER_FILES, buildBundledAgentTankConfig,
 } = await import('../packages/core/src/services/agentTankBundledConfig.js');
 const runtimeScript = await import('../scripts/agent-tank-runtime.mjs');
 const { resetClaudeOAuthRefreshState } = await import('../packages/core/src/services/agentTankClaudeOAuthRefresh.js');
@@ -82,6 +82,10 @@ fs.mkdirSync(claudeHome);
 fs.mkdirSync(codexHome);
 fs.mkdirSync(path.join(agyHome, 'antigravity-cli', 'cache'), { recursive: true });
 fs.mkdirSync(path.join(agyHome, 'config'), { recursive: true });
+/** What a managed (ProPR) Antigravity login leaves in the store: the token and nothing else. */
+const agyLoginHome = path.join(root, 'agy-login');
+fs.mkdirSync(path.join(agyLoginHome, 'antigravity-cli'), { recursive: true });
+fs.writeFileSync(path.join(agyLoginHome, 'antigravity-cli', 'antigravity-oauth-token'), 'agy-managed-login-token');
 
 const FRESH_ACCESS = 'sk-ant-oat01-fresh-access-token';
 
@@ -293,13 +297,15 @@ test('the remote probe prepares what scripts/agent-tank-runtime.mjs prepares on 
     // One allowlist for both paths.
     assert.deepEqual(AGENT_TANK_PROVIDER_FILES, runtimeScript.PROVIDER_FILES);
     assert.deepEqual(AGENT_TANK_CLAUDE_PROFILE_KEYS, runtimeScript.CLAUDE_PROFILE_KEYS);
+    assert.deepEqual(AGENT_TANK_AGY_ONBOARDING, runtimeScript.AGY_ONBOARDING);
 
     const all = [
         { provider: 'claude', agentType: 'claude' as const, alias: 'claude', hostPath: claudeHome },
         { provider: 'codex', agentType: 'codex' as const, alias: 'codex', hostPath: codexHome },
         { provider: 'agy', agentType: 'antigravity' as const, alias: 'agy', hostPath: agyHome },
     ];
-    for (const sources of [all, all.slice(0, 1), all.slice(1), all.slice(2)]) {
+    const agyLogin = { provider: 'agy', agentType: 'antigravity' as const, alias: 'agy-login', hostPath: agyLoginHome };
+    for (const sources of [all, all.slice(0, 1), all.slice(1), all.slice(2), [agyLogin], [all[0], agyLogin]]) {
         // The Docker path: the runner's config with the stores mounted, prepared by the image's runtime script.
         const dockerDir = fs.mkdtempSync(path.join(root, 'docker-'));
         const dockerConfigFile = path.join(dockerDir, 'config.json');
@@ -404,6 +410,39 @@ test('Antigravity starts remotely the way it does in the Docker probe: same file
     const spawned = sprite.calls.spawned[0].join(' ');
     assert.ok(spawned.includes('AGY_CLI_DISABLE_AUTO_UPDATE=true'));
     assert.ok(spawned.includes('PROPR_AGENT_TYPE=agent-tank'));
+});
+
+test('Antigravity from a managed login (token only) gets onboarding state, so agy opens its prompt instead of the first-run wizard', async () => {
+    // Regression: a store filled by ProPR's login holds only the token. Without
+    // onboarding.json, agy signs in and then shows its colour-scheme and Terms
+    // of Service wizard, which Agent Tank's readiness check never gets past:
+    // "Timeout waiting for process to become ready".
+    configuredAgents = [agent({ alias: 'agy', type: 'antigravity', configPath: agyLoginHome })];
+    const token = `${REMOTE_AGENT_TANK_DIR}/0/antigravity-cli/antigravity-oauth-token`;
+    const onboarding = `${REMOTE_AGENT_TANK_DIR}/0/antigravity-cli/cache/onboarding.json`;
+
+    const fly = machinesStub();
+    useFly(fly.api, flyConfig());
+    assert.ok(await refreshBundledStatuses({ force: true }));
+    const [launch] = fly.calls.created;
+    assert.deepEqual(launch.config.files.map(file => file.guest_path).sort(), [token, onboarding, CONFIG_FILE].sort());
+    assert.equal(fly.files.get(token)!.toString(), 'agy-managed-login-token');
+    assert.deepEqual(JSON.parse(fly.files.get(onboarding)!.toString()), { onboardingComplete: true });
+    const relay = launch.config.processes[0].cmd[0];
+    assert.ok(relay.indexOf(`chmod 600 '${onboarding}'`) >= 0 && relay.indexOf(`chmod 600 '${onboarding}'`) < relay.indexOf('script -qfec'));
+
+    clearBundledAgentTankCache();
+    const sprite = spriteStub();
+    useSprites(sprite);
+    assert.ok(await refreshBundledStatuses({ force: true }));
+    assert.deepEqual(JSON.parse(sprite.files.get(onboarding)!.toString()), { onboardingComplete: true });
+
+    // A store with its own onboarding state keeps it.
+    const { files } = prepareRemoteAgentTankFiles([{ provider: 'agy', agentType: 'antigravity', alias: 'agy', hostPath: agyHome }]);
+    assert.deepEqual(JSON.parse(files.find(file => file.path === onboarding)!.content.toString()), { completed: true });
+    // No token, no Antigravity entry: the onboarding state alone is never sent.
+    const empty = fs.mkdtempSync(path.join(root, 'agy-empty-'));
+    assert.deepEqual(prepareRemoteAgentTankFiles([{ provider: 'agy', agentType: 'antigravity', alias: 'agy', hostPath: empty }]).files, []);
 });
 
 test('a Fly probe never takes the last free Machine: it is skipped and the reason is reported', async () => {

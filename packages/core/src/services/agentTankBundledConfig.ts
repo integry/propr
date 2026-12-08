@@ -38,6 +38,19 @@ export const AGENT_TANK_PROVIDER_FILES: Readonly<Record<string, readonly string[
 export const AGENT_TANK_CLAUDE_PROFILE_KEYS: readonly string[] = Object.freeze(['hasCompletedOnboarding', 'lastOnboardingVersion', 'oauthAccount', 'userID']);
 
 /**
+ * Onboarding state written for Antigravity when the store has none
+ * (`AGY_ONBOARDING` of `scripts/agent-tank-runtime.mjs`). Signed in but
+ * without `onboarding.json`, agy opens its first-run wizard (colour scheme,
+ * then Terms of Service and data use) instead of its prompt, and Agent Tank
+ * fails with "Timeout waiting for process to become ready". A managed login
+ * stores only the token, so a store filled by one never has this file.
+ */
+export const AGENT_TANK_AGY_ONBOARDING: Readonly<{ path: string; content: string }> = Object.freeze({
+    path: 'antigravity-cli/cache/onboarding.json',
+    content: '{"onboardingComplete":true}',
+});
+
+/**
  * Environment the agent image gives Agent Tank and the CLIs it spawns on the
  * Docker path (the image's `ENV` plus the `docker run -e` values) that a
  * remote command started with `env -i` would otherwise lack. Without
