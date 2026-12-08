@@ -15,7 +15,7 @@ import { MAX_PROVIDER_OUTPUT_BYTES } from '../impl/utils/boundedProviderOutput.j
 import { LazyOutputStreams, type AgentRunOptions } from './dockerRuntime.js';
 import { MachinesClient, type MachinesApi } from './fly/api.js';
 import { FlyMachineSlot } from './fly/capacity.js';
-import { flyConfig, type FlyConfig } from './fly/config.js';
+import { flyConfig } from './fly/config.js';
 import { FlyPackageImages } from './fly/derivedImage.js';
 import { createFlyAgentMachine, dispatchFlyRun, flyDispatchUsage } from './fly/dispatch.js';
 import { applyOutputDiagnostics, OUTPUT_READ_LIMIT, scanFile, WorkspaceFiles } from './fly/files.js';
@@ -23,7 +23,7 @@ import { prepareLaunch, unsupportedFlyAgentType, unsupportedFlyMount } from './f
 import { flyCliVersionRefusal } from './fly/flyCliVersions.js';
 import { RUN } from './fly/wrapper.js';
 import { probe, waitForExit } from './fly/exitPoll.js';
-import { inspectFlyTaskLiveness, ownFlyMachine, startOrphanedFlyAgentMachineSweeps, sweepOrphanedFlyAgentMachines } from './fly/orphans.js';
+import { flyRecoveryTarget, inspectFlyTaskLiveness, ownFlyMachine, type FlyRecoveryTarget, startOrphanedFlyAgentMachineSweeps, sweepOrphanedFlyAgentMachines } from './fly/orphans.js';
 import { FlyStartInstalls, POLL_FAILURE_TOLERANCE } from './fly/startInstalls.js';
 import type { AgentRuntimePackageLoader } from './agentRuntimePackageIndex.js';
 import { remoteRuntimePackageSource } from './agentRuntimeRemotePackages.js';
@@ -73,25 +73,20 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
      */
     async initialize() {
         if (this.stopSweeps) return;
-        let config: FlyConfig | undefined;
-        try { config = this.client ? undefined : flyConfig(this.environment); }
-        catch { return; }
-        const sweeps = config ? startOrphanedFlyAgentMachineSweeps(new MachinesClient(config), config.app)
-            : startOrphanedFlyAgentMachineSweeps(this.client!, this.environment.PROPR_FLY_APP ?? '');
+        let target: FlyRecoveryTarget;
+        try { target = flyRecoveryTarget(this.client, this.environment); } catch { return; }
+        const sweeps = startOrphanedFlyAgentMachineSweeps(target.api, target.app);
         this.stopSweeps = sweeps.stop;
         await sweeps.first;
     }
 
     async close() {
-        this.stopSweeps?.();
-        this.stopSweeps = undefined;
+        this.stopSweeps?.(); this.stopSweeps = undefined;
     }
 
     async inspectTaskLiveness(taskId: string): Promise<AgentRunLiveness> {
-        // An injected client needs no Fly credentials; the app name only labels recovery logs.
-        if (this.client) return inspectFlyTaskLiveness(this.client, this.environment.PROPR_FLY_APP ?? '', taskId);
-        const config = flyConfig(this.environment);
-        return inspectFlyTaskLiveness(new MachinesClient(config), config.app, taskId);
+        const target = flyRecoveryTarget(this.client, this.environment);
+        return inspectFlyTaskLiveness(target.api, target.app, taskId);
     }
 
     /**

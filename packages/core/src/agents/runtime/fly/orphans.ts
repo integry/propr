@@ -1,6 +1,7 @@
 import logger from '../../../utils/logger.js';
 import type { AgentRunLiveness } from '../types.js';
-import type { MachinesApi } from './api.js';
+import { MachinesClient, type MachinesApi } from './api.js';
+import { flyConfig } from './config.js';
 import { helper } from './launch.js';
 import { POLL_FAILURE_TOLERANCE } from './startInstalls.js';
 import { RUN } from './wrapper.js';
@@ -13,6 +14,18 @@ import { RUN } from './wrapper.js';
  * every half second and gives up on a Machine it cannot reach for `POLL_FAILURE_TOLERANCE`.
  */
 export const ORPHANED_MACHINE_IDLE_MS = 4 * POLL_FAILURE_TOLERANCE;
+
+export interface FlyRecoveryTarget { api: MachinesApi; app: string }
+
+/**
+ * The Machines API recovery inspects. An injected client needs no Fly credentials; the app name then only
+ * labels recovery logs. Otherwise the Fly settings are required, and `flyConfig` throws without them.
+ */
+export function flyRecoveryTarget(client: MachinesApi | undefined, env: NodeJS.ProcessEnv): FlyRecoveryTarget {
+    if (client) return { api: client, app: env.PROPR_FLY_APP ?? '' };
+    const config = flyConfig(env);
+    return { api: new MachinesClient(config), app: config.app };
+}
 
 /** Agent Machines a run in this process is driving: never orphaned, whatever the guest reports. */
 const owned = new Set<string>();
