@@ -27,6 +27,14 @@ process.env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
 const handoffDb = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
 await handoffDb.schema.createTable('pr_followup_handoffs', table => {
     table.string('worktree_path'); table.string('status'); table.string('phase');
+    table.string('agent_runtime'); table.string('container_id');
+});
+// Worktree liveness reads the agent runtime selection to decide whether Docker mounts matter.
+await handoffDb.schema.createTable('system_configs', table => { table.string('key'); table.text('value'); });
+// ...and which runtime potentially live tasks launched on.
+await handoffDb.schema.createTable('tasks', table => { table.string('task_id'); table.string('repository'); });
+await handoffDb.schema.createTable('task_history', table => {
+    table.increments('history_id'); table.string('task_id'); table.string('state'); table.text('metadata');
 });
 await mock.module('../packages/core/src/db/connection.js', { namedExports: { db: handoffDb } });
 

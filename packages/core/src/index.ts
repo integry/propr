@@ -421,7 +421,7 @@ export {
 export { FlyMachinesRuntime } from './agents/runtime/flyMachinesRuntime.js';
 export { SpritesRuntime } from './agents/runtime/spritesRuntime.js';
 export {
-    REMOTE_LOGIN_HOME, REMOTE_LOGIN_SLOT_WAIT_MS, RemoteLoginCapacityError, sizeOpenCodeLoginPty, type RemoteLoginProcess, type RemoteLoginRequest,
+    REMOTE_LOGIN_HOME, REMOTE_LOGIN_SLOT_WAIT_MS, RemoteLoginCapacityError, sizeOpenCodeLoginPty, type RemoteLoginFile, type RemoteLoginProcess, type RemoteLoginRequest,
 } from './agents/runtime/remoteLogin.js';
 export { checkRemoteRuntimeReadiness, type RemoteRuntimeReadiness, type RemoteRuntimeReadinessDeps } from './agents/runtime/remoteRuntimeReadiness.js';
 export {
@@ -594,14 +594,21 @@ export {
 export { extractAgentTankUsageMetrics } from './services/agentTankUsageMetrics.js';
 export {
     buildBundledAgentTankConfig,
+    bundledAgentTankAvailability,
     canRunBundledAgentTank,
+    getBundledAgentTankProbeIssue,
+    type BundledAgentTankAvailability,
     parseBundledAgentTankOutput,
     refreshBundledStatuses,
+    readBundledStatusesWithoutWaiting,
     getCachedBundledStatuses,
     getBundledStatusesForDelta,
     getBundledStatusForAlias,
+    getBundledUsageView,
+    type BundledUsageView,
     clearBundledAgentTankCache
 } from './services/agentTankBundledRunner.js';
+export { setLastKnownStore as setBundledLastKnownStore, type LastKnownStore as BundledLastKnownStore } from './services/agentTankBundledLastKnown.js';
 export type { BuildOpenCodePromptOptions, OpenCodeDockerArgsParams, OpenCodeEvent, ParsedOpenCodeOutput } from './agents/impl/openCodeUtils.js';
 export { VibeAgent, parseVibeConversationLog, parseVibeOutput } from './agents/impl/VibeAgent.js';
 export { PiAgent, parsePiConversationLog, parsePiOutput, isSuccessfulPiResult } from './agents/impl/PiAgent.js';
@@ -866,7 +873,7 @@ export * from './extensions/extensionProfileStore.js';
 export { extensionResolutionEvent, type ExtensionResolutionEvent } from './extensions/extensionRunResolution.js';
 export { migrateExtensionProfilesToLibrary, ensureExtensionLibraryMigrated, extensionLibraryMigrationSettled, legacyAutomationExtensionsPending, type ExtensionLibraryMigrationReport } from './extensions/extensionLibraryMigration.js';
 
-export { runningContainerMountSources, probeWorktreeReclamationDocker } from './git/worktreeMounts.js';
+export { runningContainerMountSources, probeWorktreeReclamationDocker, worktreeDockerAuthorityRequired, worktreeMountSources, worktreeLivenessSources, remoteTaskLivenessSources } from './git/worktreeMounts.js';
 export { resolveRepositoryWorktreeRoot } from './git/repositoryPaths.js';
 
 export { validateAgentRunAdmissionPolicy, revalidateAgentRunAdmissionPolicy } from './agents/agentRunAdmissionPolicy.js';

@@ -15,6 +15,8 @@ interface AgentTankSectionProps {
   onBlur?: () => void;
   className?: string;
   isAvailable?: boolean | null;
+  /** Why bundled mode cannot run here or why its last probe failed, from the backend. */
+  unavailableReason?: string | null;
   isCheckingStatus?: boolean;
 }
 
@@ -27,7 +29,7 @@ const MODE_OPTIONS: Array<{ value: AgentTankMode; label: string; description: st
   {
     value: 'bundled',
     label: 'Bundled (recommended)',
-    description: 'ProPR runs Agent Tank inside the agent image using your configured agent credentials. No host install and no networking required.',
+    description: 'ProPR runs Agent Tank in the agent image, or on Sprites or Fly Machines when there is no Docker, using your configured agent credentials. No host install and no networking required.',
   },
   {
     value: 'external',
@@ -47,6 +49,7 @@ const AgentTankSection: React.FC<AgentTankSectionProps> = ({
   onBlur,
   className,
   isAvailable,
+  unavailableReason,
   isCheckingStatus
 }) => {
   const handleModeChange = (mode: AgentTankMode) => {
@@ -120,6 +123,11 @@ const AgentTankSection: React.FC<AgentTankSectionProps> = ({
                   {option.label}
                 </label>
                 <p className={SETTINGS_HELPER}>{option.description}</p>
+                {option.value === 'bundled' && settings.mode === 'bundled' && isAvailable === false && unavailableReason && !isCheckingStatus && (
+                  <p className="mt-1.5 text-[12px] leading-5 text-red-600" role="note" data-testid="agent-tank-bundled-reason">
+                    {unavailableReason}
+                  </p>
+                )}
               </div>
             </div>
           ))}

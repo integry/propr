@@ -1,13 +1,17 @@
 import { Request, Response } from 'express';
 import * as configManager from '@propr/core';
 import {
-  canRunBundledAgentTank,
-  getAgentTankStatuses,
+  bundledAgentTankAvailability,
+  getBundledAgentTankProbeIssue,
   hasAgentTankStatuses,
   hasUsableAgentTankStatuses,
+  getBundledUsageView,
   parseAgentTankStatusMap,
-  refreshBundledStatuses
+  readBundledStatusesWithoutWaiting,
+  refreshBundledStatuses,
+  type AgentStatusResponse
 } from '@propr/core';
+import { readAgentTankUsageResponse } from '../services/agentTankUsageResponse.js';
 import { AGENT_TANK_HISTORY_RETENTION_DAYS, AGENT_TANK_MODES, isAgentTankMode, normalizeAgentTankMode } from '@propr/shared';
 
 /**
@@ -28,6 +32,18 @@ function publishUsageChanged(): void {
 }
 
 const DEFAULT_HISTORY_RANGE_MS = 24 * 60 * 60 * 1000;
+
+/** `detail` explaining a failed bundled run, when the runner recorded one. */
+function bundledFailureDetail(): { detail?: string } {
+  const detail = getBundledAgentTankProbeIssue();
+  return detail ? { detail } : {};
+}
+
+/** The last measured entries (stale), when nothing current is held. */
+async function lastKnownBundledStatuses(): Promise<Record<string, AgentStatusResponse> | undefined> {
+  const view = await getBundledUsageView(undefined);
+  return Object.keys(view.agents).length > 0 ? view.agents : undefined;
+}
 
 /** Epoch ms or an ISO 8601 string; undefined when absent, NaN when unreadable. */
 function parseTime(value: unknown): number | undefined {
@@ -114,13 +130,23 @@ export function createAgentTankRoutes() {
         return;
       }
       if (settings.mode === 'bundled') {
+        // No way to run the probe here (no Docker daemon and no remote agent
+        // runtime): say why instead of starting a run that can only fail.
+        const support = await bundledAgentTankAvailability();
+        if (support.agents > 0 && !support.usable) {
+          res.json({ available: false, mode: 'bundled', reason: 'bundled_unsupported', ...(support.reason ? { detail: support.reason } : {}) });
+          return;
+        }
         // "Available" for bundled mode means "we can produce a snapshot that
-        // carries at least one provider's usage", which is exactly what a
-        // (cached) refresh answers. Reusing the same call keeps the status
-        // indicator honest instead of asserting health from image presence alone.
-        const agents = await refreshBundledStatuses();
+        // carries at least one provider's usage". It never waits for a probe:
+        // the current entries answer, or the last-known ones once the cache has
+        // expired (a refresh then starts in the background). That keeps the
+        // status indicator honest instead of asserting health from image
+        // presence alone, without holding the request for a remote probe.
+        const current = readBundledStatusesWithoutWaiting();
+        const agents = current ?? await lastKnownBundledStatuses();
         if (!agents) {
-          res.json({ available: false, mode: 'bundled', reason: 'bundled_run_failed' });
+          res.json({ available: false, mode: 'bundled', reason: 'bundled_run_failed', ...bundledFailureDetail() });
           return;
         }
         // A run that had nothing to inspect - only OpenCode/Vibe enabled, or no
@@ -164,25 +190,9 @@ export function createAgentTankRoutes() {
 
   async function getAgentTankUsage(_req: Request, res: Response): Promise<void> {
     try {
-      const settings = await configManager.loadAgentTankSettings();
-      if (settings.mode === 'disabled') {
-        res.json({ enabled: false });
-        return;
-      }
-      // One transport-agnostic call: the UI response shape is unchanged, so
-      // AgentTankSidebar needs no modification for bundled mode.
-      const agents = await getAgentTankStatuses();
-      if (agents) {
-        // Observe the exact normalized snapshot before returning it, for either transport.
-        await configManager.observeAgentTankUsageSnapshot(agents);
-      }
-      res.json(agents
-        ? { enabled: true, mode: settings.mode, agents }
-        : {
-          enabled: true,
-          mode: settings.mode,
-          error: settings.mode === 'bundled' ? 'bundled_run_failed' : 'unreachable'
-        });
+      // One transport-agnostic read, shared with the shell snapshot so a pushed
+      // snapshot and a fetched one always agree.
+      res.json(await readAgentTankUsageResponse({ observe: true }));
     } catch (error) {
       console.error('Error in /api/config/agent-tank/usage GET:', error);
       res.status(500).json({ error: 'Failed to fetch Agent Tank usage' });
@@ -213,13 +223,13 @@ export function createAgentTankRoutes() {
       if (settings.mode === 'bundled') {
         // `force` because this is an explicit operator action: they pressed
         // refresh precisely because they do not trust the cached snapshot.
-        const agents = await refreshBundledStatuses({ force: true });
+        const agents = await refreshBundledStatuses({ force: true, operator: true });
         // Same evidence rule as the status route: a snapshot with no usable
         // provider usage - no provider at all, or only failed ones - did not
         // refresh any usage data, so it cannot be reported as a successful
         // refresh.
         if (!agents) {
-          res.json({ success: false, error: 'bundled_run_failed' });
+          res.json({ success: false, error: 'bundled_run_failed', ...bundledFailureDetail() });
           return;
         }
         if (!hasAgentTankStatuses(agents)) {
@@ -262,9 +272,17 @@ export function createAgentTankRoutes() {
     const DEFAULT_URL = 'http://host.docker.internal:3456';
     try {
       const settings = await configManager.loadAgentTankSettings();
+      // Whether bundled mode can run here (starts nothing). Reported with every
+      // answer so Settings and `propr doctor` can say why it cannot.
+      const support = await bundledAgentTankAvailability();
+      const bundled = {
+        supported: support.usable,
+        transports: support.transports,
+        ...(support.reason ? { reason: support.reason } : {}),
+      };
       // Only offer the banner when tracking is entirely off.
       if (settings.mode !== 'disabled') {
-        res.json({ detected: false, reason: 'already_enabled' });
+        res.json({ detected: false, reason: 'already_enabled', bundled });
         return;
       }
       // An external instance, if one happens to be running, wins the offer so
@@ -280,7 +298,7 @@ export function createAgentTankRoutes() {
           // 0.9.x map. An empty `providers` list is not an installation to offer.
           const hasAgents = hasAgentTankStatuses(parseAgentTankStatusMap(await response.json()));
           if (hasAgents) {
-            res.json({ detected: true, mode: 'external', url: DEFAULT_URL });
+            res.json({ detected: true, mode: 'external', url: DEFAULT_URL, bundled });
             return;
           }
         }
@@ -288,9 +306,15 @@ export function createAgentTankRoutes() {
         clearTimeout(timer);
       }
       // Only offer bundled when it would actually report something: a fresh
-      // install with no authenticated agent would just get an empty sidebar.
-      const bundledUsable = await canRunBundledAgentTank();
-      res.json(bundledUsable ? { detected: true, mode: 'bundled' } : { detected: false });
+      // install with no authenticated agent would just get an empty sidebar,
+      // and a deployment that cannot run the probe would only ever fail.
+      if (support.usable) {
+        res.json({ detected: true, mode: 'bundled', bundled });
+        return;
+      }
+      res.json(support.agents > 0
+        ? { detected: false, reason: 'bundled_unsupported', bundled }
+        : { detected: false, bundled });
     } catch (error) {
       console.error('Error in /api/config/agent-tank/detect GET:', error);
       res.json({ detected: false });

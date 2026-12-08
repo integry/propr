@@ -58,7 +58,7 @@ Storing one Claude method removes the other, so a stale key never wins over a ne
 When the agent runs on Sprites or Fly Machines and the instance has no local Docker daemon (for example an instance launched from the Fly dashboard), **Log in to &lt;agent&gt;** runs the provider's login CLI on that runtime instead of a local container:
 
 - **Sprites:** the login takes a Sprite from the pool and runs the CLI with a TTY over the Sprites API. A new Sprite is provisioned first, which takes a few minutes.
-- **Fly Machines:** the login starts an ephemeral `propr-login-*` Machine from `PROPR_FLY_IMAGE` and drives the CLI through the Machines exec API.
+- **Fly Machines:** the login starts an ephemeral `propr-login-*` Machine from `PROPR_FLY_IMAGE` and drives the CLI through the Machines exec API. A `propr-login-*` Machine that no running ProPR process owns any more (the API restarted during a login or usage probe) is destroyed at startup and before the next login or probe, so it does not keep a `PROPR_FLY_MACHINES_MAX` slot.
 
 The dialog streams the output and accepts input as it does with Docker. When the CLI exits successfully, ProPR copies the login files the provider manifest declares (for example `.credentials.json` or `auth.json`) into the agent's credential store, then deletes the Sprite or destroys the Machine. Sprites reserve one temporary Sprite for logins beyond the task pool. Fly Machines logins share the `PROPR_FLY_MACHINES_MAX` limit with runs. A login waits up to 30 seconds for its slot. Sprites health checks use a read-only API request and can run while all Sprites are busy.
 

@@ -119,7 +119,9 @@ describe('AntigravityAgent Docker args', () => {
             // Model must be the canonical external ID, never the namespaced id.
             const modelIdx = args.indexOf('--model');
             assert.ok(modelIdx >= 0, '--model flag should be present');
-            assert.strictEqual(args[modelIdx + 1], 'gemini-4-carbon-high');
+            // agy 1.5.x takes the base model; no catalog model declares --effort support.
+            assert.strictEqual(args[modelIdx + 1], 'gemini-4-carbon');
+            assert.ok(!args.includes('--effort'), 'Gemini 4 Carbon is launched without --effort');
             assert.ok(!args.includes('antigravity-gemini-4-carbon'), 'prefixed id must not be passed to the CLI');
         } finally {
             fs.rmSync(tempHome, { recursive: true, force: true });

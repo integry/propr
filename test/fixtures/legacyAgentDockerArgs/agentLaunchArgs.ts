@@ -4,7 +4,7 @@
 // @ts-nocheck
 /* eslint-disable */
 import { buildAgentGitCredentialArgs, buildAgentGitMountArgs } from '../../../packages/core/src/agents/agentGitAccess.js';
-import { toAntigravityCliModelId } from '../../../packages/core/src/agents/impl/antigravityModelIds.js';
+import { antigravityCliModelArgs } from '../../../packages/core/src/agents/impl/antigravityModelIds.js';
 import { buildVibeContainerName, resolveHostBindPath } from '../../../packages/core/src/agents/impl/utils/vibeAgentHelpers.js';
 import { buildVibeDockerEnvVars } from '../../../packages/core/src/agents/impl/utils/vibeDockerEnvironment.js';
 import { REPOSITORY_SCOUT_CONTAINER_ROOT } from '../../../packages/core/src/agents/impl/utils/repositoryScoutMcpServer.js';
@@ -41,8 +41,7 @@ export function legacyAntigravityDockerArgs(agent, params) {
     if (executionMode === 'goal') dockerArgs.push('--output-format', 'stream-json');
     if (executionMode === 'goal' && !nativeGoalLaunch) dockerArgs.push('--disable-slash-commands');
     if (modelName) {
-        const cleanModelName = toAntigravityCliModelId(modelName, params.reasoningLevel);
-        dockerArgs.push('--model', cleanModelName);
+        dockerArgs.push(...antigravityCliModelArgs(modelName, params.reasoningLevel));
     }
     if (executionMode === 'goal' && resumeConversationId) dockerArgs.push('--conversation', resumeConversationId);
     return wrapDockerRunArgsWithRepoSetup(dockerArgs, agent.config.dockerImage, runtimeName);

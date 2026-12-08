@@ -117,7 +117,8 @@ import {
   AGENT_RUNTIME_BUILD_QUEUE_NAME,
   notificationService,
   queueSubmissionIntakeEvidence,
-  runMigrations
+  runMigrations,
+  FlyMachinesRuntime
 } from '@propr/core';
 import { initializeUltrafix } from './services/ultrafixInit.js';
 import type { WebhookEventType, DetectedIssue, CommentPayload, CommentEventConfig, CommentEventType, DeliveryDisposition } from '@propr/core';
@@ -763,6 +764,18 @@ function registerFlySetupSessionRoute(flySetupSession?: FlySetupSession): void {
   }
 }
 
+/**
+ * Login and usage-probe Machines a previous control plane left running hold Fly
+ * Machine slots until their backstop ends: destroy them. In the background: the
+ * sweep never throws, and must not hold up startup on the Fly API.
+ */
+function reclaimLeftoverFlyLoginMachines(): void {
+  if (!process.env.PROPR_FLY_APP?.trim()) return;
+  void new FlyMachinesRuntime().reclaimLeftoverLogins().then(reclaimed => {
+    if (reclaimed > 0) console.log(`Destroyed ${reclaimed} Fly login or usage-probe Machine(s) left by an earlier process`);
+  }, () => {});
+}
+
 async function start(options: StartApiServerOptions = {}): Promise<StartedApiServer> {
   try {
     console.log('SQLite persistence is enabled');
@@ -824,6 +837,7 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
         // best-effort orphan sweep must not make the rest of the API unavailable.
         console.warn('Could not sweep orphaned agent login containers:', (error as Error).message);
       }
+      reclaimLeftoverFlyLoginMachines();
     } else {
       console.log('Demo mode: skipped startup config initialization; API config reads use the curated database directly');
     }
