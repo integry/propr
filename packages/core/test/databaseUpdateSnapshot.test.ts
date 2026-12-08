@@ -178,6 +178,8 @@ describe('database copy before migrations, restored by the version a rollback le
             return true;
         });
         assert.deepEqual(await b('knex_migrations').pluck('name'), ['001_a.cjs']);
+        // Not even the record of the stop could be written here: a rollback from B stays refused as unknown.
+        assert.equal((await describeRollbackDatabase({ database: b, dbFilename: f.dbFilename, version: B })).kind, 'unknown');
     });
 
     test('only Fly Machines record anything; a version that applied nothing rolls back as it is', async () => {
@@ -330,5 +332,70 @@ describe('a restart never turns lost evidence into a record that B applied nothi
         const b = g.boot(g.releaseB);
         assert.equal((await startRelease(b, { directory: g.releaseB, dbFilename: g.dbFilename, version: B, env: FLY })).snapshot.status, 'taken');
         assert.equal((await describeRollbackDatabase({ database: b, dbFilename: g.dbFilename, version: B })).kind, 'restore');
+    });
+});
+
+describe('a copy that failed leaves the record that B applied nothing, so a rollback from B switches back (F28)', () => {
+    /** B's connection, whose copy fails (as on a full volume) while small files still get written. */
+    const failingCopy = (db: Knex): Knex => new Proxy(db, {
+        get(target, property, receiver) {
+            if (property === 'raw') {
+                return (sql: string, bindings: readonly string[]) => (/^VACUUM INTO/.test(sql)
+                    ? Promise.reject(new Error('database or disk is full'))
+                    : target.raw(sql, bindings as string[]));
+            }
+            return Reflect.get(target, property, receiver);
+        },
+    });
+
+    for (const previous of ['a release that recorded nothing', 'a release that recorded its own boot'] as const) {
+        test(`from ${previous}: the restore-only boot finds the database compatible and the previous image starts`, async () => {
+            const f = fixture();
+            const a1 = f.boot(f.releaseA);
+            if (previous === 'a release that recorded nothing') await startLegacyRelease(a1, f.releaseA);
+            else await startRelease(a1, { directory: f.releaseA, dbFilename: f.dbFilename, version: A, env: FLY });
+            await a1('items').insert({ value: 'written by A' });
+            await a1.destroy();
+
+            const b = f.boot(f.releaseB);
+            await assert.rejects(startRelease(failingCopy(b), { directory: f.releaseB, dbFilename: f.dbFilename, version: B, env: FLY }), DatabaseSnapshotError);
+            assert.deepEqual(await b('knex_migrations').pluck('name'), ['001_a.cjs']);
+            const record = readPreMigrationSnapshot(f.dbFilename);
+            assert.equal(record?.takenBy, B);
+            assert.equal(record?.file, null);
+            assert.match(record?.stoppedBeforeMigrating ?? '', /the copy failed: database or disk is full/);
+            assert.deepEqual(await describeRollbackDatabase({ database: b, dbFilename: f.dbFilename, version: B }), { kind: 'compatible' });
+            assert.deepEqual(await restoreDatabaseBeforeRollback({ database: b, dbFilename: f.dbFilename, version: B }), { status: 'compatible' });
+            await b.destroy();
+
+            const a2 = f.boot(f.releaseA);
+            await startLegacyRelease(a2, f.releaseA);
+            assert.deepEqual(await a2('items').pluck('value'), ['written by A']);
+        });
+    }
+
+    test('B restarts after the failed copy: the record of the stop is not kept, the copy is taken, and a rollback restores it', async () => {
+        const f = fixture();
+        const a1 = f.boot(f.releaseA);
+        await startLegacyRelease(a1, f.releaseA);
+        await a1.destroy();
+        const b = f.boot(f.releaseB);
+        await assert.rejects(startRelease(failingCopy(b), { directory: f.releaseB, dbFilename: f.dbFilename, version: B, env: FLY }), DatabaseSnapshotError);
+        const { snapshot } = await startRelease(b, { directory: f.releaseB, dbFilename: f.dbFilename, version: B, env: FLY });
+        assert.equal(snapshot.status, 'taken');
+        assert.equal(readPreMigrationSnapshot(f.dbFilename)?.stoppedBeforeMigrating, undefined);
+        assert.deepEqual(await columns(b), ['id', 'value', 'extra']);
+        assert.equal((await describeRollbackDatabase({ database: b, dbFilename: f.dbFilename, version: B })).kind, 'restore');
+    });
+
+    test('B restarts after the failed copy with copies turned off: migrations are recorded as applied without a copy (unavailable, not compatible)', async () => {
+        const f = fixture();
+        const a1 = f.boot(f.releaseA);
+        await startRelease(a1, { directory: f.releaseA, dbFilename: f.dbFilename, version: A, env: FLY });
+        await a1.destroy();
+        const b = f.boot(f.releaseB);
+        await assert.rejects(startRelease(failingCopy(b), { directory: f.releaseB, dbFilename: f.dbFilename, version: B, env: FLY }), DatabaseSnapshotError);
+        await startRelease(b, { directory: f.releaseB, dbFilename: f.dbFilename, version: B, env: { ...FLY, PROPR_UPDATE_DB_SNAPSHOT: 'off' } });
+        assert.deepEqual(await describeRollbackDatabase({ database: b, dbFilename: f.dbFilename, version: B }), { kind: 'unavailable', migrations: ['002_b.cjs'] });
     });
 });

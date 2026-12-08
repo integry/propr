@@ -51,3 +51,30 @@ export function RollbackDatabaseNote({ fly, current }: { fly: ProprUpdateStatus[
     </p>
   );
 }
+
+/** The running and latest version, and when the latest was checked. */
+export function VersionSummary({ status }: { status: ProprUpdateStatus | null }) {
+  const latest = status?.latest;
+  return (
+    <dl className="mb-6 grid max-w-2xl grid-cols-1 gap-x-6 gap-y-3 text-[12px] leading-5 sm:grid-cols-2">
+      <div>
+        <dt className="text-slate-500">Current version</dt>
+        <dd className="mt-0.5 font-medium text-slate-900" data-testid="current-version">{status?.currentVersion ?? '—'}</dd>
+      </div>
+      <div>
+        <dt className="text-slate-500">Latest version</dt>
+        <dd className="mt-0.5 font-medium text-slate-900">
+          {latest
+            ? <>{latest.version} <a className="font-normal text-primary-700 underline" href={latest.releaseNotesUrl} target="_blank" rel="noreferrer">Release notes</a></>
+            : status && !status.enabled ? 'Not checked' : '—'}
+        </dd>
+      </div>
+      {status?.checkedAt && (
+        <div>
+          <dt className="text-slate-500">Last checked</dt>
+          <dd className="mt-0.5 font-medium text-slate-900">{formatDateTime(status.checkedAt) || status.checkedAt}</dd>
+        </div>
+      )}
+    </dl>
+  );
+}

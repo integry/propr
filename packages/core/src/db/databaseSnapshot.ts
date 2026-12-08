@@ -20,7 +20,9 @@ import { listAppliedMigrations, listShippedMigrations, type AppliedMigrationSour
  *    (`VACUUM INTO`, a consistent copy): nothing else uses the database yet,
  *    so the copy is the database exactly as the previous image left it.
  *    Without the copy the migrations are not applied and the boot stops: the
- *    database is unchanged, so the previous image still starts.
+ *    database is unchanged, so the previous image still starts. That is
+ *    recorded too (written before the copy is attempted, and again once it
+ *    failed), so a rollback from this version switches back without a restore;
  *    `PROPR_UPDATE_DB_SNAPSHOT=off` skips the copy, never the provenance;
  *  - a rollback is decided from that record ({@link describeRollbackDatabase}):
  *    the version rolled back to starts on the database when the running
@@ -66,6 +68,13 @@ export interface PreMigrationSnapshot {
      * from it is refused as unknown. The reason why.
      */
     baselineUnknown?: string;
+    /**
+     * Set while `takenBy` is copying the database, and kept when the copy
+     * failed: it stopped before applying any migration, so the database is as
+     * `migrations` says and a rollback from it needs no restore. Its next boot
+     * does not keep this record: it tries the copy again. The reason why.
+     */
+    stoppedBeforeMigrating?: string;
 }
 
 /** The SQL and migration-table reads the snapshot needs (a Knex instance). */
@@ -110,7 +119,8 @@ export function readPreMigrationSnapshot(dbFilename: string): PreMigrationSnapsh
         const valid = parsed && typeof parsed.id === 'string'
             && (parsed.file === null || (typeof parsed.file === 'string' && path.basename(parsed.file) === parsed.file))
             && typeof parsed.takenBy === 'string' && typeof parsed.takenAt === 'string' && isNameList(parsed.migrations)
-            && (parsed.baselineUnknown === undefined || typeof parsed.baselineUnknown === 'string');
+            && (parsed.baselineUnknown === undefined || typeof parsed.baselineUnknown === 'string')
+            && (parsed.stoppedBeforeMigrating === undefined || (typeof parsed.stoppedBeforeMigrating === 'string' && parsed.file === null));
         return valid ? { ...parsed, pending: isNameList(parsed.pending) ? parsed.pending : [] } : null;
     } catch {
         return null;
@@ -131,6 +141,15 @@ function writeManifest(dbFilename: string, snapshot: PreMigrationSnapshot): void
         renameSync(temporary, path.join(dir, MANIFEST_FILE));
     } finally {
         rmSync(temporary, { force: true });
+    }
+}
+
+function tryWriteManifest(dbFilename: string, snapshot: PreMigrationSnapshot): boolean {
+    try {
+        writeManifest(dbFilename, snapshot);
+        return true;
+    } catch {
+        return false;
     }
 }
 
@@ -214,11 +233,25 @@ export async function snapshotDatabaseBeforeMigrations(context: DatabaseSnapshot
 
     const snapshot = record(`${SNAPSHOT_PREFIX}${id}.sqlite`);
     const dir = databaseSnapshotDir(context.dbFilename);
+    const log = context.log ?? (() => undefined);
+    // Recorded before the copy (a small file, written while the copy has not yet used the space): until the
+    // record with the copy replaces it, this version has applied nothing, and a rollback from it says so.
+    const stopped = (reason: string): PreMigrationSnapshot => ({ ...record(null), stoppedBeforeMigrating: reason });
+    let stoppedRecorded = tryWriteManifest(context.dbFilename, stopped('the copy of the database was being taken'));
     try {
         await copyDatabase(context.database, dir, snapshot.file as string);
         writeManifest(context.dbFilename, snapshot);
     } catch (error) {
-        throw new DatabaseSnapshotError(error instanceof Error ? error.message : String(error), pending);
+        const message = error instanceof Error ? error.message : String(error);
+        try {
+            rmSync(path.join(dir, snapshot.file as string), { force: true });
+        } catch {
+            // Nothing was written there (its directory could not be made).
+        }
+        // Again with the reason, now that a failed copy's partial file is gone (it may have taken the space).
+        stoppedRecorded = tryWriteManifest(context.dbFilename, stopped(`the copy failed: ${message}`)) || stoppedRecorded;
+        if (!stoppedRecorded) log(`[update] Could not record that ${context.version} stopped before applying migrations; a rollback from this version will be refused as unknown.`);
+        throw new DatabaseSnapshotError(message, pending);
     }
     // Only now, with the new copy recorded, is an older one no longer needed.
     removeOtherCopies(dir, SNAPSHOT_PREFIX, snapshot.file);
@@ -233,7 +266,8 @@ export async function snapshotDatabaseBeforeMigrations(context: DatabaseSnapshot
  * record made now would claim this version applied nothing).
  */
 function isOwnRecord(existing: PreMigrationSnapshot, context: { version: string }, applied: Set<string>): boolean {
-    return existing.takenBy === context.version && !existing.restoredAt && !existing.settledAt
+    // A record of a boot that stopped before migrating is replaced: this boot copies (or records) again.
+    return existing.takenBy === context.version && !existing.restoredAt && !existing.settledAt && !existing.stoppedBeforeMigrating
         && existing.migrations.every(name => applied.has(name));
 }
 

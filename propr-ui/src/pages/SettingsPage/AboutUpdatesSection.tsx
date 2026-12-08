@@ -22,8 +22,8 @@ import { SettingsField, SettingsSection, SettingsStatus, type SettingsStatusTone
 import { SETTINGS_CONTROL } from './settingsStyles';
 import SecretInput from './SecretInput';
 import { forgetWait, recallWait, rememberWait, versionFromImage, type GuardRecovery, type UpdateWait } from './flyUpdateWait';
-import { formatDateTime } from '../../utils/dateFormat';
-import { LastUpdate, MachineSummary, PinNote, RollbackDatabaseNote } from './AboutUpdatesNotes';
+import { endedFor, monitorGuard, type GuardMonitor } from './rollbackGuardMonitor';
+import { LastUpdate, MachineSummary, PinNote, RollbackDatabaseNote, VersionSummary } from './AboutUpdatesNotes';
 
 /** How long to wait for the instance to report the new version after Fly restarts the Machine. */
 export const UPDATE_HEALTH_TIMEOUT_MS = 5 * 60_000;
@@ -52,8 +52,8 @@ type Progress =
   | { kind: 'failed'; target: string; action: UpdateAction; message: string; app?: string };
 
 
-/** What a wait for a restart keeps: the guard to roll back through, when to give up, the app, and the guard watching a rollback. */
-interface WaitOptions { recovery?: GuardRecovery; deadline?: number; app?: string; watch?: FlyRollbackGuard | null }
+/** What a wait for a restart keeps: the guard to roll back through, when to give up, the app, the guard watching a rollback and its monitor. */
+interface WaitOptions { recovery?: GuardRecovery; deadline?: number; app?: string; watch?: FlyRollbackGuard | null; monitor?: GuardMonitor }
 
 /** A request whose answer the restart cut off: it may have been applied. */
 const noAnswer = (reason: unknown) => reason instanceof ProprUpdateError && reason.code === NO_ANSWER;
@@ -84,11 +84,13 @@ function useUpdateFlow() {
    * (or that the rollback was refused). The version still counts when read.
    */
   const waitForVersion = useCallback(async (target: string, action: UpdateAction, options: WaitOptions = {}) => {
-    const { recovery, deadline = Date.now() + UPDATE_HEALTH_TIMEOUT_MS, app, watch } = options;
+    const { recovery, deadline = Date.now() + UPDATE_HEALTH_TIMEOUT_MS, app, watch, monitor } = options;
+    // This wait polls the guard from now on; how the rollback ended, if the monitor saw it (also after its guard left), counts.
+    monitor?.stop();
     setProgress({ kind: 'restarting', target, action, recovery, app });
     while (!cancelled.current) {
-      await new Promise(resolve => setTimeout(resolve, UPDATE_POLL_INTERVAL_MS));
-      const watched = watch ? await readGuardRollback(watch) : null;
+      if (!endedFor(monitor, watch)) await new Promise(resolve => setTimeout(resolve, UPDATE_POLL_INTERVAL_MS));
+      const watched = endedFor(monitor, watch) ?? (watch ? await readGuardRollback(watch) : null);
       if (watched?.phase === 'failed') {
         setProgress({ kind: 'failed', target, action, message: watched.message, app });
         reload().catch(() => undefined);
@@ -194,6 +196,8 @@ function useUpdateFlow() {
     const ready = input.prepared ?? await prepareFlyRollback(input.restoreDatabase ? { restoreDatabase: true } : {});
     let target = ready.plan.toVersion ?? versionFromImage(ready.plan.toImage) ?? expected ?? '';
     let watch = ready.guard;
+    // Watched from before the request: the rollback may end, and its guard leave, before the answer arrives.
+    const monitor = ready.guard ? monitorGuard(ready.guard, cancelled, UPDATE_POLL_INTERVAL_MS) : undefined;
     try {
       const accepted = await rollbackFlyUpdate({
         operationId: ready.operationId, confirmRunningWork: input.confirmRunningWork, ...(input.restoreDatabase ? { restoreDatabase: true } : {}),
@@ -202,7 +206,8 @@ function useUpdateFlow() {
       watch = accepted.guard ?? watch;
     } catch (reason) {
       if (!noAnswer(reason)) {
-        // Not started: a prompt resumes this prepared rollback; otherwise its guard goes.
+        // Not started (the instance said so): nothing to watch; a prompt resumes this prepared rollback, otherwise its guard goes.
+        monitor?.stop();
         const pending: PendingAction = { action: 'rollback', confirmRunningWork: input.confirmRunningWork, restoreDatabase: input.restoreDatabase, preparedRollback: ready };
         if (!refuse(reason, pending)) {
           drop(ready);
@@ -211,7 +216,7 @@ function useUpdateFlow() {
         return;
       }
     }
-    void waitForVersion(target, 'rollback', { watch });
+    void waitForVersion(target, 'rollback', { watch, monitor });
   };
 
   /**
@@ -220,15 +225,25 @@ function useUpdateFlow() {
    * did come up meanwhile, the guard refuses and its own rollback applies.
    */
   const rollbackUnbooted = (recovery: GuardRecovery, app?: string) => run(async () => {
+    // Watched from before the request: its answer may arrive after the rollback ended and the guard left.
+    const monitor = monitorGuard(recovery.guard, cancelled, UPDATE_POLL_INTERVAL_MS);
     try {
       const accepted = await rollbackThroughGuard(recovery.guard);
       forgetWait();
       // The guard ran the rollback, and outlives it: it tells when the earlier image is up, whatever that image can report.
-      void waitForVersion(accepted.update.toVersion ?? recovery.fromVersion, 'rollback', { app, watch: recovery.guard });
+      void waitForVersion(accepted.update.toVersion ?? recovery.fromVersion, 'rollback', { app, watch: recovery.guard, monitor });
     } catch (reason) {
-      if (!(reason instanceof ProprUpdateError) || reason.code !== 'UPDATE_RUNNING') throw reason;
+      monitor.stop();
+      if (reason instanceof ProprUpdateError && reason.code === 'UPDATE_RUNNING') {
+        forgetWait();
+        await rollbackInstance({ confirmRunningWork: false }, recovery.fromVersion);
+        return;
+      }
+      // The answer was lost, yet the guard reports the rollback it ran (an update's guard has none until it did): wait for it.
+      monitor.seen ??= await readGuardRollback(recovery.guard).catch(() => null);
+      if (!monitor.seen) throw reason;
       forgetWait();
-      await rollbackInstance({ confirmRunningWork: false }, recovery.fromVersion);
+      void waitForVersion(recovery.fromVersion, 'rollback', { app, watch: recovery.guard, monitor });
     }
   }, { action: 'rollback', confirmRunningWork: false });
 
@@ -261,32 +276,6 @@ function useUpdateFlow() {
   const checkNow = () => run(async () => { setStatus(await checkProprUpdateNow()); });
 
   return { status, error, busy, progress, update, saveTokenAndContinue, rollback, rollbackUnbooted, resume, dismiss, checkNow };
-}
-
-function VersionSummary({ status }: { status: ProprUpdateStatus | null }) {
-  const latest = status?.latest;
-  return (
-    <dl className="mb-6 grid max-w-2xl grid-cols-1 gap-x-6 gap-y-3 text-[12px] leading-5 sm:grid-cols-2">
-      <div>
-        <dt className="text-slate-500">Current version</dt>
-        <dd className="mt-0.5 font-medium text-slate-900" data-testid="current-version">{status?.currentVersion ?? '—'}</dd>
-      </div>
-      <div>
-        <dt className="text-slate-500">Latest version</dt>
-        <dd className="mt-0.5 font-medium text-slate-900">
-          {latest
-            ? <>{latest.version} <a className="font-normal text-primary-700 underline" href={latest.releaseNotesUrl} target="_blank" rel="noreferrer">Release notes</a></>
-            : status && !status.enabled ? 'Not checked' : '—'}
-        </dd>
-      </div>
-      {status?.checkedAt && (
-        <div>
-          <dt className="text-slate-500">Last checked</dt>
-          <dd className="mt-0.5 font-medium text-slate-900">{formatDateTime(status.checkedAt) || status.checkedAt}</dd>
-        </div>
-      )}
-    </dl>
-  );
 }
 
 function TokenPrompt({ reason, app, action, busy, onSave, onCancel }: { reason: string; app: string; action: UpdateAction; busy: boolean; onSave(token: string): void; onCancel(): void }) {

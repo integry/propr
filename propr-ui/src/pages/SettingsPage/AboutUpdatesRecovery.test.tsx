@@ -273,3 +273,76 @@ describe('a rollback to a release older than the update endpoints and the versio
     expect(api.readGuardRollback).toHaveBeenCalledWith(guard);
   });
 });
+
+describe('a rollback whose restart request is answered only after it ended and its guard left (F29)', () => {
+  const rolledBackThenGone = () => vi.mocked(api.readGuardRollback)
+    .mockResolvedValueOnce({ phase: 'rolling_back', image: 'docker.io/propr/app:0.10.0' })
+    .mockResolvedValueOnce({ phase: 'rolled_back', image: 'docker.io/propr/app:0.9.4' })
+    // The guard exits a minute after the rollback ended: nothing answers for it any more.
+    .mockResolvedValue(null);
+  const after = <T,>(ms: number, settle: () => Promise<T>) => new Promise<T>((resolve, reject) => { setTimeout(() => { settle().then(resolve, reject); }, ms); });
+
+  it('from Settings: the guard is watched while the start request is outstanding, so the rollback is confirmed after its 4-minute timeout', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.mocked(api.getProprUpdateStatus).mockResolvedValue({ ...base, currentVersion: '0.10.0', updateAvailable: false, fly: { ...fly, rollbackImage: 'docker.io/propr/app:0.9.4', rollbackDatabase: { kind: 'compatible' } } });
+    vi.mocked(api.rollbackFlyUpdate).mockImplementation(() => after(4 * 60_000, () => Promise.reject(noAnswer())));
+    // 0.9.4 has no GET /api/admin/updates.
+    vi.mocked(api.readRunningVersion).mockResolvedValue(null);
+    rolledBackThenGone();
+    render(<AboutUpdatesSection canUpdate />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Roll back to 0.9.4' }));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(api.readGuardRollback).toHaveBeenCalledWith(rollbackWatch);
+    await vi.advanceTimersByTimeAsync(4 * 60_000);
+    expect(await screen.findByText(/Rolled back: the Machine runs 0\.9\.4 and answers/)).toBeInTheDocument();
+    expect(screen.queryByText(/within five minutes/)).toBeNull();
+  });
+
+  it('from Settings: a start the instance refused stops watching its guard', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.mocked(api.getProprUpdateStatus).mockResolvedValue({ ...base, currentVersion: '0.10.0', updateAvailable: false, fly: { ...fly, rollbackImage: 'docker.io/propr/app:0.9.4', rollbackDatabase: { kind: 'compatible' } } });
+    vi.mocked(api.rollbackFlyUpdate).mockImplementation(() => after(5_000, () => Promise.reject(new api.ProprUpdateError('Work is running.', 'RUNNING_WORK', 409, [{ signal: 'agent', detail: 'one agent run' }]))));
+    vi.mocked(api.readGuardRollback).mockResolvedValue({ phase: 'rolling_back', image: 'docker.io/propr/app:0.10.0' });
+    render(<AboutUpdatesSection canUpdate />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Roll back to 0.9.4' }));
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(api.readGuardRollback).toHaveBeenCalledWith(rollbackWatch);
+    expect(await screen.findByRole('button', { name: 'Roll back anyway' })).toBeInTheDocument();
+    const calls = vi.mocked(api.readGuardRollback).mock.calls.length;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(vi.mocked(api.readGuardRollback).mock.calls.length).toBe(calls);
+  });
+
+  for (const answer of ['late', 'lost'] as const) {
+    it(`through the update guard, its answer ${answer}: the rollback the guard ran is confirmed`, async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      vi.mocked(api.startFlyUpdate).mockRejectedValue(noAnswer());
+      vi.mocked(api.readRunningVersion).mockResolvedValue(null);
+      render(<AboutUpdatesSection canUpdate />);
+      fireEvent.click(await screen.findByRole('button', { name: 'Update to v0.10.0' }));
+      await vi.advanceTimersByTimeAsync(5 * 60_000 + 6_000);
+      vi.mocked(api.rollbackThroughGuard).mockImplementation(() => after(2 * 60_000, () => (answer === 'late'
+        ? Promise.resolve(rolling)
+        : Promise.reject(new api.ProprUpdateError('The rollback guard at https://my-propr.fly.dev could not be reached: timed out', 'GUARD_UNREACHABLE', 0)))));
+      rolledBackThenGone();
+      fireEvent.click(await screen.findByRole('button', { name: 'Roll back to 0.9.4' }));
+      await vi.advanceTimersByTimeAsync(2 * 60_000 + 5_000);
+      expect(await screen.findByText(/Rolled back: the Machine runs 0\.9\.4 and answers/)).toBeInTheDocument();
+      expect(api.readGuardRollback).toHaveBeenCalledWith(guard);
+    });
+  }
+
+  it('through the update guard: an unreachable guard that reports no rollback of its own is still an error', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.mocked(api.startFlyUpdate).mockRejectedValue(noAnswer());
+    vi.mocked(api.readRunningVersion).mockResolvedValue(null);
+    render(<AboutUpdatesSection canUpdate />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Update to v0.10.0' }));
+    await vi.advanceTimersByTimeAsync(5 * 60_000 + 6_000);
+    vi.mocked(api.rollbackThroughGuard).mockRejectedValue(new api.ProprUpdateError('The rollback guard at https://my-propr.fly.dev could not be reached: Failed to fetch', 'GUARD_UNREACHABLE', 0));
+    vi.mocked(api.readGuardRollback).mockResolvedValue(null);
+    fireEvent.click(await screen.findByRole('button', { name: 'Roll back to 0.9.4' }));
+    expect(await screen.findByText(/could not be reached: Failed to fetch/)).toBeInTheDocument();
+    expect(screen.queryByText(/Rolling back to 0\.9\.4/)).toBeNull();
+  });
+});
