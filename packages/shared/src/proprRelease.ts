@@ -34,13 +34,26 @@ export const FLY_UPDATE_GUARD_ROLE = 'update-guard';
 /** The sentence the update page and the CLI show about the repository's fly.toml pin. */
 export const FLY_UPDATE_PIN_NOTE = 'To keep this version on future dashboard deploys, redeploy from an up-to-date integry/propr `main`.';
 /**
- * Set by a rollback in the ProPR container's env: the version rolled back
- * from. When that version migrated the database past the image rolled back
- * to, the image restores, as it boots and before its migration gate, the
- * copy of the database that version took before migrating (see
- * `packages/core/src/db/databaseSnapshot.ts`). An update never carries it.
+ * A rollback runs in two restarts, so that going back to an earlier image
+ * never needs code that image does not have. First the Machine restarts on
+ * the image it runs now (the newer one) in a restore-only boot: its command is
+ * replaced by {@link FLY_ROLLBACK_RESTORE_ENTRY}, which puts the database back
+ * as the earlier image left it, then switches the Machine to that image itself
+ * through the Machines API, with the original command (see
+ * packages/api/services/proprUpdate/rollbackRestore.ts). This env var carries
+ * the plan ({@link FlyRollbackRestorePlan}) to that boot.
  */
-export const PROPR_RESTORE_DATABASE_ENV = 'PROPR_UPDATE_RESTORE_DATABASE';
+export const FLY_ROLLBACK_RESTORE_ENV = 'PROPR_UPDATE_ROLLBACK';
+/** The compiled restore-only boot in the app image (dist/ under /usr/src/app). */
+export const FLY_ROLLBACK_RESTORE_ENTRY = '/usr/src/app/dist/packages/api/services/proprUpdate/rollbackRestoreMain.js';
+/** Where the restore-only boot finds the Fly token it switches the Machine with. */
+export const FLY_ROLLBACK_RESTORE_TOKEN_PATH = '/run/propr-update-rollback/fly-token';
+/**
+ * Image label (docker/Dockerfile.app.prod) of an app image that ships the
+ * restore-only boot. An image without it (published before it existed)
+ * cannot restore the database for a rollback away from it.
+ */
+export const PROPR_ROLLBACK_RESTORE_LABEL = 'dev.propr.rollback-restore';
 
 /**
  * Idle-detector signals that mean work an update's restart would interrupt
@@ -227,6 +240,41 @@ export async function proprAppImageExists(version: string, options: { fetchImpl?
   return true;
 }
 
+/**
+ * The labels of `docker.io/propr/app:<version>` (its image config, for the
+ * linux/amd64 image of a multi-platform release). Throws when the registry
+ * cannot be read, so an outage is never taken for an image without a label.
+ */
+export async function proprAppImageLabels(version: string, options: { fetchImpl?: typeof fetch; timeoutMs?: number } = {}): Promise<Record<string, string>> {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const tag = normalizeStableVersion(version);
+  if (!tag) throw new Error(`${version} is not a stable ProPR release`);
+  const timeout = () => AbortSignal.timeout(options.timeoutMs ?? 10_000);
+  const tokenResponse = await fetchImpl('https://auth.docker.io/token?service=registry.docker.io&scope=repository:propr/app:pull', { signal: timeout() });
+  if (!tokenResponse.ok) throw new Error(`Docker Hub token request returned HTTP ${tokenResponse.status}`);
+  const { token } = await tokenResponse.json() as { token?: unknown };
+  if (typeof token !== 'string' || !token) throw new Error('Docker Hub did not return a pull token');
+  const get = async (path: string, accept: string): Promise<JsonRecord> => {
+    const response = await fetchImpl(`https://registry-1.docker.io/v2/propr/app/${path}`, { headers: { Authorization: `Bearer ${token}`, Accept: accept }, signal: timeout() });
+    if (!response.ok) throw new Error(`Docker Hub returned HTTP ${response.status} for ${path}`);
+    const body = await response.json() as unknown;
+    if (!isRecord(body)) throw new Error(`Docker Hub returned no JSON object for ${path}`);
+    return body;
+  };
+  let manifest = await get(`manifests/${encodeURIComponent(tag)}`, MANIFEST_ACCEPT);
+  if (Array.isArray(manifest.manifests)) {
+    const entries = manifest.manifests.filter(isRecord);
+    const amd64 = entries.find(entry => isRecord(entry.platform) && entry.platform.os === 'linux' && entry.platform.architecture === 'amd64') ?? entries[0];
+    if (!amd64 || typeof amd64.digest !== 'string') throw new Error(`${proprAppImage(tag)} lists no image`);
+    manifest = await get(`manifests/${amd64.digest}`, MANIFEST_ACCEPT);
+  }
+  const digest = isRecord(manifest.config) ? manifest.config.digest : undefined;
+  if (typeof digest !== 'string') throw new Error(`${proprAppImage(tag)} has no image config`);
+  const config = await get(`blobs/${digest}`, 'application/json');
+  const labels = isRecord(config.config) && isRecord(config.config.Labels) ? config.config.Labels : {};
+  return Object.fromEntries(Object.entries(labels).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
+}
+
 // ---------------------------------------------------------------------------
 // Fly Machine image switch
 // ---------------------------------------------------------------------------
@@ -238,7 +286,7 @@ export interface FlyMachineSnapshot {
   state?: string;
   region?: string;
   instance_id?: string;
-  image_ref?: { registry?: string; repository?: string; tag?: string; digest?: string } | null;
+  image_ref?: { registry?: string; repository?: string; tag?: string; digest?: string; labels?: Record<string, string> | null } | null;
   config?: JsonRecord;
 }
 
@@ -283,48 +331,173 @@ export interface FlyMachineImageUpdate {
   toImage: string;
 }
 
-/** `env` with the database restore request set to `restoreFrom`, or removed when null. */
-function withRestoreRequest(env: unknown, restoreFrom: string | null): JsonRecord | undefined {
-  const next: JsonRecord = isRecord(env) ? { ...env } : {};
-  if (restoreFrom) next[PROPR_RESTORE_DATABASE_ENV] = restoreFrom;
-  else delete next[PROPR_RESTORE_DATABASE_ENV];
-  return isRecord(env) || restoreFrom ? next : undefined;
-}
-
 export interface FlyMachineImageUpdateOptions {
   /** Record the image replaced in the metadata (an update); false for a rollback. */
   recordPrevious?: boolean;
-  /**
-   * A rollback from this version: the image rolled back to restores the
-   * database copy that version took before migrating, when it cannot start
-   * on the database as it is. Null or omitted: no restore (an update, or a
-   * rollback that needs none), and any earlier request is removed.
-   */
-  restoreDatabaseFrom?: string | null;
+}
+
+/** What a rollback's restore-only boot does, carried in {@link FLY_ROLLBACK_RESTORE_ENV}. */
+export interface FlyRollbackRestorePlan {
+  /** The image the Machine runs (the version that restores the database). */
+  fromImage: string;
+  /** The image the Machine is switched to once the database is restored. */
+  toImage: string;
+  requestedAt: string;
+  /** The fields the restore-only boot replaced, as they were (absent ones are left out). */
+  original: JsonRecord;
+}
+
+/** The Fly token the restore-only boot switches the Machine with: a Fly secret by name, or a value. */
+export type FlyRollbackRestoreToken = { secretName: string } | { value: string };
+
+/** Base64 of a string's UTF-8 bytes, without Node's Buffer (this module also runs in browsers). */
+function base64Utf8(value: string): string {
+  let binary = '';
+  for (const byte of new TextEncoder().encode(value)) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+const RESTORE_TOP_LEVEL_FIELDS = ['init', 'files'] as const;
+const RESTORE_CONTAINER_FIELDS = ['cmd', 'entrypoint', 'exec', 'files'] as const;
+
+/** Where the ProPR app runs in a config: the top level (dashboard launch) or one container (`propr deploy fly`). */
+function proprAppSlot(config: JsonRecord): { record: JsonRecord; fields: readonly string[] } | null {
+  if (typeof config.image === 'string' && isProprAppImage(config.image)) return { record: config, fields: RESTORE_TOP_LEVEL_FIELDS };
+  const containers = Array.isArray(config.containers) ? config.containers.filter(isRecord) : [];
+  const apps = containers.filter(container => typeof container.image === 'string' && isProprAppImage(container.image));
+  if (apps.length > 1) throw new Error(`The Machine runs ${apps.length} ProPR app containers; a rollback restores the database from one, so roll it back with propr deploy fly instead`);
+  return apps[0] ? { record: apps[0], fields: RESTORE_CONTAINER_FIELDS } : null;
+}
+
+/**
+ * A Fly dashboard launch: ProPR and Redis in one container started by
+ * scripts/fly-launch-entrypoint.sh, which (in an image that ships the
+ * restore-only boot) starts that boot in place of ProPR when the plan is set.
+ */
+function isFlyDashboardLaunchConfig(config: JsonRecord): boolean {
+  return typeof config.image === 'string' && isProprAppImage(config.image) && isRecord(config.env) && config.env.PROPR_FLY_LAUNCH === '1';
+}
+
+/** The restore-only boot a Machine config is set up for, or null. */
+export function flyRollbackRestorePlan(config: JsonRecord | undefined): FlyRollbackRestorePlan | null {
+  if (!config) return null;
+  let slot: ReturnType<typeof proprAppSlot>;
+  try {
+    slot = proprAppSlot(config);
+  } catch {
+    return null;
+  }
+  const raw = slot && isRecord(slot.record.env) ? slot.record.env[FLY_ROLLBACK_RESTORE_ENV] : undefined;
+  if (typeof raw !== 'string') return null;
+  try {
+    const plan = JSON.parse(raw) as FlyRollbackRestorePlan;
+    return plan && typeof plan.fromImage === 'string' && typeof plan.toImage === 'string' && isRecord(plan.original) ? plan : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Puts back what a restore-only boot replaced in `config` (in place); nothing when it is not set up for one. */
+function revertRollbackRestoreBoot(config: JsonRecord): void {
+  const plan = flyRollbackRestorePlan(config);
+  const slot = plan ? proprAppSlot(config) : null;
+  if (!plan || !slot) return;
+  for (const field of slot.fields) delete slot.record[field];
+  for (const [field, value] of Object.entries(plan.original)) if (slot.fields.includes(field)) slot.record[field] = structuredClone(value);
+  const env = { ...(slot.record.env as JsonRecord) };
+  delete env[FLY_ROLLBACK_RESTORE_ENV];
+  slot.record.env = env;
+}
+
+/**
+ * The first restart of a rollback: the Machine keeps its image and every
+ * other setting, but its ProPR app runs the restore-only boot instead of its
+ * command (a dashboard launch keeps its command, whose script starts Redis
+ * and then the boot), with the plan in its env and the Fly token as a file. The boot
+ * restores the database, then switches the Machine to `toImage` with its
+ * original command ({@link buildFlyMachineImageUpdate} puts it back), or, if
+ * the database cannot be made to fit `toImage`, back to how it was.
+ */
+export function buildFlyRollbackRestoreBoot(
+  machine: FlyMachineSnapshot,
+  options: { toImage: string; token: FlyRollbackRestoreToken; requestedAt: string },
+): FlyMachineImageUpdate {
+  const config = isRecord(machine.config) ? structuredClone(machine.config) : null;
+  if (!config) throw new Error(`Machine ${machine.id} has no config to update`);
+  // A restore-only boot already set up (a retry) is replaced, not nested.
+  revertRollbackRestoreBoot(config);
+  const fromImage = flyMachineAppImage(config);
+  const slot = proprAppSlot(config);
+  if (!fromImage || !slot) throw new Error(`Machine ${machine.id} does not run the ProPR app image (${PROPR_APP_IMAGE_REPOSITORY})`);
+  const original: JsonRecord = {};
+  for (const field of slot.fields) if (field in slot.record) original[field] = structuredClone(slot.record[field]);
+  const plan: FlyRollbackRestorePlan = { fromImage, toImage: options.toImage, requestedAt: options.requestedAt, original };
+  const entry = ['node', FLY_ROLLBACK_RESTORE_ENTRY];
+  if (isFlyDashboardLaunchConfig(config)) {
+    // scripts/fly-launch-entrypoint.sh runs the restore-only boot instead of ProPR when the plan is set, with Redis up.
+  } else if (slot.record === config) {
+    const init: JsonRecord = isRecord(config.init) ? { ...config.init } : {};
+    delete init.cmd;
+    delete init.entrypoint;
+    config.init = { ...init, exec: entry };
+  } else {
+    delete slot.record.cmd;
+    delete slot.record.entrypoint;
+    slot.record.exec = entry;
+  }
+  const tokenFile = 'secretName' in options.token
+    ? { guest_path: FLY_ROLLBACK_RESTORE_TOKEN_PATH, secret_name: options.token.secretName }
+    : { guest_path: FLY_ROLLBACK_RESTORE_TOKEN_PATH, raw_value: base64Utf8(options.token.value) };
+  const files = Array.isArray(slot.record.files) ? slot.record.files.filter(file => !isRecord(file) || file.guest_path !== FLY_ROLLBACK_RESTORE_TOKEN_PATH) : [];
+  slot.record.files = [...files, tokenFile];
+  slot.record.env = { ...(isRecord(slot.record.env) ? slot.record.env : {}), [FLY_ROLLBACK_RESTORE_ENV]: JSON.stringify(plan) };
+  return {
+    body: { config, skip_launch: false, ...(machine.region ? { region: machine.region } : {}) },
+    fromImage,
+    toImage: options.toImage,
+  };
+}
+
+/**
+ * The config to put back when a restore-only boot cannot restore the
+ * database: the Machine as it was before the rollback (same image, its own command).
+ */
+export function buildFlyRollbackRestoreAbort(machine: FlyMachineSnapshot): FlyMachineImageUpdate['body'] {
+  const config = isRecord(machine.config) ? structuredClone(machine.config) : null;
+  if (!config) throw new Error(`Machine ${machine.id} has no config to update`);
+  revertRollbackRestoreBoot(config);
+  return { config, skip_launch: false, ...(machine.region ? { region: machine.region } : {}) };
+}
+
+/**
+ * Whether the image a Machine runs ships the restore-only boot, from the image
+ * labels the Machines API reports: null when it reports none (unknown).
+ */
+export function flyMachineShipsRollbackRestore(machine: FlyMachineSnapshot): boolean | null {
+  const labels = machine.image_ref?.labels;
+  if (!isRecord(labels)) return null;
+  return labels[PROPR_ROLLBACK_RESTORE_LABEL] === '1';
 }
 
 /**
  * The Machines API update that switches every ProPR app image in the
  * Machine's config to `toImage` and keeps the rest of the config as it is
  * (Redis, the tunnel sidecar, mounts, services). The image it replaces goes in
- * the metadata so a rollback (or the CLI) can find it.
+ * the metadata so a rollback (or the CLI) can find it. A restore-only boot
+ * the config was set up for is undone.
  */
 export function buildFlyMachineImageUpdate(machine: FlyMachineSnapshot, toImage: string, options: FlyMachineImageUpdateOptions = {}): FlyMachineImageUpdate {
   const config = isRecord(machine.config) ? structuredClone(machine.config) : null;
   if (!config) throw new Error(`Machine ${machine.id} has no config to update`);
   const fromImage = flyMachineAppImage(config);
   if (!fromImage) throw new Error(`Machine ${machine.id} does not run the ProPR app image (${PROPR_APP_IMAGE_REPOSITORY}); update it with propr deploy fly instead`);
-  const restoreFrom = options.restoreDatabaseFrom?.trim() || null;
-  if (typeof config.image === 'string' && isProprAppImage(config.image)) {
-    config.image = toImage;
-    const env = withRestoreRequest(config.env, restoreFrom);
-    if (env) config.env = env;
-  }
+  // A rollback's restore-only boot never outlives a switch: the app's own command comes back.
+  revertRollbackRestoreBoot(config);
+  if (typeof config.image === 'string' && isProprAppImage(config.image)) config.image = toImage;
   if (Array.isArray(config.containers)) {
     config.containers = config.containers.map(container => {
       if (!isRecord(container) || typeof container.image !== 'string' || !isProprAppImage(container.image)) return container;
-      const env = withRestoreRequest(container.env, restoreFrom);
-      return { ...container, image: toImage, ...(env ? { env } : {}) };
+      return { ...container, image: toImage };
     });
   }
   const metadata = isRecord(config.metadata) ? { ...config.metadata } : {};
@@ -338,17 +511,15 @@ export function buildFlyMachineImageUpdate(machine: FlyMachineSnapshot, toImage:
 }
 
 /**
- * Roll a Machine back to the image recorded before its last self-update. The
- * record is cleared so a second rollback cannot bounce between two images.
- * `restoreDatabaseFrom` (the version rolled back from) lets the previous
- * image restore the database copy taken before that version migrated it.
+ * The switch that ends a rollback: the Machine to `toImage`, with the app's
+ * own command. The previous-image record is cleared when it names `toImage`,
+ * so a second rollback cannot bounce between two images. The database must
+ * already fit `toImage` (the restore-only boot sees to it).
  */
-export function buildFlyMachineRollback(machine: FlyMachineSnapshot, options: { restoreDatabaseFrom?: string | null } = {}): FlyMachineImageUpdate {
-  const previous = flyMachinePreviousImage(machine.config);
-  if (!previous) throw new Error(`Machine ${machine.id} has no recorded previous image to roll back to`);
-  const update = buildFlyMachineImageUpdate(machine, previous, { recordPrevious: false, restoreDatabaseFrom: options.restoreDatabaseFrom });
+export function buildFlyMachineRollbackSwitch(machine: FlyMachineSnapshot, toImage: string): FlyMachineImageUpdate {
+  const update = buildFlyMachineImageUpdate(machine, toImage, { recordPrevious: false });
   const metadata = { ...(update.body.config.metadata as JsonRecord) };
-  delete metadata[FLY_PREVIOUS_IMAGE_METADATA_KEY];
+  if (metadata[FLY_PREVIOUS_IMAGE_METADATA_KEY] === toImage) delete metadata[FLY_PREVIOUS_IMAGE_METADATA_KEY];
   update.body.config.metadata = metadata;
   return update;
 }
@@ -389,10 +560,10 @@ export function isDefinitiveFlyRefusal(error: unknown): boolean {
 export type FlySwitchOutcome = 'switched' | 'refused' | 'unknown';
 
 /**
- * What a Machine switch to `toImage` whose request failed did, read from the
- * Machine: `switched` when it now runs `toImage` (Fly accepted the switch and
- * the answer was lost), `refused` when it does not and Fly refused the
- * request, `unknown` when it does not (or cannot be read) and Fly never
+ * What a Machine switch whose request failed did, read from the Machine:
+ * `switched` when it shows the change (`applied`: it runs that image, or
+ * passes that check; Fly accepted the switch and the answer was lost),
+ * `refused` when it does not and Fly refused the request, `unknown` when it does not (or cannot be read) and Fly never
  * answered. An unknown switch may still be applied, so whatever protects or
  * recovers it (the restart hold, the rollback guard, the pending record) is
  * kept rather than released.
@@ -400,10 +571,11 @@ export type FlySwitchOutcome = 'switched' | 'refused' | 'unknown';
 export async function reconcileFailedFlySwitch(
   error: unknown,
   readMachine: () => Promise<FlyMachineSnapshot | null | undefined>,
-  toImage: string,
+  applied: string | ((machine: FlyMachineSnapshot) => boolean),
 ): Promise<{ outcome: FlySwitchOutcome; machine: FlyMachineSnapshot | null }> {
   const machine = (await readMachine().catch(() => null)) ?? null;
-  if (machine && flyMachineAppImage(machine.config) === toImage) return { outcome: 'switched', machine };
+  const shows = typeof applied === 'string' ? (candidate: FlyMachineSnapshot) => flyMachineAppImage(candidate.config) === applied : applied;
+  if (machine && shows(machine)) return { outcome: 'switched', machine };
   return { outcome: isDefinitiveFlyRefusal(error) ? 'refused' : 'unknown', machine };
 }
 

@@ -3,12 +3,14 @@ import { after, describe, test } from 'node:test';
 import { db } from '@propr/core';
 import {
   FLY_PREVIOUS_IMAGE_METADATA_KEY,
-  PROPR_RESTORE_DATABASE_ENV,
+  FLY_ROLLBACK_RESTORE_ENTRY,
+  FLY_ROLLBACK_RESTORE_TOKEN_PATH,
+  flyRollbackRestorePlan,
   type FlyMachineSnapshot,
   type FlyMachineUpdateClient,
 } from '@propr/shared';
 import { createFlySelfUpdate } from '../services/proprUpdate/flySelfUpdate.js';
-import { harness, rejectsWith, type Harness } from './proprUpdateTestHelpers.js';
+import { afterRestoreBoot, harness, rejectsWith, type Harness } from './proprUpdateTestHelpers.js';
 
 // Importing @propr/core (through the update service) opens its database connection.
 after(async () => { await db.destroy(); });
@@ -109,7 +111,7 @@ describe('Fly self-update: the recovery handle reaches the page before the resta
   });
 });
 
-describe('Fly rollback: the database the previous image starts on (F20)', () => {
+describe('Fly rollback: the database the previous image starts on (F20, F21)', () => {
   const updated = (): FlyMachineSnapshot => ({
     id: 'm-123', region: 'iad',
     config: { image: 'docker.io/propr/app:0.10.0', metadata: { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: 'docker.io/propr/app:0.9.4' } },
@@ -131,8 +133,12 @@ describe('Fly rollback: the database the previous image starts on (F20)', () => 
 
     const record = await update.rollback({ restoreDatabase: true });
     assert.equal(record.toImage, 'docker.io/propr/app:0.9.4');
-    assert.equal(h.updates[0].config.image, 'docker.io/propr/app:0.9.4');
-    assert.deepEqual(h.updates[0].config.env, { [PROPR_RESTORE_DATABASE_ENV]: '0.10.0' });
+    // 0.10.0 restores the database in its restore-only boot (with the app's token secret), then switches to 0.9.4: nothing is asked of 0.9.4.
+    const plan = flyRollbackRestorePlan(h.updates[0].config);
+    assert.equal(plan?.fromImage, 'docker.io/propr/app:0.10.0');
+    assert.equal(plan?.toImage, 'docker.io/propr/app:0.9.4');
+    assert.deepEqual(h.updates[0].config.files, [{ guest_path: FLY_ROLLBACK_RESTORE_TOKEN_PATH, secret_name: 'PROPR_FLY_UPDATE_TOKEN' }]);
+    assert.equal(afterRestoreBoot(h.updates[0]).config.image, 'docker.io/propr/app:0.9.4');
   });
 
   test('a database migrated without a copy to restore is not rolled back onto an image that cannot start', async () => {
@@ -141,17 +147,38 @@ describe('Fly rollback: the database the previous image starts on (F20)', () => 
     h.deps.rollbackDatabase = async () => ({ kind: 'unavailable', migrations: ['20261207020000_b.js'] });
     const update = createFlySelfUpdate(h.deps);
     const refused = await rejectsWith(update.rollback({ restoreDatabase: true, confirmRunningWork: true }), 'DATABASE_INCOMPATIBLE');
-    assert.match(refused.message, /copy taken before the update is missing\. Nothing was changed/);
+    assert.match(refused.message, /no copy from before the update is on the volume\. Nothing was changed/);
     assert.equal(h.updates.length, 0);
   });
 
-  test('a compatible database is rolled back as it is, and any earlier restore request is dropped', async () => {
+  test('a database whose provenance is unknown (no record of what the running version applied) is not rolled back', async () => {
+    const h = harness({ machine: updated() });
+    h.deps.currentVersion = '0.10.0';
+    h.deps.rollbackDatabase = async () => ({ kind: 'unknown', reason: 'no readable record of the migrations 0.10.0 found when it started is on the volume' });
+    const update = createFlySelfUpdate(h.deps);
+    assert.equal((await update.status()).rollbackDatabase?.kind, 'unknown');
+    const refused = await rejectsWith(update.rollback({ restoreDatabase: true, confirmRunningWork: true }), 'DATABASE_INCOMPATIBLE');
+    assert.match(refused.message, /Whether 0\.9\.4 can start on the database is unknown/);
+    assert.equal(h.updates.length, 0);
+    assert.deepEqual(h.events, []);
+  });
+
+  test('a compatible database is rolled back through the restore-only boot too, which keeps the env and the command to give back', async () => {
     const machine = updated();
-    machine.config = { ...machine.config, env: { [PROPR_RESTORE_DATABASE_ENV]: '0.9.9', KEEP: '1' } };
-    const h = harness({ machine });
+    machine.config = { ...machine.config, env: { KEEP: '1' }, init: { cmd: ['sh', 'scripts/start.sh'] }, files: [{ guest_path: '/etc/x', raw_value: 'eA==' }] };
+    const h = harness({ machine, env: { PROPR_FLY_UPDATE_TOKEN: '' }, acceptedTokens: ['stored-token'] });
+    h.store.writeToken('stored-token');
     h.deps.currentVersion = '0.10.0';
     await createFlySelfUpdate(h.deps).rollback({});
-    assert.deepEqual(h.updates[0].config.env, { KEEP: '1' });
+    const boot = h.updates[0].config;
+    assert.deepEqual(boot.init, { exec: ['node', FLY_ROLLBACK_RESTORE_ENTRY] });
+    // A token from the volume reaches the boot as a file value, never as an env var.
+    assert.deepEqual(boot.files, [{ guest_path: '/etc/x', raw_value: 'eA==' }, { guest_path: FLY_ROLLBACK_RESTORE_TOKEN_PATH, raw_value: Buffer.from('stored-token').toString('base64') }]);
+    assert.equal(Object.values(boot.env as Record<string, string>).some(value => value.includes('stored-token')), false);
+    const switched = afterRestoreBoot(h.updates[0]).config;
+    assert.deepEqual(switched.init, { cmd: ['sh', 'scripts/start.sh'] });
+    assert.deepEqual(switched.files, [{ guest_path: '/etc/x', raw_value: 'eA==' }]);
+    assert.deepEqual(switched.env, { KEEP: '1' });
   });
 
   test('without a rollback image the status reports nothing about the database', async () => {

@@ -33,7 +33,11 @@ const RollbackDatabaseState = component('FlyRollbackDatabase', z.discriminatedUn
   z.object({
     kind: z.literal('unavailable'),
     migrations: z.array(z.string()),
-  }).describe('The running version migrated the database and the copy from before is missing: the rollback is refused (`DATABASE_INCOMPATIBLE`).'),
+  }).describe('The running version migrated the database and no copy from before is on the volume (missing, or not taken with `PROPR_UPDATE_DB_SNAPSHOT=off`): the rollback is refused (`DATABASE_INCOMPATIBLE`).'),
+  z.object({
+    kind: z.literal('unknown'),
+    reason: z.string(),
+  }).describe('No readable record of the migrations the running version found when it started: what it applied is unknown, so the rollback is refused (`DATABASE_INCOMPATIBLE`).'),
 ]), 'What a rollback from the running version does to the database.');
 
 export const ProprUpdateStatus = component('ProprUpdateStatus', z.object({
@@ -222,14 +226,14 @@ export const PROPR_UPDATE_ROUTE_DOCS: Record<string, RouteDoc> = {
   'POST /api/admin/updates/fly/rollback': {
     operationId: 'rollbackFlyUpdate',
     summary: 'Roll this Fly Machine back to the image it ran before the last update',
-    description: 'Refuses while work is running (unless confirmed), like an update. A completed rollback consumes its target, so a second rollback does not switch back to the image just rolled back from. When the running version migrated the database past the image rolled back to, that image starts only on the copy of the database taken before the update: the rollback asks it to restore that copy as it boots, once confirmed with `restoreDatabase` (changes made since are discarded; the current database is kept on the volume).',
+    description: 'Refuses while work is running (unless confirmed), like an update. A completed rollback consumes its target, so a second rollback does not switch back to the image just rolled back from. The rollback needs nothing from the image it goes back to: the Machine first restarts on the image it runs now in a restore-only boot, which restores the copy of the database taken before the update when the running version migrated it (confirmed with `restoreDatabase`; changes made since are discarded and the current database is kept on the volume), resumes held work, then switches the Machine to the earlier image itself. When the database cannot be restored, that boot switches nothing and puts the Machine back as it was, recording why in `lastUpdate`.',
     tags: ['Administration'],
     requestBody: { schema: FlyRollbackRequest },
     responses: {
       202: { description: 'Fly accepted the rollback and restarts the Machine, or did not answer and may still (`update.message` says so).', schema: FlyUpdateAccepted },
       400: { description: 'An invalid body.' },
       403: TOKEN_ERRORS[403],
-      409: { description: 'Running work needs confirming (`RUNNING_WORK`), the database copy from before the update must be restored and that needs confirming (`DATABASE_RESTORE_REQUIRED`) or is missing (`DATABASE_INCOMPATIBLE`), another update or rollback is restarting the instance (`RESTART_IN_PROGRESS`), no rollback target is outstanding (`NO_ROLLBACK_IMAGE`), or not on Fly.' },
+      409: { description: 'Running work needs confirming (`RUNNING_WORK`), the database copy from before the update must be restored and that needs confirming (`DATABASE_RESTORE_REQUIRED`) or is missing, or what the running version applied is unknown (`DATABASE_INCOMPATIBLE`), another update or rollback is restarting the instance (`RESTART_IN_PROGRESS`), no rollback target is outstanding (`NO_ROLLBACK_IMAGE`), or not on Fly.' },
       428: { description: 'No Fly token is configured; code `TOKEN_REQUIRED`.' },
       502: TOKEN_ERRORS[502],
     },

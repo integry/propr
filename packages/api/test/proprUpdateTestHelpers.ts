@@ -4,8 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after } from 'node:test';
 import {
+  FLY_ROLLBACK_RESTORE_ENTRY,
   FlyUpdateApiError,
+  buildFlyMachineRollbackSwitch,
   classifyUpdateRunningWork,
+  flyRollbackRestorePlan,
   type FlyMachineImageUpdate,
   type FlyMachineSnapshot,
   type FlyMachineUpdateClient,
@@ -122,4 +125,18 @@ export async function rejectsWith(promise: Promise<unknown>, code: string): Prom
 export async function prepareAndStart(update: FlySelfUpdate, input: { version?: string; confirmRunningWork?: boolean } = {}): Promise<StartedFlyUpdate> {
   const prepared = await update.prepare({ version: input.version });
   return update.start({ operationId: prepared.operationId, confirmRunningWork: input.confirmRunningWork });
+}
+
+/**
+ * A rollback's first restart sets up the restore-only boot on the image the
+ * Machine runs; that boot then makes the switch this returns. Asserts the
+ * restore-only boot is what `body` asks for (the image unchanged, the boot's
+ * entry in place of the app's command).
+ */
+export function afterRestoreBoot(body: FlyMachineImageUpdate['body'], machineId = 'm-123'): FlyMachineImageUpdate['body'] {
+  const plan = flyRollbackRestorePlan(body.config);
+  assert.ok(plan, 'the rollback sets up the restore-only boot');
+  assert.equal(body.config.image, plan.fromImage, 'the restore-only boot runs on the image the Machine runs');
+  assert.deepEqual((body.config.init as { exec?: string[] } | undefined)?.exec, ['node', FLY_ROLLBACK_RESTORE_ENTRY]);
+  return buildFlyMachineRollbackSwitch({ id: machineId, config: body.config }, plan.toImage).body;
 }

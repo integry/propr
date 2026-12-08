@@ -11,10 +11,14 @@
  *   instance that cannot hold or report it, refuses the restart unless --yes;
  * - the target image must exist on Docker Hub;
  * - the replaced image is recorded in the Machine metadata, and
- *   `--update --rollback` switches back to it, naming the version it leaves
- *   so that the previous image, as it boots, restores the database copy taken
- *   before that version migrated it when it cannot start on the database as
- *   it is (packages/core/src/db/databaseSnapshot.ts);
+ *   `--update --rollback` goes back to it without relying on anything in that
+ *   (possibly much older) image: the Machine restarts on the image it runs now
+ *   in a restore-only boot, which restores the database copy taken before that
+ *   version migrated it (when it did), then switches the Machine to the
+ *   previous image itself (packages/api/services/proprUpdate/rollbackRestore.ts).
+ *   An image that does not ship that boot (published before it, or whose
+ *   labels cannot be read) is not rolled back from: nothing could restore the
+ *   database, and the previous image would refuse a migrated one;
  * - once the hold is in place the Machine is read again and the update is
  *   checked and built from that read: another update may have switched it
  *   since the first read (its hold had ended), and a snapshot from before
@@ -34,10 +38,13 @@ import {
   FLY_UPDATE_PIN_NOTE,
   FLY_UPDATE_TOKEN_ENV,
   RESTART_HOLD_SWITCH_MARGIN_MS,
+  FLY_ROLLBACK_RESTORE_ENTRY,
   buildFlyMachineImageUpdate,
-  buildFlyMachineRollback,
+  buildFlyRollbackRestoreBoot,
   flyMachineAppImage,
+  flyMachinePreviousImage,
   flyPublicUrl,
+  flyRollbackRestorePlan,
   isFlyUpdateGuardMachine,
   normalizeStableVersion,
   proprAppImage,
@@ -46,6 +53,7 @@ import {
   updateTargetProblem,
   type FlyMachineImageUpdate,
   type FlyMachineSnapshot,
+  type FlyRollbackRestoreToken,
   type IdleBlocker,
   type ProprRelease,
 } from "@propr/shared";
@@ -69,6 +77,11 @@ export interface FlyUpdateCliDeps {
   waitStarted(app: string, machine: FlyMachineSnapshot): Promise<void>;
   latestRelease(): Promise<ProprRelease | null>;
   imageExists(version: string): Promise<boolean>;
+  /**
+   * Whether `image` (the one the Machine runs) ships the restore-only boot a
+   * rollback away from it needs; null when that cannot be told.
+   */
+  shipsRollbackRestore(machine: FlyMachineSnapshot, image: string): Promise<boolean | null>;
   /** The version /health reports, or null when it does not answer. */
   healthVersion(url: string): Promise<string | null>;
   /** For --dry-run only: work a restart would interrupt, from the published status; null when it cannot be read. */
@@ -200,7 +213,7 @@ async function rereadForSwitch(
   deps: FlyUpdateCliDeps,
   machineId: string,
   planned: FlyMachineImageUpdate,
-  targetVersion: string | null,
+  target: { version: string } | { rollback: FlyRollbackRestoreToken; requestedAt: string },
   withSecret: boolean,
 ): Promise<{ update: FlyMachineImageUpdate; body: FlyMachineImageUpdate["body"] } | null> {
   const machine = (await deps.listMachines(options.app)).find((candidate) => candidate.id === machineId);
@@ -208,12 +221,14 @@ async function rereadForSwitch(
   const fromImage = flyMachineAppImage(machine.config);
   if (!fromImage) throw new Error(`Machine ${machineId} no longer runs the ProPR app image; nothing was changed`);
   let update: FlyMachineImageUpdate;
-  if (targetVersion === null) {
-    update = buildFlyMachineRollback(machine, { restoreDatabaseFrom: proprImageVersion(fromImage) });
-    if (update.toImage !== planned.toImage || update.fromImage !== planned.fromImage) {
-      throw new Error(`Machine ${machineId} changed while the rollback was being prepared (it now runs ${update.fromImage} and would roll back to ${update.toImage}); nothing was changed. Run the command again.`);
+  if ("rollback" in target) {
+    const previous = flyMachinePreviousImage(machine.config);
+    if (fromImage !== planned.fromImage || previous !== planned.toImage) {
+      throw new Error(`Machine ${machineId} changed while the rollback was being prepared (it now runs ${fromImage} and would roll back to ${previous ?? "no recorded image"}); nothing was changed. Run the command again.`);
     }
+    update = buildFlyRollbackRestoreBoot(machine, { toImage: planned.toImage, token: target.rollback, requestedAt: target.requestedAt });
   } else {
+    const targetVersion = target.version;
     const problem = updateTargetProblem(proprImageVersion(fromImage), targetVersion);
     if (problem?.code === "same_version") {
       deps.log(`Machine ${machineId} was switched to ${fromImage} meanwhile; nothing to update.`);
@@ -236,13 +251,22 @@ export async function runFlyUpdate(options: FlyUpdateCliOptions, deps: FlyUpdate
   let update: FlyMachineImageUpdate;
   /** The release an update installs; null for a rollback. */
   let targetVersion: string | null = null;
+  const now = deps.now ?? Date.now;
   if (options.rollback) {
-    const leaving = proprImageVersion(fromImage);
-    update = buildFlyMachineRollback(machine, { restoreDatabaseFrom: leaving });
-    deps.log(`${options.dryRun ? "Would roll" : "Rolling"} Machine ${machine.id} back from ${update.fromImage} to ${update.toImage}.`);
-    if (leaving) {
-      deps.log(`If ${leaving} migrated the database past ${proprImageVersion(update.toImage) ?? update.toImage}, the copy taken before it did is restored as the Machine starts: changes made since are discarded (the current database is kept on the volume).`);
+    const previous = flyMachinePreviousImage(machine.config);
+    if (!previous) throw new Error(`Machine ${machine.id} has no recorded previous image to roll back to`);
+    const leaving = proprImageVersion(fromImage) ?? fromImage;
+    const ships = await deps.shipsRollbackRestore(machine, fromImage).catch(() => null);
+    if (ships !== true) {
+      throw new Error(`${fromImage} ${ships === false ? "does not ship" : "could not be confirmed to ship"} the restore-only boot a rollback runs first (${FLY_ROLLBACK_RESTORE_ENTRY}), `
+        + `so nothing could restore the database ${leaving} may have migrated, and ${previous} refuses a migrated database. Nothing was changed. `
+        + `To recover a deployment that does not start, update it forward instead with \`propr deploy fly --update --app ${options.app}\`.`);
     }
+    // A placeholder token: the switch is built again, with the real one, once the Machine is read again.
+    update = buildFlyRollbackRestoreBoot(machine, { toImage: previous, token: { secretName: FLY_UPDATE_TOKEN_ENV }, requestedAt: new Date(now()).toISOString() });
+    deps.log(`${options.dryRun ? "Would roll" : "Rolling"} Machine ${machine.id} back from ${update.fromImage} to ${update.toImage}.`);
+    deps.log(`The Machine first restarts on ${leaving} in a restore-only boot: if ${leaving} migrated the database, the copy taken before it did is restored (changes made since are discarded; the current database is kept on the volume), `
+      + `then that boot switches the Machine to ${update.toImage}. If the database cannot be restored, nothing is switched and the Machine comes back on ${leaving}.`);
   } else {
     let target = options.version?.trim();
     if (!target) {
@@ -284,8 +308,15 @@ export async function runFlyUpdate(options: FlyUpdateCliOptions, deps: FlyUpdate
     if (secret === "created") deps.log(`Created an app-scoped deploy token for one-click updates from Settings (secret ${FLY_UPDATE_TOKEN_ENV}).`);
     withSecret = secret !== "unavailable";
   }
+  // The restore-only boot switches the Machine itself, with the app-scoped token secret (never the token this CLI was given).
+  if (options.rollback && !withSecret) {
+    throw new Error(`A rollback needs the app-scoped deploy token secret ${FLY_UPDATE_TOKEN_ENV} on ${options.app}: the Machine's restore-only boot switches it with that token. `
+      + `Install flyctl (this command then creates it), or run \`fly secrets set --stage ${FLY_UPDATE_TOKEN_ENV}="$(fly tokens create deploy -a ${options.app})" -a ${options.app}\`. Nothing was changed.`);
+  }
+  const switchTarget = options.rollback
+    ? { rollback: { secretName: FLY_UPDATE_TOKEN_ENV }, requestedAt: new Date(now()).toISOString() }
+    : { version: targetVersion as string };
 
-  const now = deps.now ?? Date.now;
   let hold: RestartHoldResult | null = null;
   let fresh: { update: FlyMachineImageUpdate; body: FlyMachineImageUpdate["body"] } | null = null;
   for (let attempt = 1; ; attempt += 1) {
@@ -304,7 +335,7 @@ export async function runFlyUpdate(options: FlyUpdateCliOptions, deps: FlyUpdate
     // The first read (and the checks made on it) predates the hold: another update may have switched the
     // Machine since, its hold already ended. Check and build the switch from the Machine as it is now.
     try {
-      fresh = await rereadForSwitch(options, deps, machine.id, update, targetVersion, withSecret);
+      fresh = await rereadForSwitch(options, deps, machine.id, update, switchTarget, withSecret);
     } catch (error) {
       await hold?.release().catch(() => undefined);
       throw error;
@@ -333,13 +364,17 @@ export async function runFlyUpdate(options: FlyUpdateCliOptions, deps: FlyUpdate
   try {
     updated = await deps.updateMachine(options.app, machine.id, fresh.body);
     // Accepted: the instance that boots after the restart lets held work start again.
-    deps.log("Fly accepted the new config; the Machine is restarting (migrations run on boot).");
+    deps.log(options.rollback
+      ? `Fly accepted the restore-only boot; the Machine restarts on ${update.fromImage}, restores the database if needed, then switches itself to ${update.toImage}.`
+      : "Fly accepted the new config; the Machine is restarting (migrations run on boot).");
   } catch (error) {
     // A failed request is not a refusal by itself: Fly may have accepted the switch and the answer been lost.
+    const requested = "requestedAt" in switchTarget ? switchTarget.requestedAt : null;
     const settled = await reconcileFailedFlySwitch(
       error,
       async () => (await deps.listMachines(options.app)).find((candidate) => candidate.id === machine.id),
-      update.toImage,
+      // A rollback shows as its restore-only boot set up, or as already switched by it.
+      (shown) => flyMachineAppImage(shown.config) === update.toImage || (requested !== null && flyRollbackRestorePlan(shown.config)?.requestedAt === requested),
     );
     if (settled.outcome === "refused") {
       await hold?.release().catch(() => undefined);
@@ -353,7 +388,9 @@ export async function runFlyUpdate(options: FlyUpdateCliOptions, deps: FlyUpdate
         : `if it switched and does not come up, roll back with \`propr deploy fly --update --rollback --app ${options.app}\``;
       throw new Error(`Fly did not confirm the switch of Machine ${machine.id} to ${update.toImage} (${reason}), and the Machine does not show it yet: it may still restart on it. Check \`fly status --app ${options.app}\`; ${recovery}.`);
     }
-    deps.log(`Fly did not answer the switch request (${reason}), but Machine ${machine.id} now runs ${update.toImage}; it is restarting (migrations run on boot).`);
+    deps.log(options.rollback
+      ? `Fly did not answer the switch request (${reason}), but Machine ${machine.id} shows the rollback; it is restarting for it.`
+      : `Fly did not answer the switch request (${reason}), but Machine ${machine.id} now runs ${update.toImage}; it is restarting (migrations run on boot).`);
     updated = settled.machine;
   }
   await deps.waitStarted(options.app, updated);
@@ -361,7 +398,7 @@ export async function runFlyUpdate(options: FlyUpdateCliOptions, deps: FlyUpdate
   const confirmed = await waitForVersion(deps, url, expected, healthTimeoutMs);
   if (!confirmed) {
     const recovery = options.rollback
-      ? `check \`fly logs --app ${options.app}\``
+      ? `check \`fly logs --app ${options.app}\` (a rollback whose database could not be restored puts the Machine back on ${update.fromImage} and says why)`
       : `roll back with \`propr deploy fly --update --rollback --app ${options.app}\` and check \`fly logs --app ${options.app}\``;
     throw new Error(`${url}/health did not report ${expected ?? update.toImage} in time; ${recovery}`);
   }

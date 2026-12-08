@@ -35,7 +35,14 @@ until valkey-cli -h 127.0.0.1 -p "$redis_port" ping >/dev/null 2>&1; do
   sleep 0.1
 done
 
-node dist/src/flyLaunch.js &
+# A rollback restarts the Machine on this image once, in a restore-only boot
+# (PROPR_UPDATE_ROLLBACK is then set): it needs Redis too, to resume the work
+# the rollback held back, then switches the Machine to the earlier image itself.
+if [ -n "${PROPR_UPDATE_ROLLBACK:-}" ]; then
+  node dist/packages/api/services/proprUpdate/rollbackRestoreMain.js &
+else
+  node dist/src/flyLaunch.js &
+fi
 app_pid=$!
 trap 'kill -TERM "$app_pid" 2>/dev/null' TERM INT
 

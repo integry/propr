@@ -875,6 +875,9 @@ export type FlyRollbackDatabase = {
 } | {
   kind: "unavailable";
   migrations: string[];
+} | {
+  kind: "unknown";
+  reason: string;
 };
 
 /** A short-lived Machine on the previous image that rolls the instance back if the new image never comes up. */

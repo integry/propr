@@ -5,9 +5,7 @@ import { fileURLToPath } from 'url';
 import logger from '../utils/logger.js';
 import { PROPR_VERSION } from '@propr/shared';
 import { applyDatabaseMigrations, assertDatabaseNotNewerThanCode, DatabaseNewerThanCodeError, describeDatabaseNewerThanCode } from './migrationGate.js';
-import {
-    DatabaseSnapshotError, describeRollbackDatabase, restoreDatabaseForRollback, snapshotDatabaseBeforeMigrations, type RollbackDatabaseState,
-} from './databaseSnapshot.js';
+import { DatabaseSnapshotError, snapshotDatabaseBeforeMigrations } from './databaseSnapshot.js';
 import { installSqliteRetry } from './sqliteRetry.js';
 import { assertRelativeDatabaseOnDataMount } from './dataMountGuard.js';
 
@@ -187,12 +185,11 @@ export async function runMigrations(): Promise<void> {
     try {
         logger.info('Running database migrations...');
 
-        const snapshotContext = { database: db, directory: migrationsDirectory, dbFilename, log: (message: string) => logger.warn(message) };
-        // A Fly rollback from a version that migrated the database past this build restores the copy it took first.
-        await restoreDatabaseForRollback(snapshotContext);
         await assertDatabaseNotNewerThanCode(db, migrationsDirectory);
-        // On Fly, a copy of the database comes before migrations, so a rollback can undo them.
-        await snapshotDatabaseBeforeMigrations({ ...snapshotContext, version: PROPR_VERSION });
+        // On Fly, what the database had (and a copy of it) is recorded before migrations, so a rollback can undo them.
+        await snapshotDatabaseBeforeMigrations({
+            database: db, directory: migrationsDirectory, dbFilename, version: PROPR_VERSION, log: (message: string) => logger.warn(message),
+        });
         await applyDatabaseMigrations(db);
         logger.info('Database migrations completed successfully');
     } catch (error) {
@@ -209,11 +206,6 @@ export async function runMigrations(): Promise<void> {
         }, 'Failed to run database migrations');
         throw err;
     }
-}
-
-/** What a Fly rollback from the running version would do to this database (see databaseSnapshot.ts). */
-export function describeDatabaseForRollback(version: string = PROPR_VERSION): Promise<RollbackDatabaseState> {
-    return describeRollbackDatabase({ database: db, dbFilename, version });
 }
 
 export async function closeConnection(): Promise<void> {

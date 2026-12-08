@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
-import { describe, test } from 'node:test';
+import { after, describe, test } from 'node:test';
+import { db } from '@propr/core';
 import type { Request, Response } from 'express';
 import { FLY_PREVIOUS_IMAGE_METADATA_KEY } from '@propr/shared';
 import { createFlySelfUpdate, FlyUpdateError, reconcileFlyUpdateAtBoot } from '../services/proprUpdate/flySelfUpdate.js';
 import { createProprUpdateRoutes, escapeErrorText } from '../routes/proprUpdateRoutes.js';
 import { harness, tempStore } from './proprUpdateTestHelpers.js';
+
+// Importing the update services opens @propr/core's database connection; close it so the process exits.
+after(async () => { await db.destroy(); });
 
 describe('boot reconciliation', () => {
   const base = { fromImage: 'docker.io/propr/app:0.9.4', toImage: 'docker.io/propr/app:0.10.0', fromVersion: '0.9.4', toVersion: '0.10.0', startedAt: '2026-12-07T00:00:00.000Z' };

@@ -1,17 +1,17 @@
 import type { RollbackDatabaseState } from '@propr/core';
 import {
   FLY_UPDATE_PIN_NOTE,
-  FLY_UPDATE_TOKEN_ENV,
   PROPR_AIR_GAPPED_ENV,
   PROPR_APP_IMAGE_REPOSITORY,
   PROPR_VERSION,
   RESTART_HOLD_SWITCH_MARGIN_MS,
   FlyUpdateApiError,
   buildFlyMachineImageUpdate,
-  buildFlyMachineRollback,
+  buildFlyRollbackRestoreBoot,
   createFlyMachineUpdateClient,
   flyMachineAppImage,
   flyMachinePreviousImage,
+  flyRollbackRestorePlan,
   normalizeStableVersion,
   proprAppImage,
   proprAppImageExists,
@@ -22,6 +22,7 @@ import {
   type FlyMachineUpdateClient,
 } from '@propr/shared';
 import type { ReleaseChecker } from './releaseChecker.js';
+import { flyTokenCandidates, flyTokenFileSource, type FlyTokenCandidate, type FlyTokenSource } from './flyTokens.js';
 import { RestartHoldActiveError, type RestartGate, type RestartHold } from './restartGate.js';
 import { createFlyAppMachinesClient, launchRollbackGuard } from './rollbackGuard.js';
 import type { FlyUpdateRecord, UpdateStore } from './updateStore.js';
@@ -32,6 +33,7 @@ import {
 import { requireRollbackDatabase } from './rollbackDatabase.js';
 
 export type { RunningWorkCheck } from './restartGate.js';
+export { flyTokenCandidates, flyTokenFileSource, type FlyTokenCandidate, type FlyTokenSource } from './flyTokens.js';
 export { FlyUpdateError, requireRunningWorkConfirmed, type FlyUpdateErrorCode } from './flyUpdateError.js';
 export type { FlyUpdatePlan, PreparedFlyUpdate, PrepareFlyUpdateInput, StartedFlyUpdate, StartFlyUpdateInput } from './preparedUpdates.js';
 export { reconcileFlyUpdateAtBoot } from './reconcileAtBoot.js';
@@ -53,8 +55,6 @@ export { reconcileFlyUpdateAtBoot } from './reconcileAtBoot.js';
  * token, registry check, rollback) are tested with a stubbed Machines API.
  */
 
-/** Fly secret `propr deploy fly --idle-shutdown` stores: also an app-scoped deploy token. */
-const FLY_MACHINE_STOP_TOKEN_ENV = 'PROPR_FLY_MACHINE_STOP_TOKEN';
 /** The Machines API as seen from inside a Fly Machine (private network). */
 export const FLY_INTERNAL_MACHINES_API_URL = 'http://_api.internal:4280';
 
@@ -92,30 +92,6 @@ export function resolveFlyUpdateContext(env: NodeJS.ProcessEnv): FlyUpdateContex
     imageRef: env.FLY_IMAGE_REF?.trim() || null,
     dashboardLaunch: env.PROPR_FLY_LAUNCH?.trim() === '1',
   };
-}
-
-export type FlyTokenSource = 'fly_secret' | 'volume' | 'idle_stop_token';
-
-export interface FlyTokenCandidate {
-  source: FlyTokenSource;
-  token: string;
-}
-
-/**
- * Tokens that may update this Machine, most specific first. The agent-runtime
- * token is never used: it is often org-wide. The idle-stop token is the
- * app-scoped deploy token `propr deploy fly` created, and every candidate is
- * verified against this app's Machine before it is used.
- */
-export function flyTokenCandidates(env: NodeJS.ProcessEnv, store: Pick<UpdateStore, 'readToken'>): FlyTokenCandidate[] {
-  const candidates: FlyTokenCandidate[] = [];
-  const secret = env[FLY_UPDATE_TOKEN_ENV]?.trim();
-  if (secret) candidates.push({ source: 'fly_secret', token: secret });
-  const stored = store.readToken();
-  if (stored) candidates.push({ source: 'volume', token: stored });
-  const stop = env[FLY_MACHINE_STOP_TOKEN_ENV]?.trim();
-  if (stop) candidates.push({ source: 'idle_stop_token', token: stop });
-  return candidates;
 }
 
 /** Starts the rollback guard Machine for an update (see rollbackGuard.ts); stubbed in tests. */
@@ -246,11 +222,10 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
   const imageExists = deps.imageExists ?? (version => proprAppImageExists(version));
   const launchGuard: RollbackGuardLauncher = deps.launchGuard ?? (async input => {
     const client = createFlyAppMachinesClient({ app: input.context.app, token: input.token.token, baseUrl: FLY_INTERNAL_MACHINES_API_URL });
-    const secretName = input.token.source === 'fly_secret' ? FLY_UPDATE_TOKEN_ENV : input.token.source === 'idle_stop_token' ? FLY_MACHINE_STOP_TOKEN_ENV : null;
     const handle = await launchRollbackGuard({
       client, app: input.context.app, machine: input.machine, now: now(),
       fromImage: input.fromImage, toImage: input.toImage, fromVersion: input.fromVersion, toVersion: input.toVersion,
-      token: secretName ? { secretName } : { value: input.token.token },
+      token: flyTokenFileSource(input.token),
     });
     return handle ? { handle, destroy: () => client.destroyMachine(handle.machineId) } : null;
   });
@@ -388,10 +363,12 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
    * the hold (released by the restarted process, or by its lease when no
    * restart follows); the record is returned, with a message when unconfirmed.
    */
-  const switchMachine = async ({ client, record, body, confirmed, action, failure, onRequest }: {
+  const switchMachine = async ({ client, record, body, applied, confirmed, action, failure, onRequest }: {
     client: FlyMachineUpdateClient;
     record: FlyUpdateRecord;
     body: Parameters<FlyMachineUpdateClient['updateMachine']>[0];
+    /** Whether a Machine read after a failed request shows the change; by default, it runs `record.toImage`. */
+    applied?: (machine: FlyMachineSnapshot) => boolean;
     confirmed: boolean;
     action: 'update' | 'rollback';
     failure: string;
@@ -407,7 +384,7 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
       await client.updateMachine(body);
       return record;
     } catch (error) {
-      const { outcome } = await reconcileFailedFlySwitch(error, () => client.getMachine(), record.toImage);
+      const { outcome } = await reconcileFailedFlySwitch(error, () => client.getMachine(), applied ?? record.toImage);
       if (outcome === 'switched') return record;
       if (outcome === 'refused') {
         const refused = apiFailure(error, failure);
@@ -523,22 +500,38 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
     await prepared.settle(operation, false);
   };
 
+  /**
+   * Rolls back to the image the last update replaced. The Machine restarts
+   * on the image it runs now in a restore-only boot, which restores the
+   * database (when this version migrated it) and then switches the Machine to
+   * that image itself: the image rolled back to needs nothing it does not
+   * have (see rollbackRestore.ts). Checked here first, so a rollback that
+   * cannot work, or that discards changes unconfirmed, never starts.
+   */
   const rollback = async (input: RollbackFlyUpdateInput = {}): Promise<FlyUpdateRecord> => {
     const context = requireContext();
-    const { client, machine } = await authorize(context);
+    const { client, machine, candidate } = await authorize(context);
     const target = selectRollbackTarget(machine.config, deps.store.readRecord());
     if (!target) throw new FlyUpdateError('NO_ROLLBACK_IMAGE', 409, 'No image from before an update is recorded for this Machine.');
-    const restoreDatabaseFrom = requireRollbackDatabase(await rollbackDatabase(), { currentVersion, target, confirmed: input.restoreDatabase === true });
-    const update = flyMachinePreviousImage(machine.config) === target
-      ? buildFlyMachineRollback(machine, { restoreDatabaseFrom })
-      : buildFlyMachineImageUpdate(machine, target, { recordPrevious: false, restoreDatabaseFrom });
+    requireRollbackDatabase(await rollbackDatabase(), { currentVersion, target, confirmed: input.restoreDatabase === true });
+    const requestedAt = new Date(now()).toISOString();
+    let update: ReturnType<typeof buildFlyRollbackRestoreBoot>;
+    try {
+      update = buildFlyRollbackRestoreBoot(machine, { toImage: target, token: flyTokenFileSource(candidate), requestedAt });
+    } catch (error) {
+      throw new FlyUpdateError('NOT_PROPR_IMAGE', 409, (error as Error).message);
+    }
     // A rollback restarts the Machine just like an update does.
     const record: FlyUpdateRecord = {
       phase: 'rolling_back', action: 'rollback', fromImage: update.fromImage, toImage: update.toImage,
-      fromVersion: proprImageVersion(update.fromImage), toVersion: proprImageVersion(update.toImage), startedAt: new Date(now()).toISOString(),
+      fromVersion: proprImageVersion(update.fromImage), toVersion: proprImageVersion(update.toImage), startedAt: requestedAt,
     };
     const confirmed = input.confirmRunningWork === true;
-    return switchMachine({ client, record, body: update.body, confirmed, action: 'rollback', failure: 'Rolling back the Machine image failed' });
+    return switchMachine({
+      client, record, body: update.body, confirmed, action: 'rollback', failure: 'Rolling back the Machine image failed',
+      // Either the restore-only boot is set up, or it already ran and switched the Machine.
+      applied: shown => flyRollbackRestorePlan(shown.config)?.requestedAt === requestedAt || flyMachineAppImage(shown.config) === target,
+    });
   };
 
   return { status, saveToken, removeToken: () => deps.store.removeToken(), prepare, start, cancel, rollback };

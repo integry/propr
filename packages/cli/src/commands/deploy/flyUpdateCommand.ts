@@ -6,11 +6,15 @@
 
 import {
   FLY_UPDATE_TOKEN_ENV,
+  PROPR_ROLLBACK_RESTORE_LABEL,
   classifyUpdateRunningWork,
   createFlyMachineUpdateClient,
   fetchLatestProprRelease,
+  flyMachineShipsRollbackRestore,
   parseIdleShutdownStatus,
   proprAppImageExists,
+  proprAppImageLabels,
+  proprImageVersion,
   type FlyMachineSnapshot,
   type IdleBlocker,
 } from "@propr/shared";
@@ -110,6 +114,27 @@ export async function holdRestart(
   };
 }
 
+/**
+ * Whether the image a Machine runs ships the restore-only boot a rollback
+ * needs: the image labels the Machines API reports, else the labels of that
+ * release on Docker Hub. Null when neither can be read.
+ */
+export async function shipsRollbackRestore(
+  machine: FlyMachineSnapshot,
+  image: string,
+  labels: (version: string) => Promise<Record<string, string>> = (version) => proprAppImageLabels(version),
+): Promise<boolean | null> {
+  const reported = flyMachineShipsRollbackRestore(machine);
+  if (reported !== null) return reported;
+  const version = proprImageVersion(image);
+  if (!version) return null;
+  try {
+    return (await labels(version))[PROPR_ROLLBACK_RESTORE_LABEL] === "1";
+  } catch {
+    return null;
+  }
+}
+
 async function readHealthVersion(url: string): Promise<string | null> {
   const response = await fetch(`${url}/health`, { signal: AbortSignal.timeout(5_000) });
   if (!response.ok) {
@@ -140,6 +165,7 @@ export async function runFlyUpdateCommand(options: FlyUpdateCommandOptions): Pro
     waitStarted: (app, machine) => api.waitForState(app, { id: machine.id, state: machine.state ?? "", region: machine.region ?? "", instance_id: machine.instance_id }, "started"),
     latestRelease: () => fetchLatestProprRelease(),
     imageExists: (version) => proprAppImageExists(version),
+    shipsRollbackRestore: (machine, image) => shipsRollbackRestore(machine, image),
     healthVersion: readHealthVersion,
     runningWork: (url) => readRunningWork(url, githubToken),
     holdRestart: (url) => holdRestart(url, githubToken),

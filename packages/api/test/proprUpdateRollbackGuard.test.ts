@@ -5,7 +5,8 @@ import { after, describe, test } from 'node:test';
 import { db } from '@propr/core';
 import {
   FLY_PREVIOUS_IMAGE_METADATA_KEY,
-  PROPR_RESTORE_DATABASE_ENV,
+  FLY_ROLLBACK_RESTORE_TOKEN_PATH,
+  flyRollbackRestorePlan,
   buildFlyMachineImageUpdate,
   type FlyMachineImageUpdate,
   type FlyMachineSnapshot,
@@ -24,7 +25,7 @@ import {
 } from '../services/proprUpdate/rollbackGuard.js';
 import { createFlySelfUpdate, reconcileFlyUpdateAtBoot } from '../services/proprUpdate/flySelfUpdate.js';
 import { runFlyUpdate } from '../../cli/src/commands/deploy/flyUpdate.js';
-import { harness, prepareAndStart, rejectsWith } from './proprUpdateTestHelpers.js';
+import { afterRestoreBoot, harness, prepareAndStart, rejectsWith } from './proprUpdateTestHelpers.js';
 
 // Importing @propr/core (through the update service) opens its database connection.
 after(async () => { await db.destroy(); });
@@ -56,6 +57,7 @@ function guardHarness(options: { instanceVersion?: string | null; machine?: FlyM
       getMachine: async () => structuredClone(machine),
       updateMachine: async body => { updates.push(body); return { id: machine.id, config: body.config }; },
     },
+    token: { value: 'guard-token' },
     instanceVersion: async () => version,
     now: () => options.now ?? Date.parse('2026-12-07T12:06:00.000Z'),
     log: () => undefined,
@@ -129,10 +131,14 @@ describe('rollback guard Machine', () => {
     assert.equal(accepted.status, 202);
     assert.deepEqual((accepted.body as { update: { toImage: string; toVersion: string } }).update.toImage, FROM);
     assert.equal(g.updates.length, 1);
-    assert.equal(g.updates[0].config.image, FROM);
-    assert.deepEqual(g.updates[0].config.metadata, { fly_process_group: 'app' }, 'the recorded previous image is consumed');
-    // The update may have migrated the database before it failed: the previous image restores the copy taken before, if needed.
-    assert.deepEqual(g.updates[0].config.env, { [PROPR_RESTORE_DATABASE_ENV]: '0.10.0' });
+    // The update may have migrated the database before it failed: the update's own image restores the copy it took first,
+    // in a restore-only boot, and only then switches to the previous image. The previous image needs nothing new.
+    assert.equal(g.updates[0].config.image, TO);
+    assert.equal(flyRollbackRestorePlan(g.updates[0].config)?.toImage, FROM);
+    assert.deepEqual(g.updates[0].config.files, [{ guest_path: FLY_ROLLBACK_RESTORE_TOKEN_PATH, raw_value: Buffer.from('guard-token').toString('base64') }]);
+    const switched = afterRestoreBoot(g.updates[0]);
+    assert.equal(switched.config.image, FROM);
+    assert.deepEqual(switched.config.metadata, { fly_process_group: 'app' }, 'the recorded previous image is consumed');
 
     // A retry gets the same answer and switches nothing again.
     const retry = await g.guard.handle({ method: 'POST', path: '/api/updates/fly/guard/rollback', body: { key: 'one-time-key' } });
@@ -185,7 +191,7 @@ describe('rollback guard Machine', () => {
       });
       assert.equal(response.status, 202);
       assert.equal(response.headers.get('access-control-allow-origin'), '*');
-      assert.equal(g.updates[0].config.image, FROM);
+      assert.equal(flyRollbackRestorePlan(g.updates[0].config)?.toImage, FROM);
     } finally {
       server.closeAllConnections();
       server.close();
@@ -286,6 +292,7 @@ describe('rollback target after `propr deploy fly --update`', () => {
       waitStarted: async () => undefined,
       latestRelease: async () => ({ version: '0.10.0', releaseNotesUrl: 'https://github.com/integry/propr/releases/tag/v0.10.0', publishedAt: null }),
       imageExists: async () => true,
+      shipsRollbackRestore: async () => true,
       healthVersion: async () => '0.10.0',
       runningWork: async () => [],
       holdRestart: async () => null,
@@ -301,7 +308,7 @@ describe('rollback target after `propr deploy fly --update`', () => {
     assert.equal((await update.status()).rollbackImage, FROM);
     const record = await update.rollback();
     assert.equal(record.toImage, FROM);
-    assert.equal(h.updates[0].config.image, FROM);
+    assert.equal(afterRestoreBoot(h.updates[0]).config.image, FROM);
   });
 
   test('an older volume record does not show a different target than the metadata the rollback uses', async () => {

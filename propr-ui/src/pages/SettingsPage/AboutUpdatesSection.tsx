@@ -12,14 +12,14 @@ import {
   saveFlyUpdateToken,
   startFlyUpdate,
   type FlyUpdatePrepared,
-  type FlyUpdateRecord,
   type ProprUpdateStatus,
 } from '../../api/proprUpdateApi';
 import { SettingsField, SettingsSection, SettingsStatus, type SettingsStatusTone } from './SettingsLayout';
 import { SETTINGS_CONTROL } from './settingsStyles';
 import SecretInput from './SecretInput';
-import { forgetWait, recallWait, rememberWait, type GuardRecovery, type UpdateWait } from './flyUpdateWait';
+import { forgetWait, recallWait, rememberWait, versionFromImage, type GuardRecovery, type UpdateWait } from './flyUpdateWait';
 import { formatDateTime } from '../../utils/dateFormat';
+import { LastUpdate, MachineSummary, PinNote, RollbackDatabaseNote } from './AboutUpdatesNotes';
 
 /** How long to wait for the instance to report the new version after Fly restarts the Machine. */
 export const UPDATE_HEALTH_TIMEOUT_MS = 5 * 60_000;
@@ -37,7 +37,7 @@ type Progress =
   | { kind: 'idle' }
   | { kind: 'token'; reason: string; pending: PendingAction }
   | { kind: 'confirm'; confirms: 'running_work' | 'database'; message: string; blockers: Array<{ signal: string; detail: string }> | null; pending: PendingAction }
-  | { kind: 'restarting' | 'done' | 'timeout'; target: string; action: UpdateAction; recovery?: GuardRecovery };
+  | { kind: 'restarting' | 'done' | 'timeout'; target: string; action: UpdateAction; recovery?: GuardRecovery; app?: string };
 
 
 /** A request whose answer the restart cut off: it may have been applied. */
@@ -52,10 +52,6 @@ function headerState(status: ProprUpdateStatus | null, error: string | null): { 
   return { tone: 'ok', label: 'Up to date' };
 }
 
-function versionFromImage(image: string | null | undefined): string | null {
-  return /:(\d+\.\d+\.\d+)(?:@|$)/.exec(image ?? '')?.[1] ?? null;
-}
-
 /** The update or rollback, its refusals (token, running work, database) and the wait for the instance to report the new version. */
 function useUpdateFlow() {
   const [status, setStatus] = useState<ProprUpdateStatus | null>(null);
@@ -66,8 +62,8 @@ function useUpdateFlow() {
 
   const reload = useCallback(() => getProprUpdateStatus().then(value => { if (!cancelled.current) setStatus(value); }), []);
 
-  const waitForVersion = useCallback(async (target: string, action: UpdateAction, recovery?: GuardRecovery, deadline = Date.now() + UPDATE_HEALTH_TIMEOUT_MS) => {
-    setProgress({ kind: 'restarting', target, action, recovery });
+  const waitForVersion = useCallback(async (target: string, action: UpdateAction, recovery?: GuardRecovery, deadline = Date.now() + UPDATE_HEALTH_TIMEOUT_MS, app?: string) => {
+    setProgress({ kind: 'restarting', target, action, recovery, app });
     while (!cancelled.current) {
       await new Promise(resolve => setTimeout(resolve, UPDATE_POLL_INTERVAL_MS));
       const version = await readRunningVersion();
@@ -75,7 +71,7 @@ function useUpdateFlow() {
       if (finished) {
         // Kept past a timeout: the guard still offers the rollback after a reload.
         if (finished === 'done' && action === 'update') forgetWait();
-        setProgress({ kind: finished, target, action, recovery });
+        setProgress({ kind: finished, target, action, recovery, app });
         reload().catch(() => undefined);
         return;
       }
@@ -85,9 +81,9 @@ function useUpdateFlow() {
   useEffect(() => {
     cancelled.current = false;
     reload().catch((reason: Error) => { if (!cancelled.current) setError(reason.message); });
-    // A reload while an update restarts the instance: keep waiting, with the guard.
+    // A reload while an update restarts the instance: keep waiting, with the guard, whether or not the instance answers its status.
     const wait = recallWait();
-    if (wait) void waitForVersion(wait.target, 'update', wait.recovery, wait.deadline);
+    if (wait) void waitForVersion(wait.target, 'update', wait.recovery, wait.deadline, wait.app);
     return () => { cancelled.current = true; };
   }, [reload, waitForVersion]);
 
@@ -141,7 +137,7 @@ function useUpdateFlow() {
     }
     const fromVersion = ready.plan.fromVersion ?? versionFromImage(ready.plan.fromImage);
     const recovery = ready.guard && fromVersion ? { guard: ready.guard, fromVersion } : undefined;
-    const wait: UpdateWait = { target: ready.plan.toVersion, deadline: Date.now() + UPDATE_HEALTH_TIMEOUT_MS, recovery };
+    const wait: UpdateWait = { target: ready.plan.toVersion, deadline: Date.now() + UPDATE_HEALTH_TIMEOUT_MS, recovery, app: status?.fly.app ?? undefined };
     rememberWait(wait);
     try {
       await startFlyUpdate({ operationId: ready.operationId, confirmRunningWork });
@@ -156,7 +152,7 @@ function useUpdateFlow() {
         return;
       }
     }
-    void waitForVersion(wait.target, 'update', wait.recovery, wait.deadline);
+    void waitForVersion(wait.target, 'update', wait.recovery, wait.deadline, wait.app);
   }, { action: 'update', confirmRunningWork });
 
   /** Rolls back through the instance; with no answer of its own, it may be restarting into `expected` already. */
@@ -175,11 +171,11 @@ function useUpdateFlow() {
    * rolls back (the instance's own endpoint is down with it). If the instance
    * did come up meanwhile, the guard refuses and its own rollback applies.
    */
-  const rollbackUnbooted = (recovery: GuardRecovery) => run(async () => {
+  const rollbackUnbooted = (recovery: GuardRecovery, app?: string) => run(async () => {
     try {
       const accepted = await rollbackThroughGuard(recovery.guard);
       forgetWait();
-      void waitForVersion(accepted.update.toVersion ?? recovery.fromVersion, 'rollback');
+      void waitForVersion(accepted.update.toVersion ?? recovery.fromVersion, 'rollback', undefined, undefined, app);
     } catch (reason) {
       if (!(reason instanceof ProprUpdateError) || reason.code !== 'UPDATE_RUNNING') throw reason;
       forgetWait();
@@ -302,9 +298,9 @@ function ProgressMessage({ progress, app, busy, onRollbackUnbooted }: { progress
               {busy ? 'Rolling back…' : `Roll back to ${progress.recovery.fromVersion}`}
             </button>
             <p className="mt-1 text-red-700">
-              Works while the instance is down: a temporary Machine on {progress.recovery.fromVersion} switches it back. If {progress.target} already
-              migrated the database, {progress.recovery.fromVersion} restores the copy taken before the update as it starts (changes since are discarded;
-              the migrated database is kept on the volume).
+              Works while the instance is down: a temporary Machine on {progress.recovery.fromVersion} starts the rollback. The Machine restarts once more on
+              {' '}{progress.target}, which restores the copy of the database taken before the update if it already migrated it (changes since are discarded;
+              the migrated database is kept on the volume), then switches to {progress.recovery.fromVersion}.
             </p>
           </div>
         )}
@@ -317,25 +313,6 @@ function ProgressMessage({ progress, app, busy, onRollbackUnbooted }: { progress
   return null;
 }
 
-function LastUpdate({ record }: { record: FlyUpdateRecord }) {
-  const finished = record.finishedAt ? `, ${formatDateTime(record.finishedAt) || record.finishedAt}` : '';
-  return (
-    <p className="text-slate-600" data-testid="last-update">
-      Last update: {record.fromImage} → {record.toImage} ({record.phase.replace('_', ' ')}{finished}).{record.message ? ` ${record.message}` : ''}
-    </p>
-  );
-}
-
-function PinNote({ note }: { note: string }) {
-  return (
-    <p className="rounded border border-slate-200 bg-slate-50 px-3 py-2 text-slate-600">
-      After an update this Machine runs a newer image than the one the repository&apos;s <code>fly.toml</code> pins, and a later
-      {' '}<strong>Deploy</strong> from the Fly dashboard with an older pin goes back to the older image (a database already migrated by
-      the newer version then refuses to start, without changes). {note.replace('`main`', 'main')}
-    </p>
-  );
-}
-
 /** Which actions the Fly panel offers in this state. */
 function panelActions(status: ProprUpdateStatus, progress: Progress, canUpdate: boolean) {
   const prompting = progress.kind === 'token' || progress.kind === 'confirm';
@@ -346,69 +323,74 @@ function panelActions(status: ProprUpdateStatus, progress: Progress, canUpdate: 
   };
 }
 
-function MachineSummary({ fly }: { fly: ProprUpdateStatus['fly'] }) {
-  return (
-    <p className="text-slate-600">
-      Runs on Fly app <code>{fly.app}</code>, Machine <code>{fly.machineId}</code>{fly.imageRef ? <> (image <code>{fly.imageRef}</code>)</> : null}.
-      The update switches this Machine to the new image; Fly restarts it and migrations run on boot. Running work is interrupted, as on any restart.
-    </p>
-  );
-}
-
-/** What rolling back does to the database, said before the administrator asks for it. */
-function RollbackDatabaseNote({ fly, current }: { fly: ProprUpdateStatus['fly']; current: string }) {
-  const database = fly.rollbackDatabase;
-  const target = versionFromImage(fly.rollbackImage) ?? fly.rollbackImage;
-  if (!database || database.kind === 'compatible') return null;
-  const migrated = `${current} migrated the database (${database.migrations.length} migration${database.migrations.length === 1 ? '' : 's'} ${target} does not have)`;
-  if (database.kind === 'unavailable') {
-    return <p className="text-red-700" data-testid="rollback-database">Rolling back to {target} is not offered: {migrated}, and the copy taken before the update is missing, so {target} would not start.</p>;
-  }
-  return (
-    <p className="text-amber-800" data-testid="rollback-database">
-      {migrated}: rolling back restores the copy taken {formatDateTime(database.snapshotTakenAt) || database.snapshotTakenAt}, before the update.
-      Changes made since are discarded (the current database is kept on the volume).
-    </p>
-  );
-}
-
-function FlyUpdatePanel({ flow, canUpdate }: { flow: ReturnType<typeof useUpdateFlow>; canUpdate: boolean }) {
-  const { status, busy, progress } = flow;
-  if (!status?.fly.supported) return null;
+/** The update and rollback controls around the progress, from the instance's status. */
+function FlyUpdateControls({ flow, status, canUpdate, part }: { flow: ReturnType<typeof useUpdateFlow>; status: ProprUpdateStatus; canUpdate: boolean; part: 'before' | 'after' }) {
+  const { busy, progress } = flow;
   const { fly } = status;
   const app = fly.app ?? '<app>';
   const last = fly.lastUpdate;
   const { offerUpdate, offerRollback } = panelActions(status, progress, canUpdate);
+  if (part === 'before') {
+    return (
+      <>
+        <MachineSummary fly={fly} />
+        {offerUpdate && (
+          <button type="button" className={PRIMARY_BUTTON} disabled={busy} onClick={() => void flow.update()}>
+            {busy ? 'Starting…' : `Update to v${status.latest?.version}`}
+          </button>
+        )}
+        {status.updateAvailable && !canUpdate && <p className="text-slate-600">An administrator who manages the runtime can update this instance.</p>}
+        {progress.kind === 'token' && (
+          <TokenPrompt reason={progress.reason} app={app} action={progress.pending.action} busy={busy} onSave={token => void flow.saveTokenAndContinue(token, progress.pending)} onCancel={() => flow.dismiss(progress.pending)} />
+        )}
+        {progress.kind === 'confirm' && (
+          <RunningWorkPrompt
+            progress={progress}
+            busy={busy}
+            onConfirm={() => void flow.resume(progress.confirms === 'database' ? { ...progress.pending, restoreDatabase: true } : { ...progress.pending, confirmRunningWork: true })}
+            onCancel={() => flow.dismiss(progress.pending)}
+          />
+        )}
+      </>
+    );
+  }
+  const refused = fly.rollbackDatabase?.kind === 'unavailable' || fly.rollbackDatabase?.kind === 'unknown';
   return (
-    <div className="max-w-2xl space-y-4 text-[12px] leading-5" data-testid="fly-update">
-      <p className="text-sm font-medium text-slate-900">Update on Fly</p>
-      <MachineSummary fly={fly} />
-      {offerUpdate && (
-        <button type="button" className={PRIMARY_BUTTON} disabled={busy} onClick={() => void flow.update()}>
-          {busy ? 'Starting…' : `Update to v${status.latest?.version}`}
-        </button>
-      )}
-      {status.updateAvailable && !canUpdate && <p className="text-slate-600">An administrator who manages the runtime can update this instance.</p>}
-      {progress.kind === 'token' && (
-        <TokenPrompt reason={progress.reason} app={app} action={progress.pending.action} busy={busy} onSave={token => void flow.saveTokenAndContinue(token, progress.pending)} onCancel={() => flow.dismiss(progress.pending)} />
-      )}
-      {progress.kind === 'confirm' && (
-        <RunningWorkPrompt
-          progress={progress}
-          busy={busy}
-          onConfirm={() => void flow.resume(progress.confirms === 'database' ? { ...progress.pending, restoreDatabase: true } : { ...progress.pending, confirmRunningWork: true })}
-          onCancel={() => flow.dismiss(progress.pending)}
-        />
-      )}
-      <ProgressMessage progress={progress} app={app} busy={busy} onRollbackUnbooted={recovery => void flow.rollbackUnbooted(recovery)} />
+    <>
       {last && <LastUpdate record={last} />}
       {offerRollback && fly.rollbackImage && <RollbackDatabaseNote fly={fly} current={status.currentVersion} />}
-      {offerRollback && fly.rollbackImage && fly.rollbackDatabase?.kind !== 'unavailable' && (
+      {offerRollback && fly.rollbackImage && !refused && (
         <button type="button" className={SECONDARY_BUTTON} disabled={busy} onClick={() => void flow.rollback()}>
           Roll back to {versionFromImage(fly.rollbackImage) ?? fly.rollbackImage}
         </button>
       )}
       <PinNote note={fly.pinNote} />
+    </>
+  );
+}
+
+/** Which progress stays on screen with no status from the instance: an update or rollback it is restarting for. */
+function waitingProgress(progress: Progress): progress is Extract<Progress, { kind: 'restarting' | 'done' | 'timeout' }> {
+  return progress.kind === 'restarting' || progress.kind === 'done' || progress.kind === 'timeout';
+}
+
+/**
+ * The Fly panel. The wait for a restart and its guard rollback do not depend
+ * on the instance answering its status: it may be down because of the update
+ * (a reload then gets none), which is exactly when the rollback is needed.
+ */
+function FlyUpdatePanel({ flow, canUpdate }: { flow: ReturnType<typeof useUpdateFlow>; canUpdate: boolean }) {
+  const { status, busy, progress } = flow;
+  const supported = status?.fly.supported ? status : null;
+  const waiting = waitingProgress(progress) ? progress : null;
+  if (!supported && (!waiting || status)) return null;
+  const app = supported?.fly.app ?? waiting?.app ?? '<app>';
+  return (
+    <div className="max-w-2xl space-y-4 text-[12px] leading-5" data-testid="fly-update">
+      <p className="text-sm font-medium text-slate-900">Update on Fly</p>
+      {supported && <FlyUpdateControls flow={flow} status={supported} canUpdate={canUpdate} part="before" />}
+      <ProgressMessage progress={progress} app={app} busy={busy} onRollbackUnbooted={recovery => void flow.rollbackUnbooted(recovery, app === '<app>' ? undefined : app)} />
+      {supported && <FlyUpdateControls flow={flow} status={supported} canUpdate={canUpdate} part="after" />}
     </div>
   );
 }

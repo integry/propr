@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { FLY_PREVIOUS_IMAGE_METADATA_KEY, FLY_ROLE_METADATA_KEY, PROPR_RESTORE_DATABASE_ENV, FLY_UPDATE_GUARD_ROLE, FLY_UPDATE_TOKEN_ENV, FlyUpdateApiError, type FlyMachineImageUpdate, type FlyMachineSnapshot, type IdleBlocker } from "@propr/shared";
+import { FLY_PREVIOUS_IMAGE_METADATA_KEY, FLY_ROLE_METADATA_KEY, FLY_ROLLBACK_RESTORE_ENTRY, FLY_ROLLBACK_RESTORE_TOKEN_PATH, FLY_UPDATE_GUARD_ROLE, FLY_UPDATE_TOKEN_ENV, FlyUpdateApiError, buildFlyMachineRollbackSwitch, flyRollbackRestorePlan, type FlyMachineImageUpdate, type FlyMachineSnapshot, type IdleBlocker } from "@propr/shared";
 import { RestartInProgressError, runFlyUpdate, selectControlPlaneMachine, type FlyUpdateCliDeps } from "./flyUpdate.js";
 
 /** The instance's restart hold lease. */
@@ -32,6 +32,7 @@ function deps(overrides: Partial<FlyUpdateCliDeps> = {}, machine = controlPlane(
     waitStarted: async () => {},
     latestRelease: async () => ({ version: "0.10.0", releaseNotesUrl: "https://github.com/integry/propr/releases/tag/v0.10.0", publishedAt: null }),
     imageExists: async () => true,
+    shipsRollbackRestore: async () => true,
     healthVersion: async () => { healthCalls += 1; return healthCalls > 1 ? "0.10.0" : "0.9.4"; },
     runningWork: async () => [],
     holdRestart: async () => { events.push("hold"); return { held: true, expiresAt: Date.now() + HOLD_LEASE_MS, blockers: [], release: async () => { events.push("release"); } }; },
@@ -111,19 +112,62 @@ test("lists the update token secret on the app container when it is set", async 
   assert.deepEqual(app?.secrets?.map((s) => s.name), ["SESSION_SECRET", FLY_UPDATE_TOKEN_ENV]);
 });
 
-test("rollback switches back to the recorded image", async () => {
+test("rollback restores the database in the newer image's restore-only boot, which then switches to the recorded image", async () => {
   const machine = controlPlane("docker.io/propr/app:0.10.0", { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: "docker.io/propr/app:0.9.4" });
-  const d = deps({ healthVersion: async () => "0.9.4" }, machine);
+  const d = deps({ healthVersion: async () => "0.9.4", ensureUpdateTokenSecret: async () => "existing" }, machine);
   const result = await runFlyUpdate({ app: "my-propr", rollback: true }, d.value);
   assert.equal(result.toImage, "docker.io/propr/app:0.9.4");
-  assert.equal(FLY_PREVIOUS_IMAGE_METADATA_KEY in (d.updates[0].config.metadata as Record<string, string>), false);
-  // 0.10.0 may have migrated the database: 0.9.4 restores the copy taken before it did, if it cannot start on it.
-  const app = (d.updates[0].config.containers as Array<{ name: string; image: string; env?: Record<string, string> }>).find((c) => c.name === "app");
-  assert.equal(app?.image, "docker.io/propr/app:0.9.4");
-  assert.deepEqual(app?.env, { [PROPR_RESTORE_DATABASE_ENV]: "0.10.0" });
-  const redis = (d.updates[0].config.containers as Array<{ name: string; env?: unknown }>).find((c) => c.name === "redis");
-  assert.equal(redis?.env, undefined, "only the ProPR container gets the request");
-  assert.ok(d.log.some((line) => /If 0\.10\.0 migrated the database past 0\.9\.4, the copy taken before it did is restored/.test(line)));
+  assert.equal(result.confirmed, true);
+  assert.deepEqual(d.events, ["hold", "switch"]);
+  // Nothing is asked of 0.9.4 (it may predate all of this): 0.10.0 restarts in its restore-only boot first.
+  const [boot] = d.updates;
+  const app = (boot.config.containers as Array<Record<string, unknown>>).find((c) => c.name === "app");
+  assert.equal(app?.image, "docker.io/propr/app:0.10.0");
+  assert.deepEqual(app?.exec, ["node", FLY_ROLLBACK_RESTORE_ENTRY]);
+  assert.deepEqual(app?.files, [{ guest_path: FLY_ROLLBACK_RESTORE_TOKEN_PATH, secret_name: FLY_UPDATE_TOKEN_ENV }], "the app-scoped secret, never the CLI's own token");
+  assert.equal(flyRollbackRestorePlan(boot.config)?.toImage, "docker.io/propr/app:0.9.4");
+  const redis = (boot.config.containers as Array<Record<string, unknown>>).find((c) => c.name === "redis");
+  assert.deepEqual(redis, { name: "redis", image: "redis:7-alpine" }, "Redis keeps running for the boot");
+  // The switch that boot makes: the app's own config on 0.9.4, the previous-image record consumed.
+  const switched = buildFlyMachineRollbackSwitch({ id: "m-cp", config: boot.config }, "docker.io/propr/app:0.9.4").body.config;
+  const restoredApp = (switched.containers as Array<Record<string, unknown>>).find((c) => c.name === "app");
+  assert.equal(restoredApp?.image, "docker.io/propr/app:0.9.4");
+  assert.equal("exec" in (restoredApp ?? {}), false);
+  assert.equal("files" in (restoredApp ?? {}), false);
+  assert.equal(FLY_PREVIOUS_IMAGE_METADATA_KEY in (switched.metadata as Record<string, string>), false);
+  assert.ok(d.log.some((line) => /restarts on 0\.10\.0 in a restore-only boot: if 0\.10\.0 migrated the database, the copy taken before it did is restored/.test(line)));
+});
+
+test("rollback from an image without the restore-only boot is refused before anything changes", async () => {
+  for (const ships of [false, null]) {
+    const machine = controlPlane("docker.io/propr/app:0.9.4", { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: "docker.io/propr/app:0.9.3" });
+    const d = deps({ shipsRollbackRestore: async () => ships, ensureUpdateTokenSecret: async () => "existing" }, machine);
+    await assert.rejects(runFlyUpdate({ app: "my-propr", rollback: true, yes: true }, d.value),
+      /restore-only boot a rollback runs first[\s\S]*Nothing was changed[\s\S]*propr deploy fly --update --app my-propr/);
+    assert.deepEqual(d.events, [], String(ships));
+    assert.deepEqual(d.updates, []);
+  }
+});
+
+test("rollback without the app-scoped token secret is refused: the restore-only boot could not switch the Machine", async () => {
+  const machine = controlPlane("docker.io/propr/app:0.10.0", { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: "docker.io/propr/app:0.9.4" });
+  for (const ensure of [undefined, async () => "unavailable" as const]) {
+    const d = deps({ ensureUpdateTokenSecret: ensure }, machine);
+    await assert.rejects(runFlyUpdate({ app: "my-propr", rollback: true, yes: true }, d.value), /needs the app-scoped deploy token secret PROPR_FLY_UPDATE_TOKEN/);
+    assert.deepEqual(d.updates, []);
+  }
+});
+
+test("a rollback whose request was not answered counts as made when the Machine shows its restore-only boot", async () => {
+  const machine = controlPlane("docker.io/propr/app:0.10.0", { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: "docker.io/propr/app:0.9.4" });
+  const d = deps({
+    healthVersion: async () => "0.9.4",
+    ensureUpdateTokenSecret: async () => "existing",
+    updateMachine: async (_app, _id, body) => { d.events.push("switch"); machine.config = structuredClone(body.config); throw new DOMException("timeout", "TimeoutError"); },
+  }, machine);
+  const result = await runFlyUpdate({ app: "my-propr", rollback: true }, d.value);
+  assert.equal(result.confirmed, true);
+  assert.deepEqual(d.events, ["hold", "switch"], "the hold is kept for the restart");
 });
 
 test("a Machine that never reports the new version points at rollback", async () => {
@@ -175,7 +219,7 @@ test("an update's live rollback guard is never taken for the control plane", () 
 
 test("--rollback reaches the dashboard Machine while the update's guard is still up", async () => {
   const { dashboard, guard } = dashboardWithGuard();
-  const d = deps({ listMachines: async () => [dashboard, guard], healthVersion: async () => "0.9.4" }, dashboard);
+  const d = deps({ listMachines: async () => [dashboard, guard], healthVersion: async () => "0.9.4", ensureUpdateTokenSecret: async () => "existing" }, dashboard);
   const result = await runFlyUpdate({ app: "my-propr", rollback: true }, d.value);
   assert.equal(result.machineId, "m-dash");
   assert.equal(result.toImage, "docker.io/propr/app:0.9.4");
@@ -298,7 +342,7 @@ test("a rollback whose target changed since it was read is refused and releases 
     controlPlane("docker.io/propr/app:0.10.0", { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: "docker.io/propr/app:0.9.4" }),
     controlPlane("docker.io/propr/app:0.11.0", { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: "docker.io/propr/app:0.10.0" }),
   ];
-  const d = deps({ listMachines: async () => [reads.length > 1 ? reads.shift() as FlyMachineSnapshot : reads[0]] });
+  const d = deps({ listMachines: async () => [reads.length > 1 ? reads.shift() as FlyMachineSnapshot : reads[0]], ensureUpdateTokenSecret: async () => "existing" });
   await assert.rejects(runFlyUpdate({ app: "my-propr", rollback: true }, d.value), /changed while the rollback was being prepared/);
   assert.deepEqual(d.updates, []);
   assert.deepEqual(d.events, ["hold", "release"]);

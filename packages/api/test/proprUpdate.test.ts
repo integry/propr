@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { describe, test } from 'node:test';
+import { after, describe, test } from 'node:test';
+import { db } from '@propr/core';
 import { FLY_PREVIOUS_IMAGE_METADATA_KEY, FlyUpdateApiError } from '@propr/shared';
 import { createReleaseChecker } from '../services/proprUpdate/releaseChecker.js';
 import { createUpdateStore } from '../services/proprUpdate/updateStore.js';
 import { createFlySelfUpdate, reconcileFlyUpdateAtBoot } from '../services/proprUpdate/flySelfUpdate.js';
-import { harness, prepareAndStart, rejectsWith, release, tempDirs, tempStore } from './proprUpdateTestHelpers.js';
+import { afterRestoreBoot, harness, prepareAndStart, rejectsWith, release, tempDirs, tempStore } from './proprUpdateTestHelpers.js';
+
+// Importing the update services opens @propr/core's database connection; close it so the process exits.
+after(async () => { await db.destroy(); });
 
 describe('release check', () => {
   test('caches the latest release and compares it with the running version', async () => {
@@ -199,8 +203,14 @@ describe('Fly self-update', () => {
     const record = await createFlySelfUpdate(h.deps).rollback();
     assert.equal(record.phase, 'rolling_back');
     assert.equal(record.toImage, 'docker.io/propr/app:0.9.4');
-    assert.equal(h.updates[0].config.image, 'docker.io/propr/app:0.9.4');
-    assert.deepEqual(h.updates[0].config.metadata, {});
+    // First the restore-only boot on 0.10.0 (the previous-image record stays for a retry), then its switch to 0.9.4.
+    assert.equal(h.updates[0].config.image, 'docker.io/propr/app:0.10.0');
+    assert.deepEqual(h.updates[0].config.metadata, { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: 'docker.io/propr/app:0.9.4' });
+    const switched = afterRestoreBoot(h.updates[0]);
+    assert.equal(switched.config.image, 'docker.io/propr/app:0.9.4');
+    assert.deepEqual(switched.config.metadata, {});
+    assert.equal(switched.config.init, undefined, 'the app gets its own command back');
+    assert.deepEqual(switched.config.env, {});
   });
 
   test('rolls back from the volume record when the metadata has none, and refuses without either', async () => {
@@ -209,7 +219,7 @@ describe('Fly self-update', () => {
     await rejectsWith(update.rollback(), 'NO_ROLLBACK_IMAGE');
     h.store.writeRecord({ phase: 'restarting', fromImage: 'docker.io/propr/app:0.9.4', toImage: 'docker.io/propr/app:0.10.0', fromVersion: '0.9.4', toVersion: '0.10.0', startedAt: new Date().toISOString() });
     await update.rollback();
-    assert.equal(h.updates[0].config.image, 'docker.io/propr/app:0.9.4');
+    assert.equal(afterRestoreBoot(h.updates[0]).config.image, 'docker.io/propr/app:0.9.4');
   });
 
   test('a fresh status with an unread work source needs confirming, for update and rollback', async () => {
@@ -250,7 +260,7 @@ describe('Fly self-update', () => {
     assert.match(error.message, /confirm to roll back anyway/);
     assert.equal(h.updates.length, 0);
     await update.rollback({ confirmRunningWork: true });
-    assert.equal(h.updates[0].config.image, 'docker.io/propr/app:0.9.4');
+    assert.equal(afterRestoreBoot(h.updates[0]).config.image, 'docker.io/propr/app:0.9.4');
 
     const unknown = harness({ idleStatus: null, machine: h.machine });
     await rejectsWith(createFlySelfUpdate(unknown.deps).rollback(), 'RUNNING_WORK');
@@ -264,7 +274,7 @@ describe('Fly self-update', () => {
     // The new process (0.9.4) confirms the rollback; the Machine now runs 0.9.4 with no metadata.
     reconcileFlyUpdateAtBoot(h.store, { currentVersion: '0.9.4' });
     assert.equal(h.store.readRecord()?.phase, 'rolled_back');
-    h.machine.config = h.updates[0].config;
+    h.machine.config = afterRestoreBoot(h.updates[0]).config;
     assert.equal((await update.status()).rollbackImage, null);
     await rejectsWith(update.rollback(), 'NO_ROLLBACK_IMAGE');
     assert.equal(h.updates.length, 1);
@@ -280,7 +290,7 @@ describe('Fly self-update', () => {
     assert.equal((await update.status()).rollbackImage, 'docker.io/propr/app:0.9.4');
     const record = await update.rollback();
     assert.equal(record.toImage, 'docker.io/propr/app:0.9.4');
-    assert.equal(h.updates[0].config.image, 'docker.io/propr/app:0.9.4');
+    assert.equal(afterRestoreBoot(h.updates[0]).config.image, 'docker.io/propr/app:0.9.4');
   });
 
   test('a failed update leaves nothing to roll back', async () => {

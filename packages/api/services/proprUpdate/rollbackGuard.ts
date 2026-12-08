@@ -5,16 +5,16 @@ import {
   FLY_ROLE_METADATA_KEY,
   FLY_UPDATE_GUARD_ROLE,
   FlyUpdateApiError,
-  buildFlyMachineImageUpdate,
-  buildFlyMachineRollback,
+  buildFlyRollbackRestoreBoot,
   createFlyMachineUpdateClient,
   flyMachineAppImage,
-  flyMachinePreviousImage,
   flyPublicUrl,
+  flyRollbackRestorePlan,
   flyTokenAuthorization,
   reconcileFailedFlySwitch,
   type FlyMachineSnapshot,
   type FlyMachineUpdateClient,
+  type FlyRollbackRestoreToken,
 } from '@propr/shared';
 
 /**
@@ -37,10 +37,11 @@ import {
  *  - rolls the instance back to the previous image on
  *    `POST /api/updates/fly/guard/rollback` with the one-time key the
  *    administrator's prepare request returned, before the switch (only its
- *    hash is stored here). The rollback names the update's version in the
- *    Machine's env: if the new image migrated the database before failing,
- *    the previous image restores the copy taken before it did, as it boots
- *    (see packages/core/src/db/databaseSnapshot.ts);
+ *    hash is stored here). The rollback restarts the Machine on the update's
+ *    image in a restore-only boot (rollbackRestore.ts): if that image
+ *    migrated the database before failing, it restores the copy it took
+ *    before it did, then switches the Machine to the previous image itself.
+ *    Nothing is asked of the previous image but to boot;
  *  - refuses when the update came up (the rollback in Settings applies then)
  *    or the Machine no longer runs the update's image;
  *  - reads the Machine when its rollback request fails, since Fly may have
@@ -79,6 +80,8 @@ export interface RollbackGuardConfig {
   port: number;
   /** Epoch ms after which the guard exits. */
   deadlineAt: number;
+  /** The Fly secret holding the guard's token, which the rollback's restore-only boot reads too; null when the guard got its value. */
+  tokenSecret?: string | null;
 }
 
 /** What the update returns to the administrator's page: where the guard is, and the key it accepts. */
@@ -133,7 +136,7 @@ export function buildRollbackGuardMachine(input: {
 }): { body: JsonRecord; port: number } | null {
   const routed = rollbackGuardServices(input.machine.config);
   if (!routed) return null;
-  const config: RollbackGuardConfig = { ...input.config, port: routed.port };
+  const config: RollbackGuardConfig = { ...input.config, port: routed.port, tokenSecret: 'secretName' in input.token ? input.token.secretName : null };
   const tokenFile = 'secretName' in input.token
     ? { guest_path: ROLLBACK_GUARD_TOKEN_PATH, secret_name: input.token.secretName }
     : { guest_path: ROLLBACK_GUARD_TOKEN_PATH, raw_value: Buffer.from(input.token.value, 'utf8').toString('base64') };
@@ -238,6 +241,8 @@ export interface RollbackGuardDeps {
   config: RollbackGuardConfig;
   /** Machines API client for the instance's Machine. */
   client: FlyMachineUpdateClient;
+  /** The token the rollback's restore-only boot switches the Machine with. */
+  token: FlyRollbackRestoreToken;
   /** The version the instance's /health reports, or null while it does not answer. */
   instanceVersion(): Promise<string | null>;
   now?: () => number;
@@ -311,21 +316,21 @@ export function createRollbackGuard(deps: RollbackGuardDeps): RollbackGuard {
       return { status: 502, body: { code: 'FLY_API_FAILED', error: `Reading the Machine failed: ${(error as Error).message}` } };
     }
     const image = flyMachineAppImage(machine.config);
-    // An earlier request Fly did not confirm was applied after all.
+    // A rollback to the previous image is already under way (an earlier request Fly did not confirm, or the CLI's).
+    if (flyRollbackRestorePlan(machine.config)?.toImage === config.fromImage) return rolledBack();
     if (unconfirmed && image === config.fromImage) return rolledBack();
     if (image !== config.toImage) {
       return { status: 409, body: { code: 'MACHINE_CHANGED', error: `Machine ${config.machineId} no longer runs ${config.toImage}; nothing was changed.` } };
     }
-    // The update's image may have migrated the database before it failed: the previous image restores the copy it took first.
-    const restoreDatabaseFrom = config.toVersion;
-    const update = flyMachinePreviousImage(machine.config) === config.fromImage
-      ? buildFlyMachineRollback(machine, { restoreDatabaseFrom })
-      : buildFlyMachineImageUpdate(machine, config.fromImage, { recordPrevious: false, restoreDatabaseFrom });
+    // The update's image restores the database (if it migrated it) in a restore-only boot, then switches to the previous image.
+    const requestedAt = new Date(now()).toISOString();
+    const update = buildFlyRollbackRestoreBoot(machine, { toImage: config.fromImage, token: deps.token, requestedAt });
     try {
       await deps.client.updateMachine(update.body);
     } catch (error) {
-      // Not a refusal by itself: Fly may have rolled the Machine back and the answer been lost.
-      const { outcome } = await reconcileFailedFlySwitch(error, () => deps.client.getMachine(), config.fromImage);
+      // Not a refusal by itself: Fly may have applied it and the answer been lost.
+      const { outcome } = await reconcileFailedFlySwitch(error, () => deps.client.getMachine(),
+        shown => flyRollbackRestorePlan(shown.config)?.requestedAt === requestedAt || flyMachineAppImage(shown.config) === config.fromImage);
       if (outcome === 'switched') return rolledBack();
       const reason = (error as Error).message;
       if (outcome === 'refused') return { status: 502, body: { code: 'FLY_API_FAILED', error: `Rolling back the Machine image failed: ${reason}` } };
@@ -481,6 +486,7 @@ export function runRollbackGuardFromEnv(env: NodeJS.ProcessEnv = process.env): S
   const guard = createRollbackGuard({
     config,
     client,
+    token: config.tokenSecret ? { secretName: config.tokenSecret } : { value: token },
     instanceVersion: async () => {
       const response = await fetch(instanceUrl, { signal: AbortSignal.timeout(4_000) });
       if (!response.ok) return null;

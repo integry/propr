@@ -227,6 +227,12 @@ COPY THIRD_PARTY_LICENSES.md /usr/share/licenses/propr/THIRD_PARTY_LICENSES.md
 
 ENV NODE_ENV=production
 
+# This image ships a rollback's restore-only boot
+# (dist/packages/api/services/proprUpdate/rollbackRestoreMain.js): `propr deploy fly
+# --update --rollback` reads this label (PROPR_ROLLBACK_RESTORE_LABEL in @propr/shared)
+# before rolling back from it.
+LABEL dev.propr.rollback-restore="1"
+
 # Use tini as PID 1 so SIGTERM propagates cleanly to node.
 ENTRYPOINT ["/sbin/tini", "--"]
 

@@ -107,11 +107,12 @@ export type { AgentType as ModelAgentType, AgentDisplayInfo, ModelInfo } from '.
 export { getEffectiveTokenLimit, getModelHardLimit, DEFAULT_CONTEXT_LEVEL, MIN_CONTEXT_LEVEL, MAX_CONTEXT_LEVEL, EFFECTIVE_MAX_RATIO, MODEL_LIMITS } from './config/modelLimits.js';
 export type { ContextLevel } from './config/modelLimits.js';
 
-export { db, closeConnection, createKnexConfigForMigrations, describeDatabaseForRollback, runMigrations } from './db/connection.js';
+export { db, closeConnection, createKnexConfigForMigrations, runMigrations } from './db/connection.js';
+export { describeDatabaseForRollback, restoreDatabaseForRollbackFrom } from './db/rollbackDatabase.js';
 export { applyDatabaseMigrations, assertDatabaseNotNewerThanCode, DatabaseNewerThanCodeError, describeDatabaseNewerThanCode, findNewerMigrations, listAppliedMigrations, listShippedMigrations, type AppliedMigrationSource, type MigrationDatabase, type MigrationGateOptions } from './db/migrationGate.js';
 export {
-    DATABASE_SNAPSHOT_ENV, DatabaseSnapshotError, databaseSnapshotDir, describeRollbackDatabase, readPreMigrationSnapshot, restoreDatabaseForRollback, snapshotDatabaseBeforeMigrations,
-    type PreMigrationSnapshot, type RestoreOutcome, type RollbackDatabaseState, type SnapshotDatabase, type SnapshotOutcome,
+    DATABASE_SNAPSHOT_ENV, DatabaseSnapshotError, databaseSnapshotDir, describeRollbackDatabase, readPreMigrationSnapshot, restoreDatabaseBeforeRollback, snapshotDatabaseBeforeMigrations,
+    type PreMigrationSnapshot, type RollbackDatabaseState, type RollbackRestoreOutcome, type SnapshotDatabase, type SnapshotOutcome,
 } from './db/databaseSnapshot.js';
 export { installSqliteRetry, retryOnSqliteContention, replayableTransaction, isSqliteContentionError, isSqliteSnapshotConflict, sqliteRetryDelayMs } from './db/sqliteRetry.js';
 export type { SqliteRetryOptions } from './db/sqliteRetry.js';

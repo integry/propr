@@ -86,6 +86,28 @@ describe('an update whose start is never answered (Fly stops the instance as it 
     expect(await screen.findByRole('button', { name: 'Roll back to 0.9.4' })).toBeInTheDocument();
   });
 
+  it('keeps the progress and the guard rollback after a reload while the instance cannot answer its status (F22)', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.mocked(api.startFlyUpdate).mockRejectedValue(noAnswer());
+    vi.mocked(api.readRunningVersion).mockResolvedValue(null);
+    vi.mocked(api.rollbackThroughGuard).mockResolvedValue(rolling);
+    const first = render(<AboutUpdatesSection canUpdate />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Update to v0.10.0' }));
+    await waitFor(() => expect(window.sessionStorage.getItem(WAIT_KEY)).not.toBeNull());
+    first.unmount();
+
+    // The new image never came up: every status request fails after the reload.
+    vi.mocked(api.getProprUpdateStatus).mockRejectedValue(new api.ProprUpdateError('The instance did not answer (Failed to fetch); it may be restarting.', api.NO_ANSWER, 0));
+    render(<AboutUpdatesSection canUpdate />);
+    expect(await screen.findByText(/Updating to 0\.10\.0: Fly is restarting the Machine/)).toBeInTheDocument();
+    await vi.advanceTimersByTimeAsync(5 * 60_000 + 6_000);
+    expect(await screen.findByText(/did not report 0\.10\.0 within five minutes/)).toBeInTheDocument();
+    expect(screen.getByText(/fly logs --app my-propr/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Roll back to 0.9.4' }));
+    await waitFor(() => expect(api.rollbackThroughGuard).toHaveBeenCalledWith(guard));
+    expect(await screen.findByText(/Rolling back to 0\.9\.4: Fly is restarting the Machine/)).toBeInTheDocument();
+  });
+
   it('forgets the wait once the instance reports the new version', async () => {
     vi.mocked(api.startFlyUpdate).mockRejectedValue(noAnswer());
     vi.mocked(api.readRunningVersion).mockResolvedValue('0.10.0');
@@ -150,6 +172,13 @@ describe('a rollback onto a database the update migrated', () => {
     vi.mocked(api.getProprUpdateStatus).mockResolvedValue(migrated({ kind: 'unavailable', migrations: ['20261207020000_b.js'] }));
     render(<AboutUpdatesSection canUpdate />);
     expect(await screen.findByTestId('rollback-database')).toHaveTextContent(/Rolling back to 0\.9\.4 is not offered: .*copy taken before the update is missing/);
+    expect(screen.queryByRole('button', { name: /Roll back/ })).toBeNull();
+  });
+
+  it('does not offer a rollback when what the running version applied is unknown (F21)', async () => {
+    vi.mocked(api.getProprUpdateStatus).mockResolvedValue(migrated({ kind: 'unknown', reason: 'no readable record of the migrations 0.10.0 found when it started is on the volume' }));
+    render(<AboutUpdatesSection canUpdate />);
+    expect(await screen.findByTestId('rollback-database')).toHaveTextContent(/Rolling back to 0\.9\.4 is not offered: whether 0\.9\.4 can start on the database is unknown \(no readable record/);
     expect(screen.queryByRole('button', { name: /Roll back/ })).toBeNull();
   });
 });

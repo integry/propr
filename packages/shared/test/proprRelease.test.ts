@@ -5,7 +5,12 @@ import {
   FLY_PREVIOUS_IMAGE_METADATA_KEY,
   FlyUpdateApiError,
   buildFlyMachineImageUpdate,
-  buildFlyMachineRollback,
+  buildFlyMachineRollbackSwitch,
+  buildFlyRollbackRestoreBoot,
+  flyMachineShipsRollbackRestore,
+  flyRollbackRestorePlan,
+  proprAppImageLabels,
+  reconcileFailedFlySwitch,
   compareStableVersions,
   createFlyMachineUpdateClient,
   flyMachineAppImage,
@@ -98,16 +103,65 @@ test('a multi-container Machine (propr deploy fly) only switches the app contain
   ]);
 });
 
-test('rollback restores the recorded image and clears the record', () => {
+test('the rollback switch restores the recorded image and clears the record', () => {
   const machine = {
     id: 'm1',
     config: { image: 'docker.io/propr/app:0.10.0', metadata: { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: 'docker.io/propr/app:0.9.4', other: 'x' } },
   };
-  const rollback = buildFlyMachineRollback(machine);
+  const rollback = buildFlyMachineRollbackSwitch(machine, 'docker.io/propr/app:0.9.4');
   assert.equal(rollback.toImage, 'docker.io/propr/app:0.9.4');
   assert.equal(rollback.body.config.image, 'docker.io/propr/app:0.9.4');
   assert.deepEqual(rollback.body.config.metadata, { other: 'x' });
-  assert.throws(() => buildFlyMachineRollback({ id: 'm1', config: { image: 'docker.io/propr/app:0.10.0' } }), /no recorded previous image/);
+  // A target the record does not name leaves the record alone.
+  assert.deepEqual(buildFlyMachineRollbackSwitch(machine, 'docker.io/propr/app:0.9.3').body.config.metadata, machine.config.metadata);
+});
+
+test('the restore-only boot keeps the image and gives the command, files and env back on the next switch', () => {
+  const machine = {
+    id: 'm1',
+    config: { image: 'docker.io/propr/app:0.10.0', init: { cmd: ['node', 'x.js'], swap_size_mb: 512 }, env: { A: '1' }, metadata: {} },
+  };
+  const boot = buildFlyRollbackRestoreBoot(machine, { toImage: 'docker.io/propr/app:0.9.4', token: { value: 'FlyV1 é' }, requestedAt: 't' });
+  assert.equal(boot.fromImage, 'docker.io/propr/app:0.10.0');
+  assert.equal(boot.body.config.image, 'docker.io/propr/app:0.10.0');
+  assert.deepEqual(boot.body.config.init, { swap_size_mb: 512, exec: ['node', '/usr/src/app/dist/packages/api/services/proprUpdate/rollbackRestoreMain.js'] });
+  assert.deepEqual(boot.body.config.files, [{ guest_path: '/run/propr-update-rollback/fly-token', raw_value: Buffer.from('FlyV1 é', 'utf8').toString('base64') }]);
+  assert.deepEqual(flyRollbackRestorePlan(boot.body.config), {
+    fromImage: 'docker.io/propr/app:0.10.0', toImage: 'docker.io/propr/app:0.9.4', requestedAt: 't', original: { init: { cmd: ['node', 'x.js'], swap_size_mb: 512 } },
+  });
+  // Set up twice (a retry): replaced, not nested.
+  const again = buildFlyRollbackRestoreBoot({ id: 'm1', config: boot.body.config }, { toImage: 'docker.io/propr/app:0.9.4', token: { secretName: 'S' }, requestedAt: 'u' });
+  assert.deepEqual(flyRollbackRestorePlan(again.body.config)?.original, { init: { cmd: ['node', 'x.js'], swap_size_mb: 512 } });
+  assert.deepEqual(again.body.config.files, [{ guest_path: '/run/propr-update-rollback/fly-token', secret_name: 'S' }]);
+  const switched = buildFlyMachineRollbackSwitch({ id: 'm1', config: again.body.config }, 'docker.io/propr/app:0.9.4').body.config;
+  assert.deepEqual(switched, { image: 'docker.io/propr/app:0.9.4', init: { cmd: ['node', 'x.js'], swap_size_mb: 512 }, env: { A: '1' }, metadata: {} });
+  assert.throws(() => buildFlyRollbackRestoreBoot({ id: 'm', config: { containers: [{ name: 'a', image: 'propr/app:1.0.0' }, { name: 'b', image: 'propr/app:1.0.0' }] } }, { toImage: 'x', token: { value: 'v' }, requestedAt: 't' }), /2 ProPR app containers/);
+});
+
+test('whether an image ships the restore-only boot: its labels, from Fly or from the registry', async () => {
+  assert.equal(flyMachineShipsRollbackRestore({ id: 'm', image_ref: { labels: { 'dev.propr.rollback-restore': '1' } } }), true);
+  assert.equal(flyMachineShipsRollbackRestore({ id: 'm', image_ref: { labels: {} } }), false);
+  assert.equal(flyMachineShipsRollbackRestore({ id: 'm', image_ref: { tag: '0.9.4' } }), null);
+
+  const requests: string[] = [];
+  const fetchImpl = (async (url: string) => {
+    requests.push(url);
+    if (url.startsWith('https://auth.docker.io')) return Response.json({ token: 'pull' });
+    if (url.endsWith('/manifests/0.10.0')) return Response.json({ manifests: [{ digest: 'sha256:arm', platform: { os: 'linux', architecture: 'arm64' } }, { digest: 'sha256:amd', platform: { os: 'linux', architecture: 'amd64' } }] });
+    if (url.endsWith('/manifests/sha256:amd')) return Response.json({ config: { digest: 'sha256:cfg' } });
+    if (url.endsWith('/blobs/sha256:cfg')) return Response.json({ config: { Labels: { 'dev.propr.rollback-restore': '1', n: 2 } } });
+    return new Response('missing', { status: 404 });
+  }) as typeof fetch;
+  assert.deepEqual(await proprAppImageLabels('0.10.0', { fetchImpl }), { 'dev.propr.rollback-restore': '1' });
+  assert.deepEqual(requests.slice(1).map(url => url.replace('https://registry-1.docker.io/v2/propr/app/', '')), ['manifests/0.10.0', 'manifests/sha256:amd', 'blobs/sha256:cfg']);
+  await assert.rejects(proprAppImageLabels('0.9.0', { fetchImpl }), /HTTP 404/);
+});
+
+test('a failed switch is matched against the Machine with an image or a check', async () => {
+  const machine = { id: 'm', config: { image: 'docker.io/propr/app:0.10.0', env: { X: '1' } } };
+  assert.equal((await reconcileFailedFlySwitch(new Error('lost'), async () => machine, 'docker.io/propr/app:0.10.0')).outcome, 'switched');
+  assert.equal((await reconcileFailedFlySwitch(new Error('lost'), async () => machine, shown => (shown.config?.env as { X?: string }).X === '1')).outcome, 'switched');
+  assert.equal((await reconcileFailedFlySwitch(new Error('lost'), async () => machine, () => false)).outcome, 'unknown');
 });
 
 test('a Machine without the ProPR image is not updated', () => {

@@ -49,12 +49,14 @@ export interface ProprUpdateStatus {
 /**
  * What a rollback does to the database (#4118): nothing, restore the copy
  * taken before the running version migrated it (discarding later changes), or
- * nothing it can (that copy is missing, so the rollback is refused).
+ * nothing it can: that copy is missing (`unavailable`), or what the running
+ * version applied is unknown (`unknown`); both refuse the rollback.
  */
 export type FlyRollbackDatabase =
   | { kind: 'compatible' }
   | { kind: 'restore'; snapshotTakenAt: string; migrations: string[] }
-  | { kind: 'unavailable'; migrations: string[] };
+  | { kind: 'unavailable'; migrations: string[] }
+  | { kind: 'unknown'; reason: string };
 
 export interface FlyUpdateAccepted {
   update: FlyUpdateRecord;

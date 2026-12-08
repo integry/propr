@@ -7,9 +7,16 @@ export interface GuardRecovery { guard: FlyRollbackGuard; fromVersion: string }
  * The update this tab waits for, kept from right before the switch is asked
  * for until the instance reports the new version: the answer to the start may
  * never arrive (Fly stops the instance as it switches), and a reload must not
- * lose the guard. Session storage: this tab only, gone when it closes.
+ * lose the guard, also while the instance is down and cannot say anything
+ * about itself. Session storage: this tab only, gone when it closes.
  */
-export interface UpdateWait { target: string; deadline: number; recovery?: GuardRecovery }
+export interface UpdateWait {
+  target: string;
+  deadline: number;
+  recovery?: GuardRecovery;
+  /** The Fly app, for what the page shows while the instance cannot answer its status. */
+  app?: string;
+}
 const UPDATE_WAIT_KEY = 'propr.flyUpdate.wait';
 
 export function rememberWait(wait: UpdateWait): void {
@@ -34,4 +41,9 @@ export function recallWait(): UpdateWait | null {
   } catch {
     return null;
   }
+}
+
+/** The X.Y.Z tag of an image reference, or null. */
+export function versionFromImage(image: string | null | undefined): string | null {
+  return /:(\d+\.\d+\.\d+)(?:@|$)/.exec(image ?? '')?.[1] ?? null;
 }
