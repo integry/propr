@@ -74,7 +74,7 @@ test('the recorded agy help is for the pinned Antigravity CLI and documents --mo
 });
 
 test('the recorded model catalog is from the pinned agy binary and lists its effort variants', () => {
-    assert.match(modelIdsFixture, new RegExp(`^# Model IDs built into Antigravity CLI ${PINNED_VERSION.replace(/\./g, '\\.')} `), 'Re-record with scripts/record-antigravity-model-ids.mjs for the new pin');
+    assert.ok(modelIdsFixture.startsWith(`# Model IDs built into Antigravity CLI ${PINNED_VERSION} `), 'Re-record with scripts/record-antigravity-model-ids.mjs for the new pin');
     for (const id of ['gemini-3.8-flash-medium', 'gemini-4-neon-xhigh', 'claude-opus-5-5-high']) assert.ok(cliModelIds.has(id), id);
     // The pinned CLI has no Gemini 4 Carbon above High and no Claude at XHigh.
     assert.equal(cliModelIds.has('gemini-4-carbon-xhigh'), false);
