@@ -16,6 +16,9 @@ import { SIDEBAR_ICON_STROKE_WIDTH, SIDEBAR_ICON_STROKE_CLASS } from './icons/si
 import { useLiveResource } from '../hooks/useLiveResource';
 import { UsageMetricHistoryTrigger } from './usageHistory/UsageMetricHistoryOverlay';
 import { noteAgentTankUsageEnabled } from './usageHistory/useUsageMetricHistory';
+import { describeFreshness, useMinuteClock, type UsageFreshness } from './agentTankUsageFreshness';
+import { UsageLoadingPlaceholder } from './AgentTankUsagePlaceholder';
+import { useRememberUsageShown } from './agentTankUsageShown';
 
 // Which provider rows are expanded is a preference, not session state: someone
 // watching Claude's weekly quotas wants the same rows open after a reload.
@@ -98,9 +101,12 @@ interface AgentRowProps {
   agent: AgentUsageData;
   expanded: boolean;
   onToggle: () => void;
+  // Set when the row is the last known measurement rather than a current one:
+  // the row is greyed and this text explains it on hover.
+  staleTitle?: string;
 }
 
-export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle }) => {
+export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, staleTitle: stale }) => {
   const metrics = getAllMetrics(agent);
   const primaryMetric = getPrimaryMetric(agent);
   // Every provider with usage data is the same kind of node — an accordion
@@ -124,7 +130,11 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle })
   const displayName = getProviderDisplayName(agent.name);
 
   return (
-    <div className="min-w-0 py-1">
+    <div
+      className={`min-w-0 py-1 ${stale ? 'opacity-50 grayscale' : ''}`}
+      data-stale={stale ? 'true' : undefined}
+      title={stale}
+    >
       <div
         className={`flex min-w-0 items-center gap-1 ${expandable ? 'cursor-pointer rounded hover:bg-slate-900/5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-slate-400' : ''}`}
         onClick={expandable ? onToggle : undefined}
@@ -214,6 +224,90 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle })
   );
 };
 
+interface SummaryItem {
+  name: string;
+  percent: number;
+  staleTitle?: string;
+}
+
+function usageSummary(agents: AgentUsageData[], freshness: UsageFreshness): SummaryItem[] {
+  return agents.flatMap(agent => {
+    const metric = getPrimaryMetric(agent);
+    return metric ? [{
+      name: getProviderDisplayName(agent.name),
+      percent: metric.percent,
+      staleTitle: freshness.rowTitle(agent.name),
+    }] : [];
+  });
+}
+
+function usageSummaryTitle(items: SummaryItem[], freshness: UsageFreshness): string {
+  return [
+    ...items.map(item => `${item.name} ${item.percent}%`),
+    ...(freshness.note ? [`${freshness.note}: ${freshness.issue}`] : []),
+    ...(freshness.waiting ? [freshness.issue] : []),
+  ].join(' · ');
+}
+
+// One line of percentages ("Claude 25% · Codex 7%"); stale entries are greyed.
+const UsageSummaryItems: React.FC<{ items: SummaryItem[]; waitingText?: string }> = ({ items, waitingText }) => {
+  if (items.length === 0) return waitingText ? <span className="text-slate-400">{waitingText}</span> : null;
+  return (
+    <>
+      {items.map((item, index) => (
+        <React.Fragment key={item.name}>
+          {index > 0 && <span className="text-slate-300" aria-hidden="true"> · </span>}
+          <span className={item.staleTitle ? 'opacity-50 grayscale' : undefined} data-stale={item.staleTitle ? 'true' : undefined}>
+            {item.name} <span className={getTextColor(item.percent)}>{item.percent}%</span>
+          </span>
+        </React.Fragment>
+      ))}
+    </>
+  );
+};
+
+// "as of 12m ago" beside the heading while a row is a last known measurement.
+const StaleNote: React.FC<{ freshness: UsageFreshness }> = ({ freshness }) => freshness.note ? (
+  <span
+    className="min-w-0 truncate text-[10px] font-normal normal-case tracking-normal text-slate-400"
+    title={freshness.issue}
+    data-testid="usage-stale-note"
+  >
+    {freshness.note}
+  </span>
+) : null;
+
+// The panel's rows, or what it waits for when usage was never measured.
+const UsagePanelBody: React.FC<{ freshness: UsageFreshness; scrollable: boolean; children: React.ReactNode }> = ({
+  freshness, scrollable, children,
+}) => freshness.waiting ? (
+  <p className="text-[11px] leading-snug text-slate-400" title={freshness.issue} data-testid="usage-waiting">
+    {freshness.waitingText}
+  </p>
+) : (
+  <div className={scrollable
+    ? 'agent-tank-scrollport max-h-56 min-w-0 max-w-full overflow-x-hidden overflow-y-auto'
+    : 'agent-tank-scrollport min-w-0 max-w-full space-y-0'}>
+    {children}
+  </div>
+);
+
+// The rows to show, sorted, and how current they are. A probe that has never
+// measured anything (bundled mode) still shows the block, saying what it waits
+// for; rows the latest probe did not measure come from their last measurement.
+// Nothing configured to measure hides it (`freshness` is null).
+function projectUsage(data: AgentTankUsageResponse | null, now: number): {
+  agents: AgentUsageData[];
+  freshness: UsageFreshness | null;
+} {
+  if (!data?.enabled) return { agents: [], freshness: null };
+  const agents = Object.values(data.agents ?? {})
+    .filter(a => a.usage || a.error)
+    .sort((a, b) => getProviderRank(a.name) - getProviderRank(b.name));
+  const freshness = describeFreshness(data, agents, now);
+  return { agents, freshness: agents.length > 0 || freshness.waiting ? freshness : null };
+}
+
 interface AgentTankSidebarProps {
   allowManualRefresh?: boolean;
   className?: string;
@@ -253,6 +347,8 @@ const AgentTankSidebar: React.FC<AgentTankSidebarProps> = ({
   useEffect(() => {
     if (usage?.enabled) noteAgentTankUsageEnabled();
   }, [usage]);
+  // "as of 12m ago" has to age while no new measurement arrives.
+  const now = useMinuteClock(usage);
 
   const handleManualRefresh = useCallback(async () => {
     setRefreshing(true);
@@ -269,15 +365,14 @@ const AgentTankSidebar: React.FC<AgentTankSidebarProps> = ({
   }, [refreshNow]);
 
 
-  // Don't render if disabled or loading
-  if (loading) return null;
-  if (!data?.enabled) return null;
-  if (!data.agents || Object.keys(data.agents).length === 0) return null;
+  const { agents, freshness } = projectUsage(data, now);
+  useRememberUsageShown(!loading && data !== null, freshness !== null);
 
-  const agents = Object.values(data.agents)
-    .filter(a => a.usage || a.error)
-    .sort((a, b) => getProviderRank(a.name) - getProviderRank(b.name));
-  if (agents.length === 0) return null;
+  // While the first read is in flight, hold the block's place when it was
+  // shown last time; the read (or a pushed socket snapshot) replaces it.
+  if (loading && !data) return <UsageLoadingPlaceholder layout={layout} className={className} />;
+  if (!freshness) return null;
+  const { waiting, waitingText } = freshness;
 
   const expandedAgents = savedExpansion ?? defaultExpansion(agents, expandAll);
   const toggleAgent = (agentName: string) => {
@@ -309,19 +404,13 @@ const AgentTankSidebar: React.FC<AgentTankSidebarProps> = ({
       agent={agent}
       expanded={expandedAgents.has(agent.name)}
       onToggle={() => toggleAgent(agent.name)}
+      staleTitle={freshness.rowTitle(agent.name)}
     />
   ));
 
-  const summary = agents.flatMap(agent => {
-    const metric = getPrimaryMetric(agent);
-    return metric ? [{ name: getProviderDisplayName(agent.name), percent: metric.percent }] : [];
-  });
-  const summaryItems = summary.map((item, index) => (
-    <React.Fragment key={item.name}>
-      {index > 0 && <span className="text-slate-300" aria-hidden="true"> · </span>}
-      {item.name} <span className={getTextColor(item.percent)}>{item.percent}%</span>
-    </React.Fragment>
-  ));
+  const summary = usageSummary(agents, freshness);
+  const summaryItems = <UsageSummaryItems items={summary} waitingText={waiting ? waitingText : undefined} />;
+  const summaryTitle = usageSummaryTitle(summary, freshness);
 
   if (layout === 'line') {
     return (
@@ -330,7 +419,7 @@ const AgentTankSidebar: React.FC<AgentTankSidebarProps> = ({
           <span className="flex-none text-[11px] uppercase font-bold tracking-wider text-slate-400">Usage</span>
           <span
             className="ml-auto min-w-0 truncate text-right text-[10px] font-medium text-slate-500"
-            title={summary.map(item => `${item.name} ${item.percent}%`).join(' · ')}
+            title={summaryTitle}
             data-testid="usage-summary"
           >
             {summaryItems}
@@ -351,7 +440,7 @@ const AgentTankSidebar: React.FC<AgentTankSidebarProps> = ({
       >
         <Gauge className="h-5 w-5 flex-none text-slate-500" aria-hidden="true" />
         <span className="flex-none font-medium">API &amp; quota usage</span>
-        <span className="ml-auto min-w-0 truncate text-right text-xs font-medium text-slate-500" data-testid="usage-summary">
+        <span className="ml-auto min-w-0 truncate text-right text-xs font-medium text-slate-500" data-testid="usage-summary" title={summaryTitle}>
           {summaryItems}
         </span>
         <ChevronRight className="h-4 w-4 flex-none text-slate-400" aria-hidden="true" />
@@ -365,17 +454,16 @@ const AgentTankSidebar: React.FC<AgentTankSidebarProps> = ({
     // widget draws no divider of its own. Surfaces that still want a rule
     // (e.g. the mobile sheet) pass border classes via className.
     <div className={`px-4 pt-4 pb-3 ${className}`}>
-      <div className="mb-2 flex items-center justify-between">
-        <span className="text-[11px] uppercase font-bold tracking-wider text-slate-400">
-          Usage
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <span className="flex min-w-0 items-baseline gap-1.5">
+          <span className="flex-none text-[11px] uppercase font-bold tracking-wider text-slate-400">
+            Usage
+          </span>
+          <StaleNote freshness={freshness} />
         </span>
         {refreshButton}
       </div>
-      <div className={scrollable
-        ? 'agent-tank-scrollport max-h-56 min-w-0 max-w-full overflow-x-hidden overflow-y-auto'
-        : 'agent-tank-scrollport min-w-0 max-w-full space-y-0'}>
-        {agentRows}
-      </div>
+      <UsagePanelBody freshness={freshness} scrollable={scrollable}>{agentRows}</UsagePanelBody>
     </div>
   );
 };
