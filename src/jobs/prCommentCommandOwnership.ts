@@ -139,22 +139,27 @@ export function keepOwnCommandComment(data: CommentJobData, pickedUpComments: Un
     };
 }
 
+type ClaimedBatch = { commentsToProcess: UnprocessedComment[]; pickedUpComments: UnprocessedComment[] };
+
 /**
  * A PR comment job's batch: its own comments plus the pending ones it may claim under the rules
- * above, with the batch's command context applied to `job.data`.
+ * above, with the batch's command context applied to `job.data`. `prepare` may reshape the
+ * settled batch (for example, deferring comments for another model) before that context is applied.
  */
-export async function claimPRCommentBatch(
+export async function claimPRCommentBatch<T extends ClaimedBatch = ClaimedBatch>(
     job: Job<CommentJobData>,
     initialComments: UnprocessedComment[],
     options: CommandOwnershipOptions,
-): Promise<{ commentsToProcess: UnprocessedComment[]; pickedUpComments: UnprocessedComment[] }> {
+    prepare?: (batch: ClaimedBatch) => Promise<T>,
+): Promise<T> {
     const { repoOwner, repoName, pullRequestNumber } = job.data;
     const { redisClient, correlatedLogger } = options;
     // A plugin command runs alone: its instruction and library additions are its own, never other comments'.
-    const batch = job.data.pluginCommand
+    const settled = job.data.pluginCommand
         ? { commentsToProcess: initialComments, pickedUpComments: [] as UnprocessedComment[] }
         : await settlePendingCommandOwnership(job,
             await pickUpPendingCommentsWithClaim(initialComments, { repoOwner, repoName, pullRequestNumber, correlatedLogger, redisClient }), options);
+    const batch = prepare ? await prepare(settled) : settled as T;
     applyPendingCommentCommandContext(job.data, batch.commentsToProcess, correlatedLogger);
     return batch;
 }

@@ -88,3 +88,27 @@ export async function setAgentTank(
   });
   return { mode, enabled: mode !== "disabled", url: resolvedUrl };
 }
+
+/** Whether bundled mode can run on this deployment (`/api/config/agent-tank/detect`). */
+export interface AgentTankBundledSupport {
+  supported: boolean;
+  /** Where the usage probe runs: `docker`, `sprites`, `fly-machines`. */
+  transports: string[];
+  reason?: string;
+}
+
+/**
+ * Read the backend's bundled-mode support. Undefined from a backend that does
+ * not report it. Starts no probe.
+ */
+export async function getAgentTankBundledSupport(client?: ApiClient): Promise<AgentTankBundledSupport | undefined> {
+  const apiClient = client ?? (await createApiClient());
+  const response = await apiClient.get<{ bundled?: Partial<AgentTankBundledSupport> }>("/api/config/agent-tank/detect");
+  const bundled = response.data?.bundled;
+  if (!bundled || typeof bundled.supported !== "boolean") return undefined;
+  return {
+    supported: bundled.supported,
+    transports: Array.isArray(bundled.transports) ? bundled.transports.filter((value): value is string => typeof value === "string") : [],
+    ...(typeof bundled.reason === "string" && bundled.reason ? { reason: bundled.reason } : {}),
+  };
+}

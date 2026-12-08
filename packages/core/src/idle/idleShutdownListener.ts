@@ -83,6 +83,23 @@ export interface IdleShutdownListener {
 }
 
 let composedProcess = false;
+/** A drain this process follows is under way: it may be idle-stopped at any moment. */
+let drainPending = false;
+
+/**
+ * Whether the daemon is draining this process for an idle stop (quiesce or
+ * stop requested and not withdrawn). Background work that would start
+ * billable compute, such as a remote Agent Tank usage probe, skips itself
+ * meanwhile instead of keeping the instance busy or being cut off mid-run.
+ */
+export function isIdleShutdownPending(): boolean {
+    return drainPending;
+}
+
+/** Test seam. */
+export function setIdleShutdownPendingForTests(pending: boolean): void {
+    drainPending = pending;
+}
 
 /**
  * Mark this process as composed (all-in-one): every participant runs in it,
@@ -135,6 +152,7 @@ export function startIdleShutdownListener(options: IdleShutdownListenerOptions):
     let chain = Promise.resolve();
 
     const resume = (reason: string) => {
+        drainPending = false;
         if (!quiesced) return;
         options.log?.info({ intentId: quiesced.id, reason }, 'Idle shutdown drain withdrawn; admitting requests again');
         abandon(quiesced.id);
@@ -204,6 +222,7 @@ export function startIdleShutdownListener(options: IdleShutdownListenerOptions):
     const handle = async (intent: IdleShutdownIntent | null, readFailed = false): Promise<void> => {
         if (closed || stopping) return;
         if (!intent) {
+            if (!readFailed) drainPending = false;
             if (!quiesced) return;
             // Unreadable is not "withdrawn"; resume only after a long unconfirmed spell.
             if (readFailed) resumeIfUnconfirmed(); else resume('withdrawn');
@@ -220,6 +239,7 @@ export function startIdleShutdownListener(options: IdleShutdownListenerOptions):
         // delete) must neither turn requests away again for a drain the daemon abandoned nor supersede a newer one.
         if (intent.phase === 'quiesce' && abandoned.includes(intent.id)) return;
         if (quiesced && quiesced.id !== intent.id) resume('superseded');
+        drainPending = true;
         await (intent.phase === 'quiesce' ? handleQuiesce(intent) : handleStop(intent));
     };
 
@@ -257,6 +277,7 @@ export function startIdleShutdownListener(options: IdleShutdownListenerOptions):
             // when not quiesced yet, so the request it withdraws, still queued, is not acted on.
             if (closed || stopping) return;
             abandon(message.id);
+            drainPending = false;
             if (quiesced?.id === message.id) resume('withdrawn');
             return;
         }

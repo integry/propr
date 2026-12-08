@@ -6,7 +6,7 @@ import { after, test } from 'node:test';
 import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
-import { AGENT_TYPES } from '@propr/shared';
+import { AGENT_TYPES, ANTIGRAVITY_MODELS } from '@propr/shared';
 import {
     AGENT_DEFAULTS,
     AGENT_MODELS,
@@ -153,7 +153,8 @@ test('Antigravity execution lets agy read the prompt from non-TTY stdin', () => 
         assert.ok(!args.includes('--yolo'));
         assert.ok(!args.includes('--skip-trust'));
         assert.ok(args.includes('--model'));
-        assert.equal(args[args.indexOf('--model') + 1], 'gemini-4-hydrogen-medium');
+        assert.equal(args[args.indexOf('--model') + 1], 'gemini-4-hydrogen');
+        assert.ok(!args.includes('--effort'));
     });
 });
 
@@ -1126,19 +1127,26 @@ test('Antigravity preserves explicit effort when merging base-only and effort-be
 
 test('Antigravity analysis inherits reasoning only when enabled', async t => {
     const model = 'antigravity-gemini-3.8-flash';
-    for (const inherit of [undefined, false, true]) {
-        for (const explicit of [undefined, 'low'] as const) {
-            const agent = new AntigravityAgent(createAntigravityConfig({ modelReasoningLevels: { [model]: 'high' } }));
-            let args: string[] = [];
-            const internals = agent as unknown as AntigravityTestInternals;
-            // analyze() describes its launch as an AgentRunSpec; capture it there
-            // and render the argv the Docker runtime would launch.
-            const build = internals.buildRunSpec.bind(agent);
-            t.mock.method(internals, 'buildRunSpec', params => { args = renderDockerRunArgs(build(params)); throw new Error('captured launch'); });
-            await agent.analyze('test', { model, useConfiguredReasoningLevel: inherit, reasoningLevel: explicit, suppressLlmLog: true });
-            assert.equal(args[args.indexOf('--model') + 1], `gemini-3.8-flash-${explicit ?? (inherit ? 'high' : 'medium')}`);
+    // The inherited level reaches agy only for a model that takes --effort;
+    // declare support on the catalog entry for this test.
+    const flash = ANTIGRAVITY_MODELS.find(candidate => candidate.id === model)!;
+    flash.cliEffort = true;
+    try {
+        for (const inherit of [undefined, false, true]) {
+            for (const explicit of [undefined, 'low'] as const) {
+                const agent = new AntigravityAgent(createAntigravityConfig({ modelReasoningLevels: { [model]: 'high' } }));
+                let args: string[] = [];
+                const internals = agent as unknown as AntigravityTestInternals;
+                // analyze() describes its launch as an AgentRunSpec; capture it there
+                // and render the argv the Docker runtime would launch.
+                const build = internals.buildRunSpec.bind(agent);
+                t.mock.method(internals, 'buildRunSpec', params => { args = renderDockerRunArgs(build(params)); throw new Error('captured launch'); });
+                await agent.analyze('test', { model, useConfiguredReasoningLevel: inherit, reasoningLevel: explicit, suppressLlmLog: true });
+                assert.equal(args[args.indexOf('--model') + 1], 'gemini-3.8-flash');
+                assert.equal(args[args.indexOf('--effort') + 1], explicit ?? (inherit ? 'high' : 'medium'));
+            }
         }
-    }
+    } finally { delete flash.cliEffort; }
 });
 
 

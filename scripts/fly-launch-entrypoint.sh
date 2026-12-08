@@ -10,14 +10,28 @@
 # against a live Redis, then Redis saves and exits. ProPR exiting by itself
 # (an idle stop exits 0, a failure 1) ends the container with its code, so
 # the Machine stops and fly.toml's on-failure policy decides on a restart.
+#
+# `fly-launch-entrypoint.sh --check-redis` starts Redis exactly as below, checks
+# that it answers EVAL (BullMQ needs Lua scripting), stops it and exits 0 or 1
+# without starting ProPR. The image build runs it so a Valkey package without
+# Lua fails the build instead of every queue on the Machine (#4131).
 set -u
+
+check_redis=0
+[ "${1:-}" = "--check-redis" ] && check_redis=1
 
 data_dir="${DATA_DIR:-/usr/src/app/data}"
 redis_dir="$data_dir/redis"
 redis_port="${REDIS_PORT:-6379}"
 mkdir -p "$redis_dir"
 
-valkey-server --bind 127.0.0.1 --port "$redis_port" --dir "$redis_dir" --appendonly yes --save 300 1 --maxmemory-policy noeviction &
+# Valkey 9.2 ships Lua scripting (needed by BullMQ) as a module (Alpine's
+# valkey-lua package); load it when present. Older Valkey builds have Lua built
+# in and no module file.
+lua_module=/usr/lib/valkey/modules/lua.so
+set --
+[ -f "$lua_module" ] && set -- --loadmodule "$lua_module"
+valkey-server --bind 127.0.0.1 --port "$redis_port" --dir "$redis_dir" --appendonly yes --save 300 1 --maxmemory-policy noeviction "$@" &
 redis_pid=$!
 
 tries=0
@@ -34,6 +48,18 @@ until valkey-cli -h 127.0.0.1 -p "$redis_port" ping >/dev/null 2>&1; do
   fi
   sleep 0.1
 done
+
+if [ "$check_redis" = 1 ]; then
+  eval_reply=$(valkey-cli -h 127.0.0.1 -p "$redis_port" EVAL 'return 1' 0 2>&1)
+  valkey-cli -h 127.0.0.1 -p "$redis_port" shutdown nosave >/dev/null 2>&1 || kill -TERM "$redis_pid" 2>/dev/null
+  wait "$redis_pid" 2>/dev/null
+  if [ "$eval_reply" != 1 ]; then
+    echo "fly-launch: valkey-server cannot run Lua scripts (BullMQ needs them): $eval_reply" >&2
+    exit 1
+  fi
+  echo "fly-launch: valkey-server runs Lua scripts"
+  exit 0
+fi
 
 node dist/src/flyLaunch.js &
 app_pid=$!

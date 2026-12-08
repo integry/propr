@@ -15,6 +15,12 @@ export interface ModelInfo {
   maxTokens: number;      // Numeric limit for calculations
   openRouterId: string;   // OpenRouter model ID for pricing lookups (e.g., "anthropic/claude-opus-4.5")
   minAgentVersion?: string; // Minimum agent CLI version that supports this model (e.g., "2.1.45")
+  /**
+   * Antigravity only: the pinned `agy` accepts `--effort` for this model. Set it
+   * only after a signed-in `agy` run confirms it; without it the launch passes
+   * `--model <base>` alone and agy picks the model's default level.
+   */
+  cliEffort?: boolean;
 }
 
 export interface AgentDisplayInfo {
@@ -88,6 +94,11 @@ export const CODEX_MODELS: ModelInfo[] = [
 // Antigravity models. Antigravity can route to multiple model families, so
 // these IDs are intentionally namespaced instead of treating every model as a
 // Google/Gemini model.
+// None declares `cliEffort`: agy 1.5.15 decides per model from the signed-in
+// account's model list whether `--effort` is accepted, so it cannot be checked
+// offline. It rejects `--model gemini-3.8-flash --effort medium` with
+// "--effort is not supported for model", and accepts every base model without
+// `--effort`.
 export const ANTIGRAVITY_MODELS: ModelInfo[] = [
   { id: 'antigravity-gemini-3.8-flash', name: 'Antigravity Gemini 3.8 Flash', shortName: 'Gemini 3.8 Flash', shortAlias: 'flash38', githubLabel: 'llm-antigravity-flash38', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-3.8-flash', minAgentVersion: '1.1.25' },
   // Gemini 4 Hydrogen ships in Antigravity CLI 1.5.8 as gemini-4-hydrogen-{low,medium,high,xhigh}.

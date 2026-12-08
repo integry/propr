@@ -7,7 +7,7 @@ description: "Enable Agent Tank to show live provider capacity and record per-ca
 
 [Agent Tank](https://agenttank.io) monitors the usage limits of your AI coding agent CLIs. ProPR integrates with it to show live provider capacity in the Web UI and to record per-call usage deltas alongside every LLM log entry.
 
-Agent Tank is open source ([github.com/integry/agent-tank](https://github.com/integry/agent-tank)) and runs entirely on your own machine — nothing is sent anywhere. The integration is **off by default**; if you never turn it on, ProPR works exactly the same, you just don't get the capacity bars.
+Agent Tank is open source ([github.com/integry/agent-tank](https://github.com/integry/agent-tank)) and never sends usage data to any remote service. With a Docker daemon it runs entirely on your own machine; on an instance without one (Sprites, Fly Machines), each refresh sends private copies of the agents' credential files to a short-lived Sprite or Fly Machine in your own Sprites or Fly account (see [Bundled Mode Without Docker](#bundled-mode-without-docker-sprites-fly-machines)). The integration is **off by default**; if you never turn it on, ProPR works exactly the same, you just don't get the capacity bars.
 
 This page covers what Agent Tank tracks, the three integration modes, and what you see once it is enabled.
 
@@ -27,7 +27,7 @@ OpenCode and Vibe are not tracked: neither CLI exposes a subscription usage endp
 
 ### How It Gets The Data
 
-Agent Tank reads usage directly from the CLI tools you already have installed. It launches each CLI in a pseudo-terminal, runs the tool's built-in usage command, and parses the output. Nothing leaves your machine. Specifically, it does **not**:
+Agent Tank reads usage directly from the CLI tools you already have installed. It launches each CLI in a pseudo-terminal, runs the tool's built-in usage command, and parses the output. Nothing leaves your machine, except in bundled mode on an instance without a Docker daemon: there the probe runs on a Sprite or Fly Machine of your own account and copies of the credential files go to it (see [Bundled Mode Without Docker](#bundled-mode-without-docker-sprites-fly-machines)). Specifically, it does **not**:
 
 - scrape provider websites
 - read browser cookies or depend on a logged-in browser session
@@ -35,7 +35,7 @@ Agent Tank reads usage directly from the CLI tools you already have installed. I
 - send usage data to any remote service
 - rely on log-file heuristics
 
-This matters for ProPR: the usage numbers in the sidebar come from the same `/usage` output you would see if you ran the CLI yourself; no estimation is involved.
+This matters for ProPR: the usage numbers in the sidebar come from the provider's own usage report, the same one you would see if you ran the CLI yourself; no estimation is involved. In bundled mode, Claude is the exception to the CLI path: ProPR runs Agent Tank in its Claude API mode (`claudeApi`, the config form of `--claude-api`), which reads the Anthropic OAuth usage API with the account's own token instead of driving `/usage` in a pseudo-terminal (see [Bundled Mode](#bundled-mode-recommended)).
 
 ## The Three Integration Modes
 
@@ -58,8 +58,8 @@ That means:
 - **Nothing to install.** No `npm install -g agent-tank`, no daemon to keep alive, no second copy of the agent CLIs.
 - **No networking.** There is no HTTP endpoint and therefore no `localhost` vs `host.docker.internal` mistake to make.
 - **Same credentials as your runs.** Bundled Agent Tank inspects exactly the directories the agents themselves use, so the numbers describe the accounts doing the work. The mounts are read-only, so a usage probe can never modify or corrupt them.
-- **Private provider state.** Claude and Codex receive only a copy of their authentication file in a private, writable container directory. Codex can initialize its SQLite state there; Claude uses Agent Tank’s direct usage API. Host sessions, databases, plugins, and MCP configuration are not copied. Runtime state and credential copies disappear when the refresh container is removed. AGY continues reading its existing read-only mount.
-- **A cached snapshot, not a live daemon.** Starting a container and driving `/usage` through a pseudo-terminal takes time, so ProPR caches the result and refreshes out of band. Per-call tracking reuses a fresh baseline or starts a refresh alongside the model call on a cold worker. After the call it awaits a new refresh, bounded by `AGENT_TANK_BUNDLED_TIMEOUT_MS`; the sidebar's refresh button also forces a fresh run.
+- **Private provider state.** Claude and Codex receive only a copy of their authentication file in a private, writable container directory. Codex can initialize its SQLite state there. Claude is read through Agent Tank's Claude API mode (`claudeApi: true` in the generated config, the `--claude-api` flag): the Anthropic OAuth usage API, called with the copied token, because in a disposable container the Claude CLI's `/usage` in a pseudo-terminal times out or returns no windows. Codex and Antigravity are still read through their CLIs. Host sessions, databases, plugins, and MCP configuration are not copied. Antigravity receives a copy of its token and its onboarding state (`antigravity-cli/cache/onboarding.json`). If the store has no onboarding state, as after a login through ProPR, the copy gets a minimal one marking onboarding complete. Otherwise agy would open its first-run wizard instead of its prompt. Runtime state and credential copies disappear when the refresh container is removed.
+- **A cached snapshot, not a live daemon.** Starting a container and driving `/usage` through a pseudo-terminal takes time, so ProPR caches the result and refreshes out of band. Per-call tracking reuses a fresh baseline or starts a refresh alongside the model call on a cold worker. After the call it awaits a new refresh, bounded by `AGENT_TANK_BUNDLED_TIMEOUT_MS`. Reading usage (the sidebar, `/api/config/agent-tank/usage` and `/status`) never waits for a probe: it answers from the cache, or from the last measurement marked stale once the cache has expired, and starts the refresh in the background. Open sidebars receive the new numbers over the socket when it finishes. Only the sidebar's refresh button (`POST /api/config/agent-tank/refresh`) waits for a fresh run.
 
 Enable it with:
 
@@ -67,7 +67,22 @@ Enable it with:
 propr tank bundled
 ```
 
-Bundled mode reports the providers it can see. A provider Agent Tank does not support is left out, and so is an agent whose credential directory does not exist **on the Docker host** — the host daemon is what resolves the mount, so a directory that is simply not visible inside the ProPR backend container still counts.
+Bundled mode reports the providers it can see. A provider Agent Tank does not support is left out, and so is an agent whose credential directory does not exist **on the Docker host** — the host daemon is what resolves the mount, so a directory that is simply not visible inside the ProPR backend container still counts. An enabled agent whose credential directory is only temporarily unreadable is not measured by that probe, but it keeps its last measurement on display, marked stale with the reason; its row goes away only when the agent is disabled, deleted or replaced by another account of the same provider.
+
+#### Bundled Mode Without Docker (Sprites, Fly Machines)
+
+An instance launched on Fly has no Docker daemon (the app image carries the `docker` CLI only). There, bundled mode runs the same `agent-tank --once --json` on the agent runtime your agents use instead of in a local container:
+
+- **Sprites:** on the temporary login Sprite, which the task pool never counts — with the Free Plan's 3 Sprites, tasks keep their 2 and the probe takes the one reserved for logins. Sprite provisioning installs the pinned Agent Tank next to the agent CLIs.
+- **Fly Machines:** in a short-lived Machine from `PROPR_FLY_IMAGE`, only while another Machine stays free under `PROPR_FLY_MACHINES_MAX`, so a probe never takes the slot a queued run needs. If ProPR never comes back to destroy it (a crash, or a deploy during a probe), the Machine stops by itself a minute after `AGENT_TANK_REMOTE_TIMEOUT_MS`. Sooner than that, a restarted ProPR destroys it, at startup and before the next login or probe, once the process that started it has stopped renewing its lease in Redis (about a minute), or at once when its deadline has passed.
+
+Only the files Agent Tank reads (Claude's `.credentials.json` and the account fields of `.claude.json`, Codex's `auth.json`, Antigravity's token and onboarding state, written the same way as on the Docker path) are copied from the managed credential store on the volume, as private files of the agent user; the Sprite or Machine is destroyed as soon as the output is read. An expired Claude token is refreshed in-process against that store first, so the rotated token is saved on the volume rather than lost with the sandbox. The probe runs Agent Tank with the same config and environment as the Docker container: Claude is read in Agent Tank's Claude API mode (`claudeApi`, the OAuth usage API), Codex and Antigravity are read through their CLIs, Antigravity’s self-update is turned off, and every copied file is readable only by the agent user (mode `0600`).
+
+To keep costs bounded, the cache, refresh cadence and coalescing of concurrent refreshes stay the same as on Docker. A deployment can additionally set `AGENT_TANK_REMOTE_MIN_INTERVAL_MS` so each runtime starts at most one probe per interval (off by default; the Settings refresh button is not held back). A probe that finds no free capacity is skipped, not queued, and nothing starts while the instance drains for an idle stop. A `--legacy-docker` Fly deploy runs dockerd in its Machine and keeps using the Docker path.
+
+A skipped, still-running or failed probe never empties the sidebar. Each account's last successful measurement stays on display for up to a day (`AGENT_TANK_LAST_KNOWN_MAX_AGE_MS`), greyed and marked "as of 12m ago", with the probe's reason on hover. It is also kept in Redis, so a restarted control plane shows it at once instead of waiting for the next probe. Before the first measurement, the Usage block says what it waits for (for example a free Fly Machine). Capacity decisions never use these kept measurements: they expire after the polling cadence as before.
+
+When neither a Docker daemon nor a Sprites / Fly Machines runtime is available, detection does not offer bundled mode, and Settings and `propr doctor` show why instead of a silent `bundled_run_failed`.
 
 If two enabled agents share a provider — two Claude accounts, for example — one run can only inspect one of them, and the first enabled one wins. The snapshot then describes that account only: capacity-aware routing for the other alias reports "no usage data" rather than borrowing the inspected account's numbers. Use external mode if you need every account measured.
 
@@ -140,6 +155,9 @@ Because this is a backend setting rather than a stack container, `propr tank` ta
 - `AGENT_TANK_URL` — initial service URL imported with the mode. Applies to `external` mode only.
 - `AGENT_TANK_BUNDLED_TIMEOUT_MS` — how long a bundled refresh container may run before it is abandoned (default `120000`).
 - `AGENT_TANK_BUNDLED_CACHE_TTL_MS` — how long a bundled snapshot stays fresh before the next refresh starts a container (default `60000`).
+- `AGENT_TANK_REMOTE_MIN_INTERVAL_MS` — without Docker, an optional least time between two usage probes on a Sprite or Fly Machine per runtime (default `0`, off).
+- `AGENT_TANK_LAST_KNOWN_MAX_AGE_MS` — how long the sidebar keeps showing an account's last successful bundled measurement, marked stale, while no new one arrives (default `86400000`, one day). Display only.
+- `AGENT_TANK_REMOTE_TIMEOUT_MS` — how long a probe on a Sprite or Fly Machine may take, provisioning included, before it is abandoned (default `600000`).
 - `ANALYSIS_AGENT_TANK_TIMEOUT_MS` — per-request timeout for the pre/post-call usage probes (kept short so tracking never slows a task).
 
 ## What You See Once Enabled
@@ -169,9 +187,9 @@ The integration never delays starting the model call. Returning its result may w
 
 - the pre/post-call usage probes are skipped or time out quietly,
 - the LLM call runs and completes normally with no usage delta recorded, and
-- the sidebar Usage section hides itself.
+- in external mode, the sidebar Usage section hides itself. In bundled mode a failed, skipped or still-running probe does not hide it: each account's last measurement stays on display, marked stale with the reason (see [Bundled Mode Without Docker](#bundled-mode-without-docker-sprites-fly-machines)), and before the first measurement the Usage block says what it is waiting for.
 
-So a missing Agent Tank degrades to "no capacity bars," and the work itself completes normally. The Agents cost gate fails open the same way: without usage data, agent runs proceed as if capacity were available.
+So a missing Agent Tank degrades to "no current capacity bars," and the work itself completes normally. The Agents cost gate fails open the same way: without usage data, agent runs proceed as if capacity were available.
 
 ## Troubleshooting
 
@@ -180,6 +198,7 @@ So a missing Agent Tank degrades to "no capacity bars," and the work itself comp
 - **Sidebar is empty / "unreachable" in external mode.** Confirm Agent Tank is running (`http://127.0.0.1:3456` in a browser) and that the URL ProPR uses is reachable *from inside the container* — typically `http://host.docker.internal:3456`, since `localhost` there resolves to the container itself. Avoid `--no-docker` when ProPR runs in Docker. Bundled mode sidesteps all of this.
 - **No agents found by Agent Tank.** At least one supported CLI (`claude`, `agy`, or `codex`) must be installed and authenticated. In bundled mode that means an enabled ProPR agent of that type whose credential directory exists on the Docker host; in external mode, a CLI on the `PATH` of the host running Agent Tank.
 - **"This ProPR backend is too old to support bundled Agent Tank mode."** The UI or CLI is newer than the backend it is talking to. Upgrade the backend, or stay on external mode until you do — `disabled` and `external` keep working across that version gap.
+- **`Timeout waiting for process to become ready` for Antigravity.** agy never reached its prompt. Agent Tank accepts the folder-trust prompt itself, but not the sign-in screen or agy's first-run wizard (colour scheme, then Terms of Service). Bundled mode marks onboarding complete in its private copy, so run `agy` once in a terminal with the same account to see which screen it stops on.
 - **`Timeout waiting for usage data`.** Make sure the CLI works and is authenticated on its own (no pending trust/auth/update prompts). For Claude, try `--claude-api` in external mode.
 
 For deeper operational context, see [Metrics](./metrics.md).

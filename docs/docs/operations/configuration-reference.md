@@ -207,6 +207,9 @@ These variables are read from code but are not in `.env.example` — Agent Tank 
 | `AGENT_TANK_URL` | Bootstrap only | Imported once when the matching setting has no saved value. Later edits use Settings, MCP, or the CLI. | Optional. |
 | `AGENT_TANK_BUNDLED_TIMEOUT_MS` | `120000` | How long a bundled-mode refresh container may run before it is abandoned. A timeout degrades to "no usage data"; it never fails a task. | Optional, `bundled` mode only. |
 | `AGENT_TANK_BUNDLED_CACHE_TTL_MS` | `60000` | How long a bundled-mode usage snapshot stays fresh before the next refresh starts a container. Per-LLM-call probes only read this cache. | Optional, `bundled` mode only. |
+| `AGENT_TANK_REMOTE_MIN_INTERVAL_MS` | `0` (off) | Without a Docker daemon, an optional least time between two bundled usage probes on a Sprite or Fly Machine, per runtime. Off by default, so the usual cache and per-call refreshes set the cadence. The Settings refresh button is not held back. | Optional, `bundled` mode on Sprites / Fly Machines. |
+| `AGENT_TANK_LAST_KNOWN_MAX_AGE_MS` | `86400000` (1 day) | How long the Usage sidebar keeps showing an account's last successful bundled measurement, greyed and marked stale, while probes are skipped or fail. Kept in Redis across restarts. Never used for capacity decisions. | Optional, `bundled` mode only. |
+| `AGENT_TANK_REMOTE_TIMEOUT_MS` | `600000` | How long a bundled usage probe on a Sprite or Fly Machine may take, provisioning included. | Optional, `bundled` mode on Sprites / Fly Machines. |
 | `ANALYSIS_AGENT_TANK_TIMEOUT_MS` | `2000` | Timeout for the Agent Tank status fetch wrapped around each LLM call. | Optional. |
 
 ## Advanced

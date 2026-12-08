@@ -22,6 +22,36 @@ export interface RemoteLoginRequest {
     signal: AbortSignal;
     /** Status lines for the terminal while the runtime is prepared ("Waiting for a Sprite", …). */
     onProgress?: (message: string) => void;
+    /**
+     * Files (under /home/node) owned by the agent user before the CLI starts:
+     * the credential copies a non-interactive command such as the Agent Tank
+     * usage probe reads. Logins themselves upload nothing.
+     */
+    files?: readonly RemoteLoginFile[];
+    /** How long to wait for a Sprite or Machine slot; {@link REMOTE_LOGIN_SLOT_WAIT_MS} when omitted. */
+    slotWaitMs?: number;
+    /**
+     * Machines that must stay free for agent runs besides this one (Fly
+     * Machines with `PROPR_FLY_MACHINES_MAX`). A background command sets it so
+     * it never takes the last slot a queued run needs. Sprites logins use the
+     * login Sprite that the task pool never counts, so they ignore it.
+     */
+    spareMachines?: number;
+    /**
+     * A non-interactive command's own time bound (the Agent Tank probe's
+     * timeout). The Fly relay ends the command after it and stops the Machine
+     * a minute after it exits, instead of an interactive login's limits.
+     */
+    timeLimitMs?: number;
+}
+
+/** One file a remote command finds in place when it starts. */
+export interface RemoteLoginFile {
+    /** Absolute path under /home/node. */
+    path: string;
+    content: Buffer;
+    /** File mode; 0600 when omitted. */
+    mode?: number;
 }
 
 export interface RemoteLoginProcess {
@@ -101,3 +131,28 @@ export function parseRemoteFileReply(stdout: string): Buffer | undefined {
 
 /** Shell that prints `F:<base64>` for a regular, non-symlink file and `M` otherwise. `$1` is the path. */
 export const REMOTE_FILE_READ_SCRIPT = 'if [ -f "$1" ] && [ ! -L "$1" ]; then printf "F:"; base64 -w0 "$1"; else printf M; fi';
+
+/**
+ * Shell that writes base64 `$2` to `$1` with mode `$3` (octal), creating the
+ * parent directories. Run as the agent user, so everything it creates is theirs.
+ */
+export const REMOTE_FILE_WRITE_SCRIPT = 'umask 077; mkdir -p "$(dirname "$1")" && printf %s "$2" | base64 -d > "$1" && chmod "$3" "$1"';
+
+/** The validated files of a request, with their octal modes. */
+export function remoteLoginFiles(request: Pick<RemoteLoginRequest, 'files'>): Array<{ path: string; content: Buffer; mode: string }> {
+    return (request.files ?? []).map(file => ({
+        path: assertRemoteLoginPath(file.path),
+        content: file.content,
+        mode: ((file.mode ?? 0o600) & 0o777).toString(8),
+    }));
+}
+
+/** Directories between the agent home and each file (exclusive of the home), parents first. */
+export function remoteLoginFileDirectories(paths: readonly string[]): string[] {
+    const directories = new Set<string>();
+    for (const file of paths) {
+        const parts = assertRemoteLoginPath(file).slice(REMOTE_LOGIN_HOME.length + 1).split('/').slice(0, -1);
+        for (let index = 1; index <= parts.length; index++) directories.add(`${REMOTE_LOGIN_HOME}/${parts.slice(0, index).join('/')}`);
+    }
+    return [...directories].sort((a, b) => a.split('/').length - b.split('/').length);
+}
