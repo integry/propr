@@ -42,7 +42,12 @@ export interface RetainedEntries extends BundledRunResult {
  * the run probed runtimes one after another; a provider without one was
  * measured when the run finished.
  */
-export type MeasuredRun = BundledRunResult & { retained?: RetainedEntries; measuredAt?: Record<string, number> };
+export type MeasuredRun = BundledRunResult & {
+    retained?: RetainedEntries;
+    measuredAt?: Record<string, number>;
+    /** Provider -> alias of every account the run covered, measured or not (default: the measured ones). */
+    configured?: Record<string, string>;
+};
 
 /** When `provider`'s entry in `snapshot` was measured. */
 export function entryCapturedAt(snapshot: CachedSnapshot, provider: string): number {

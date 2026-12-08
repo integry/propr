@@ -603,8 +603,11 @@ export {
     getCachedBundledStatuses,
     getBundledStatusesForDelta,
     getBundledStatusForAlias,
+    getBundledUsageView,
+    type BundledUsageView,
     clearBundledAgentTankCache
 } from './services/agentTankBundledRunner.js';
+export { setLastKnownStore as setBundledLastKnownStore, type LastKnownStore as BundledLastKnownStore } from './services/agentTankBundledLastKnown.js';
 export type { BuildOpenCodePromptOptions, OpenCodeDockerArgsParams, OpenCodeEvent, ParsedOpenCodeOutput } from './agents/impl/openCodeUtils.js';
 export { VibeAgent, parseVibeConversationLog, parseVibeOutput } from './agents/impl/VibeAgent.js';
 export { PiAgent, parsePiConversationLog, parsePiOutput, isSuccessfulPiResult } from './agents/impl/PiAgent.js';

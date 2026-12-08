@@ -80,6 +80,8 @@ Only the files Agent Tank reads (Claude's `.credentials.json` and the account fi
 
 To keep costs bounded, the cache, refresh cadence and coalescing of concurrent refreshes stay the same as on Docker. A deployment can additionally set `AGENT_TANK_REMOTE_MIN_INTERVAL_MS` so each runtime starts at most one probe per interval (off by default; the Settings refresh button is not held back). A probe that finds no free capacity is skipped, not queued, and nothing starts while the instance drains for an idle stop. A `--legacy-docker` Fly deploy runs dockerd in its Machine and keeps using the Docker path.
 
+A skipped, still-running or failed probe never empties the sidebar. Each account's last successful measurement stays on display for up to a day (`AGENT_TANK_LAST_KNOWN_MAX_AGE_MS`), greyed and marked "as of 12m ago", with the probe's reason on hover. It is also kept in Redis, so a restarted control plane shows it at once instead of waiting for the next probe. Before the first measurement, the Usage block says what it waits for (for example a free Fly Machine). Capacity decisions never use these kept measurements: they expire after the polling cadence as before.
+
 When neither a Docker daemon nor a Sprites / Fly Machines runtime is available, detection does not offer bundled mode, and Settings and `propr doctor` show why instead of a silent `bundled_run_failed`.
 
 If two enabled agents share a provider — two Claude accounts, for example — one run can only inspect one of them, and the first enabled one wins. The snapshot then describes that account only: capacity-aware routing for the other alias reports "no usage data" rather than borrowing the inspected account's numbers. Use external mode if you need every account measured.
@@ -154,6 +156,7 @@ Because this is a backend setting rather than a stack container, `propr tank` ta
 - `AGENT_TANK_BUNDLED_TIMEOUT_MS` — how long a bundled refresh container may run before it is abandoned (default `120000`).
 - `AGENT_TANK_BUNDLED_CACHE_TTL_MS` — how long a bundled snapshot stays fresh before the next refresh starts a container (default `60000`).
 - `AGENT_TANK_REMOTE_MIN_INTERVAL_MS` — without Docker, an optional least time between two usage probes on a Sprite or Fly Machine per runtime (default `0`, off).
+- `AGENT_TANK_LAST_KNOWN_MAX_AGE_MS` — how long the sidebar keeps showing an account's last successful bundled measurement, marked stale, while no new one arrives (default `86400000`, one day). Display only.
 - `AGENT_TANK_REMOTE_TIMEOUT_MS` — how long a probe on a Sprite or Fly Machine may take, provisioning included, before it is abandoned (default `600000`).
 - `ANALYSIS_AGENT_TANK_TIMEOUT_MS` — per-request timeout for the pre/post-call usage probes (kept short so tracking never slows a task).
 

@@ -26,6 +26,9 @@ import {
     type ClaudeOAuthRefreshStatus,
 } from './agentTankClaudeOAuthRefresh.js';
 import { parseAgentTankStatusMap, toAgentTankAgent, type AgentStatusResponse } from './agentTankTypes.js';
+import { buildBundledUsageView, recordLastKnown, resetLastKnown, type BundledUsageView } from './agentTankBundledLastKnown.js';
+
+export type { BundledUsageView };
 import {
     entryCapturedAt, freshEntries, retainCachedEntries, toCachedSnapshot,
     type BundledRunResult, type CachedSnapshot, type MeasuredRun,
@@ -513,7 +516,11 @@ async function runBundledAgentTank(options: { operator?: boolean } = {}): Promis
             Object.assign(measured.aliases, result.aliases);
             for (const provider of Object.keys(agents)) measured.measuredAt[provider] = result.measuredAt;
         }
-        return { ...measured, retained: retainCachedEntries(cached, run.retained, remoteSnapshotMaxAgeMs(), Date.now()) };
+        return {
+            ...measured,
+            retained: retainCachedEntries(cached, run.retained, remoteSnapshotMaxAgeMs(), Date.now()),
+            configured: { ...run.retained, ...measured.aliases },
+        };
     }
     return run.skipped ? SKIPPED : undefined;
 }
@@ -611,7 +618,9 @@ export async function refreshBundledStatuses(
                 // should not blank out a perfectly good recent snapshot, and a
                 // runtime left unmeasured in this run keeps its own entry.
                 if (result && result !== SKIPPED) {
-                    cached = toCachedSnapshot(result, Date.now());
+                    const now = Date.now();
+                    cached = toCachedSnapshot(result, now);
+                    recordLastKnown(cached, result.configured ?? cached.aliases, now);
                     lastProbeIssue = undefined;
                     return { agents: cached.agents, aliases: cached.aliases };
                 }
@@ -639,6 +648,15 @@ export async function refreshBundledStatuses(
     return options.force ? undefined : held;
 }
 
+/**
+ * The Usage display's view in bundled mode (see `buildBundledUsageView`): the
+ * last measurement of an account the latest refresh left out stays on display,
+ * marked stale, with the probe issue alongside it. Never used for capacity.
+ */
+export function getBundledUsageView(current: Record<string, AgentStatusResponse> | undefined): Promise<BundledUsageView> {
+    return buildBundledUsageView(current, lastProbeIssue);
+}
+
 /** Fire-and-forget refresh used by hot paths that must not await a container. */
 export function scheduleBundledRefresh(): void {
     void refreshBundledStatuses().catch(() => { /* best-effort by design */ });
@@ -652,4 +670,5 @@ export function clearBundledAgentTankCache(): void {
     lastProbeIssue = undefined;
     lastRefreshDeferred = false;
     resetRemoteBundledProbes();
+    resetLastKnown();
 }

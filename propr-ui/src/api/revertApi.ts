@@ -160,8 +160,15 @@ export interface AgentUsageData {
 
 export interface AgentTankUsageResponse {
   enabled: boolean;
+  mode?: string;
   agents?: Record<string, AgentUsageData>;
+  /** Bundled mode: agent -> when its row was measured (ISO 8601). */
+  measuredAt?: Record<string, string>;
+  /** Bundled mode: agents shown from their last measurement because the latest probe measured nothing. */
+  stale?: string[];
   error?: string;
+  /** Why the latest probe measured nothing (bundled mode). */
+  detail?: string;
 }
 
 export const getAgentTankUsage = async (

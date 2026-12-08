@@ -50,8 +50,10 @@ await mock.module('../packages/core/src/config/configManager.js', {
 
 const {
     bundledAgentTankAvailability, canRunBundledAgentTank, clearBundledAgentTankCache, getBundledAgentTankProbeIssue,
-    getBundledStatusForAlias, getBundledStatusesForDelta, refreshBundledStatuses,
+    getBundledStatusForAlias, getBundledStatusesForDelta, getBundledUsageView, refreshBundledStatuses,
 } = await import('../packages/core/src/services/agentTankBundledRunner.js');
+const { setLastKnownStore } = await import('../packages/core/src/services/agentTankBundledLastKnown.js');
+const { normalizeAgentTankAgents } = await import('../packages/core/src/services/agentTankTypes.js');
 const { setBundledTransportDependencies, NO_DOCKER_DAEMON_REASON } = await import('../packages/core/src/services/agentTankBundledTransport.js');
 const { REMOTE_AGENT_TANK_DIR, prepareRemoteAgentTankFiles } = await import('../packages/core/src/services/agentTankRemoteProbe.js');
 const {
@@ -209,6 +211,8 @@ function useSprites(stub: ReturnType<typeof spriteStub>): void {
 }
 
 beforeEach(() => {
+    // Never the instance's Redis: a test that wants persistence installs its own store.
+    setLastKnownStore(null);
     resetClaudeOAuthRefreshState();
     clearBundledAgentTankCache();
     dockerRuns.length = 0;
@@ -233,6 +237,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+    setLastKnownStore(undefined);
     resetFlyLoginLeftovers();
     setBundledTransportDependencies();
     setIdleShutdownPendingForTests(false);
@@ -785,6 +790,94 @@ test('an account left unmeasured past the polling cadence is dropped, not carrie
     assert.deepEqual(await refreshBundledStatuses(), { claude }, 'Codex, unmeasured for 32 min, is dropped');
     assert.equal(stub.calls.acquired.length, 3, 'Claude was measured each time');
     assert.equal(getBundledStatusForAlias('codex', { maxAgeMs: Number.MAX_SAFE_INTEGER }), undefined);
+});
+
+/** What `/api/config/agent-tank/usage` builds its bundled answer from: a refresh, then the display view. */
+async function usageView() {
+    const current = await refreshBundledStatuses();
+    return getBundledUsageView(current ? normalizeAgentTankAgents(current) : undefined);
+}
+
+test('the usage view keeps the last rows after a capacity skip beyond the polling window, marked stale with the issue', async (t) => {
+    let clock = 1_000_000_000_000;
+    t.mock.method(Date, 'now', () => clock);
+    const { api, calls } = machinesStub();
+    const { state, backend } = flyWithCapacity(api);
+    setBundledTransportDependencies({ dockerAvailable: () => false, runtimeOf: async () => 'fly-machines', remoteBackend: backend });
+
+    const fresh = await usageView();
+    const measuredAt = new Date(clock).toISOString();
+    assert.deepEqual(fresh.stale, [], 'a current measurement is not stale');
+    assert.deepEqual(fresh.measuredAt, { claude: measuredAt, codex: measuredAt });
+    assert.equal(fresh.detail, undefined);
+    state.full = true;
+
+    // Default cadence: past one probe bound (10 min) the capacity read expires.
+    for (const minutes of [11, 60, 12 * 60]) {
+        clock += minutes * 60_000;
+        assert.equal(await refreshBundledStatuses(), undefined, 'capacity reads still expire the measurement');
+        const view = await usageView();
+        assert.deepEqual(view.agents, fresh.agents, `the last rows stand ${minutes} min later`);
+        assert.deepEqual(view.measuredAt, fresh.measuredAt, 'each row keeps when it was measured');
+        assert.deepEqual(view.stale.sort(), ['claude', 'codex']);
+        assert.match(view.detail ?? '', /waits for free fly-machines capacity/, 'the issue comes alongside the rows');
+    }
+    assert.equal(calls.created.length, 1, 'no Machine started after capacity ran out');
+
+    // Past the display limit (a day) nothing is left to show, and the issue says why.
+    clock += 13 * 60 * 60_000;
+    const expired = await usageView();
+    assert.deepEqual(expired.agents, {});
+    assert.match(expired.detail ?? '', /waits for free fly-machines capacity/);
+
+    // Capacity frees up: the next probe's rows are current again.
+    state.full = false;
+    const back = await usageView();
+    assert.deepEqual(back.stale, []);
+    assert.deepEqual(back.agents, fresh.agents);
+});
+
+test('the usage view shows the last rows right after a restart, before any probe succeeds', async (t) => {
+    let clock = 1_000_000_000_000;
+    t.mock.method(Date, 'now', () => clock);
+    const saved = new Map<string, string>();
+    setLastKnownStore({
+        load: async () => saved.get('last-known'),
+        save: async value => { saved.set('last-known', value); },
+    });
+    const { api } = machinesStub();
+    const { state, backend } = flyWithCapacity(api);
+    setBundledTransportDependencies({ dockerAvailable: () => false, runtimeOf: async () => 'fly-machines', remoteBackend: backend });
+
+    const before = await usageView();
+    assert.deepEqual(Object.keys(before.agents).sort(), ['claude', 'codex']);
+    assert.ok(saved.has('last-known'), 'the measurement is persisted');
+
+    // A control-plane restart: every in-memory cache is gone, and the first probe yields to tasks.
+    clearBundledAgentTankCache();
+    state.full = true;
+    clock += 10 * 60_000;
+    const after = await usageView();
+    assert.deepEqual(after.agents, before.agents, 'the rows come back from the persisted snapshot');
+    assert.deepEqual(after.measuredAt, before.measuredAt);
+    assert.deepEqual(after.stale.sort(), ['claude', 'codex']);
+    assert.match(after.detail ?? '', /waits for free fly-machines capacity/);
+    assert.equal(getBundledStatusForAlias('claude', { maxAgeMs: Number.MAX_SAFE_INTEGER }), undefined,
+        'a persisted row is display only, never capacity');
+});
+
+test('the usage view never shows an account that is no longer configured', async (t) => {
+    let clock = 1_000_000_000_000;
+    t.mock.method(Date, 'now', () => clock);
+    const stub = spriteStub();
+    useSprites(stub);
+    assert.deepEqual(Object.keys((await usageView()).agents).sort(), ['claude', 'codex']);
+
+    configuredAgents = [configuredAgents[0]];
+    clock += 5 * 60_000;
+    const view = await usageView();
+    assert.deepEqual(Object.keys(view.agents), ['claude']);
+    assert.deepEqual(view.stale, []);
 });
 
 test('no remote probe starts while the instance drains for an idle stop', async () => {

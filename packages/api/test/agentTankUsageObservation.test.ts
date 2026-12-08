@@ -26,6 +26,8 @@ const runnerMock = await mock.module('../../core/src/services/agentTankBundledRu
     getBundledStatusesForDelta: () => bundledSnapshot,
     getBundledStatusForAlias: () => undefined,
     clearBundledAgentTankCache: () => {},
+    getBundledUsageView: async (current: Record<string, AgentStatusResponse> | undefined) =>
+      ({ agents: current ?? {}, measuredAt: {}, stale: [] }),
     isBundledRefreshDeferred: () => false,
     scheduleBundledRefresh: () => {},
     refreshBundledStatuses: async () => {

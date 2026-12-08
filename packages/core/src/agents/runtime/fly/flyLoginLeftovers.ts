@@ -1,5 +1,6 @@
-import { Redis, type RedisOptions } from 'ioredis';
+import type { Redis } from 'ioredis';
 import logger from '../../../utils/logger.js';
+import { failFastRedisConfig, withFailFastRedis } from '../../../utils/failFastRedis.js';
 import type { MachinesApi } from './api.js';
 import { deleteFlyMachine } from './capacity.js';
 import type { FlyConfig } from './config.js';
@@ -32,36 +33,16 @@ export interface FlyLoginLeaseStore {
     held(keys: readonly string[]): Promise<boolean[]>;
 }
 
-function redisOptions(env: NodeJS.ProcessEnv): { url?: string; options: RedisOptions } | undefined {
-    // Fail fast: a lease is an optimisation over the deadline, never a reason to stall a login.
-    const options: RedisOptions = {
-        connectTimeout: 3000, commandTimeout: 3000, maxRetriesPerRequest: 1, enableReadyCheck: false, retryStrategy: () => null,
-    };
-    if (env.REDIS_URL?.trim()) return { url: env.REDIS_URL.trim(), options };
-    if (!env.REDIS_HOST?.trim()) return;
-    return {
-        options: {
-            ...options, host: env.REDIS_HOST.trim(), port: Number.parseInt(env.REDIS_PORT || '6379', 10),
-            ...(env.REDIS_USERNAME && { username: env.REDIS_USERNAME }), ...(env.REDIS_PASSWORD && { password: env.REDIS_PASSWORD }),
-            ...((env.REDIS_TLS === 'true' || env.REDIS_TLS === '1') && { tls: { rejectUnauthorized: env.REDIS_TLS_REJECT_UNAUTHORIZED !== 'false' } }),
-        },
-    };
-}
-
 /**
  * The instance's Redis, one short connection per operation (as for agent
  * capacity checks), so a renewal timer never holds a connection open. None
  * without a configured Redis: leftovers are then reclaimed at their deadline.
  */
 export function redisFlyLoginLeaseStore(env: NodeJS.ProcessEnv = process.env): FlyLoginLeaseStore | undefined {
-    const config = redisOptions(env);
+    const config = failFastRedisConfig(env);
     if (!config) return;
-    const use = async <T>(operation: (client: Redis) => Promise<T>): Promise<T> => {
-        const client = config.url ? new Redis(config.url, config.options) : new Redis(config.options);
-        client.on('error', error => logger.debug({ error: error.message }, 'Fly login lease Redis unavailable'));
-        try { return await operation(client); }
-        finally { client.disconnect(); }
-    };
+    const use = <T>(operation: (client: Redis) => Promise<T>): Promise<T> =>
+        withFailFastRedis(config, 'Fly login lease', operation);
     return {
         hold: (key, ttlMs) => use(async client => { await client.set(key, '1', 'PX', ttlMs); }),
         release: key => use(async client => { await client.del(key); }),

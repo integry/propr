@@ -25,6 +25,8 @@ const refreshCalls: Array<{ force?: boolean; operator?: boolean }> = [];
 let support: { usable: boolean; agents: number; transports: string[]; reason?: string } = { usable: true, agents: 1, transports: ['docker'] };
 let probeIssue: string | undefined;
 let mode = 'bundled';
+/** What the runner kept from earlier measurements (see `getBundledUsageView`). */
+let lastKnownView: { agents: Record<string, unknown>; measuredAt: Record<string, string>; stale: string[] } = { agents: {}, measuredAt: {}, stale: [] };
 
 await mock.module('@propr/core', {
   namedExports: {
@@ -34,6 +36,12 @@ await mock.module('@propr/core', {
       return snapshot;
     },
     getAgentTankStatuses: async () => snapshot,
+    getBundledUsageView: async (current: Record<string, unknown> | undefined) => ({
+      ...lastKnownView,
+      agents: { ...lastKnownView.agents, ...(current ?? {}) },
+      ...(probeIssue && (lastKnownView.stale.length > 0 || (!current && !Object.keys(lastKnownView.agents).length)) ? { detail: probeIssue } : {}),
+    }),
+    observeAgentTankUsageSnapshot: async () => {},
     bundledAgentTankAvailability: async () => support,
     getBundledAgentTankProbeIssue: () => probeIssue,
     hasAgentTankStatuses,
@@ -200,5 +208,24 @@ test('detection does not offer bundled mode where no runtime can run it, and rep
   } finally {
     mode = 'bundled';
     support = { usable: true, agents: 1, transports: ['docker'] };
+  }
+});
+
+test('a bundled probe that measured nothing keeps the last known rows, marked stale, with the issue alongside', async () => {
+  const routes = createAgentTankRoutes();
+  snapshot = undefined;
+  probeIssue = 'The usage probe waits for free fly-machines capacity so it never delays an agent run. No Fly Machine is free.';
+  const claude = { name: 'claude', usage: { session: { percent: 42 } } };
+  lastKnownView = { agents: { claude }, measuredAt: { claude: '2026-12-08T07:00:00.000Z' }, stale: ['claude'] };
+  try {
+    const usage = responseSpy();
+    await routes.getAgentTankUsage({} as never, usage as never);
+    assert.deepEqual(usage.body, {
+      enabled: true, mode: 'bundled', agents: { claude },
+      measuredAt: { claude: '2026-12-08T07:00:00.000Z' }, stale: ['claude'], detail: probeIssue,
+    });
+  } finally {
+    probeIssue = undefined;
+    lastKnownView = { agents: {}, measuredAt: {}, stale: [] };
   }
 });

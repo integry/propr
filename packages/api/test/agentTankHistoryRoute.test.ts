@@ -25,6 +25,7 @@ await mock.module('@propr/core', {
     saveAgentTankSettings: async () => {},
     refreshBundledStatuses: async () => undefined,
     getAgentTankStatuses: async () => undefined,
+    getBundledUsageView: async () => ({ agents: {}, measuredAt: {}, stale: [] }),
     bundledAgentTankAvailability: async () => ({ usable: false, agents: 0, transports: [] }),
     getBundledAgentTankProbeIssue: () => undefined,
     observeAgentTankUsageSnapshot: async () => {},

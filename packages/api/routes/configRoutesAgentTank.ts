@@ -2,13 +2,13 @@ import { Request, Response } from 'express';
 import * as configManager from '@propr/core';
 import {
   bundledAgentTankAvailability,
-  getAgentTankStatuses,
   getBundledAgentTankProbeIssue,
   hasAgentTankStatuses,
   hasUsableAgentTankStatuses,
   parseAgentTankStatusMap,
   refreshBundledStatuses
 } from '@propr/core';
+import { readAgentTankUsageResponse } from '../services/agentTankUsageResponse.js';
 import { AGENT_TANK_HISTORY_RETENTION_DAYS, AGENT_TANK_MODES, isAgentTankMode, normalizeAgentTankMode } from '@propr/shared';
 
 /**
@@ -178,26 +178,9 @@ export function createAgentTankRoutes() {
 
   async function getAgentTankUsage(_req: Request, res: Response): Promise<void> {
     try {
-      const settings = await configManager.loadAgentTankSettings();
-      if (settings.mode === 'disabled') {
-        res.json({ enabled: false });
-        return;
-      }
-      // One transport-agnostic call: the UI response shape is unchanged, so
-      // AgentTankSidebar needs no modification for bundled mode.
-      const agents = await getAgentTankStatuses();
-      if (agents) {
-        // Observe the exact normalized snapshot before returning it, for either transport.
-        await configManager.observeAgentTankUsageSnapshot(agents);
-      }
-      res.json(agents
-        ? { enabled: true, mode: settings.mode, agents }
-        : {
-          enabled: true,
-          mode: settings.mode,
-          error: settings.mode === 'bundled' ? 'bundled_run_failed' : 'unreachable',
-          ...(settings.mode === 'bundled' ? bundledFailureDetail() : {})
-        });
+      // One transport-agnostic read, shared with the shell snapshot so a pushed
+      // snapshot and a fetched one always agree.
+      res.json(await readAgentTankUsageResponse({ observe: true }));
     } catch (error) {
       console.error('Error in /api/config/agent-tank/usage GET:', error);
       res.status(500).json({ error: 'Failed to fetch Agent Tank usage' });
