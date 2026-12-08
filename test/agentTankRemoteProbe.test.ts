@@ -50,8 +50,9 @@ await mock.module('../packages/core/src/config/configManager.js', {
 
 const {
     bundledAgentTankAvailability, canRunBundledAgentTank, clearBundledAgentTankCache, getBundledAgentTankProbeIssue,
-    getBundledStatusForAlias, getBundledStatusesForDelta, getBundledUsageView, refreshBundledStatuses,
+    getBundledStatusForAlias, getBundledStatusesForDelta, getBundledUsageView, readBundledStatusesWithoutWaiting, refreshBundledStatuses,
 } = await import('../packages/core/src/services/agentTankBundledRunner.js');
+const { getEventPublisher } = await import('../packages/core/src/utils/eventPublisher.js');
 const { setLastKnownStore } = await import('../packages/core/src/services/agentTankBundledLastKnown.js');
 const { normalizeAgentTankAgents } = await import('../packages/core/src/services/agentTankTypes.js');
 const { setBundledTransportDependencies, NO_DOCKER_DAEMON_REASON } = await import('../packages/core/src/services/agentTankBundledTransport.js');
@@ -1013,6 +1014,140 @@ for (const outcome of ['skipped for capacity', 'failed'] as const) {
         assert.deepEqual(Object.keys(JSON.parse(saved.get('last-known')!).entries), ['claude']);
     });
 }
+
+test('a Claude row whose token pre-refresh fails stays, stale with its time and reason, while Codex is measured', async (t) => {
+    let clock = 1_000_000_000_000;
+    t.mock.method(Date, 'now', () => clock);
+    const saved = new Map<string, string>();
+    setLastKnownStore({ load: async () => saved.get('last-known'), save: async value => { saved.set('last-known', value); } });
+    const stub = spriteStub();
+    useSprites(stub);
+
+    const fresh = await usageView();
+    const firstAt = new Date(clock).toISOString();
+    assert.deepEqual(Object.keys(fresh.agents).sort(), ['claude', 'codex']);
+
+    // The Claude token expired and the in-store refresh is rejected; Codex is still measured.
+    writeClaudeCredentials('sk-ant-oat01-expired-access', clock - 60_000);
+    t.mock.method(globalThis, 'fetch', async () => new Response('{"error":"server_error"}', { status: 500 }));
+    clock += 61_000;
+    const view = await usageView();
+    assert.deepEqual(view.agents.claude, fresh.agents.claude, 'the last Claude numbers stay');
+    assert.equal(view.measuredAt.claude, firstAt, 'with the time they were measured');
+    assert.equal(view.measuredAt.codex, new Date(clock).toISOString());
+    assert.deepEqual(view.stale, ['claude']);
+    assert.match(view.detail ?? '', /Claude Code credentials could not be refreshed/);
+    const persisted = JSON.parse(saved.get('last-known')!).entries;
+    assert.deepEqual(Object.keys(persisted).sort(), ['claude', 'codex'], 'the saved snapshot keeps Claude');
+    assert.equal(persisted.claude.measuredAt, Date.parse(firstAt));
+
+    // The credentials work again: Claude is current and the reason is gone.
+    writeClaudeCredentials(FRESH_ACCESS, clock + 3_600_000);
+    clock += 61_000;
+    const recovered = await usageView();
+    assert.deepEqual(recovered.stale, []);
+    assert.equal(recovered.detail, undefined);
+});
+
+test('a Claude row whose runtime becomes unavailable stays, stale with the reason, while Codex is measured', async (t) => {
+    let clock = 1_000_000_000_000;
+    t.mock.method(Date, 'now', () => clock);
+    const stub = spriteStub();
+    useSprites(stub);
+    let claudeRuntime = 'sprites';
+    setBundledTransportDependencies({
+        dockerAvailable: () => false,
+        runtimeOf: async agentConfig => agentConfig.type === 'claude' ? claudeRuntime : 'sprites',
+    });
+
+    const fresh = await usageView();
+    const firstAt = new Date(clock).toISOString();
+    claudeRuntime = 'docker';
+    clock += 61_000;
+    const view = await usageView();
+    assert.deepEqual(view.agents.claude, fresh.agents.claude);
+    assert.equal(view.measuredAt.claude, firstAt);
+    assert.deepEqual(view.stale, ['claude']);
+    assert.equal(view.detail, NO_DOCKER_DAEMON_REASON);
+});
+
+test('a display read after a partial refresh returns the fresh entry; only the unmeasured row is stale', async (t) => {
+    let clock = 1_000_000_000_000;
+    t.mock.method(Date, 'now', () => clock);
+    t.mock.method(getEventPublisher(), 'publishUsageUpdate', async () => true);
+    const stub = spriteStub();
+    const { api } = machinesStub();
+    const state = useSpritesAndFlyWithCapacity(stub, api);
+    await usageView();
+    state.full = true;
+
+    // Past the cache TTL Claude is measured again, while Codex's runtime skips for capacity.
+    clock += 61_000;
+    assert.ok(await refreshBundledStatuses({ force: true }));
+    clock += 1_000;
+    const current = readBundledStatusesWithoutWaiting();
+    assert.deepEqual(Object.keys(current ?? {}), ['claude'], 'the just-measured entry is current');
+    const view = await getBundledUsageView(normalizeAgentTankAgents(current!));
+    assert.deepEqual(view.stale, ['codex']);
+    assert.equal(view.measuredAt.claude, new Date(clock - 1_000).toISOString());
+    assert.match(view.detail ?? '', /waits for free fly-machines capacity/);
+    // The expired Codex entry started a background refresh; let it settle.
+    await refreshBundledStatuses();
+});
+
+/** A Sprite pool whose next provisioning waits until released. */
+function holdNextSprite(stub: ReturnType<typeof spriteStub>): () => void {
+    let release!: () => void;
+    const provisioned = new Promise<void>(resolve => { release = resolve; });
+    const acquire = stub.pool.acquire;
+    stub.pool.acquire = async (...args) => { await provisioned; return acquire(...args); };
+    return release;
+}
+
+test('a display read joining a probe someone else started announces it once when it lands', async (t) => {
+    let clock = 1_000_000_000_000;
+    t.mock.method(Date, 'now', () => clock);
+    let announcements = 0;
+    t.mock.method(getEventPublisher(), 'publishUsageUpdate', async () => { announcements += 1; return true; });
+    const stub = spriteStub();
+    useSprites(stub);
+    assert.ok(await refreshBundledStatuses({ force: true }));
+
+    clock += 61_000;
+    const release = holdNextSprite(stub);
+    const manual = refreshBundledStatuses({ force: true, operator: true });
+    assert.equal(readBundledStatusesWithoutWaiting(), undefined, 'the expired entries are not current');
+    assert.equal(readBundledStatusesWithoutWaiting(), undefined);
+    release();
+    assert.ok(await manual);
+    for (let i = 0; i < 50 && announcements === 0; i += 1) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(announcements, 1, 'the joined probe is announced, once');
+    assert.equal(stub.calls.acquired.length, 2, 'the reads started no probe of their own');
+});
+
+test('a bounded manual refresh that stops waiting announces the probe when it lands', async (t) => {
+    process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS = '20';
+    let clock = 1_000_000_000_000;
+    t.mock.method(Date, 'now', () => clock);
+    let announcements = 0;
+    t.mock.method(getEventPublisher(), 'publishUsageUpdate', async () => { announcements += 1; return true; });
+    const stub = spriteStub();
+    useSprites(stub);
+    assert.ok(await refreshBundledStatuses({ force: true }));
+
+    clock += 61_000;
+    const release = holdNextSprite(stub);
+    assert.equal(await refreshBundledStatuses({ force: true, operator: true }), undefined, 'the bound expired');
+    // A display read while that probe is still running joins it instead of starting another.
+    assert.equal(readBundledStatusesWithoutWaiting(), undefined);
+    assert.equal(announcements, 0);
+    delete process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS;
+    release();
+    for (let i = 0; i < 50 && announcements === 0; i += 1) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(announcements, 1, 'the result is pushed once the probe finishes');
+    assert.equal(stub.calls.acquired.length, 2);
+    assert.ok(readBundledStatusesWithoutWaiting()?.claude, 'the next read is current');
+});
 
 test('no remote probe starts while the instance drains for an idle stop', async () => {
     const stub = spriteStub();

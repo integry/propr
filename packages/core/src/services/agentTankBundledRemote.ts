@@ -53,8 +53,9 @@ export interface RemoteBundledRun {
     /** At least one runtime started nothing (no capacity, idle drain, an opted-in interval). */
     skipped: boolean;
     /**
-     * Provider key -> alias of each account whose runtime produced no new
-     * measurement this run (skipped or failed). Its previous snapshot is still
+     * Provider key -> alias of each account this run produced no new
+     * measurement for (its runtime skipped, failed or is unavailable, or the
+     * account could not be prepared for the probe). Its previous snapshot is still
      * the latest one, so the runner keeps it instead of dropping it.
      */
     retained: Record<string, string>;
@@ -107,8 +108,23 @@ async function refreshClaudeInStore(source: BundledRemoteSource): Promise<boolea
     return false;
 }
 
+/** Why a configured account was left out of its runtime's probe before it started. */
+export const CLAUDE_CREDENTIALS_UNUSABLE_ISSUE =
+    'Claude Code credentials could not be refreshed, so its usage was not measured this time.';
+
+function credentialStoreMissingIssue(alias: string): string {
+    return `The credential store of ${alias} is not on this instance, so its usage was not measured this time.`;
+}
+
+/**
+ * Accounts still configured that a probe left out before it started (provider ->
+ * alias and reason). They are not removed: their last measurement is kept and
+ * shown stale with the reason until a probe measures them again.
+ */
+type Unprepared = Record<string, { alias: string; issue: string }>;
+
 type GroupOutcome =
-    | { status: 'ok'; stdout: string; aliases: Record<string, string> }
+    | { status: 'ok'; stdout: string; aliases: Record<string, string>; unprepared: Unprepared }
     | { status: 'skipped'; issue?: string }
     | { status: 'failed'; issue: string };
 
@@ -128,12 +144,20 @@ async function runGroup(backend: RemoteAgentTankBackend, group: BundledRemoteSou
     }
     // The probe copies the store from this filesystem: a directory that is not here has nothing to copy.
     const sources: BundledRemoteSource[] = [];
+    const unprepared: Unprepared = {};
     for (const source of group) {
-        if (!fs.existsSync(source.hostPath)) continue;
-        if (source.entry.provider === 'claude' && !await refreshClaudeInStore(source)) continue;
+        const { provider, alias } = source.entry;
+        if (!fs.existsSync(source.hostPath)) {
+            unprepared[provider] = { alias, issue: credentialStoreMissingIssue(alias) };
+            continue;
+        }
+        if (provider === 'claude' && !await refreshClaudeInStore(source)) {
+            unprepared[provider] = { alias, issue: CLAUDE_CREDENTIALS_UNUSABLE_ISSUE };
+            continue;
+        }
         sources.push(source);
     }
-    if (sources.length === 0) return { status: 'ok', stdout: '', aliases: {} };
+    if (sources.length === 0) return { status: 'ok', stdout: '', aliases: {}, unprepared };
     // A drain may have begun while a Claude token refresh was awaited: nothing starts after it.
     if (drainingForIdleStop(runtime)) return { status: 'skipped' };
 
@@ -143,9 +167,9 @@ async function runGroup(backend: RemoteAgentTankBackend, group: BundledRemoteSou
     })), { timeoutMs: positiveEnv('AGENT_TANK_REMOTE_TIMEOUT_MS', DEFAULT_REMOTE_TIMEOUT_MS) });
     switch (outcome.status) {
         case 'ok':
-            return { status: 'ok', stdout: outcome.stdout, aliases: outcome.aliases };
+            return { status: 'ok', stdout: outcome.stdout, aliases: outcome.aliases, unprepared };
         case 'empty':
-            return { status: 'ok', stdout: '', aliases: {} };
+            return { status: 'ok', stdout: '', aliases: {}, unprepared };
         case 'capacity':
             // Nothing ran: the next request may try again once a slot is free.
             startedAt.delete(runtime);
@@ -164,6 +188,12 @@ export async function runRemoteBundledProbes(
 ): Promise<RemoteBundledRun> {
     const groups = new Map<string, { backend: RemoteAgentTankBackend; sources: BundledRemoteSource[] }>();
     const issues = new Set<string>();
+    const run: RemoteBundledRun = { results: [], skipped: false, retained: {}, unmeasured: {} };
+    /** A configured account this run cannot measure keeps its last measurement, with the reason. */
+    const leaveUnmeasured = (source: BundledRemoteSource, issue: string | undefined) => {
+        run.retained[source.entry.provider] = source.entry.alias;
+        if (issue) run.unmeasured[source.entry.provider] = issue;
+    };
     for (const source of sources) {
         let transport: BundledAgentTankTransport;
         try {
@@ -177,21 +207,25 @@ export async function runRemoteBundledProbes(
             groups.set(transport.runtime, group);
         } else if (transport.kind === 'unavailable') {
             issues.add(transport.reason);
+            leaveUnmeasured(source, transport.reason);
         }
     }
     if (groups.size === 0) logger.warn({ reason: [...issues].join(' ') }, 'Bundled Agent Tank cannot run here');
 
-    const run: RemoteBundledRun = { results: [], skipped: false, retained: {}, unmeasured: {} };
     for (const group of groups.values()) {
         const outcome = await runGroup(group.backend, group.sources, operator);
-        if (outcome.status === 'ok') run.results.push({ stdout: outcome.stdout, aliases: outcome.aliases, measuredAt: Date.now() });
-        else {
+        if (outcome.status === 'ok') {
+            run.results.push({ stdout: outcome.stdout, aliases: outcome.aliases, measuredAt: Date.now() });
+            for (const source of group.sources) {
+                const unprepared = outcome.unprepared[source.entry.provider];
+                if (unprepared?.alias !== source.entry.alias) continue;
+                issues.add(unprepared.issue);
+                leaveUnmeasured(source, unprepared.issue);
+            }
+        } else {
             if (outcome.status === 'skipped') run.skipped = true;
             if (outcome.issue) issues.add(outcome.issue);
-            for (const source of group.sources) {
-                run.retained[source.entry.provider] = source.entry.alias;
-                if (outcome.issue) run.unmeasured[source.entry.provider] = outcome.issue;
-            }
+            for (const source of group.sources) leaveUnmeasured(source, outcome.issue);
         }
     }
     if (issues.size) run.issue = [...issues].join(' ');

@@ -134,11 +134,16 @@ const {
     clearBundledAgentTankCache,
     getBundledStatusForAlias,
     getBundledStatusesForDelta,
+    getBundledUsageView,
     missingBindSources,
     parseBundledAgentTankOutput,
     refreshBundledStatuses,
 } = await import('../packages/core/src/services/agentTankBundledRunner.js');
 const { resetClaudeOAuthRefreshState } = await import('../packages/core/src/services/agentTankClaudeOAuthRefresh.js');
+const { setLastKnownStore } = await import('../packages/core/src/services/agentTankBundledLastKnown.js');
+const { normalizeAgentTankAgents } = await import('../packages/core/src/services/agentTankTypes.js');
+// Never the instance's Redis: the last-known rows live in this process only.
+setLastKnownStore(null);
 
 function agent(overrides: Partial<AgentConfig>): AgentConfig {
     return {
@@ -555,6 +560,59 @@ for (const [failure, respond] of [
         assert.equal(getBundledStatusForAlias('claude'), undefined);
     });
 }
+
+/** What Agent Tank prints when only Codex was handed to it. */
+const CODEX_ONLY_OUTPUT = JSON.stringify({ codex: JSON.parse(SAMPLE_OUTPUT).codex });
+
+/** The Usage view after a forced refresh, as `/usage` builds it. */
+async function usageViewAfterRefresh() {
+    const current = await refreshBundledStatuses({ force: true });
+    return getBundledUsageView(current ? normalizeAgentTankAgents(current) : undefined);
+}
+
+test('a Claude row withheld for a failed token refresh keeps its last measurement, stale with the reason', async (t) => {
+    let clock = 1_000_000_000_000;
+    t.mock.method(Date, 'now', () => clock);
+    const first = await usageViewAfterRefresh();
+    const firstAt = first.measuredAt.claude;
+    assert.deepEqual(first.stale, []);
+
+    expireClaudeCredentials(t, () => new Response('{}', { status: 429 }));
+    dockerResult = { ...dockerResult, stdout: CODEX_ONLY_OUTPUT };
+    clock += 61_000;
+    const view = await usageViewAfterRefresh();
+    assert.deepEqual(view.agents.claude, first.agents.claude, 'the last Claude numbers stay');
+    assert.equal(view.measuredAt.claude, firstAt);
+    assert.equal(view.measuredAt.codex, new Date(clock).toISOString());
+    assert.deepEqual(view.stale, ['claude']);
+    assert.match(view.detail ?? '', /Claude Code credentials could not be refreshed/);
+});
+
+test('an account whose bind source the daemon rejects keeps its last measurement, stale with the reason', async (t) => {
+    let clock = 1_000_000_000_000;
+    t.mock.method(Date, 'now', () => clock);
+    process.env.PROPR_CONTAINERIZED = '1';
+    const hostOnlyClaude = '/host-only/propr-agent-tank/.claude';
+    configuredAgents = [
+        agent({ alias: 'claude', type: 'claude', configPath: hostOnlyClaude }),
+        agent({ alias: 'codex', type: 'codex', configPath: codexHome }),
+    ];
+    dockerResultQueue = [hostRefreshResult('fresh')];
+    const first = await usageViewAfterRefresh();
+    assert.deepEqual(first.stale, []);
+
+    clock += 61_000;
+    dockerResultQueue = [hostRefreshResult('fresh'), {
+        exitCode: 125, stdout: '', messageTimestamps: new Map(),
+        stderr: `docker: Error response from daemon: invalid mount config for type "bind": bind source path does not exist: ${hostOnlyClaude}.`,
+    }];
+    dockerResult = { ...dockerResult, stdout: CODEX_ONLY_OUTPUT };
+    const view = await usageViewAfterRefresh();
+    assert.deepEqual(view.agents.claude, first.agents.claude);
+    assert.equal(view.measuredAt.claude, first.measuredAt.claude);
+    assert.deepEqual(view.stale, ['claude']);
+    assert.match(view.detail ?? '', /credential directory of claude is missing on the Docker host/);
+});
 
 test('no container starts when the cooling-down Claude account is the only source', async (t) => {
     configuredAgents = [agent({ alias: 'claude', type: 'claude', configPath: claudeHome })];

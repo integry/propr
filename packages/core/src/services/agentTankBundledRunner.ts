@@ -41,6 +41,7 @@ import { buildBundledAgentTankConfig, type BundledAgentTankEntry } from './agent
 
 export { buildBundledAgentTankConfig, type BundledAgentTankEntry };
 import {
+    CLAUDE_CREDENTIALS_UNUSABLE_ISSUE,
     evaluateBundledAvailability,
     PROBEABLE_CLAUDE_STATUSES,
     remoteSnapshotMaxAgeMs, resetRemoteBundledProbes,
@@ -136,6 +137,13 @@ let lastProbeIssue: string | undefined;
 let lastRefreshDeferred = false;
 /** When a display read last started a background refresh (see `readBundledStatusesWithoutWaiting`). */
 let lastBackgroundStartAt: number | undefined;
+/**
+ * Whether the run in flight should announce its measurement when it lands:
+ * someone read or waited for usage without getting the result (a display read,
+ * or a bounded refresh that gave up), so open sidebars must be told. One flag
+ * per run, so a run announces at most once however many readers joined it.
+ */
+let inFlightAnnounce: { wanted: boolean } | undefined;
 /** Shown with the last-known rows while a refresh is still measuring and nothing went wrong. */
 const PROBE_RUNNING_ISSUE = 'A usage probe is still running; usage updates when it finishes.';
 
@@ -332,8 +340,14 @@ async function refreshClaudeCredentials(
     }
 }
 
-async function runDockerProbe(dockerSources: BundledCredentialSource[]): Promise<BundledRunResult | undefined> {
+async function runDockerProbe(dockerSources: BundledCredentialSource[]): Promise<MeasuredRun | undefined> {
     let sources = dockerSources;
+    // Every account configured for the probe, measured or not: one left out below
+    // keeps its last measurement on display, stale with its reason, instead of
+    // reading as removed from the configuration.
+    const configured = Object.fromEntries(dockerSources.map(source => [source.entry.provider, source.entry.alias]));
+    const unmeasured: Record<string, string> = {};
+    const unmeasuredRun = (): MeasuredRun => ({ agents: {}, aliases: {}, configured, unmeasured });
     try {
         const image = await resolveAgentImage();
 
@@ -351,13 +365,14 @@ async function runDockerProbe(dockerSources: BundledCredentialSource[]): Promise
                 if (!PROBEABLE_CLAUDE_STATUSES.has(status)) {
                     logger.debug({ agentAlias: source.entry.alias, status },
                         'Skipping Claude in bundled Agent Tank: credentials are not known to be usable');
+                    unmeasured[source.entry.provider] = CLAUDE_CREDENTIALS_UNUSABLE_ISSUE;
                     continue;
                 }
             }
             probeable.push(source);
         }
         sources = probeable;
-        if (sources.length === 0) return { agents: {}, aliases: {} };
+        if (sources.length === 0) return unmeasuredRun();
 
         // The daemon reports missing bind sources one run at a time and each
         // retry drops at least one, so this many attempts is always enough.
@@ -389,7 +404,7 @@ async function runDockerProbe(dockerSources: BundledCredentialSource[]): Promise
             });
 
             if (result.exitCode === 0) {
-                return { agents: parseBundledAgentTankOutput(result.stdout || ''), aliases };
+                return { agents: parseBundledAgentTankOutput(result.stdout || ''), aliases, configured, unmeasured };
             }
 
             const stderr = result.stderr || '';
@@ -403,7 +418,12 @@ async function runDockerProbe(dockerSources: BundledCredentialSource[]): Promise
             }
             logger.warn({ missingCredentialSources: [...missing] },
                 'Bundled Agent Tank credential directories are missing on the Docker host; inspecting the remaining agents');
-            if (remaining.length === 0) return { agents: {}, aliases: {} };
+            for (const source of sources) {
+                if (!missing.has(source.hostPath)) continue;
+                unmeasured[source.entry.provider] =
+                    `The credential directory of ${source.entry.alias} is missing on the Docker host, so its usage was not measured this time.`;
+            }
+            if (remaining.length === 0) return unmeasuredRun();
             sources = remaining;
         }
         return undefined;
@@ -505,6 +525,8 @@ function startBundledRun(options: { operator?: boolean } = {}): Promise<BundledR
     if (inFlight) return inFlight;
     // Decided before the run starts, so the first caller already gets the bounded wait.
     inFlightRemote = !bundledDockerAvailable();
+    const announce = { wanted: false };
+    inFlightAnnounce = announce;
     inFlight = runBundledAgentTank({ operator: options.operator })
         .then(async result => {
             if (result && result !== SKIPPED) {
@@ -512,12 +534,22 @@ function startBundledRun(options: { operator?: boolean } = {}): Promise<BundledR
                 cached = toCachedSnapshot(result, now);
                 await recordLastKnown(cached, result.configured ?? cached.aliases, now, result);
                 lastProbeIssue = outstandingProbeIssue(); // kept until the affected accounts recover
+                if (announce.wanted) void announceBundledUsage();
                 return { agents: cached.agents, aliases: cached.aliases };
             }
             return result;
         })
-        .finally(() => { inFlight = undefined; inFlightRemote = false; });
+        .finally(() => {
+            inFlight = undefined;
+            inFlightRemote = false;
+            if (inFlightAnnounce === announce) inFlightAnnounce = undefined;
+        });
     return inFlight;
+}
+
+/** Ask the run in flight, whoever started it, to announce its measurement when it lands. */
+function announceInFlightRun(): void {
+    if (inFlightAnnounce) inFlightAnnounce.wanted = true;
 }
 
 /** Tell every open sidebar to re-read usage; the shell broadcaster pushes the new snapshot. */
@@ -531,11 +563,12 @@ async function announceBundledUsage(): Promise<void> {
 
 /**
  * Display read that never waits for a probe (the sidebar, `/status`, the usage
- * watcher). Answers from the entries measured within the cache TTL, or
- * `undefined` so the Usage view falls back to the last-known entries marked
- * stale. Once the cache is past its TTL a refresh starts in the background, and
- * when it measures something a usage update goes out so open sidebars receive
- * the new snapshot over the socket. Only a manual refresh waits for a probe.
+ * watcher). Answers with the entries each measured within the cache TTL, or
+ * `undefined` when none is, so the Usage view shows the last-known entries of
+ * the others marked stale. Once an entry is past the TTL a refresh starts in
+ * the background (or the one in flight is joined), and when it measures
+ * something a usage update goes out so open sidebars receive the new snapshot
+ * over the socket. Only a manual refresh waits for a probe.
  *
  * A background run that measured nothing is not retried before another cache
  * TTL has passed, so a failing probe is not restarted by every read (each
@@ -543,19 +576,24 @@ async function announceBundledUsage(): Promise<void> {
  */
 export function readBundledStatusesWithoutWaiting(): Record<string, AgentStatusResponse> | undefined {
     const now = Date.now();
-    if (getCachedBundledStatuses()) return freshEntries(cached, cacheTtlMs(), now);
-    if (!inFlight && (lastBackgroundStartAt === undefined || now - lastBackgroundStartAt >= cacheTtlMs())) {
+    // Each entry is judged by its own measurement time: one runtime left
+    // unmeasured must not make another's just-taken measurement read as stale.
+    const fresh = freshEntries(cached, cacheTtlMs(), now);
+    if (getCachedBundledStatuses()) return fresh;
+    if (inFlight) {
+        // A probe started elsewhere (a manual or per-call refresh) is still
+        // running: this reader did not get its result, so it is pushed when it lands.
+        announceInFlightRun();
+    } else if (lastBackgroundStartAt === undefined || now - lastBackgroundStartAt >= cacheTtlMs()) {
         lastBackgroundStartAt = now;
-        void startBundledRun()
-            .then(outcome => {
-                lastRefreshDeferred = outcome === SKIPPED;
-                if (outcome && outcome !== SKIPPED) return announceBundledUsage();
-                return undefined;
-            })
+        const run = startBundledRun();
+        announceInFlightRun();
+        void run
+            .then(outcome => { lastRefreshDeferred = outcome === SKIPPED; })
             .catch(error => logger.debug({ error: (error as Error).message }, 'Background bundled Agent Tank refresh failed'));
     }
-    // Past the TTL nothing is current: the view shows the last-known rows marked stale.
-    return undefined;
+    // Entries past the TTL are left out: the view shows their last-known rows marked stale.
+    return fresh;
 }
 
 /**
@@ -607,6 +645,8 @@ export async function refreshBundledStatuses(
         ? [new Promise<typeof pending>(resolve => { timer = setTimeout(() => resolve(pending), timeoutMs()); })] : [])])
         .finally(() => clearTimeout(timer));
     lastRefreshDeferred = outcome === pending || outcome === SKIPPED;
+    // The caller stopped waiting: the probe pushes its result when it lands.
+    if (outcome === pending) announceInFlightRun();
     if (outcome !== pending && outcome !== SKIPPED) return outcome?.agents;
     // Nothing new was measured (no probe started, or one is still running): a
     // forced caller asked for a new measurement and did not get one; anyone else
@@ -638,6 +678,7 @@ export function clearBundledAgentTankCache(): void {
     cached = undefined;
     inFlight = undefined;
     inFlightRemote = false;
+    inFlightAnnounce = undefined;
     lastProbeIssue = undefined;
     lastRefreshDeferred = false;
     lastBackgroundStartAt = undefined;
