@@ -166,6 +166,8 @@ let reportedModels: Array<string | null | undefined> = [];
 /** Comments waiting in the PR's pending list, claimed by the next run. */
 let pendingList: Array<Record<string, unknown>> = [];
 let restored: Array<Record<string, unknown>> = [];
+/** The next hand-back to the pending list fails, as when Redis drops after the claim. */
+let failRestore = false;
 const worktree = { worktreePath: root, branchName: 'feature' };
 const realPending = await import('../src/jobs/prPendingComments.js');
 const modules: Record<string, Record<string, unknown>> = {
@@ -189,6 +191,7 @@ const modules: Record<string, Record<string, unknown>> = {
             return { commentsToProcess: [...comments, ...pickedUpComments], pickedUpComments };
         },
         restorePendingComments: async (comments: Array<Record<string, unknown>>) => {
+            if (failRestore) { failRestore = false; throw new Error('Redis connection lost'); }
             restored.push(...comments);
             pendingList.unshift(...comments);
         },
@@ -312,6 +315,7 @@ beforeEach(async () => {
     reportedModels = [];
     pendingList = [];
     restored = [];
+    failRestore = false;
     github.comments = [];
     github.writes = [];
     github.pr = { state: 'open', merged: false, labels: [{ name: 'AI' }, { name: 'llm-claude-opus55' }] };
@@ -375,5 +379,66 @@ describe('/use on a pull request labelled with another model (#4147)', () => {
         ]);
         assert.deepEqual(startedRequests(), [[first.id, plain.id], [second.id]]);
         assert.deepEqual(reportedModels, ['antigravity-flash38', 'codex-astra']);
+    });
+
+    test('a deleted /use comment batched with a plain follow-up no longer chooses the model', async () => {
+        const plain = postComment('Tighten the spacing.');
+        const use = postComment('Make the header sticky.', 'antigravity-flash38');
+        pendingList = [use as never];
+        // The /use comment is deleted while its pending entry still waits.
+        github.comments = github.comments.filter(comment => comment.id !== use.id);
+
+        assert.equal((await run(jobFor(plain))).status, 'complete');
+
+        assert.deepEqual(launches.map(({ llm, agent }) => ({ llm, agent })), [{ llm: 'claude-opus55', agent: 'claude' }],
+            'the surviving plain follow-up runs on the label model');
+        assert.deepEqual(startedRequests(), [[plain.id]]);
+        assert.deepEqual(reportedModels, ['claude-opus55']);
+    });
+
+    test('a deleted /use comment that queued the job leaves a surviving plain follow-up on the label model', async () => {
+        const use = postComment('Make the header sticky.', 'antigravity-flash38');
+        const plain = postComment('Tighten the spacing.');
+        pendingList = [plain as never];
+        github.comments = github.comments.filter(comment => comment.id !== use.id);
+
+        assert.equal((await run(jobFor(use))).status, 'complete');
+
+        assert.deepEqual(launches.map(({ llm, agent }) => ({ llm, agent })), [{ llm: 'claude-opus55', agent: 'claude' }]);
+        assert.deepEqual(startedRequests(), [[plain.id]]);
+    });
+
+    test('a failed hand-back keeps the deferred request on the job, and the retry defers it again', async () => {
+        const first = postComment('Make the header sticky.', 'antigravity-flash38');
+        const plain = postComment('Also keep it under 64px.');
+        const second = postComment('Add a test for the header.', 'codex-astra');
+        pendingList = [plain, second] as never;
+        const job = jobFor(first);
+        failRestore = true;
+
+        await assert.rejects(run(job), /Redis connection lost/);
+
+        assert.deepEqual(launches, [], 'the attempt fails before any launch');
+        assert.deepEqual(pendingList, [], 'the claim emptied the pending list');
+        assert.deepEqual((job.data.claimedPendingComments as Array<{ id: number }>).map(comment => comment.id), [plain.id, second.id],
+            'every claimed comment is kept in the job data for the retry');
+        assert.deepEqual((job.data.comments as Array<{ id: number }>).map(comment => comment.id), [first.id], 'the job\'s own comments are unchanged');
+
+        // The retry claims the kept comments again and hands the other model's request back.
+        assert.equal((await run(job)).status, 'complete');
+
+        assert.equal(job.data.claimedPendingComments, undefined, 'the retry takes the kept comments off the job');
+        assert.deepEqual(launches.map(({ llm, agent }) => ({ llm, agent })), [{ llm: 'antigravity-flash38', agent: 'antigravity' }]);
+        assert.deepEqual(startedRequests(), [[first.id, plain.id]]);
+        assert.deepEqual(restored.map(comment => comment.id), [second.id]);
+
+        const drain = [...queued.values()].find(queuedJob => queuedJob.name === 'processPullRequestComment');
+        assert.ok(drain, 'the cleanup queues a follow-up for the deferred request');
+        assert.equal((await run(drain)).status, 'complete');
+        assert.deepEqual(launches.map(({ llm, agent }) => ({ llm, agent })), [
+            { llm: 'antigravity-flash38', agent: 'antigravity' },
+            { llm: 'codex-astra', agent: 'codex' },
+        ]);
+        assert.deepEqual(startedRequests(), [[first.id, plain.id], [second.id]]);
     });
 });

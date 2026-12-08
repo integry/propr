@@ -152,6 +152,11 @@ export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCap
     requestedModels?: string[];
     /** Model chosen by /use or /switch for this run; it beats the pull request's model label. */
     llmOverride?: string | null;
+    /**
+     * Pending comments this job claimed but could not hand back to the pending
+     * list; the next attempt claims them again before anything else.
+     */
+    claimedPendingComments?: UnprocessedComment[];
     /** Extra instructions from the slash command body */
     commandInstructions?: string;
     /** GitHub comment that established the queued command context. */

@@ -171,13 +171,29 @@ export function applyPendingCommentCommandContext(jobData: CommentJobData, comme
     }, 'Applied command context from pending batched comment');
 }
 
-/** The model the queued job was enqueued with by /use or /switch, if any. */
-function queuedJobModelOverride(jobData: CommentJobData): string | undefined {
-    if (jobData.llmOverride) return jobData.llmOverride;
-    if ((jobData.commandMode === 'use' || jobData.commandMode === 'switch') && jobData.commandCommentId !== undefined) {
-        return jobData.requestedModels?.[0] ?? jobData.llm ?? undefined;
-    }
-    return undefined;
+/** The model the queued job was enqueued with by /use or /switch, if any, with the comment that asked for it. */
+function queuedJobModelOverride(jobData: CommentJobData): ModelOverrideRequest | undefined {
+    const model = jobData.llmOverride
+        || ((jobData.commandMode === 'use' || jobData.commandMode === 'switch') && jobData.commandCommentId !== undefined
+            ? jobData.requestedModels?.[0] ?? jobData.llm ?? undefined
+            : undefined);
+    return model ? { model, commentId: jobData.commandCommentId } : undefined;
+}
+
+/** A /use or /switch model and the comment that asked for it. */
+export interface ModelOverrideRequest {
+    model: string;
+    /** The requesting comment; absent only for a job that does not record it. */
+    commentId?: number;
+}
+
+/**
+ * The model the surviving requests ask for. A request whose comment was deleted
+ * or already processed no longer chooses the model for the comments that remain.
+ */
+export function selectSurvivingModelOverride(requests: ModelOverrideRequest[], survivingComments: Pick<UnprocessedComment, 'id'>[]): string | undefined {
+    const survivingIds = new Set(survivingComments.map(comment => comment.id));
+    return requests.find(request => request.commentId === undefined || survivingIds.has(request.commentId))?.model;
 }
 
 export interface ModelOverridePartition {
@@ -187,6 +203,16 @@ export interface ModelOverridePartition {
     deferredComments: UnprocessedComment[];
     /** The model this run's comments asked for, if any. */
     modelOverride?: string;
+    /** Every request for modelOverride in this run, in priority order, each with its comment. */
+    modelOverrideRequests: ModelOverrideRequest[];
+}
+
+function requestsFor(model: string | undefined, queued: ModelOverrideRequest | undefined, comments: UnprocessedComment[]): ModelOverrideRequest[] {
+    if (!model) return [];
+    return [
+        ...(queued?.model === model ? [queued] : []),
+        ...comments.filter(comment => comment.llmOverride === model).map(comment => ({ model, commentId: comment.id })),
+    ];
 }
 
 /**
@@ -202,7 +228,8 @@ export function partitionCommentsByModelOverride(
     pickedUpComments: UnprocessedComment[],
 ): ModelOverridePartition {
     const pickedUpIds = new Set(pickedUpComments.map(comment => comment.id));
-    let modelOverride = queuedJobModelOverride(jobData);
+    const queued = queuedJobModelOverride(jobData);
+    let modelOverride = queued?.model;
     let splitIndex = -1;
     for (let index = 0; index < commentsToProcess.length; index++) {
         const comment = commentsToProcess[index];
@@ -218,13 +245,15 @@ export function partitionCommentsByModelOverride(
             break;
         }
     }
-    if (splitIndex < 0) return { commentsToProcess, deferredComments: [], modelOverride };
+    if (splitIndex < 0) return { commentsToProcess, deferredComments: [], modelOverride, modelOverrideRequests: requestsFor(modelOverride, queued, commentsToProcess) };
     const kept = commentsToProcess.slice(0, splitIndex);
     const rest = commentsToProcess.slice(splitIndex);
     // The job's own comments stay with it even if they trail a deferred one.
+    const processed = [...kept, ...rest.filter(comment => !pickedUpIds.has(comment.id))];
     return {
-        commentsToProcess: [...kept, ...rest.filter(comment => !pickedUpIds.has(comment.id))],
+        commentsToProcess: processed,
         deferredComments: rest.filter(comment => pickedUpIds.has(comment.id)),
         modelOverride,
+        modelOverrideRequests: requestsFor(modelOverride, queued, processed),
     };
 }

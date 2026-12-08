@@ -206,6 +206,7 @@ const { shutdownQueue } = await import('../packages/core/src/queue/taskQueue.js'
 const { applyPendingCommentCommandContext, partitionCommentsByModelOverride } = await import(
     '../src/jobs/prPendingComments.js'
 );
+const { selectSurvivingModelOverride } = await import('../src/jobs/prCommentCommandContext.js');
 
 const mockInvalidateAutomaticWork = mock.fn(async () => ({ workEpoch: 1, hadAutomaticWork: false }));
 const mockHasAutomaticWork = mock.fn(async () => false);
@@ -2024,5 +2025,25 @@ describe('partitionCommentsByModelOverride (#4147)', () => {
         const result = partitionCommentsByModelOverride(job({ commandMode: 'default', llm: 'claude-opus55' }), [comment(1), comment(2)], [comment(2)]);
         assert.strictEqual(result.modelOverride, undefined);
         assert.deepStrictEqual(result.deferredComments, []);
+    });
+
+    test('names every comment that asked for the kept model, and none of the deferred ones', () => {
+        const own = comment(1, 'antigravity-flash38');
+        const pending = [comment(2), comment(3, 'antigravity-flash38'), comment(4, 'codex-astra')];
+        const result = partitionCommentsByModelOverride(
+            job({ commandMode: 'use', commandCommentId: 1, llm: 'antigravity-flash38', llmOverride: 'antigravity-flash38' }),
+            [own, ...pending], pending,
+        );
+        // The queued command first, then each kept comment asking for its model.
+        assert.deepStrictEqual(result.modelOverrideRequests.map(request => request.commentId), [1, 1, 3]);
+        assert.ok(result.modelOverrideRequests.every(request => request.model === 'antigravity-flash38'));
+    });
+
+    test('the override lapses once no comment that asked for it survives validation', () => {
+        const own = comment(1);
+        const pending = [comment(2, 'antigravity-flash38')];
+        const { modelOverrideRequests } = partitionCommentsByModelOverride(job({ commandMode: 'default', llm: 'claude-opus55' }), [own, ...pending], pending);
+        assert.strictEqual(selectSurvivingModelOverride(modelOverrideRequests, [own, ...pending]), 'antigravity-flash38');
+        assert.strictEqual(selectSurvivingModelOverride(modelOverrideRequests, [own]), undefined, 'the deleted /use comment no longer chooses the model');
     });
 });
