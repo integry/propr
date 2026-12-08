@@ -29,9 +29,14 @@ export function parsePublishedVisualPreviews(body: unknown): PublishedVisualPrev
     const title = unescapeMarkdownText(lines[index].slice(4).trim()).slice(0, 120);
     let mediaIndex = index + 1;
     while (mediaIndex < lines.length && !lines[mediaIndex].trim()) mediaIndex += 1;
-    const media = /^!\[([^\]]*)\]\((https:\/\/github\.com\/user-attachments\/assets\/[A-Za-z0-9_-]+)\)$/.exec(lines[mediaIndex] || '');
-    if (!title || !media) continue;
-    const url = trustedGitHubAttachmentUrl(media[2]);
+    const mediaLine = lines[mediaIndex] || '';
+    const imageMedia = /^!\[([^\]]*)\]\((https:\/\/github\.com\/user-attachments\/assets\/[A-Za-z0-9_-]+)\)$/.exec(mediaLine);
+    // Videos are published as a bare attachment URL so GitHub renders its player.
+    const videoMedia = /^(https:\/\/github\.com\/user-attachments\/assets\/[A-Za-z0-9_-]+)$/.exec(mediaLine.trim());
+    if (!title || (!imageMedia && !videoMedia)) continue;
+    // Bodies published before videos used bare URLs embedded them with empty alt text.
+    const type: PublishedVisualPreview['type'] = imageMedia?.[1].trim() ? 'image' : 'video';
+    const url = trustedGitHubAttachmentUrl(imageMedia?.[2] ?? videoMedia?.[1]);
     if (!url) continue;
 
     const descriptionLines: string[] = [];
@@ -45,7 +50,7 @@ export function parsePublishedVisualPreviews(body: unknown): PublishedVisualPrev
     }
     const description = unescapeMarkdownText(descriptionLines.join(' ').replace(/\s+/g, ' ').trim()).slice(0, 300);
     previews.push({
-      type: media[1].trim() ? 'image' : 'video',
+      type,
       title,
       ...(description ? { description } : {}),
       url,
