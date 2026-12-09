@@ -5,7 +5,6 @@ import { after, describe, test } from 'node:test';
 import { db } from '@propr/core';
 import {
   FLY_PREVIOUS_IMAGE_METADATA_KEY,
-  FLY_ROLLBACK_RESTORE_TOKEN_PATH,
   FlyUpdateApiError,
   buildFlyRollbackRestoreAbort,
   flyRollbackRestorePlan,
@@ -16,7 +15,7 @@ import {
 import {
   FLY_REPLAY_MAX_BODY_BYTES,
   ROLLBACK_GUARD_ENTRY,
-  ROLLBACK_GUARD_TOKEN_PATH,
+  readFlyTokenSecret,
   buildRollbackGuardMachine,
   createRollbackGuard,
   hashRollbackKey,
@@ -78,7 +77,7 @@ function guardHarness(options: { instanceVersion?: string | null; machine?: FlyM
 }
 
 describe('rollback guard Machine', () => {
-  test('runs the previous image, joins the HTTP service without health checks, and reads the token from a file', () => {
+  test('runs the previous image, joins the HTTP service without health checks, and reads the token from a Fly secret in its env', () => {
     const built = buildRollbackGuardMachine({
       machine: updatedMachine(),
       token: { secretName: 'PROPR_FLY_UPDATE_TOKEN' },
@@ -94,18 +93,24 @@ describe('rollback guard Machine', () => {
     assert.equal('checks' in service, false, 'the proxy routes to the guard while the instance is down');
     assert.equal(service.internal_port, 4000);
     assert.equal(service.autostart, false);
-    assert.deepEqual(machineConfig.files, [{ guest_path: ROLLBACK_GUARD_TOKEN_PATH, secret_name: 'PROPR_FLY_UPDATE_TOKEN' }]);
+    // Fly decodes a files[].secret_name secret as base64 and destroyed the guard for a raw token: it reads the env var instead.
+    assert.equal('files' in machineConfig, false, 'no secret is mounted as a file');
     const env = machineConfig.env as Record<string, string>;
     assert.equal(JSON.parse(env.PROPR_UPDATE_GUARD).port, 4000);
     assert.doesNotMatch(JSON.stringify(built.body), /one-time-key/, 'only the key hash leaves the instance');
 
     // A token pasted in Settings is read from the Fly secret it was copied to: never a value in the config (S2).
     const stored = buildRollbackGuardMachine({ machine: updatedMachine(), token: { secretName: 'PROPR_FLY_SETTINGS_TOKEN' }, config });
-    assert.deepEqual((stored?.body.config as { files: unknown }).files, [{ guest_path: ROLLBACK_GUARD_TOKEN_PATH, secret_name: 'PROPR_FLY_SETTINGS_TOKEN' }]);
+    assert.equal('files' in (stored?.body.config as Record<string, unknown>), false);
     assert.equal(JSON.parse((stored?.body.config as { env: Record<string, string> }).env.PROPR_UPDATE_GUARD).tokenSecret, 'PROPR_FLY_SETTINGS_TOKEN');
     assert.throws(() => buildRollbackGuardMachine({ machine: updatedMachine(), token: { value: 'FlyV1 stored' } as never, config }), /from a Fly secret/);
 
     assert.equal(buildRollbackGuardMachine({ machine: { id: 'm-123', config: { image: TO } }, token: { secretName: 'PROPR_FLY_UPDATE_TOKEN' }, config }), null);
+  });
+
+  test('reads the token from the env var Fly sets from the named app secret', () => {
+    assert.equal(readFlyTokenSecret({ PROPR_FLY_SETTINGS_TOKEN: ' FlyV1 fm2_abc \n' }, 'PROPR_FLY_SETTINGS_TOKEN'), 'FlyV1 fm2_abc');
+    assert.throws(() => readFlyTokenSecret({}, 'PROPR_FLY_UPDATE_TOKEN'), /PROPR_FLY_UPDATE_TOKEN is not set/);
   });
 
   test('joins only the service on the port it listens on', () => {
@@ -150,7 +155,8 @@ describe('rollback guard Machine', () => {
     // in a restore-only boot, and only then switches to the previous image. The previous image needs nothing new.
     assert.equal(g.updates[0].config.image, TO);
     assert.equal(flyRollbackRestorePlan(g.updates[0].config)?.toImage, FROM);
-    assert.deepEqual(g.updates[0].config.files, [{ guest_path: FLY_ROLLBACK_RESTORE_TOKEN_PATH, secret_name: 'PROPR_FLY_UPDATE_TOKEN' }]);
+    assert.equal(flyRollbackRestorePlan(g.updates[0].config)?.tokenSecret, 'PROPR_FLY_UPDATE_TOKEN');
+    assert.equal('files' in g.updates[0].config, false);
     const switched = afterRestoreBoot(g.updates[0]);
     assert.equal(switched.config.image, FROM);
     assert.deepEqual(switched.config.metadata, { fly_process_group: 'app' }, 'the recorded previous image is consumed');

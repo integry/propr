@@ -4,7 +4,6 @@ import { db } from '@propr/core';
 import {
   FLY_PREVIOUS_IMAGE_METADATA_KEY,
   FLY_ROLLBACK_RESTORE_ENTRY,
-  FLY_ROLLBACK_RESTORE_TOKEN_PATH,
   flyRollbackRestorePlan,
   type FlyMachineSnapshot,
   type FlyMachineUpdateClient,
@@ -137,7 +136,8 @@ describe('Fly rollback: the database the previous image starts on (F20, F21)', (
     const plan = flyRollbackRestorePlan(h.updates[0].config);
     assert.equal(plan?.fromImage, 'docker.io/propr/app:0.10.0');
     assert.equal(plan?.toImage, 'docker.io/propr/app:0.9.4');
-    assert.deepEqual(h.updates[0].config.files, [{ guest_path: FLY_ROLLBACK_RESTORE_TOKEN_PATH, secret_name: 'PROPR_FLY_UPDATE_TOKEN' }]);
+    assert.equal(plan?.tokenSecret, 'PROPR_FLY_UPDATE_TOKEN');
+    assert.equal('files' in h.updates[0].config, false, 'no token file: Fly decodes files[].secret_name as base64');
     assert.equal(afterRestoreBoot(h.updates[0]).config.image, 'docker.io/propr/app:0.9.4');
   });
 
@@ -173,7 +173,8 @@ describe('Fly rollback: the database the previous image starts on (F20, F21)', (
     const boot = h.updates[0].config;
     assert.deepEqual(boot.init, { exec: ['node', FLY_ROLLBACK_RESTORE_ENTRY] });
     // A token from the volume reaches the boot as a Fly secret, by name: its value is nowhere in the Machine config (S2).
-    assert.deepEqual(boot.files, [{ guest_path: '/etc/x', raw_value: 'eA==' }, { guest_path: FLY_ROLLBACK_RESTORE_TOKEN_PATH, secret_name: FLY_SETTINGS_TOKEN_SECRET }]);
+    assert.deepEqual(boot.files, [{ guest_path: '/etc/x', raw_value: 'eA==' }], 'the token is never mounted as a file');
+    assert.equal(flyRollbackRestorePlan(boot)?.tokenSecret, FLY_SETTINGS_TOKEN_SECRET);
     assert.equal(JSON.stringify(h.updates).includes('stored-token'), false);
     assert.equal(JSON.stringify(h.updates).includes(Buffer.from('stored-token').toString('base64')), false);
     assert.equal(h.secrets.get(FLY_SETTINGS_TOKEN_SECRET), 'stored-token');

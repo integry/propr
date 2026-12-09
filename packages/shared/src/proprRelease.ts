@@ -46,8 +46,6 @@ export const FLY_UPDATE_PIN_NOTE = 'To keep this version on future dashboard dep
 export const FLY_ROLLBACK_RESTORE_ENV = 'PROPR_UPDATE_ROLLBACK';
 /** The compiled restore-only boot in the app image (dist/ under /usr/src/app). */
 export const FLY_ROLLBACK_RESTORE_ENTRY = '/usr/src/app/dist/packages/api/services/proprUpdate/rollbackRestoreMain.js';
-/** Where the restore-only boot finds the Fly token it switches the Machine with. */
-export const FLY_ROLLBACK_RESTORE_TOKEN_PATH = '/run/propr-update-rollback/fly-token';
 /**
  * Image label (docker/Dockerfile.app.prod) of an app image that ships the
  * restore-only boot. An image without it (published before it existed)
@@ -409,17 +407,26 @@ export interface FlyRollbackRestorePlan {
   requestedAt: string;
   /** The fields the restore-only boot replaced, as they were (absent ones are left out). */
   original: JsonRecord;
+  /**
+   * The Fly secret holding the token the boot switches the Machine with. Fly
+   * exposes app secrets as env vars of that name (a container lists it in its
+   * `secrets`), so the boot reads `process.env[tokenSecret]`.
+   */
+  tokenSecret?: string;
 }
 
 /**
  * The Fly token the restore-only boot switches the Machine with: always a Fly
- * secret, by name. Its value is never written into a Machine config (`files`
- * or `env`), where anyone who can read the app's Machines would see it.
+ * secret, by name, read from the env var Fly sets from it. Its value is never
+ * written into a Machine config (`files` or `env`), where anyone who can read
+ * the app's Machines would see it. It is never mounted with
+ * `files[].secret_name` either: Fly decodes such a secret as base64, and a raw
+ * token is not, so Fly destroys (or fails to update) the Machine.
  */
 export type FlyRollbackRestoreToken = { secretName: string };
 
 const RESTORE_TOP_LEVEL_FIELDS = ['init', 'files'] as const;
-const RESTORE_CONTAINER_FIELDS = ['cmd', 'entrypoint', 'exec', 'files'] as const;
+const RESTORE_CONTAINER_FIELDS = ['cmd', 'entrypoint', 'exec', 'files', 'secrets'] as const;
 
 /** Where the ProPR app runs in a config: the top level (dashboard launch) or one container (`propr deploy fly`). */
 function proprAppSlot(config: JsonRecord): { record: JsonRecord; fields: readonly string[] } | null {
@@ -483,8 +490,10 @@ function revertRollbackRestoreBoot(config: JsonRecord): void {
   const plan = flyRollbackRestorePlan(config);
   const slot = plan ? proprAppSlot(config) : null;
   if (!plan || !slot) return;
-  for (const field of slot.fields) delete slot.record[field];
-  for (const [field, value] of Object.entries(plan.original)) if (slot.fields.includes(field)) slot.record[field] = structuredClone(value);
+  // A plan without tokenSecret never touched the container's secrets.
+  const fields = plan.tokenSecret ? slot.fields : slot.fields.filter(field => field !== 'secrets');
+  for (const field of fields) delete slot.record[field];
+  for (const [field, value] of Object.entries(plan.original)) if (fields.includes(field)) slot.record[field] = structuredClone(value);
   const env = { ...(slot.record.env as JsonRecord) };
   delete env[FLY_ROLLBACK_RESTORE_ENV];
   slot.record.env = env;
@@ -494,8 +503,9 @@ function revertRollbackRestoreBoot(config: JsonRecord): void {
  * The first restart of a rollback: the Machine keeps its image and every
  * other setting, but its ProPR app runs the restore-only boot instead of its
  * command (a dashboard launch keeps its command, whose script starts Redis
- * and then the boot), with the plan in its env and the Fly token as a file
- * from a Fly secret (by name: the value never appears in the config). The boot
+ * and then the boot), with the plan in its env and the Fly token from a
+ * Fly secret, as the env var Fly sets from it (by name: the value never
+ * appears in the config). The boot
  * restores the database, then switches the Machine to `toImage` with its
  * original command ({@link buildFlyMachineImageUpdate} puts it back), or, if
  * the database cannot be made to fit `toImage`, back to how it was.
@@ -511,9 +521,11 @@ export function buildFlyRollbackRestoreBoot(
   const fromImage = flyMachineAppImage(config);
   const slot = proprAppSlot(config);
   if (!fromImage || !slot) throw new Error(`Machine ${machine.id} does not run the ProPR app image (${PROPR_APP_IMAGE_REPOSITORY})`);
+  if (!options.token?.secretName) throw new Error('The restore-only boot reads its Fly token from a Fly secret; none was named');
+  const tokenSecret = options.token.secretName;
   const original: JsonRecord = {};
   for (const field of slot.fields) if (field in slot.record) original[field] = structuredClone(slot.record[field]);
-  const plan: FlyRollbackRestorePlan = { fromImage, toImage: options.toImage, requestedAt: options.requestedAt, original };
+  const plan: FlyRollbackRestorePlan = { fromImage, toImage: options.toImage, requestedAt: options.requestedAt, original, tokenSecret };
   const entry = ['node', FLY_ROLLBACK_RESTORE_ENTRY];
   if (isFlyDashboardLaunchConfig(config)) {
     // scripts/fly-launch-entrypoint.sh runs the restore-only boot instead of ProPR when the plan is set, with Redis up.
@@ -527,10 +539,12 @@ export function buildFlyRollbackRestoreBoot(
     delete slot.record.entrypoint;
     slot.record.exec = entry;
   }
-  if (!options.token?.secretName) throw new Error('The restore-only boot reads its Fly token from a Fly secret; none was named');
-  const tokenFile = { guest_path: FLY_ROLLBACK_RESTORE_TOKEN_PATH, secret_name: options.token.secretName };
-  const files = Array.isArray(slot.record.files) ? slot.record.files.filter(file => !isRecord(file) || file.guest_path !== FLY_ROLLBACK_RESTORE_TOKEN_PATH) : [];
-  slot.record.files = [...files, tokenFile];
+  if (slot.record !== config) {
+    // A container sees only the app secrets its `secrets` lists; a top-level
+    // config (a dashboard launch) sees every app secret as an env var.
+    const secrets = Array.isArray(slot.record.secrets) ? slot.record.secrets.filter(entry => !isRecord(entry) || entry.env_var !== tokenSecret) : [];
+    slot.record.secrets = [...secrets, { env_var: tokenSecret, name: tokenSecret }];
+  }
   slot.record.env = { ...(isRecord(slot.record.env) ? slot.record.env : {}), [FLY_ROLLBACK_RESTORE_ENV]: JSON.stringify(plan) };
   return {
     body: { config, skip_launch: false, ...(machine.region ? { region: machine.region } : {}) },

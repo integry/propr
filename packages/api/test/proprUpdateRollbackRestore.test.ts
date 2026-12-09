@@ -5,7 +5,6 @@ import {
   FLY_PREVIOUS_IMAGE_METADATA_KEY,
   FLY_ROLLBACK_RESTORE_ENTRY,
   FLY_ROLLBACK_RESTORE_ENV,
-  FLY_ROLLBACK_RESTORE_TOKEN_PATH,
   FlyUpdateApiError,
   buildFlyMachineImageUpdate,
   buildFlyRollbackRestoreBoot,
@@ -80,7 +79,9 @@ describe('the restore-only boot of a rollback (F23)', () => {
     assert.equal(app.image, FROM, 'the restore runs on the version that migrated, which ships it');
     assert.deepEqual(app.exec, ['node', FLY_ROLLBACK_RESTORE_ENTRY]);
     assert.equal('cmd' in app, false);
-    assert.deepEqual(app.files, [{ guest_path: FLY_ROLLBACK_RESTORE_TOKEN_PATH, secret_name: 'PROPR_FLY_UPDATE_TOKEN' }]);
+    // The token: the app secret exposed to the container as an env var, never a files[].secret_name mount (Fly decodes those as base64).
+    assert.equal('files' in app, false);
+    assert.deepEqual((app.secrets as Array<Record<string, unknown>>).filter(s => s.name === 'PROPR_FLY_UPDATE_TOKEN'), [{ env_var: 'PROPR_FLY_UPDATE_TOKEN', name: 'PROPR_FLY_UPDATE_TOKEN' }]);
     assert.equal(flyRollbackRestorePlan(boot)?.toImage, TO);
 
     // An update over a Machine left in the restore-only boot gets the app's own command back, too.

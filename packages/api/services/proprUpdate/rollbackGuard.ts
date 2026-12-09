@@ -65,7 +65,6 @@ export const ROLLBACK_GUARD_PATH = '/api/updates/fly/guard';
 export const ROLLBACK_GUARD_ENV = 'PROPR_UPDATE_GUARD';
 /** The compiled entry in the app image (see docker/Dockerfile.app.prod: dist/ under /usr/src/app). */
 export const ROLLBACK_GUARD_ENTRY = '/usr/src/app/dist/packages/api/services/proprUpdate/rollbackGuardMain.js';
-export const ROLLBACK_GUARD_TOKEN_PATH = '/run/propr-update-guard/fly-token';
 export const ROLLBACK_GUARD_ROLE = FLY_UPDATE_GUARD_ROLE;
 /** The largest request body the Fly proxy replays (`fly-replay`); a larger one is forwarded by the guard itself. */
 export const FLY_REPLAY_MAX_BODY_BYTES = 1024 * 1024;
@@ -150,6 +149,16 @@ export function rollbackGuardServices(config: JsonRecord | undefined): { service
   };
 }
 
+/**
+ * The Fly token in the app secret `secretName`, from the env var Fly sets
+ * from it in every Machine of the app (a container: when its `secrets` lists it).
+ */
+export function readFlyTokenSecret(env: NodeJS.ProcessEnv, secretName: string): string {
+  const token = env[secretName]?.trim();
+  if (!token) throw new Error(`The Fly secret ${secretName} is not set in this Machine's environment`);
+  return token;
+}
+
 /** Body for `POST /v1/apps/<app>/machines`; null when the instance has no HTTP service to answer on. */
 export function buildRollbackGuardMachine(input: {
   machine: FlyMachineSnapshot;
@@ -157,7 +166,11 @@ export function buildRollbackGuardMachine(input: {
   /**
    * The token the guard rolls back with: a Fly secret, by name. Its value is
    * never put in the guard's config, where `fly machine status -d` (or any
-   * reader of the app's Machines) would show it.
+   * reader of the app's Machines) would show it. Fly sets every app secret as
+   * an env var of each Machine, so the guard reads `process.env[secretName]`
+   * ({@link readFlyTokenSecret}). It is never mounted with
+   * `files[].secret_name`: Fly decodes such a secret as base64, and a raw
+   * token is not, so Fly destroyed the guard before it started.
    */
   token: { secretName: string };
 }): { body: JsonRecord; port: number } | null {
@@ -165,7 +178,6 @@ export function buildRollbackGuardMachine(input: {
   if (!routed) return null;
   if (!input.token?.secretName) throw new Error('The rollback guard reads its Fly token from a Fly secret; none was named');
   const config: RollbackGuardConfig = { ...input.config, port: routed.port, tokenSecret: input.token.secretName };
-  const tokenFile = { guest_path: ROLLBACK_GUARD_TOKEN_PATH, secret_name: input.token.secretName };
   return {
     port: routed.port,
     body: {
@@ -175,7 +187,6 @@ export function buildRollbackGuardMachine(input: {
         image: input.config.image ?? input.config.fromImage,
         init: { exec: ['node', ROLLBACK_GUARD_ENTRY] },
         env: { [ROLLBACK_GUARD_ENV]: JSON.stringify(config), NODE_ENV: 'production' },
-        files: [tokenFile],
         services: routed.services,
         guest: { cpu_kind: 'shared', cpus: 1, memory_mb: 256 },
         restart: { policy: 'no' },

@@ -22,34 +22,24 @@ export interface ProprUpdateStatusResponse extends ReleaseCheckStatus {
 }
 
 /**
- * Error text can carry upstream exception messages (the Fly Machines API,
- * Docker Hub), so HTML meta-characters are escaped before they reach a
- * response and can never be read back as markup. The chained replacements
- * keep this a recognizable HTML sanitizer for static analysis (CodeQL).
- */
-export function escapeErrorText(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
-}
-
-/**
  * The documented `FlyUpdateError` details (`blockers`, `action`, `reason`),
- * copied field by field with every string escaped. Anything else in
- * `details` is dropped rather than passed through unescaped.
+ * copied field by field; anything else in `details` is dropped. Error text is
+ * sent as plain text in a JSON body (never HTML-escaped: the UI renders it as
+ * text, so escaping it here showed `&lt;` and `&amp;` in Settings), with an
+ * explicit `application/json` type and `nosniff`, so a browser never reads it
+ * as markup.
  */
-function escapeDetails(details: Record<string, unknown>): Record<string, unknown> {
+function errorDetails(details: Record<string, unknown>): Record<string, unknown> {
   const safe: Record<string, unknown> = {};
-  if (typeof details.action === 'string') safe.action = escapeErrorText(details.action);
-  if (typeof details.reason === 'string') safe.reason = escapeErrorText(details.reason);
+  if (typeof details.action === 'string') safe.action = details.action;
+  if (typeof details.reason === 'string') safe.reason = details.reason;
   if (details.blockers === null) safe.blockers = null;
   else if (Array.isArray(details.blockers)) {
     safe.blockers = details.blockers.map((entry: unknown) => {
       const blocker = (entry && typeof entry === 'object' ? entry : {}) as Record<string, unknown>;
       const out: Record<string, string> = {};
-      if (typeof blocker.signal === 'string') out.signal = escapeErrorText(blocker.signal);
-      out.detail = escapeErrorText(typeof blocker.detail === 'string' ? blocker.detail : '');
+      if (typeof blocker.signal === 'string') out.signal = blocker.signal;
+      out.detail = typeof blocker.detail === 'string' ? blocker.detail : '';
       return out;
     });
   }
@@ -62,12 +52,11 @@ function sendErrorJson(res: Response, status: number, body: Record<string, unkno
 
 function sendError(res: Response, error: unknown, fallback: string): void {
   if (error instanceof FlyUpdateError) {
-    const message = escapeErrorText(error.message);
-    sendErrorJson(res, error.httpStatus, { ...escapeDetails(error.details), error: message, code: error.code });
+    sendErrorJson(res, error.httpStatus, { ...errorDetails(error.details), error: error.message, code: error.code });
     return;
   }
   if (error instanceof RestartHoldActiveError) {
-    sendErrorJson(res, 409, { error: escapeErrorText(error.message), code: 'RESTART_IN_PROGRESS' });
+    sendErrorJson(res, 409, { error: error.message, code: 'RESTART_IN_PROGRESS' });
     return;
   }
   sendErrorJson(res, 500, { error: fallback, code: 'UPDATE_FAILED' });

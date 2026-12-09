@@ -4,7 +4,7 @@ import { db } from '@propr/core';
 import type { Request, Response } from 'express';
 import { FLY_PREVIOUS_IMAGE_METADATA_KEY } from '@propr/shared';
 import { createFlySelfUpdate, FlyUpdateError, reconcileFlyUpdateAtBoot } from '../services/proprUpdate/flySelfUpdate.js';
-import { createProprUpdateRoutes, escapeErrorText } from '../routes/proprUpdateRoutes.js';
+import { createProprUpdateRoutes } from '../routes/proprUpdateRoutes.js';
 import { harness, pinnedImage, runningImage, tempStore } from './proprUpdateTestHelpers.js';
 
 // Importing the update services opens @propr/core's database connection; close it so the process exits.
@@ -100,19 +100,19 @@ describe('routes', () => {
     assert.equal(started.body.code, 'UPDATE_NOT_PREPARED');
   });
 
-  test('escape HTML meta-characters in exception text and details', async () => {
-    assert.equal(escapeErrorText('<img src=x onerror=alert(1)> & more'), '&lt;img src=x onerror=alert(1)&gt; &amp; more');
+  test('send exception text and details as plain text in JSON (the UI renders it as text, so it is not escaped twice)', async () => {
     const h = harness();
     const fly = { ...createFlySelfUpdate(h.deps), start: async () => {
-      throw new FlyUpdateError('FLY_API_FAILED', 502, 'Update failed: <script>x</script>', { blockers: [{ detail: '<b>job</b>' }] });
+      throw new FlyUpdateError('FLY_API_FAILED', 502, 'Update failed: run --image registry.fly.io/a@<digest> & retry', { blockers: [{ detail: '<b>job</b>' }], extra: 'dropped' });
     } };
     const routes = createProprUpdateRoutes({ releases: h.deps.releases as never, fly, gate: h.deps.gate });
     const res = response();
     await routes.startFlyUpdate({ body: { operationId: 'op-1' } } as Request, res);
     assert.equal(res.statusCode, 502);
     assert.equal(res.body.code, 'FLY_API_FAILED');
-    assert.equal(res.body.error, 'Update failed: &lt;script&gt;x&lt;/script&gt;');
-    assert.deepEqual(res.body.blockers, [{ detail: '&lt;b&gt;job&lt;/b&gt;' }]);
+    assert.equal(res.body.error, 'Update failed: run --image registry.fly.io/a@<digest> & retry');
+    assert.deepEqual(res.body.blockers, [{ detail: '<b>job</b>' }]);
+    assert.equal('extra' in res.body, false, 'only the documented details are passed through');
     assert.equal(res.headers['content-type'], 'application/json');
     assert.equal(res.headers['x-content-type-options'], 'nosniff');
   });

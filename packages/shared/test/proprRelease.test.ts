@@ -132,16 +132,20 @@ test('the restore-only boot keeps the image and gives the command, files and env
   assert.equal(boot.fromImage, 'docker.io/propr/app:0.10.0');
   assert.equal(boot.body.config.image, 'docker.io/propr/app:0.10.0');
   assert.deepEqual(boot.body.config.init, { swap_size_mb: 512, exec: ['node', '/usr/src/app/dist/packages/api/services/proprUpdate/rollbackRestoreMain.js'] });
-  // The token is read from a Fly secret by name; its value is never part of the config (S2).
-  assert.deepEqual(boot.body.config.files, [{ guest_path: '/run/propr-update-rollback/fly-token', secret_name: 'PROPR_FLY_SETTINGS_TOKEN' }]);
+  // The token is read from a Fly secret by name, as the env var Fly sets from it; its value is never part of the config (S2).
+  // It is never mounted with files[].secret_name: Fly decodes those as base64 and destroys the Machine for a raw token.
+  assert.equal('files' in boot.body.config, false);
+  assert.equal(flyRollbackRestorePlan(boot.body.config)?.tokenSecret, 'PROPR_FLY_SETTINGS_TOKEN');
   assert.throws(() => buildFlyRollbackRestoreBoot(machine, { toImage: 'docker.io/propr/app:0.9.4', token: { value: 'FlyV1 x' } as never, requestedAt: 't' }), /from a Fly secret/);
   assert.deepEqual(flyRollbackRestorePlan(boot.body.config), {
     fromImage: 'docker.io/propr/app:0.10.0', toImage: 'docker.io/propr/app:0.9.4', requestedAt: 't', original: { init: { cmd: ['node', 'x.js'], swap_size_mb: 512 } },
+    tokenSecret: 'PROPR_FLY_SETTINGS_TOKEN',
   });
   // Set up twice (a retry): replaced, not nested.
   const again = buildFlyRollbackRestoreBoot({ id: 'm1', config: boot.body.config }, { toImage: 'docker.io/propr/app:0.9.4', token: { secretName: 'S' }, requestedAt: 'u' });
   assert.deepEqual(flyRollbackRestorePlan(again.body.config)?.original, { init: { cmd: ['node', 'x.js'], swap_size_mb: 512 } });
-  assert.deepEqual(again.body.config.files, [{ guest_path: '/run/propr-update-rollback/fly-token', secret_name: 'S' }]);
+  assert.equal(flyRollbackRestorePlan(again.body.config)?.tokenSecret, 'S');
+  assert.equal('files' in again.body.config, false);
   const switched = buildFlyMachineRollbackSwitch({ id: 'm1', config: again.body.config }, 'docker.io/propr/app:0.9.4').body.config;
   assert.deepEqual(switched, { image: 'docker.io/propr/app:0.9.4', init: { cmd: ['node', 'x.js'], swap_size_mb: 512 }, env: { A: '1' }, metadata: {} });
   assert.throws(() => buildFlyRollbackRestoreBoot({ id: 'm', config: { containers: [{ name: 'a', image: 'propr/app:1.0.0' }, { name: 'b', image: 'propr/app:1.0.0' }] } }, { toImage: 'x', token: { secretName: 'S' }, requestedAt: 't' }), /2 ProPR app containers/);

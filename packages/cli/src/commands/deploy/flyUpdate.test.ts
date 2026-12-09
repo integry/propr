@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { FLY_PREVIOUS_IMAGE_METADATA_KEY, FLY_ROLE_METADATA_KEY, FLY_ROLLBACK_RESTORE_ENTRY, FLY_ROLLBACK_RESTORE_TOKEN_PATH, FLY_UPDATE_GUARD_ROLE, FLY_UPDATE_TOKEN_ENV, FlyUpdateApiError, buildFlyMachineRollbackSwitch, buildFlyRollbackRestoreAbort, flyRollbackRestorePlan, proprImageVersion, type FlyMachineImageUpdate, type FlyMachineSnapshot, type IdleBlocker } from "@propr/shared";
+import { FLY_PREVIOUS_IMAGE_METADATA_KEY, FLY_ROLE_METADATA_KEY, FLY_ROLLBACK_RESTORE_ENTRY, FLY_UPDATE_GUARD_ROLE, FLY_UPDATE_TOKEN_ENV, FlyUpdateApiError, buildFlyMachineRollbackSwitch, buildFlyRollbackRestoreAbort, flyRollbackRestorePlan, proprImageVersion, type FlyMachineImageUpdate, type FlyMachineSnapshot, type IdleBlocker } from "@propr/shared";
 import { RestartInProgressError, runFlyUpdate, selectControlPlaneMachine, type FlyUpdateCliDeps } from "./flyUpdate.js";
 
 /** The instance's restart hold lease. */
@@ -161,7 +161,9 @@ test("rollback restores the database in the newer image's restore-only boot, whi
   const app = (boot.config.containers as Array<Record<string, unknown>>).find((c) => c.name === "app");
   assert.equal(app?.image, "docker.io/propr/app:0.10.0");
   assert.deepEqual(app?.exec, ["node", FLY_ROLLBACK_RESTORE_ENTRY]);
-  assert.deepEqual(app?.files, [{ guest_path: FLY_ROLLBACK_RESTORE_TOKEN_PATH, secret_name: FLY_UPDATE_TOKEN_ENV }], "the app-scoped secret, never the CLI's own token");
+  assert.equal(app?.files, undefined, "no token file: Fly decodes files[].secret_name as base64");
+  assert.deepEqual(app?.secrets, [{ env_var: "SESSION_SECRET", name: "SESSION_SECRET" }, { env_var: FLY_UPDATE_TOKEN_ENV, name: FLY_UPDATE_TOKEN_ENV }], "the app-scoped secret, never the CLI's own token");
+  assert.equal(flyRollbackRestorePlan(boot.config)?.tokenSecret, FLY_UPDATE_TOKEN_ENV);
   assert.equal(flyRollbackRestorePlan(boot.config)?.toImage, "docker.io/propr/app:0.9.4");
   const redis = (boot.config.containers as Array<Record<string, unknown>>).find((c) => c.name === "redis");
   assert.deepEqual(redis, { name: "redis", image: "redis:7-alpine" }, "Redis keeps running for the boot");
@@ -171,6 +173,7 @@ test("rollback restores the database in the newer image's restore-only boot, whi
   assert.equal(restoredApp?.image, "docker.io/propr/app:0.9.4");
   assert.equal("exec" in (restoredApp ?? {}), false);
   assert.equal("files" in (restoredApp ?? {}), false);
+  assert.deepEqual(restoredApp?.secrets, [{ env_var: "SESSION_SECRET", name: "SESSION_SECRET" }], "the container's own secrets come back");
   assert.equal(FLY_PREVIOUS_IMAGE_METADATA_KEY in (switched.metadata as Record<string, string>), false);
   assert.ok(d.log.some((line) => /restarts on 0\.10\.0 in a restore-only boot: if 0\.10\.0 migrated the database, the copy taken before it did is restored/.test(line)));
 });

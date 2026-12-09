@@ -1,7 +1,6 @@
-import { readFileSync } from 'node:fs';
+import { readFlyTokenSecret } from './rollbackGuard.js';
 import {
   FLY_ROLLBACK_RESTORE_ENV,
-  FLY_ROLLBACK_RESTORE_TOKEN_PATH,
   PROPR_VERSION,
   buildFlyMachineRollbackSwitch,
   buildFlyRollbackRestoreAbort,
@@ -160,7 +159,7 @@ function recordFailure(deps: RollbackRestoreDeps, message: string, now: () => nu
   }
 }
 
-/** The restore-only boot process: the plan from its env, the token from its file, the database from @propr/core. */
+/** The restore-only boot process: the plan and the token (a Fly secret, by name) from its env, the database from @propr/core. */
 export async function runRollbackRestoreFromEnv(env: NodeJS.ProcessEnv = process.env): Promise<RollbackRestoreResult> {
   let plan: FlyRollbackRestorePlan | null = null;
   try {
@@ -172,7 +171,8 @@ export async function runRollbackRestoreFromEnv(env: NodeJS.ProcessEnv = process
   const app = env.FLY_APP_NAME?.trim();
   const machineId = env.FLY_MACHINE_ID?.trim();
   if (!app || !machineId) throw new Error('FLY_APP_NAME and FLY_MACHINE_ID are not set');
-  const token = readFileSync(FLY_ROLLBACK_RESTORE_TOKEN_PATH, 'utf8').trim();
+  if (!plan.tokenSecret) throw new Error(`${FLY_ROLLBACK_RESTORE_ENV} names no Fly secret for the token`);
+  const token = readFlyTokenSecret(env, plan.tokenSecret);
   const client = createFlyMachineUpdateClient({ app, machineId, token, baseUrl: 'http://_api.internal:4280' });
   const log = (message: string) => console.log(`[update-rollback] ${message}`);
   log(`rolling Machine ${machineId} back from ${plan.fromImage} to ${plan.toImage}`);

@@ -1,13 +1,12 @@
-import { readFileSync } from 'node:fs';
 import { createServer, request, type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { createFlyMachineUpdateClient } from '@propr/shared';
 import {
   RESTARTING_ANSWER,
   ROLLBACK_GUARD_ENV,
-  ROLLBACK_GUARD_TOKEN_PATH,
   createRollbackGuard,
   exceedsFlyReplayBody,
   isRollbackGuardPath,
+  readFlyTokenSecret,
   type RollbackGuard,
   type RollbackGuardAnswer,
   type RollbackGuardConfig,
@@ -123,13 +122,13 @@ export function serveRollbackGuard(guard: RollbackGuard, options: {
   return server;
 }
 
-/** The guard process: configuration from the environment, the token from its file. */
+/** The guard process: configuration and the token (a Fly secret, by name) from the environment. */
 export function runRollbackGuardFromEnv(env: NodeJS.ProcessEnv = process.env): Server {
   const raw = env[ROLLBACK_GUARD_ENV];
   if (!raw) throw new Error(`${ROLLBACK_GUARD_ENV} is not set`);
   const config = JSON.parse(raw) as RollbackGuardConfig;
   if (!config.tokenSecret) throw new Error(`${ROLLBACK_GUARD_ENV} names no Fly secret for the token`);
-  const token = readFileSync(ROLLBACK_GUARD_TOKEN_PATH, 'utf8').trim();
+  const token = readFlyTokenSecret(env, config.tokenSecret);
   const client = createFlyMachineUpdateClient({ app: config.app, machineId: config.machineId, token, baseUrl: 'http://_api.internal:4280' });
   const instanceUrl = `http://${config.machineId}.vm.${config.app}.internal:${config.port}/health`;
   const guard = createRollbackGuard({
