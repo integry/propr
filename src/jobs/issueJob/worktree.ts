@@ -2,7 +2,7 @@
  * Worktree operations for GitHub issue job.
  */
 
-import { db, materializeSubmissionAttachments, createWorktreeForIssue, pushBranch, TaskStates, updateFileChangesFromWorktree, loadRepositoryVisualPreviewSettings, refineWorkflowPreviews, readIssueUpdates, drainIssueUpdatesToPullRequest, directIssueUpdateToPullRequest, retainIssueUpdateDrain, releaseIssueUpdateDrain } from '@propr/core';
+import { db, materializeSubmissionAttachments, createWorktreeForIssue, pushBranch, TaskStates, updateFileChangesFromWorktree, loadRepositoryVisualPreviewSettings, refineWorkflowPreviews, readIssueUpdates, drainIssueUpdatesToPullRequest, directIssueUpdateToPullRequest, retainIssueUpdateDrain, releaseIssueUpdateDrain, isAuthorizedIssueUpdateComment } from '@propr/core';
 import { recordPushedBranch } from '../../taskReplacement/store.js';
 import { simpleGit } from 'simple-git';
 import type { ExecuteWorktreeParams, ExecuteWorktreeResult } from './types.js';
@@ -96,8 +96,11 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
   // Use the original dispatch boundary on deferred or rate-limited retries.
   // New comments are delivered only through the authorized intake path.
   const since = Math.floor((issueRef.issueUpdatesSince ?? job.timestamp) / 1000) * 1000;
-  const issueComments = await fetchIssueComments(octokit, issueRef, correlatedLogger, comments => triggerTimeComments(comments,
-    { since, commentsAtTrigger: issueRef.issueBodySnapshot?.comments, retryCommentId: issueRef.retryCommentId }));
+  // A comment in the trigger's own second may postdate it; admit it only on late-update authorization terms.
+  const issueComments = await fetchIssueComments(octokit, issueRef, correlatedLogger, comments => triggerTimeComments(comments, {
+    since, retryCommentId: issueRef.retryCommentId,
+    authorize: comment => isAuthorizedIssueUpdateComment(issueRef, { actor: comment.user.login, actorType: comment.user.type ?? '', text: comment.body ?? '' }, String(context.jobId)),
+  }));
   // A comment already in the prompt is not delivered again as a late update,
   // nor redirected to the PR, should intake also have stored it.
   const promptCommentIds = new Set(issueComments.map(comment => comment.id));

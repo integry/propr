@@ -12,6 +12,12 @@ export type IssueUpdateTarget = { repoOwner: string; repoName: string; number: n
 export type IssueUpdate = {
     kind: 'body' | 'comment'; actor: string; time: number; text: string;
     before?: string; commentId?: number; id: string;
+    /**
+     * For a comment, a hash of the issue body its webhook payload carried: the
+     * body when the comment was created. It orders the comment against body
+     * edits in the same second. Absent from updates stored before it existed.
+     */
+    issueBodyHash?: string;
 };
 type UpdateStore = Pick<Redis, 'eval' | 'zrangebyscore' | 'get' | 'set' | 'del' | 'hset' | 'hdel' | 'hgetall'>;
 type IssueEvent = IssueCommentEvent | IssuesEvent;
@@ -52,6 +58,7 @@ export function normalizeIssueText(value: string): string {
     return lines.slice(start, end).join('\n');
 }
 const normalized = normalizeIssueText;
+const bodyHash = (body: string) => createHash('sha256').update(normalized(body)).digest('hex');
 
 export function identifyIssueUpdate(payload: IssueEvent): IssueUpdate | null {
     const { issue, sender } = payload;
@@ -68,42 +75,94 @@ export function identifyIssueUpdate(payload: IssueEvent): IssueUpdate | null {
         update = { kind: 'body', actor: sender.login, time: Date.parse(issue.updated_at), before, text };
     } else return null;
     if (!Number.isFinite(update.time)) return null;
+    // The id predates the ordering evidence; keep it stable for stored updates.
     const id = createHash('sha256').update(JSON.stringify(update)).digest('hex');
-    return { ...update, id };
+    return { ...update, id, ...(update.kind === 'comment' && typeof issue.body === 'string' ? { issueBodyHash: bodyHash(issue.body) } : {}) };
+}
+
+/** Chronological order, and the updates whose position in it is not established. */
+export type IssueUpdateOrder = { ordered: IssueUpdate[]; uncertain: Set<string> };
+
+/** Resolves body edits tied on one timestamp by following each edit's `before` to the body the previous edit produced. */
+function chainBodyEdits(group: readonly IssueUpdate[], current: string | undefined): IssueUpdate[] {
+    const pending = [...group];
+    const edits: IssueUpdate[] = [];
+    while (pending.length) {
+        let next = current === undefined ? -1 : pending.findIndex(update => normalized(update.before ?? '') === current);
+        // Otherwise start the chain at an edit no other tied edit produced the body for.
+        if (next < 0) next = pending.findIndex(update => !pending.some(other => other !== update && normalized(other.text) === normalized(update.before ?? '')));
+        const [edit] = pending.splice(Math.max(next, 0), 1);
+        edits.push(edit);
+        current = normalized(edit.text);
+    }
+    return edits;
+}
+
+/**
+ * Places each tied comment among the tied body edits by the body its payload
+ * observed: position `p` means after the first `p` edits. Returns null when
+ * any comment's position is unknown, ambiguous, or out of creation order.
+ */
+function commentPositions(comments: readonly IssueUpdate[], edits: readonly IssueUpdate[]): number[] | null {
+    const positions: number[] = [];
+    for (const comment of comments) {
+        if (!comment.issueBodyHash) return null;
+        const matches = new Set<number>();
+        edits.forEach((edit, index) => {
+            if (bodyHash(edit.before ?? '') === comment.issueBodyHash) matches.add(index);
+            if (bodyHash(edit.text) === comment.issueBodyHash) matches.add(index + 1);
+        });
+        if (matches.size !== 1) return null;
+        const [position] = matches;
+        if (positions.length && position < positions[positions.length - 1]) return null;
+        positions.push(position);
+    }
+    return positions;
 }
 
 /**
  * Orders updates chronologically. Webhook timestamps have one-second
  * resolution and Redis returns equal-score members lexicographically, so ties
  * are resolved from the updates themselves: comments by their increasing
- * GitHub id, and body edits by following each edit's `before` to the body the
- * previous edit produced (starting from `startBody` when it is known).
+ * GitHub id, body edits by their before/after chain (starting from `startBody`
+ * when it is known), and a comment against body edits by the issue body its
+ * payload observed. Where a comment and a body edit in the same second cannot
+ * be ordered that way, all of that second's updates are reported uncertain
+ * rather than letting storage order decide which supersedes the other.
  */
-export function orderIssueUpdates(updates: readonly IssueUpdate[], startBody?: string | null): IssueUpdate[] {
+export function resolveIssueUpdateOrder(updates: readonly IssueUpdate[], startBody?: string | null): IssueUpdateOrder {
     const byTime = [...updates].sort((x, y) => x.time - y.time);
     const ordered: IssueUpdate[] = [];
+    const uncertain = new Set<string>();
     let current = startBody == null ? undefined : normalized(startBody);
     for (let start = 0; start < byTime.length;) {
         let end = start;
         while (end < byTime.length && byTime[end].time === byTime[start].time) end++;
         const group = byTime.slice(start, end);
+        start = end;
         const comments = group.filter(update => update.kind === 'comment')
             .sort((x, y) => (x.commentId ?? Number.MAX_SAFE_INTEGER) - (y.commentId ?? Number.MAX_SAFE_INTEGER));
-        const pending = group.filter(update => update.kind === 'body');
-        const edits: IssueUpdate[] = [];
-        while (pending.length) {
-            let next = current === undefined ? -1 : pending.findIndex(update => normalized(update.before ?? '') === current);
-            // Otherwise start the chain at an edit no other tied edit produced the body for.
-            if (next < 0) next = pending.findIndex(update => !pending.some(other => other !== update && normalized(other.text) === normalized(update.before ?? '')));
-            const [edit] = pending.splice(Math.max(next, 0), 1);
-            edits.push(edit);
-            current = normalized(edit.text);
+        const edits = chainBodyEdits(group.filter(update => update.kind === 'body'), current);
+        if (edits.length) current = normalized(edits[edits.length - 1].text);
+        const positions = edits.length && comments.length ? commentPositions(comments, edits) : comments.map(() => 0);
+        if (!positions) {
+            // Unordered evidence: keep a deterministic order, but flag it.
+            group.forEach(update => uncertain.add(update.id));
+            ordered.push(...comments, ...edits);
+            continue;
         }
-        // Keep the comment and body-edit slots the timestamp sort produced; only their order within a kind is resolved.
-        ordered.push(...group.map(update => (update.kind === 'body' ? edits : comments).shift()!));
-        start = end;
+        let placed = 0;
+        edits.forEach((edit, index) => {
+            while (placed < comments.length && positions[placed] <= index) ordered.push(comments[placed++]);
+            ordered.push(edit);
+        });
+        ordered.push(...comments.slice(placed));
     }
-    return ordered;
+    return { ordered, uncertain };
+}
+
+export function orderIssueUpdates(updates: readonly IssueUpdate[], startBody?: string | null): IssueUpdate[] {
+    return resolveIssueUpdateOrder(updates, startBody).ordered;
 }
 
 export async function readIssueUpdates(redis: UpdateStore, target: IssueUpdateTarget, since: number): Promise<IssueUpdate[]> {
@@ -146,13 +205,25 @@ function isHumanActor(update: IssueUpdate, actorType: string): boolean {
 }
 
 async function rejectUnauthorizedUpdate(update: IssueUpdate, target: IssueUpdateTarget, context: { actorType: string; correlationId: string },
-    deps: IntakeDeps): Promise<DeliveryDisposition | null> {
+    deps: Pick<IntakeDeps, 'ignored' | 'mayWrite' | 'authorAllowed'>): Promise<DeliveryDisposition | null> {
     const { actorType, correlationId } = context;
     const authorAllowed = deps.authorAllowed ?? ((actor, type, id) => !filterCommentByAuthor(actor, type, id).shouldFilter);
     if (!authorAllowed(update.actor, actorType, correlationId)) return { status: 'ignored', reason: 'filtered_author' };
     if (checkCommentIgnore(update.text, await (deps.ignored ?? loadFollowupIgnoreKeywords)(), correlationId).shouldIgnore) return { status: 'ignored', reason: 'ignore_keyword' };
     if (!await (deps.mayWrite ?? githubWritePermission)(`${target.repoOwner}/${target.repoName}`, update.actor)) return { status: 'ignored', reason: 'filtered_author' };
     return null;
+}
+
+/**
+ * Whether a comment would pass intake's late-update authorization. Used for a
+ * comment whose creation cannot be placed before the trigger, so it reaches
+ * the agent only on the same terms as a late update.
+ */
+export async function isAuthorizedIssueUpdateComment(target: IssueUpdateTarget, comment: { actor: string; actorType: string; text: string },
+    correlationId: string, deps: Pick<IntakeDeps, 'ignored' | 'mayWrite' | 'authorAllowed'> = {}): Promise<boolean> {
+    const update: IssueUpdate = { kind: 'comment', actor: comment.actor, time: 0, text: comment.text, id: '' };
+    if (!comment.actor || !isHumanActor(update, comment.actorType) || !normalized(comment.text)) return false;
+    return !await rejectUnauthorizedUpdate(update, target, { actorType: comment.actorType, correlationId }, deps);
 }
 
 /** Never grant a new actor write access just because an issue already has a trigger. */

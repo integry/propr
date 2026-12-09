@@ -51,7 +51,7 @@ export interface DetectedIssue {
      * through authorized intake. The count places comments sharing the
      * trigger's one-second timestamp before or after it.
      */
-    issueBodySnapshot?: { body: string | null; comments?: number };
+    issueBodySnapshot?: { body: string | null };
     // GitHub login of the actor that triggered processing. For webhooks: the
     // sender (label applier). For polling with a whitelist: the label applier
     // resolved from the issue timeline. For polling without a whitelist: the
@@ -155,7 +155,7 @@ async function handleIssuesEvent(
             labels,
             createdAt: payload.issue.created_at,
             updatedAt: payload.issue.updated_at,
-            issueBodySnapshot: { body: payload.issue.body ?? null, comments: payload.issue.comments },
+            issueBodySnapshot: { body: payload.issue.body ?? null },
             // Fail closed: use only the webhook sender (the label applier).
             // Do NOT fall back to the issue author — see readTriggerApplicationEvidence
             // doc comment in triggerApplicationEvidence.ts for the threat model.
