@@ -49,6 +49,8 @@ interface TaskSeed {
   root?: string;
   state?: string;
   costs?: Array<number | null>;
+  /** Compute cost of each run (same order as `costs`); absent leaves `compute_cost_usd` null. */
+  compute?: Array<number | null>;
 }
 
 async function seedTask(db: Knex, task: TaskSeed) {
@@ -58,8 +60,10 @@ async function seedTask(db: Knex, task: TaskSeed) {
   });
   await db('task_history').insert({ task_id: task.id, state: 'pending', timestamp: task.createdAt ?? AFTER(30) });
   await db('task_history').insert({ task_id: task.id, state: task.state ?? 'completed', timestamp: AFTER(90) });
-  for (const cost of task.costs ?? []) {
-    await db('llm_executions').insert({ task_id: task.id, start_time: AFTER(40), model_name: 'model', success: true, cost_usd: cost });
+  for (const [index, cost] of (task.costs ?? []).entries()) {
+    const compute = task.compute?.[index] ?? null;
+    await db('llm_executions').insert({ task_id: task.id, start_time: AFTER(40), model_name: 'model', success: true, cost_usd: cost,
+      ...(compute !== null && { compute_runtime: 'fly-machines', compute_wall_time_ms: 60_000, compute_cost_usd: compute, compute_cost_source: 'runner_rate' }) });
   }
 }
 
@@ -70,9 +74,11 @@ async function seedPlanningLog(db: Knex, cost: number, columns: Record<string, u
 const near = (actual: number, expected: number, message?: string) => assert.ok(Math.abs(actual - expected) < 1e-6, `${message ?? ''} expected ${expected}, got ${actual}`);
 
 function assertAddsUp(spend: PlanSpend) {
-  const { planningUsd, implementationUsd, pullRequestsUsd } = spend.breakdown;
-  near(planningUsd + implementationUsd + pullRequestsUsd, spend.totalUsd, 'breakdown');
-  near(spend.issues.reduce((sum, issue) => sum + issue.totalUsd, 0) + planningUsd + spend.epicPullRequest.totalUsd, spend.totalUsd, 'per issue');
+  const { planningUsd, implementationUsd, pullRequestsUsd, computeUsd } = spend.breakdown;
+  near(planningUsd + implementationUsd + pullRequestsUsd + computeUsd, spend.totalUsd, 'breakdown');
+  near(spend.issues.reduce((sum, issue) => sum + issue.totalUsd, 0) + planningUsd + spend.epicPullRequest.totalUsd + spend.epicPullRequest.computeUsd,
+    spend.totalUsd, 'per issue');
+  near(spend.issues.reduce((sum, issue) => sum + issue.computeUsd, 0) + spend.epicPullRequest.computeUsd, computeUsd, 'compute');
 }
 
 /** Plan with two issues: #101 retried with a replacement provider and whose PR #201 had a review and a fix; #102 ran once. */
@@ -104,10 +110,36 @@ test('counts every attempt, the pull request work and the planning of a plan', a
   near(spend.issues[0].implementationUsd, 3.3);
   near(spend.issues[0].pullRequestUsd, 1.5);
   near(spend.issues[1].totalUsd, 1.5);
-  assert.deepEqual(spend.epicPullRequest, { prNumber: 900, totalUsd: 0.9, taskCount: 1 });
+  assert.deepEqual(spend.epicPullRequest, { prNumber: 900, totalUsd: 0.9, computeUsd: 0, taskCount: 1 });
+  assert.equal(spend.breakdown.computeUsd, 0);
   assert.equal(spend.lowerBound, false);
   assert.equal(spend.taskCount, 7);
   assertAddsUp(spend);
+});
+
+test('counts the compute cost of the plan runs as its own part of the breakdown and in the total', async t => {
+  const db = await setup(t);
+  await seedPlan(db, PLAN, [{ issue: 101, pr: 201 }, { issue: 102 }], { epicLabel: `base-${EPIC_BRANCH}`, epicPrNumber: 900 });
+  await seedPlanningLog(db, 0.5, { plan_draft_id: PLAN });
+  // An implementation run priced at its runner's rate, and one on a runner with no known rate (null compute cost).
+  await seedTask(db, { id: 'impl-101', issue: 101, pr: 201, costs: [2, 1], compute: [0.25, null] });
+  await seedTask(db, { id: 'review-201', type: 'review', issue: 201, costs: [0.7], compute: [0.05] });
+  await seedTask(db, { id: 'impl-102', issue: 102, costs: [1.5] });
+  await seedTask(db, { id: 'review-epic', type: 'review', issue: 900, pr: 900, costs: [0.9], compute: [0.1] });
+
+  const spend = (await readPlanSpend(PLAN, { database: db }))!;
+  near(spend.breakdown.computeUsd, 0.4);
+  near(spend.breakdown.implementationUsd, 4.5, 'model cost only');
+  near(spend.breakdown.pullRequestsUsd, 1.6, 'model cost only');
+  near(spend.totalUsd, 0.5 + 4.5 + 1.6 + 0.4);
+  near(spend.issues[0].computeUsd, 0.3);
+  near(spend.issues[0].totalUsd, 3 + 0.7 + 0.3);
+  near(spend.issues[1].computeUsd, 0);
+  assert.deepEqual(spend.epicPullRequest, { prNumber: 900, totalUsd: 0.9, computeUsd: 0.1, taskCount: 1 });
+  // A run without a known compute rate is not a missing model cost: the total is not a lower bound for it.
+  assert.equal(spend.lowerBound, false);
+  assertAddsUp(spend);
+  assert.ok(formatPlanSpendLines(spend).some(line => line.includes('Compute:') && line.includes('$0.40') && line.includes('not the provider')));
 });
 
 test('never counts tasks of another plan, another repository or an older task on a reused issue number', async t => {
@@ -194,9 +226,9 @@ test('a plan with no tasks reports only its planning cost', async t => {
 
   const spend = (await readPlanSpend(PLAN, { database: db }))!;
   near(spend.totalUsd, 0.42);
-  assert.deepEqual(spend.breakdown, { planningUsd: 0.42, implementationUsd: 0, pullRequestsUsd: 0 });
+  assert.deepEqual(spend.breakdown, { planningUsd: 0.42, implementationUsd: 0, pullRequestsUsd: 0, computeUsd: 0 });
   assert.deepEqual(spend.issues.map(issue => issue.totalUsd), [0, 0]);
-  assert.deepEqual(spend.epicPullRequest, { prNumber: null, totalUsd: 0, taskCount: 0 });
+  assert.deepEqual(spend.epicPullRequest, { prNumber: null, totalUsd: 0, computeUsd: 0, taskCount: 0 });
   assert.equal(spend.lowerBound, false);
   assert.equal(spend.taskCount, 0);
   assert.equal(await readPlanSpend('33333333-3333-4333-8333-333333333333', { database: db }), null);
@@ -236,7 +268,7 @@ test('attributes work on the epic pull request found through a follow-up, and pu
   await db('llm_logs').insert({ execution_type: 'implementation', success: true, cost_usd: 0.7, work_type: 'task', task_id: 'review-201', pr_number: 201, work_repository: REPOSITORY });
 
   const spend = (await readPlanSpend(PLAN, { database: db }))!;
-  assert.deepEqual(spend.epicPullRequest, { prNumber: 950, totalUsd: 1.25, taskCount: 1 });
+  assert.deepEqual(spend.epicPullRequest, { prNumber: 950, totalUsd: 1.25, computeUsd: 0, taskCount: 1 });
   near(spend.issues[0].pullRequestUsd, 1.3);
   near(spend.totalUsd, 2.55);
   assertAddsUp(spend);
@@ -258,7 +290,7 @@ test('finds the epic pull request from a merge conflict run on the epic branch',
   await db('tasks').where({ task_id: 'other-conflict' }).update({ initial_job_data: JSON.stringify({ headBranch: 'feature', pullRequestNumber: 961 }) });
 
   const spend = (await readPlanSpend(PLAN, { database: db }))!;
-  assert.deepEqual(spend.epicPullRequest, { prNumber: 960, totalUsd: 0.4, taskCount: 1 });
+  assert.deepEqual(spend.epicPullRequest, { prNumber: 960, totalUsd: 0.4, computeUsd: 0, taskCount: 1 });
   near(spend.totalUsd, 0.4);
 });
 

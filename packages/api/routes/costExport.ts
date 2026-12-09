@@ -10,7 +10,16 @@
  *
  * Compute figures sit beside the token cost: the sandbox wall time, CPU and
  * compute cost the run's runtime reported (`compute_*` columns), counted only
- * over executions that reported them, and null (not 0) when none did.
+ * over executions that reported them, and null (not 0) when none did. Rows can
+ * be grouped by the runner a run was placed on and by where its compute cost
+ * came from (`runtime`, `provider_price`, `runner_rate` or `rate_table`).
+ * Compute cost is the list price of the measured usage, not the provider's
+ * invoice.
+ *
+ * `runners` gives per-runner compute totals and, for an export over every
+ * repository, the idle cost of runners billed while idle: uptime priced at the
+ * runner's rate minus what its runs were charged. Idle cost belongs to no task
+ * or repository, so a repository-scoped export leaves it out.
  */
 
 import type { Request, Response } from 'express';
@@ -20,9 +29,11 @@ import { hasColumn, hasTable } from './analyticsSchema.js';
 import { csvCell } from './reviewScoreStats.js';
 import { whereRepositoryMatches } from './repositoryPredicate.js';
 import { repositoryScopeOrRespond, resolveRepositoryScope, type RepositoryScopeResolver } from '../repositoryScope.js';
+import { COMPUTE_LIST_PRICE_NOTE } from '@propr/shared';
+import type { RunnerIdleCost } from '@propr/core';
 
 /** Grouping dimensions, in the order their columns appear. */
-export const COST_GROUP_KEYS = ['day', 'repository', 'agent', 'model', 'reasoning_level', 'execution_type', 'outcome'] as const;
+export const COST_GROUP_KEYS = ['day', 'repository', 'agent', 'model', 'reasoning_level', 'execution_type', 'outcome', 'runner', 'compute_cost_source'] as const;
 export type CostGroupKey = typeof COST_GROUP_KEYS[number];
 export const DEFAULT_COST_GROUP_BY: readonly CostGroupKey[] = ['day'];
 
@@ -46,8 +57,27 @@ export interface CostFigures {
   compute_queue_ms: number | null;
   /** CPU-seconds; null when no execution in the row measured CPU. */
   compute_cpu_seconds: number | null;
-  /** Compute cost (runtime-reported or rate table); null when no execution in the row was priced. */
+  /** Compute cost (runtime-reported, provider price, runner rate or rate table); null when no execution in the row was priced. */
   compute_cost_usd: number | null;
+}
+
+/** Compute totals of one runner in the period, with its idle cost when it is billed while idle. */
+export interface RunnerCostRow {
+  /** Runner id (for runs recorded before runners, the runtime kind). */
+  runner: string;
+  compute_runs: number;
+  compute_wall_time_ms: number;
+  /** Null when no run on the runner was priced. */
+  compute_cost_usd: number | null;
+  /** True when the runner is billed while idle (a monthly cost, or a rate marked so). */
+  billed_while_idle: boolean;
+  /** Uptime counted for a runner billed while idle; null otherwise. */
+  uptime_ms: number | null;
+  /** Hourly rate its uptime is priced at; null when unknown or not billed while idle. */
+  hourly_usd: number | null;
+  rate_source: string | null;
+  /** Uptime priced at the hourly rate minus what runs were charged; null when not billed while idle or no hourly rate is known. Never attributed to a task. */
+  idle_cost_usd: number | null;
 }
 
 export type CostRow = Partial<Record<CostGroupKey, string | null>> & CostFigures;
@@ -59,6 +89,12 @@ export interface CostExport {
   group_by: CostGroupKey[];
   rows: CostRow[];
   totals: CostFigures;
+  /** Per runner compute totals; idle cost only in an export over every repository. */
+  runners: RunnerCostRow[];
+  /** Idle cost of every runner billed while idle; null in a repository-scoped export or when none has a known rate. */
+  idle_cost_usd: number | null;
+  /** Compute cost is the list price of the measured usage, not the provider's invoice. */
+  compute_cost_note: string;
 }
 
 export interface CostExportScope {
@@ -127,18 +163,19 @@ function loggedRuns(db: Knex, byTask: boolean, window: AnalyticsWindow | null): 
   return db.raw(`(select execution_id, agent_alias, execution_type from (?) where rank = 1) as run`, [ranked]);
 }
 
-interface ExecutionSchema { hasLogs: boolean; logsHaveTask: boolean; hasReasoning: boolean; hasCache: boolean; hasCompute: boolean; hasQueue: boolean }
+interface ExecutionSchema { hasLogs: boolean; logsHaveTask: boolean; hasReasoning: boolean; hasCache: boolean; hasCompute: boolean; hasQueue: boolean; hasRunner: boolean }
 
 async function probeExecutionSchema(db: Knex): Promise<ExecutionSchema> {
-  const [hasLogs, logsHaveTask, hasReasoning, hasCache, hasCompute, hasQueue] = await Promise.all([
+  const [hasLogs, logsHaveTask, hasReasoning, hasCache, hasCompute, hasQueue, hasRunner] = await Promise.all([
     hasTable(db, 'llm_logs'),
     hasColumn(db, 'llm_logs', 'task_id'),
     hasColumn(db, 'llm_executions', 'reasoning_level'),
     hasColumn(db, 'llm_executions', 'cache_read_input_tokens'),
     hasColumn(db, 'llm_executions', 'compute_wall_time_ms'),
     hasColumn(db, 'llm_executions', 'compute_queue_ms'),
+    hasColumn(db, 'llm_executions', 'compute_runner'),
   ]);
-  return { hasLogs, logsHaveTask, hasReasoning, hasCache, hasCompute, hasQueue };
+  return { hasLogs, logsHaveTask, hasReasoning, hasCache, hasCompute, hasQueue, hasRunner };
 }
 
 /**
@@ -161,6 +198,9 @@ function executionRows(
     reasoning_level: hasReasoning ? `NULLIF(e.reasoning_level, '')` : 'NULL',
     execution_type: hasLogs ? 'run.execution_type' : 'NULL',
     outcome: `CASE WHEN e.success = ? THEN 'failed' ELSE 'success' END`,
+    // A built-in runner's id is its kind, and runs on it record no runner of their own.
+    runner: hasCompute ? (schema.hasRunner ? `coalesce(NULLIF(e.compute_runner, ''), NULLIF(e.compute_runtime, ''))` : `NULLIF(e.compute_runtime, '')`) : 'NULL',
+    compute_cost_source: hasCompute ? `NULLIF(e.compute_cost_source, '')` : 'NULL',
   };
   const query = db('llm_executions as e')
     .leftJoin('tasks as t', 't.task_id', 'e.task_id')
@@ -262,18 +302,60 @@ function compareRows(groupBy: CostGroupKey[]) {
   };
 }
 
+/** Idle cost of the runners billed while idle, for the days of the window. */
+export type RunnerIdleCostReader = (window: AnalyticsWindow | null) => Promise<RunnerIdleCost[]>;
+
+export async function defaultIdleCosts(window: AnalyticsWindow | null): Promise<RunnerIdleCost[]> {
+  const { readAgentRunnerDefinitions, readRunnerIdleCosts } = await import('@propr/core');
+  return readRunnerIdleCosts(await readAgentRunnerDefinitions(), {
+    from: window?.from ? window.from.toISOString() : undefined,
+    to: window?.to ? window.to.toISOString() : undefined,
+  });
+}
+
+/** Per-runner compute totals from the grouped rows, with the idle cost of each runner billed while idle. */
+export function runnerCostRows(byRunner: readonly CostRow[], idle: readonly RunnerIdleCost[] | null): RunnerCostRow[] {
+  const rows = new Map<string, RunnerCostRow>();
+  for (const row of byRunner) {
+    if (!row.runner || row.compute_runs === 0) continue;
+    rows.set(row.runner, {
+      runner: row.runner, compute_runs: row.compute_runs, compute_wall_time_ms: row.compute_wall_time_ms, compute_cost_usd: row.compute_cost_usd,
+      billed_while_idle: false, uptime_ms: null, hourly_usd: null, rate_source: null, idle_cost_usd: null,
+    });
+  }
+  for (const entry of idle ?? []) {
+    const row = rows.get(entry.runnerId) ?? {
+      runner: entry.runnerId, compute_runs: 0, compute_wall_time_ms: 0, compute_cost_usd: null,
+      billed_while_idle: true, uptime_ms: null, hourly_usd: null, rate_source: null, idle_cost_usd: null,
+    };
+    rows.set(entry.runnerId, {
+      ...row, billed_while_idle: true, uptime_ms: entry.connectedMs, hourly_usd: entry.hourlyUsd, rate_source: entry.rateSource, idle_cost_usd: entry.idleCostUsd,
+    });
+  }
+  return [...rows.values()].sort((a, b) => (a.runner < b.runner ? -1 : a.runner > b.runner ? 1 : 0));
+}
+
 /** Recorded executions in the window, grouped by `groupBy`, with totals over every row. */
 export async function loadCostExport(
   db: Knex, window: AnalyticsWindow | null, groupBy: CostGroupKey[], scope: CostExportScope = {},
+  /** Reads runner idle cost; without one (MCP) the export reports none. */
+  { idleCosts }: { idleCosts?: RunnerIdleCostReader } = {},
 ): Promise<CostExport> {
   const keys = COST_GROUP_KEYS.filter(key => groupBy.includes(key));
   const schema = await probeExecutionSchema(db);
   const grouped = aggregate(db, executionRows(db, schema, keys, { ...scope, window })).select(keys.map(key => `x.${key}`));
   if (keys.length) grouped.groupBy(keys.map(key => `x.${key}`));
-  const [groups, total] = await Promise.all([
+  const perRunner = aggregate(db, executionRows(db, schema, ['runner'], { ...scope, window })).select('x.runner').groupBy('x.runner');
+  // Idle cost belongs to no repository: only an export over every repository reports it.
+  const allRepositories = !scope.repositories && (!scope.repository || scope.repository === 'all');
+  const [groups, total, runnerGroups, idle] = await Promise.all([
     grouped as unknown as Promise<AggregateRow[]>,
     aggregate(db, executionRows(db, schema, [], { ...scope, window })).first() as unknown as Promise<AggregateRow | undefined>,
+    perRunner as unknown as Promise<AggregateRow[]>,
+    allRepositories && idleCosts ? idleCosts(window).catch(() => null) : Promise.resolve(null),
   ]);
+  const runners = runnerCostRows(runnerGroups.map(row => ({ runner: dimensionValue(row.runner), ...figures(row) }) as CostRow), idle);
+  const idleCosted = runners.filter(row => row.idle_cost_usd !== null);
   const rows = groups
     .map(row => ({ ...Object.fromEntries(keys.map(key => [key, dimensionValue(row[key])])), ...figures(row) }) as CostRow)
     .filter(row => row.executions > 0)
@@ -284,6 +366,9 @@ export async function loadCostExport(
     group_by: keys,
     rows,
     totals: figures(total),
+    runners,
+    idle_cost_usd: idleCosted.length ? Number(idleCosted.reduce((sum, row) => sum + (row.idle_cost_usd ?? 0), 0).toFixed(6)) : null,
+    compute_cost_note: COMPUTE_LIST_PRICE_NOTE,
   };
 }
 
@@ -300,10 +385,12 @@ export function costExportCsv(costExport: CostExport): string {
   return `${lines.join('\r\n')}\r\n`;
 }
 
-export function createCostExportRoutes({ db, now = () => new Date(), repositoryScope = resolveRepositoryScope }: {
+export function createCostExportRoutes({ db, now = () => new Date(), repositoryScope = resolveRepositoryScope, idleCosts = defaultIdleCosts }: {
   db: Knex; now?: () => Date;
   /** Resolves the `repository` filter to a configured, visible repository. */
   repositoryScope?: RepositoryScopeResolver;
+  /** Idle cost of runners billed while idle; defaults to the stored runner definitions and their usage ledger. */
+  idleCosts?: RunnerIdleCostReader | null;
 }) {
   async function readExport(req: Request, res: Response): Promise<CostExport | null> {
     const analyticsWindow = readAnalyticsWindow(req, res, now());
@@ -318,7 +405,7 @@ export function createCostExportRoutes({ db, now = () => new Date(), repositoryS
       res.status(400).json({ error: `group_by must be a comma-separated list of: ${COST_GROUP_KEYS.join(', ')}` });
       return null;
     }
-    return await loadCostExport(db, analyticsWindow, groupBy.keys, { repository });
+    return await loadCostExport(db, analyticsWindow, groupBy.keys, { repository }, { idleCosts: idleCosts ?? undefined });
   }
 
   async function getCost(req: Request, res: Response): Promise<void> {

@@ -81,18 +81,30 @@ export function withPlacedRunner(runner: AgentRunnerDefinition, result: Executio
  * selection already names the runner), so liveness checks never ask a runner
  * the task's latest run is not on. Best effort: never fails the run.
  */
-export async function notePlacement({ runner, spec, options, refusals, listed }: {
+export async function notePlacement({ runner, spec, options, refusals, listed, candidates }: {
     runner: AgentRunnerDefinition; spec: AgentRunSpec; options: AgentRunOptions; refusals: readonly AgentRunPlacementRefusal[]; listed: boolean;
-}, record: (taskId: string, runner: string, detail: AgentRunnerPlacementDetail) => Promise<void> = recordTaskAgentRunnerLazily): Promise<void> {
+    /** The capable runners in preference order, for the estimated hourly cost of each; placement order is not changed by it. */
+    candidates?: readonly AgentRunnerDefinition[];
+}, record: (taskId: string, runner: string, detail: AgentRunnerPlacementDetail) => Promise<void> = recordTaskAgentRunnerLazily,
+estimate: (runner: AgentRunnerDefinition) => Promise<number | null> = estimateHourlyLazily): Promise<void> {
     if (refusals.length) logger.info({ run: spec.name, runner: runner.id, skipped: refusals.map(({ runner: id, reason }) => ({ runner: id, reason })) }, 'Agent runners skipped for this run');
+    const estimates = listed && candidates?.length
+        ? await Promise.all(candidates.map(async candidate => ({ runner: candidate.id, hourlyUsd: await estimate(candidate).catch(() => null) })))
+        : undefined;
+    if (estimates?.some(entry => entry.hourlyUsd !== null)) logger.info({ run: spec.name, runner: runner.id, estimates }, 'Estimated hourly compute cost per candidate runner');
     if (!options.taskId || options.costCapExempt) return;
     try {
         await record(options.taskId, runner.id, listed
-            ? { run: spec.name, skipped: refusals.map(({ runner: id, reason }) => ({ runner: id, reason })) }
+            ? { run: spec.name, skipped: refusals.map(({ runner: id, reason }) => ({ runner: id, reason })), ...(estimates && { estimates }) }
             : { run: spec.name, replaceOnly: true });
     } catch (error) {
         logger.warn({ taskId: options.taskId, runner: runner.id, error: (error as Error).message }, 'Could not record the agent runner on the task');
     }
+}
+
+async function estimateHourlyLazily(runner: AgentRunnerDefinition): Promise<number | null> {
+    const { estimateRunnerHourlyCost } = await import('./runnerComputeCost.js');
+    return estimateRunnerHourlyCost(runner);
 }
 
 async function recordTaskAgentRunnerLazily(taskId: string, runner: string, detail: AgentRunnerPlacementDetail): Promise<void> {

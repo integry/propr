@@ -7,7 +7,11 @@
  * - Pull request work: follow-ups, `/fix`, reviews, Ultrafix cycles and merge
  *   conflict resolution on the plan issues' pull requests and on the epic pull request.
  *
- * Task costs are the sum of their `llm_executions.cost_usd`. A task still
+ * - Compute: the list price of the sandbox usage of those same runs
+ *   (`llm_executions.compute_cost_usd`, see `computeUsage.ts`), its own part of
+ *   the breakdown. Idle cost of a runner is never part of plan spend.
+ *
+ * Task model costs are the sum of their `llm_executions.cost_usd`. A task still
  * running, with a run whose cost was not recorded, or with no recorded run at
  * all (including a pull request run without a `tasks` row logged without a
  * cost), makes the total a lower bound (`lowerBound`).
@@ -44,18 +48,28 @@ export interface PlanIssueSpend {
     totalUsd: number;
     implementationUsd: number;
     pullRequestUsd: number;
+    /** Compute cost of the issue's implementation and pull request runs (part of `totalUsd`). */
+    computeUsd: number;
     taskCount: number;
 }
 
 export interface PlanSpend {
     draftId: string;
     totalUsd: number;
-    /** `planningUsd + implementationUsd + pullRequestsUsd` is `totalUsd`. */
-    breakdown: { planningUsd: number; implementationUsd: number; pullRequestsUsd: number };
+    /**
+     * `planningUsd + implementationUsd + pullRequestsUsd + computeUsd` is `totalUsd`.
+     * The first three are model cost; `computeUsd` is the list price of the
+     * sandbox usage of the plan's runs (runs on a runner with no known rate add nothing).
+     */
+    breakdown: { planningUsd: number; implementationUsd: number; pullRequestsUsd: number; computeUsd: number };
     /** Per plan issue, in publication order. */
     issues: PlanIssueSpend[];
-    /** Work on the epic pull request itself (part of `pullRequestsUsd`); number null when the plan has no known epic PR. */
-    epicPullRequest: { prNumber: number | null; totalUsd: number; taskCount: number };
+    /**
+     * Work on the epic pull request itself: `totalUsd` is its model cost (part of
+     * `pullRequestsUsd`), `computeUsd` its compute cost (part of `breakdown.computeUsd`);
+     * number null when the plan has no known epic PR.
+     */
+    epicPullRequest: { prNumber: number | null; totalUsd: number; computeUsd: number; taskCount: number };
     /** True when a linked task is still running or has a run without a recorded cost: the total is a lower bound. */
     lowerBound: boolean;
     /** Linked tasks still running or without a recorded cost. */
@@ -157,17 +171,19 @@ export interface PlanSpendInput extends LinkInput {
 
 /** The plan spend from its rows (pure). */
 export function buildPlanSpend(input: PlanSpendInput): PlanSpend {
-    const perIssue = new Map(input.issues.map(issue => [issue.id, { implementationUsd: 0, pullRequestUsd: 0, taskCount: 0 }]));
-    const epic = { totalUsd: 0, taskCount: 0 };
+    const perIssue = new Map(input.issues.map(issue => [issue.id, { implementationUsd: 0, pullRequestUsd: 0, computeUsd: 0, taskCount: 0 }]));
+    const epic = { totalUsd: 0, computeUsd: 0, taskCount: 0 };
     let pendingTaskCount = 0;
     const linked = linkPlanTasks(input);
     for (const { task, bucket } of linked.values()) {
         const cost = input.costs.get(task.task_id);
         const usd = cost?.totalUsd ?? 0;
+        const computeUsd = cost?.computeUsd ?? 0;
         if (isPending(task, cost)) pendingTaskCount++;
-        if (bucket.kind === 'epic') { epic.totalUsd += usd; epic.taskCount++; continue; }
+        if (bucket.kind === 'epic') { epic.totalUsd += usd; epic.computeUsd += computeUsd; epic.taskCount++; continue; }
         const issue = perIssue.get(bucket.issue.id)!;
         issue.taskCount++;
+        issue.computeUsd += computeUsd;
         if (bucket.kind === 'implementation') issue.implementationUsd += usd;
         else issue.pullRequestUsd += usd;
     }
@@ -187,18 +203,23 @@ export function buildPlanSpend(input: PlanSpendInput): PlanSpend {
         const spend = perIssue.get(issue.id)!;
         return {
             issueNumber: issue.issue_number, repository: issue.repository, prNumber: issue.pr_number,
-            totalUsd: round(spend.implementationUsd + spend.pullRequestUsd),
-            implementationUsd: round(spend.implementationUsd), pullRequestUsd: round(spend.pullRequestUsd), taskCount: spend.taskCount,
+            totalUsd: round(spend.implementationUsd + spend.pullRequestUsd + spend.computeUsd),
+            implementationUsd: round(spend.implementationUsd), pullRequestUsd: round(spend.pullRequestUsd),
+            computeUsd: round(spend.computeUsd), taskCount: spend.taskCount,
         };
     });
     const implementationUsd = [...perIssue.values()].reduce((sum, issue) => sum + issue.implementationUsd, 0);
     const pullRequestsUsd = [...perIssue.values()].reduce((sum, issue) => sum + issue.pullRequestUsd, 0) + epic.totalUsd;
+    const computeUsd = [...perIssue.values()].reduce((sum, issue) => sum + issue.computeUsd, 0) + epic.computeUsd;
     return {
         draftId: input.draftId,
-        totalUsd: round(input.planningUsd + implementationUsd + pullRequestsUsd),
-        breakdown: { planningUsd: round(input.planningUsd), implementationUsd: round(implementationUsd), pullRequestsUsd: round(pullRequestsUsd) },
+        totalUsd: round(input.planningUsd + implementationUsd + pullRequestsUsd + computeUsd),
+        breakdown: {
+            planningUsd: round(input.planningUsd), implementationUsd: round(implementationUsd), pullRequestsUsd: round(pullRequestsUsd),
+            computeUsd: round(computeUsd),
+        },
         issues,
-        epicPullRequest: { prNumber: input.epicPrNumber, totalUsd: round(epic.totalUsd), taskCount: epic.taskCount },
+        epicPullRequest: { prNumber: input.epicPrNumber, totalUsd: round(epic.totalUsd), computeUsd: round(epic.computeUsd), taskCount: epic.taskCount },
         lowerBound: pendingTaskCount > 0,
         pendingTaskCount,
         taskCount: linked.size,

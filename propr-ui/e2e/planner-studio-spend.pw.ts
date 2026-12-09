@@ -17,14 +17,14 @@ const issues = subjects.map((_, index) => ({
   depends_on_issues: [], created_at: ago(30), updated_at: ago(1),
 }));
 const spend = {
-  draftId, totalUsd: 14.37, lowerBound: true, pendingTaskCount: 1, taskCount: 7,
-  breakdown: { planningUsd: 0.62, implementationUsd: 9.4, pullRequestsUsd: 4.35 },
+  draftId, totalUsd: 14.85, lowerBound: true, pendingTaskCount: 1, taskCount: 7,
+  breakdown: { planningUsd: 0.62, implementationUsd: 9.4, pullRequestsUsd: 4.35, computeUsd: 0.48 },
   issues: [
-    { issueNumber: 4101, repository, prNumber: 4201, totalUsd: 3.85, implementationUsd: 2.9, pullRequestUsd: 0.95, taskCount: 2 },
-    { issueNumber: 4102, repository, prNumber: 4202, totalUsd: 7.15, implementationUsd: 4.5, pullRequestUsd: 2.65, taskCount: 4 },
-    { issueNumber: 4103, repository, prNumber: null, totalUsd: 2, implementationUsd: 2, pullRequestUsd: 0, taskCount: 1 },
+    { issueNumber: 4101, repository, prNumber: 4201, totalUsd: 4.03, implementationUsd: 2.9, pullRequestUsd: 0.95, computeUsd: 0.18, taskCount: 2 },
+    { issueNumber: 4102, repository, prNumber: 4202, totalUsd: 7.45, implementationUsd: 4.5, pullRequestUsd: 2.65, computeUsd: 0.3, taskCount: 4 },
+    { issueNumber: 4103, repository, prNumber: null, totalUsd: 2, implementationUsd: 2, pullRequestUsd: 0, computeUsd: 0, taskCount: 1 },
   ],
-  epicPullRequest: { prNumber: 4200, totalUsd: 0.75, taskCount: 1 },
+  epicPullRequest: { prNumber: 4200, totalUsd: 0.75, computeUsd: 0, taskCount: 1 },
 };
 const draft = {
   draft_id: draftId, repository, name: planName, initial_prompt: planName, status: 'pr_created', plan_json: plan,
@@ -53,10 +53,11 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
     await expect(rows).toHaveCount(2);
 
     const line = page.getByTestId('plan-spend-line');
-    await expect(line).toContainText('Spent so far: at least $14.37');
-    await expect(line).toHaveAttribute('title', /Planning \$0\.62 · Implementation \$9\.40 · Pull requests \$4\.35/);
+    await expect(line).toContainText('Spent so far: at least $14.85');
+    await expect(line).toHaveAttribute('title', /Planning \$0\.62 · Implementation \$9\.40 · Pull requests \$4\.35 · Compute \$0\.48 \(list price\)/);
+    await expect(line).toHaveAttribute('title', /not the provider's invoice/);
     const row = (number: number) => rows.filter({ has: page.getByRole('link', { name: `#${number}`, exact: true }) });
-    await expect(row(4102).getByTestId('plan-issue-spend')).toHaveText('$7.15');
+    await expect(row(4102).getByTestId('plan-issue-spend')).toHaveText('$7.45');
     await expect(row(4103).getByTestId('plan-issue-spend')).toHaveText('$2.00');
     await capture(page, `plan-spend-execution-${viewport.width}`);
   });
@@ -75,14 +76,14 @@ test('keeps reading a lower-bound spend every minute after a failed read', async
   });
   await page.goto(`/studio/${draftId}`);
   const line = page.getByTestId('plan-spend-line');
-  await expect(line).toContainText('Spent so far: at least $14.37');
+  await expect(line).toContainText('Spent so far: at least $14.85');
 
   // The scheduled refresh fails: the last total stays.
   response = 'fail';
   const beforeFailure = reads;
   await page.clock.runFor(60_000);
   await expect.poll(() => reads).toBeGreaterThan(beforeFailure);
-  await expect(line).toContainText('Spent so far: at least $14.37');
+  await expect(line).toContainText('Spent so far: at least $14.85');
 
   // A minute later it is read again.
   response = 'updated';
@@ -107,13 +108,13 @@ test('keeps the last total and polling when a plan read returns no spend', async
   });
   await page.goto(`/studio/${draftId}`);
   const line = page.getByTestId('plan-spend-line');
-  await expect(line).toContainText('Spent so far: at least $14.37');
+  await expect(line).toContainText('Spent so far: at least $14.85');
 
   response = 'no-spend';
   const beforeUnavailable = reads;
   await page.clock.runFor(60_000);
   await expect.poll(() => reads).toBeGreaterThan(beforeUnavailable);
-  await expect(line).toContainText('Spent so far: at least $14.37');
+  await expect(line).toContainText('Spent so far: at least $14.85');
 
   response = 'updated';
   const afterUnavailable = reads;
@@ -136,7 +137,7 @@ test('reads a settled total again so new work on an existing pull request shows 
   });
   await page.goto(`/studio/${draftId}`);
   const line = page.getByTestId('plan-spend-line');
-  await expect(line).toContainText('Spent so far: $14.37');
+  await expect(line).toContainText('Spent so far: $14.85');
 
   current = reviewed;
   const beforeRefresh = reads;

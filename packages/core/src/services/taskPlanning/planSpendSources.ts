@@ -56,6 +56,12 @@ export interface TaskCostRow {
     runs: number;
     /** Execution rows that carry a cost. */
     costed: number;
+    /**
+     * Compute cost of the task's runs (`llm_executions.compute_cost_usd`): the
+     * list price of the sandbox's measured usage. Runs without a known rate add
+     * nothing; they do not make the total a lower bound.
+     */
+    computeUsd?: number;
 }
 
 const normalizeRepository = (repository: string): string => repository.toLowerCase();
@@ -195,10 +201,15 @@ export async function loadTaskCosts(database: Knex, taskIds: readonly string[]):
         .select('task_id')
         .sum({ total: 'cost_usd' })
         .count({ runs: '*' })
-        .count({ costed: 'cost_usd' }) as Array<{ task_id: string; total: number | string | null; runs: number | string; costed: number | string }>;
+        .count({ costed: 'cost_usd' })
+        .sum({ compute: 'compute_cost_usd' }) as Array<{ task_id: string; total: number | string | null; runs: number | string; costed: number | string; compute: number | string | null }>;
     for (const row of rows) {
         const total = Number(row.total ?? 0);
-        costs.set(row.task_id, { totalUsd: Number.isFinite(total) ? total : 0, runs: Number(row.runs) || 0, costed: Number(row.costed) || 0 });
+        const compute = Number(row.compute ?? 0);
+        costs.set(row.task_id, {
+            totalUsd: Number.isFinite(total) ? total : 0, runs: Number(row.runs) || 0, costed: Number(row.costed) || 0,
+            computeUsd: Number.isFinite(compute) ? compute : 0,
+        });
     }
     return costs;
 }

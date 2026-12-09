@@ -9843,7 +9843,7 @@ paths:
         - name: group_by
           in: query
           required: false
-          description: Comma-separated list of `day`, `repository`, `agent`, `model`, `reasoning_level`, `execution_type`, `outcome`; defaults to `day`.
+          description: Comma-separated list of `day`, `repository`, `agent`, `model`, `reasoning_level`, `execution_type`, `outcome`, `runner`, `compute_cost_source`; defaults to `day`.
           schema:
             type: string
       responses:
@@ -9905,7 +9905,7 @@ paths:
         - name: group_by
           in: query
           required: false
-          description: Comma-separated list of `day`, `repository`, `agent`, `model`, `reasoning_level`, `execution_type`, `outcome`; defaults to `day`.
+          description: Comma-separated list of `day`, `repository`, `agent`, `model`, `reasoning_level`, `execution_type`, `outcome`, `runner`, `compute_cost_source`; defaults to `day`.
           schema:
             type: string
       responses:
@@ -12687,6 +12687,8 @@ components:
               - reasoning_level
               - execution_type
               - outcome
+              - runner
+              - compute_cost_source
           description: The grouping dimensions, in column order.
         rows:
           type: array
@@ -12695,6 +12697,20 @@ components:
           description: Ascending by each dimension in column order; unrecorded values last.
         totals:
           $ref: "#/components/schemas/CostFigures"
+        runners:
+          description: Per-runner compute totals, by runner id.
+          type: array
+          items:
+            $ref: "#/components/schemas/RunnerCostRow"
+        idle_cost_usd:
+          description: Idle cost of every runner billed while idle; null in a repository-scoped export or when no such runner has a known hourly rate.
+          anyOf:
+            - type: number
+              minimum: 0
+            - type: "null"
+        compute_cost_note:
+          description: Compute cost is the list price of the measured usage, not the provider's invoice.
+          type: string
       required:
         - period
         - repository
@@ -12735,6 +12751,31 @@ components:
               minimum: 0
             - type: "null"
           description: Recorded cost in USD; null when no execution in the row recorded a cost.
+        compute_runs:
+          description: Executions whose runtime reported compute usage.
+          type: integer
+          minimum: 0
+        compute_wall_time_ms:
+          description: Sandbox wall time of those executions.
+          type: integer
+          minimum: 0
+        compute_queue_ms:
+          anyOf:
+            - type: number
+              minimum: 0
+            - type: "null"
+        compute_cpu_seconds:
+          description: Null when no execution in the row measured CPU.
+          anyOf:
+            - type: number
+              minimum: 0
+            - type: "null"
+        compute_cost_usd:
+          description: "Compute cost: the list price of the measured usage, not the provider's invoice. Null when no execution in the row was priced."
+          anyOf:
+            - type: number
+              minimum: 0
+            - type: "null"
       required:
         - executions
         - tasks
@@ -12784,6 +12825,16 @@ components:
           enum:
             - success
             - failed
+        runner:
+          description: Runner the run was placed on (the runtime kind for built-in runners). Present when grouped by it; null when unrecorded.
+          type:
+            - string
+            - "null"
+        compute_cost_source:
+          description: "Where the compute cost came from: `runtime`, `provider_price`, `runner_rate` or `rate_table`; null when the run was not priced. Present when grouped by it; null when unrecorded."
+          type:
+            - string
+            - "null"
         executions:
           type: integer
           minimum: 0
@@ -12813,6 +12864,31 @@ components:
               minimum: 0
             - type: "null"
           description: Recorded cost in USD; null when no execution in the row recorded a cost.
+        compute_runs:
+          description: Executions whose runtime reported compute usage.
+          type: integer
+          minimum: 0
+        compute_wall_time_ms:
+          description: Sandbox wall time of those executions.
+          type: integer
+          minimum: 0
+        compute_queue_ms:
+          anyOf:
+            - type: number
+              minimum: 0
+            - type: "null"
+        compute_cpu_seconds:
+          description: Null when no execution in the row measured CPU.
+          anyOf:
+            - type: number
+              minimum: 0
+            - type: "null"
+        compute_cost_usd:
+          description: "Compute cost: the list price of the measured usage, not the provider's invoice. Null when no execution in the row was priced."
+          anyOf:
+            - type: number
+              minimum: 0
+            - type: "null"
       required:
         - executions
         - tasks
@@ -15714,15 +15790,19 @@ components:
         totalUsd:
           type: number
           minimum: 0
-          description: Implementation attempts plus the work on the issue's pull request.
+          description: Implementation attempts plus the work on the issue's pull request, model and compute cost.
         implementationUsd:
           type: number
           minimum: 0
-          description: Every implementation attempt, retries and provider replacements included.
+          description: Model cost of every implementation attempt, retries and provider replacements included.
         pullRequestUsd:
           type: number
           minimum: 0
-          description: Follow-ups, `/fix`, reviews, Ultrafix cycles and merge-conflict resolution on the issue's pull request.
+          description: Model cost of follow-ups, `/fix`, reviews, Ultrafix cycles and merge-conflict resolution on the issue's pull request.
+        computeUsd:
+          type: number
+          minimum: 0
+          description: "Compute cost of the issue's runs: the list price of their measured sandbox usage, not the provider's invoice."
         taskCount:
           type: integer
           minimum: 0
@@ -15733,6 +15813,7 @@ components:
         - totalUsd
         - implementationUsd
         - pullRequestUsd
+        - computeUsd
         - taskCount
       additionalProperties: false
       description: What one plan issue has cost so far.
@@ -15918,7 +15999,7 @@ components:
         totalUsd:
           type: number
           minimum: 0
-          description: Planning plus implementation plus pull request work.
+          description: Planning plus implementation plus pull request work plus the compute cost of the plan's runs. The plan spend ceiling counts this total.
         breakdown:
           type: object
           properties:
@@ -15929,14 +16010,20 @@ components:
             implementationUsd:
               type: number
               minimum: 0
+              description: Model cost of implementation attempts.
             pullRequestsUsd:
               type: number
               minimum: 0
-              description: Work on the plan issues' pull requests and on the epic pull request.
+              description: Model cost of work on the plan issues' pull requests and on the epic pull request.
+            computeUsd:
+              type: number
+              minimum: 0
+              description: "Compute cost of the plan's runs: the list price of their measured sandbox usage, not the provider's invoice. Runs on a runner with no known rate add nothing; idle runner cost is never included."
           required:
             - planningUsd
             - implementationUsd
             - pullRequestsUsd
+            - computeUsd
           additionalProperties: false
         issues:
           type: array
@@ -15955,15 +16042,21 @@ components:
             totalUsd:
               type: number
               minimum: 0
+              description: Model cost; included in `pullRequestsUsd`.
+            computeUsd:
+              type: number
+              minimum: 0
+              description: Compute cost; included in `breakdown.computeUsd`.
             taskCount:
               type: integer
               minimum: 0
           required:
             - prNumber
             - totalUsd
+            - computeUsd
             - taskCount
           additionalProperties: false
-          description: Reviews and fixes of the epic pull request itself; included in `pullRequestsUsd`.
+          description: Reviews and fixes of the epic pull request itself.
         lowerBound:
           type: boolean
           description: "True when a linked task is still running or has a run whose cost was not recorded: the total is a lower bound."
@@ -18412,6 +18505,61 @@ components:
         - timeoutSeconds
       additionalProperties: false
       description: Outcome of a bounded wait for repository change events.
+    RunnerCostRow:
+      type: object
+      properties:
+        runner:
+          type: string
+        compute_runs:
+          type: integer
+          minimum: 0
+        compute_wall_time_ms:
+          type: integer
+          minimum: 0
+        compute_cost_usd:
+          anyOf:
+            - type: number
+              minimum: 0
+            - type: "null"
+          description: What runs on the runner were charged; null when none was priced.
+        billed_while_idle:
+          type: boolean
+          description: The runner is billed while no run is on it (a monthly cost, or a rate marked `billedWhileIdle`).
+        uptime_ms:
+          anyOf:
+            - type: integer
+              minimum: 0
+            - type: "null"
+          description: Uptime counted in the period for a runner billed while idle; null otherwise.
+        hourly_usd:
+          anyOf:
+            - type: number
+              minimum: 0
+            - type: "null"
+          description: Hourly rate the uptime is priced at; null when unknown.
+        rate_source:
+          description: "`runner_rate`, `provider_price` or `rate_table`."
+          type:
+            - string
+            - "null"
+        idle_cost_usd:
+          anyOf:
+            - type: number
+              minimum: 0
+            - type: "null"
+          description: Uptime priced at the hourly rate minus what runs were charged, per day; null when not billed while idle, the rate is unknown, or the export is repository-scoped. Never attributed to a task.
+      required:
+        - runner
+        - compute_runs
+        - compute_wall_time_ms
+        - compute_cost_usd
+        - billed_while_idle
+        - uptime_ms
+        - hourly_usd
+        - rate_source
+        - idle_cost_usd
+      additionalProperties: false
+      description: Compute totals and idle cost of one runner.
     SpriteCapacity:
       type: object
       properties:

@@ -297,10 +297,16 @@ export interface CostExport {
   /** `all` or `owner/repo`. */
   repository: string;
   /** The grouping dimensions, in column order. */
-  group_by: Array<"day" | "repository" | "agent" | "model" | "reasoning_level" | "execution_type" | "outcome">;
+  group_by: Array<"day" | "repository" | "agent" | "model" | "reasoning_level" | "execution_type" | "outcome" | "runner" | "compute_cost_source">;
   /** Ascending by each dimension in column order; unrecorded values last. */
   rows: CostRow[];
   totals: CostFigures;
+  /** Per-runner compute totals, by runner id. */
+  runners?: RunnerCostRow[];
+  /** Idle cost of every runner billed while idle; null in a repository-scoped export or when no such runner has a known hourly rate. */
+  idle_cost_usd?: number | null;
+  /** Compute cost is the list price of the measured usage, not the provider's invoice. */
+  compute_cost_note?: string;
 }
 
 /** Execution, task, token and cost totals. */
@@ -318,6 +324,15 @@ export interface CostFigures {
   cache_read_input_tokens: number;
   /** Recorded cost in USD; null when no execution in the row recorded a cost. */
   cost_usd: number | null;
+  /** Executions whose runtime reported compute usage. */
+  compute_runs?: number;
+  /** Sandbox wall time of those executions. */
+  compute_wall_time_ms?: number;
+  compute_queue_ms?: number | null;
+  /** Null when no execution in the row measured CPU. */
+  compute_cpu_seconds?: number | null;
+  /** Compute cost: the list price of the measured usage, not the provider's invoice. Null when no execution in the row was priced. */
+  compute_cost_usd?: number | null;
 }
 
 /** One group of recorded executions. */
@@ -336,6 +351,10 @@ export interface CostRow {
   execution_type?: string | null;
   /** Present when grouped by outcome. */
   outcome?: "success" | "failed";
+  /** Runner the run was placed on (the runtime kind for built-in runners). Present when grouped by it; null when unrecorded. */
+  runner?: string | null;
+  /** Where the compute cost came from: `runtime`, `provider_price`, `runner_rate` or `rate_table`; null when the run was not priced. Present when grouped by it; null when unrecorded. */
+  compute_cost_source?: string | null;
   /** Agent executions in the row. */
   executions: number;
   /** Distinct tasks with at least one execution in the row. */
@@ -349,6 +368,15 @@ export interface CostRow {
   cache_read_input_tokens: number;
   /** Recorded cost in USD; null when no execution in the row recorded a cost. */
   cost_usd: number | null;
+  /** Executions whose runtime reported compute usage. */
+  compute_runs?: number;
+  /** Sandbox wall time of those executions. */
+  compute_wall_time_ms?: number;
+  compute_queue_ms?: number | null;
+  /** Null when no execution in the row measured CPU. */
+  compute_cpu_seconds?: number | null;
+  /** Compute cost: the list price of the measured usage, not the provider's invoice. Null when no execution in the row was priced. */
+  compute_cost_usd?: number | null;
 }
 
 export interface CreatePlannerDraftRequest {
@@ -1273,12 +1301,14 @@ export interface PlanIssueSpend {
   issueNumber: number;
   repository: string;
   prNumber: number | null;
-  /** Implementation attempts plus the work on the issue's pull request. */
+  /** Implementation attempts plus the work on the issue's pull request, model and compute cost. */
   totalUsd: number;
-  /** Every implementation attempt, retries and provider replacements included. */
+  /** Model cost of every implementation attempt, retries and provider replacements included. */
   implementationUsd: number;
-  /** Follow-ups, `/fix`, reviews, Ultrafix cycles and merge-conflict resolution on the issue's pull request. */
+  /** Model cost of follow-ups, `/fix`, reviews, Ultrafix cycles and merge-conflict resolution on the issue's pull request. */
   pullRequestUsd: number;
+  /** Compute cost of the issue's runs: the list price of their measured sandbox usage, not the provider's invoice. */
+  computeUsd: number;
   taskCount: number;
 }
 
@@ -1346,22 +1376,28 @@ export interface PlanResumeRefusal {
 /** What a plan has cost so far, in USD. */
 export interface PlanSpend {
   draftId: string;
-  /** Planning plus implementation plus pull request work. */
+  /** Planning plus implementation plus pull request work plus the compute cost of the plan's runs. The plan spend ceiling counts this total. */
   totalUsd: number;
   breakdown: {
     /** Plan generation and refinement. */
     planningUsd: number;
+    /** Model cost of implementation attempts. */
     implementationUsd: number;
-    /** Work on the plan issues' pull requests and on the epic pull request. */
+    /** Model cost of work on the plan issues' pull requests and on the epic pull request. */
     pullRequestsUsd: number;
+    /** Compute cost of the plan's runs: the list price of their measured sandbox usage, not the provider's invoice. Runs on a runner with no known rate add nothing; idle runner cost is never included. */
+    computeUsd: number;
   };
   /** Per plan issue, in publication order. */
   issues: PlanIssueSpend[];
-  /** Reviews and fixes of the epic pull request itself; included in `pullRequestsUsd`. */
+  /** Reviews and fixes of the epic pull request itself. */
   epicPullRequest: {
     /** Null when the plan has no epic pull request known to ProPR. */
     prNumber: number | null;
+    /** Model cost; included in `pullRequestsUsd`. */
     totalUsd: number;
+    /** Compute cost; included in `breakdown.computeUsd`. */
+    computeUsd: number;
     taskCount: number;
   };
   /** True when a linked task is still running or has a run whose cost was not recorded: the total is a lower bound. */
@@ -2204,6 +2240,25 @@ export interface RepositoryEventWait {
   timeoutSeconds: number;
 }
 
+/** Compute totals and idle cost of one runner. */
+export interface RunnerCostRow {
+  runner: string;
+  compute_runs: number;
+  compute_wall_time_ms: number;
+  /** What runs on the runner were charged; null when none was priced. */
+  compute_cost_usd: number | null;
+  /** The runner is billed while no run is on it (a monthly cost, or a rate marked `billedWhileIdle`). */
+  billed_while_idle: boolean;
+  /** Uptime counted in the period for a runner billed while idle; null otherwise. */
+  uptime_ms: number | null;
+  /** Hourly rate the uptime is priced at; null when unknown. */
+  hourly_usd: number | null;
+  /** `runner_rate`, `provider_price` or `rate_table`. */
+  rate_source: string | null;
+  /** Uptime priced at the hourly rate minus what runs were charged, per day; null when not billed while idle, the rate is unknown, or the export is repository-scoped. Never attributed to a task. */
+  idle_cost_usd: number | null;
+}
+
 /** Sprites available for tasks and the job concurrency per worker. One additional Sprite is reserved for interactive login. */
 export interface SpriteCapacity {
   poolSize: number;
@@ -2547,7 +2602,7 @@ export interface CostExportQuery {
   period?: "24h" | "7d" | "30d" | "90d" | "1y" | "all";
   /** `owner/repo` of a configured repository (any capitalization; the response echoes its configured name), or `all` (default). */
   repository?: string;
-  /** Comma-separated list of `day`, `repository`, `agent`, `model`, `reasoning_level`, `execution_type`, `outcome`; defaults to `day`. */
+  /** Comma-separated list of `day`, `repository`, `agent`, `model`, `reasoning_level`, `execution_type`, `outcome`, `runner`, `compute_cost_source`; defaults to `day`. */
   group_by?: string;
 }
 

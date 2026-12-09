@@ -18,6 +18,37 @@ export const AGENT_RUNNER_ID_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
 /** Kind-specific settings; each runtime kind reads the keys it understands. */
 export type AgentRunnerSettings = Record<string, string | number | boolean>;
 
+/**
+ * A runner's own compute rate, set by the operator. Every given rate is added
+ * up; `monthlyUsd` (an owned machine, or a VM billed by the month) counts as
+ * `monthlyUsd / 730` per hour of wall time. It takes precedence over a price
+ * fetched from the runner's provider and over the kind's entry in
+ * `PROPR_COMPUTE_RATES`.
+ */
+export interface AgentRunnerRate {
+    /** Per hour of wall time. */
+    perHourUsd?: number;
+    /** Per CPU-second consumed. */
+    perCpuSecondUsd?: number;
+    /** Per GiB-hour of memory over wall time. */
+    perGiBHourUsd?: number;
+    /** Fixed monthly cost of an owned machine, converted to an hourly rate. */
+    monthlyUsd?: number;
+    /**
+     * Billed while no run is on it (a VM kept up, an owned machine): its idle
+     * cost is reported. Defaults to true when `monthlyUsd` is set, else false.
+     */
+    billedWhileIdle?: boolean;
+}
+
+/** What every surface says about a compute cost. */
+export const COMPUTE_LIST_PRICE_NOTE = "Compute cost is the list price of the measured usage, not the provider's invoice: discounts, free allowances and taxes are not reflected.";
+
+/** Hours in an average month (8760 / 12), for converting a monthly cost to an hourly rate. */
+export const HOURS_PER_MONTH = 730;
+
+export const AGENT_RUNNER_RATE_KEYS = ['perHourUsd', 'perCpuSecondUsd', 'perGiBHourUsd', 'monthlyUsd'] as const;
+
 export interface AgentRunnerDefinition {
     id: string;
     /** The runtime kind this runner is an instance of, e.g. `docker` or `sprites`. */
@@ -28,6 +59,41 @@ export interface AgentRunnerDefinition {
     limit?: number;
     /** Set on the synthesised built-in runners, never stored. */
     builtIn?: boolean;
+    /** The operator's compute rate for this runner; absent leaves it to a provider price or the rate table. */
+    rate?: AgentRunnerRate;
+}
+
+/**
+ * Validate a runner's rate: an object of non-negative finite numbers (as the
+ * `PROPR_COMPUTE_RATES` table requires) and an optional `billedWhileIdle`
+ * flag. Returns undefined for no rate (absent, null or empty), or an error.
+ */
+export function parseAgentRunnerRate(value: unknown, label = 'Runner'): { rate?: AgentRunnerRate; error?: string } {
+    if (value === undefined || value === null) return {};
+    if (typeof value !== 'object' || Array.isArray(value)) return { error: `${label}: rate must be an object` };
+    const rate: AgentRunnerRate = {};
+    for (const [key, amount] of Object.entries(value as Record<string, unknown>)) {
+        if (key === 'billedWhileIdle') {
+            if (typeof amount !== 'boolean') return { error: `${label}: rate billedWhileIdle must be true or false` };
+            rate.billedWhileIdle = amount;
+            continue;
+        }
+        if (!(AGENT_RUNNER_RATE_KEYS as readonly string[]).includes(key)) return { error: `${label}: unknown rate "${key}"` };
+        if (amount === undefined || amount === null) continue;
+        if (typeof amount !== 'number' || !Number.isFinite(amount) || amount < 0) return { error: `${label}: rate "${key}" must be a non-negative number` };
+        rate[key as typeof AGENT_RUNNER_RATE_KEYS[number]] = amount;
+    }
+    if (!AGENT_RUNNER_RATE_KEYS.some(key => rate[key] !== undefined)) {
+        return rate.billedWhileIdle !== undefined ? { error: `${label}: rate billedWhileIdle needs a rate` } : {};
+    }
+    return { rate };
+}
+
+/** Whether runner `runner` is billed while idle: its rate says so, or it has a monthly cost. */
+export function agentRunnerBilledWhileIdle(runner: Pick<AgentRunnerDefinition, 'rate'>): boolean {
+    const rate = runner.rate;
+    if (!rate) return false;
+    return rate.billedWhileIdle ?? rate.monthlyUsd !== undefined;
 }
 
 export function isBuiltInAgentRunnerId(id: string): id is BuiltInAgentRunnerId {
@@ -110,8 +176,13 @@ export function parseAgentRunnerDefinitions(value: unknown): AgentRunnerDefiniti
         }
         const settings = parseSettings(raw.settings, label, errors);
         if (!settings) return;
+        const { rate, error: rateError } = parseAgentRunnerRate(raw.rate, label);
+        if (rateError) {
+            errors.push(rateError);
+            return;
+        }
         seen.add(id);
-        runners.push({ id, kind, settings, enabled: raw.enabled !== false, ...(limit !== undefined && { limit }) });
+        runners.push({ id, kind, settings, enabled: raw.enabled !== false, ...(limit !== undefined && { limit }), ...(rate && { rate }) });
     });
     return { runners, errors };
 }

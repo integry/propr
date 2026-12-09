@@ -427,10 +427,10 @@ export async function runAgent(
     if (placement.candidates.length === 1 || !admission?.config) {
         // One capable runner, or a probe outside admission: the first capable runner, admitted as before.
         const [{ runner, runtime, mode }] = placement.candidates;
-        await notePlacement({ runner, spec, options, refusals: placement.refusals, listed: listed.length > 1 });
+        await notePlacement({ runner, spec, options, refusals: placement.refusals, listed: listed.length > 1, candidates: placement.candidates.map(item => item.runner) });
         const hold = await admitDispatchedRun(runtime, runner, spec, options);
         try {
-            return withPlacedRunner(runner, await launchResolvedRun(runtime, resolved, mode, hold ? { ...options, executionAdmission: executionAdmissionOf(hold) } : options), listed.length > 1);
+            return await priceOnRunner(runner, withPlacedRunner(runner, await launchResolvedRun(runtime, resolved, mode, hold ? { ...options, executionAdmission: executionAdmissionOf(hold) } : options), listed.length > 1));
         } finally {
             // The run settled (and was released): confirm its execution gone before its capacity is reused.
             if (hold) await settleDispatchedRun(runtime, hold);
@@ -444,13 +444,13 @@ export async function runAgent(
     })), admission, spec, options);
     const candidate = placement.candidates.find(item => item.runner.id === hold.runner) ?? placement.candidates[0];
     const { runner, runtime, mode } = candidate;
-    await notePlacement({ runner, spec, options, refusals: placement.refusals, listed: true });
+    await notePlacement({ runner, spec, options, refusals: placement.refusals, listed: true, candidates: placement.candidates.map(item => item.runner) });
     const dispatched = runtime.admission?.boundary !== 'launch';
     try {
         const launchOptions: AgentRunOptions = dispatched
             ? { ...options, executionAdmission: executionAdmissionOf(hold) }
             : { ...options, placedAdmission: placedAgentAdmission(hold) };
-        return withPlacedRunner(runner, await launchResolvedRun(runtime, resolved, mode, launchOptions), true);
+        return await priceOnRunner(runner, withPlacedRunner(runner, await launchResolvedRun(runtime, resolved, mode, launchOptions), true));
     } finally {
         if (dispatched) await settleDispatchedRun(runtime, hold);
         // Docker finishes the holder with its container; this releases one no container ever took.
@@ -532,6 +532,17 @@ async function settleDispatchedRun(runtime: ProviderAgentRuntime, hold: AgentExe
         return;
     }
     await hold.finish().catch(error => logger.error({ runner: hold.runner, error: String(error) }, 'Agent admission retained for recovery'));
+}
+
+/**
+ * The result with its compute usage priced for the runner it ran on (its own
+ * rate, its provider's price, then the rate table by runner id and kind), and
+ * the charge recorded in the runner's daily ledger for idle cost.
+ */
+async function priceOnRunner(runner: AgentRunnerDefinition, result: ExecutionResult): Promise<ExecutionResult> {
+    if (!result.computeUsage) return result;
+    const { priceRunOnRunner } = await import('./runnerComputeCost.js');
+    return { ...result, computeUsage: await priceRunOnRunner(runner, result.computeUsage) };
 }
 
 /**

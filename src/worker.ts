@@ -1,5 +1,5 @@
 import { enableConfigReadCache, invalidateConfigReadCache, setGitHubRateBudgetStorage, WRITE_GITHUB_RATE_WINDOW } from '@propr/core';
-import { SpritesRuntime, getAgentRuntime, closeAgentRuntimes, loadAgentRunnerDefinitions, preventWithdrawnJob } from '@propr/core';
+import { SpritesRuntime, getAgentRuntime, closeAgentRuntimes, loadAgentRunnerDefinitions, preventWithdrawnJob, agentRunners, startRunnerUptimeTracking } from '@propr/core';
 import { prepareWorktreeHost } from './gitDirectoryTrust.js';
 import { waitForDockerApiAtStartup } from './workerDockerReadiness.js';
 import { enforceInstanceNetworkPolicyOutsideRuns } from './jobs/networkEgressSafetyNet.js';
@@ -182,6 +182,8 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
     // A malformed or mismatched per-agent admission policy must not leave an agent uncapped.
     await (await import('@propr/core')).validateAgentRunAdmissionPolicy();
     await loadAgentRunnerDefinitions(); // operator-defined runners; the built-in ones are not stored
+    // Uptime of runners billed while idle (a monthly cost or billedWhileIdle rate), for their idle cost.
+    const stopRunnerUptime = startRunnerUptimeTracking(agentRunners);
     initializeSpritesRuntime();
 
     await bootstrapEnvironmentSettings();
@@ -425,6 +427,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
         await taskStateRecovery.close();
         // Proxies close only after running jobs (and their containers) have drained.
         await worker.close().finally(() => egressProxySweeper.close());
+        stopRunnerUptime();
         await closeAgentRuntimes();
         await attachedTaskStateFinalizers.close();
         await closeStateManager();

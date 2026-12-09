@@ -13,8 +13,12 @@ export interface TaskComputeUsage {
   cpuSeconds: number | null;
   /** Highest peak memory of any run; null when none measured memory. */
   peakMemoryBytes: number | null;
-  /** Compute cost (runtime-reported or rate table); null when no run was priced. */
+  /** Compute cost: the list price of the measured usage, not the provider's invoice; null when no run was priced. */
   costUsd: number | null;
+  /** Where the priced runs' costs came from (`runtime`, `provider_price`, `runner_rate`, `rate_table`). */
+  costSources: string[];
+  /** Runners the runs were placed on (the runtime kind for built-in runners). */
+  runners: string[];
   /** LLM token cost of the same task's executions; null when none recorded one. */
   llmCostUsd: number | null;
 }
@@ -41,9 +45,9 @@ const toNumber = (value: unknown): number => Number(value ?? 0) || 0;
  */
 export async function taskComputeUsage(db: Knex, taskId: string): Promise<TaskComputeUsage | null> {
   if (!await hasTable(db, 'llm_executions') || !await hasColumn(db, 'llm_executions', 'compute_wall_time_ms')) return null;
-  const hasQueue = await hasColumn(db, 'llm_executions', 'compute_queue_ms');
+  const [hasQueue, hasRunner] = await Promise.all([hasColumn(db, 'llm_executions', 'compute_queue_ms'), hasColumn(db, 'llm_executions', 'compute_runner')]);
   const executions = () => db('llm_executions').where({ task_id: taskId });
-  const [row, runtimes] = await Promise.all([
+  const [row, runtimes, sources, runners] = await Promise.all([
     executions()
       .count('compute_wall_time_ms as runs')
       .sum('compute_wall_time_ms as wall')
@@ -57,6 +61,11 @@ export async function taskComputeUsage(db: Knex, taskId: string): Promise<TaskCo
       .count('cost_usd as llm_costed')
       .first() as Promise<UsageRow | undefined>,
     executions().whereNotNull('compute_runtime').distinct('compute_runtime').pluck('compute_runtime') as Promise<string[]>,
+    executions().whereNotNull('compute_cost_usd').whereNotNull('compute_cost_source').distinct('compute_cost_source').pluck('compute_cost_source') as Promise<string[]>,
+    (executions().whereNotNull('compute_runtime')
+      .distinct(hasRunner ? ['compute_runner', 'compute_runtime'] : ['compute_runtime']) as Promise<Array<{ compute_runner?: string | null; compute_runtime: string }>>)
+      // A built-in runner's id is its kind; runs on it record no runner of their own.
+      .then(rows => [...new Set(rows.map(row => row.compute_runner || row.compute_runtime))]),
   ]);
   if (!row || toNumber(row.runs) === 0) return null;
   return {
@@ -67,6 +76,8 @@ export async function taskComputeUsage(db: Knex, taskId: string): Promise<TaskCo
     cpuSeconds: toNumber(row.cpu_measured) > 0 ? Number(toNumber(row.cpu).toFixed(3)) : null,
     peakMemoryBytes: row.peak === null || row.peak === undefined ? null : toNumber(row.peak),
     costUsd: toNumber(row.costed) > 0 ? Number(toNumber(row.cost).toFixed(6)) : null,
+    costSources: [...sources].sort(),
+    runners: [...runners].filter(Boolean).sort(),
     llmCostUsd: toNumber(row.llm_costed) > 0 ? Number(toNumber(row.llm_cost).toFixed(6)) : null,
   };
 }
