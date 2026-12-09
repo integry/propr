@@ -168,7 +168,7 @@ How work is linked to a plan:
 - Implementation tasks are matched by repository and issue number, and must have started after the plan published the issue, so an older task on a reused issue number is not counted. Replacement attempts are followed through their lineage.
 - Pull request work is matched by repository and pull request number. Tasks of another plan, or of an issue with the same number in another repository, are never counted.
 - The epic pull request is the one ProPR created or found for the plan's epic branch; its number is recorded on the plan. For older plans it is found from a follow-up or merge-conflict run on the epic branch, and work on an epic pull request that cannot be identified this way is not counted.
-- A pull request run recorded without a task row is counted from its LLM log, which names the repository and pull request. Lightweight analysis calls recorded only in the LLM log of an existing task are not counted.
+- A pull request run recorded without a task row is counted from its LLM log, which names the repository and pull request; its compute cost comes from the run's execution record, found through the agent session the log records. Lightweight analysis calls recorded only in the LLM log of an existing task are not counted.
 
 ### Spend Ceiling
 

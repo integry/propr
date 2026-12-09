@@ -9,7 +9,9 @@
  *
  * - Compute: the list price of the sandbox usage of those same runs
  *   (`llm_executions.compute_cost_usd`, see `computeUsage.ts`), its own part of
- *   the breakdown. Idle cost of a runner is never part of plan spend.
+ *   the breakdown, including pull request runs without a `tasks` row (their
+ *   execution rows found through the session id their log records). Idle cost
+ *   of a runner is never part of plan spend.
  *
  * Task model costs are the sum of their `llm_executions.cost_usd`. A task still
  * running, with a run whose cost was not recorded, or with no recorded run at
@@ -193,8 +195,15 @@ export function buildPlanSpend(input: PlanSpendInput): PlanSpend {
         const issue = byPullRequest.get(number);
         const isEpic = !issue && input.epicPrNumber !== null && number === key(input.repository, input.epicPrNumber);
         if (!issue && !isEpic) continue;
-        if (issue) perIssue.get(issue.id)!.pullRequestUsd += taskless.totalUsd;
-        else epic.totalUsd += taskless.totalUsd;
+        const computeUsd = taskless.computeUsd ?? 0;
+        if (issue) {
+            const spend = perIssue.get(issue.id)!;
+            spend.pullRequestUsd += taskless.totalUsd;
+            spend.computeUsd += computeUsd;
+        } else {
+            epic.totalUsd += taskless.totalUsd;
+            epic.computeUsd += computeUsd;
+        }
         // A run logged without a cost leaves the total incomplete.
         pendingTaskCount += taskless.missingCostTaskCount;
     }

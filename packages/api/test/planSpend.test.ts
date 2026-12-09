@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import knex, { type Knex } from 'knex';
-import { closeConnection, readPlanSpend, recordPlanEpicPullRequest, type PlanSpend } from '@propr/core';
+import { closeConnection, decidePlanSpendDispatch, readPlanSpend, recordPlanEpicPullRequest, type PlanSpend } from '@propr/core';
 import { createToolCatalog, type ToolDeps } from '../mcp/tools.js';
 import { createPlannerRoutes } from '../routes/plannerRoutes.js';
 import type { McpPolicy, McpPrincipal } from '../mcp/policy.js';
@@ -279,6 +279,44 @@ test('attributes work on the epic pull request found through a follow-up, and pu
   const config = JSON.parse((await db('task_drafts').where({ draft_id: PLAN }).first()).context_config);
   assert.deepEqual(config, { epicLabel: `base-${EPIC_BRANCH}`, epicPrNumber: 951 });
   assert.equal((await readPlanSpend(PLAN, { database: db }))!.epicPullRequest.prNumber, 951);
+});
+
+test('counts the compute cost of pull request runs without a task row, and the ceiling counts it', async t => {
+  const db = await setup(t);
+  await seedPlan(db, PLAN, [{ issue: 101, pr: 201 }], { epicLabel: `base-${EPIC_BRANCH}`, epicPrNumber: 900 });
+  const computeColumns = (usd: number) => ({ compute_runtime: 'fly-machines', compute_wall_time_ms: 60_000, compute_cost_usd: usd, compute_cost_source: 'runner_rate' });
+  const run = async (taskId: string, session: string, pr: number, cost: number, compute: number | null, repository = REPOSITORY) => {
+    await db('llm_logs').insert({ execution_type: 'implementation', success: true, cost_usd: cost, session_id: session, work_type: 'task', task_id: taskId, pr_number: pr, work_repository: repository });
+    // `persistToDatabase` records a run whose task id has no `tasks` row with a null task id.
+    await db('llm_executions').insert({ task_id: null, session_id: session, start_time: AFTER(40), model_name: 'model', success: true, cost_usd: cost,
+      ...(compute !== null && computeColumns(compute)) });
+  };
+  await run('pr-job-1', 'session-1', 201, 1, 1.5);
+  // A second log row of the same session (e.g. a retry) does not count the execution twice.
+  await db('llm_logs').insert({ execution_type: 'implementation', success: true, cost_usd: 0, session_id: 'session-1', work_type: 'task', task_id: 'pr-job-1', pr_number: 201, work_repository: 'ACME/repo' });
+  await run('pr-job-unpriced', 'session-2', 201, 0.5, null);
+  await run('epic-job', 'session-3', 900, 0.2, 0.3);
+  // Another repository's pull request with the same number is not the plan's.
+  await run('elsewhere', 'session-4', 201, 0, 7, 'other/repo');
+  // A task-linked execution of the same session is counted once, through its task.
+  await seedTask(db, { id: 'review-201', type: 'review', issue: 201, costs: [0.7], compute: [0.2] });
+  await db('llm_executions').where({ task_id: 'review-201' }).update({ session_id: 'session-1' });
+  // Logs recorded without a session id never join an execution.
+  await db('llm_logs').insert({ execution_type: 'implementation', success: true, cost_usd: 0.1, work_type: 'task', task_id: 'no-session', pr_number: 201, work_repository: REPOSITORY });
+  await db('llm_executions').insert({ task_id: null, session_id: 'unknown', start_time: AFTER(40), model_name: 'model', success: true, cost_usd: 0.1, ...computeColumns(5) });
+
+  const spend = (await readPlanSpend(PLAN, { database: db }))!;
+  near(spend.issues[0].computeUsd, 1.5 + 0.2);
+  near(spend.issues[0].pullRequestUsd, 1 + 0.5 + 0.7 + 0.1);
+  assert.deepEqual(spend.epicPullRequest, { prNumber: 900, totalUsd: 0.2, computeUsd: 0.3, taskCount: 0 });
+  near(spend.breakdown.computeUsd, 2);
+  near(spend.totalUsd, 2.5 + 2);
+  assertAddsUp(spend);
+
+  // A 4 USD ceiling is reached only once the task-less runs' compute is counted.
+  near(spend.totalUsd - 1.5 - 0.3, 2.7);
+  assert.equal(decidePlanSpendDispatch(spend.totalUsd, { ceilingUsd: 4, source: 'plan' }).allowed, false);
+  assert.equal(decidePlanSpendDispatch(spend.totalUsd - 1.5 - 0.3, { ceilingUsd: 4, source: 'plan' }).allowed, true);
 });
 
 test('finds the epic pull request from a merge conflict run on the epic branch', async t => {
