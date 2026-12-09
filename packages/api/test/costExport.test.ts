@@ -3,7 +3,7 @@ import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { Request, Response } from 'express';
 import knex, { type Knex } from 'knex';
-import { costExportCsv, createCostExportRoutes, loadCostExport, parseCostGroupBy, type CostExport } from '../routes/costExport.js';
+import { costExportCsv, createCostExportRoutes, defaultIdleCosts, loadCostExport, parseCostGroupBy, type CostExport } from '../routes/costExport.js';
 import { addStatsTools } from '../mcp/toolsStats.js';
 import { redact } from '../mcp/adapter.js';
 import type { McpPrincipal } from '../mcp/policy.js';
@@ -383,5 +383,24 @@ test('groups compute by runner and cost source, with per-runner totals and idle 
     assert.ok(scoped.runners.every(row => row.idle_cost_usd === null));
   } finally {
     await db('llm_executions').update({ compute_runtime: null, compute_runner: null, compute_wall_time_ms: null, compute_cost_usd: null, compute_cost_source: null });
+  }
+});
+
+test('idle cost covers the timestamps of the window, not whole days, with the rates recorded in the ledger', async () => {
+  const { recordRunnerUptimeTick } = await import('@propr/core');
+  const hour = 3_600_000;
+  // A runner continuously up and idle from noon two days ago until now (noon), at $1/h.
+  const runner = { id: 'owned-idle', kind: 'docker', rate: { perHourUsd: 1, billedWhileIdle: true } };
+  for (let at = NOW.getTime() - 48 * hour; at <= NOW.getTime(); at += 60_000) await recordRunnerUptimeTick(runner, { at, database: db });
+  try {
+    const window24h = { timeframe: '24h' as const, from: new Date(NOW.getTime() - 24 * hour), to: NOW };
+    const exported = await loadCostExport(db, window24h, ['day'], { idleCosts: window => defaultIdleCosts(window, db) });
+    const row = exported.runners.find(entry => entry.runner === 'owned-idle');
+    // 24 hours of the window, not the 36 of the two calendar days it touches.
+    assert.equal(row?.uptime_ms, 24 * hour);
+    assert.equal(row?.idle_cost_usd, 24);
+    assert.equal(exported.idle_cost_usd, 24);
+  } finally {
+    await db('agent_runner_uptime').where({ runner_id: 'owned-idle' }).delete();
   }
 });

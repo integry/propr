@@ -12,7 +12,7 @@ import {
     type ComputePriceSource, type ComputePriceStore,
 } from '../packages/core/src/agents/runtime/computePriceSource.ts';
 import {
-    idleCostUsd, priceRunOnRunner, readRunnerIdleCosts, recordRunnerRunCharge, recordRunnerUptimeTick,
+    priceRunOnRunner, readRunnerIdleCosts, recordRunnerRunCharge, recordRunnerUptimeTick,
 } from '../packages/core/src/agents/runtime/runnerComputeCost.ts';
 import { decidePlanSpendDispatch } from '../packages/core/src/services/taskPlanning/planSpendCeiling.ts';
 import { buildPlanSpend } from '../packages/core/src/services/taskPlanning/planSpend.ts';
@@ -161,38 +161,98 @@ test('the placement estimate is the hourly part of the rate', () => {
     assert.equal(estimatedHourlyComputeCost(null), null);
 });
 
-test('idle cost is uptime priced at the hourly rate minus what runs were charged, never below zero', () => {
-    assert.equal(idleCostUsd({ connectedMs: 10 * 3_600_000, runCostUsd: 0.3 }, 0.1), 0.7);
-    assert.equal(idleCostUsd({ connectedMs: 3_600_000, runCostUsd: 5 }, 0.1), 0);
-    assert.equal(idleCostUsd({ connectedMs: 3_600_000, runCostUsd: 0 }, null), null);
-});
-
-test('the runner ledger counts uptime once across workers and reports idle cost per runner only', async t => {
+async function ledgerDatabase(t: { after: (fn: () => Promise<void>) => void }) {
     const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
     t.after(() => db.destroy());
     await db.migrate.latest({ directory: fileURLToPath(new URL('../packages/core/src/db/migrations/', import.meta.url)) });
+    return db;
+}
+
+const HOUR = 3_600_000;
+
+/** Ticks `runner` every minute over `[from, to]`. */
+async function keepUp(db: Awaited<ReturnType<typeof ledgerDatabase>>, runner: Parameters<typeof recordRunnerUptimeTick>[0], from: number, to: number): Promise<number> {
+    let total = 0;
+    for (let at = from; at <= to; at += 60_000) total += await recordRunnerUptimeTick(runner, { at, database: db });
+    return total;
+}
+
+test('the runner ledger counts uptime once across workers and reports idle cost per runner only', async t => {
+    const db = await ledgerDatabase(t);
+    const owned = { id: 'owned', kind: 'docker', rate: { monthlyUsd: 73 } };
     const start = Date.parse('2026-12-09T10:00:00Z');
-    await recordRunnerUptimeTick('owned', { at: start, database: db });
+    await recordRunnerUptimeTick(owned, { at: start, database: db });
     let total = 0;
     for (let minute = 1; minute <= 60; minute++) {
         // Two workers tick at the same moments; only one of them counts each interval.
-        total += await recordRunnerUptimeTick('owned', { at: start + minute * 60_000, database: db });
-        total += await recordRunnerUptimeTick('owned', { at: start + minute * 60_000, database: db });
+        total += await recordRunnerUptimeTick(owned, { at: start + minute * 60_000, database: db });
+        total += await recordRunnerUptimeTick(owned, { at: start + minute * 60_000, database: db });
     }
-    assert.equal(total, 3_600_000);
-    await recordRunnerRunCharge('owned', { costUsd: 0.05, wallTimeMs: 600_000 }, { at: start + 5 * 60_000, database: db });
+    assert.equal(total, HOUR);
+    await recordRunnerRunCharge(owned, { costUsd: 0.05, wallTimeMs: 600_000 }, { at: start + 15 * 60_000, database: db });
 
-    const runners = [
-        { id: 'owned', kind: 'docker', settings: {}, enabled: true, rate: { monthlyUsd: 73 } },
-        { id: 'ephemeral', kind: 'docker', settings: {}, enabled: true, rate: { perHourUsd: 1 } },
-    ];
-    const idle = await readRunnerIdleCosts(runners, { from: '2026-12-09', to: '2026-12-09', database: db, resolveRate: async runner => ({ rate: runnerComputeRate(runner.rate)!, source: 'runner_rate' }) });
-    assert.equal(idle.length, 1, 'only runners billed while idle report idle cost');
+    const idle = await readRunnerIdleCosts({ from: start, to: start + HOUR, database: db });
+    assert.equal(idle.length, 1, 'only runners with ledger entries report idle cost');
     assert.equal(idle[0].runnerId, 'owned');
+    assert.equal(idle[0].kind, 'docker');
     assert.equal(idle[0].hourlyUsd, 0.1);
+    assert.equal(idle[0].rateSource, 'runner_rate');
     assert.equal(idle[0].runCostUsd, 0.05);
-    // The 120 ms of the first tick (counted from midnight, bounded) is part of the uptime too.
-    assert.ok(Math.abs((idle[0].idleCostUsd ?? 0) - ((idle[0].connectedMs / 3_600_000) * 0.1 - 0.05)) < 1e-6);
+    assert.equal(idle[0].runs, 1);
+    assert.equal(idle[0].connectedMs, HOUR);
+    assert.equal(idle[0].idleCostUsd, 0.05);
+});
+
+test('a run across midnight offsets the idle cost of both days it ran in', async t => {
+    const db = await ledgerDatabase(t);
+    const runner = { id: 'vm', kind: 'docker', rate: { perHourUsd: 1, billedWhileIdle: true } };
+    const midnight = Date.parse('2026-12-09T00:00:00Z');
+    // Up from 23:00 to 01:00, occupied throughout by one two-hour run charged $2.
+    await keepUp(db, runner, midnight - HOUR, midnight + HOUR);
+    await recordRunnerRunCharge(runner, { costUsd: 2, wallTimeMs: 2 * HOUR }, { at: midnight + HOUR, database: db });
+    const [idle] = await readRunnerIdleCosts({ from: midnight - HOUR, to: midnight + HOUR, database: db });
+    assert.equal(idle.connectedMs, 2 * HOUR);
+    assert.equal(idle.runCostUsd, 2);
+    assert.equal(idle.idleCostUsd, 0, 'no idle cost while a run occupied the runner');
+    // Each day alone sees only its own share of the charge.
+    const [before] = await readRunnerIdleCosts({ from: midnight - HOUR, to: midnight, database: db });
+    assert.equal(before.runCostUsd, 1);
+    assert.equal(before.idleCostUsd, 0);
+});
+
+test('idle cost is read for the timestamps of the period, not the calendar days it touches', async t => {
+    const db = await ledgerDatabase(t);
+    const runner = { id: 'vm', kind: 'docker', rate: { perHourUsd: 1, billedWhileIdle: true } };
+    const noon = Date.parse('2026-12-09T12:00:00Z');
+    await keepUp(db, runner, noon - 48 * HOUR, noon);
+    const [idle] = await readRunnerIdleCosts({ from: new Date(noon - 24 * HOUR).toISOString(), to: new Date(noon).toISOString(), database: db });
+    assert.equal(idle.connectedMs, 24 * HOUR);
+    assert.equal(idle.idleCostUsd, 24);
+    // A run that only partly falls in the period offsets only that part.
+    await recordRunnerRunCharge(runner, { costUsd: 4, wallTimeMs: 4 * HOUR }, { at: noon - 22 * HOUR, database: db });
+    const [withRun] = await readRunnerIdleCosts({ from: noon - 24 * HOUR, to: noon, database: db });
+    assert.equal(withRun.runCostUsd, 2);
+    assert.equal(withRun.idleCostUsd, 22);
+});
+
+test('historical idle cost keeps the rate recorded with the uptime after the rate changes or the runner is removed', async t => {
+    const db = await ledgerDatabase(t);
+    const day = Date.parse('2026-12-08T00:00:00Z');
+    // $1/h for the first twelve hours, then the operator raises it to $2/h.
+    await keepUp(db, { id: 'vm', kind: 'docker', rate: { perHourUsd: 1, billedWhileIdle: true } }, day, day + 12 * HOUR);
+    await keepUp(db, { id: 'vm', kind: 'docker', rate: { perHourUsd: 2, billedWhileIdle: true } }, day + 12 * HOUR + 60_000, day + 24 * HOUR);
+    const read = () => readRunnerIdleCosts({ from: day, to: day + 24 * HOUR, database: db });
+    const [idle] = await read();
+    assert.equal(idle.connectedMs, 24 * HOUR);
+    assert.equal(idle.idleCostUsd, 36, '12 h at $1 plus 12 h at $2');
+    assert.equal(idle.hourlyUsd, 2, 'the latest rate recorded in the period');
+    // Read from the ledger alone: no runner definition is consulted, so changing or removing it changes nothing.
+    assert.deepEqual(await read(), [idle]);
+    // A rate without an hourly part records uptime but leaves its idle cost unknown.
+    await keepUp(db, { id: 'cpu', kind: 'docker', rate: { perCpuSecondUsd: 0.001, billedWhileIdle: true } }, day, day + HOUR);
+    const cpu = (await read()).find(entry => entry.runnerId === 'cpu');
+    assert.equal(cpu?.idleCostUsd, null);
+    assert.equal(cpu?.connectedMs, HOUR);
 });
 
 test('plan spend counts compute cost as its own part and the ceiling counts the total with it', () => {

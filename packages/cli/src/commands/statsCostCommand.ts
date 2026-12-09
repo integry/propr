@@ -66,18 +66,16 @@ export function formatCostRows(costExport: CostExport): string[][] {
   ];
 }
 
-function displayCost(costExport: CostExport): void {
+export function displayCost(costExport: CostExport): void {
   console.log("");
   console.log(`LLM cost · ${costExport.period ?? "all time"} · ${costExport.repository}`);
   const compute = costExport.totals.compute_cost_usd != null ? ` · ${computeUsd(costExport.totals.compute_cost_usd)} compute` : "";
   const idle = costExport.idle_cost_usd != null ? ` · ${computeUsd(costExport.idle_cost_usd)} runner idle` : "";
   console.log(`${costExport.totals.executions} runs across ${costExport.totals.tasks} tasks · ${usd(costExport.totals.cost_usd)} recorded${compute}${idle}`);
   console.log("");
-  if (costExport.rows.length === 0) {
-    console.log("No executions recorded in this period.");
-    return;
-  }
-  printTable(formatCostRows(costExport), costExport.group_by.length);
+  // A runner billed while idle can have uptime and idle cost in a period without executions.
+  if (costExport.rows.length === 0) console.log("No executions recorded in this period.");
+  else printTable(formatCostRows(costExport), costExport.group_by.length);
   if (costExport.runners?.length) {
     console.log("");
     console.log("Compute by runner (idle cost: uptime of a runner billed while idle priced at its rate, minus what runs were charged; never attributed to a task)");

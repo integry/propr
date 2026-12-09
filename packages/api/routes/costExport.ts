@@ -302,15 +302,17 @@ function compareRows(groupBy: CostGroupKey[]) {
   };
 }
 
-/** Idle cost of the runners billed while idle, for the days of the window. */
+/** Idle cost of the runners billed while idle, for the window's own timestamps. */
 export type RunnerIdleCostReader = (window: AnalyticsWindow | null) => Promise<RunnerIdleCost[]>;
 
-export async function defaultIdleCosts(window: AnalyticsWindow | null): Promise<RunnerIdleCost[]> {
-  const { readAgentRunnerDefinitions, readRunnerIdleCosts } = await import('@propr/core');
-  return readRunnerIdleCosts(await readAgentRunnerDefinitions(), {
-    from: window?.from ? window.from.toISOString() : undefined,
-    to: window?.to ? window.to.toISOString() : undefined,
-  });
+/**
+ * Reads the runner usage ledger for the same instants execution accounting
+ * uses (not whole days), with the rates recorded in it, so runners whose
+ * definition changed or was removed keep their historical idle cost.
+ */
+export async function defaultIdleCosts(window: AnalyticsWindow | null, database?: Knex): Promise<RunnerIdleCost[]> {
+  const { readRunnerIdleCosts } = await import('@propr/core');
+  return readRunnerIdleCosts({ from: window?.from ?? undefined, to: window?.to, database });
 }
 
 /** Per-runner compute totals from the grouped rows, with the idle cost of each runner billed while idle. */
