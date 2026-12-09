@@ -47,6 +47,32 @@ function useUpdateWait(): UpdateWait | null {
   return wait;
 }
 
+/**
+ * Which operation a wait is about: a new update gets a new guard (and a new
+ * start), and a refresh of the same wait keeps it. Null without a wait.
+ */
+function waitIdentity(wait: UpdateWait | null): string | null {
+  if (!wait) return null;
+  const guard = wait.recovery?.guard;
+  return JSON.stringify([wait.target, wait.startedAt ?? wait.deadline, guard?.machineId ?? null, guard?.key ?? null]);
+}
+
+/**
+ * The operation the banner's state belongs to: it changes when another wait
+ * is kept (another update started from Settings without reloading), and stays
+ * when the wait is forgotten, so how the last one ended is still shown.
+ */
+function useOperationScope(wait: UpdateWait | null, reset: () => void): string | null {
+  const identity = waitIdentity(wait);
+  const [scope, setScope] = useState<string | null>(identity);
+  if (identity !== null && identity !== scope) {
+    // Adjusted during render (React's derived-state reset): the previous operation's state never shows for the new one.
+    setScope(identity);
+    reset();
+  }
+  return identity ?? scope;
+}
+
 /** What the guard last said (and when it was read), and whether the new version came up. */
 function useGuardStatus(wait: UpdateWait | null, guard: FlyRollbackGuard | null) {
   const [status, setStatus] = useState<GuardStatus | null>(null);
@@ -54,24 +80,30 @@ function useGuardStatus(wait: UpdateWait | null, guard: FlyRollbackGuard | null)
   const [updated, setUpdated] = useState<string | null>(null);
   /** The instance answers on another version and its record says the update ended (G3): the wait is dropped. */
   const [ended, setEnded] = useState<EndedWait | null>(null);
-  const active = useRef(true);
+  const scope = useOperationScope(wait, () => {
+    setStatus(null);
+    setReceivedAt(0);
+    setUpdated(null);
+    setEnded(null);
+  });
   const accept = useCallback((read: GuardStatus) => {
     setStatus(read);
     setReceivedAt(Date.now());
   }, []);
 
   useEffect(() => {
-    active.current = true;
     if (!guard || !wait) return undefined;
+    // Per run: a poll still awaiting when the wait changes (or the banner unmounts) never updates the next one.
+    let cancelled = false;
     let timer: number | undefined;
     const poll = async () => {
       const read = await readGuardStatus(guard);
-      if (!active.current) return;
+      if (cancelled) return;
       if (read) accept(read);
       // The guard leaves once the new version is up, and a minute after a rollback ended.
       const version = read ? null : await readRunningVersion();
       const isUp = read ? read.update?.instanceUp === true : version === wait.target;
-      if (!active.current) return;
+      if (cancelled) return;
       if (isUp) {
         setUpdated(wait.target);
         forgetWait();
@@ -79,7 +111,7 @@ function useGuardStatus(wait: UpdateWait | null, guard: FlyRollbackGuard | null)
       }
       // Gone, and the instance answers on another version: its record says whether the update ended (rolled back).
       const over = !read && version !== null ? await readEndedWait(wait) : null;
-      if (!active.current) return;
+      if (cancelled) return;
       if (over) {
         setEnded(over);
         forgetWait();
@@ -89,12 +121,12 @@ function useGuardStatus(wait: UpdateWait | null, guard: FlyRollbackGuard | null)
     };
     void poll();
     return () => {
-      active.current = false;
+      cancelled = true;
       window.clearTimeout(timer);
     };
   }, [guard, wait, accept]);
 
-  return { status, receivedAt, accept, updated, dismissUpdated: () => setUpdated(null), ended, dismissEnded: () => setEnded(null) };
+  return { scope, status, receivedAt, accept, updated, dismissUpdated: () => setUpdated(null), ended, dismissEnded: () => setEnded(null) };
 }
 
 /** A clock that ticks every second while `running`. */
@@ -109,22 +141,34 @@ function useNow(running: boolean): number {
 }
 
 /** [Roll back now] and [Keep waiting], through the guard; what they answered is read back from it. */
-function useGuardActions(guard: FlyRollbackGuard | null, accept: (read: GuardStatus) => void) {
+function useGuardActions(guard: FlyRollbackGuard | null, scope: string | null, accept: (read: GuardStatus) => void) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [actionScope, setActionScope] = useState(scope);
+  if (scope !== actionScope) {
+    // Another operation: the previous one's pending action and error are not this one's.
+    setActionScope(scope);
+    setBusy(false);
+    setError(null);
+  }
+  const current = useRef(scope);
+  current.current = scope;
   const act = (action: (target: FlyRollbackGuard) => Promise<unknown>) => void (async () => {
     if (!guard) return;
+    const started = scope;
+    const ours = () => current.current === started;
     setBusy(true);
     setError(null);
     try {
       await action(guard);
       const read = await readGuardStatus(guard);
-      if (read) accept(read);
+      if (read && ours()) accept(read);
     } catch (reason) {
+      if (!ours()) return;
       const running = reason instanceof ProprUpdateError && reason.code === 'UPDATE_RUNNING';
       setError(running ? `${(reason as Error).message} (Settings → About & updates).` : (reason as Error).message);
     } finally {
-      setBusy(false);
+      if (ours()) setBusy(false);
     }
   })();
   return { busy, error, rollBack: () => act(rollbackThroughGuard), keepWaiting: () => act(keepWaitingThroughGuard) };
@@ -166,8 +210,8 @@ function Footer({ error, cli }: { error: string | null; cli: string }) {
 export default function FlyUpdateRecovery() {
   const wait = useUpdateWait();
   const guard = wait?.recovery?.guard ?? null;
-  const { status, receivedAt, accept, updated, dismissUpdated, ended, dismissEnded } = useGuardStatus(wait, guard);
-  const actions = useGuardActions(guard, accept);
+  const { scope, status, receivedAt, accept, updated, dismissUpdated, ended, dismissEnded } = useGuardStatus(wait, guard);
+  const actions = useGuardActions(guard, scope, accept);
   if (updated) return <UpdatedView version={updated} onDismiss={dismissUpdated} />;
   if (ended) return <EndedView ended={ended} onDismiss={dismissEnded} />;
   if (!wait || !guard) return null;

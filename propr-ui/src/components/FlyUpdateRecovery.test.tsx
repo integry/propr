@@ -134,6 +134,73 @@ describe('after the guard rolled the update back and left (G3)', () => {
   });
 });
 
+describe('consecutive operations in the same mounted banner (F40)', () => {
+  const GUARD_B = { ...GUARD, machineId: 'guard-2', key: 'second-key' };
+  const rememberB = () => rememberWait({ target: '0.9.93', deadline: Date.now() + 10 * 60_000, startedAt: Date.now() + 1, recovery: { guard: GUARD_B, fromVersion: '0.9.92' }, app: 'my-propr' });
+  const failingB = { switched: true, instanceUp: false, exits: 2, autoRollback: { reason: 'the new version crashed 2 times on boot', dueInMs: 60_000, close: true }, extended: false, canKeepWaiting: true, cli: 'propr deploy fly --update --rollback --app my-propr' };
+  /** Each guard answers for its own update; `holdA` keeps guard A's answer until released. */
+  const guards = (a: () => Promise<GuardState>) => {
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (!url.startsWith(GUARD.url)) throw new TypeError('Failed to fetch');
+      const instance = (init?.headers as Record<string, string>)['fly-force-instance-id'];
+      if (!url.endsWith('/rollback/status')) return json(404, {});
+      return json(200, instance === 'guard-2' ? { rollback: null, update: failingB } : await a());
+    });
+  };
+
+  it("a new update's recovery controls replace the previous update's success banner", async () => {
+    guards(async () => ({ ...state, update: { ...state.update, instanceUp: true, autoRollback: null } }));
+    remember();
+    render(<FlyUpdateRecovery />);
+    expect(await screen.findByText(/Updated to 0\.9\.92\. Reload the page/)).toBeInTheDocument();
+    act(() => rememberB());
+    expect(await screen.findByText(/Rolling back automatically in/)).toBeInTheDocument();
+    expect(screen.queryByText(/Updated to 0\.9\.92/)).toBeNull();
+    expect(screen.getByText(/crashed 2 times on boot/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Keep waiting' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Roll back now' })).toBeInTheDocument();
+  });
+
+  it("a new update's recovery controls replace how the previous rollback ended", async () => {
+    remember();
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith(GUARD.url)) throw new TypeError('Failed to fetch');
+      if (url.includes('/api/admin/updates')) {
+        return json(200, { currentVersion: '0.9.91', fly: { lastUpdate: {
+          phase: 'failed', action: 'update', fromImage: 'docker.io/propr/app:0.9.91', toImage: 'docker.io/propr/app:0.9.92',
+          fromVersion: '0.9.91', toVersion: '0.9.92', startedAt: new Date().toISOString(), rolledBackAt: new Date().toISOString(),
+          message: 'The update to 0.9.92 did not come up; the Machine was rolled back to 0.9.91.',
+        } } });
+      }
+      return json(404, {});
+    });
+    render(<FlyUpdateRecovery />);
+    expect(await screen.findByText(/did not come up; the Machine was rolled back/)).toBeInTheDocument();
+    guards(async () => state);
+    act(() => rememberB());
+    expect(await screen.findByText(/Rolling back automatically in/)).toBeInTheDocument();
+    expect(screen.queryByText(/did not come up; the Machine was rolled back/)).toBeNull();
+  });
+
+  it("a poll of the previous update still outstanding does not end the new one", async () => {
+    let releaseA!: () => void;
+    const heldA = new Promise<void>(resolve => { releaseA = resolve; });
+    guards(async () => { await heldA; return { ...state, update: { ...state.update, instanceUp: true, autoRollback: null } }; });
+    remember();
+    render(<FlyUpdateRecovery />);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    act(() => rememberB());
+    expect(await screen.findByText(/Rolling back automatically in/)).toBeInTheDocument();
+    await act(async () => { releaseA(); await heldA; });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(screen.queryByText(/Updated to 0\.9\.92/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Roll back now' })).toBeInTheDocument();
+    expect(window.sessionStorage.getItem('propr.flyUpdate.wait')).toContain('guard-2');
+  });
+});
+
 describe('at the app shell', () => {
   afterEach(() => {
     delete window.__PROPR_CONFIG__;

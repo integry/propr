@@ -70,6 +70,14 @@ export function reconcileFlyUpdateAtBoot(
 /** Sends a system-failure notification to administrators; false when nobody could be told (the record stays pending). */
 export type FlyUpdateNotifier = (notice: { key: string; title: string; body: string }) => Promise<boolean | void>;
 
+/** Which notification a record owes: the operation (when it started, what it did, between which images) and its outcome. */
+function notificationIdentity(record: FlyUpdateRecord): string {
+  return JSON.stringify([
+    record.action ?? 'update', record.startedAt, record.fromImage, record.toImage,
+    record.phase, record.automaticRollback?.at ?? null, record.finishedAt ?? null,
+  ]);
+}
+
 /**
  * Run at boot after {@link reconcileFlyUpdateAtBoot}: tells administrators
  * about an update rolled back by itself (or a rollback nobody watched that
@@ -94,6 +102,10 @@ export async function notifyFlyUpdateOutcome(
     body: `${record.message ?? title} See Settings → About & updates.`,
   });
   if (delivered === false) return false;
-  store.writeRecord({ ...record, notifyPending: false });
+  // Delivery awaits: an administrator may have started another update (or rollback) meanwhile, which
+  // wrote its own record. Only the record this notification was about is marked told; a newer one stays as it is.
+  const current = store.readRecord();
+  if (!current?.notifyPending || notificationIdentity(current) !== notificationIdentity(record)) return true;
+  store.writeRecord({ ...current, notifyPending: false });
   return true;
 }

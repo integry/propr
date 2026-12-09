@@ -67,4 +67,41 @@ describe('afterwards: Settings and the notification', () => {
     assert.match(sent[0].title, /rolled back automatically from 0\.9\.92/);
     assert.match(sent[0].body, /crashed 3 times on boot/);
   });
+
+  test('a notification finishing after a newer update started leaves that update\'s record unchanged (F39)', async () => {
+    const store = createUpdateStore({ DATA_DIR: tempDir('propr-auto-notify-race-') });
+    store.writeRecord({
+      phase: 'failed', action: 'update', fromImage: OLD, toImage: NEW, fromVersion: '0.9.91', toVersion: '0.9.92',
+      startedAt: '2026-12-09T10:00:00.000Z', finishedAt: '2026-12-09T10:06:00.000Z', rolledBackAt: '2026-12-09T10:05:30.000Z',
+      automaticRollback: { reason: 'the new version crashed 3 times on boot', at: '2026-12-09T10:05:30.000Z' }, notifyPending: true,
+    });
+    let deliver!: () => void;
+    const delivered = new Promise<void>(resolve => { deliver = resolve; });
+    const notifying = notifyFlyUpdateOutcome(store, async () => { await delivered; });
+    // Update B is recorded (switchMachine writes it right before the switch) while A's notice is being sent.
+    const updateB = { phase: 'restarting' as const, action: 'update' as const, fromImage: OLD, toImage: NEW, fromVersion: '0.9.91', toVersion: '0.9.92', startedAt: '2026-12-09T11:00:00.000Z' };
+    store.writeRecord(updateB);
+    deliver();
+    assert.equal(await notifying, true);
+    assert.deepEqual(store.readRecord(), updateB);
+    // B's own rollback can still annotate its record.
+    const plan = flyRollbackRestorePlan(buildFlyRollbackRestoreBoot(
+      { id: 'm-1', config: { image: NEW, env: {} } },
+      { toImage: OLD, token: TOKEN, requestedAt: '2026-12-09T11:05:00.000Z', automatic: { reason: 'it did not report healthy' } },
+    ).body.config)!;
+    markUpdateRolledBack({ plan, store }, () => Date.parse('2026-12-09T11:05:30.000Z'));
+    assert.equal(store.readRecord()?.startedAt, updateB.startedAt);
+    assert.equal(store.readRecord()?.notifyPending, true);
+  });
+
+  test('the same record, still pending after delivery, is marked told', async () => {
+    const store = createUpdateStore({ DATA_DIR: tempDir('propr-auto-notify-same-') });
+    const pending = {
+      phase: 'failed' as const, action: 'rollback' as const, fromImage: NEW, toImage: OLD, fromVersion: '0.9.92', toVersion: '0.9.91',
+      startedAt: '2026-12-09T10:00:00.000Z', finishedAt: '2026-12-09T10:06:00.000Z', message: 'refused', notifyPending: true,
+    };
+    store.writeRecord(pending);
+    assert.equal(await notifyFlyUpdateOutcome(store, async () => true), true);
+    assert.deepEqual(store.readRecord(), { ...pending, notifyPending: false });
+  });
 });
