@@ -101,12 +101,15 @@ interface AgentRowProps {
   agent: AgentUsageData;
   expanded: boolean;
   onToggle: () => void;
+  // Compact sidebar rows stay collapsed: no chevron and no toggle, so a click
+  // can't change a saved expansion the row would not show anyway.
+  collapsible?: boolean;
   // Set when the row is the last known measurement rather than a current one:
   // the row is greyed and this text explains it on hover.
   staleTitle?: string;
 }
 
-export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, staleTitle: stale }) => {
+export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, collapsible = true, staleTitle: stale }) => {
   const metrics = getAllMetrics(agent);
   const primaryMetric = getPrimaryMetric(agent);
   // Every provider with usage data is the same kind of node — an accordion
@@ -114,7 +117,7 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, s
   // chevron, even with a single child. A provider must never look like a
   // parent yet lack the parent's affordance. Only error-only rows (which
   // render a status instead of data) are inert.
-  const expandable = metrics.length > 0;
+  const expandable = collapsible && metrics.length > 0;
   // Grouped metrics get a sub-header row each time their pool changes; their
   // rows are indented one step under it.
   const children: Array<{ group?: string; metric?: UsageMetric }> = [];
@@ -315,9 +318,11 @@ interface AgentTankSidebarProps {
   // `summary` folds the widget into one drill-down row ("Claude 25% · Codex 7%")
   // that calls `onOpenDetails` — for menus, where a block of progress bars
   // would push every entry below it off screen.
-  // `line` folds the sidebar panel to its heading and one line of percentages,
-  // when the window is too short for the navigation and the full panel.
-  layout?: 'panel' | 'summary' | 'line';
+  // `rows` shows the sidebar panel's heading and one collapsed row per
+  // provider (name, primary bar and percentage, or its error), when the window
+  // is too short for the navigation and the full panel. Saved expansions are
+  // ignored, not cleared, so the full panel returns with them.
+  layout?: 'panel' | 'summary' | 'rows';
   onOpenDetails?: () => void;
   // Open every provider until a preference is saved.
   expandAll?: boolean;
@@ -412,20 +417,28 @@ const AgentTankSidebar: React.FC<AgentTankSidebarProps> = ({
   const summaryItems = <UsageSummaryItems items={summary} waitingText={waiting ? waitingText : undefined} />;
   const summaryTitle = usageSummaryTitle(summary, freshness);
 
-  if (layout === 'line') {
+  if (layout === 'rows') {
     return (
-      <div className={`px-4 pt-2 ${className}`} data-testid="usage-line">
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="flex-none text-[11px] uppercase font-bold tracking-wider text-slate-400">Usage</span>
-          <span
-            className="ml-auto min-w-0 truncate text-right text-[10px] font-medium text-slate-500"
-            title={summaryTitle}
-            data-testid="usage-summary"
-          >
-            {summaryItems}
+      <div className={`px-4 pt-2 pb-1 ${className}`} data-testid="usage-rows">
+        <div className="mb-1 flex items-center justify-between gap-2">
+          <span className="flex min-w-0 items-baseline gap-1.5">
+            <span className="flex-none text-[11px] uppercase font-bold tracking-wider text-slate-400">Usage</span>
+            <StaleNote freshness={freshness} />
           </span>
           {refreshButton}
         </div>
+        <UsagePanelBody freshness={freshness} scrollable={false}>
+          {agents.map(agent => (
+            <AgentRow
+              key={agent.name}
+              agent={agent}
+              expanded={false}
+              onToggle={() => undefined}
+              collapsible={false}
+              staleTitle={freshness.rowTitle(agent.name)}
+            />
+          ))}
+        </UsagePanelBody>
       </div>
     );
   }

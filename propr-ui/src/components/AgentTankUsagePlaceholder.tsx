@@ -7,7 +7,7 @@ const PlaceholderBar: React.FC = () => (
 );
 
 /** The Usage heading with a light placeholder in place of the rows, per layout. */
-export const UsageLoadingPlaceholder: React.FC<{ layout: 'panel' | 'summary' | 'line'; className: string }> = ({
+export const UsageLoadingPlaceholder: React.FC<{ layout: 'panel' | 'summary' | 'rows'; className: string }> = ({
   layout, className,
 }) => {
   if (!loadUsageShown()) return null;
@@ -20,10 +20,10 @@ export const UsageLoadingPlaceholder: React.FC<{ layout: 'panel' | 'summary' | '
       </div>
     );
   }
-  if (layout === 'line') {
+  if (layout === 'rows') {
     return (
-      <div className={`px-4 pt-2 ${className}`} data-testid="usage-loading" aria-busy="true">
-        <div className="flex min-w-0 items-center gap-2">
+      <div className={`px-4 pt-2 pb-1 ${className}`} data-testid="usage-loading" aria-busy="true">
+        <div className="mb-1 flex min-w-0 items-center gap-2">
           <span className="flex-none text-[11px] uppercase font-bold tracking-wider text-slate-400">Usage</span>
           <span className="ml-auto"><PlaceholderBar /></span>
         </div>
