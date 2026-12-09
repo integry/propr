@@ -209,6 +209,34 @@ describe('AgentTankSidebar expansion persistence', () => {
     expect(onOpenDetails).toHaveBeenCalledOnce();
   });
 
+  it('shows one collapsed row per provider in the compact rows layout', async () => {
+    // Saved expansions are ignored while space is short, and kept for the full panel.
+    window.localStorage.setItem(EXPANDED_AGENTS_STORAGE_KEY, JSON.stringify(['claude', 'codex']));
+    mockGetAgentTankUsage.mockResolvedValue({
+      ...usageResponse(),
+      agents: {
+        ...usageResponse().agents,
+        antigravity: { name: 'antigravity', usage: null, error: 'Probe failed' },
+      },
+    });
+    render(<AgentTankSidebar layout="rows" />);
+
+    const block = await screen.findByTestId('usage-rows');
+    expect(within(block).getByText('Usage')).toBeInTheDocument();
+    expect(within(block).getByRole('button', { name: 'Refresh usage' })).toBeInTheDocument();
+    for (const name of ['Claude', 'Codex', 'Antigravity']) {
+      expect(within(block).getByTitle(name)).toBeInTheDocument();
+    }
+    // Each provider shows its primary percentage (or its error), never a single summary line.
+    expect(within(block).getAllByText(/^\d+%$/)).toHaveLength(2);
+    expect(within(block).getByText('Error')).toBeInTheDocument();
+    expect(screen.queryByTestId('usage-summary')).not.toBeInTheDocument();
+    // No metric children and no toggles: the rows stay collapsed.
+    expect(screen.queryByText('Session')).not.toBeInTheDocument();
+    expect(within(block).queryByRole('button', { name: /Claude|Codex|Antigravity/ })).not.toBeInTheDocument();
+    expect(storedExpansion()).toEqual(['claude', 'codex']);
+  });
+
   it('keeps toggling when localStorage is unavailable', async () => {
     const getItem = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
       throw new Error('storage disabled');
@@ -338,12 +366,12 @@ describe('AgentTankSidebar when the latest probe measured nothing', () => {
     expect(screen.getByRole('button', { name: 'Refresh usage' })).toBeInTheDocument();
   });
 
-  it('says what it waits for in the one-line layout too', async () => {
+  it('says what it waits for in the compact rows layout too', async () => {
     mockGetAgentTankUsage.mockResolvedValue({ enabled: true, mode: 'bundled', error: 'bundled_run_failed' });
 
-    render(<AgentTankSidebar layout="line" />);
+    render(<AgentTankSidebar layout="rows" />);
 
-    expect(await screen.findByTestId('usage-summary')).toHaveTextContent('Usage has not been measured yet');
+    expect(await screen.findByTestId('usage-waiting')).toHaveTextContent('Usage has not been measured yet');
   });
 
   it('keeps the block with the issue when a run settled with no rows but a probe issue', async () => {

@@ -239,6 +239,10 @@ export async function getAllStatuses(
     if (agents) {
         const { recordAgentTankUsageHistory } = await import('./agentTankUsageHistory.js');
         await recordAgentTankUsageHistory(agents);
+        // A provider whose refreshed login a lost worker could not write back fails to authenticate
+        // until someone recovers it: say so on the provider rather than leave an unexplained failure.
+        const { withCredentialRecoveryIssues } = await import('./credentialRecoveryIssues.js');
+        return withCredentialRecoveryIssues(agents);
     }
     return agents;
 }

@@ -2,6 +2,7 @@
 // Settings UI. The worker is the only component that measures prompt text; the
 // UI uses the same capacity table to preview the effective allowance.
 import { MODEL_INFO_MAP, type AgentType } from './modelDefinitions.js';
+import { getModelInfoWithAntigravityCompatibility } from './antigravityCompatibility.js';
 
 export const REVIEW_CONTEXT_BUDGET_PERCENT_MIN = 10;
 export const REVIEW_CONTEXT_BUDGET_PERCENT_MAX = 100;
@@ -222,7 +223,10 @@ function resolveCodexCapacity(route: ReviewRouteDescriptor): ReviewInputCapacity
 }
 
 function resolveUnverifiedRuntimeCapacity(route: ReviewRouteDescriptor): ReviewInputCapacity {
-  const catalogWindow = MODEL_INFO_MAP[route.model]?.maxTokens;
+  // Saved Antigravity routes to retired models use the window of the model they run on.
+  const catalogWindow = (route.agentType === 'antigravity'
+    ? getModelInfoWithAntigravityCompatibility(route.model)
+    : MODEL_INFO_MAP[route.model])?.maxTokens;
   const contextWindow = catalogWindow && catalogWindow > 0 ? catalogWindow : REVIEW_FALLBACK_CONTEXT_WINDOW;
   const reserve = Math.max(UNVERIFIED_RUNTIME_MIN_RESERVE, Math.ceil(contextWindow * RUNTIME_COMPACTION_HEADROOM_RATIO));
   return catalogWindow

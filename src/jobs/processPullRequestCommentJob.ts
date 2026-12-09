@@ -23,7 +23,8 @@ import {
     buildCombinedComment, extractModelFromLabels, fetchAllComments, buildPrompt,
     handleJobError, cleanupJob, toClaudeResult, buildStartingWorkCommentBody
 } from './prCommentJobUtils.js';
-import { pickUpPendingCommentsWithClaim, applyPendingCommentCommandContext, restorePendingComments } from './prPendingComments.js';
+import { restorePendingComments } from './prPendingComments.js';
+import { claimPRCommentBatch } from './prCommentCommandOwnership.js';
 import { partitionCommentsByModelOverride, selectSurvivingModelOverride, type ModelOverrideRequest } from './prCommentCommandContext.js';
 import { executeReviewProcessing, type PRJobContext } from './prCommentReviewJob.js';
 import { applyWorkflowCostCap, pullRequestRunCostCapTarget, withRunCostCap } from './runCostCap.js';
@@ -108,18 +109,18 @@ async function initializePRJobContext(job: Job<CommentJobData>): Promise<PRJobCo
     const primaryProcessingLabels = await loadPrimaryProcessingLabels();
     const isBatchJob = !!comments && Array.isArray(comments);
     const initialComments: UnprocessedComment[] = isBatchJob ? [...comments] : [{ id: commentId!, body: commentBody!, author: commentAuthor!, type: 'issue' as const }];
-    // A plugin command runs alone: its instruction and library additions are its own, never other comments'.
-    const claimed = job.data.pluginCommand
-        ? { commentsToProcess: initialComments, pickedUpComments: [] as UnprocessedComment[] }
-        : withRetainedClaims(
-            await pickUpPendingCommentsWithClaim(initialComments, { repoOwner, repoName, pullRequestNumber, correlatedLogger, redisClient }),
-            job.data.claimedPendingComments,
-        );
     const queuedLlm = job.data.llm;
-    const { commentsToProcess, pickedUpComments, modelOverride, modelOverrideRequests } = await deferCommentsForOtherModels(job, claimed, { repoOwner, repoName, pullRequestNumber, correlatedLogger });
+    // A batch never takes a comment another command job owns, and a resumed command stays that command.
+    // Claims an earlier attempt kept join the batch, and comments for another /use model are deferred,
+    // before the batch's command context is applied.
+    const { commentsToProcess, pickedUpComments, modelOverride, modelOverrideRequests } = await claimPRCommentBatch(
+        job, initialComments, { redisClient, correlatedLogger },
+        settled => deferCommentsForOtherModels(job,
+            job.data.pluginCommand ? settled : withRetainedClaims(settled, job.data.claimedPendingComments),
+            { repoOwner, repoName, pullRequestNumber, correlatedLogger }),
+    );
     // A model the queued /use itself set is not the job's model once that request lapses.
     const llmWithoutOverride = modelOverrideRequests.some(request => request.commentId === job.data.commandCommentId && request.model === queuedLlm) ? null : queuedLlm;
-    applyPendingCommentCommandContext(job.data, commentsToProcess, correlatedLogger);
     // Jobs queued before llmOverride existed still carry their /use model in the command fields.
     if (!job.data.llmOverride && modelOverride) {
         job.data.llmOverride = modelOverride;

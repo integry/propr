@@ -17,7 +17,15 @@ import { buildAgentRunRepoSetup } from '../packages/core/src/claude/docker/repoS
 import { executeWithRepositoryWorkflow, repositoryWorkflowExecution } from '../packages/core/src/workflow/workflowExecution.ts';
 import { runWithActiveRunCostCap } from '../packages/core/src/budget/runCostGuardContext.ts';
 import { closeConnection } from '../packages/core/src/db/connection.ts';
+import { setFlyCredentialRecoveryReporter, type FlyCredentialRecoveryFailure } from '../packages/core/src/agents/runtime/fly/orphans.ts';
 after(closeConnection);
+
+// Failed orphan credential recoveries are recorded here instead of in Agent Tank and the task's
+// state: the default reporter opens the worker's shared Redis connection (CI runs with Redis),
+// which nothing in this file closes and which would keep the test process alive.
+const credentialRecoveryFailures: FlyCredentialRecoveryFailure[] = [];
+setFlyCredentialRecoveryReporter({ failed: async failure => { credentialRecoveryFailures.push(failure); }, recovered: async () => {} });
+after(() => setFlyCredentialRecoveryReporter(undefined));
 
 const token = 'FlyV1 synthetic-worker-credential';
 const env = { PROPR_FLY_APP: 'agents', PROPR_FLY_API_TOKEN: token, PROPR_FLY_IMAGE: 'registry.fly.io/agents@sha256:test' };
@@ -150,6 +158,136 @@ test('inspects live and stopped Machines by exact task metadata', async t => {
     assert.equal(await runtime.inspectTaskLiveness('follow-up:task/1'), 'unavailable');
     list.mock.mockImplementation(async () => new Response('', { status: 503 }));
     await assert.rejects(runtime.inspectTaskLiveness('follow-up:task/1'), /HTTP 503/);
+});
+
+/** A started agent Machine of a task whose guest answers recovery's inspection with `inspection`. */
+function orphanFixture(inspection: string | Error) {
+    const { api, runtime, builder } = fixture();
+    const calls: string[] = [];
+    const machines = [{ id: 'orphan', state: 'started' }];
+    api.listTaskMachines = async () => machines.filter(() => !calls.includes('destroy orphan'));
+    const exec = api.exec.bind(api);
+    api.exec = async (id, args) => {
+        if (id !== 'orphan') return exec(id, args);
+        assert.deepEqual(args.slice(0, 4), ['/usr/bin/python3', '-I', '/opt/propr/fly-run.py', 'inspect']);
+        if (inspection instanceof Error) throw inspection;
+        return { stdout: inspection, exit_code: 0 };
+    };
+    const destroy = api.destroy.bind(api);
+    api.destroy = async (id?: string) => { calls.push('destroy ' + id); if (id !== 'orphan') await destroy(); };
+    const signal = api.signal.bind(api);
+    api.signal = async (id, sig) => { calls.push(sig + ' ' + id); if (id !== 'orphan') await signal(id, sig); };
+    return { api, runtime, builder, calls };
+}
+
+test('recovery tells a working agent Machine from one only waiting for its lost worker', async () => {
+    // Recently probed (or not inspectable): a worker may still drive it.
+    for (const inspection of ['running\n3\n0\n0', 'exited 0\n30\n0\n1', 'running\n600\n0', new Error('exec failed')]) {
+        const { runtime, calls } = orphanFixture(inspection);
+        assert.equal(await runtime.inspectTaskLiveness('task-1'), 'running');
+        assert.deepEqual(calls, []);
+    }
+    // Orphaned without unreturned credentials: destroyed, and the task retries.
+    for (const inspection of ['exited 0\n600\n0\n0', 'running\n600\n0\n0', 'install-failed\n600\n0\n0']) {
+        const { runtime, calls } = orphanFixture(inspection);
+        assert.equal(await runtime.inspectTaskLiveness('task-1'), 'stopped');
+        assert.deepEqual(calls, ['destroy orphan']);
+    }
+    // Orphaned with unreturned credentials or a kept workspace result: the agent is stopped first,
+    // then the guest keeps them for its retention window while the task retries.
+    for (const kept of ['1\n0', '0\n1', '1\n1']) {
+        let orphan = orphanFixture('running\n600\n' + kept);
+        assert.equal(await orphan.runtime.inspectTaskLiveness('task-1'), 'running');
+        assert.deepEqual(orphan.calls, ['SIGALRM orphan']);
+        orphan = orphanFixture('exited 137\n600\n' + kept);
+        assert.equal(await orphan.runtime.inspectTaskLiveness('task-1'), 'stopped');
+        assert.deepEqual(orphan.calls, []);
+    }
+    // No recovery record exists for these Machines, so the pending credentials could not be written back.
+    assert.ok(credentialRecoveryFailures.some(failure => failure.machine === 'orphan' && failure.taskId === 'task-1'));
+    // A failed deletion is checked again on the next recovery attempt.
+    const orphan = orphanFixture('exited 0\n600\n0\n0');
+    orphan.api.destroy = async () => { throw new Error('HTTP 503'); };
+    assert.equal(await orphan.runtime.inspectTaskLiveness('task-1'), 'running');
+});
+
+test('a run this process still drives is never treated as orphaned', async () => {
+    const { api, runtime, builder } = fixture();
+    api.status = 'running';
+    api.listTaskMachines = async () => [{ id: 'machine', state: 'started' }];
+    const exec = api.exec.bind(api);
+    let inspected = 0;
+    api.exec = async (id, args) => {
+        if (args[3] === 'inspect') { inspected++; return { stdout: 'running\n600\n0\n0', exit_code: 0 }; }
+        return exec(id, args);
+    };
+    const run = runtime.start(builder.build());
+    await api.probing.promise;
+    assert.equal(await runtime.inspectTaskLiveness('task'), 'running');
+    assert.equal(inspected, 0);
+    assert.equal(api.destroyed, 0);
+    api.status = 'exited 0';
+    await run.wait();
+    await run.release!();
+});
+
+test('a task whose worker was killed mid-run is retried and its finished Machine removed', async () => {
+    // The killed worker's Machine: its agent finished (stop_reason end_turn) and nobody probed it since.
+    const { api, runtime, builder, calls } = orphanFixture('exited 0\n900\n0\n0');
+    // Recovery no longer reschedules forever: the orphan is destroyed and the task runs again.
+    assert.equal(await runtime.inspectTaskLiveness('task'), 'stopped');
+    assert.deepEqual(calls, ['destroy orphan']);
+    assert.equal(await runtime.inspectTaskLiveness('task'), 'not_found');
+    const run = runtime.start(builder.build(), { taskId: 'task' });
+    assert.equal((await run.wait()).exitCode, 0);
+    await run.release!();
+    assert.equal(api.destroyed, 1, 'the retry destroys its own Machine');
+});
+
+test('the guest reports worker contact to recovery and ends an orphaned agent itself', t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fly-orphan-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const guest = wrapper.replaceAll(RUN, root);
+    const mode = (name: string) => execFileSync('python3', ['-I', '-c', guest, name], { encoding: 'utf8' }).trim().split('\n');
+    fs.writeFileSync(root + '/status', 'exited 0\n');
+    fs.writeFileSync(root + '/stdout', '');
+    fs.writeFileSync(root + '/stderr', '');
+    const old = new Date(Date.now() - 600_000);
+    fs.utimesSync(root + '/status', old, old);
+    const [state, idle, credentials, workspace] = mode('inspect');
+    assert.equal(state, 'exited 0');
+    assert.ok(Number(idle) >= 590);
+    assert.equal(credentials, '0');
+    assert.equal(workspace, '0');
+    assert.equal(Number(mode('inspect')[1]) >= 590, true, 'recovery inspection is not worker contact');
+    mode('probe');
+    assert.ok(Number(mode('inspect')[1]) < 5, 'a worker probe is contact');
+    fs.writeFileSync(root + '/credential-pending', '');
+    assert.deepEqual(mode('inspect').slice(2), ['1', '0']);
+    // A workspace result the guest keeps for recovery: an uncollected bundle, or one whose
+    // collection failed after credentials were acknowledged (credential-pending renamed).
+    fs.mkdirSync(root + '/workspace');
+    fs.writeFileSync(root + '/workspace/result.bundle', '');
+    assert.deepEqual(mode('inspect').slice(2), ['1', '1']);
+    fs.rmSync(root + '/workspace/result.bundle');
+    fs.renameSync(root + '/credential-pending', root + '/workspace-pending');
+    assert.deepEqual(mode('inspect').slice(2), ['0', '1']);
+    execFileSync('python3', ['-I', '-c', guest + `
+status('running')
+contact()
+assert wait_agent(subprocess.Popen(['true']), time.monotonic() + 30, 60) == 0
+agent = subprocess.Popen(['sleep', '30'])
+old = time.time() - 120
+for name in ('seen', 'status'):
+    os.utime(run / name, (old, old))
+started = time.monotonic()
+assert wait_agent(agent, time.monotonic() + 30, 60) is None
+contact()
+assert wait_agent(agent, time.monotonic() + 0.2, 60) is None
+assert time.monotonic() - started < 10
+agent.kill()
+agent.wait()
+`, 'test']);
 });
 
 test('returned provider JSON retains numeric usage and tuning values while masking credentials', async () => {
@@ -946,25 +1084,37 @@ run = Path(sys.argv[2])
 marker = run / 'credential-pending'
 marker.touch()
 with patch('time.monotonic', side_effect=[0, 0, 31]), patch('time.sleep') as sleep:
-    wait_for_retrieval(True, 30)
+    wait_for_retrieval(True, 30, 300)
     sleep.assert_called_once()
 with patch('time.sleep', side_effect=lambda _: marker.unlink()) as sleep:
-    wait_for_retrieval(True, 900)
+    wait_for_retrieval(True, 900, 300)
     sleep.assert_called_once()
 workspace_marker = run / 'workspace-pending'
 workspace_marker.touch()
 with patch('time.time', side_effect=[run.stat().st_mtime, run.stat().st_mtime + 901]), patch('time.sleep') as sleep:
-    wait_for_retrieval(True, 0)
+    wait_for_retrieval(True, 0, 300)
     sleep.assert_called_once()
 workspace_marker.unlink()
+# Only output to read: kept while the worker is in contact, then ended once it has been out of contact for the orphan window.
+seen = run / 'seen'
+seen.touch()
+lost = time.time() - 301
+with patch('time.sleep', side_effect=lambda _: os.utime(seen, (lost, lost))) as sleep:
+    wait_for_retrieval(False, 900, 300)
+    sleep.assert_called_once()
+    assert sleep.call_args.args[0] <= 30
+with patch('time.sleep') as sleep:
+    wait_for_retrieval(False, 900, 300)
+    sleep.assert_not_called()
+seen.unlink()
 bundle = run / 'workspace/result.bundle'
 bundle.touch()
 for credential_pending in (False, True):
     with patch('time.monotonic', side_effect=[0, 0, 7]), patch('time.sleep', side_effect=[None]) as sleep:
-        wait_for_retrieval(credential_pending, 7)
+        wait_for_retrieval(credential_pending, 7, 300)
         sleep.assert_called_once_with(7)
 with patch('time.sleep', side_effect=lambda _: bundle.unlink()) as sleep:
-    wait_for_retrieval(True, 900)
+    wait_for_retrieval(True, 900, 300)
     sleep.assert_called_once()
 `, 'test', root]);
 });

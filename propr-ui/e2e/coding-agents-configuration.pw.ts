@@ -300,18 +300,18 @@ for (const [name, width] of [['desktop', 1440], ['mobile', 320]] as const) {
       await expect(antigravityCard.getByRole('button', { name: `Copy ${model.shortAlias}`, exact: true })).toHaveCount(1);
     }
     await expect(antigravityCard.getByRole('button', { name: /^Copy / })).toHaveCount(AGENT_MODELS.antigravity.length);
-    await expect(antigravityCard.getByRole('button', { name: /^Copy (flash36|flash37|pro)$/ })).toHaveCount(0);
+    await expect(antigravityCard.getByRole('button', { name: /^Copy (flash36|flash37|flash38|argon|pro)$/ })).toHaveCount(0);
     await capture(page, antigravityCard, `antigravity-models-${name}`);
-    await expect(configuration.getByRole('button', { name: 'Copy flash38', exact: true })).toBeVisible();
+    await expect(configuration.getByRole('button', { name: 'Copy hydrogen', exact: true })).toBeVisible();
     await configuration.getByRole('button', { name: 'Collapse claude models' }).click();
     await expect(opusAlias).toBeHidden();
-    await expect(configuration.getByRole('button', { name: 'Copy flash38', exact: true })).toBeVisible();
+    await expect(configuration.getByRole('button', { name: 'Copy hydrogen', exact: true })).toBeVisible();
     await configuration.getByRole('button', { name: 'More actions for antigravity' }).click();
     await expect(configuration.getByRole('menuitem', { name: 'Log in' })).toBeFocused();
     const [menu, trigger, firstModel] = await Promise.all([
       configuration.getByRole('menu').boundingBox(),
       configuration.getByRole('button', { name: 'More actions for antigravity' }).boundingBox(),
-      configuration.getByRole('button', { name: 'Copy flash38', exact: true }).locator('xpath=../..').boundingBox(),
+      configuration.getByRole('button', { name: 'Copy hydrogen', exact: true }).locator('xpath=../..').boundingBox(),
     ]);
     expect(menu!.y).toBeGreaterThanOrEqual(trigger!.y + trigger!.height);
     expect(Math.abs(menu!.x + menu!.width - trigger!.x - trigger!.width)).toBeLessThanOrEqual(1);

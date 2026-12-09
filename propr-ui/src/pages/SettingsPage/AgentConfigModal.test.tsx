@@ -30,8 +30,8 @@ describe('AgentConfigModal', () => {
     render(<AgentConfigModal
       agent={{ id: 'migrated', type: 'antigravity', alias: 'antigravity', enabled: true,
         dockerImage: 'propr/agent:latest', configPath: '~/.gemini',
-        supportedModels: ['antigravity-gemini-3.8-flash', 'antigravity-claude-opus-5.5'],
-        defaultModel: 'antigravity-gemini-3.8-flash', modelCustomLabels: labels }}
+        supportedModels: ['antigravity-gemini-4-hydrogen', 'antigravity-claude-opus-5.5'],
+        defaultModel: 'antigravity-gemini-4-hydrogen', modelCustomLabels: labels }}
       existingAliases={[]} onClose={vi.fn()} onSave={onSave}
     />);
     fireEvent.change(screen.getByLabelText('ID / Alias'), { target: { value: 'edited-antigravity' } });
@@ -255,12 +255,13 @@ describe('AgentConfigModal', () => {
  it('offers one Antigravity entry per model with model-specific reasoning choices', () => {
     render(<AgentConfigModal agent={null} existingAliases={[]} onClose={vi.fn()} onSave={vi.fn()} />);
     fireEvent.click(screen.getByRole('button', { name: /^Antigravity$/ }));
-    const flash = screen.getByLabelText('Reasoning level for Antigravity Gemini 3.8 Flash');
-    expect(flash).toHaveValue('');
-    expect(Array.from(flash.querySelectorAll('option')).map(option => option.value)).toEqual(['', 'low', 'medium', 'high']);
     const carbon = screen.getByLabelText('Reasoning level for Antigravity Gemini 4 Carbon');
+    expect(carbon).toHaveValue('');
     expect(Array.from(carbon.querySelectorAll('option')).map(option => option.value)).toEqual(['', 'low', 'medium', 'high']);
-    expect(screen.queryByText('Antigravity Gemini 4 Argon')).not.toBeInTheDocument();
+    for (const retired of ['Gemini 4 Argon', 'Gemini 3.8 Flash']) {
+      expect(screen.queryByText(`Antigravity ${retired}`)).not.toBeInTheDocument();
+      expect(screen.queryByLabelText(`Reasoning level for Antigravity ${retired}`)).not.toBeInTheDocument();
+    }
     // Gemini 4 Hydrogen and Neon also offer XHigh, labelled as supported.
     for (const name of ['Hydrogen', 'Neon']) {
       const select = screen.getByLabelText(`Reasoning level for Antigravity Gemini 4 ${name}`);
