@@ -19,6 +19,9 @@ import { noteAgentTankUsageEnabled } from './usageHistory/useUsageMetricHistory'
 import { describeFreshness, useMinuteClock, type UsageFreshness } from './agentTankUsageFreshness';
 import { UsageLoadingPlaceholder } from './AgentTankUsagePlaceholder';
 import { useRememberUsageShown } from './agentTankUsageShown';
+import { AgentRowStatus } from './AgentTankRowStatus';
+import { usageSummary, usageSummaryTitle } from './agentTankSummaryItems';
+import { UsageSummaryItems } from './AgentTankUsageSummary';
 
 // Which provider rows are expanded is a preference, not session state: someone
 // watching Claude's weekly quotas wants the same rows open after a reload.
@@ -167,23 +170,7 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, c
         {/* leading-none keeps the right-hand text boxes shorter than the 14px icon
             slot on the left, so the row height stays an even 14px and the chevron,
             provider icon, and label center on whole pixels. */}
-        {agent.error ? (
-          <span className="flex-none text-[10px] leading-none text-red-500">Error</span>
-        ) : primaryMetric && !expanded ? (
-          <div className="flex flex-none items-center gap-1">
-            {/* Same w-14 track and rectangular fill as MetricRow so a given
-                percentage paints the same pixels in every row. */}
-            <div className="h-1.5 w-14 flex-none overflow-hidden rounded-full bg-gray-200">
-              <div
-                className={`h-full ${getStatusColor(primaryMetric.percent)}`}
-                style={{ width: `${Math.min(100, primaryMetric.percent)}%` }}
-              />
-            </div>
-            <span className={`text-[10px] font-medium leading-none w-7 text-right ${getTextColor(primaryMetric.percent)}`}>
-              {primaryMetric.percent}%
-            </span>
-          </div>
-        ) : null}
+        <AgentRowStatus agent={agent} primaryMetric={primaryMetric} expanded={expanded} />
       </div>
 
       {/* Expanded details. The threading rail is drawn as one segment per
@@ -224,48 +211,6 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, c
         </div>
       )}
     </div>
-  );
-};
-
-interface SummaryItem {
-  name: string;
-  percent: number;
-  staleTitle?: string;
-}
-
-function usageSummary(agents: AgentUsageData[], freshness: UsageFreshness): SummaryItem[] {
-  return agents.flatMap(agent => {
-    const metric = getPrimaryMetric(agent);
-    return metric ? [{
-      name: getProviderDisplayName(agent.name),
-      percent: metric.percent,
-      staleTitle: freshness.rowTitle(agent.name),
-    }] : [];
-  });
-}
-
-function usageSummaryTitle(items: SummaryItem[], freshness: UsageFreshness): string {
-  return [
-    ...items.map(item => `${item.name} ${item.percent}%`),
-    ...(freshness.note ? [`${freshness.note}: ${freshness.issue}`] : []),
-    ...(freshness.waiting ? [freshness.issue] : []),
-  ].join(' · ');
-}
-
-// One line of percentages ("Claude 25% · Codex 7%"); stale entries are greyed.
-const UsageSummaryItems: React.FC<{ items: SummaryItem[]; waitingText?: string }> = ({ items, waitingText }) => {
-  if (items.length === 0) return waitingText ? <span className="text-slate-400">{waitingText}</span> : null;
-  return (
-    <>
-      {items.map((item, index) => (
-        <React.Fragment key={item.name}>
-          {index > 0 && <span className="text-slate-300" aria-hidden="true"> · </span>}
-          <span className={item.staleTitle ? 'opacity-50 grayscale' : undefined} data-stale={item.staleTitle ? 'true' : undefined}>
-            {item.name} <span className={getTextColor(item.percent)}>{item.percent}%</span>
-          </span>
-        </React.Fragment>
-      ))}
-    </>
   );
 };
 

@@ -733,6 +733,29 @@ test('Claude is probed again after a successful refresh or a re-login during the
     assert.equal(tokenRequests(), 2);
 });
 
+test('a Docker Claude measurement clears the recorded failure of the login it mounted, and an error row does not', async (t) => {
+    const { claudeLoginFingerprint, memoryAgentAuthFailureStore, readAgentAuthFailure, recordClaudeLoginRejected, setAgentAuthFailureStore } =
+        await import('../packages/core/src/agents/credentials/agentAuthFailures.js');
+    setAgentAuthFailureStore(memoryAgentAuthFailureStore());
+    const credentialsPath = path.join(claudeHome, '.credentials.json');
+    // A login whose refresh token was rejected while its access token is still current.
+    fs.writeFileSync(credentialsPath, JSON.stringify({
+        claudeAiOauth: { accessToken: 'still-current', refreshToken: 'rejected-refresh', expiresAt: Date.now() + 3_600_000 },
+    }));
+    t.after(() => { fs.rmSync(credentialsPath, { force: true }); setAgentAuthFailureStore(undefined); });
+    const login = claudeLoginFingerprint(fs.readFileSync(credentialsPath));
+    assert.equal(await recordClaudeLoginRejected('claude', claudeHome, { source: 'run', login }), true);
+
+    dockerResult = { ...dockerResult, stdout: JSON.stringify({ claude: { name: 'claude', usage: {}, error: 'OAuth session expired' } }) };
+    await refreshBundledStatuses({ force: true });
+    assert.equal(dockerRuns.length, 1, 'no refresh container: the access token is current');
+    assert.ok(await readAgentAuthFailure('claude', login), 'an error row says nothing about the login');
+
+    dockerResult = { ...dockerResult, stdout: SAMPLE_OUTPUT };
+    await refreshBundledStatuses({ force: true });
+    assert.equal(await readAgentAuthFailure('claude', login), undefined);
+});
+
 const HOST_ONLY_CLAUDE = '/host-only/propr-agent-tank/.claude';
 
 function configureHostOnlyClaude(): void {
@@ -981,6 +1004,38 @@ test('the post-call budget includes an older run and starts no deferred run afte
     await olderRun;
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(dockerRuns.length, 2);
+});
+
+test('a Docker Claude measurement refused for an OAuth-expired login records the login it mounted; other errors do not', async (t) => {
+    const { claudeLoginFingerprint, memoryAgentAuthFailureStore, readAgentAuthFailure, setAgentAuthFailureStore } =
+        await import('../packages/core/src/agents/credentials/agentAuthFailures.js');
+    setAgentAuthFailureStore(memoryAgentAuthFailureStore());
+    // The access token is still current, so the pre-refresh passes without calling the token endpoint.
+    const credentialsPath = path.join(claudeHome, '.credentials.json');
+    fs.writeFileSync(credentialsPath, JSON.stringify({
+        claudeAiOauth: { accessToken: 'current', refreshToken: 'revoked-refresh', expiresAt: Date.now() + 3_600_000 },
+    }));
+    const fetchMock = t.mock.method(globalThis, 'fetch', async () => new Response('{}', { status: 500 }));
+    t.after(() => {
+        fs.rmSync(credentialsPath, { force: true });
+        setAgentAuthFailureStore(undefined);
+    });
+    const login = claudeLoginFingerprint(fs.readFileSync(credentialsPath))!;
+    const probeAnswers = (error: string) => ({
+        exitCode: 0, stderr: '', messageTimestamps: new Map(),
+        stdout: JSON.stringify({ claude: { name: 'claude', usage: {}, error }, codex: { name: 'codex', usage: { fiveHour: { percentUsed: 3 } } } }),
+    });
+
+    dockerResult = probeAnswers('API Error: 429 rate_limit_error');
+    await refreshBundledStatuses({ force: true });
+    dockerResult = probeAnswers('API Error: Connection error. getaddrinfo ENOTFOUND api.anthropic.com');
+    await refreshBundledStatuses({ force: true });
+    assert.equal(await readAgentAuthFailure('claude', login), undefined);
+
+    dockerResult = probeAnswers('Failed to authenticate: OAuth session expired and could not be refreshed');
+    await refreshBundledStatuses({ force: true });
+    assert.equal(fetchMock.mock.callCount(), 0);
+    assert.equal((await readAgentAuthFailure('claude', login))?.source, 'probe');
 });
 
 after(async () => {
