@@ -133,7 +133,8 @@ export function getWebhookDeliveryInterest(): DeliveryInterest {
 
 async function handleIssuesEvent(
     payload: IssuesEvent,
-    correlationId: string
+    correlationId: string,
+    deliveryId?: string,
 ): Promise<DeliveryDisposition> {
     if (!processDetectedIssue) {
         throw new Error('Issue processor not initialized');
@@ -170,7 +171,8 @@ async function handleIssuesEvent(
     }
 
     if (payload.action === 'edited') {
-        const update = await processIssueUpdate(payload, correlationId, { redis: webhookRedisClient ?? getUltrafixStateRedis() });
+        // The delivery id tells a redelivered body edit from the same edit made again.
+        const update = await processIssueUpdate(payload, correlationId, { redis: webhookRedisClient ?? getUltrafixStateRedis() }, deliveryId);
         if (update) return update;
     }
     return { status: 'ignored', reason: 'unsupported_issue_action' };
@@ -305,14 +307,14 @@ async function processStandardWebhookEvent(
     payload: unknown,
     eventType: WebhookEventType,
     correlationId: string,
-    blocker?: AgentIntakeBlocker,
+    { blocker, deliveryId }: { blocker?: AgentIntakeBlocker; deliveryId?: string } = {},
 ): Promise<DeliveryDisposition> {
     const correlatedLogger = logger.withCorrelation(correlationId);
     assertWebhookHandlerInitialized(correlatedLogger);
 
     switch (eventType) {
         case 'issues':
-            if (isIssuesEvent(payload)) return await handleIssuesEvent(payload, correlationId);
+            if (isIssuesEvent(payload)) return await handleIssuesEvent(payload, correlationId, deliveryId);
             break;
         case 'issue_comment':
             if (isIssueCommentEvent(payload)) return await handleIssueComment(payload, correlationId, blocker);
@@ -426,7 +428,7 @@ async function processPausedWebhookEvent(payload: unknown, eventType: WebhookEve
     }
     if ((eventType === 'issue_comment' && isIssueCommentEvent(payload))
         || (eventType === 'pull_request_review_comment' && isPullRequestReviewCommentEvent(payload))) {
-        return processStandardWebhookEvent(payload, eventType, correlationId, blocker);
+        return processStandardWebhookEvent(payload, eventType, correlationId, { blocker });
     }
     return { status: 'ignored', reason: blocker };
 }
@@ -496,5 +498,5 @@ export async function processWebhookEvent(
     startConflictDetection(payload, eventType, correlationId, correlatedLogger);
 
     // 8. Standard Local Processing; 9. then a plan issue refines only while a PR comment left follow-up work
-    return await processStandardWebhookEvent(payload, eventType, correlationId).finally(() => handlePlanPRCommentActivity(payload, eventType, correlationId));
+    return await processStandardWebhookEvent(payload, eventType, correlationId, { deliveryId }).finally(() => handlePlanPRCommentActivity(payload, eventType, correlationId));
 }

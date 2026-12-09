@@ -18,6 +18,14 @@ export type IssueUpdate = {
      * edits in the same second. Absent from updates stored before it existed.
      */
     issueBodyHash?: string;
+    /**
+     * For a body edit, GitHub's delivery id. A redelivery carries the same id,
+     * so it is still recorded once, while a maintainer repeating an identical
+     * edit in the same second (A → B, B → A, A → B) is a distinct delivery and
+     * is kept. Absent when the delivery id is unknown, and from updates stored
+     * before it existed.
+     */
+    deliveryId?: string;
 };
 type UpdateStore = Pick<Redis, 'eval' | 'zrangebyscore' | 'get' | 'set' | 'del' | 'hset' | 'hdel' | 'hgetall'>;
 type IssueEvent = IssueCommentEvent | IssuesEvent;
@@ -39,6 +47,11 @@ if current and current > tonumber(ARGV[1]) then return 0 end; redis.call('set', 
 const HDEL_IF_UNCHANGED = `if redis.call('hget', KEYS[1], ARGV[1]) == ARGV[2] then return redis.call('hdel', KEYS[1], ARGV[1]) end; return 0`;
 const releaseIfUnchanged = (redis: UpdateStore, hash: string, field: string, version: string) =>
     redis.eval(HDEL_IF_UNCHANGED, 1, hash, field, version);
+// Retains a redirection for a drain replayed from the sweep's snapshot: only
+// while that drain version is still retained (not settled, nor retained again
+// since), and never over a redirection already retained, which may be newer.
+const RETAIN_FROM_DRAIN_SNAPSHOT = `if redis.call('hget', KEYS[1], ARGV[1]) ~= ARGV[2] then return -1 end
+return redis.call('hsetnx', KEYS[2], ARGV[3], ARGV[4])`;
 
 /** Redirections owed to an opened PR, retried by the sweep until routing settles. */
 export const ISSUE_UPDATE_REDIRECTS_KEY = 'issue-updates:v1:redirects';
@@ -65,7 +78,7 @@ export function normalizeIssueText(value: string): string {
 const normalized = normalizeIssueText;
 const bodyHash = (body: string) => createHash('sha256').update(normalized(body)).digest('hex');
 
-export function identifyIssueUpdate(payload: IssueEvent): IssueUpdate | null {
+export function identifyIssueUpdate(payload: IssueEvent, deliveryId?: string): IssueUpdate | null {
     const { issue, sender } = payload;
     if (issue.pull_request || issue.state !== 'open' || !sender?.login) return null;
     let update: Omit<IssueUpdate, 'id'>;
@@ -77,10 +90,12 @@ export function identifyIssueUpdate(payload: IssueEvent): IssueUpdate | null {
         const before = payload.changes.body.from ?? '';
         const text = issue.body ?? '';
         if (normalized(before) === normalized(text)) return null;
-        update = { kind: 'body', actor: sender.login, time: Date.parse(issue.updated_at), before, text };
+        update = { kind: 'body', actor: sender.login, time: Date.parse(issue.updated_at), before, text, ...(deliveryId ? { deliveryId } : {}) };
     } else return null;
     if (!Number.isFinite(update.time)) return null;
     // The id predates the ordering evidence; keep it stable for stored updates.
+    // A body edit's id includes its delivery id when known: its content alone
+    // cannot tell a redelivery from the same edit made again.
     const id = createHash('sha256').update(JSON.stringify(update)).digest('hex');
     return { ...update, id, ...(update.kind === 'comment' && typeof issue.body === 'string' ? { issueBodyHash: bodyHash(issue.body) } : {}) };
 }
@@ -331,8 +346,8 @@ export async function isAuthorizedIssueUpdateComment(target: IssueUpdateTarget, 
 }
 
 /** Never grant a new actor write access just because an issue already has a trigger. */
-export async function processIssueUpdate(payload: IssueEvent, correlationId: string, deps: IntakeDeps): Promise<DeliveryDisposition | null> {
-    const update = identifyIssueUpdate(payload);
+export async function processIssueUpdate(payload: IssueEvent, correlationId: string, deps: IntakeDeps, deliveryId?: string): Promise<DeliveryDisposition | null> {
+    const update = identifyIssueUpdate(payload, deliveryId);
     if (!update) return null;
     const { issue, repository, sender } = payload;
     const target = { repoOwner: repository.owner.login, repoName: repository.name, number: issue.number };
@@ -369,14 +384,20 @@ type RedirectObligation = { target: IssueUpdateTarget; pr: number; update: Issue
  */
 const obligationField = (target: IssueUpdateTarget, update: IssueUpdate, pr: number) => `${key(target)}|${update.id}|pr:${pr}`;
 
+/**
+ * Routes one update to `pr`. A new redirection is retained before routing;
+ * pass `retained` (the obligation version the redirect sweep read) to retry
+ * one already retained without writing it: the sweep's snapshot may be older
+ * than a version retained since, which must not be replaced.
+ */
 export async function directIssueUpdateToPullRequest(redis: UpdateStore, target: IssueUpdateTarget,
-    notice: { pr: number; update: IssueUpdate; route?: IntakeDeps['routeToPullRequest']; owedAt?: number }): Promise<DeliveryDisposition | null> {
+    notice: { pr: number; update: IssueUpdate; route?: IntakeDeps['routeToPullRequest']; owedAt?: number; retained?: string }): Promise<DeliveryDisposition | null> {
     const { pr, update, route = routeToPullRequest } = notice;
     const claim = `${key(target)}:notice:${update.id}`;
     const field = obligationField(target, update, pr);
     // Retain the obligation before routing; only a settled outcome releases it.
-    const version = JSON.stringify({ target, pr, update, owedAt: notice.owedAt ?? Date.now() } satisfies RedirectObligation);
-    await redis.hset(ISSUE_UPDATE_REDIRECTS_KEY, field, version);
+    const version = notice.retained ?? JSON.stringify({ target, pr, update, owedAt: notice.owedAt ?? Date.now() } satisfies RedirectObligation);
+    if (notice.retained === undefined) await redis.hset(ISSUE_UPDATE_REDIRECTS_KEY, field, version);
     // The claim is a bounded lease owned by this attempt, distinct from the
     // longer-lived sent marker; a lapsed lease makes the obligation retryable.
     const token = randomUUID();
@@ -444,26 +465,56 @@ export async function releaseIssueUpdateDrain(redis: UpdateStore, target: IssueU
  * @returns the updates now owed a redirection to the PR.
  */
 export async function drainIssueUpdatesToPullRequest(redis: UpdateStore, target: IssueUpdateTarget,
-    drain: { pr: number; since: number; applied: Iterable<string>; branch?: string; owedAt?: number; retainedBranchDrain?: string }): Promise<IssueUpdate[]> {
+    drain: { pr: number; since: number; applied: Iterable<string>; branch?: string; owedAt?: number }): Promise<IssueUpdate[]> {
     const field = drainField(target, drain.pr);
     const obligation: DrainObligation = { target, pr: drain.pr, since: drain.since, applied: [...drain.applied], owedAt: drain.owedAt ?? Date.now() };
     const version = JSON.stringify(obligation);
     await redis.hset(ISSUE_UPDATE_DRAINS_KEY, field, version);
-    await redis.eval(RECORD_PR_IF_NEWER, 1, `${key(target)}:pr`, String(drain.pr));
-    const applied = new Set(obligation.applied);
-    // Capture arrivals between the final agent checkpoint and PR publication.
-    const unhandled = (await readIssueUpdates(redis, target, drain.since)).filter(update => !applied.has(update.id));
-    for (const update of unhandled) {
+    const unhandled = await publishDrain(redis, target, { ...obligation, pr: drain.pr }, async update => {
         await redis.hset(ISSUE_UPDATE_REDIRECTS_KEY, obligationField(target, update, drain.pr),
             JSON.stringify({ target, pr: drain.pr, update, owedAt: obligation.owedAt } satisfies RedirectObligation));
-    }
+        return true;
+    });
     // Release only the versions this drain settled; a drain retained again
     // meanwhile (a retry with another applied set) stays owed.
     await releaseIfUnchanged(redis, ISSUE_UPDATE_DRAINS_KEY, field, version);
-    if (drain.branch && drain.retainedBranchDrain !== undefined) {
-        await releaseIfUnchanged(redis, ISSUE_UPDATE_DRAINS_KEY, pendingDrainField(target, drain.branch), drain.retainedBranchDrain);
-    } else if (drain.branch) await releaseIssueUpdateDrain(redis, target, drain.branch);
+    if (drain.branch) await releaseIssueUpdateDrain(redis, target, drain.branch);
     return unhandled;
+}
+
+/**
+ * Publishes the PR pointer and retains, through `retain`, a redirection for
+ * each update the drain did not apply. Stops at the first `retain` that
+ * reports the drain is no longer owed.
+ * @returns the updates owed a redirection; none when the drain was not owed.
+ */
+async function publishDrain(redis: UpdateStore, target: IssueUpdateTarget, drain: { pr: number; since: number; applied: readonly string[] },
+    retain: (update: IssueUpdate) => Promise<boolean>): Promise<IssueUpdate[]> {
+    await redis.eval(RECORD_PR_IF_NEWER, 1, `${key(target)}:pr`, String(drain.pr));
+    const applied = new Set(drain.applied);
+    // Capture arrivals between the final agent checkpoint and PR publication.
+    const unhandled = (await readIssueUpdates(redis, target, drain.since)).filter(update => !applied.has(update.id));
+    for (const update of unhandled) if (!await retain(update)) return [];
+    return unhandled;
+}
+
+/**
+ * Replays a drain the sweep read as `raw` from `field`, without writing the
+ * drain: `raw` is still retained (or settled, or retained again since).
+ * Redirections are retained only while `raw` is still the retained version,
+ * and never over one already retained, which may be newer than the
+ * snapshot's `owedAt`. `raw` is released only once its redirections are retained.
+ */
+async function replayDrain(redis: UpdateStore, field: string, raw: string, drain: DrainObligation & { pr: number }): Promise<void> {
+    const { target, pr } = drain;
+    let owed = true;
+    await publishDrain(redis, target, drain, async update => {
+        const retained = Number(await redis.eval(RETAIN_FROM_DRAIN_SNAPSHOT, 2, ISSUE_UPDATE_DRAINS_KEY, ISSUE_UPDATE_REDIRECTS_KEY, field, raw,
+            obligationField(target, update, pr), JSON.stringify({ target, pr, update, owedAt: drain.owedAt } satisfies RedirectObligation)));
+        owed = retained !== -1;
+        return owed;
+    });
+    if (owed) await releaseIfUnchanged(redis, ISSUE_UPDATE_DRAINS_KEY, field, raw);
 }
 
 async function findOpenPullRequest(target: IssueUpdateTarget, branch: string): Promise<number | null> {
@@ -492,7 +543,7 @@ async function settleDrain(redis: UpdateStore, field: string, raw: string,
         return;
     }
     const pr = drain.pr ?? await options.findPullRequest(drain.target, drain.branch!);
-    if (pr) await drainIssueUpdatesToPullRequest(redis, drain.target, { ...drain, pr, ...(drain.pr === undefined ? { retainedBranchDrain: raw } : {}) });
+    if (pr) await replayDrain(redis, field, raw, { ...drain, pr });
 }
 
 /**
@@ -530,8 +581,10 @@ export async function settleIssueUpdateRedirects(redis: UpdateStore,
             continue;
         }
         try {
+            // Retry the version read here without writing it: one retained
+            // since the snapshot may be newer and must not be replaced.
             const result = await directIssueUpdateToPullRequest(redis, obligation.target,
-                { pr: obligation.pr, update: obligation.update, route, owedAt: obligation.owedAt });
+                { pr: obligation.pr, update: obligation.update, route, retained: raw });
             if (result?.status !== 'ignored') settled++;
         } catch (error) {
             onError?.(field, error as Error);

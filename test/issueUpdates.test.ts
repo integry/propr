@@ -49,8 +49,18 @@ function fixture() {
             return 'OK';
         },
         async del(key: string) { expiries.delete(key); return Number(strings.delete(key)); },
-        async eval(script: string, _keyCount: number, first: string, second: string, _score: number, value: string) {
+        async eval(script: string, _keyCount: number, first: string, second: string, _score: number, value: string, ...rest: string[]) {
             fail('eval');
+            if (script.includes('hsetnx')) {
+                // Snapshot retention: the drain hash and field must still hold the read version.
+                if (hashes.get(first)?.get(String(_score)) !== value) return -1;
+                const map = hashes.get(second) ?? new Map<string, string>();
+                hashes.set(second, map);
+                const [field, version] = rest;
+                if (map.has(field)) return 0;
+                map.set(field, version);
+                return 1;
+            }
             if (script.includes('zadd')) {
                 const parsed = JSON.parse(value) as IssueUpdate;
                 if (!events.has(parsed.id)) events.set(parsed.id, parsed);
@@ -882,4 +892,97 @@ test('F21: the sweep releases only the obligation version it read, not one retai
     assert.equal(drains().length, 1, 'the fresh branch drain survives the lapsed version\'s release');
     assert.equal(await settleIssueUpdateRedirects(redis, { route: async () => true, findPullRequest: async () => null, now }), 1);
     assert.deepEqual(owed(), []);
+});
+
+test('F22: an identical edit repeated in one second is kept as its own delivery, while a redelivery is not', async () => {
+    const { redis, deps } = fixture();
+    const second = '2026-12-06T00:06:00Z';
+    const bodyEdit = (before: string, text: string) => ({ ...edit(['AI', 'AI-processing'], text),
+        issue: { ...issue, body: text, updated_at: second, labels: [{ name: 'AI' }, { name: 'AI-processing' }] }, changes: { body: { from: before } } } as IssuesEvent);
+    // A → B, B → A, then A → B again: the maintainer's final body is B.
+    assert.equal((await processIssueUpdate(bodyEdit('A', 'B'), 'first', deps, 'delivery-1'))?.status, 'accepted');
+    assert.equal((await processIssueUpdate(bodyEdit('B', 'A'), 'back', deps, 'delivery-2'))?.status, 'accepted');
+    assert.equal((await processIssueUpdate(bodyEdit('A', 'B'), 'again', deps, 'delivery-3'))?.status, 'accepted');
+    // A redelivery carries its original delivery id and is recorded once.
+    await processIssueUpdate(bodyEdit('A', 'B'), 'redelivery', deps, 'delivery-3');
+    const stored = await readIssueUpdates(redis, target, since);
+    assert.equal(stored.length, 3, 'the repeated edit is not mistaken for a redelivery');
+    const resolved = resolveIssueUpdateOrder(stored, 'A');
+    assert.deepEqual(resolved.ordered.map(update => `${update.before}->${update.text}`), ['A->B', 'B->A', 'A->B']);
+    assert.equal(resolved.uncertain.size, 0, 'the only complete chain establishes the order');
+    const history = promptHistory(issueUpdatePrompt(stored, false, { authorizedBody: 'A' }));
+    assert.equal(history.length, 3);
+    assert.match(history[history.length - 1].bodyDiff ?? '', /\+B/, 'the prompt presents B as the final scope');
+    // Comments keep their comment-id identity whatever delivery carried them.
+    assert.equal(identifyIssueUpdate(comment(), 'delivery-4')?.id, identifyIssueUpdate(comment())?.id);
+});
+
+test('F23: a sweep retrying an old redirection snapshot does not replace a fresher one retained since', async () => {
+    const { redis, clock } = fixture();
+    const now = () => clock.now;
+    const week = 7 * 24 * 60 * 60 * 1000;
+    const update = identifyIssueUpdate(comment(sender, 'Owed just under expiry'))!;
+    const failing = async (): Promise<boolean> => { throw new Error('GitHub 502'); };
+    await assert.rejects(directIssueUpdateToPullRequest(redis, target, { pr: 65, update, owedAt: clock.now - week + 60_000, route: failing }));
+    const owedAt = async () => {
+        const raw = Object.values(await redis.hgetall(ISSUE_UPDATE_REDIRECTS_KEY));
+        return raw.map(value => (JSON.parse(value) as { owedAt: number }).owedAt);
+    };
+    const hgetall = redis.hgetall.bind(redis);
+    const racing = Object.create(redis) as typeof redis;
+    racing.hgetall = (async (hash: string) => {
+        const snapshot = await hgetall(hash);
+        // Intake retries the same update and PR after the snapshot, and its routing fails too.
+        if (hash === ISSUE_UPDATE_REDIRECTS_KEY) await assert.rejects(directIssueUpdateToPullRequest(redis, target, { pr: 65, update, owedAt: clock.now, route: failing }));
+        return snapshot;
+    }) as typeof redis.hgetall;
+    const errors: string[] = [];
+    assert.equal(await settleIssueUpdateRedirects(racing, { route: failing, now, onError: (_field, error) => errors.push(error.message) }), 0);
+    assert.deepEqual(errors, ['GitHub 502'], 'the old snapshot was retried');
+    assert.deepEqual(await owedAt(), [clock.now], 'the fresh obligation is not replaced by the snapshot');
+    // Past the snapshot's expiry, the fresh obligation is still owed and is retried.
+    clock.now += 2 * 60 * 1000;
+    assert.equal(await settleIssueUpdateRedirects(redis, { route: failing, now, onError: () => undefined }), 0);
+    assert.equal((await owedAt()).length, 1, 'the fresh obligation survives the old version\'s expiry');
+    const posted: string[] = [];
+    assert.equal(await settleIssueUpdateRedirects(redis, { route: async (_t, _p, owed) => { posted.push(owed.id); return true; }, now }), 1);
+    assert.deepEqual(posted, [update.id]);
+    assert.deepEqual(await owedAt(), []);
+});
+
+test('F23: replaying an old drain snapshot neither replaces a fresher redirection nor a drain retained again since', async () => {
+    const { redis, deps, owed, drains, clock } = fixture();
+    const now = () => clock.now;
+    const week = 7 * 24 * 60 * 60 * 1000;
+    const failing = async (): Promise<boolean> => { throw new Error('GitHub 502'); };
+    await processIssueUpdate(comment(sender, 'Arrived before publication'), 'late', deps);
+    const update = identifyIssueUpdate(comment(sender, 'Arrived before publication'))!;
+    const field = 'issue-updates:v1:example/propr#3920|pr:65';
+    // A final drain for PR 65 retained just under expiry, then a fresh redirection for the same update and PR.
+    await redis.hset(ISSUE_UPDATE_DRAINS_KEY, field, JSON.stringify({ target, pr: 65, since, applied: [], owedAt: clock.now - week + 60_000 }));
+    await assert.rejects(directIssueUpdateToPullRequest(redis, target, { pr: 65, update, owedAt: clock.now, route: failing }));
+    const owedAt = async () => Object.values(await redis.hgetall(ISSUE_UPDATE_REDIRECTS_KEY)).map(value => (JSON.parse(value) as { owedAt: number }).owedAt);
+    assert.equal(await settleIssueUpdateRedirects(redis, { route: failing, now, onError: () => undefined }), 0);
+    assert.deepEqual(drains(), [], 'the replayed drain is settled once its redirection is retained');
+    assert.deepEqual(await owedAt(), [clock.now], 'the drain replay keeps the fresher redirection');
+    clock.now += 2 * 60 * 1000;
+    assert.equal(await settleIssueUpdateRedirects(redis, { route: failing, now, onError: () => undefined }), 0);
+    assert.equal(owed().length, 1, 'the fresh redirection survives the drain snapshot\'s expiry');
+
+    // A drain retained again after the sweep's snapshot is neither replaced nor acted on from the old snapshot.
+    const other = identifyIssueUpdate(comment(sender, 'Applied by the retried drain'))!;
+    await processIssueUpdate(comment(sender, 'Applied by the retried drain'), 'late', deps);
+    await redis.hdel(ISSUE_UPDATE_REDIRECTS_KEY, `issue-updates:v1:example/propr#3920|${update.id}|pr:65`);
+    await redis.hset(ISSUE_UPDATE_DRAINS_KEY, field, JSON.stringify({ target, pr: 65, since, applied: [update.id], owedAt: clock.now - week + 60_000 }));
+    const retried = JSON.stringify({ target, pr: 65, since, applied: [update.id, other.id], owedAt: clock.now });
+    const hgetall = redis.hgetall.bind(redis);
+    const racing = Object.create(redis) as typeof redis;
+    racing.hgetall = (async (hash: string) => {
+        const snapshot = await hgetall(hash);
+        if (hash === ISSUE_UPDATE_DRAINS_KEY) await redis.hset(ISSUE_UPDATE_DRAINS_KEY, field, retried);
+        return snapshot;
+    }) as typeof redis.hgetall;
+    await settleIssueUpdateRedirects(racing, { route: async () => true, now });
+    assert.deepEqual(owed(), [], 'the old snapshot owes nothing the retried drain applied');
+    assert.deepEqual(Object.values(await redis.hgetall(ISSUE_UPDATE_DRAINS_KEY)), [retried], 'the retried drain stays retained');
 });
