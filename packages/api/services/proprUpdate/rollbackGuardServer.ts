@@ -1,6 +1,7 @@
 import { createServer, request, type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { createFlyMachineUpdateClient } from '@propr/shared';
 import {
+  FLY_EXIT_SAMPLE_INTERVAL_MS,
   RESTARTING_ANSWER,
   ROLLBACK_GUARD_ENV,
   createRollbackGuard,
@@ -35,6 +36,11 @@ function withoutHopByHop(headers: IncomingHttpHeaders): IncomingHttpHeaders {
 }
 
 function sendAnswer(res: ServerResponse, answer: RollbackGuardAnswer, extra: Record<string, string> = {}): void {
+  if (answer.empty) {
+    res.writeHead(answer.status, { ...extra, 'Cache-Control': 'no-store', 'Content-Length': '0', ...answer.headers });
+    res.end();
+    return;
+  }
   if (answer.html !== undefined) {
     // The standalone rollback page: inline only, never framed.
     res.writeHead(answer.status, {
@@ -57,6 +63,9 @@ export function isTopLevelNavigation(headers: IncomingHttpHeaders): boolean {
   return typeof accept === 'string' && accept.includes('text/html');
 }
 
+/** How long a request forwarded to the instance may wait for its answer to start. */
+const FORWARD_TIMEOUT_MS = 30_000;
+
 /** Forwards a request the proxy cannot replay to the instance over the private network; 503 when it is unreachable. */
 function forwardToInstance(req: IncomingMessage, res: ServerResponse, upstream: { host: string; port: number }): void {
   const outgoing = request({
@@ -69,7 +78,7 @@ function forwardToInstance(req: IncomingMessage, res: ServerResponse, upstream: 
     res.writeHead(answer.statusCode ?? 502, withoutHopByHop(answer.headers));
     answer.pipe(res);
   });
-  outgoing.setTimeout(120_000, () => outgoing.destroy(new Error('the instance did not answer')));
+  outgoing.setTimeout(FORWARD_TIMEOUT_MS, () => outgoing.destroy(new Error('the instance did not answer')));
   outgoing.on('error', () => {
     if (res.headersSent) res.destroy();
     else sendAnswer(res, RESTARTING_ANSWER);
@@ -102,6 +111,8 @@ export function serveRollbackGuard(guard: RollbackGuard, options: {
   host?: string;
   upstream?: { host: string; port: number };
   watchIntervalMs?: number;
+  /** How often the Machine is read for exits between watch steps (FLY_EXIT_SAMPLE_INTERVAL_MS). */
+  sampleIntervalMs?: number;
   exit: () => void;
 }): Server {
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
@@ -110,7 +121,8 @@ export function serveRollbackGuard(guard: RollbackGuard, options: {
       if (!isRollbackGuardPath(path)) {
         // The instance's own CORS, content and limits apply: the guard does not answer for it.
         if (options.upstream && exceedsFlyReplayBody(req.headers)) {
-          forwardToInstance(req, res, options.upstream);
+          if (await guard.reachable()) forwardToInstance(req, res, options.upstream);
+          else sendAnswer(res, RESTARTING_ANSWER);
           return;
         }
         sendAnswer(res, await guard.handle({ method: req.method ?? 'GET', path, body: null, navigation: isTopLevelNavigation(req.headers) }));
@@ -128,16 +140,65 @@ export function serveRollbackGuard(guard: RollbackGuard, options: {
     });
   });
   server.listen(options.port, options.host ?? '::');
+  // One step at a time: a slow Machines API or /health never stacks steps up.
+  let closed = false;
+  let watching = false;
+  let sampling = false;
   const timer = setInterval(() => {
-    void guard.watch().then(done => {
-      if (!done) return;
+    if (watching || closed) return;
+    watching = true;
+    void guard.watch().catch(() => false).then(done => {
+      watching = false;
+      if (!done || closed) return;
+      closed = true;
       clearInterval(timer);
+      clearInterval(sampler);
       server.close();
       options.exit();
     });
   }, options.watchIntervalMs ?? 5_000);
-  server.once('close', () => clearInterval(timer));
+  // The Machines API lists only the last 5 events: reading it often enough counts every exit of a crash loop (G1).
+  const sampler = setInterval(() => {
+    if (sampling || closed) return;
+    sampling = true;
+    void guard.sample().catch(() => undefined).finally(() => { sampling = false; });
+  }, options.sampleIntervalMs ?? FLY_EXIT_SAMPLE_INTERVAL_MS);
+  server.once('close', () => {
+    closed = true;
+    clearInterval(timer);
+    clearInterval(sampler);
+  });
   return server;
+}
+
+/** How long a probe of the instance's /health that a page load or request may wait on gives up (a hung instance never answers). */
+export const INSTANCE_REACHABLE_TIMEOUT_MS = 2_500;
+
+/** The guard's reads of the instance's /health, each with a short timeout: an instance that hangs counts as down. */
+export function instanceProbes(instanceUrl: string): {
+  instanceVersion(): Promise<string | null>;
+  instanceHealthy(): Promise<boolean>;
+  instanceReachable(): Promise<boolean>;
+} {
+  return {
+    instanceVersion: async () => {
+      const response = await fetch(instanceUrl, { signal: AbortSignal.timeout(4_000) });
+      if (!response.ok) return null;
+      const body = await response.json().catch(() => ({})) as { version?: unknown };
+      return typeof body.version === 'string' ? body.version : null;
+    },
+    instanceHealthy: async () => {
+      const response = await fetch(instanceUrl, { signal: AbortSignal.timeout(4_000) });
+      await response.body?.cancel().catch(() => undefined);
+      return response.ok;
+    },
+    // Any answer counts: requests wait for this, so it gives up after a few seconds.
+    instanceReachable: async () => {
+      const response = await fetch(instanceUrl, { signal: AbortSignal.timeout(INSTANCE_REACHABLE_TIMEOUT_MS) });
+      await response.body?.cancel().catch(() => undefined);
+      return true;
+    },
+  };
 }
 
 /** The guard process: configuration and the token (a Fly secret, by name) from the environment. */
@@ -153,23 +214,8 @@ export function runRollbackGuardFromEnv(env: NodeJS.ProcessEnv = process.env): S
     config,
     client,
     token: { secretName: config.tokenSecret },
-    instanceVersion: async () => {
-      const response = await fetch(instanceUrl, { signal: AbortSignal.timeout(4_000) });
-      if (!response.ok) return null;
-      const body = await response.json().catch(() => ({})) as { version?: unknown };
-      return typeof body.version === 'string' ? body.version : null;
-    },
-    instanceHealthy: async () => {
-      const response = await fetch(instanceUrl, { signal: AbortSignal.timeout(4_000) });
-      await response.body?.cancel().catch(() => undefined);
-      return response.ok;
-    },
-    // Any answer counts: a page load waits for this, so it gives up after a few seconds.
-    instanceReachable: async () => {
-      const response = await fetch(instanceUrl, { signal: AbortSignal.timeout(2_500) });
-      await response.body?.cancel().catch(() => undefined);
-      return true;
-    },
+    guardMachineId: env.FLY_MACHINE_ID ?? null,
+    ...instanceProbes(instanceUrl),
   });
   console.log(config.watch
     ? `[update-guard] watching the rollback of Machine ${config.machineId} from ${config.toImage} to ${config.fromImage} until ${new Date(config.deadlineAt).toISOString()}`

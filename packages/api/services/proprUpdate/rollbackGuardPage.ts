@@ -15,9 +15,12 @@
 
 export interface RollbackGuardPageConfig {
   app: string;
+  /** The instance's Machine (the one being updated). */
   machineId: string;
   fromVersion: string | null;
   toVersion: string | null;
+  /** The guard's own Machine (FLY_MACHINE_ID in the guard), when known. */
+  guardMachineId?: string | null;
 }
 
 const escapeHtml = (value: string): string => value.replace(/[&<>"']/g, char => `&#${char.charCodeAt(0)};`);
@@ -27,7 +30,9 @@ export function renderRollbackGuardPage(config: RollbackGuardPageConfig): string
   const to = config.toVersion ?? 'the new version';
   const cli = `propr deploy fly --update --rollback --app ${config.app}`;
   // In a script element: `<` escaped so no value can close it.
-  const data = JSON.stringify({ app: config.app, guardMachineId: config.machineId, from, to, cli }).replace(/</g, '\\u003c');
+  const data = JSON.stringify({
+    app: config.app, instanceMachineId: config.machineId, guardMachineId: config.guardMachineId ?? null, from, to, cli,
+  }).replace(/</g, '\\u003c');
   return `<!doctype html>
 <html lang="en">
 <head>

@@ -165,9 +165,25 @@ async function removeOldShellCaches() {
     .map(name => caches.delete(name)));
 }
 
+// A page load the server never answers (an instance restarting for an update
+// that hangs rather than refusing) must not keep the tab waiting: after this
+// long it takes the offline path below, like a network error.
+const NAVIGATION_TIMEOUT_MS = 8_000;
+
+function fetchWithin(request, timeoutMs) {
+  // No AbortSignal: a navigate-mode request cannot be re-created with one.
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('The server did not answer in time.')), timeoutMs);
+    fetch(request).then(
+      response => { clearTimeout(timer); resolve(response); },
+      error => { clearTimeout(timer); reject(error); },
+    );
+  });
+}
+
 async function serveNavigation(request) {
   try {
-    const response = await fetch(request);
+    const response = await fetchWithin(request, NAVIGATION_TIMEOUT_MS);
     if (isCacheableResponse(response, 'document')) {
       const cache = await caches.open(CACHE_NAME);
       await cache.put(SHELL_FALLBACK_URL, response.clone());

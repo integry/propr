@@ -265,8 +265,17 @@ describe('the standalone rollback page while the instance is down (F4)', () => {
     assert.match(answer.html ?? '', /fly-force-instance-id/);
     assert.match(answer.html ?? '', /propr deploy fly --update --rollback --app my-propr/);
     assert.equal(answer.headers?.['fly-replay'], undefined, 'never replayed to the dead instance');
-    // An API call or asset is still the instance's.
-    assert.match((await g.guard.handle({ method: 'GET', path: '/api/admin/updates', body: null, navigation: false })).headers?.['fly-replay'] ?? '', /instance=m-1/);
+    // Nothing else is replayed to it either (the proxy would wait on it): a JSON 503 for the API, an empty one for the rest (G5).
+    const api = await g.guard.handle({ method: 'GET', path: '/api/auth/me', body: null, navigation: false });
+    assert.equal(api.status, 503);
+    assert.equal(api.headers?.['fly-replay'], undefined);
+    assert.match(JSON.stringify(api.body), /restarting/);
+    for (const path of ['/service-worker.js', '/assets/index.js', '/manifest.webmanifest']) {
+      const asset = await g.guard.handle({ method: 'GET', path, body: null, navigation: false });
+      assert.equal(asset.status, 503, path);
+      assert.equal(asset.empty, true, path);
+      assert.equal(asset.headers?.['fly-replay'], undefined, path);
+    }
     g.setReachable(true);
     g.advance(10_000);
     assert.match((await g.guard.handle({ method: 'GET', path: '/settings', body: null, navigation: true })).headers?.['fly-replay'] ?? '', /instance=m-1/);

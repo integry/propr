@@ -34,20 +34,63 @@ export const AUTO_ROLLBACK_RETRY_MS = 30_000;
 /** Exits this long before the switch was seen still count (the guard polls; Fly's own stop for it is a requested one). */
 const SWITCH_SEEN_SLACK_MS = 30_000;
 
+/** Whether a Machine event is an exit nobody asked for (a crash, an exit code other than 0, an OOM kill). */
+function isFailedExit(event: unknown): event is { timestamp: number } {
+  if (!isRecord(event) || event.type !== 'exit' || typeof event.timestamp !== 'number') return false;
+  const exit = isRecord(event.request) && isRecord(event.request.exit_event) ? event.request.exit_event : null;
+  if (!exit || exit.requested_stop === true) return false;
+  const code = typeof exit.exit_code === 'number' ? exit.exit_code : exit.guest_exit_code;
+  return exit.oom_killed === true || (typeof code === 'number' && code !== 0);
+}
+
 /**
- * The exits since `sinceMs` that nobody asked for (a crash, an exit code
- * other than 0, an OOM kill), from the events the Machines API lists with a
- * Machine. A stop Fly made for an update, or an exit 0, is not one.
+ * The exits since `sinceMs` that nobody asked for, from the events the
+ * Machines API lists with a Machine. A stop Fly made for an update, or an
+ * exit 0, is not one. The API lists only the last few events (5 on Fly: a
+ * crash loop's exit, restart and start leave at most 2 exits in view), so a
+ * count over several reads takes a {@link FlyExitLedger}.
  */
 export function flyMachineFailedExitsSince(machine: FlyMachineSnapshot, sinceMs: number): number {
   const events = Array.isArray(machine.events) ? machine.events : [];
-  return events.filter(event => {
-    if (!isRecord(event) || event.type !== 'exit' || typeof event.timestamp !== 'number' || event.timestamp < sinceMs) return false;
-    const exit = isRecord(event.request) && isRecord(event.request.exit_event) ? event.request.exit_event : null;
-    if (!exit || exit.requested_stop === true) return false;
-    const code = typeof exit.exit_code === 'number' ? exit.exit_code : exit.guest_exit_code;
-    return exit.oom_killed === true || (typeof code === 'number' && code !== 0);
-  }).length;
+  return events.filter(event => isFailedExit(event) && event.timestamp >= sinceMs).length;
+}
+
+/**
+ * The unrequested exits seen over every read of the Machine, keyed by event
+ * timestamp: each read adds the exits in its window, so a crash loop is
+ * counted in full as long as the Machine is read more often than its window
+ * of events turns over (see {@link FLY_EXIT_SAMPLE_INTERVAL_MS}).
+ */
+export interface FlyExitLedger {
+  /** Records the failed exits the Machine lists. */
+  observe(machine: FlyMachineSnapshot): void;
+  /** The failed exits seen with a timestamp at or after `sinceMs`. */
+  countSince(sinceMs: number): number;
+}
+
+/** How often the guard reads the Machine for exits: a crash cycle (exit, restart, start) took about 15 s on Fly, and 5 events are listed. */
+export const FLY_EXIT_SAMPLE_INTERVAL_MS = 2_500;
+/** At most this many exits are remembered (the oldest are dropped). */
+const EXIT_LEDGER_LIMIT = 500;
+
+export function createFlyExitLedger(): FlyExitLedger {
+  const seen = new Set<number>();
+  return {
+    observe(machine) {
+      for (const event of Array.isArray(machine.events) ? machine.events : []) {
+        if (isFailedExit(event)) seen.add(event.timestamp);
+      }
+      if (seen.size > EXIT_LEDGER_LIMIT) {
+        const sorted = [...seen].sort((a, b) => a - b);
+        for (const old of sorted.slice(0, seen.size - EXIT_LEDGER_LIMIT)) seen.delete(old);
+      }
+    },
+    countSince(sinceMs) {
+      let count = 0;
+      for (const at of seen) if (at >= sinceMs) count += 1;
+      return count;
+    },
+  };
 }
 
 /** What the page shows about the update while no rollback runs. */
@@ -77,6 +120,8 @@ export interface AutoRollback {
 export function createAutoRollback(deps: {
   config: RollbackGuardConfig;
   client: Pick<FlyMachineUpdateClient, 'getMachine'>;
+  /** The exits seen over every read of the Machine (the guard's reads record into it). */
+  exits?: FlyExitLedger;
   now: () => number;
   log: (message: string) => void;
   /** A rollback is under way (asked for, or started by this). */
@@ -87,6 +132,7 @@ export function createAutoRollback(deps: {
   rollBack: (why: { reason: string }) => Promise<{ status: number; body: unknown }>;
 }): AutoRollback {
   const { config, now, log } = deps;
+  const ledger = deps.exits ?? createFlyExitLedger();
   /** When the guard first saw the Machine on the update's image. */
   let switchSeenAt: number | null = null;
   let exits = 0;
@@ -128,7 +174,8 @@ export function createAutoRollback(deps: {
       log(`Machine ${config.machineId} switched to ${config.toImage}; rolling back by itself if it exits ${AUTO_ROLLBACK_FAILED_EXITS} times, `
         + `or does not report ${config.toVersion ?? 'the new version'} within ${AUTO_ROLLBACK_HEALTH_MS / 60_000} minutes`);
     }
-    exits = flyMachineFailedExitsSince(machine, switchSeenAt - SWITCH_SEEN_SLACK_MS);
+    ledger.observe(machine);
+    exits = ledger.countSince(switchSeenAt - SWITCH_SEEN_SLACK_MS);
     if (exits >= AUTO_ROLLBACK_FAILED_EXITS && !crashed) {
       // With the page open, it shows a countdown first; with none, nobody could answer it.
       const grace = deps.pagePresent() ? AUTO_ROLLBACK_CRASH_GRACE_MS : 0;

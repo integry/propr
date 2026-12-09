@@ -1,4 +1,4 @@
-import type { FlyRollbackGuard } from '../../api/proprUpdateApi';
+import { readRunningStatus, type FlyRollbackGuard, type FlyUpdateRecord } from '../../api/proprUpdateApi';
 
 /** How the page rolls back an update whose image never comes up: through the guard Machine, to the version it replaced. */
 export interface GuardRecovery { guard: FlyRollbackGuard; fromVersion: string }
@@ -16,6 +16,8 @@ export interface UpdateWait {
   recovery?: GuardRecovery;
   /** The Fly app, for what the page shows while the instance cannot answer its status. */
   app?: string;
+  /** When the wait was kept (epoch ms, this browser's clock), before the switch was asked for. */
+  startedAt?: number;
 }
 /** Also read by the guard's standalone rollback page (packages/api/services/proprUpdate/rollbackGuardPage.ts): keep the two in step. */
 const UPDATE_WAIT_KEY = 'propr.flyUpdate.wait';
@@ -60,4 +62,58 @@ export function recallWait(): UpdateWait | null {
 /** The X.Y.Z tag of an image reference, or null. */
 export function versionFromImage(image: string | null | undefined): string | null {
   return /:(\d+\.\d+\.\d+)(?:@|$)/.exec(image ?? '')?.[1] ?? null;
+}
+
+/** How long before the wait a record may say it started and still be this update's: the instance's clock may differ from this browser's. */
+const RECORD_CLOCK_SKEW_MS = 2 * 60_000;
+/** How long a wait lasts when it does not say when it started (one kept before `startedAt` existed). */
+const WAIT_LENGTH_MS = 10 * 60_000;
+const FINISHED_PHASES = new Set<FlyUpdateRecord['phase']>(['completed', 'failed', 'rolled_back', 'replaced']);
+
+/** How a wait the instance's own record says is over ended (G3): typically the guard rolled the update back by itself. */
+export interface EndedWait {
+  record: FlyUpdateRecord;
+  /** The update was rolled back (automatically or not); the instance runs the version it replaced. */
+  rolledBack: boolean;
+  message: string;
+}
+
+/**
+ * Whether the instance's last update record says this wait is over though
+ * the instance does not run its target: the update to the target finished
+ * (rolled back by the guard, by itself or not, or failed) after the wait
+ * began. Null while it may still come up.
+ */
+export function endedWait(wait: Pick<UpdateWait, 'target' | 'deadline' | 'startedAt'>, running: { currentVersion: string; lastUpdate: FlyUpdateRecord | null }): EndedWait | null {
+  const record = running.lastUpdate;
+  if (!record || running.currentVersion === wait.target || !FINISHED_PHASES.has(record.phase)) return null;
+  const forTarget = record.action === 'rollback' ? record.fromVersion === wait.target : record.toVersion === wait.target;
+  if (!forTarget) return null;
+  // An earlier update to the same version (and its record) is not this one.
+  const began = wait.startedAt ?? wait.deadline - WAIT_LENGTH_MS;
+  const recordStarted = Date.parse(record.startedAt);
+  if (!Number.isFinite(recordStarted) || recordStarted < began - RECORD_CLOCK_SKEW_MS) return null;
+  const rolledBack = Boolean(record.rolledBackAt) || record.action === 'rollback' || record.phase === 'rolled_back';
+  const message = record.message
+    ?? (rolledBack ? `Rolled back from ${wait.target} to ${running.currentVersion}.` : `The update to ${wait.target} did not finish; the instance runs ${running.currentVersion}.`);
+  return { record, rolledBack, message };
+}
+
+/**
+ * Reads the instance's status when it answers on a version other than the
+ * wait's target, and says whether its record ended the wait (G3).
+ */
+export async function readEndedWait(wait: Pick<UpdateWait, 'target' | 'deadline' | 'startedAt'>): Promise<EndedWait | null> {
+  try {
+    const running = await readRunningStatus();
+    return running ? endedWait(wait, running) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The record's state as shown: an update a rollback undid settles as `failed` with `rolledBackAt`, which reads as rolled back. */
+export function lastUpdateLabel(record: FlyUpdateRecord): string {
+  if ((record.action ?? 'update') === 'update' && record.rolledBackAt) return record.automaticRollback ? 'rolled back automatically' : 'rolled back';
+  return record.phase.replace('_', ' ');
 }

@@ -67,14 +67,14 @@ export function reconcileFlyUpdateAtBoot(
   return next;
 }
 
-/** Sends a system-failure notification to administrators. */
-export type FlyUpdateNotifier = (notice: { key: string; title: string; body: string }) => Promise<void>;
+/** Sends a system-failure notification to administrators; false when nobody could be told (the record stays pending). */
+export type FlyUpdateNotifier = (notice: { key: string; title: string; body: string }) => Promise<boolean | void>;
 
 /**
  * Run at boot after {@link reconcileFlyUpdateAtBoot}: tells administrators
  * about an update rolled back by itself (or a rollback nobody watched that
- * was refused) once, then clears the record's `notifyPending`. A failure is
- * retried by the next boot.
+ * was refused) once, then clears the record's `notifyPending`. A failure, or nobody
+ * to tell (the notifier returns false), is retried by the next boot.
  */
 export async function notifyFlyUpdateOutcome(
   store: Pick<UpdateStore, 'readRecord' | 'writeRecord'>,
@@ -88,11 +88,12 @@ export async function notifyFlyUpdateOutcome(
   const title = rolledBack
     ? record.automaticRollback ? `ProPR was rolled back automatically from ${from}` : `ProPR was rolled back from ${from}`
     : `The rollback from ProPR ${from} needs attention`;
-  await notify({
+  const delivered = await notify({
     key: `fly-update:${record.startedAt}:${record.phase}:${record.automaticRollback?.at ?? record.finishedAt ?? ''}`,
     title,
     body: `${record.message ?? title} See Settings → About & updates.`,
   });
+  if (delivered === false) return false;
   store.writeRecord({ ...record, notifyPending: false });
   return true;
 }

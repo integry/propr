@@ -20,7 +20,7 @@ let state: GuardState;
 let fetchMock: ReturnType<typeof vi.fn>;
 
 function remember() {
-  rememberWait({ target: '0.9.92', deadline: Date.now() + 10 * 60_000, recovery: { guard: GUARD, fromVersion: '0.9.91' }, app: 'my-propr' });
+  rememberWait({ target: '0.9.92', deadline: Date.now() + 10 * 60_000, startedAt: Date.now(), recovery: { guard: GUARD, fromVersion: '0.9.91' }, app: 'my-propr' });
 }
 
 beforeEach(() => {
@@ -93,6 +93,44 @@ describe('the app-shell update recovery', () => {
     expect(screen.queryByTestId('fly-update-recovery')).toBeNull();
     act(() => remember());
     expect(await screen.findByText(/Rolled back to 0\.9\.91 automatically, because the new version was not healthy within 10 minutes/)).toBeInTheDocument();
+  });
+});
+
+describe('after the guard rolled the update back and left (G3)', () => {
+  const record = (startedAt: string) => ({
+    phase: 'failed', action: 'update', fromImage: 'docker.io/propr/app:0.9.91', toImage: 'docker.io/propr/app:0.9.92',
+    fromVersion: '0.9.91', toVersion: '0.9.92', startedAt, rolledBackAt: new Date().toISOString(),
+    automaticRollback: { reason: 'the new version was not healthy within 10 minutes', at: new Date().toISOString() },
+    message: 'Automatically rolled back from 0.9.92 to 0.9.91 because the new version was not healthy within 10 minutes.',
+  });
+  const instanceAnswers = (lastUpdate: unknown) => {
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      // The guard has exited.
+      if (url.startsWith(GUARD.url)) throw new TypeError('Failed to fetch');
+      if (url.includes('/api/admin/updates')) return json(200, { currentVersion: '0.9.91', fly: { lastUpdate } });
+      return json(404, {});
+    });
+  };
+
+  it("drops the wait and shows the record's message once the instance answers on the version it replaced", async () => {
+    remember();
+    instanceAnswers(record(new Date().toISOString()));
+    render(<FlyUpdateRecovery />);
+    expect(await screen.findByText(/Automatically rolled back from 0\.9\.92 to 0\.9\.91 because the new version was not healthy within 10 minutes/)).toBeInTheDocument();
+    expect(window.sessionStorage.getItem('propr.flyUpdate.wait')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Roll back/ })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    expect(screen.queryByTestId('fly-update-recovery')).toBeNull();
+  });
+
+  it('an earlier update to the same version does not end this wait', async () => {
+    remember();
+    instanceAnswers(record(new Date(Date.now() - 60 * 60_000).toISOString()));
+    render(<FlyUpdateRecovery />);
+    await waitFor(() => expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/api/admin/updates'))).toBe(true));
+    expect(await screen.findByText(/Updating to 0\.9\.92/)).toBeInTheDocument();
+    expect(window.sessionStorage.getItem('propr.flyUpdate.wait')).not.toBeNull();
   });
 });
 

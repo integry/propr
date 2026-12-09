@@ -343,14 +343,27 @@ export async function readGuardRollback(guard: FlyRollbackGuard): Promise<GuardR
  * redirect) while the Machine restarts; the next poll tries again.
  */
 export async function readRunningVersion(): Promise<string | null> {
+  return (await readRunningStatus())?.currentVersion ?? null;
+}
+
+/**
+ * The version the instance runs and its last Fly update record, read as
+ * {@link readRunningVersion} reads the version (null while it does not
+ * answer): a wait for an update the guard rolled back by itself ends on
+ * the record, since the version never becomes the target.
+ */
+export async function readRunningStatus(): Promise<{ currentVersion: string; lastUpdate: FlyUpdateRecord | null } | null> {
   try {
     const response = await apiFetch(`${API_BASE_URL}/api/admin/updates`, { credentials: 'include', cache: 'no-store', signal: AbortSignal.timeout(5_000) });
     if (!response.ok) {
       void response.body?.cancel().catch(() => undefined);
       return null;
     }
-    const body = await response.json() as { currentVersion?: unknown };
-    return typeof body.currentVersion === 'string' ? body.currentVersion : null;
+    const body = await response.json() as { currentVersion?: unknown; fly?: { lastUpdate?: unknown } };
+    if (typeof body.currentVersion !== 'string') return null;
+    const last = body.fly?.lastUpdate;
+    const lastUpdate = last && typeof last === 'object' && typeof (last as FlyUpdateRecord).phase === 'string' ? last as FlyUpdateRecord : null;
+    return { currentVersion: body.currentVersion, lastUpdate };
   } catch {
     return null;
   }

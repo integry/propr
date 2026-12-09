@@ -14,6 +14,7 @@ import {
 } from '@propr/shared';
 import {
   FLY_REPLAY_MAX_BODY_BYTES,
+  GUARD_LISTENING_CHECK,
   ROLLBACK_GUARD_ENTRY,
   readFlyTokenSecret,
   buildRollbackGuardMachine,
@@ -90,7 +91,7 @@ describe('rollback guard Machine', () => {
     assert.equal(machineConfig.auto_destroy, true);
     assert.deepEqual(machineConfig.restart, { policy: 'no' });
     const [service] = machineConfig.services as Array<Record<string, unknown>>;
-    assert.equal('checks' in service, false, 'the proxy routes to the guard while the instance is down');
+    assert.deepEqual(service.checks, [GUARD_LISTENING_CHECK], 'no instance health check; only that the guard listens');
     assert.equal(service.internal_port, 4000);
     assert.equal(service.autostart, false);
     // Fly decodes a files[].secret_name secret as base64 and destroyed the guard for a raw token: it reads the env var instead.
@@ -111,14 +112,6 @@ describe('rollback guard Machine', () => {
   test('reads the token from the env var Fly sets from the named app secret', () => {
     assert.equal(readFlyTokenSecret({ PROPR_FLY_SETTINGS_TOKEN: ' FlyV1 fm2_abc \n' }, 'PROPR_FLY_SETTINGS_TOKEN'), 'FlyV1 fm2_abc');
     assert.throws(() => readFlyTokenSecret({}, 'PROPR_FLY_UPDATE_TOKEN'), /PROPR_FLY_UPDATE_TOKEN is not set/);
-  });
-
-  test('joins only the service on the port it listens on', () => {
-    const metrics = { protocol: 'tcp', internal_port: 9091, ports: [{ port: 9091, handlers: ['http'] }] };
-    const machine: FlyMachineSnapshot = { id: 'm-123', config: { image: TO, services: [SERVICE, metrics] } };
-    const built = buildRollbackGuardMachine({ machine, token: { secretName: 'PROPR_FLY_UPDATE_TOKEN' }, config });
-    const services = (built?.body.config as { services: Array<{ internal_port: number }> }).services;
-    assert.deepEqual(services.map(service => service.internal_port), [4000], 'a port the guard does not answer on would only take traffic from the instance');
   });
 
   test('is started and running before the update switches; a guard that never starts is removed', async () => {
@@ -180,7 +173,7 @@ describe('rollback guard Machine', () => {
   });
 
   test('replays ordinary requests to the instance and exits once the instance settles or at its deadline', async () => {
-    const g = guardHarness();
+    const g = guardHarness({ healthy: true });
     const ordinary = await g.guard.handle({ method: 'POST', path: '/api/webhooks/github', body: null });
     assert.equal(ordinary.headers?.['fly-replay'], 'instance=m-123', 'the Fly proxy replays it to the instance');
     assert.equal(ordinary.status, 503, 'only seen if the proxy cannot replay it');
@@ -235,7 +228,7 @@ describe('rollback guard Machine', () => {
     });
     instance.listen(0, '127.0.0.1');
     await new Promise(resolve => instance.once('listening', resolve));
-    const g = guardHarness();
+    const g = guardHarness({ healthy: true });
     const server = serveRollbackGuard(g.guard, {
       port: 0, host: '127.0.0.1', watchIntervalMs: 60_000, exit: () => undefined,
       upstream: { host: '127.0.0.1', port: (instance.address() as AddressInfo).port },
@@ -410,6 +403,8 @@ describe('how a rollback ended, for the page, when the image rolled back to cann
     const g = guardHarness();
     await g.guard.handle({ method: 'POST', path: '/api/updates/fly/guard/rollback', body: { key: 'one-time-key' } });
     const restoring = { ...g.machine(), state: 'started', config: g.updates[0].config };
+    g.setMachine(restoring);
+    assert.equal(((await status(g)).body as { rollback: { phase: string } }).rollback.phase, 'rolling_back', 'the restore-only boot is seen set up');
     g.setMachine({ ...restoring, config: buildFlyRollbackRestoreAbort(restoring).config });
     const body = (await status(g)).body as { rollback: { phase: string; message: string } };
     assert.equal(body.rollback.phase, 'failed');

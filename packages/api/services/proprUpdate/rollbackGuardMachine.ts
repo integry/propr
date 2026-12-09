@@ -20,11 +20,16 @@ import {
 
 /** The rollback guard Machine (#4118): how it is built, started and removed through the Machines API; see rollbackGuard.ts. */
 
+/** The guard's own service check: it listens (a TCP connect), nothing more. */
+export const GUARD_LISTENING_CHECK: JsonRecord = { type: 'tcp', interval: '2s', timeout: '1s', grace_period: '1s' };
+
 /**
  * The instance's HTTP services on the port the guard listens on, without
- * health checks or autostop, so the proxy routes to the guard while the
- * instance is down. A service on another port is left out: the guard could
- * not answer there, so it would only take traffic from the instance.
+ * their health checks or autostop, so the proxy routes to the guard while
+ * the instance is down. A service on another port is left out: the guard
+ * could not answer there, so it would only take traffic from the instance.
+ * Each gets a TCP check on the guard itself instead, so the proxy routes to
+ * the guard only once it listens (for its first seconds it does not yet).
  */
 export function rollbackGuardServices(config: JsonRecord | undefined): { services: JsonRecord[]; port: number } | null {
   const services = Array.isArray(config?.services) ? config.services.filter(isRecord) : [];
@@ -36,7 +41,8 @@ export function rollbackGuardServices(config: JsonRecord | undefined): { service
     services: http.filter(service => service.internal_port === port).map(service => {
       const rest: JsonRecord = { ...service };
       delete rest.checks;
-      return { ...rest, autostop: 'off', autostart: false, min_machines_running: 0 };
+      delete rest.http_checks;
+      return { ...rest, autostop: 'off', autostart: false, min_machines_running: 0, checks: [GUARD_LISTENING_CHECK] };
     }),
   };
 }

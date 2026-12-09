@@ -18,6 +18,7 @@ vi.mock('../../api/proprUpdateApi', async () => {
     rollbackFlyUpdate: vi.fn(),
     rollbackThroughGuard: vi.fn(),
     readRunningVersion: vi.fn(),
+    readRunningStatus: vi.fn(),
     readGuardRollback: vi.fn(),
   };
 });
@@ -115,6 +116,32 @@ describe('an update whose start is never answered (Fly stops the instance as it 
     fireEvent.click(screen.getByRole('button', { name: 'Roll back to 0.9.4' }));
     await waitFor(() => expect(api.rollbackThroughGuard).toHaveBeenCalledWith(guard));
     expect(await screen.findByText(/Rolling back to 0\.9\.4: Fly is restarting the Machine/)).toBeInTheDocument();
+  });
+
+  it('a reload after the guard rolled the update back by itself: the record ends the wait, with no stale rollback offer (G3)', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    // The tab that started the update keeps its wait (as stored before the rollback).
+    window.sessionStorage.setItem(WAIT_KEY, JSON.stringify({
+      target: '0.10.0', deadline: Date.now() + 2 * 60_000, startedAt: Date.now() - 8 * 60_000, recovery: { guard, fromVersion: '0.9.4' }, app: 'my-propr',
+    }));
+    const lastUpdate: api.FlyUpdateRecord = {
+      phase: 'failed', action: 'update', fromImage: 'docker.io/propr/app:0.9.4', toImage: 'docker.io/propr/app:0.10.0', fromVersion: '0.9.4', toVersion: '0.10.0',
+      startedAt: new Date(Date.now() - 8 * 60_000).toISOString(), finishedAt: new Date().toISOString(), rolledBackAt: new Date().toISOString(),
+      automaticRollback: { reason: 'the new version crashed 3 times on boot', at: new Date().toISOString() },
+      message: 'Automatically rolled back from 0.10.0 to 0.9.4 because the new version crashed 3 times on boot.',
+    };
+    vi.mocked(api.getProprUpdateStatus).mockResolvedValue({ ...base, fly: { ...fly, lastUpdate } });
+    vi.mocked(api.readRunningVersion).mockResolvedValue('0.9.4');
+    vi.mocked(api.readRunningStatus).mockResolvedValue({ currentVersion: '0.9.4', lastUpdate });
+    render(<AboutUpdatesSection canUpdate />);
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(await screen.findByTestId('update-ended')).toHaveTextContent('Automatically rolled back from 0.10.0 to 0.9.4 because the new version crashed 3 times on boot.');
+    expect(window.sessionStorage.getItem(WAIT_KEY)).toBeNull();
+    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    expect(screen.queryByText(/did not report 0\.10\.0/)).toBeNull();
+    expect(screen.queryByText(/Updating to 0\.10\.0/)).toBeNull();
+    // Settings labels the record as rolled back, not failed.
+    expect(screen.getByTestId('last-update')).toHaveTextContent('(rolled back automatically');
   });
 
   it('forgets the wait once the instance reports the new version', async () => {

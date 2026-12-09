@@ -1,6 +1,6 @@
 import type { FlyUpdateRecord, ProprUpdateStatus } from '../../api/proprUpdateApi';
 import { formatDateTime } from '../../utils/dateFormat';
-import { versionFromImage } from './flyUpdateWait';
+import { lastUpdateLabel, versionFromImage } from './flyUpdateWait';
 
 /** What Settings → About & updates says about the Fly Machine, its last update and its rollback (#4118). */
 
@@ -8,7 +8,7 @@ export function LastUpdate({ record }: { record: FlyUpdateRecord }) {
   const finished = record.finishedAt ? `, ${formatDateTime(record.finishedAt) || record.finishedAt}` : '';
   return (
     <p className="text-slate-600" data-testid="last-update">
-      Last update: {record.fromImage} → {record.toImage} ({record.phase.replace('_', ' ')}{finished}).{record.message ? ` ${record.message}` : ''}
+      Last update: {record.fromImage} → {record.toImage} ({lastUpdateLabel(record)}{finished}).{record.message ? ` ${record.message}` : ''}
     </p>
   );
 }

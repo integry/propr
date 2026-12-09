@@ -10,7 +10,7 @@ import {
   type GuardStatus,
   type GuardUpdateStatus,
 } from '../api/proprUpdateApi';
-import { forgetWait, recallWait, UPDATE_WAIT_EVENT, type UpdateWait } from '../pages/SettingsPage/flyUpdateWait';
+import { forgetWait, readEndedWait, recallWait, UPDATE_WAIT_EVENT, type EndedWait, type UpdateWait } from '../pages/SettingsPage/flyUpdateWait';
 
 /**
  * The update this tab started, and its rollback, at the app-shell level
@@ -52,6 +52,8 @@ function useGuardStatus(wait: UpdateWait | null, guard: FlyRollbackGuard | null)
   const [status, setStatus] = useState<GuardStatus | null>(null);
   const [receivedAt, setReceivedAt] = useState(0);
   const [updated, setUpdated] = useState<string | null>(null);
+  /** The instance answers on another version and its record says the update ended (G3): the wait is dropped. */
+  const [ended, setEnded] = useState<EndedWait | null>(null);
   const active = useRef(true);
   const accept = useCallback((read: GuardStatus) => {
     setStatus(read);
@@ -66,11 +68,20 @@ function useGuardStatus(wait: UpdateWait | null, guard: FlyRollbackGuard | null)
       const read = await readGuardStatus(guard);
       if (!active.current) return;
       if (read) accept(read);
-      // The guard leaves once the new version is up.
-      const isUp = read ? read.update?.instanceUp === true : await readRunningVersion() === wait.target;
+      // The guard leaves once the new version is up, and a minute after a rollback ended.
+      const version = read ? null : await readRunningVersion();
+      const isUp = read ? read.update?.instanceUp === true : version === wait.target;
       if (!active.current) return;
       if (isUp) {
         setUpdated(wait.target);
+        forgetWait();
+        return;
+      }
+      // Gone, and the instance answers on another version: its record says whether the update ended (rolled back).
+      const over = !read && version !== null ? await readEndedWait(wait) : null;
+      if (!active.current) return;
+      if (over) {
+        setEnded(over);
         forgetWait();
         return;
       }
@@ -83,7 +94,7 @@ function useGuardStatus(wait: UpdateWait | null, guard: FlyRollbackGuard | null)
     };
   }, [guard, wait, accept]);
 
-  return { status, receivedAt, accept, updated, dismissUpdated: () => setUpdated(null) };
+  return { status, receivedAt, accept, updated, dismissUpdated: () => setUpdated(null), ended, dismissEnded: () => setEnded(null) };
 }
 
 /** A clock that ticks every second while `running`. */
@@ -131,6 +142,18 @@ function UpdatedView({ version, onDismiss }: { version: string; onDismiss(): voi
   );
 }
 
+function EndedView({ ended, onDismiss }: { ended: EndedWait; onDismiss(): void }) {
+  return (
+    <Shell tone={ended.rolledBack ? 'warn' : 'error'}>
+      <p>{ended.message}</p>
+      <div className="mt-2 flex gap-2">
+        {ended.rolledBack && <button type="button" className={PRIMARY} onClick={() => window.location.reload()}>Reload</button>}
+        <button type="button" className={SECONDARY} onClick={onDismiss}>Dismiss</button>
+      </div>
+    </Shell>
+  );
+}
+
 function Footer({ error, cli }: { error: string | null; cli: string }) {
   return (
     <>
@@ -143,9 +166,10 @@ function Footer({ error, cli }: { error: string | null; cli: string }) {
 export default function FlyUpdateRecovery() {
   const wait = useUpdateWait();
   const guard = wait?.recovery?.guard ?? null;
-  const { status, receivedAt, accept, updated, dismissUpdated } = useGuardStatus(wait, guard);
+  const { status, receivedAt, accept, updated, dismissUpdated, ended, dismissEnded } = useGuardStatus(wait, guard);
   const actions = useGuardActions(guard, accept);
   if (updated) return <UpdatedView version={updated} onDismiss={dismissUpdated} />;
+  if (ended) return <EndedView ended={ended} onDismiss={dismissEnded} />;
   if (!wait || !guard) return null;
   return <RecoveryBody wait={wait} status={status} receivedAt={receivedAt} actions={actions} />;
 }
