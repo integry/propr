@@ -392,10 +392,9 @@ async function refreshCredentialsFile(request: RefreshRequest, deps: RefreshDepe
             try { fs.rmSync(rotationPath, { force: true }); } catch { /* matches no token any more */ }
             const rotatedToken = typeof updated.refreshToken === 'string' ? updated.refreshToken.trim() : '';
             tidy(rotatedToken);
-            // The login the token endpoint accepted: the one this refresh read and spent.
-            const accepted = deps.fingerprint ? { login: deps.fingerprint(refreshToken) } : {};
+            // Report the login the token endpoint accepted: the one this refresh read and spent.
             return !isExpired(updated.expiresAt) && updated.expiresAt
-                ? { status: 'refreshed', mtimeMs: writtenAt, ...accepted }
+                ? { status: 'refreshed', mtimeMs: writtenAt, ...(deps.fingerprint ? { login: deps.fingerprint(refreshToken) } : {}) }
                 : { status: 'failed', mtimeMs: writtenAt, detail: 'no usable expiry in rotated credentials' };
         };
         /**
