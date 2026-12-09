@@ -22,7 +22,7 @@ import { createHash, randomBytes, scryptSync } from 'node:crypto';
 import logger from '../utils/logger.js';
 import { claudeTokenFingerprint, noteClaudeRefreshRejection, resetClaudeRefreshRejections } from './agentTankClaudeRefreshRejection.js';
 
-export { claudeRejectedRefreshLogin, claudeTokenFingerprint } from './agentTankClaudeRefreshRejection.js';
+export { claudeAcceptedRefreshLogin, claudeRejectedRefreshLogin, claudeTokenFingerprint } from './agentTankClaudeRefreshRejection.js';
 
 // Public, non-secret request parameters of Claude Code's refresh flow. They are
 // named neutrally because they are embedded in the refresh script handed to
@@ -111,7 +111,7 @@ interface RefreshOutcome {
     mtimeMs: number | null;
     /** Failure category, free of credential material. */
     detail?: string;
-    /** Fingerprint of the login the token endpoint refused (see {@link claudeTokenFingerprint}). */
+    /** Fingerprint of the login the token endpoint refused, or accepted (see {@link claudeTokenFingerprint}). */
     login?: string;
 }
 
@@ -392,8 +392,10 @@ async function refreshCredentialsFile(request: RefreshRequest, deps: RefreshDepe
             try { fs.rmSync(rotationPath, { force: true }); } catch { /* matches no token any more */ }
             const rotatedToken = typeof updated.refreshToken === 'string' ? updated.refreshToken.trim() : '';
             tidy(rotatedToken);
+            // The login the token endpoint accepted: the one this refresh read and spent.
+            const accepted = deps.fingerprint ? { login: deps.fingerprint(refreshToken) } : {};
             return !isExpired(updated.expiresAt) && updated.expiresAt
-                ? { status: 'refreshed', mtimeMs: writtenAt }
+                ? { status: 'refreshed', mtimeMs: writtenAt, ...accepted }
                 : { status: 'failed', mtimeMs: writtenAt, detail: 'no usable expiry in rotated credentials' };
         };
         /**

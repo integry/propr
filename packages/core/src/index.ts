@@ -412,7 +412,7 @@ export {
 export { environmentCredentialPresent, storedConfigCredentialPresent } from './agents/credentials/configuredCredentials.js';
 export { readCredentialStoreFile, writeCredentialStoreFiles, type CredentialStoreWrite, type CredentialStoreWrites, type CredentialStoreWriterOptions } from './agents/credentials/credentialStoreWriter.js';
 export {
-    claudeCredentialsDir, claudeLoginFingerprint, clearAgentAuthFailure, noteClaudeRunAuthOutcome, readAgentAuthFailure,
+    claudeCredentialsDir, claudeLoginFingerprint, clearAgentAuthFailure, clearClaudeLoginRejected, noteClaudeRunAuthOutcome, readAgentAuthFailure,
     withClaudeRunLogin,
     recordClaudeLoginRejected, redisAgentAuthFailureStore, setAgentAuthFailureStore, storedLoginRejected,
     type AgentAuthFailure, type AgentAuthFailureStore,
@@ -614,6 +614,7 @@ export {
     type BundledUsageView,
     clearBundledAgentTankCache
 } from './services/agentTankBundledRunner.js';
+export { bundledProbeAgent } from './services/agentTankBundledSources.js';
 export { setLastKnownStore as setBundledLastKnownStore, type LastKnownStore as BundledLastKnownStore } from './services/agentTankBundledLastKnown.js';
 export type { BuildOpenCodePromptOptions, OpenCodeDockerArgsParams, OpenCodeEvent, ParsedOpenCodeOutput } from './agents/impl/openCodeUtils.js';
 export { VibeAgent, parseVibeConversationLog, parseVibeOutput } from './agents/impl/VibeAgent.js';

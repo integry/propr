@@ -5,20 +5,21 @@
  * container).
  */
 
-import { clearAgentAuthFailure, recordClaudeLoginRejected } from '../agents/credentials/agentAuthFailures.js';
-import { claudeRejectedRefreshLogin, type ClaudeOAuthRefreshStatus } from './agentTankClaudeOAuthRefresh.js';
+import { clearClaudeLoginRejected, recordClaudeLoginRejected } from '../agents/credentials/agentAuthFailures.js';
+import { claudeAcceptedRefreshLogin, claudeRejectedRefreshLogin, type ClaudeOAuthRefreshStatus } from './agentTankClaudeOAuthRefresh.js';
 
 /**
  * A refresh the token endpoint rejected marks the login that refresh read as
  * expired, while the store still holds it (see `agentAuthFailures.ts`); a
- * successful one clears an earlier failure. Any other status, including a
+ * successful one clears a failure recorded for the login it refreshed, never
+ * one recorded meanwhile for another login. Any other status, including a
  * cooldown, says nothing new. Never throws.
  */
 export async function noteClaudeProbeRefresh(
     agentId: string, hostConfigPath: string, status: ClaudeOAuthRefreshStatus,
 ): Promise<void> {
     if (status === 'refreshed') {
-        await clearAgentAuthFailure(agentId);
+        await clearClaudeLoginRejected(agentId, claudeAcceptedRefreshLogin(hostConfigPath));
         return;
     }
     const rejected = status === 'failed' ? claudeRejectedRefreshLogin(hostConfigPath) : undefined;

@@ -9,8 +9,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import {
+    claudeAcceptedRefreshLogin,
     claudeRejectedRefreshLogin,
+    claudeTokenFingerprint,
     ensureFreshClaudeCredentials,
     resetClaudeOAuthRefreshState,
     settleClaudeHostRefresh,
@@ -34,6 +37,7 @@ beforeEach(() => {
         get: async id => failures.get(id),
         set: async (id, failure) => { failures.set(id, failure); },
         clear: async id => { failures.delete(id); },
+        clearLogin: async (id, fingerprint) => failures.get(id)?.fingerprint === fingerprint && failures.delete(id),
     });
     fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({
         claudeAiOauth: { accessToken: 'expired-access', refreshToken: 'revoked-refresh', expiresAt: now - 1_000 },
@@ -72,13 +76,32 @@ test('a rate-limited or unreachable token endpoint records nothing', async () =>
     assert.equal(failures.size, 0);
 });
 
-test('a successful refresh clears an earlier failure', async () => {
-    failures.set('claude-1', { fingerprint: 'earlier', recordedAt: now, source: 'run' });
-    const status = await probeWith(new Response(JSON.stringify({
-        access_token: 'new-access', refresh_token: 'new-refresh', expires_in: 28_800,
-    })));
+const ROTATED = () => new Response(JSON.stringify({
+    access_token: 'new-access', refresh_token: 'new-refresh', expires_in: 28_800,
+}));
+
+test('a successful refresh clears an earlier failure of the login it refreshed', async () => {
+    const refreshed = claudeLoginFingerprint(fs.readFileSync(path.join(dir, '.credentials.json')));
+    failures.set('claude-1', { fingerprint: refreshed!, recordedAt: now, source: 'run' });
+    const status = await probeWith(ROTATED());
     assert.equal(status, 'refreshed');
+    assert.equal(claudeAcceptedRefreshLogin(dir), refreshed);
     assert.equal(failures.size, 0);
+});
+
+test('a successful refresh keeps a failure recorded for another login', async () => {
+    // Recorded (by a run, say) for a login other than the one this refresh spent.
+    const other = claudeTokenFingerprint(createHash, 'another-login');
+    failures.set('claude-1', { fingerprint: other, recordedAt: now, source: 'run' });
+    assert.equal(await probeWith(ROTATED()), 'refreshed');
+    assert.equal(failures.get('claude-1')?.fingerprint, other);
+});
+
+test('the refresh program run in a container reports the login it refreshed', () => {
+    const fingerprint = claudeLoginFingerprint(fs.readFileSync(path.join(dir, '.credentials.json')));
+    assert.equal(settleClaudeHostRefresh(dir, JSON.stringify({ status: 'refreshed', mtimeMs: 1, login: fingerprint })), 'refreshed');
+    assert.equal(claudeAcceptedRefreshLogin(dir), fingerprint);
+    assert.equal(claudeRejectedRefreshLogin(dir), undefined);
 });
 
 test('a rejected refresh records nothing once the store holds another login', async () => {

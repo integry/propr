@@ -106,6 +106,16 @@ export async function collectBundledAgents(configured?: AgentConfig[]): Promise<
 }
 
 /**
+ * The agent whose account a bundled probe inspects for `provider` (an Agent
+ * Tank provider key such as `claude`): the first enabled eligible one, by the
+ * same rule the probe uses (see {@link collectBundledAgents}). Undefined when
+ * no enabled agent of that provider is eligible.
+ */
+export async function bundledProbeAgent(provider: string, configured?: AgentConfig[]): Promise<AgentConfig | undefined> {
+    return (await collectBundledAgents(configured)).find(source => source.entry.provider === provider)?.agent;
+}
+
+/**
  * Which account each provider's usage row describes now: the alias a probe
  * would inspect, and every enabled alias of the provider. An enabled account
  * whose credentials are unreadable at the moment is still configured, so its

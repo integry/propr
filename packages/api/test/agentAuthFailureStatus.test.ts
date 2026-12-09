@@ -10,7 +10,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, afterEach, beforeEach, test } from 'node:test';
 import {
+  claudeCredentialsDir,
+  claudeLoginFingerprint,
   closeConnection,
+  recordClaudeLoginRejected,
   noteClaudeRunAuthOutcome,
   shutdownQueue,
   setAgentAuthFailureStore,
@@ -21,6 +24,7 @@ import {
 } from '@propr/core';
 import { getManagedAgentConfigPath } from '@propr/shared';
 import { readStoredAgentAuth, remoteCredentialProblem } from '../services/agentCredentialStore.js';
+import { claudeProbeLoginExpired } from '../services/agentTankUsageResponse.js';
 
 const OAUTH_EXPIRED = 'Failed to authenticate: OAuth session expired and could not be refreshed';
 
@@ -35,6 +39,7 @@ function memoryStore(): AgentAuthFailureStore {
     get: async id => failures.get(id),
     set: async (id, failure) => { failures.set(id, failure); },
     clear: async id => { failures.delete(id); },
+    clearLogin: async (id, fingerprint) => failures.get(id)?.fingerprint === fingerprint && failures.delete(id),
   };
 }
 
@@ -68,8 +73,10 @@ function storeLogin(agent: AgentConfig, refreshToken: string): void {
 }
 
 /** A run of `agent` that ends with `outcome`, after `during` ran while it was in flight. */
-async function run(agent: AgentConfig, outcome: { success: boolean; error?: string }, during?: () => void): Promise<void> {
-  const { result, login } = await withClaudeRunLogin(agent, async () => { during?.(); return outcome; });
+async function run(
+  agent: AgentConfig, outcome: { success: boolean; error?: string }, during?: () => void | Promise<void>,
+): Promise<void> {
+  const { result, login } = await withClaudeRunLogin(agent, async () => { await during?.(); return outcome; });
   await noteClaudeRunAuthOutcome(agent, result, login);
 }
 
@@ -97,6 +104,40 @@ test('a later successful run clears the recorded failure', async () => {
 
   await run(agent, { success: true });
   assert.equal((await readStoredAgentAuth(agent)).status, 'ready');
+});
+
+test('a run that succeeded with an earlier login keeps the rejection of the login stored since', async () => {
+  const agent = claudeAgent();
+  storeLogin(agent, 'sk-ant-ort01-login-a');
+  // Run A uses login A. While it is in flight a re-login stores login B, and
+  // another run sees B rejected. Then run A finishes successfully.
+  await run(agent, { success: true }, async () => {
+    storeLogin(agent, 'sk-ant-ort01-login-b');
+    const loginB = claudeLoginFingerprint(fs.readFileSync(path.join(root, agent.id, '.claude', '.credentials.json')));
+    await recordClaudeLoginRejected(agent.id, claudeCredentialsDir(agent), 'run', loginB);
+  });
+  assert.equal(failures.size, 1);
+  assert.equal((await readStoredAgentAuth(agent)).status, 'expired', 'success with login A says nothing of login B');
+
+  // A run that succeeds with login B itself clears it.
+  await run(agent, { success: true });
+  assert.equal(failures.size, 0);
+  assert.equal((await readStoredAgentAuth(agent)).status, 'ready');
+});
+
+test('the usage probe reports Claude expired by the account it inspects, not by another one', async () => {
+  const selected = claudeAgent('claude-1');
+  const other = claudeAgent('claude-2');
+  storeLogin(selected, 'sk-ant-ort01-rejected');
+  storeLogin(other, 'sk-ant-ort01-usable');
+  await run(selected, { success: false, error: OAUTH_EXPIRED });
+  assert.equal((await readStoredAgentAuth(selected)).status, 'expired');
+  assert.equal((await readStoredAgentAuth(other)).status, 'ready');
+
+  // The first enabled Claude agent is the one a bundled probe inspects.
+  assert.equal(await claudeProbeLoginExpired([selected, other]), true);
+  assert.equal(await claudeProbeLoginExpired([other, selected]), false);
+  assert.equal(await claudeProbeLoginExpired([{ ...other, enabled: false }, selected]), true);
 });
 
 test('other run failures record nothing', async () => {

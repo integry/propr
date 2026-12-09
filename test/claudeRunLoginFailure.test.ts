@@ -33,6 +33,7 @@ beforeEach(() => {
         get: async id => failures.get(id),
         set: async (id, failure) => { failures.set(id, failure); },
         clear: async id => { failures.delete(id); },
+        clearLogin: async (id, fingerprint) => failures.get(id)?.fingerprint === fingerprint && failures.delete(id),
     });
 });
 

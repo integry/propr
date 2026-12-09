@@ -1,4 +1,5 @@
 import * as configManager from '@propr/core';
+import type { AgentConfig } from '@propr/core';
 import { getAgentTankStatuses, getBundledAgentTankProbeIssue, getBundledUsageView, type AgentStatusResponse } from '@propr/core';
 
 /** What `/api/config/agent-tank/usage` answers, and what the shell snapshot pushes. */
@@ -21,18 +22,19 @@ export type AgentTankAuthErrorRow = AgentStatusResponse & { authError: 'expired'
 export const CLAUDE_USAGE_LOGIN_EXPIRED = 'The stored Claude login has expired. Log in again in Coding agents.';
 
 /**
- * Whether every enabled Claude agent that has a stored login has it rejected
- * (expired, or refused by the provider), so no probe can measure Claude.
- * False when any Claude login is usable, or none is stored.
+ * Whether the stored login of the Claude account a bundled probe inspects is
+ * expired, or was refused by the provider. Only that account is measured (the
+ * first enabled one wins, see `bundledProbeAgent`), so another Claude agent's
+ * usable login cannot stand in for it. False when no Claude account is
+ * inspected or its login is not known to be expired.
  */
-async function claudeLoginsExpired(): Promise<boolean> {
+export async function claudeProbeLoginExpired(agents?: AgentConfig[]): Promise<boolean> {
   try {
     // Loaded here, not at module scope, so readers without the credential store
     // (and tests that replace @propr/core) still get the usage response.
     const { readStoredAgentAuth } = await import('./agentCredentialStore.js');
-    const claude = (await configManager.loadAgents()).filter(agent => agent.enabled && agent.type === 'claude');
-    const statuses = await Promise.all(claude.map(agent => readStoredAgentAuth(agent).then(auth => auth.status)));
-    return statuses.includes('expired') && !statuses.includes('ready');
+    const probed = await configManager.bundledProbeAgent('claude', agents);
+    return probed ? (await readStoredAgentAuth(probed)).status === 'expired' : false;
   } catch {
     return false;
   }
@@ -86,7 +88,7 @@ export async function readAgentTankUsageResponse(
   if (settings.mode !== 'bundled') {
     return agents ? { enabled: true, mode: settings.mode, agents } : { enabled: true, mode: settings.mode, error: 'unreachable' };
   }
-  const view = await withClaudeAuthError(await getBundledUsageView(agents), options.claudeLoginsExpired ?? claudeLoginsExpired);
+  const view = await withClaudeAuthError(await getBundledUsageView(agents), options.claudeLoginsExpired ?? (() => claudeProbeLoginExpired()));
   if (Object.keys(view.agents).length === 0) {
     // Nothing to show. A run that measured nothing (`agents` is undefined) or
     // settled empty with a probe issue (`{}`: every configured account was left

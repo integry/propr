@@ -9,7 +9,7 @@
  * the store still holds that login. Status readers compare that fingerprint with the login
  * stored now: a new login (re-login, or a write-back of a rotated token)
  * no longer matches, so the failure lapses on its own. A later run or probe
- * that succeeds clears it.
+ * that succeeds with that same login clears it.
  *
  * Failures are kept in the instance's Redis so the API sees what a worker
  * recorded; without a configured Redis they live in this process only.
@@ -41,6 +41,12 @@ export interface AgentAuthFailureStore {
     get(agentId: string): Promise<AgentAuthFailure | undefined>;
     set(agentId: string, failure: AgentAuthFailure, ttlMs: number): Promise<void>;
     clear(agentId: string): Promise<void>;
+    /**
+     * Forget the agent's failure only while it is recorded for `fingerprint`,
+     * atomically: a failure recorded meanwhile for another login stays.
+     * Whether one was forgotten.
+     */
+    clearLogin(agentId: string, fingerprint: string): Promise<boolean>;
 }
 
 const KEY_PREFIX = 'propr:agent-auth-failure:';
@@ -48,6 +54,8 @@ const KEY_PREFIX = 'propr:agent-auth-failure:';
 const FAILURE_TTL_MS = 30 * 24 * 60 * 60_000;
 const CLAUDE_CREDENTIALS_FILE = '.credentials.json';
 const LABEL = 'Agent auth failure';
+/** Delete KEYS[1] only while it still holds ARGV[1], the value the caller checked. */
+const DELETE_IF_UNCHANGED = `if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0`;
 
 function parseFailure(raw: string | null | undefined): AgentAuthFailure | undefined {
     if (!raw) return undefined;
@@ -70,6 +78,10 @@ function memoryStore(): AgentAuthFailureStore {
         get: async agentId => failures.get(agentId),
         set: async (agentId, failure) => { failures.set(agentId, failure); },
         clear: async agentId => { failures.delete(agentId); },
+        clearLogin: async (agentId, fingerprint) => {
+            if (failures.get(agentId)?.fingerprint !== fingerprint) return false;
+            return failures.delete(agentId);
+        },
     };
 }
 
@@ -83,6 +95,14 @@ export function redisAgentAuthFailureStore(env: NodeJS.ProcessEnv = process.env)
             await client.set(KEY_PREFIX + agentId, JSON.stringify(failure), 'PX', ttlMs);
         }),
         clear: agentId => withFailFastRedis(config, LABEL, async client => { await client.del(KEY_PREFIX + agentId); }),
+        clearLogin: (agentId, fingerprint) => withFailFastRedis(config, LABEL, async client => {
+            const key = KEY_PREFIX + agentId;
+            const raw = await client.get(key);
+            if (!raw || parseFailure(raw)?.fingerprint !== fingerprint) return false;
+            // Compared with the exact value read, so a failure another run or probe
+            // recorded since (for another login) is never deleted.
+            return Number(await client.eval(DELETE_IF_UNCHANGED, 1, key, raw)) > 0;
+        }),
     };
 }
 
@@ -186,10 +206,27 @@ export async function withClaudeRunLogin<T>(
 }
 
 /**
+ * Forget an agent's recorded failure only if it was recorded for `login`, the
+ * fingerprint of a login a run or probe just used successfully. A failure of
+ * another login (one stored, and rejected, while that run or probe was in
+ * flight) stays. Nothing is cleared for an unknown login. Never throws.
+ */
+export async function clearClaudeLoginRejected(agentId: string, login: string | undefined): Promise<boolean> {
+    if (!login) return false;
+    try {
+        return await failureStore().clearLogin(agentId, login);
+    } catch (error) {
+        logger.debug({ agentId, error: (error as Error).message }, 'Could not clear the recorded agent auth failure');
+        return false;
+    }
+}
+
+/**
  * Note what a finished Claude run says about its stored login: a run that
  * failed because the OAuth refresh was rejected records the failure against
  * `login`, the login it used (see {@link withClaudeRunLogin}), while the
- * store still holds it; a run that succeeded clears any earlier one. Other
+ * store still holds it; a run that succeeded clears a failure recorded for
+ * that same login, never one recorded since for another login. Other
  * failures (rate limits, network errors, timeouts) change nothing. Never throws.
  */
 export async function noteClaudeRunAuthOutcome(
@@ -200,7 +237,7 @@ export async function noteClaudeRunAuthOutcome(
     if (agent.type !== 'claude') return;
     try {
         if (outcome.success) {
-            await clearAgentAuthFailure(agent.id);
+            await clearClaudeLoginRejected(agent.id, login);
             return;
         }
         // Only the error is read: a failed run's response is the agent's own text,
