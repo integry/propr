@@ -18,7 +18,8 @@ await mock.module('@propr/core', {
 });
 const { evaluatePRCommentPreExecutionRecovery } = await import('../src/jobs/prCommentCollisionRecovery.js');
 const { FlyMachinesRuntime } = await import('../packages/core/src/agents/runtime/flyMachinesRuntime.ts');
-const { ORPHANED_MACHINE_IDLE_MS } = await import('../packages/core/src/agents/runtime/fly/orphans.ts');
+const { ORPHANED_MACHINE_IDLE_MS, setFlyCredentialRecoveryReporter } = await import('../packages/core/src/agents/runtime/fly/orphans.ts');
+type CredentialRecoveryFailure = import('../packages/core/src/agents/runtime/fly/orphans.ts').FlyCredentialRecoveryFailure;
 const { machineLimitRetry } = await import('../packages/core/src/agents/runtime/fly/machineLimit.ts');
 const { RUN } = await import('../packages/core/src/agents/runtime/fly/wrapper.ts');
 const { closeConnection } = await import('../packages/core/src/db/connection.ts');
@@ -44,7 +45,7 @@ test('a worker killed mid-run on Fly Machines: recovery ends the orphaned Machin
     // The agent finishes after its worker is gone. Its Machine stays started, waiting for collection.
     fs.writeFileSync(path.join(root, 'finish'), '');
     await waitFor(() => api.status(id) === 'exited 0', 'the agent exits');
-    assert.deepEqual(await api.listTaskMachines(taskId), [{ id, state: 'started' }]);
+    assert.deepEqual((await api.listTaskMachines(taskId)).map(({ id, state }) => ({ id, state })), [{ id, state: 'started' }]);
 
     // The restarted worker: BullMQ retries the stalled job, and PR comment recovery inspects the task.
     const runtime = new FlyMachinesRuntime(api, localFlyEnv(), async () => []);
@@ -63,7 +64,7 @@ test('a worker killed mid-run on Fly Machines: recovery ends the orphaned Machin
     api.age(id, ORPHANED_MACHINE_IDLE_MS + 1000);
     const second = await recover(replacementId, replacement);
     assert.equal(second.result, undefined, 'the recovered job goes on to run the agent');
-    assert.deepEqual(await api.listTaskMachines(taskId), [{ id, state: 'destroyed' }]);
+    assert.deepEqual((await api.listTaskMachines(taskId)).map(({ id, state }) => ({ id, state })), [{ id, state: 'destroyed' }]);
     assert.equal(await runtime.inspectTaskLiveness(taskId), 'not_found');
 
     // The retry runs to completion and removes its own Machine.
@@ -154,4 +155,126 @@ test('an exited guest with nothing to keep ends itself once its lost worker stay
     await waitFor(() => api.gone_(id), 'the guest ends itself', 30_000);
     assert.ok(Date.now() - exitedAt >= guestOrphanTimeoutMs - 1000, 'the guest waited for the orphan window');
     assert.equal(fs.existsSync(path.join(api.dir(id), 'destroyed')), false, 'nothing destroyed it');
+});
+
+/**
+ * A Claude login whose canonical store is `root/canonical`, with per-run copies and recovery records under
+ * `root/runs`. The env reaches the worker process the test spawns. Failed and completed recoveries are captured.
+ */
+function claudeLogin(t: { after(fn: () => void): void }, root: string) {
+    const canonical = path.join(root, 'canonical');
+    fs.mkdirSync(canonical);
+    const file = path.join(canonical, '.credentials.json');
+    fs.writeFileSync(file, '{"claudeAiOauth":{"refreshToken":"synthetic-original"}}');
+    const saved = { runs: process.env.PROPR_AGENT_CREDENTIAL_RUN_DIR, login: process.env.FLY_CRASH_CREDENTIAL_ROOT };
+    process.env.PROPR_AGENT_CREDENTIAL_RUN_DIR = path.join(root, 'runs');
+    process.env.FLY_CRASH_CREDENTIAL_ROOT = canonical;
+    const failures: CredentialRecoveryFailure[] = [];
+    const recovered: string[] = [];
+    setFlyCredentialRecoveryReporter({ failed: async failure => { failures.push(failure); }, recovered: async (_app, machine) => { recovered.push(machine); } });
+    t.after(() => {
+        setFlyCredentialRecoveryReporter(undefined);
+        for (const [name, value] of [['PROPR_AGENT_CREDENTIAL_RUN_DIR', saved.runs], ['FLY_CRASH_CREDENTIAL_ROOT', saved.login]] as const) {
+            if (value === undefined) delete process.env[name]; else process.env[name] = value;
+        }
+    });
+    return { file, failures, recovered, records: () => fs.readdirSync(path.join(root, 'runs', 'fly-recovery')).filter(name => name.endsWith('.json')) };
+}
+
+const refreshed = '{"claudeAiOauth":{"refreshToken":"synthetic-rotated"}}';
+const guestCredentials = (api: InstanceType<typeof LocalMachines>, id: string) => path.join(api.dir(id), 'fs', 'home', 'node', '.claude', '.credentials.json');
+
+test('a worker killed after the agent refreshed its login: recovery writes the new token back before the retry, which runs with it', { timeout: 180_000 }, async t => {
+    const { root, api } = machinesRoot(t);
+    const login = claudeLogin(t, root);
+    const taskId = 'review-task';
+    const { id } = await killWorkerMidRun(t, root, api, taskId);
+    assert.deepEqual(login.records().length, 1, 'the worker kept a recovery record before creating the Machine');
+
+    // The CLI refreshes (rotating the tokens: the stored refresh token is now dead) and exits; nobody writes it back.
+    fs.writeFileSync(path.join(root, 'refresh-credentials'), refreshed);
+    fs.writeFileSync(path.join(root, 'finish'), '');
+    await waitFor(() => api.status(id) === 'exited 0', 'the agent exits');
+    assert.equal(fs.readFileSync(guestCredentials(api, id), 'utf8'), refreshed);
+    assert.ok(fs.existsSync(path.join(api.runDir(id), 'credential-pending')));
+    assert.notEqual(fs.readFileSync(login.file, 'utf8'), refreshed);
+
+    // The restarted worker's recovery inspects the task before retrying it: the token is back before it reports the Machine stopped.
+    const runtime = new FlyMachinesRuntime(api, localFlyEnv(), async () => []);
+    api.age(id, ORPHANED_MACHINE_IDLE_MS + 1000);
+    assert.equal(await runtime.inspectTaskLiveness(taskId), 'stopped');
+    assert.equal(fs.readFileSync(login.file, 'utf8'), refreshed, 'the refreshed token was written back');
+    assert.ok(api.gone_(id) && fs.existsSync(path.join(api.dir(id), 'destroyed')), 'the Machine is destroyed once its credentials are back');
+    assert.deepEqual(login.failures, []);
+    assert.deepEqual(login.recovered, [id]);
+    assert.deepEqual(login.records(), [], 'the recovery record is gone');
+
+    // The retry stages the recovered token, not the dead one.
+    fs.rmSync(path.join(root, 'refresh-credentials'));
+    const retry = runtime.start(flyCrashRunSpec(), { taskId: 'review-task-retry', timeout: 600_000 });
+    await waitFor(() => api.machines().length === 2, 'the retry creates its Machine');
+    const retryId = api.machines().find(machine => machine.id !== id)!.id;
+    assert.equal(fs.readFileSync(guestCredentials(api, retryId), 'utf8'), refreshed);
+    assert.equal((await retry.wait()).exitCode, 0);
+    await retry.release!();
+    assert.ok(api.gone_(retryId));
+    assert.equal(fs.readFileSync(login.file, 'utf8'), refreshed);
+});
+
+test('a launch that staged its credentials before a sweep recovered refreshed ones stages them again', { timeout: 180_000 }, async t => {
+    const { root, api } = machinesRoot(t);
+    const login = claudeLogin(t, root);
+    const { id } = await killWorkerMidRun(t, root, api, 'review-task');
+    fs.writeFileSync(path.join(root, 'refresh-credentials'), refreshed);
+    fs.writeFileSync(path.join(root, 'finish'), '');
+    await waitFor(() => api.status(id) === 'exited 0', 'the agent exits');
+    api.age(id, ORPHANED_MACHINE_IDLE_MS + 1000);
+    fs.rmSync(path.join(root, 'refresh-credentials'));
+
+    // BullMQ retries without inspecting the old task: the launch's own sweep recovers the token before the Machine is created.
+    const runtime = new FlyMachinesRuntime(api, localFlyEnv(), async () => []);
+    const retry = runtime.start(flyCrashRunSpec(), { taskId: 'review-task-retry', timeout: 600_000 });
+    await waitFor(() => api.machines().length === 2, 'the retry creates its Machine');
+    const retryId = api.machines().find(machine => machine.id !== id)!.id;
+    assert.equal(fs.readFileSync(login.file, 'utf8'), refreshed);
+    assert.equal(fs.readFileSync(guestCredentials(api, retryId), 'utf8'), refreshed, 'the retry runs with the recovered token');
+    assert.ok(api.gone_(id));
+    assert.equal((await retry.wait()).exitCode, 0);
+    await retry.release!();
+});
+
+test('refreshed credentials that cannot be collected keep the Machine and are reported for the task and the provider', { timeout: 180_000 }, async t => {
+    const { root, api } = machinesRoot(t);
+    const login = claudeLogin(t, root);
+    const taskId = 'review-task';
+    const { id } = await killWorkerMidRun(t, root, api, taskId);
+    fs.writeFileSync(path.join(root, 'refresh-credentials'), refreshed);
+    fs.writeFileSync(path.join(root, 'finish'), '');
+    await waitFor(() => api.status(id) === 'exited 0', 'the agent exits');
+    const original = fs.readFileSync(login.file, 'utf8');
+
+    api.failExports = true;
+    const runtime = new FlyMachinesRuntime(api, localFlyEnv(), async () => []);
+    api.age(id, ORPHANED_MACHINE_IDLE_MS + 1000);
+    // The failure is definitive for this check: the task may retry, and the operator is told.
+    assert.equal(await runtime.inspectTaskLiveness(taskId), 'stopped');
+    assert.equal(api.gone_(id), false, 'the Machine holding the only valid token is kept');
+    assert.equal(fs.readFileSync(login.file, 'utf8'), original);
+    assert.equal(login.failures.length, 1);
+    const [failure] = login.failures;
+    assert.equal(failure.provider, 'claude');
+    assert.equal(failure.taskId, taskId);
+    assert.equal(failure.machine, id);
+    assert.match(failure.location, new RegExp(`Fly app agents, Machine ${id}, /home/node/.claude`));
+    assert.match(failure.reason, /export failed/);
+    assert.equal(login.records().length, 1, 'the recovery record stays for another attempt');
+
+    // Reported once; a later check that can collect writes the token back, clears the report and destroys the Machine.
+    assert.equal(await runtime.inspectTaskLiveness(taskId), 'stopped');
+    assert.equal(login.failures.length, 1);
+    api.failExports = false;
+    assert.equal(await runtime.inspectTaskLiveness(taskId), 'stopped');
+    assert.equal(fs.readFileSync(login.file, 'utf8'), refreshed);
+    assert.deepEqual(login.recovered, [id]);
+    assert.ok(api.gone_(id));
 });

@@ -5,6 +5,7 @@ import { flyConfig } from './config.js';
 import { helper } from './launch.js';
 import { POLL_FAILURE_TOLERANCE } from './startInstalls.js';
 import { RUN } from './wrapper.js';
+import { collectFlyOrphanCredentials, removeFlyCredentialRecoveryRecord } from './credentialRecovery.js';
 
 /**
  * Recovery after a lost control plane. A Fly agent Machine stays `started` after its agent exits,
@@ -64,32 +65,130 @@ async function inspectAgentMachine(api: MachinesApi, id: string): Promise<FlyMac
 
 type Recovery = { outcome: 'running' | 'stopped'; /** Set while a worker was in contact recently: when the Machine counts as orphaned. */ orphanedInMs?: number };
 
+/** An orphaned Machine to recover: its launch name finds the credential recovery record; task and provider label reports. */
+export interface FlyOrphanContext { app: string; taskId?: string; name?: string; agent?: string }
+
+/** A failed credential recovery, for the operator: the Machine that still holds the only valid token. */
+export interface FlyCredentialRecoveryFailure {
+    app: string; machine: string; provider: string; taskId?: string;
+    /** Where the refreshed credentials are: Fly app, Machine and guest path. */
+    location: string;
+    reason: string;
+    /** The canonical store the token belongs to and its token files, when the record names them. */
+    canonicalRoot?: string;
+    files?: string[];
+}
+
+export interface FlyCredentialRecoveryReporter {
+    failed(failure: FlyCredentialRecoveryFailure): Promise<void>;
+    recovered(app: string, machine: string): Promise<void>;
+}
+
+const issueKey = (app: string, machine: string) => `fly:${app}:${machine}`;
+
+/** Marks the provider in Agent Tank and the task; both are cleared or resolve once the token is back (see `credentialRecoveryIssues.ts`). */
+const defaultReporter: FlyCredentialRecoveryReporter = {
+    async failed(failure) {
+        const { recordCredentialRecoveryIssue, canonicalCredentialHashes, credentialRecoveryMessage } = await import('../../../services/credentialRecoveryIssues.js');
+        const issue = { provider: failure.provider, location: failure.location, reason: failure.reason, taskId: failure.taskId,
+            canonicalRoot: failure.canonicalRoot ?? '', canonical: failure.canonicalRoot ? canonicalCredentialHashes(failure.canonicalRoot, failure.files ?? []) : {} };
+        await recordCredentialRecoveryIssue(issueKey(failure.app, failure.machine), issue);
+        const { failFastRedisConfig } = await import('../../../utils/failFastRedis.js');
+        if (!failure.taskId || !failFastRedisConfig()) return;
+        try {
+            const { getStateManager } = await import('../../../utils/workerStateManager.js');
+            const manager = getStateManager();
+            const state = await manager.getTaskState(failure.taskId);
+            if (state) await manager.updateHistoryMetadata(failure.taskId, state.state,
+                { credentialRecovery: credentialRecoveryMessage({ ...issue, recordedAt: Date.now() }), credentialRecoveryMachine: failure.machine });
+        } catch (error) {
+            logger.warn({ taskId: failure.taskId, err: error }, 'Could not record the credential recovery failure on the task');
+        }
+    },
+    async recovered(app, machine) {
+        const { clearCredentialRecoveryIssue } = await import('../../../services/credentialRecoveryIssues.js');
+        await clearCredentialRecoveryIssue(issueKey(app, machine));
+    },
+};
+let reporter = defaultReporter;
+
+/** Test and embedder hook: where failed and completed credential recoveries are reported (`undefined`: Agent Tank and the task). */
+export function setFlyCredentialRecoveryReporter(next: FlyCredentialRecoveryReporter | undefined): void {
+    reporter = next ?? defaultReporter;
+}
+
+/** Machines whose failed credential recovery was reported; recovery is tried again on each check. */
+const credentialFailures = new Set<string>();
+
+type OrphanLabel = FlyOrphanContext & { provider: string };
+
+/**
+ * Writes an exited orphan's refreshed credentials back (see `credentialRecovery.ts`); fills in `label`
+ * from the recovery record. A failure keeps the Machine, is reported once and is tried again on each check.
+ */
+async function recoverCredentials(api: MachinesApi, id: string, workspaceRetained: boolean, label: OrphanLabel): Promise<boolean> {
+    const context = { ...label };
+    const collected = await collectFlyOrphanCredentials(api, id, label.name, workspaceRetained);
+    const record = collected.record;
+    Object.assign(label, { provider: record?.provider ?? label.provider, taskId: label.taskId ?? record?.taskId });
+    if (collected.ok) {
+        credentialFailures.delete(id);
+        await reporter.recovered(context.app, id).catch(() => {});
+        logger.warn({ ...label, machine: id, writeBack: collected.results.map(result => `${result.path}: ${result.outcome}`) },
+            'Recovered the refreshed credentials of an orphaned Fly agent Machine whose worker was lost; the task will be retried');
+        return true;
+    }
+    if (credentialFailures.has(id)) return false;
+    credentialFailures.add(id);
+    const guestPaths = record?.stores.map(store => store.guestPath).join(', ') ?? 'its credential store';
+    const failure: FlyCredentialRecoveryFailure = { app: context.app, machine: id, provider: label.provider, taskId: label.taskId,
+        location: `Fly app ${context.app}, Machine ${id}, ${guestPaths}`, reason: collected.reason,
+        canonicalRoot: record?.stores[0]?.canonicalRoot, files: record?.stores[0]?.outputs };
+    logger.error({ ...label, machine: id, reason: collected.reason },
+        `Credentials need recovery: could not write back the ${label.provider} credentials of an orphaned Fly agent Machine (task ${label.taskId ?? 'unknown'}). `
+        + `Keeping ${failure.location} until it auto-destroys; the task will be retried, and ${label.provider} runs may fail to authenticate until the credentials are recovered or the login is renewed`);
+    await reporter.failed(failure).catch(error => { logger.warn({ ...label, machine: id, err: error }, 'Could not report a credential recovery failure'); });
+    return false;
+}
+
 /**
  * Recovery's liveness for a `started` agent Machine of `taskId`. It is `running` while a worker
  * drives it (or may still be: recently probed, or not inspectable). An orphaned Machine is ended:
+ * - an exited agent's unreturned credentials are collected and written back first, as its worker
+ *   would have (see `credentialRecovery.ts`): a refresh during the run rotated the provider's
+ *   tokens, so the retry must not start with the dead stored token. Only then does recovery report
+ *   the Machine stopped. If they cannot be collected, the Machine is kept and the failure is
+ *   reported on the task and the provider (Agent Tank) as credentials needing recovery;
  * - without unreturned credentials or a kept workspace result it is destroyed, freeing its capacity
  *   slot, and the task retries;
  * - otherwise a running agent is stopped (SIGALRM ends the agent's process group and keeps the
- *   guest's files), and the exited guest is left to its retention window, after which it stops and
- *   auto-destroys, while the task retries. Losing the worker does not make those results disposable.
+ *   guest's files) and checked again once it exited, and an exited guest is left to its retention
+ *   window, after which it stops and auto-destroys, while the task retries. Losing the worker does
+ *   not make those results disposable.
  */
-export async function recoverFlyAgentMachine(api: MachinesApi, id: string, context: { app: string; taskId?: string }): Promise<'running' | 'stopped'> {
+export async function recoverFlyAgentMachine(api: MachinesApi, id: string, context: FlyOrphanContext): Promise<'running' | 'stopped'> {
     return (await recover(api, id, context)).outcome;
 }
 
-async function recover(api: MachinesApi, id: string, context: { app: string; taskId?: string }, quiet?: Set<string>): Promise<Recovery> {
+async function recover(api: MachinesApi, id: string, context: FlyOrphanContext, quiet?: Set<string>): Promise<Recovery> {
     if (owned.has(id)) return { outcome: 'running' };
-    const inspection = await inspectAgentMachine(api, id);
+    let inspection = await inspectAgentMachine(api, id);
     if (!inspection) return { outcome: 'running' };
     if (inspection.idleMs < ORPHANED_MACHINE_IDLE_MS) return { outcome: 'running', orphanedInMs: ORPHANED_MACHINE_IDLE_MS - inspection.idleMs };
     const exited = inspection.state.startsWith('exited') || inspection.state === 'install-failed';
-    const details = { ...context, machine: id, status: inspection.state, idleMs: inspection.idleMs };
+    const label: OrphanLabel = { ...context, provider: context.agent ?? 'unknown' };
+    if (exited && inspection.credentialPending) {
+        if (!await recoverCredentials(api, id, inspection.workspaceRetained, label)) return { outcome: 'stopped' };
+        inspection = { ...inspection, credentialPending: false };
+    }
+    const details = { ...label, machine: id, status: inspection.state, idleMs: inspection.idleMs };
     if (!inspection.credentialPending && !inspection.workspaceRetained) {
         try { await api.destroy(id); }
         catch (error) {
             logger.warn({ ...details, err: error }, 'Could not destroy an orphaned Fly agent Machine; recovery will check it again');
             return { outcome: 'running' };
         }
+        if (context.name) removeFlyCredentialRecoveryRecord(context.name);
         logger.warn(details, exited
             ? 'Destroyed an orphaned Fly agent Machine whose agent finished after its worker was lost; the task will be retried'
             : 'Destroyed an orphaned Fly agent Machine whose worker was lost; the task will be retried');
@@ -104,12 +203,9 @@ async function recover(api: MachinesApi, id: string, context: { app: string; tas
     // A sweep reports a kept Machine once; it is checked again before every launch.
     if (quiet?.has(id)) return { outcome: 'stopped' };
     quiet?.add(id);
-    const kept = [
-        ...(inspection.credentialPending ? ['unreturned credentials'] : []),
-        ...(inspection.workspaceRetained ? [`a workspace result at ${RUN}/workspace`] : []),
-    ].join(' and ');
     logger.warn(details,
-        `Orphaned Fly agent Machine holds ${kept}. Recover from Fly app ${context.app}, Machine ${id} before it auto-destroys; the task will be retried`);
+        `Orphaned Fly agent Machine of task ${label.taskId ?? 'unknown'} (${label.provider}) holds a workspace result at ${RUN}/workspace. `
+        + `Recover it from Fly app ${context.app}, Machine ${id} before it auto-destroys; the task will be retried`);
     return { outcome: 'stopped' };
 }
 
@@ -138,7 +234,7 @@ export function sweepOrphanedFlyAgentMachines(api: MachinesApi, app: string): Pr
         sweep = (async () => {
             const machines = await api.list!('propr-');
             await Promise.all(machines.filter(machine => AGENT_MACHINE_NAME.test(machine.name) && machine.state === 'started' && !owned.has(machine.id))
-                .map(machine => checkAgentMachine(api, app, machine.id)));
+                .map(machine => checkAgentMachine(api, { app, name: machine.name, taskId: machine.taskId, agent: machine.agent }, machine.id)));
         })().catch(error => { logger.warn({ app, err: error }, 'Could not look for orphaned Fly agent Machines'); })
             .finally(() => { sweeps.delete(app); });
         sweeps.set(app, sweep);
@@ -150,25 +246,28 @@ export function sweepOrphanedFlyAgentMachines(api: MachinesApi, app: string): Pr
 export const ORPHAN_SWEEP_INTERVAL_MS = ORPHANED_MACHINE_IDLE_MS / 2;
 
 /**
- * Sweeps `app` now and then every `ORPHAN_SWEEP_INTERVAL_MS` until the returned stop function runs.
+ * Sweeps the Fly app now and then every `ORPHAN_SWEEP_INTERVAL_MS` until the returned stop function runs (nothing without Fly settings).
  * A failed listing, an uninspectable Machine or a failed destroy is retried by the next sweep, so an
  * orphan with nothing to keep is gone within about a minute of its worker's last contact, whether or
  * not the worker launches anything or the interrupted task's recovery inspects it.
  */
-export function startOrphanedFlyAgentMachineSweeps(api: MachinesApi, app: string): { first: Promise<void>; stop: () => void } {
+export function startOrphanedFlyAgentMachineSweeps(client: MachinesApi | undefined, env: NodeJS.ProcessEnv): { first: Promise<void>; stop: () => void } | undefined {
+    let target: FlyRecoveryTarget;
+    try { target = flyRecoveryTarget(client, env); } catch { return; }
+    const { api, app } = target;
     const timer = setInterval(() => { void sweepOrphanedFlyAgentMachines(api, app); }, ORPHAN_SWEEP_INTERVAL_MS);
     timer.unref();
     return { first: sweepOrphanedFlyAgentMachines(api, app), stop: () => clearInterval(timer) };
 }
 
-async function checkAgentMachine(api: MachinesApi, app: string, id: string) {
-    const { orphanedInMs } = await recover(api, id, { app }, reported);
+async function checkAgentMachine(api: MachinesApi, context: FlyOrphanContext, id: string) {
+    const { orphanedInMs } = await recover(api, id, context, reported);
     if (orphanedInMs === undefined || rechecks.has(id)) return;
     const timer = setTimeout(() => {
         rechecks.delete(id);
         if (owned.has(id)) return;
         // A Machine gone meanwhile cannot be inspected and is not checked again.
-        void checkAgentMachine(api, app, id).catch(() => {});
+        void checkAgentMachine(api, context, id).catch(() => {});
     }, orphanedInMs + 1000);
     timer.unref();
     rechecks.set(id, timer);
@@ -181,7 +280,7 @@ const LIVE_MACHINE_STATES = new Set([
 const STOPPED_MACHINE_STATES = new Set(['stopped', 'archived', 'failed', 'launch_failed']);
 
 /** Recovery's view of a task's agent Machines, found by their exact task metadata. */
-export async function inspectFlyTaskLiveness(api: MachinesApi, app: string, taskId: string): Promise<AgentRunLiveness> {
+export async function inspectFlyTaskLiveness({ api, app }: FlyRecoveryTarget, taskId: string): Promise<AgentRunLiveness> {
     const machines = await api.listTaskMachines?.(taskId);
     if (!Array.isArray(machines)) return 'unavailable';
     let liveness: AgentRunLiveness = 'not_found';
@@ -190,7 +289,7 @@ export async function inspectFlyTaskLiveness(api: MachinesApi, app: string, task
         if (LIVE_MACHINE_STATES.has(state)) {
             // A started Machine may only be waiting for a lost worker to collect it.
             const recovered = state === 'started' && typeof machine.id === 'string'
-                ? await recoverFlyAgentMachine(api, machine.id, { app, taskId })
+                ? await recoverFlyAgentMachine(api, machine.id, { app, taskId, name: machine.name })
                 : 'running';
             if (recovered === 'running') return 'running';
             if (liveness === 'not_found') liveness = 'stopped';

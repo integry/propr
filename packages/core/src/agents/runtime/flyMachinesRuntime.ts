@@ -23,7 +23,8 @@ import { prepareLaunch, unsupportedFlyAgentType, unsupportedFlyMount } from './f
 import { flyCliVersionRefusal } from './fly/flyCliVersions.js';
 import { RUN } from './fly/wrapper.js';
 import { probe, waitForExit } from './fly/exitPoll.js';
-import { flyRecoveryTarget, inspectFlyTaskLiveness, ownFlyMachine, type FlyRecoveryTarget, startOrphanedFlyAgentMachineSweeps, sweepOrphanedFlyAgentMachines } from './fly/orphans.js';
+import { FlyRunCredentials } from './fly/credentialRecovery.js';
+import { flyRecoveryTarget, inspectFlyTaskLiveness, ownFlyMachine, startOrphanedFlyAgentMachineSweeps, sweepOrphanedFlyAgentMachines } from './fly/orphans.js';
 import { FlyStartInstalls, POLL_FAILURE_TOLERANCE } from './fly/startInstalls.js';
 import type { AgentRuntimePackageLoader } from './agentRuntimePackageIndex.js';
 import { remoteRuntimePackageSource } from './agentRuntimeRemotePackages.js';
@@ -73,11 +74,9 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
      */
     async initialize() {
         if (this.stopSweeps) return;
-        let target: FlyRecoveryTarget;
-        try { target = flyRecoveryTarget(this.client, this.environment); } catch { return; }
-        const sweeps = startOrphanedFlyAgentMachineSweeps(target.api, target.app);
-        this.stopSweeps = sweeps.stop;
-        await sweeps.first;
+        const sweeps = startOrphanedFlyAgentMachineSweeps(this.client, this.environment);
+        this.stopSweeps = sweeps?.stop;
+        await sweeps?.first;
     }
 
     async close() {
@@ -85,8 +84,7 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
     }
 
     async inspectTaskLiveness(taskId: string): Promise<AgentRunLiveness> {
-        const target = flyRecoveryTarget(this.client, this.environment);
-        return inspectFlyTaskLiveness(target.api, target.app, taskId);
+        return inspectFlyTaskLiveness(flyRecoveryTarget(this.client, this.environment), taskId);
     }
 
     /**
@@ -123,8 +121,10 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
             spec.mcpGrant?.network || spec.mcpGrant?.transport === 'private-network') throw new Error('Fly Machines requires open networking and a reachable MCP URL');
         assertNativeLogAdmission(options.diagnostics);
         const config = flyConfig(this.environment);
-        const prepared = prepareLaunch(spec, options, config, extension);
-        const api = this.client ?? new MachinesClient(config, prepared.secrets);
+        // Credentials recovered from an orphaned Machine after this point make the ones staged here stale (see execute).
+        const credentials = new FlyRunCredentials(name => prepareLaunch(spec, options, config, { extension, name }), { app: config.app, provider: spec.profile.agentType, taskId: options.taskId, run: spec.name });
+        let prepared = credentials.prepared;
+        const api = this.client ?? new MachinesClient(config, credentials.secrets);
         const ownership = getExecutionOwnershipContext();
         const external = AbortSignal.any([options.signal, ownership?.signal].filter((s): s is AbortSignal => !!s));
         const workspace = new WorkspaceFiles();
@@ -193,7 +193,9 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
             const signal = AbortSignal.any([external, forced.signal]);
             const beforeCreation = (error: unknown): never => { external.throwIfAborted(); throw stopping ? new Error('Fly run stopped before creation') : error; };
             // Orphans of a lost worker would otherwise keep their Machines, and Fly capacity, until their guests give up.
-            await startupStep(signal, () => sweepOrphanedFlyAgentMachines(api, config.app)).catch(beforeCreation);
+            // One may hold this login's only valid token, which its recovery (this sweep, or a task's liveness check)
+            // is writing back: the credentials are staged again once it is back.
+            prepared = await startupStep(signal, () => credentials.beforeDispatch(() => sweepOrphanedFlyAgentMachines(api, config.app))).catch(beforeCreation);
             // Compute time for every Fly run is measured from here: waiting for a derived image (or a
             // shared build that then failed) and for a capacity slot are part of the run, each its own field.
             const dispatchedAt = Date.now();
@@ -410,6 +412,8 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
         const result = execute().finally(async () => {
             settled = true;
             disown();
+            // Kept while credentials are pending: recovery collects them from the Machine later.
+            if (!id || !credentialsPending) credentials.removeRecoveryRecord();
             clearTimeout(graceTimer);
             clearTimeout(timeoutTimer);
             external.removeEventListener('abort', abort);

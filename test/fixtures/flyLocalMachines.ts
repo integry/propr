@@ -24,6 +24,12 @@ while not os.path.exists(os.path.join(shared, 'finish')):
     if os.path.exists(os.path.join(machine, 'destroyed')):
         sys.exit(137)
     time.sleep(.05)
+if os.path.exists(os.path.join(shared, 'refresh-credentials')):
+    # The CLI refreshed its OAuth login: the guest's copy now holds the only valid tokens.
+    store = os.path.join(machine, 'fs', 'home', 'node', '.claude')
+    os.makedirs(store, exist_ok=True)
+    with open(os.path.join(store, '.credentials.json'), 'w') as f:
+        f.write(open(os.path.join(shared, 'refresh-credentials')).read())
 if os.path.exists(os.path.join(shared, 'leave-workspace-result')):
     result = os.path.join(machine, 'run', 'workspace')
     os.makedirs(result, exist_ok=True)
@@ -41,6 +47,8 @@ export class LocalMachines implements MachinesApi {
     machineLimit?: number;
     /** The guest's orphan window, shortened for tests of the guest ending itself. */
     guestOrphanTimeoutMs?: number;
+    /** Credential exports that fail, like a guest that cannot read its credential store. */
+    failExports = false;
     /** Listings that fail before one succeeds, like the Machines API right after a control-plane restart. */
     failLists = 0;
 
@@ -86,7 +94,7 @@ export class LocalMachines implements MachinesApi {
         Object.assign(data, { command: ['/usr/bin/python3', '-I', '-c', AGENT_SCRIPT, dir, this.root], directories: [], owned: [], backupTmpfs: false, extensions: [] });
         fs.writeFileSync(input, JSON.stringify(data));
         fs.writeFileSync(path.join(dir, 'guest.py'), this.guest(id));
-        fs.writeFileSync(path.join(dir, 'machine.json'), JSON.stringify({ id, name: launch.name, taskId: launch.config.metadata.propr_task_id }));
+        fs.writeFileSync(path.join(dir, 'machine.json'), JSON.stringify({ id, name: launch.name, taskId: launch.config.metadata.propr_task_id, agent: launch.config.metadata.propr_agent }));
         // Detached and without pipes: the guest outlives the worker that created it.
         const guest = spawn('/usr/bin/python3', ['-I', path.join(dir, 'guest.py'), 'launch'], { detached: true, stdio: 'ignore' });
         fs.writeFileSync(path.join(dir, 'pid'), String(guest.pid));
@@ -94,8 +102,11 @@ export class LocalMachines implements MachinesApi {
         return id;
     }
 
-    async exec(id: string, args: string[]) {
+    async exec(id: string, call: string[]) {
         if (this.gone_(id)) throw new Error('Fly Machines API POST returned HTTP 404');
+        // Credential exports run the helper as the node user: here the same user.
+        const args = call[0] === 'su-exec' && call[1] === 'node' ? call.slice(2) : call;
+        if (args !== call && this.failExports) return { stdout: '', exit_code: 1 };
         const isHelper = helper.every((part, index) => args[index] === part);
         if (isHelper && args[3] === 'chunk' && this.failReads.has(args[4])) throw new Error('exec connection lost');
         const [command, ...rest] = isHelper ? ['/usr/bin/python3', ...args.slice(3)] : args;
@@ -129,18 +140,18 @@ export class LocalMachines implements MachinesApi {
     machines() {
         if (!fs.existsSync(this.root)) return [];
         return fs.readdirSync(this.root).filter(name => fs.existsSync(path.join(this.root, name, 'machine.json')))
-            .map(name => JSON.parse(fs.readFileSync(path.join(this.root, name, 'machine.json'), 'utf8')) as { id: string; name: string; taskId?: string });
+            .map(name => JSON.parse(fs.readFileSync(path.join(this.root, name, 'machine.json'), 'utf8')) as { id: string; name: string; taskId?: string; agent?: string });
     }
 
     async list(prefix: string) {
         if (this.failLists > 0 && this.failLists--) throw new Error('Fly Machines API GET returned HTTP 503');
         return this.machines().filter(machine => machine.name.startsWith(prefix))
-            .map(({ id, name }) => ({ id, name, state: this.gone_(id) ? 'destroyed' : 'started' }));
+            .map(({ id, name, taskId, agent }) => ({ id, name, taskId, agent, state: this.gone_(id) ? 'destroyed' : 'started' }));
     }
 
     async listTaskMachines(taskId: string) {
         return this.machines().filter(machine => machine.taskId === taskId)
-            .map(({ id }) => ({ id, state: this.gone_(id) ? 'destroyed' : 'started' }));
+            .map(({ id, name }) => ({ id, name, state: this.gone_(id) ? 'destroyed' : 'started' }));
     }
 
     status(id: string) {
