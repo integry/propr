@@ -465,7 +465,7 @@ describe('a new image that fails before it migrates rolls back without a restore
             assert.equal(state.kind, 'unknown');
             const reason = (state as { reason: string }).reason;
             assert.match(reason, /^no readable record of the migrations 0\.10\.0 found when it started is on the volume, and /);
-            assert.match(reason, new RegExp(`${target.replace(/\./g, '\\.')}, the version rolled back to, recorded no list of the migrations it ships`));
+            assert.match(reason, new RegExp(`${target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}, the version rolled back to, recorded no list of the migrations it ships`));
             const outcome = await restoreDatabaseBeforeRollback(context);
             assert.equal(outcome.status, 'refused');
             assert.equal((outcome as { unknown?: boolean }).unknown, true);

@@ -98,9 +98,28 @@ export function classifyUpdateRunningWork(blockers: readonly IdleBlocker[]): Upd
  */
 export function countUpdateRunningWork(blockers: ReadonlyArray<Pick<IdleBlocker, 'detail'>>): number {
   return blockers.reduce((total, blocker) => {
-    const count = /(\d+) active/.exec(blocker.detail) ?? /^(\d+)\b/.exec(blocker.detail);
-    return total + (count ? Math.max(1, Number(count[1])) : 1);
+    const count = reportedRunCount(blocker.detail);
+    return total + (count === null ? 1 : Math.max(1, count));
   }, 0);
+}
+
+/**
+ * The count a blocker's detail reports: the number before `active`
+ * (`3 active agent runs`, `tasks: 2 active`), else a leading number. Parsed
+ * word by word, without a backtracking regular expression, since the detail
+ * text comes from the idle detector's sources.
+ */
+function reportedRunCount(detail: string): number | null {
+  const words = detail.split(' ');
+  const isNumber = (word: string): boolean => word.length > 0 && [...word].every(c => c >= '0' && c <= '9');
+  for (let index = 1; index < words.length; index++) {
+    const previous = words[index - 1];
+    if (words[index].startsWith('active') && isNumber(previous)) return Number(previous);
+  }
+  let end = 0;
+  while (end < detail.length && detail[end] >= '0' && detail[end] <= '9') end++;
+  if (end === 0 || /\w/.test(detail.charAt(end))) return null;
+  return Number(detail.slice(0, end));
 }
 
 /** The warning shown before an update's restart: `N runs in progress will be interrupted`. */
