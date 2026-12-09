@@ -223,6 +223,7 @@ test("specs a runner cannot honour are refused before anything is created", asyn
     [{ mounts: [{ type: "bind", source: "/host/creds", target: "/home/node/.claude", readOnly: true, order: 0 }] }, /no host bind mounts/],
     [{ envFiles: [{ path: "/host/.env", order: 0 }] }, /no host env files/],
     [{ env: [{ name: "GITHUB_TOKEN", order: 0 }] }, /GITHUB_TOKEN has no value/],
+    [{ env: [{ name: "RUNNER_HOST_SECRET\nSAFE", value: "x", order: 0 }] }, /variable name .* is empty or holds "="/],
     [{ network: { mode: "bridge", name: "bridge", restriction: { mode: "restricted" } } }, /restricted-network runs are refused/],
     [{ network: { mode: "named", name: "propr_internal" } }, /not a named network/],
     [{ workspace: { mode: "bind" } }, /clone workspace transport/],

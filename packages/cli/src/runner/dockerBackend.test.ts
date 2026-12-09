@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { createTarArchive, extractSingleFileFromTar, extractTarFiles, renderDockerRunArgs, type RunnerRunSpec } from "@propr/shared";
 import { normalizeArchitecture } from "./backend.js";
 import {
-  DockerRunnerBackend, parseDockerInfo, parseDockerInspect,
+  DockerRunnerBackend, dockerAttachmentSpawner, parseDockerInfo, parseDockerInspect,
   type DockerAttachSpawner, type DockerClientAttachment, type DockerCommandOptions, type DockerCommandResult,
 } from "./dockerBackend.js";
 import { runnerCreateArgs, runnerEnvFileContent, unsupportedRunnerSpec } from "./runner.js";
@@ -96,6 +97,57 @@ test("start resolves once the engine shows the container running, while its clie
   assert.equal(attacher.detached, false);
 });
 
+/**
+ * A stand-in for the Docker client that proxies signals the way an attached `docker start` does:
+ * every signal it catches is written to `proxied` (the container's main process would get it).
+ */
+function signalProxyingClient(t: { after(fn: () => void): void }) {
+  const dir = mkdtempSync(join(tmpdir(), "propr-attach-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const proxied = join(dir, "proxied");
+  const client = join(dir, "docker");
+  writeFileSync(proxied, "");
+  writeFileSync(client, [
+    "#!/usr/bin/env node",
+    "const { appendFileSync } = require(\"node:fs\");",
+    "for (const signal of [\"SIGTERM\", \"SIGINT\", \"SIGHUP\", \"SIGQUIT\"]) {",
+    `  process.on(signal, () => { appendFileSync(${JSON.stringify(proxied)}, signal + "\\n"); process.exit(0); });`,
+    "}",
+    "setInterval(() => undefined, 1000);",
+    "process.stdout.write(\"attached\\n\");",
+  ].join("\n"));
+  chmodSync(client, 0o755);
+  return { spawner: dockerAttachmentSpawner(client), proxied: () => readFileSync(proxied, "utf8") };
+}
+
+async function attachedClient(attach: (handlers: { onStdout(chunk: Buffer): void; onStderr(): void }) => Promise<{ detach(): void; ended: Promise<void> }>) {
+  let signalReady!: () => void;
+  const ready = new Promise<void>(resolve => { signalReady = resolve; });
+  const attachment = await attach({ onStdout: (chunk) => { if (chunk.toString().includes("attached")) signalReady(); }, onStderr() {} });
+  await ready;
+  return attachment;
+}
+
+test("detaching ends the Docker client without a signal it would proxy into the container", async (t) => {
+  const running = fakeDocker([{ match: /^inspect /, stdout: inspectJson({ Running: true, Status: "running", ExitCode: 0 }) }]);
+
+  // The initial `docker start --attach` client, which proxies signals and has no --sig-proxy=false.
+  const started = signalProxyingClient(t);
+  const backend = new DockerRunnerBackend(running.run, started.spawner, 1);
+  const startAttachment = await attachedClient(handlers => backend.start("c", handlers));
+  startAttachment.detach();
+  await startAttachment.ended;
+  assert.equal(started.proxied(), "", "no signal reached the container through the start client");
+
+  // A later `docker attach` client, detached the same way.
+  const reattached = signalProxyingClient(t);
+  const reattachBackend = new DockerRunnerBackend(running.run, reattached.spawner, 1);
+  const reattachment = await attachedClient(handlers => reattachBackend.attach("c", handlers));
+  reattachment.detach();
+  await reattachment.ended;
+  assert.equal(reattached.proxied(), "", "no signal reached the container through the attach client");
+});
+
 test("files go in through `docker cp -` as an archive at the container root, never a bind mount", async () => {
   const docker = fakeDocker([]);
   const backend = new DockerRunnerBackend(docker.run);
@@ -174,6 +226,28 @@ test("a multi-line variable is refused, never passed as a literal -e argument", 
   const args = runnerCreateArgs(spec, "propr-runner-r", {}, "/state/env");
   assert.ok(!args.includes("-e"));
   assert.ok(!args.some(arg => arg.includes("ghs_secret")));
+});
+
+test("a variable name cannot introduce a bare env-file line that inherits the runner host's environment", () => {
+  const spec: RunnerRunSpec = {
+    profile: { image: "img@sha256:1" }, name: "ignored", args: [], entrypoint: "claude", stdin: false, workdir: "/w", user: "0:0",
+    workspace: { mode: "clone", clone: { resultDir: "/r", script: "s" } },
+    env: [{ name: "RUNNER_HOST_SECRET\nSAFE", value: "x", order: 0 }],
+    mounts: [], envFiles: [], network: { name: "bridge" },
+    security: { noNewPrivileges: true, securityOpts: [], capAdd: [], capDrop: [], readOnlyRootFilesystem: false }, labels: {},
+  };
+  const setup = (name: string): RunnerRunSpec => ({ ...spec, env: [], repoSetup: { shell: "sh", script: "s", providerEntrypoint: "/e", env: [{ name, value: "x" }] } });
+  const invalid = ["RUNNER_HOST_SECRET\nSAFE", "RUNNER_HOST_SECRET\rSAFE", "A\0B", "A=B", ""];
+  for (const name of invalid) {
+    for (const candidate of [{ ...spec, env: [{ name, value: "x", order: 0 }] }, setup(name)]) {
+      const reason = unsupportedRunnerSpec(candidate) ?? "";
+      assert.match(reason, /variable name .* is empty or holds "="/, `refused: ${JSON.stringify(name)}`);
+      assert.ok(!/[\r\n\0]/.test(reason), "the refusal never reproduces the raw name");
+      assert.throws(() => runnerEnvFileContent(candidate), /cannot be carried by an env file/);
+    }
+  }
+  assert.equal(unsupportedRunnerSpec({ ...spec, env: [{ name: "SAFE", value: "x", order: 0 }] }), undefined);
+  assert.equal(runnerEnvFileContent({ ...spec, env: [{ name: "SAFE", value: "x", order: 0 }] }), "SAFE=x\n");
 });
 
 test("only the renderer's own --rm is dropped: the container's command keeps its arguments", () => {

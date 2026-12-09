@@ -371,6 +371,17 @@ export function releaseStateDir(stateDir: string, token: string): void {
   if (readJson<Partial<StateDirOwner>>(path)?.token === token) rmSync(path, { force: true });
 }
 
+/**
+ * A variable whose name an env file cannot carry as one `NAME=value` line: an empty name, or one
+ * holding `=`, a line separator or NUL. A name with a line break would split its entry into a bare
+ * `NAME` line, which Docker resolves from the runner host's own environment. Returned quoted, so
+ * a refusal never reproduces the raw name.
+ */
+function invalidVariableName(spec: RunnerRunSpec): string | undefined {
+  const invalid = [...spec.env, ...(spec.repoSetup?.env ?? [])].find(variable => variable.name === "" || /[=\r\n\0]/.test(variable.name));
+  return invalid ? JSON.stringify(invalid.name) : undefined;
+}
+
 /** A variable whose value an env file cannot carry (Docker env files hold one variable per line). */
 function multilineVariable(spec: RunnerRunSpec): string | undefined {
   return [...spec.env, ...(spec.repoSetup?.env ?? [])].find(variable => /[\r\n\0]/.test(variable.value ?? ""))?.name;
@@ -407,6 +418,8 @@ export function unsupportedRunnerSpec(spec: RunnerRunSpec): string | undefined {
   const bind = spec.mounts.find(mount => mount.type === "bind");
   if (bind) return `runner runs take no host bind mounts (${bind.target}); upload files instead`;
   if (spec.envFiles.length > 0) return "runner runs take no host env files; pass variables with values";
+  const badName = invalidVariableName(spec);
+  if (badName) return `variable name ${badName} is empty or holds "=", a line break or NUL; an env file holds one NAME=value line per variable`;
   const inherited = [...spec.env, ...(spec.repoSetup?.env ?? [])].find(variable => variable.value === undefined);
   if (inherited) return `variable ${inherited.name} has no value; a runner never passes its own environment through`;
   const multiline = multilineVariable(spec);
@@ -468,8 +481,10 @@ export function runnerCreateArgs(spec: RunnerRunSpec, container: string, labels:
   return [...options, "--env-file", envFile, ...rendered.slice(imageAt)];
 }
 
-/** Env-file content for a spec's variables in their effective order; refuses a value an env file cannot carry. */
+/** Env-file content for a spec's variables in their effective order; refuses a name or value an env file cannot carry. */
 export function runnerEnvFileContent(spec: RunnerRunSpec): string {
+  const badName = invalidVariableName(spec);
+  if (badName) throw new Error(`Variable name ${badName} cannot be carried by an env file`);
   const multiline = multilineVariable(spec);
   if (multiline) throw new Error(`Variable ${multiline} has a multi-line value an env file cannot carry`);
   const variables = [...(spec.repoSetup?.env ?? []), ...[...spec.env].sort((a, b) => a.order - b.order)];

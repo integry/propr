@@ -80,8 +80,20 @@ export interface DockerClientAttachment extends BackendAttachment {
 /** Spawns an attached Docker client (`docker start --attach`, `docker attach`); injectable for tests. */
 export type DockerAttachSpawner = (args: string[], handlers: BackendOutputHandlers, stdin?: Uint8Array) => DockerClientAttachment;
 
-export const spawnDockerAttachment: DockerAttachSpawner = (args, handlers, stdin) => {
-  const child = spawn("docker", args, { stdio: ["pipe", "pipe", "pipe"] });
+/**
+ * An attachment spawner running `command` (the Docker CLI unless a test substitutes it).
+ *
+ * Detaching ends the local client with SIGKILL. An attached `docker start` proxies every signal
+ * it can catch to the container (it has no `--sig-proxy=false`), so a SIGTERM to the client would
+ * reach the container's main process and end the run a detach must leave for a successor to adopt.
+ * SIGKILL cannot be caught, so nothing is forwarded: the client's connection simply closes.
+ */
+export function dockerAttachmentSpawner(command = "docker"): DockerAttachSpawner {
+  return (args, handlers, stdin) => spawnAttachedClient(command, args, handlers, stdin);
+}
+
+function spawnAttachedClient(command: string, args: string[], handlers: BackendOutputHandlers, stdin?: Uint8Array): DockerClientAttachment {
+  const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"] });
   let stderrTail = "";
   child.stdout.on("data", (chunk: Buffer) => handlers.onStdout(chunk));
   child.stderr.on("data", (chunk: Buffer) => {
@@ -95,8 +107,10 @@ export const spawnDockerAttachment: DockerAttachSpawner = (args, handlers, stdin
     child.on("close", (code) => resolve({ code, stderrTail }));
     child.on("error", (error) => resolve({ code: null, error: error.message, stderrTail }));
   });
-  return { ended: outcome.then(() => undefined), outcome, detach: () => { child.kill("SIGTERM"); } };
-};
+  return { ended: outcome.then(() => undefined), outcome, detach: () => { child.kill("SIGKILL"); } };
+}
+
+export const spawnDockerAttachment: DockerAttachSpawner = dockerAttachmentSpawner();
 
 interface DockerInspectJson {
   Name?: string;
