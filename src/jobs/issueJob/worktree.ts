@@ -106,17 +106,13 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
   // the ordered update stream, keeping its ordering evidence against body edits
   // in that second. One stored only later stays ordinary context; the update
   // turns reconcile its stored record into the history, outcome, and count
-  // without delivering it again, and it is not redirected to the PR.
+  // (delivering it in a continuation when its ordering evidence places it after
+  // a delivered update), and once settled that way it is not redirected to the PR.
   let issueComments = triggerComments;
-  const inPrompt = new Set<string>();
   const ordinaryContext = (initial: readonly IssueUpdate[]) => {
     issueComments = withoutStoredTriggerSecondComments(triggerComments, initial, { since, retryCommentId: issueRef.retryCommentId });
     const promptCommentIds = new Set(issueComments.map(comment => comment.id));
-    return (update: IssueUpdate) => {
-      const prompted = update.commentId !== undefined && promptCommentIds.has(update.commentId);
-      if (prompted) inPrompt.add(update.id);
-      return prompted;
-    };
+    return (update: IssueUpdate) => update.commentId !== undefined && promptCommentIds.has(update.commentId);
   };
   // Resolve once so the prompt and preview publication share the run's workflow restrictions.
   const visualPreviewSettings = refineWorkflowPreviews(await loadRepositoryVisualPreviewSettings(`${issueRef.repoOwner}/${issueRef.repoName}`), context.repositoryWorkflow);
@@ -126,7 +122,7 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
     const state = await stateManager.getTaskState(taskId);
     return state && !terminalStates.includes(state.state) ? state : null;
   };
-  const { result: claudeResult, applied } = await runIssueUpdateTurns({
+  const { result: claudeResult, applied, contextSettled } = await runIssueUpdateTurns({
     authorizedBody: execution.currentIssueData.data.body,
     read: () => readIssueUpdates(redisClient, issueRef, since),
     ordinaryContext,
@@ -156,7 +152,7 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
   // Retain the final drain before a PR can be opened, so updates arriving after
   // the last checkpoint stay owed to that PR even if recording the drain later
   // fails. If this cannot be retained, no PR is opened that could lose them.
-  const drain = { branch: worktreeInfo.branchName, since, applied: new Set([...applied, ...inPrompt]) };
+  const drain = { branch: worktreeInfo.branchName, since, applied: new Set([...applied, ...contextSettled]) };
   await retainIssueUpdateDrain(redisClient, issueRef, drain);
   const postProcessResult = await performPostProcessing({ octokit, issueRef, worktreeInfo, currentIssueData, claudeResult, modelName, repoValidation, repoUrl, githubToken, PR_LABEL, AI_PROCESSING_TAG, AI_DONE_TAG, jobId: context.jobId, correlatedLogger, taskId, stateManager, visualPreviewSettings,
     issueUpdateCount: applied.size, reportsBlockers: workflowReportsBlockers(context.repositoryWorkflow), diffBase: fileChangesBase, review: context.repositoryWorkflow?.config.review });

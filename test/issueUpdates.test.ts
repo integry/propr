@@ -56,6 +56,12 @@ function fixture() {
                 if (!events.has(parsed.id)) events.set(parsed.id, parsed);
                 return read(second) ?? 0;
             }
+            if (script.includes("'hget'")) {
+                // Conditional release: first is the hash, second the field, the third argument the version.
+                const map = hashes.get(first);
+                if (map?.get(second) !== String(_score)) return 0;
+                return Number(map.delete(second));
+            }
             if (script.includes('tonumber')) {
                 const current = Number(read(first));
                 if (current > Number(second)) return 0;
@@ -700,25 +706,71 @@ test('a same-second comment stored only after the initial storage check is recon
             },
             record: async (updates, outcome, continuation) => { recorded.push([updates.map(update => update.id), outcome, continuation]); },
         });
-        return run.then(({ applied }) => ({ applied, prompted, recorded }));
+        return run.then(({ applied }) => ({ applied, prompted, recorded, run }));
     };
 
     // Intake stores the comment while the initial invocation runs, with it already in ordinary context.
+    // Its evidence places it after the PostgreSQL edit the initial prompt presented as the latest
+    // scope, so it is delivered in a continuation carrying the complete ordered history.
     const latest: IssueUpdate = { ...postgres, id: 'logging', time: postgres.time + 60_000, before: revised, text: 'Intro\nUse PostgreSQL\nAdd logging\nOutro' };
     const stored = [postgres];
     const late = await turns(stored, invocation => { if (invocation === 1) stored.push(sqlite, latest); });
     assert.deepEqual(late.prompted[0].comments, [95], 'the comment was in the initial ordinary context');
     assert.equal(late.prompted.length, 2);
-    // Its instructions are not delivered again, but its stored record joins the ordered history.
     const history = promptHistory(late.prompted[1].prompt);
     assert.deepEqual(history.map(entry => [entry.status, entry.issueComment ?? 'body']), [
-        ['applied_earlier', 'body'], ['applied_earlier', 'Use SQLite instead.'], ['new', 'body']]);
+        ['applied_earlier', 'body'], ['new', 'Use SQLite instead.'], ['new', 'body']]);
     assert.deepEqual(late.recorded, [
         [[postgres.id], 'applied', false],
-        [[sqlite.id], 'applied', false],
-        [['logging'], 'applied', true],
-    ], 'the comment receives the initial invocation\'s outcome, not no_boundary');
+        [[sqlite.id, 'logging'], 'applied', true],
+    ], 'the comment is applied by the continuation that presented its precedence');
     assert.deepEqual([...late.applied].sort(), [postgres.id, sqlite.id, 'logging'].sort(), 'the comment counts toward the PR update count');
+    assert.deepEqual([...(await late.run).contextSettled], [], 'a comment delivered through the stream is redirected unless applied');
+
+    // F20: the comment is the only late arrival. It still gets a corrective continuation:
+    // it is never reported applied on the strength of the initial prompt's wrong precedence.
+    const onlyStore = [postgres];
+    const only = await turns(onlyStore, invocation => { if (invocation === 1) onlyStore.push(sqlite); });
+    assert.equal(only.prompted.length, 2, 'a continuation corrects the precedence');
+    assert.deepEqual(promptHistory(only.prompted[0].prompt).map(entry => entry.bodyDiff ? 'body' : entry.issueComment), ['body']);
+    assert.deepEqual(promptHistory(only.prompted[1].prompt).map(entry => [entry.status, entry.issueComment ?? 'body']), [
+        ['applied_earlier', 'body'], ['new', 'Use SQLite instead.']], 'the SQLite comment is presented as the latest scope');
+    assert.deepEqual(only.recorded, [[[postgres.id], 'applied', false], [[sqlite.id], 'applied', true]]);
+    assert.deepEqual([...only.applied].sort(), [postgres.id, sqlite.id].sort());
+
+    // If that continuation fails, the comment is not reported applied or counted, and it is
+    // not treated as settled, so the final drain redirects it to the PR.
+    const stoppedStore = [postgres];
+    const stopped = await turns(stoppedStore, invocation => { if (invocation === 1) stoppedStore.push(sqlite); }, [true, false]);
+    assert.equal(stopped.prompted.length, 2);
+    assert.deepEqual(stopped.recorded, [[[postgres.id], 'applied', false], [[sqlite.id], 'agent_failed', true]]);
+    assert.deepEqual([...stopped.applied], [postgres.id]);
+    assert.deepEqual([...(await stopped.run).contextSettled], []);
+
+    // Evidence that confirms the initial precedence (the comment observed the body before the
+    // edit) is reconciled with the initial outcome without delivering it again.
+    const earlier = identifyIssueUpdate({ ...comment(sender, 'Use SQLite instead.'), issue: { ...issue, body: original, labels: [{ name: 'AI' }] },
+        comment: { id: 95, user: sender, body: 'Use SQLite instead.', created_at: second } } as IssueCommentEvent)!;
+    const confirmedStore = [postgres];
+    const confirmed = await turns(confirmedStore, invocation => { if (invocation === 1) confirmedStore.push(earlier); });
+    assert.equal(confirmed.prompted.length, 1);
+    assert.deepEqual(confirmed.recorded, [[[postgres.id], 'applied', false], [[earlier.id], 'applied', false]]);
+    assert.deepEqual([...confirmed.applied].sort(), [postgres.id, earlier.id].sort());
+    assert.deepEqual([...(await confirmed.run).contextSettled], [earlier.id], 'a reconciled comment is not redirected');
+
+    // Evidence that cannot order it against the edit also requires a continuation.
+    const unordered = { ...sqlite, id: 'unordered', issueBodyHash: undefined };
+    const unorderedStore = [postgres];
+    const ambiguous = await turns(unorderedStore, invocation => { if (invocation === 1) unorderedStore.push(unordered); });
+    assert.equal(ambiguous.prompted.length, 2);
+    assert.ok(promptHistory(ambiguous.prompted[1].prompt).every(entry => 'orderUncertain' in entry));
+    assert.deepEqual(ambiguous.recorded, [[[postgres.id], 'applied', false], [['unordered'], 'applied', true]]);
+
+    // With no update delivered through the stream, ordinary context had no competing precedence.
+    const aloneStore: IssueUpdate[] = [];
+    const alone = await turns(aloneStore, invocation => { if (invocation === 1) aloneStore.push(sqlite); });
+    assert.equal(alone.prompted.length, 1);
+    assert.deepEqual(alone.recorded, [[[sqlite.id], 'applied', false]]);
 
     // Stored after a failed initial invocation, it shares that invocation's failure.
     const failedStore = [postgres];
@@ -768,4 +820,66 @@ test('repeated bodies in one second follow the only complete before/after chain,
     // A chain starting after an unstored edit is still certain when it is the only one.
     assert.equal(resolveIssueUpdateOrder([body('Y', 'W'), body('X', 'Y')], 'A').uncertain.size, 0);
     redis.disconnect();
+});
+
+test('F21: a router settling a closed PR does not release a redirection owed to another PR', async () => {
+    const { redis, deps, owed, drains } = fixture();
+    await recordIssueUpdatePullRequest(redis, target, 65);
+    await processIssueUpdate(comment(sender, 'Owed to the open PR'), 'late', { ...deps, routeToPullRequest: async () => true });
+    const update = identifyIssueUpdate(comment(sender, 'Owed to the open PR'))!;
+    // The intake notice above was posted; start from an unsettled update.
+    await redis.del(`issue-updates:v1:example/propr#3920:notice:${update.id}`);
+    // A router for PR 65 holds the notice claim while its GitHub request is pending.
+    let closed!: (open: boolean) => void;
+    const first = directIssueUpdateToPullRequest(redis, target, { pr: 65, update, route: () => new Promise<boolean>(resolve => { closed = resolve; }) });
+    await new Promise(resolve => setImmediate(resolve));
+    // Meanwhile a matrix sibling publishes PR 80; its final drain owes the update to PR 80 and releases its drain.
+    assert.deepEqual((await drainIssueUpdatesToPullRequest(redis, target, { pr: 80, since, applied: [] })).map(entry => entry.id), [update.id]);
+    assert.deepEqual(drains(), []);
+    assert.equal(owed().length, 2, 'the obligation for PR 80 does not replace the one for PR 65');
+    assert.equal((await directIssueUpdateToPullRequest(redis, target, { pr: 80, update, route: async () => true }))?.status, 'ignored');
+    // PR 65 turns out to be closed: only its own obligation is released.
+    closed(false);
+    assert.equal(await first, null);
+    assert.deepEqual(owed(), [`issue-updates:v1:example/propr#3920|${update.id}|pr:80`]);
+    const posted: Array<[number, string]> = [];
+    assert.equal(await settleIssueUpdateRedirects(redis, { route: async (_t, pr, owedUpdate) => { posted.push([pr, owedUpdate.id]); return true; },
+        findPullRequest: async () => 80 }), 1);
+    assert.deepEqual(posted, [[80, update.id]]);
+    assert.deepEqual(owed(), []);
+
+    // The other order: PR 80's obligation is retained first, then a stale router for PR 65 settles as closed.
+    const other = identifyIssueUpdate(comment(sender, 'Second owed update'))!;
+    await processIssueUpdate(comment(sender, 'Second owed update'), 'late', { ...deps, routeToPullRequest: async () => true });
+    await redis.del(`issue-updates:v1:example/propr#3920:notice:${other.id}`);
+    await drainIssueUpdatesToPullRequest(redis, target, { pr: 80, since, applied: [update.id] });
+    assert.equal(await directIssueUpdateToPullRequest(redis, target, { pr: 65, update: other, route: async () => false }), null);
+    assert.deepEqual(owed(), [`issue-updates:v1:example/propr#3920|${other.id}|pr:80`]);
+});
+
+test('F21: the sweep releases only the obligation version it read, not one retained again since', async () => {
+    const { redis, owed, drains, clock } = fixture();
+    const now = () => clock.now;
+    const update = identifyIssueUpdate(comment(sender, 'Expired then owed again'))!;
+    // An obligation old enough to expire is retained, then rewritten while the sweep runs.
+    await assert.rejects(directIssueUpdateToPullRequest(redis, target, { pr: 65, update, owedAt: clock.now - 8 * 24 * 60 * 60 * 1000,
+        route: async () => { throw new Error('GitHub 502'); } }));
+    const hgetall = redis.hgetall.bind(redis);
+    const racing = Object.create(redis) as typeof redis;
+    racing.hgetall = (async (hash: string) => {
+        const snapshot = await hgetall(hash);
+        // A router retains the same obligation afresh after the sweep's snapshot.
+        if (hash === ISSUE_UPDATE_REDIRECTS_KEY) {
+            await assert.rejects(directIssueUpdateToPullRequest(redis, target, { pr: 65, update, owedAt: clock.now, route: async () => { throw new Error('GitHub 502'); } }));
+        }
+        if (hash === ISSUE_UPDATE_DRAINS_KEY) await retainIssueUpdateDrain(redis, target, { branch: 'work', since, applied: [], owedAt: clock.now });
+        return snapshot;
+    }) as typeof redis.hgetall;
+    // A branch drain that has lapsed, about to be retained again by a replacement attempt reusing the branch.
+    await retainIssueUpdateDrain(redis, target, { branch: 'work', since, applied: [], owedAt: clock.now - (ISSUE_UPDATE_PENDING_DRAIN_SECONDS + 1) * 1000 });
+    assert.equal(await settleIssueUpdateRedirects(racing, { route: async () => true, findPullRequest: async () => null, now }), 0);
+    assert.equal(owed().length, 1, 'the fresh obligation survives the expired version\'s release');
+    assert.equal(drains().length, 1, 'the fresh branch drain survives the lapsed version\'s release');
+    assert.equal(await settleIssueUpdateRedirects(redis, { route: async () => true, findPullRequest: async () => null, now }), 1);
+    assert.deepEqual(owed(), []);
 });

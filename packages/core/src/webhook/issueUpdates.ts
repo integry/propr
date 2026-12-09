@@ -34,6 +34,11 @@ const CLEAR_PR = `if redis.call('get', KEYS[1]) == ARGV[1] then return redis.cal
 // an older PR never replaces the pointer a later task already published.
 const RECORD_PR_IF_NEWER = `local current = tonumber(redis.call('get', KEYS[1]))
 if current and current > tonumber(ARGV[1]) then return 0 end; redis.call('set', KEYS[1], ARGV[1]); return 1`;
+// Releases a retained obligation only if it is still the version being
+// settled: a concurrent writer may have replaced it with one still owed.
+const HDEL_IF_UNCHANGED = `if redis.call('hget', KEYS[1], ARGV[1]) == ARGV[2] then return redis.call('hdel', KEYS[1], ARGV[1]) end; return 0`;
+const releaseIfUnchanged = (redis: UpdateStore, hash: string, field: string, version: string) =>
+    redis.eval(HDEL_IF_UNCHANGED, 1, hash, field, version);
 
 /** Redirections owed to an opened PR, retried by the sweep until routing settles. */
 export const ISSUE_UPDATE_REDIRECTS_KEY = 'issue-updates:v1:redirects';
@@ -357,20 +362,27 @@ export async function processIssueUpdate(payload: IssueEvent, correlationId: str
 }
 
 type RedirectObligation = { target: IssueUpdateTarget; pr: number; update: IssueUpdate; owedAt: number };
-const obligationField = (target: IssueUpdateTarget, update: IssueUpdate) => `${key(target)}|${update.id}`;
+/**
+ * One obligation per update and destination PR: a redirection owed to one PR
+ * (a matrix sibling's) must not be replaced, or released, by a router
+ * settling the same update for another PR. A posted notice settles them all.
+ */
+const obligationField = (target: IssueUpdateTarget, update: IssueUpdate, pr: number) => `${key(target)}|${update.id}|pr:${pr}`;
 
 export async function directIssueUpdateToPullRequest(redis: UpdateStore, target: IssueUpdateTarget,
     notice: { pr: number; update: IssueUpdate; route?: IntakeDeps['routeToPullRequest']; owedAt?: number }): Promise<DeliveryDisposition | null> {
     const { pr, update, route = routeToPullRequest } = notice;
     const claim = `${key(target)}:notice:${update.id}`;
-    const field = obligationField(target, update);
+    const field = obligationField(target, update, pr);
     // Retain the obligation before routing; only a settled outcome releases it.
-    await redis.hset(ISSUE_UPDATE_REDIRECTS_KEY, field, JSON.stringify({ target, pr, update, owedAt: notice.owedAt ?? Date.now() } satisfies RedirectObligation));
+    const version = JSON.stringify({ target, pr, update, owedAt: notice.owedAt ?? Date.now() } satisfies RedirectObligation);
+    await redis.hset(ISSUE_UPDATE_REDIRECTS_KEY, field, version);
     // The claim is a bounded lease owned by this attempt, distinct from the
     // longer-lived sent marker; a lapsed lease makes the obligation retryable.
     const token = randomUUID();
     if (await redis.set(claim, token, 'EX', ISSUE_UPDATE_NOTICE_LEASE_SECONDS, 'NX') !== 'OK') {
         // Another router holds the claim; it is settled only once that router has posted.
+        // A posted notice settles the update for every PR, whichever version is retained.
         if (await redis.get(claim) === SENT) await redis.hdel(ISSUE_UPDATE_REDIRECTS_KEY, field);
         return { status: 'ignored', reason: 'duplicate_delivery' };
     }
@@ -389,9 +401,11 @@ export async function directIssueUpdateToPullRequest(redis: UpdateStore, target:
         await redis.hdel(ISSUE_UPDATE_REDIRECTS_KEY, field);
         return { status: 'accepted', billing: { seatConsumed: false } };
     }
-    // The PR is no longer open: there is nothing to redirect the update to.
+    // This PR is no longer open: release only the obligation this attempt
+    // settled. One owed to another PR, or rewritten meanwhile, stays owed and
+    // is retried once the claim is released.
     await release();
-    await redis.hdel(ISSUE_UPDATE_REDIRECTS_KEY, field);
+    await releaseIfUnchanged(redis, ISSUE_UPDATE_REDIRECTS_KEY, field, version);
     return null;
 }
 
@@ -430,20 +444,25 @@ export async function releaseIssueUpdateDrain(redis: UpdateStore, target: IssueU
  * @returns the updates now owed a redirection to the PR.
  */
 export async function drainIssueUpdatesToPullRequest(redis: UpdateStore, target: IssueUpdateTarget,
-    drain: { pr: number; since: number; applied: Iterable<string>; branch?: string; owedAt?: number }): Promise<IssueUpdate[]> {
+    drain: { pr: number; since: number; applied: Iterable<string>; branch?: string; owedAt?: number; retainedBranchDrain?: string }): Promise<IssueUpdate[]> {
     const field = drainField(target, drain.pr);
     const obligation: DrainObligation = { target, pr: drain.pr, since: drain.since, applied: [...drain.applied], owedAt: drain.owedAt ?? Date.now() };
-    await redis.hset(ISSUE_UPDATE_DRAINS_KEY, field, JSON.stringify(obligation));
+    const version = JSON.stringify(obligation);
+    await redis.hset(ISSUE_UPDATE_DRAINS_KEY, field, version);
     await redis.eval(RECORD_PR_IF_NEWER, 1, `${key(target)}:pr`, String(drain.pr));
     const applied = new Set(obligation.applied);
     // Capture arrivals between the final agent checkpoint and PR publication.
     const unhandled = (await readIssueUpdates(redis, target, drain.since)).filter(update => !applied.has(update.id));
     for (const update of unhandled) {
-        await redis.hset(ISSUE_UPDATE_REDIRECTS_KEY, obligationField(target, update),
+        await redis.hset(ISSUE_UPDATE_REDIRECTS_KEY, obligationField(target, update, drain.pr),
             JSON.stringify({ target, pr: drain.pr, update, owedAt: obligation.owedAt } satisfies RedirectObligation));
     }
-    await redis.hdel(ISSUE_UPDATE_DRAINS_KEY, field);
-    if (drain.branch) await releaseIssueUpdateDrain(redis, target, drain.branch);
+    // Release only the versions this drain settled; a drain retained again
+    // meanwhile (a retry with another applied set) stays owed.
+    await releaseIfUnchanged(redis, ISSUE_UPDATE_DRAINS_KEY, field, version);
+    if (drain.branch && drain.retainedBranchDrain !== undefined) {
+        await releaseIfUnchanged(redis, ISSUE_UPDATE_DRAINS_KEY, pendingDrainField(target, drain.branch), drain.retainedBranchDrain);
+    } else if (drain.branch) await releaseIssueUpdateDrain(redis, target, drain.branch);
     return unhandled;
 }
 
@@ -461,18 +480,19 @@ async function settleDrain(redis: UpdateStore, field: string, raw: string,
     try {
         drain = JSON.parse(raw) as DrainObligation;
     } catch {
-        await redis.hdel(ISSUE_UPDATE_DRAINS_KEY, field);
+        await releaseIfUnchanged(redis, ISSUE_UPDATE_DRAINS_KEY, field, raw);
         return;
     }
     const age = options.now() - drain.owedAt;
     // A drain retained before its PR opened stops being owed once no PR appeared on its branch.
     const lapsed = drain.pr === undefined ? !drain.branch || age > ISSUE_UPDATE_PENDING_DRAIN_SECONDS * 1000 : age > WEEK * 1000;
+    // The sweep acts on a snapshot: release only that version, not a drain retained again since.
     if (lapsed) {
-        await redis.hdel(ISSUE_UPDATE_DRAINS_KEY, field);
+        await releaseIfUnchanged(redis, ISSUE_UPDATE_DRAINS_KEY, field, raw);
         return;
     }
     const pr = drain.pr ?? await options.findPullRequest(drain.target, drain.branch!);
-    if (pr) await drainIssueUpdatesToPullRequest(redis, drain.target, { ...drain, pr });
+    if (pr) await drainIssueUpdatesToPullRequest(redis, drain.target, { ...drain, pr, ...(drain.pr === undefined ? { retainedBranchDrain: raw } : {}) });
 }
 
 /**
@@ -501,11 +521,12 @@ export async function settleIssueUpdateRedirects(redis: UpdateStore,
         try {
             obligation = JSON.parse(raw) as RedirectObligation;
         } catch {
-            await redis.hdel(ISSUE_UPDATE_REDIRECTS_KEY, field);
+            await releaseIfUnchanged(redis, ISSUE_UPDATE_REDIRECTS_KEY, field, raw);
             continue;
         }
+        // Release only the expired version read here, not one retained again since.
         if (expired(obligation.owedAt)) {
-            await redis.hdel(ISSUE_UPDATE_REDIRECTS_KEY, field);
+            await releaseIfUnchanged(redis, ISSUE_UPDATE_REDIRECTS_KEY, field, raw);
             continue;
         }
         try {

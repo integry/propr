@@ -156,11 +156,29 @@ interface BoundaryOptions<Result extends { success: boolean }> {
      * Called once, before the initial invocation is built, with the updates
      * read for it. Returns which updates that invocation's ordinary context
      * carries (a trigger-time comment, for example), whether read now or
-     * stored only later. Their instructions are not delivered again; their
-     * outcome is the initial invocation's, and once applied they join the
-     * ordered history with their ordering evidence.
+     * stored only later. One stored later is reconciled with the initial
+     * invocation's outcome, without being delivered again, only when its
+     * ordering evidence confirms the precedence that invocation gave it:
+     * ordered before every update delivered through the update stream. If it
+     * is ordered after one, or its order is uncertain, the agent may have
+     * implemented the earlier update as the latest scope, so it is delivered
+     * in a continuation carrying the complete ordered history instead.
      */
     ordinaryContext?: (initial: readonly IssueUpdate[]) => (update: IssueUpdate) => boolean;
+}
+
+/**
+ * Ordinary-context updates whose stored ordering evidence does not confirm the
+ * precedence ordinary context gave them: ordered after an update delivered
+ * through the update stream, or not ordered against one with certainty.
+ */
+function contextPrecedenceChanged(context: readonly IssueUpdate[], streamed: readonly IssueUpdate[], authorizedBody: string | null | undefined): Set<string> {
+    if (!context.length || !streamed.length) return new Set();
+    const { ordered, uncertain } = resolveIssueUpdateOrder([...streamed, ...context], authorizedBody);
+    const streamIds = new Set(streamed.map(update => update.id));
+    const firstStreamed = ordered.findIndex(update => streamIds.has(update.id));
+    return new Set(context.filter(update => uncertain.has(update.id) || ordered.findIndex(entry => entry.id === update.id) > firstStreamed)
+        .map(update => update.id));
 }
 
 export async function runIssueUpdateTurns<Result extends { success: boolean }>(options: BoundaryOptions<Result>) {
@@ -168,6 +186,10 @@ export async function runIssueUpdateTurns<Result extends { success: boolean }>(o
     const applied = new Set<string>();
     // Every fresh invocation restates the scope already accepted in this run.
     const appliedUpdates: IssueUpdate[] = [];
+    // Updates delivered through the update stream, which tells the agent the last is the latest scope.
+    const streamed: IssueUpdate[] = [];
+    // Ordinary-context updates settled with the initial invocation's outcome; they are not redirected.
+    const contextSettled = new Set<string>();
     let inContext: (update: IssueUpdate) => boolean = () => false;
     // The initial invocation's outcome, once it has run.
     const initial: { outcome?: 'applied' | 'agent_failed' } = {};
@@ -181,14 +203,20 @@ export async function runIssueUpdateTurns<Result extends { success: boolean }>(o
         const { outcome } = initial;
         if (!outcome) return updates;
         // Ordinary context stored only after the initial invocation was built:
-        // reconcile it with that invocation's outcome instead of delivering it again.
-        const delivered = updates.filter(inContext);
-        delivered.forEach(update => seen.add(update.id));
+        // reconcile it with that invocation's outcome instead of delivering it
+        // again, unless its ordering evidence shows that invocation could have
+        // given a stream update precedence over it.
+        const context = updates.filter(inContext);
+        const reorder = outcome === 'applied' ? contextPrecedenceChanged(context, streamed, options.authorizedBody) : new Set<string>();
+        const delivered = context.filter(update => !reorder.has(update.id));
+        delivered.forEach(update => { seen.add(update.id); contextSettled.add(update.id); });
         await settle(delivered, outcome, false);
-        return updates.filter(update => !inContext(update));
+        return updates.filter(update => !inContext(update) || reorder.has(update.id));
     };
     const run = async (updates: IssueUpdate[], continuation: boolean, delivered: IssueUpdate[] = []) => {
         [...updates, ...delivered].forEach(update => seen.add(update.id));
+        streamed.push(...updates);
+        delivered.forEach(update => contextSettled.add(update.id));
         const prompt = issueUpdatePrompt(updates, continuation, { applied: appliedUpdates, authorizedBody: options.authorizedBody });
         const result = await options.execute(prompt, continuation);
         await settle([...updates, ...delivered], result.success ? 'applied' : 'agent_failed', continuation);
@@ -208,7 +236,7 @@ export async function runIssueUpdateTurns<Result extends { success: boolean }>(o
     }
     const remaining = await readPending();
     if (remaining.length && await options.canContinue()) await options.record(remaining, 'no_boundary', true);
-    return { result, applied };
+    return { result, applied, contextSettled };
 }
 
 /**
