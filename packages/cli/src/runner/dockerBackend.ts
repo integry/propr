@@ -238,12 +238,26 @@ export class DockerRunnerBackend implements RunnerExecutionBackend {
     return this.spawnAttached(["attach", "--no-stdin", "--sig-proxy=false", container], handlers);
   }
 
+  /**
+   * Delivers `signal` once, gives the container `timeoutSeconds` to exit,
+   * and only then forces it with SIGKILL. `docker stop` is not used: it would
+   * send the container's own stop signal (SIGTERM by default) at once, cutting
+   * short the cleanup the requested signal started. `docker kill --signal` and
+   * `docker wait` exist on every engine.
+   */
   async stop(container: string, signal: string, timeoutSeconds: number): Promise<void> {
-    // `docker kill --signal` exists on every engine; `docker stop` then forces the exit after the timeout.
-    await this.docker(["kill", "--signal", signal, container]);
-    const args = ["stop", "--time", String(Math.max(0, Math.ceil(timeoutSeconds))), container];
-    const result = await this.docker(args, { timeoutMs: (timeoutSeconds + 30) * 1000 });
-    if (result.code !== 0 && !notFound(result.stderr) && !/is not running/i.test(result.stderr)) throw failure(args, result);
+    const gone = (result: DockerCommandResult): boolean => notFound(result.stderr) || /is not running/i.test(result.stderr);
+    const signalled = await this.docker(["kill", "--signal", signal, container]);
+    if (signalled.code !== 0 && gone(signalled)) return;
+    const graceMs = Math.max(0, timeoutSeconds) * 1000;
+    if (signalled.code === 0 && graceMs > 0) {
+      // `docker wait` ends when the container has exited; the command timeout kills the client (code null) when it has not.
+      const waited = await this.docker(["wait", container], { timeoutMs: graceMs });
+      if (waited.code === 0 || (waited.code !== null && gone(waited))) return;
+    }
+    const args = ["kill", container];
+    const forced = await this.docker(args);
+    if (forced.code !== 0 && !gone(forced)) throw failure(args, forced);
   }
 
   async inspect(container: string): Promise<BackendContainer | null> {

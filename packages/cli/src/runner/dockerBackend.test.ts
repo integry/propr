@@ -17,7 +17,7 @@ function fakeDocker(responses: Array<Partial<DockerCommandResult> & { match: Reg
   const run = async (args: string[], options?: DockerCommandOptions): Promise<DockerCommandResult> => {
     calls.push({ args, options });
     const response = responses.find(entry => entry.match.test(args.join(" ")));
-    return { code: response?.code ?? 0, stdout: response?.stdout ?? Buffer.alloc(0), stderr: response?.stderr ?? "" };
+    return { code: response?.code !== undefined ? response.code : 0, stdout: response?.stdout ?? Buffer.alloc(0), stderr: response?.stderr ?? "" };
   };
   return { calls, run };
 }
@@ -189,7 +189,86 @@ test("runner Docker commands: labelled listing, forced removal, signal then stop
   assert.equal(await backend.copyOut("gone", "/x"), null);
   await backend.stop("propr-runner-a", "SIGINT", 5);
   const stopCalls = docker.calls.slice(-2).map(call => call.args.join(" "));
-  assert.deepEqual(stopCalls, ["kill --signal SIGINT propr-runner-a", "stop --time 5 propr-runner-a"]);
+  assert.deepEqual(stopCalls, ["kill --signal SIGINT propr-runner-a", "wait propr-runner-a"]);
+  assert.equal(docker.calls.at(-1)?.options?.timeoutMs, 5000);
+  assert.ok(!docker.calls.some(call => call.args[0] === "stop"), "`docker stop` would send the container's own stop signal at once");
+});
+
+/**
+ * A modelled container whose application starts asynchronous cleanup on SIGINT
+ * (saving its result when done) and dies at once on SIGTERM; SIGKILL kills it.
+ * `docker wait` honours the command timeout as the real client's kill would.
+ */
+function signalModelDocker(cleanupMs: number | null) {
+  const calls: string[] = [];
+  let running = true;
+  let saved = false;
+  let exitCode: number | null = null;
+  const exitWaiters: Array<() => void> = [];
+  const exit = (code: number) => {
+    if (!running) return;
+    running = false;
+    exitCode = code;
+    for (const waiter of exitWaiters.splice(0)) waiter();
+  };
+  const notRunning = (): DockerCommandResult => ({ code: 1, stdout: Buffer.alloc(0), stderr: "Error response from daemon: container c is not running" });
+  const ok = (stdout = ""): DockerCommandResult => ({ code: 0, stdout: Buffer.from(stdout), stderr: "" });
+  const run = async (args: string[], options?: DockerCommandOptions): Promise<DockerCommandResult> => {
+    calls.push(args.join(" "));
+    if (args[0] === "kill") {
+      if (!running) return notRunning();
+      const signal = args[1] === "--signal" ? args[2] : "SIGKILL";
+      if (signal === "SIGINT") {
+        if (cleanupMs !== null) setTimeout(() => { if (running) { saved = true; exit(0); } }, cleanupMs);
+      } else exit(signal === "SIGKILL" ? 137 : 143);
+      return ok();
+    }
+    if (args[0] === "stop") {
+      // Docker's stop: the configured stop signal (SIGTERM) at once, SIGKILL after --time.
+      if (!running) return ok();
+      exit(143);
+      return ok();
+    }
+    if (args[0] === "wait") {
+      if (!running) return ok(`${exitCode}\n`);
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => resolve({ code: null, stdout: Buffer.alloc(0), stderr: "" }), options?.timeoutMs ?? 60_000);
+        exitWaiters.push(() => { clearTimeout(timer); resolve(ok(`${exitCode}\n`)); });
+      });
+    }
+    return ok();
+  };
+  return { run, calls, get running() { return running; }, get saved() { return saved; }, get exitCode() { return exitCode; } };
+}
+
+test("a stop with SIGINT lets the application finish its SIGINT cleanup before anything else reaches it", async () => {
+  const docker = signalModelDocker(50);
+  await new DockerRunnerBackend(docker.run).stop("c", "SIGINT", 10);
+  assert.equal(docker.saved, true, "the result saved during SIGINT cleanup");
+  assert.equal(docker.exitCode, 0);
+  assert.deepEqual(docker.calls, ["kill --signal SIGINT c", "wait c"]);
+});
+
+test("a stop forces the exit with SIGKILL only once the requested timeout has passed", async () => {
+  const docker = signalModelDocker(null);
+  const startedAt = Date.now();
+  await new DockerRunnerBackend(docker.run).stop("c", "SIGINT", 0.1);
+  assert.ok(Date.now() - startedAt >= 90, "the grace period was given");
+  assert.equal(docker.running, false);
+  assert.equal(docker.exitCode, 137);
+  assert.deepEqual(docker.calls, ["kill --signal SIGINT c", "wait c", "kill c"]);
+});
+
+test("a stop of a container that is already gone or exited sends nothing further", async () => {
+  const exited = signalModelDocker(null);
+  await new DockerRunnerBackend(exited.run).stop("c", "SIGKILL", 10);
+  await new DockerRunnerBackend(exited.run).stop("c", "SIGINT", 10);
+  assert.deepEqual(exited.calls, ["kill --signal SIGKILL c", "wait c", "kill --signal SIGINT c"]);
+  const gone = fakeDocker([{ match: /^kill /, code: 1, stderr: "Error: No such container: c" }]);
+  await new DockerRunnerBackend(gone.run).stop("c", "SIGTERM", 10);
+  assert.deepEqual(gone.calls.map(call => call.args.join(" ")), ["kill --signal SIGTERM c"]);
+  const failing = fakeDocker([{ match: /^kill c$/, code: 1, stderr: "Cannot connect to the Docker daemon" }, { match: /^wait /, code: null }]);
+  await assert.rejects(new DockerRunnerBackend(failing.run).stop("c", "SIGTERM", 1), /docker kill failed: Cannot connect/);
 });
 
 test("create arguments come from the shared Docker renderer, with variables in an env file and no --rm", () => {

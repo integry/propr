@@ -66,7 +66,7 @@ export interface RunnerExecutionBackend {
   start(container: string, handlers: BackendOutputHandlers, stdin?: Uint8Array): Promise<BackendAttachment>;
   /** Attaches to the output of a running container from now on. */
   attach(container: string, handlers: BackendOutputHandlers): Promise<BackendAttachment>;
-  /** Sends `signal`, then stops the container for good after `timeoutSeconds`. */
+  /** Sends `signal` once, waits up to `timeoutSeconds` for the container to exit, and only then kills it. */
   stop(container: string, signal: string, timeoutSeconds: number): Promise<void>;
   inspect(container: string): Promise<BackendContainer | null>;
   /** One resource sample of a running container, or null when none could be taken. */
