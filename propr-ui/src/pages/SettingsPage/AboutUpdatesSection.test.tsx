@@ -1,5 +1,6 @@
 import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { FLY_TOKEN_SCOPE_WARNING } from '@propr/shared';
 import type { CurrentUser } from '../../api/proprTypes';
 import AboutUpdatesSection, { UPDATE_HEALTH_TIMEOUT_MS } from './AboutUpdatesSection';
 import * as api from '../../api/proprUpdateApi';
@@ -104,6 +105,12 @@ describe('About & updates', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Update anyway' }));
     fireEvent.change(await screen.findByLabelText('Fly deploy token'), { target: { value: 'FlyV1 abc' } });
+    // Before saving, the prompt says the token's scope is not verified: an organization token passes the Machine check too (F41).
+    const scopeWarning = screen.getByTestId('fly-token-scope-warning');
+    expect(scopeWarning).toHaveTextContent(FLY_TOKEN_SCOPE_WARNING);
+    expect(scopeWarning).toHaveTextContent(/cannot verify which apps this token reaches/);
+    expect(scopeWarning).toHaveTextContent(/access beyond this app/);
+    expect(api.saveFlyUpdateToken).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Save token and update' }));
     expect(api.saveFlyUpdateToken).toHaveBeenCalledWith('FlyV1 abc');
     // The token resumes the confirmed update: no second warning.

@@ -81,7 +81,7 @@ export const ProprUpdateStatus = component('ProprUpdateStatus', z.object({
 }), 'Running and latest ProPR version, and the Fly self-update state.');
 
 export const FlyUpdateTokenRequest = component('FlyUpdateTokenRequest', z.object({
-  token: z.string().describe('App-scoped deploy token from `fly tokens create deploy -a <app>`. Verified against this Machine, then stored encrypted on the volume.'),
+  token: z.string().describe('App-scoped deploy token from `fly tokens create deploy -a <app>`. Checked to reach this Machine, then stored encrypted on the volume. Its scope is not verified: an organization token passes the same check.'),
 }).strict(), 'Store the token the Machine updates itself with.');
 
 export const FlyUpdatePrepareRequest = component('FlyUpdatePrepareRequest', z.object({
@@ -178,11 +178,11 @@ export const PROPR_UPDATE_ROUTE_DOCS: Record<string, RouteDoc> = {
   'PUT /api/admin/updates/fly/token': {
     operationId: 'putFlyUpdateToken',
     summary: 'Store the Fly deploy token used for one-click updates',
-    description: 'The token must be a Fly deploy token (`FlyV1 fm2_…`). It is stored encrypted on the volume and copied to the app secret `PROPR_FLY_SETTINGS_TOKEN`: the rollback guard and a rollback\'s restore-only boot read it from that secret by name, so its value never appears in a Machine config. A token that cannot be stored as that secret is not saved.',
+    description: 'The token must be a Fly macaroon (`FlyV1 fm2_…`); a personal access token (`fo1_…`) is refused. The format does not establish scope: app-scoped deploy tokens and organization tokens share it, and the check that the token can read this Machine passes for both, so a broader token is accepted and gives the instance access beyond this app. It is stored encrypted on the volume and copied to the app secret `PROPR_FLY_SETTINGS_TOKEN`: the rollback guard and a rollback\'s restore-only boot read it from that secret by name, so its value never appears in a Machine config. A token that cannot be stored as that secret is not saved.',
     tags: ['Administration'],
     requestBody: { schema: FlyUpdateTokenRequest },
     responses: {
-      200: { description: 'The token was verified and stored.', schema: ProprUpdateStatus },
+      200: { description: 'The token reached this Machine and was stored (its scope is not verified).', schema: ProprUpdateStatus },
       400: { description: 'The body is not `{ token }`, the token is empty, or it is not a Fly deploy token (`TOKEN_INSUFFICIENT`: a personal access token reaches every app of its account).' },
       ...TOKEN_ERRORS,
     },

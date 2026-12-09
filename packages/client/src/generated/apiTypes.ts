@@ -1012,7 +1012,7 @@ export interface FlyUpdateStarted {
 
 /** Store the token the Machine updates itself with. */
 export interface FlyUpdateTokenRequest {
-  /** App-scoped deploy token from `fly tokens create deploy -a <app>`. Verified against this Machine, then stored encrypted on the volume. */
+  /** App-scoped deploy token from `fly tokens create deploy -a <app>`. Checked to reach this Machine, then stored encrypted on the volume. Its scope is not verified: an organization token passes the same check. */
   token: string;
 }
 

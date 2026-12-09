@@ -286,6 +286,8 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
     if (!trimmed) throw new FlyUpdateError('TOKEN_REQUIRED', 400, 'Paste a Fly deploy token.');
     const problem = flyTokenFormatProblem(trimmed, context.app);
     if (problem) throw new FlyUpdateError('TOKEN_INSUFFICIENT', 400, problem);
+    // Proves the token reaches this Machine, not that it reaches nothing else: an organization
+    // token passes too. The prompt warns about that before saving (FLY_TOKEN_SCOPE_WARNING).
     try {
       await createClient(context, trimmed).getMachine();
     } catch (error) {

@@ -47,11 +47,12 @@ export function flyTokenFileSource(candidate: FlyTokenCandidate): FlyRollbackRes
 }
 
 /**
- * Why a pasted token is refused before it is even tried, or null. Fly deploy
- * tokens (`fly tokens create deploy`) are macaroons (`FlyV1 fm2_…`) that can
- * be scoped to one app; a personal access token (`fo1_…`, `fly auth token` of
- * an older account) reaches every app and organization of its user, so it is
- * never stored.
+ * Why a pasted token is refused before it is even tried, or null. Only a
+ * personal access token (`fo1_…`, `fly auth token` of an older account), which
+ * reaches every app and organization of its user, is told apart and refused.
+ * Accepting a macaroon (`FlyV1 fm2_…`) does not establish its scope: deploy
+ * tokens scoped to one app and organization-wide tokens share that format
+ * (the prompt shows `FLY_TOKEN_SCOPE_WARNING` before a token is saved).
  */
 export function flyTokenFormatProblem(token: string, app: string): string | null {
   const trimmed = token.trim();

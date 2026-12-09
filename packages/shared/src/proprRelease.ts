@@ -31,6 +31,15 @@ export const FLY_PREVIOUS_IMAGE_METADATA_KEY = 'propr-previous-image';
 export const FLY_ROLE_METADATA_KEY = 'propr-role';
 /** The role of the short-lived rollback guard an update starts from the previous ProPR app image. */
 export const FLY_UPDATE_GUARD_ROLE = 'update-guard';
+/**
+ * What the update page says before a pasted Fly token is saved. Its scope is
+ * never verified: `fly tokens create deploy -a <app>` prints a macaroon
+ * (`FlyV1 fm2_…`), but an organization token (`fly tokens create org`) has the
+ * same format, and the check against this Machine passes for both.
+ */
+export const FLY_TOKEN_SCOPE_WARNING = 'ProPR cannot verify which apps this token reaches: it only checks that the token can update this Machine. '
+  + 'An organization or other broader token passes that check too, and would give this instance and its rollback guard access beyond this app. '
+  + 'Paste only a deploy token created for this app.';
 /** The sentence the update page and the CLI show about the repository's fly.toml pin. */
 export const FLY_UPDATE_PIN_NOTE = 'To keep this version on future dashboard deploys, redeploy from an up-to-date integry/propr `main`.';
 /**

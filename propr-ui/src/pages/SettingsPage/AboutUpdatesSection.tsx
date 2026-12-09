@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { describeUpdateRunningWork } from '@propr/shared';
+import { describeUpdateRunningWork, FLY_TOKEN_SCOPE_WARNING } from '@propr/shared';
 import {
   cancelFlyUpdate,
   checkProprUpdateNow,
@@ -303,10 +303,11 @@ function TokenPrompt({ reason, app, action, busy, onSave, onCancel }: { reason: 
       <SettingsField
         label="Fly deploy token"
         htmlFor="fly-update-token"
-        helperText={`Scoped to this app: run fly tokens create deploy -a ${app}. It is checked against this Machine, then stored encrypted on the volume.`}
+        helperText={`Create one scoped to this app: run fly tokens create deploy -a ${app}. It is checked against this Machine, then stored encrypted on the volume.`}
       >
         <SecretInput id="fly-update-token" label="Fly deploy token" value={token} onChange={setToken} className={SETTINGS_CONTROL} placeholder="FlyV1 …" />
       </SettingsField>
+      <p className="mb-2 rounded border border-amber-200 bg-amber-50 p-2 text-amber-900" role="note" data-testid="fly-token-scope-warning">{FLY_TOKEN_SCOPE_WARNING}</p>
       <div className="flex gap-2">
         <button type="button" className={PRIMARY_BUTTON} disabled={busy || !token.trim()} onClick={() => onSave(token)}>
           {busy ? 'Checking…' : action === 'rollback' ? 'Save token and roll back' : 'Save token and update'}
