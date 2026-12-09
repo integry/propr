@@ -1,7 +1,7 @@
 import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 import type { CurrentUser } from '../../api/proprTypes';
-import AboutUpdatesSection from './AboutUpdatesSection';
+import AboutUpdatesSection, { UPDATE_HEALTH_TIMEOUT_MS } from './AboutUpdatesSection';
 import * as api from '../../api/proprUpdateApi';
 import { aboutSections } from './settingsDataSections';
 
@@ -121,8 +121,8 @@ describe('About & updates', () => {
       render(<AboutUpdatesSection canUpdate />);
       fireEvent.click(await screen.findByRole('button', { name: 'Update to v0.10.0' }));
       await waitFor(() => expect(api.startFlyUpdate).toHaveBeenCalled());
-      await vi.advanceTimersByTimeAsync(5 * 60_000 + 6_000);
-      expect(await screen.findByText(/did not report 0\.10\.0 within five minutes/)).toBeInTheDocument();
+      await vi.advanceTimersByTimeAsync(UPDATE_HEALTH_TIMEOUT_MS + 6_000);
+      expect(await screen.findByText(/did not report 0\.10\.0 within 10 minutes/)).toBeInTheDocument();
     }
 
     it('rolls back in one click through the guard Machine, not the unreachable instance', async () => {

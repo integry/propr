@@ -6,6 +6,7 @@ import {
   buildFlyRollbackRestoreAbort,
   createFlyMachineUpdateClient,
   flyMachineAppImage,
+  flyRollbackCliCommand,
   flyRollbackRestorePlan,
   proprImageVersion,
   reconcileFailedFlySwitch,
@@ -15,7 +16,8 @@ import {
 import type { RollbackRestoreOutcome } from '@propr/core';
 import { Redis } from 'ioredis';
 import { createDefaultRestartGate, type RestartGate } from './restartGate.js';
-import { createUpdateStore, type FlyUpdateRecord, type UpdateStore } from './updateStore.js';
+import { createUpdateStore, type UpdateStore } from './updateStore.js';
+import { markUpdateRolledBack, recordFailure } from './rollbackRestoreRecord.js';
 
 /**
  * A rollback's restore-only boot (#4118). A rollback never relies on the image
@@ -86,12 +88,7 @@ export async function runRollbackRestore(deps: RollbackRestoreDeps): Promise<Rol
 
   const database = await deps.restoreDatabase();
   if (database.status === 'refused') {
-    const to = proprImageVersion(plan.toImage) ?? plan.toImage;
-    const consequence = database.keepFailed
-      ? 'so the restore, which would overwrite it, was not made'
-      : database.unknown ? `so whether ${to} starts on the database cannot be told` : `so ${to} would not start on the database`;
-    const reason = `The rollback to ${plan.toImage} was not made: ${database.reason}, ${consequence}. `
-      + `The database is unchanged and the Machine was put back on ${plan.fromImage}.`;
+    const reason = refusalMessage(plan, database);
     recordFailure(deps, reason, now);
     log(reason);
     await client.updateMachine(buildFlyRollbackRestoreAbort(machine));
@@ -110,7 +107,7 @@ export async function runRollbackRestore(deps: RollbackRestoreDeps): Promise<Rol
         + `so the Machine was not switched to ${plan.toImage}; this boot is retried`);
     }
   }
-  markUpdateRolledBack(deps, now);
+  markUpdateRolledBack(deps, now, database.status === 'restored' ? database.kept : null);
   const update = buildFlyMachineRollbackSwitch(machine, plan.toImage);
   try {
     await client.updateMachine(update.body);
@@ -121,42 +118,15 @@ export async function runRollbackRestore(deps: RollbackRestoreDeps): Promise<Rol
   return { status: 'switched', database: database.status };
 }
 
-/**
- * Marks the update this rollback undoes (a `restarting` update to the image
- * the Machine leaves), so the next boot reports a rollback, not a switch that
- * never happened. Best effort: the switch goes ahead either way.
- */
-function markUpdateRolledBack(deps: RollbackRestoreDeps, now: () => number): void {
-  if (!deps.store) return;
-  try {
-    const record = deps.store.readRecord();
-    if (!record || record.phase !== 'restarting' || (record.action ?? 'update') !== 'update' || record.rolledBackAt) return;
-    const leaving = proprImageVersion(deps.plan.fromImage);
-    if (record.toImage !== deps.plan.fromImage && (!leaving || record.toVersion !== leaving)) return;
-    deps.store.writeRecord({ ...record, rolledBackAt: new Date(now()).toISOString() });
-  } catch (error) {
-    (deps.log ?? console.warn)(`could not note the rollback on the update's record: ${(error as Error).message}`);
-  }
-}
-
-/** The refusal, on the rollback's record (or a new one: a rollback from the CLI wrote none). */
-function recordFailure(deps: RollbackRestoreDeps, message: string, now: () => number): void {
-  if (!deps.store) return;
-  try {
-    const record = deps.store.readRecord();
-    const finishedAt = new Date(now()).toISOString();
-    const ours = record && record.phase === 'rolling_back' && record.toImage === deps.plan.toImage;
-    const next: FlyUpdateRecord = ours
-      ? { ...record, phase: 'failed', action: 'rollback', finishedAt, message }
-      : {
-        phase: 'failed', action: 'rollback', fromImage: deps.plan.fromImage, toImage: deps.plan.toImage,
-        fromVersion: proprImageVersion(deps.plan.fromImage), toVersion: proprImageVersion(deps.plan.toImage),
-        startedAt: deps.plan.requestedAt, finishedAt, message,
-      };
-    deps.store.writeRecord(next);
-  } catch (error) {
-    (deps.log ?? console.warn)(`could not record the refused rollback: ${(error as Error).message}`);
-  }
+/** Why the restore-only boot switched nothing, and what to do: restore the database, then the CLI rollback. */
+function refusalMessage(plan: FlyRollbackRestorePlan, database: Extract<RollbackRestoreOutcome, { status: 'refused' }>): string {
+  const to = proprImageVersion(plan.toImage) ?? plan.toImage;
+  const consequence = database.keepFailed
+    ? 'so the restore, which would overwrite it, was not made'
+    : database.unknown ? `so whether ${to} starts on the database cannot be told` : `so ${to} would not start on the database`;
+  return `The rollback to ${plan.toImage} was not made: ${database.reason}, ${consequence}. `
+    + `The database is unchanged and the Machine was put back on ${plan.fromImage}. `
+    + `Restore the database, then roll back from a terminal with \`${flyRollbackCliCommand(process.env.FLY_APP_NAME?.trim() || null)}\`.`;
 }
 
 /** What a test replaces in {@link runRollbackRestoreFromEnv}: the Machines API, the database restore, the release of held work. */

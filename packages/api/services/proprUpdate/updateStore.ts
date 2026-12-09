@@ -41,6 +41,16 @@ export interface FlyUpdateRecord {
    * rather than never applied.
    */
   rolledBackAt?: string;
+  /**
+   * Set when the rollback guard rolled this update back by itself (the new
+   * version crashed on boot, or never reported healthy): why, worded to
+   * follow "because".
+   */
+  automaticRollback?: { reason: string; at: string };
+  /** Where the database the rollback replaced (the one the new version left) is kept on the volume, when one was restored. */
+  keptDatabase?: string;
+  /** A notification to administrators is owed for this record (sent by the next boot that can, then cleared). */
+  notifyPending?: boolean;
 }
 
 export interface UpdateStore {

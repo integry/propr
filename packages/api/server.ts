@@ -155,7 +155,8 @@ import { createProprUpdateRoutes } from './routes/proprUpdateRoutes.js';
 import { createReleaseChecker } from './services/proprUpdate/releaseChecker.js';
 import { createUpdateStore } from './services/proprUpdate/updateStore.js';
 import { createDefaultRestartGate } from './services/proprUpdate/restartGate.js';
-import { createFlySelfUpdate, reconcileFlyUpdateAtBoot } from './services/proprUpdate/flySelfUpdate.js';
+import { createFlySelfUpdate, notifyFlyUpdateOutcome, reconcileFlyUpdateAtBoot } from './services/proprUpdate/flySelfUpdate.js';
+import { notifyAdministratorsOfFlyUpdate } from './services/proprUpdate/flyUpdateNotice.js';
 import { createInstanceSpritesRouteEntries } from './instanceSpritesRouteRegistry.js';
 import { createInstanceSpritesRoutes } from './routes/instanceSpritesRoutes.js';
 import { createIdleActivityMiddleware, createWakeHandler, startApiIdleShutdown } from './idleShutdownIntegration.js';
@@ -544,6 +545,9 @@ export function setupRoutes(): void {
   if (!demoMode) {
     try {
       reconcileFlyUpdateAtBoot(updateStore);
+      // An update rolled back by itself (or a rollback nobody watched that failed) is told to administrators once.
+      void notifyFlyUpdateOutcome(updateStore, notifyAdministratorsOfFlyUpdate(db))
+        .catch(error => console.warn('[update] Could not notify administrators of the last Fly update:', (error as Error).message));
     } catch (error) {
       console.warn('[update] Could not read the last Fly update record:', (error as Error).message);
     }

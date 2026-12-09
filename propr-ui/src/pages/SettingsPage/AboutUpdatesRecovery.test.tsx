@@ -1,6 +1,6 @@
 import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
-import AboutUpdatesSection from './AboutUpdatesSection';
+import AboutUpdatesSection, { UPDATE_HEALTH_TIMEOUT_MS } from './AboutUpdatesSection';
 import * as api from '../../api/proprUpdateApi';
 
 vi.mock('../../api/proprUpdateApi', async () => {
@@ -72,8 +72,8 @@ describe('an update whose start is never answered (Fly stops the instance as it 
     await waitFor(() => expect(api.startFlyUpdate).toHaveBeenCalledWith({ operationId: 'op-1', confirmRunningWork: false }));
     expect(await screen.findByText(/Updating to 0\.10\.0: Fly is restarting the Machine/)).toBeInTheDocument();
     expect(screen.queryByText(/did not answer/)).toBeNull();
-    await vi.advanceTimersByTimeAsync(5 * 60_000 + 6_000);
-    expect(await screen.findByText(/did not report 0\.10\.0 within five minutes/)).toBeInTheDocument();
+    await vi.advanceTimersByTimeAsync(UPDATE_HEALTH_TIMEOUT_MS + 6_000);
+    expect(await screen.findByText(/did not report 0\.10\.0 within 10 minutes/)).toBeInTheDocument();
     expect(api.readRunningVersion).toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Roll back to 0.9.4' }));
     await waitFor(() => expect(api.rollbackThroughGuard).toHaveBeenCalledWith(guard));
@@ -91,7 +91,7 @@ describe('an update whose start is never answered (Fly stops the instance as it 
 
     render(<AboutUpdatesSection canUpdate />);
     expect(await screen.findByText(/Updating to 0\.10\.0: Fly is restarting the Machine/)).toBeInTheDocument();
-    await vi.advanceTimersByTimeAsync(5 * 60_000 + 6_000);
+    await vi.advanceTimersByTimeAsync(UPDATE_HEALTH_TIMEOUT_MS + 6_000);
     expect(await screen.findByRole('button', { name: 'Roll back to 0.9.4' })).toBeInTheDocument();
   });
 
@@ -109,8 +109,8 @@ describe('an update whose start is never answered (Fly stops the instance as it 
     vi.mocked(api.getProprUpdateStatus).mockRejectedValue(new api.ProprUpdateError('The instance did not answer (Failed to fetch); it may be restarting.', api.NO_ANSWER, 0));
     render(<AboutUpdatesSection canUpdate />);
     expect(await screen.findByText(/Updating to 0\.10\.0: Fly is restarting the Machine/)).toBeInTheDocument();
-    await vi.advanceTimersByTimeAsync(5 * 60_000 + 6_000);
-    expect(await screen.findByText(/did not report 0\.10\.0 within five minutes/)).toBeInTheDocument();
+    await vi.advanceTimersByTimeAsync(UPDATE_HEALTH_TIMEOUT_MS + 6_000);
+    expect(await screen.findByText(/did not report 0\.10\.0 within 10 minutes/)).toBeInTheDocument();
     expect(screen.getByText(/fly logs --app my-propr/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Roll back to 0.9.4' }));
     await waitFor(() => expect(api.rollbackThroughGuard).toHaveBeenCalledWith(guard));
@@ -173,7 +173,7 @@ describe('an update whose start is never answered (Fly stops the instance as it 
     expect(await screen.findByText(/Rolled back: the Machine runs 0\.9\.4 and answers/)).toBeInTheDocument();
     expect(api.readGuardRollback).toHaveBeenCalledWith(rollbackWatch);
     expect(api.cancelFlyUpdate).not.toHaveBeenCalled();
-    expect(screen.queryByText(/within five minutes/)).toBeNull();
+    expect(screen.queryByText(/within 10 minutes/)).toBeNull();
   });
 
   it('a rollback refused before the switch drops its prepared guard', async () => {
@@ -245,7 +245,7 @@ describe('a rollback to a release older than the update endpoints and the versio
     await vi.advanceTimersByTimeAsync(7_000);
     expect(await screen.findByText(/Rolled back: the Machine runs 0\.9\.4 and answers/)).toBeInTheDocument();
     expect(api.readGuardRollback).toHaveBeenCalledWith(watchGuard);
-    expect(screen.queryByText(/within five minutes/)).toBeNull();
+    expect(screen.queryByText(/within 10 minutes/)).toBeNull();
   });
 
   it('shows a rollback the restore-only boot refused as refused, not as a timeout', async () => {
@@ -265,7 +265,7 @@ describe('a rollback to a release older than the update endpoints and the versio
     vi.mocked(api.rollbackThroughGuard).mockResolvedValue(rolling);
     render(<AboutUpdatesSection canUpdate />);
     fireEvent.click(await screen.findByRole('button', { name: 'Update to v0.10.0' }));
-    await vi.advanceTimersByTimeAsync(5 * 60_000 + 6_000);
+    await vi.advanceTimersByTimeAsync(UPDATE_HEALTH_TIMEOUT_MS + 6_000);
     vi.mocked(api.readGuardRollback).mockResolvedValue({ phase: 'rolled_back', image: 'docker.io/propr/app:0.9.4' });
     fireEvent.click(await screen.findByRole('button', { name: 'Roll back to 0.9.4' }));
     await vi.advanceTimersByTimeAsync(4_000);
@@ -295,7 +295,7 @@ describe('a rollback whose restart request is answered only after it ended and i
     expect(api.readGuardRollback).toHaveBeenCalledWith(rollbackWatch);
     await vi.advanceTimersByTimeAsync(4 * 60_000);
     expect(await screen.findByText(/Rolled back: the Machine runs 0\.9\.4 and answers/)).toBeInTheDocument();
-    expect(screen.queryByText(/within five minutes/)).toBeNull();
+    expect(screen.queryByText(/within 10 minutes/)).toBeNull();
   });
 
   it('from Settings: a start the instance refused stops watching its guard', async () => {
@@ -320,7 +320,7 @@ describe('a rollback whose restart request is answered only after it ended and i
       vi.mocked(api.readRunningVersion).mockResolvedValue(null);
       render(<AboutUpdatesSection canUpdate />);
       fireEvent.click(await screen.findByRole('button', { name: 'Update to v0.10.0' }));
-      await vi.advanceTimersByTimeAsync(5 * 60_000 + 6_000);
+      await vi.advanceTimersByTimeAsync(UPDATE_HEALTH_TIMEOUT_MS + 6_000);
       vi.mocked(api.rollbackThroughGuard).mockImplementation(() => after(2 * 60_000, () => (answer === 'late'
         ? Promise.resolve(rolling)
         : Promise.reject(new api.ProprUpdateError('The rollback guard at https://my-propr.fly.dev could not be reached: timed out', 'GUARD_UNREACHABLE', 0)))));
@@ -338,7 +338,7 @@ describe('a rollback whose restart request is answered only after it ended and i
     vi.mocked(api.readRunningVersion).mockResolvedValue(null);
     render(<AboutUpdatesSection canUpdate />);
     fireEvent.click(await screen.findByRole('button', { name: 'Update to v0.10.0' }));
-    await vi.advanceTimersByTimeAsync(5 * 60_000 + 6_000);
+    await vi.advanceTimersByTimeAsync(UPDATE_HEALTH_TIMEOUT_MS + 6_000);
     vi.mocked(api.rollbackThroughGuard).mockRejectedValue(new api.ProprUpdateError('The rollback guard at https://my-propr.fly.dev could not be reached: Failed to fetch', 'GUARD_UNREACHABLE', 0));
     vi.mocked(api.readGuardRollback).mockResolvedValue(null);
     fireEvent.click(await screen.findByRole('button', { name: 'Roll back to 0.9.4' }));

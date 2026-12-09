@@ -24,7 +24,7 @@ import {
   type RollbackGuardConfig,
 } from '../services/proprUpdate/rollbackGuard.js';
 import { serveRollbackGuard } from '../services/proprUpdate/rollbackGuardServer.js';
-import { createFlySelfUpdate, reconcileFlyUpdateAtBoot } from '../services/proprUpdate/flySelfUpdate.js';
+import { createFlySelfUpdate, reconcileFlyUpdateAtBoot, selectRollbackTarget } from '../services/proprUpdate/flySelfUpdate.js';
 import { runFlyUpdate } from '../../cli/src/commands/deploy/flyUpdate.js';
 import { afterRestoreBoot, asRead, harness, prepareAndStart, rejectsWith, runningImage } from './proprUpdateTestHelpers.js';
 
@@ -364,7 +364,21 @@ describe('rollback target after `propr deploy fly --update`', () => {
   test('without a readable Machine, the record alone decides', async () => {
     const h = harness({ env: { PROPR_FLY_UPDATE_TOKEN: '' } });
     h.store.writeRecord(buildRecord());
-    assert.equal((await createFlySelfUpdate(h.deps).status()).rollbackImage, runningImage('0.9.4'));
+    // The process runs the update's version: the record still owes the rollback to 0.9.4.
+    assert.equal((await createFlySelfUpdate({ ...h.deps, currentVersion: '0.10.0' }).status()).rollbackImage, runningImage('0.9.4'));
+  });
+
+  test('a target the Machine already runs is consumed: no rollback to the running version is offered', async () => {
+    // A rollback to 0.9.4 finished, then a plain `fly deploy` of 0.9.4 (another tag or digest) left the metadata and the record behind.
+    const h = harness({
+      machine: { id: 'm-123', config: { image: 'docker.io/propr/app:0.9.4', metadata: { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: runningImage('0.9.4') } } },
+    });
+    h.store.writeRecord(buildRecord());
+    assert.equal((await createFlySelfUpdate(h.deps).status()).rollbackImage, null, 'read from the Machine');
+    const unread = harness({ env: { PROPR_FLY_UPDATE_TOKEN: '' } });
+    unread.store.writeRecord(buildRecord());
+    assert.equal((await createFlySelfUpdate(unread.deps).status()).rollbackImage, null, 'without the Machine: this process runs 0.9.4');
+    assert.equal(selectRollbackTarget({ image: 'docker.io/propr/app:0.9.4' }, buildRecord(), '0.9.4'), null);
   });
 });
 
@@ -379,17 +393,17 @@ describe('how a rollback ended, for the page, when the image rolled back to cann
 
   test('a rollback the guard ran: rolling back, then rolled back once the Machine runs the earlier image, is started and /health answers', async () => {
     const g = guardHarness();
-    assert.deepEqual((await status(g)).body, { rollback: null }, 'nothing rolled back yet');
+    assert.deepEqual(((await status(g)).body as { rollback: unknown }).rollback, null, 'nothing rolled back yet');
     assert.equal((await status(g, 'wrong')).status, 403);
     await g.guard.handle({ method: 'POST', path: '/api/updates/fly/guard/rollback', body: { key: 'one-time-key' } });
     g.setMachine({ ...g.machine(), state: 'started', config: g.updates[0].config });
-    assert.deepEqual((await status(g)).body, { rollback: { phase: 'rolling_back', image: TO } });
+    assert.deepEqual(((await status(g)).body as { rollback: unknown }).rollback, { phase: 'rolling_back', image: TO });
     g.setMachine({ ...g.machine(), state: 'started', config: afterRestoreBoot(g.updates[0]).config });
     assert.equal(((await status(g)).body as { rollback: { phase: string } }).rollback.phase, 'rolling_back', '/health does not answer yet');
     g.setHealthy(true);
     // 0.9.4 reports no version in /health and has no update endpoints: never asked for either.
     g.setVersion(null);
-    assert.deepEqual((await status(g)).body, { rollback: { phase: 'rolled_back', image: FROM } });
+    assert.deepEqual(((await status(g)).body as { rollback: unknown }).rollback, { phase: 'rolled_back', image: FROM });
   });
 
   test('a restore-only boot that refused the database (the Machine back on the update) is reported as failed', async () => {
@@ -414,7 +428,7 @@ describe('how a rollback ended, for the page, when the image rolled back to cann
 
     const ok = guardHarness({ config: watching, machine: { ...updatedMachine(), state: 'started', instance_id: 'inst-1' }, healthy: true });
     ok.setMachine({ ...ok.machine(), instance_id: 'inst-2', config: { image: FROM, services: [SERVICE], metadata: { fly_process_group: 'app' } } });
-    assert.deepEqual((await status(ok)).body, { rollback: { phase: 'rolled_back', image: FROM } });
+    assert.deepEqual(((await status(ok)).body as { rollback: unknown }).rollback, { phase: 'rolled_back', image: FROM });
   });
 
   test('the guard a rollback from Settings starts runs the image rolled back from, which has this code', () => {

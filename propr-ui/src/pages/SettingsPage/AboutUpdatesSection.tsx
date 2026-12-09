@@ -23,10 +23,14 @@ import { SETTINGS_CONTROL } from './settingsStyles';
 import SecretInput from './SecretInput';
 import { forgetWait, recallWait, rememberWait, versionFromImage, type GuardRecovery, type UpdateWait } from './flyUpdateWait';
 import { endedFor, monitorGuard, type GuardMonitor } from './rollbackGuardMonitor';
-import { LastUpdate, MachineSummary, PinNote, RollbackDatabaseNote, VersionSummary } from './AboutUpdatesNotes';
+import { CliFallback, LastUpdate, MachineSummary, PinNote, RollbackDatabaseNote, VersionSummary } from './AboutUpdatesNotes';
 
-/** How long to wait for the instance to report the new version after Fly restarts the Machine. */
-export const UPDATE_HEALTH_TIMEOUT_MS = 5 * 60_000;
+/**
+ * How long to wait for the instance to report the new version after Fly
+ * restarts the Machine: as long as the rollback guard gives it before it rolls
+ * the update back by itself.
+ */
+export const UPDATE_HEALTH_TIMEOUT_MS = 10 * 60_000;
 const UPDATE_POLL_INTERVAL_MS = 3_000;
 
 const PRIMARY_BUTTON = 'touch-hit rounded bg-primary-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-primary-700 disabled:cursor-not-allowed disabled:opacity-50';
@@ -320,7 +324,17 @@ function RunningWorkPrompt({ progress, busy, onConfirm, onCancel }: { progress: 
 function ProgressMessage({ progress, app, busy, onRollbackUnbooted }: { progress: Progress; app: string; busy: boolean; onRollbackUnbooted(recovery: GuardRecovery): void }) {
   if (progress.kind === 'restarting') {
     const doing = progress.action === 'update' ? `Updating to ${progress.target}` : `Rolling back to ${progress.target}`;
-    return <p className="text-slate-700" role="status">{doing}: Fly is restarting the Machine. Waiting for the instance to report {progress.target}…</p>;
+    return (
+      <div role="status">
+        <p className="text-slate-700">{doing}: Fly is restarting the Machine. Waiting for the instance to report {progress.target}…</p>
+        {progress.action === 'update' && progress.recovery && (
+          <p className="mt-1 text-slate-600">
+            If it does not come up (it exits 3 times, or is not healthy within 10 minutes), the rollback guard rolls back to {progress.recovery.fromVersion} by itself.
+          </p>
+        )}
+        <CliFallback app={app} />
+      </div>
+    );
   }
   if (progress.kind === 'done') {
     const done = progress.action === 'update' ? 'Updated' : 'Rolled back';
@@ -328,12 +342,17 @@ function ProgressMessage({ progress, app, busy, onRollbackUnbooted }: { progress
     return <p className="text-emerald-700" role="status">{done}: {reports}. Reload the page to load the {progress.action === 'update' ? 'new' : 'earlier'} dashboard.</p>;
   }
   if (progress.kind === 'failed') {
-    return <p className="rounded border border-red-200 bg-red-50 p-3 text-red-800" role="alert">{progress.message}</p>;
+    return (
+      <div className="rounded border border-red-200 bg-red-50 p-3 text-red-800" role="alert">
+        <p>{progress.message}</p>
+        <CliFallback app={app} />
+      </div>
+    );
   }
   if (progress.kind === 'timeout') {
     return (
       <div className="rounded border border-red-200 bg-red-50 p-3 text-red-800" role="alert">
-        <p>The Machine did not report {progress.target} within five minutes. Check <code>fly logs --app {app}</code>.</p>
+        <p>The Machine did not report {progress.target} within {UPDATE_HEALTH_TIMEOUT_MS / 60_000} minutes. Check <code>fly logs --app {app}</code>.</p>
         {progress.action === 'update' && progress.recovery && (
           <div className="mt-2">
             <button type="button" className={PRIMARY_BUTTON} disabled={busy} onClick={() => onRollbackUnbooted(progress.recovery as GuardRecovery)}>

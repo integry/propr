@@ -35,8 +35,26 @@ function withoutHopByHop(headers: IncomingHttpHeaders): IncomingHttpHeaders {
 }
 
 function sendAnswer(res: ServerResponse, answer: RollbackGuardAnswer, extra: Record<string, string> = {}): void {
+  if (answer.html !== undefined) {
+    // The standalone rollback page: inline only, never framed.
+    res.writeHead(answer.status, {
+      'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Frame-Options': 'DENY',
+      'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'",
+      ...answer.headers,
+    });
+    res.end(answer.html);
+    return;
+  }
   res.writeHead(answer.status, { ...extra, 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...answer.headers });
   res.end(JSON.stringify(answer.body));
+}
+
+/** A browser loading a page (not a script's request, an asset or an API call): what the rollback page may answer. */
+export function isTopLevelNavigation(headers: IncomingHttpHeaders): boolean {
+  const mode = headers['sec-fetch-mode'];
+  if (typeof mode === 'string') return mode === 'navigate' && (headers['sec-fetch-dest'] === undefined || headers['sec-fetch-dest'] === 'document');
+  const accept = headers.accept;
+  return typeof accept === 'string' && accept.includes('text/html');
 }
 
 /** Forwards a request the proxy cannot replay to the instance over the private network; 503 when it is unreachable. */
@@ -95,7 +113,7 @@ export function serveRollbackGuard(guard: RollbackGuard, options: {
           forwardToInstance(req, res, options.upstream);
           return;
         }
-        sendAnswer(res, await guard.handle({ method: req.method ?? 'GET', path, body: null }));
+        sendAnswer(res, await guard.handle({ method: req.method ?? 'GET', path, body: null, navigation: isTopLevelNavigation(req.headers) }));
         return;
       }
       if (req.method === 'OPTIONS') {
@@ -145,6 +163,12 @@ export function runRollbackGuardFromEnv(env: NodeJS.ProcessEnv = process.env): S
       const response = await fetch(instanceUrl, { signal: AbortSignal.timeout(4_000) });
       await response.body?.cancel().catch(() => undefined);
       return response.ok;
+    },
+    // Any answer counts: a page load waits for this, so it gives up after a few seconds.
+    instanceReachable: async () => {
+      const response = await fetch(instanceUrl, { signal: AbortSignal.timeout(2_500) });
+      await response.body?.cancel().catch(() => undefined);
+      return true;
     },
   });
   console.log(config.watch

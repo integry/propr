@@ -1,0 +1,167 @@
+import {
+  flyMachineAppImage,
+  flyRollbackCliCommand,
+  flyRollbackRestorePlan,
+  type FlyMachineSnapshot,
+  type FlyMachineUpdateClient,
+} from '@propr/shared';
+import { isRecord, type RollbackGuardConfig } from './rollbackGuardConfig.js';
+
+/**
+ * The rollback guard's automatic rollback (#4118): after the switch, the
+ * guard of an update rolls it back by itself when the new version is
+ * unhealthy: it exits {@link AUTO_ROLLBACK_FAILED_EXITS} times without being
+ * asked to (Fly's own stop for the switch is a requested one, never counted),
+ * or does not report the new version within {@link AUTO_ROLLBACK_HEALTH_MS},
+ * whichever comes first. With a page polling the guard, a crash loop waits
+ * {@link AUTO_ROLLBACK_CRASH_GRACE_MS} for it to show the countdown, and the
+ * page may ask once to move the rollback {@link AUTO_ROLLBACK_EXTENSION_MS}
+ * later ([Keep waiting]). With no page, the guard acts at the deadline.
+ */
+
+/** Unrequested exits of the updated image after the switch that make the guard roll the update back by itself. */
+export const AUTO_ROLLBACK_FAILED_EXITS = 3;
+/** How long after the switch the instance has to report the new version before the guard rolls the update back by itself. */
+export const AUTO_ROLLBACK_HEALTH_MS = 10 * 60_000;
+/** How much later [Keep waiting] moves the automatic rollback (once). */
+export const AUTO_ROLLBACK_EXTENSION_MS = 10 * 60_000;
+/** With a page polling the guard, how long it shows the countdown before a rollback for crashes. */
+export const AUTO_ROLLBACK_CRASH_GRACE_MS = 60_000;
+/** How close the automatic rollback must be for the page to show its countdown. */
+export const AUTO_ROLLBACK_COUNTDOWN_MS = 2 * 60_000;
+/** How long a failed automatic rollback waits before it is tried again. */
+export const AUTO_ROLLBACK_RETRY_MS = 30_000;
+/** Exits this long before the switch was seen still count (the guard polls; Fly's own stop for it is a requested one). */
+const SWITCH_SEEN_SLACK_MS = 30_000;
+
+/**
+ * The exits since `sinceMs` that nobody asked for (a crash, an exit code
+ * other than 0, an OOM kill), from the events the Machines API lists with a
+ * Machine. A stop Fly made for an update, or an exit 0, is not one.
+ */
+export function flyMachineFailedExitsSince(machine: FlyMachineSnapshot, sinceMs: number): number {
+  const events = Array.isArray(machine.events) ? machine.events : [];
+  return events.filter(event => {
+    if (!isRecord(event) || event.type !== 'exit' || typeof event.timestamp !== 'number' || event.timestamp < sinceMs) return false;
+    const exit = isRecord(event.request) && isRecord(event.request.exit_event) ? event.request.exit_event : null;
+    if (!exit || exit.requested_stop === true) return false;
+    const code = typeof exit.exit_code === 'number' ? exit.exit_code : exit.guest_exit_code;
+    return exit.oom_killed === true || (typeof code === 'number' && code !== 0);
+  }).length;
+}
+
+/** What the page shows about the update while no rollback runs. */
+export interface GuardUpdateStatus {
+  switched: boolean;
+  instanceUp: boolean;
+  exits: number;
+  /** `close`: show the countdown. */
+  autoRollback: { reason: string; dueInMs: number; close: boolean } | null;
+  extended: boolean;
+  canKeepWaiting: boolean;
+  /** The terminal fallback. */
+  cli: string;
+}
+
+export interface AutoRollback {
+  /** When the guard rolls back by itself, and why; null before the switch, once the update is up, or with a rollback under way. */
+  due(): { at: number; reason: string } | null;
+  status(): GuardUpdateStatus;
+  /** One look at the Machine after the switch; rolls back once due. */
+  watch(): Promise<void>;
+  keepWaiting(): { status: number; body: unknown };
+  /** The instance reported the update's version: nothing more to do. */
+  markUp(): void;
+}
+
+export function createAutoRollback(deps: {
+  config: RollbackGuardConfig;
+  client: Pick<FlyMachineUpdateClient, 'getMachine'>;
+  now: () => number;
+  log: (message: string) => void;
+  /** A rollback is under way (asked for, or started by this). */
+  rollingBack: () => boolean;
+  /** Whether a page polled the guard recently. */
+  pagePresent: () => boolean;
+  /** The rollback, the same as the page's; 202 when started. */
+  rollBack: (why: { reason: string }) => Promise<{ status: number; body: unknown }>;
+}): AutoRollback {
+  const { config, now, log } = deps;
+  /** When the guard first saw the Machine on the update's image. */
+  let switchSeenAt: number | null = null;
+  let exits = 0;
+  /** When the update reached the exit limit, and when its rollback is due. */
+  let crashed: { at: number; dueAt: number } | null = null;
+  /** When [Keep waiting] moved the automatic rollback (once). */
+  let extendedAt: number | null = null;
+  let instanceUp = false;
+  let lastAttemptAt: number | null = null;
+
+  const due = (): { at: number; reason: string; crashed: boolean } | null => {
+    if (switchSeenAt === null || config.watch || deps.rollingBack() || instanceUp) return null;
+    const health = config.toVersion ? switchSeenAt + AUTO_ROLLBACK_HEALTH_MS + (extendedAt !== null ? AUTO_ROLLBACK_EXTENSION_MS : 0) : Infinity;
+    if (crashed && crashed.dueAt <= health) return { at: crashed.dueAt, reason: `the new version crashed ${exits} times on boot`, crashed: true };
+    if (!Number.isFinite(health)) return null;
+    return { at: health, reason: `the new version was not healthy within ${Math.round((health - switchSeenAt) / 60_000)} minutes`, crashed: false };
+  };
+
+  const status = (): GuardUpdateStatus => {
+    const next = due();
+    const dueInMs = next ? Math.max(0, next.at - now()) : null;
+    return {
+      switched: switchSeenAt !== null,
+      instanceUp,
+      exits,
+      autoRollback: next && dueInMs !== null ? { reason: next.reason, dueInMs, close: next.crashed || dueInMs <= AUTO_ROLLBACK_COUNTDOWN_MS } : null,
+      extended: extendedAt !== null,
+      canKeepWaiting: next !== null && extendedAt === null,
+      cli: flyRollbackCliCommand(config.app),
+    };
+  };
+
+  /** Counts the updated image's exits since the switch; a crash loop schedules the rollback (after the page's countdown). */
+  const observe = (machine: FlyMachineSnapshot): boolean => {
+    const onUpdate = flyMachineAppImage(machine.config) === config.toImage && !flyRollbackRestorePlan(machine.config);
+    if (!onUpdate) return false;
+    if (switchSeenAt === null) {
+      switchSeenAt = now();
+      log(`Machine ${config.machineId} switched to ${config.toImage}; rolling back by itself if it exits ${AUTO_ROLLBACK_FAILED_EXITS} times, `
+        + `or does not report ${config.toVersion ?? 'the new version'} within ${AUTO_ROLLBACK_HEALTH_MS / 60_000} minutes`);
+    }
+    exits = flyMachineFailedExitsSince(machine, switchSeenAt - SWITCH_SEEN_SLACK_MS);
+    if (exits >= AUTO_ROLLBACK_FAILED_EXITS && !crashed) {
+      // With the page open, it shows a countdown first; with none, nobody could answer it.
+      const grace = deps.pagePresent() ? AUTO_ROLLBACK_CRASH_GRACE_MS : 0;
+      crashed = { at: now(), dueAt: Math.max(now() + grace, extendedAt !== null ? extendedAt + AUTO_ROLLBACK_EXTENSION_MS : 0) };
+      log(`the new version exited ${exits} times${grace ? `; rolling back in ${grace / 1000} s unless the page asks to keep waiting` : ''}`);
+    }
+    return true;
+  };
+
+  return {
+    due,
+    status,
+    markUp: () => { instanceUp = true; },
+    async watch() {
+      if (config.watch || deps.rollingBack()) return;
+      const machine = await deps.client.getMachine().catch(() => null);
+      if (!machine || !observe(machine)) return;
+      const next = due();
+      if (!next || now() < next.at) return;
+      if (lastAttemptAt !== null && now() - lastAttemptAt < AUTO_ROLLBACK_RETRY_MS) return;
+      lastAttemptAt = now();
+      log(`rolling back automatically: ${next.reason}`);
+      const answer = await deps.rollBack({ reason: next.reason });
+      if (answer.status !== 202) log(`the automatic rollback was not made: ${(answer.body as { error?: string }).error ?? `HTTP ${answer.status}`}`);
+    },
+    keepWaiting() {
+      if (deps.rollingBack()) return { status: 409, body: { code: 'ROLLBACK_STARTED', error: 'The rollback has already started.' } };
+      if (!due()) return { status: 409, body: { code: 'NOTHING_DUE', error: 'No automatic rollback is scheduled.' } };
+      if (extendedAt !== null) return { status: 409, body: { code: 'ALREADY_EXTENDED', error: 'The automatic rollback was already moved once.' } };
+      extendedAt = now();
+      if (crashed) crashed = { ...crashed, dueAt: Math.max(crashed.dueAt, extendedAt + AUTO_ROLLBACK_EXTENSION_MS) };
+      log(`the page asked to keep waiting: the automatic rollback moves ${AUTO_ROLLBACK_EXTENSION_MS / 60_000} minutes later`);
+      return { status: 200, body: { update: status() } };
+    },
+  };
+}

@@ -38,7 +38,7 @@ export type { RunningWorkCheck } from './restartGate.js';
 export { FLY_SETTINGS_TOKEN_SECRET, flyTokenCandidates, flyTokenFileSource, flyTokenFormatProblem, type FlyTokenCandidate, type FlyTokenSource } from './flyTokens.js';
 export { FlyUpdateError, requireRunningWorkConfirmed, type FlyUpdateErrorCode } from './flyUpdateError.js';
 export type { FlyRollbackPlan, FlyUpdatePlan, PreparedFlyRollback, PreparedFlyUpdate, PrepareFlyRollbackInput, PrepareFlyUpdateInput, RollbackFlyUpdateInput, StartedFlyUpdate, StartFlyUpdateInput } from './preparedUpdates.js';
-export { reconcileFlyUpdateAtBoot } from './reconcileAtBoot.js';
+export { notifyFlyUpdateOutcome, reconcileFlyUpdateAtBoot, type FlyUpdateNotifier } from './reconcileAtBoot.js';
 
 /**
  * One-click update of a Fly deployment to a newer ProPR release (#4118). The
@@ -263,7 +263,7 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
     const airGapped = /^(1|true|yes|on)$/i.test(env()[PROPR_AIR_GAPPED_ENV]?.trim() ?? '');
     const record = deps.store.readRecord();
     const config = context && !airGapped ? await currentMachineConfig(context) : null;
-    const rollbackImage = selectRollbackTarget(config, record);
+    const rollbackImage = selectRollbackTarget(config, record, currentVersion);
     const database = rollbackImage ? await rollbackDatabase(rollbackImage).catch(() => null) : null;
     return {
       supported: Boolean(context) && !airGapped,
@@ -513,7 +513,7 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
 
   const rollbacks = createFlyRollbacks({
     currentVersion, now, ttlMs: deps.preparedTtlMs ?? PREPARED_UPDATE_TTL_MS, requireContext, authorize, launchGuard, rollbackDatabase, switchMachine, ensureTokenSecret,
-    target: machine => selectRollbackTarget(machine.config, deps.store.readRecord()),
+    target: machine => selectRollbackTarget(machine.config, deps.store.readRecord(), currentVersion),
   });
 
   return { status, saveToken, removeToken, prepare, start, cancel, prepareRollback: rollbacks.prepare, rollback: rollbacks.rollback };

@@ -427,6 +427,33 @@ export interface FlyRollbackRestorePlan {
    * `secrets`), so the boot reads `process.env[tokenSecret]`.
    */
   tokenSecret?: string;
+  /**
+   * Set when the rollback guard rolled the update back by itself (the new
+   * version crashed on boot, or never reported healthy): why, in words that
+   * follow "because". Kept on the volume's record for Settings to show.
+   */
+  automatic?: { reason: string };
+  /**
+   * Set when the guard took over a restore-only boot that kept failing (F3):
+   * the boot then restores the database with the file system alone (no
+   * database driver, no Redis, no `@propr/core`) before it switches, and
+   * switches nothing when the copy from before the update is missing or
+   * unreadable. Why the guard took over.
+   */
+  takeover?: { reason: string };
+}
+
+/**
+ * The Machine metadata key a taken-over rollback (see
+ * {@link FlyRollbackRestorePlan.takeover}) sets when it refused to switch:
+ * the database needs restoring by hand. Its value says why. Set through the
+ * metadata endpoint, which does not restart the Machine.
+ */
+export const FLY_ROLLBACK_REFUSED_METADATA_KEY = 'propr-update-rollback-refused';
+
+/** The terminal fallback every message after an update names: the CLI rollback, which needs nothing from the instance. */
+export function flyRollbackCliCommand(app?: string | null): string {
+  return `propr deploy fly --update --rollback${app ? ` --app ${app}` : ''}`;
 }
 
 /**
@@ -526,7 +553,7 @@ function revertRollbackRestoreBoot(config: JsonRecord): void {
  */
 export function buildFlyRollbackRestoreBoot(
   machine: FlyMachineSnapshot,
-  options: { toImage: string; token: FlyRollbackRestoreToken; requestedAt: string },
+  options: { toImage: string; token: FlyRollbackRestoreToken; requestedAt: string; automatic?: { reason: string }; takeover?: { reason: string } },
 ): FlyMachineImageUpdate {
   const config = isRecord(machine.config) ? structuredClone(machine.config) : null;
   if (!config) throw new Error(`Machine ${machine.id} has no config to update`);
@@ -539,7 +566,11 @@ export function buildFlyRollbackRestoreBoot(
   const tokenSecret = options.token.secretName;
   const original: JsonRecord = {};
   for (const field of slot.fields) if (field in slot.record) original[field] = structuredClone(slot.record[field]);
-  const plan: FlyRollbackRestorePlan = { fromImage, toImage: options.toImage, requestedAt: options.requestedAt, original, tokenSecret };
+  const plan: FlyRollbackRestorePlan = {
+    fromImage, toImage: options.toImage, requestedAt: options.requestedAt, original, tokenSecret,
+    ...(options.automatic ? { automatic: options.automatic } : {}),
+    ...(options.takeover ? { takeover: options.takeover } : {}),
+  };
   const entry = ['node', FLY_ROLLBACK_RESTORE_ENTRY];
   if (isFlyDashboardLaunchConfig(config)) {
     // scripts/fly-launch-entrypoint.sh runs the restore-only boot instead of ProPR when the plan is set, with Redis up.
@@ -697,6 +728,8 @@ export async function reconcileFailedFlySwitch(
 export interface FlyMachineUpdateClient {
   getMachine(): Promise<FlyMachineSnapshot>;
   updateMachine(body: FlyMachineImageUpdate['body']): Promise<FlyMachineSnapshot>;
+  /** Sets one metadata key (`POST …/machines/<id>/metadata/<key>`), which does not restart the Machine. */
+  setMetadata?(key: string, value: string): Promise<void>;
 }
 
 /**
@@ -750,5 +783,17 @@ export function createFlyMachineUpdateClient(options: {
   return {
     getMachine: () => call('GET'),
     updateMachine: body => call('POST', body),
+    async setMetadata(key, value) {
+      const response = await fetchImpl(`${url}/metadata/${encodeURIComponent(key)}`, {
+        method: 'POST',
+        headers: { Authorization: authorization, Accept: 'application/json', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ value }),
+        signal: AbortSignal.timeout(options.timeoutMs ?? 30_000),
+      });
+      const text = await response.text().catch(() => '');
+      if (!response.ok) {
+        throw new FlyUpdateApiError(response.status, `Fly Machines API POST machine ${options.machineId} metadata ${key} failed with HTTP ${response.status}${text.trim() ? `: ${text.trim().slice(0, 200)}` : ''}`);
+      }
+    },
   };
 }

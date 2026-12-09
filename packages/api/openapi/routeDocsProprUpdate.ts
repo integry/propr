@@ -22,6 +22,12 @@ export const FlyUpdateRecord = component('FlyUpdateRecord', z.object({
   finishedAt: isoDateTime.optional(),
   message: z.string().optional(),
   rolledBackAt: isoDateTime.optional().describe('Set on an update when a rollback started switching the Machine back from its image.'),
+  automaticRollback: z.object({
+    reason: z.string().describe('Why, worded to follow "because": the new version crashed N times on boot, or was not healthy within 10 minutes.'),
+    at: isoDateTime,
+  }).optional().describe('Set when the rollback guard rolled the update back by itself.'),
+  keptDatabase: z.string().optional().describe('Where the database the rollback replaced (the one the new version left) is kept on the volume, when the copy from before the update was restored.'),
+  notifyPending: z.boolean().optional().describe('Administrators are still to be notified of this outcome (by the next boot that can).'),
 }), 'The last Fly self-update or rollback, kept on the data volume.');
 
 const RollbackDatabaseState = component('FlyRollbackDatabase', z.discriminatedUnion('kind', [
@@ -111,7 +117,7 @@ export const FlyUpdatePrepared = component('FlyUpdatePrepared', z.object({
     fromVersion: z.string().nullable(),
     toVersion: z.string(),
   }),
-  guard: RollbackGuardHandle.nullable().describe('Keep it before starting the update: the answer to the start may never arrive (Fly stops the instance as it switches). Null when the instance has no HTTP service the guard could answer on.'),
+  guard: RollbackGuardHandle.nullable().describe('Keep it before starting the update: the answer to the start may never arrive (Fly stops the instance as it switches). The guard rolls the update back by itself when the new version exits 3 times or does not report healthy within 10 minutes of the switch; `POST <url>/api/updates/fly/guard/rollback/status` with body `{ key }` also answers `update: { switched, exits, autoRollback: { reason, dueInMs, close } | null, canKeepWaiting }`, and `POST <url>/api/updates/fly/guard/keep-waiting` moves the automatic rollback 10 minutes later, once. Null when the instance has no HTTP service the guard could answer on.'),
   expiresAt: isoDateTime.describe('When the prepared update lapses unless started; its guard is then removed.'),
   pinNote: z.string(),
 }), 'The update was checked and its rollback guard started; nothing restarted yet.');

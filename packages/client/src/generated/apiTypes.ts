@@ -964,7 +964,7 @@ export interface FlyUpdatePrepared {
     fromVersion: string | null;
     toVersion: string;
   };
-  /** Keep it before starting the update: the answer to the start may never arrive (Fly stops the instance as it switches). Null when the instance has no HTTP service the guard could answer on. */
+  /** Keep it before starting the update: the answer to the start may never arrive (Fly stops the instance as it switches). The guard rolls the update back by itself when the new version exits 3 times or does not report healthy within 10 minutes of the switch; `POST <url>/api/updates/fly/guard/rollback/status` with body `{ key }` also answers `update: { switched, exits, autoRollback: { reason, dueInMs, close } | null, canKeepWaiting }`, and `POST <url>/api/updates/fly/guard/keep-waiting` moves the automatic rollback 10 minutes later, once. Null when the instance has no HTTP service the guard could answer on. */
   guard: FlyRollbackGuard | null;
   /** When the prepared update lapses unless started; its guard is then removed. */
   expiresAt: string;
@@ -986,6 +986,16 @@ export interface FlyUpdateRecord {
   message?: string;
   /** Set on an update when a rollback started switching the Machine back from its image. */
   rolledBackAt?: string;
+  /** Set when the rollback guard rolled the update back by itself. */
+  automaticRollback?: {
+    /** Why, worded to follow "because": the new version crashed N times on boot, or was not healthy within 10 minutes. */
+    reason: string;
+    at: string;
+  };
+  /** Where the database the rollback replaced (the one the new version left) is kept on the volume, when the copy from before the update was restored. */
+  keptDatabase?: string;
+  /** Administrators are still to be notified of this outcome (by the next boot that can). */
+  notifyPending?: boolean;
 }
 
 /** Start a prepared Fly self-update. */

@@ -1,6 +1,18 @@
 import { FLY_UPDATE_PIN_NOTE, PROPR_VERSION, compareStableVersions, isStableVersion } from '@propr/shared';
 import type { FlyUpdateRecord, UpdateStore } from './updateStore.js';
 
+/** What Settings says about an update a rollback undid: why (when the guard rolled it back by itself), and where the database it left is kept. */
+function rolledBackMessage(record: FlyUpdateRecord, currentVersion: string): string {
+  const from = record.toVersion ?? record.toImage;
+  const head = record.automaticRollback
+    ? `Automatically rolled back from ${from} to ${currentVersion} because ${record.automaticRollback.reason}.`
+    : `The update to ${from} did not come up; the Machine was rolled back to ${currentVersion}.`;
+  const kept = record.keptDatabase
+    ? ` The database was restored from the copy taken before the update; the one ${from} left (with its migrations) is kept at ${record.keptDatabase}.`
+    : '';
+  return `${head}${kept}`;
+}
+
 /** The record the previous process left, settled against the version now running; null when nothing changes. */
 function settleRecord(record: FlyUpdateRecord, currentVersion: string, log: (message: string) => void): Omit<FlyUpdateRecord, 'finishedAt'> | null {
   const target = record.toVersion;
@@ -21,7 +33,7 @@ function settleRecord(record: FlyUpdateRecord, currentVersion: string, log: (mes
       ...record,
       phase: 'failed',
       message: record.rolledBackAt
-        ? `The update to ${target ?? record.toImage} did not come up; the Machine was rolled back to ${currentVersion}.`
+        ? rolledBackMessage(record, currentVersion)
         : `The update to ${target ?? record.toImage} never took effect: the Machine still runs ${currentVersion}, and no rollback was made (the switch was not applied). Start the update again.`,
     };
   }
@@ -53,4 +65,34 @@ export function reconcileFlyUpdateAtBoot(
   const next: FlyUpdateRecord = { ...settled, finishedAt: new Date((options.now ?? Date.now)()).toISOString() };
   store.writeRecord(next);
   return next;
+}
+
+/** Sends a system-failure notification to administrators. */
+export type FlyUpdateNotifier = (notice: { key: string; title: string; body: string }) => Promise<void>;
+
+/**
+ * Run at boot after {@link reconcileFlyUpdateAtBoot}: tells administrators
+ * about an update rolled back by itself (or a rollback nobody watched that
+ * was refused) once, then clears the record's `notifyPending`. A failure is
+ * retried by the next boot.
+ */
+export async function notifyFlyUpdateOutcome(
+  store: Pick<UpdateStore, 'readRecord' | 'writeRecord'>,
+  notify: FlyUpdateNotifier,
+): Promise<boolean> {
+  const record = store.readRecord();
+  if (!record?.notifyPending) return false;
+  const from = record.action === 'rollback' ? (record.fromVersion ?? record.fromImage) : (record.toVersion ?? record.toImage);
+  // An update a rollback undid settles as `failed` with `rolledBackAt`; a failed rollback has no `rolledBackAt`.
+  const rolledBack = record.action !== 'rollback' && Boolean(record.rolledBackAt);
+  const title = rolledBack
+    ? record.automaticRollback ? `ProPR was rolled back automatically from ${from}` : `ProPR was rolled back from ${from}`
+    : `The rollback from ProPR ${from} needs attention`;
+  await notify({
+    key: `fly-update:${record.startedAt}:${record.phase}:${record.automaticRollback?.at ?? record.finishedAt ?? ''}`,
+    title,
+    body: `${record.message ?? title} See Settings → About & updates.`,
+  });
+  store.writeRecord({ ...record, notifyPending: false });
+  return true;
 }

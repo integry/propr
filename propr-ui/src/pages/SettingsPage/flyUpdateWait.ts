@@ -17,14 +17,28 @@ export interface UpdateWait {
   /** The Fly app, for what the page shows while the instance cannot answer its status. */
   app?: string;
 }
+/** Also read by the guard's standalone rollback page (packages/api/services/proprUpdate/rollbackGuardPage.ts): keep the two in step. */
 const UPDATE_WAIT_KEY = 'propr.flyUpdate.wait';
+/** Dispatched on `window` when this tab's wait is kept or forgotten, for the app-shell recovery banner. */
+export const UPDATE_WAIT_EVENT = 'propr:fly-update-wait';
+/**
+ * How long after the guard's own expiry a wait is kept: a guard whose update
+ * switched and is not up yet stays until its automatic rollback could run.
+ */
+const GUARD_OVERSTAY_MS = 30 * 60_000;
+
+const announce = () => {
+  try { window.dispatchEvent(new Event(UPDATE_WAIT_EVENT)); } catch { /* no window */ }
+};
 
 export function rememberWait(wait: UpdateWait): void {
   try { window.sessionStorage.setItem(UPDATE_WAIT_KEY, JSON.stringify(wait)); } catch { /* storage unavailable: this page still holds it */ }
+  announce();
 }
 
 export function forgetWait(): void {
   try { window.sessionStorage.removeItem(UPDATE_WAIT_KEY); } catch { /* nothing kept */ }
+  announce();
 }
 
 /** The update this tab was waiting for, unless its wait and its guard are both over. */
@@ -32,9 +46,9 @@ export function recallWait(): UpdateWait | null {
   try {
     const wait = JSON.parse(window.sessionStorage.getItem(UPDATE_WAIT_KEY) ?? 'null') as UpdateWait | null;
     if (!wait || typeof wait.target !== 'string' || typeof wait.deadline !== 'number') return null;
-    const guardUntil = wait.recovery ? Date.parse(wait.recovery.guard.expiresAt) : Number.NaN;
+    const guardUntil = wait.recovery ? Date.parse(wait.recovery.guard.expiresAt) + GUARD_OVERSTAY_MS : Number.NaN;
     if (Date.now() >= wait.deadline && !(guardUntil > Date.now())) {
-      forgetWait();
+      try { window.sessionStorage.removeItem(UPDATE_WAIT_KEY); } catch { /* nothing kept */ }
       return null;
     }
     return wait;

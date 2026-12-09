@@ -3,6 +3,7 @@ import { DesktopNativeNavigationObserver } from './desktop/DesktopNativeNavigati
 import React, { Suspense, useEffect, useState } from 'react'
 import { BrowserRouter, HashRouter, Routes, Route, useLocation, useNavigate } from 'react-router-dom'
 import Layout from './components/Layout'
+import FlyUpdateRecovery from './components/FlyUpdateRecovery'
 import { NotFound } from './components/NotFound'
 import { useDocumentTitle } from './hooks/useDocumentTitle'
 import { ToastProvider } from './components/ui/Toast'
@@ -411,4 +412,12 @@ const WebApp: React.FC = () => {
   )
 }
 
-export default function App() { return <DesktopPresentationBoundary fallback={<WebApp />} desktop={<DemoModeProvider><AppContent /></DemoModeProvider>} />; }
+// The update this tab started (#4118) renders before, and apart from, everything that needs the instance to answer.
+export default function App() {
+  return (
+    <>
+      <FlyUpdateRecovery />
+      <DesktopPresentationBoundary fallback={<WebApp />} desktop={<DemoModeProvider><AppContent /></DemoModeProvider>} />
+    </>
+  );
+}

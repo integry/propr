@@ -19,6 +19,11 @@ export interface FlyUpdateRecord {
   startedAt: string;
   finishedAt?: string;
   message?: string;
+  rolledBackAt?: string;
+  /** Set when the rollback guard rolled the update back by itself. */
+  automaticRollback?: { reason: string; at: string };
+  /** Where the database the rollback replaced is kept on the volume. */
+  keptDatabase?: string;
 }
 
 export interface ProprUpdateStatus {
@@ -242,9 +247,71 @@ export async function rollbackThroughGuard(guard: FlyRollbackGuard): Promise<Fly
  * the version in /health. Null while the guard cannot be reached or read the Machine.
  */
 export type GuardRollbackStatus =
-  | { phase: 'rolling_back'; image: string | null }
-  | { phase: 'rolled_back'; image: string }
-  | { phase: 'failed'; image: string | null; message: string };
+  | { phase: 'rolling_back'; image: string | null; automatic?: string }
+  | { phase: 'rolled_back'; image: string; automatic?: string }
+  | { phase: 'failed'; image: string | null; message: string; automatic?: string };
+
+/**
+ * The update an update's guard watches (#4118): whether the Machine switched,
+ * how often the new version exited, and the automatic rollback it schedules
+ * (`close`: show its countdown). A guard that only watches a rollback reports
+ * no automatic rollback.
+ */
+export interface GuardUpdateStatus {
+  switched: boolean;
+  instanceUp: boolean;
+  exits: number;
+  autoRollback: { reason: string; dueInMs: number; close: boolean } | null;
+  extended: boolean;
+  canKeepWaiting: boolean;
+  /** The terminal fallback, `propr deploy fly --update --rollback --app <app>`. */
+  cli: string;
+}
+
+export interface GuardStatus {
+  rollback: GuardRollbackStatus | null;
+  update: GuardUpdateStatus | null;
+}
+
+const guardRequest = (guard: FlyRollbackGuard, path: string, timeoutMs: number) => fetch(`${guard.url}/api/updates/fly/guard/${path}`, {
+  method: 'POST',
+  credentials: 'omit',
+  cache: 'no-store',
+  headers: { 'Content-Type': 'application/json', 'fly-force-instance-id': guard.machineId },
+  body: JSON.stringify({ key: guard.key }),
+  signal: AbortSignal.timeout(timeoutMs),
+});
+
+/** Everything an update's guard says (the rollback and the update); null while it cannot be reached or read the Machine. */
+export async function readGuardStatus(guard: FlyRollbackGuard): Promise<GuardStatus | null> {
+  try {
+    const response = await guardRequest(guard, 'rollback/status', 10_000);
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined);
+      return null;
+    }
+    const data = await response.json() as { rollback?: GuardRollbackStatus | null; update?: GuardUpdateStatus | null };
+    const phase = data.rollback?.phase;
+    const rollback = phase === 'rolling_back' || phase === 'rolled_back' || phase === 'failed' ? data.rollback as GuardRollbackStatus : null;
+    return { rollback, update: data.update && typeof data.update === 'object' ? data.update : null };
+  } catch {
+    return null;
+  }
+}
+
+/** [Keep waiting]: asks an update's guard to move its automatic rollback 10 minutes later (once). */
+export async function keepWaitingThroughGuard(guard: FlyRollbackGuard): Promise<void> {
+  let response: Response;
+  try {
+    response = await guardRequest(guard, 'keep-waiting', 15_000);
+  } catch (error) {
+    throw new ProprUpdateError(`The rollback guard at ${guard.url} could not be reached: ${(error as Error).message}`, 'GUARD_UNREACHABLE', 0);
+  }
+  if (!response.ok) {
+    const data = await response.json().catch(() => null) as { error?: string; code?: string } | null;
+    throw new ProprUpdateError(data?.error ?? `The rollback guard answered HTTP ${response.status}`, data?.code ?? 'GUARD_FAILED', response.status);
+  }
+}
 
 export async function readGuardRollback(guard: FlyRollbackGuard): Promise<GuardRollbackStatus | null> {
   try {

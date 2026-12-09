@@ -13,6 +13,11 @@ export function LastUpdate({ record }: { record: FlyUpdateRecord }) {
   );
 }
 
+/** The terminal fallback every message after an update names: it needs nothing from the instance. */
+export function CliFallback({ app }: { app: string }) {
+  return <p className="mt-1 text-slate-600">If this page cannot reach the instance, roll back from a terminal with <code>propr deploy fly --update --rollback --app {app}</code>.</p>;
+}
+
 export function PinNote({ note }: { note: string }) {
   return (
     <p className="rounded border border-slate-200 bg-slate-50 px-3 py-2 text-slate-600">

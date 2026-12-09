@@ -1,4 +1,4 @@
-import { flyMachineAppImage, flyMachinePreviousImage } from '@propr/shared';
+import { flyMachineAppImage, flyMachinePreviousImage, proprImageVersion } from '@propr/shared';
 import type { FlyUpdateRecord } from './updateStore.js';
 
 /**
@@ -24,11 +24,28 @@ export function outstandingRollbackImage(record: FlyUpdateRecord | null): string
  * image in its metadata (an update from Settings or from the CLI wrote it),
  * else the volume record's outstanding target unless the Machine already runs
  * it. Without (no token, the Machines API unreachable): the record alone.
+ * Either way, never the image, or the version, the Machine already runs
+ * (`currentVersion`, this process's, when the Machine is not read): that
+ * target was consumed.
  */
-export function selectRollbackTarget(config: Record<string, unknown> | undefined | null, record: FlyUpdateRecord | null): string | null {
-  if (!config) return outstandingRollbackImage(record);
+export function selectRollbackTarget(
+  config: Record<string, unknown> | undefined | null,
+  record: FlyUpdateRecord | null,
+  currentVersion: string | null = null,
+): string | null {
+  const running = config ? flyMachineAppImage(config) : null;
+  // The version the Machine runs: from its image when it is read, else this process's own.
+  const runningVersion = config ? proprImageVersion(running) : currentVersion;
+  // A target the Machine already runs is consumed: a rollback that finished, then a deploy of the
+  // same version (whatever its tag or digest), must not offer a rollback to the version running.
+  const consumed = (image: string | null) => !image || image === running
+    || (runningVersion !== null && proprImageVersion(image) === runningVersion);
+  if (!config) {
+    const owed = outstandingRollbackImage(record);
+    return consumed(owed) ? null : owed;
+  }
   const previous = flyMachinePreviousImage(config);
-  if (previous) return previous;
+  if (previous && !consumed(previous)) return previous;
   const owed = outstandingRollbackImage(record);
-  return owed && owed !== flyMachineAppImage(config) ? owed : null;
+  return consumed(owed) ? null : owed;
 }
