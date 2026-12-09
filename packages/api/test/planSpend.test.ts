@@ -285,19 +285,20 @@ test('counts the compute cost of pull request runs without a task row, and the c
   const db = await setup(t);
   await seedPlan(db, PLAN, [{ issue: 101, pr: 201 }], { epicLabel: `base-${EPIC_BRANCH}`, epicPrNumber: 900 });
   const computeColumns = (usd: number) => ({ compute_runtime: 'fly-machines', compute_wall_time_ms: 60_000, compute_cost_usd: usd, compute_cost_source: 'runner_rate' });
-  const run = async (taskId: string, session: string, pr: number, cost: number, compute: number | null, repository = REPOSITORY) => {
+  type PullRequestRun = { taskId: string; session: string; pr: number; cost: number; compute: number | null; repository?: string };
+  const run = async ({ taskId, session, pr, cost, compute, repository = REPOSITORY }: PullRequestRun) => {
     await db('llm_logs').insert({ execution_type: 'implementation', success: true, cost_usd: cost, session_id: session, work_type: 'task', task_id: taskId, pr_number: pr, work_repository: repository });
     // `persistToDatabase` records a run whose task id has no `tasks` row with a null task id.
     await db('llm_executions').insert({ task_id: null, session_id: session, start_time: AFTER(40), model_name: 'model', success: true, cost_usd: cost,
       ...(compute !== null && computeColumns(compute)) });
   };
-  await run('pr-job-1', 'session-1', 201, 1, 1.5);
+  await run({ taskId: 'pr-job-1', session: 'session-1', pr: 201, cost: 1, compute: 1.5 });
   // A second log row of the same session (e.g. a retry) does not count the execution twice.
   await db('llm_logs').insert({ execution_type: 'implementation', success: true, cost_usd: 0, session_id: 'session-1', work_type: 'task', task_id: 'pr-job-1', pr_number: 201, work_repository: 'ACME/repo' });
-  await run('pr-job-unpriced', 'session-2', 201, 0.5, null);
-  await run('epic-job', 'session-3', 900, 0.2, 0.3);
+  await run({ taskId: 'pr-job-unpriced', session: 'session-2', pr: 201, cost: 0.5, compute: null });
+  await run({ taskId: 'epic-job', session: 'session-3', pr: 900, cost: 0.2, compute: 0.3 });
   // Another repository's pull request with the same number is not the plan's.
-  await run('elsewhere', 'session-4', 201, 0, 7, 'other/repo');
+  await run({ taskId: 'elsewhere', session: 'session-4', pr: 201, cost: 0, compute: 7, repository: 'other/repo' });
   // A task-linked execution of the same session is counted once, through its task.
   await seedTask(db, { id: 'review-201', type: 'review', issue: 201, costs: [0.7], compute: [0.2] });
   await db('llm_executions').where({ task_id: 'review-201' }).update({ session_id: 'session-1' });
