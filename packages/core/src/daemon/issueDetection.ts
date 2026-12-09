@@ -154,12 +154,8 @@ export async function processDetectedIssue(
     let triggeringLabel = admissionTrigger(issue.labels, primaryProcessingLabels, issue.renewedTrigger);
 
     if (!triggeringLabel) {
-        correlatedLogger.info({
-            issueNumber: issue.number,
-            repository: repoFullName,
-            issueLabels: issue.labels,
-            expectedLabels: primaryProcessingLabels
-        }, 'Issue does not have any primary processing label, skipping');
+        correlatedLogger.info({ issueNumber: issue.number, repository: repoFullName, issueLabels: issue.labels, expectedLabels: primaryProcessingLabels },
+            'Issue does not have any primary processing label, skipping');
         return { status: 'ignored', reason: 'no_processing_label' };
     }
 
@@ -200,11 +196,7 @@ export async function processDetectedIssue(
     const acquired = await redisClient.set(dedupeKey, correlationId, 'EX', dedupeTTL, 'NX');
 
     if (!acquired) {
-        correlatedLogger.debug({
-            issueNumber: issue.number,
-            repository: repoFullName,
-            dedupeKey
-        }, 'Issue processing already triggered recently, skipping duplicate');
+        correlatedLogger.debug({ issueNumber: issue.number, repository: repoFullName, dedupeKey }, 'Issue processing already triggered recently, skipping duplicate');
         return { status: 'ignored', reason: 'duplicate_delivery' };
     }
 
@@ -232,12 +224,7 @@ export async function processDetectedIssue(
         return { status: 'ignored', reason: 'job_already_queued' };
     }
 
-    correlatedLogger.info({
-        issueId: issue.id,
-        issueNumber: issue.number,
-        repository: repoFullName,
-        triggeringLabel
-    }, 'Enqueueing parent job for matrix dispatch');
+    correlatedLogger.info({ issueId: issue.id, issueNumber: issue.number, repository: repoFullName, triggeringLabel }, 'Enqueueing parent job for matrix dispatch');
 
     // Use consistent jobId without timestamp for deduplication - BullMQ will reject duplicates
     const jobId = `issue-${issue.repoOwner}-${issue.repoName}-${issue.number}`;
@@ -310,12 +297,8 @@ export async function processDetectedIssue(
             correlatedLogger.warn({ error: err.message }, 'Failed to log activity');
         }
 
-        correlatedLogger.info({
-            jobId,
-            issueNumber: issue.number,
-            repository: repoFullName,
-            issueCorrelationId: issueJob.correlationId
-        }, 'Successfully added parent job to processing queue');
+        correlatedLogger.info({ jobId, issueNumber: issue.number, repository: repoFullName, issueCorrelationId: issueJob.correlationId },
+            'Successfully added parent job to processing queue');
         return { status: 'accepted', billing: { seatConsumed: queuedSeatConsumed(issue, pendingCommand, carried) } };
 
     } catch (error) {
@@ -396,10 +379,7 @@ export async function fetchIssuesForRepo(
     try {
         const items = await fetchWithRetry();
 
-        correlatedLogger.info({
-            repo: repoFullName,
-            count: items.length
-        }, `Found ${items.length} matching issues.`);
+        correlatedLogger.info({ repo: repoFullName, count: items.length }, `Found ${items.length} matching issues.`);
 
         const detected: DetectedIssue[] = [];
         const hasWhitelist = getGithubUserWhitelist().length > 0;
