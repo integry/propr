@@ -93,7 +93,7 @@ llm-antigravity-hydrogen
 llm-antigravity-opus55
 ```
 
-Antigravity uses one catalog entry and base label per model. Configure reasoning effort separately through a per-model override in AI Agents, a `level-low` / `level-medium` / `level-high` issue label, or the system reasoning preference. Explicit run / label selections take precedence over per-model overrides; without either, the closest supported effort to the system preference is used. Gemini 4 Carbon, Flash and Claude support low / medium / high, Hydrogen and Neon also support extra high, and GPT-OSS uses medium.
+Antigravity uses one catalog entry and base label per model. Configure reasoning effort separately through a per-model override in AI Agents, a `level-low` / `level-medium` / `level-high` issue label, or the system reasoning preference. Explicit run / label selections take precedence over per-model overrides; without either, the closest supported effort to the system preference is used. Gemini 4 Carbon and Claude support low / medium / high, Hydrogen and Neon also support extra high, and GPT-OSS uses medium.
 
 If an issue carries a trigger label but no model label, ProPR uses the default configured agent and its model. The exact model labels available in a deployment come from AI Agents in the Web UI.
 

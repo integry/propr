@@ -166,11 +166,14 @@ describe('review input capacity resolution', () => {
     });
 
     test('applies a larger runtime reserve to catalog windows of unverified runtimes', () => {
-        const gemini = resolveReviewInputCapacity({ agentType: 'antigravity', model: 'antigravity-gemini-3.8-flash' });
-        assert.equal(gemini.source, 'catalog');
-        assert.equal(gemini.contextWindow, 1000000);
-        assert.equal(gemini.runtimeOverheadReserve, 100000);
-        assert.equal(gemini.safeInputTokens, 1000000 - 32000 - 100000);
+        // A saved route to discontinued Gemini 3.8 Flash runs on, and is sized as, Gemini 4 Hydrogen.
+        for (const model of ['antigravity-gemini-4-hydrogen', 'antigravity-gemini-3.8-flash', 'antigravity:antigravity-gemini-3.8-flash-high']) {
+            const gemini = resolveReviewInputCapacity({ agentType: 'antigravity', model });
+            assert.equal(gemini.source, 'catalog', model);
+            assert.equal(gemini.contextWindow, 1000000);
+            assert.equal(gemini.runtimeOverheadReserve, 100000);
+            assert.equal(gemini.safeInputTokens, 1000000 - 32000 - 100000);
+        }
     });
 
     test('never reports a safe capacity that consumes the output or runtime reserves', () => {
