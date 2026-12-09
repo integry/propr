@@ -19,7 +19,7 @@ import {
     type StoredAgentRun,
 } from '@propr/core';
 import { buildAgentActionPrompt } from './agentRuns/actionPrompt.js';
-import { agentRunExecutionUpdate, agentTaskOptions, launchCarriesExtensions } from './agentRuns/agentTaskOptions.js';
+import { agentRunExecutionUpdate, agentTaskOptions, explicitRunExtensions, launchCarriesExtensions } from './agentRuns/agentTaskOptions.js';
 import { actingPausedReason, notifyAgentReportAwaitingApproval } from './agentRuns/autonomy.js';
 import { asAgentRunAdmissionParent, mcpGrantRuntimeOptions, requestAgentRunMcpGrant, revokeAgentRunMcpGrant, revokeGrantQuietly, type IssuedAgentRunMcpGrant, type RevokedAgentRunMcpGrant } from './agentRuns/mcpGrantClient.js';
 import {
@@ -473,7 +473,7 @@ export function createAgentActionProcessor(overrides: Partial<AgentActionProcess
             if (stopped) return stopped;
             const runWorkspace = workspace;
             const execute = async () => {
-                mcpGrant = await deps.mcpGrants.request(runId, 'action', ...mcpGrantRuntimeOptions(runtime, agentConfig));
+                mcpGrant = await deps.mcpGrants.request(runId, 'action', ...mcpGrantRuntimeOptions(runtime, agentConfig, explicitRunExtensions(definition, issueRef, 'action')));
                 const mergeAllowed = actionMayMerge(definition, mcpGrant, log);
                 const prompt = deps.buildPrompt({ definition, run: { id: runId, triggerEvent: run.triggerEvent }, report: run.report ?? '', operatorNote: run.operatorNote ?? job.data.operatorNote, mergeAllowed });
                 const options = agentTaskOptions({ runId, taskId, definition, issueRef, prompt, model, token, workspace: runWorkspace, mcpGrant, phase: 'action' });

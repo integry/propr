@@ -333,6 +333,73 @@ test('a runner list plans the grant for a listed runner that can run the agent\'
     assert.equal(kept.transport, 'ssh-reverse-forward');
 });
 
+test('a runner list plans the grant for a listed runner that can apply the run\'s explicitly added library items, so preparation can still place it there', async () => {
+    const fetchImpl = (async () => Response.json({ grantId: 'g-11', url: 'http://api:4000/api/mcp', token: 'propr_mcp_run', expiresAt: 5 })) as unknown as typeof fetch;
+    const environment = { SYSTEM_TASK_SECRET: 'secret' };
+    const resolveNetwork = async () => 'propr_propr-agent-mcp';
+    const { extensionRuntimeSupports } = await import('../packages/core/src/extensions/extensionRuntimeSupport.ts');
+    const { selectExtensionRunner } = await import('../packages/core/src/extensions/extensionRunnerSelection.ts');
+    const { mcpGrantRuntimeOptions } = await import('../src/jobs/agentRuns/mcpGrantClient.ts');
+    const { explicitRunExtensions } = await import('../src/jobs/agentRuns/agentTaskOptions.ts');
+    // The default CLI version, which Sprites provides: only the explicit item rules Sprites out.
+    const agentConfig = { type: 'claude' as const, alias: 'claude', cliVersionType: 'default' as const };
+    const catalogServer = { kind: 'catalog', name: 'operator-tool', catalogId: 'operator-tool', digest: 'a'.repeat(64), tools: ['lookup'], capability: 'read', enabled: true, autoApply: false, repositories: [], agents: [] } as any;
+    const urlServer = { kind: 'https', name: 'docs', url: 'https://docs.example.com/mcp', capability: 'read', enabled: true, autoApply: false, repositories: [], agents: [] } as any;
+    const library = (server: any) => {
+        const resolved: any[] = [];
+        return {
+            resolved,
+            currentSkills: async (skills: string[]) => skills,
+            resolveLaunch: async (context: any) => {
+                resolved.push(context);
+                return { snapshot: {} as any, set: { servers: context.additional.servers.includes(server.name) ? [server] : [], skills: [], skipped: [], omitted: [] } };
+            },
+            catalog: { resolve: async () => ({ kind: 'stdio', id: 'operator-tool', executable: '/usr/local/bin/operator-tool', args: [], tools: ['lookup'], capability: 'read', secretEnv: {} }) } as any,
+        };
+    };
+    const definition = { extensions: { servers: ['operator-tool'], skills: [] }, repositories: ['acme/web'] } as any;
+    const extensions = explicitRunExtensions(definition, { repoOwner: 'acme', repoName: 'web', number: 1 } as any, 'report');
+    assert.deepEqual(extensions, { servers: ['operator-tool'], skills: [], repositories: ['acme/web'], allowWrite: false });
+    // What extension preparation does with the issued grant: the listed runners that can carry it, then the first that applies the items.
+    const prepared = async (grant: { url: string; network: string | null }, server = catalogServer) => {
+        const supports = await extensionRuntimeSupports({ runtime: 'sprites,docker', ...agentConfig }, 'open', environment,
+            agentRunMcpGrant({ mcpServers: [{ name: 'propr', url: grant.url }], dockerNetwork: grant.network } as any));
+        const selected = await selectExtensionRunner({
+            set: { servers: [server], skills: [], skipped: [], omitted: [] }, request: { autoApply: true, servers: [server.name], skills: [] },
+            supports, classes: [server.kind === 'catalog' ? 'catalogMcp' : 'remoteMcp'], classify: (s: any) => serverExtensionClassOf(s), packageCache: {} as any,
+        });
+        return selected.support.runner;
+    };
+    const serverExtensionClassOf = (s: any) => s.kind === 'catalog' ? 'catalogMcp' as const : 'remoteMcp' as const;
+
+    // Without the items, Sprites (preferred) is planned for over its SSH reverse forward, which Docker cannot carry; Sprites lacks catalog stdio.
+    const unaware = await requestAgentRunMcpGrant('run-11', 'report', { ...mcpGrantRuntimeOptions('sprites,docker', agentConfig)[0], environment, fetchImpl, resolveNetwork });
+    assert.equal(unaware.transport, 'ssh-reverse-forward');
+    await assert.rejects(prepared(unaware), (error: any) => error instanceof AgentRuntimeCapabilityError && /sprites.*operator catalog stdio MCP servers/i.test(error.message));
+
+    // With them, Sprites is skipped and the grant is Docker's private network: preparation places the run on Docker.
+    const catalogLibrary = library(catalogServer);
+    const [options] = mcpGrantRuntimeOptions('sprites,docker', agentConfig, extensions);
+    const grant = await requestAgentRunMcpGrant('run-11', 'report', { ...options, extensionLibrary: catalogLibrary, environment, fetchImpl, resolveNetwork });
+    assert.deepEqual([grant.transport, grant.network], ['private-network', 'propr_propr-agent-mcp']);
+    assert.equal(await prepared(grant), 'docker');
+    // The items were resolved as the launch resolves them: explicit only, for the agent and the run's repositories.
+    assert.deepEqual(catalogLibrary.resolved.map(context => [context.agentAlias, context.runtime, context.autoApply, context.repositories, context.additional]),
+        [['claude', 'claude', false, ['acme/web'], { servers: ['operator-tool'], skills: [] }]]);
+
+    // Items Sprites can apply keep it preferred.
+    const urlItems = { servers: ['docs'], skills: [], repositories: ['acme/web'] };
+    const kept = await requestAgentRunMcpGrant('run-11', 'report', { ...mcpGrantRuntimeOptions('sprites,docker', agentConfig, urlItems)[0], extensionLibrary: library(urlServer), environment, fetchImpl, resolveNetwork });
+    assert.equal(kept.transport, 'ssh-reverse-forward');
+    assert.equal(await prepared(kept, urlServer), 'sprites');
+    // A lone runner keeps its own plan; preparation refuses it with its own error.
+    const lone = await requestAgentRunMcpGrant('run-11', 'report', { runtime: 'sprites', agentConfig, extensions, extensionLibrary: library(catalogServer), environment, fetchImpl });
+    assert.equal(lone.transport, 'ssh-reverse-forward');
+    // No listed runner that applies the items reaches MCP: the preferred plan is kept, and placement decides.
+    const none = await requestAgentRunMcpGrant('run-11', 'report', { runtime: 'sprites,fly-machines', agentConfig, extensions, extensionLibrary: library(catalogServer), environment, fetchImpl });
+    assert.equal(none.transport, 'ssh-reverse-forward');
+});
+
 test('restricted Sprites admission refuses incompatible MCP endpoints before issuing either phase grant', async () => {
     const { executeWithNetworkPolicy } = await import('@propr/core');
     const url = 'http://api:4000/api/mcp';

@@ -855,6 +855,7 @@ export {
 
 export * from './extensions/extensionProfileStore.js';
 export { extensionResolutionEvent, type ExtensionResolutionEvent } from './extensions/extensionRunResolution.js';
+export { explicitExtensionRunnerRefusal, type ExplicitExtensionItems, type ExplicitExtensionLibrary } from './extensions/extensionRunnerRefusal.js';
 export { migrateExtensionProfilesToLibrary, ensureExtensionLibraryMigrated, extensionLibraryMigrationSettled, legacyAutomationExtensionsPending, type ExtensionLibraryMigrationReport } from './extensions/extensionLibraryMigration.js';
 
 export { runningContainerMountSources, probeWorktreeReclamationDocker } from './git/worktreeMounts.js';

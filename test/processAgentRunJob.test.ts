@@ -836,6 +836,18 @@ describe('processAgentRunJob', () => {
     assert.deepEqual(viaDefault.mock.calls[0].arguments, ['run-1', 'report', { agentConfig }]);
   });
 
+  test('the report grant is planned for the library items the definition adds explicitly, so it skips a runner that cannot apply them', async () => {
+    const h = harness({ run: storedRun({ definitionSnapshot: definition({ capabilities: ['repository_read', 'propr_mcp'], extensions: { servers: ['operator-tool'], skills: ['bundle-1'] } }) }) });
+    const agentConfig = { type: 'claude' as const, alias: 'claude', cliVersionType: 'default' as const };
+    h.deps.resolveAgent = async () => ({ agent: { executeTask: h.executeTask } as never, alias: 'claude', model: 'opus', runtime: 'sprites,docker', agentConfig });
+    const grant = { grantId: 'grant-1', phase: 'report' as const, url: 'http://api:4000/api/mcp', token: 'propr_mcp_fixture', expiresAt: NOW + 7_200_000 };
+    const requestMcpGrant = mock.fn(async () => grant);
+    await createAgentRunProcessor({ ...h.deps, mcpGrants: { request: requestMcpGrant, revoke: async () => undefined } })(job);
+    assert.deepEqual(requestMcpGrant.mock.calls[0].arguments, ['run-1', 'report', {
+      runtime: 'sprites,docker', agentConfig, extensions: { servers: ['operator-tool'], skills: ['bundle-1'], repositories: ['acme/web', 'acme/api'], allowWrite: false },
+    }]);
+  });
+
   test('with a grant the report agent is the admission parent of the analyses its MCP calls launch (#3480)', async () => {
     // The module instance the processor uses, so the async context is shared.
     const core = await import('@propr/core');
