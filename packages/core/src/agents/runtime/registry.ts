@@ -314,7 +314,8 @@ function assertMountsProvided(runtime: ProviderAgentRuntime, spec: AgentRunSpec)
     }
 }
 
-function assertMcpGrantSupported(runtime: ProviderAgentRuntime, spec: AgentRunSpec): void {
+/** Refuse a ProPR MCP grant whose transport the runtime cannot carry (as `assertAgentRuntimeSupports` does at launch). */
+export function assertMcpGrantSupported(runtime: Pick<ProviderAgentRuntime, 'kind' | 'capabilities'>, spec: Pick<AgentRunSpec, 'name' | 'mcpGrant'>): void {
     const { capabilities, kind } = runtime;
     const grant = spec.mcpGrant;
     if (!grant) return;

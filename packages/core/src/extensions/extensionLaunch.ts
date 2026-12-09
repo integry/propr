@@ -23,6 +23,7 @@ import { extensionApplicationLog } from './extensionRuntimeSupport.js';
 import { EXTENSION_SKILLS_ROOT, extensionRuntimeFilterContext, launchContext, type ExtensionSkillFile } from './extensionLaunchContext.js';
 import { extensionClassesOf, extensionRuntimeDropNotice, mergeRuntimeDrops, extensionRuntimeSupports, serverExtensionClass, type ExtensionRuntimeSupport } from './extensionRuntimeSupport.js';
 import { selectExtensionRunner } from './extensionRunnerSelection.js';
+import { agentRunMcpGrant } from '../agents/runtime/agentRunSpec.js';
 export { currentExtensionLaunch, extensionLaunchForRun as extensionLaunchForDockerRun } from './extensionLaunchContext.js';
 export { extensionGatewayBaseUrl } from './extensionGateway.js';
 import { extensionGatewayBaseUrl } from './extensionGateway.js';
@@ -132,7 +133,9 @@ export async function executeWithExtensions(config: AgentConfig, requested: Agen
   }
   const { context, notes } = resolved;
   // What each listed runner applies, evaluated before placement so a runner that cannot apply the items is skipped, not the run.
-  const supports = hooks.runtimeSupport ? [hooks.runtimeSupport] : hooks.runtimeSupports ?? await extensionRuntimeSupports(config, currentAgentNetworkPolicy()?.mode);
+  // The run's ProPR MCP grant is already issued: a runner that cannot carry it is skipped here, as placement skips it.
+  const supports = hooks.runtimeSupport ? [hooks.runtimeSupport]
+    : hooks.runtimeSupports ?? await extensionRuntimeSupports(config, currentAgentNetworkPolicy()?.mode, process.env, agentRunMcpGrant(options.toolPolicy));
   // Each catalog server resolves once; the classifier and the launch share the result.
   type CatalogEntry = Awaited<ReturnType<typeof store.catalog.resolve>>;
   const catalogResolutions = new Map<string, Promise<{ entry: CatalogEntry } | { error: unknown }>>();

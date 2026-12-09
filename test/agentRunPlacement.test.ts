@@ -223,6 +223,39 @@ test('library items are prepared for the first listed runner that can run the ag
     assert.match(placement.refusals[0].reason, /old-sandbox.*CLI 2\.0 is not provided/);
 });
 
+test('a grant-bearing run prepares its package server for the listed runner that can carry its MCP grant, not a preferred runner placement refuses for it', async () => {
+    const { extensionRuntimeSupports, extensionRuntimeSupportKey } = await import('../packages/core/src/extensions/extensionRuntimeSupport.ts');
+    const { getAgentRuntime } = await import('../packages/core/src/agents/runtime/registry.ts');
+    const { agentRunMcpGrant } = await import('../packages/core/src/agents/runtime/agentRunSpec.ts');
+    // Fly is preferred and replays package servers, but has no reachable MCP URL; the grant was planned for Docker's private network.
+    const listed = ['fly-machines', 'docker'];
+    const config = { type: 'claude' as const, runtime: listed };
+    const mcpGrant = agentRunMcpGrant({ mcpServers: [{ name: 'propr', url: 'http://api:4000/api/mcp' }], dockerNetwork: 'propr_propr-agent-mcp' } as any)!;
+    const classes = ['packageMcp'] as const;
+    const keyOf = (support: Parameters<typeof extensionRuntimeSupportKey>[0]) => extensionRuntimeSupportKey(support, classes);
+    // Without a grant Fly comes first, and its replayed packages do not match Docker's mounted ones.
+    const ungranted = await extensionRuntimeSupports(config, 'open', {});
+    assert.deepEqual(ungranted.map(support => support.runner), listed);
+    assert.notEqual(keyOf(ungranted[0]), keyOf(ungranted[1]));
+    // With the private-network grant Fly is skipped before anything is prepared: the items are prepared for Docker.
+    const supports = await extensionRuntimeSupports(config, 'open', {}, mcpGrant);
+    assert.deepEqual(supports.map(support => support.runner), ['docker']);
+    assert.match(keyOf(supports[0]), /packages=bind/);
+    // A reachable-URL grant both runners can carry keeps Fly preferred.
+    const urlGrant = agentRunMcpGrant({ mcpServers: [{ name: 'propr', url: 'https://propr.example/api/mcp' }] } as any)!;
+    assert.deepEqual((await extensionRuntimeSupports(config, 'open', {}, urlGrant)).map(support => support.runner), listed);
+
+    // Placement of the grant-bearing spec with those items keeps the run on Docker instead of refusing both runners.
+    const filter = { taskId: 'task-grant', runner: supports[0].runner!, key: keyOf(supports[0]), classes: [...classes] };
+    const runtimes = { 'fly-machines': getAgentRuntime({ runtime: 'fly-machines' }, {}), docker: getAgentRuntime({ runtime: 'docker' }, {}) };
+    const placement = await extensionRuntimeFilterContext.run(filter, () => planAgentRunPlacement(
+        { listed: listed.map(id => runner(id)), config, spec: { ...spec(), mcpGrant }, options: { taskId: 'task-grant', extensionAgentLaunch: true } },
+        { ...deps(runtimes), extensionSupportKey: async (definition, given) => extensionRuntimeSupportKey((await extensionRuntimeSupports({ runtime: definition.id }, 'open', {}))[0], given.classes) },
+    ));
+    assert.deepEqual(placement.candidates.map(candidate => candidate.runner.id), ['docker']);
+    assert.deepEqual(placement.refusals.map(refusal => refusal.runner), ['fly-machines']);
+});
+
 test('a runner list without agent-run admission is refused instead of pinned to its first runner', async t => {
     const saved = { limit: process.env.PROPR_AGENT_RUN_LIMIT, fleet: process.env.PROPR_FLEET_CONTROL_SECRET };
     delete process.env.PROPR_AGENT_RUN_LIMIT;

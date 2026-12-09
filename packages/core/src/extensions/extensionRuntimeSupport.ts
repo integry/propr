@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { runtimeLabel, type ExtensionLibraryServer, type ExtensionSkippedItem, type ResolvedExtensionSet } from '@propr/shared';
 import type { AgentConfig, AgentExtensionRequest } from '../agents/types.js';
-import type { AgentRunConfigSelection } from '../agents/runtime/types.js';
+import type { AgentRunConfigSelection, AgentRunMcpGrant } from '../agents/runtime/types.js';
 import type { ProviderAgentRuntime } from '../agents/runtime/registry.js';
 import {
   AgentRuntimeCapabilityError, EXTENSION_CLASSES, EXTENSION_CLASS_INFO, extensionClassRefusal, runtimeExtensionCapabilities, type AgentRuntimeExtensionClass, type ResolvedExtensionCapabilities,
@@ -67,27 +67,31 @@ export async function extensionRuntimeSupport(config: Pick<AgentConfig, 'runtime
 
 /**
  * Why a listed runner cannot run this agent at all, whatever its library
- * items, or undefined: the placement refusals that do not depend on the run's
- * spec (a CLI version or agent type it does not provide, runtime packages it
- * cannot install, a restricted network it cannot enforce). Preparing the
+ * items, or undefined: the placement refusals that are known before the run's
+ * spec is built (a CLI version or agent type it does not provide, runtime
+ * packages it cannot install, a restricted network it cannot enforce, the
+ * run's already issued ProPR MCP grant whose transport it cannot carry, such
+ * as a private-network grant on Fly Machines). Preparing the
  * items for such a runner would bind the run to a runner placement refuses,
  * and with it refuse every later runner that applies the items differently.
  * A check that cannot be completed here (the package list unreadable) is left
  * to placement.
  */
 async function executionRefusalOf(
-  runtime: ProviderAgentRuntime, config: AgentRunConfigSelection, networkMode: AgentNetworkMode,
+  runtime: ProviderAgentRuntime, config: AgentRunConfigSelection, { networkMode, mcpGrant }: { networkMode: AgentNetworkMode; mcpGrant?: AgentRunMcpGrant },
   assertPackages: (runtime: ProviderAgentRuntime) => Promise<void>,
 ): Promise<string | undefined> {
   if (config.type) {
     const refusal = runtime.unsupportedAgentConfig?.(config, { profile: { agentType: config.type } });
     if (refusal) return refusal;
   }
-  const { restrictedNetworkRefusal } = await import('../agents/runtime/registry.js');
+  const { assertMcpGrantSupported, restrictedNetworkRefusal } = await import('../agents/runtime/registry.js');
   if (networkMode === 'restricted') {
     const refusal = restrictedNetworkRefusal(runtime);
     if (refusal) return refusal;
   }
+  try { assertMcpGrantSupported(runtime, { name: 'this run', mcpGrant }); }
+  catch (error) { if (error instanceof AgentRuntimeCapabilityError) return error.message; throw error; }
   try { await assertPackages(runtime); }
   catch (error) { if (error instanceof AgentRuntimeCapabilityError) return error.message; }
   return undefined;
@@ -101,8 +105,13 @@ async function executionRefusalOf(
  * that cannot run the agent at all (see {@link executionRefusalOf}), is left
  * out (placement refuses it too, naming why); a lone runner, or a list none of
  * whose runners remain, gives what {@link extensionRuntimeSupport} gives.
+ * `mcpGrant` is the run's ProPR MCP grant (planned for the first listed runner
+ * that can reach MCP, before extensions are prepared): runners that cannot
+ * carry it are left out, so the items are prepared for a runner placement keeps.
  */
-export async function extensionRuntimeSupports(config: AgentRunConfigSelection, networkMode: AgentNetworkMode = 'open', environment: NodeJS.ProcessEnv = process.env): Promise<ExtensionRuntimeSupport[]> {
+export async function extensionRuntimeSupports(
+  config: AgentRunConfigSelection, networkMode: AgentNetworkMode = 'open', environment: NodeJS.ProcessEnv = process.env, mcpGrant?: AgentRunMcpGrant,
+): Promise<ExtensionRuntimeSupport[]> {
   if (selectedAgentRuntimeNames(config, environment).length === 1) return [await extensionRuntimeSupport(config, networkMode, environment)];
   const { assertRuntimePackagesSupported, getAgentRuntime, resolveAgentRunnerList } = await import('../agents/runtime/registry.js');
   const usable = resolveAgentRunnerList(config, environment).filter(entry => !entry.refusal);
@@ -114,7 +123,7 @@ export async function extensionRuntimeSupports(config: AgentRunConfigSelection, 
   const supports: ExtensionRuntimeSupport[] = [];
   for (const { runner } of usable) {
     try {
-      if (await executionRefusalOf(getAgentRuntime({ runtime: runner.id }, environment), config, networkMode, assertPackages)) continue;
+      if (await executionRefusalOf(getAgentRuntime({ runtime: runner.id }, environment), config, { networkMode, mcpGrant }, assertPackages)) continue;
       supports.push(await extensionRuntimeSupport({ runtime: runner.id }, networkMode, environment));
     } catch { /* placement refuses this runner on its own */ }
   }
