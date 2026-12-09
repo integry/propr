@@ -33,6 +33,7 @@ function getLabelApplierCacheKey(opts: { owner: string; repo: string; issueNumbe
 
 interface GitHubIssue {
     body?: string | null;
+    comments?: number;
     id: number;
     number: number;
     title: string;
@@ -190,7 +191,7 @@ function authorizeTrigger(issue: DetectedIssue, repository: string, log: Logger)
 }
 
 /** The trigger-time body and the boundary after which issue updates go through authorized intake. */
-function issueUpdateJobFields(issue: DetectedIssue, timestamp: number): { issueBodySnapshot?: { body: string | null }; issueUpdatesSince: number } {
+function issueUpdateJobFields(issue: DetectedIssue, timestamp: number): { issueBodySnapshot?: DetectedIssue['issueBodySnapshot']; issueUpdatesSince: number } {
     return { ...(issue.issueBodySnapshot ? { issueBodySnapshot: issue.issueBodySnapshot } : {}), issueUpdatesSince: Date.parse(issue.updatedAt) || timestamp };
 }
 
@@ -516,7 +517,7 @@ export async function fetchIssuesForRepo(
                     labels,
                     createdAt: issue.created_at,
                     updatedAt: issue.updated_at,
-                    issueBodySnapshot: { body: issue.body ?? null },
+                    issueBodySnapshot: { body: issue.body ?? null, ...(typeof issue.comments === 'number' ? { comments: issue.comments } : {}) },
                     ...(triggeredBy ? { triggeredBy } : {}),
                     ...(labelApplier ? { triggeredById: labelApplier.userId } : {}),
                     source: 'polling' as const,

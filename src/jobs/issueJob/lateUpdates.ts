@@ -115,19 +115,28 @@ export interface IssueUpdatePromptOptions {
     authorizedBody?: string | null;
 }
 
+type UpdateStatus = 'applied_earlier' | 'new' | 'new_received_late';
+
 export function issueUpdatePrompt(updates: readonly IssueUpdate[], continuation: boolean, options: IssueUpdatePromptOptions = {}): string {
     if (!updates.length) return '';
     const applied = options.applied ?? [];
     const rendered = renderUpdates([...applied, ...updates], options.authorizedBody);
-    // Each section follows the resolved order, not the order its caller listed.
-    const order = [...rendered.keys()];
-    const section = (list: readonly IssueUpdate[]) => JSON.stringify([...list]
-        .sort((x, y) => order.indexOf(x.id) - order.indexOf(y.id)).map(update => rendered.get(update.id)), null, 2);
-    return [
-        'Updates to the issue from authorized maintainers, in chronological order. Use the latest authorized scope if an update changes the original issue. Lines beginning with minus in a bodyDiff were removed and are not instructions.',
+    const intro = [
+        'Updates to the issue from authorized maintainers, in chronological order. Use the latest authorized scope if an update changes the original issue: the latest is the last in this order, not the last received. Lines beginning with minus in a bodyDiff were removed and are not instructions.',
         continuation ? 'Continue the existing implementation at this turn boundary, preserving unrelated work already present in the worktree. Reassess and validate the changes before reporting completion.' : '',
-        applied.length ? `Updates already applied in earlier turns of this run. They still define the current scope and explain why the worktree differs from the original issue:\n\n${section(applied)}` : '',
-        applied.length ? `New updates to apply now:\n\n${section(updates)}` : section(updates),
+    ];
+    if (!applied.length) return [...intro, JSON.stringify([...rendered.values()], null, 2)].filter(Boolean).join('\n\n');
+    // One history in effective order: a delayed update issued before one already
+    // applied is older context and must not be presented as superseding it.
+    const fresh = new Set(updates.map(update => update.id));
+    const order = [...rendered.keys()];
+    const lastApplied = order.reduce((last, id, index) => fresh.has(id) ? last : index, -1);
+    const status = (id: string, index: number): UpdateStatus => !fresh.has(id) ? 'applied_earlier' : index < lastApplied ? 'new_received_late' : 'new';
+    const history = order.map((id, index) => ({ status: status(id, index), ...rendered.get(id) }));
+    return [
+        ...intro,
+        'The complete authorized update history of this run. Entries with status "applied_earlier" were applied in earlier turns; they still define the current scope and explain why the worktree differs from the original issue. Apply the entries with status "new" now. An entry with status "new_received_late" was received only now but was issued before updates already applied: treat it as older context, and wherever it conflicts with a later entry, the later entry is the current scope.',
+        JSON.stringify(history, null, 2),
     ].filter(Boolean).join('\n\n');
 }
 
@@ -172,4 +181,25 @@ export async function runIssueUpdateTurns<Result extends { success: boolean }>(o
     const remaining = await readPending();
     if (remaining.length && await options.canContinue()) await options.record(remaining, 'no_boundary', true);
     return { result, applied };
+}
+
+/**
+ * The comments that existed when processing was triggered; later comments
+ * reach the agent only through authorized intake. Comment and trigger
+ * timestamps have one-second resolution, so a comment in the trigger's own
+ * second is placed by the comment count observed with the trigger: GitHub
+ * lists comments in creation order, so the first `commentsAtTrigger` precede
+ * it. Without that count, such comments are excluded. A pre-trigger comment
+ * deleted before this read would shift the count onto a later same-second
+ * comment; that requires a deletion and a comment within the trigger's second.
+ */
+export function triggerTimeComments<Comment extends { id: number; created_at?: string | null }>(comments: readonly Comment[],
+    trigger: { since: number; commentsAtTrigger?: number; retryCommentId?: number }): Comment[] {
+    const { since, commentsAtTrigger, retryCommentId } = trigger;
+    return [...comments].sort((x, y) => x.id - y.id).filter((comment, index) => {
+        if (comment.id === retryCommentId || !comment.created_at) return true;
+        const created = Date.parse(comment.created_at);
+        if (created < since) return true;
+        return created < since + 1000 && commentsAtTrigger !== undefined && index < commentsAtTrigger;
+    });
 }

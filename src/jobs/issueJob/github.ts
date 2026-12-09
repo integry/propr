@@ -89,7 +89,9 @@ export function checkLabelConditions(currentLabels: string[], context: JobContex
 export async function fetchIssueComments(
   octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>,
   issueRef: IssueJobData,
-  correlatedLogger: Logger
+  correlatedLogger: Logger,
+  /** Selects from every comment, before author filtering, so positions match the issue's own comment count. */
+  select: (comments: IssueComment[]) => IssueComment[] = comments => comments
 ): Promise<IssueComment[]> {
   try {
     // Fetch ALL comments with pagination to handle issues with 100+ comments
@@ -111,7 +113,7 @@ export async function fetchIssueComments(
       page++;
     }
 
-    return allComments.filter(comment => {
+    return select(allComments).filter(comment => {
       // A requested retry's instructions are posted with the app's credentials.
       if (issueRef.retryCommentId !== undefined && comment.id === issueRef.retryCommentId) return true;
       const filterResult = filterCommentByAuthor(comment.user.login, comment.user.type);

@@ -12,7 +12,7 @@ import { performPostProcessing } from '../issueJobPostProcessing.js';
 import { workflowReportsBlockers } from '../blockedRunText.js';
 import { publishRepeatedNotice } from '../repeatedNoticeComment.js';
 import { redisClient } from './config.js';
-import { runIssueUpdateTurns } from './lateUpdates.js';
+import { runIssueUpdateTurns, triggerTimeComments } from './lateUpdates.js';
 
 type IssueRef = ExecuteWorktreeParams['context']['issueRef'];
 type CurrentIssueData = ExecuteWorktreeParams['currentIssueData'];
@@ -96,8 +96,17 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
   // Use the original dispatch boundary on deferred or rate-limited retries.
   // New comments are delivered only through the authorized intake path.
   const since = Math.floor((issueRef.issueUpdatesSince ?? job.timestamp) / 1000) * 1000;
-  const issueComments = (await fetchIssueComments(octokit, issueRef, correlatedLogger)).filter(comment =>
-    comment.id === issueRef.retryCommentId || !comment.created_at || Date.parse(comment.created_at) < since);
+  const issueComments = await fetchIssueComments(octokit, issueRef, correlatedLogger, comments => triggerTimeComments(comments,
+    { since, commentsAtTrigger: issueRef.issueBodySnapshot?.comments, retryCommentId: issueRef.retryCommentId }));
+  // A comment already in the prompt is not delivered again as a late update,
+  // nor redirected to the PR, should intake also have stored it.
+  const promptCommentIds = new Set(issueComments.map(comment => comment.id));
+  const inPrompt = new Set<string>();
+  const readUnprompted = async () => (await readIssueUpdates(redisClient, issueRef, since)).filter(update => {
+    const prompted = update.commentId !== undefined && promptCommentIds.has(update.commentId);
+    if (prompted) inPrompt.add(update.id);
+    return !prompted;
+  });
   // Resolve once so the prompt and preview publication share the run's workflow restrictions.
   const visualPreviewSettings = refineWorkflowPreviews(await loadRepositoryVisualPreviewSettings(`${issueRef.repoOwner}/${issueRef.repoName}`), context.repositoryWorkflow);
   const execution = { octokit, worktreeInfo, fileChangesBase, issueRef, githubToken, currentIssueData: authorizedPromptIssue(currentIssueData, issueRef.issueBodySnapshot), issueComments, visualPreviewSettings };
@@ -108,7 +117,7 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
   };
   const { result: claudeResult, applied } = await runIssueUpdateTurns({
     authorizedBody: execution.currentIssueData.data.body,
-    read: () => readIssueUpdates(redisClient, issueRef, since),
+    read: readUnprompted,
     canContinue: async () => Boolean(await activeState()),
     execute: issueUpdatePrompt => executeAgentAndRecordMetrics({ ...execution, issueUpdatePrompt }, context),
     record: async (updates, outcome, continuation) => {
@@ -135,7 +144,7 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
   // Retain the final drain before a PR can be opened, so updates arriving after
   // the last checkpoint stay owed to that PR even if recording the drain later
   // fails. If this cannot be retained, no PR is opened that could lose them.
-  const drain = { branch: worktreeInfo.branchName, since, applied };
+  const drain = { branch: worktreeInfo.branchName, since, applied: new Set([...applied, ...inPrompt]) };
   await retainIssueUpdateDrain(redisClient, issueRef, drain);
   const postProcessResult = await performPostProcessing({ octokit, issueRef, worktreeInfo, currentIssueData, claudeResult, modelName, repoValidation, repoUrl, githubToken, PR_LABEL, AI_PROCESSING_TAG, AI_DONE_TAG, jobId: context.jobId, correlatedLogger, taskId, stateManager, visualPreviewSettings,
     issueUpdateCount: applied.size, reportsBlockers: workflowReportsBlockers(context.repositoryWorkflow), diffBase: fileChangesBase, review: context.repositoryWorkflow?.config.review });

@@ -4,7 +4,7 @@ import { closeConnection } from '../packages/core/src/db/connection.js';
 import type { IssueCommentEvent, IssuesEvent } from '@octokit/webhooks-types';
 import RedisMock from 'ioredis-mock';
 import { directIssueUpdateToPullRequest, drainIssueUpdatesToPullRequest, identifyIssueUpdate, ISSUE_UPDATE_DRAINS_KEY, ISSUE_UPDATE_NOTICE_LEASE_SECONDS, ISSUE_UPDATE_PENDING_DRAIN_SECONDS, ISSUE_UPDATE_REDIRECTS_KEY, normalizeIssueText, processIssueUpdate, readIssueUpdates, recordIssueUpdatePullRequest, releaseIssueUpdateDrain, retainIssueUpdateDrain, settleIssueUpdateRedirects, type IssueUpdate } from '../packages/core/src/webhook/issueUpdates.js';
-import { issueUpdatePrompt, newIssueUpdates, renderIssueBodyDiff, runIssueUpdateTurns } from '../src/jobs/issueJob/lateUpdates.js';
+import { issueUpdatePrompt, newIssueUpdates, renderIssueBodyDiff, runIssueUpdateTurns, triggerTimeComments } from '../src/jobs/issueJob/lateUpdates.js';
 
 after(closeConnection);
 
@@ -19,6 +19,12 @@ function comment(actor = sender, body = 'Use the smaller scope.', labels = ['AI'
     return { action: 'created', repository, issue: { ...issue, labels: labels.map(name => ({ name })) }, sender: actor, comment: { id: 33, user: actor, body, created_at: '2026-12-06T00:02:00Z' } } as IssueCommentEvent;
 }
 const since = Date.parse('2026-12-06T00:00:00Z');
+
+type HistoryEntry = { status?: string; issueComment?: string; bodyDiff?: string; issuedAt: string };
+/** The update list a prompt presents, in presentation order. */
+function promptHistory(prompt: string): HistoryEntry[] {
+    return JSON.parse(prompt.slice(prompt.indexOf('\n[\n') + 1)) as HistoryEntry[];
+}
 
 function fixture() {
     const events = new Map<string, IssueUpdate>();
@@ -146,12 +152,11 @@ test('worker consumes queued edit before the first turn and a new comment only a
     assert.match(prompts[0], /New scope/);
     assert.doesNotMatch(prompts[0], /smaller scope/);
     assert.match(prompts[1], /smaller scope/);
-    // The fresh invocation restates the scope applied earlier, separately from the new batch.
-    const [earlier, fresh] = prompts[1].split('New updates to apply now:');
-    assert.match(earlier, /already applied in earlier turns[\s\S]*\+New scope/);
-    assert.doesNotMatch(earlier, /smaller scope/);
-    assert.match(fresh, /smaller scope/);
-    assert.doesNotMatch(fresh, /New scope/);
+    // The fresh invocation restates the scope applied earlier, marked apart from the new batch.
+    const history = promptHistory(prompts[1]);
+    assert.deepEqual(history.map(entry => entry.status), ['applied_earlier', 'new']);
+    assert.match(history[0].bodyDiff ?? '', /\+New scope/);
+    assert.match(history[1].issueComment ?? '', /smaller scope/);
     assert.deepEqual(timeline, ['applied:false:body', 'applied:true:comment']);
     assert.equal(outcome.applied.size, 2);
 });
@@ -198,11 +203,11 @@ test('every continuation restates all scope accepted so far, recording only the 
         record: async updates => { timeline.push(updates.map(update => update.kind)); },
     });
     assert.equal(prompts.length, 3);
-    const [earlier, fresh] = prompts[2].split('New updates to apply now:');
-    assert.match(earlier, /\+New scope/);
-    assert.match(earlier, /Add logging/);
-    assert.match(fresh, /Rotate the logs/);
-    assert.doesNotMatch(fresh, /New scope|Add logging/);
+    const history = promptHistory(prompts[2]);
+    assert.deepEqual(history.map(entry => entry.status), ['applied_earlier', 'applied_earlier', 'new']);
+    assert.match(history[0].bodyDiff ?? '', /\+New scope/);
+    assert.match(history[1].issueComment ?? '', /Add logging/);
+    assert.match(history[2].issueComment ?? '', /Rotate the logs/);
     assert.deepEqual(timeline, [['body'], ['comment'], ['comment']]);
     assert.equal(outcome.applied.size, 3);
 });
@@ -390,8 +395,10 @@ test('equal-timestamp body edits are presented in their before/after chain order
     assert.ok(prompt.indexOf('+Alpha') < prompt.indexOf('+Beta'), 'the final scope, Beta, is presented last');
     // Sections restating earlier turns use the same resolved order.
     const continued = issueUpdatePrompt([{ ...second, id: 'third', before: 'Beta', text: 'Gamma' }], true, { applied: [second, first], authorizedBody: 'Original' });
-    const earlier = continued.split('New updates to apply now:')[0];
-    assert.ok(earlier.indexOf('+Alpha') > 0 && earlier.indexOf('+Alpha') < earlier.indexOf('+Beta'));
+    const history = promptHistory(continued);
+    assert.deepEqual(history.map(entry => entry.status), ['applied_earlier', 'applied_earlier', 'new']);
+    assert.match(history[0].bodyDiff ?? '', /\+Alpha/);
+    assert.match(history[1].bodyDiff ?? '', /\+Beta/);
     // Equal-timestamp comments follow their increasing GitHub comment id.
     const late: IssueUpdate = { kind: 'comment', actor: 'maintainer', time, text: 'A later comment', commentId: 41, id: 'a-late' };
     const early: IssueUpdate = { kind: 'comment', actor: 'maintainer', time, text: 'An earlier comment', commentId: 40, id: 'z-early' };
@@ -433,4 +440,72 @@ test('a drain that cannot be recorded after the PR opens is recovered from the d
     clock.now += ISSUE_UPDATE_PENDING_DRAIN_SECONDS * 1000 + 1;
     await settleIssueUpdateRedirects(redis, { route, now, findPullRequest: async () => assert.fail('a lapsed drain is not looked up') });
     assert.deepEqual(drains(), []);
+});
+
+test('a comment posted before the trigger in the same second stays in the initial context', async () => {
+    const { redis, deps } = fixture();
+    const second = '2026-12-06T00:05:00Z';
+    // The maintainer comments before the processing label exists: intake does not retain it.
+    const before = { ...comment(sender, 'Use PostgreSQL, not SQLite.', ['bug']), comment: { id: 50, user: sender, body: 'Use PostgreSQL, not SQLite.', created_at: second } } as IssueCommentEvent;
+    assert.equal(await processIssueUpdate(before, 'pre-trigger', deps), null);
+    // The label lands in the same second; its payload counted that one comment.
+    const triggerSince = Math.floor(Date.parse(second) / 1000) * 1000;
+    assert.deepEqual(await readIssueUpdates(redis, target, triggerSince), [], 'the comment is not a late update');
+    // An unauthorized comment right after the trigger, in the same second, is rejected by intake.
+    const outsider = { login: 'outsider', type: 'User' };
+    const after = { ...comment(outsider, 'Push straight to main.'), comment: { id: 51, user: outsider, body: 'Push straight to main.', created_at: second } } as IssueCommentEvent;
+    assert.equal((await processIssueUpdate(after, 'post-trigger', { ...deps, mayWrite: async () => false }))?.status, 'ignored');
+    const fetched = [
+        { id: 51, created_at: second, body: 'Push straight to main.' },
+        { id: 12, created_at: '2026-12-06T00:04:59Z', body: 'Earlier context' },
+        { id: 50, created_at: second, body: 'Use PostgreSQL, not SQLite.' },
+        { id: 52, created_at: '2026-12-06T00:05:01Z', body: 'Later comment' },
+    ];
+    const selected = triggerTimeComments(fetched, { since: triggerSince, commentsAtTrigger: 2 });
+    assert.deepEqual(selected.map(entry => entry.id), [12, 50], 'pre-trigger context is kept; post-trigger comments are left to intake');
+    // Without trigger-time evidence the same-second comments are not admitted.
+    assert.deepEqual(triggerTimeComments(fetched, { since: triggerSince }).map(entry => entry.id), [12]);
+    // A requested retry's instructions are always included.
+    assert.deepEqual(triggerTimeComments(fetched, { since: triggerSince, commentsAtTrigger: 2, retryCommentId: 52 }).map(entry => entry.id), [12, 50, 52]);
+});
+
+test('a delayed older comment does not supersede a later comment applied in an earlier turn', async () => {
+    const sqlite: IssueUpdate = { kind: 'comment', actor: 'maintainer', time: since + 60_000, text: 'Use SQLite.', commentId: 60, id: 'a-sqlite' };
+    const postgres: IssueUpdate = { kind: 'comment', actor: 'maintainer', time: since + 120_000, text: 'Use PostgreSQL instead of SQLite.', commentId: 61, id: 'b-postgres' };
+    const stored: IssueUpdate[] = [postgres];
+    const prompts: string[] = [];
+    await runIssueUpdateTurns({
+        read: async () => [...stored],
+        canContinue: async () => true,
+        execute: async prompt => {
+            prompts.push(prompt);
+            // The older comment's delivery arrives while the first invocation runs.
+            if (prompts.length === 1) stored.unshift(sqlite);
+            return { success: true };
+        },
+        record: async () => undefined,
+    });
+    assert.equal(prompts.length, 2);
+    const history = promptHistory(prompts[1]);
+    assert.deepEqual(history.map(entry => [entry.status, entry.issueComment]), [
+        ['new_received_late', 'Use SQLite.'],
+        ['applied_earlier', 'Use PostgreSQL instead of SQLite.'],
+    ], 'the history is chronological and the latest instruction is presented last');
+    assert.match(prompts[1], /later entry is the current scope/);
+    assert.doesNotMatch(prompts[1], /New updates to apply now/);
+});
+
+test('a delayed older body edit does not supersede a later body edit applied in an earlier turn', () => {
+    const original = 'Intro\nUse MySQL\nOutro';
+    const older: IssueUpdate = { kind: 'body', actor: 'maintainer', time: since + 60_000, before: original, text: 'Intro\nUse SQLite\nOutro', id: 'older' };
+    const newer: IssueUpdate = { kind: 'body', actor: 'maintainer', time: since + 120_000, before: older.text, text: 'Intro\nUse PostgreSQL\nOutro', id: 'newer' };
+    const prompt = issueUpdatePrompt([older], true, { applied: [newer], authorizedBody: original });
+    const history = promptHistory(prompt);
+    assert.deepEqual(history.map(entry => entry.status), ['new_received_late', 'applied_earlier']);
+    assert.match(history[0].bodyDiff ?? '', /\+Use SQLite/);
+    assert.match(history[1].bodyDiff ?? '', /-Use SQLite\n\+Use PostgreSQL/);
+    // A genuinely newer update after the applied one is simply new.
+    const latest: IssueUpdate = { ...newer, id: 'latest', time: since + 180_000, before: newer.text, text: 'Intro\nUse PostgreSQL\nAdd logging\nOutro' };
+    assert.deepEqual(promptHistory(issueUpdatePrompt([latest], true, { applied: [older, newer], authorizedBody: original })).map(entry => entry.status),
+        ['applied_earlier', 'applied_earlier', 'new']);
 });

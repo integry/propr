@@ -85,7 +85,8 @@ export interface IssueJobData extends RepositoryWorkflowDeferralData, AgentCapac
     /** Original trigger-job timestamp, retained across child admission and retries. */
     issueUpdatesSince?: number;
     /** Original trigger-body snapshot; only separately authorized changes may extend it. */
-    issueBodySnapshot?: { body: string | null };
+    /** `comments` is the trigger-time comment count, ordering comments in the trigger's own second. */
+    issueBodySnapshot?: { body: string | null; comments?: number };
     issuePayload?: Record<string, unknown>;
     repoPayload?: Record<string, unknown>;
     title?: string;
