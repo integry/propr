@@ -42,8 +42,8 @@ test('rejects unsupported extensions, disallowed MIME types, and unsafe filename
   assert.deepEqual(tooLong, { valid: false, error: 'Filename is too long (max 255 characters)' });
 });
 
-test('wrapAttachmentUploadMiddleware converts Multer and fileFilter errors into HTTP 400 responses', async () => {
-  const invoke = async (middleware: RequestHandler): Promise<{ status?: number; body?: unknown; nextCalled: boolean }> => {
+test('wrapAttachmentUploadMiddleware converts Multer and fileFilter errors into HTTP 400 responses', () => {
+  const invoke = (middleware: RequestHandler): { status?: number; body?: unknown; nextCalled: boolean } => {
     let status: number | undefined;
     let body: unknown;
     let nextCalled = false;
@@ -54,20 +54,20 @@ test('wrapAttachmentUploadMiddleware converts Multer and fileFilter errors into 
 
     const wrapped = wrapAttachmentUploadMiddleware(middleware);
     wrapped({} as Request, res, () => { nextCalled = true; });
-    await new Promise(resolve => setImmediate(resolve));
+    // The 400 response is sent synchronously from the Multer callback.
     return { status, body, nextCalled };
   };
 
-  const rejected = await invoke((_req, _res, cb) => cb(new Error('Unsupported file type ".exe".')));
+  const rejected = invoke((_req, _res, cb) => cb(new Error('Unsupported file type ".exe".')));
   assert.equal(rejected.status, 400);
   assert.equal(rejected.nextCalled, false);
   assert.deepEqual(rejected.body, { error: 'Unsupported file type ".exe".' });
 
-  const tooLarge = await invoke((_req, _res, cb) => cb(new multer.MulterError('LIMIT_FILE_SIZE')));
+  const tooLarge = invoke((_req, _res, cb) => cb(new multer.MulterError('LIMIT_FILE_SIZE')));
   assert.equal(tooLarge.status, 400);
   assert.deepEqual(tooLarge.body, { error: 'File is too large (max 10 MB)' });
 
-  const passed = await invoke((_req, _res, cb) => cb());
+  const passed = invoke((_req, _res, cb) => cb());
   assert.equal(passed.status, undefined);
   assert.equal(passed.nextCalled, true);
 });

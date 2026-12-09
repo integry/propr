@@ -100,22 +100,14 @@ function formatUploadMiddlewareError(error: unknown): string {
  * Wraps a Multer middleware so validation and file-limit rejections return a
  * clear HTTP 400 JSON response instead of bubbling into the 500 error handler.
  */
-export function wrapAttachmentUploadMiddleware(
-  middleware: RequestHandler,
-  onError?: (req: Parameters<RequestHandler>[0]) => Promise<void> | void,
-): RequestHandler {
+export function wrapAttachmentUploadMiddleware(middleware: RequestHandler): RequestHandler {
   return (req, res, next) => {
     middleware(req, res, (error: unknown) => {
       if (!error) {
         next();
         return;
       }
-      const message = formatUploadMiddlewareError(error);
-      Promise.resolve(onError?.(req))
-        .catch(() => undefined)
-        .finally(() => {
-          res.status(400).json({ error: message });
-        });
+      res.status(400).json({ error: formatUploadMiddlewareError(error) });
     });
   };
 }
