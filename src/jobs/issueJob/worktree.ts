@@ -12,7 +12,7 @@ import { performPostProcessing } from '../issueJobPostProcessing.js';
 import { workflowReportsBlockers } from '../blockedRunText.js';
 import { publishRepeatedNotice } from '../repeatedNoticeComment.js';
 import { redisClient } from './config.js';
-import { runIssueUpdateTurns, triggerTimeComments } from './lateUpdates.js';
+import { runIssueUpdateTurns, triggerTimeComments, withoutStoredTriggerSecondComments } from './lateUpdates.js';
 
 type IssueRef = ExecuteWorktreeParams['context']['issueRef'];
 type CurrentIssueData = ExecuteWorktreeParams['currentIssueData'];
@@ -97,12 +97,17 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
   // New comments are delivered only through the authorized intake path.
   const since = Math.floor((issueRef.issueUpdatesSince ?? job.timestamp) / 1000) * 1000;
   // A comment in the trigger's own second may postdate it; admit it only on late-update authorization terms.
-  const issueComments = await fetchIssueComments(octokit, issueRef, correlatedLogger, comments => triggerTimeComments(comments, {
+  const triggerComments = await fetchIssueComments(octokit, issueRef, correlatedLogger, comments => triggerTimeComments(comments, {
     since, retryCommentId: issueRef.retryCommentId,
     authorize: comment => isAuthorizedIssueUpdateComment(issueRef, { actor: comment.user.login, actorType: comment.user.type ?? '', text: comment.body ?? '' }, String(context.jobId)),
   }));
-  // A comment already in the prompt is not delivered again as a late update,
-  // nor redirected to the PR, should intake also have stored it.
+  // A same-second comment intake already stored is delivered through the
+  // ordered update stream, so it keeps its ordering evidence against body
+  // edits in that second and its outcome is recorded and counted.
+  const issueComments = withoutStoredTriggerSecondComments(triggerComments, await readIssueUpdates(redisClient, issueRef, since),
+    { since, retryCommentId: issueRef.retryCommentId });
+  // A comment still in the ordinary prompt (one intake stored only after the
+  // check above) is not delivered again as a late update, nor redirected to the PR.
   const promptCommentIds = new Set(issueComments.map(comment => comment.id));
   const inPrompt = new Set<string>();
   const readUnprompted = async () => (await readIssueUpdates(redisClient, issueRef, since)).filter(update => {

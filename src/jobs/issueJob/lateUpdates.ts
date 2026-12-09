@@ -206,3 +206,19 @@ export async function triggerTimeComments<Comment extends { id: number; created_
     }));
     return sorted.filter((_, index) => admitted[index]);
 }
+
+/**
+ * Removes from ordinary comment context each comment in the trigger's own
+ * second that intake also stored as a late update. Such a comment may postdate
+ * the trigger, so it belongs to the ordered update stream: there its stored
+ * record keeps the ordering evidence (its timestamp, comment id, and the issue
+ * body it observed) against body edits in that second, and its outcome is
+ * recorded and counted like any other update. Earlier comments, the retry
+ * request, and same-second comments intake has not stored stay ordinary context.
+ */
+export function withoutStoredTriggerSecondComments<Comment extends { id: number; created_at?: string | null }>(comments: readonly Comment[],
+    stored: readonly IssueUpdate[], trigger: { since: number; retryCommentId?: number }): Comment[] {
+    const storedIds = new Set(stored.flatMap(update => update.kind === 'comment' && update.commentId !== undefined ? [update.commentId] : []));
+    return comments.filter(comment => comment.id === trigger.retryCommentId || !comment.created_at
+        || Date.parse(comment.created_at) < trigger.since || !storedIds.has(comment.id));
+}

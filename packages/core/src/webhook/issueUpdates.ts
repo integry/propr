@@ -184,19 +184,61 @@ interface IntakeDeps {
     routeToPullRequest?: (target: IssueUpdateTarget, pr: number, update: IssueUpdate) => Promise<boolean>;
 }
 
-async function routeToPullRequest(target: IssueUpdateTarget, pr: number, update: IssueUpdate): Promise<boolean> {
-    const octokit = await getAuthenticatedOctokit();
+/** The hidden marker identifying the notice posted for one update. */
+export const issueUpdateNoticeMarker = (update: Pick<IssueUpdate, 'id'>) => `<!-- propr-issue-update:${update.id} -->`;
+
+type NoticeComment = { body?: string | null; user?: { login?: string; type?: string } | null };
+type NoticeClient = { request: (route: string, parameters: Record<string, unknown>) => Promise<{ data: unknown; headers?: Record<string, unknown> }> };
+
+/** Whether ProPR (not a user quoting the marker) posted the update's notice. */
+function isPostedNotice(comment: NoticeComment, marker: string): boolean {
+    if (!comment.body?.includes(marker)) return false;
+    const bot = getBotUsername()?.toLowerCase();
+    const login = comment.user?.login?.toLowerCase();
+    return comment.user?.type === 'Bot' || Boolean(bot && login === bot);
+}
+
+/**
+ * Whether the update's notice is already on the issue. A router can post the
+ * notice and then fail to record it as sent, so a retry reconciles with the
+ * issue's comments before posting. Only comments updated since the update was
+ * issued can carry its notice.
+ */
+async function findPostedNotice(octokit: NoticeClient, target: IssueUpdateTarget, update: IssueUpdate): Promise<boolean> {
+    const marker = issueUpdateNoticeMarker(update);
+    for (let page = 1; ; page++) {
+        const { data, headers } = await octokit.request('GET /repos/{owner}/{repo}/issues/{issue_number}/comments', {
+            owner: target.repoOwner, repo: target.repoName, issue_number: target.number,
+            since: new Date(update.time).toISOString(), per_page: 100, page });
+        const comments = data as NoticeComment[];
+        if (comments.some(comment => isPostedNotice(comment, marker))) return true;
+        const link = headers?.link;
+        if (!comments.length || typeof link !== 'string' || !link.includes('rel="next"')) return false;
+    }
+}
+
+/**
+ * Posts the issue notice directing an update to `pr`, unless the notice is
+ * already posted. Returns false only when the PR is no longer open.
+ */
+export async function postIssueUpdateNotice(octokit: NoticeClient, target: IssueUpdateTarget, pr: number, update: IssueUpdate): Promise<boolean> {
     const refs = { owner: target.repoOwner, repo: target.repoName };
+    // An earlier attempt's notice settles the redirection whatever the PR's state now.
+    if (await findPostedNotice(octokit, target, update)) return true;
     try {
         const { data } = await octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { ...refs, pull_number: pr });
-        if (data.state !== 'open') return false;
+        if ((data as { state?: string }).state !== 'open') return false;
     } catch (error) {
         if ((error as { status?: number }).status === 404) return false;
         throw error;
     }
     await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', { ...refs, issue_number: target.number,
-        body: `The implementation now has a pull request (#${pr}). Please post this issue update there so it can be picked up as a follow-up.\n\n<!-- propr-issue-update:${update.id} -->` });
+        body: `The implementation now has a pull request (#${pr}). Please post this issue update there so it can be picked up as a follow-up.\n\n${issueUpdateNoticeMarker(update)}` });
     return true;
+}
+
+async function routeToPullRequest(target: IssueUpdateTarget, pr: number, update: IssueUpdate): Promise<boolean> {
+    return postIssueUpdateNotice(await getAuthenticatedOctokit() as unknown as NoticeClient, target, pr, update);
 }
 
 function isHumanActor(update: IssueUpdate, actorType: string): boolean {

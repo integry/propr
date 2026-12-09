@@ -3,9 +3,9 @@ import { after, test } from 'node:test';
 import { closeConnection } from '../packages/core/src/db/connection.js';
 import type { IssueCommentEvent, IssuesEvent } from '@octokit/webhooks-types';
 import RedisMock from 'ioredis-mock';
-import { directIssueUpdateToPullRequest, drainIssueUpdatesToPullRequest, identifyIssueUpdate, ISSUE_UPDATE_DRAINS_KEY, ISSUE_UPDATE_NOTICE_LEASE_SECONDS, ISSUE_UPDATE_PENDING_DRAIN_SECONDS, ISSUE_UPDATE_REDIRECTS_KEY, isAuthorizedIssueUpdateComment, normalizeIssueText, processIssueUpdate, readIssueUpdates, resolveIssueUpdateOrder, recordIssueUpdatePullRequest, releaseIssueUpdateDrain, retainIssueUpdateDrain, settleIssueUpdateRedirects, type IssueUpdate } from '../packages/core/src/webhook/issueUpdates.js';
+import { directIssueUpdateToPullRequest, drainIssueUpdatesToPullRequest, identifyIssueUpdate, ISSUE_UPDATE_DRAINS_KEY, ISSUE_UPDATE_NOTICE_LEASE_SECONDS, ISSUE_UPDATE_PENDING_DRAIN_SECONDS, ISSUE_UPDATE_REDIRECTS_KEY, isAuthorizedIssueUpdateComment, issueUpdateNoticeMarker, normalizeIssueText, postIssueUpdateNotice, processIssueUpdate, readIssueUpdates, resolveIssueUpdateOrder, recordIssueUpdatePullRequest, releaseIssueUpdateDrain, retainIssueUpdateDrain, settleIssueUpdateRedirects, type IssueUpdate } from '../packages/core/src/webhook/issueUpdates.js';
 import { fetchIssueComments } from '../src/jobs/issueJob/github.js';
-import { issueUpdatePrompt, newIssueUpdates, renderIssueBodyDiff, runIssueUpdateTurns, triggerTimeComments } from '../src/jobs/issueJob/lateUpdates.js';
+import { issueUpdatePrompt, newIssueUpdates, renderIssueBodyDiff, runIssueUpdateTurns, triggerTimeComments, withoutStoredTriggerSecondComments } from '../src/jobs/issueJob/lateUpdates.js';
 
 after(closeConnection);
 
@@ -575,4 +575,94 @@ test('a delayed older body edit does not supersede a later body edit applied in 
     const latest: IssueUpdate = { ...newer, id: 'latest', time: since + 180_000, before: newer.text, text: 'Intro\nUse PostgreSQL\nAdd logging\nOutro' };
     assert.deepEqual(promptHistory(issueUpdatePrompt([latest], true, { applied: [older, newer], authorizedBody: original })).map(entry => entry.status),
         ['applied_earlier', 'applied_earlier', 'new']);
+});
+
+test('a stored same-second comment is delivered in the ordered update stream, recorded, and counted', async () => {
+    const second = '2026-12-06T00:07:00Z';
+    const triggerSince = Date.parse(second);
+    const original = 'Intro\nPick a database\nOutro';
+    const revised = 'Intro\nUse PostgreSQL\nOutro';
+    // In the trigger's second, a maintainer edits the body, then comments against the edited body.
+    const postgres = identifyIssueUpdate({ ...edit(['AI'], revised), issue: { ...issue, body: revised, updated_at: second, labels: [{ name: 'AI' }] },
+        changes: { body: { from: original } } } as IssuesEvent)!;
+    const sqlite = identifyIssueUpdate({ ...comment(sender, 'Use SQLite instead.'), issue: { ...issue, body: revised, labels: [{ name: 'AI' }] },
+        comment: { id: 90, user: sender, body: 'Use SQLite instead.', created_at: second } } as IssueCommentEvent)!;
+    const stored = [postgres, sqlite];
+    const fetched = [
+        { id: 12, created_at: '2026-12-06T00:04:00Z', body: 'Earlier context', user: sender },
+        { id: 90, created_at: second, body: 'Use SQLite instead.', user: sender },
+        { id: 91, created_at: second, body: 'Retry with the new scope', user: sender },
+    ];
+    const admitted = await triggerTimeComments(fetched, { since: triggerSince, retryCommentId: 91, authorize: async () => true });
+    assert.deepEqual(admitted.map(entry => entry.id), [12, 90, 91], 'the same-second comment passes authorization');
+    // It leaves ordinary context; earlier comments and the retry request stay there.
+    const ordinary = withoutStoredTriggerSecondComments(admitted, [...stored, { ...sqlite, id: 'retry', commentId: 91 }], { since: triggerSince, retryCommentId: 91 });
+    assert.deepEqual(ordinary.map(entry => entry.id), [12, 91]);
+    // A same-second comment intake has not stored stays ordinary context.
+    assert.deepEqual(withoutStoredTriggerSecondComments(admitted, [postgres], { since: triggerSince }).map(entry => entry.id), [12, 90, 91]);
+
+    // The worker's update stream then carries the comment with its ordering evidence.
+    const promptIds = new Set(ordinary.map(entry => entry.id));
+    const recorded: Array<[string[], string]> = [];
+    const prompts: string[] = [];
+    const { applied } = await runIssueUpdateTurns({
+        authorizedBody: original,
+        read: async () => stored.filter(update => update.commentId === undefined || !promptIds.has(update.commentId)),
+        canContinue: async () => true,
+        execute: async prompt => { prompts.push(prompt); return { success: true }; },
+        record: async (updates, outcome) => { recorded.push([updates.map(update => update.id), outcome]); },
+    });
+    const history = promptHistory(prompts[0]);
+    assert.deepEqual(history.map(entry => entry.issueComment ?? 'body'), ['body', 'Use SQLite instead.'], 'the newer comment is the latest scope');
+    assert.ok(history.every(entry => !('orderUncertain' in entry)));
+    assert.deepEqual(recorded, [[[postgres.id, sqlite.id], 'applied']], 'the comment has an outcome record');
+    assert.deepEqual([...applied].sort(), [postgres.id, sqlite.id].sort(), 'the comment counts toward the PR update count');
+});
+
+test('a notice posted before its sent marker failed is reconciled, not posted again', async () => {
+    const { redis, owed, clock } = fixture();
+    const update = identifyIssueUpdate(comment(sender, 'Late update'))!;
+    const comments: Array<{ body: string; user: { login: string; type: string } }> = [
+        // A user quoting the marker does not count as the notice.
+        { body: `Quoting ${issueUpdateNoticeMarker(update)}`, user: { login: 'maintainer', type: 'User' } },
+    ];
+    const requests: string[] = [];
+    const octokit = { request: async (route: string, parameters: Record<string, unknown>) => {
+        requests.push(route);
+        if (route.startsWith('GET /repos/{owner}/{repo}/issues')) {
+            assert.equal(parameters.since, new Date(update.time).toISOString());
+            return { data: comments, headers: {} };
+        }
+        if (route.startsWith('GET /repos/{owner}/{repo}/pulls')) return { data: { state: 'open' }, headers: {} };
+        comments.push({ body: String(parameters.body), user: { login: 'propr[bot]', type: 'Bot' } });
+        return { data: {}, headers: {} };
+    } };
+    const route = (t: typeof target, pr: number, owedUpdate: IssueUpdate) => postIssueUpdateNotice(octokit, t, pr, owedUpdate);
+    // The notice is posted, then recording it as sent fails.
+    const failing = Object.create(redis) as typeof redis;
+    failing.set = async (...args: Parameters<typeof redis.set>) => {
+        if (args[1] === 'sent') throw new Error('Redis set unavailable');
+        return (redis.set as (...a: unknown[]) => Promise<unknown>)(...args) as never;
+    };
+    await assert.rejects(directIssueUpdateToPullRequest(failing, target, { pr: 65, update, route, owedAt: clock.now }));
+    assert.equal(comments.filter(entry => entry.user.type === 'Bot').length, 1);
+    assert.equal(owed().length, 1, 'the obligation is retained');
+    // Once the lease lapses, the sweep finds the posted notice and settles without reposting.
+    clock.now += ISSUE_UPDATE_NOTICE_LEASE_SECONDS * 1000 + 1;
+    assert.equal(await settleIssueUpdateRedirects(redis, { route, now: () => clock.now }), 1);
+    assert.equal(comments.filter(entry => entry.user.type === 'Bot').length, 1, 'the notice is not duplicated');
+    assert.deepEqual(owed(), []);
+    assert.equal(requests.filter(entry => entry.startsWith('POST')).length, 1);
+    // A notice on a later page is found too.
+    let page = 0;
+    const paged = { request: async (routeName: string) => {
+        if (routeName.startsWith('GET /repos/{owner}/{repo}/issues')) {
+            page++;
+            return page === 1 ? { data: [{ body: 'unrelated', user: { login: 'x', type: 'User' } }], headers: { link: '<next>; rel="next"' } }
+                : { data: [{ body: issueUpdateNoticeMarker(update), user: { login: 'propr[bot]', type: 'Bot' } }], headers: {} };
+        }
+        throw new Error(`unexpected ${routeName}`);
+    } };
+    assert.equal(await postIssueUpdateNotice(paged, target, 65, update), true);
+    assert.equal(page, 2);
 });
