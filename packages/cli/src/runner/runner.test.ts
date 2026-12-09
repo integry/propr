@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { connect } from "node:net";
+import { PassThrough } from "node:stream";
 import { arch, hostname, platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -11,7 +12,8 @@ import {
   createInProcessRunnerChannelPair,
   type RunnerRunSpec,
 } from "@propr/shared";
-import { normalizeArchitecture } from "./backend.js";
+import { normalizeArchitecture, type BackendProcess } from "./backend.js";
+import { FORWARD_FRAME, encodeForwardFrame } from "./forwardSidecar.js";
 import {
   ProprRunner, RunnerRefusedError, acquireStateDir, admissionTokenDigest, releaseStateDir, runnerContainerName, uploadShadowingMount, type ProprRunnerOptions,
 } from "./runner.js";
@@ -611,6 +613,71 @@ test("a forward id is unique across runs, so replies cannot reach another run's 
   await assert.rejects(h.instance.request<"open-forward">({ op: "open-forward", runId: "run-b", forwardId: "mcp", port: 0 }), /Forward mcp is already open/);
   const other = await h.instance.request<"open-forward">({ op: "open-forward", runId: "run-b", forwardId: "mcp-b", port: 0 });
   assert.ok(other.port > 0);
+});
+
+/** A forward sidecar the test drives: it reports listening and exits only when told to. */
+function heldSidecar() {
+  const stdout = new PassThrough();
+  let exit!: (code: number | null) => void;
+  const exited = new Promise<number | null>(resolve => { exit = resolve; });
+  const process: BackendProcess = { stdin: new PassThrough(), stdout, stderr: new PassThrough(), exited, kill: () => undefined };
+  return { process, exit, listen: (port: number) => stdout.write(encodeForwardFrame(FORWARD_FRAME.listening, 0, Buffer.from(String(port)))) };
+}
+
+test("a forward that fails after it was closed never unregisters the forward that replaced it", async (t) => {
+  const h = await harness(t);
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "run-a", spec: cloneSpec(), files: [] });
+  const held = heldSidecar();
+  const realExec = h.simulator.exec.bind(h.simulator);
+  let execs = 0;
+  h.simulator.exec = (container, argv) => (execs++ === 0 ? held.process : realExec(container, argv));
+  const first = h.instance.request<"open-forward">({ op: "open-forward", runId: "run-a", forwardId: "mcp", port: 0 });
+  const firstOutcome = first.then(() => "opened", (error: Error) => error.message);
+  await eventually(() => execs === 1, 2000, "first sidecar started");
+  assert.deepEqual(await h.instance.request<"close-forward">({ op: "close-forward", runId: "run-a", forwardId: "mcp" }), { closed: true });
+  const second = await h.instance.request<"open-forward">({ op: "open-forward", runId: "run-a", forwardId: "mcp", port: 0 });
+  assert.ok(second.port > 0);
+  // The first sidecar only exits now: its failure belongs to it alone.
+  held.exit(1);
+  assert.match(await firstOutcome, /Forward sidecar exited/);
+  assert.deepEqual(await h.instance.request<"close-forward">({ op: "close-forward", runId: "run-a", forwardId: "mcp" }), { closed: true });
+});
+
+test("a forward closed while its sidecar started does not report success once the sidecar listens", async (t) => {
+  const h = await harness(t);
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "run-a", spec: cloneSpec(), files: [] });
+  const held = heldSidecar();
+  h.simulator.exec = () => held.process;
+  const opening = h.instance.request<"open-forward">({ op: "open-forward", runId: "run-a", forwardId: "mcp", port: 0 });
+  const outcome = opening.then(() => "opened", (error: Error) => error.message);
+  assert.deepEqual(await h.instance.request<"close-forward">({ op: "close-forward", runId: "run-a", forwardId: "mcp" }), { closed: true });
+  held.listen(43210);
+  assert.match(await outcome, /closed while it was opening/);
+  assert.deepEqual(await h.instance.request<"close-forward">({ op: "close-forward", runId: "run-a", forwardId: "mcp" }), { closed: false });
+});
+
+test("a collection never reads a replacement run's container, and fails once its run is removed", async (t) => {
+  const h = await harness(t);
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "run-1", spec: cloneSpec(), files: [] });
+  const name = containerOf("run-1");
+  h.simulator.writeFile(name, "/out/a", "from A");
+  h.simulator.writeFile(name, "/out/b", "from A");
+  let release!: () => void;
+  let reads = 0;
+  h.simulator.beforeCopyOut = () => (reads++ === 0 ? new Promise(resolve => { release = resolve; }) : Promise.resolve());
+  const collecting = h.instance.request<"collect">({ op: "collect", runId: "run-1", files: ["/out/a", "/out/b"] });
+  const outcome = collecting.then(() => "collected", (error: Error) => error.message);
+  await eventually(() => release !== undefined, 2000, "first read pending");
+  assert.deepEqual(await h.instance.request<"remove">({ op: "remove", runId: "run-1" }), { removed: true });
+  // The name stays reserved while the collection still reads it.
+  await assert.rejects(h.instance.request<"start">({ op: "start", runId: "run-1", spec: cloneSpec(), files: [] }), /still being cleaned up/);
+  release();
+  assert.match(await outcome, /removed while its files were being collected/);
+  assert.equal(reads, 1, "nothing is read past the removal");
+  await h.instance.request<"start">({ op: "start", runId: "run-1", spec: cloneSpec(), files: [] });
 });
 
 test("a failed removal at lease expiry is retried until the run is gone, and the lease cannot be renewed meanwhile", async (t) => {

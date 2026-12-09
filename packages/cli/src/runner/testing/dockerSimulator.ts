@@ -69,6 +69,8 @@ export class DockerSimulator implements RunnerExecutionBackend {
   beforeCreate?: () => Promise<void>;
   /** Awaited before an `inspect` answers. */
   beforeInspect?: () => Promise<void>;
+  /** Awaited before a `copyOut` reads (a slow engine). */
+  beforeCopyOut?: (container: string, path: string) => Promise<void>;
   /** Awaited before a `start` takes effect. */
   beforeStart?: () => Promise<void>;
   /** Awaited before a `list` answers. */
@@ -220,6 +222,7 @@ export class DockerSimulator implements RunnerExecutionBackend {
   }
 
   async copyOut(container: string, path: string): Promise<Uint8Array | null> {
+    await this.beforeCopyOut?.(container, path);
     const target = this.containers.get(container);
     if (!target) return null;
     const file = target.files.get(path);

@@ -524,6 +524,8 @@ export class ProprRunner {
    * reserved (no run may start under it) until every one of them settled.
    */
   private readonly nameOperations = new Map<string, Promise<void>>();
+  /** Reads of a tracked run's container (collection, inspection) outstanding, by container name; the name stays reserved meanwhile. */
+  private readonly readers = new Map<string, number>();
   /**
    * Containers found at startup that the runner could not take over and must reap: those whose
    * lease lapsed while it was down (whose removal failed, so far) and those it could not adopt
@@ -886,7 +888,7 @@ export class ProprRunner {
     if (this.runs.has(runId)) throw new Error(`Run ${runId} already exists on this runner`);
     const name = this.containerName(runId);
     if (this.settling.has(runId) || this.orphans.has(name) || this.pendingReapEntries.has(name) || this.nameOperations.has(name)
-      || this.reapObligations.has(name)) {
+      || this.reapObligations.has(name) || this.readers.has(name)) {
       throw new Error(`Run ${runId} is still being cleaned up on this runner; retry the start later`);
     }
     const unsupported = unsupportedRunnerSpec(spec);
@@ -1191,7 +1193,9 @@ export class ProprRunner {
 
   private async inspectRun(runId: string): Promise<RunnerRequestMap["inspect"]["result"]> {
     const run = this.runs.get(runId);
-    const container = await this.backend.inspect(run?.container ?? this.containerName(runId));
+    const name = run?.container ?? this.containerName(runId);
+    // A tracked run's container is read under a reservation, so a replacement cannot answer for it.
+    const container = await (run ? this.reading(name, () => this.backend.inspect(name)) : this.backend.inspect(name));
     return {
       runId,
       exists: Boolean(run && container),
@@ -1205,16 +1209,28 @@ export class ProprRunner {
 
   private async collect(request: RunnerRequestMap["collect"]["request"]): Promise<RunnerRequestMap["collect"]["result"]> {
     const run = this.requireRun(request.runId);
+    return this.reading(run.container, () => this.collectFrom(run, request));
+  }
+
+  private async collectFrom(run: ActiveRun, request: RunnerRequestMap["collect"]["request"]): Promise<RunnerRequestMap["collect"]["result"]> {
     const files: RunnerCollectedFile[] = [];
     const directories = request.directories ?? (request.files ? [] : run.resultDir ? [run.resultDir] : []);
-    for (const path of request.files ?? []) {
+    // Every read is of the captured run's container: once the run is gone, the collection fails
+    // rather than returning a partial (or, by name, someone else's) result.
+    const copyOut = async (path: string) => {
+      if (!this.active(run)) throw new Error(`Run ${run.runId} was removed while its files were being collected`);
       const archive = await this.backend.copyOut(run.container, path);
+      if (!this.active(run)) throw new Error(`Run ${run.runId} was removed while its files were being collected`);
+      return archive;
+    };
+    for (const path of request.files ?? []) {
+      const archive = await copyOut(path);
       const data = archive ? extractSingleFileFromTar(archive) : null;
       if (data && data.length > DOCKER_CONTAINER_FILE_LIMIT_BYTES) throw new Error(`${path} exceeds the file transfer limit`);
       files.push({ path, contentBase64: data ? Buffer.from(data).toString("base64") : null });
     }
     for (const directory of directories) {
-      const archive = await this.backend.copyOut(run.container, directory);
+      const archive = await copyOut(directory);
       if (!archive) continue;
       // `docker cp <dir>` archives entries under the directory's own name.
       const parent = posix.dirname(directory.replace(/\/+$/, ""));
@@ -1263,13 +1279,22 @@ export class ProprRunner {
       onEnd: connectionId => this.send({ type: "forward", forwardId, connectionId, action: "end" }),
     });
     run.forwards.set(forwardId, relay);
+    let listening: number;
     try {
-      return { forwardId, port: await relay.ready };
+      listening = await relay.ready;
     } catch (error) {
-      run.forwards.delete(forwardId);
+      // The forward may have been closed (or its run dropped) meanwhile and its id reused: only this
+      // relay's own registration is removed, never a replacement's.
+      if (run.forwards.get(forwardId) === relay) run.forwards.delete(forwardId);
       relay.close();
       throw error;
     }
+    // Closed, disconnected or torn down while the sidecar started: the forward is gone, so is its success.
+    if (run.forwards.get(forwardId) !== relay || !this.active(run)) {
+      relay.close();
+      throw new Error(`Forward ${forwardId} was closed while it was opening`);
+    }
+    return { forwardId, port: listening };
   }
 
   private closeForward(runId: string, forwardId: string): RunnerRequestMap["close-forward"]["result"] {
@@ -1413,6 +1438,21 @@ export class ProprRunner {
     this.nameOperations.set(container, settled);
     void settled.then(() => { if (this.nameOperations.get(container) === settled) this.nameOperations.delete(container); });
     return result;
+  }
+
+  /**
+   * Runs a read of a tracked run's container by name. The name stays reserved (no run may start
+   * under it) until every such read settled, so a read can never reach a replacement container.
+   */
+  private async reading<T>(container: string, read: () => Promise<T>): Promise<T> {
+    this.readers.set(container, (this.readers.get(container) ?? 0) + 1);
+    try {
+      return await read();
+    } finally {
+      const remaining = (this.readers.get(container) ?? 1) - 1;
+      if (remaining > 0) this.readers.set(container, remaining);
+      else this.readers.delete(container);
+    }
   }
 
   /** Removes a container this runner created and no longer tracks; a failed removal is retried by the lease check. */
