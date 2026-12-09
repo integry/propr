@@ -72,6 +72,9 @@ function updateGuard(options: { version?: string | null } = {}) {
   let reachable = true;
   const updates: FlyMachineImageUpdate['body'][] = [];
   const logs: string[] = [];
+  /** Each start request, and how many of the next ones Fly refuses. */
+  const starts: number[] = [];
+  let failStarts = 0;
   const config: RollbackGuardConfig = {
     app: 'my-propr', machineId: 'm-1', fromImage: OLD, toImage: NEW, fromVersion: '0.9.91', toVersion: '0.9.92',
     keyHash: hashRollbackKey(KEY), port: 4000, deadlineAt: START + 30 * 60_000,
@@ -80,7 +83,16 @@ function updateGuard(options: { version?: string | null } = {}) {
     config,
     client: {
       getMachine: async () => structuredClone(machine),
+      // Like Fly: the update of a stopped Machine applies the config but leaves it stopped (G6).
       updateMachine: async body => { updates.push(body); machine = { ...machine, config: body.config }; return machine; },
+      startMachine: async () => {
+        starts.push(clock);
+        if (failStarts > 0) {
+          failStarts -= 1;
+          throw new Error('Fly Machines API POST machine m-1 start failed with HTTP 500');
+        }
+        machine = { ...machine, state: 'started' };
+      },
     },
     token: TOKEN,
     instanceVersion: async () => version,
@@ -91,7 +103,9 @@ function updateGuard(options: { version?: string | null } = {}) {
   });
   const post = async (path: string) => guard.handle({ method: 'POST', path: `/api/updates/fly/guard/${path}`, body: { key: KEY } });
   return {
-    guard, updates, logs, config,
+    guard, updates, logs, config, starts,
+    setState: (state: string) => { machine = { ...machine, state }; },
+    failNextStarts: (count: number) => { failStarts = count; },
     advance: (ms: number) => { clock += ms; },
     now: () => clock,
     machine: () => machine,
@@ -186,6 +200,119 @@ describe('the guard rolls an unhealthy update back by itself', () => {
     assert.equal(await run(g, 9 * 60_000), false, 'past the 30 minutes the guard was started for');
     await run(g, 2 * 60_000);
     assert.equal(g.updates.length, 1);
+  });
+});
+
+describe('a rollback that leaves the Machine stopped is started (G6)', () => {
+  test('the Machine is stopped before the rollback update and stays stopped after it: the guard starts it', async () => {
+    const g = updateGuard();
+    g.switchToUpdate();
+    await run(g, 5_000);
+    // Fly used up restart.max_retries and left the Machine stopped.
+    g.crash();
+    g.setState('stopped');
+    assert.equal((await g.post('rollback')).status, 202);
+    assert.equal(g.updates.length, 1);
+    assert.ok(flyRollbackRestorePlan(g.updates[0].config), 'the restore-only boot is set up');
+    assert.equal(g.starts.length, 1, 'started right after the update');
+    assert.equal(g.machine().state, 'started');
+    assert.ok(g.logs.some(line => /is stopped after the rollback update; starting it/.test(line)));
+  });
+
+  test('a start Fly refuses is retried on later watch steps until the Machine runs', async () => {
+    const g = updateGuard();
+    g.switchToUpdate();
+    await run(g, 5_000);
+    g.crash();
+    g.setState('stopped');
+    g.failNextStarts(2);
+    assert.equal((await g.post('rollback')).status, 202);
+    assert.equal(g.machine().state, 'stopped');
+    await run(g, 30_000);
+    assert.equal(g.starts.length, 3);
+    assert.equal(g.machine().state, 'started');
+    await run(g, 30_000);
+    assert.equal(g.starts.length, 3, 'nothing more once it runs');
+  });
+
+  test('a Machine that reaches stopped during the rollback, before the restore ran, is started again', async () => {
+    const g = updateGuard();
+    g.switchToUpdate();
+    await run(g, 5_000);
+    assert.equal((await g.post('rollback')).status, 202);
+    assert.equal(g.starts.length, 0, 'running: not started');
+    g.crash();
+    g.setState('stopped');
+    await run(g, 5_000);
+    assert.equal(g.starts.length, 1);
+    assert.equal(g.machine().state, 'started');
+  });
+
+  test('the takeover of a stuck restore-only boot starts a stopped Machine too', async () => {
+    const g = updateGuard();
+    g.switchToUpdate();
+    await run(g, 5_000);
+    assert.equal((await g.post('rollback')).status, 202);
+    g.failNextStarts(100);
+    for (let crash = 0; crash < 3; crash++) {
+      g.crash();
+      await run(g, 5_000);
+    }
+    g.setState('stopped');
+    await run(g, 5_000);
+    const takeovers = g.updates.filter(update => flyRollbackRestorePlan(update.config)?.takeover);
+    assert.equal(takeovers.length, 1, 'taken over');
+    const before = g.starts.length;
+    g.failNextStarts(0);
+    await run(g, 15_000);
+    assert.ok(g.starts.length > before);
+    assert.equal(g.machine().state, 'started');
+  });
+
+  test('after [Keep waiting], a Machine Fly stopped for good is rolled back at once, not at the extended deadline', async () => {
+    const g = updateGuard();
+    g.switchToUpdate();
+    await run(g, 5_000);
+    for (let crash = 0; crash < 3; crash++) {
+      g.crash();
+      await g.status();
+      await run(g, 5_000);
+    }
+    assert.equal((await g.post('keep-waiting')).status, 200);
+    await run(g, 60_000);
+    assert.equal(g.updates.length, 0, 'extended');
+    g.crash();
+    g.setState('stopped');
+    await g.status();
+    await run(g, 5_000);
+    assert.equal(g.updates.length, 1, 'rolled back without waiting for the extended deadline');
+    assert.match(flyRollbackRestorePlan(g.updates[0].config)?.automatic?.reason ?? '', /Fly stopped restarting it/);
+    assert.equal(g.machine().state, 'started', 'and started, so the restore-only boot runs');
+  });
+
+  test('with a page open, a Machine Fly stopped for good is rolled back without the countdown', async () => {
+    const g = updateGuard();
+    g.switchToUpdate();
+    await run(g, 5_000);
+    g.crash();
+    g.setState('stopped');
+    await g.status();
+    await run(g, 5_000);
+    assert.equal(g.updates.length, 1, 'no grace window: nothing restarts the Machine meanwhile');
+    assert.match(flyRollbackRestorePlan(g.updates[0].config)?.automatic?.reason ?? '', /crashed 1 time on boot and Fly stopped restarting it/);
+  });
+
+  test('a Machine stopped on request (not after a crash) is not a crash loop', async () => {
+    const g = updateGuard();
+    g.switchToUpdate();
+    await run(g, 5_000);
+    g.crash();
+    g.advance(1_000);
+    g.setState('stopped');
+    const machine = g.machine();
+    machine.events = [exit(g.now(), 143, true), ...(machine.events ?? [])];
+    await run(g, 15_000);
+    assert.equal(g.updates.length, 0);
   });
 });
 
@@ -286,11 +413,14 @@ describe('the standalone rollback page while the instance is down (F4)', () => {
     assert.equal(html.includes('a</script><b>'), false);
   });
 
-  test('navigations are told from API calls by their fetch metadata, else by Accept', () => {
+  test('page loads are told from API calls and assets by navigate mode or an Accept with text/html (G5)', () => {
     assert.equal(isTopLevelNavigation({ 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' }), true);
-    assert.equal(isTopLevelNavigation({ 'sec-fetch-mode': 'cors', accept: 'text/html' }), false);
+    // A service worker passing the page load on with fetch(request): Chrome sends it with dest `empty`.
+    assert.equal(isTopLevelNavigation({ 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'empty', accept: 'text/html,*/*;q=0.8' }), true);
+    assert.equal(isTopLevelNavigation({ 'sec-fetch-mode': 'cors', 'sec-fetch-dest': 'empty', accept: 'text/html' }), true);
     assert.equal(isTopLevelNavigation({ accept: 'text/html,application/xhtml+xml' }), true);
     assert.equal(isTopLevelNavigation({ accept: 'application/json' }), false);
+    assert.equal(isTopLevelNavigation({ 'sec-fetch-mode': 'no-cors', 'sec-fetch-dest': 'script', accept: '*/*' }), false);
   });
 
   test('over HTTP: a page load while the instance is down is answered within a few seconds', async () => {

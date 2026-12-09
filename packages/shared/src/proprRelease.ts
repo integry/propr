@@ -730,6 +730,67 @@ export interface FlyMachineUpdateClient {
   updateMachine(body: FlyMachineImageUpdate['body']): Promise<FlyMachineSnapshot>;
   /** Sets one metadata key (`POST …/machines/<id>/metadata/<key>`), which does not restart the Machine. */
   setMetadata?(key: string, value: string): Promise<void>;
+  /** Starts a stopped Machine (`POST …/machines/<id>/start`). */
+  startMachine?(): Promise<void>;
+}
+
+/**
+ * Whether a Machine is down and stays down: Fly restarts a crashed process
+ * only `restart.max_retries` times, and an update of a Machine it stopped
+ * applies the config without starting it (G6).
+ */
+export function isFlyMachineStopped(machine: FlyMachineSnapshot | null | undefined): boolean {
+  return machine?.state === 'stopped' || machine?.state === 'suspended';
+}
+
+/** How often {@link startFlyMachineIfStopped} tries, and how long it waits between tries. */
+export const FLY_MACHINE_START_ATTEMPTS = 3;
+export const FLY_MACHINE_START_RETRY_MS = 5_000;
+
+/**
+ * Starts the Machine when it is stopped: a rollback's update of a Machine Fly
+ * stopped (its restarts used up) is applied, but nothing runs it, so the
+ * restore-only boot never does (G6). Read again before each try, so a
+ * Machine Fly starts by itself is left alone; a start Fly refuses (the
+ * Machine started meanwhile) is checked by the next read. `started` when it
+ * was started, `running` when it was not stopped, `failed` after
+ * {@link FLY_MACHINE_START_ATTEMPTS} tries (the last error with it).
+ */
+export async function startFlyMachineIfStopped(input: {
+  getMachine: () => Promise<FlyMachineSnapshot | null | undefined>;
+  startMachine: () => Promise<void>;
+  attempts?: number;
+  retryMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  /** A Machine already read: the first try uses it. */
+  machine?: FlyMachineSnapshot | null;
+}): Promise<{ outcome: 'started' | 'running' | 'failed'; error?: string }> {
+  const attempts = Math.max(1, input.attempts ?? FLY_MACHINE_START_ATTEMPTS);
+  const sleep = input.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
+  let error: string | undefined;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    let machine: FlyMachineSnapshot | null | undefined;
+    if (attempt === 1 && input.machine !== undefined) machine = input.machine;
+    else {
+      try {
+        machine = await input.getMachine();
+      } catch (readError) {
+        error = readError instanceof Error ? readError.message : String(readError);
+        machine = undefined;
+      }
+    }
+    if (machine && !isFlyMachineStopped(machine)) return { outcome: 'running' };
+    if (machine) {
+      try {
+        await input.startMachine();
+        return { outcome: 'started' };
+      } catch (startError) {
+        error = startError instanceof Error ? startError.message : String(startError);
+      }
+    }
+    if (attempt < attempts) await sleep(input.retryMs ?? FLY_MACHINE_START_RETRY_MS);
+  }
+  return { outcome: 'failed', ...(error ? { error } : {}) };
 }
 
 /**
@@ -793,6 +854,17 @@ export function createFlyMachineUpdateClient(options: {
       const text = await response.text().catch(() => '');
       if (!response.ok) {
         throw new FlyUpdateApiError(response.status, `Fly Machines API POST machine ${options.machineId} metadata ${key} failed with HTTP ${response.status}${text.trim() ? `: ${text.trim().slice(0, 200)}` : ''}`);
+      }
+    },
+    async startMachine() {
+      const response = await fetchImpl(`${url}/start`, {
+        method: 'POST',
+        headers: { Authorization: authorization, Accept: 'application/json' },
+        signal: AbortSignal.timeout(options.timeoutMs ?? 30_000),
+      });
+      const text = await response.text().catch(() => '');
+      if (!response.ok) {
+        throw new FlyUpdateApiError(response.status, `Fly Machines API POST machine ${options.machineId} start failed with HTTP ${response.status}${text.trim() ? `: ${text.trim().slice(0, 200)}` : ''}`);
       }
     },
   };

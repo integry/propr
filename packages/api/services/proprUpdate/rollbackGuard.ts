@@ -6,6 +6,7 @@ import {
   flyRollbackCliCommand,
   flyRollbackProgress,
   flyRollbackRestorePlan,
+  isFlyMachineStopped,
   reconcileFailedFlySwitch,
   type FlyMachineSnapshot,
   type FlyMachineUpdateClient,
@@ -89,6 +90,11 @@ export * from './rollbackGuardAutoRollback.js';
  *    `rolled-back-database-*.sqlite`, then switches to the previous image
  *    (rollbackTakeover.ts). With the copy missing or unreadable, nothing is
  *    switched and the guard reports why;
+ *  - starts the Machine when a rollback leaves it stopped (G6): Fly stops a
+ *    crash-looping Machine once its restarts are used up, and applies a later
+ *    update to it without starting it, so nothing would run the restore-only
+ *    boot. Right after each rollback update, and on every watch step until
+ *    the rollback ended, a stopped Machine is started again;
  *  - exits once the instance reports the new version, a minute after a
  *    rollback it ran (or watches) ended, or at its deadline; `auto_destroy`
  *    then removes it.
@@ -175,6 +181,9 @@ export const RESTORE_BOOT_STALL_MS = 10 * 60_000;
  */
 export const RESTORE_BOOT_TAKEOVER_MARGIN_MS = 5 * 60_000;
 
+/** How long the guard waits before it starts a Machine a rollback left stopped again (G6). */
+export const ROLLBACK_START_RETRY_MS = 10_000;
+
 /** A page that polled the guard this recently counts as open. */
 const PAGE_PRESENT_MS = 20_000;
 /** How long the instance being reachable (or not) is believed before it is probed again (in the background). */
@@ -219,6 +228,27 @@ export function createRollbackGuard(deps: RollbackGuardDeps): RollbackGuard {
   /** Why and when the guard took the rollback over, once it did (the restore-only boot kept failing). */
   let tookOver: { reason: string; at: number } | null = null;
   let takingOver: Promise<void> | null = null;
+  /** When the guard last asked Fly to start the Machine (G6). */
+  let startedAt: number | null = null;
+
+  /**
+   * Starts the Machine when the rollback left it stopped (G6): `machine` is a
+   * read of it, or it is read now. Tried again on later watch steps, at most
+   * every {@link ROLLBACK_START_RETRY_MS} (unless `force`, right after an update).
+   */
+  const startIfStopped = async (machine: FlyMachineSnapshot | null, force = false): Promise<void> => {
+    if (!deps.client.startMachine) return;
+    if (!force && startedAt !== null && now() - startedAt < ROLLBACK_START_RETRY_MS) return;
+    const shown = machine ?? await getMachine().catch(() => null);
+    if (!shown || !isFlyMachineStopped(shown)) return;
+    startedAt = now();
+    log(`Machine ${config.machineId} is ${shown.state} after the rollback update; starting it so the restore-only boot runs`);
+    try {
+      await deps.client.startMachine();
+    } catch (error) {
+      log(`starting Machine ${config.machineId} failed (${(error as Error).message}); retrying`);
+    }
+  };
 
   /** Every read of the Machine records its exits, and whether the rollback's restore-only boot is set up on it. */
   const getMachine = async (): Promise<FlyMachineSnapshot> => {
@@ -279,6 +309,7 @@ export function createRollbackGuard(deps: RollbackGuardDeps): RollbackGuard {
       }
     }
     tookOver = { reason, at: now() };
+    await startIfStopped(null, true);
   };
 
   const rollbackRecord = (startedAt: string) => ({
@@ -319,9 +350,12 @@ export function createRollbackGuard(deps: RollbackGuardDeps): RollbackGuard {
     // The update's image restores the database (if it migrated it) in a restore-only boot, then switches to the previous image.
     const requestedAt = new Date(now()).toISOString();
     const update = buildFlyRollbackRestoreBoot(machine, { toImage: config.fromImage, token: deps.token, requestedAt, ...(why ? { automatic: why } : {}) });
-    const accepted = () => {
+    const accepted = async () => {
       if (why) automatic = why;
-      return rolledBack();
+      const answer = rolledBack();
+      // A Machine Fly had stopped stays stopped after the update: nothing would run the restore-only boot (G6).
+      await startIfStopped(null, true);
+      return answer;
     };
     try {
       await deps.client.updateMachine(update.body);
@@ -387,6 +421,8 @@ export function createRollbackGuard(deps: RollbackGuardDeps): RollbackGuard {
     const progress = flyRollbackProgress(machine, { fromImage: config.toImage, toImage: config.fromImage });
     if (progress === 'restoring' && !takeoverRefusal(machine)) await watchRestoring(machine, rollback.startedAt);
     const status = await endedAs(machine, progress);
+    // Under way, with the Machine stopped: Fly will not start it by itself (G6).
+    if (!status && isFlyMachineStopped(machine)) await startIfStopped(machine);
     if (!status) return { phase: 'rolling_back', image: flyMachineAppImage(machine.config), ...(automatic ? { automatic: automatic.reason } : {}) };
     ended = { status, at: now() };
     log(status.phase === 'failed' ? status.message : `Machine ${config.machineId} is back on ${config.fromImage} and answers`);

@@ -58,7 +58,9 @@ import {
   pinProprAppImage,
   proprAppImage,
   proprImageVersion,
+  isFlyMachineStopped,
   reconcileFailedFlySwitch,
+  startFlyMachineIfStopped,
   updateTargetProblem,
   type FlyMachineImageUpdate,
   type FlyMachineSnapshot,
@@ -84,6 +86,12 @@ export interface FlyUpdateCliDeps {
   listMachines(app: string): Promise<FlyMachineSnapshot[]>;
   updateMachine(app: string, machineId: string, body: FlyMachineImageUpdate["body"]): Promise<FlyMachineSnapshot>;
   waitStarted(app: string, machine: FlyMachineSnapshot): Promise<void>;
+  /**
+   * Starts a stopped Machine (`POST …/machines/<id>/start`): Fly applies an
+   * update to a Machine it stopped (its restarts used up) without starting
+   * it, so a rollback's restore-only boot would never run (G6).
+   */
+  startMachine?(app: string, machineId: string): Promise<void>;
   latestRelease(): Promise<ProprRelease | null>;
   /** The digest `docker.io/propr/app:<version>` points to, or null when it does not exist: the update deploys that digest. */
   imageDigest(version: string): Promise<string | null>;
@@ -200,6 +208,28 @@ function holdLapsing(hold: RestartHoldResult | null, now: number): boolean {
   return !!hold?.held && (hold.expiresAt === null || hold.expiresAt - now < RESTART_HOLD_SWITCH_MARGIN_MS);
 }
 
+/** How long the CLI waits before it starts a Machine that is still stopped during a rollback again. */
+const ROLLBACK_START_RETRY_MS = 15_000;
+
+/**
+ * Starts the Machine when it is stopped after the switch (G6): Fly applies an
+ * update to a Machine it had stopped without starting it, and the wait for
+ * it to start would then only time out.
+ */
+async function startIfStopped(deps: FlyUpdateCliDeps, app: string, machineId: string, what: string): Promise<void> {
+  const start = deps.startMachine;
+  if (!start) return;
+  const result = await startFlyMachineIfStopped({
+    getMachine: async () => (await deps.listMachines(app)).find((candidate) => candidate.id === machineId) ?? null,
+    startMachine: () => start(app, machineId),
+    ...(deps.sleep ? { sleep: deps.sleep } : {}),
+  });
+  if (result.outcome === "started") deps.log(`Machine ${machineId} was stopped after the switch (Fly does not start a Machine it had stopped); started it so ${what} runs.`);
+  else if (result.outcome === "failed") {
+    deps.log(`Machine ${machineId} is stopped and could not be started (${result.error ?? "unknown error"}); start it with \`fly machine start ${machineId} --app ${app}\`.`);
+  }
+}
+
 async function waitForVersion(deps: FlyUpdateCliDeps, url: string, version: string | null, timeoutMs: number): Promise<boolean> {
   const sleep = deps.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
   const now = deps.now ?? Date.now;
@@ -228,6 +258,7 @@ async function waitForRollback(
   const sleep = deps.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
   const now = deps.now ?? Date.now;
   const deadline = now() + timeoutMs;
+  let startedAt: number | null = null;
   for (;;) {
     const machine = await deps.listMachines(input.app)
       .then((machines) => machines.find((candidate) => candidate.id === input.machineId) ?? null)
@@ -239,6 +270,12 @@ async function waitForRollback(
     }
     if (progress === "changed") throw new Error(`Machine ${input.machineId} no longer runs ${input.fromImage} or ${input.toImage}: something else changed it during the rollback.`);
     if (progress === "switched" && machine?.state === "started" && await deps.healthy(input.url).catch(() => false)) return true;
+    // Stopped mid-rollback (the restore-only boot, or the image it switched to, crashed until Fly gave up): nothing starts it again (G6).
+    if (deps.startMachine && isFlyMachineStopped(machine) && (startedAt === null || now() - startedAt >= ROLLBACK_START_RETRY_MS)) {
+      startedAt = now();
+      deps.log(`Machine ${input.machineId} is ${machine?.state} during the rollback; starting it.`);
+      await deps.startMachine(input.app, input.machineId).catch((error) => deps.log(`Starting Machine ${input.machineId} failed (${error instanceof Error ? error.message : String(error)}); retrying.`));
+    }
     if (now() >= deadline) return false;
     await sleep(3_000);
   }
@@ -439,6 +476,7 @@ export async function runFlyUpdate(options: FlyUpdateCliOptions, deps: FlyUpdate
       : `Fly did not answer the switch request (${reason}), but Machine ${machine.id} now runs ${update.toImage}; it is restarting (migrations run on boot).`);
     updated = settled.machine;
   }
+  await startIfStopped(deps, options.app, machine.id, options.rollback ? "the restore-only boot" : "the new version");
   await deps.waitStarted(options.app, updated);
   const expected = proprImageVersion(update.toImage);
   if (options.rollback) {

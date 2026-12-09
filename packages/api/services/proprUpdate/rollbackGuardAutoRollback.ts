@@ -2,6 +2,7 @@ import {
   flyMachineAppImage,
   flyRollbackCliCommand,
   flyRollbackRestorePlan,
+  isFlyMachineStopped,
   type FlyMachineSnapshot,
   type FlyMachineUpdateClient,
 } from '@propr/shared';
@@ -17,6 +18,9 @@ import { isRecord, type RollbackGuardConfig } from './rollbackGuardConfig.js';
  * {@link AUTO_ROLLBACK_CRASH_GRACE_MS} for it to show the countdown, and the
  * page may ask once to move the rollback {@link AUTO_ROLLBACK_EXTENSION_MS}
  * later ([Keep waiting]). With no page, the guard acts at the deadline.
+ * Once Fly stops restarting it (its `restart.max_retries` used up, the
+ * Machine `stopped` after a crash), waiting cannot help: the guard rolls
+ * back at once, [Keep waiting] or not (G6).
  */
 
 /** Unrequested exits of the updated image after the switch that make the guard roll the update back by itself. */
@@ -41,6 +45,14 @@ function isFailedExit(event: unknown): event is { timestamp: number } {
   if (!exit || exit.requested_stop === true) return false;
   const code = typeof exit.exit_code === 'number' ? exit.exit_code : exit.guest_exit_code;
   return exit.oom_killed === true || (typeof code === 'number' && code !== 0);
+}
+
+/** Whether the Machine's newest exit in view is one nobody asked for (a crash, not a stop). */
+function lastExitFailed(machine: FlyMachineSnapshot): boolean {
+  const exits = (Array.isArray(machine.events) ? machine.events : [])
+    .filter(event => isRecord(event) && event.type === 'exit' && typeof event.timestamp === 'number')
+    .sort((a, b) => (b.timestamp as number) - (a.timestamp as number));
+  return exits.length > 0 && isFailedExit(exits[0]);
 }
 
 /**
@@ -141,12 +153,17 @@ export function createAutoRollback(deps: {
   /** When [Keep waiting] moved the automatic rollback (once). */
   let extendedAt: number | null = null;
   let instanceUp = false;
+  /** Fly stopped restarting the crashing update: the Machine stays stopped (G6). */
+  let gaveUp = false;
   let lastAttemptAt: number | null = null;
 
   const due = (): { at: number; reason: string; crashed: boolean } | null => {
     if (switchSeenAt === null || config.watch || deps.rollingBack() || instanceUp) return null;
     const health = config.toVersion ? switchSeenAt + AUTO_ROLLBACK_HEALTH_MS + (extendedAt !== null ? AUTO_ROLLBACK_EXTENSION_MS : 0) : Infinity;
-    if (crashed && crashed.dueAt <= health) return { at: crashed.dueAt, reason: `the new version crashed ${exits} times on boot`, crashed: true };
+    if (crashed && (gaveUp || crashed.dueAt <= health)) {
+      const reason = `the new version crashed ${exits} time${exits === 1 ? '' : 's'} on boot${gaveUp ? ' and Fly stopped restarting it' : ''}`;
+      return { at: gaveUp ? Math.min(crashed.dueAt, health) : crashed.dueAt, reason, crashed: true };
+    }
     if (!Number.isFinite(health)) return null;
     return { at: health, reason: `the new version was not healthy within ${Math.round((health - switchSeenAt) / 60_000)} minutes`, crashed: false };
   };
@@ -160,7 +177,7 @@ export function createAutoRollback(deps: {
       exits,
       autoRollback: next && dueInMs !== null ? { reason: next.reason, dueInMs, close: next.crashed || dueInMs <= AUTO_ROLLBACK_COUNTDOWN_MS } : null,
       extended: extendedAt !== null,
-      canKeepWaiting: next !== null && extendedAt === null,
+      canKeepWaiting: next !== null && extendedAt === null && !gaveUp,
       cli: flyRollbackCliCommand(config.app),
     };
   };
@@ -181,6 +198,12 @@ export function createAutoRollback(deps: {
       const grace = deps.pagePresent() ? AUTO_ROLLBACK_CRASH_GRACE_MS : 0;
       crashed = { at: now(), dueAt: Math.max(now() + grace, extendedAt !== null ? extendedAt + AUTO_ROLLBACK_EXTENSION_MS : 0) };
       log(`the new version exited ${exits} times${grace ? `; rolling back in ${grace / 1000} s unless the page asks to keep waiting` : ''}`);
+    }
+    // Stopped after a crash: Fly's restarts are used up, and nothing starts it again. Waiting longer cannot help (G6).
+    if (!gaveUp && exits > 0 && isFlyMachineStopped(machine) && lastExitFailed(machine)) {
+      gaveUp = true;
+      crashed = { at: crashed?.at ?? now(), dueAt: now() };
+      log(`Machine ${config.machineId} is ${machine.state}: Fly stopped restarting the new version after it crashed; rolling back now`);
     }
     return true;
   };
@@ -203,6 +226,7 @@ export function createAutoRollback(deps: {
     },
     keepWaiting() {
       if (deps.rollingBack()) return { status: 409, body: { code: 'ROLLBACK_STARTED', error: 'The rollback has already started.' } };
+      if (gaveUp) return { status: 409, body: { code: 'MACHINE_STOPPED', error: 'Fly stopped restarting the new version, so waiting longer cannot help: it is being rolled back.' } };
       if (!due()) return { status: 409, body: { code: 'NOTHING_DUE', error: 'No automatic rollback is scheduled.' } };
       if (extendedAt !== null) return { status: 409, body: { code: 'ALREADY_EXTENDED', error: 'The automatic rollback was already moved once.' } };
       extendedAt = now();

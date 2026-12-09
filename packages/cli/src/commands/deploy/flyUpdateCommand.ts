@@ -168,6 +168,10 @@ export async function runFlyUpdateCommand(options: FlyUpdateCommandOptions): Pro
   const deps: FlyUpdateCliDeps = {
     listMachines: async (app) => (await api.listMachines(app)) as unknown as FlyMachineSnapshot[],
     updateMachine: (app, machineId, body) => createFlyMachineUpdateClient({ app, machineId, token, baseUrl: MACHINES_API_ORIGIN }).updateMachine(body),
+    startMachine: async (app, machineId) => {
+      const client = createFlyMachineUpdateClient({ app, machineId, token, baseUrl: MACHINES_API_ORIGIN });
+      await client.startMachine?.();
+    },
     waitStarted: (app, machine) => api.waitForState(app, { id: machine.id, state: machine.state ?? "", region: machine.region ?? "", instance_id: machine.instance_id }, "started"),
     latestRelease: () => fetchLatestProprRelease(),
     imageDigest: (version) => resolveProprAppImageDigest(version),

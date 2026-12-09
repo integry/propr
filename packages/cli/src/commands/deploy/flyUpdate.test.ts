@@ -178,6 +178,42 @@ test("rollback restores the database in the newer image's restore-only boot, whi
   assert.ok(d.log.some((line) => /restarts on 0\.10\.0 in a restore-only boot: if 0\.10\.0 migrated the database, the copy taken before it did is restored/.test(line)));
 });
 
+test("a rollback of a Machine Fly left stopped starts it after the update, so the restore-only boot runs (G6)", async () => {
+  const machine = { ...controlPlane("docker.io/propr/app:0.10.0", { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: "docker.io/propr/app:0.9.4" }), state: "stopped" };
+  const starts: string[] = [];
+  let startRefusals = 1;
+  const d = deps({
+    // The crash-looping instance answers nothing: no hold, hence --yes.
+    holdRestart: async () => null,
+    ensureUpdateTokenSecret: async () => "existing",
+    // Like Fly: the update applies the config to the stopped Machine and leaves it stopped.
+    updateMachine: async (_app, id, body) => { d.updates.push(body); machine.config = structuredClone(body.config); return { id, state: machine.state, config: body.config }; },
+    startMachine: async (_app, id) => {
+      starts.push(id);
+      if (startRefusals > 0) { startRefusals -= 1; throw new FlyUpdateApiError(500, "Fly Machines API POST machine m-cp start failed with HTTP 500"); }
+      machine.state = "started";
+    },
+    waitStarted: async () => {
+      if (machine.state !== "started") throw new Error("Machine m-cp did not reach state \"started\" within 300s");
+      const plan = flyRollbackRestorePlan(machine.config);
+      if (plan) machine.config = buildFlyMachineRollbackSwitch(machine, plan.toImage).body.config;
+    },
+  }, machine);
+  const result = await runFlyUpdate({ app: "my-propr", rollback: true, yes: true }, d.value);
+  assert.equal(result.confirmed, true);
+  assert.deepEqual(starts, ["m-cp", "m-cp"], "a refused start is retried");
+  assert.ok(flyRollbackRestorePlan(d.updates[0].config), "the restore-only boot was set up first");
+  assert.ok(d.log.some((line) => /was stopped after the switch[\s\S]*started it so the restore-only boot runs/.test(line)));
+});
+
+test("a rollback of a running Machine does not start it", async () => {
+  const machine = controlPlane("docker.io/propr/app:0.10.0", { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: "docker.io/propr/app:0.9.4" });
+  let starts = 0;
+  const d = deps({ healthVersion: async () => "0.9.4", ensureUpdateTokenSecret: async () => "existing", startMachine: async () => { starts += 1; } }, machine);
+  await runFlyUpdate({ app: "my-propr", rollback: true }, d.value);
+  assert.equal(starts, 0);
+});
+
 test("a rollback to a release older than the version in /health and the update endpoints is confirmed from the Machines API (F26)", async () => {
   const machine = controlPlane("docker.io/propr/app:0.10.0", { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: "docker.io/propr/app:0.9.4" });
   let healthChecks = 0;

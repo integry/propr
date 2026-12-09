@@ -55,12 +55,17 @@ function sendAnswer(res: ServerResponse, answer: RollbackGuardAnswer, extra: Rec
   res.end(JSON.stringify(answer.body));
 }
 
-/** A browser loading a page (not a script's request, an asset or an API call): what the rollback page may answer. */
+/**
+ * A request for a page (not a script's API call or an asset): what the
+ * rollback page may answer, for a GET. Any `Accept` with `text/html` counts,
+ * not only a browser's own page load: a service worker that passes a page
+ * load on with `fetch(request)` sends it with `Sec-Fetch-Dest: empty` (G5),
+ * and an empty 503 for it makes Chrome show its own error page.
+ */
 export function isTopLevelNavigation(headers: IncomingHttpHeaders): boolean {
-  const mode = headers['sec-fetch-mode'];
-  if (typeof mode === 'string') return mode === 'navigate' && (headers['sec-fetch-dest'] === undefined || headers['sec-fetch-dest'] === 'document');
+  if (headers['sec-fetch-mode'] === 'navigate') return true;
   const accept = headers.accept;
-  return typeof accept === 'string' && accept.includes('text/html');
+  return typeof accept === 'string' && accept.toLowerCase().includes('text/html');
 }
 
 /** How long a request forwarded to the instance may wait for its answer to start. */

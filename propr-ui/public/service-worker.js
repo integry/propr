@@ -181,20 +181,22 @@ function fetchWithin(request, timeoutMs) {
   });
 }
 
+async function cachedShell() {
+  return await caches.match(SHELL_FALLBACK_URL) ?? await caches.match('/') ?? new Response('ProPR is temporarily unavailable offline.', {
+    status: 503,
+    headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+  });
+}
+
 async function serveNavigation(request) {
   try {
     const response = await fetchWithin(request, NAVIGATION_TIMEOUT_MS);
-    if (isCacheableResponse(response, 'document')) {
-      const cache = await caches.open(CACHE_NAME);
-      await cache.put(SHELL_FALLBACK_URL, response.clone());
-    }
+    // A 5xx with no body (a proxy, or an instance restarting) is no page: Chrome would show its own error page.
+    if (response.status >= 500 && (await response.clone().text()).trim() === '') throw new Error('An empty server error.');
+    if (isCacheableResponse(response, 'document')) await (await caches.open(CACHE_NAME)).put(SHELL_FALLBACK_URL, response.clone());
     return response;
   } catch {
-    const cached = await caches.match(SHELL_FALLBACK_URL) ?? await caches.match('/');
-    return cached ?? new Response('ProPR is temporarily unavailable offline.', {
-      status: 503,
-      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
-    });
+    return cachedShell();
   }
 }
 

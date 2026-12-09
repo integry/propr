@@ -14,6 +14,7 @@ import {
   reconcileFailedFlySwitch,
   compareStableVersions,
   createFlyMachineUpdateClient,
+  startFlyMachineIfStopped,
   flyMachineAppImage,
   isStableVersion,
   pickLatestStableRelease,
@@ -200,6 +201,36 @@ test('the Machines API client sends the token and reports an insufficient one wi
     assert.doesNotMatch(error.message, /secret-token/);
     return true;
   });
+});
+
+test('a stopped Machine is started with POST …/start, read again and retried when Fly refuses (G6)', async () => {
+  const calls: string[] = [];
+  const fetchImpl = (async (url: string, init?: RequestInit) => {
+    calls.push(`${init?.method ?? 'GET'} ${url}`);
+    return new Response(JSON.stringify({ previous_state: 'stopped' }), { status: 200 });
+  }) as typeof fetch;
+  const client = createFlyMachineUpdateClient({ app: 'my-app', machineId: 'm1', token: 'secret', baseUrl: 'https://api.machines.dev', fetchImpl });
+  await client.startMachine?.();
+  assert.deepEqual(calls, ['POST https://api.machines.dev/v1/apps/my-app/machines/m1/start']);
+
+  let state = 'stopped';
+  let refusals = 1;
+  const starts: number[] = [];
+  const result = await startFlyMachineIfStopped({
+    getMachine: async () => ({ id: 'm1', state }),
+    startMachine: async () => {
+      starts.push(1);
+      if (refusals-- > 0) throw new FlyUpdateApiError(412, 'not yet');
+      state = 'started';
+    },
+    sleep: async () => undefined,
+  });
+  assert.equal(result.outcome, 'started');
+  assert.equal(starts.length, 2);
+  assert.equal((await startFlyMachineIfStopped({ getMachine: async () => ({ id: 'm1', state: 'started' }), startMachine: async () => { throw new Error('not called'); } })).outcome, 'running');
+  const failed = await startFlyMachineIfStopped({ getMachine: async () => ({ id: 'm1', state: 'stopped' }), startMachine: async () => { throw new Error('HTTP 500'); }, sleep: async () => undefined });
+  assert.equal(failed.outcome, 'failed');
+  assert.equal(failed.error, 'HTTP 500');
 });
 
 const DIGEST = `sha256:${'ab'.repeat(32)}`;
