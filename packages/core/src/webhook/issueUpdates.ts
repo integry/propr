@@ -83,19 +83,75 @@ export function identifyIssueUpdate(payload: IssueEvent): IssueUpdate | null {
 /** Chronological order, and the updates whose position in it is not established. */
 export type IssueUpdateOrder = { ordered: IssueUpdate[]; uncertain: Set<string> };
 
-/** Resolves body edits tied on one timestamp by following each edit's `before` to the body the previous edit produced. */
-function chainBodyEdits(group: readonly IssueUpdate[], current: string | undefined): IssueUpdate[] {
+/** Beyond this many search steps, tied body edits are reported uncertain. */
+const MAX_CHAIN_STEPS = 10_000;
+
+/**
+ * The orderings of tied body edits in which each edit starts from the body
+ * the previous one produced (the first from `start` when given). Identical
+ * edits are interchangeable, so orderings differing only among them count
+ * once. Stops at `limit` orderings; null when the search is too large.
+ */
+function completeChains(group: readonly IssueUpdate[], start: string | undefined, limit: number): IssueUpdate[][] | null {
+    const links = group.map(update => ({ update, before: normalized(update.before ?? ''), after: normalized(update.text) }));
+    const found: IssueUpdate[][] = [];
+    const path: IssueUpdate[] = [];
+    const used = new Set<number>();
+    let steps = 0;
+    const extend = (current: string | undefined): boolean => {
+        if (++steps > MAX_CHAIN_STEPS) return false;
+        if (path.length === links.length) {
+            found.push([...path]);
+            return found.length < limit;
+        }
+        const tried = new Set<string>();
+        for (const [index, link] of links.entries()) {
+            if (used.has(index) || (current !== undefined && link.before !== current)) continue;
+            const signature = JSON.stringify([link.before, link.after]);
+            if (tried.has(signature)) continue;
+            tried.add(signature);
+            used.add(index);
+            path.push(link.update);
+            const proceed = extend(link.after);
+            path.pop();
+            used.delete(index);
+            if (!proceed) return false;
+        }
+        return true;
+    };
+    return extend(start) || found.length >= limit ? found : null;
+}
+
+/** A deterministic chain when the edits do not establish one: follows `current`, else an edit no other tied edit produced the body for. */
+function greedyChain(group: readonly IssueUpdate[], current: string | undefined): IssueUpdate[] {
     const pending = [...group];
     const edits: IssueUpdate[] = [];
     while (pending.length) {
         let next = current === undefined ? -1 : pending.findIndex(update => normalized(update.before ?? '') === current);
-        // Otherwise start the chain at an edit no other tied edit produced the body for.
         if (next < 0) next = pending.findIndex(update => !pending.some(other => other !== update && normalized(other.text) === normalized(update.before ?? '')));
         const [edit] = pending.splice(Math.max(next, 0), 1);
         edits.push(edit);
         current = normalized(edit.text);
     }
     return edits;
+}
+
+/**
+ * Resolves body edits tied on one timestamp by following each edit's `before`
+ * to the body the previous edit produced, starting from `current` when known.
+ * The order is certain only when exactly one complete chain exists: several
+ * edits from the same body, repeated bodies, or a broken chain can otherwise
+ * admit orderings with a different final scope.
+ */
+function chainBodyEdits(group: readonly IssueUpdate[], current: string | undefined): { edits: IssueUpdate[]; certain: boolean } {
+    if (group.length < 2) return { edits: [...group], certain: true };
+    // From the known body first; failing that (an unstored edit preceded the group), from any body.
+    for (const start of current === undefined ? [undefined] : [current, undefined]) {
+        const chains = completeChains(group, start, 2);
+        if (chains?.length === 1) return { edits: chains[0], certain: true };
+        if (!chains || chains.length > 1) break;
+    }
+    return { edits: greedyChain(group, current), certain: false };
 }
 
 /**
@@ -126,9 +182,10 @@ function commentPositions(comments: readonly IssueUpdate[], edits: readonly Issu
  * are resolved from the updates themselves: comments by their increasing
  * GitHub id, body edits by their before/after chain (starting from `startBody`
  * when it is known), and a comment against body edits by the issue body its
- * payload observed. Where a comment and a body edit in the same second cannot
- * be ordered that way, all of that second's updates are reported uncertain
- * rather than letting storage order decide which supersedes the other.
+ * payload observed. Where the same second's body edits admit more than one
+ * chain, or a comment and a body edit in it cannot be ordered that way, all of
+ * that second's updates are reported uncertain rather than letting storage
+ * order decide which supersedes the other.
  */
 export function resolveIssueUpdateOrder(updates: readonly IssueUpdate[], startBody?: string | null): IssueUpdateOrder {
     const byTime = [...updates].sort((x, y) => x.time - y.time);
@@ -142,9 +199,9 @@ export function resolveIssueUpdateOrder(updates: readonly IssueUpdate[], startBo
         start = end;
         const comments = group.filter(update => update.kind === 'comment')
             .sort((x, y) => (x.commentId ?? Number.MAX_SAFE_INTEGER) - (y.commentId ?? Number.MAX_SAFE_INTEGER));
-        const edits = chainBodyEdits(group.filter(update => update.kind === 'body'), current);
+        const { edits, certain } = chainBodyEdits(group.filter(update => update.kind === 'body'), current);
         if (edits.length) current = normalized(edits[edits.length - 1].text);
-        const positions = edits.length && comments.length ? commentPositions(comments, edits) : comments.map(() => 0);
+        const positions = !certain ? null : edits.length && comments.length ? commentPositions(comments, edits) : comments.map(() => 0);
         if (!positions) {
             // Unordered evidence: keep a deterministic order, but flag it.
             group.forEach(update => uncertain.add(update.id));

@@ -123,7 +123,7 @@ export function issueUpdatePrompt(updates: readonly IssueUpdate[], continuation:
     const applied = options.applied ?? [];
     const rendered = renderUpdates([...applied, ...updates], options.authorizedBody);
     const intro = [
-        'Updates to the issue from authorized maintainers, in chronological order. Use the latest authorized scope if an update changes the original issue: the latest is the last in this order, not the last received. Entries marked "orderUncertain" were issued in the same second as an entry of the other kind and their relative order could not be established: their position does not decide precedence among them. Where such entries conflict, do not pick one by position; implement the parts they agree on, and report the unresolved conflict in your summary so a maintainer can settle it. Lines beginning with minus in a bodyDiff were removed and are not instructions.',
+        'Updates to the issue from authorized maintainers, in chronological order. Use the latest authorized scope if an update changes the original issue: the latest is the last in this order, not the last received. Entries marked "orderUncertain" were issued in the same second as other entries and their relative order could not be established: their position does not decide precedence among them. Where such entries conflict, do not pick one by position; implement the parts they agree on, and report the unresolved conflict in your summary so a maintainer can settle it. Lines beginning with minus in a bodyDiff were removed and are not instructions.',
         continuation ? 'Continue the existing implementation at this turn boundary, preserving unrelated work already present in the worktree. Reassess and validate the changes before reporting completion.' : '',
     ];
     if (!applied.length) return [...intro, JSON.stringify([...rendered.values()], null, 2)].filter(Boolean).join('\n\n');
@@ -152,6 +152,15 @@ interface BoundaryOptions<Result extends { success: boolean }> {
     record: (updates: IssueUpdate[], outcome: 'applied' | 'agent_failed' | 'no_boundary', continuation: boolean) => Promise<void>;
     /** The trigger-time body; body diffs are attributed against it. */
     authorizedBody?: string | null;
+    /**
+     * Called once, before the initial invocation is built, with the updates
+     * read for it. Returns which updates that invocation's ordinary context
+     * carries (a trigger-time comment, for example), whether read now or
+     * stored only later. Their instructions are not delivered again; their
+     * outcome is the initial invocation's, and once applied they join the
+     * ordered history with their ordering evidence.
+     */
+    ordinaryContext?: (initial: readonly IssueUpdate[]) => (update: IssueUpdate) => boolean;
 }
 
 export async function runIssueUpdateTurns<Result extends { success: boolean }>(options: BoundaryOptions<Result>) {
@@ -159,19 +168,37 @@ export async function runIssueUpdateTurns<Result extends { success: boolean }>(o
     const applied = new Set<string>();
     // Every fresh invocation restates the scope already accepted in this run.
     const appliedUpdates: IssueUpdate[] = [];
-    const readPending = async () => newIssueUpdates(await options.read(), seen);
-    const run = async (updates: IssueUpdate[], continuation: boolean) => {
-        updates.forEach(update => seen.add(update.id));
+    let inContext: (update: IssueUpdate) => boolean = () => false;
+    // The initial invocation's outcome, once it has run.
+    const initial: { outcome?: 'applied' | 'agent_failed' } = {};
+    const settle = async (updates: IssueUpdate[], outcome: 'applied' | 'agent_failed', continuation: boolean) => {
+        if (!updates.length || !await options.canContinue()) return;
+        if (outcome === 'applied') updates.forEach(update => { applied.add(update.id); appliedUpdates.push(update); });
+        await options.record(updates, outcome, continuation);
+    };
+    const readPending = async () => {
+        const updates = newIssueUpdates(await options.read(), seen);
+        const { outcome } = initial;
+        if (!outcome) return updates;
+        // Ordinary context stored only after the initial invocation was built:
+        // reconcile it with that invocation's outcome instead of delivering it again.
+        const delivered = updates.filter(inContext);
+        delivered.forEach(update => seen.add(update.id));
+        await settle(delivered, outcome, false);
+        return updates.filter(update => !inContext(update));
+    };
+    const run = async (updates: IssueUpdate[], continuation: boolean, delivered: IssueUpdate[] = []) => {
+        [...updates, ...delivered].forEach(update => seen.add(update.id));
         const prompt = issueUpdatePrompt(updates, continuation, { applied: appliedUpdates, authorizedBody: options.authorizedBody });
         const result = await options.execute(prompt, continuation);
-        if (updates.length && await options.canContinue()) {
-            if (result.success) updates.forEach(update => { applied.add(update.id); appliedUpdates.push(update); });
-            await options.record(updates, result.success ? 'applied' : 'agent_failed', continuation);
-        }
+        await settle([...updates, ...delivered], result.success ? 'applied' : 'agent_failed', continuation);
         return result;
     };
 
-    let result = await run(await readPending(), false);
+    const first = await readPending();
+    inContext = options.ordinaryContext?.(first) ?? inContext;
+    let result = await run(first.filter(update => !inContext(update)), false, first.filter(inContext));
+    initial.outcome = result.success ? 'applied' : 'agent_failed';
     // Normal providers do not all expose a live steer channel. Run the new
     // instructions against the same worktree at the next safe turn boundary.
     for (let pass = 0; result.success && pass < 2; pass++) {

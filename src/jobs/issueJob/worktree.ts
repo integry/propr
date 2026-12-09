@@ -2,7 +2,7 @@
  * Worktree operations for GitHub issue job.
  */
 
-import { db, materializeSubmissionAttachments, createWorktreeForIssue, pushBranch, TaskStates, updateFileChangesFromWorktree, loadRepositoryVisualPreviewSettings, refineWorkflowPreviews, readIssueUpdates, drainIssueUpdatesToPullRequest, directIssueUpdateToPullRequest, retainIssueUpdateDrain, releaseIssueUpdateDrain, isAuthorizedIssueUpdateComment } from '@propr/core';
+import { db, materializeSubmissionAttachments, createWorktreeForIssue, pushBranch, TaskStates, updateFileChangesFromWorktree, loadRepositoryVisualPreviewSettings, refineWorkflowPreviews, readIssueUpdates, drainIssueUpdatesToPullRequest, directIssueUpdateToPullRequest, retainIssueUpdateDrain, releaseIssueUpdateDrain, isAuthorizedIssueUpdateComment, type IssueUpdate } from '@propr/core';
 import { recordPushedBranch } from '../../taskReplacement/store.js';
 import { simpleGit } from 'simple-git';
 import type { ExecuteWorktreeParams, ExecuteWorktreeResult } from './types.js';
@@ -101,23 +101,26 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
     since, retryCommentId: issueRef.retryCommentId,
     authorize: comment => isAuthorizedIssueUpdateComment(issueRef, { actor: comment.user.login, actorType: comment.user.type ?? '', text: comment.body ?? '' }, String(context.jobId)),
   }));
-  // A same-second comment intake already stored is delivered through the
-  // ordered update stream, so it keeps its ordering evidence against body
-  // edits in that second and its outcome is recorded and counted.
-  const issueComments = withoutStoredTriggerSecondComments(triggerComments, await readIssueUpdates(redisClient, issueRef, since),
-    { since, retryCommentId: issueRef.retryCommentId });
-  // A comment still in the ordinary prompt (one intake stored only after the
-  // check above) is not delivered again as a late update, nor redirected to the PR.
-  const promptCommentIds = new Set(issueComments.map(comment => comment.id));
+  // Settled from the updates read for the initial invocation, right before it
+  // is built: a same-second comment intake already stored is delivered through
+  // the ordered update stream, keeping its ordering evidence against body edits
+  // in that second. One stored only later stays ordinary context; the update
+  // turns reconcile its stored record into the history, outcome, and count
+  // without delivering it again, and it is not redirected to the PR.
+  let issueComments = triggerComments;
   const inPrompt = new Set<string>();
-  const readUnprompted = async () => (await readIssueUpdates(redisClient, issueRef, since)).filter(update => {
-    const prompted = update.commentId !== undefined && promptCommentIds.has(update.commentId);
-    if (prompted) inPrompt.add(update.id);
-    return !prompted;
-  });
+  const ordinaryContext = (initial: readonly IssueUpdate[]) => {
+    issueComments = withoutStoredTriggerSecondComments(triggerComments, initial, { since, retryCommentId: issueRef.retryCommentId });
+    const promptCommentIds = new Set(issueComments.map(comment => comment.id));
+    return (update: IssueUpdate) => {
+      const prompted = update.commentId !== undefined && promptCommentIds.has(update.commentId);
+      if (prompted) inPrompt.add(update.id);
+      return prompted;
+    };
+  };
   // Resolve once so the prompt and preview publication share the run's workflow restrictions.
   const visualPreviewSettings = refineWorkflowPreviews(await loadRepositoryVisualPreviewSettings(`${issueRef.repoOwner}/${issueRef.repoName}`), context.repositoryWorkflow);
-  const execution = { octokit, worktreeInfo, fileChangesBase, issueRef, githubToken, currentIssueData: authorizedPromptIssue(currentIssueData, issueRef.issueBodySnapshot), issueComments, visualPreviewSettings };
+  const execution = { octokit, worktreeInfo, fileChangesBase, issueRef, githubToken, currentIssueData: authorizedPromptIssue(currentIssueData, issueRef.issueBodySnapshot), visualPreviewSettings };
   const terminalStates: string[] = [TaskStates.CANCELLED, TaskStates.COMPLETED, TaskStates.FAILED];
   const activeState = async () => {
     const state = await stateManager.getTaskState(taskId);
@@ -125,9 +128,10 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
   };
   const { result: claudeResult, applied } = await runIssueUpdateTurns({
     authorizedBody: execution.currentIssueData.data.body,
-    read: readUnprompted,
+    read: () => readIssueUpdates(redisClient, issueRef, since),
+    ordinaryContext,
     canContinue: async () => Boolean(await activeState()),
-    execute: issueUpdatePrompt => executeAgentAndRecordMetrics({ ...execution, issueUpdatePrompt }, context),
+    execute: issueUpdatePrompt => executeAgentAndRecordMetrics({ ...execution, issueComments, issueUpdatePrompt }, context),
     record: async (updates, outcome, continuation) => {
       const state = await activeState();
       if (!state) return;

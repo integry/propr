@@ -666,3 +666,106 @@ test('a notice posted before its sent marker failed is reconciled, not posted ag
     assert.equal(await postIssueUpdateNotice(paged, target, 65, update), true);
     assert.equal(page, 2);
 });
+
+test('a same-second comment stored only after the initial storage check is reconciled into the history, outcome, and count', async () => {
+    const second = '2026-12-06T00:08:00Z';
+    const triggerSince = Date.parse(second);
+    const original = 'Intro\nPick a database\nOutro';
+    const revised = 'Intro\nUse PostgreSQL\nOutro';
+    // In the trigger's second, the body is edited to PostgreSQL, then a comment asks for SQLite.
+    const postgres = identifyIssueUpdate({ ...edit(['AI'], revised), issue: { ...issue, body: revised, updated_at: second, labels: [{ name: 'AI' }] },
+        changes: { body: { from: original } } } as IssuesEvent)!;
+    const sqlite = identifyIssueUpdate({ ...comment(sender, 'Use SQLite instead.'), issue: { ...issue, body: revised, labels: [{ name: 'AI' }] },
+        comment: { id: 95, user: sender, body: 'Use SQLite instead.', created_at: second } } as IssueCommentEvent)!;
+    const fetched = [{ id: 95, created_at: second, body: 'Use SQLite instead.', user: sender }];
+    const admitted = await triggerTimeComments(fetched, { since: triggerSince, authorize: async () => true });
+    // The worker's wiring: ordinary context is settled from the updates read for the initial invocation.
+    const turns = (stored: IssueUpdate[], arrive: (invocation: number) => void, outcomes: boolean[] = [true, true]) => {
+        let ordinary = admitted;
+        const prompted: Array<{ prompt: string; comments: number[] }> = [];
+        const recorded: Array<[string[], string, boolean]> = [];
+        const run = runIssueUpdateTurns({
+            authorizedBody: original,
+            read: async () => resolveIssueUpdateOrder(stored, original).ordered,
+            ordinaryContext: initial => {
+                ordinary = withoutStoredTriggerSecondComments(admitted, initial, { since: triggerSince });
+                const ids = new Set(ordinary.map(entry => entry.id));
+                return update => update.commentId !== undefined && ids.has(update.commentId);
+            },
+            canContinue: async () => true,
+            execute: async prompt => {
+                prompted.push({ prompt, comments: ordinary.map(entry => entry.id) });
+                arrive(prompted.length);
+                return { success: outcomes[prompted.length - 1] ?? true };
+            },
+            record: async (updates, outcome, continuation) => { recorded.push([updates.map(update => update.id), outcome, continuation]); },
+        });
+        return run.then(({ applied }) => ({ applied, prompted, recorded }));
+    };
+
+    // Intake stores the comment while the initial invocation runs, with it already in ordinary context.
+    const latest: IssueUpdate = { ...postgres, id: 'logging', time: postgres.time + 60_000, before: revised, text: 'Intro\nUse PostgreSQL\nAdd logging\nOutro' };
+    const stored = [postgres];
+    const late = await turns(stored, invocation => { if (invocation === 1) stored.push(sqlite, latest); });
+    assert.deepEqual(late.prompted[0].comments, [95], 'the comment was in the initial ordinary context');
+    assert.equal(late.prompted.length, 2);
+    // Its instructions are not delivered again, but its stored record joins the ordered history.
+    const history = promptHistory(late.prompted[1].prompt);
+    assert.deepEqual(history.map(entry => [entry.status, entry.issueComment ?? 'body']), [
+        ['applied_earlier', 'body'], ['applied_earlier', 'Use SQLite instead.'], ['new', 'body']]);
+    assert.deepEqual(late.recorded, [
+        [[postgres.id], 'applied', false],
+        [[sqlite.id], 'applied', false],
+        [['logging'], 'applied', true],
+    ], 'the comment receives the initial invocation\'s outcome, not no_boundary');
+    assert.deepEqual([...late.applied].sort(), [postgres.id, sqlite.id, 'logging'].sort(), 'the comment counts toward the PR update count');
+
+    // Stored after a failed initial invocation, it shares that invocation's failure.
+    const failedStore = [postgres];
+    const failed = await turns(failedStore, invocation => { if (invocation === 1) failedStore.push(sqlite); }, [false]);
+    assert.deepEqual(failed.recorded, [[[postgres.id], 'agent_failed', false], [[sqlite.id], 'agent_failed', false]]);
+    assert.deepEqual([...failed.applied], []);
+
+    // Stored before the initial invocation is built, it moves from ordinary context to the update stream.
+    const early = await turns([postgres, sqlite], () => undefined);
+    assert.deepEqual(early.prompted[0].comments, [], 'the comment leaves ordinary context');
+    assert.deepEqual(promptHistory(early.prompted[0].prompt).map(entry => entry.issueComment ?? 'body'), ['body', 'Use SQLite instead.']);
+    assert.deepEqual(early.recorded, [[[postgres.id, sqlite.id], 'applied', false]]);
+});
+
+test('repeated bodies in one second follow the only complete before/after chain, and ambiguous chains are flagged', async () => {
+    const redis = new RedisMock();
+    await redis.flushall();
+    const time = Date.parse('2026-12-06T00:09:00Z');
+    const body = (before: string, text: string): IssueUpdate => {
+        const update = identifyIssueUpdate({ ...edit(['AI'], text), issue: { ...issue, body: text, updated_at: new Date(time).toISOString(), labels: [{ name: 'AI' }] },
+            changes: { body: { from: before } } } as IssuesEvent)!;
+        return update;
+    };
+    // A → Z, Z → A, then A → B: the final authorized scope is B.
+    const toZ = body('A', 'Z'), back = body('Z', 'A'), toB = body('A', 'B');
+    const stored = 'issue-updates:v1:example/propr#3920';
+    for (const update of [toZ, back, toB]) await redis.zadd(stored, 'NX', time, JSON.stringify(update));
+    const raw = (await redis.zrangebyscore(stored, since, '+inf')).map(row => (JSON.parse(row) as IssueUpdate).text);
+    assert.ok(raw.indexOf('B') < raw.indexOf('Z'), 'Redis returns A → B before A → Z');
+    const resolved = resolveIssueUpdateOrder(raw.map(text => [toZ, back, toB].find(update => update.text === text)!), 'A');
+    assert.deepEqual(resolved.ordered.map(update => update.text), ['Z', 'A', 'B'], 'B is the latest scope');
+    assert.equal(resolved.uncertain.size, 0, 'the only complete chain establishes the order');
+    const history = promptHistory(issueUpdatePrompt([toB, toZ, back], false, { authorizedBody: 'A' }));
+    assert.match(history[history.length - 1].bodyDiff ?? '', /\+B/);
+
+    // Two complete chains with different final scopes: precedence is flagged, not asserted.
+    const ambiguous = resolveIssueUpdateOrder([body('A', 'B'), body('B', 'A')]);
+    assert.equal(ambiguous.uncertain.size, 2);
+    // So is a chain that cannot be completed, and an unresolved cycle from the known body.
+    assert.equal(resolveIssueUpdateOrder([body('A', 'B'), body('A', 'C')], 'A').uncertain.size, 2);
+    const cycle = [body('A', 'B'), body('B', 'A'), body('A', 'C'), body('C', 'A')];
+    assert.equal(resolveIssueUpdateOrder(cycle, 'A').uncertain.size, 4);
+    // A comment in such a second is flagged with the edits.
+    const tied: IssueUpdate = { kind: 'comment', actor: 'maintainer', time, text: 'Note', commentId: 1, id: 'note' };
+    assert.equal(resolveIssueUpdateOrder([...cycle, tied], 'A').uncertain.size, 5);
+    assert.match(issueUpdatePrompt(cycle, false, { authorizedBody: 'A' }), /"orderUncertain": true/);
+    // A chain starting after an unstored edit is still certain when it is the only one.
+    assert.equal(resolveIssueUpdateOrder([body('Y', 'W'), body('X', 'Y')], 'A').uncertain.size, 0);
+    redis.disconnect();
+});
