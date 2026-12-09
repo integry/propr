@@ -733,6 +733,29 @@ test('Claude is probed again after a successful refresh or a re-login during the
     assert.equal(tokenRequests(), 2);
 });
 
+test('a Docker Claude measurement clears the recorded failure of the login it mounted, and an error row does not', async (t) => {
+    const { claudeLoginFingerprint, memoryAgentAuthFailureStore, readAgentAuthFailure, recordClaudeLoginRejected, setAgentAuthFailureStore } =
+        await import('../packages/core/src/agents/credentials/agentAuthFailures.js');
+    setAgentAuthFailureStore(memoryAgentAuthFailureStore());
+    const credentialsPath = path.join(claudeHome, '.credentials.json');
+    // A login whose refresh token was rejected while its access token is still current.
+    fs.writeFileSync(credentialsPath, JSON.stringify({
+        claudeAiOauth: { accessToken: 'still-current', refreshToken: 'rejected-refresh', expiresAt: Date.now() + 3_600_000 },
+    }));
+    t.after(() => { fs.rmSync(credentialsPath, { force: true }); setAgentAuthFailureStore(undefined); });
+    const login = claudeLoginFingerprint(fs.readFileSync(credentialsPath));
+    assert.equal(await recordClaudeLoginRejected('claude', claudeHome, { source: 'run', login }), true);
+
+    dockerResult = { ...dockerResult, stdout: JSON.stringify({ claude: { name: 'claude', usage: {}, error: 'OAuth session expired' } }) };
+    await refreshBundledStatuses({ force: true });
+    assert.equal(dockerRuns.length, 1, 'no refresh container: the access token is current');
+    assert.ok(await readAgentAuthFailure('claude', login), 'an error row says nothing about the login');
+
+    dockerResult = { ...dockerResult, stdout: SAMPLE_OUTPUT };
+    await refreshBundledStatuses({ force: true });
+    assert.equal(await readAgentAuthFailure('claude', login), undefined);
+});
+
 const HOST_ONLY_CLAUDE = '/host-only/propr-agent-tank/.claude';
 
 function configureHostOnlyClaude(): void {

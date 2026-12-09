@@ -1,8 +1,9 @@
 /**
- * The usage probe's Claude pre-refresh is the probe's evidence about the stored
- * login: a refresh the token endpoint rejects records the login as expired
- * (against that login's fingerprint); a successful one clears it; any other
- * failure (rate limit, network) says nothing about the login.
+ * The usage probe's evidence about the stored Claude login: a pre-refresh the
+ * token endpoint rejects records the login as expired (against that login's
+ * fingerprint); a successful refresh, or a usage measurement taken with the
+ * login the probe staged, clears it; any other failure (rate limit, network)
+ * says nothing about the login.
  */
 import { afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -18,30 +19,29 @@ import {
     resetClaudeOAuthRefreshState,
     settleClaudeHostRefresh,
 } from '../packages/core/src/services/agentTankClaudeOAuthRefresh.js';
-import { noteClaudeProbeRefresh } from '../packages/core/src/services/agentTankClaudeLoginOutcome.js';
+import { noteClaudeProbeMeasured, noteClaudeProbeRefresh, stageClaudeProbeLogin } from '../packages/core/src/services/agentTankClaudeLoginOutcome.js';
 import {
     claudeLoginFingerprint,
+    memoryAgentAuthFailureStore,
+    readAgentAuthFailure,
+    recordClaudeLoginRejected,
     setAgentAuthFailureStore,
     storedLoginRejected,
-    type AgentAuthFailure,
+    type AgentAuthFailureStore,
 } from '../packages/core/src/agents/credentials/agentAuthFailures.js';
 
 const now = 1_700_000_000_000;
+const TTL = 30 * 24 * 60 * 60_000;
 let dir: string;
-/** Recorded failures by agent and login fingerprint. */
-let failures: Map<string, AgentAuthFailure>;
-const key = (id: string, fingerprint: string) => `${id}\0${fingerprint}`;
+let store: AgentAuthFailureStore;
 const storedFingerprint = () => claudeLoginFingerprint(fs.readFileSync(path.join(dir, '.credentials.json')))!;
+/** The failure in force for `fingerprint` of agent claude-1. */
+const failureOf = (fingerprint: string) => readAgentAuthFailure('claude-1', fingerprint);
 
 beforeEach(() => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-claude-probe-auth-'));
-    failures = new Map();
-    setAgentAuthFailureStore({
-        get: async (id, fingerprint) => failures.get(key(id, fingerprint)),
-        set: async (id, failure) => { failures.set(key(id, failure.fingerprint), failure); },
-        clear: async id => { for (const k of failures.keys()) if (k.startsWith(`${id}\0`)) failures.delete(k); },
-        clearLogin: async (id, fingerprint) => failures.delete(key(id, fingerprint)),
-    });
+    store = memoryAgentAuthFailureStore();
+    setAgentAuthFailureStore(store);
     fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({
         claudeAiOauth: { accessToken: 'expired-access', refreshToken: 'revoked-refresh', expiresAt: now - 1_000 },
     }));
@@ -63,7 +63,7 @@ for (const code of [400, 401]) {
     test(`a refresh rejected with HTTP ${code} records the stored login as expired`, async () => {
         const status = await probeWith(new Response('{"error":"invalid_grant"}', { status: code }));
         assert.equal(status, 'failed');
-        const failure = failures.get(key('claude-1', storedFingerprint()));
+        const failure = await failureOf(storedFingerprint());
         assert.equal(failure?.source, 'probe');
         const stored = fs.readFileSync(path.join(dir, '.credentials.json'));
         assert.equal(failure?.fingerprint, claudeLoginFingerprint(stored));
@@ -76,7 +76,7 @@ test('a rate-limited or unreachable token endpoint records nothing', async () =>
     assert.equal(await probeWith(new Response('{"error":{"type":"rate_limit_error"}}', { status: 429 })), 'failed');
     resetClaudeOAuthRefreshState();
     assert.equal(await probeWith(new Response('upstream', { status: 503 })), 'failed');
-    assert.equal(failures.size, 0);
+    assert.equal(await failureOf(storedFingerprint()), undefined);
 });
 
 const ROTATED = () => new Response(JSON.stringify({
@@ -84,20 +84,20 @@ const ROTATED = () => new Response(JSON.stringify({
 }));
 
 test('a successful refresh clears an earlier failure of the login it refreshed', async () => {
-    const refreshed = claudeLoginFingerprint(fs.readFileSync(path.join(dir, '.credentials.json')));
-    failures.set(key('claude-1', refreshed!), { fingerprint: refreshed!, recordedAt: now, source: 'run' });
+    const refreshed = storedFingerprint();
+    await store.set('claude-1', { fingerprint: refreshed, recordedAt: Date.now() - 1_000, source: 'run' }, TTL);
     const status = await probeWith(ROTATED());
     assert.equal(status, 'refreshed');
     assert.equal(claudeAcceptedRefreshLogin(dir), refreshed);
-    assert.equal(failures.size, 0);
+    assert.equal(await failureOf(refreshed), undefined);
 });
 
 test('a successful refresh keeps a failure recorded for another login', async () => {
     // Recorded (by a run, say) for a login other than the one this refresh spent.
     const other = claudeTokenFingerprint(createHash, 'another-login');
-    failures.set(key('claude-1', other), { fingerprint: other, recordedAt: now, source: 'run' });
+    await store.set('claude-1', { fingerprint: other, recordedAt: Date.now() - 1_000, source: 'run' }, TTL);
     assert.equal(await probeWith(ROTATED()), 'refreshed');
-    assert.equal(failures.get(key('claude-1', other))?.fingerprint, other);
+    assert.equal((await failureOf(other))?.fingerprint, other);
 });
 
 test('the refresh program run in a container reports the login it refreshed', () => {
@@ -120,7 +120,7 @@ test('a rejected refresh records nothing once the store holds another login', as
     });
     assert.equal(status, 'failed');
     await noteClaudeProbeRefresh('claude-1', dir, status);
-    assert.equal(failures.size, 0);
+    assert.equal(await failureOf(storedFingerprint()), undefined);
 });
 
 test('the refresh program run in a container reports the login it was refused for', () => {
@@ -130,4 +130,65 @@ test('the refresh program run in a container reports the login it was refused fo
     resetClaudeOAuthRefreshState();
     settleClaudeHostRefresh(dir, JSON.stringify({ status: 'failed', mtimeMs: 1, detail: 'HTTP 400', login: 'not a fingerprint' }));
     assert.equal(claudeRejectedRefreshLogin(dir), undefined);
+});
+
+/** A login whose access token is still current: the pre-refresh leaves it alone. */
+function storeCurrentLogin(refreshToken: string): string {
+    fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({
+        claudeAiOauth: { accessToken: `access-${refreshToken}`, refreshToken, expiresAt: Date.now() + 60 * 60_000 },
+    }));
+    return storedFingerprint();
+}
+
+const MEASURED = { name: 'claude', usage: { session: { percent: 12 } }, error: null };
+
+test('a usage measurement with a current access token clears the failure of the login it used', async () => {
+    const login = storeCurrentLogin('rejected-refresh');
+    // A run saw the refresh of this login rejected, though its access token is still current.
+    assert.equal(await recordClaudeLoginRejected('claude-1', dir, { source: 'run', login }), true);
+
+    // The probe's pre-refresh has nothing to do, so it says nothing about the login.
+    let fetched = false;
+    const status = await ensureFreshClaudeCredentials(dir, { fetchImpl: async () => { fetched = true; return ROTATED(); } });
+    assert.equal(status, 'fresh');
+    assert.equal(fetched, false);
+    await noteClaudeProbeRefresh('claude-1', dir, status);
+    assert.ok(await failureOf(login), 'a token still current proves nothing yet');
+
+    // The probe measures usage with that login.
+    const staged = stageClaudeProbeLogin('claude-1', dir);
+    assert.equal(staged.login, login);
+    await noteClaudeProbeMeasured(staged, MEASURED, Date.now());
+    assert.equal(await failureOf(login), undefined);
+    assert.equal(storedLoginRejected(await failureOf(login), fs.readFileSync(path.join(dir, '.credentials.json'))), false);
+});
+
+test('a usage row with an error, or none, clears nothing', async () => {
+    const login = storeCurrentLogin('rejected-refresh');
+    await recordClaudeLoginRejected('claude-1', dir, { source: 'run', login });
+    const staged = stageClaudeProbeLogin('claude-1', dir);
+    await noteClaudeProbeMeasured(staged, { name: 'claude', usage: {}, error: 'OAuth session expired' }, Date.now());
+    await noteClaudeProbeMeasured(staged, { name: 'claude', usage: {}, error: null }, Date.now());
+    await noteClaudeProbeMeasured(staged, undefined, Date.now());
+    assert.ok(await failureOf(login));
+});
+
+test('a usage measurement clears nothing for a login stored while the probe ran', async () => {
+    storeCurrentLogin('login-a');
+    const staged = stageClaudeProbeLogin('claude-1', dir);
+    // A re-login stores login B while the probe runs, and a run sees B rejected.
+    const loginB = storeCurrentLogin('login-b');
+    await recordClaudeLoginRejected('claude-1', dir, { source: 'run', login: loginB });
+
+    await noteClaudeProbeMeasured(staged, MEASURED, Date.now());
+    assert.ok(await failureOf(loginB), 'the measurement says nothing of login B');
+});
+
+test('a usage measurement taken before a later rejection of the same login does not lift it', async () => {
+    const login = storeCurrentLogin('login-a');
+    const staged = stageClaudeProbeLogin('claude-1', dir);
+    const measuredAt = Date.now() - 1_000;
+    await recordClaudeLoginRejected('claude-1', dir, { source: 'run', login });
+    await noteClaudeProbeMeasured(staged, MEASURED, measuredAt);
+    assert.ok(await failureOf(login));
 });

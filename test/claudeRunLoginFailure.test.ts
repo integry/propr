@@ -31,7 +31,7 @@ beforeEach(() => {
     failures = new Map();
     setAgentAuthFailureStore({
         get: async id => failures.get(id),
-        set: async (id, failure) => { failures.set(id, failure); },
+        set: async (id, failure) => { failures.set(id, failure); return true; },
         clear: async id => { failures.delete(id); },
         clearLogin: async (id, fingerprint) => failures.get(id)?.fingerprint === fingerprint && failures.delete(id),
     });

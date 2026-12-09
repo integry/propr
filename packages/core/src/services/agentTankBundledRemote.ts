@@ -19,7 +19,7 @@ import type { AgentConfig } from '../agents/types.js';
 import { isIdleShutdownPending } from '../idle/idleShutdownListener.js';
 import logger from '../utils/logger.js';
 import { ensureFreshClaudeCredentials, type ClaudeOAuthRefreshStatus } from './agentTankClaudeOAuthRefresh.js';
-import { noteClaudeProbeRefresh } from './agentTankClaudeLoginOutcome.js';
+import { noteClaudeProbeRefresh, stageClaudeProbeLogin, type ClaudeProbeLogin } from './agentTankClaudeLoginOutcome.js';
 import { resolveBundledTransport, type BundledAgentTankTransport } from './agentTankBundledTransport.js';
 import { runRemoteAgentTankProbe, type RemoteAgentTankBackend } from './agentTankRemoteProbe.js';
 
@@ -50,7 +50,11 @@ export interface RemoteBundledRun {
      * provider and when that probe returned: runtimes are probed one after
      * another, so a later, slower one must not make this measurement look newer.
      */
-    results: Array<{ stdout: string; aliases: Record<string, string>; measuredAt: number }>;
+    results: Array<{
+        stdout: string; aliases: Record<string, string>; measuredAt: number;
+        /** The Claude login staged for that probe, when it inspected a Claude account. */
+        claudeLogin?: ClaudeProbeLogin;
+    }>;
     /** At least one runtime started nothing (no capacity, idle drain, an opted-in interval). */
     skipped: boolean;
     /**
@@ -126,7 +130,7 @@ function credentialStoreMissingIssue(alias: string): string {
 type Unprepared = Record<string, { alias: string; issue: string }>;
 
 type GroupOutcome =
-    | { status: 'ok'; stdout: string; aliases: Record<string, string>; unprepared: Unprepared }
+    | { status: 'ok'; stdout: string; aliases: Record<string, string>; unprepared: Unprepared; claudeLogin?: ClaudeProbeLogin }
     | { status: 'skipped'; issue?: string }
     | { status: 'failed'; issue: string };
 
@@ -164,13 +168,16 @@ async function runGroup(backend: RemoteAgentTankBackend, group: BundledRemoteSou
     if (drainingForIdleStop(runtime)) return { status: 'skipped' };
 
     startedAt.set(runtime, Date.now());
+    // The Claude login the probe copies from the store as it starts.
+    const claude = sources.find(source => source.entry.provider === 'claude');
+    const claudeLogin = claude && stageClaudeProbeLogin(claude.agent.id, claude.hostPath);
     const outcome = await runRemoteAgentTankProbe(backend, sources.map(source => ({
         provider: source.entry.provider, agentType: source.agent.type, alias: source.entry.alias, hostPath: source.hostPath,
     })), { timeoutMs: positiveEnv('AGENT_TANK_REMOTE_TIMEOUT_MS', DEFAULT_REMOTE_TIMEOUT_MS) });
     switch (outcome.status) {
         // Accounts the probe could not prepare (no usable credential file) stay configured, unmeasured.
         case 'ok':
-            return { status: 'ok', stdout: outcome.stdout, aliases: outcome.aliases, unprepared: { ...unprepared, ...outcome.skipped } };
+            return { status: 'ok', stdout: outcome.stdout, aliases: outcome.aliases, unprepared: { ...unprepared, ...outcome.skipped }, claudeLogin };
         case 'empty':
             return { status: 'ok', stdout: '', aliases: {}, unprepared: { ...unprepared, ...outcome.skipped } };
         case 'capacity':
@@ -218,7 +225,7 @@ export async function runRemoteBundledProbes(
     for (const group of groups.values()) {
         const outcome = await runGroup(group.backend, group.sources, operator);
         if (outcome.status === 'ok') {
-            run.results.push({ stdout: outcome.stdout, aliases: outcome.aliases, measuredAt: Date.now() });
+            run.results.push({ stdout: outcome.stdout, aliases: outcome.aliases, measuredAt: Date.now(), claudeLogin: outcome.claudeLogin });
             for (const source of group.sources) {
                 const unprepared = outcome.unprepared[source.entry.provider];
                 if (unprepared?.alias !== source.entry.alias) continue;

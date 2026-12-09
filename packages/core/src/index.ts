@@ -414,7 +414,7 @@ export { readCredentialStoreFile, writeCredentialStoreFiles, type CredentialStor
 export {
     claudeCredentialsDir, claudeLoginFingerprint, clearAgentAuthFailure, clearClaudeLoginRejected, noteClaudeRunAuthOutcome, readAgentAuthFailure,
     withClaudeRunLogin,
-    recordClaudeLoginRejected, redisAgentAuthFailureStore, setAgentAuthFailureStore, storedLoginRejected,
+    memoryAgentAuthFailureStore, recordClaudeLoginRejected, redisAgentAuthFailureStore, setAgentAuthFailureStore, storedLoginRejected,
     type AgentAuthFailure, type AgentAuthFailureStore,
 } from './agents/credentials/agentAuthFailures.js';
 export {
