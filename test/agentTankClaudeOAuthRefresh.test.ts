@@ -711,24 +711,27 @@ test('the host refresh program honours a lock held by the backend', async (t) =>
  */
 async function importCompiledModule(tsconfig: string): Promise<typeof import('../packages/core/src/services/agentTankClaudeOAuthRefresh.js')> {
     const root = path.resolve(import.meta.dirname, '..');
-    const sourcePath = path.join(root, 'packages/core/src/services/agentTankClaudeOAuthRefresh.ts');
+    const sources = ['agentTankClaudeOAuthRefresh', 'agentTankClaudeRefreshRejection']
+        .map(name => ({ name, path: path.join(root, `packages/core/src/services/${name}.ts`) }));
     const config = ts.getParsedCommandLineOfConfigFile(path.join(root, tsconfig), {}, {
         ...ts.sys,
         onUnRecoverableConfigFileDiagnostic: diagnostic => { throw new Error(String(diagnostic.messageText)); },
     });
     assert.ok(config, `cannot read ${tsconfig}`);
     // A real program emit, so the module format follows the package as in the build.
-    let outputText = '';
-    const program = ts.createProgram([sourcePath], { ...config.options, noEmit: false, declaration: false, sourceMap: false });
-    program.emit(program.getSourceFile(sourcePath), (_name, text) => { outputText = text; });
-    assert.ok(outputText, `${tsconfig} emitted nothing`);
+    const program = ts.createProgram(sources.map(source => source.path), { ...config.options, noEmit: false, declaration: false, sourceMap: false });
     const out = makeTempDir();
     fs.mkdirSync(path.join(out, 'services'));
     fs.mkdirSync(path.join(out, 'utils'));
     fs.writeFileSync(path.join(out, 'package.json'), '{"type":"module"}');
     fs.writeFileSync(path.join(out, 'utils/logger.js'), 'export default { warn() {}, debug() {} };');
+    for (const source of sources) {
+        let outputText = '';
+        program.emit(program.getSourceFile(source.path), (_name, text) => { outputText = text; });
+        assert.ok(outputText, `${tsconfig} emitted nothing for ${source.name}`);
+        fs.writeFileSync(path.join(out, `services/${source.name}.js`), outputText);
+    }
     const modulePath = path.join(out, 'services/agentTankClaudeOAuthRefresh.js');
-    fs.writeFileSync(modulePath, outputText);
     return import(pathToFileURL(modulePath).href);
 }
 

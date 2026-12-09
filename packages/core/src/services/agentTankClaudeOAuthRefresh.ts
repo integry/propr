@@ -20,6 +20,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes, scryptSync } from 'node:crypto';
 import logger from '../utils/logger.js';
+import { claudeTokenFingerprint, noteClaudeRefreshRejection, resetClaudeRefreshRejections } from './agentTankClaudeRefreshRejection.js';
+
+export { claudeRejectedRefreshLogin, claudeTokenFingerprint } from './agentTankClaudeRefreshRejection.js';
 
 // Public, non-secret request parameters of Claude Code's refresh flow. They are
 // named neutrally because they are embedded in the refresh script handed to
@@ -114,43 +117,12 @@ interface RefreshOutcome {
 
 const failureCooldowns = new Map<string, FailureRecord>();
 const rotationNameCache = new Map<string, string>();
-/**
- * Credential files whose latest refresh the token endpoint rejected (the login
- * is revoked or rotated away), with the fingerprint of the login it rejected.
- */
-const rejectedRefreshes = new Map<string, string>();
-
-/**
- * The token endpoint refused the refresh token itself: `invalid_grant` (400)
- * or 401. Other failures (5xx, timeouts, a lost lock) say nothing of the login.
- */
-const REJECTED_REFRESH_DETAILS = new Set(['HTTP 400', 'HTTP 401']);
 
 /** Reset in-memory cooldown and derived-name state (intended for tests). */
 export function resetClaudeOAuthRefreshState(): void {
     failureCooldowns.clear();
     rotationNameCache.clear();
-    rejectedRefreshes.clear();
-}
-
-/**
- * The login whose refresh of `${hostConfigPath}/.credentials.json` the token
- * endpoint rejected in the latest refresh settled here, as its fingerprint;
- * undefined when that refresh was not rejected. It names the login the
- * refresh read, which the file may no longer hold. A cooldown keeps the answer
- * of the refresh that started it.
- */
-export function claudeRejectedRefreshLogin(hostConfigPath: string): string | undefined {
-    return rejectedRefreshes.get(path.join(hostConfigPath, '.credentials.json'));
-}
-
-/**
- * Fingerprint of a Claude login from its (trimmed) refresh token: a salted,
- * truncated sha256 that never reveals the token. Self-contained, as it is also
- * serialized into the refresh program.
- */
-export function claudeTokenFingerprint(hash: typeof createHash, token: string): string {
-    return hash('sha256').update('propr-claude-login\0').update(token).digest('hex').slice(0, 32);
+    resetClaudeRefreshRejections();
 }
 
 /**
@@ -495,11 +467,7 @@ function refreshRequest(
 
 /** Update the cooldown for an outcome and hand back its status. */
 function settleOutcome(key: string, outcome: RefreshOutcome, now: () => number, cooldownMs: number): ClaudeOAuthRefreshStatus {
-    if (outcome.status === 'failed' && outcome.detail && REJECTED_REFRESH_DETAILS.has(outcome.detail) && outcome.login) {
-        rejectedRefreshes.set(key, outcome.login);
-    } else if (outcome.status !== 'cooldown') {
-        rejectedRefreshes.delete(key);
-    }
+    noteClaudeRefreshRejection(key, outcome);
     if (outcome.status === 'failed') {
         failureCooldowns.set(key, { mtimeMs: outcome.mtimeMs, retryAt: now() + cooldownMs });
         logger.warn({ detail: outcome.detail },

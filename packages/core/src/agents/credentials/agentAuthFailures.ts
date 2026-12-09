@@ -143,7 +143,7 @@ function storedClaudeLogin(credentialsDir: string): string | undefined {
  * login stored now. Never throws.
  */
 export async function recordClaudeLoginRejected(
-    agentId: string, credentialsDir: string, source: AgentAuthFailure['source'], login: string | undefined, now: number = Date.now(),
+    agentId: string, credentialsDir: string, source: AgentAuthFailure['source'], login: string | undefined,
 ): Promise<boolean> {
     if (!login) {
         logger.debug({ agentId, source }, 'Claude login was rejected, but the login it used is unknown; not recording it');
@@ -155,7 +155,7 @@ export async function recordClaudeLoginRejected(
         return false;
     }
     try {
-        await failureStore().set(agentId, { fingerprint, recordedAt: now, source }, FAILURE_TTL_MS);
+        await failureStore().set(agentId, { fingerprint, recordedAt: Date.now(), source }, FAILURE_TTL_MS);
         logger.warn({ agentId, source }, 'Claude rejected the stored login; it is reported as expired until the agent logs in again');
         return true;
     } catch (error) {
