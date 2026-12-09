@@ -1,0 +1,119 @@
+/**
+ * A stored Claude login with a refresh token looks usable from its file alone.
+ * Once a run or the usage probe has seen that very login rejected, it reports
+ * `expired` until the stored login changes or a later run succeeds.
+ */
+
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { after, afterEach, beforeEach, test } from 'node:test';
+import {
+  closeConnection,
+  noteClaudeRunAuthOutcome,
+  shutdownQueue,
+  setAgentAuthFailureStore,
+  type AgentAuthFailure,
+  type AgentAuthFailureStore,
+  type AgentConfig,
+} from '@propr/core';
+import { getManagedAgentConfigPath } from '@propr/shared';
+import { readStoredAgentAuth, remoteCredentialProblem } from '../services/agentCredentialStore.js';
+
+const OAUTH_EXPIRED = 'Failed to authenticate: OAuth session expired and could not be refreshed';
+
+after(async () => { await shutdownQueue(); await closeConnection(); });
+
+let root: string;
+let failures: Map<string, AgentAuthFailure>;
+const previousRoot = process.env.PROPR_MANAGED_CREDENTIALS_DIR;
+
+function memoryStore(): AgentAuthFailureStore {
+  return {
+    get: async id => failures.get(id),
+    set: async (id, failure) => { failures.set(id, failure); },
+    clear: async id => { failures.delete(id); },
+  };
+}
+
+beforeEach(() => {
+  root = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-auth-failure-'));
+  process.env.PROPR_MANAGED_CREDENTIALS_DIR = root;
+  failures = new Map();
+  setAgentAuthFailureStore(memoryStore());
+});
+
+afterEach(() => {
+  setAgentAuthFailureStore(undefined);
+  fs.rmSync(root, { recursive: true, force: true });
+  if (previousRoot === undefined) delete process.env.PROPR_MANAGED_CREDENTIALS_DIR;
+  else process.env.PROPR_MANAGED_CREDENTIALS_DIR = previousRoot;
+});
+
+function claudeAgent(id = 'claude-1'): AgentConfig {
+  return {
+    id, type: 'claude', alias: 'claude', enabled: true, dockerImage: 'propr/agent:test',
+    configPath: getManagedAgentConfigPath(id, 'claude'), supportedModels: ['model'],
+  };
+}
+
+function storeLogin(agent: AgentConfig, refreshToken: string): void {
+  const dir = path.join(root, agent.id, '.claude');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({
+    claudeAiOauth: { accessToken: 'sk-ant-oat01-access', refreshToken, expiresAt: Date.now() - 60_000 },
+  }));
+}
+
+test('a refresh failure recorded for the stored login reports it expired until the login changes', async () => {
+  const agent = claudeAgent();
+  storeLogin(agent, 'sk-ant-ort01-rotated-away');
+  assert.equal((await readStoredAgentAuth(agent)).status, 'ready');
+
+  await noteClaudeRunAuthOutcome(agent, { success: false, error: OAUTH_EXPIRED });
+  const auth = await readStoredAgentAuth(agent);
+  assert.equal(auth.status, 'expired');
+  assert.match(await remoteCredentialProblem(agent) ?? '', /stored Claude login has expired/);
+  assert.ok(!JSON.stringify([...failures.values()]).includes('rotated-away'), 'only a fingerprint is recorded');
+
+  // A re-login (or a write-back of a rotated token) stores another refresh token.
+  storeLogin(agent, 'sk-ant-ort01-new-login');
+  assert.equal((await readStoredAgentAuth(agent)).status, 'ready');
+});
+
+test('a later successful run clears the recorded failure', async () => {
+  const agent = claudeAgent();
+  storeLogin(agent, 'sk-ant-ort01-flaky');
+  await noteClaudeRunAuthOutcome(agent, { success: false, error: OAUTH_EXPIRED });
+  assert.equal((await readStoredAgentAuth(agent)).status, 'expired');
+
+  await noteClaudeRunAuthOutcome(agent, { success: true });
+  assert.equal((await readStoredAgentAuth(agent)).status, 'ready');
+});
+
+test('other run failures record nothing', async () => {
+  const agent = claudeAgent();
+  storeLogin(agent, 'sk-ant-ort01-still-good');
+  for (const error of [
+    'Claude AI usage limit reached|1765000000',
+    'API Error: 429 rate_limit_error: Number of request tokens has exceeded your per-minute rate limit',
+    'API Error: Connection error. getaddrinfo ENOTFOUND api.anthropic.com',
+    'Failed to authenticate. API Error: 403 Attention Required! | Cloudflare',
+    'The run timed out',
+  ]) {
+    await noteClaudeRunAuthOutcome(agent, { success: false, error });
+  }
+  assert.equal(failures.size, 0);
+  assert.equal((await readStoredAgentAuth(agent)).status, 'ready');
+});
+
+test('a failure recorded for another agent or another login does not apply', async () => {
+  const first = claudeAgent('claude-1');
+  const second = claudeAgent('claude-2');
+  storeLogin(first, 'sk-ant-ort01-first');
+  storeLogin(second, 'sk-ant-ort01-second');
+  await noteClaudeRunAuthOutcome(first, { success: false, error: OAUTH_EXPIRED });
+  assert.equal((await readStoredAgentAuth(first)).status, 'expired');
+  assert.equal((await readStoredAgentAuth(second)).status, 'ready');
+});

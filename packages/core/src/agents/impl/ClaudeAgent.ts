@@ -4,6 +4,7 @@ import { prepareAgentGitAccess, prepareAnalysisGitAccess } from '../agentGitAcce
 
 import logger from '../../utils/logger.js';
 import { isAgentCapacityError } from '../agentCapacity.js';
+import { noteClaudeRunAuthOutcome } from '../credentials/agentAuthFailures.js';
 import {
     Agent,
     AgentConfig,
@@ -118,7 +119,9 @@ export class ClaudeAgent implements Agent {
 
     /** Executes a task that modifies files in the worktree. */
     async executeTask(options: AgentTaskOptions): Promise<AgentExecutionResult> {
-        return executeWithExtensions(this.config, options, prepared => this.executeTaskWithoutExtensions(prepared));
+        const result = await executeWithExtensions(this.config, options, prepared => this.executeTaskWithoutExtensions(prepared));
+        await noteClaudeRunAuthOutcome(this.config, result);
+        return result;
     }
 
     private async executeTaskWithoutExtensions(options: AgentTaskOptions): Promise<AgentExecutionResult> {
@@ -311,6 +314,12 @@ export class ClaudeAgent implements Agent {
 
     /** Runs a lightweight, read-only analysis for planning, summarization, and PR reviews. */
     async analyze(prompt: string, options?: AnalyzeOptions): Promise<AnalysisResult> {
+        const result = await this.runAnalysis(prompt, options);
+        await noteClaudeRunAuthOutcome(this.config, result);
+        return result;
+    }
+
+    private async runAnalysis(prompt: string, options?: AnalyzeOptions): Promise<AnalysisResult> {
         const { context, model, taskId, taskNumber, prNumber, executionType, correlationId, repository, metadata, timeoutMs, responseFormat = 'text', reasoningLevel, useConfiguredReasoningLevel = false, suppressLlmLog, readOnlyWorkspacePath, allowReadOnlyCommands = false } = options || {};
         const startTime = Date.now();
 

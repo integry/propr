@@ -110,11 +110,29 @@ interface RefreshOutcome {
 
 const failureCooldowns = new Map<string, FailureRecord>();
 const rotationNameCache = new Map<string, string>();
+/** Credential files whose latest refresh the token endpoint rejected (the login is revoked or rotated away). */
+const rejectedRefreshes = new Set<string>();
+
+/**
+ * The token endpoint refused the refresh token itself: `invalid_grant` (400)
+ * or 401. Other failures (5xx, timeouts, a lost lock) say nothing of the login.
+ */
+const REJECTED_REFRESH_DETAILS = new Set(['HTTP 400', 'HTTP 401']);
 
 /** Reset in-memory cooldown and derived-name state (intended for tests). */
 export function resetClaudeOAuthRefreshState(): void {
     failureCooldowns.clear();
     rotationNameCache.clear();
+    rejectedRefreshes.clear();
+}
+
+/**
+ * Whether the latest refresh of `${hostConfigPath}/.credentials.json` settled
+ * here was rejected by the token endpoint, so the stored login no longer works.
+ * A cooldown keeps the answer of the refresh that started it.
+ */
+export function claudeRefreshRejected(hostConfigPath: string): boolean {
+    return rejectedRefreshes.has(path.join(hostConfigPath, '.credentials.json'));
 }
 
 /**
@@ -455,6 +473,11 @@ function refreshRequest(
 
 /** Update the cooldown for an outcome and hand back its status. */
 function settleOutcome(key: string, outcome: RefreshOutcome, now: () => number, cooldownMs: number): ClaudeOAuthRefreshStatus {
+    if (outcome.status === 'failed' && outcome.detail && REJECTED_REFRESH_DETAILS.has(outcome.detail)) {
+        rejectedRefreshes.add(key);
+    } else if (outcome.status !== 'cooldown') {
+        rejectedRefreshes.delete(key);
+    }
     if (outcome.status === 'failed') {
         failureCooldowns.set(key, { mtimeMs: outcome.mtimeMs, retryAt: now() + cooldownMs });
         logger.warn({ detail: outcome.detail },

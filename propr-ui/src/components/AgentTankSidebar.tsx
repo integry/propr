@@ -97,6 +97,9 @@ const MetricRow: React.FC<MetricRowProps> = ({ metric, compact = false }) => (
   </div>
 );
 
+// A row whose provider rejected the account's login: no usage can be measured until it logs in again.
+const LOGIN_EXPIRED_LABEL = 'Login expired';
+
 interface AgentRowProps {
   agent: AgentUsageData;
   expanded: boolean;
@@ -164,7 +167,15 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, s
         {/* leading-none keeps the right-hand text boxes shorter than the 14px icon
             slot on the left, so the row height stays an even 14px and the chevron,
             provider icon, and label center on whole pixels. */}
-        {agent.error ? (
+        {agent.authError === 'expired' ? (
+          <span
+            className="flex-none text-[10px] leading-none text-red-500"
+            title={agent.error ?? undefined}
+            data-testid="usage-login-expired"
+          >
+            {LOGIN_EXPIRED_LABEL}
+          </span>
+        ) : agent.error ? (
           <span className="flex-none text-[10px] leading-none text-red-500">Error</span>
         ) : primaryMetric && !expanded ? (
           <div className="flex flex-none items-center gap-1">
@@ -226,12 +237,17 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, s
 
 interface SummaryItem {
   name: string;
-  percent: number;
+  percent?: number;
+  // Set instead of `percent` when the row's login was rejected.
+  authError?: 'expired';
   staleTitle?: string;
 }
 
 function usageSummary(agents: AgentUsageData[], freshness: UsageFreshness): SummaryItem[] {
-  return agents.flatMap(agent => {
+  return agents.flatMap((agent): SummaryItem[] => {
+    if (agent.authError === 'expired') {
+      return [{ name: getProviderDisplayName(agent.name), authError: agent.authError }];
+    }
     const metric = getPrimaryMetric(agent);
     return metric ? [{
       name: getProviderDisplayName(agent.name),
@@ -243,7 +259,7 @@ function usageSummary(agents: AgentUsageData[], freshness: UsageFreshness): Summ
 
 function usageSummaryTitle(items: SummaryItem[], freshness: UsageFreshness): string {
   return [
-    ...items.map(item => `${item.name} ${item.percent}%`),
+    ...items.map(item => `${item.name} ${item.authError ? LOGIN_EXPIRED_LABEL : `${item.percent}%`}`),
     ...(freshness.note ? [`${freshness.note}: ${freshness.issue}`] : []),
     ...(freshness.waiting ? [freshness.issue] : []),
   ].join(' · ');
@@ -258,7 +274,10 @@ const UsageSummaryItems: React.FC<{ items: SummaryItem[]; waitingText?: string }
         <React.Fragment key={item.name}>
           {index > 0 && <span className="text-slate-300" aria-hidden="true"> · </span>}
           <span className={item.staleTitle ? 'opacity-50 grayscale' : undefined} data-stale={item.staleTitle ? 'true' : undefined}>
-            {item.name} <span className={getTextColor(item.percent)}>{item.percent}%</span>
+            {item.name}{' '}
+            {item.authError || item.percent === undefined
+              ? <span className="text-red-500">{LOGIN_EXPIRED_LABEL}</span>
+              : <span className={getTextColor(item.percent)}>{item.percent}%</span>}
           </span>
         </React.Fragment>
       ))}

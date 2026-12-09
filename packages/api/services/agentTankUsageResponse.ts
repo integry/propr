@@ -15,13 +15,68 @@ export interface AgentTankUsageResponse {
   detail?: string;
 }
 
+/** A usage row that carries no measurement because the provider rejected the account's login. */
+export type AgentTankAuthErrorRow = AgentStatusResponse & { authError: 'expired' };
+
+export const CLAUDE_USAGE_LOGIN_EXPIRED = 'The stored Claude login has expired. Log in again in Coding agents.';
+
+/**
+ * Whether every enabled Claude agent that has a stored login has it rejected
+ * (expired, or refused by the provider), so no probe can measure Claude.
+ * False when any Claude login is usable, or none is stored.
+ */
+async function claudeLoginsExpired(): Promise<boolean> {
+  try {
+    // Loaded here, not at module scope, so readers without the credential store
+    // (and tests that replace @propr/core) still get the usage response.
+    const { readStoredAgentAuth } = await import('./agentCredentialStore.js');
+    const claude = (await configManager.loadAgents()).filter(agent => agent.enabled && agent.type === 'claude');
+    const statuses = await Promise.all(claude.map(agent => readStoredAgentAuth(agent).then(auth => auth.status)));
+    return statuses.includes('expired') && !statuses.includes('ready');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The Claude row when its login is known to be expired and nothing current
+ * was measured for it: the Usage block keeps a Claude line saying so instead
+ * of dropping it (or showing numbers from before the login stopped working).
+ */
+async function claudeAuthErrorRow(
+  view: { agents: Record<string, AgentStatusResponse>; stale: string[] },
+  loginsExpired: () => Promise<boolean>,
+): Promise<AgentTankAuthErrorRow | undefined> {
+  const current = view.agents.claude;
+  if (current && !view.stale.includes('claude') && !current.error) return undefined;
+  if (!await loginsExpired()) return undefined;
+  return { name: 'claude', usage: {}, error: CLAUDE_USAGE_LOGIN_EXPIRED, authError: 'expired' };
+}
+
+/** The view with Claude's row replaced by its login-expired row, when it has one. */
+async function withClaudeAuthError<T extends { agents: Record<string, AgentStatusResponse>; measuredAt: Record<string, string>; stale: string[] }>(
+  view: T, loginsExpired: () => Promise<boolean>,
+): Promise<T> {
+  const row = await claudeAuthErrorRow(view, loginsExpired);
+  if (!row) return view;
+  const measuredAt = Object.fromEntries(Object.entries(view.measuredAt).filter(([name]) => name !== 'claude'));
+  return {
+    ...view,
+    agents: { ...view.agents, claude: row },
+    measuredAt,
+    stale: view.stale.filter(name => name !== 'claude'),
+  };
+}
+
 /**
  * Read the usage the sidebar shows. In bundled mode a probe that was skipped,
  * is still running or failed never hides the block: the last successful
  * measurement of each account comes back marked stale, with the probe issue
  * alongside it. `error` is set only when there is nothing to show at all.
  */
-export async function readAgentTankUsageResponse(options: { observe?: boolean } = {}): Promise<AgentTankUsageResponse> {
+export async function readAgentTankUsageResponse(
+  options: { observe?: boolean; claudeLoginsExpired?: () => Promise<boolean> } = {},
+): Promise<AgentTankUsageResponse> {
   const settings = await configManager.loadAgentTankSettings();
   if (settings.mode === 'disabled') return { enabled: false };
   const agents = await getAgentTankStatuses();
@@ -31,7 +86,7 @@ export async function readAgentTankUsageResponse(options: { observe?: boolean } 
   if (settings.mode !== 'bundled') {
     return agents ? { enabled: true, mode: settings.mode, agents } : { enabled: true, mode: settings.mode, error: 'unreachable' };
   }
-  const view = await getBundledUsageView(agents);
+  const view = await withClaudeAuthError(await getBundledUsageView(agents), options.claudeLoginsExpired ?? claudeLoginsExpired);
   if (Object.keys(view.agents).length === 0) {
     // Nothing to show. A run that measured nothing (`agents` is undefined) or
     // settled empty with a probe issue (`{}`: every configured account was left

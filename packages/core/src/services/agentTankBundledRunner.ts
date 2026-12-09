@@ -21,6 +21,7 @@ import {
     settleClaudeHostRefresh,
     type ClaudeOAuthRefreshStatus,
 } from './agentTankClaudeOAuthRefresh.js';
+import { noteClaudeProbeRefresh } from './agentTankClaudeLoginOutcome.js';
 import { parseAgentTankStatusMap, toProprAgent, type AgentStatusResponse } from './agentTankTypes.js';
 import { buildBundledUsageView, describesConfiguredAccount, noteUnmeasured, outstandingProbeIssue, recordLastKnown, resetLastKnown, type BundledUsageView } from './agentTankBundledLastKnown.js';
 
@@ -261,6 +262,7 @@ async function runDockerProbe(dockerSources: BundledCredentialSource[]): Promise
         for (const source of sources) {
             if (source.entry.provider === 'claude') {
                 const status = await refreshClaudeCredentials(source, image);
+                await noteClaudeProbeRefresh(source.agent.id, source.hostPath, status);
                 // Anything else is either still expired or unknown. Agent Tank
                 // would then retry the refresh inside the container: traffic the
                 // cooldown must stop, and a rotated token that dies with the

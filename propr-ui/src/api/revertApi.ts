@@ -155,6 +155,8 @@ export interface AgentUsageData {
     fiveHour?: { percentUsed: number; resetsIn?: string };
   } | null;
   error?: string | null;
+  /** Set when the row carries no usage because the provider rejected the account's login. */
+  authError?: 'expired';
   isRefreshing?: boolean;
 }
 
