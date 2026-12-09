@@ -19,7 +19,9 @@ import { noteAgentTankUsageEnabled } from './usageHistory/useUsageMetricHistory'
 import { describeFreshness, useMinuteClock, type UsageFreshness } from './agentTankUsageFreshness';
 import { UsageLoadingPlaceholder } from './AgentTankUsagePlaceholder';
 import { useRememberUsageShown } from './agentTankUsageShown';
-import { AgentRowStatus, LOGIN_EXPIRED_LABEL } from './AgentTankRowStatus';
+import { AgentRowStatus } from './AgentTankRowStatus';
+import { usageSummary, usageSummaryTitle } from './agentTankSummaryItems';
+import { UsageSummaryItems } from './AgentTankUsageSummary';
 
 // Which provider rows are expanded is a preference, not session state: someone
 // watching Claude's weekly quotas wants the same rows open after a reload.
@@ -206,56 +208,6 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, s
         </div>
       )}
     </div>
-  );
-};
-
-interface SummaryItem {
-  name: string;
-  percent?: number;
-  // Set instead of `percent` when the row's login was rejected.
-  authError?: 'expired';
-  staleTitle?: string;
-}
-
-function usageSummary(agents: AgentUsageData[], freshness: UsageFreshness): SummaryItem[] {
-  return agents.flatMap((agent): SummaryItem[] => {
-    if (agent.authError === 'expired') {
-      return [{ name: getProviderDisplayName(agent.name), authError: agent.authError }];
-    }
-    const metric = getPrimaryMetric(agent);
-    return metric ? [{
-      name: getProviderDisplayName(agent.name),
-      percent: metric.percent,
-      staleTitle: freshness.rowTitle(agent.name),
-    }] : [];
-  });
-}
-
-function usageSummaryTitle(items: SummaryItem[], freshness: UsageFreshness): string {
-  return [
-    ...items.map(item => `${item.name} ${item.authError ? LOGIN_EXPIRED_LABEL : `${item.percent}%`}`),
-    ...(freshness.note ? [`${freshness.note}: ${freshness.issue}`] : []),
-    ...(freshness.waiting ? [freshness.issue] : []),
-  ].join(' · ');
-}
-
-// One line of percentages ("Claude 25% · Codex 7%"); stale entries are greyed.
-const UsageSummaryItems: React.FC<{ items: SummaryItem[]; waitingText?: string }> = ({ items, waitingText }) => {
-  if (items.length === 0) return waitingText ? <span className="text-slate-400">{waitingText}</span> : null;
-  return (
-    <>
-      {items.map((item, index) => (
-        <React.Fragment key={item.name}>
-          {index > 0 && <span className="text-slate-300" aria-hidden="true"> · </span>}
-          <span className={item.staleTitle ? 'opacity-50 grayscale' : undefined} data-stale={item.staleTitle ? 'true' : undefined}>
-            {item.name}{' '}
-            {item.authError || item.percent === undefined
-              ? <span className="text-red-500">{LOGIN_EXPIRED_LABEL}</span>
-              : <span className={getTextColor(item.percent)}>{item.percent}%</span>}
-          </span>
-        </React.Fragment>
-      ))}
-    </>
   );
 };
 
