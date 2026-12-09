@@ -4,7 +4,6 @@ import {
   PROPR_VERSION,
   buildFlyMachineRollbackSwitch,
   buildFlyRollbackRestoreAbort,
-  createFlyMachineUpdateClient,
   flyMachineAppImage,
   flyRollbackCliCommand,
   flyRollbackRestorePlan,
@@ -15,6 +14,7 @@ import {
 } from '@propr/shared';
 import type { RollbackRestoreOutcome } from '@propr/core';
 import { createUpdateStore, type UpdateStore } from './updateStore.js';
+import { flyMachineUpdateClient, flyMachines } from './flyMachines.js';
 import { markUpdateRolledBack, recordFailure } from './rollbackRestoreRecord.js';
 
 /**
@@ -129,7 +129,7 @@ export async function runRollbackRestoreFromEnv(env: NodeJS.ProcessEnv = process
   if (!app || !machineId) throw new Error('FLY_APP_NAME and FLY_MACHINE_ID are not set');
   if (!plan.tokenSecret) throw new Error(`${FLY_ROLLBACK_RESTORE_ENV} names no Fly secret for the token`);
   const token = readFlyTokenSecret(env, plan.tokenSecret);
-  const client = overrides.client ?? createFlyMachineUpdateClient({ app, machineId, token, baseUrl: 'http://_api.internal:4280' });
+  const client = overrides.client ?? flyMachineUpdateClient(flyMachines(app, token), machineId);
   const log = (message: string) => console.log(`[update-rollback] ${message}`);
   log(`rolling Machine ${machineId} back from ${plan.fromImage} to ${plan.toImage}`);
   const core = await import('@propr/core');

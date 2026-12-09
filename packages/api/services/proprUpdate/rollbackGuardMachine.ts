@@ -1,9 +1,8 @@
 import { randomBytes } from 'node:crypto';
+import type { MachinesClient } from '@propr/core/fly-machines';
 import {
   FLY_ROLE_METADATA_KEY,
-  FlyUpdateApiError,
   flyPublicUrl,
-  flyTokenAuthorization,
   type FlyMachineSnapshot,
 } from '@propr/shared';
 import {
@@ -95,64 +94,8 @@ export function buildRollbackGuardMachine(input: {
   };
 }
 
-/** The app-level Machines API calls the guard's lifecycle needs. */
-export interface FlyAppMachinesClient {
-  createMachine(body: JsonRecord): Promise<FlyMachineSnapshot>;
-  waitStarted(machine: FlyMachineSnapshot, timeoutSeconds: number): Promise<void>;
-  destroyMachine(machineId: string): Promise<void>;
-  /**
-   * Sets the app secret `name` (`POST /v1/apps/<app>/secrets/<name>`), without
-   * a deploy: Machines created or updated later read it by name.
-   */
-  setAppSecret(name: string, value: string): Promise<void>;
-  /** Removes the app secret `name`; nothing when there is none. */
-  deleteAppSecret(name: string): Promise<void>;
-}
-
-export function createFlyAppMachinesClient(options: { app: string; token: string; baseUrl: string; fetchImpl?: typeof fetch }): FlyAppMachinesClient {
-  const fetchImpl = options.fetchImpl ?? fetch;
-  const authorization = flyTokenAuthorization(options.token);
-  const app = `${options.baseUrl.replace(/\/+$/, '')}/v1/apps/${encodeURIComponent(options.app)}`;
-  const base = `${app}/machines`;
-  const call = async (method: string, path: string, body?: unknown, options: { timeoutMs?: number; root?: string } = {}): Promise<string> => {
-    const { timeoutMs = 60_000, root = base } = options;
-    const response = await fetchImpl(`${root}${path}`, {
-      method,
-      headers: { Authorization: authorization, Accept: 'application/json', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    const text = await response.text().catch(() => '');
-    if (!response.ok) throw new FlyUpdateApiError(response.status, `Fly Machines API ${method} ${root === base ? "machines" : ""}${path} failed with HTTP ${response.status}${text.trim() ? `: ${text.trim().slice(0, 200)}` : ''}`);
-    return text;
-  };
-  return {
-    async createMachine(body) {
-      const parsed = JSON.parse(await call('POST', '', body)) as FlyMachineSnapshot;
-      if (!parsed || typeof parsed.id !== 'string') throw new FlyUpdateApiError(200, 'Fly Machines API did not return the new Machine');
-      return parsed;
-    },
-    async waitStarted(machine, timeoutSeconds) {
-      const query = new URLSearchParams({ state: 'started', timeout: String(timeoutSeconds) });
-      if (machine.instance_id) query.set('instance_id', machine.instance_id);
-      await call('GET', `/${encodeURIComponent(machine.id)}/wait?${query}`, undefined, { timeoutMs: (timeoutSeconds + 10) * 1000 });
-    },
-    async destroyMachine(machineId) {
-      await call('DELETE', `/${encodeURIComponent(machineId)}?force=true`);
-    },
-    async setAppSecret(name, value) {
-      // The value goes in the request body only; the error message never carries it (Fly does not echo it).
-      await call('POST', `/secrets/${encodeURIComponent(name)}`, { value }, { timeoutMs: 30_000, root: app });
-    },
-    async deleteAppSecret(name) {
-      try {
-        await call('DELETE', `/secrets/${encodeURIComponent(name)}`, undefined, { timeoutMs: 30_000, root: app });
-      } catch (error) {
-        if (!(error instanceof FlyUpdateApiError && error.status === 404)) throw error;
-      }
-    },
-  };
-}
+/** The app-level Machines API calls the guard's lifecycle needs ({@link MachinesClient}, or a test stub). */
+export type FlyAppMachinesClient = Pick<MachinesClient, 'createMachine' | 'waitForState' | 'destroy'>;
 
 /** Starts the guard Machine for an update; null when the instance has no HTTP service it could answer on. */
 export async function launchRollbackGuard(input: {
@@ -185,9 +128,9 @@ export async function launchRollbackGuard(input: {
   const guard = await input.client.createMachine(built.body);
   try {
     // The rollback must be reachable before the instance goes down.
-    await input.client.waitStarted(guard, 60);
+    await input.client.waitForState(guard.id, 'started', 60, guard.instance_id);
   } catch (error) {
-    await input.client.destroyMachine(guard.id).catch(() => undefined);
+    await input.client.destroy(guard.id).catch(() => undefined);
     throw error;
   }
   return { machineId: guard.id, url: flyPublicUrl(input.app), key, expiresAt: new Date(deadlineAt).toISOString() };

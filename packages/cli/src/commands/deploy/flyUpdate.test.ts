@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { FLY_PREVIOUS_IMAGE_METADATA_KEY, FLY_ROLE_METADATA_KEY, FLY_ROLLBACK_RESTORE_ENTRY, FLY_UPDATE_GUARD_ROLE, FLY_UPDATE_TOKEN_ENV, FlyUpdateApiError, buildFlyMachineRollbackSwitch, buildFlyRollbackRestoreAbort, flyRollbackRestorePlan, proprImageVersion, type FlyMachineImageUpdate, type FlyMachineSnapshot, type IdleBlocker } from "@propr/shared";
+import { FLY_PREVIOUS_IMAGE_METADATA_KEY, FLY_ROLE_METADATA_KEY, FLY_ROLLBACK_RESTORE_ENTRY, FLY_UPDATE_GUARD_ROLE, FLY_UPDATE_TOKEN_ENV, buildFlyMachineRollbackSwitch, buildFlyRollbackRestoreAbort, flyRollbackRestorePlan, proprImageVersion, type FlyMachineImageUpdate, type FlyMachineSnapshot, type IdleBlocker } from "@propr/shared";
+import { FlyApiError } from "./flyMachinesApi.js";
 import { runFlyUpdate, selectControlPlaneMachine, type FlyUpdateCliDeps } from "./flyUpdate.js";
 
 /** The digest the registry stub resolves every release tag to: an update deploys `tag@digest`. */
@@ -116,7 +117,7 @@ test("the switch is sent once; a refused switch changes nothing", async () => {
   await runFlyUpdate({ app: "my-propr" }, d.value);
   assert.deepEqual(d.events, ["switch"]);
 
-  const refused = deps({ updateMachine: async () => { throw new FlyUpdateApiError(500, "Fly Machines API POST machine m-cp failed with HTTP 500"); } });
+  const refused = deps({ updateMachine: async () => { throw new FlyApiError("POST", "/apps/my-propr/machines/m-cp", 500, ""); } });
   await assert.rejects(runFlyUpdate({ app: "my-propr" }, refused.value), /HTTP 500/);
   assert.deepEqual(refused.updates, []);
 });
@@ -174,7 +175,7 @@ test("a rollback of a Machine Fly left stopped starts it after the update, so th
     updateMachine: async (_app, id, body) => { d.updates.push(body); machine.config = structuredClone(body.config); return { id, state: machine.state, config: body.config }; },
     startMachine: async (_app, id) => {
       starts.push(id);
-      if (startRefusals > 0) { startRefusals -= 1; throw new FlyUpdateApiError(500, "Fly Machines API POST machine m-cp start failed with HTTP 500"); }
+      if (startRefusals > 0) { startRefusals -= 1; throw new FlyApiError("POST", "/apps/my-propr/machines/m-cp/start", 500, ""); }
       machine.state = "started";
     },
     waitStarted: async () => {
@@ -449,7 +450,7 @@ test("a switch Fly applied but whose answer was lost is followed through", async
 });
 
 test("a switch Fly never answered that the Machine does not show says how to recover", async () => {
-  for (const error of [lostAnswer(), new TypeError("fetch failed"), new FlyUpdateApiError(504, "Fly Machines API POST machine m-cp failed with HTTP 504")]) {
+  for (const error of [lostAnswer(), new TypeError("fetch failed"), new FlyApiError("POST", "/apps/my-propr/machines/m-cp", 504, "")]) {
     const d = deps();
     d.value.updateMachine = async () => { d.events.push("switch"); throw error; };
     await assert.rejects(runFlyUpdate({ app: "my-propr" }, d.value), /did not confirm the switch[\s\S]*fly status --app my-propr[\s\S]*--update --rollback --app my-propr/);

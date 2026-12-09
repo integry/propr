@@ -5,7 +5,6 @@ import {
   countUpdateRunningWork,
   describeUpdateRunningWork,
   FLY_PREVIOUS_IMAGE_METADATA_KEY,
-  FlyUpdateApiError,
   buildFlyMachineImageUpdate,
   FlyPreviousImageUnpinnedError,
   buildFlyMachineRollbackSwitch,
@@ -15,7 +14,9 @@ import {
   proprAppImageLabels,
   reconcileFailedFlySwitch,
   compareStableVersions,
-  createFlyMachineUpdateClient,
+  flyApiErrorStatus,
+  isDefinitiveFlyRefusal,
+  isFlyTokenDenied,
   startFlyMachineIfStopped,
   flyMachineAppImage,
   isStableVersion,
@@ -184,37 +185,21 @@ test('a Machine without the ProPR image is not updated', () => {
   assert.throws(() => buildFlyMachineImageUpdate({ id: 'm', config: { image: 'nginx:1' } }, 'docker.io/propr/app:0.10.0'), /does not run the ProPR app image/);
 });
 
-test('the Machines API client sends the token and reports an insufficient one without leaking it', async () => {
-  const calls: Array<{ url: string; init: RequestInit }> = [];
-  const fetchImpl = (async (url: string, init: RequestInit) => {
-    calls.push({ url, init });
-    if (init.method === 'POST') return new Response('{"error":"unauthorized"}', { status: 403 });
-    return new Response(JSON.stringify({ id: 'm1', config: { image: 'docker.io/propr/app:0.9.4' } }), { status: 200 });
-  }) as typeof fetch;
-  const client = createFlyMachineUpdateClient({ app: 'my-app', machineId: 'm1', token: 'FlyV1 secret-token', baseUrl: 'http://_api.internal:4280/', fetchImpl });
-  const machine = await client.getMachine();
-  assert.equal(machine.id, 'm1');
-  assert.equal(calls[0].url, 'http://_api.internal:4280/v1/apps/my-app/machines/m1');
-  assert.equal((calls[0].init.headers as Record<string, string>).Authorization, 'FlyV1 secret-token');
-  await assert.rejects(client.updateMachine({ config: {}, skip_launch: false }), (error: unknown) => {
-    assert.ok(error instanceof FlyUpdateApiError);
-    assert.equal(error.status, 403);
-    assert.match(error.message, /does not cover app my-app/);
-    assert.doesNotMatch(error.message, /secret-token/);
-    return true;
-  });
+test('a failed Machines API call is read by the status the existing clients carry', () => {
+  const refused = Object.assign(new Error('Fly Machines API POST returned HTTP 422'), { status: 422 });
+  const denied = Object.assign(new Error('Fly Machines API GET returned HTTP 403'), { status: 403 });
+  const gateway = Object.assign(new Error('Fly Machines API POST returned HTTP 504'), { status: 504 });
+  assert.equal(flyApiErrorStatus(refused), 422);
+  assert.equal(flyApiErrorStatus(new TypeError('fetch failed')), null);
+  assert.equal(flyApiErrorStatus({ status: 500 }), null);
+  assert.equal(isDefinitiveFlyRefusal(refused), true);
+  assert.equal(isDefinitiveFlyRefusal(gateway), false);
+  assert.equal(isDefinitiveFlyRefusal(new TypeError('fetch failed')), false);
+  assert.equal(isFlyTokenDenied(denied), true);
+  assert.equal(isFlyTokenDenied(refused), false);
 });
 
-test('a stopped Machine is started with POST …/start, read again and retried when Fly refuses (G6)', async () => {
-  const calls: string[] = [];
-  const fetchImpl = (async (url: string, init?: RequestInit) => {
-    calls.push(`${init?.method ?? 'GET'} ${url}`);
-    return new Response(JSON.stringify({ previous_state: 'stopped' }), { status: 200 });
-  }) as typeof fetch;
-  const client = createFlyMachineUpdateClient({ app: 'my-app', machineId: 'm1', token: 'secret', baseUrl: 'https://api.machines.dev', fetchImpl });
-  await client.startMachine?.();
-  assert.deepEqual(calls, ['POST https://api.machines.dev/v1/apps/my-app/machines/m1/start']);
-
+test('a stopped Machine is started, read again and retried when Fly refuses (G6)', async () => {
   let state = 'stopped';
   let refusals = 1;
   const starts: number[] = [];
@@ -222,7 +207,7 @@ test('a stopped Machine is started with POST …/start, read again and retried w
     getMachine: async () => ({ id: 'm1', state }),
     startMachine: async () => {
       starts.push(1);
-      if (refusals-- > 0) throw new FlyUpdateApiError(412, 'not yet');
+      if (refusals-- > 0) throw Object.assign(new Error('not yet'), { status: 412 });
       state = 'started';
     },
     sleep: async () => undefined,

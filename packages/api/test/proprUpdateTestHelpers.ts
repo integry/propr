@@ -5,7 +5,6 @@ import { join } from 'node:path';
 import { after } from 'node:test';
 import {
   FLY_ROLLBACK_RESTORE_ENTRY,
-  FlyUpdateApiError,
   buildFlyMachineRollbackSwitch,
   flyMachineAppImage,
   flyRollbackRestorePlan,
@@ -15,6 +14,7 @@ import {
   type FlyMachineUpdateClient,
   type ProprRelease,
 } from '@propr/shared';
+import { MachinesHttpError } from '@propr/core/fly-machines';
 import { createReleaseChecker } from '../services/proprUpdate/releaseChecker.js';
 import { createUpdateStore, type UpdateStore } from '../services/proprUpdate/updateStore.js';
 import {
@@ -107,7 +107,7 @@ export function harness(options: {
       };
     },
     createClient: (_context, token): FlyMachineUpdateClient => {
-      const deny = () => { throw new FlyUpdateApiError(403, `the Fly token does not cover app ${FLY_ENV.FLY_APP_NAME} (HTTP 403)`); };
+      const deny = () => { throw new MachinesHttpError('GET', 403); };
       return {
         getMachine: async () => { tokensTried.push(token); if (!accepted.has(token)) deny(); return asRead(machine); },
         updateMachine: async body => { if (!accepted.has(token)) deny(); events.push('switch'); updates.push(body); return { id: machine.id, config: body.config }; },
@@ -120,7 +120,7 @@ export function harness(options: {
     rollbackDatabase: async () => ({ kind: 'compatible' }),
     tokenSecrets: {
       set: async ({ token, name, value }) => {
-        if (!accepted.has(token)) throw new FlyUpdateApiError(403, 'denied');
+        if (!accepted.has(token)) throw new MachinesHttpError('POST', 403);
         events.push(`secret-set:${name}`);
         secrets.set(name, value);
       },

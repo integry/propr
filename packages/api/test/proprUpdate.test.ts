@@ -3,7 +3,8 @@ import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { db } from '@propr/core';
-import { FLY_PREVIOUS_IMAGE_METADATA_KEY, FlyUpdateApiError } from '@propr/shared';
+import { FLY_PREVIOUS_IMAGE_METADATA_KEY } from '@propr/shared';
+import { MachinesHttpError } from '@propr/core/fly-machines';
 import { FLY_SETTINGS_TOKEN_SECRET, flyTokenFileSource } from '../services/proprUpdate/flyTokens.js';
 import { createReleaseChecker } from '../services/proprUpdate/releaseChecker.js';
 import { createUpdateStore } from '../services/proprUpdate/updateStore.js';
@@ -208,7 +209,8 @@ describe('Fly self-update', () => {
 
   test('refuses a token that does not cover the app, and falls through to one that does', async () => {
     const denied = harness({ acceptedTokens: [] });
-    await rejectsWith(prepareAndStart(createFlySelfUpdate(denied.deps), {}), 'TOKEN_INSUFFICIENT');
+    const refusal = await rejectsWith(prepareAndStart(createFlySelfUpdate(denied.deps), {}), 'TOKEN_INSUFFICIENT');
+    assert.equal(refusal.message, 'the Fly token does not cover app my-propr (HTTP 403); create one with `fly tokens create deploy -a my-propr`');
     assert.equal(denied.updates.length, 0);
 
     const fallback = harness({ env: { PROPR_FLY_MACHINE_STOP_TOKEN: 'stop-token' }, acceptedTokens: ['stop-token'] });
@@ -263,7 +265,7 @@ describe('Fly self-update', () => {
   test('a pasted token that cannot be made a Fly secret is not stored', async () => {
     const pasted = 'FlyV1 fm2_pasted';
     const h = harness({ env: { PROPR_FLY_UPDATE_TOKEN: '' }, acceptedTokens: [pasted] });
-    h.deps.tokenSecrets = { set: async () => { throw new FlyUpdateApiError(403, 'denied'); }, remove: async () => undefined };
+    h.deps.tokenSecrets = { set: async () => { throw new MachinesHttpError('POST', 403); }, remove: async () => undefined };
     const refused = await rejectsWith(createFlySelfUpdate(h.deps).saveToken(pasted), 'TOKEN_INSUFFICIENT');
     assert.match(refused.message, /could not be stored as the Fly secret PROPR_FLY_SETTINGS_TOKEN/);
     assert.equal(h.store.readToken(), null);
@@ -355,7 +357,7 @@ describe('Fly self-update', () => {
     const h = harness();
     h.deps.createClient = () => ({
       getMachine: async () => asRead(h.machine),
-      updateMachine: async () => { throw new FlyUpdateApiError(500, 'Fly Machines API POST machine m-123 failed with HTTP 500'); },
+      updateMachine: async () => { throw new MachinesHttpError('POST', 500); },
     });
     await rejectsWith(prepareAndStart(createFlySelfUpdate(h.deps), {}), 'FLY_API_FAILED');
     assert.equal(h.store.readRecord()?.phase, 'failed');

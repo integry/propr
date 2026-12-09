@@ -11,6 +11,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./fly-machines": {
+      "types": "./dist/agents/runtime/fly/api.d.ts",
+      "default": "./dist/agents/runtime/fly/api.js"
+    },
     "./diagnostics": {
       "types": "./dist/diagnostics/index.d.ts",
       "default": "./dist/diagnostics/index.js"

@@ -1,4 +1,5 @@
-import { FlyUpdateApiError } from '@propr/shared';
+import { flyApiErrorStatus, isFlyTokenDenied } from '@propr/shared';
+import { flyTokenDeniedMessage } from './flyMachines.js';
 
 /** Why a Fly self-update or rollback was refused; the HTTP status and code the routes answer with. */
 export type FlyUpdateErrorCode =
@@ -33,11 +34,11 @@ export class FlyUpdateError extends Error {
   }
 }
 
-/** A failed Machines API call as the refusal the routes answer with: a denied token, or Fly's own failure of `action`. */
-export function flyApiFailure(error: unknown, action: string): FlyUpdateError {
+/** A failed Machines API call for `app` as the refusal the routes answer with: a denied token, or Fly's own failure of `action`. */
+export function flyApiFailure(error: unknown, action: string, app: string): FlyUpdateError {
   if (error instanceof FlyUpdateError) return error;
-  if (error instanceof FlyUpdateApiError && (error.status === 401 || error.status === 403)) {
-    return new FlyUpdateError('TOKEN_INSUFFICIENT', 403, error.message);
+  if (isFlyTokenDenied(error)) {
+    return new FlyUpdateError('TOKEN_INSUFFICIENT', 403, flyTokenDeniedMessage(app, flyApiErrorStatus(error) ?? 403));
   }
   const message = error instanceof Error ? error.message : String(error);
   return new FlyUpdateError('FLY_API_FAILED', 502, `${action}: ${message}`);

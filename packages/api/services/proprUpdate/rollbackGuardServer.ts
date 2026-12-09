@@ -1,5 +1,5 @@
 import { createServer, request, type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { createFlyMachineUpdateClient } from '@propr/shared';
+import { flyMachineUpdateClient, flyMachines } from './flyMachines.js';
 import {
   FLY_EXIT_SAMPLE_INTERVAL_MS,
   RESTARTING_ANSWER,
@@ -213,7 +213,7 @@ export function runRollbackGuardFromEnv(env: NodeJS.ProcessEnv = process.env): S
   const config = JSON.parse(raw) as RollbackGuardConfig;
   if (!config.tokenSecret) throw new Error(`${ROLLBACK_GUARD_ENV} names no Fly secret for the token`);
   const token = readFlyTokenSecret(env, config.tokenSecret);
-  const client = createFlyMachineUpdateClient({ app: config.app, machineId: config.machineId, token, baseUrl: 'http://_api.internal:4280' });
+  const client = flyMachineUpdateClient(flyMachines(config.app, token), config.machineId);
   const instanceUrl = `http://${config.machineId}.vm.${config.app}.internal:${config.port}/health`;
   const guard = createRollbackGuard({
     config,

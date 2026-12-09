@@ -8,7 +8,6 @@ import {
   FLY_UPDATE_TOKEN_ENV,
   PROPR_ROLLBACK_RESTORE_LABEL,
   classifyUpdateRunningWork,
-  createFlyMachineUpdateClient,
   fetchLatestProprRelease,
   flyMachineShipsRollbackRestore,
   parseIdleShutdownStatus,
@@ -20,10 +19,11 @@ import {
 } from "@propr/shared";
 import { createConfigManager } from "../../config/index.js";
 import { createFlyctlRunner, detectFlyctl, FlyctlBackend } from "./flyctlBackend.js";
-import { FLY_MACHINES_API_URL, FlyMachinesApi } from "./flyMachinesApi.js";
+import { FlyMachinesApi } from "./flyMachinesApi.js";
 import { runFlyUpdate, type FlyUpdateCliDeps, type FlyUpdateCliOptions } from "./flyUpdate.js";
 
-const MACHINES_API_ORIGIN = FLY_MACHINES_API_URL.replace(/\/v1$/, "");
+/** How long one Machine read, update or start of the update may take. */
+const MACHINE_CALL_TIMEOUT_MS = 30_000;
 
 export interface FlyUpdateCommandOptions extends FlyUpdateCliOptions {
   token?: string;
@@ -109,11 +109,8 @@ export async function runFlyUpdateCommand(options: FlyUpdateCommandOptions): Pro
 
   const deps: FlyUpdateCliDeps = {
     listMachines: async (app) => (await api.listMachines(app)) as unknown as FlyMachineSnapshot[],
-    updateMachine: (app, machineId, body) => createFlyMachineUpdateClient({ app, machineId, token, baseUrl: MACHINES_API_ORIGIN }).updateMachine(body),
-    startMachine: async (app, machineId) => {
-      const client = createFlyMachineUpdateClient({ app, machineId, token, baseUrl: MACHINES_API_ORIGIN });
-      await client.startMachine?.();
-    },
+    updateMachine: async (app, machineId, body) => (await api.updateMachine(app, machineId, body, { timeoutMs: MACHINE_CALL_TIMEOUT_MS })) as unknown as FlyMachineSnapshot,
+    startMachine: (app, machineId) => api.startMachine(app, machineId, { timeoutMs: MACHINE_CALL_TIMEOUT_MS }),
     waitStarted: (app, machine) => api.waitForState(app, { id: machine.id, state: machine.state ?? "", region: machine.region ?? "", instance_id: machine.instance_id }, "started"),
     latestRelease: () => fetchLatestProprRelease(),
     imageDigest: (version) => resolveProprAppImageDigest(version),

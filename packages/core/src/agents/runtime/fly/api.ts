@@ -1,6 +1,7 @@
 import { calculateDelay } from '../../../utils/retryHandler.js';
 import { constants } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
+import type { FlyMachineSnapshot } from '@propr/shared';
 import type { FlyConfig } from './config.js';
 import { ExtensionStreamRedactor } from '../../../extensions/extensionOutput.js';
 import { redactSecrets } from '../../../utils/secretRedaction.js';
@@ -56,6 +57,8 @@ export interface MachinesApi {
 
 interface RequestOptions {
     body?: unknown;
+    /** Values redacted from an error detail besides the token and the client's `secrets`. */
+    redact?: readonly string[];
     signal?: AbortSignal;
     timeout?: number;
 }
@@ -119,26 +122,61 @@ export function flyErrorDetail(body: string, secrets: readonly string[] = []): s
     return detail || undefined;
 }
 
+/** The Machines API origin from outside Fly. */
+export const FLY_MACHINES_API_ORIGIN = 'https://api.machines.dev';
+/** The Machines API origin from inside a Fly Machine (no public egress needed). */
+export const FLY_INTERNAL_MACHINES_API_ORIGIN = 'http://_api.internal:4280';
+
+/** What {@link MachinesClient} needs: an agent runtime passes its whole {@link FlyConfig}. */
+export interface MachinesClientConfig {
+    app: string;
+    token: string;
+    /** Timeout of a Machine create, in ms (default 30 s). */
+    bootTimeout?: number;
+    /** Machines API origin; default {@link FLY_MACHINES_API_ORIGIN}. */
+    baseUrl?: string;
+}
+
+/**
+ * The Authorization header for a Fly token: macaroon tokens (`fly tokens
+ * create deploy`) carry their own `FlyV1 ` scheme; anything else is a Bearer token.
+ */
+export function flyMachinesAuthorization(token: string): string {
+    const trimmed = token.trim();
+    if (!trimmed) throw new Error('Fly token is empty');
+    return /^FlyV1\s/.test(trimmed) ? trimmed : 'Bearer ' + trimmed;
+}
+
+function machineSnapshot(method: string, data: unknown): FlyMachineSnapshot {
+    const machine = data as FlyMachineSnapshot | null;
+    if (!machine || typeof machine.id !== 'string') throw new Error(`Fly Machines API ${method} did not return a Machine`);
+    return machine;
+}
+
 export class MachinesClient implements MachinesApi {
+    private readonly appUrl: string;
     private readonly url: string;
     private readonly authorization: string;
     /** `secrets` are redacted from any Fly error message surfaced in a run failure. */
-    constructor(private readonly config: FlyConfig, private readonly secrets: readonly string[] = []) {
-        this.url = 'https://api.machines.dev/v1/apps/' + config.app + '/machines';
-        this.authorization = config.token.startsWith('FlyV1 ') ? config.token : 'Bearer ' + config.token;
+    constructor(private readonly config: MachinesClientConfig, private readonly secrets: readonly string[] = []) {
+        let origin = config.baseUrl ?? FLY_MACHINES_API_ORIGIN;
+        while (origin.endsWith('/')) origin = origin.slice(0, -1);
+        this.appUrl = origin + '/v1/apps/' + encodeURIComponent(config.app);
+        this.url = this.appUrl + '/machines';
+        this.authorization = flyMachinesAuthorization(config.token);
     }
 
-    private async request(method: string, url: string, { body, signal, timeout = 30_000 }: RequestOptions = {}) {
+    private async request(method: string, url: string, { body, signal, timeout = 30_000, redact = [] }: RequestOptions = {}) {
         const deadline = AbortSignal.timeout(timeout);
         const response = await fetch(url, { method, redirect: 'error',
-            headers: { Authorization: this.authorization, 'Content-Type': 'application/json' },
+            headers: { Authorization: this.authorization, Accept: 'application/json', 'Content-Type': 'application/json' },
             body: body === undefined ? undefined : JSON.stringify(body),
             signal: signal ? AbortSignal.any([deadline, signal]) : deadline });
         // A create or exec error body may echo the submitted configuration:
         // surface only Fly's redacted, truncated `error` string.
         if (!response.ok && !(method === 'DELETE' && response.status === 404)) {
             const body = await readBounded(response).catch(() => '');
-            throw new MachinesHttpError(method, response.status, flyErrorDetail(body, [this.config.token, ...this.secrets]));
+            throw new MachinesHttpError(method, response.status, flyErrorDetail(body, [this.config.token, ...this.secrets, ...redact]));
         }
         return response;
     }
@@ -230,6 +268,46 @@ export class MachinesClient implements MachinesApi {
 
     async destroy(id: string) {
         await this.request('DELETE', this.url + '/' + id + '?force=true&kill=true');
+    }
+
+    /** One Machine (`GET …/machines/<id>`). */
+    async getMachine(id: string): Promise<FlyMachineSnapshot> {
+        const response = await this.request('GET', this.url + '/' + encodeURIComponent(id));
+        return machineSnapshot('GET', await response.json().catch(() => null));
+    }
+
+    /** Updates a Machine (`POST …/machines/<id>`); the body's `skip_launch` says whether Fly restarts it. */
+    async updateMachine(id: string, body: unknown): Promise<FlyMachineSnapshot> {
+        const response = await this.request('POST', this.url + '/' + encodeURIComponent(id), { body });
+        return machineSnapshot('POST', await response.json().catch(() => null));
+    }
+
+    /** Starts a stopped Machine (`POST …/machines/<id>/start`). */
+    async startMachine(id: string): Promise<void> {
+        await this.request('POST', this.url + '/' + encodeURIComponent(id) + '/start');
+    }
+
+    /** Creates a Machine from a full request body (`POST …/machines`), unlike {@link create}, which launches an agent run. */
+    async createMachine(body: unknown, timeout = 60_000): Promise<FlyMachineSnapshot> {
+        const response = await this.request('POST', this.url, { body, timeout });
+        return machineSnapshot('POST', await response.json().catch(() => null));
+    }
+
+    /** Blocks until the Machine reaches `state`; Fly answers 408 when `timeoutSeconds` (at most 60) runs out. */
+    async waitForState(id: string, state: string, timeoutSeconds: number, instanceId?: string): Promise<void> {
+        const query = new URLSearchParams({ state, timeout: String(timeoutSeconds) });
+        if (instanceId) query.set('instance_id', instanceId);
+        await this.request('GET', this.url + '/' + encodeURIComponent(id) + '/wait?' + query, { timeout: (timeoutSeconds + 10) * 1000 });
+    }
+
+    /** Sets the app secret `name` (`POST /v1/apps/<app>/secrets/<name>`) without a deploy. The value is redacted from any error. */
+    async setAppSecret(name: string, value: string): Promise<void> {
+        await this.request('POST', this.appUrl + '/secrets/' + encodeURIComponent(name), { body: { value }, redact: [value] });
+    }
+
+    /** Removes the app secret `name`; nothing when there is none. */
+    async deleteAppSecret(name: string): Promise<void> {
+        await this.request('DELETE', this.appUrl + '/secrets/' + encodeURIComponent(name));
     }
 
     async logs(id: string, publish: (message: string) => void, signal: AbortSignal) {

@@ -1,7 +1,7 @@
-import { FLY_UPDATE_TOKEN_ENV, FlyUpdateApiError } from '@propr/shared';
+import { FLY_UPDATE_TOKEN_ENV, isFlyTokenDenied } from '@propr/shared';
 import { FlyUpdateError } from './flyUpdateError.js';
 import { FLY_SETTINGS_TOKEN_SECRET, type FlyTokenCandidate } from './flyTokens.js';
-import { createFlyAppMachinesClient } from './rollbackGuard.js';
+import { flyMachines } from './flyMachines.js';
 
 /** The app secret calls a token pasted in Settings needs (the Machines API; stubbed in tests). */
 export interface FlyTokenSecrets {
@@ -14,8 +14,8 @@ export interface FlyTokenSecrets {
 /** The app secrets through the Machines API from inside the Machine. */
 export function machinesApiTokenSecrets(baseUrl: string): FlyTokenSecrets {
   return {
-    set: ({ app, token, name, value }) => createFlyAppMachinesClient({ app, token, baseUrl }).setAppSecret(name, value),
-    remove: ({ app, token, name }) => createFlyAppMachinesClient({ app, token, baseUrl }).deleteAppSecret(name),
+    set: ({ app, token, name, value }) => flyMachines(app, token, baseUrl).setAppSecret(name, value),
+    remove: ({ app, token, name }) => flyMachines(app, token, baseUrl).deleteAppSecret(name),
   };
 }
 
@@ -37,7 +37,7 @@ export function createFlyTokenSecret(secrets: FlyTokenSecrets) {
       try {
         await secrets.set({ app, token: candidate.token, name: FLY_SETTINGS_TOKEN_SECRET, value: candidate.token });
       } catch (error) {
-        const denied = error instanceof FlyUpdateApiError && (error.status === 401 || error.status === 403);
+        const denied = isFlyTokenDenied(error);
         throw new FlyUpdateError(denied ? 'TOKEN_INSUFFICIENT' : 'FLY_API_FAILED', denied ? 403 : 502,
           `The token saved in Settings could not be stored as the Fly secret ${FLY_SETTINGS_TOKEN_SECRET} (${error instanceof Error ? error.message : String(error)}), `
           + 'which the Machines an update or a rollback starts read it from (it is never written into a Machine config). Nothing was changed. '

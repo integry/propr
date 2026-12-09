@@ -4,11 +4,11 @@ import {
   PROPR_AIR_GAPPED_ENV,
   PROPR_APP_IMAGE_REPOSITORY,
   PROPR_VERSION,
-  FlyUpdateApiError,
   buildFlyMachineImageUpdate,
   FlyPreviousImageUnpinnedError,
-  createFlyMachineUpdateClient,
+  flyApiErrorStatus,
   flyMachineAppImage,
+  isFlyTokenDenied,
   flyMachineRunningImage,
   normalizeStableVersion,
   pinProprAppImage,
@@ -23,7 +23,8 @@ import {
 import type { ReleaseChecker } from './releaseChecker.js';
 import { flyTokenCandidates, flyTokenFileSource, flyTokenFormatProblem, type FlyTokenCandidate, type FlyTokenSource } from './flyTokens.js';
 import { createFlyTokenSecret, machinesApiTokenSecrets, type FlyTokenSecrets } from './flyTokenSecret.js';
-import { createFlyAppMachinesClient, launchRollbackGuard } from './rollbackGuard.js';
+import { launchRollbackGuard } from './rollbackGuard.js';
+import { flyMachineUpdateClient, flyMachines, flyTokenDeniedMessage } from './flyMachines.js';
 import type { FlyUpdateRecord, UpdateStore } from './updateStore.js';
 import { FlyUpdateError, flyApiFailure as apiFailure } from './flyUpdateError.js';
 import { createPreparedUpdates, type FlyUpdatePlan, type PreparedFlyRollback, type PreparedFlyUpdate, type PreparedGuard, type PrepareFlyRollbackInput, type PrepareFlyUpdateInput, type RollbackFlyUpdateInput, type StartedFlyRollback, type StartedFlyUpdate, type StartFlyUpdateInput } from './preparedUpdates.js';
@@ -178,18 +179,17 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
   const env = () => deps.env ?? process.env;
   const currentVersion = deps.currentVersion ?? PROPR_VERSION;
   const now = deps.now ?? Date.now;
-  const createClient = deps.createClient ?? ((context, token) => createFlyMachineUpdateClient({
-    app: context.app, machineId: context.machineId, token, baseUrl: FLY_INTERNAL_MACHINES_API_URL,
-  }));
+  const createClient = deps.createClient
+    ?? ((context, token) => flyMachineUpdateClient(flyMachines(context.app, token, FLY_INTERNAL_MACHINES_API_URL), context.machineId));
   const imageDigest = deps.imageDigest ?? (version => resolveProprAppImageDigest(version));
   const launchGuard: RollbackGuardLauncher = deps.launchGuard ?? (async input => {
-    const client = createFlyAppMachinesClient({ app: input.context.app, token: input.token.token, baseUrl: FLY_INTERNAL_MACHINES_API_URL });
+    const client = flyMachines(input.context.app, input.token.token, FLY_INTERNAL_MACHINES_API_URL);
     const handle = await launchRollbackGuard({
       client, app: input.context.app, machine: input.machine, now: now(),
       fromImage: input.fromImage, toImage: input.toImage, fromVersion: input.fromVersion, toVersion: input.toVersion,
       token: flyTokenFileSource(input.token), watchRollback: input.watchRollback,
     });
-    return handle ? { handle, destroy: () => client.destroyMachine(handle.machineId) } : null;
+    return handle ? { handle, destroy: () => client.destroy(handle.machineId) } : null;
   });
   const tokenSecret = createFlyTokenSecret(deps.tokenSecrets ?? machinesApiTokenSecrets(FLY_INTERNAL_MACHINES_API_URL));
   const ensureTokenSecret = (context: FlyUpdateContext, candidate: FlyTokenCandidate) => tokenSecret.ensure(context.app, candidate);
@@ -214,7 +214,7 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
     if (candidates.length === 0) {
       throw new FlyUpdateError('TOKEN_REQUIRED', 428, `A Fly deploy token for app ${context.app} is needed. Create one with \`fly tokens create deploy -a ${context.app}\` and paste it here.`);
     }
-    let lastDenied: FlyUpdateApiError | null = null;
+    let lastDenied: number | null = null;
     for (const candidate of candidates) {
       const client = createClient(context, candidate.token);
       try {
@@ -222,15 +222,16 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
         machineRead = { at: now(), config: machine.config ?? null };
         return { client, machine, candidate };
       } catch (error) {
-        if (error instanceof FlyUpdateApiError && (error.status === 401 || error.status === 403)) {
-          lastDenied = error;
+        if (isFlyTokenDenied(error)) {
+          lastDenied = flyApiErrorStatus(error);
           continue;
         }
-        throw apiFailure(error, 'Reading this Machine failed');
+        throw apiFailure(error, 'Reading this Machine failed', context.app);
       }
     }
-    throw new FlyUpdateError('TOKEN_INSUFFICIENT', 403, lastDenied?.message
-      ?? `No Fly token covers app ${context.app}. Create one with \`fly tokens create deploy -a ${context.app}\`.`);
+    throw new FlyUpdateError('TOKEN_INSUFFICIENT', 403, lastDenied !== null
+      ? flyTokenDeniedMessage(context.app, lastDenied)
+      : `No Fly token covers app ${context.app}. Create one with \`fly tokens create deploy -a ${context.app}\`.`);
   };
 
   /** This Machine, read again with a client that already read it (a failure is the Machines API's, not a refusal). */
@@ -240,7 +241,7 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
       machineRead = { at: now(), config: machine.config ?? null };
       return machine;
     } catch (error) {
-      throw apiFailure(error, 'Reading this Machine again before the switch failed');
+      throw apiFailure(error, 'Reading this Machine again before the switch failed', resolveFlyUpdateContext(env())?.app ?? '');
     }
   };
 
@@ -288,7 +289,7 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
     try {
       await createClient(context, trimmed).getMachine();
     } catch (error) {
-      throw apiFailure(error, 'Checking the token failed');
+      throw apiFailure(error, 'Checking the token failed', context.app);
     }
     // Checked now, so a token that cannot be handed to the guard by name is refused before it is relied on.
     await ensureTokenSecret(context, { source: 'volume', token: trimmed });
@@ -352,7 +353,7 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
       if (outcome === 'switched') return record;
       if (outcome === 'refused') {
         onRefused?.();
-        const refused = apiFailure(error, failure);
+        const refused = apiFailure(error, failure, resolveFlyUpdateContext(env())?.app ?? '');
         try {
           deps.store.writeRecord({ ...record, phase: 'failed', finishedAt: new Date(now()).toISOString(), message: refused.message });
         } catch (writeError) {

@@ -690,18 +690,21 @@ export function buildFlyMachineRollbackSwitch(machine: FlyMachineSnapshot, toIma
   return update;
 }
 
-/** Macaroon tokens (`fly tokens create deploy`) carry their own `FlyV1 ` scheme; anything else is a Bearer token. */
-export function flyTokenAuthorization(token: string): string {
-  const trimmed = token.trim();
-  if (!trimmed) throw new Error('Fly token is empty');
-  return /^FlyV1\s/.test(trimmed) ? trimmed : `Bearer ${trimmed}`;
+/**
+ * The HTTP status of a failed Machines API call, or null when Fly never
+ * answered (a timeout, a lost connection). Both existing clients carry it:
+ * `MachinesHttpError` (`@propr/core/fly-machines`) and `FlyApiError` (the
+ * CLI's `FlyMachinesApi`).
+ */
+export function flyApiErrorStatus(error: unknown): number | null {
+  const status = error instanceof Error ? (error as Error & { status?: unknown }).status : undefined;
+  return typeof status === 'number' && Number.isInteger(status) ? status : null;
 }
 
-export class FlyUpdateApiError extends Error {
-  constructor(readonly status: number, message: string) {
-    super(message);
-    this.name = 'FlyUpdateApiError';
-  }
+/** Whether Fly refused a Machines API call because the token does not cover the app (HTTP 401/403). */
+export function isFlyTokenDenied(error: unknown): boolean {
+  const status = flyApiErrorStatus(error);
+  return status === 401 || status === 403;
 }
 
 /**
@@ -712,7 +715,8 @@ export class FlyUpdateApiError extends Error {
  * about the change: it may have been made.
  */
 export function isDefinitiveFlyRefusal(error: unknown): boolean {
-  return error instanceof FlyUpdateApiError && error.status >= 400 && error.status !== 502 && error.status !== 504;
+  const status = flyApiErrorStatus(error);
+  return status !== null && status >= 400 && status !== 502 && status !== 504;
 }
 
 /** What a Machine switch whose request failed did; see {@link reconcileFailedFlySwitch}. */
@@ -738,7 +742,11 @@ export async function reconcileFailedFlySwitch(
   return { outcome: isDefinitiveFlyRefusal(error) ? 'refused' : 'unknown', machine };
 }
 
-/** The two Machines API calls a self-update needs, scoped to one Machine. */
+/**
+ * The Machines API calls a self-update needs, scoped to one Machine.
+ * Implemented over the existing clients (`MachinesClient` in the API and the
+ * rollback guard, `FlyMachinesApi` in the CLI), and by test stubs.
+ */
 export interface FlyMachineUpdateClient {
   getMachine(): Promise<FlyMachineSnapshot>;
   updateMachine(body: FlyMachineImageUpdate['body']): Promise<FlyMachineSnapshot>;
@@ -803,69 +811,4 @@ export async function startFlyMachineIfStopped(input: {
     if (attempt < attempts) await sleep(input.retryMs ?? FLY_MACHINE_START_RETRY_MS);
   }
   return { outcome: 'failed', ...(error ? { error } : {}) };
-}
-
-/**
- * Machines API client for one Machine. `baseUrl` is
- * `http://_api.internal:4280` from inside the Machine, or
- * `https://api.machines.dev` from the CLI. A 401/403 throws
- * {@link FlyUpdateApiError} with the status so callers can say the token is
- * missing or does not cover the app.
- */
-export function createFlyMachineUpdateClient(options: {
-  app: string;
-  machineId: string;
-  token: string;
-  baseUrl: string;
-  fetchImpl?: typeof fetch;
-  timeoutMs?: number;
-}): FlyMachineUpdateClient {
-  const fetchImpl = options.fetchImpl ?? fetch;
-  const authorization = flyTokenAuthorization(options.token);
-  let baseUrl = options.baseUrl;
-  while (baseUrl.endsWith('/')) baseUrl = baseUrl.slice(0, -1);
-  const url = `${baseUrl}/v1/apps/${encodeURIComponent(options.app)}/machines/${encodeURIComponent(options.machineId)}`;
-  const call = async (method: 'GET' | 'POST', body?: unknown): Promise<FlyMachineSnapshot> => {
-    const response = await fetchImpl(url, {
-      method,
-      headers: {
-        Authorization: authorization,
-        Accept: 'application/json',
-        ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(options.timeoutMs ?? 30_000),
-    });
-    const text = await response.text().catch(() => '');
-    if (!response.ok) {
-      // The token is never part of the message.
-      const detail = text.trim().slice(0, 200);
-      const what = response.status === 401 || response.status === 403
-        ? `the Fly token does not cover app ${options.app} (HTTP ${response.status}); create one with \`fly tokens create deploy -a ${options.app}\``
-        : `Fly Machines API ${method} machine ${options.machineId} failed with HTTP ${response.status}${detail ? `: ${detail}` : ''}`;
-      throw new FlyUpdateApiError(response.status, what);
-    }
-    try {
-      const parsed = JSON.parse(text) as FlyMachineSnapshot;
-      if (!parsed || typeof parsed.id !== 'string') throw new Error('no id');
-      return parsed;
-    } catch {
-      throw new FlyUpdateApiError(response.status, `Fly Machines API ${method} machine ${options.machineId} did not return a Machine`);
-    }
-  };
-  return {
-    getMachine: () => call('GET'),
-    updateMachine: body => call('POST', body),
-    async startMachine() {
-      const response = await fetchImpl(`${url}/start`, {
-        method: 'POST',
-        headers: { Authorization: authorization, Accept: 'application/json' },
-        signal: AbortSignal.timeout(options.timeoutMs ?? 30_000),
-      });
-      const text = await response.text().catch(() => '');
-      if (!response.ok) {
-        throw new FlyUpdateApiError(response.status, `Fly Machines API POST machine ${options.machineId} start failed with HTTP ${response.status}${text.trim() ? `: ${text.trim().slice(0, 200)}` : ''}`);
-      }
-    },
-  };
 }

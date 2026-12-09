@@ -3,11 +3,11 @@ import { after, describe, test } from 'node:test';
 import { db } from '@propr/core';
 import {
   FLY_PREVIOUS_IMAGE_METADATA_KEY,
-  FlyUpdateApiError,
   type FlyMachineImageUpdate,
   type FlyMachineSnapshot,
   type FlyMachineUpdateClient,
 } from '@propr/shared';
+import { MachinesHttpError } from '@propr/core/fly-machines';
 import { createFlySelfUpdate, reconcileFlyUpdateAtBoot } from '../services/proprUpdate/flySelfUpdate.js';
 import { createRollbackGuard, hashRollbackKey, type RollbackGuardConfig } from '../services/proprUpdate/rollbackGuard.js';
 import { asRead, harness, prepareAndStart, rejectsWith, type Harness } from './proprUpdateTestHelpers.js';
@@ -54,7 +54,7 @@ describe('Fly self-update: a switch Fly did not answer is not taken for a refuse
     const cases: Array<{ error: unknown; unreadable?: boolean }> = [
       { error: lostAnswer() },
       { error: new TypeError('fetch failed') },
-      { error: new FlyUpdateApiError(504, 'Fly Machines API POST machine m-123 failed with HTTP 504') },
+      { error: new MachinesHttpError('POST', 504) },
       { error: lostAnswer(), unreadable: true },
     ];
     for (const { error, unreadable } of cases) {
@@ -70,7 +70,7 @@ describe('Fly self-update: a switch Fly did not answer is not taken for a refuse
 
   test('a switch Fly refused is still recorded as failed and removes the guard', async () => {
     const h = harness();
-    failingSwitch(h, new FlyUpdateApiError(422, 'Fly Machines API POST machine m-123 failed with HTTP 422: invalid config'), { applied: false });
+    failingSwitch(h, new MachinesHttpError('POST', 422, 'invalid config'), { applied: false });
     await rejectsWith(prepareAndStart(createFlySelfUpdate(h.deps), {}), 'FLY_API_FAILED');
     assert.deepEqual(h.events, ['guard', 'switch', 'guard-destroyed']);
     assert.equal(h.store.readRecord()?.phase, 'failed');
@@ -134,7 +134,7 @@ describe('rollback guard: a rollback Fly did not answer', () => {
   test('a rollback Fly refused is reported as failed and can be tried again', async () => {
     let refuse = true;
     const g = guardWith(async (body, machine) => {
-      if (refuse) throw new FlyUpdateApiError(422, 'Fly Machines API POST machine m-123 failed with HTTP 422');
+      if (refuse) throw new MachinesHttpError('POST', 422);
       machine.config = structuredClone(body.config);
     });
     const first = await g.guard.handle(rollbackRequest);
@@ -177,7 +177,7 @@ describe('Fly self-update: a failed note about an unconfirmed switch does not dr
 
   test('a refused update still removes the guard when its failure cannot be recorded', async () => {
     const h = harness();
-    failingSwitch(h, new FlyUpdateApiError(422, 'Fly Machines API POST machine m-123 failed with HTTP 422: invalid config'), { applied: false });
+    failingSwitch(h, new MachinesHttpError('POST', 422, 'invalid config'), { applied: false });
     failWritesAfter(h, 1);
     // Fly's refusal is what the caller hears; the failed write is only logged.
     await rejectsWith(prepareAndStart(createFlySelfUpdate(h.deps), {}), 'FLY_API_FAILED');
@@ -187,7 +187,7 @@ describe('Fly self-update: a failed note about an unconfirmed switch does not dr
 
   test('a refused rollback still removes its guard when its failure cannot be recorded', async () => {
     const h = harness({ machine: { id: 'm-123', config: { image: TO, metadata: { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: FROM } } } });
-    failingSwitch(h, new FlyUpdateApiError(422, 'Fly Machines API POST machine m-123 failed with HTTP 422: invalid config'), { applied: false });
+    failingSwitch(h, new MachinesHttpError('POST', 422, 'invalid config'), { applied: false });
     failWritesAfter(h, 1);
     await rejectsWith(createFlySelfUpdate(h.deps).rollback(), 'FLY_API_FAILED');
     assert.deepEqual(h.events, ['guard', 'switch', 'guard-destroyed']);

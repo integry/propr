@@ -5,13 +5,13 @@ import {
   FLY_PREVIOUS_IMAGE_METADATA_KEY,
   FLY_ROLLBACK_RESTORE_ENTRY,
   FLY_ROLLBACK_RESTORE_ENV,
-  FlyUpdateApiError,
   buildFlyMachineImageUpdate,
   buildFlyRollbackRestoreBoot,
   flyRollbackRestorePlan,
   type FlyMachineImageUpdate,
   type FlyMachineSnapshot,
 } from '@propr/shared';
+import { MachinesHttpError } from '@propr/core/fly-machines';
 import { runRollbackRestore } from '../services/proprUpdate/rollbackRestore.js';
 import { asRead, tempStore } from './proprUpdateTestHelpers.js';
 
@@ -178,7 +178,7 @@ describe('the restore-only boot of a rollback (F23)', () => {
     const machine = inRestoreBoot(dashboard());
     const failing = restoreHarness(machine, { status: 'compatible' }, { failSwitch: lost });
     await assert.rejects(failing.run(), /aborted due to timeout/);
-    const refused = restoreHarness(machine, { status: 'compatible' }, { failSwitch: new FlyUpdateApiError(422, 'invalid config') });
+    const refused = restoreHarness(machine, { status: 'compatible' }, { failSwitch: new MachinesHttpError('POST', 422, 'invalid config') });
     await assert.rejects(refused.run(), /invalid config/);
   });
 });

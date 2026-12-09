@@ -5,13 +5,13 @@ import { after, describe, test } from 'node:test';
 import { db } from '@propr/core';
 import {
   FLY_PREVIOUS_IMAGE_METADATA_KEY,
-  FlyUpdateApiError,
   buildFlyRollbackRestoreAbort,
   flyRollbackRestorePlan,
   buildFlyMachineImageUpdate,
   type FlyMachineImageUpdate,
   type FlyMachineSnapshot,
 } from '@propr/shared';
+import { MachinesHttpError } from '@propr/core/fly-machines';
 import {
   FLY_REPLAY_MAX_BODY_BYTES,
   GUARD_LISTENING_CHECK,
@@ -118,9 +118,12 @@ describe('rollback guard Machine', () => {
     const calls: string[] = [];
     const bodies: Array<Record<string, unknown>> = [];
     const client = (startFails: boolean): FlyAppMachinesClient => ({
-      createMachine: async body => { calls.push('create'); bodies.push(body); return { id: 'guard-1', instance_id: 'i-1' }; },
-      waitStarted: async () => { calls.push('wait'); if (startFails) throw new Error('timed out'); },
-      destroyMachine: async id => { calls.push(`destroy:${id}`); },
+      createMachine: async body => { calls.push('create'); bodies.push(body as Record<string, unknown>); return { id: 'guard-1', instance_id: 'i-1' }; },
+      waitForState: async (id, state, timeoutSeconds, instanceId) => {
+        calls.push(`wait:${id}:${state}:${timeoutSeconds}:${instanceId}`);
+        if (startFails) throw new Error('timed out');
+      },
+      destroy: async id => { calls.push(`destroy:${id}`); },
     });
     const input = { app: 'my-propr', machine: updatedMachine(), fromImage: FROM, toImage: TO, fromVersion: '0.9.4', toVersion: '0.10.0', token: { secretName: 'PROPR_FLY_UPDATE_TOKEN' }, now: 0 };
     const handle = await launchRollbackGuard({ ...input, client: client(false) });
@@ -128,10 +131,10 @@ describe('rollback guard Machine', () => {
     assert.equal(handle?.url, 'https://my-propr.fly.dev');
     const sent = JSON.parse((bodies[0].config as { env: Record<string, string> }).env.PROPR_UPDATE_GUARD) as RollbackGuardConfig;
     assert.equal(sent.keyHash, hashRollbackKey(handle?.key ?? ''), 'the guard holds the hash of the key the page gets');
-    assert.deepEqual(calls, ['create', 'wait']);
+    assert.deepEqual(calls, ['create', 'wait:guard-1:started:60:i-1']);
     calls.length = 0;
     await assert.rejects(launchRollbackGuard({ ...input, client: client(true) }), /timed out/);
-    assert.deepEqual(calls, ['create', 'wait', 'destroy:guard-1']);
+    assert.deepEqual(calls, ['create', 'wait:guard-1:started:60:i-1', 'destroy:guard-1']);
   });
 
   test('rolls the instance back to the previous image while it is down, with the one-time key only', async () => {
@@ -448,7 +451,7 @@ describe('how a rollback ended, for the page, when the image rolled back to cann
 
     const refused = harness({ machine });
     refused.deps.currentVersion = '0.10.0';
-    refused.deps.createClient = () => ({ getMachine: async () => machine, updateMachine: async () => { throw new FlyUpdateApiError(422, 'invalid config'); } });
+    refused.deps.createClient = () => ({ getMachine: async () => machine, updateMachine: async () => { throw new MachinesHttpError('POST', 422, 'invalid config'); } });
     await rejectsWith(createFlySelfUpdate(refused.deps).rollback(), 'FLY_API_FAILED');
     assert.ok(refused.events.includes('guard-destroyed'));
   });
