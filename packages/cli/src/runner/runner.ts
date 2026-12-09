@@ -422,6 +422,19 @@ export function unsupportedRunnerSpec(spec: RunnerRunSpec): string | undefined {
   return undefined;
 }
 
+const RESERVED_LABEL_KEYS: ReadonlySet<string> = new Set(Object.values(RUNNER_CONTAINER_LABELS));
+
+/**
+ * A spec's own labels without any key the runner reserves for ownership
+ * (runner, instance, run, admission). Only the runner sets those: a caller's
+ * value would survive wherever the runner sets none (a runner without an
+ * instance, a run without an admission token) and leave a container the
+ * runner then fails to recognise as its own after a restart.
+ */
+function callerLabels(labels: Record<string, string> | undefined): Record<string, string> {
+  return Object.fromEntries(Object.entries(labels ?? {}).filter(([key]) => !RESERVED_LABEL_KEYS.has(key)));
+}
+
 /**
  * `docker create` arguments for a spec: rendered by the shared Docker
  * renderer with the runner's container name and labels, without the
@@ -433,7 +446,7 @@ export function runnerCreateArgs(spec: RunnerRunSpec, container: string, labels:
   const renderable = {
     ...spec,
     name: container,
-    labels: { ...spec.labels, ...labels },
+    labels: { ...callerLabels(spec.labels), ...labels },
     env: [],
     envFiles: [],
     ...(spec.repoSetup ? { repoSetup: { ...spec.repoSetup, env: [] } } : {}),

@@ -426,6 +426,38 @@ test("a restarted runner finds its containers by label and reaps those whose lea
   await instance.waitFor(() => instance.output("survives").includes("still here\n"));
 });
 
+test("a spec's labels never override ownership labels, so a runner without an instance adopts its run after a restart", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "propr-runner-"));
+  const simulator = new DockerSimulator();
+  simulator.program = () => undefined;
+  const first = await harness(t, { stateDir, backend: simulator, instanceHash: undefined });
+  const spec = cloneSpec({
+    labels: {
+      "propr.task.id": "task-1",
+      [RUNNER_CONTAINER_LABELS.instance]: "instance-a",
+      [RUNNER_CONTAINER_LABELS.admission]: "forged-digest",
+      [RUNNER_CONTAINER_LABELS.runner]: "runner-2",
+      [RUNNER_CONTAINER_LABELS.run]: "other-run",
+    },
+  });
+  await first.instance.request<"start">({ op: "start", runId: "labelled", spec, files: [], leaseMs: 60_000 });
+  const name = runnerContainerName({ runnerId: "runner-1" }, "labelled");
+  const labels = simulator.containers.get(name)!.labels;
+  assert.equal(labels[RUNNER_CONTAINER_LABELS.runner], "runner-1");
+  assert.equal(labels[RUNNER_CONTAINER_LABELS.run], "labelled");
+  assert.equal(RUNNER_CONTAINER_LABELS.instance in labels, false, "a runner without an instance labels no instance");
+  assert.equal(RUNNER_CONTAINER_LABELS.admission in labels, false, "a run without an admission token carries no admission label");
+  assert.equal(labels["propr.task.id"], "task-1");
+  await first.runner.shutdown();
+
+  const restarted = new ProprRunner({ ...first.options, stateDir, backend: simulator });
+  t.after(() => restarted.shutdown());
+  await restarted.start();
+  assert.deepEqual(restarted.activeRunIds, ["labelled"]);
+  assert.equal(simulator.containers.get(name)?.state, "running");
+  assert.ok(existsSync(join(stateDir, "runs", "labelled")), "the adopted run keeps its state");
+});
+
 test("a loopback listener inside the run relays bytes to the instance over the channel", async (t) => {
   const h = await harness(t);
   h.simulator.program = () => undefined;
