@@ -318,6 +318,30 @@ test('a remote Claude measurement clears the recorded failure of the login it co
     }
 });
 
+test('a remote Claude measurement refused for an OAuth-expired login records the login it copied; other errors do not', async () => {
+    const { claudeLoginFingerprint, memoryAgentAuthFailureStore, readAgentAuthFailure, setAgentAuthFailureStore } =
+        await import('../packages/core/src/agents/credentials/agentAuthFailures.js');
+    setAgentAuthFailureStore(memoryAgentAuthFailureStore());
+    try {
+        useSprites(spriteStub());
+        const login = claudeLoginFingerprint(fs.readFileSync(path.join(claudeHome, '.credentials.json')))!;
+
+        providerAnswers.claude = { usage: {}, error: 'API Error: 429 rate_limit_error' };
+        await refreshBundledStatuses({ force: true });
+        providerAnswers.claude = { usage: {}, error: 'API Error: Connection error. getaddrinfo ENOTFOUND api.anthropic.com' };
+        await refreshBundledStatuses({ force: true });
+        assert.equal(await readAgentAuthFailure('claude', login), undefined);
+
+        // The access token is still current, so the pre-refresh passed; only the measurement is refused.
+        providerAnswers.claude = { usage: {}, error: 'Failed to authenticate: OAuth session expired and could not be refreshed' };
+        await refreshBundledStatuses({ force: true });
+        assert.equal((await readAgentAuthFailure('claude', login))?.source, 'probe');
+    } finally {
+        delete providerAnswers.claude;
+        setAgentAuthFailureStore(undefined);
+    }
+});
+
 /** Every file under `dir`, relative to it, with its mode and content. */
 function snapshotTree(dir: string): Record<string, { mode: number; content: string }> {
     const tree: Record<string, { mode: number; content: string }> = {};

@@ -5,6 +5,7 @@
  * beyond its logger (its refresh is serialized into a container).
  */
 
+import { isClaudeLoginExpiredFailure } from '@propr/shared';
 import { clearClaudeLoginRejected, recordClaudeLoginRejected, storedClaudeLogin } from '../agents/credentials/agentAuthFailures.js';
 import { claudeAcceptedRefreshLogin, claudeRejectedRefreshLogin, type ClaudeOAuthRefreshStatus } from './agentTankClaudeOAuthRefresh.js';
 import { isUsableAgentTankStatus, type AgentStatusResponse } from './agentTankTypes.js';
@@ -33,13 +34,15 @@ export async function noteClaudeProbeRefresh(
 /** The Claude login a usage probe stages from the agent's store, read just before the probe reads it. */
 export interface ClaudeProbeLogin {
     agentId: string;
+    /** The credential directory the probe reads that login from. */
+    credentialsDir: string;
     /** Fingerprint of the stored login; undefined when none is readable here. */
     login: string | undefined;
 }
 
 /** Capture the login stored in `hostConfigPath` now, as the probe of `agentId` is about to read it. */
 export function stageClaudeProbeLogin(agentId: string, hostConfigPath: string): ClaudeProbeLogin {
-    return { agentId, login: storedClaudeLogin(hostConfigPath) };
+    return { agentId, credentialsDir: hostConfigPath, login: storedClaudeLogin(hostConfigPath) };
 }
 
 /**
@@ -47,12 +50,23 @@ export function stageClaudeProbeLogin(agentId: string, hostConfigPath: string): 
  * (`staged`) proves that login works, whether or not its token had to be
  * refreshed first: a failure recorded for it, observed before `measuredAt`,
  * is cleared. A failure recorded for another login stays, so a re-login
- * landing while the probe ran is never cleared by it. A row with an error,
- * no usage, or no row at all says nothing. Never throws.
+ * landing while the probe ran is never cleared by it.
+ *
+ * A row whose error says the login can no longer be refreshed (see
+ * `isClaudeLoginExpiredFailure`) records the staged login as rejected, while
+ * the store still holds it: a token that still looked current lets the
+ * pre-refresh pass, and only the measurement finds the login refused. Any
+ * other error (rate limit, network), no usage, or no row at all says nothing.
+ * Never throws.
  */
 export async function noteClaudeProbeMeasured(
     staged: ClaudeProbeLogin | undefined, status: AgentStatusResponse | undefined, measuredAt: number,
 ): Promise<void> {
-    if (!staged || !isUsableAgentTankStatus(status)) return;
+    if (!staged) return;
+    if (isClaudeLoginExpiredFailure(status?.error)) {
+        await recordClaudeLoginRejected(staged.agentId, staged.credentialsDir, { source: 'probe', login: staged.login, observedAt: measuredAt });
+        return;
+    }
+    if (!isUsableAgentTankStatus(status)) return;
     await clearClaudeLoginRejected(staged.agentId, staged.login, measuredAt);
 }

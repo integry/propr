@@ -74,3 +74,13 @@ test('a current Claude measurement, or a login not known to be expired, is left 
   const unknown = await readAgentTankUsageResponse({ claudeLoginsExpired: async () => false });
   assert.deepEqual(Object.keys(unknown.agents ?? {}), ['codex']);
 });
+
+test('a Claude row measured now with an OAuth-expired error is kept with the expired state', async () => {
+  const refused = { name: 'claude', usage: {}, error: 'Failed to authenticate: OAuth session expired and could not be refreshed' };
+  snapshot = { codex, claude: refused };
+  view = { agents: { codex, claude: refused }, measuredAt: { codex: '2026-12-09T09:00:00.000Z', claude: '2026-12-09T09:00:00.000Z' }, stale: [] };
+  const response = await readAgentTankUsageResponse({ claudeLoginsExpired: async () => true });
+  assert.equal((response.agents?.claude as { authError?: string }).authError, 'expired');
+  assert.match(response.agents?.claude.error ?? '', /Claude login has expired/);
+  assert.equal(response.agents?.codex, codex);
+});

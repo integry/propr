@@ -192,3 +192,45 @@ test('a usage measurement taken before a later rejection of the same login does 
     await noteClaudeProbeMeasured(staged, MEASURED, measuredAt);
     assert.ok(await failureOf(login));
 });
+
+const OAUTH_EXPIRED = 'Failed to authenticate: OAuth session expired and could not be refreshed';
+
+test('a measurement refused for an OAuth-expired login records the login the probe staged', async () => {
+    // The token still looks current, so the pre-refresh says nothing; only the measurement finds the login refused.
+    const login = storeCurrentLogin('revoked-refresh');
+    const status = await ensureFreshClaudeCredentials(dir, { fetchImpl: async () => ROTATED() });
+    assert.equal(status, 'fresh');
+    await noteClaudeProbeRefresh('claude-1', dir, status);
+    assert.equal(await failureOf(login), undefined);
+
+    const staged = stageClaudeProbeLogin('claude-1', dir);
+    const measuredAt = Date.now();
+    await noteClaudeProbeMeasured(staged, { name: 'claude', usage: {}, error: OAUTH_EXPIRED }, measuredAt);
+    const failure = await failureOf(login);
+    assert.equal(failure?.source, 'probe');
+    assert.equal(failure?.recordedAt, measuredAt);
+    assert.ok(storedLoginRejected(failure, fs.readFileSync(path.join(dir, '.credentials.json'))));
+});
+
+test('a rate-limited or unreachable measurement records nothing', async () => {
+    const login = storeCurrentLogin('good-refresh');
+    const staged = stageClaudeProbeLogin('claude-1', dir);
+    for (const error of [
+        'API Error: 429 rate_limit_error: Number of request tokens has exceeded your per-minute rate limit',
+        'API Error: Connection error. getaddrinfo ENOTFOUND api.anthropic.com',
+        'Timeout waiting for usage',
+    ]) {
+        await noteClaudeProbeMeasured(staged, { name: 'claude', usage: {}, error }, Date.now());
+    }
+    assert.equal(await failureOf(login), undefined);
+});
+
+test('an OAuth-expired measurement records nothing once the store holds another login', async () => {
+    const loginA = storeCurrentLogin('login-a');
+    const staged = stageClaudeProbeLogin('claude-1', dir);
+    // A re-login stores login B while the probe runs with A.
+    const loginB = storeCurrentLogin('login-b');
+    await noteClaudeProbeMeasured(staged, { name: 'claude', usage: {}, error: OAUTH_EXPIRED }, Date.now());
+    assert.equal(await failureOf(loginA), undefined);
+    assert.equal(await failureOf(loginB), undefined);
+});

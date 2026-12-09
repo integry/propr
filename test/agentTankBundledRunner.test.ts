@@ -1006,6 +1006,38 @@ test('the post-call budget includes an older run and starts no deferred run afte
     assert.equal(dockerRuns.length, 2);
 });
 
+test('a Docker Claude measurement refused for an OAuth-expired login records the login it mounted; other errors do not', async (t) => {
+    const { claudeLoginFingerprint, memoryAgentAuthFailureStore, readAgentAuthFailure, setAgentAuthFailureStore } =
+        await import('../packages/core/src/agents/credentials/agentAuthFailures.js');
+    setAgentAuthFailureStore(memoryAgentAuthFailureStore());
+    // The access token is still current, so the pre-refresh passes without calling the token endpoint.
+    const credentialsPath = path.join(claudeHome, '.credentials.json');
+    fs.writeFileSync(credentialsPath, JSON.stringify({
+        claudeAiOauth: { accessToken: 'current', refreshToken: 'revoked-refresh', expiresAt: Date.now() + 3_600_000 },
+    }));
+    const fetchMock = t.mock.method(globalThis, 'fetch', async () => new Response('{}', { status: 500 }));
+    t.after(() => {
+        fs.rmSync(credentialsPath, { force: true });
+        setAgentAuthFailureStore(undefined);
+    });
+    const login = claudeLoginFingerprint(fs.readFileSync(credentialsPath))!;
+    const probeAnswers = (error: string) => ({
+        exitCode: 0, stderr: '', messageTimestamps: new Map(),
+        stdout: JSON.stringify({ claude: { name: 'claude', usage: {}, error }, codex: { name: 'codex', usage: { fiveHour: { percentUsed: 3 } } } }),
+    });
+
+    dockerResult = probeAnswers('API Error: 429 rate_limit_error');
+    await refreshBundledStatuses({ force: true });
+    dockerResult = probeAnswers('API Error: Connection error. getaddrinfo ENOTFOUND api.anthropic.com');
+    await refreshBundledStatuses({ force: true });
+    assert.equal(await readAgentAuthFailure('claude', login), undefined);
+
+    dockerResult = probeAnswers('Failed to authenticate: OAuth session expired and could not be refreshed');
+    await refreshBundledStatuses({ force: true });
+    assert.equal(fetchMock.mock.callCount(), 0);
+    assert.equal((await readAgentAuthFailure('claude', login))?.source, 'probe');
+});
+
 after(async () => {
     const { closeConnection } = await import('../packages/core/src/db/connection.js');
     await closeConnection();
