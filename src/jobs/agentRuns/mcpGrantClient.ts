@@ -1,5 +1,5 @@
 import type { Logger } from 'pino';
-import { agentRunGrantParentScope, runAsAgentAdmissionParent, signAgentRunGrantRequest, type AgentRunMcpTransportPlan } from '@propr/core';
+import { agentRunGrantParentScope, runAsAgentAdmissionParent, signAgentRunGrantRequest, type AgentRunConfigSelection, type AgentRunMcpTransportPlan, type ExplicitExtensionItems, type ExplicitExtensionLibrary } from '@propr/core';
 import { mcpContainerNetwork } from './mcpNetwork.js';
 import type { AgentRunMcpGrant, AgentRunPhase } from './toolPolicy.js';
 
@@ -36,6 +36,18 @@ export interface McpGrantClientOptions {
     resolveNetwork?: () => Promise<string | null>;
     /** The agent's own runtime setting; the instance default runtime without one. */
     runtime?: string | null;
+    /**
+     * The agent's configuration (agent type and CLI version selection): a
+     * listed runner that cannot run it is not planned for, as placement refuses it.
+     */
+    agentConfig?: Omit<AgentRunConfigSelection, 'runtime'> | null;
+    /**
+     * The library items the run adds explicitly: a listed runner that cannot
+     * apply them is not planned for, as extension preparation refuses it.
+     */
+    extensions?: ExplicitExtensionItems | null;
+    /** The Extension Library the explicit items resolve against; defaults to the instance's. */
+    extensionLibrary?: ExplicitExtensionLibrary;
     /** How the run reaches MCP on its runtime; defaults to the runtime's declared capabilities. */
     planTransport?: () => AgentRunMcpTransportPlan;
 }
@@ -96,14 +108,64 @@ async function postSigned(
 }
 
 /**
+ * The plan of the first runner the agent lists (in order of preference) that
+ * can reach ProPR MCP: a listed runner without a usable transport is skipped,
+ * as placement skips a runner that cannot run the run, instead of refusing a
+ * grant a later runner could carry. Placement then keeps the run on a runner
+ * that can carry the transport planned here. A lone runner keeps its own
+ * plan (and refusal); a list none of whose runners can reach MCP is
+ * unavailable, naming each runner's reason. A runner that cannot run the
+ * workspace transport `PROPR_WORKSPACE_TRANSPORT` sets is planned for only
+ * when no listed runner that can run it reaches MCP: placement refuses it for
+ * the transport, and a grant planned for it could leave the capable runners
+ * unable to carry the grant. So is a runner that cannot run the agent's
+ * configuration (its agent type, or the CLI version it selects), which
+ * placement refuses as well, and one that cannot apply the library items the
+ * run adds explicitly: extension preparation refuses it for them and keeps
+ * only runners that can carry this grant, so a grant planned for it would
+ * leave no runner that can apply the items.
+ *
  * Loaded on first use: suites that mock `@propr/core` with an enumerated
  * export list load this module through the scheduler without requesting grants.
  */
-async function defaultTransportPlan(runtime: string | null | undefined, environment: NodeJS.ProcessEnv): Promise<AgentRunMcpTransportPlan> {
-    const { getAgentRuntime, planAgentRunMcpTransport, resolveAgentRunNetworkPolicy } = await import('@propr/core');
-    const selected = getAgentRuntime(runtime ? { runtime } : null, environment);
-    const policy = selected.kind === 'sprites' ? await resolveAgentRunNetworkPolicy() : undefined;
-    return planAgentRunMcpTransport(selected, environment, policy?.mode);
+async function defaultTransportPlan(
+    runtime: string | null | undefined, environment: NodeJS.ProcessEnv,
+    { agentConfig, extensions, extensionLibrary }: Pick<McpGrantClientOptions, 'agentConfig' | 'extensions' | 'extensionLibrary'> = {},
+): Promise<AgentRunMcpTransportPlan> {
+    const {
+        configuredWorkspaceTransportRefusal, explicitExtensionRunnerRefusal, getAgentRuntime, planAgentRunMcpTransport, resolveAgentRunNetworkPolicy, resolveAgentRunnerList,
+    } = await import('@propr/core');
+    const listed = resolveAgentRunnerList(runtime ? { runtime } : null, environment);
+    const usable = listed.filter(entry => !entry.refusal);
+    if (!usable.length) throw new Error(listed[0].refusal);
+    let policy: Promise<Awaited<ReturnType<typeof resolveAgentRunNetworkPolicy>>> | undefined;
+    const unavailable: string[] = [];
+    let placementRefused: AgentRunMcpTransportPlan | undefined;
+    // What placement asks `unsupportedAgentConfig` (see `refusalOf`), known before the spec: the agent type and its CLI version.
+    const agentType = agentConfig?.type;
+    const configRefusal = (selected: ReturnType<typeof getAgentRuntime>) =>
+        agentType ? selected.unsupportedAgentConfig?.({ ...agentConfig, runtime: runtime ?? undefined }, { profile: { agentType } }) : undefined;
+    // What extension preparation asks `applyRuntimeSupport` of each listed runner for the explicitly added items.
+    let extensionRefusal: Awaited<ReturnType<typeof explicitExtensionRunnerRefusal>> | null | undefined = null;
+    const extensionRefused = async (runnerId: string) => {
+        if (!extensions || !agentConfig) return undefined;
+        if (extensionRefusal === null) extensionRefusal = await explicitExtensionRunnerRefusal(agentConfig, extensions, { environment, ...(extensionLibrary ? { store: extensionLibrary } : {}) }).catch(() => undefined);
+        return extensionRefusal?.(runnerId);
+    };
+    for (const { runner } of usable) {
+        const selected = getAgentRuntime({ runtime: runner.id }, environment);
+        const mode = selected.kind === 'sprites' ? (await (policy ??= resolveAgentRunNetworkPolicy()))?.mode : undefined;
+        const plan = planAgentRunMcpTransport(selected, environment, mode);
+        if (usable.length === 1) return plan;
+        if (plan.transport === 'unavailable') {
+            unavailable.push(`${runner.id}: ${plan.reason}`);
+            continue;
+        }
+        if (!configRefusal(selected) && !configuredWorkspaceTransportRefusal(selected, environment) && !await extensionRefused(runner.id)) return plan;
+        placementRefused ??= plan;
+    }
+    if (placementRefused) return placementRefused;
+    return { transport: 'unavailable', reason: `No listed agent runner can reach ProPR MCP: ${unavailable.join('; ')}` };
 }
 
 /**
@@ -119,7 +181,7 @@ async function defaultTransportPlan(runtime: string | null | undefined, environm
  */
 export async function requestAgentRunMcpGrant(runId: string, phase: AgentRunPhase, options: McpGrantClientOptions = {}): Promise<IssuedAgentRunMcpGrant> {
     const environment = options.environment ?? process.env;
-    const plan = options.planTransport ? options.planTransport() : await defaultTransportPlan(options.runtime, environment);
+    const plan = options.planTransport ? options.planTransport() : await defaultTransportPlan(options.runtime, environment, options);
     if (plan.transport === 'unavailable') throw new AgentRunMcpGrantError(plan.reason, null, 'MCP_NETWORK_UNAVAILABLE');
     const payload = await postSigned('/mcp-grants', runId, { phase }, options);
     const { grantId, url, token, expiresAt } = payload;
@@ -139,9 +201,17 @@ export async function requestAgentRunMcpGrant(runId: string, phase: AgentRunPhas
     return { grantId, phase, url: mcpUrl, token, expiresAt, network, transport: network ? 'private-network' : 'reachable-url', scopes };
 }
 
-/** Grant request options for an agent with its own runtime setting; none for the instance default. */
-export function mcpGrantRuntimeOptions(runtime: string | undefined): [] | [McpGrantClientOptions] {
-    return runtime ? [{ runtime }] : [];
+/**
+ * Grant request options for the run's agent: its own runtime setting (none
+ * for the instance default), its configuration and the library items the run
+ * adds explicitly, so a listed runner that cannot run the agent, or apply
+ * those items, is not planned for.
+ */
+export function mcpGrantRuntimeOptions(
+    runtime: string | undefined, agentConfig?: McpGrantClientOptions['agentConfig'], extensions?: McpGrantClientOptions['extensions'],
+): [] | [McpGrantClientOptions] {
+    if (!runtime && !agentConfig) return [];
+    return [{ ...(runtime ? { runtime } : {}), ...(agentConfig ? { agentConfig } : {}), ...(extensions ? { extensions } : {}) }];
 }
 
 /**

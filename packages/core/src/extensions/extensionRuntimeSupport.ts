@@ -1,17 +1,22 @@
 import { createHash } from 'node:crypto';
 import { runtimeLabel, type ExtensionLibraryServer, type ExtensionSkippedItem, type ResolvedExtensionSet } from '@propr/shared';
 import type { AgentConfig, AgentExtensionRequest } from '../agents/types.js';
+import type { AgentRunConfigSelection, AgentRunMcpGrant } from '../agents/runtime/types.js';
+import type { ProviderAgentRuntime } from '../agents/runtime/registry.js';
 import {
-  EXTENSION_CLASSES, EXTENSION_CLASS_INFO, extensionClassRefusal, runtimeExtensionCapabilities, type AgentRuntimeExtensionClass, type ResolvedExtensionCapabilities,
+  AgentRuntimeCapabilityError, EXTENSION_CLASSES, EXTENSION_CLASS_INFO, extensionClassRefusal, runtimeExtensionCapabilities, type AgentRuntimeExtensionClass, type ResolvedExtensionCapabilities,
 } from '../agents/runtime/extensionCapabilities.js';
-import { DEFAULT_AGENT_RUNTIME, builtInDockerRuntimeSelected, selectedAgentRuntimeName } from '../agents/runtime/runtimeSelection.js';
+import { DEFAULT_AGENT_RUNTIME, builtInDockerRuntimeSelected, selectedAgentRuntimeNames } from '../agents/runtime/runtimeSelection.js';
 import type { AgentNetworkMode } from '../network/networkPolicy.js';
+import { configuredWorkspaceTransportRefusal } from '../git/workspaceTransportMode.js';
 import { tryExtensionGatewayBaseUrl } from './extensionGateway.js';
 import { ExtensionError } from './extensionErrors.js';
 
 /** What the run's runtime can do with library items, resolved before any item is prepared. */
 export interface ExtensionRuntimeSupport {
   kind: string;
+  /** The runner the support was resolved for (the agent's preferred runner, or a placement candidate). */
+  runner?: string;
   capabilities: ResolvedExtensionCapabilities;
   /**
    * Skill bundles and package servers are bind-mounted from the worker (Docker).
@@ -29,7 +34,7 @@ export interface ExtensionRuntimeSupport {
 }
 
 const DOCKER_SUPPORT: ExtensionRuntimeSupport = Object.freeze({
-  kind: DEFAULT_AGENT_RUNTIME, capabilities: Object.freeze({ skills: true, remoteMcp: true, packageMcp: true, catalogMcp: true }), bindMounts: true,
+  kind: DEFAULT_AGENT_RUNTIME, runner: DEFAULT_AGENT_RUNTIME, capabilities: Object.freeze({ skills: true, remoteMcp: true, packageMcp: true, catalogMcp: true }), bindMounts: true,
 });
 
 /**
@@ -40,11 +45,14 @@ const DOCKER_SUPPORT: ExtensionRuntimeSupport = Object.freeze({
  * an auto-applied item the launch would refuse is dropped here instead.
  */
 export async function extensionRuntimeSupport(config: Pick<AgentConfig, 'runtime'>, networkMode: AgentNetworkMode = 'open', environment: NodeJS.ProcessEnv = process.env): Promise<ExtensionRuntimeSupport> {
-  if (selectedAgentRuntimeName(config, environment) === DEFAULT_AGENT_RUNTIME && builtInDockerRuntimeSelected()) return DOCKER_SUPPORT;
-  const { getAgentRuntime } = await import('../agents/runtime/registry.js');
-  const runtime = getAgentRuntime(config, environment);
+  const names = selectedAgentRuntimeNames(config, environment);
+  if (names.length === 1 && names[0] === DEFAULT_AGENT_RUNTIME && builtInDockerRuntimeSelected()) return DOCKER_SUPPORT;
+  const { getAgentRuntime, resolveAgentRunner } = await import('../agents/runtime/registry.js');
+  // With a list, the preferred runner (see `extensionRuntimeSupports` for every listed one).
+  const runner = resolveAgentRunner(config, environment).id;
+  const runtime = getAgentRuntime({ runtime: runner }, environment);
   const capabilities = { ...runtimeExtensionCapabilities(runtime) };
-  if (runtime.capabilities.supportsBindMounts && runtime.capabilities.supportsMcpPrivateNetwork) return { kind: runtime.kind, capabilities, bindMounts: true };
+  if (runtime.capabilities.supportsBindMounts && runtime.capabilities.supportsMcpPrivateNetwork) return { kind: runtime.kind, runner, capabilities, bindMounts: true };
   const { planAgentRunMcpTransport } = await import('../agents/runtime/agentRunMcpTransport.js');
   const plan = planAgentRunMcpTransport(runtime, environment, networkMode);
   // URL servers reach the gateway beside ProPR MCP: at the run's reachable URL, or,
@@ -55,7 +63,109 @@ export async function extensionRuntimeSupport(config: Pick<AgentConfig, 'runtime
   // (a proxy path not ending in /api/mcp) leaves URL servers unsupported too.
   const mcpEndpoint = plan.transport === 'reachable-url' || plan.transport === 'ssh-reverse-forward' ? plan.url : undefined;
   if (!mcpEndpoint || !tryExtensionGatewayBaseUrl(environment, mcpEndpoint)) capabilities.remoteMcp = false;
-  return { kind: runtime.kind, capabilities, bindMounts: runtime.capabilities.supportsBindMounts, ...(mcpEndpoint ? { mcpEndpoint } : {}) };
+  return { kind: runtime.kind, runner, capabilities, bindMounts: runtime.capabilities.supportsBindMounts, ...(mcpEndpoint ? { mcpEndpoint } : {}) };
+}
+
+/**
+ * Why a listed runner cannot run this agent at all, whatever its library
+ * items, or undefined: the placement refusals that are known before the run's
+ * spec is built (a CLI version or agent type it does not provide, runtime
+ * packages it cannot install, a restricted network it cannot enforce, the
+ * run's already issued ProPR MCP grant whose transport it cannot carry, such
+ * as a private-network grant on Fly Machines, or a workspace transport set by
+ * `PROPR_WORKSPACE_TRANSPORT` that it cannot run). Preparing the
+ * items for such a runner would bind the run to a runner placement refuses,
+ * and with it refuse every later runner that applies the items differently.
+ * A check that cannot be completed here (the package list unreadable, an
+ * unknown transport name) is left to placement.
+ */
+async function executionRefusalOf(
+  runtime: ProviderAgentRuntime, config: AgentRunConfigSelection,
+  { networkMode, mcpGrant, environment }: { networkMode: AgentNetworkMode; mcpGrant?: AgentRunMcpGrant; environment: NodeJS.ProcessEnv },
+  assertPackages: (runtime: ProviderAgentRuntime) => Promise<void>,
+): Promise<string | undefined> {
+  if (config.type) {
+    const refusal = runtime.unsupportedAgentConfig?.(config, { profile: { agentType: config.type } });
+    if (refusal) return refusal;
+  }
+  // Task runs (the only ones carrying items) leave the transport to dispatch, so the configured one binds placement.
+  const transportRefusal = configuredWorkspaceTransportRefusal(runtime, environment);
+  if (transportRefusal) return transportRefusal;
+  const { assertMcpGrantSupported, restrictedNetworkRefusal } = await import('../agents/runtime/registry.js');
+  if (networkMode === 'restricted') {
+    const refusal = restrictedNetworkRefusal(runtime);
+    if (refusal) return refusal;
+  }
+  try { assertMcpGrantSupported(runtime, { name: 'this run', mcpGrant }); }
+  catch (error) { if (error instanceof AgentRuntimeCapabilityError) return error.message; throw error; }
+  try { await assertPackages(runtime); }
+  catch (error) { if (error instanceof AgentRuntimeCapabilityError) return error.message; }
+  return undefined;
+}
+
+/**
+ * Every enabled runner the agent lists that can run it, in order of
+ * preference, with what it applies: extension preparation evaluates each
+ * before placement, so a runner that cannot apply the run's items is skipped
+ * instead of refusing the list. A runner whose support cannot be resolved, or
+ * that cannot run the agent at all (see {@link executionRefusalOf}), is left
+ * out (placement refuses it too, naming why); a lone runner, or a list none of
+ * whose runners remain, gives what {@link extensionRuntimeSupport} gives.
+ * `mcpGrant` is the run's ProPR MCP grant (planned for the first listed runner
+ * that can reach MCP, before extensions are prepared): runners that cannot
+ * carry it are left out, so the items are prepared for a runner placement keeps;
+ * so are runners that cannot run the configured `PROPR_WORKSPACE_TRANSPORT`.
+ */
+export async function extensionRuntimeSupports(
+  config: AgentRunConfigSelection, networkMode: AgentNetworkMode = 'open', environment: NodeJS.ProcessEnv = process.env, mcpGrant?: AgentRunMcpGrant,
+): Promise<ExtensionRuntimeSupport[]> {
+  if (selectedAgentRuntimeNames(config, environment).length === 1) return [await extensionRuntimeSupport(config, networkMode, environment)];
+  const { assertRuntimePackagesSupported, getAgentRuntime, resolveAgentRunnerList } = await import('../agents/runtime/registry.js');
+  const usable = resolveAgentRunnerList(config, environment).filter(entry => !entry.refusal);
+  let packages: Promise<readonly string[]> | undefined;
+  const assertPackages = (runtime: ProviderAgentRuntime) => assertRuntimePackagesSupported(runtime, { name: 'this run' }, async () => {
+    packages ??= import('../agents/runtime/agentRuntimePackageProfile.js').then(profile => profile.loadConfiguredAgentRuntimePackages());
+    return packages;
+  });
+  const supports: ExtensionRuntimeSupport[] = [];
+  for (const { runner } of usable) {
+    try {
+      if (await executionRefusalOf(getAgentRuntime({ runtime: runner.id }, environment), config, { networkMode, mcpGrant, environment }, assertPackages)) continue;
+      supports.push(await extensionRuntimeSupport({ runtime: runner.id }, networkMode, environment));
+    } catch { /* placement refuses this runner on its own */ }
+  }
+  return supports.length ? supports : [await extensionRuntimeSupport(config, networkMode, environment)];
+}
+
+/**
+ * What decides how a run's library items are filtered and prepared for a
+ * runner: whether it applies each class the run's items use (`classes`; every
+ * class when not given) and, per class, what the prepared launch bakes in for
+ * it. Package servers are mounted (bind mounts) or replayed inside the sandbox
+ * by the runtime kind; URL servers point at the gateway derived from the MCP
+ * endpoint. Skill bundles are prepared both ways a compatible runner needs
+ * (staged for a bind mount, uploaded otherwise) and operator catalog stdio
+ * servers carry the same bridge everywhere, so neither binds the transport.
+ * Runners with equal keys get the same prepared items; the runner id itself
+ * is not part of it, nor are classes the run carries no item of.
+ */
+export function extensionRuntimeSupportKey(support: ExtensionRuntimeSupport, classes: readonly AgentRuntimeExtensionClass[] = EXTENSION_CLASSES): string {
+  const used = EXTENSION_CLASSES.filter(extensionClass => classes.includes(extensionClass));
+  const capabilities = used.map(extensionClass => `${extensionClass}=${support.capabilities[extensionClass]}`).join(',');
+  const packages = used.includes('packageMcp') ? (support.bindMounts ? 'bind' : `remote:${support.kind}`) : '';
+  const gateway = used.includes('remoteMcp') ? support.mcpEndpoint ?? '' : '';
+  return `${capabilities};packages=${packages};gateway=${gateway}`;
+}
+
+/** The classes of a run's items, before any is dropped for its runner: each decides how the items are filtered. */
+export async function extensionClassesOf(set: Pick<ResolvedExtensionSet, 'servers' | 'skills'>, classify: ServerClassifier): Promise<AgentRuntimeExtensionClass[]> {
+  const classes = new Set<AgentRuntimeExtensionClass>();
+  if (set.skills.length) classes.add('skills');
+  for (const server of set.servers) {
+    const extensionClass = await classify(server);
+    if (extensionClass !== 'unavailable') classes.add(extensionClass);
+  }
+  return EXTENSION_CLASSES.filter(extensionClass => classes.has(extensionClass));
 }
 
 /**

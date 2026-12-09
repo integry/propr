@@ -2,6 +2,7 @@ import { useAgentExecutionCapabilities } from '../../hooks/useAgentExecutionCapa
 import React, { useState } from 'react';
 import type { AgentCliVersionState, AgentConfig } from '../../api/proprApi';
 import Alert from './Alert';
+import { agentRuntimeIds } from './agentCredentialSetupUtils';
 import AgentConfigModal from './AgentConfigModal';
 import AgentCard from './AgentCard';
 import AgentLoginModal from './AgentLoginModal';
@@ -161,7 +162,7 @@ const AgentsListSection: React.FC<AgentsListSectionProps> = ({
             <AgentCard
               key={agent.id}
               agent={agent}
-              executionRuntime={agent.runtime?.trim().toLowerCase() || runtimeData?.defaultRuntime}
+              executionRuntime={agentRuntimeIds(agent.runtime)[0] || runtimeData?.defaultRuntime}
               health={health(agent)}
               onRecheck={() => recheck(agent.id)}
               onLogin={() => setLoginAgent(agent)}

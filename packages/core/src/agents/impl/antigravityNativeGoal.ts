@@ -369,7 +369,7 @@ export interface AntigravityNativeGoalLaunch {
     agentAlias: string;
     diagnostics?: DiagnosticAgent;
     /** The agent's runtime selection, resolved before every segment: segments launch Docker directly. */
-    runtime?: string;
+    runtime?: string | string[];
     /** Docker args for one invocation; `launch` keeps slash commands enabled for `/goal`. */
     buildDockerArgs(options: { conversationId?: string; launch: boolean }): string[] | Promise<string[]>;
     model: string;

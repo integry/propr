@@ -1,4 +1,4 @@
-import type { AgentTaskOptions, IssueRef, StoredAgentDefinition } from '@propr/core';
+import type { AgentTaskOptions, ExplicitExtensionItems, IssueRef, StoredAgentDefinition } from '@propr/core';
 import { agentRuntimeSupportsExtensions } from '@propr/shared';
 import { definitionReadsRepositories, type AgentRunWorkspace } from './workspace.js';
 import { agentRunToolPolicy, type AgentRunMcpGrant, type AgentRunPhase } from './toolPolicy.js';
@@ -44,6 +44,20 @@ export function agentTaskOptions(input: {
         toolPolicy,
         metadata: { agentRunId: runId, agentDefinitionId: definition.id },
     };
+}
+
+/**
+ * The library items a run phase adds explicitly, as `agentTaskOptions`
+ * requests them (and the launch resolves their repositories), or undefined
+ * when it adds none: its ProPR MCP grant is planned for a listed runner that
+ * can apply them.
+ */
+export function explicitRunExtensions(definition: StoredAgentDefinition, issueRef: IssueRef, phase: AgentRunPhase = 'report'): ExplicitExtensionItems | undefined {
+    const servers = definition.extensions?.servers ?? [];
+    const skills = definition.extensions?.skills ?? [];
+    if (!servers.length && !skills.length) return undefined;
+    const repositories = definition.repositories ?? [`${issueRef.repoOwner}/${issueRef.repoName}`];
+    return { servers: [...servers], skills: [...skills], repositories: [...repositories], allowWrite: phase === 'action' };
 }
 
 /**

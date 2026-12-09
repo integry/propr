@@ -16,6 +16,7 @@ export function computeUsageColumns(value: unknown): Record<string, unknown> {
     if (!usage) return {};
     return {
         compute_runtime: usage.runtime.slice(0, 32),
+        ...(usage.runner && { compute_runner: usage.runner.slice(0, 32) }),
         compute_wall_time_ms: Math.round(usage.wallTimeMs),
         ...(usage.queueMs !== undefined && { compute_queue_ms: Math.round(usage.queueMs) }),
         ...(usage.provisioningMs !== undefined && { compute_provisioning_ms: Math.round(usage.provisioningMs) }),

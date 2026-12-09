@@ -35,3 +35,24 @@ export function resolveWorkspaceTransportMode(
     if (configured) return parseMode(configured, WORKSPACE_TRANSPORT_ENV);
     return capabilities.supportsBindMounts ? 'bind' : 'clone';
 }
+
+/**
+ * Why a runtime cannot run the workspace transport `PROPR_WORKSPACE_TRANSPORT`
+ * sets for a repository workspace whose spec leaves the mode to dispatch
+ * (task runs), or undefined: unset, a transport the runtime runs, or an
+ * unknown name (which refuses every runtime alike, so placement reports it).
+ * Used before placement (extension preparation, MCP grant planning) to skip a
+ * listed runner placement would refuse for its transport.
+ */
+export function configuredWorkspaceTransportRefusal(
+    runtime: { kind: string; capabilities: AgentRuntimeCapabilities },
+    environment: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+    if (!environment[WORKSPACE_TRANSPORT_ENV]?.trim()) return undefined;
+    let mode: WorkspaceTransportMode;
+    try {
+        mode = resolveWorkspaceTransportMode({ workspace: { kind: 'repository', hostPath: '', containerPath: '', readOnly: false } }, runtime.capabilities, environment);
+    } catch { return undefined; }
+    if (mode === 'none' || runtimeWorkspaceTransports(runtime.capabilities).includes(mode)) return undefined;
+    return `Agent runtime "${runtime.kind}" cannot run the "${mode}" workspace transport (set by ${WORKSPACE_TRANSPORT_ENV})`;
+}

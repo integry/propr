@@ -24,6 +24,12 @@
  * `scope` (the scope this holder registered).
  * Revoking a runner fences every holder whose `runner` is its id.
  *
+ * Acquire with several candidate runners (ARGV[15..] adds one id, limit,
+ * identity triple per further candidate, KEYS[6..] their usage sets) admits on
+ * the first candidate, in order, whose runner limit has room, in the same
+ * atomic step; every reply is then {code, candidate index (1-based)}, the index
+ * naming the admitting runner, or the runner whose identity is missing (-2).
+ *
  * Acquire replies: -2 runner identity missing, -1 configuration missing,
  * 0 a holder is recovering, 1 admitted, 2 global limit, 3 alias ceiling,
  * 4 admitted as nested, 5 nesting depth exceeded, 6 nested count exceeded,
@@ -66,16 +72,30 @@ local function forgetScope(r, owner)
 end
 if op == 'acquire' then
   local config = redis.call('GET', KEYS[2])
-  if not config then return -1 end
+  -- Candidate runners in order of preference: ARGV[12..14] (id, limit, identity),
+  -- then one more triple per further candidate, each with its usage set at KEYS[5 + i - 1].
+  -- With more than one candidate every reply is {code, candidate index}.
+  local candidates = {}
+  local slot = 12
+  while ARGV[slot] ~= nil and (slot == 12 or ARGV[slot] ~= '') do
+    table.insert(candidates, {id=ARGV[slot], limit=tonumber(ARGV[slot + 1] or ''), identity=ARGV[slot + 2] or '', usage=KEYS[5 + #candidates]})
+    slot = slot + 3
+  end
+  local multi = #candidates > 1
+  local function reply(code, index)
+    if multi then return {code, index or 0} end
+    return code
+  end
+  if not config then return reply(-1) end
   if config ~= ARGV[4] then return redis.error_reply('Agent admission configuration/daemon mismatch; drain before reconfiguration') end
   -- Each runner's own identity (a Docker daemon, a Sprites organization) is
   -- fenced separately, so runners on different daemons share one ledger.
-  local runner = ARGV[12] or ''
-  if runner == '' then return redis.error_reply('Agent admission requires a runner id') end
-  local runnerIdentity = redis.call('HGET', KEYS[4], runner)
-  if not runnerIdentity then return -2 end
-  if runnerIdentity ~= ARGV[14] then return redis.error_reply('Agent admission runner identity mismatch for runner ' .. runner .. '; drain that runner before reconfiguration') end
-  local runnerLimit = tonumber(ARGV[13] or '')
+  if #candidates == 0 or candidates[1].id == '' then return redis.error_reply('Agent admission requires a runner id') end
+  for index,c in ipairs(candidates) do
+    local runnerIdentity = redis.call('HGET', KEYS[4], c.id)
+    if not runnerIdentity then return reply(-2, index) end
+    if runnerIdentity ~= c.identity then return redis.error_reply('Agent admission runner identity mismatch for runner ' .. c.id .. '; drain that runner before reconfiguration') end
+  end
   -- ARGV[6] is the direct agent alias ('' when unattributed) and ARGV[7] its
   -- ceiling ('' when none). Holders without an alias (written before alias
   -- support, or exempt launches) count toward the global limit only.
@@ -91,39 +111,50 @@ if op == 'acquire' then
       if live(r) then parentToken, parent = candidate, r end
     end
   end
-  local top, same, onRunner = 0, 0, 0
+  local top, same, onRunner = 0, 0, {}
   for _,e in ipairs(list) do
     local r = e[2]
     -- A recovering holder still counts (globally, for its alias and its
     -- runner) until its runner confirms removal; nothing is admitted meanwhile.
-    if r.state == 'recovering' then return 0 end
+    if r.state == 'recovering' then return reply(0) end
     -- Nested executions are charged under their parent's global slot.
     if not r.parent then top = top + 1 end
     if alias ~= '' and r.alias == alias and not r.shared then same = same + 1 end
-    if r.runner == runner and not r.runnerShared then onRunner = onRunner + 1 end
+    if r.runner and not r.runnerShared then onRunner[r.runner] = (onRunner[r.runner] or 0) + 1 end
   end
-  if KEYS[5] then onRunner = onRunner + redis.call('ZCARD', KEYS[5]) end
-  local record = {deadline=now+tonumber(ARGV[3]), state='reserved', runner=runner}
+  local function used(c)
+    local n = onRunner[c.id] or 0
+    if c.usage then n = n + redis.call('ZCARD', c.usage) end
+    return n
+  end
+  local record = {deadline=now+tonumber(ARGV[3]), state='reserved'}
   if alias ~= '' then record.alias = alias end
-  local result = 1
+  local result, chosen = 1, nil
   if parent then
     local depth = (parent.depth or 0) + 1
-    if depth > tonumber(ARGV[10]) then return 5 end
-    if children(list, parentToken) >= tonumber(ARGV[11]) then return 6 end
+    if depth > tonumber(ARGV[10]) then return reply(5) end
+    if children(list, parentToken) >= tonumber(ARGV[11]) then return reply(6) end
     record.parent = parentToken
     record.depth = depth
     -- Same alias: charged under the parent's slot. Another alias: that alias's ceiling applies.
     if alias ~= '' and parent.alias == alias then record.shared = true
-    elseif ceiling and same >= ceiling then return 7 end
+    elseif ceiling and same >= ceiling then return reply(7) end
     -- Same runner: charged under the parent's runner slot. Another runner: its limit applies, refused at once.
-    result = 4
-    if parent.runner == runner then record.runnerShared = true; result = 10
-    elseif runnerLimit and onRunner >= runnerLimit then return 9 end
+    for index,c in ipairs(candidates) do
+      if parent.runner == c.id then record.runnerShared = true; result = 10; chosen = index; break end
+      if not c.limit or used(c) < c.limit then result = 4; chosen = index; break end
+    end
+    if not chosen then return reply(9) end
   else
-    if top >= tonumber(ARGV[5]) then return 2 end
-    if ceiling and same >= ceiling then return 3 end
-    if runnerLimit and onRunner >= runnerLimit then return 8 end
+    if top >= tonumber(ARGV[5]) then return reply(2) end
+    if ceiling and same >= ceiling then return reply(3) end
+    -- The first candidate, in order of preference, with a free slot.
+    for index,c in ipairs(candidates) do
+      if not c.limit or used(c) < c.limit then chosen = index; break end
+    end
+    if not chosen then return reply(8) end
   end
+  record.runner = candidates[chosen].id
   if register ~= '' then
     local current = redis.call('HGET', KEYS[3], register)
     local holder = current and redis.call('HGET', KEYS[1], current)
@@ -133,7 +164,7 @@ if op == 'acquire' then
     end
   end
   redis.call('HSET', KEYS[1], token, cjson.encode(record))
-  return result
+  return reply(result, chosen)
 end
 if op == 'initialize' then
   return redis.call('SET', KEYS[2], ARGV[4], 'NX')

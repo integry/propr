@@ -30,3 +30,10 @@ export interface AgentExecutionHold {
      */
     abandon(): void;
 }
+
+/** A placed holder handed to one launch: the first `take()` returns it, later ones nothing. */
+export interface PlacedAgentAdmission { take(): AgentExecutionHold | undefined }
+export function placedAgentAdmission(hold: AgentExecutionHold): PlacedAgentAdmission {
+    let taken = false;
+    return { take: () => { if (taken) return undefined; taken = true; return hold; } };
+}

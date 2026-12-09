@@ -17,7 +17,7 @@ import type { SpritePackageSource } from './sprites/spritesPackageBase.js';
 import { remoteRuntimePackageSource } from './agentRuntimeRemotePackages.js';
 import { detectSpritePackageBase } from './agentRuntimePackageBases.js';
 import { prepareSpriteRun, spriteInbox, spriteRunWorkdir, unsupportedMount, validateSpriteRun } from './sprites/spritesRun.js';
-import type { AgentRunConfigSelection, AgentRunHandle, AgentRunLiveness, AgentRunSpec, AgentRuntime, AgentRuntimeCapacity } from './types.js';
+import type { AgentRunConfigSelection, AgentRunConfigSpec, AgentRunHandle, AgentRunLiveness, AgentRunSpec, AgentRuntime, AgentRuntimeCapacity } from './types.js';
 import { spriteCapacityConfig } from '@propr/shared';
 import { spriteExecutionHandle, spritesRuntimeAdmission } from './sprites/spritesAdmission.js';
 import type { RemoteLoginProcess, RemoteLoginRequest } from './remoteLogin.js';
@@ -112,7 +112,7 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
         return this.closing ??= Promise.allSettled([...this.pools.values()].map(async pool => (await pool).close())).then(() => {});
     }
 
-    unsupportedAgentConfig(config: AgentRunConfigSelection | null, spec: AgentRunSpec) {
+    unsupportedAgentConfig(config: AgentRunConfigSelection | null, spec: AgentRunConfigSpec) {
         const type = spec.profile.agentType;
         if (!SPRITES_AGENT_TYPES.includes(type)) return `unsupported agent type ${type}`;
         return spritesCliVersionRefusal({ ...config, type });

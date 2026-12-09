@@ -368,6 +368,28 @@ describe('processAgentActionJob', () => {
     assert.equal(h.cleanup.mock.callCount(), 1);
   });
 
+  test('the action grant is planned for the agent\'s runner list and its configuration, so it skips a runner placement refuses for them', async () => {
+    const h = harness();
+    const agentConfig = { type: 'claude' as const, alias: 'claude', cliVersionType: 'specific' as const, cliVersion: '0.0.1-not-pinned' };
+    h.deps.resolveAgent = async () => ({ agent: { executeTask: h.executeTask } as never, alias: 'claude', model: 'opus', runtime: 'sprites,docker', agentConfig });
+    const request = mock.fn(async (_runId: string, phase: 'report' | 'action') => ({ grantId: 'grant-1', phase, url: 'http://api:4000/api/mcp', token: 'mcp-secret', expiresAt: NOW + 60_000, scopes: ['read'] }));
+    h.deps.mcpGrants = { request, revoke: async () => ({ revoked: true, grantId: 'grant-1', calls: 1, mutatingOperations: 0 }) };
+    await createAgentActionProcessor(h.deps)(actionJob());
+    assert.deepEqual(request.mock.calls[0].arguments, ['run-1', 'action', { runtime: 'sprites,docker', agentConfig }]);
+  });
+
+  test('the action grant is planned for the library items the definition adds explicitly, with the action phase\'s write authorization', async () => {
+    const h = harness({ run: actingRun({ definitionSnapshot: definition({ extensions: { servers: ['operator-tool'], skills: [] } }) }) });
+    const agentConfig = { type: 'claude' as const, alias: 'claude', cliVersionType: 'default' as const };
+    h.deps.resolveAgent = async () => ({ agent: { executeTask: h.executeTask } as never, alias: 'claude', model: 'opus', runtime: 'sprites,docker', agentConfig });
+    const request = mock.fn(async (_runId: string, phase: 'report' | 'action') => ({ grantId: 'grant-1', phase, url: 'http://api:4000/api/mcp', token: 'mcp-secret', expiresAt: NOW + 60_000, scopes: ['read'] }));
+    h.deps.mcpGrants = { request, revoke: async () => ({ revoked: true, grantId: 'grant-1', calls: 1, mutatingOperations: 0 }) };
+    await createAgentActionProcessor(h.deps)(actionJob());
+    assert.deepEqual(request.mock.calls[0].arguments, ['run-1', 'action', {
+      runtime: 'sprites,docker', agentConfig, extensions: { servers: ['operator-tool'], skills: [], repositories: ['acme/web', 'acme/api'], allowWrite: true },
+    }]);
+  });
+
   test('the acting prompt permits merging only when the definition asks and the grant holds the merge scope', async () => {
     const merging = definition({ capabilities: ['repository_read', 'merge'] });
     const granted = harness({ run: actingRun({ definitionSnapshot: merging }), grantScopes: ['read', 'plan', 'execute', 'merge'] });

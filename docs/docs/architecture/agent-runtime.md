@@ -17,6 +17,20 @@ The worker selects the agent’s configured runtime, then the instance default (
 
 For what each runtime gives the agent from the Extension Library and elsewhere, see [Extensions by runtime](#extensions-by-runtime). For the run contract see [Coding Agent Integration](./coding-agent-integration.md). For a control plane that delegates all agent work to Fly, follow [Run ProPR on Fly](../tutorials/setup-fly.md).
 
+## Runner Preference Lists
+
+An agent's `runtime` can name one runner or several in order of preference, for example `["docker", "sprites"]`. `PROPR_AGENT_RUNTIME` accepts the same as a comma-separated list (`PROPR_AGENT_RUNTIME=docker,sprites`). Saving an agent refuses runner ids that no built-in or operator-defined runner has.
+
+A list needs agent-run admission (`PROPR_AGENT_RUN_LIMIT` and `PROPR_INSTANCE_ID`, or the Hosted entitlement): admission is what knows which runner has a free slot. Without it, a run whose agent lists several runners is refused with that reason; select a single runner instead.
+
+For each run the worker places the run on one listed runner:
+
+1. Runners that cannot run it are skipped: a disabled runner, a restricted network it cannot enforce, Extension Library classes it cannot apply, a CLI version it does not provide, runtime packages it cannot install, or bind mounts it cannot provide. A run is never moved to a runner with weaker isolation than it requires. Library items are checked against every listed runner before placement. A runner that cannot apply an explicitly added item is skipped rather than failing the run, and the items are filtered and prepared for the first listed runner that can apply them and can carry the run's ProPR MCP grant (a Docker private-network grant skips Fly Machines, for example). That grant is itself planned for the first listed runner that reaches ProPR MCP and can apply the explicitly added items, so a preferred runner that cannot apply them (an operator catalog stdio server on Sprites, for example) does not leave the run with a grant only that runner can carry. The run is then placed only on runners that apply them the same way: the same support for each class the run's items use, the same package-server preparation (mounted on Docker, installed in the sandbox elsewhere) and the same gateway URL for URL servers. Skill bundles are prepared both staged and uploaded when the list needs both, so they don't keep a run off Docker or a remote runner. Classes the run has no item of do not count. The run fails only when every listed runner refuses its items, and the error names each runner's reason.
+2. The run takes the first remaining runner with a free slot. Placement and slot taking happen in one atomic admission acquire.
+3. When none has room, the run waits on the preferred runner. Once it has waited `PROPR_AGENT_RUNNER_SPILL_SECONDS` (default 60), the next runner can admit it too, and so on down the list. `0` spills at once.
+
+A run that every listed runner refuses fails with each runner's reason. The chosen runner is recorded on the task (an `agent.runner` timeline event and the task's `agent_runner`), and in the run's compute usage. A later run of the same task on a single runner replaces that record, so it always names the runner of the task's latest run. Liveness checks before a pull request follow-up ask that runner. Native goal sessions ignore the order and run on the list's Docker runner; a list without one is refused.
+
 ## Runtime Model
 
 By default, each coding agent runs in a Docker container so ProPR can control runtime dependencies, workspace mounts, credential mounts, timeouts, logging, and resource boundaries. The agent implementation changes the CLI command, image, credential directory, and output parser, but the container shape is shared:

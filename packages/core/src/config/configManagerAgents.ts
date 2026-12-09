@@ -43,8 +43,8 @@ export interface AgentConfig {
     cliVersionType?: CliVersionType;
     cliVersion?: string;
     cliVersionResolved?: string;
-    /** Agent runtime the runs use (`docker`, `sprites`); unset follows PROPR_AGENT_RUNTIME. */
-    runtime?: string;
+    /** Runner(s) the runs use (`docker`, `sprites`, or an ordered list of runner ids); unset follows PROPR_AGENT_RUNTIME. */
+    runtime?: string | string[];
 }
 
 /**

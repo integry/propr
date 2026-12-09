@@ -429,13 +429,17 @@ export {
 export { checkAgentRunnerReadiness, checkRemoteRuntimeReadiness, type RemoteRuntimeReadiness, type RemoteRuntimeReadinessDeps } from './agents/runtime/remoteRuntimeReadiness.js';
 export {
     FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME, agentRunnerKind, disabledAgentRunnerRefusal, operatorAgentRunners, selectedAgentRunner, selectedAgentRuntimeKind, selectedAgentRuntimeName, setAgentRunnerDefinitions,
+    AGENT_RUNNER_SPILL_SECONDS_ENV, DEFAULT_AGENT_RUNNER_SPILL_SECONDS, agentRunnerSpillAfterMs, agentRuntimeConfigured, parseAgentRunnerList, selectedAgentRuntimeNames,
     type SelectedAgentRunner,
 } from './agents/runtime/runtimeSelection.js';
+export { AgentRunnerListAdmissionError, AgentRunPlacementError, planAgentRunPlacement, type AgentRunPlacement, type AgentRunPlacementCandidate, type AgentRunPlacementRefusal } from './agents/runtime/agentRunPlacement.js';
+export { recordTaskAgentRunner, taskAgentRunner, taskAgentRunnerRuntime } from './agents/runtime/agentRunnerRecord.js';
 export { loadAgentRunnerDefinitions, readAgentRunnerDefinitions, saveAgentRunnerDefinitions } from './agents/runtime/agentRunnerStore.js';
 export { AgentRunStoppedError, DockerRuntime, DOCKER_RUNTIME_CAPABILITIES, type AgentRunOptions } from './agents/runtime/dockerRuntime.js';
 export {
     AGENT_RUNTIME_ENV, DEFAULT_AGENT_RUNTIME, assertAgentRuntimeSupports, assertNativeGoalRuntime, closeAgentRuntimes, getAgentRuntime, registerAgentRuntime,
-    agentRunnerEnvironment, agentRunners, registeredAgentRuntimes, resolveAgentRunner, resolveAgentRuntimeKind, runAgent, withAgentRunNetworkRequirement, type AgentRuntimeFactory, type ProviderAgentRuntime,
+    agentRunnerEnvironment, agentRunners, registeredAgentRuntimes, resolveAgentRunner, resolveAgentRuntimeKind, runAgent,
+    getAgentRunnerRuntime, resolveAgentRunnerList, type ListedAgentRunner, withAgentRunNetworkRequirement, type AgentRuntimeFactory, type ProviderAgentRuntime,
     AgentRuntimeCapabilityError, restrictedNetworkRefusal, runtimePackagesRefusal, runtimeSupportsMcpReachableUrl, type AgentRuntimeCapability,
 } from './agents/runtime/registry.js';
 export { OPEN_AGENT_RUN_NETWORK_POLICY, agentRunEgressRules, agentRunNetworkPolicy, withAgentRunNetworkPolicy } from './agents/runtime/agentRunNetworkPolicy.js';
@@ -443,7 +447,7 @@ export { agentRunMcpReachableUrl, agentRunMcpTransportFor, planAgentRunMcpTransp
 export { readAgentRuntimeCapabilityReport, type AgentRuntimeCapabilityReport, type AgentRuntimeCapabilityReportOptions } from './agents/runtime/agentRuntimeCapabilityReport.js';
 export { DOCKER_RESTRICTED_NETWORK_ENFORCEMENT, executeDockerRunWithSpecNetwork } from './agents/runtime/dockerNetwork.js';
 export {
-    BindWorkspaceTransport, WORKSPACE_TRANSPORT_ENV, WorkspaceTransportError, createWorkspaceTransport, resolveWorkspaceTransportMode,
+    BindWorkspaceTransport, WORKSPACE_TRANSPORT_ENV, WorkspaceTransportError, configuredWorkspaceTransportRefusal, createWorkspaceTransport, resolveWorkspaceTransportMode,
     runWithWorkspaceTransport, runtimeWorkspaceTransports, type PreparedWorkspace, type WorkspaceCompletionOptions, type WorkspaceRunOutcome,
     type WorkspaceTransport,
 } from './git/workspaceTransport.js';
@@ -851,6 +855,7 @@ export {
 
 export * from './extensions/extensionProfileStore.js';
 export { extensionResolutionEvent, type ExtensionResolutionEvent } from './extensions/extensionRunResolution.js';
+export { explicitExtensionRunnerRefusal, type ExplicitExtensionItems, type ExplicitExtensionLibrary } from './extensions/extensionRunnerRefusal.js';
 export { migrateExtensionProfilesToLibrary, ensureExtensionLibraryMigrated, extensionLibraryMigrationSettled, legacyAutomationExtensionsPending, type ExtensionLibraryMigrationReport } from './extensions/extensionLibraryMigration.js';
 
 export { runningContainerMountSources, probeWorktreeReclamationDocker } from './git/worktreeMounts.js';

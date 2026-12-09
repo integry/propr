@@ -2,7 +2,7 @@ import { startRunPipeline } from '../../agents/runtime/runPipeline.js';
 import { extensionLaunchForRun } from '../../extensions/extensionLaunchContext.js';
 import { assertNativeLogAdmission, type DiagnosticAgent } from '../../diagnostics/managedLogRuntime.js';
 import { createExecutionDeadline, type ExecutionDeadline } from './dockerExecutionDeadline.js';
-import { prepareAdmittedAgent, type AdmissionRunnerRef, type AdmittedAgent, type AgentAdmissionExemption } from '../../agents/agentRunAdmission.js';
+import { prepareAdmittedAgent, type AdmissionRunnerRef, type AdmittedAgent, type AgentAdmissionExemption, type PlacedAgentAdmission } from '../../agents/agentRunAdmission.js';
 import type { AgentExecutionAdmission } from '../../agents/runtime/types.js';
 import { withWorkflowExecutionDeadline } from '../../workflow/workflowExecution.js';
 import { spawn, SpawnOptions, ChildProcess } from 'child_process';
@@ -92,6 +92,12 @@ export interface DockerCommandOptions extends Pick<ExecutionWatchdogOptions, 'wa
      * `runAgent`; the runtime attaches its execution handle before the agent starts. Never set for Docker.
      */
     executionAdmission?: AgentExecutionAdmission;
+    /**
+     * A holder placement already took on this Docker runner (one atomic acquire
+     * over an agent's runner list). The first agent container this launch
+     * creates runs under it instead of admitting again; `take()` hands it out once.
+     */
+    placedAdmission?: PlacedAgentAdmission;
     /** Set by an agent runtime: the run spec this launch renders, and its output stream sink. */
     agentRun?: AgentRunLaunch;
 }
@@ -262,6 +268,7 @@ async function startDockerCommand(
             },
             signal: executionSignal, taskId: options.taskId, extraEnvVars: options.extraEnvVars,
             agentAlias: options.agentAlias, exemption: options.agentAdmissionExemption, runner: options.agentRunner, timeoutReason: timeoutError,
+            hold: options.placedAdmission?.take(),
             cwd: options.cwd && fs.existsSync(options.cwd) ? options.cwd : undefined,
         })
         : null;

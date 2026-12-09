@@ -20,7 +20,7 @@ import {
     type StoredAgentRun,
     type WorkerStateManager,
 } from '@propr/core';
-import { agentRunExecutionUpdate, agentTaskOptions, launchCarriesExtensions } from './agentRuns/agentTaskOptions.js';
+import { agentRunExecutionUpdate, agentTaskOptions, explicitRunExtensions, launchCarriesExtensions } from './agentRuns/agentTaskOptions.js';
 import { advanceAfterReport } from './agentRuns/autonomy.js';
 import { buildAgentReportPrompt } from './agentRuns/reportPrompt.js';
 import { asAgentRunAdmissionParent, mcpGrantRuntimeOptions, requestAgentRunMcpGrant, revokeAgentRunMcpGrant, revokeGrantQuietly, type IssuedAgentRunMcpGrant } from './agentRuns/mcpGrantClient.js';
@@ -515,14 +515,14 @@ export function createAgentRunProcessor(overrides: Partial<AgentRunProcessorDeps
             });
 
             // 7. Execute in a container within the spend cap.
-            const { agent, alias, model, runtime } = await deps.resolveAgent(definition, log);
+            const { agent, alias, model, runtime, agentConfig } = await deps.resolveAgent(definition, log);
             await stateManager.updateTaskState(taskId, TaskStates.CLAUDE_EXECUTION, agentRunExecutionUpdate(alias, model));
             const stopped = await stoppedBeforeLaunch({ runId, taskId, stateManager, log }, correlationId);
             if (stopped) return stopped;
             const runWorkspace = workspace;
             const execute = async () => {
                 // The report reads ProPR context over MCP only with `propr_mcp`.
-                if (definition.capabilities.includes('propr_mcp')) mcpGrant = await deps.mcpGrants.request(runId, 'report', ...mcpGrantRuntimeOptions(runtime));
+                if (definition.capabilities.includes('propr_mcp')) mcpGrant = await deps.mcpGrants.request(runId, 'report', ...mcpGrantRuntimeOptions(runtime, agentConfig, explicitRunExtensions(definition, issueRef, 'report')));
                 const options = agentTaskOptions({ runId, taskId, definition, issueRef, prompt, model, token, workspace: runWorkspace, mcpGrant });
                 return asAgentRunAdmissionParent(mcpGrant, () => agent.executeTask(options));
             };
