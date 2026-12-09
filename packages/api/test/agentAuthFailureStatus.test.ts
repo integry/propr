@@ -14,6 +14,7 @@ import {
   noteClaudeRunAuthOutcome,
   shutdownQueue,
   setAgentAuthFailureStore,
+  withClaudeRunLogin,
   type AgentAuthFailure,
   type AgentAuthFailureStore,
   type AgentConfig,
@@ -66,12 +67,18 @@ function storeLogin(agent: AgentConfig, refreshToken: string): void {
   }));
 }
 
+/** A run of `agent` that ends with `outcome`, after `during` ran while it was in flight. */
+async function run(agent: AgentConfig, outcome: { success: boolean; error?: string }, during?: () => void): Promise<void> {
+  const { result, login } = await withClaudeRunLogin(agent, async () => { during?.(); return outcome; });
+  await noteClaudeRunAuthOutcome(agent, result, login);
+}
+
 test('a refresh failure recorded for the stored login reports it expired until the login changes', async () => {
   const agent = claudeAgent();
   storeLogin(agent, 'sk-ant-ort01-rotated-away');
   assert.equal((await readStoredAgentAuth(agent)).status, 'ready');
 
-  await noteClaudeRunAuthOutcome(agent, { success: false, error: OAUTH_EXPIRED });
+  await run(agent, { success: false, error: OAUTH_EXPIRED });
   const auth = await readStoredAgentAuth(agent);
   assert.equal(auth.status, 'expired');
   assert.match(await remoteCredentialProblem(agent) ?? '', /stored Claude login has expired/);
@@ -85,10 +92,10 @@ test('a refresh failure recorded for the stored login reports it expired until t
 test('a later successful run clears the recorded failure', async () => {
   const agent = claudeAgent();
   storeLogin(agent, 'sk-ant-ort01-flaky');
-  await noteClaudeRunAuthOutcome(agent, { success: false, error: OAUTH_EXPIRED });
+  await run(agent, { success: false, error: OAUTH_EXPIRED });
   assert.equal((await readStoredAgentAuth(agent)).status, 'expired');
 
-  await noteClaudeRunAuthOutcome(agent, { success: true });
+  await run(agent, { success: true });
   assert.equal((await readStoredAgentAuth(agent)).status, 'ready');
 });
 
@@ -102,7 +109,7 @@ test('other run failures record nothing', async () => {
     'Failed to authenticate. API Error: 403 Attention Required! | Cloudflare',
     'The run timed out',
   ]) {
-    await noteClaudeRunAuthOutcome(agent, { success: false, error });
+    await run(agent, { success: false, error });
   }
   assert.equal(failures.size, 0);
   assert.equal((await readStoredAgentAuth(agent)).status, 'ready');
@@ -113,7 +120,25 @@ test('a failure recorded for another agent or another login does not apply', asy
   const second = claudeAgent('claude-2');
   storeLogin(first, 'sk-ant-ort01-first');
   storeLogin(second, 'sk-ant-ort01-second');
-  await noteClaudeRunAuthOutcome(first, { success: false, error: OAUTH_EXPIRED });
+  await run(first, { success: false, error: OAUTH_EXPIRED });
   assert.equal((await readStoredAgentAuth(first)).status, 'expired');
   assert.equal((await readStoredAgentAuth(second)).status, 'ready');
+});
+
+test('a failure of a login the store has since replaced records nothing', async () => {
+  const agent = claudeAgent();
+  storeLogin(agent, 'sk-ant-ort01-login-a');
+  // The run starts with login A; a re-login (or another run's write-back, or
+  // crash recovery) stores login B before the run's failure is noted.
+  await run(agent, { success: false, error: OAUTH_EXPIRED }, () => storeLogin(agent, 'sk-ant-ort01-login-b'));
+  assert.equal(failures.size, 0);
+  assert.equal((await readStoredAgentAuth(agent)).status, 'ready');
+});
+
+test('a failure whose login is unknown records nothing', async () => {
+  const agent = claudeAgent();
+  storeLogin(agent, 'sk-ant-ort01-unknown');
+  await noteClaudeRunAuthOutcome(agent, { success: false, error: OAUTH_EXPIRED }, undefined);
+  assert.equal(failures.size, 0);
+  assert.equal((await readStoredAgentAuth(agent)).status, 'ready');
 });

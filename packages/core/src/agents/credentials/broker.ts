@@ -5,6 +5,7 @@ import type { AgentType } from '../types.js';
 import {
     CredentialStoreLeaseRevokedError, withCredentialStoreLock, type CredentialStoreLease, type CredentialStoreLockOptions,
 } from './credentialStoreLock.js';
+import { noteStagedClaudeLogin } from './claudeRunLogin.js';
 import { mergePiCredentialRefreshes } from './piCredentialRefresh.js';
 import { parseDotenv } from './dotenv.js';
 import { operatorMutatedSince, readOperatorMutations, type OperatorMutationState } from './operatorMutations.js';
@@ -373,6 +374,10 @@ export class CredentialBroker {
             if (refresh && !request.readOnly) outputs.push(entry.path);
         }
         const { files, directories, skipped } = reader.result();
+        // The login a Claude run starts with, so its failure is noted against it (see claudeRunLogin.ts).
+        if (request.provider === 'claude' && request.store === 'config') {
+            noteStagedClaudeLogin(root, files.find(file => file.path === '.credentials.json')?.content);
+        }
         const baseline: Record<string, string | null> = {};
         for (const output of outputs) {
             const staged = files.find(candidate => candidate.path === output);

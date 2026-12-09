@@ -4,7 +4,7 @@ import { prepareAgentGitAccess, prepareAnalysisGitAccess } from '../agentGitAcce
 
 import logger from '../../utils/logger.js';
 import { isAgentCapacityError } from '../agentCapacity.js';
-import { noteClaudeRunAuthOutcome } from '../credentials/agentAuthFailures.js';
+import { noteClaudeRunAuthOutcome, withClaudeRunLogin } from '../credentials/agentAuthFailures.js';
 import {
     Agent,
     AgentConfig,
@@ -119,8 +119,9 @@ export class ClaudeAgent implements Agent {
 
     /** Executes a task that modifies files in the worktree. */
     async executeTask(options: AgentTaskOptions): Promise<AgentExecutionResult> {
-        const result = await executeWithExtensions(this.config, options, prepared => this.executeTaskWithoutExtensions(prepared));
-        await noteClaudeRunAuthOutcome(this.config, result);
+        const { result, login } = await withClaudeRunLogin(this.config,
+            () => executeWithExtensions(this.config, options, prepared => this.executeTaskWithoutExtensions(prepared)));
+        await noteClaudeRunAuthOutcome(this.config, result, login);
         return result;
     }
 
@@ -314,8 +315,8 @@ export class ClaudeAgent implements Agent {
 
     /** Runs a lightweight, read-only analysis for planning, summarization, and PR reviews. */
     async analyze(prompt: string, options?: AnalyzeOptions): Promise<AnalysisResult> {
-        const result = await this.runAnalysis(prompt, options);
-        await noteClaudeRunAuthOutcome(this.config, result);
+        const { result, login } = await withClaudeRunLogin(this.config, () => this.runAnalysis(prompt, options));
+        await noteClaudeRunAuthOutcome(this.config, result, login);
         return result;
     }
 

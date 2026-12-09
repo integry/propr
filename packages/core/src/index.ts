@@ -413,6 +413,7 @@ export { environmentCredentialPresent, storedConfigCredentialPresent } from './a
 export { readCredentialStoreFile, writeCredentialStoreFiles, type CredentialStoreWrite, type CredentialStoreWrites, type CredentialStoreWriterOptions } from './agents/credentials/credentialStoreWriter.js';
 export {
     claudeCredentialsDir, claudeLoginFingerprint, clearAgentAuthFailure, noteClaudeRunAuthOutcome, readAgentAuthFailure,
+    withClaudeRunLogin,
     recordClaudeLoginRejected, redisAgentAuthFailureStore, setAgentAuthFailureStore, storedLoginRejected,
     type AgentAuthFailure, type AgentAuthFailureStore,
 } from './agents/credentials/agentAuthFailures.js';

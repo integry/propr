@@ -18,7 +18,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomBytes, scryptSync } from 'node:crypto';
+import { createHash, randomBytes, scryptSync } from 'node:crypto';
 import logger from '../utils/logger.js';
 
 // Public, non-secret request parameters of Claude Code's refresh flow. They are
@@ -98,6 +98,8 @@ interface RefreshDependencies {
     now: () => number;
     /** Rotation file names by refresh token, so each token is derived once per process. */
     rotationNames?: Map<string, string>;
+    /** {@link claudeTokenFingerprint} of a token, so a rejection names the login it rejected. */
+    fingerprint?: (token: string) => string;
 }
 
 interface RefreshOutcome {
@@ -106,12 +108,17 @@ interface RefreshOutcome {
     mtimeMs: number | null;
     /** Failure category, free of credential material. */
     detail?: string;
+    /** Fingerprint of the login the token endpoint refused (see {@link claudeTokenFingerprint}). */
+    login?: string;
 }
 
 const failureCooldowns = new Map<string, FailureRecord>();
 const rotationNameCache = new Map<string, string>();
-/** Credential files whose latest refresh the token endpoint rejected (the login is revoked or rotated away). */
-const rejectedRefreshes = new Set<string>();
+/**
+ * Credential files whose latest refresh the token endpoint rejected (the login
+ * is revoked or rotated away), with the fingerprint of the login it rejected.
+ */
+const rejectedRefreshes = new Map<string, string>();
 
 /**
  * The token endpoint refused the refresh token itself: `invalid_grant` (400)
@@ -127,12 +134,23 @@ export function resetClaudeOAuthRefreshState(): void {
 }
 
 /**
- * Whether the latest refresh of `${hostConfigPath}/.credentials.json` settled
- * here was rejected by the token endpoint, so the stored login no longer works.
- * A cooldown keeps the answer of the refresh that started it.
+ * The login whose refresh of `${hostConfigPath}/.credentials.json` the token
+ * endpoint rejected in the latest refresh settled here, as its fingerprint;
+ * undefined when that refresh was not rejected. It names the login the
+ * refresh read, which the file may no longer hold. A cooldown keeps the answer
+ * of the refresh that started it.
  */
-export function claudeRefreshRejected(hostConfigPath: string): boolean {
-    return rejectedRefreshes.has(path.join(hostConfigPath, '.credentials.json'));
+export function claudeRejectedRefreshLogin(hostConfigPath: string): string | undefined {
+    return rejectedRefreshes.get(path.join(hostConfigPath, '.credentials.json'));
+}
+
+/**
+ * Fingerprint of a Claude login from its (trimmed) refresh token: a salted,
+ * truncated sha256 that never reveals the token. Self-contained, as it is also
+ * serialized into the refresh program.
+ */
+export function claudeTokenFingerprint(hash: typeof createHash, token: string): string {
+    return hash('sha256').update('propr-claude-login\0').update(token).digest('hex').slice(0, 32);
 }
 
 /**
@@ -339,7 +357,11 @@ async function refreshCredentialsFile(request: RefreshRequest, deps: RefreshDepe
                 }),
                 signal: AbortSignal.timeout(request.timeoutMs),
             });
-            if (!response.ok) return { outcome: { status: 'failed', mtimeMs, detail: `HTTP ${response.status}` } };
+            if (!response.ok) {
+                // The login this refresh read: the file may hold another one by the time this is noted.
+                const login = deps.fingerprint ? { login: deps.fingerprint(refreshToken) } : {};
+                return { outcome: { status: 'failed', mtimeMs, detail: `HTTP ${response.status}`, ...login } };
+            }
             const data = await response.json() as Record<string, unknown>;
             if (typeof data.access_token !== 'string' || !data.access_token.trim()) {
                 return { outcome: { status: 'failed', mtimeMs, detail: 'no access token in response' } };
@@ -473,8 +495,8 @@ function refreshRequest(
 
 /** Update the cooldown for an outcome and hand back its status. */
 function settleOutcome(key: string, outcome: RefreshOutcome, now: () => number, cooldownMs: number): ClaudeOAuthRefreshStatus {
-    if (outcome.status === 'failed' && outcome.detail && REJECTED_REFRESH_DETAILS.has(outcome.detail)) {
-        rejectedRefreshes.add(key);
+    if (outcome.status === 'failed' && outcome.detail && REJECTED_REFRESH_DETAILS.has(outcome.detail) && outcome.login) {
+        rejectedRefreshes.set(key, outcome.login);
     } else if (outcome.status !== 'cooldown') {
         rejectedRefreshes.delete(key);
     }
@@ -509,6 +531,7 @@ export async function ensureFreshClaudeCredentials(
             fs, path, randomBytes, scryptSync: options.scryptImpl ?? scryptSync,
             fetchImpl: options.fetchImpl ?? globalThis.fetch, now,
             rotationNames: rotationNameCache,
+            fingerprint: token => claudeTokenFingerprint(createHash, token),
         },
     );
     return settleOutcome(credentialsPath, outcome, now, options.cooldownMs ?? FAILURE_COOLDOWN_MS);
@@ -536,6 +559,7 @@ export function buildClaudeRefreshScript(
         '  fs: require("node:fs"), path: require("node:path"),',
         '  randomBytes: require("node:crypto").randomBytes, scryptSync: require("node:crypto").scryptSync,',
         '  fetchImpl: fetch, now: Date.now,',
+        `  fingerprint: token => (${claudeTokenFingerprint.toString()})(require("node:crypto").createHash, token),`,
         '}).then(',
         '  outcome => console.log(JSON.stringify(outcome)),',
         '  error => console.log(JSON.stringify({ status: "failed", mtimeMs: null, detail: String(error && error.name) })),',
@@ -559,6 +583,7 @@ export function settleClaudeHostRefresh(hostConfigPath: string, stdout: string):
                 status,
                 mtimeMs: typeof parsed.mtimeMs === 'number' ? parsed.mtimeMs : null,
                 ...(typeof parsed.detail === 'string' ? { detail: parsed.detail } : {}),
+                ...(typeof parsed.login === 'string' && /^[0-9a-f]{32}$/.test(parsed.login) ? { login: parsed.login } : {}),
             };
         }
     } catch { /* keep the unknown outcome */ }

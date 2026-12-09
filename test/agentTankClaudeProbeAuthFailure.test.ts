@@ -10,8 +10,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+    claudeRejectedRefreshLogin,
     ensureFreshClaudeCredentials,
     resetClaudeOAuthRefreshState,
+    settleClaudeHostRefresh,
 } from '../packages/core/src/services/agentTankClaudeOAuthRefresh.js';
 import { noteClaudeProbeRefresh } from '../packages/core/src/services/agentTankClaudeLoginOutcome.js';
 import {
@@ -77,4 +79,29 @@ test('a successful refresh clears an earlier failure', async () => {
     })));
     assert.equal(status, 'refreshed');
     assert.equal(failures.size, 0);
+});
+
+test('a rejected refresh records nothing once the store holds another login', async () => {
+    const status = await ensureFreshClaudeCredentials(dir, {
+        now: () => now,
+        fetchImpl: async () => {
+            // A re-login, or a write-back of a rotated token, lands while the refresh is in flight.
+            fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({
+                claudeAiOauth: { accessToken: 'new-access', refreshToken: 'new-login', expiresAt: now - 1_000 },
+            }));
+            return new Response('{"error":"invalid_grant"}', { status: 400 });
+        },
+    });
+    assert.equal(status, 'failed');
+    await noteClaudeProbeRefresh('claude-1', dir, status);
+    assert.equal(failures.size, 0);
+});
+
+test('the refresh program run in a container reports the login it was refused for', () => {
+    const fingerprint = claudeLoginFingerprint(fs.readFileSync(path.join(dir, '.credentials.json')));
+    assert.equal(settleClaudeHostRefresh(dir, JSON.stringify({ status: 'failed', mtimeMs: 1, detail: 'HTTP 400', login: fingerprint })), 'failed');
+    assert.equal(claudeRejectedRefreshLogin(dir), fingerprint);
+    resetClaudeOAuthRefreshState();
+    settleClaudeHostRefresh(dir, JSON.stringify({ status: 'failed', mtimeMs: 1, detail: 'HTTP 400', login: 'not a fingerprint' }));
+    assert.equal(claudeRejectedRefreshLogin(dir), undefined);
 });

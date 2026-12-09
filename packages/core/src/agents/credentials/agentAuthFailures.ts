@@ -4,8 +4,9 @@
  * A stored Claude login with a refresh token looks usable from its file alone,
  * yet the token may have been revoked, or rotated by a run whose write-back
  * was lost. When a run or the Agent Tank usage probe finds the refresh
- * rejected, the failure is recorded here against a fingerprint of the stored
- * login that was used. Status readers compare that fingerprint with the login
+ * rejected, the failure is recorded here against a fingerprint of the login
+ * that run or probe actually used (see `claudeRunLogin.ts`), and only while
+ * the store still holds that login. Status readers compare that fingerprint with the login
  * stored now: a new login (re-login, or a write-back of a rotated token)
  * no longer matches, so the failure lapses on its own. A later run or probe
  * that succeeds clears it.
@@ -14,7 +15,6 @@
  * recorded; without a configured Redis they live in this process only.
  */
 
-import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isClaudeLoginExpiredFailure } from '@propr/shared';
@@ -23,6 +23,9 @@ import { resolveConfigPath } from '../../config/agentConfigPaths.js';
 import { failFastRedisConfig, withFailFastRedis } from '../../utils/failFastRedis.js';
 import logger from '../../utils/logger.js';
 import type { AgentConfig } from '../types.js';
+import { claudeLoginFingerprint, trackStagedClaudeLogins } from './claudeRunLogin.js';
+
+export { claudeLoginFingerprint };
 
 export interface AgentAuthFailure {
     /** Fingerprint of the stored login the provider rejected (see {@link claudeLoginFingerprint}). */
@@ -95,24 +98,6 @@ export function setAgentAuthFailureStore(next: AgentAuthFailureStore | undefined
     store = next;
 }
 
-/**
- * A fingerprint of the stored Claude login in `.credentials.json` content: a
- * hash of its refresh token (its access token when it has none). Undefined
- * when the content holds no OAuth login. Never reveals credential material.
- */
-export function claudeLoginFingerprint(content: Buffer | string | undefined | null): string | undefined {
-    if (!content || content.length === 0) return undefined;
-    try {
-        const oauth = JSON.parse(content.toString())?.claudeAiOauth;
-        const token = [oauth?.refreshToken, oauth?.accessToken]
-            .find((value): value is string => typeof value === 'string' && value.trim().length > 0);
-        if (!token) return undefined;
-        return createHash('sha256').update('propr-claude-login\0').update(token.trim()).digest('hex').slice(0, 32);
-    } catch {
-        return undefined;
-    }
-}
-
 /** The failure recorded for an agent, or undefined (none, or the store is unreachable). Never throws. */
 export async function readAgentAuthFailure(agentId: string): Promise<AgentAuthFailure | undefined> {
     try {
@@ -142,22 +127,31 @@ export async function clearAgentAuthFailure(agentId: string): Promise<void> {
     }
 }
 
+function storedClaudeLogin(credentialsDir: string): string | undefined {
+    try {
+        return claudeLoginFingerprint(fs.readFileSync(path.join(credentialsDir, CLAUDE_CREDENTIALS_FILE)));
+    } catch {
+        return undefined;
+    }
+}
+
 /**
- * Record that the provider rejected the Claude login stored in
- * `credentialsDir`. Nothing is recorded when that login cannot be read: a
- * failure must always name the login it belongs to. Never throws.
+ * Record that the provider rejected `login`, the fingerprint of the Claude
+ * login a run or probe used from `credentialsDir`. Nothing is recorded when
+ * that login is unknown, or when the store no longer holds it: a re-login or
+ * a write-back has already replaced it, and the failure says nothing of the
+ * login stored now. Never throws.
  */
 export async function recordClaudeLoginRejected(
-    agentId: string, credentialsDir: string, source: AgentAuthFailure['source'], now: number = Date.now(),
+    agentId: string, credentialsDir: string, source: AgentAuthFailure['source'], login: string | undefined, now: number = Date.now(),
 ): Promise<boolean> {
-    let fingerprint: string | undefined;
-    try {
-        fingerprint = claudeLoginFingerprint(fs.readFileSync(path.join(credentialsDir, CLAUDE_CREDENTIALS_FILE)));
-    } catch {
-        fingerprint = undefined;
+    if (!login) {
+        logger.debug({ agentId, source }, 'Claude login was rejected, but the login it used is unknown; not recording it');
+        return false;
     }
-    if (!fingerprint) {
-        logger.debug({ agentId, source }, 'Claude login was rejected, but the stored login could not be read to record it');
+    const fingerprint = storedClaudeLogin(credentialsDir);
+    if (fingerprint !== login) {
+        logger.debug({ agentId, source }, 'Claude rejected a login the store no longer holds; not recording it');
         return false;
     }
     try {
@@ -176,14 +170,32 @@ export function claudeCredentialsDir(agent: Pick<AgentConfig, 'configPath'>): st
 }
 
 /**
+ * Run a Claude agent's `fn` and report the login it used: the fingerprint of
+ * the `.credentials.json` the credential broker staged for it, or, when the
+ * run mounts the store directly, of the stored login when it started.
+ * Undefined for another agent type, or when no login was used. Never throws
+ * on its own account.
+ */
+export async function withClaudeRunLogin<T>(
+    agent: Pick<AgentConfig, 'type' | 'configPath'>, fn: () => Promise<T>,
+): Promise<{ result: T; login: string | undefined }> {
+    if (agent.type !== 'claude') return { result: await fn(), login: undefined };
+    const dir = path.resolve(claudeCredentialsDir(agent));
+    const { result, logins } = await trackStagedClaudeLogins(new Map([[dir, storedClaudeLogin(dir)]]), fn);
+    return { result, login: logins.get(dir) };
+}
+
+/**
  * Note what a finished Claude run says about its stored login: a run that
- * failed because the OAuth refresh was rejected records the failure; a run
- * that succeeded clears any earlier one. Other failures (rate limits, network
- * errors, timeouts) change nothing. Never throws.
+ * failed because the OAuth refresh was rejected records the failure against
+ * `login`, the login it used (see {@link withClaudeRunLogin}), while the
+ * store still holds it; a run that succeeded clears any earlier one. Other
+ * failures (rate limits, network errors, timeouts) change nothing. Never throws.
  */
 export async function noteClaudeRunAuthOutcome(
     agent: Pick<AgentConfig, 'id' | 'type' | 'configPath'>,
     outcome: { success: boolean; error?: string | null },
+    login: string | undefined,
 ): Promise<void> {
     if (agent.type !== 'claude') return;
     try {
@@ -194,7 +206,7 @@ export async function noteClaudeRunAuthOutcome(
         // Only the error is read: a failed run's response is the agent's own text,
         // which may quote this message (a review of this very handling, say).
         if (isClaudeLoginExpiredFailure(outcome.error)) {
-            await recordClaudeLoginRejected(agent.id, claudeCredentialsDir(agent), 'run');
+            await recordClaudeLoginRejected(agent.id, claudeCredentialsDir(agent), 'run', login);
         }
     } catch (error) {
         logger.debug({ agentId: agent.id, error: (error as Error).message }, 'Could not note the Claude run auth outcome');
