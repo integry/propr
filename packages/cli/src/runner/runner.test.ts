@@ -11,6 +11,7 @@ import {
   RUNNER_PROTOCOL_VERSION,
   createInProcessRunnerChannelPair,
   type RunnerRunSpec,
+  type RunnerSideChannel,
 } from "@propr/shared";
 import { normalizeArchitecture, type BackendProcess } from "./backend.js";
 import { FORWARD_FRAME, encodeForwardFrame } from "./forwardSidecar.js";
@@ -486,6 +487,45 @@ test("a loopback listener inside the run relays bytes to the instance over the c
   await h.instance.waitFor(() => h.instance.forwards.some(message => message.action === "end"), 3000, "connection end");
   assert.deepEqual(h.instance.forwards.map(message => message.action).filter(action => action !== "data"), ["open", "end"]);
   assert.deepEqual(await h.instance.request<"close-forward">({ op: "close-forward", runId: "run-mcp", forwardId: "mcp" }), { closed: true });
+});
+
+test("while the channel is backed up a forward stops reading from its run, and resumes once the channel drains", async (t) => {
+  const h = await harness(t);
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "run-mcp", spec: cloneSpec(), files: [] });
+  // A transport that buffers: the instance reads it slowly, so `send` leaves bytes behind.
+  h.drop();
+  const pair = createInProcessRunnerChannelPair();
+  let buffered = 0;
+  const drainWaiters: Array<() => void> = [];
+  const slow: RunnerSideChannel = {
+    send: message => pair.runner.send(message),
+    onMessage: listener => pair.runner.onMessage(listener),
+    onClose: listener => pair.runner.onClose(listener),
+    close: reason => pair.runner.close(reason),
+    get closed() { return pair.runner.closed; },
+    get bufferedBytes() { return buffered; },
+    whenDrained: listener => { drainWaiters.push(listener); },
+  };
+  const instance = new TestInstance(pair.instance);
+  await h.runner.connect(slow);
+  const { port } = await instance.request<"open-forward">({ op: "open-forward", runId: "run-mcp", forwardId: "mcp", port: 0 });
+  const received = () => instance.forwards.filter(message => message.action === "data").map(message => Buffer.from(message.dataBase64!, "base64").toString("utf8")).join("");
+
+  const socket = connect(port, "127.0.0.1");
+  t.after(() => socket.destroy());
+  await new Promise(resolve => socket.once("connect", resolve));
+  buffered = 2 * 1024 * 1024;
+  socket.write("first");
+  await instance.waitFor(() => received() === "first", 3000, "the first bytes");
+  assert.equal(drainWaiters.length, 1, "the forward waits for the channel to drain");
+  socket.write("second");
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(received(), "first", "nothing more is read from the run while the channel is backed up");
+
+  buffered = 0;
+  for (const waiter of drainWaiters.splice(0)) waiter();
+  await instance.waitFor(() => received() === "firstsecond", 3000, "the bytes held back");
 });
 
 test("a forwarded connection still gets its response after the agent half-closes it", async (t) => {

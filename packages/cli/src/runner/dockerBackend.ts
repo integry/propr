@@ -247,13 +247,23 @@ export class DockerRunnerBackend implements RunnerExecutionBackend {
    */
   async stop(container: string, signal: string, timeoutSeconds: number): Promise<void> {
     const gone = (result: DockerCommandResult): boolean => notFound(result.stderr) || /is not running/i.test(result.stderr);
-    const signalled = await this.docker(["kill", "--signal", signal, container]);
-    if (signalled.code !== 0 && gone(signalled)) return;
+    const signalArgs = ["kill", "--signal", signal, container];
+    const signalled = await this.docker(signalArgs);
+    if (signalled.code !== 0) {
+      if (gone(signalled)) return;
+      // The signal was not delivered (an unknown signal, an unreachable daemon): no grace started, so nothing is forced.
+      throw failure(signalArgs, signalled);
+    }
     const graceMs = Math.max(0, timeoutSeconds) * 1000;
-    if (signalled.code === 0 && graceMs > 0) {
-      // `docker wait` ends when the container has exited; the command timeout kills the client (code null) when it has not.
-      const waited = await this.docker(["wait", container], { timeoutMs: graceMs });
+    const deadline = Date.now() + graceMs;
+    // `docker wait` ends when the container has exited; the command timeout kills the client (code null) when it has not.
+    // A wait that fails early (a dropped connection, say) proves nothing about the container, so it is retried
+    // until the grace period has passed: SIGKILL never arrives before the requested timeout.
+    for (let remaining = graceMs; remaining > 0; remaining = deadline - Date.now()) {
+      const waited = await this.docker(["wait", container], { timeoutMs: remaining });
       if (waited.code === 0 || (waited.code !== null && gone(waited))) return;
+      const left = deadline - Date.now();
+      if (left > 0) await new Promise(resolve => setTimeout(resolve, Math.min(left, this.startPollMs)));
     }
     const args = ["kill", container];
     const forced = await this.docker(args);

@@ -229,6 +229,8 @@ export interface RunnerForwardMessage {
     connectionId: number;
     action: 'open' | 'data' | 'end';
     dataBase64?: string;
+    /** On `end` only: why the runner ended the connection abnormally (say, it overflowed its bounded buffer). */
+    reason?: string;
 }
 
 export type RunnerToInstanceMessage =
@@ -289,6 +291,15 @@ export interface RunnerChannel<Incoming, Outgoing> {
     onClose(listener: (reason: string) => void): void;
     close(reason?: string): void;
     readonly closed: boolean;
+    /**
+     * Bytes `send` accepted that the transport has not taken yet, on a
+     * transport that buffers (a byte stream); absent on one that does not.
+     * Producers without flow control of their own (a loopback forward) pause
+     * while it is high, so a slow reader cannot grow it without bound.
+     */
+    readonly bufferedBytes?: number;
+    /** Calls `listener` once, when the buffered bytes have drained (or the channel closed). */
+    whenDrained?(listener: () => void): void;
 }
 
 export type RunnerSideChannel = RunnerChannel<InstanceToRunnerMessage, RunnerToInstanceMessage>;

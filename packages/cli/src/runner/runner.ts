@@ -53,6 +53,8 @@ import { RunSpool } from "./spool.js";
 export const DEFAULT_RUNNER_SAMPLE_INTERVAL_MS = 15_000;
 const DEFAULT_LEASE_CHECK_MS = 1_000;
 const REAP_STOP_TIMEOUT_SECONDS = 10;
+/** Bytes the channel may hold unsent before forwards stop reading what their runs send (resumed once it drains). */
+export const FORWARD_CHANNEL_BUFFER_BYTES = 1024 * 1024;
 const RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
 const RUN_FILE = "run.json";
 const REAPED_FILE = "reaped.json";
@@ -72,6 +74,10 @@ export interface ProprRunnerOptions {
   spoolSegmentBytes?: number;
   graceMs?: number;
   sendWindowBytes?: number;
+  /** Bytes the channel may hold unsent before forwards pause; {@link FORWARD_CHANNEL_BUFFER_BYTES} by default. */
+  forwardChannelBufferBytes?: number;
+  /** Bytes from the instance a forward may hold for its run before it is ended; see {@link ForwardRelay}. */
+  forwardSidecarBufferBytes?: number;
   /** Resource sample interval; `0` turns sampling off. */
   sampleIntervalMs?: number;
   leaseCheckMs?: number;
@@ -503,6 +509,8 @@ export class ProprRunner {
   private readonly runsDir: string;
   private channel?: RunnerSideChannel;
   private welcomed = false;
+  /** The channel whose backed-up buffer has every forward paused until it drains. */
+  private forwardsPausedFor?: RunnerSideChannel;
   private pendingReaped: RunnerReapedRun[] = [];
   private leaseTimer?: NodeJS.Timeout;
   private stopped = false;
@@ -760,6 +768,7 @@ export class ProprRunner {
 
   private disconnected(): void {
     this.welcomed = false;
+    this.forwardsPausedFor = undefined;
     const graceUntil = this.now() + (this.options.graceMs ?? DEFAULT_RUNNER_GRACE_MS);
     for (const run of this.runs.values()) {
       for (const forward of run.forwards.values()) forward.close();
@@ -1275,10 +1284,17 @@ export class ProprRunner {
     if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error(`Invalid forward port: ${port}`);
     const relay = new ForwardRelay(this.backend.exec(run.container, forwardSidecarCommand(port)), {
       onOpen: connectionId => this.send({ type: "forward", forwardId, connectionId, action: "open" }),
-      onData: (connectionId, data) => this.send({ type: "forward", forwardId, connectionId, action: "data", dataBase64: data.toString("base64") }),
-      onEnd: connectionId => this.send({ type: "forward", forwardId, connectionId, action: "end" }),
-    });
+      onData: (connectionId, data) => {
+        this.send({ type: "forward", forwardId, connectionId, action: "data", dataBase64: data.toString("base64") });
+        this.throttleForwards();
+      },
+      onEnd: (connectionId, reason) => {
+        if (reason) this.log(`Forward ${forwardId} connection ${connectionId}: ${reason}`);
+        this.send({ type: "forward", forwardId, connectionId, action: "end", ...(reason ? { reason } : {}) });
+      },
+    }, this.options.forwardSidecarBufferBytes);
     run.forwards.set(forwardId, relay);
+    if (this.forwardsPausedFor) relay.pause();
     let listening: number;
     try {
       listening = await relay.ready;
@@ -1295,6 +1311,24 @@ export class ProprRunner {
       throw new Error(`Forward ${forwardId} was closed while it was opening`);
     }
     return { forwardId, port: listening };
+  }
+
+  /**
+   * Forward messages bypass the spool and its send window, so they are paced
+   * by the channel itself: once it holds more than its bound unsent, every
+   * forward stops reading from its run until the channel drains.
+   */
+  private throttleForwards(): void {
+    const channel = this.channel;
+    if (!channel?.whenDrained || this.forwardsPausedFor === channel) return;
+    if ((channel.bufferedBytes ?? 0) <= (this.options.forwardChannelBufferBytes ?? FORWARD_CHANNEL_BUFFER_BYTES)) return;
+    this.forwardsPausedFor = channel;
+    for (const run of this.runs.values()) for (const forward of run.forwards.values()) forward.pause();
+    channel.whenDrained(() => {
+      if (this.forwardsPausedFor !== channel) return;
+      this.forwardsPausedFor = undefined;
+      for (const run of this.runs.values()) for (const forward of run.forwards.values()) forward.resume();
+    });
   }
 
   private closeForward(runId: string, forwardId: string): RunnerRequestMap["close-forward"]["result"] {

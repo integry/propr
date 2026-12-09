@@ -16,35 +16,57 @@ import type { BackendProcess } from "./backend.js";
  */
 export const FORWARD_FRAME = { listening: 0, open: 1, data: 2, end: 3, close: 4 } as const;
 const HEADER_BYTES = 9;
+/**
+ * Bytes from the instance one connection may hold unwritten inside the run (its
+ * agent not reading them); past it the connection is ended with a reason. The
+ * instance has no way to be told to slow down, so a bound is all there is.
+ */
+export const FORWARD_CONNECTION_BUFFER_BYTES = 8 * 1024 * 1024;
+/** Bytes from the instance the runner may hold unwritten to a sidecar; past it the whole forward is ended. */
+export const FORWARD_SIDECAR_BUFFER_BYTES = 16 * 1024 * 1024;
 
 /**
- * The sidecar, run as `node -e <script> <port>` inside the run (ProPR agent
- * images ship Node). Port 0 picks a free port; the first frame reports it.
+ * The sidecar, run as `node -e <script> <port> [connection buffer bytes]`
+ * inside the run (ProPR agent images ship Node). Port 0 picks a free port;
+ * the first frame reports it.
  */
 export const FORWARD_SIDECAR_SCRIPT = `"use strict";
 const net = require("net");
 const port = Number(process.argv[1] || 0);
+const connectionLimit = Number(process.argv[2]) || ${FORWARD_CONNECTION_BUFFER_BYTES};
 const sockets = new Map();
 let next = 1;
+// Bytes towards the instance go out only as fast as the runner reads them:
+// while stdout is backed up every socket is paused, so the agent's writes
+// meet TCP backpressure instead of growing this process's memory.
+let stdoutBlocked = false;
 function send(type, id, payload) {
   const header = Buffer.alloc(${HEADER_BYTES});
   header[0] = type;
   header.writeUInt32BE(id, 1);
   header.writeUInt32BE(payload ? payload.length : 0, 5);
-  process.stdout.write(payload ? Buffer.concat([header, payload]) : header);
+  if (process.stdout.write(payload ? Buffer.concat([header, payload]) : header) || stdoutBlocked) return;
+  stdoutBlocked = true;
+  for (const entry of sockets.values()) entry.socket.pause();
+  process.stdout.once("drain", () => {
+    stdoutBlocked = false;
+    for (const entry of sockets.values()) entry.socket.resume();
+  });
 }
 // Each direction finishes on its own: the agent's FIN becomes an end frame
 // while the instance can still answer, and an end frame from the instance
 // half-closes the socket while the agent can still write. A connection is
-// retired only once the socket closes, which a close frame reports.
+// retired only once the socket closes, which a close frame reports (with
+// the reason when this process ended it).
 function finishLocal(entry) {
   if (entry.localEnded) return;
   entry.localEnded = true;
   send(${FORWARD_FRAME.end}, entry.id);
 }
 const server = net.createServer({ allowHalfOpen: true }, (socket) => {
-  const entry = { id: next++, socket, localEnded: false };
+  const entry = { id: next++, socket, localEnded: false, reason: "" };
   sockets.set(entry.id, entry);
+  if (stdoutBlocked) socket.pause();
   send(${FORWARD_FRAME.open}, entry.id);
   socket.on("data", (data) => send(${FORWARD_FRAME.data}, entry.id, data));
   socket.on("end", () => finishLocal(entry));
@@ -52,8 +74,9 @@ const server = net.createServer({ allowHalfOpen: true }, (socket) => {
   socket.on("close", () => {
     if (sockets.get(entry.id) !== entry) return;
     sockets.delete(entry.id);
-    finishLocal(entry);
-    send(${FORWARD_FRAME.close}, entry.id);
+    // A connection this process ended goes out as one close frame carrying the reason, which ends it for the instance.
+    if (!entry.reason) finishLocal(entry);
+    send(${FORWARD_FRAME.close}, entry.id, entry.reason ? Buffer.from(entry.reason) : undefined);
   });
 });
 server.on("error", (error) => { process.stderr.write(String(error && error.message || error) + "\\n"); process.exit(2); });
@@ -70,15 +93,22 @@ process.stdin.on("data", (chunk) => {
     pending = pending.subarray(${HEADER_BYTES} + length);
     const entry = sockets.get(id);
     if (!entry) continue;
-    if (type === ${FORWARD_FRAME.data}) entry.socket.write(payload);
-    else if (type === ${FORWARD_FRAME.end}) entry.socket.end();
+    if (type === ${FORWARD_FRAME.data}) {
+      if (entry.socket.destroyed) continue;
+      entry.socket.write(payload);
+      // Stdin is shared by every connection, so it is never paused for one; a connection whose agent stops reading is ended instead.
+      if (entry.socket.writableLength > connectionLimit) {
+        entry.reason = "the forwarded connection was ended: more than " + connectionLimit + " bytes from the instance were waiting for the agent to read them";
+        entry.socket.destroy();
+      }
+    } else if (type === ${FORWARD_FRAME.end}) entry.socket.end();
   }
 });
 process.stdin.on("end", () => process.exit(0));
 `;
 
-export function forwardSidecarCommand(port: number): string[] {
-  return ["node", "-e", FORWARD_SIDECAR_SCRIPT, String(port)];
+export function forwardSidecarCommand(port: number, connectionBufferBytes = FORWARD_CONNECTION_BUFFER_BYTES): string[] {
+  return ["node", "-e", FORWARD_SIDECAR_SCRIPT, String(port), String(connectionBufferBytes)];
 }
 
 export function encodeForwardFrame(type: number, connection: number, payload?: Uint8Array): Buffer {
@@ -92,7 +122,8 @@ export function encodeForwardFrame(type: number, connection: number, payload?: U
 export interface ForwardRelayHandlers {
   onOpen(connection: number): void;
   onData(connection: number, data: Buffer): void;
-  onEnd(connection: number): void;
+  /** The run's side of a connection finished sending; `reason` says why when it was ended abnormally. */
+  onEnd(connection: number, reason?: string): void;
 }
 
 /** The runner's end of one sidecar: frames in, frames out. */
@@ -108,7 +139,13 @@ export class ForwardRelay {
    */
   private readonly open = new Map<number, { localEnded: boolean; remoteEnded: boolean }>();
 
-  constructor(private readonly sidecar: BackendProcess, private readonly handlers: ForwardRelayHandlers) {
+  private failure: string | undefined;
+
+  constructor(
+    private readonly sidecar: BackendProcess,
+    private readonly handlers: ForwardRelayHandlers,
+    private readonly sidecarBufferBytes = FORWARD_SIDECAR_BUFFER_BYTES,
+  ) {
     this.ready = new Promise((resolve, reject) => { this.resolveReady = resolve; this.rejectReady = reject; });
     let stderr = "";
     sidecar.stderr.on("data", (chunk: Buffer) => { if (stderr.length < 4096) stderr += chunk.toString("utf8"); });
@@ -124,6 +161,25 @@ export class ForwardRelay {
     const state = this.open.get(connection);
     if (this.closed || !state || state.remoteEnded) return;
     this.sidecar.stdin.write(encodeForwardFrame(FORWARD_FRAME.data, connection, data));
+    // The instance cannot be told to slow down, so what the sidecar has not taken yet is bounded instead.
+    if (this.sidecar.stdin.writableLength > this.sidecarBufferBytes) {
+      this.fail(`the forward was ended: more than ${this.sidecarBufferBytes} bytes from the instance were waiting for the run to take them`);
+    }
+  }
+
+  /**
+   * Stops (and resumes) reading what the run sends, while the instance's
+   * channel is backed up: the sidecar then stops reading its connections, so
+   * the agent's writes meet TCP backpressure instead of growing a buffer.
+   */
+  pause(): void { if (!this.closed) this.sidecar.stdout.pause(); }
+  resume(): void { if (!this.closed) this.sidecar.stdout.resume(); }
+
+  /** Ends the forward and every connection on it, reporting `reason` for each. */
+  private fail(reason: string): void {
+    if (this.closed) return;
+    this.failure = reason;
+    this.close();
   }
 
   /**
@@ -147,7 +203,7 @@ export class ForwardRelay {
   private shutdown(): void {
     if (this.closed) return;
     this.closed = true;
-    for (const [connection, state] of this.open) if (!state.localEnded) this.handlers.onEnd(connection);
+    for (const [connection, state] of this.open) if (!state.localEnded) this.handlers.onEnd(connection, this.failure);
     this.open.clear();
   }
 
@@ -165,15 +221,15 @@ export class ForwardRelay {
       else if (type === FORWARD_FRAME.open) { this.open.set(connection, { localEnded: false, remoteEnded: false }); this.handlers.onOpen(connection); }
       else if (type === FORWARD_FRAME.data) { if (this.open.get(connection)?.localEnded === false) this.handlers.onData(connection, payload); }
       else if (type === FORWARD_FRAME.end) this.endLocal(connection);
-      else if (type === FORWARD_FRAME.close) { this.endLocal(connection); this.open.delete(connection); }
+      else if (type === FORWARD_FRAME.close) { this.endLocal(connection, payload.length ? payload.toString("utf8") : undefined); this.open.delete(connection); }
     }
   }
 
   /** The run's side of a connection finished sending; reported to the instance once. */
-  private endLocal(connection: number): void {
+  private endLocal(connection: number, reason?: string): void {
     const state = this.open.get(connection);
     if (!state || state.localEnded) return;
     state.localEnded = true;
-    this.handlers.onEnd(connection);
+    this.handlers.onEnd(connection, reason);
   }
 }

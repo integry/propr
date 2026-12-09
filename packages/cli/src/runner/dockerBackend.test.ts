@@ -199,8 +199,9 @@ test("runner Docker commands: labelled listing, forced removal, signal then stop
  * (saving its result when done) and dies at once on SIGTERM; SIGKILL kills it.
  * `docker wait` honours the command timeout as the real client's kill would.
  */
-function signalModelDocker(cleanupMs: number | null) {
+function signalModelDocker(cleanupMs: number | null, model: { failedWaits?: number; rejectSignal?: boolean } = {}) {
   const calls: string[] = [];
+  let failedWaits = model.failedWaits ?? 0;
   let running = true;
   let saved = false;
   let exitCode: number | null = null;
@@ -218,6 +219,7 @@ function signalModelDocker(cleanupMs: number | null) {
     if (args[0] === "kill") {
       if (!running) return notRunning();
       const signal = args[1] === "--signal" ? args[2] : "SIGKILL";
+      if (model.rejectSignal && args[1] === "--signal") return { code: 1, stdout: Buffer.alloc(0), stderr: `invalid signal: ${signal}` };
       if (signal === "SIGINT") {
         if (cleanupMs !== null) setTimeout(() => { if (running) { saved = true; exit(0); } }, cleanupMs);
       } else exit(signal === "SIGKILL" ? 137 : 143);
@@ -230,6 +232,8 @@ function signalModelDocker(cleanupMs: number | null) {
       return ok();
     }
     if (args[0] === "wait") {
+      // A client whose connection to the daemon failed ends at once, saying nothing about the container.
+      if (failedWaits > 0) { failedWaits -= 1; return { code: 1, stdout: Buffer.alloc(0), stderr: "error during connect: connection reset by peer" }; }
       if (!running) return ok(`${exitCode}\n`);
       return new Promise((resolve) => {
         const timer = setTimeout(() => resolve({ code: null, stdout: Buffer.alloc(0), stderr: "" }), options?.timeoutMs ?? 60_000);
@@ -268,7 +272,36 @@ test("a stop of a container that is already gone or exited sends nothing further
   await new DockerRunnerBackend(gone.run).stop("c", "SIGTERM", 10);
   assert.deepEqual(gone.calls.map(call => call.args.join(" ")), ["kill --signal SIGTERM c"]);
   const failing = fakeDocker([{ match: /^kill c$/, code: 1, stderr: "Cannot connect to the Docker daemon" }, { match: /^wait /, code: null }]);
-  await assert.rejects(new DockerRunnerBackend(failing.run).stop("c", "SIGTERM", 1), /docker kill failed: Cannot connect/);
+  await assert.rejects(new DockerRunnerBackend(failing.run, undefined, 10).stop("c", "SIGTERM", 0.1), /docker kill failed: Cannot connect/);
+});
+
+test("a wait that fails early does not cut the grace period short: the cleanup the signal started still finishes", async () => {
+  const docker = signalModelDocker(150, { failedWaits: 3 });
+  await new DockerRunnerBackend(docker.run, undefined, 10).stop("c", "SIGINT", 10);
+  assert.equal(docker.saved, true, "the SIGINT cleanup was not killed");
+  assert.equal(docker.exitCode, 0);
+  assert.ok(!docker.calls.includes("kill c"), `no SIGKILL was sent: ${docker.calls.join(", ")}`);
+  assert.deepEqual(docker.calls.slice(0, 5), ["kill --signal SIGINT c", "wait c", "wait c", "wait c", "wait c"]);
+});
+
+test("waits that keep failing force the exit only once the requested timeout has passed", async () => {
+  const docker = signalModelDocker(null, { failedWaits: Number.MAX_SAFE_INTEGER });
+  const startedAt = Date.now();
+  await new DockerRunnerBackend(docker.run, undefined, 10).stop("c", "SIGINT", 0.2);
+  assert.ok(Date.now() - startedAt >= 190, `the grace period was given, took ${Date.now() - startedAt} ms`);
+  assert.equal(docker.calls.at(-1), "kill c");
+  assert.equal(docker.calls.filter(call => call === "kill c").length, 1);
+  assert.equal(docker.exitCode, 137);
+});
+
+test("a signal Docker could not deliver fails the stop without forcing the container", async () => {
+  const docker = signalModelDocker(null, { rejectSignal: true });
+  await assert.rejects(new DockerRunnerBackend(docker.run).stop("c", "SIGBOGUS", 10), /docker kill failed: invalid signal: SIGBOGUS/);
+  assert.deepEqual(docker.calls, ["kill --signal SIGBOGUS c"]);
+  assert.equal(docker.running, true, "the container was left running, not killed");
+  const unreachable = fakeDocker([{ match: /^kill /, code: 1, stderr: "Cannot connect to the Docker daemon" }]);
+  await assert.rejects(new DockerRunnerBackend(unreachable.run).stop("c", "SIGINT", 10), /Cannot connect/);
+  assert.deepEqual(unreachable.calls.map(call => call.args.join(" ")), ["kill --signal SIGINT c"]);
 });
 
 test("create arguments come from the shared Docker renderer, with variables in an env file and no --rm", () => {

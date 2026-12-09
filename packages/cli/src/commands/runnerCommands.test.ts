@@ -121,6 +121,22 @@ test("the stdio transport carries one JSON message per line in both directions",
   assert.equal(channel.closed, true);
 });
 
+test("the stdio transport reports what its output still holds and when it drained", async () => {
+  const output = new PassThrough({ highWaterMark: 16 });
+  const channel = createStreamRunnerChannel(new PassThrough(), output);
+  assert.equal(channel.bufferedBytes, 0);
+  channel.send({ type: "run-reaped", report: { runId: "r", reason: "lease-expired", leaseExpiredAt: 1, reapedAt: 2, whileDown: false } });
+  assert.ok((channel.bufferedBytes ?? 0) > 16, "the unread message stays buffered");
+  let drained = false;
+  channel.whenDrained!(() => { drained = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(drained, false, "still backed up while nobody reads");
+  output.read();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(drained, true);
+  assert.equal(channel.bufferedBytes, 0);
+});
+
 test("the stdio transport keeps a UTF-8 character split across chunks intact", async () => {
   const input = new PassThrough();
   const channel = createStreamRunnerChannel(input, new PassThrough());

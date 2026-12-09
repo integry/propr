@@ -26,6 +26,8 @@ const ENDPOINT_FILE = "attach.json";
 const SOCKET_NAME = "attach.sock";
 /** Below the shortest platform limit on a Unix socket path (104 bytes on macOS, including the terminator). */
 const MAX_SOCKET_PATH_BYTES = 100;
+/** Bytes the relay may hold unsent in either direction; see {@link attachToSupervisor}. */
+export const ATTACH_RELAY_BUFFER_BYTES = 16 * 1024 * 1024;
 
 interface EndpointRecord {
   path: string;
@@ -106,8 +108,19 @@ export type AttachOutcome =
  * Relays `channel` (the instance's connection) to the runner process supervising `stateDir`,
  * until either side closes. The supervising process speaks the protocol from its `hello` on;
  * this process only carries messages.
+ *
+ * The relay holds no more than `bufferBytes` unsent in either direction.
+ * Towards the instance it stops reading the supervisor while the channel is
+ * backed up, so the supervisor's own bound (forwards pause) takes effect;
+ * towards the supervisor, whose reading this process cannot slow the
+ * instance for, a backlog past the bound ends the relay with a reason, and
+ * the instance reconnects as after any dropped connection.
  */
-export function attachToSupervisor(stateDir: string, channel: RunnerSideChannel): Promise<AttachOutcome> {
+export function attachToSupervisor(
+  stateDir: string,
+  channel: RunnerSideChannel,
+  bufferBytes = ATTACH_RELAY_BUFFER_BYTES,
+): Promise<AttachOutcome> {
   let record: Partial<EndpointRecord> | null = null;
   try { record = JSON.parse(readFileSync(join(stateDir, ENDPOINT_FILE), "utf8")) as Partial<EndpointRecord>; } catch { /* none */ }
   const path = record?.path;
@@ -116,6 +129,7 @@ export function attachToSupervisor(stateDir: string, channel: RunnerSideChannel)
   return new Promise((resolveOutcome) => {
     let answered = false;
     let active = true;
+    let overflowed = false;
     let pending = "";
     const decoder = new StringDecoder("utf8");
     const socket = createConnection(path);
@@ -142,13 +156,26 @@ export function attachToSupervisor(stateDir: string, channel: RunnerSideChannel)
         answered = true;
         channel.send(message);
       }
+      if (channel.whenDrained && (channel.bufferedBytes ?? 0) > bufferBytes && !socket.isPaused()) {
+        socket.pause();
+        channel.whenDrained(() => { if (active) socket.resume(); });
+      }
     });
     socket.on("error", finish);
     socket.on("close", finish);
     // The instance speaks only after `hello`; anything it sends is passed on while the relay lasts.
-    channel.onMessage((message) => { if (active && !socket.destroyed) socket.write(`${JSON.stringify(message)}\n`); });
+    channel.onMessage((message) => {
+      if (!active || socket.destroyed) return;
+      socket.write(`${JSON.stringify(message)}\n`);
+      if (socket.writableLength > bufferBytes) {
+        overflowed = true;
+        channel.close(`the attach relay was ended: more than ${bufferBytes} bytes were waiting for the supervising runner process to read them`);
+      }
+    });
     channel.onClose(() => {
       if (!active) return;
+      // A backlog the supervisor never read is dropped, not delivered after the instance was told the relay ended.
+      if (overflowed) { finish(); return; }
       // Half-closed: the supervising process sees the connection end and treats it as a dropped channel.
       socket.end();
     });
