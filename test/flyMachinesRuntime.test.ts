@@ -17,7 +17,15 @@ import { buildAgentRunRepoSetup } from '../packages/core/src/claude/docker/repoS
 import { executeWithRepositoryWorkflow, repositoryWorkflowExecution } from '../packages/core/src/workflow/workflowExecution.ts';
 import { runWithActiveRunCostCap } from '../packages/core/src/budget/runCostGuardContext.ts';
 import { closeConnection } from '../packages/core/src/db/connection.ts';
+import { setFlyCredentialRecoveryReporter, type FlyCredentialRecoveryFailure } from '../packages/core/src/agents/runtime/fly/orphans.ts';
 after(closeConnection);
+
+// Failed orphan credential recoveries are recorded here instead of in Agent Tank and the task's
+// state: the default reporter opens the worker's shared Redis connection (CI runs with Redis),
+// which nothing in this file closes and which would keep the test process alive.
+const credentialRecoveryFailures: FlyCredentialRecoveryFailure[] = [];
+setFlyCredentialRecoveryReporter({ failed: async failure => { credentialRecoveryFailures.push(failure); }, recovered: async () => {} });
+after(() => setFlyCredentialRecoveryReporter(undefined));
 
 const token = 'FlyV1 synthetic-worker-credential';
 const env = { PROPR_FLY_APP: 'agents', PROPR_FLY_API_TOKEN: token, PROPR_FLY_IMAGE: 'registry.fly.io/agents@sha256:test' };
@@ -195,6 +203,8 @@ test('recovery tells a working agent Machine from one only waiting for its lost 
         assert.equal(await orphan.runtime.inspectTaskLiveness('task-1'), 'stopped');
         assert.deepEqual(orphan.calls, []);
     }
+    // No recovery record exists for these Machines, so the pending credentials could not be written back.
+    assert.ok(credentialRecoveryFailures.some(failure => failure.machine === 'orphan' && failure.taskId === 'task-1'));
     // A failed deletion is checked again on the next recovery attempt.
     const orphan = orphanFixture('exited 0\n600\n0\n0');
     orphan.api.destroy = async () => { throw new Error('HTTP 503'); };
