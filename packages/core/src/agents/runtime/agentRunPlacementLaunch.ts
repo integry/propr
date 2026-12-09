@@ -111,3 +111,14 @@ async function recordTaskAgentRunnerLazily(taskId: string, runner: string, detai
     const { recordTaskAgentRunner } = await import('./agentRunnerRecord.js');
     await recordTaskAgentRunner(taskId, runner, detail);
 }
+
+/**
+ * The result with its compute usage priced for the runner it ran on (its own
+ * rate, its provider's price, then the rate table by runner id and kind), and
+ * the charge recorded in the runner's daily ledger for idle cost.
+ */
+export async function priceOnRunner(runner: AgentRunnerDefinition, result: ExecutionResult): Promise<ExecutionResult> {
+    if (!result.computeUsage) return result;
+    const { priceRunOnRunner } = await import('./runnerComputeCost.js');
+    return { ...result, computeUsage: await priceRunOnRunner(runner, result.computeUsage) };
+}

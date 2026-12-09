@@ -16,7 +16,7 @@ import { flyMachinesMax } from './fly/capacity.js';
 import type { AdmissionRunnerHooks, AdmissionRunnerRef } from '../agentRunAdmission.js';
 import { placedAgentAdmission, type AgentExecutionHold } from '../agentRunAdmissionHold.js';
 import { AgentRunnerListAdmissionError, planAgentRunPlacement } from './agentRunPlacement.js';
-import { admissionHooksOf, admitPlacedRun, loadAdmission, loadRuntimePackagesOnce, notePlacement, withAdmissionDeadline, withPlacedRunner } from './agentRunPlacementLaunch.js';
+import { admissionHooksOf, admitPlacedRun, loadAdmission, loadRuntimePackagesOnce, notePlacement, priceOnRunner, withAdmissionDeadline, withPlacedRunner } from './agentRunPlacementLaunch.js';
 import logger from '../../utils/logger.js';
 
 import { isBuiltInAgentRunnerId, type AgentRunnerDefinition } from '@propr/shared';
@@ -532,17 +532,6 @@ async function settleDispatchedRun(runtime: ProviderAgentRuntime, hold: AgentExe
         return;
     }
     await hold.finish().catch(error => logger.error({ runner: hold.runner, error: String(error) }, 'Agent admission retained for recovery'));
-}
-
-/**
- * The result with its compute usage priced for the runner it ran on (its own
- * rate, its provider's price, then the rate table by runner id and kind), and
- * the charge recorded in the runner's daily ledger for idle cost.
- */
-async function priceOnRunner(runner: AgentRunnerDefinition, result: ExecutionResult): Promise<ExecutionResult> {
-    if (!result.computeUsage) return result;
-    const { priceRunOnRunner } = await import('./runnerComputeCost.js');
-    return { ...result, computeUsage: await priceRunOnRunner(runner, result.computeUsage) };
 }
 
 /**

@@ -1,7 +1,7 @@
 import React from 'react';
 import type { PlanSpend, PlanSpendCeiling } from '../../api/plannerTypes';
 import { formatSpendUsd } from './planSpend';
-import { COMPUTE_LIST_PRICE_NOTE } from '../TaskDetails/ComputeUsageChip';
+import { COMPUTE_LIST_PRICE_NOTE } from '../TaskDetails/computeUsage';
 
 /** One line with the plan's total spend (model and compute cost) and its breakdown in the tooltip. */
 export const PlanSpendLine: React.FC<{ spend: PlanSpend | null; ceiling?: PlanSpendCeiling | null }> = ({ spend, ceiling = null }) => {

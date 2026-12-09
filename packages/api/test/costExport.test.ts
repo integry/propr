@@ -365,7 +365,7 @@ test('groups compute by runner and cost source, with per-runner totals and idle 
   await db('llm_executions').where({ task_id: 'alpha-2' }).update({ compute_runtime: 'docker', compute_wall_time_ms: 30000 });
   const idleCosts = async () => [{ runnerId: 'owned', kind: 'docker', connectedMs: 36_000_000, runCostUsd: 0, runs: 0, hourlyUsd: 0.1, rateSource: 'runner_rate' as const, idleCostUsd: 1 }];
   try {
-    const bySource = await loadCostExport(db, window30d, ['runner', 'compute_cost_source'], {}, { idleCosts });
+    const bySource = await loadCostExport(db, window30d, ['runner', 'compute_cost_source'], { idleCosts });
     assert.deepEqual(bySource.rows.filter(row => row.compute_runs > 0).map(row => [row.runner, row.compute_cost_source, row.compute_runs, row.compute_cost_usd]), [
       ['docker', null, 1, null],
       ['fly-big', 'runner_rate', 1, 0.004],
@@ -378,7 +378,7 @@ test('groups compute by runner and cost source, with per-runner totals and idle 
     assert.equal(bySource.idle_cost_usd, 1);
     assert.match(bySource.compute_cost_note, /list price .* not the provider's invoice/);
     // Idle cost is never attributed to a repository (or a task).
-    const scoped = await loadCostExport(db, window30d, ['repository'], { repository: 'acme/alpha' }, { idleCosts });
+    const scoped = await loadCostExport(db, window30d, ['repository'], { repository: 'acme/alpha', idleCosts });
     assert.equal(scoped.idle_cost_usd, null);
     assert.ok(scoped.runners.every(row => row.idle_cost_usd === null));
   } finally {

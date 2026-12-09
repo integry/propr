@@ -337,9 +337,9 @@ export function runnerCostRows(byRunner: readonly CostRow[], idle: readonly Runn
 
 /** Recorded executions in the window, grouped by `groupBy`, with totals over every row. */
 export async function loadCostExport(
-  db: Knex, window: AnalyticsWindow | null, groupBy: CostGroupKey[], scope: CostExportScope = {},
-  /** Reads runner idle cost; without one (MCP) the export reports none. */
-  { idleCosts }: { idleCosts?: RunnerIdleCostReader } = {},
+  db: Knex, window: AnalyticsWindow | null, groupBy: CostGroupKey[],
+  /** `idleCosts` reads runner idle cost; without one (MCP) the export reports none. */
+  { idleCosts, ...scope }: CostExportScope & { idleCosts?: RunnerIdleCostReader } = {},
 ): Promise<CostExport> {
   const keys = COST_GROUP_KEYS.filter(key => groupBy.includes(key));
   const schema = await probeExecutionSchema(db);
@@ -405,7 +405,7 @@ export function createCostExportRoutes({ db, now = () => new Date(), repositoryS
       res.status(400).json({ error: `group_by must be a comma-separated list of: ${COST_GROUP_KEYS.join(', ')}` });
       return null;
     }
-    return await loadCostExport(db, analyticsWindow, groupBy.keys, { repository }, { idleCosts: idleCosts ?? undefined });
+    return await loadCostExport(db, analyticsWindow, groupBy.keys, { repository, idleCosts: idleCosts ?? undefined });
   }
 
   async function getCost(req: Request, res: Response): Promise<void> {

@@ -3,18 +3,7 @@ import { runtimeLabel, isBetaAgentRuntime } from '@propr/shared';
 import React from 'react';
 import { Cpu } from 'lucide-react';
 import type { ComputeUsage } from './types';
-import { formatComputeCost, formatMemory, formatWallTime, isFiniteNumber } from './computeUsage';
-
-/** How each compute cost source reads beside the cost. */
-export const COMPUTE_COST_SOURCE_LABELS: Record<NonNullable<ComputeUsage['costSource']>, string> = {
-  runtime: 'reported by the runtime',
-  provider_price: 'provider price',
-  runner_rate: 'runner rate',
-  rate_table: 'rate table',
-};
-
-/** Compute cost is priced from measured usage at list price; the provider may bill differently. */
-export const COMPUTE_LIST_PRICE_NOTE = "Compute cost is the list price of the measured usage, not the provider's invoice: discounts, free allowances and taxes are not reflected.";
+import { COMPUTE_COST_SOURCE_LABELS, COMPUTE_LIST_PRICE_NOTE, formatComputeCost, formatMemory, formatWallTime, isFiniteNumber } from './computeUsage';
 
 /**
  * The sandbox's own consumption beside the token cost:
