@@ -105,7 +105,7 @@ export interface DeployFlyOptions {
   version?: string;
   /** With --update: switch back to the image recorded before the last update. */
   rollback?: boolean;
-  /** With --update: restart even when work is running. */
+  /** With --update: accepted for compatibility (the update warns about running work and does not wait for it). */
   yes?: boolean;
   /** With --update: the Machine to update when the app has several. */
   machine?: string;
@@ -535,7 +535,7 @@ export function createDeployCommand(): Command {
     .option("--update", "Only move the running control-plane Machine to a newer ProPR release (no env file, no full redeploy)")
     .option("--version <x.y.z>", "With --update: the stable release to install (default: the latest)")
     .option("--rollback", "With --update: switch back to the image recorded before the last update")
-    .option("--yes", "With --update: restart even when work is running")
+    .option("--yes", "With --update: accepted for compatibility; the update warns about running work and does not wait for it")
     .option("--machine <id>", "With --update: the Machine to update when the app has several")
     .addHelpText("after", `
 The control plane and Redis run in one Machine; SQLite and Redis persist on a

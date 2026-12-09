@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   classifyUpdateRunningWork,
+  countUpdateRunningWork,
+  describeUpdateRunningWork,
   FLY_PREVIOUS_IMAGE_METADATA_KEY,
   FlyUpdateApiError,
   buildFlyMachineImageUpdate,
@@ -311,4 +313,16 @@ test('an unread work source is unknown activity; unread request counters and the
   ]);
   assert.deepEqual(work.running, [{ signal: 'agent_runs', detail: '1 agent run in progress' }]);
   assert.deepEqual(work.unreadable, [{ signal: 'unavailable', detail: 'could not read database' }]);
+});
+
+test('the warning before an update counts the runs the restart interrupts', () => {
+  const running = [
+    { detail: '2 active agent runs' },
+    { detail: 'tasks: 1 active, 3 queued' },
+    { detail: 'a separate worker process' },
+  ];
+  // A blocker without a count of its own counts as one run.
+  assert.equal(countUpdateRunningWork(running), 2 + 1 + 1);
+  assert.equal(describeUpdateRunningWork(running), '4 runs in progress will be interrupted');
+  assert.equal(describeUpdateRunningWork([{ detail: '1 running goal' }]), '1 run in progress will be interrupted');
 });

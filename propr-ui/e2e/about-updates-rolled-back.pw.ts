@@ -27,6 +27,7 @@ const status = {
     token: { configured: true, sources: ['fly_secret'] }, lastUpdate, rollbackImage: null, rollbackDatabase: null,
     pinNote: 'To keep this version on future dashboard deploys, redeploy from an up-to-date integry/propr `main`.',
   },
+  runningWork: { running: [], unreadable: [], checkedAt: new Date().toISOString() },
 };
 
 async function mockApi(page: Page) {

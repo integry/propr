@@ -2,9 +2,8 @@ import { proprImageVersion, type FlyRollbackRestorePlan } from '@propr/shared';
 import type { FlyUpdateRecord, UpdateStore } from './updateStore.js';
 
 /**
- * What a rollback's restore-only boot (rollbackRestore.ts) and a rollback the
- * guard took over (rollbackTakeover.ts) write to the volume's update record.
- * Only `@propr/shared` is imported: the taken-over boot loads nothing else.
+ * What a rollback's restore-only boot (rollbackRestore.ts) writes to the
+ * volume's update record. Only `@propr/shared` is imported.
  */
 
 interface RecordDeps {
@@ -49,8 +48,8 @@ export function recordFailure(deps: RecordDeps, message: string, now: () => numb
     const record = deps.store.readRecord();
     const finishedAt = new Date(now()).toISOString();
     const ours = record && record.phase === 'rolling_back' && record.toImage === deps.plan.toImage;
-    // A rollback nobody watches (automatic, or taken over by the guard) is told to administrators too.
-    const notify = deps.plan.automatic || deps.plan.takeover ? { notifyPending: true } : {};
+    // A rollback nobody watches (automatic) is told to administrators too.
+    const notify = deps.plan.automatic ? { notifyPending: true } : {};
     const automatic = deps.plan.automatic ? { automaticRollback: { reason: deps.plan.automatic.reason, at: finishedAt } } : {};
     const next: FlyUpdateRecord = ours
       ? { ...record, phase: 'failed', action: 'rollback', finishedAt, message, ...automatic, ...notify }

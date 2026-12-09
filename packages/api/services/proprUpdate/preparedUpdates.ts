@@ -26,7 +26,6 @@ export interface PreparedFlyUpdate {
 
 export interface StartFlyUpdateInput {
   operationId: string;
-  confirmRunningWork?: boolean;
 }
 
 export interface StartedFlyUpdate {
@@ -67,7 +66,6 @@ export interface PreparedFlyRollback {
 export interface RollbackFlyUpdateInput {
   /** The rollback `prepareRollback` checked and started the watching guard for; prepared and started at once when omitted. */
   operationId?: string;
-  confirmRunningWork?: boolean;
   /** Restore the database copy taken before the update, when the image rolled back to needs it (discards later changes). */
   restoreDatabase?: boolean;
 }

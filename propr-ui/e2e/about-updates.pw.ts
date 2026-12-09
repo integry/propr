@@ -12,6 +12,8 @@ const status = {
     token: { configured: false, sources: [] }, lastUpdate: null, rollbackImage: null as string | null,
     rollbackDatabase: null as null | { kind: string; snapshotTakenAt?: string; migrations: string[] }, pinNote,
   },
+  // The idle detector's current status: what an update or rollback restart would interrupt.
+  runningWork: { running: [] as Array<{ signal: string; detail: string }>, unreadable: [] as Array<{ signal: string; detail: string }>, checkedAt: '2026-12-07T12:00:00.000Z' },
 };
 const guard = { machineId: '3d8d9e1c4f6e87', url: 'https://my-propr.fly.dev', key: 'sample-one-time-key', expiresAt: '2099-01-01T00:00:00.000Z' };
 
@@ -58,9 +60,8 @@ async function mockApi(page: Page, initial: typeof status = status, options: { s
         return route.fulfill({ json: { operationId: 'rb-1', plan: { fromImage: 'docker.io/propr/app:0.10.0', toImage: 'docker.io/propr/app:0.9.4', fromVersion: '0.10.0', toVersion: '0.9.4' }, guard: null, expiresAt: '2099-01-01T00:00:00.000Z', pinNote } });
       }
       if (pathname === '/api/admin/updates/fly/rollback') {
-        const body = request.postDataJSON() as { operationId?: string; confirmRunningWork?: boolean } | null;
+        const body = request.postDataJSON() as { operationId?: string } | null;
         if (body?.operationId !== 'rb-1') return route.fulfill({ status: 409, json: { error: 'This rollback is no longer prepared.', code: 'UPDATE_NOT_PREPARED' } });
-        if (!body?.confirmRunningWork) return route.fulfill({ status: 409, json: { error: 'The restart would interrupt running work (1 agent run in progress). Wait for it to finish, or confirm to roll back anyway.', code: 'RUNNING_WORK', blockers: [{ signal: 'agent_runs', detail: '1 agent run in progress' }], action: 'rollback' } });
         if (!tokenSaved) return route.fulfill({ status: 403, json: { error: 'The Fly token does not cover app my-propr (HTTP 403); create one with `fly tokens create deploy -a my-propr`', code: 'TOKEN_INSUFFICIENT' } });
         setTimeout(() => { runningVersion = '0.9.4'; }, 4_000);
         return route.fulfill({ status: 202, json: { update: { phase: 'rolling_back', action: 'rollback', fromImage: 'docker.io/propr/app:0.10.0', toImage: 'docker.io/propr/app:0.9.4', fromVersion: '0.10.0', toVersion: '0.9.4', startedAt: '2026-12-07T12:15:00.000Z' }, pinNote } });
@@ -117,7 +118,7 @@ test('About & updates shows the available release and updates the Fly Machine wi
   expect(requests.map(request => `${request.method} ${request.path}`)).toEqual([
     'POST /api/admin/updates/fly/prepare', 'PUT /api/admin/updates/fly/token', 'POST /api/admin/updates/fly/prepare', 'POST /api/admin/updates/fly',
   ]);
-  expect(requests[3].body).toEqual({ operationId: 'op-1', confirmRunningWork: false });
+  expect(requests[3].body).toEqual({ operationId: 'op-1' });
   expect(healthRequests()).toBe(0);
   if (capture) {
     await section.screenshot({ path: path.join(directory, 'about-updates-done.png') });
@@ -130,9 +131,10 @@ test('About & updates shows the available release and updates the Fly Machine wi
   }
 });
 
-test('A rollback confirms running work and a token, then resumes the rollback', async ({ page }) => {
+test('A rollback warns about running work, asks for a token, then resumes the rollback', async ({ page }) => {
   const updated = {
     ...status, currentVersion: '0.10.0', updateAvailable: false,
+    runningWork: { running: [{ signal: 'agent_runs', detail: '1 active agent run' }], unreadable: [], checkedAt: '2026-12-07T12:00:00.000Z' },
     fly: {
       ...status.fly, imageRef: 'docker.io/propr/app:0.10.0', rollbackImage: 'docker.io/propr/app:0.9.4',
       lastUpdate: { phase: 'completed', action: 'update', fromImage: 'docker.io/propr/app:0.9.4', toImage: 'docker.io/propr/app:0.10.0', fromVersion: '0.9.4', toVersion: '0.10.0', startedAt: '2026-12-07T12:05:00.000Z', finishedAt: '2026-12-07T12:06:00.000Z', message: 'Updated to 0.10.0.' },
@@ -143,7 +145,8 @@ test('A rollback confirms running work and a token, then resumes the rollback', 
   await page.goto('/settings?tab=about');
   const section = page.getByRole('region', { name: 'About & updates', exact: true });
   await section.getByRole('button', { name: 'Roll back to 0.9.4' }).click();
-  await expect(section.getByText('1 agent run in progress', { exact: true })).toBeVisible();
+  await expect(section.getByText('1 run in progress will be interrupted by the restart.')).toBeVisible();
+  await expect(section.getByText('1 active agent run', { exact: true })).toBeVisible();
   const capture = Boolean(process.env.PROPR_CAPTURE_PREVIEWS);
   const directory = path.resolve('../.propr/previews');
   if (capture) {
@@ -156,12 +159,11 @@ test('A rollback confirms running work and a token, then resumes the rollback', 
   await section.getByRole('button', { name: 'Save token and roll back' }).click();
   await expect(section.getByText(/Rolled back: the Machine runs 0\.9\.4 and answers/)).toBeVisible({ timeout: 20_000 });
   expect(requests.map(request => `${request.method} ${request.path} ${JSON.stringify(request.body)}`)).toEqual([
-    // The rollback is prepared once (its watching guard kept before the switch); each prompt resumes it.
+    // The warning comes first, from the idle status; the rollback is prepared once and the token prompt resumes it.
     'POST /api/admin/updates/fly/rollback/prepare {}',
-    'POST /api/admin/updates/fly/rollback {"operationId":"rb-1","confirmRunningWork":false}',
-    'POST /api/admin/updates/fly/rollback {"operationId":"rb-1","confirmRunningWork":true}',
+    'POST /api/admin/updates/fly/rollback {"operationId":"rb-1"}',
     'PUT /api/admin/updates/fly/token {"token":"FlyV1 sample-token"}',
-    'POST /api/admin/updates/fly/rollback {"operationId":"rb-1","confirmRunningWork":true}',
+    'POST /api/admin/updates/fly/rollback {"operationId":"rb-1"}',
   ]);
   expect(healthRequests()).toBe(0);
   if (capture) {
@@ -169,7 +171,7 @@ test('A rollback confirms running work and a token, then resumes the rollback', 
     const manifestPath = path.join(directory, 'manifest.json');
     const manifest = JSON.parse(await readFile(manifestPath, 'utf8').catch(() => '{"previews":[],"toolSuggestions":[]}')) as { previews: unknown[]; toolSuggestions: unknown[] };
     manifest.previews.push(
-      { path: '.propr/previews/about-updates-rollback-confirm.png', title: 'Rollback: running work', description: 'A rollback restarts the Machine, so it now asks to confirm running work, with a Roll back anyway button (sample data).' },
+      { path: '.propr/previews/about-updates-rollback-confirm.png', title: 'Rollback: running work', description: 'A rollback restarts the Machine: before it starts, the running work the idle detector last saw is shown as a warning, with a Roll back anyway button. Nothing is held back or waited for (sample data).' },
       { path: '.propr/previews/about-updates-rollback-token.png', title: 'Rollback: token prompt', description: 'A token refusal during a rollback keeps the rollback: the prompt offers Save token and roll back (sample value, masked).' },
       { path: '.propr/previews/about-updates-rollback-done.png', title: 'Rollback confirmed', description: 'With no guard Machine in the answer, the rollback is confirmed once the instance reports 0.9.4 through /api/admin/updates.' },
     );
@@ -214,17 +216,14 @@ test('A rollback onto a database the update migrated restores the copy from befo
   await expect(section.getByRole('button', { name: 'Roll back and restore the database' })).toBeVisible();
   if (capture) await section.screenshot({ path: path.join(directory, 'about-updates-rollback-database-confirm.png') });
   await section.getByRole('button', { name: 'Roll back and restore the database' }).click();
-  await expect(section.getByRole('button', { name: 'Roll back anyway' })).toBeVisible();
-  await section.getByRole('button', { name: 'Roll back anyway' }).click();
   await section.getByRole('textbox', { name: 'Fly deploy token' }).fill('FlyV1 sample-token');
   await section.getByRole('button', { name: 'Save token and roll back' }).click();
   await expect(section.getByText(/Rolled back: the Machine runs 0\.9\.4 and answers/)).toBeVisible({ timeout: 20_000 });
   expect(requests.map(request => JSON.stringify(request.body))).toEqual([
     '{}',
     '{"restoreDatabase":true}',
-    '{"operationId":"rb-1","confirmRunningWork":false,"restoreDatabase":true}',
-    '{"operationId":"rb-1","confirmRunningWork":true,"restoreDatabase":true}',
+    '{"operationId":"rb-1","restoreDatabase":true}',
     '{"token":"FlyV1 sample-token"}',
-    '{"operationId":"rb-1","confirmRunningWork":true,"restoreDatabase":true}',
+    '{"operationId":"rb-1","restoreDatabase":true}',
   ]);
 });

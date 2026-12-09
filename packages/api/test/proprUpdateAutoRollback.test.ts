@@ -24,6 +24,7 @@ import {
   AUTO_ROLLBACK_CRASH_GRACE_MS,
   AUTO_ROLLBACK_EXTENSION_MS,
   AUTO_ROLLBACK_HEALTH_MS,
+  ROLLBACK_GUARD_LINGER_MS,
   createRollbackGuard,
   hashRollbackKey,
   type RollbackGuardConfig,
@@ -230,25 +231,27 @@ describe('a rollback that leaves the Machine stopped is started (G6)', () => {
     assert.equal(g.machine().state, 'started');
   });
 
-  test('the takeover of a stuck restore-only boot starts a stopped Machine too', async () => {
+  test('a stuck restore-only boot is reported as failed with the CLI rollback; the guard then leaves the Machine alone and exits', async () => {
     const g = updateGuard();
     g.switchToUpdate();
     await run(g, 5_000);
     assert.equal((await g.post('rollback')).status, 202);
-    g.failNextStarts(100);
+    assert.equal(g.updates.length, 1, 'the restore-only boot is set up');
     for (let crash = 0; crash < 3; crash++) {
       g.crash();
-      await run(g, 5_000);
+      assert.equal(await run(g, 5_000), false);
     }
+    const status = (await g.status()).rollback as { phase: string; message?: string };
+    assert.equal(status.phase, 'failed');
+    assert.match(status.message ?? '', /The rollback to 0\.9\.91 could not be finished: the restore-only boot failed 3 times\./);
+    assert.match(status.message ?? '', /roll back from a terminal with `propr deploy fly --update --rollback --app my-propr`/);
+    // Fly gives up on it: the guard neither updates nor starts the Machine now.
     g.setState('stopped');
-    await run(g, 5_000);
-    const takeovers = g.updates.filter(update => flyRollbackRestorePlan(update.config)?.takeover);
-    assert.equal(takeovers.length, 1, 'taken over');
-    const before = g.starts.length;
-    g.failNextStarts(0);
-    await run(g, 15_000);
-    assert.ok(g.starts.length > before);
-    assert.equal(g.machine().state, 'started');
+    const starts = g.starts.length;
+    assert.equal(await run(g, ROLLBACK_GUARD_LINGER_MS - 10_000), false, 'stays for the page to read how it ended');
+    assert.equal(await run(g, 10_000), true);
+    assert.equal(g.updates.length, 1, 'no second Machine update');
+    assert.equal(g.starts.length, starts);
   });
 
   test('after [Keep waiting], a Machine Fly stopped for good is rolled back at once, not at the extended deadline', async () => {

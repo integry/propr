@@ -16,6 +16,17 @@ after(async () => { await db.destroy(); });
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
+/** Once armed, every Machine read takes `ms` longer. Set up before the update service is created, which keeps the client factory. */
+function slowReads(h: Harness, ms: number): () => void {
+  const createClient = h.deps.createClient as NonNullable<typeof h.deps.createClient>;
+  let armed = false;
+  h.deps.createClient = (context, token) => {
+    const client = createClient(context, token);
+    return { ...client, getMachine: async () => { if (armed) await sleep(ms); return client.getMachine(); } };
+  };
+  return () => { armed = true; };
+}
+
 /** A Machines API whose switch Fly applies and then never answers: Fly stops the process that asked. */
 function switchThatStopsThisProcess(h: Harness): void {
   h.deps.createClient = (): FlyMachineUpdateClient => ({
@@ -44,7 +55,7 @@ describe('Fly self-update: the recovery handle reaches the page before the resta
     let settled = false;
     void update.start({ operationId: prepared.operationId }).finally(() => { settled = true; });
     await sleep(50);
-    assert.deepEqual(h.events, ['guard', 'hold', 'switch']);
+    assert.deepEqual(h.events, ['guard', 'switch']);
     assert.equal(settled, false);
     assert.equal(h.store.readRecord()?.phase, 'restarting');
     // The page already holds what it needs to wait for 0.10.0 and roll back through the guard.
@@ -65,21 +76,21 @@ describe('Fly self-update: the recovery handle reaches the page before the resta
   test('a start running when the prepared update lapses still switches, and keeps the guard', async () => {
     const h = harness();
     h.deps.preparedTtlMs = 20;
-    const hold = h.deps.gate.hold;
-    h.deps.gate.hold = async () => { await sleep(60); return hold(); };
+    const arm = slowReads(h, 30);
     const update = createFlySelfUpdate(h.deps);
     const prepared = await update.prepare({});
+    arm();
     await update.start({ operationId: prepared.operationId });
     await sleep(30);
-    assert.deepEqual(h.events, ['guard', 'hold', 'switch']);
+    assert.deepEqual(h.events, ['guard', 'switch']);
   });
 
   test('a start, a second start and a cancel of the same update do not race', async () => {
     const h = harness();
-    const hold = h.deps.gate.hold;
-    h.deps.gate.hold = async () => { await sleep(30); return hold(); };
+    const arm = slowReads(h, 15);
     const update = createFlySelfUpdate(h.deps);
     const prepared = await update.prepare({});
+    arm();
     const first = update.start({ operationId: prepared.operationId });
     await rejectsWith(update.start({ operationId: prepared.operationId }), 'RESTART_IN_PROGRESS');
     await rejectsWith(update.cancel(prepared.operationId), 'RESTART_IN_PROGRESS');
@@ -146,7 +157,7 @@ describe('Fly rollback: the database the previous image starts on (F20, F21)', (
     h.deps.currentVersion = '0.10.0';
     h.deps.rollbackDatabase = async () => ({ kind: 'unavailable', migrations: ['20261207020000_b.js'] });
     const update = createFlySelfUpdate(h.deps);
-    const refused = await rejectsWith(update.rollback({ restoreDatabase: true, confirmRunningWork: true }), 'DATABASE_INCOMPATIBLE');
+    const refused = await rejectsWith(update.rollback({ restoreDatabase: true }), 'DATABASE_INCOMPATIBLE');
     assert.match(refused.message, /no copy from before the update is on the volume\. Nothing was changed/);
     assert.equal(h.updates.length, 0);
   });
@@ -157,7 +168,7 @@ describe('Fly rollback: the database the previous image starts on (F20, F21)', (
     h.deps.rollbackDatabase = async () => ({ kind: 'unknown', reason: 'no readable record of the migrations 0.10.0 found when it started is on the volume' });
     const update = createFlySelfUpdate(h.deps);
     assert.equal((await update.status()).rollbackDatabase?.kind, 'unknown');
-    const refused = await rejectsWith(update.rollback({ restoreDatabase: true, confirmRunningWork: true }), 'DATABASE_INCOMPATIBLE');
+    const refused = await rejectsWith(update.rollback({ restoreDatabase: true }), 'DATABASE_INCOMPATIBLE');
     assert.match(refused.message, /Whether 0\.9\.4 can start on the database cannot be established/);
     assert.equal(h.updates.length, 0);
     assert.deepEqual(h.events, []);

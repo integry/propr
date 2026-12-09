@@ -13,7 +13,6 @@ import {
     restoreDatabaseBeforeRollback,
     snapshotDatabaseBeforeMigrations,
 } from '../src/db/databaseSnapshot.js';
-import { legacyReleaseMigrations } from '../src/db/legacyReleaseMigrations.js';
 
 /**
  * #4118: an update whose new image migrated the database and then failed to
@@ -65,33 +64,8 @@ function fixture() {
 }
 
 const NOOP_MIGRATION = 'exports.up = () => Promise.resolve();\nexports.down = () => Promise.resolve();\n';
-/** A release not tagged in this repository, so listed nowhere: what it ships is not known. */
-const UNLISTED = '0.8.4';
-/** B's own migration, after everything 0.9.4 ships. */
-const B_MIGRATION = '20261208000000_b.js';
-
-/**
- * Like {@link fixture}, but A is the real 0.9.4, a release published before
- * releases recorded their migrations: its directory has the migrations its
- * release tag ships (the first creates `items`, the rest do nothing). B ships
- * those and adds a column; B2 also adds one that fails as it applies.
- */
-function legacyFixture() {
-    const f = fixture();
-    const shipped = legacyReleaseMigrations(A);
-    assert.ok(shipped && shipped.length > 100, '0.9.4 is a listed release');
-    const releaseA = join(f.releaseA, '..', 'release-legacy-a');
-    const releaseB = join(f.releaseA, '..', 'release-legacy-b');
-    const releaseB2 = join(f.releaseA, '..', 'release-legacy-b2');
-    for (const dir of [releaseA, releaseB, releaseB2]) {
-        mkdirSync(dir);
-        writeFileSync(join(dir, 'package.json'), '{ "type": "commonjs" }\n');
-        shipped.forEach((name, index) => writeFileSync(join(dir, name), index === 0 ? readFileSync(join(f.releaseA, '001_a.cjs')) : NOOP_MIGRATION));
-    }
-    for (const dir of [releaseB, releaseB2]) writeFileSync(join(dir, B_MIGRATION), readFileSync(join(f.releaseB, '002_b.cjs')));
-    writeFileSync(join(releaseB2, '20261208000001_c.js'), "exports.up = () => Promise.reject(new Error('c failed'));\nexports.down = () => Promise.resolve();\nexports.config = { transaction: false };\n");
-    return { ...f, releaseA, releaseB, releaseB2, shipped };
-}
+/** A version that never booted on the volume, so it recorded no list of the migrations it ships. */
+const UNRECORDED = '0.8.4';
 
 /** A release's boot, as runMigrations does it: the gate, the record (and copy), then migrations. */
 async function startRelease(db: Knex, options: { directory: string; dbFilename: string; version: string; env: NodeJS.ProcessEnv }) {
@@ -481,45 +455,24 @@ describe('a new image that fails before it migrates rolls back without a restore
             assert.deepEqual(await a2('items').pluck('value'), ['written by A']);
     });
 
-    test('from a release that recorded nothing: compatible against the migrations its release ships, and A starts (F34)', async () => {
-        const f = legacyFixture();
-        const a1 = f.boot(f.releaseA);
-        await startLegacyRelease(a1, f.releaseA);
-        await a1('items').insert({ value: 'written by A' });
-        await a1.destroy();
-        // B fails before runMigrations: no record, no inventory, no copy on the volume.
-        const b = f.boot(f.releaseB);
-        assert.equal(existsSync(databaseSnapshotDir(f.dbFilename)), false, 'nothing on the volume says what A ships');
-        const context = { database: b, dbFilename: f.dbFilename, version: B, rollbackTo: A };
-        assert.deepEqual(await describeRollbackDatabase(context), { kind: 'compatible' });
-        assert.deepEqual(await restoreDatabaseBeforeRollback(context), { status: 'compatible' });
-        assert.deepEqual([...await b('knex_migrations').pluck('name')].sort(), f.shipped, 'nothing was changed');
-        await b.destroy();
-        const a2 = f.boot(f.releaseA);
-        await startLegacyRelease(a2, f.releaseA);
-        assert.deepEqual(await a2('items').pluck('value'), ['written by A']);
-    });
-
-    test('from a release that recorded nothing and is listed nowhere: the migrations it ships are not known, so it stays unknown', async () => {
-        const { f, b } = await failedBeforeMigrating('legacy');
-        const context = { database: b, dbFilename: f.dbFilename, version: B, rollbackTo: UNLISTED };
-        const state = await describeRollbackDatabase(context);
-        assert.equal(state.kind, 'unknown');
-        assert.match((state as { reason: string }).reason, /no record of the migrations 0\.8\.4, the version rolled back to, ships/);
-        assert.equal((await restoreDatabaseBeforeRollback(context)).status, 'refused');
-        assert.deepEqual(await b('knex_migrations').pluck('name'), ['001_a.cjs'], 'nothing was changed');
-    });
-
-    test('from a listed release, with migrations its release does not ship: unknown, and nothing is changed', async () => {
-        // The database has 001_a.cjs, which 0.9.4 does not ship: it is not the database 0.9.4 left.
-        const { f, b } = await failedBeforeMigrating('legacy');
-        const context = { database: b, dbFilename: f.dbFilename, version: B, rollbackTo: A };
-        const state = await describeRollbackDatabase(context);
-        assert.equal(state.kind, 'unknown');
-        assert.match((state as { reason: string }).reason, /1 migration\(s\) 0\.9\.4 does not ship \(latest: 001_a\.cjs\)/);
-        assert.equal((await restoreDatabaseBeforeRollback(context)).status, 'refused');
-        assert.deepEqual(await b('knex_migrations').pluck('name'), ['001_a.cjs']);
-    });
+    for (const target of [A, UNRECORDED]) {
+        test(`to ${target === A ? 'a release that recorded nothing' : 'a version that never booted here'}: no list of its migrations, so unknown and refused, and nothing is changed`, async () => {
+            const { f, b } = await failedBeforeMigrating('legacy');
+            // B fails before runMigrations: no record, no inventory, no copy on the volume.
+            assert.equal(existsSync(databaseSnapshotDir(f.dbFilename)), false, 'nothing on the volume says what A ships');
+            const context = { database: b, dbFilename: f.dbFilename, version: B, rollbackTo: target };
+            const state = await describeRollbackDatabase(context);
+            assert.equal(state.kind, 'unknown');
+            const reason = (state as { reason: string }).reason;
+            assert.match(reason, /^no readable record of the migrations 0\.10\.0 found when it started is on the volume, and /);
+            assert.match(reason, new RegExp(`${target.replace(/\./g, '\\.')}, the version rolled back to, recorded no list of the migrations it ships`));
+            const outcome = await restoreDatabaseBeforeRollback(context);
+            assert.equal(outcome.status, 'refused');
+            assert.equal((outcome as { unknown?: boolean }).unknown, true);
+            assert.deepEqual(await b('knex_migrations').pluck('name'), ['001_a.cjs'], 'nothing was changed');
+            assert.deepEqual(await b('items').pluck('value'), ['written by A']);
+        });
+    }
 
     test('without the version rolled back to, or to a third version, it stays unknown', async () => {
         const { f, b } = await failedBeforeMigrating('recorded');
@@ -578,7 +531,11 @@ describe('a rollback without the running version\'s record is judged against the
             rmSync(join(databaseSnapshotDir(f.dbFilename), 'pre-migration-database.json'));
 
             const context = { database: b, dbFilename: f.dbFilename, version: B, rollbackTo: A };
-            assert.equal((await describeRollbackDatabase(context)).kind, 'unknown');
+            const state = await describeRollbackDatabase(context);
+            assert.equal(state.kind, 'unknown');
+            assert.match((state as { reason: string }).reason, previous === 'legacy'
+                ? /0\.9\.4, the version rolled back to, recorded no list of the migrations it ships/
+                : /1 migration\(s\) 0\.9\.4 does not ship \(latest: 002_b\.cjs\)/);
             const outcome = await restoreDatabaseBeforeRollback(context);
             assert.equal(outcome.status, 'refused');
             assert.equal((outcome as { unknown?: boolean }).unknown, true);
@@ -596,33 +553,7 @@ describe('a rollback without the running version\'s record is judged against the
         });
     }
 
-    test('B applies its migration, fails on the next and loses its record, from a listed release that recorded nothing: unknown, never compatible (F34)', async () => {
-        const f = legacyFixture();
-        const a1 = f.boot(f.releaseA);
-        await startLegacyRelease(a1, f.releaseA);
-        await a1.destroy();
-
-        const b = f.boot(f.releaseB2);
-        const off = { ...FLY, PROPR_UPDATE_DB_SNAPSHOT: 'off' };
-        await assert.rejects(startRelease(b, { directory: f.releaseB2, dbFilename: f.dbFilename, version: B, env: off }), /c failed/);
-        assert.ok((await b('knex_migrations').pluck('name')).includes(B_MIGRATION), 'B applied its first migration');
-        rmSync(databaseSnapshotDir(f.dbFilename), { recursive: true });
-
-        const context = { database: b, dbFilename: f.dbFilename, version: B, rollbackTo: A };
-        const state = await describeRollbackDatabase(context);
-        assert.equal(state.kind, 'unknown');
-        assert.match((state as { reason: string }).reason, /1 migration\(s\) 0\.9\.4 does not ship \(latest: 20261208000000_b\.js\)/);
-        const outcome = await restoreDatabaseBeforeRollback(context);
-        assert.equal(outcome.status, 'refused');
-        assert.equal((outcome as { unknown?: boolean }).unknown, true);
-        await b.destroy();
-
-        // The refusal was right: A cannot start on this database.
-        const a2 = f.boot(f.releaseA);
-        await assert.rejects(assertDatabaseNotNewerThanCode(a2, f.releaseA), DatabaseNewerThanCodeError);
-    });
-
-    test('a release with the same migrations fails before migrating: compatible only when what the version rolled back to ships is known', async () => {
+    test('a release with the same migrations fails before migrating: compatible only when the version rolled back to recorded what it ships', async () => {
         // A recorded its boot; its record is then lost, its inventory kept.
         const f = fixture();
         const a1 = f.boot(f.releaseA);
@@ -639,14 +570,16 @@ describe('a rollback without the running version\'s record is judged against the
         await startLegacyRelease(a2, f.releaseA);
         assert.deepEqual(await a2('items').pluck('value'), ['written by A']);
 
-        // A predates the records and is listed nowhere: nothing says which migrations it ships, so the rollback is refused.
+        // A predates the records: nothing on the volume says which migrations it ships, so the rollback is refused.
         const g = fixture();
         const legacy = g.boot(g.releaseA);
         await startLegacyRelease(legacy, g.releaseA);
         await legacy.destroy();
         const patch2 = g.boot(g.releaseA);
-        const legacyContext = { database: patch2, dbFilename: g.dbFilename, version: '0.9.5', rollbackTo: UNLISTED };
-        assert.equal((await describeRollbackDatabase(legacyContext)).kind, 'unknown');
+        const legacyContext = { database: patch2, dbFilename: g.dbFilename, version: '0.9.5', rollbackTo: A };
+        const legacyState = await describeRollbackDatabase(legacyContext);
+        assert.equal(legacyState.kind, 'unknown');
+        assert.match((legacyState as { reason: string }).reason, /0\.9\.4, the version rolled back to, recorded no list of the migrations it ships/);
         assert.equal((await restoreDatabaseBeforeRollback(legacyContext)).status, 'refused');
         assert.deepEqual(await patch2('knex_migrations').pluck('name'), ['001_a.cjs'], 'nothing was changed');
     });
@@ -666,8 +599,8 @@ describe('a rollback without the running version\'s record is judged against the
 });
 
 describe('a rollback from a version with its own record is judged against the version rolled back to (F36, F37)', () => {
-    test('a patch release with the same migrations over a release that recorded nothing: compatible, though its own baseline is unknown (F36)', async () => {
-        const f = legacyFixture();
+    test('a patch release with the same migrations over a release that recorded nothing: unknown and refused, as neither its baseline nor what A ships is recorded (F36)', async () => {
+        const f = fixture();
         const a1 = f.boot(f.releaseA);
         await startLegacyRelease(a1, f.releaseA);
         await a1('items').insert({ value: 'written by A' });
@@ -681,21 +614,23 @@ describe('a rollback from a version with its own record is judged against the ve
 
         // Without the version rolled back to, the record alone decides: unknown.
         assert.equal((await describeRollbackDatabase({ database: patch, dbFilename: f.dbFilename, version: '0.9.5' })).kind, 'unknown');
-        // 0.9.4 ships every migration the database has: it starts on it as it is.
-        const context = { database: patch, dbFilename: f.dbFilename, version: '0.9.5', rollbackTo: A };
-        assert.deepEqual(await describeRollbackDatabase(context), { kind: 'compatible' });
-        assert.deepEqual(await restoreDatabaseBeforeRollback(context), { status: 'compatible' });
-        // To a version whose migrations are not known, compatibility cannot be established: still refused.
-        assert.equal((await describeRollbackDatabase({ ...context, rollbackTo: UNLISTED })).kind, 'unknown');
-        await patch.destroy();
-
-        const a2 = f.boot(f.releaseA);
-        await startLegacyRelease(a2, f.releaseA);
-        assert.deepEqual(await a2('items').pluck('value'), ['written by A']);
+        // 0.9.4 recorded no list of what it ships, so its compatibility cannot be established: the unknown baseline decides.
+        for (const rollbackTo of [A, UNRECORDED]) {
+            const context = { database: patch, dbFilename: f.dbFilename, version: '0.9.5', rollbackTo };
+            const state = await describeRollbackDatabase(context);
+            assert.equal(state.kind, 'unknown');
+            assert.match((state as { reason: string }).reason, /no record of the migrations the database had before this version first started/);
+            const outcome = await restoreDatabaseBeforeRollback(context);
+            assert.equal(outcome.status, 'refused');
+            assert.equal((outcome as { unknown?: boolean }).unknown, true);
+        }
+        assert.equal(readPreMigrationSnapshot(f.dbFilename)?.settledAt, undefined, 'the record is not settled');
+        assert.deepEqual(await patch('knex_migrations').pluck('name'), ['001_a.cjs'], 'nothing was changed');
+        assert.deepEqual(await patch('items').pluck('value'), ['written by A']);
     });
 
     test('the unknown baseline with migrations the version rolled back to does not ship: still refused (F36)', async () => {
-        const f = legacyFixture();
+        const f = fixture();
         const a1 = f.boot(f.releaseA);
         await startLegacyRelease(a1, f.releaseA);
         await a1.destroy();
@@ -795,6 +730,6 @@ describe('a rollback from a version with its own record is judged against the ve
         const patch = f.boot(f.releaseA);
         await startRelease(patch, { directory: f.releaseA, dbFilename: f.dbFilename, version: '0.9.5', env: FLY });
         assert.deepEqual(await describeRollbackDatabase({ database: patch, dbFilename: f.dbFilename, version: '0.9.5' }), { kind: 'compatible' });
-        assert.equal((await describeRollbackDatabase({ database: patch, dbFilename: f.dbFilename, version: '0.9.5', rollbackTo: UNLISTED })).kind, 'unknown');
+        assert.equal((await describeRollbackDatabase({ database: patch, dbFilename: f.dbFilename, version: '0.9.5', rollbackTo: UNRECORDED })).kind, 'unknown');
     });
 });

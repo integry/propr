@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { describeUpdateRunningWork } from '@propr/shared';
 import {
   cancelFlyUpdate,
   checkProprUpdateNow,
@@ -39,6 +40,18 @@ function endedUpdate(action: UpdateAction, version: string | null, wait: Pick<Up
   return action === 'update' && version !== null && version !== wait.target ? readEndedWait(wait) : Promise.resolve(null);
 }
 
+/**
+ * The warning shown before a restart, from the idle detector's current status
+ * (#4118): what the restart interrupts. A warning only: nothing waits for the
+ * work or holds it back. Null when the detector saw nothing running.
+ */
+function runningWorkWarning(work: ProprUpdateStatus['runningWork']): { message: string; blockers: Array<{ signal: string; detail: string }> | null } | null {
+  if (!work) return { message: 'What is running could not be read: anything running will be interrupted by the restart.', blockers: null };
+  const unread = work.unreadable.length > 0 ? ` Some activity could not be read (${work.unreadable.map(blocker => blocker.detail).join('; ')}).` : '';
+  if (work.running.length === 0) return unread ? { message: `Nothing running was seen, but the restart interrupts anything that is.${unread}`, blockers: null } : null;
+  return { message: `${describeUpdateRunningWork(work.running)} by the restart.${unread}`, blockers: work.running };
+}
+
 /** A request whose answer the restart cut off: it may have been applied. */
 const noAnswer = (reason: unknown) => reason instanceof ProprUpdateError && reason.code === NO_ANSWER;
 
@@ -51,7 +64,7 @@ function headerState(status: ProprUpdateStatus | null, error: string | null): { 
   return { tone: 'ok', label: 'Up to date' };
 }
 
-/** The update or rollback, its refusals (token, running work, database) and the wait for the instance to report the new version. */
+/** The update or rollback, its warning about running work, its refusals (token, database) and the wait for the instance to report the new version. */
 function useUpdateFlow() {
   const [status, setStatus] = useState<ProprUpdateStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -114,10 +127,6 @@ function useUpdateFlow() {
       setProgress({ kind: 'token', reason: reason.message, pending });
       return true;
     }
-    if (pending && reason instanceof ProprUpdateError && reason.code === 'RUNNING_WORK') {
-      setProgress({ kind: 'confirm', confirms: 'running_work', message: reason.message, blockers: reason.blockers, pending });
-      return true;
-    }
     if (pending?.action === 'rollback' && reason instanceof ProprUpdateError && reason.code === 'DATABASE_RESTORE_REQUIRED') {
       setProgress({ kind: 'confirm', confirms: 'database', message: reason.message, blockers: null, pending });
       return true;
@@ -139,6 +148,21 @@ function useUpdateFlow() {
     }
   };
 
+  /**
+   * Before a restart the administrator has not confirmed yet: reads what runs
+   * now from the idle detector, and asks to confirm when the restart would
+   * interrupt something (or what runs is unknown). True when it asked.
+   */
+  const warnFirst = async (pending: PendingAction): Promise<boolean> => {
+    if (pending.confirmRunningWork) return false;
+    const fresh = await getProprUpdateStatus().catch(() => null);
+    if (fresh && !cancelled.current) setStatus(fresh);
+    const warning = runningWorkWarning(fresh?.runningWork ?? null);
+    if (!warning) return false;
+    setProgress({ kind: 'confirm', confirms: 'running_work', message: warning.message, blockers: warning.blockers, pending });
+    return true;
+  };
+
   /** Drops an update or rollback that was prepared and will not be started now, with its guard. */
   const drop = (prepared: { operationId: string } | undefined) => {
     if (prepared) void cancelFlyUpdate(prepared.operationId).catch(() => undefined);
@@ -152,6 +176,7 @@ function useUpdateFlow() {
   const update = (confirmRunningWork = false, prepared?: FlyUpdatePrepared) => run(async () => {
     // A new update replaces whatever an earlier one left on screen (its stale error and rollback button included).
     if (!prepared) setProgress({ kind: 'idle' });
+    if (await warnFirst({ action: 'update', confirmRunningWork, prepared })) return;
     let ready = prepared;
     if (!ready) {
       const version = status?.latest?.version;
@@ -163,7 +188,7 @@ function useUpdateFlow() {
     const wait: UpdateWait = { target: ready.plan.toVersion, deadline: Date.now() + UPDATE_HEALTH_TIMEOUT_MS, startedAt: Date.now(), recovery, app: status?.fly.app ?? undefined };
     rememberWait(wait);
     try {
-      await startFlyUpdate({ operationId: ready.operationId, confirmRunningWork });
+      await startFlyUpdate({ operationId: ready.operationId });
     } catch (reason) {
       if (!noAnswer(reason)) {
         forgetWait();
@@ -192,9 +217,7 @@ function useUpdateFlow() {
     // Watched from before the request: the rollback may end, and its guard leave, before the answer arrives.
     const monitor = ready.guard ? monitorGuard(ready.guard, cancelled, UPDATE_POLL_INTERVAL_MS) : undefined;
     try {
-      const accepted = await rollbackFlyUpdate({
-        operationId: ready.operationId, confirmRunningWork: input.confirmRunningWork, ...(input.restoreDatabase ? { restoreDatabase: true } : {}),
-      });
+      const accepted = await rollbackFlyUpdate({ operationId: ready.operationId, ...(input.restoreDatabase ? { restoreDatabase: true } : {}) });
       target = accepted.update.toVersion ?? versionFromImage(accepted.update.toImage) ?? target;
       watch = accepted.guard ?? watch;
     } catch (reason) {
@@ -240,10 +263,11 @@ function useUpdateFlow() {
     }
   }, { action: 'rollback', confirmRunningWork: false });
 
-  const rollback = (confirmRunningWork = false, restoreDatabase = false, prepared?: FlyRollbackPrepared) => run(
-    () => rollbackInstance({ confirmRunningWork, restoreDatabase, prepared }, versionFromImage(status?.fly.rollbackImage)),
-    { action: 'rollback', confirmRunningWork, restoreDatabase },
-  );
+  const rollback = (confirmRunningWork = false, restoreDatabase = false, prepared?: FlyRollbackPrepared) => run(async () => {
+    if (await warnFirst({ action: 'rollback', confirmRunningWork, restoreDatabase, preparedRollback: prepared })) return;
+    // Confirmed from here on: a database prompt that resumes this rollback does not warn again.
+    await rollbackInstance({ confirmRunningWork: true, restoreDatabase, prepared }, versionFromImage(status?.fly.rollbackImage));
+  }, { action: 'rollback', confirmRunningWork: true, restoreDatabase });
 
   /** Resumes the operation a prompt interrupted. */
   const resume = (pending: PendingAction) => (pending.action === 'rollback'
@@ -304,7 +328,7 @@ function RunningWorkPrompt({ progress, busy, onConfirm, onCancel }: { progress: 
         <button type="button" className={PRIMARY_BUTTON} disabled={busy} onClick={onConfirm}>
           {progress.confirms === 'database' ? 'Roll back and restore the database' : progress.pending.action === 'rollback' ? 'Roll back anyway' : 'Update anyway'}
         </button>
-        <button type="button" className={SECONDARY_BUTTON} disabled={busy} onClick={onCancel}>Wait</button>
+        <button type="button" className={SECONDARY_BUTTON} disabled={busy} onClick={onCancel}>Cancel</button>
       </div>
     </div>
   );

@@ -298,7 +298,7 @@ describe('update with a rollback guard', () => {
     const failing = harness();
     failing.deps.launchGuard = async () => { throw new Error('HTTP 422'); };
     await rejectsWith(prepareAndStart(createFlySelfUpdate(failing.deps), {}), 'ROLLBACK_GUARD_FAILED');
-    assert.deepEqual(failing.events, [], 'no hold, no switch');
+    assert.deepEqual(failing.events, [], 'no switch');
   });
 
   test('the process that boots on the previous image after a guard rollback records the failed update', async () => {
@@ -328,7 +328,6 @@ describe('rollback target after `propr deploy fly --update`', () => {
       healthVersion: async () => '0.10.0',
       healthy: async () => true,
       runningWork: async () => [],
-      holdRestart: async () => null,
       log: () => undefined,
     });
     assert.equal((machine.config?.metadata as Record<string, string>)[FLY_PREVIOUS_IMAGE_METADATA_KEY], ran);
@@ -445,7 +444,7 @@ describe('how a rollback ended, for the page, when the image rolled back to cann
     const started = await createFlySelfUpdate(h.deps).rollback();
     assert.equal(started.guard?.machineId, 'guard-1');
     assert.deepEqual(launched.map(({ fromImage, toImage, watchRollback }) => ({ fromImage, toImage, watchRollback })), [{ fromImage: FROM, toImage: TO, watchRollback: true }]);
-    assert.deepEqual(h.events, ['guard', 'hold', 'switch']);
+    assert.deepEqual(h.events, ['guard', 'switch']);
 
     const refused = harness({ machine });
     refused.deps.currentVersion = '0.10.0';

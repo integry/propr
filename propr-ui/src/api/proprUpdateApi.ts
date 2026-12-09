@@ -49,7 +49,16 @@ export interface ProprUpdateStatus {
     rollbackDatabase: FlyRollbackDatabase | null;
     pinNote: string;
   };
+  /**
+   * What a restart would interrupt, from the idle detector's current status:
+   * shown as a warning before an update or rollback, which does not wait for
+   * it. Null when no recent status is published.
+   */
+  runningWork?: { running: IdleWork[]; unreadable: IdleWork[]; checkedAt: string } | null;
 }
+
+/** One kind of work the idle detector saw (`1 active agent run`). */
+export interface IdleWork { signal: string; detail: string }
 
 /**
  * What a rollback does to the database (#4118): nothing, restore the copy
@@ -119,10 +128,10 @@ export interface FlyRollbackPrepared {
  * switch, so the request may well have been applied: wait for the version.
  */
 export const NO_ANSWER = 'NO_ANSWER';
-/** Longer than the instance may take to hold new work back, read what runs and ask Fly to switch. */
+/** Longer than the instance may take to read the Machine and ask Fly to switch. */
 const RESTART_REQUEST_TIMEOUT_MS = 4 * 60_000;
 
-/** A refusal the update page acts on: running work to confirm, a token to ask for. */
+/** A refusal the update page acts on: a database restore to confirm, a token to ask for. */
 export class ProprUpdateError extends Error {
   constructor(message: string, readonly code: string, readonly status: number, readonly blockers: Array<{ signal: string; detail: string }> | null = null) {
     super(message);
@@ -131,7 +140,7 @@ export class ProprUpdateError extends Error {
 }
 
 const UPDATE_ERROR_CODES = new Set([
-  'NOT_FLY', 'AIR_GAPPED', 'NO_RELEASE', 'INVALID_TARGET', 'RUNNING_WORK', 'RESTART_IN_PROGRESS', 'TOKEN_REQUIRED', 'TOKEN_INSUFFICIENT',
+  'NOT_FLY', 'AIR_GAPPED', 'NO_RELEASE', 'INVALID_TARGET', 'RESTART_IN_PROGRESS', 'TOKEN_REQUIRED', 'TOKEN_INSUFFICIENT',
   'NOT_PROPR_IMAGE', 'IMAGE_NOT_FOUND', 'REGISTRY_UNAVAILABLE', 'NO_ROLLBACK_IMAGE', 'ROLLBACK_GUARD_FAILED', 'FLY_API_FAILED',
   'UPDATE_NOT_PREPARED', 'MACHINE_CHANGED', 'DATABASE_RESTORE_REQUIRED', 'DATABASE_INCOMPATIBLE',
 ]);
@@ -194,7 +203,7 @@ export async function prepareFlyUpdate(input: { version?: string }): Promise<Fly
 }
 
 /** Switches the Machine for a prepared update; its answer may never arrive (code {@link NO_ANSWER}). */
-export async function startFlyUpdate(input: { operationId: string; confirmRunningWork?: boolean }): Promise<FlyUpdateStarted> {
+export async function startFlyUpdate(input: { operationId: string }): Promise<FlyUpdateStarted> {
   return sendRestartRequest(`${API_BASE_URL}/api/admin/updates/fly`, json('POST', input));
 }
 
@@ -209,7 +218,7 @@ export async function prepareFlyRollback(input: { restoreDatabase?: boolean } = 
 }
 
 /** Starts a rollback (the prepared one `operationId` names); its answer may never arrive (code {@link NO_ANSWER}). */
-export async function rollbackFlyUpdate(input: { operationId?: string; confirmRunningWork?: boolean; restoreDatabase?: boolean } = {}): Promise<FlyUpdateAccepted> {
+export async function rollbackFlyUpdate(input: { operationId?: string; restoreDatabase?: boolean } = {}): Promise<FlyUpdateAccepted> {
   return sendRestartRequest(`${API_BASE_URL}/api/admin/updates/fly/rollback`, json('POST', input));
 }
 

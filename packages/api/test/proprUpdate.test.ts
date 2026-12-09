@@ -130,7 +130,7 @@ describe('Fly self-update', () => {
       const error = await rejectsWith(update.prepare({}), 'PREVIOUS_IMAGE_UNPINNED');
       assert.equal(error.httpStatus, 409);
       assert.match(error.message, /fly machine update m-123 --image docker\.io\/propr\/app:0\.9\.4@<digest>/);
-      // Refused before anything outside this process changed: no guard, no secret, no hold, no switch, no record.
+      // Refused before anything outside this process changed: no guard, no secret, no switch, no record.
       assert.deepEqual(h.events, []);
       assert.equal(h.updates.length, 0);
       assert.equal(h.store.readRecord(), null);
@@ -147,27 +147,47 @@ describe('Fly self-update', () => {
     assert.equal(h.updates[0].config.image, pinnedImage('0.10.0'));
   });
 
-  test('the switch is built from the Machine read once the restart is held, so a change made meanwhile is kept (M1)', async () => {
+  /**
+   * Once armed, runs `change` on the Machine at the second read: in `start`,
+   * the one right before the switch, after the token check. Set up before the
+   * update service is created, which keeps the client factory it is given.
+   */
+  function changeBeforeSwitch(h: ReturnType<typeof harness>, change: () => void): () => void {
+    const createClient = h.deps.createClient as NonNullable<typeof h.deps.createClient>;
+    let reads: number | null = null;
+    h.deps.createClient = (context, token) => {
+      const client = createClient(context, token);
+      return {
+        ...client,
+        getMachine: async () => {
+          if (reads !== null && ++reads === 2) change();
+          return client.getMachine();
+        },
+      };
+    };
+    return () => { reads = 0; };
+  }
+
+  test('the switch is built from the Machine read right before it, so a change made meanwhile is kept (M1)', async () => {
     const h = harness();
+    // `fly machine update --vm-memory 2048` between the token check and the switch.
+    const arm = changeBeforeSwitch(h, () => { h.machine.config = { ...h.machine.config, guest: { memory_mb: 2048 } }; });
     const update = createFlySelfUpdate(h.deps);
     const prepared = await update.prepare({});
-    const hold = h.deps.gate.hold;
-    // `fly machine update --vm-memory 2048` while the hold is taken.
-    h.deps.gate.hold = async () => { h.machine.config = { ...h.machine.config, guest: { memory_mb: 2048 } }; return hold(); };
+    arm();
     await update.start({ operationId: prepared.operationId });
     assert.deepEqual(h.updates[0].config.guest, { memory_mb: 2048 });
     assert.equal(h.updates[0].config.image, pinnedImage('0.10.0'));
   });
 
-  test('a Machine moved to another image while the restart was held is not switched (M1)', async () => {
+  test('a Machine moved to another image right before the switch is not switched (M1)', async () => {
     const h = harness();
+    const arm = changeBeforeSwitch(h, () => { h.machine.config = { ...h.machine.config, image: 'docker.io/propr/app:0.9.5' }; });
     const update = createFlySelfUpdate(h.deps);
     const prepared = await update.prepare({});
-    const hold = h.deps.gate.hold;
-    h.deps.gate.hold = async () => { h.machine.config = { ...h.machine.config, image: 'docker.io/propr/app:0.9.5' }; return hold(); };
+    arm();
     await rejectsWith(update.start({ operationId: prepared.operationId }), 'MACHINE_CHANGED');
     assert.equal(h.updates.length, 0);
-    assert.ok(h.events.includes('release'), 'held work starts again');
     assert.ok(h.events.includes('guard-destroyed'));
   });
 
@@ -177,31 +197,6 @@ describe('Fly self-update', () => {
       const error = await rejectsWith(prepareAndStart(update, { version }), 'INVALID_TARGET');
       assert.equal(error.httpStatus, 400);
     }
-  });
-
-  test('refuses while tasks are running unless the admin confirms', async () => {
-    const h = harness({
-      idleStatus: {
-        enabled: false, afterMs: 900000, source: 'default', idle: false, idleSince: null, shutdownAt: null,
-        blockers: [{ signal: 'agent_runs', detail: '1 agent run in progress' }, { signal: 'ui_sessions', detail: '1 browser session' }],
-        nextDueAt: null, checkedAt: new Date().toISOString(), lastShutdown: null, lastWake: null,
-      },
-    });
-    const update = createFlySelfUpdate(h.deps);
-    const prepared = await update.prepare({});
-    const error = await rejectsWith(update.start({ operationId: prepared.operationId }), 'RUNNING_WORK');
-    assert.equal(error.httpStatus, 409);
-    assert.deepEqual(error.details.blockers, [{ signal: 'agent_runs', detail: '1 agent run in progress' }]);
-    assert.equal(h.updates.length, 0);
-    // The confirmation resumes the same prepared update: its guard (and the key the page holds) stays.
-    await update.start({ operationId: prepared.operationId, confirmRunningWork: true });
-    assert.equal(h.updates.length, 1);
-    assert.equal(h.events.filter(event => event === 'guard').length, 1);
-  });
-
-  test('an unknown running state also needs confirming', async () => {
-    const h = harness({ idleStatus: null });
-    await rejectsWith(prepareAndStart(createFlySelfUpdate(h.deps), {}), 'RUNNING_WORK');
   });
 
   test('asks for a token when none is configured', async () => {
@@ -317,50 +312,6 @@ describe('Fly self-update', () => {
     h.store.writeRecord({ phase: 'restarting', fromImage: 'docker.io/propr/app:0.9.4', toImage: 'docker.io/propr/app:0.10.0', fromVersion: '0.9.4', toVersion: '0.10.0', startedAt: new Date().toISOString() });
     await update.rollback();
     assert.equal(afterRestoreBoot(h.updates[0]).config.image, 'docker.io/propr/app:0.9.4');
-  });
-
-  test('a fresh status with an unread work source needs confirming, for update and rollback', async () => {
-    const idleStatus = {
-      enabled: false, afterMs: 900000, source: 'default', idle: false, idleSince: null, shutdownAt: null,
-      blockers: [{ signal: 'unavailable', detail: 'could not read database' }],
-      nextDueAt: null, checkedAt: new Date().toISOString(), lastShutdown: null, lastWake: null,
-    };
-    const h = harness({
-      idleStatus,
-      machine: { id: 'm-123', config: { image: 'docker.io/propr/app:0.9.4', metadata: { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: 'docker.io/propr/app:0.9.3' } } },
-    });
-    const update = createFlySelfUpdate(h.deps);
-    const refused = await rejectsWith(prepareAndStart(update, {}), 'RUNNING_WORK');
-    assert.match(refused.message, /could not read database/);
-    assert.deepEqual(refused.details.blockers, [{ signal: 'unavailable', detail: 'could not read database' }]);
-    await rejectsWith(update.rollback(), 'RUNNING_WORK');
-    assert.equal(h.updates.length, 0);
-
-    // Unread request counters cannot hide running work.
-    const counters = harness({ idleStatus: { ...idleStatus, blockers: [{ signal: 'unavailable', detail: 'could not read API activity from api:1 (no current record)' }] } });
-    await prepareAndStart(createFlySelfUpdate(counters.deps), {});
-    assert.equal(counters.updates.length, 1);
-  });
-
-  test('rollback refuses while tasks are running unless the admin confirms the rollback', async () => {
-    const h = harness({
-      idleStatus: {
-        enabled: false, afterMs: 900000, source: 'default', idle: false, idleSince: null, shutdownAt: null,
-        blockers: [{ signal: 'agent_runs', detail: '1 agent run in progress' }],
-        nextDueAt: null, checkedAt: new Date().toISOString(), lastShutdown: null, lastWake: null,
-      },
-      machine: { id: 'm-123', config: { image: 'docker.io/propr/app:0.10.0', metadata: { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: 'docker.io/propr/app:0.9.4' } } },
-    });
-    const update = createFlySelfUpdate(h.deps);
-    const error = await rejectsWith(update.rollback(), 'RUNNING_WORK');
-    assert.equal(error.details.action, 'rollback');
-    assert.match(error.message, /confirm to roll back anyway/);
-    assert.equal(h.updates.length, 0);
-    await update.rollback({ confirmRunningWork: true });
-    assert.equal(afterRestoreBoot(h.updates[0]).config.image, 'docker.io/propr/app:0.9.4');
-
-    const unknown = harness({ idleStatus: null, machine: h.machine });
-    await rejectsWith(createFlySelfUpdate(unknown.deps).rollback(), 'RUNNING_WORK');
   });
 
   test('a completed rollback consumes its target, so a second rollback does not reverse it', async () => {

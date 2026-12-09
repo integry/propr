@@ -32,6 +32,7 @@ const base: api.ProprUpdateStatus = {
   enabled: true, disabledReason: null, currentVersion: '0.9.4',
   latest: { version: '0.10.0', releaseNotesUrl: 'https://github.com/integry/propr/releases/tag/v0.10.0', publishedAt: null },
   updateAvailable: true, checkedAt: '2026-12-07T12:00:00.000Z', error: null, fly,
+  runningWork: { running: [], unreadable: [], checkedAt: '2026-12-07T12:00:00.000Z' },
 };
 const guard = { machineId: 'g-1', url: 'https://my-propr.fly.dev', key: 'one-time-key', expiresAt: new Date(Date.now() + 30 * 60_000).toISOString() };
 const prepared: api.FlyUpdatePrepared = {
@@ -70,7 +71,7 @@ describe('an update whose start is never answered (Fly stops the instance as it 
     vi.mocked(api.rollbackThroughGuard).mockResolvedValue(rolling);
     render(<AboutUpdatesSection canUpdate />);
     fireEvent.click(await screen.findByRole('button', { name: 'Update to v0.10.0' }));
-    await waitFor(() => expect(api.startFlyUpdate).toHaveBeenCalledWith({ operationId: 'op-1', confirmRunningWork: false }));
+    await waitFor(() => expect(api.startFlyUpdate).toHaveBeenCalledWith({ operationId: 'op-1' }));
     expect(await screen.findByText(/Updating to 0\.10\.0: Fly is restarting the Machine/)).toBeInTheDocument();
     expect(screen.queryByText(/did not answer/)).toBeNull();
     await vi.advanceTimersByTimeAsync(UPDATE_HEALTH_TIMEOUT_MS + 6_000);
@@ -164,12 +165,14 @@ describe('an update whose start is never answered (Fly stops the instance as it 
     expect(screen.getByRole('button', { name: 'Update to v0.10.0' })).toBeInTheDocument();
   });
 
-  it('closing the running-work prompt drops the prepared update and its guard', async () => {
-    vi.mocked(api.startFlyUpdate).mockRejectedValue(new api.ProprUpdateError('The restart would interrupt running work.', 'RUNNING_WORK', 409, [{ signal: 'agent_runs', detail: '1 agent run in progress' }]));
+  it('closing the running-work warning prepares nothing: no guard is started', async () => {
+    vi.mocked(api.getProprUpdateStatus).mockResolvedValue({ ...base, runningWork: { running: [{ signal: 'agent_runs', detail: '1 active agent run' }], unreadable: [], checkedAt: '2026-12-07T12:00:00.000Z' } });
     render(<AboutUpdatesSection canUpdate />);
     fireEvent.click(await screen.findByRole('button', { name: 'Update to v0.10.0' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Wait' }));
-    expect(api.cancelFlyUpdate).toHaveBeenCalledWith('op-1');
+    fireEvent.click(await screen.findByRole('button', { name: 'Cancel' }));
+    expect(api.prepareFlyUpdate).not.toHaveBeenCalled();
+    expect(api.startFlyUpdate).not.toHaveBeenCalled();
+    expect(api.cancelFlyUpdate).not.toHaveBeenCalled();
     expect(window.sessionStorage.getItem(WAIT_KEY)).toBeNull();
   });
 
@@ -194,7 +197,7 @@ describe('an update whose start is never answered (Fly stops the instance as it 
       .mockResolvedValue({ phase: 'rolled_back', image: 'docker.io/propr/app:0.9.4' });
     render(<AboutUpdatesSection canUpdate />);
     fireEvent.click(await screen.findByRole('button', { name: 'Roll back to 0.9.4' }));
-    await waitFor(() => expect(api.rollbackFlyUpdate).toHaveBeenCalledWith({ operationId: 'rb-1', confirmRunningWork: false }));
+    await waitFor(() => expect(api.rollbackFlyUpdate).toHaveBeenCalledWith({ operationId: 'rb-1' }));
     expect(api.prepareFlyRollback).toHaveBeenCalledBefore(vi.mocked(api.rollbackFlyUpdate));
     await vi.advanceTimersByTimeAsync(7_000);
     expect(await screen.findByText(/Rolled back: the Machine runs 0\.9\.4 and answers/)).toBeInTheDocument();
@@ -231,7 +234,7 @@ describe('a rollback onto a database the update migrated', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Roll back to 0.9.4' }));
     await waitFor(() => expect(api.prepareFlyRollback).toHaveBeenCalledWith({}));
     fireEvent.click(await screen.findByRole('button', { name: 'Roll back and restore the database' }));
-    await waitFor(() => expect(api.rollbackFlyUpdate).toHaveBeenLastCalledWith({ operationId: 'rb-1', confirmRunningWork: false, restoreDatabase: true }));
+    await waitFor(() => expect(api.rollbackFlyUpdate).toHaveBeenLastCalledWith({ operationId: 'rb-1', restoreDatabase: true }));
     expect(api.prepareFlyRollback).toHaveBeenLastCalledWith({ restoreDatabase: true });
     expect(await screen.findByText(/Rolling back to 0\.9\.4/)).toBeInTheDocument();
   });
@@ -328,13 +331,13 @@ describe('a rollback whose restart request is answered only after it ended and i
   it('from Settings: a start the instance refused stops watching its guard', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     vi.mocked(api.getProprUpdateStatus).mockResolvedValue({ ...base, currentVersion: '0.10.0', updateAvailable: false, fly: { ...fly, rollbackImage: 'docker.io/propr/app:0.9.4', rollbackDatabase: { kind: 'compatible' } } });
-    vi.mocked(api.rollbackFlyUpdate).mockImplementation(() => after(5_000, () => Promise.reject(new api.ProprUpdateError('Work is running.', 'RUNNING_WORK', 409, [{ signal: 'agent', detail: 'one agent run' }]))));
+    vi.mocked(api.rollbackFlyUpdate).mockImplementation(() => after(5_000, () => Promise.reject(new api.ProprUpdateError('0.10.0 applied 1 database migration that 0.9.4 does not have. Confirm to roll back and restore it.', 'DATABASE_RESTORE_REQUIRED', 409))));
     vi.mocked(api.readGuardRollback).mockResolvedValue({ phase: 'rolling_back', image: 'docker.io/propr/app:0.10.0' });
     render(<AboutUpdatesSection canUpdate />);
     fireEvent.click(await screen.findByRole('button', { name: 'Roll back to 0.9.4' }));
     await vi.advanceTimersByTimeAsync(6_000);
     expect(api.readGuardRollback).toHaveBeenCalledWith(rollbackWatch);
-    expect(await screen.findByRole('button', { name: 'Roll back anyway' })).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: 'Roll back and restore the database' })).toBeInTheDocument();
     const calls = vi.mocked(api.readGuardRollback).mock.calls.length;
     await vi.advanceTimersByTimeAsync(30_000);
     expect(vi.mocked(api.readGuardRollback).mock.calls.length).toBe(calls);

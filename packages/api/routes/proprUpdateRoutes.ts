@@ -2,23 +2,25 @@ import type { Request, Response } from 'express';
 import type { ReleaseChecker, ReleaseCheckStatus } from '../services/proprUpdate/releaseChecker.js';
 import { FLY_UPDATE_PIN_NOTE } from '@propr/shared';
 import { FlyUpdateError, type FlySelfUpdate, type FlyUpdateStatus } from '../services/proprUpdate/flySelfUpdate.js';
-import { RestartHoldActiveError, type RestartGate } from '../services/proprUpdate/restartGate.js';
+import type { UpdateRunningWork } from '../services/proprUpdate/runningWork.js';
 
 /**
  * Settings → About & updates (#4118): the running and latest ProPR version
  * for administrators, and on Fly the one-click update, its token and rollback.
- * `propr deploy fly --update` takes the same restart hold through
- * `/api/admin/updates/restart-hold` before it switches the Machine.
+ * The status carries what the restart would interrupt, from the idle
+ * detector, for the page to warn about before the update starts.
  */
 
 export interface ProprUpdateRouteDeps {
   releases: ReleaseChecker;
   fly: FlySelfUpdate;
-  gate: Pick<RestartGate, 'hold' | 'release'>;
+  /** What a restart would interrupt now, from the idle detector's status; null when unknown. */
+  runningWork?: () => Promise<UpdateRunningWork | null>;
 }
 
 export interface ProprUpdateStatusResponse extends ReleaseCheckStatus {
   fly: FlyUpdateStatus;
+  runningWork: UpdateRunningWork | null;
 }
 
 /**
@@ -55,15 +57,14 @@ function sendError(res: Response, error: unknown, fallback: string): void {
     sendErrorJson(res, error.httpStatus, { ...errorDetails(error.details), error: error.message, code: error.code });
     return;
   }
-  if (error instanceof RestartHoldActiveError) {
-    sendErrorJson(res, 409, { error: error.message, code: 'RESTART_IN_PROGRESS' });
-    return;
-  }
   sendErrorJson(res, 500, { error: fallback, code: 'UPDATE_FAILED' });
 }
 
 export function createProprUpdateRoutes(deps: ProprUpdateRouteDeps) {
-  const describe = async (status: ReleaseCheckStatus): Promise<ProprUpdateStatusResponse> => ({ ...status, fly: await deps.fly.status() });
+  const describe = async (status: ReleaseCheckStatus): Promise<ProprUpdateStatusResponse> => {
+    const [fly, runningWork] = await Promise.all([deps.fly.status(), deps.runningWork ? deps.runningWork().catch(() => null) : Promise.resolve(null)]);
+    return { ...status, fly, runningWork };
+  };
 
   async function getStatus(_req: Request, res: Response): Promise<void> {
     try {
@@ -121,15 +122,12 @@ export function createProprUpdateRoutes(deps: ProprUpdateRouteDeps) {
 
   async function startFlyUpdate(req: Request, res: Response): Promise<void> {
     const body = (req.body ?? {}) as Record<string, unknown>;
-    const unknown = Object.keys(body).filter(key => key !== 'operationId' && key !== 'confirmRunningWork');
-    if (unknown.length > 0
-      || typeof body.operationId !== 'string' || !body.operationId
-      || (body.confirmRunningWork !== undefined && typeof body.confirmRunningWork !== 'boolean')) {
-      res.status(400).json({ error: 'Body must be { operationId: string, confirmRunningWork?: boolean } (prepare the update first)', code: 'INVALID_INPUT' });
+    if (Object.keys(body).some(key => key !== 'operationId') || typeof body.operationId !== 'string' || !body.operationId) {
+      res.status(400).json({ error: 'Body must be { operationId: string } (prepare the update first)', code: 'INVALID_INPUT' });
       return;
     }
     try {
-      const started = await deps.fly.start({ operationId: body.operationId, confirmRunningWork: body.confirmRunningWork === true });
+      const started = await deps.fly.start({ operationId: body.operationId });
       res.status(202).json({ update: started.record, guard: started.guard, pinNote: FLY_UPDATE_PIN_NOTE });
     } catch (error) {
       sendError(res, error, 'The update could not be started');
@@ -172,16 +170,15 @@ export function createProprUpdateRoutes(deps: ProprUpdateRouteDeps) {
 
   async function rollbackFlyUpdate(req: Request, res: Response): Promise<void> {
     const body = (req.body ?? {}) as Record<string, unknown>;
-    if (Object.keys(body).some(key => key !== 'operationId' && key !== 'confirmRunningWork' && key !== 'restoreDatabase')
+    if (Object.keys(body).some(key => key !== 'operationId' && key !== 'restoreDatabase')
       || (body.operationId !== undefined && (typeof body.operationId !== 'string' || !body.operationId))
-      || (body.confirmRunningWork !== undefined && typeof body.confirmRunningWork !== 'boolean')
       || (body.restoreDatabase !== undefined && typeof body.restoreDatabase !== 'boolean')) {
-      res.status(400).json({ error: 'Body must be { operationId?: string, confirmRunningWork?: boolean, restoreDatabase?: boolean }', code: 'INVALID_INPUT' });
+      res.status(400).json({ error: 'Body must be { operationId?: string, restoreDatabase?: boolean }', code: 'INVALID_INPUT' });
       return;
     }
     try {
       const started = await deps.fly.rollback({
-        operationId: body.operationId as string | undefined, confirmRunningWork: body.confirmRunningWork === true, restoreDatabase: body.restoreDatabase === true,
+        operationId: body.operationId as string | undefined, restoreDatabase: body.restoreDatabase === true,
       });
       // The guard tells the page how the rollback ended: the image rolled back to may not be able to.
       res.status(202).json({ update: started.record, guard: started.guard, pinNote: FLY_UPDATE_PIN_NOTE });
@@ -190,47 +187,7 @@ export function createProprUpdateRoutes(deps: ProprUpdateRouteDeps) {
     }
   }
 
-  /**
-   * For `propr deploy fly --update`: hold new work back and report what runs
-   * now. The CLI switches the Machine right after; the restarted process
-   * releases the hold, and so does the lease or `DELETE` (with the returned
-   * `holdId`) when it does not. Refused while another hold is in place.
-   */
-  async function holdRestart(req: Request, res: Response): Promise<void> {
-    if (Object.keys((req.body ?? {}) as Record<string, unknown>).length > 0) {
-      res.status(400).json({ error: 'Body must be empty', code: 'INVALID_INPUT' });
-      return;
-    }
-    try {
-      const hold = await deps.gate.hold();
-      res.json({
-        holdId: hold.id,
-        held: hold.held,
-        expiresAt: hold.expiresAt === null ? null : new Date(hold.expiresAt).toISOString(),
-        blockers: hold.work.blockers,
-        unreadable: hold.work.unreadable,
-      });
-    } catch (error) {
-      sendError(res, error, 'New work could not be held back');
-    }
-  }
-
-  /** Releases the hold `holdId` names; a later hold someone else took is left in place. */
-  async function releaseRestartHold(req: Request, res: Response): Promise<void> {
-    const holdId = req.query?.holdId;
-    if (typeof holdId !== 'string' || !holdId) {
-      res.status(400).json({ error: 'Query must name the hold: ?holdId=<id from POST>', code: 'INVALID_INPUT' });
-      return;
-    }
-    try {
-      await deps.gate.release(holdId);
-      res.json({ held: false });
-    } catch (error) {
-      sendError(res, error, 'The restart hold could not be released');
-    }
-  }
-
   return {
-    getStatus, checkNow, putFlyToken, deleteFlyToken, prepareFlyUpdate, startFlyUpdate, cancelFlyUpdate, prepareFlyRollback, rollbackFlyUpdate, holdRestart, releaseRestartHold,
+    getStatus, checkNow, putFlyToken, deleteFlyToken, prepareFlyUpdate, startFlyUpdate, cancelFlyUpdate, prepareFlyRollback, rollbackFlyUpdate,
   };
 }

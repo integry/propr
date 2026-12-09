@@ -929,8 +929,6 @@ export interface FlyRollbackPrepared {
 export interface FlyRollbackRequest {
   /** The `operationId` that `POST /api/admin/updates/fly/rollback/prepare` returned. Without it the rollback is prepared and started in this request, and its guard arrives only with an answer the restart may cut off. */
   operationId?: string;
-  /** Restart even though work is running (it is interrupted as on any restart). */
-  confirmRunningWork?: boolean;
   /** Restore the database copy taken before the update when the image rolled back to cannot start on the migrated database (`fly.rollbackDatabase.kind` is `restore`). Changes made since are discarded. */
   restoreDatabase?: boolean;
 }
@@ -1002,8 +1000,6 @@ export interface FlyUpdateRecord {
 export interface FlyUpdateRequest {
   /** The `operationId` that `POST /api/admin/updates/fly/prepare` returned. */
   operationId: string;
-  /** Restart even though work is running (it is interrupted as on any restart). */
-  confirmRunningWork?: boolean;
 }
 
 /** Fly accepted the update and restarts the Machine. Poll `GET /api/admin/updates` until `currentVersion` reports the new version; if it never does, roll back through `guard`. */
@@ -2282,6 +2278,21 @@ export interface ProprUpdateStatus {
     rollbackDatabase: FlyRollbackDatabase | null;
     pinNote: string;
   };
+  /** What a restart would interrupt, from the idle detector's current status, for a warning before the update; nothing waits for it or holds it back. Null when no status from the last two minutes is published. */
+  runningWork: {
+    /** Work an update or rollback restart interrupts, as the idle detector last saw it. */
+    running: {
+      signal: string;
+      detail: string;
+    }[];
+    /** Work sources the idle detector could not read. */
+    unreadable: {
+      signal: string;
+      detail: string;
+    }[];
+    /** When the idle detector looked. */
+    checkedAt: string;
+  } | null;
 }
 
 /** Read-only readiness verdict of one pull request. Evaluating it never writes to GitHub or Redis, never updates the branch or merges, and never changes auto-merge state. */
@@ -2389,31 +2400,6 @@ export interface RepositoryEventWait {
   truncated: boolean;
   waitedMs: number;
   timeoutSeconds: number;
-}
-
-/** The restart hold was released. */
-export interface RestartHoldReleased {
-  held: boolean;
-}
-
-/** The restart hold `propr deploy fly --update` takes before it switches the Machine. */
-export interface RestartHoldStatus {
-  /** This hold; `DELETE ?holdId=` releases it (and no later hold). Null when nothing is held. */
-  holdId: string | null;
-  /** Whether new work is held back (every work queue paused); false when the hold could not be taken, or lapsed while running work was read. */
-  held: boolean;
-  /** When the hold lapses on its own unless the restart (or `DELETE`) releases it first. Running work is read within the first half of the lease; switch the Machine only while enough of it is left, and take the hold again otherwise. */
-  expiresAt: string | null;
-  /** Work running now, read after the hold; null when it could not be read. */
-  blockers: {
-    signal: string;
-    detail: string;
-  }[] | null;
-  /** Work sources that could not be read. */
-  unreadable: {
-    signal: string;
-    detail: string;
-  }[];
 }
 
 /** Sprites available for tasks and the job concurrency per worker. One additional Sprite is reserved for interactive login. */
@@ -2879,12 +2865,6 @@ export interface ListTasksQuery {
   assignee?: string;
   /** With `task`: refresh that run's assignees from GitHub first. */
   syncAssignees?: "true" | "false";
-}
-
-/** Query parameters of `releaseProprRestartHold`. */
-export interface RestartHoldReleaseQuery {
-  /** The `holdId` the hold request returned. */
-  holdId: string;
 }
 
 /** Query parameters of `waitRepositoryEvents`. */

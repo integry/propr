@@ -14,8 +14,6 @@ import {
   type FlyRollbackRestorePlan,
 } from '@propr/shared';
 import type { RollbackRestoreOutcome } from '@propr/core';
-import { Redis } from 'ioredis';
-import { createDefaultRestartGate, type RestartGate } from './restartGate.js';
 import { createUpdateStore, type UpdateStore } from './updateStore.js';
 import { markUpdateRolledBack, recordFailure } from './rollbackRestoreRecord.js';
 
@@ -30,17 +28,12 @@ import { markUpdateRolledBack, recordFailure } from './rollbackRestoreRecord.js'
  *  1. puts the database back as the earlier image left it, from the copy the
  *     running version took before it migrated (nothing to do when it applied
  *     no migration; the database it replaces is kept on the volume);
- *  2. lets the work the rollback's restart hold paused start again (an
- *     earlier image may not know about that hold, so it would never resume
- *     the queues), then switches the Machine, through the Machines API, to the
- *     earlier image with the app's own command: that image boots on a
- *     database it knows. The switch waits for every held queue to be
- *     resumed: a queue still paused, a hold that cannot be read, or Redis
- *     not answering fails this boot (Fly restarts it, and it tries again),
- *     because once the earlier image runs nothing resumes them;
+ *  2. switches the Machine, through the Machines API, to the earlier image
+ *     with the app's own command: that image boots on a database it knows.
  *     When the running version failed before it migrated (no record of its
- *     own), the database is judged against the version rolled back to, and
- *     fits it when nothing beyond that version's migrations was applied;
+ *     own), the database is judged against the migrations the version rolled
+ *     back to recorded on the volume, and fits it when nothing beyond them
+ *     was applied (a version with no such record is unknown, and refused);
  *  3. when the database cannot be made to fit (the copy is missing, or what
  *     the running version applied is unknown), switches nothing: the Machine
  *     is put back as it was before the rollback, and the refusal is recorded
@@ -56,12 +49,6 @@ export interface RollbackRestoreDeps {
   /** The Machines API for this Machine. */
   client: FlyMachineUpdateClient;
   restoreDatabase(): Promise<RollbackRestoreOutcome>;
-  /**
-   * Resume the queues a restart hold paused before this restart. Resolves
-   * only when none is left paused; rejects otherwise (a queue whose resume
-   * failed, an unreadable hold, no answer), and the switch is not made.
-   */
-  releaseHeldWork?(): Promise<void>;
   store?: Pick<UpdateStore, 'readRecord' | 'writeRecord'>;
   now?: () => number;
   log?: (message: string) => void;
@@ -98,15 +85,6 @@ export async function runRollbackRestore(deps: RollbackRestoreDeps): Promise<Rol
     ? `database restored as ${proprImageVersion(plan.toImage) ?? plan.toImage} left it; switching to ${plan.toImage}`
     : `the database needs no restore; switching to ${plan.toImage}`);
 
-  if (deps.releaseHeldWork) {
-    try {
-      await deps.releaseHeldWork();
-    } catch (error) {
-      // The earlier image may not know about the hold: switched now, the held queues would stay paused for good.
-      throw new Error(`the work held for the restart could not be resumed (${error instanceof Error ? error.message : String(error)}), `
-        + `so the Machine was not switched to ${plan.toImage}; this boot is retried`);
-    }
-  }
   markUpdateRolledBack(deps, now, database.status === 'restored' ? database.kept : null);
   const update = buildFlyMachineRollbackSwitch(machine, plan.toImage);
   try {
@@ -129,8 +107,8 @@ function refusalMessage(plan: FlyRollbackRestorePlan, database: Extract<Rollback
     + `Restore the database, then roll back from a terminal with \`${flyRollbackCliCommand(process.env.FLY_APP_NAME?.trim() || null)}\`.`;
 }
 
-/** What a test replaces in {@link runRollbackRestoreFromEnv}: the Machines API, the database restore, the release of held work. */
-export type RollbackRestoreOverrides = Partial<Pick<RollbackRestoreDeps, 'client' | 'restoreDatabase' | 'releaseHeldWork'>>;
+/** What a test replaces in {@link runRollbackRestoreFromEnv}: the Machines API, the database restore. */
+export type RollbackRestoreOverrides = Partial<Pick<RollbackRestoreDeps, 'client' | 'restoreDatabase'>>;
 
 /**
  * The restore-only boot process: the plan and the token (a Fly secret, by
@@ -155,53 +133,13 @@ export async function runRollbackRestoreFromEnv(env: NodeJS.ProcessEnv = process
   const log = (message: string) => console.log(`[update-rollback] ${message}`);
   log(`rolling Machine ${machineId} back from ${plan.fromImage} to ${plan.toImage}`);
   const core = await import('@propr/core');
-  let redis: Redis | null = null;
-  const connectRedis = (): Redis => {
-    if (redis) return redis;
-    const redisConfig = core.buildRedisRuntimeConfig(env);
-    redis = redisConfig.url
-      ? new Redis(redisConfig.url, { ...redisConfig.options, maxRetriesPerRequest: 2, connectTimeout: 5_000 })
-      : new Redis({ ...redisConfig.options, maxRetriesPerRequest: 2, connectTimeout: 5_000 });
-    redis.on('error', () => undefined);
-    return redis;
-  };
   const toVersion = proprImageVersion(plan.toImage);
   try {
     return await runRollbackRestore({
       plan, client, store: createUpdateStore(env), log,
       restoreDatabase: overrides.restoreDatabase ?? (() => core.restoreDatabaseForRollbackFrom(PROPR_VERSION, log, toVersion)),
-      releaseHeldWork: overrides.releaseHeldWork
-        ?? (() => releaseHeldWorkBeforeSwitch(createDefaultRestartGate({ redis: connectRedis, database: core.db }), log)),
     });
   } finally {
-    (redis as Redis | null)?.disconnect();
     await core.closeConnection().catch(() => undefined);
   }
-}
-
-/** How long the restore-only boot waits for Redis to resume held work; then this boot fails, and is retried. */
-const HOLD_RELEASE_TIMEOUT_MS = 30_000;
-
-/**
- * Resumes what the restart hold paused, for the switch to an image that may
- * not know about the hold: resolves only when nothing it held is left
- * paused. A queue whose resume failed, a hold that cannot be read, and a
- * timeout all reject: the gate's own retry would not outlive this boot.
- */
-export async function releaseHeldWorkBeforeSwitch(
-  gate: Pick<RestartGate, 'releaseLeftoverHold'>,
-  log: (message: string) => void,
-  timeoutMs = HOLD_RELEASE_TIMEOUT_MS,
-): Promise<void> {
-  const released = await withTimeout(gate.releaseLeftoverHold(), timeoutMs, 'Redis did not answer');
-  if (released.resumed.length > 0) log(`resumed the queues held for the restart: ${released.resumed.join(', ')}`);
-  if (released.pending.length > 0) throw new Error(`the queues ${released.pending.join(', ')} are still paused`);
-}
-
-function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  return Promise.race([
-    promise,
-    new Promise<T>((_, reject) => { timer = setTimeout(() => reject(new Error(message)), ms); }),
-  ]).finally(() => clearTimeout(timer));
 }

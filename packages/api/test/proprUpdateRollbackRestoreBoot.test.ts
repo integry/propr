@@ -1,7 +1,7 @@
 /**
  * F3: a rollback's restore-only boot on a Fly dashboard launch, whose GitHub
  * credentials the setup wizard saved on the volume, and the rollback guard
- * taking over a restore-only boot that keeps failing.
+ * reporting a restore-only boot that keeps failing.
  *
  * Run with: npx tsx --test packages/api/test/proprUpdateRollbackRestoreBoot.test.ts
  */
@@ -13,10 +13,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, describe, test } from 'node:test';
 import {
-  FLY_ROLLBACK_REFUSED_METADATA_KEY,
   FLY_ROLLBACK_RESTORE_ENTRY,
   FLY_ROLLBACK_RESTORE_ENV,
-  buildFlyMachineRollbackSwitch,
   buildFlyRollbackRestoreBoot,
   flyMachineAppImage,
   flyRollbackRestorePlan,
@@ -28,8 +26,8 @@ import {
 import {
   RESTORE_BOOT_FAILED_EXITS,
   RESTORE_BOOT_STALL_MS,
-  RESTORE_BOOT_TAKEOVER_MARGIN_MS,
   ROLLBACK_GUARD_LIFETIME_MS,
+  ROLLBACK_GUARD_LINGER_MS,
   createRollbackGuard,
   flyMachineFailedExitsSince,
   hashRollbackKey,
@@ -101,7 +99,6 @@ function runBoot(entry: 'boot' | 'restore-only', env: NodeJS.ProcessEnv, machine
         seen.sessionSecret = process.env.SESSION_SECRET === ${JSON.stringify('s'.repeat(64))};
         return { status: 'compatible' };
       },
-      releaseHeldWork: async () => { seen.released = true; },
     });
     console.log('RESULT ' + JSON.stringify({ result, seen, config: machine.config }));
     process.exit(0);
@@ -146,7 +143,7 @@ describe('the restore-only boot of a setup-wizard launch (F3)', () => {
     assert.ok(line, boot.stdout + boot.stderr);
     const { result, seen, config } = JSON.parse(line.slice('RESULT '.length));
     assert.deepEqual(result, { status: 'switched', database: 'compatible' });
-    assert.deepEqual(seen, { relayToken: true, sessionSecret: true, released: true }, 'the restore ran on the environment a normal boot has');
+    assert.deepEqual(seen, { relayToken: true, sessionSecret: true }, 'the restore ran on the environment a normal boot has');
     assert.equal(flyMachineAppImage(config), OLD);
     assert.equal(flyRollbackRestorePlan(config), null, 'switched with the app command, without PROPR_UPDATE_ROLLBACK');
     assert.equal(JSON.stringify(config).includes(FLY_ROLLBACK_RESTORE_ENTRY), false);
@@ -206,18 +203,28 @@ describe('the rollback guard and a restore-only boot that keeps failing (F3)', (
     assert.equal(flyMachineFailedExitsSince({ id: 'm' }, STARTED), 0);
   });
 
-  /** What the guard's takeover asked for: a boot on the update's image that restores the database itself, then switches to OLD. */
-  function assertTakeoverBoot(body: FlyMachineImageUpdate['body'], reason: RegExp) {
-    assert.equal(flyMachineAppImage(body.config), NEW, 'still on the update: the database is restored before switching back');
-    const plan = flyRollbackRestorePlan(body.config);
-    assert.equal(plan?.toImage, OLD);
-    assert.match(plan?.takeover?.reason ?? '', reason);
-    assert.deepEqual(body.config.init, { cmd: ['sh', 'scripts/fly-launch-entrypoint.sh'] }, 'the launch script, which starts the boot for the plan');
-    assert.deepEqual(plan?.original, { init: { cmd: ['sh', 'scripts/fly-launch-entrypoint.sh'] } }, 'the app command is kept for the switch');
+  /** The rollback reported as failed, the Machine left alone, and the CLI rollback named to finish it. */
+  async function assertReportedFailed(g: ReturnType<typeof guardHarness>, why: RegExp) {
+    const status = await g.status() as { phase: string; image: string | null; message: string };
+    assert.equal(status.phase, 'failed');
+    assert.equal(status.image, NEW, 'still the restore-only boot on the update');
+    assert.match(status.message, /^The rollback to 0\.9\.90 could not be finished: /);
+    assert.match(status.message, why);
+    assert.match(status.message, /The Machine was left as it is\. See `fly logs --app my-propr`, then roll back from a terminal with `propr deploy fly --update --rollback --app my-propr`/);
+    assert.equal(g.updates.length, 0, 'the guard sends no Machine update');
+  }
+
+  /** The guard stays for the page to read how the rollback ended, then exits. */
+  async function assertExitsAfterLinger(g: ReturnType<typeof guardHarness>) {
+    g.advance(ROLLBACK_GUARD_LINGER_MS - 1_000);
+    assert.equal(await g.guard.watch(), false, 'stays for the page polling it');
+    g.advance(1_000);
+    assert.equal(await g.guard.watch(), true);
+    assert.equal(g.updates.length, 0);
   }
 
   for (const watch of [false, true]) {
-    test(`a restore-only boot that exits repeatedly: the guard takes it over, restoring the database before switching to fromImage, within its deadline (${watch ? 'a rollback from Settings' : 'a rollback the guard ran'})`, async () => {
+    test(`a restore-only boot that exits repeatedly is reported as failed, with the CLI rollback, and the Machine is left alone (${watch ? 'a rollback from Settings' : 'a rollback the guard ran'})`, async () => {
       const g = guardHarness({ watch });
       if (!watch) {
         // The guard of an update rolls back on the page's request; here the restore-only boot is already set up.
@@ -229,73 +236,29 @@ describe('the rollback guard and a restore-only boot that keeps failing (F3)', (
         g.advance(15_000);
         g.addEvents(exit(g.now(), 1));
         assert.equal(await g.guard.watch(), false);
-        assert.equal(g.updates.length, 0, `${attempt} failed boot(s): Fly may still restart it into a working one`);
+        assert.equal((await g.status()).phase, 'rolling_back', `${attempt} failed boot(s): Fly may still restart it into a working one`);
       }
       g.advance(15_000);
       g.addEvents(exit(g.now(), 1));
       assert.equal(await g.guard.watch(), false);
-      assert.equal(g.updates.length, 1, 'the guard took the rollback over');
       assert.ok(g.now() < g.config.deadlineAt);
-      assertTakeoverBoot(g.updates[0], /restore-only boot failed 3 times/);
-      assert.equal((await g.status()).phase, 'rolling_back');
-      // Not taken over twice, also while the earlier failures are still listed.
-      await g.guard.watch();
-      assert.equal(g.updates.length, 1);
-      // The taken-over boot restored the database and switched: the earlier image with its own command.
-      g.setConfig(buildFlyMachineRollbackSwitch(g.machine(), OLD).body.config);
-      const switched = g.machine().config;
-      assert.equal(flyRollbackRestorePlan(switched), null);
-      assert.equal(JSON.stringify(switched).includes(FLY_ROLLBACK_RESTORE_ENV), false, 'no PROPR_UPDATE_ROLLBACK left');
-      assert.deepEqual(await g.status(), { phase: 'rolled_back', image: OLD });
+      await assertReportedFailed(g, /the restore-only boot failed 3 times\./);
+      await assertExitsAfterLinger(g);
     });
   }
 
-  test('a restore-only boot that never switches is taken over once it has run too long, even near the deadline', async () => {
-    const g = guardHarness();
-    g.advance(ROLLBACK_GUARD_LIFETIME_MS - 60_000);
-    assert.equal((await g.guard.handle({ method: 'POST', path: '/api/updates/fly/guard/rollback', body: { key: 'k' } })).status, 202);
-    g.advance(RESTORE_BOOT_STALL_MS - 60_000);
-    assert.equal(await g.guard.watch(), false, 'a rollback under way keeps the guard past its deadline');
-    assert.equal(g.updates.length, 0, 'not yet: a restore may take a while');
-    g.advance(60_000);
-    assert.equal(await g.guard.watch(), false);
-    assert.equal(g.updates.length, 1);
-    assertTakeoverBoot(g.updates[0], /did not switch the Machine within 10 minutes/);
-    g.advance(RESTORE_BOOT_TAKEOVER_MARGIN_MS - 60_000);
-    assert.equal(await g.guard.watch(), false, 'the guard stays to see how the takeover ends');
-  });
-
-  test('a takeover that finds no usable copy switches nothing, and the guard reports why', async () => {
-    const g = guardHarness();
-    await g.guard.handle({ method: 'POST', path: '/api/updates/fly/guard/rollback', body: { key: 'k' } });
-    for (let attempt = 0; attempt < RESTORE_BOOT_FAILED_EXITS; attempt++) {
-      g.advance(15_000);
-      g.addEvents(exit(g.now(), 1));
-    }
-    await g.guard.watch();
-    assert.equal(g.updates.length, 1);
-    // rollbackTakeover.ts notes the refusal on the Machine, without restarting it.
-    const refusal = 'The rollback to 0.9.90 was not made: the copy of the database taken before 0.9.91 migrated it is missing. Roll back from a terminal with `propr deploy fly --update --rollback --app my-propr`.';
-    g.setConfig({ ...g.machine().config, metadata: { [FLY_ROLLBACK_REFUSED_METADATA_KEY]: refusal } });
-    assert.deepEqual(await g.status(), { phase: 'failed', image: NEW, message: refusal });
-    assert.equal(g.updates.length, 1, 'the guard never switches the Machine to an image that would refuse the database');
-  });
-
-  test('a takeover boot that fails too is reported, with the terminal fallback', async () => {
-    const g = guardHarness();
-    await g.guard.handle({ method: 'POST', path: '/api/updates/fly/guard/rollback', body: { key: 'k' } });
-    for (let attempt = 0; attempt < RESTORE_BOOT_FAILED_EXITS; attempt++) {
-      g.advance(15_000);
-      g.addEvents(exit(g.now(), 1));
-    }
-    await g.guard.watch();
-    for (let attempt = 0; attempt < RESTORE_BOOT_FAILED_EXITS; attempt++) {
-      g.advance(15_000);
-      g.addEvents(exit(g.now(), 1));
-    }
-    const status = await g.status() as { phase: string; message: string };
-    assert.equal(status.phase, 'failed');
-    assert.match(status.message, /propr deploy fly --update --rollback --app my-propr/);
-    assert.equal(g.updates.length, 1);
-  });
+  for (const nearDeadline of [false, true]) {
+    test(`a restore-only boot that never switches is reported once it has run too long${nearDeadline ? ', even near the deadline' : ''}`, async () => {
+      const g = guardHarness();
+      if (nearDeadline) g.advance(ROLLBACK_GUARD_LIFETIME_MS - 60_000);
+      assert.equal((await g.guard.handle({ method: 'POST', path: '/api/updates/fly/guard/rollback', body: { key: 'k' } })).status, 202);
+      g.advance(RESTORE_BOOT_STALL_MS - 60_000);
+      assert.equal(await g.guard.watch(), false, nearDeadline ? 'a rollback under way keeps the guard past its deadline' : undefined);
+      assert.equal((await g.status()).phase, 'rolling_back', 'not yet: a restore may take a while');
+      g.advance(60_000);
+      assert.equal(await g.guard.watch(), false);
+      await assertReportedFailed(g, /did not switch the Machine within 10 minutes/);
+      await assertExitsAfterLinger(g);
+    });
+  }
 });

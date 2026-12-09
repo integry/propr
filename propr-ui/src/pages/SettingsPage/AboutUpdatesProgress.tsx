@@ -17,6 +17,8 @@ export type UpdateAction = 'update' | 'rollback';
 /**
  * The operation a token or confirmation prompt resumes, so a rollback never
  * turns into an update; an update or rollback resumes the one already prepared (its guard).
+ * `confirmRunningWork`: the administrator saw the warning about running work (the restart
+ * interrupts it; nothing waits for it), so it is not shown again.
  */
 export interface PendingAction {
   action: UpdateAction;

@@ -46,7 +46,7 @@ describe('Fly update requests', () => {
     api.fetch.mockResolvedValueOnce(new Response('upstream gone', { status: 502 }));
     expect(await codeOf(startFlyUpdate({ operationId: 'op-1' }))).toBe(NO_ANSWER);
     api.fetch.mockResolvedValueOnce(json(503, { error: 'ProPR is restarting for an update; retry shortly.' }));
-    expect(await codeOf(rollbackFlyUpdate({ confirmRunningWork: false }))).toBe(NO_ANSWER);
+    expect(await codeOf(rollbackFlyUpdate({}))).toBe(NO_ANSWER);
   });
 
   it("the instance's own refusals stay refusals, never mistaken for a restart", async () => {

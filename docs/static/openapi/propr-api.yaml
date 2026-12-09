@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 385
-    documented: 145
+    total: 383
+    documented: 143
     undocumented: 240
 servers:
   - url: "{origin}"
@@ -979,7 +979,7 @@ paths:
       operationId: startFlyUpdate
       summary: Start a prepared update of this Fly Machine
       description: |-
-        Reads the Machine again (it must still run the image the update was prepared from), holds new work back and checks that none is running (unless confirmed), records the current image for rollback, then switches the Machine image through the Machines API. A refusal before the switch (running work, another restart) keeps the update prepared for a retry. A switch request Fly does not answer (a timeout, a lost connection) is checked against the Machine: while it may still switch, the update is answered as started, with `update.message` saying so, and the guard and the hold on new work stay. The answer may also never arrive, when Fly stops the instance first: poll `GET /api/admin/updates` as after a 202.
+        Reads the Machine again (it must still run the image the update was prepared from), records the current image for rollback, then switches the Machine image through the Machines API. The restart interrupts whatever runs, like any Fly deploy (`runningWork` in `GET /api/admin/updates` says what, beforehand); nothing waits for it. A refusal before the switch (the update is already being started, the token) keeps the update prepared for a retry. A switch request Fly does not answer (a timeout, a lost connection) is checked against the Machine: while it may still switch, the update is answered as started, with `update.message` saying so, and the guard stays. The answer may also never arrive, when Fly stops the instance first: poll `GET /api/admin/updates` as after a 202.
 
         Requires the `instance.manage_runtime` instance permission.
       tags:
@@ -1015,7 +1015,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/LegacyError"
         "409":
-          description: "Running work needs confirming (`RUNNING_WORK`), another update or rollback is restarting the instance (`RESTART_IN_PROGRESS`), the update is not prepared (`UPDATE_NOT_PREPARED`: it lapsed, was cancelled or started), the Machine changed since it was prepared (`MACHINE_CHANGED`), or not on Fly (`NOT_FLY`)."
+          description: "The update is already being started (`RESTART_IN_PROGRESS`), the update is not prepared (`UPDATE_NOT_PREPARED`: it lapsed, was cancelled or started), the Machine changed since it was prepared (`MACHINE_CHANGED`), or not on Fly (`NOT_FLY`)."
           content:
             application/json:
               schema:
@@ -1159,7 +1159,7 @@ paths:
       operationId: rollbackFlyUpdate
       summary: Roll this Fly Machine back to the image it ran before the last update
       description: |-
-        Starts the rollback `operationId` names (prepare it first to hold its guard before the restart; without one it is prepared here). The Machine is read again: it must still owe the rollback that was prepared (`MACHINE_CHANGED` otherwise). Refuses while work is running (unless confirmed), like an update; such a refusal keeps the rollback prepared for a retry. A completed rollback consumes its target, so a second rollback does not switch back to the image just rolled back from. The rollback needs nothing from the image it goes back to: the Machine first restarts on the image it runs now in a restore-only boot, which restores the copy of the database taken before the update when the running version migrated it (confirmed with `restoreDatabase`; changes made since are discarded and the current database is kept on the volume), resumes held work, then switches the Machine to the earlier image itself. When the database cannot be restored, that boot switches nothing and puts the Machine back as it was, recording why in `lastUpdate`.
+        Starts the rollback `operationId` names (prepare it first to hold its guard before the restart; without one it is prepared here). The Machine is read again: it must still owe the rollback that was prepared (`MACHINE_CHANGED` otherwise). The restart interrupts whatever runs, like an update. A refusal before the switch keeps the rollback prepared for a retry. A completed rollback consumes its target, so a second rollback does not switch back to the image just rolled back from. The rollback needs nothing from the image it goes back to: the Machine first restarts on the image it runs now in a restore-only boot, which restores the copy of the database taken before the update when the running version migrated it (confirmed with `restoreDatabase`; changes made since are discarded and the current database is kept on the volume), then switches the Machine to the earlier image itself. When the database cannot be restored, that boot switches nothing and puts the Machine back as it was, recording why in `lastUpdate`.
 
         Requires the `instance.manage_runtime` instance permission.
       tags:
@@ -1195,7 +1195,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/LegacyError"
         "409":
-          description: "Running work needs confirming (`RUNNING_WORK`), the database copy from before the update must be restored and that needs confirming (`DATABASE_RESTORE_REQUIRED`) or is missing, or what the running version applied is unknown (`DATABASE_INCOMPATIBLE`), another update or rollback is restarting the instance (`RESTART_IN_PROGRESS`), no rollback target is outstanding (`NO_ROLLBACK_IMAGE`), the rollback is not prepared (`UPDATE_NOT_PREPARED`: it lapsed, was cancelled or started), the Machine changed since it was prepared (`MACHINE_CHANGED`), or not on Fly."
+          description: "The database copy from before the update must be restored and that needs confirming (`DATABASE_RESTORE_REQUIRED`) or is missing, or what the running version applied (or the image rolled back to ships) is unknown (`DATABASE_INCOMPATIBLE`), the rollback is already being started (`RESTART_IN_PROGRESS`), no rollback target is outstanding (`NO_ROLLBACK_IMAGE`), the rollback is not prepared (`UPDATE_NOT_PREPARED`: it lapsed, was cancelled or started), the Machine changed since it was prepared (`MACHINE_CHANGED`), or not on Fly."
           content:
             application/json:
               schema:
@@ -1258,7 +1258,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/LegacyError"
         "409":
-          description: The database copy from before the update must be restored and that needs confirming (`DATABASE_RESTORE_REQUIRED`) or is missing, or what the running version applied is unknown (`DATABASE_INCOMPATIBLE`), no rollback target is outstanding (`NO_ROLLBACK_IMAGE`), or not on Fly.
+          description: The database copy from before the update must be restored and that needs confirming (`DATABASE_RESTORE_REQUIRED`) or is missing, or what the running version applied (or the image rolled back to ships) is unknown (`DATABASE_INCOMPATIBLE`), no rollback target is outstanding (`NO_ROLLBACK_IMAGE`), or not on Fly.
           content:
             application/json:
               schema:
@@ -1362,80 +1362,6 @@ paths:
           $ref: "#/components/responses/LegacyForbidden"
         default:
           $ref: "#/components/responses/LegacyUnexpectedError"
-      x-propr-auth: member
-      x-propr-permission: instance.manage_runtime
-      x-legacy-error: true
-  /api/admin/updates/restart-hold:
-    post:
-      operationId: holdProprRestart
-      summary: Hold new work back and report what runs, before a restart
-      description: |-
-        Used by `propr deploy fly --update` right before it switches the Machine: pauses every work queue (running jobs finish, new ones wait), then reads queues and database work live. The process that boots after the restart releases the hold; so do its lease and `DELETE` with its `holdId`. Only one hold is in place at a time.
-
-        Requires the `instance.manage_runtime` instance permission.
-      tags:
-        - Administration
-      security:
-        - sessionCookie: []
-        - bearerAuth: []
-      responses:
-        "200":
-          description: The hold and the work running now.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/RestartHoldStatus"
-        "401":
-          $ref: "#/components/responses/LegacyUnauthorized"
-        "403":
-          $ref: "#/components/responses/LegacyForbidden"
-        "409":
-          description: Another update or rollback holds the restart; code `RESTART_IN_PROGRESS`.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/LegacyError"
-        default:
-          $ref: "#/components/responses/LegacyUnexpectedError"
-      x-propr-auth: member
-      x-propr-permission: instance.manage_runtime
-      x-legacy-error: true
-    delete:
-      operationId: releaseProprRestartHold
-      summary: Release the restart hold (the restart is not happening)
-      description: Requires the `instance.manage_runtime` instance permission.
-      tags:
-        - Administration
-      security:
-        - sessionCookie: []
-        - bearerAuth: []
-      parameters:
-        - name: holdId
-          in: query
-          required: true
-          description: The `holdId` the hold request returned.
-          schema:
-            type: string
-      responses:
-        "200":
-          description: New work may start again (unless a later hold, which this does not release, is in place).
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/RestartHoldReleased"
-        "400":
-          description: No `holdId`.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/LegacyError"
-        "401":
-          $ref: "#/components/responses/LegacyUnauthorized"
-        "403":
-          $ref: "#/components/responses/LegacyForbidden"
-        default:
-          $ref: "#/components/responses/LegacyUnexpectedError"
-      x-propr-query-type: RestartHoldReleaseQuery
       x-propr-auth: member
       x-propr-permission: instance.manage_runtime
       x-legacy-error: true
@@ -14863,7 +14789,7 @@ components:
             - kind
             - reason
           additionalProperties: false
-          description: "No readable record of the migrations the running version found when it started: what it applied is unknown, so the rollback is refused (`DATABASE_INCOMPATIBLE`)."
+          description: "What the running version applied, or which migrations the image rolled back to ships (it recorded none on the volume), is unknown: the rollback is refused (`DATABASE_INCOMPATIBLE`), and `reason` says why."
       description: What a rollback from the running version does to the database.
     FlyRollbackGuard:
       type: object
@@ -14948,9 +14874,6 @@ components:
         operationId:
           description: The `operationId` that `POST /api/admin/updates/fly/rollback/prepare` returned. Without it the rollback is prepared and started in this request, and its guard arrives only with an answer the restart may cut off.
           type: string
-        confirmRunningWork:
-          description: Restart even though work is running (it is interrupted as on any restart).
-          type: boolean
         restoreDatabase:
           description: Restore the database copy taken before the update when the image rolled back to cannot start on the migrated database (`fly.rollbackDatabase.kind` is `restore`). Changes made since are discarded.
           type: boolean
@@ -15113,9 +15036,6 @@ components:
         operationId:
           type: string
           description: The `operationId` that `POST /api/admin/updates/fly/prepare` returned.
-        confirmRunningWork:
-          description: Restart even though work is running (it is interrupted as on any restart).
-          type: boolean
       required:
         - operationId
       additionalProperties: false
@@ -18970,6 +18890,49 @@ components:
             - rollbackDatabase
             - pinNote
           additionalProperties: false
+        runningWork:
+          anyOf:
+            - type: object
+              properties:
+                running:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      signal:
+                        type: string
+                      detail:
+                        type: string
+                    required:
+                      - signal
+                      - detail
+                    additionalProperties: false
+                  description: Work an update or rollback restart interrupts, as the idle detector last saw it.
+                unreadable:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      signal:
+                        type: string
+                      detail:
+                        type: string
+                    required:
+                      - signal
+                      - detail
+                    additionalProperties: false
+                  description: Work sources the idle detector could not read.
+                checkedAt:
+                  type: string
+                  format: date-time
+                  description: When the idle detector looked.
+              required:
+                - running
+                - unreadable
+                - checkedAt
+              additionalProperties: false
+            - type: "null"
+          description: What a restart would interrupt, from the idle detector's current status, for a warning before the update; nothing waits for it or holds it back. Null when no status from the last two minutes is published.
       required:
         - enabled
         - disabledReason
@@ -18979,6 +18942,7 @@ components:
         - checkedAt
         - error
         - fly
+        - runningWork
       additionalProperties: false
       description: Running and latest ProPR version, and the Fly self-update state.
     PullRequestReadiness:
@@ -19291,70 +19255,6 @@ components:
         - timeoutSeconds
       additionalProperties: false
       description: Outcome of a bounded wait for repository change events.
-    RestartHoldReleased:
-      type: object
-      properties:
-        held:
-          type: boolean
-      required:
-        - held
-      additionalProperties: false
-      description: The restart hold was released.
-    RestartHoldStatus:
-      type: object
-      properties:
-        holdId:
-          description: This hold; `DELETE ?holdId=` releases it (and no later hold). Null when nothing is held.
-          type:
-            - string
-            - "null"
-        held:
-          type: boolean
-          description: Whether new work is held back (every work queue paused); false when the hold could not be taken, or lapsed while running work was read.
-        expiresAt:
-          anyOf:
-            - type: string
-              format: date-time
-            - type: "null"
-          description: When the hold lapses on its own unless the restart (or `DELETE`) releases it first. Running work is read within the first half of the lease; switch the Machine only while enough of it is left, and take the hold again otherwise.
-        blockers:
-          anyOf:
-            - type: array
-              items:
-                type: object
-                properties:
-                  signal:
-                    type: string
-                  detail:
-                    type: string
-                required:
-                  - signal
-                  - detail
-                additionalProperties: false
-            - type: "null"
-          description: Work running now, read after the hold; null when it could not be read.
-        unreadable:
-          type: array
-          items:
-            type: object
-            properties:
-              signal:
-                type: string
-              detail:
-                type: string
-            required:
-              - signal
-              - detail
-            additionalProperties: false
-          description: Work sources that could not be read.
-      required:
-        - holdId
-        - held
-        - expiresAt
-        - blockers
-        - unreadable
-      additionalProperties: false
-      description: The restart hold `propr deploy fly --update` takes before it switches the Machine.
     SpriteCapacity:
       type: object
       properties:

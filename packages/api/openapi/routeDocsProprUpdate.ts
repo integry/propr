@@ -44,8 +44,10 @@ const RollbackDatabaseState = component('FlyRollbackDatabase', z.discriminatedUn
   z.object({
     kind: z.literal('unknown'),
     reason: z.string(),
-  }).describe('No readable record of the migrations the running version found when it started: what it applied is unknown, so the rollback is refused (`DATABASE_INCOMPATIBLE`).'),
+  }).describe('What the running version applied, or which migrations the image rolled back to ships (it recorded none on the volume), is unknown: the rollback is refused (`DATABASE_INCOMPATIBLE`), and `reason` says why.'),
 ]), 'What a rollback from the running version does to the database.');
+
+const IdleBlockerSchema = z.object({ signal: z.string(), detail: z.string() });
 
 export const ProprUpdateStatus = component('ProprUpdateStatus', z.object({
   enabled: z.boolean().describe('Whether the release check runs. Off with `PROPR_UPDATE_CHECK=off` or `PROPR_AIR_GAPPED=1`.'),
@@ -71,6 +73,11 @@ export const ProprUpdateStatus = component('ProprUpdateStatus', z.object({
     rollbackDatabase: RollbackDatabaseState.nullable().describe('What rolling back to `rollbackImage` does to the database; null without a rollback image or when it could not be read.'),
     pinNote: z.string(),
   }),
+  runningWork: z.object({
+    running: z.array(IdleBlockerSchema).describe('Work an update or rollback restart interrupts, as the idle detector last saw it.'),
+    unreadable: z.array(IdleBlockerSchema).describe('Work sources the idle detector could not read.'),
+    checkedAt: isoDateTime.describe('When the idle detector looked.'),
+  }).nullable().describe('What a restart would interrupt, from the idle detector\'s current status, for a warning before the update; nothing waits for it or holds it back. Null when no status from the last two minutes is published.'),
 }), 'Running and latest ProPR version, and the Fly self-update state.');
 
 export const FlyUpdateTokenRequest = component('FlyUpdateTokenRequest', z.object({
@@ -83,7 +90,6 @@ export const FlyUpdatePrepareRequest = component('FlyUpdatePrepareRequest', z.ob
 
 export const FlyUpdateRequest = component('FlyUpdateRequest', z.object({
   operationId: z.string().describe('The `operationId` that `POST /api/admin/updates/fly/prepare` returned.'),
-  confirmRunningWork: z.boolean().optional().describe('Restart even though work is running (it is interrupted as on any restart).'),
 }).strict(), 'Start a prepared Fly self-update.');
 
 export const FlyRollbackPrepareRequest = component('FlyRollbackPrepareRequest', z.object({
@@ -92,7 +98,6 @@ export const FlyRollbackPrepareRequest = component('FlyRollbackPrepareRequest', 
 
 export const FlyRollbackRequest = component('FlyRollbackRequest', z.object({
   operationId: z.string().optional().describe('The `operationId` that `POST /api/admin/updates/fly/rollback/prepare` returned. Without it the rollback is prepared and started in this request, and its guard arrives only with an answer the restart may cut off.'),
-  confirmRunningWork: z.boolean().optional().describe('Restart even though work is running (it is interrupted as on any restart).'),
   restoreDatabase: z.boolean().optional().describe('Restore the database copy taken before the update when the image rolled back to cannot start on the migrated database (`fly.rollbackDatabase.kind` is `restore`). Changes made since are discarded.'),
 }).strict(), 'Roll back a Fly self-update.');
 
@@ -148,24 +153,6 @@ export const FlyUpdateCancelQuery = querySet('FlyUpdateCancelQuery', z.object({
 export const FlyUpdateCancelled = component('FlyUpdateCancelled', z.object({
   prepared: z.boolean(),
 }), 'The prepared update is gone (or was already).');
-
-const IdleBlockerSchema = z.object({ signal: z.string(), detail: z.string() });
-
-export const RestartHoldStatus = component('RestartHoldStatus', z.object({
-  holdId: z.string().nullable().describe('This hold; `DELETE ?holdId=` releases it (and no later hold). Null when nothing is held.'),
-  held: z.boolean().describe('Whether new work is held back (every work queue paused); false when the hold could not be taken, or lapsed while running work was read.'),
-  expiresAt: isoDateTime.nullable().describe('When the hold lapses on its own unless the restart (or `DELETE`) releases it first. Running work is read within the first half of the lease; switch the Machine only while enough of it is left, and take the hold again otherwise.'),
-  blockers: z.array(IdleBlockerSchema).nullable().describe('Work running now, read after the hold; null when it could not be read.'),
-  unreadable: z.array(IdleBlockerSchema).describe('Work sources that could not be read.'),
-}), 'The restart hold `propr deploy fly --update` takes before it switches the Machine.');
-
-export const RestartHoldReleaseQuery = querySet('RestartHoldReleaseQuery', z.object({
-  holdId: z.string().describe('The `holdId` the hold request returned.'),
-}));
-
-export const RestartHoldReleased = component('RestartHoldReleased', z.object({
-  held: z.boolean(),
-}), 'The restart hold was released.');
 
 const TOKEN_ERRORS = {
   403: { description: 'The token does not cover this app; code `TOKEN_INSUFFICIENT`.' },
@@ -238,14 +225,14 @@ export const PROPR_UPDATE_ROUTE_DOCS: Record<string, RouteDoc> = {
   'POST /api/admin/updates/fly': {
     operationId: 'startFlyUpdate',
     summary: 'Start a prepared update of this Fly Machine',
-    description: 'Reads the Machine again (it must still run the image the update was prepared from), holds new work back and checks that none is running (unless confirmed), records the current image for rollback, then switches the Machine image through the Machines API. A refusal before the switch (running work, another restart) keeps the update prepared for a retry. A switch request Fly does not answer (a timeout, a lost connection) is checked against the Machine: while it may still switch, the update is answered as started, with `update.message` saying so, and the guard and the hold on new work stay. The answer may also never arrive, when Fly stops the instance first: poll `GET /api/admin/updates` as after a 202.',
+    description: 'Reads the Machine again (it must still run the image the update was prepared from), records the current image for rollback, then switches the Machine image through the Machines API. The restart interrupts whatever runs, like any Fly deploy (`runningWork` in `GET /api/admin/updates` says what, beforehand); nothing waits for it. A refusal before the switch (the update is already being started, the token) keeps the update prepared for a retry. A switch request Fly does not answer (a timeout, a lost connection) is checked against the Machine: while it may still switch, the update is answered as started, with `update.message` saying so, and the guard stays. The answer may also never arrive, when Fly stops the instance first: poll `GET /api/admin/updates` as after a 202.',
     tags: ['Administration'],
     requestBody: { schema: FlyUpdateRequest },
     responses: {
       202: { description: 'Fly accepted the update and restarts the Machine, or did not answer and may still (`update.message` says so).', schema: FlyUpdateStarted },
       400: { description: 'An invalid body.' },
       403: TOKEN_ERRORS[403],
-      409: { description: 'Running work needs confirming (`RUNNING_WORK`), another update or rollback is restarting the instance (`RESTART_IN_PROGRESS`), the update is not prepared (`UPDATE_NOT_PREPARED`: it lapsed, was cancelled or started), the Machine changed since it was prepared (`MACHINE_CHANGED`), or not on Fly (`NOT_FLY`).' },
+      409: { description: 'The update is already being started (`RESTART_IN_PROGRESS`), the update is not prepared (`UPDATE_NOT_PREPARED`: it lapsed, was cancelled or started), the Machine changed since it was prepared (`MACHINE_CHANGED`), or not on Fly (`NOT_FLY`).' },
       428: { description: 'No Fly token is configured; code `TOKEN_REQUIRED`.' },
       502: { description: 'Fly refused the switch; code `FLY_API_FAILED`.' },
     },
@@ -260,7 +247,7 @@ export const PROPR_UPDATE_ROUTE_DOCS: Record<string, RouteDoc> = {
       200: { description: 'The rollback is prepared, watched by `guard` when it could start.', schema: FlyRollbackPrepared },
       400: { description: 'An invalid body.' },
       403: TOKEN_ERRORS[403],
-      409: { description: 'The database copy from before the update must be restored and that needs confirming (`DATABASE_RESTORE_REQUIRED`) or is missing, or what the running version applied is unknown (`DATABASE_INCOMPATIBLE`), no rollback target is outstanding (`NO_ROLLBACK_IMAGE`), or not on Fly.' },
+      409: { description: 'The database copy from before the update must be restored and that needs confirming (`DATABASE_RESTORE_REQUIRED`) or is missing, or what the running version applied (or the image rolled back to ships) is unknown (`DATABASE_INCOMPATIBLE`), no rollback target is outstanding (`NO_ROLLBACK_IMAGE`), or not on Fly.' },
       428: { description: 'No Fly token is configured; code `TOKEN_REQUIRED`.' },
       502: TOKEN_ERRORS[502],
     },
@@ -268,36 +255,16 @@ export const PROPR_UPDATE_ROUTE_DOCS: Record<string, RouteDoc> = {
   'POST /api/admin/updates/fly/rollback': {
     operationId: 'rollbackFlyUpdate',
     summary: 'Roll this Fly Machine back to the image it ran before the last update',
-    description: 'Starts the rollback `operationId` names (prepare it first to hold its guard before the restart; without one it is prepared here). The Machine is read again: it must still owe the rollback that was prepared (`MACHINE_CHANGED` otherwise). Refuses while work is running (unless confirmed), like an update; such a refusal keeps the rollback prepared for a retry. A completed rollback consumes its target, so a second rollback does not switch back to the image just rolled back from. The rollback needs nothing from the image it goes back to: the Machine first restarts on the image it runs now in a restore-only boot, which restores the copy of the database taken before the update when the running version migrated it (confirmed with `restoreDatabase`; changes made since are discarded and the current database is kept on the volume), resumes held work, then switches the Machine to the earlier image itself. When the database cannot be restored, that boot switches nothing and puts the Machine back as it was, recording why in `lastUpdate`.',
+    description: 'Starts the rollback `operationId` names (prepare it first to hold its guard before the restart; without one it is prepared here). The Machine is read again: it must still owe the rollback that was prepared (`MACHINE_CHANGED` otherwise). The restart interrupts whatever runs, like an update. A refusal before the switch keeps the rollback prepared for a retry. A completed rollback consumes its target, so a second rollback does not switch back to the image just rolled back from. The rollback needs nothing from the image it goes back to: the Machine first restarts on the image it runs now in a restore-only boot, which restores the copy of the database taken before the update when the running version migrated it (confirmed with `restoreDatabase`; changes made since are discarded and the current database is kept on the volume), then switches the Machine to the earlier image itself. When the database cannot be restored, that boot switches nothing and puts the Machine back as it was, recording why in `lastUpdate`.',
     tags: ['Administration'],
     requestBody: { schema: FlyRollbackRequest },
     responses: {
       202: { description: 'Fly accepted the rollback and restarts the Machine, or did not answer and may still (`update.message` says so).', schema: FlyUpdateAccepted },
       400: { description: 'An invalid body.' },
       403: TOKEN_ERRORS[403],
-      409: { description: 'Running work needs confirming (`RUNNING_WORK`), the database copy from before the update must be restored and that needs confirming (`DATABASE_RESTORE_REQUIRED`) or is missing, or what the running version applied is unknown (`DATABASE_INCOMPATIBLE`), another update or rollback is restarting the instance (`RESTART_IN_PROGRESS`), no rollback target is outstanding (`NO_ROLLBACK_IMAGE`), the rollback is not prepared (`UPDATE_NOT_PREPARED`: it lapsed, was cancelled or started), the Machine changed since it was prepared (`MACHINE_CHANGED`), or not on Fly.' },
+      409: { description: 'The database copy from before the update must be restored and that needs confirming (`DATABASE_RESTORE_REQUIRED`) or is missing, or what the running version applied (or the image rolled back to ships) is unknown (`DATABASE_INCOMPATIBLE`), the rollback is already being started (`RESTART_IN_PROGRESS`), no rollback target is outstanding (`NO_ROLLBACK_IMAGE`), the rollback is not prepared (`UPDATE_NOT_PREPARED`: it lapsed, was cancelled or started), the Machine changed since it was prepared (`MACHINE_CHANGED`), or not on Fly.' },
       428: { description: 'No Fly token is configured; code `TOKEN_REQUIRED`.' },
       502: TOKEN_ERRORS[502],
-    },
-  },
-  'POST /api/admin/updates/restart-hold': {
-    operationId: 'holdProprRestart',
-    summary: 'Hold new work back and report what runs, before a restart',
-    description: 'Used by `propr deploy fly --update` right before it switches the Machine: pauses every work queue (running jobs finish, new ones wait), then reads queues and database work live. The process that boots after the restart releases the hold; so do its lease and `DELETE` with its `holdId`. Only one hold is in place at a time.',
-    tags: ['Administration'],
-    responses: {
-      200: { description: 'The hold and the work running now.', schema: RestartHoldStatus },
-      409: { description: 'Another update or rollback holds the restart; code `RESTART_IN_PROGRESS`.' },
-    },
-  },
-  'DELETE /api/admin/updates/restart-hold': {
-    operationId: 'releaseProprRestartHold',
-    summary: 'Release the restart hold (the restart is not happening)',
-    tags: ['Administration'],
-    query: RestartHoldReleaseQuery,
-    responses: {
-      200: { description: 'New work may start again (unless a later hold, which this does not release, is in place).', schema: RestartHoldReleased },
-      400: { description: 'No `holdId`.' },
     },
   },
 };

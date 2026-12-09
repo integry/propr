@@ -56,7 +56,8 @@ export const PROPR_ROLLBACK_RESTORE_LABEL = 'dev.propr.rollback-restore';
 /**
  * Idle-detector signals that mean work an update's restart would interrupt
  * (the same signals idle shutdown drains on, less browser sessions and HTTP
- * requests: the administrator updating is one).
+ * requests: the administrator updating is one). Shown as a warning before an
+ * update; nothing holds the work back or waits for it.
  */
 export const UPDATE_RUNNING_WORK_SIGNALS: readonly string[] = [
   'queue_jobs', 'agent_runs', 'followup_handoffs', 'connect_deliveries', 'goals', 'ultrafix_loops', 'separate_processes',
@@ -88,6 +89,24 @@ export function classifyUpdateRunningWork(blockers: readonly IdleBlocker[]): Upd
     unreadable: blockers.filter(blocker => blocker.signal === 'unavailable'
       && !UPDATE_IRRELEVANT_UNAVAILABLE.some(pattern => pattern.test(blocker.detail))),
   };
+}
+
+/**
+ * How many runs an update's restart interrupts, from the idle detector's
+ * blockers: the count each one reports (`3 active agent runs`,
+ * `tasks: 2 active`), or one when it reports none.
+ */
+export function countUpdateRunningWork(blockers: ReadonlyArray<Pick<IdleBlocker, 'detail'>>): number {
+  return blockers.reduce((total, blocker) => {
+    const count = /(\d+) active/.exec(blocker.detail) ?? /^(\d+)\b/.exec(blocker.detail);
+    return total + (count ? Math.max(1, Number(count[1])) : 1);
+  }, 0);
+}
+
+/** The warning shown before an update's restart: `N runs in progress will be interrupted`. */
+export function describeUpdateRunningWork(blockers: ReadonlyArray<Pick<IdleBlocker, 'detail'>>): string {
+  const count = countUpdateRunningWork(blockers);
+  return `${count} ${count === 1 ? 'run' : 'runs'} in progress will be interrupted`;
 }
 
 export type ProprVersionTuple = [number, number, number];
@@ -433,23 +452,7 @@ export interface FlyRollbackRestorePlan {
    * follow "because". Kept on the volume's record for Settings to show.
    */
   automatic?: { reason: string };
-  /**
-   * Set when the guard took over a restore-only boot that kept failing (F3):
-   * the boot then restores the database with the file system alone (no
-   * database driver, no Redis, no `@propr/core`) before it switches, and
-   * switches nothing when the copy from before the update is missing or
-   * unreadable. Why the guard took over.
-   */
-  takeover?: { reason: string };
 }
-
-/**
- * The Machine metadata key a taken-over rollback (see
- * {@link FlyRollbackRestorePlan.takeover}) sets when it refused to switch:
- * the database needs restoring by hand. Its value says why. Set through the
- * metadata endpoint, which does not restart the Machine.
- */
-export const FLY_ROLLBACK_REFUSED_METADATA_KEY = 'propr-update-rollback-refused';
 
 /** The terminal fallback every message after an update names: the CLI rollback, which needs nothing from the instance. */
 export function flyRollbackCliCommand(app?: string | null): string {
@@ -553,7 +556,7 @@ function revertRollbackRestoreBoot(config: JsonRecord): void {
  */
 export function buildFlyRollbackRestoreBoot(
   machine: FlyMachineSnapshot,
-  options: { toImage: string; token: FlyRollbackRestoreToken; requestedAt: string; automatic?: { reason: string }; takeover?: { reason: string } },
+  options: { toImage: string; token: FlyRollbackRestoreToken; requestedAt: string; automatic?: { reason: string } },
 ): FlyMachineImageUpdate {
   const config = isRecord(machine.config) ? structuredClone(machine.config) : null;
   if (!config) throw new Error(`Machine ${machine.id} has no config to update`);
@@ -569,7 +572,6 @@ export function buildFlyRollbackRestoreBoot(
   const plan: FlyRollbackRestorePlan = {
     fromImage, toImage: options.toImage, requestedAt: options.requestedAt, original, tokenSecret,
     ...(options.automatic ? { automatic: options.automatic } : {}),
-    ...(options.takeover ? { takeover: options.takeover } : {}),
   };
   const entry = ['node', FLY_ROLLBACK_RESTORE_ENTRY];
   if (isFlyDashboardLaunchConfig(config)) {
@@ -684,13 +686,6 @@ export class FlyUpdateApiError extends Error {
 }
 
 /**
- * How much of the instance's restart hold must be left when the Machine is
- * switched: the Machines API call may take its whole 30 s timeout, and new
- * work must stay held back until Fly stops the instance after accepting it.
- */
-export const RESTART_HOLD_SWITCH_MARGIN_MS = 60_000;
-
-/**
  * Whether a failed Machines API call is a definitive refusal: Fly answered
  * with an error status, so the change was not made. A timeout, a lost
  * connection, an unreadable answer or a gateway error (502, 504: the request
@@ -710,7 +705,7 @@ export type FlySwitchOutcome = 'switched' | 'refused' | 'unknown';
  * passes that check; Fly accepted the switch and the answer was lost),
  * `refused` when it does not and Fly refused the request, `unknown` when it does not (or cannot be read) and Fly never
  * answered. An unknown switch may still be applied, so whatever protects or
- * recovers it (the restart hold, the rollback guard, the pending record) is
+ * recovers it (the rollback guard, the pending record) is
  * kept rather than released.
  */
 export async function reconcileFailedFlySwitch(
@@ -728,8 +723,6 @@ export async function reconcileFailedFlySwitch(
 export interface FlyMachineUpdateClient {
   getMachine(): Promise<FlyMachineSnapshot>;
   updateMachine(body: FlyMachineImageUpdate['body']): Promise<FlyMachineSnapshot>;
-  /** Sets one metadata key (`POST …/machines/<id>/metadata/<key>`), which does not restart the Machine. */
-  setMetadata?(key: string, value: string): Promise<void>;
   /** Starts a stopped Machine (`POST …/machines/<id>/start`). */
   startMachine?(): Promise<void>;
 }
@@ -844,18 +837,6 @@ export function createFlyMachineUpdateClient(options: {
   return {
     getMachine: () => call('GET'),
     updateMachine: body => call('POST', body),
-    async setMetadata(key, value) {
-      const response = await fetchImpl(`${url}/metadata/${encodeURIComponent(key)}`, {
-        method: 'POST',
-        headers: { Authorization: authorization, Accept: 'application/json', 'Content-Type': 'application/json' },
-        body: JSON.stringify({ value }),
-        signal: AbortSignal.timeout(options.timeoutMs ?? 30_000),
-      });
-      const text = await response.text().catch(() => '');
-      if (!response.ok) {
-        throw new FlyUpdateApiError(response.status, `Fly Machines API POST machine ${options.machineId} metadata ${key} failed with HTTP ${response.status}${text.trim() ? `: ${text.trim().slice(0, 200)}` : ''}`);
-      }
-    },
     async startMachine() {
       const response = await fetchImpl(`${url}/start`, {
         method: 'POST',

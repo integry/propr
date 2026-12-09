@@ -32,19 +32,26 @@ describe('a rollback from Settings hands the page its watching guard before the 
 
     const started = await update.rollback({ operationId: prepared.operationId });
     assert.deepEqual(started.guard, prepared.guard);
-    assert.deepEqual(h.events, ['guard', 'hold', 'switch'], 'no second guard; kept after the switch');
+    assert.deepEqual(h.events, ['guard', 'switch'], 'no second guard; kept after the switch');
     assert.equal(afterRestoreBoot(h.updates[0]).config.image, FROM);
     // Started once: the operation is gone.
     await rejectsWith(update.rollback({ operationId: prepared.operationId }), 'UPDATE_NOT_PREPARED');
   });
 
   test('a refusal before the switch keeps the prepared rollback and its guard for the retry the page resumes', async () => {
-    const h = rolledBackHarness({ idleStatus: null });
+    const h = rolledBackHarness();
+    let migrated = false;
+    h.deps.rollbackDatabase = async () => (migrated
+      ? { kind: 'restore', snapshotTakenAt: '2026-12-07T12:00:00.000Z', migrations: ['20261207020000_b.js'] }
+      : { kind: 'compatible' });
     const update = createFlySelfUpdate(h.deps);
     const prepared = await update.prepareRollback();
-    await rejectsWith(update.rollback({ operationId: prepared.operationId }), 'RUNNING_WORK');
+    // The database changed after the prepare: a restore now needs confirming.
+    migrated = true;
+    await rejectsWith(update.rollback({ operationId: prepared.operationId }), 'DATABASE_RESTORE_REQUIRED');
     assert.ok(!h.events.includes('guard-destroyed'));
-    const started = await update.rollback({ operationId: prepared.operationId, confirmRunningWork: true });
+    assert.equal(h.updates.length, 0);
+    const started = await update.rollback({ operationId: prepared.operationId, restoreDatabase: true });
     assert.deepEqual(started.guard, prepared.guard);
     assert.deepEqual(h.events.filter(event => event.startsWith('guard')), ['guard']);
   });
@@ -57,7 +64,7 @@ describe('a rollback from Settings hands the page its watching guard before the 
     assert.deepEqual(h.events, [], 'nothing to watch');
     const prepared = await update.prepareRollback({ restoreDatabase: true });
     await update.rollback({ operationId: prepared.operationId });
-    assert.deepEqual(h.events, ['guard', 'hold', 'switch']);
+    assert.deepEqual(h.events, ['guard', 'switch']);
   });
 
   test('cancelling a prepared rollback removes its guard', async () => {

@@ -23,8 +23,6 @@ import {
 import type { ReleaseChecker } from './releaseChecker.js';
 import { flyTokenCandidates, flyTokenFileSource, flyTokenFormatProblem, type FlyTokenCandidate, type FlyTokenSource } from './flyTokens.js';
 import { createFlyTokenSecret, machinesApiTokenSecrets, type FlyTokenSecrets } from './flyTokenSecret.js';
-import type { RestartGate } from './restartGate.js';
-import { holdAndBuildSwitch } from './holdForRestart.js';
 import { createFlyAppMachinesClient, launchRollbackGuard } from './rollbackGuard.js';
 import type { FlyUpdateRecord, UpdateStore } from './updateStore.js';
 import { FlyUpdateError, flyApiFailure as apiFailure } from './flyUpdateError.js';
@@ -34,9 +32,8 @@ import { selectRollbackTarget } from './rollbackTarget.js';
 
 export { outstandingRollbackImage, selectRollbackTarget } from './rollbackTarget.js';
 
-export type { RunningWorkCheck } from './restartGate.js';
 export { FLY_SETTINGS_TOKEN_SECRET, flyTokenCandidates, flyTokenFileSource, flyTokenFormatProblem, type FlyTokenCandidate, type FlyTokenSource } from './flyTokens.js';
-export { FlyUpdateError, requireRunningWorkConfirmed, type FlyUpdateErrorCode } from './flyUpdateError.js';
+export { FlyUpdateError, type FlyUpdateErrorCode } from './flyUpdateError.js';
 export type { FlyRollbackPlan, FlyUpdatePlan, PreparedFlyRollback, PreparedFlyUpdate, PrepareFlyRollbackInput, PrepareFlyUpdateInput, RollbackFlyUpdateInput, StartedFlyUpdate, StartFlyUpdateInput } from './preparedUpdates.js';
 export { notifyFlyUpdateOutcome, reconcileFlyUpdateAtBoot, type FlyUpdateNotifier } from './reconcileAtBoot.js';
 
@@ -53,8 +50,12 @@ export { notifyFlyUpdateOutcome, reconcileFlyUpdateAtBoot, type FlyUpdateNotifie
  * answer to `start` may never arrive: the page already holds what it needs to
  * wait for the new version and to roll back through the guard.
  *
- * Kept free of Express so the rules (stable only, no downgrade, running work,
- * token, registry check, rollback) are tested with a stubbed Machines API.
+ * The restart interrupts whatever runs, like any Fly deploy: the page warns
+ * about it beforehand from the idle detector's status, and nothing here
+ * checks or holds work back.
+ *
+ * Kept free of Express so the rules (stable only, no downgrade, token,
+ * registry check, rollback) are tested with a stubbed Machines API.
  */
 
 /** The Machines API as seen from inside a Fly Machine (private network). */
@@ -111,8 +112,6 @@ export interface FlySelfUpdateDeps {
   currentVersion?: string;
   store: UpdateStore;
   releases: Pick<ReleaseChecker, 'status' | 'refresh'>;
-  /** Holds new work back and reads what runs now, right before a restart. */
-  gate: Pick<RestartGate, 'hold'>;
   /** Builds the Machines API client for a token (stubbed in tests). */
   createClient?: (context: FlyUpdateContext, token: string) => FlyMachineUpdateClient;
   launchGuard?: RollbackGuardLauncher;
@@ -309,37 +308,30 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
   };
 
   /**
-   * Holds new work back and checks it, builds the switch from a Machine read
-   * made then, records the operation, then switches the Machine. The hold's
-   * time left is checked after that read (it is taken, and work checked,
-   * again when too little is left), and nothing else is awaited before the
-   * switch request, so the hold checked is the one in place when Fly is asked.
+   * Builds the switch from a Machine read made now, records the operation,
+   * then switches the Machine.
    *
    * A failed request is not a refusal by itself: Fly may have accepted the
    * switch and the answer been lost (this process is the one Fly stops). The
-   * Machine is read to tell. A switch Fly refused is recorded as failed and
-   * lets held work start again (throws), as does a record that cannot be
-   * written before the request: the hold is released even when that write,
-   * or the failed record's, throws. A switch the Machine shows, or one
-   * that may still happen, keeps the pending record (confirmed at boot) and
-   * the hold (released by the restarted process, or by its lease when no
-   * restart follows); the record is returned, with a message when unconfirmed.
-   * Writing that message is best-effort: the switch was sent either way, and
-   * a failed write must not read as a refusal to the caller.
+   * Machine is read to tell. A switch Fly refused is recorded as failed
+   * (throws). A switch the Machine shows, or one that may still happen, keeps
+   * the pending record (confirmed at boot); the record is returned, with a
+   * message when unconfirmed. Writing that message is best-effort: the switch
+   * was sent either way, and a failed write must not read as a refusal to the
+   * caller.
    */
-  const switchMachine = async ({ client, record, body: build, applied, confirmed, action, failure, onRequest, onRefused }: {
+  const switchMachine = async ({ client, record, body: build, applied, action, failure, onRequest, onRefused }: {
     client: FlyMachineUpdateClient;
     record: FlyUpdateRecord;
     /**
-     * The switch, built once the hold is in place from a Machine read made
-     * then: a hold may take minutes, and a change made to the Machine meanwhile
-     * (`fly machine update`) would otherwise be reverted by the full config
-     * sent. Throws when the Machine no longer allows the switch.
+     * The switch, built from a Machine read made right before it: a change
+     * made to the Machine meanwhile (`fly machine update`) would otherwise be
+     * reverted by the full config sent. Throws when the Machine no longer
+     * allows the switch.
      */
     body: () => Promise<Parameters<FlyMachineUpdateClient['updateMachine']>[0]>;
     /** Whether a Machine read after a failed request shows the change; by default, it runs `record.toImage`. */
     applied?: (machine: FlyMachineSnapshot) => boolean;
-    confirmed: boolean;
     action: 'update' | 'rollback';
     failure: string;
     /** Called right before the switch request: from then on Fly may apply it, unless it refused it. */
@@ -347,16 +339,9 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
     /** Called once Fly is known to have refused the switch: only then may the caller drop the guard. */
     onRefused?: () => void;
   }): Promise<FlyUpdateRecord> => {
-    // The Machine read that builds the switch is awaited after the hold: its time left is checked again after it.
-    const { hold, body } = await holdAndBuildSwitch(deps.gate, confirmed, action, build);
+    const body = await build();
     // Recorded before the switch: Fly stops this process right after it accepts the new config.
-    try {
-      deps.store.writeRecord(record);
-    } catch (error) {
-      // Nothing was sent: held work may start again at once.
-      await hold.release();
-      throw error;
-    }
+    deps.store.writeRecord(record);
     machineRead = null;
     onRequest?.();
     try {
@@ -370,9 +355,8 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
         const refused = apiFailure(error, failure);
         try {
           deps.store.writeRecord({ ...record, phase: 'failed', finishedAt: new Date(now()).toISOString(), message: refused.message });
-        } finally {
-          // Fly said no, so no restart follows: held work starts again even when the failure cannot be recorded.
-          await hold.release();
+        } catch (writeError) {
+          console.warn(`[update] The refused ${action} could not be recorded (${writeError instanceof Error ? writeError.message : String(writeError)}).`);
         }
         throw refused;
       }
@@ -447,9 +431,8 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
   /**
    * Switches the Machine for a prepared update. The Machine is read again
    * first: a prepared update may have waited, and another update or a deploy
-   * moved it meanwhile. A refusal before the switch (running work to
-   * confirm, another restart in progress, the token) leaves the update
-   * prepared, guard included, for a retry. A switch Fly refused, or a Machine
+   * moved it meanwhile. A refusal before the switch (another start in
+   * progress, the token) leaves the update prepared, guard included, for a retry. A switch Fly refused, or a Machine
    * that changed, drops it and its guard: the Machine keeps its image. A
    * switch Fly accepted, or may have, keeps the guard (it ends on its own).
    */
@@ -483,8 +466,8 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
         phase: 'restarting', action: 'update', ...operation.plan, startedAt: new Date(now()).toISOString(),
       };
       const record = await switchMachine({
-        client, record: planned, confirmed: input.confirmRunningWork === true,
-        // Read again once the hold is in place: a change made to the Machine while it was taken is kept.
+        client, record: planned,
+        // Read again right before the switch: a change made to the Machine meanwhile is kept.
         body: async () => switchFrom(await readMachine(client)),
         action: 'update', failure: 'Switching the Machine image failed',
         onRequest: () => { sent = 'requested'; }, onRefused: () => { sent = 'refused'; },

@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { FLY_PREVIOUS_IMAGE_METADATA_KEY, FLY_ROLE_METADATA_KEY, FLY_ROLLBACK_RESTORE_ENTRY, FLY_UPDATE_GUARD_ROLE, FLY_UPDATE_TOKEN_ENV, FlyUpdateApiError, buildFlyMachineRollbackSwitch, buildFlyRollbackRestoreAbort, flyRollbackRestorePlan, proprImageVersion, type FlyMachineImageUpdate, type FlyMachineSnapshot, type IdleBlocker } from "@propr/shared";
-import { RestartInProgressError, runFlyUpdate, selectControlPlaneMachine, type FlyUpdateCliDeps } from "./flyUpdate.js";
+import { runFlyUpdate, selectControlPlaneMachine, type FlyUpdateCliDeps } from "./flyUpdate.js";
 
-/** The instance's restart hold lease. */
-const HOLD_LEASE_MS = 5 * 60_000;
 /** The digest the registry stub resolves every release tag to: an update deploys `tag@digest`. */
 const DIGEST = `sha256:${"0b".repeat(32)}`;
 const PINNED = `docker.io/propr/app:0.10.0@${DIGEST}`;
@@ -50,7 +48,6 @@ function deps(overrides: Partial<FlyUpdateCliDeps> = {}, machine = controlPlane(
     healthVersion: async () => { healthCalls += 1; return healthCalls > 1 ? "0.10.0" : "0.9.4"; },
     healthy: async () => true,
     runningWork: async () => [],
-    holdRestart: async () => { events.push("hold"); return { held: true, expiresAt: Date.now() + HOLD_LEASE_MS, blockers: [], release: async () => { events.push("release"); } }; },
     sleep: async () => {},
     log: (line) => log.push(line),
     ...overrides,
@@ -86,7 +83,7 @@ test("refuses an update when the digest the Machine runs cannot be read, so a ta
   for (const image_ref of [null, { registry: "docker.io", repository: "propr/app", tag: "0.9.3", digest: `sha256:${"9f".repeat(32)}` }]) {
     const d = deps({}, { ...controlPlane(), image_ref });
     await assert.rejects(runFlyUpdate({ app: "my-propr", yes: true }, d.value), /could not be read from Fly.*fly machine update m-cp --image docker\.io\/propr\/app:0\.9\.4@<digest>/s);
-    assert.deepEqual(d.events, [], "nothing was held or switched");
+    assert.deepEqual(d.events, [], "nothing was switched");
     assert.equal(d.updates.length, 0);
     // Also in a dry run: it would be refused the same way.
     await assert.rejects(runFlyUpdate({ app: "my-propr", dryRun: true }, d.value), /could not be read from Fly/);
@@ -98,43 +95,30 @@ test("refuses a downgrade and a pre-release", async () => {
   await assert.rejects(runFlyUpdate({ app: "my-propr", version: "0.10.0-rc.1" }, deps().value), /not a stable ProPR release/);
 });
 
-test("refuses while work is running or unreadable, unless --yes", async () => {
-  const released: string[] = [];
-  const busyBlockers: IdleBlocker[] = [{ signal: "agent_runs", detail: "1 agent run in progress" }];
-  const busyHold = { held: true, expiresAt: Date.now() + HOLD_LEASE_MS, blockers: busyBlockers, release: async () => { released.push("busy"); } };
-  const busy = deps({ holdRestart: async () => busyHold });
-  await assert.rejects(runFlyUpdate({ app: "my-propr" }, busy.value), /1 agent run in progress/);
-  assert.equal(busy.updates.length, 0);
-  assert.deepEqual(released, ["busy"], "a refusal lets held work start again");
-  const unknown = deps({ holdRestart: async () => ({ held: true, expiresAt: Date.now() + HOLD_LEASE_MS, blockers: null, release: async () => {} }) });
-  await assert.rejects(runFlyUpdate({ app: "my-propr" }, unknown.value), /--yes/);
-  await runFlyUpdate({ app: "my-propr", yes: true }, busy.value);
-  assert.equal(busy.updates.length, 1);
+test("running work is a warning: the update goes ahead and interrupts it, with or without --yes", async () => {
+  const busyBlockers: IdleBlocker[] = [{ signal: "agent_runs", detail: "2 active agent runs" }, { signal: "queue_jobs", detail: "tasks: 1 active, 3 queued" }];
+  const busy = deps({ runningWork: async () => busyBlockers });
+  await runFlyUpdate({ app: "my-propr" }, busy.value);
+  assert.equal(busy.updates.length, 1, "nothing waits for the work");
+  assert.ok(busy.log.some((line) => line.includes("3 runs in progress will be interrupted") && line.includes("2 active agent runs")));
+  // Unknown work is said too, and does not stop the update either.
+  const unknown = deps({ runningWork: async () => null });
+  await runFlyUpdate({ app: "my-propr" }, unknown.value);
+  assert.equal(unknown.updates.length, 1);
+  assert.ok(unknown.log.some((line) => /could not be read[\s\S]*will be interrupted by the restart/.test(line)));
+  const failing = deps({ runningWork: async () => { throw new Error("offline"); } });
+  await runFlyUpdate({ app: "my-propr", yes: true }, failing.value);
+  assert.equal(failing.updates.length, 1, "--yes is still accepted");
 });
 
-test("an earlier empty status does not authorize the restart: the hold reads work right before the switch", async () => {
-  // The published status says nothing runs; a task started since. Only the hold's live read sees it.
-  const d = deps({
-    runningWork: async () => [],
-    holdRestart: async () => ({ held: true, expiresAt: Date.now() + HOLD_LEASE_MS, blockers: [{ signal: "agent_runs", detail: "1 active agent run" }], release: async () => {} }),
-  });
-  await assert.rejects(runFlyUpdate({ app: "my-propr" }, d.value), /1 active agent run/);
-  assert.equal(d.updates.length, 0);
-
-  // An instance that cannot hold new work back (older release, not signed in) needs --yes.
-  const old = deps({ runningWork: async () => [], holdRestart: async () => null });
-  await assert.rejects(runFlyUpdate({ app: "my-propr" }, old.value), /could not be held back[\s\S]*--yes/);
-  assert.equal(old.updates.length, 0);
-});
-
-test("the hold is the last step before the switch and is kept for the restart; a refused switch releases it", async () => {
+test("the switch is sent once; a refused switch changes nothing", async () => {
   const d = deps({ ensureUpdateTokenSecret: async () => "existing" });
   await runFlyUpdate({ app: "my-propr" }, d.value);
-  assert.deepEqual(d.events, ["hold", "switch"]);
+  assert.deepEqual(d.events, ["switch"]);
 
   const refused = deps({ updateMachine: async () => { throw new FlyUpdateApiError(500, "Fly Machines API POST machine m-cp failed with HTTP 500"); } });
   await assert.rejects(runFlyUpdate({ app: "my-propr" }, refused.value), /HTTP 500/);
-  assert.deepEqual(refused.events, ["hold", "release"]);
+  assert.deepEqual(refused.updates, []);
 });
 
 test("refuses a release whose image is not published", async () => {
@@ -155,7 +139,7 @@ test("rollback restores the database in the newer image's restore-only boot, whi
   const result = await runFlyUpdate({ app: "my-propr", rollback: true }, d.value);
   assert.equal(result.toImage, "docker.io/propr/app:0.9.4");
   assert.equal(result.confirmed, true);
-  assert.deepEqual(d.events, ["hold", "switch"]);
+  assert.deepEqual(d.events, ["switch"]);
   // Nothing is asked of 0.9.4 (it may predate all of this): 0.10.0 restarts in its restore-only boot first.
   const [boot] = d.updates;
   const app = (boot.config.containers as Array<Record<string, unknown>>).find((c) => c.name === "app");
@@ -183,8 +167,8 @@ test("a rollback of a Machine Fly left stopped starts it after the update, so th
   const starts: string[] = [];
   let startRefusals = 1;
   const d = deps({
-    // The crash-looping instance answers nothing: no hold, hence --yes.
-    holdRestart: async () => null,
+    // The crash-looping instance answers nothing: its running work is unknown.
+    runningWork: async () => null,
     ensureUpdateTokenSecret: async () => "existing",
     // Like Fly: the update applies the config to the stopped Machine and leaves it stopped.
     updateMachine: async (_app, id, body) => { d.updates.push(body); machine.config = structuredClone(body.config); return { id, state: machine.state, config: body.config }; },
@@ -221,7 +205,6 @@ test("a rollback to a release older than the version in /health and the update e
   const d = deps({
     healthVersion: async () => null,
     healthy: async () => { healthChecks += 1; return true; },
-    holdRestart: async () => { d.events.push("hold"); return { held: true, expiresAt: Date.now() + HOLD_LEASE_MS, blockers: [], release: async () => {} }; },
     ensureUpdateTokenSecret: async () => "existing",
   }, machine);
   const result = await runFlyUpdate({ app: "my-propr", rollback: true }, d.value);
@@ -280,7 +263,7 @@ test("a rollback whose request was not answered counts as made when the Machine 
   }, machine);
   const result = await runFlyUpdate({ app: "my-propr", rollback: true }, d.value);
   assert.equal(result.confirmed, true);
-  assert.deepEqual(d.events, ["hold", "switch"], "the hold is kept for the restart");
+  assert.deepEqual(d.events, ["switch"]);
 });
 
 test("a Machine that never reports the new version points at rollback", async () => {
@@ -358,23 +341,16 @@ test("--dry-run prints the update and rollback plans without creating a secret o
   assert.equal(secretCalls, 0);
 });
 
-test("--dry-run reports running work instead of refusing", async () => {
-  const busy = deps({ runningWork: async () => [{ signal: "agent_runs", detail: "1 agent run in progress" }] });
+test("--dry-run reports running work as a warning", async () => {
+  const busy = deps({ runningWork: async () => [{ signal: "agent_runs", detail: "1 active agent run" }] });
   await runFlyUpdate({ app: "my-propr", dryRun: true }, busy.value);
   assert.equal(busy.updates.length, 0);
-  assert.ok(busy.log.some((line) => line.includes("1 agent run in progress") && line.includes("--yes")));
+  assert.ok(busy.log.some((line) => line.includes("1 run in progress will be interrupted (1 active agent run)")));
 });
 
-test("another update's hold refuses the switch, even with --yes", async () => {
-  const d = deps({ holdRestart: async () => { throw new RestartInProgressError("Another update or rollback is restarting the instance."); } });
-  await assert.rejects(runFlyUpdate({ app: "my-propr", yes: true }, d.value), RestartInProgressError);
-  assert.deepEqual(d.updates, []);
-});
-
-/** One Fly app shared by two CLI processes: the Machine they both update and the instance's one restart hold. */
+/** One Fly app shared by two CLI processes: the Machine they both update. */
 function sharedApp(image = "docker.io/propr/app:0.9.4") {
   let machine = controlPlane(image);
-  let held = false;
   const updates: Array<FlyMachineImageUpdate["body"]> = [];
   const client = (overrides: Partial<FlyUpdateCliDeps> = {}): FlyUpdateCliDeps => ({
     ...deps().value,
@@ -384,17 +360,11 @@ function sharedApp(image = "docker.io/propr/app:0.9.4") {
       machine = { ...machine, config: structuredClone(body.config) };
       return { id, config: body.config };
     },
-    // The restarted instance releases the hold at boot.
-    waitStarted: async () => { held = false; },
+    waitStarted: async () => {},
     healthVersion: async () => (flyMachineVersion(machine)),
-    holdRestart: async () => {
-      if (held) throw new RestartInProgressError("Another update or rollback is restarting the instance.");
-      held = true;
-      return { held: true, expiresAt: Date.now() + HOLD_LEASE_MS, blockers: [], release: async () => { held = false; } };
-    },
     ...overrides,
   });
-  return { client, updates, machine: () => machine, held: () => held };
+  return { client, updates, machine: () => machine };
 }
 
 function flyMachineVersion(machine: FlyMachineSnapshot): string | null {
@@ -415,18 +385,16 @@ test("two CLI updates: the one validated on a stale read cannot downgrade the Ma
   await bWaiting;
   const a = await runFlyUpdate({ app: "my-propr", version: "0.11.0" }, app.client());
   assert.equal(a.toImage, `docker.io/propr/app:0.11.0@${DIGEST}`);
-  assert.equal(app.held(), false, "A's restart released its hold");
   resumeB();
 
   await assert.rejects(b, /switched to docker\.io\/propr\/app:0\.11\.0[\s\S]*never downgrades/);
   assert.equal(app.updates.length, 1, "only A switched the Machine");
   assert.equal(flyMachineVersion(app.machine()), "0.11.0");
   assert.equal((app.machine().config?.metadata as Record<string, string>)[FLY_PREVIOUS_IMAGE_METADATA_KEY], RAN);
-  assert.equal(app.held(), false, "B's refusal released its hold");
 });
 
-test("an update builds its switch and previous-image record from the Machine read after the hold", async () => {
-  // Another update moved the Machine to 0.9.5 between this run's first read and its hold; 0.10.0 is still newer.
+test("an update builds its switch and previous-image record from the Machine read right before the switch", async () => {
+  // Another update moved the Machine to 0.9.5 between this run's first read and its switch; 0.10.0 is still newer.
   const reads = [controlPlane("docker.io/propr/app:0.9.4"), controlPlane("docker.io/propr/app:0.9.5")];
   const d = deps({
     listMachines: async () => [reads.length > 1 ? reads.shift() as FlyMachineSnapshot : reads[0]],
@@ -441,17 +409,17 @@ test("an update builds its switch and previous-image record from the Machine rea
   assert.ok(appContainer?.secrets?.some((s) => s.name === FLY_UPDATE_TOKEN_ENV), "the token secret is listed on the fresh config too");
 });
 
-test("an update whose target was installed meanwhile changes nothing and releases its hold", async () => {
+test("an update whose target was installed meanwhile changes nothing", async () => {
   const reads = [controlPlane("docker.io/propr/app:0.9.4"), controlPlane("docker.io/propr/app:0.10.0")];
   const d = deps({ listMachines: async () => [reads.length > 1 ? reads.shift() as FlyMachineSnapshot : reads[0]] });
   const result = await runFlyUpdate({ app: "my-propr", version: "0.10.0" }, d.value);
   assert.equal(result.toImage, PINNED);
   assert.deepEqual(d.updates, []);
-  assert.deepEqual(d.events, ["hold", "release"]);
+  assert.deepEqual(d.events, []);
 });
 
-test("a rollback whose target changed since it was read is refused and releases its hold", async () => {
-  // Read at 0.10.0 (previous 0.9.4); by the hold another update moved it to 0.11.0 (previous 0.10.0).
+test("a rollback whose target changed since it was read is refused", async () => {
+  // Read at 0.10.0 (previous 0.9.4); by the switch another update moved it to 0.11.0 (previous 0.10.0).
   const reads = [
     controlPlane("docker.io/propr/app:0.10.0", { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: "docker.io/propr/app:0.9.4" }),
     controlPlane("docker.io/propr/app:0.11.0", { [FLY_PREVIOUS_IMAGE_METADATA_KEY]: "docker.io/propr/app:0.10.0" }),
@@ -459,43 +427,12 @@ test("a rollback whose target changed since it was read is refused and releases 
   const d = deps({ listMachines: async () => [reads.length > 1 ? reads.shift() as FlyMachineSnapshot : reads[0]], ensureUpdateTokenSecret: async () => "existing" });
   await assert.rejects(runFlyUpdate({ app: "my-propr", rollback: true }, d.value), /changed while the rollback was being prepared/);
   assert.deepEqual(d.updates, []);
-  assert.deepEqual(d.events, ["hold", "release"]);
-});
-
-/** A restart hold with `leftMs` until it lapses, recorded in `d.events`. */
-function holdWith(d: ReturnType<typeof deps>, leftMs: number, blockers: IdleBlocker[] = []) {
-  d.events.push("hold");
-  return { held: true, expiresAt: Date.now() + leftMs, blockers, release: async () => { d.events.push("release"); } };
-}
-
-test("a hold that lapsed (or is about to) while the Machine was read is taken, and work checked, again before the switch", async () => {
-  const d = deps();
-  const left = [10_000, HOLD_LEASE_MS];
-  d.value.holdRestart = async () => holdWith(d, left.shift() as number);
-  await runFlyUpdate({ app: "my-propr" }, d.value);
-  assert.deepEqual(d.events, ["hold", "release", "hold", "switch"]);
-
-  // The second check sees work that started meanwhile.
-  const busy = deps();
-  const checks = [() => holdWith(busy, 10_000), () => holdWith(busy, HOLD_LEASE_MS, [{ signal: "agent_runs", detail: "1 active agent run" }])];
-  busy.value.holdRestart = async () => (checks.shift() as () => ReturnType<typeof holdWith>)();
-  await assert.rejects(runFlyUpdate({ app: "my-propr" }, busy.value), /1 active agent run/);
-  assert.deepEqual(busy.updates, []);
-});
-
-test("a hold that keeps lapsing before the switch refuses without --yes and changes nothing", async () => {
-  const d = deps();
-  d.value.holdRestart = async () => holdWith(d, 10_000);
-  await assert.rejects(runFlyUpdate({ app: "my-propr" }, d.value), /could not be held back until the switch[\s\S]*--yes/);
-  assert.deepEqual(d.updates, []);
-  assert.deepEqual(d.events, ["hold", "release", "hold", "release", "hold", "release"]);
-  await runFlyUpdate({ app: "my-propr", yes: true }, d.value);
-  assert.equal(d.updates.length, 1);
+  assert.deepEqual(d.events, []);
 });
 
 const lostAnswer = () => new DOMException("The operation was aborted due to timeout", "TimeoutError");
 
-test("a switch Fly applied but whose answer was lost is followed through, keeping the hold for the restart", async () => {
+test("a switch Fly applied but whose answer was lost is followed through", async () => {
   let machine = controlPlane();
   const d = deps({ listMachines: async () => [structuredClone(machine)] });
   d.value.updateMachine = async (_app, _id, body) => {
@@ -507,15 +444,15 @@ test("a switch Fly applied but whose answer was lost is followed through, keepin
   const result = await runFlyUpdate({ app: "my-propr" }, d.value);
   assert.equal(result.toImage, PINNED);
   assert.equal(result.confirmed, true);
-  assert.deepEqual(d.events, ["hold", "switch"]);
+  assert.deepEqual(d.events, ["switch"]);
   assert.ok(d.log.some((line) => /did not answer the switch request[\s\S]*now runs docker\.io\/propr\/app:0\.10\.0/.test(line)));
 });
 
-test("a switch Fly never answered that the Machine does not show keeps the hold and says how to recover", async () => {
+test("a switch Fly never answered that the Machine does not show says how to recover", async () => {
   for (const error of [lostAnswer(), new TypeError("fetch failed"), new FlyUpdateApiError(504, "Fly Machines API POST machine m-cp failed with HTTP 504")]) {
     const d = deps();
     d.value.updateMachine = async () => { d.events.push("switch"); throw error; };
     await assert.rejects(runFlyUpdate({ app: "my-propr" }, d.value), /did not confirm the switch[\s\S]*fly status --app my-propr[\s\S]*--update --rollback --app my-propr/);
-    assert.deepEqual(d.events, ["hold", "switch"], "the hold stays: the Machine may still restart");
+    assert.deepEqual(d.events, ["switch"]);
   }
 });

@@ -29,14 +29,19 @@ const NEW = 'docker.io/propr/app:0.9.93@sha256:' + '2b'.repeat(32);
 const INSTANCE_PAGE = '<!doctype html><html><head><title>Instance</title></head><body><h1>Instance</h1>'
   + '<script>navigator.serviceWorker.register("/service-worker.js")</script></body></html>';
 
-/** The only files the stand-in serves from propr-ui/public, so no request path reaches the file system. */
-const STATIC_FILES = new Map<string, { file: string; type: string }>([
-  ['/service-worker.js', { file: 'service-worker.js', type: 'text/javascript' }],
-  ['/manifest.webmanifest', { file: 'manifest.webmanifest', type: 'application/manifest+json' }],
-  ...['icons/pwa-192x192.png', 'icons/pwa-512x512.png', 'icons/pwa-maskable-512x512.png', 'apple-touch-icon.png',
-    'logo.png', 'logo-loading.png', 'media/logo-and-name.png']
-    .map(file => [`/${file}`, { file, type: 'image/png' }] as const),
-]);
+/**
+ * The only files the stand-in serves from propr-ui/public, read once here: a
+ * request only looks its path up in this map, so nothing from it reaches the
+ * file system.
+ */
+const STATIC_FILES: ReadonlyMap<string, { body: Buffer; type: string }> = new Map(
+  ([
+    ['service-worker.js', 'text/javascript'],
+    ['manifest.webmanifest', 'application/manifest+json'],
+    ...['icons/pwa-192x192.png', 'icons/pwa-512x512.png', 'icons/pwa-maskable-512x512.png', 'apple-touch-icon.png',
+      'logo.png', 'logo-loading.png', 'media/logo-and-name.png'].map(file => [file, 'image/png'] as const),
+  ] as const).map(([file, type]) => [`/${file}`, { body: readFileSync(join(PUBLIC_DIR, file)), type }]),
+);
 
 /** A stand-in for the running instance: pages, the worker and the shell files it precaches. */
 function serveInstance(port: number): Promise<Server> {
@@ -50,7 +55,7 @@ function serveInstance(port: number): Promise<Server> {
     const asset = STATIC_FILES.get(path);
     if (asset) {
       res.writeHead(200, { 'Content-Type': asset.type });
-      res.end(readFileSync(join(PUBLIC_DIR, asset.file)));
+      res.end(asset.body);
       return;
     }
     if (path.endsWith('.png')) {

@@ -7,7 +7,6 @@ import {
   FLY_ROLLBACK_RESTORE_ENTRY,
   FlyUpdateApiError,
   buildFlyMachineRollbackSwitch,
-  classifyUpdateRunningWork,
   flyMachineAppImage,
   flyRollbackRestorePlan,
   proprImageDigest,
@@ -19,9 +18,8 @@ import {
 import { createReleaseChecker } from '../services/proprUpdate/releaseChecker.js';
 import { createUpdateStore, type UpdateStore } from '../services/proprUpdate/updateStore.js';
 import {
-  FlyUpdateError, type FlySelfUpdate, type FlySelfUpdateDeps, type RunningWorkCheck, type StartedFlyUpdate,
+  FlyUpdateError, type FlySelfUpdate, type FlySelfUpdateDeps, type StartedFlyUpdate,
 } from '../services/proprUpdate/flySelfUpdate.js';
-import type { RestartGate } from '../services/proprUpdate/restartGate.js';
 
 export const tempDirs: string[] = [];
 after(() => { for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true }); });
@@ -65,12 +63,12 @@ export const FLY_ENV = {
 };
 
 export interface Harness {
-  deps: FlySelfUpdateDeps & { gate: RestartGate };
+  deps: FlySelfUpdateDeps;
   store: UpdateStore;
   updates: FlyMachineImageUpdate['body'][];
   tokensTried: string[];
   machine: FlyMachineSnapshot;
-  /** What happened, in order: `hold`, `release`, `guard`, `guard-destroyed`, `switch`, `secret-set:<name>`. */
+  /** What happened, in order: `guard`, `guard-destroyed`, `switch`, `secret-set:<name>`. */
   events: string[];
   /** The app secrets set through the Machines API. */
   secrets: Map<string, string>;
@@ -78,7 +76,6 @@ export interface Harness {
 
 export function harness(options: {
   env?: NodeJS.ProcessEnv;
-  idleStatus?: unknown;
   latest?: string | null;
   acceptedTokens?: string[];
   imageExists?: boolean | Error;
@@ -93,32 +90,15 @@ export function harness(options: {
     id: 'm-123', region: 'iad',
     config: { image: 'docker.io/propr/app:0.9.4', metadata: { fly_process_group: 'app' } },
   };
-  const idleStatus = options.idleStatus === undefined
-    ? { enabled: false, afterMs: 900000, source: 'default', idle: true, idleSince: null, shutdownAt: null, blockers: [], nextDueAt: null, checkedAt: new Date().toISOString(), lastShutdown: null, lastWake: null }
-    : options.idleStatus;
   const latest = options.latest === undefined ? '0.10.0' : options.latest;
   const events: string[] = [];
   /** The app secrets set through the Machines API. */
   const secrets = new Map<string, string>();
-  // The work the gate reads after its hold: the blockers of `idleStatus`, or unknown without one.
-  const work = (): RunningWorkCheck => {
-    if (!idleStatus) return { blockers: null, unreadable: [] };
-    const classified = classifyUpdateRunningWork((idleStatus as { blockers: [] }).blockers);
-    return { blockers: classified.running, unreadable: classified.unreadable };
-  };
   const deps: Harness['deps'] = {
     env,
     currentVersion: '0.9.4',
     store,
     releases: createReleaseChecker({ env: {}, currentVersion: '0.9.4', fetchLatest: async () => (latest ? release(latest) : null) }),
-    gate: {
-      hold: async () => {
-        events.push('hold');
-        return { id: 'hold-1', work: work(), held: true, expiresAt: Date.now() + 5 * 60_000, remainingMs: () => 5 * 60_000, release: async () => { events.push('release'); } };
-      },
-      release: async () => { events.push('release'); },
-      releaseLeftoverHold: async () => ({ resumed: [], pending: [] }),
-    } as FlySelfUpdateDeps['gate'] & RestartGate,
     launchGuard: async input => {
       events.push('guard');
       return {
@@ -159,9 +139,9 @@ export async function rejectsWith(promise: Promise<unknown>, code: string): Prom
 }
 
 /** An update from Settings: prepare (the checks and the guard), then start (the switch). */
-export async function prepareAndStart(update: FlySelfUpdate, input: { version?: string; confirmRunningWork?: boolean } = {}): Promise<StartedFlyUpdate> {
+export async function prepareAndStart(update: FlySelfUpdate, input: { version?: string } = {}): Promise<StartedFlyUpdate> {
   const prepared = await update.prepare({ version: input.version });
-  return update.start({ operationId: prepared.operationId, confirmRunningWork: input.confirmRunningWork });
+  return update.start({ operationId: prepared.operationId });
 }
 
 /**

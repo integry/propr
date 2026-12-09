@@ -21,7 +21,7 @@ import {
 import { createConfigManager } from "../../config/index.js";
 import { createFlyctlRunner, detectFlyctl, FlyctlBackend } from "./flyctlBackend.js";
 import { FLY_MACHINES_API_URL, FlyMachinesApi } from "./flyMachinesApi.js";
-import { RestartInProgressError, runFlyUpdate, type FlyUpdateCliDeps, type FlyUpdateCliOptions, type RestartHoldResult } from "./flyUpdate.js";
+import { runFlyUpdate, type FlyUpdateCliDeps, type FlyUpdateCliOptions } from "./flyUpdate.js";
 
 const MACHINES_API_ORIGIN = FLY_MACHINES_API_URL.replace(/\/v1$/, "");
 
@@ -31,11 +31,11 @@ export interface FlyUpdateCommandOptions extends FlyUpdateCliOptions {
 }
 
 /**
- * For --dry-run: work a restart would interrupt, from the instance's published
- * idle status (administrators only). It says what ran when the detector last
- * looked, so it never authorizes a restart ({@link holdRestart} does). Null
- * when it is unknown: no status, a stale one, or a fresh one in which the
- * detector could not read a work source.
+ * Work a restart would interrupt, from the instance's published idle status
+ * (administrators only), for the warning printed before the switch. It says
+ * what ran when the detector last looked; nothing waits for it. Null when it
+ * is unknown: no status, a stale one, or a fresh one in which the detector
+ * could not read a work source.
  */
 export async function readRunningWork(
   url: string,
@@ -54,64 +54,6 @@ export async function readRunningWork(
   const work = classifyUpdateRunningWork(status.blockers);
   if (work.unreadable.length > 0) return null;
   return work.running;
-}
-
-/**
- * When a hold the instance reports lapses, on this machine's clock: its
- * `expiresAt`, moved by how far the instance's clock (the response's `Date`)
- * is from this one, so a skewed local clock neither trusts a lapsed hold nor
- * gives up a live one. The header counts whole seconds, so the result is
- * taken a second early. Null when the instance reports no expiry.
- */
-export function localHoldExpiry(expiresAt: unknown, serverDate: string | null, receivedAt: number): number | null {
-  const at = typeof expiresAt === "string" ? Date.parse(expiresAt) : Number.NaN;
-  if (!Number.isFinite(at)) return null;
-  const server = serverDate ? Date.parse(serverDate) : Number.NaN;
-  return Number.isFinite(server) ? at - (server - receivedAt) - 1_000 : at;
-}
-
-/**
- * The instance's restart hold (`POST /api/admin/updates/restart-hold`): new
- * work is held back, then what runs now is read. Null when the instance
- * cannot (not signed in, or a release without the endpoint). Throws
- * {@link RestartInProgressError} when another update or rollback holds the restart.
- */
-export async function holdRestart(
-  url: string,
-  githubToken: string | undefined,
-  options: { fetchImpl?: typeof fetch; now?: () => number } = {},
-): Promise<RestartHoldResult | null> {
-  if (!githubToken) return null;
-  const fetchImpl = options.fetchImpl ?? fetch;
-  const endpoint = `${url}/api/admin/updates/restart-hold`;
-  const headers = { Authorization: `Bearer ${githubToken}`, Accept: "application/json" };
-  const response = await fetchImpl(endpoint, {
-    method: "POST",
-    headers: { ...headers, "Content-Type": "application/json" },
-    body: "{}",
-    signal: AbortSignal.timeout(60_000),
-  });
-  const receivedAt = (options.now ?? Date.now)();
-  if (!response.ok) {
-    const refusal = await response.json().catch(() => null) as { error?: unknown; code?: unknown } | null;
-    if (response.status === 409 && refusal?.code === "RESTART_IN_PROGRESS") {
-      throw new RestartInProgressError(typeof refusal.error === "string" ? refusal.error : `Another update or rollback is restarting ${url}.`);
-    }
-    return null;
-  }
-  const body = await response.json() as { holdId?: unknown; held?: unknown; expiresAt?: unknown; blockers?: unknown; unreadable?: unknown };
-  const unreadable = Array.isArray(body.unreadable) ? body.unreadable : [];
-  return {
-    held: body.held === true,
-    expiresAt: body.held === true ? localHoldExpiry(body.expiresAt, response.headers.get("date"), receivedAt) : null,
-    blockers: unreadable.length > 0 || !Array.isArray(body.blockers) ? null : body.blockers as IdleBlocker[],
-    async release() {
-      // Only this hold: a later one another update took is not this CLI's to release.
-      if (typeof body.holdId !== "string" || !body.holdId) return;
-      const released = await fetchImpl(`${endpoint}?holdId=${encodeURIComponent(body.holdId)}`, { method: "DELETE", headers, signal: AbortSignal.timeout(30_000) });
-      await released.body?.cancel();
-    },
-  };
 }
 
 /**
@@ -179,7 +121,6 @@ export async function runFlyUpdateCommand(options: FlyUpdateCommandOptions): Pro
     healthVersion: readHealthVersion,
     healthy: readHealthy,
     runningWork: (url) => readRunningWork(url, githubToken),
-    holdRestart: (url) => holdRestart(url, githubToken),
     async ensureUpdateTokenSecret(app) {
       const names = await api.listSecretNames(app).catch(() => [] as string[]);
       if (names.includes(FLY_UPDATE_TOKEN_ENV)) return "existing";
