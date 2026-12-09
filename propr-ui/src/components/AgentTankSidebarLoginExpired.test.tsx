@@ -53,10 +53,10 @@ describe('AgentTankSidebar with an expired Claude login', () => {
     expect(screen.queryByText('Error')).not.toBeInTheDocument();
   });
 
-  it('names the expired Claude login in the one-line summary', async () => {
+  it('names the expired Claude login in the mobile summary', async () => {
     mockGetAgentTankUsage.mockResolvedValue(usage());
 
-    render(<AgentTankSidebar layout="line" />);
+    render(<AgentTankSidebar layout="summary" />);
 
     expect(await screen.findByTestId('usage-summary')).toHaveTextContent(/^Claude Login expired · Codex \d+%$/);
   });
