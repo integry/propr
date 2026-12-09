@@ -8,7 +8,7 @@ import path from 'path';
 import fs from 'fs-extra';
 import crypto from 'crypto';
 import { validatePagination, validateRepository, validateEnum, validateUUID } from './validation.js';
-import { validateAttachmentUpload, wrapAttachmentUploadMiddleware } from './attachmentUploadFilter.js';
+import { AttachmentUploadRejectedError, validateAttachmentUpload, wrapAttachmentUploadMiddleware } from './attachmentUploadFilter.js';
 import {
   checkDbAndAuth,
   sendCheckError,
@@ -67,7 +67,7 @@ const upload = multer({
   limits: { fileSize: 10 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
     const check = validateAttachmentUpload(file);
-    if (!check.valid) return cb(new Error(check.error));
+    if (!check.valid) return cb(new AttachmentUploadRejectedError(check.error));
     file.mimetype = check.normalizedMimeType;
     cb(null, true);
   },
