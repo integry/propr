@@ -26,35 +26,40 @@ const PUBLIC_DIR = join(dirname(fileURLToPath(import.meta.url)), '../../../propr
 const OLD = 'docker.io/propr/app:0.9.91@sha256:' + '1a'.repeat(32);
 const NEW = 'docker.io/propr/app:0.9.93@sha256:' + '2b'.repeat(32);
 
-const instancePage = (title: string) => `<!doctype html><html><head><title>${title}</title></head><body><h1>${title}</h1>`
+const INSTANCE_PAGE = '<!doctype html><html><head><title>Instance</title></head><body><h1>Instance</h1>'
   + '<script>navigator.serviceWorker.register("/service-worker.js")</script></body></html>';
+
+/** The only files the stand-in serves from propr-ui/public, so no request path reaches the file system. */
+const STATIC_FILES = new Map<string, { file: string; type: string }>([
+  ['/service-worker.js', { file: 'service-worker.js', type: 'text/javascript' }],
+  ['/manifest.webmanifest', { file: 'manifest.webmanifest', type: 'application/manifest+json' }],
+  ...['icons/pwa-192x192.png', 'icons/pwa-512x512.png', 'icons/pwa-maskable-512x512.png', 'apple-touch-icon.png',
+    'logo.png', 'logo-loading.png', 'media/logo-and-name.png']
+    .map(file => [`/${file}`, { file, type: 'image/png' }] as const),
+]);
 
 /** A stand-in for the running instance: pages, the worker and the shell files it precaches. */
 function serveInstance(port: number): Promise<Server> {
   const server = createServer((req, res) => {
     const path = (req.url ?? '/').split('?')[0];
-    if (path === '/service-worker.js') {
-      res.writeHead(200, { 'Content-Type': 'text/javascript' });
-      res.end(readFileSync(join(PUBLIC_DIR, 'service-worker.js')));
-      return;
-    }
     if (path === '/pwa-shell-assets.json') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end('[]');
       return;
     }
-    if (path === '/manifest.webmanifest' || path.endsWith('.png')) {
-      try {
-        const body = readFileSync(join(PUBLIC_DIR, path));
-        res.writeHead(200, { 'Content-Type': path.endsWith('.png') ? 'image/png' : 'application/manifest+json' });
-        res.end(body);
-      } catch {
-        res.writeHead(404).end();
-      }
+    const asset = STATIC_FILES.get(path);
+    if (asset) {
+      res.writeHead(200, { 'Content-Type': asset.type });
+      res.end(readFileSync(join(PUBLIC_DIR, asset.file)));
       return;
     }
+    if (path.endsWith('.png')) {
+      res.writeHead(404).end();
+      return;
+    }
+    // A fixed page: the request path is never echoed into the HTML.
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    res.end(instancePage(`Instance ${path}`));
+    res.end(INSTANCE_PAGE);
   });
   return new Promise(resolve => server.listen(port, '127.0.0.1', () => resolve(server)));
 }
