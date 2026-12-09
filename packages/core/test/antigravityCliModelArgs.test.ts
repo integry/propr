@@ -15,7 +15,7 @@ after(async () => {
 });
 
 // `agy --help` of the pinned CLI, recorded offline.
-const PINNED_VERSION = '1.5.15';
+const PINNED_VERSION = '1.5.27';
 const fixture = (name: string) => fs.readFileSync(new URL(`../../../test/fixtures/antigravity/agy-${PINNED_VERSION}-${name}`, import.meta.url), 'utf8');
 const help = fixture('help.txt');
 // The model IDs built into the pinned agy binary, recorded offline with
@@ -70,7 +70,8 @@ test('the recorded agy help is for the pinned Antigravity CLI and documents --mo
     assert.equal(AGENT_DEFAULT_VERSIONS.antigravity, PINNED_VERSION, 'Re-record agy --help for the new pin and recheck the --model/--effort contract');
     assert.ok(helpFlags.has('--model'));
     assert.ok(helpFlags.has('--effort'));
-    assert.deepEqual([...cliEfforts], ['low', 'medium', 'high', 'xhigh', 'max']);
+    // 1.5.27 adds `none`; ProPR never passes it (its Antigravity levels start at low).
+    assert.deepEqual([...cliEfforts], ['none', 'low', 'medium', 'high', 'xhigh', 'max']);
 });
 
 test('the recorded model catalog is from the pinned agy binary and lists its effort variants', () => {

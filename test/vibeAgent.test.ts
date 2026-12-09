@@ -488,6 +488,8 @@ describe('VibeAgent Docker args', () => {
             assert.ok(args.includes('VIBE_MAX_TURNS=5'));
             assert.ok(!args.some(arg => arg.includes('propr-vibe-prompt.md')));
             assert.ok(args.includes('PROPR_AGENT_TYPE=vibe'));
+            // Vibe 3.2 defaults to OIDC sign-in; ProPR keeps the stored API-key flow.
+            assert.ok(args.includes('VIBE_CLI_OIDC_ENABLED=0'));
 
             const imageIndex = args.indexOf('propr/agent:bundle-test');
             assert.deepStrictEqual(args.slice(imageIndex + 1), ['--output', 'json']);
@@ -788,7 +790,7 @@ test('GLM selection supplies a Mistral preset for execution and read-only analys
 
 // Optional contract check against the actual pinned PyPI package (no API calls).
 // PROPR_VIBE_PYTHON=/path/to/venv/bin/python npx tsx --test test/vibeAgent.test.ts
-// Install mistral-vibe==3.1.5 in that venv first.
+// Install mistral-vibe==3.2.2 in that venv first.
 test('installed Vibe resolves Docker model overrides and preserves user models', {
     skip: !process.env.PROPR_VIBE_PYTHON,
 }, () => {
@@ -800,7 +802,8 @@ test('installed Vibe resolves Docker model overrides and preserves user models',
                 'active_model = "private"\n[[models]]\nname = "private-model"\nprovider = "llamacpp"\nalias = "private"\n');
             for (const modelName of ['mistral-medium-3.5', 'zai-glm-5-3', 'zai-glm-5-2']) {
                 const args = buildArgs(createAgent(), { modelName, mode: 'analysis' });
-                const env = { ...process.env, VIBE_HOME: home };
+                // Offline: no live plan catalog, only Vibe's built-in models and ProPR's presets.
+                const env = { ...process.env, VIBE_HOME: home, VIBE_ENABLE_MODEL_CATALOG: 'false' };
                 for (let i = 0; i < args.length - 1; i++) {
                     if (args[i] !== '-e') continue;
                     const entry = args[++i];
@@ -814,7 +817,7 @@ import asyncio, json
 from importlib.metadata import version
 from vibe.core.config.harness_files import init_harness_files_manager
 from vibe.core.config.default_orchestrator import build_default_orchestrator
-assert version("mistral-vibe") == "3.1.5"
+assert version("mistral-vibe") == "3.2.2"
 init_harness_files_manager("user")
 async def main():
     config = (await build_default_orchestrator()).config
@@ -826,9 +829,15 @@ asyncio.run(main())
 `], { env, encoding: 'utf8' });
                 assert.equal(result.status, 0, result.stderr);
                 const selected = JSON.parse(result.stdout);
-                assert.equal(selected.alias, modelName);
                 assert.equal(selected.provider, 'mistral');
-                assert.equal(selected.name, modelName === 'mistral-medium-3.5' ? 'mistral-vibe-cli-latest' : modelName);
+                if (modelName === 'mistral-medium-3.5') {
+                    // Vibe 3.2 no longer builds in Medium 3.5; only a plan catalog that
+                    // lists it runs it. Otherwise Vibe warns and runs its default, Large 4.
+                    assert.equal(selected.alias, 'mistral-large-4-0');
+                } else {
+                    assert.equal(selected.alias, modelName);
+                    assert.equal(selected.name, modelName);
+                }
             }
         } finally {
             fs.rmSync(home, { recursive: true, force: true });

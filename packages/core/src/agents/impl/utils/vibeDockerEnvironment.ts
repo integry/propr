@@ -28,6 +28,10 @@ export function buildVibeDockerEnvVars(config: AgentConfig, params: { cleanModel
     for (const envVar of forwardedEnvVars.skipped) logger.warn({ agentAlias: config.alias, envVar }, 'Skipping invalid Vibe Docker environment variable');
     const envVars = forwardedEnvVars.dockerArgs;
     envVars.push('-e', 'PROPR_AGENT_TYPE=vibe');
+    // Vibe 3.2 signs in with OIDC by default and then ignores API keys, which
+    // a headless run cannot complete. ProPR authenticates with stored
+    // MISTRAL_API_KEY credentials, so keep the API-key flow.
+    envVars.push('-e', 'VIBE_CLI_OIDC_ENABLED=0');
     if (cleanModelName) envVars.push('-e', `VIBE_ACTIVE_MODEL=${cleanModelName}`);
     // Vibe's bundled catalog does not include Mistral-hosted GLM. Its nested
     // environment layer merges this preset with existing user/provider config,

@@ -51,7 +51,7 @@ export interface AgentLoginOptions {
   apiKey?: boolean;
 }
 
-// agy 1.5.15 opens the sign-in menu on a clean interactive launch and keeps
+// agy 1.5.27 opens the sign-in menu on a clean interactive launch and keeps
 // running after sign-in. A wide, plain PTY keeps its OAuth URL on one line for
 // the dashboard's text terminal. Quit once agy writes a fresh file token.
 const ANTIGRAVITY_LOGIN_COMMAND = `

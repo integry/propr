@@ -404,7 +404,7 @@ export function buildCodexRepositoryScoutArgs(): string[] {
         '--config', 'features.shell_tool=false',
         '--config', 'features.multi_agent=false',
         '--config', 'web_search="disabled"',
-        '--config', 'tools.view_image=false',
+        '--config', 'features.view_image=false',
         '--config', `mcp_servers.${REPOSITORY_SCOUT_SERVER_NAME}.command="node"`,
         '--config', `mcp_servers.${REPOSITORY_SCOUT_SERVER_NAME}.args=${tomlArray(['-e', REPOSITORY_SCOUT_MCP_SERVER_SOURCE])}`,
         '--config', `mcp_servers.${REPOSITORY_SCOUT_SERVER_NAME}.env.PROPR_SCOUT_REPOSITORY_ROOT=${tomlString(REPOSITORY_SCOUT_CONTAINER_ROOT)}`,

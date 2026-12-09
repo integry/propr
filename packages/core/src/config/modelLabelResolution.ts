@@ -4,7 +4,7 @@ import { loadSyntheticAgents } from './configManagerSyntheticAgents.js';
 import { getConfigStrict } from './configStore.js';
 import type { AgentConfig } from '../agents/types.js';
 import { toProprOpenCodeModelId } from '../agents/impl/openCodeModelIds.js';
-import { OPENCODE_RETIRED_MODEL_ALIASES, currentOpenCodeModel, shortHash } from '@propr/shared';
+import { OPENCODE_RETIRED_MODEL_ALIASES, claudeRetainedModelForLabel, currentClaudeModel, currentOpenCodeModel, shortHash } from '@propr/shared';
 import { ALL_MODELS, MODEL_INFO_MAP, type AgentType } from './modelDefinitions.js';
 import {
     MODEL_ALIASES,
@@ -92,6 +92,11 @@ function resolveByGithubLabel(fullLabel: string, agents: { config: AgentConfig }
     if (openCodeRoute) {
         const agent = findAgentByType('opencode', agents);
         return { agentAlias: agent?.config.alias || 'opencode', model: openCodeRoute };
+    }
+    const retainedClaude = claudeRetainedModelForLabel(fullLabel);
+    if (retainedClaude) {
+        const agent = findAgentByType('claude', agents);
+        return { agentAlias: agent?.config.alias || 'claude', model: currentClaudeModel(retainedClaude) };
     }
     for (const modelInfo of ALL_MODELS) {
         if (modelInfo.githubLabel.toLowerCase() === fullLabel) {

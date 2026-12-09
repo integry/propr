@@ -156,7 +156,8 @@ describe('agent config migration', () => {
         assert.ok(agent.supportedModels.includes('claude-sonnet-5'));
         assert.ok(agent.supportedModels.includes('claude-fable-5-2'));
         assert.ok(agent.supportedModels.includes('claude-fable-5-1'));
-        assert.ok(agent.supportedModels.includes('claude-sonnet-4-5-20250929'));
+        // Retired; no longer added to new or migrated agents.
+        assert.ok(!agent.supportedModels.includes('claude-sonnet-4-5-20250929'));
         assert.ok(agent.supportedModels.includes('claude-opus-4-6'));
         assert.ok(agent.supportedModels.includes('claude-sonnet-4-6'));
     });
@@ -436,7 +437,7 @@ test('retired Vibe defaults migrate to Medium even when it was already enabled',
             cliVersionType: 'default', cliVersionResolved: '2.25.4' });
         assert.equal(migrateAgentConfig(agent), true);
         assert.equal(agent.defaultModel, 'mistral-medium-3.5');
-        assert.equal(agent.cliVersionResolved, '3.1.5');
+        assert.equal(agent.cliVersionResolved, '3.2.2');
         assert.ok(!agent.supportedModels.includes(retired));
         assert.ok(agent.supportedModels.includes('zai-glm-5-3'));
         assert.equal(migrateAgentConfig(agent), false);

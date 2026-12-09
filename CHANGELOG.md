@@ -54,6 +54,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it as completed when the plan lands. Labels and comments on it start no
   task. (#4073)
 
+### Changed
+
+- **Bundled agent versions.** Claude Code 2.1.332, Codex 0.175.0, Antigravity
+  CLI 1.5.27, OpenCode 2.5.0, Mistral Vibe 3.2.2 and Pi 1.8.0. Codex 0.175.0
+  exits on `-c` keys outside its legacy list, so the repository scout now turns
+  off the image viewer with `features.view_image=false` instead of
+  `tools.view_image=false`. Vibe runs set `VIBE_CLI_OIDC_ENABLED=0` so stored
+  API keys keep working now that Vibe signs in with OIDC by default. (#4158)
+- **Model catalog.** Claude Sonnet 4.5, retired on 2026-11-30, and OpenCode
+  Beam Free and LongCat 2.5 Free are no longer offered for new selections.
+  Saved selections, aliases and labels run on Claude Sonnet 5.5 and Big
+  Pickle. Claude Opus 4.5 runs on Claude Opus 5.5 from its retirement on
+  2027-01-22. (#4158)
+
 ### Fixed
 
 - **Antigravity no longer defaults to the discontinued Gemini 3.8 Flash.**

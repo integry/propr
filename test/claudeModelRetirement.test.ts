@@ -45,8 +45,13 @@ test('a saved Sonnet 4.5 selection launches on Sonnet 5.5 from its 2026-11-30 re
     assert.equal(launchedModel('claude-sonnet-4-5', '2027-01-01T00:00:00Z'), 'claude-sonnet-5-5');
 });
 
+test('a saved Opus 4.5 selection launches as selected until 2027-01-22, then on Opus 5.5', () => {
+    assert.equal(launchedModel('claude:claude-opus-4-5-20251101', '2027-01-21T23:59:59Z'), 'claude-opus-4-5-20251101');
+    assert.equal(launchedModel('claude:claude-opus-4-5-20251101', '2027-01-22T00:00:00Z'), 'claude-opus-5-5');
+});
+
 test('active Claude models are never rerouted', () => {
-    for (const model of ['claude-opus-4-5-20251101', 'claude-haiku-4-5-20251001', 'claude-fable-5-1', 'claude-fable-5-2']) {
+    for (const model of ['claude-opus-5-5', 'claude-haiku-4-5-20251001', 'claude-fable-5-1', 'claude-fable-5-2']) {
         assert.equal(launchedModel(`claude:${model}`, '2030-01-01T00:00:00Z'), model);
     }
 });
