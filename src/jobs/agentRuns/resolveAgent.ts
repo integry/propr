@@ -1,5 +1,5 @@
 import type { Logger } from 'pino';
-import { AgentRegistry, type Agent, type StoredAgentDefinition } from '@propr/core';
+import { AgentRegistry, type Agent, type AgentRunConfigSelection, type StoredAgentDefinition } from '@propr/core';
 import { resolveDefaultAgentAndModel } from '../prCommentAgentUtils.js';
 
 export interface ResolvedAgentRunAgent {
@@ -13,12 +13,19 @@ export interface ResolvedAgentRunAgent {
      * carry that grant.
      */
     runtime?: string;
+    /**
+     * The agent's type and CLI version selection, so its MCP grant is not
+     * planned for a listed runner that placement refuses for them (such as a
+     * CLI version the runner does not provide).
+     */
+    agentConfig?: Omit<AgentRunConfigSelection, 'runtime'>;
 }
 
-function runtimeOf(agent: Agent): { runtime?: string } {
-    const configured = agent.config.runtime;
+function runtimeOf(agent: Agent): Pick<ResolvedAgentRunAgent, 'runtime' | 'agentConfig'> {
+    const { runtime: configured, type, id, alias, cliVersionType, cliVersion, cliVersionResolved } = agent.config;
     const runtime = (Array.isArray(configured) ? configured.join(',') : configured)?.trim();
-    return runtime ? { runtime } : {};
+    const agentConfig = { type, id, alias, cliVersionType, cliVersion, cliVersionResolved };
+    return runtime ? { runtime, agentConfig } : { agentConfig };
 }
 
 /** The definition's agent, or the configured default agent when it names none. */

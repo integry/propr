@@ -820,6 +820,22 @@ describe('processAgentRunJob', () => {
     assert.deepEqual(revokeMcpGrant.mock.calls.map(call => call.arguments), [['run-1', grant]]);
   });
 
+  test('the report grant is planned for the agent\'s runner list and its configuration, so it skips a runner placement refuses for them', async () => {
+    const h = harness({ run: storedRun({ definitionSnapshot: definition({ capabilities: ['repository_read', 'propr_mcp'] }) }) });
+    const agentConfig = { type: 'claude' as const, alias: 'claude', cliVersionType: 'specific' as const, cliVersion: '0.0.1-not-pinned' };
+    h.deps.resolveAgent = async () => ({ agent: { executeTask: h.executeTask } as never, alias: 'claude', model: 'opus', runtime: 'sprites,docker', agentConfig });
+    const grant = { grantId: 'grant-1', phase: 'report' as const, url: 'http://api:4000/api/mcp', token: 'propr_mcp_fixture', expiresAt: NOW + 7_200_000 };
+    const requestMcpGrant = mock.fn(async () => grant);
+    await createAgentRunProcessor({ ...h.deps, mcpGrants: { request: requestMcpGrant, revoke: async () => undefined } })(job);
+    assert.deepEqual(requestMcpGrant.mock.calls[0].arguments, ['run-1', 'report', { runtime: 'sprites,docker', agentConfig }]);
+    // An agent without its own runtime (the instance default list) still has its configuration planned for.
+    const plain = harness({ run: storedRun({ definitionSnapshot: definition({ capabilities: ['repository_read', 'propr_mcp'] }) }) });
+    plain.deps.resolveAgent = async () => ({ agent: { executeTask: plain.executeTask } as never, alias: 'claude', model: 'opus', agentConfig });
+    const viaDefault = mock.fn(async () => grant);
+    await createAgentRunProcessor({ ...plain.deps, mcpGrants: { request: viaDefault, revoke: async () => undefined } })(job);
+    assert.deepEqual(viaDefault.mock.calls[0].arguments, ['run-1', 'report', { agentConfig }]);
+  });
+
   test('with a grant the report agent is the admission parent of the analyses its MCP calls launch (#3480)', async () => {
     // The module instance the processor uses, so the async context is shared.
     const core = await import('@propr/core');

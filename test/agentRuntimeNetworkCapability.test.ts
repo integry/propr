@@ -281,6 +281,58 @@ test('a runner list plans the grant for a listed runner that can run the configu
     assert.equal(kept.transport, 'ssh-reverse-forward');
 });
 
+test('a runner list plans the grant for a listed runner that can run the agent\'s CLI version, not a preferred one placement refuses for it', async () => {
+    const calls: string[] = [];
+    const fetchImpl = (async (url: string) => { calls.push(url); return Response.json({ grantId: 'g-10', url: 'http://api:4000/api/mcp', token: 'propr_mcp_run', expiresAt: 5 }); }) as unknown as typeof fetch;
+    const environment = { SYSTEM_TASK_SECRET: 'secret' };
+    const resolveNetwork = async () => 'propr_propr-agent-mcp';
+    const { getAgentRuntime, resolveAgentRunnerList } = await import('../packages/core/src/agents/runtime/registry.ts');
+    const { planAgentRunPlacement } = await import('../packages/core/src/agents/runtime/agentRunPlacement.ts');
+    const { mcpGrantRuntimeOptions } = await import('../src/jobs/agentRuns/mcpGrantClient.ts');
+    // A CLI version Sprites does not provide; Docker runs any.
+    const agentConfig = { type: 'claude' as const, alias: 'claude', cliVersionType: 'specific' as const, cliVersion: '0.0.1-not-pinned' };
+    const placed = async (grant: { url: string; network: string | null }) => planAgentRunPlacement({
+        listed: resolveAgentRunnerList({ runtime: 'sprites,docker' }, environment),
+        config: { runtime: 'sprites,docker', ...agentConfig },
+        spec: { ...spec(), mcpGrant: agentRunMcpGrant({ mcpServers: [{ name: 'propr', url: grant.url }], dockerNetwork: grant.network } as any)! },
+        options: {},
+    }, {
+        runtimeFor: runner => getAgentRuntime({ runtime: runner.id }, environment),
+        assertSupports: assertAgentRuntimeSupports,
+        assertRuntimePackages: async () => {},
+        environment,
+    });
+
+    // Without the agent's configuration, Sprites (preferred) is planned for over its SSH reverse forward, which Docker cannot carry.
+    const unaware = await requestAgentRunMcpGrant('run-10', 'report', { environment, fetchImpl, runtime: 'sprites,docker', resolveNetwork });
+    assert.equal(unaware.transport, 'ssh-reverse-forward');
+    await assert.rejects(placed(unaware), (error: any) => error.name === 'AgentRunPlacementError'
+        && /sprites: .*claude CLI 0\.0\.1-not-pinned/.test(error.message) && /docker: .*SSH reverse forward/.test(error.message));
+
+    // With it, Sprites is skipped and the grant is Docker's private network: placement keeps Docker.
+    const [options] = mcpGrantRuntimeOptions('sprites,docker', agentConfig);
+    const grant = await requestAgentRunMcpGrant('run-10', 'report', { ...options, environment, fetchImpl, resolveNetwork });
+    assert.deepEqual([grant.transport, grant.network], ['private-network', 'propr_propr-agent-mcp']);
+    const placement = await placed(grant);
+    assert.deepEqual(placement.candidates.map(candidate => candidate.runner.id), ['docker']);
+    assert.match(placement.refusals.find(refusal => refusal.runner === 'sprites')?.reason ?? '', /claude CLI 0\.0\.1-not-pinned/);
+
+    // The instance default list (no runtime of the agent's own) is planned for the agent's configuration too.
+    const [instanceDefault] = mcpGrantRuntimeOptions(undefined, agentConfig);
+    const viaDefault = await requestAgentRunMcpGrant('run-10', 'report', { ...instanceDefault, environment: { ...environment, PROPR_AGENT_RUNTIME: 'sprites,docker' }, fetchImpl, resolveNetwork });
+    assert.equal(viaDefault.transport, 'private-network');
+
+    // The default CLI version runs on Sprites, which stays preferred.
+    const pinned = await requestAgentRunMcpGrant('run-10', 'report', { environment, fetchImpl, runtime: 'sprites,docker', resolveNetwork, agentConfig: { type: 'claude', alias: 'claude', cliVersionType: 'default' } });
+    assert.equal(pinned.transport, 'ssh-reverse-forward');
+    // A lone runner keeps its own plan; placement refuses it with its own error.
+    const lone = await requestAgentRunMcpGrant('run-10', 'report', { environment, fetchImpl, runtime: 'sprites', agentConfig });
+    assert.equal(lone.transport, 'ssh-reverse-forward');
+    // No listed runner that runs the configuration reaches MCP: the preferred plan is kept, and placement decides.
+    const kept = await requestAgentRunMcpGrant('run-10', 'report', { environment, fetchImpl, runtime: 'sprites,fly-machines', agentConfig });
+    assert.equal(kept.transport, 'ssh-reverse-forward');
+});
+
 test('restricted Sprites admission refuses incompatible MCP endpoints before issuing either phase grant', async () => {
     const { executeWithNetworkPolicy } = await import('@propr/core');
     const url = 'http://api:4000/api/mcp';
