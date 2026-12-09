@@ -33,9 +33,9 @@ test('Antigravity agent build uses a versioned artifact with a pinned checksum',
   assert.match(dockerfile, /antigravity-cli\/\$\{ANTIGRAVITY_CLI_VERSION\}-\$\{ANTIGRAVITY_CLI_RELEASE_ID\}/);
 });
 
-test('the Antigravity 1.5.15 login launches agy without arguments and waits for a new file token', () => {
+test('the Antigravity 1.5.27 login launches agy without arguments and waits for a new file token', () => {
   const versions = [...dockerfile.matchAll(/^ARG ANTIGRAVITY_CLI_VERSION=(.+)$/gm)].map(match => match[1]);
-  assert.deepEqual(versions, ['1.5.15', '1.5.15'], 'Recheck the interactive login and file token when changing the CLI pin');
+  assert.deepEqual(versions, ['1.5.27', '1.5.27'], 'Recheck the interactive login and file token when changing the CLI pin');
 
   const home = mkdtempSync(join(tmpdir(), 'propr-antigravity-login-'));
   try {

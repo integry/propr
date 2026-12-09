@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import assert from 'node:assert';
-import { claudeModelRetirement, currentClaudeModel, isClaudeModelRetired } from '../packages/shared/src/claudeCompatibility.ts';
+import { claudeModelRetirement, claudeRetainedModelForLabel, currentClaudeModel, isClaudeModelRetired } from '../packages/shared/src/claudeCompatibility.ts';
 import { OPENCODE_RETIRED_MODEL_ALIASES, OPENCODE_RETIRED_MODEL_ROUTES, currentOpenCodeModel, retiredOpenCodeModelLabel } from '../packages/shared/src/openCodeCompatibility.ts';
 import { AGENT_DEFAULTS, AGENT_MODELS, ALL_MODELS, ANTIGRAVITY_MODELS, ANTIGRAVITY_RETAINED_MODELS, CLAUDE_MODELS, CODEX_MODELS, MODEL_INFO_MAP, OPENCODE_MODELS, VIBE_MODELS } from '../packages/shared/src/modelDefinitions.ts';
 import { ANTIGRAVITY_COMPATIBILITY_ALIASES, ANTIGRAVITY_COMPATIBILITY_ROUTES, agentSupportsSavedModel, currentAntigravityModel, getModelInfoWithAntigravityCompatibility } from '../packages/shared/src/antigravityCompatibility.ts';
@@ -71,7 +71,7 @@ test('Claude Opus 5.5 leads the Claude catalog as the default Claude model', () 
     assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-5']?.maxTokens, 1000000);
     // Opus 5.5 shipped in Claude Code 2.1.280, so the pinned CLI must support it
     assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-5']?.minAgentVersion, '2.1.280');
-    assert.strictEqual(AGENT_DEFAULTS.claude.defaultCliVersion, '2.1.330');
+    assert.strictEqual(AGENT_DEFAULTS.claude.defaultCliVersion, '2.1.332');
     assert.strictEqual(AGENT_DEFAULTS.claude.defaultCliVersion, AGENT_DEFAULT_VERSIONS.claude);
 });
 
@@ -91,9 +91,16 @@ test('Claude Fable 5.2 is the current canonical Fable model', () => {
     assert.ok(ids.indexOf('claude-fable-5-1') < ids.indexOf('claude-fable-5'));
 });
 
-test('Claude Sonnet 4.5 stays selectable until its retirement, then runs on Sonnet 5.5', () => {
+test('retired Claude Sonnet 4.5 leaves the catalog and runs on Sonnet 5.5', () => {
     const sonnet45 = 'claude-sonnet-4-5-20250929';
-    assert.ok(CLAUDE_MODELS.some(model => model.id === sonnet45), 'kept in the catalog before retirement');
+    assert.ok(!CLAUDE_MODELS.some(model => model.id === sonnet45), 'not offered for new selections');
+    assert.ok(!ALL_MODELS.some(model => model.id === sonnet45));
+    // Saved IDs and labels still resolve to its catalog entry and to its successor
+    assert.strictEqual(MODEL_INFO_MAP[sonnet45]?.githubLabel, 'llm-claude-sonnet45');
+    assert.strictEqual(MODEL_INFO_MAP[sonnet45]?.name, 'Claude Sonnet 4.5');
+    assert.strictEqual(claudeRetainedModelForLabel('llm-claude-sonnet45'), sonnet45);
+    assert.strictEqual(claudeRetainedModelForLabel('claude-sonnet45'), sonnet45);
+    assert.strictEqual(claudeRetainedModelForLabel('llm-claude-sonnet55'), undefined);
     assert.deepStrictEqual(claudeModelRetirement(sonnet45), { id: sonnet45, retiresOn: '2026-11-30', successor: 'claude-sonnet-5-5' });
     assert.ok(CLAUDE_MODELS.some(model => model.id === claudeModelRetirement(sonnet45)!.successor));
 
@@ -107,11 +114,24 @@ test('Claude Sonnet 4.5 stays selectable until its retirement, then runs on Sonn
     assert.strictEqual(currentClaudeModel('claude-sonnet-4-5', on), 'claude-sonnet-5-5');
     assert.strictEqual(currentClaudeModel('claude:Claude-Sonnet-4-5-20250929', on), 'claude-sonnet-5-5');
 
-    // Opus 4.5, Haiku 4.5 and Fable 5.1 are still active
-    for (const active of ['claude-opus-4-5-20251101', 'claude-haiku-4-5-20251001', 'claude-fable-5-1', 'claude-sonnet-5-5']) {
+    // Haiku 4.5 and Fable 5.1 are still active
+    for (const active of ['claude-haiku-4-5-20251001', 'claude-fable-5-1', 'claude-sonnet-5-5']) {
         assert.strictEqual(claudeModelRetirement(active), undefined, active);
         assert.strictEqual(currentClaudeModel(active, new Date('2030-01-01T00:00:00Z')), active);
     }
+});
+
+test('Claude Opus 4.5 stays selectable until 2027-01-22, then runs on Opus 5.5', () => {
+    const opus45 = 'claude-opus-4-5-20251101';
+    assert.ok(CLAUDE_MODELS.some(model => model.id === opus45), 'kept in the catalog before retirement');
+    assert.deepStrictEqual(claudeModelRetirement(opus45), { id: opus45, retiresOn: '2027-01-22', successor: 'claude-opus-5-5' });
+    assert.ok(CLAUDE_MODELS.some(model => model.id === 'claude-opus-5-5'));
+    const before = new Date('2027-01-21T23:59:59Z');
+    const on = new Date('2027-01-22T00:00:00Z');
+    assert.strictEqual(currentClaudeModel(opus45, before), opus45);
+    assert.strictEqual(currentClaudeModel(opus45, on), 'claude-opus-5-5');
+    assert.strictEqual(currentClaudeModel('claude-opus-4-5', on), 'claude-opus-5-5');
+    assert.strictEqual(currentClaudeModel('claude:Claude-Opus-4-5-20251101', on), 'claude-opus-5-5');
 });
 
 test('Claude Sonnet 5.5 is the current canonical Sonnet model', () => {
@@ -160,12 +180,10 @@ test('legacy Claude Fable 5.1, Opus 5, and Sonnet 5 remain supported Claude Code
 test('OpenCode catalog matches the current built-in free model set', () => {
     assert.deepStrictEqual(OPENCODE_MODELS.map(model => model.id), [
         'opencode-big-pickle',
-        'opencode-beam-free',
         'opencode-deepseek-v4.1-flash-free',
         'opencode-flint-40b-free',
         'opencode-hy4-flash-free',
         'opencode-iceman-free',
-        'opencode-longcat-2.5-free',
         'opencode-mimo-v2.6-flash-free',
         'opencode-nemotron-3.5-lightning-free',
         'opencode-nemotron-3.5-super-vl-free',
@@ -207,6 +225,15 @@ test('GLM 5.3 Flash Free, no longer served by OpenCode Zen, routes to DeepSeek V
     });
 });
 
+test('Beam Free and LongCat 2.5 Free, deprecated in the OpenCode feed, route to Big Pickle', () => {
+    for (const [id, label] of [['opencode-beam-free', 'llm-opencode-beam-free'], ['opencode-longcat-2.5-free', 'llm-opencode-longcat25-free']] as const) {
+        assert.ok(!MODEL_INFO_MAP[id], `${id} must not stay in the catalog`);
+        assert.strictEqual(currentOpenCodeModel(id), 'opencode-big-pickle');
+        assert.strictEqual(OPENCODE_RETIRED_MODEL_ALIASES[label.replace(/^llm-/, '')], 'opencode-big-pickle');
+        assert.deepStrictEqual(retiredOpenCodeModelLabel(id), { id, githubLabel: label });
+    }
+});
+
 test('GPT-6.2 Astra is the preferred Codex default', () => {
     assert.strictEqual(CODEX_MODELS[0]?.id, 'gpt-6.2-astra');
     assert.strictEqual(AGENT_DEFAULTS.codex.defaultModels[0], 'gpt-6.2-astra');
@@ -240,7 +267,7 @@ test('Claude Code CLI default supports every catalog model', () => {
 });
 
 test('Codex CLI defaults agree and support every catalog model', () => {
-    assert.strictEqual(AGENT_DEFAULTS.codex.defaultCliVersion, '0.171.0');
+    assert.strictEqual(AGENT_DEFAULTS.codex.defaultCliVersion, '0.175.0');
     assert.strictEqual(AGENT_DEFAULTS.codex.defaultCliVersion, AGENT_DEFAULT_VERSIONS.codex);
     for (const { id, minAgentVersion } of CODEX_MODELS) {
         if (!minAgentVersion) continue;
@@ -427,8 +454,8 @@ test('Vibe GLM models share defaults, names, labels, limits, and runtime version
         assert.strictEqual(MODEL_INFO_MAP[id].minAgentVersion, '2.25.8');
     }
     assert.strictEqual(AGENT_DEFAULTS.vibe.defaultModels[0], 'mistral-medium-3.5');
-    assert.strictEqual(AGENT_DEFAULTS.vibe.defaultCliVersion, '3.1.5');
-    assert.strictEqual(AGENT_DEFAULT_VERSIONS.vibe, '3.1.5');
+    assert.strictEqual(AGENT_DEFAULTS.vibe.defaultCliVersion, '3.2.2');
+    assert.strictEqual(AGENT_DEFAULT_VERSIONS.vibe, '3.2.2');
 });
 
 test('Antigravity offers one model entry with separate supported reasoning choices', () => {
