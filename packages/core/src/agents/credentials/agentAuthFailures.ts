@@ -11,8 +11,11 @@
  * no longer matches, so the failure lapses on its own. A later run or probe
  * that succeeds with that same login clears it.
  *
- * Failures are kept in the instance's Redis so the API sees what a worker
- * recorded; without a configured Redis they live in this process only.
+ * Failures are kept per agent and per login, so recording the rejection of
+ * one login never replaces the rejection of another: a run's delayed write
+ * for an older login cannot erase the rejection a later run recorded for the
+ * login stored now. They live in the instance's Redis so the API sees what a
+ * worker recorded; without a configured Redis they live in this process only.
  */
 
 import fs from 'node:fs';
@@ -36,26 +39,30 @@ export interface AgentAuthFailure {
     source: 'run' | 'probe';
 }
 
-/** Where recorded failures live; injectable for tests and embedders. */
+/**
+ * Where recorded failures live, keyed by agent and login fingerprint;
+ * injectable for tests and embedders.
+ */
 export interface AgentAuthFailureStore {
-    get(agentId: string): Promise<AgentAuthFailure | undefined>;
+    /** The failure recorded for the agent's login `fingerprint`. */
+    get(agentId: string, fingerprint: string): Promise<AgentAuthFailure | undefined>;
+    /** Record `failure` for the login `failure.fingerprint`; failures of the agent's other logins stay. */
     set(agentId: string, failure: AgentAuthFailure, ttlMs: number): Promise<void>;
+    /** Forget every failure recorded for the agent. */
     clear(agentId: string): Promise<void>;
     /**
-     * Forget the agent's failure only while it is recorded for `fingerprint`,
-     * atomically: a failure recorded meanwhile for another login stays.
-     * Whether one was forgotten.
+     * Forget the agent's failure recorded for `fingerprint` only: a failure
+     * recorded for another login stays. Whether one was forgotten.
      */
     clearLogin(agentId: string, fingerprint: string): Promise<boolean>;
 }
 
-const KEY_PREFIX = 'propr:agent-auth-failure:';
+/** One hash per agent, a field per rejected login fingerprint. */
+const KEY_PREFIX = 'propr:agent-auth-failures:';
 /** A rejected login stays rejected; the bound only keeps abandoned agents from leaving keys behind. */
 const FAILURE_TTL_MS = 30 * 24 * 60 * 60_000;
 const CLAUDE_CREDENTIALS_FILE = '.credentials.json';
 const LABEL = 'Agent auth failure';
-/** Delete KEYS[1] only while it still holds ARGV[1], the value the caller checked. */
-const DELETE_IF_UNCHANGED = `if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0`;
 
 function parseFailure(raw: string | null | undefined): AgentAuthFailure | undefined {
     if (!raw) return undefined;
@@ -73,15 +80,16 @@ function parseFailure(raw: string | null | undefined): AgentAuthFailure | undefi
 }
 
 function memoryStore(): AgentAuthFailureStore {
-    const failures = new Map<string, AgentAuthFailure>();
+    const failures = new Map<string, Map<string, AgentAuthFailure>>();
     return {
-        get: async agentId => failures.get(agentId),
-        set: async (agentId, failure) => { failures.set(agentId, failure); },
-        clear: async agentId => { failures.delete(agentId); },
-        clearLogin: async (agentId, fingerprint) => {
-            if (failures.get(agentId)?.fingerprint !== fingerprint) return false;
-            return failures.delete(agentId);
+        get: async (agentId, fingerprint) => failures.get(agentId)?.get(fingerprint),
+        set: async (agentId, failure) => {
+            const logins = failures.get(agentId) ?? new Map<string, AgentAuthFailure>();
+            logins.set(failure.fingerprint, failure);
+            failures.set(agentId, logins);
         },
+        clear: async agentId => { failures.delete(agentId); },
+        clearLogin: async (agentId, fingerprint) => failures.get(agentId)?.delete(fingerprint) ?? false,
     };
 }
 
@@ -90,19 +98,19 @@ export function redisAgentAuthFailureStore(env: NodeJS.ProcessEnv = process.env)
     const config = failFastRedisConfig(env);
     if (!config) return undefined;
     return {
-        get: agentId => withFailFastRedis(config, LABEL, async client => parseFailure(await client.get(KEY_PREFIX + agentId))),
+        get: (agentId, fingerprint) => withFailFastRedis(config, LABEL, async client => {
+            const failure = parseFailure(await client.hget(KEY_PREFIX + agentId, fingerprint));
+            return failure?.fingerprint === fingerprint ? failure : undefined;
+        }),
+        // Each login has its own field, so writes for different logins never
+        // replace one another, whatever order their connections complete in.
         set: (agentId, failure, ttlMs) => withFailFastRedis(config, LABEL, async client => {
-            await client.set(KEY_PREFIX + agentId, JSON.stringify(failure), 'PX', ttlMs);
+            const key = KEY_PREFIX + agentId;
+            await client.multi().hset(key, failure.fingerprint, JSON.stringify(failure)).pexpire(key, ttlMs).exec();
         }),
         clear: agentId => withFailFastRedis(config, LABEL, async client => { await client.del(KEY_PREFIX + agentId); }),
-        clearLogin: (agentId, fingerprint) => withFailFastRedis(config, LABEL, async client => {
-            const key = KEY_PREFIX + agentId;
-            const raw = await client.get(key);
-            if (!raw || parseFailure(raw)?.fingerprint !== fingerprint) return false;
-            // Compared with the exact value read, so a failure another run or probe
-            // recorded since (for another login) is never deleted.
-            return Number(await client.eval(DELETE_IF_UNCHANGED, 1, key, raw)) > 0;
-        }),
+        clearLogin: (agentId, fingerprint) => withFailFastRedis(config, LABEL, async client =>
+            (await client.hdel(KEY_PREFIX + agentId, fingerprint)) > 0),
     };
 }
 
@@ -118,10 +126,14 @@ export function setAgentAuthFailureStore(next: AgentAuthFailureStore | undefined
     store = next;
 }
 
-/** The failure recorded for an agent, or undefined (none, or the store is unreachable). Never throws. */
-export async function readAgentAuthFailure(agentId: string): Promise<AgentAuthFailure | undefined> {
+/**
+ * The failure recorded for the agent's login `fingerprint`, or undefined
+ * (none, no login, or the store is unreachable). Never throws.
+ */
+export async function readAgentAuthFailure(agentId: string, fingerprint: string | undefined): Promise<AgentAuthFailure | undefined> {
+    if (!fingerprint) return undefined;
     try {
-        return await failureStore().get(agentId);
+        return await failureStore().get(agentId, fingerprint);
     } catch (error) {
         logger.debug({ agentId, error: (error as Error).message }, 'Could not read the recorded agent auth failure');
         return undefined;
@@ -138,7 +150,7 @@ export function storedLoginRejected(failure: AgentAuthFailure | undefined, conte
     return current !== undefined && current === failure.fingerprint;
 }
 
-/** Forget an agent's recorded failure. Never throws. */
+/** Forget every failure recorded for an agent. Never throws. */
 export async function clearAgentAuthFailure(agentId: string): Promise<void> {
     try {
         await failureStore().clear(agentId);

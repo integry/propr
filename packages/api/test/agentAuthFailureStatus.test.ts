@@ -31,15 +31,25 @@ const OAUTH_EXPIRED = 'Failed to authenticate: OAuth session expired and could n
 after(async () => { await shutdownQueue(); await closeConnection(); });
 
 let root: string;
+/** Recorded failures by agent and login fingerprint. */
 let failures: Map<string, AgentAuthFailure>;
+/** When set, the next write signals `held`, then waits on `until` before it is applied. */
+let holdNextSet: { held: () => void; until: Promise<void> } | undefined;
 const previousRoot = process.env.PROPR_MANAGED_CREDENTIALS_DIR;
+
+const failureKey = (id: string, fingerprint: string) => `${id}\0${fingerprint}`;
 
 function memoryStore(): AgentAuthFailureStore {
   return {
-    get: async id => failures.get(id),
-    set: async (id, failure) => { failures.set(id, failure); },
-    clear: async id => { failures.delete(id); },
-    clearLogin: async (id, fingerprint) => failures.get(id)?.fingerprint === fingerprint && failures.delete(id),
+    get: async (id, fingerprint) => failures.get(failureKey(id, fingerprint)),
+    set: async (id, failure) => {
+      const hold = holdNextSet;
+      holdNextSet = undefined;
+      if (hold) { hold.held(); await hold.until; }
+      failures.set(failureKey(id, failure.fingerprint), failure);
+    },
+    clear: async id => { for (const key of failures.keys()) if (key.startsWith(`${id}\0`)) failures.delete(key); },
+    clearLogin: async (id, fingerprint) => failures.delete(failureKey(id, fingerprint)),
   };
 }
 
@@ -47,6 +57,7 @@ beforeEach(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-auth-failure-'));
   process.env.PROPR_MANAGED_CREDENTIALS_DIR = root;
   failures = new Map();
+  holdNextSet = undefined;
   setAgentAuthFailureStore(memoryStore());
 });
 
@@ -123,6 +134,28 @@ test('a run that succeeded with an earlier login keeps the rejection of the logi
   await run(agent, { success: true });
   assert.equal(failures.size, 0);
   assert.equal((await readStoredAgentAuth(agent)).status, 'ready');
+});
+
+test('a delayed rejection of an earlier login keeps the rejection of the login stored since', async () => {
+  const agent = claudeAgent();
+  storeLogin(agent, 'sk-ant-ort01-login-a');
+  let release!: () => void;
+  let held!: () => void;
+  const writeHeld = new Promise<void>(resolve => { held = resolve; });
+  holdNextSet = { held, until: new Promise(resolve => { release = resolve; }) };
+  // Run A fails with login A, which is still stored, so its failure is
+  // recorded; that write is slow to land.
+  const runA = run(agent, { success: false, error: OAUTH_EXPIRED });
+  await writeHeld;
+  // Meanwhile a re-login stores login B, and a run sees B rejected too.
+  storeLogin(agent, 'sk-ant-ort01-login-b');
+  await run(agent, { success: false, error: OAUTH_EXPIRED });
+  assert.equal((await readStoredAgentAuth(agent)).status, 'expired');
+
+  release();
+  await runA;
+  assert.equal(failures.size, 2);
+  assert.equal((await readStoredAgentAuth(agent)).status, 'expired', 'login A\'s late write leaves login B rejected');
 });
 
 test('the usage probe reports Claude expired by the account it inspects, not by another one', async () => {

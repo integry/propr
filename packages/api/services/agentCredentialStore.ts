@@ -10,6 +10,7 @@ import {
 import {
   AGENT_DEFAULTS,
   applyPastedCredential,
+  claudeLoginFingerprint,
   CredentialBrokerError,
   describePastedCredentials,
   environmentCredentialPresent,
@@ -262,10 +263,11 @@ export interface RemoteCredentialProblemOptions {
   /** ProPR settings, read for Vibe's Mistral key setting. Defaults to the stored settings. */
   loadSettings?: () => Promise<Record<string, unknown>>;
   /**
-   * The login failure a run or usage probe recorded for the agent (see
-   * `agentAuthFailures.ts` in core). Defaults to the instance's record.
+   * The login failure a run or usage probe recorded for the agent's login
+   * `fingerprint` (see `agentAuthFailures.ts` in core). Defaults to the
+   * instance's record.
    */
-  readAuthFailure?: (agentId: string) => Promise<AgentAuthFailure | undefined>;
+  readAuthFailure?: (agentId: string, fingerprint: string | undefined) => Promise<AgentAuthFailure | undefined>;
 }
 
 type StoredAgentAuth = { status: 'ready' } | { status: 'not_signed_in' | 'expired' | 'unknown'; problem: string };
@@ -297,7 +299,8 @@ async function storedLoginStatus(
   if (claudeLoginExpired(login, now)) return 'expired';
   // A refresh token says nothing of whether the provider still accepts it: a
   // run or probe that saw this very login rejected has recorded so.
-  const failure = await (options.readAuthFailure ?? readAgentAuthFailure)(agent.id).catch(() => undefined);
+  const failure = await (options.readAuthFailure ?? readAgentAuthFailure)(agent.id, claudeLoginFingerprint(login))
+    .catch(() => undefined);
   return storedLoginRejected(failure, login) ? 'expired' : 'ready';
 }
 
