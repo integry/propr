@@ -1,5 +1,6 @@
 import { enableConfigReadCache, invalidateConfigReadCache, setGitHubRateBudgetStorage, WRITE_GITHUB_RATE_WINDOW } from '@propr/core';
-import { SpritesRuntime, getAgentRuntime, closeAgentRuntimes, loadAgentRunnerDefinitions, preventWithdrawnJob, agentRunners, startRunnerUptimeTracking } from '@propr/core';
+import { closeAgentRuntimes, loadAgentRunnerDefinitions, preventWithdrawnJob } from '@propr/core';
+import { startWorkerAgentRunners } from './workerAgentRunners.js';
 import { prepareWorktreeHost } from './gitDirectoryTrust.js';
 import { waitForDockerApiAtStartup } from './workerDockerReadiness.js';
 import { enforceInstanceNetworkPolicyOutsideRuns } from './jobs/networkEgressSafetyNet.js';
@@ -159,12 +160,6 @@ export interface StartedWorker {
     close(): Promise<void>;
 }
 
-function initializeSpritesRuntime(): void {
-    if (!process.env.PROPR_SPRITES_TOKEN && !process.env.SPRITES_TOKEN) return;
-    const runtime = getAgentRuntime({ runtime: 'sprites' });
-    if (runtime instanceof SpritesRuntime) void runtime.initialize();
-}
-
 async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> {
     // Opt-in (Fly legacy Docker): the API is already serving; only the worker
     // waits for a Docker daemon that is still booting.
@@ -181,10 +176,8 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
     await runMigrations().then(async () => (await import('./extensionLibraryStartup.js')).migrateExtensionLibrary());
     // A malformed or mismatched per-agent admission policy must not leave an agent uncapped.
     await (await import('@propr/core')).validateAgentRunAdmissionPolicy();
-    await loadAgentRunnerDefinitions(); // operator-defined runners; the built-in ones are not stored
-    // Uptime of runners billed while idle (a monthly cost or billedWhileIdle rate), for their idle cost.
-    const stopRunnerUptime = startRunnerUptimeTracking(agentRunners);
-    initializeSpritesRuntime();
+    // Operator-defined runners, idle-cost uptime tracking, and the Sprites warm-up.
+    const stopRunnerUptime = await startWorkerAgentRunners();
 
     await bootstrapEnvironmentSettings();
     await loadSettingsFromConfig();
