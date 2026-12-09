@@ -8,8 +8,9 @@ export interface ResolvedAgentRunAgent {
     model: string | undefined;
     /**
      * The agent's own runtime setting (runner ids in order of preference,
-     * comma-separated), so its MCP grant is planned for the runner it prefers;
-     * placement refuses any listed runner that cannot carry that grant.
+     * comma-separated), so its MCP grant is planned for the first listed runner
+     * that can reach ProPR MCP; placement refuses any listed runner that cannot
+     * carry that grant.
      */
     runtime?: string;
 }

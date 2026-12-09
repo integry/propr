@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
 import { runtimeLabel, type ExtensionLibraryServer, type ExtensionSkippedItem, type ResolvedExtensionSet } from '@propr/shared';
 import type { AgentConfig, AgentExtensionRequest } from '../agents/types.js';
+import type { AgentRunConfigSelection } from '../agents/runtime/types.js';
+import type { ProviderAgentRuntime } from '../agents/runtime/registry.js';
 import {
-  EXTENSION_CLASSES, EXTENSION_CLASS_INFO, extensionClassRefusal, runtimeExtensionCapabilities, type AgentRuntimeExtensionClass, type ResolvedExtensionCapabilities,
+  AgentRuntimeCapabilityError, EXTENSION_CLASSES, EXTENSION_CLASS_INFO, extensionClassRefusal, runtimeExtensionCapabilities, type AgentRuntimeExtensionClass, type ResolvedExtensionCapabilities,
 } from '../agents/runtime/extensionCapabilities.js';
 import { DEFAULT_AGENT_RUNTIME, builtInDockerRuntimeSelected, selectedAgentRuntimeNames } from '../agents/runtime/runtimeSelection.js';
 import type { AgentNetworkMode } from '../network/networkPolicy.js';
@@ -64,21 +66,57 @@ export async function extensionRuntimeSupport(config: Pick<AgentConfig, 'runtime
 }
 
 /**
- * Every enabled runner the agent lists, in order of preference, with what it
- * applies: extension preparation evaluates each before placement, so a runner
- * that cannot apply the run's items is skipped instead of refusing the list.
- * A runner whose support cannot be resolved is left out (placement refuses it
- * too); a lone runner, or a list none of whose runners resolve, throws as
- * {@link extensionRuntimeSupport} does.
+ * Why a listed runner cannot run this agent at all, whatever its library
+ * items, or undefined: the placement refusals that do not depend on the run's
+ * spec (a CLI version or agent type it does not provide, runtime packages it
+ * cannot install, a restricted network it cannot enforce). Preparing the
+ * items for such a runner would bind the run to a runner placement refuses,
+ * and with it refuse every later runner that applies the items differently.
+ * A check that cannot be completed here (the package list unreadable) is left
+ * to placement.
  */
-export async function extensionRuntimeSupports(config: Pick<AgentConfig, 'runtime'>, networkMode: AgentNetworkMode = 'open', environment: NodeJS.ProcessEnv = process.env): Promise<ExtensionRuntimeSupport[]> {
+async function executionRefusalOf(
+  runtime: ProviderAgentRuntime, config: AgentRunConfigSelection, networkMode: AgentNetworkMode,
+  assertPackages: (runtime: ProviderAgentRuntime) => Promise<void>,
+): Promise<string | undefined> {
+  if (config.type) {
+    const refusal = runtime.unsupportedAgentConfig?.(config, { profile: { agentType: config.type } });
+    if (refusal) return refusal;
+  }
+  const { restrictedNetworkRefusal } = await import('../agents/runtime/registry.js');
+  if (networkMode === 'restricted') {
+    const refusal = restrictedNetworkRefusal(runtime);
+    if (refusal) return refusal;
+  }
+  try { await assertPackages(runtime); }
+  catch (error) { if (error instanceof AgentRuntimeCapabilityError) return error.message; }
+  return undefined;
+}
+
+/**
+ * Every enabled runner the agent lists that can run it, in order of
+ * preference, with what it applies: extension preparation evaluates each
+ * before placement, so a runner that cannot apply the run's items is skipped
+ * instead of refusing the list. A runner whose support cannot be resolved, or
+ * that cannot run the agent at all (see {@link executionRefusalOf}), is left
+ * out (placement refuses it too, naming why); a lone runner, or a list none of
+ * whose runners remain, gives what {@link extensionRuntimeSupport} gives.
+ */
+export async function extensionRuntimeSupports(config: AgentRunConfigSelection, networkMode: AgentNetworkMode = 'open', environment: NodeJS.ProcessEnv = process.env): Promise<ExtensionRuntimeSupport[]> {
   if (selectedAgentRuntimeNames(config, environment).length === 1) return [await extensionRuntimeSupport(config, networkMode, environment)];
-  const { resolveAgentRunnerList } = await import('../agents/runtime/registry.js');
+  const { assertRuntimePackagesSupported, getAgentRuntime, resolveAgentRunnerList } = await import('../agents/runtime/registry.js');
   const usable = resolveAgentRunnerList(config, environment).filter(entry => !entry.refusal);
+  let packages: Promise<readonly string[]> | undefined;
+  const assertPackages = (runtime: ProviderAgentRuntime) => assertRuntimePackagesSupported(runtime, { name: 'this run' }, async () => {
+    packages ??= import('../agents/runtime/agentRuntimePackageProfile.js').then(profile => profile.loadConfiguredAgentRuntimePackages());
+    return packages;
+  });
   const supports: ExtensionRuntimeSupport[] = [];
   for (const { runner } of usable) {
-    try { supports.push(await extensionRuntimeSupport({ runtime: runner.id }, networkMode, environment)); }
-    catch { /* placement refuses this runner on its own */ }
+    try {
+      if (await executionRefusalOf(getAgentRuntime({ runtime: runner.id }, environment), config, networkMode, assertPackages)) continue;
+      supports.push(await extensionRuntimeSupport({ runtime: runner.id }, networkMode, environment));
+    } catch { /* placement refuses this runner on its own */ }
   }
   return supports.length ? supports : [await extensionRuntimeSupport(config, networkMode, environment)];
 }

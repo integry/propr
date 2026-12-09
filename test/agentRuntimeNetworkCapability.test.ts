@@ -239,6 +239,29 @@ test('the grant client falls back to the reachable URL and per-run token, and ne
     assert.equal(calls.length, 1);
 });
 
+test('a runner list plans the grant for the first listed runner that can reach ProPR MCP, skipping one that cannot', async () => {
+    const calls: string[] = [];
+    const fetchImpl = (async (url: string) => { calls.push(url); return Response.json({ grantId: 'g-7', url: 'http://api:4000/api/mcp', token: 'propr_mcp_run', expiresAt: 5 }); }) as unknown as typeof fetch;
+    const environment = { SYSTEM_TASK_SECRET: 'secret' };
+    // Fly is preferred but has no MCP URL its Machines can reach; Docker, listed next, joins the private network.
+    const lone = await requestAgentRunMcpGrant('run-7', 'report', { environment, fetchImpl, runtime: 'fly-machines' }).then(() => null, error => error);
+    assert.equal(lone?.code, 'MCP_NETWORK_UNAVAILABLE', 'a lone Fly runner keeps its refusal');
+    assert.doesNotMatch(lone.message, /No listed agent runner/);
+    assert.equal(calls.length, 0);
+    const grant = await requestAgentRunMcpGrant('run-7', 'report', { environment, fetchImpl, runtime: 'fly-machines,docker', resolveNetwork: async () => 'propr_propr-agent-mcp' });
+    assert.deepEqual([grant.transport, grant.network], ['private-network', 'propr_propr-agent-mcp']);
+    assert.equal(calls.length, 1);
+    // Placement keeps the run off Fly, which cannot carry that grant, and on Docker, which can.
+    const mcpGrant = agentRunMcpGrant({ mcpServers: [{ name: 'propr', url: grant.url }], dockerNetwork: grant.network } as any)!;
+    const { getAgentRuntime } = await import('../packages/core/src/agents/runtime/registry.ts');
+    assert.throws(() => assertAgentRuntimeSupports(getAgentRuntime({ runtime: 'fly-machines' }, {}), { ...spec(), mounts: [], mcpGrant }), (error: any) => error.capability === 'mcp_private_network');
+    assert.doesNotThrow(() => assertAgentRuntimeSupports(getAgentRuntime({ runtime: 'docker' }, {}), { ...spec(), mcpGrant }));
+    // No listed runner can reach MCP: no grant, and the refusal names each runner.
+    await assert.rejects(requestAgentRunMcpGrant('run-7', 'report', { environment: { ...environment, PROPR_SPRITES_MCP_FORWARD: '0' }, fetchImpl, runtime: 'fly-machines,sprites' }),
+        (error: any) => error.code === 'MCP_NETWORK_UNAVAILABLE' && /^No listed agent runner can reach ProPR MCP: fly-machines: .*; sprites: /.test(error.message));
+    assert.equal(calls.length, 1);
+});
+
 test('restricted Sprites admission refuses incompatible MCP endpoints before issuing either phase grant', async () => {
     const { executeWithNetworkPolicy } = await import('@propr/core');
     const url = 'http://api:4000/api/mcp';

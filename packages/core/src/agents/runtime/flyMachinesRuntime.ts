@@ -29,7 +29,7 @@ import { FlyStartInstalls, POLL_FAILURE_TOLERANCE } from './fly/startInstalls.js
 import type { AgentRuntimePackageLoader } from './agentRuntimePackageIndex.js';
 import { remoteRuntimePackageSource } from './agentRuntimeRemotePackages.js';
 import { startRunPipeline } from './runPipeline.js';
-import type { AgentRunConfigSelection, AgentRunHandle, AgentRunLiveness, AgentRunSpec, AgentRuntime, AgentRuntimeCapacity } from './types.js';
+import type { AgentRunConfigSelection, AgentRunConfigSpec, AgentRunHandle, AgentRunLiveness, AgentRunSpec, AgentRuntime, AgentRuntimeCapacity } from './types.js';
 import { flyRuntimeAdmission } from './fly/flyAdmission.js';
 import type { RemoteLoginProcess, RemoteLoginRequest } from './remoteLogin.js';
 import { isRemoteAgentType } from './remoteRunMounts.js';
@@ -83,7 +83,7 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
         return this.limits.config();
     }
 
-    unsupportedAgentConfig(config: AgentRunConfigSelection | null, spec: AgentRunSpec) {
+    unsupportedAgentConfig(config: AgentRunConfigSelection | null, spec: AgentRunConfigSpec) {
         const refusal = unsupportedFlyAgentType(spec.profile.agentType);
         if (refusal) return refusal;
         return flyCliVersionRefusal(config);

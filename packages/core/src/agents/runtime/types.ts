@@ -373,6 +373,12 @@ export type AgentRunConfigSelection = Pick<AgentConfig, 'runtime'>
     & Partial<Pick<AgentConfig, 'type' | 'id' | 'alias' | 'cliVersionType' | 'cliVersion' | 'cliVersionResolved'>>;
 
 /**
+ * What of a run `unsupportedAgentConfig` reads: its agent type. Extension
+ * preparation asks it before the run's spec exists, so it must not need more.
+ */
+export interface AgentRunConfigSpec { profile: Pick<AgentRunProfile, 'agentType'> }
+
+/**
  * The runner's side of physical agent-run admission: every execution on any
  * runner holds a slot in the one Redis ledger, and capacity is released only
  * once the runner confirms the execution gone.
@@ -470,5 +476,5 @@ export interface AgentRuntime<Options = unknown, Result extends AgentRunResult =
      * does not provide), or undefined when it can. Checked before every launch;
      * `config` is null for the instance's default agent.
      */
-    unsupportedAgentConfig?(config: AgentRunConfigSelection | null, spec: AgentRunSpec): string | undefined;
+    unsupportedAgentConfig?(config: AgentRunConfigSelection | null, spec: AgentRunConfigSpec): string | undefined;
 }

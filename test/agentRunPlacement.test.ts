@@ -192,6 +192,37 @@ test('classes a run carries no item of do not keep it off a runner that applies 
     assert.deepEqual(remote.candidates.map(candidate => candidate.runner.id), ['docker']);
 });
 
+test('library items are prepared for the first listed runner that can run the agent, not one placement refuses for its CLI version', async () => {
+    const { extensionRuntimeSupports, extensionRuntimeSupportKey } = await import('../packages/core/src/extensions/extensionRuntimeSupport.ts');
+    // A sandbox runner (packages replayed inside it, not mounted) that does not provide CLI 2.0, listed before Docker.
+    const sandbox = () => Object.assign(new DockerRuntime(), {
+        kind: 'old-sandbox', capabilities: { ...DOCKER_RUNTIME_CAPABILITIES, supportsBindMounts: false, supportsRestrictedNetwork: false },
+        unsupportedAgentConfig: (config: { cliVersion?: string } | null) => config?.cliVersion === '2.0' ? 'CLI 2.0 is not provided' : undefined,
+    });
+    registerAgentRuntime('old-sandbox', sandbox);
+    const listed = ['old-sandbox', 'docker'];
+    const pinned = { type: 'claude' as const, runtime: listed, cliVersionType: 'specific' as const, cliVersion: '2.0' };
+    // Without the pin the sandbox is preferred and its support comes first, as before.
+    assert.deepEqual((await extensionRuntimeSupports({ ...pinned, cliVersionType: 'default', cliVersion: undefined }, 'open', {})).map(support => support.runner), listed);
+    // With it, the sandbox cannot run the agent: the items are prepared for Docker only.
+    const supports = await extensionRuntimeSupports(pinned, 'open', {});
+    assert.deepEqual(supports.map(support => support.runner), ['docker']);
+    // A restricted run skips a runner that cannot enforce restricted networking the same way.
+    assert.deepEqual((await extensionRuntimeSupports({ ...pinned, cliVersion: '1.0' }, 'restricted', {})).map(support => support.runner), ['docker']);
+    assert.deepEqual((await extensionRuntimeSupports({ ...pinned, cliVersion: '1.0' }, 'open', {})).map(support => support.runner), listed);
+
+    // A package server prepared for that runner keeps the run placeable: Docker, with the same key, takes it.
+    const classes = ['packageMcp'] as const;
+    const filter = { taskId: 'task-cli', runner: supports[0].runner!, key: extensionRuntimeSupportKey(supports[0], classes), classes: [...classes] };
+    const placement = await extensionRuntimeFilterContext.run(filter, () => planAgentRunPlacement(
+        { listed: listed.map(id => runner(id)), config: pinned, spec: spec(), options: { taskId: 'task-cli', extensionAgentLaunch: true } },
+        { ...deps({ 'old-sandbox': sandbox(), docker: new DockerRuntime() }),
+            extensionSupportKey: async (definition, given) => extensionRuntimeSupportKey((await extensionRuntimeSupports({ runtime: definition.id }, 'open', {}))[0], given.classes) },
+    ));
+    assert.deepEqual(placement.candidates.map(candidate => candidate.runner.id), ['docker']);
+    assert.match(placement.refusals[0].reason, /old-sandbox.*CLI 2\.0 is not provided/);
+});
+
 test('a runner list without agent-run admission is refused instead of pinned to its first runner', async t => {
     const saved = { limit: process.env.PROPR_AGENT_RUN_LIMIT, fleet: process.env.PROPR_FLEET_CONTROL_SECRET };
     delete process.env.PROPR_AGENT_RUN_LIMIT;
