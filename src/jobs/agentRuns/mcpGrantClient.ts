@@ -102,25 +102,36 @@ async function postSigned(
  * grant a later runner could carry. Placement then keeps the run on a runner
  * that can carry the transport planned here. A lone runner keeps its own
  * plan (and refusal); a list none of whose runners can reach MCP is
- * unavailable, naming each runner's reason.
+ * unavailable, naming each runner's reason. A runner that cannot run the
+ * workspace transport `PROPR_WORKSPACE_TRANSPORT` sets is planned for only
+ * when no listed runner that can run it reaches MCP: placement refuses it for
+ * the transport, and a grant planned for it could leave the capable runners
+ * unable to carry the grant.
  *
  * Loaded on first use: suites that mock `@propr/core` with an enumerated
  * export list load this module through the scheduler without requesting grants.
  */
 async function defaultTransportPlan(runtime: string | null | undefined, environment: NodeJS.ProcessEnv): Promise<AgentRunMcpTransportPlan> {
-    const { getAgentRuntime, planAgentRunMcpTransport, resolveAgentRunNetworkPolicy, resolveAgentRunnerList } = await import('@propr/core');
+    const { configuredWorkspaceTransportRefusal, getAgentRuntime, planAgentRunMcpTransport, resolveAgentRunNetworkPolicy, resolveAgentRunnerList } = await import('@propr/core');
     const listed = resolveAgentRunnerList(runtime ? { runtime } : null, environment);
     const usable = listed.filter(entry => !entry.refusal);
     if (!usable.length) throw new Error(listed[0].refusal);
     let policy: Promise<Awaited<ReturnType<typeof resolveAgentRunNetworkPolicy>>> | undefined;
     const unavailable: string[] = [];
+    let transportRefused: AgentRunMcpTransportPlan | undefined;
     for (const { runner } of usable) {
         const selected = getAgentRuntime({ runtime: runner.id }, environment);
         const mode = selected.kind === 'sprites' ? (await (policy ??= resolveAgentRunNetworkPolicy()))?.mode : undefined;
         const plan = planAgentRunMcpTransport(selected, environment, mode);
-        if (plan.transport !== 'unavailable' || usable.length === 1) return plan;
-        unavailable.push(`${runner.id}: ${plan.reason}`);
+        if (usable.length === 1) return plan;
+        if (plan.transport === 'unavailable') {
+            unavailable.push(`${runner.id}: ${plan.reason}`);
+            continue;
+        }
+        if (!configuredWorkspaceTransportRefusal(selected, environment)) return plan;
+        transportRefused ??= plan;
     }
+    if (transportRefused) return transportRefused;
     return { transport: 'unavailable', reason: `No listed agent runner can reach ProPR MCP: ${unavailable.join('; ')}` };
 }
 

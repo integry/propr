@@ -262,6 +262,25 @@ test('a runner list plans the grant for the first listed runner that can reach P
     assert.equal(calls.length, 1);
 });
 
+test('a runner list plans the grant for a listed runner that can run the configured workspace transport, not a preferred one placement refuses for it', async () => {
+    const calls: string[] = [];
+    const fetchImpl = (async (url: string) => { calls.push(url); return Response.json({ grantId: 'g-8', url: 'http://api:4000/api/mcp', token: 'propr_mcp_run', expiresAt: 5 }); }) as unknown as typeof fetch;
+    const environment = { SYSTEM_TASK_SECRET: 'secret' };
+    const resolveNetwork = async () => 'propr_propr-agent-mcp';
+    // Sprites is preferred and reaches MCP over its SSH reverse forward, which Docker cannot carry.
+    const preferred = await requestAgentRunMcpGrant('run-8', 'report', { environment, fetchImpl, runtime: 'sprites,docker', resolveNetwork });
+    assert.equal(preferred.transport, 'ssh-reverse-forward');
+    // With the bind transport set, placement refuses Sprites: the grant is planned for Docker's private network instead.
+    const grant = await requestAgentRunMcpGrant('run-8', 'report', { environment: { ...environment, PROPR_WORKSPACE_TRANSPORT: 'bind' }, fetchImpl, runtime: 'sprites,docker', resolveNetwork });
+    assert.deepEqual([grant.transport, grant.network], ['private-network', 'propr_propr-agent-mcp']);
+    const mcpGrant = agentRunMcpGrant({ mcpServers: [{ name: 'propr', url: grant.url }], dockerNetwork: grant.network } as any)!;
+    const { getAgentRuntime } = await import('../packages/core/src/agents/runtime/registry.ts');
+    assert.doesNotThrow(() => assertAgentRuntimeSupports(getAgentRuntime({ runtime: 'docker' }, {}), { ...spec(), mcpGrant }));
+    // No listed runner that runs the transport reaches MCP: the preferred plan is kept, and placement decides.
+    const kept = await requestAgentRunMcpGrant('run-8', 'report', { environment: { ...environment, PROPR_WORKSPACE_TRANSPORT: 'bind' }, fetchImpl, runtime: 'sprites,fly-machines' });
+    assert.equal(kept.transport, 'ssh-reverse-forward');
+});
+
 test('restricted Sprites admission refuses incompatible MCP endpoints before issuing either phase grant', async () => {
     const { executeWithNetworkPolicy } = await import('@propr/core');
     const url = 'http://api:4000/api/mcp';

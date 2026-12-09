@@ -8,6 +8,7 @@ import {
 } from '../agents/runtime/extensionCapabilities.js';
 import { DEFAULT_AGENT_RUNTIME, builtInDockerRuntimeSelected, selectedAgentRuntimeNames } from '../agents/runtime/runtimeSelection.js';
 import type { AgentNetworkMode } from '../network/networkPolicy.js';
+import { configuredWorkspaceTransportRefusal } from '../git/workspaceTransportMode.js';
 import { tryExtensionGatewayBaseUrl } from './extensionGateway.js';
 import { ExtensionError } from './extensionErrors.js';
 
@@ -71,20 +72,25 @@ export async function extensionRuntimeSupport(config: Pick<AgentConfig, 'runtime
  * spec is built (a CLI version or agent type it does not provide, runtime
  * packages it cannot install, a restricted network it cannot enforce, the
  * run's already issued ProPR MCP grant whose transport it cannot carry, such
- * as a private-network grant on Fly Machines). Preparing the
+ * as a private-network grant on Fly Machines, or a workspace transport set by
+ * `PROPR_WORKSPACE_TRANSPORT` that it cannot run). Preparing the
  * items for such a runner would bind the run to a runner placement refuses,
  * and with it refuse every later runner that applies the items differently.
- * A check that cannot be completed here (the package list unreadable) is left
- * to placement.
+ * A check that cannot be completed here (the package list unreadable, an
+ * unknown transport name) is left to placement.
  */
 async function executionRefusalOf(
-  runtime: ProviderAgentRuntime, config: AgentRunConfigSelection, { networkMode, mcpGrant }: { networkMode: AgentNetworkMode; mcpGrant?: AgentRunMcpGrant },
+  runtime: ProviderAgentRuntime, config: AgentRunConfigSelection,
+  { networkMode, mcpGrant, environment }: { networkMode: AgentNetworkMode; mcpGrant?: AgentRunMcpGrant; environment: NodeJS.ProcessEnv },
   assertPackages: (runtime: ProviderAgentRuntime) => Promise<void>,
 ): Promise<string | undefined> {
   if (config.type) {
     const refusal = runtime.unsupportedAgentConfig?.(config, { profile: { agentType: config.type } });
     if (refusal) return refusal;
   }
+  // Task runs (the only ones carrying items) leave the transport to dispatch, so the configured one binds placement.
+  const transportRefusal = configuredWorkspaceTransportRefusal(runtime, environment);
+  if (transportRefusal) return transportRefusal;
   const { assertMcpGrantSupported, restrictedNetworkRefusal } = await import('../agents/runtime/registry.js');
   if (networkMode === 'restricted') {
     const refusal = restrictedNetworkRefusal(runtime);
@@ -107,7 +113,8 @@ async function executionRefusalOf(
  * whose runners remain, gives what {@link extensionRuntimeSupport} gives.
  * `mcpGrant` is the run's ProPR MCP grant (planned for the first listed runner
  * that can reach MCP, before extensions are prepared): runners that cannot
- * carry it are left out, so the items are prepared for a runner placement keeps.
+ * carry it are left out, so the items are prepared for a runner placement keeps;
+ * so are runners that cannot run the configured `PROPR_WORKSPACE_TRANSPORT`.
  */
 export async function extensionRuntimeSupports(
   config: AgentRunConfigSelection, networkMode: AgentNetworkMode = 'open', environment: NodeJS.ProcessEnv = process.env, mcpGrant?: AgentRunMcpGrant,
@@ -123,7 +130,7 @@ export async function extensionRuntimeSupports(
   const supports: ExtensionRuntimeSupport[] = [];
   for (const { runner } of usable) {
     try {
-      if (await executionRefusalOf(getAgentRuntime({ runtime: runner.id }, environment), config, { networkMode, mcpGrant }, assertPackages)) continue;
+      if (await executionRefusalOf(getAgentRuntime({ runtime: runner.id }, environment), config, { networkMode, mcpGrant, environment }, assertPackages)) continue;
       supports.push(await extensionRuntimeSupport({ runtime: runner.id }, networkMode, environment));
     } catch { /* placement refuses this runner on its own */ }
   }
