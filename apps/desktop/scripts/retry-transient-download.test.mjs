@@ -265,6 +265,34 @@ describe('transient download retries', () => {
     assert.deepEqual(exhausted.delays, [DEFAULT_BACKOFF_MS, 2 * DEFAULT_BACKOFF_MS]);
   });
 
+  test('retries npm ci when parallel node-gyp builds read a half-extracted Node headers common.gypi', async () => {
+    const truncatedHeaders = [
+      'npm error gyp http GET https://nodejs.org/download/release/v24.22.3/node-v24.22.3-headers.tar.gz',
+      'npm error gyp http 200 https://nodejs.org/download/release/v24.22.3/node-v24.22.3-headers.tar.gz',
+      'npm error     build_file_data = eval(build_file_contents, {"__builtins__": {}}, None)',
+      'npm error                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^',
+      'npm error   File "/home/runner/.cache/node-gyp/24.22.3/include/node/common.gypi", line 0',
+      'npm error     ',
+      'npm error SyntaxError: invalid syntax',
+      'npm error gyp ERR! configure error ',
+    ].join('\n');
+    assert.equal(isTransientDownloadFailure(truncatedHeaders), true);
+
+    const install = { command: 'npm', arguments: ['ci'] };
+    const recovered = await run([
+      { exitCode: 1, stderr: truncatedHeaders },
+      { exitCode: 0 },
+    ], install);
+    assert.equal(recovered.exitCode, 0);
+    assert.deepEqual(recovered.invocations, [install, install]);
+
+    // A syntax error in a package's own binding.gyp is a real defect, not a download race.
+    assert.equal(isTransientDownloadFailure([
+      'npm error   File "binding.gyp", line 12',
+      'npm error SyntaxError: invalid syntax',
+    ].join('\n')), false);
+  });
+
   test('parses the command after the first separator and keeps nested separators', () => {
     assert.deepEqual(parseCli(['--attempts', '2', '--backoff-ms', '0', '--', 'npm', 'run', 'make', '--', '--arch=x64']), {
       attempts: 2,
