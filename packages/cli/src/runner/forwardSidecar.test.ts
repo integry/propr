@@ -4,7 +4,7 @@ import { connect, type Socket } from "node:net";
 import { PassThrough, Writable } from "node:stream";
 import { test, type TestContext } from "node:test";
 import type { BackendProcess } from "./backend.js";
-import { FORWARD_FRAME, ForwardRelay, encodeForwardFrame, forwardSidecarCommand } from "./forwardSidecar.js";
+import { FORWARD_FRAME, FORWARD_WAITING_CONNECTIONS, ForwardRelay, encodeForwardFrame, forwardSidecarCommand } from "./forwardSidecar.js";
 
 interface Frame { type: number; connection: number; payload: Buffer }
 
@@ -121,4 +121,97 @@ test("pausing a relay stops reading its sidecar's output until it is resumed", (
   assert.equal(sidecar.stdout.isPaused(), true);
   relay.resume();
   assert.equal(sidecar.stdout.isPaused(), false);
+});
+
+test("while its output is backed up a sidecar announces no new connections, refuses those past its bound, and announces the waiting ones once read again", async (t) => {
+  const sidecar = startSidecar(t);
+  await until(() => sidecar.frames.some(frame => frame.type === FORWARD_FRAME.listening), 5000, "listening");
+  const port = Number(sidecar.frames.find(frame => frame.type === FORWARD_FRAME.listening)!.payload.toString("utf8"));
+  const filler = await connectTo(t, port);
+  await until(() => sidecar.frames.some(frame => frame.type === FORWARD_FRAME.open), 5000, "open");
+
+  // The runner stops reading: one connection's bytes back the sidecar's stdout up.
+  sidecar.child.stdout.pause();
+  filler.write(Buffer.alloc(4 * 1024 * 1024, 3));
+  await new Promise(resolve => setTimeout(resolve, 300));
+
+  // Connection churn without a byte of data meanwhile.
+  const churn = 3 * FORWARD_WAITING_CONNECTIONS;
+  let refused = 0;
+  for (let index = 0; index < churn; index += 1) {
+    const socket = connect(port, "127.0.0.1");
+    t.after(() => socket.destroy());
+    socket.on("error", () => undefined);
+    await new Promise<void>(resolve => socket.once("connect", resolve));
+    // A refused connection is closed by the sidecar at once.
+    if (index >= FORWARD_WAITING_CONNECTIONS) {
+      let closed = false;
+      socket.once("close", () => { closed = true; refused += 1; });
+      socket.resume();
+      await until(() => closed, 5000, `connection ${index} past the bound to be refused`);
+    }
+  }
+  assert.equal(refused, churn - FORWARD_WAITING_CONNECTIONS, "connections past the bound are refused while stdout is backed up");
+
+  sidecar.child.stdout.resume();
+  await until(() => sidecar.frames.filter(frame => frame.type === FORWARD_FRAME.open).length === 1 + FORWARD_WAITING_CONNECTIONS, 10_000, "the waiting connections announced");
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(sidecar.frames.filter(frame => frame.type === FORWARD_FRAME.open).length, 1 + FORWARD_WAITING_CONNECTIONS, "refused connections are never announced");
+  assert.equal(sidecar.dataBytes, 4 * 1024 * 1024);
+});
+
+test("a half-closed connection the sidecar then ends for overflow is reported again, with the reason", async (t) => {
+  const limit = 64 * 1024;
+  const argv = forwardSidecarCommand(0, limit);
+  const child = spawn(process.execPath, argv.slice(1), { stdio: ["pipe", "pipe", "pipe"] });
+  t.after(() => { child.kill("SIGKILL"); });
+  const process_: BackendProcess = {
+    stdin: child.stdin, stdout: child.stdout, stderr: child.stderr,
+    exited: new Promise(resolve => child.once("exit", code => resolve(code))), kill: () => { child.kill(); },
+  };
+  const ended: Array<[number, string | undefined]> = [];
+  const relay = new ForwardRelay(process_, { onOpen: () => undefined, onData: () => undefined, onEnd: (connection, reason) => ended.push([connection, reason]) });
+  t.after(() => relay.close());
+  const port = await relay.ready;
+
+  const agent = await connectTo(t, port);
+  agent.on("error", () => undefined);
+  agent.pause();
+  agent.end("request");
+  await until(() => ended.length === 1, 5000, "the agent's half-close");
+  assert.deepEqual(ended, [[1, undefined]]);
+
+  // The agent does not read its response; the sidecar ends the connection once past its bound.
+  for (let index = 0; index < 256 && ended.length === 1; index += 1) {
+    relay.write(1, Buffer.alloc(limit));
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  await until(() => ended.length === 2, 5000, "the abnormal end");
+  assert.equal(ended[1]![0], 1);
+  assert.match(ended[1]![1]!, /the forwarded connection was ended: more than 65536 bytes from the instance were waiting/);
+});
+
+test("a forward ended past its bound reports the reason for a connection the run had already half-closed", () => {
+  const stdin = new Writable({ highWaterMark: 1024, write: () => undefined });
+  const sidecar = fakeSidecar(stdin);
+  const ended: Array<[number, string | undefined]> = [];
+  const relay = new ForwardRelay(sidecar, { onOpen: () => undefined, onData: () => undefined, onEnd: (connection, reason) => ended.push([connection, reason]) }, 100_000);
+  sidecar.stdout.write(encodeForwardFrame(FORWARD_FRAME.open, 1));
+  sidecar.stdout.write(encodeForwardFrame(FORWARD_FRAME.end, 1));
+  assert.deepEqual(ended, [[1, undefined]]);
+  for (let index = 0; index < 20 && ended.length === 1; index += 1) relay.write(1, Buffer.alloc(10_000));
+  assert.equal(ended.length, 2);
+  assert.equal(ended[1]![0], 1);
+  assert.match(ended[1]![1]!, /the forward was ended: more than 100000 bytes from the instance were waiting/);
+});
+
+test("a forward closed normally does not report a half-closed connection again", () => {
+  const sidecar = fakeSidecar(new PassThrough());
+  const ended: Array<[number, string | undefined]> = [];
+  const relay = new ForwardRelay(sidecar, { onOpen: () => undefined, onData: () => undefined, onEnd: (connection, reason) => ended.push([connection, reason]) });
+  sidecar.stdout.write(encodeForwardFrame(FORWARD_FRAME.open, 1));
+  sidecar.stdout.write(encodeForwardFrame(FORWARD_FRAME.end, 1));
+  sidecar.stdout.write(encodeForwardFrame(FORWARD_FRAME.open, 2));
+  relay.close();
+  assert.deepEqual(ended, [[1, undefined], [2, undefined]]);
 });

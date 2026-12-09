@@ -24,6 +24,12 @@ const HEADER_BYTES = 9;
 export const FORWARD_CONNECTION_BUFFER_BYTES = 8 * 1024 * 1024;
 /** Bytes from the instance the runner may hold unwritten to a sidecar; past it the whole forward is ended. */
 export const FORWARD_SIDECAR_BUFFER_BYTES = 16 * 1024 * 1024;
+/**
+ * Connections the sidecar holds unannounced while its output is backed up;
+ * past it a new connection is refused (closed at once), so connection churn
+ * cannot grow the frames waiting on a runner that stopped reading.
+ */
+export const FORWARD_WAITING_CONNECTIONS = 64;
 
 /**
  * The sidecar, run as `node -e <script> <port> [connection buffer bytes]`
@@ -38,8 +44,12 @@ const sockets = new Map();
 let next = 1;
 // Bytes towards the instance go out only as fast as the runner reads them:
 // while stdout is backed up every socket is paused, so the agent's writes
-// meet TCP backpressure instead of growing this process's memory.
+// meet TCP backpressure instead of growing this process's memory. New
+// connections are not announced meanwhile either: a bounded few wait (paused,
+// without frames) until stdout drains, and any more are refused, so the
+// frames still owed while blocked are at most an end and a close per socket.
 let stdoutBlocked = false;
+const waiting = [];
 function send(type, id, payload) {
   const header = Buffer.alloc(${HEADER_BYTES});
   header[0] = type;
@@ -51,6 +61,10 @@ function send(type, id, payload) {
   process.stdout.once("drain", () => {
     stdoutBlocked = false;
     for (const entry of sockets.values()) entry.socket.resume();
+    while (waiting.length > 0 && !stdoutBlocked) {
+      const socket = waiting.shift();
+      if (!socket.destroyed) admit(socket);
+    }
   });
 }
 // Each direction finishes on its own: the agent's FIN becomes an end frame
@@ -63,20 +77,32 @@ function finishLocal(entry) {
   entry.localEnded = true;
   send(${FORWARD_FRAME.end}, entry.id);
 }
-const server = net.createServer({ allowHalfOpen: true }, (socket) => {
+function admit(socket) {
   const entry = { id: next++, socket, localEnded: false, reason: "" };
   sockets.set(entry.id, entry);
-  if (stdoutBlocked) socket.pause();
+  // Announcing it may itself back stdout up, which pauses every socket, this one included.
   send(${FORWARD_FRAME.open}, entry.id);
   socket.on("data", (data) => send(${FORWARD_FRAME.data}, entry.id, data));
   socket.on("end", () => finishLocal(entry));
-  socket.on("error", () => socket.destroy());
   socket.on("close", () => {
     if (sockets.get(entry.id) !== entry) return;
     sockets.delete(entry.id);
     // A connection this process ended goes out as one close frame carrying the reason, which ends it for the instance.
     if (!entry.reason) finishLocal(entry);
     send(${FORWARD_FRAME.close}, entry.id, entry.reason ? Buffer.from(entry.reason) : undefined);
+  });
+  if (stdoutBlocked) socket.pause();
+  else socket.resume();
+}
+const server = net.createServer({ allowHalfOpen: true, pauseOnConnect: true }, (socket) => {
+  socket.on("error", () => socket.destroy());
+  if (!stdoutBlocked) return admit(socket);
+  if (waiting.length >= ${FORWARD_WAITING_CONNECTIONS}) return void socket.destroy();
+  waiting.push(socket);
+  // One that goes away before it was announced leaves no trace on the instance.
+  socket.once("close", () => {
+    const index = waiting.indexOf(socket);
+    if (index >= 0) waiting.splice(index, 1);
   });
 });
 server.on("error", (error) => { process.stderr.write(String(error && error.message || error) + "\\n"); process.exit(2); });
@@ -122,7 +148,11 @@ export function encodeForwardFrame(type: number, connection: number, payload?: U
 export interface ForwardRelayHandlers {
   onOpen(connection: number): void;
   onData(connection: number, data: Buffer): void;
-  /** The run's side of a connection finished sending; `reason` says why when it was ended abnormally. */
+  /**
+   * The run's side of a connection finished sending; `reason` says why when it was ended
+   * abnormally. A connection whose run side already ended normally (a half-close) is reported
+   * once more, with the reason, when it is then ended abnormally: the instance must stop sending.
+   */
   onEnd(connection: number, reason?: string): void;
 }
 
@@ -137,7 +167,7 @@ export class ForwardRelay {
    * Connections the sidecar still holds, with whether each direction ended:
    * `local` from the run to the instance, `remote` from the instance to the run.
    */
-  private readonly open = new Map<number, { localEnded: boolean; remoteEnded: boolean }>();
+  private readonly open = new Map<number, { localEnded: boolean; remoteEnded: boolean; aborted?: boolean }>();
 
   private failure: string | undefined;
 
@@ -203,7 +233,10 @@ export class ForwardRelay {
   private shutdown(): void {
     if (this.closed) return;
     this.closed = true;
-    for (const [connection, state] of this.open) if (!state.localEnded) this.handlers.onEnd(connection, this.failure);
+    // A connection the run already half-closed is still told when the whole forward failed.
+    for (const [connection, state] of this.open) {
+      if (!state.localEnded || (this.failure && !state.aborted)) this.handlers.onEnd(connection, this.failure);
+    }
     this.open.clear();
   }
 
@@ -225,11 +258,16 @@ export class ForwardRelay {
     }
   }
 
-  /** The run's side of a connection finished sending; reported to the instance once. */
+  /**
+   * The run's side of a connection finished sending, reported to the instance once; an abnormal
+   * end (with its reason) is reported even after a normal one, once.
+   */
   private endLocal(connection: number, reason?: string): void {
     const state = this.open.get(connection);
-    if (!state || state.localEnded) return;
+    if (!state) return;
+    if (state.localEnded && (!reason || state.aborted)) return;
     state.localEnded = true;
+    if (reason) state.aborted = true;
     this.handlers.onEnd(connection, reason);
   }
 }

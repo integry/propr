@@ -515,6 +515,8 @@ test("while the channel is backed up a forward stops reading from its run, and r
   const socket = connect(port, "127.0.0.1");
   t.after(() => socket.destroy());
   await new Promise(resolve => socket.once("connect", resolve));
+  // Every forward message counts against the bound, the connection's open included: it goes out first.
+  await instance.waitFor(() => instance.forwards.some(message => message.action === "open"), 3000, "the connection's open");
   buffered = 2 * 1024 * 1024;
   socket.write("first");
   await instance.waitFor(() => received() === "first", 3000, "the first bytes");
@@ -526,6 +528,45 @@ test("while the channel is backed up a forward stops reading from its run, and r
   buffered = 0;
   for (const waiter of drainWaiters.splice(0)) waiter();
   await instance.waitFor(() => received() === "firstsecond", 3000, "the bytes held back");
+});
+
+test("while the channel is backed up, connection churn without data pauses the forward too", async (t) => {
+  const h = await harness(t);
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "run-mcp", spec: cloneSpec(), files: [] });
+  h.drop();
+  const pair = createInProcessRunnerChannelPair();
+  let buffered = 0;
+  const drainWaiters: Array<() => void> = [];
+  const slow: RunnerSideChannel = {
+    send: message => pair.runner.send(message),
+    onMessage: listener => pair.runner.onMessage(listener),
+    onClose: listener => pair.runner.onClose(listener),
+    close: reason => pair.runner.close(reason),
+    get closed() { return pair.runner.closed; },
+    get bufferedBytes() { return buffered; },
+    whenDrained: listener => { drainWaiters.push(listener); },
+  };
+  const instance = new TestInstance(pair.instance);
+  await h.runner.connect(slow);
+  const { port } = await instance.request<"open-forward">({ op: "open-forward", runId: "run-mcp", forwardId: "mcp", port: 0 });
+  const actions = (action: string) => instance.forwards.filter(message => message.action === action).length;
+
+  buffered = 64 * 1024 * 1024;
+  const churn = 200;
+  for (let index = 0; index < churn; index += 1) {
+    const socket = connect(port, "127.0.0.1");
+    socket.on("error", () => undefined);
+    await new Promise(resolve => socket.once("connect", resolve));
+    socket.destroy();
+  }
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.equal(drainWaiters.length, 1, "control messages alone pause the forward");
+  assert.ok(actions("open") + actions("end") < 2 * churn, `the forward stopped reading from its run (${actions("open")} opens, ${actions("end")} ends sent)`);
+
+  buffered = 0;
+  for (const waiter of drainWaiters.splice(0)) waiter();
+  await instance.waitFor(() => actions("open") === churn && actions("end") === churn, 5000, "the held-back connection messages");
 });
 
 test("a forwarded connection still gets its response after the agent half-closes it", async (t) => {
@@ -853,6 +894,98 @@ test("a start cancelled mid-startup keeps its run id reserved until its cleanup 
   assert.equal(h.simulator.containers.get(containerOf("reused"))?.state, "running");
   assert.equal(h.simulator.operations.filter(op => op === `rm ${containerOf("reused")}`).length, removalsBefore);
   assert.deepEqual(h.runner.activeRunIds, ["reused"]);
+});
+
+/** Holds the next removal of `container` before it reaches the engine; resolves `released` to let it go on. */
+function holdRemoval(simulator: DockerSimulator, container: string) {
+  let release!: () => void;
+  let reached = false;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  simulator.beforeRemove = async (name) => {
+    if (name !== container) return;
+    simulator.beforeRemove = undefined;
+    reached = true;
+    await held;
+  };
+  return { release, get reached() { return reached; } };
+}
+
+test("a start cancelled by a removal that then fails is retired once its own cleanup removed the container", async (t) => {
+  const h = await harness(t, { leaseCheckMs: 60_000 });
+  h.simulator.program = () => undefined;
+  let releaseStart!: () => void;
+  h.simulator.beforeStart = () => new Promise(resolve => { releaseStart = resolve; });
+  const start = h.instance.request<"start">({ op: "start", runId: "r", spec: cloneSpec(), files: [] });
+  await eventually(() => releaseStart !== undefined, 2000, "start pending");
+  h.simulator.beforeStart = undefined;
+
+  const removal = holdRemoval(h.simulator, containerOf("r"));
+  h.simulator.failRemovals = 1;
+  const remove = h.instance.request<"remove">({ op: "remove", runId: "r" });
+  await eventually(() => removal.reached, 2000, "removal outstanding");
+  // The start completes while the removal is outstanding: it gives up and queues its cleanup behind the removal.
+  releaseStart();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  removal.release();
+  await assert.rejects(remove, /Cannot connect to the Docker daemon/);
+  await assert.rejects(start, /removed while it was starting/);
+
+  assert.equal(h.simulator.containers.has(containerOf("r")), false, "the start's own cleanup removed its container");
+  assert.deepEqual(h.runner.activeRunIds, [], "the cancelled start leaves no registered run");
+  assert.deepEqual(h.runner.pendingCleanups, []);
+  assert.equal(existsSync(join(h.stateDir, "runs", "r")), false, "nothing of the run remains");
+  await h.instance.request<"start">({ op: "start", runId: "r", spec: cloneSpec(), files: [] });
+  assert.deepEqual(h.runner.activeRunIds, ["r"]);
+  assert.equal(h.simulator.containers.get(containerOf("r"))?.state, "running");
+});
+
+test("a cancelled start retired after a failed removal keeps its container's removal owed, and its run id reserved, when its own cleanup fails too", async (t) => {
+  const h = await harness(t, { leaseCheckMs: 60_000 });
+  h.simulator.program = () => undefined;
+  let releaseStart!: () => void;
+  h.simulator.beforeStart = () => new Promise(resolve => { releaseStart = resolve; });
+  const start = h.instance.request<"start">({ op: "start", runId: "r", spec: cloneSpec(), files: [] });
+  await eventually(() => releaseStart !== undefined, 2000, "start pending");
+  h.simulator.beforeStart = undefined;
+
+  const removal = holdRemoval(h.simulator, containerOf("r"));
+  h.simulator.failRemovals = 2;
+  const remove = h.instance.request<"remove">({ op: "remove", runId: "r" });
+  await eventually(() => removal.reached, 2000, "removal outstanding");
+  releaseStart();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  removal.release();
+  await assert.rejects(remove);
+  await assert.rejects(start, /removed while it was starting/);
+
+  assert.ok(h.simulator.containers.has(containerOf("r")), "both removals failed");
+  assert.deepEqual(h.runner.activeRunIds, [], "the cancelled start leaves no registered run");
+  assert.deepEqual(h.runner.pendingCleanups, [containerOf("r")], "the container's removal stays owed");
+  await assert.rejects(h.instance.request<"start">({ op: "start", runId: "r", spec: cloneSpec(), files: [] }), /still being cleaned up/);
+});
+
+test("a start whose create fails while a removal cancels it is retired once that removal fails", async (t) => {
+  const h = await harness(t, { leaseCheckMs: 60_000 });
+  let failCreate!: (error: Error) => void;
+  h.simulator.beforeCreate = () => new Promise((_, reject) => { failCreate = reject; });
+  const start = h.instance.request<"start">({ op: "start", runId: "r", spec: cloneSpec(), files: [] });
+  await eventually(() => failCreate !== undefined, 2000, "create pending");
+  h.simulator.beforeCreate = undefined;
+
+  const removal = holdRemoval(h.simulator, containerOf("r"));
+  h.simulator.failRemovals = 1;
+  const remove = h.instance.request<"remove">({ op: "remove", runId: "r" });
+  await eventually(() => removal.reached, 2000, "removal outstanding");
+  failCreate(new Error("engine refused the create"));
+  await assert.rejects(start, /removed while it was starting/);
+  removal.release();
+  await assert.rejects(remove);
+
+  assert.deepEqual(h.runner.activeRunIds, [], "the cancelled start leaves no registered run");
+  assert.deepEqual(h.runner.pendingCleanups, [], "a start that created nothing owes no removal");
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "r", spec: cloneSpec(), files: [] });
+  assert.deepEqual(h.runner.activeRunIds, ["r"]);
 });
 
 test("a container whose removal is still owed reserves its run id until the retried removal succeeds", async (t) => {

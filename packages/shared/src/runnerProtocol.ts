@@ -229,7 +229,11 @@ export interface RunnerForwardMessage {
     connectionId: number;
     action: 'open' | 'data' | 'end';
     dataBase64?: string;
-    /** On `end` only: why the runner ended the connection abnormally (say, it overflowed its bounded buffer). */
+    /**
+     * On `end` only: why the runner ended the connection abnormally (say, it overflowed its bounded
+     * buffer). It may follow a plain `end` of the same connection (the run had half-closed it):
+     * the connection is gone either way, and the instance stops sending on it.
+     */
     reason?: string;
 }
 

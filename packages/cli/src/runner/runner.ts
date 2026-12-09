@@ -127,6 +127,11 @@ interface ActiveRun extends PersistedRun {
   /** Set once the runner dropped the run's state; it is never active again. */
   discarded: boolean;
   /**
+   * Its start was cancelled and gave up: the start's own cleanup owns its container (if it
+   * created one), so a teardown that fails afterwards retires the run instead of resuming it.
+   */
+  startAbandoned?: boolean;
+  /**
    * The attachment ended and nobody established why yet: it ended while the run was being torn
    * down, or the engine could not be inspected or reattached. The lease check looks again.
    */
@@ -998,6 +1003,10 @@ export class ProprRunner {
         this.emit(run, { kind: "startup", step: "start", status: "failed", detail: errorMessage(error) });
         run.ending = true;
         this.discard(run);
+      } else {
+        // Whoever cancelled it is still tearing it down; should that fail, the run is retired then
+        // (see resumeAfterFailedTeardown), since it will never start.
+        run.startAbandoned = true;
       }
       // Only a container this start created is removed (a failed create may mean the name is someone
       // else's). Whoever cancelled the start may have removed the name before this container existed.
@@ -1102,6 +1111,13 @@ export class ProprRunner {
   /** A teardown failed: the run is the runner's to watch again. */
   private resumeAfterFailedTeardown(run: ActiveRun): void {
     if (!this.active(run)) return;
+    if (run.startAbandoned) {
+      // A start that gave up never runs: its registration goes. The container it created stays
+      // owed a removal (an orphan the start's cleanup or the lease check removes), and its run id
+      // stays reserved until the start and every operation on the name settled.
+      this.discard(run);
+      return;
+    }
     run.ending = false;
     if (run.endedUnobserved && run.attachment) {
       run.endedUnobserved = false;
@@ -1282,15 +1298,18 @@ export class ProprRunner {
     // Forward messages name only the forward and the connection, so a forward id is unique across every run.
     if ([...this.runs.values()].some(other => other.forwards.has(forwardId))) throw new Error(`Forward ${forwardId} is already open`);
     if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error(`Invalid forward port: ${port}`);
+    // Every forward message, not only data, counts against the channel's bound: a run churning
+    // through connections produces open and end messages without sending a byte.
+    const forward = (message: RunnerForwardMessage) => {
+      this.send(message);
+      this.throttleForwards();
+    };
     const relay = new ForwardRelay(this.backend.exec(run.container, forwardSidecarCommand(port)), {
-      onOpen: connectionId => this.send({ type: "forward", forwardId, connectionId, action: "open" }),
-      onData: (connectionId, data) => {
-        this.send({ type: "forward", forwardId, connectionId, action: "data", dataBase64: data.toString("base64") });
-        this.throttleForwards();
-      },
+      onOpen: connectionId => forward({ type: "forward", forwardId, connectionId, action: "open" }),
+      onData: (connectionId, data) => forward({ type: "forward", forwardId, connectionId, action: "data", dataBase64: data.toString("base64") }),
       onEnd: (connectionId, reason) => {
         if (reason) this.log(`Forward ${forwardId} connection ${connectionId}: ${reason}`);
-        this.send({ type: "forward", forwardId, connectionId, action: "end", ...(reason ? { reason } : {}) });
+        forward({ type: "forward", forwardId, connectionId, action: "end", ...(reason ? { reason } : {}) });
       },
     }, this.options.forwardSidecarBufferBytes);
     run.forwards.set(forwardId, relay);
@@ -1320,7 +1339,8 @@ export class ProprRunner {
    */
   private throttleForwards(): void {
     const channel = this.channel;
-    if (!channel?.whenDrained || this.forwardsPausedFor === channel) return;
+    // A closed channel (forwards closing as it drops report their ends) holds nothing to drain.
+    if (!channel?.whenDrained || channel.closed || this.forwardsPausedFor === channel) return;
     if ((channel.bufferedBytes ?? 0) <= (this.options.forwardChannelBufferBytes ?? FORWARD_CHANNEL_BUFFER_BYTES)) return;
     this.forwardsPausedFor = channel;
     for (const run of this.runs.values()) for (const forward of run.forwards.values()) forward.pause();
