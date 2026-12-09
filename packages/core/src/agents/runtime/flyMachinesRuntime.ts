@@ -23,10 +23,13 @@ import { prepareLaunch, unsupportedFlyAgentType, unsupportedFlyMount } from './f
 import { flyCliVersionRefusal } from './fly/flyCliVersions.js';
 import { RUN } from './fly/wrapper.js';
 import { probe, waitForExit } from './fly/exitPoll.js';
+import { FlyRunCredentials } from './fly/credentialRecovery.js';
+import { flyRecoveryTarget, inspectFlyTaskLiveness, ownFlyMachine, startOrphanedFlyAgentMachineSweeps, sweepOrphanedFlyAgentMachines } from './fly/orphans.js';
 import { FlyStartInstalls, POLL_FAILURE_TOLERANCE } from './fly/startInstalls.js';
 import type { AgentRuntimePackageLoader } from './agentRuntimePackageIndex.js';
 import { remoteRuntimePackageSource } from './agentRuntimeRemotePackages.js';
 import { startRunPipeline } from './runPipeline.js';
+import { startupStep } from './startupStep.js';
 import type { AgentRunConfigSelection, AgentRunHandle, AgentRunLiveness, AgentRunSpec, AgentRuntime } from './types.js';
 import type { RemoteLoginProcess, RemoteLoginRequest } from './remoteLogin.js';
 import { isRemoteAgentType } from './remoteRunMounts.js';
@@ -37,12 +40,6 @@ export const flyLoginSupported = (type: AgentType): boolean => isRemoteAgentType
 
 // Operator catalog executables are not part of the Fly image contract: those servers stay refused (explicit) or dropped (auto-applied).
 const FLY_EXTENSION_CAPABILITIES = Object.freeze({ skills: true, remoteMcp: true, packageMcp: true, catalogMcp: false });
-
-const LIVE_MACHINE_STATES = new Set([
-    'pending', 'creating', 'created', 'starting', 'started', 'stopping', 'restarting', 'migrating',
-    'suspending', 'suspended', 'replacing', 'updating', 'destroying',
-]);
-const STOPPED_MACHINE_STATES = new Set(['stopped', 'archived', 'failed', 'launch_failed']);
 
 export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, ExecutionResult> {
     readonly kind = 'fly-machines';
@@ -67,21 +64,27 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
         return flyCliVersionRefusal(config);
     }
 
+    /** Stops the periodic orphan sweep `initialize` started. */
+    private stopSweeps?: () => void;
+
+    /**
+     * Worker startup: ends agent Machines an earlier worker process left without anyone to collect them
+     * (see `sweepOrphanedFlyAgentMachines`), then keeps sweeping periodically until `close`, independent
+     * of which job path picks an interrupted task up again. Launches sweep too; without Fly settings this does nothing.
+     */
+    async initialize() {
+        if (this.stopSweeps) return;
+        const sweeps = startOrphanedFlyAgentMachineSweeps(this.client, this.environment);
+        this.stopSweeps = sweeps?.stop;
+        await sweeps?.first;
+    }
+
+    async close() {
+        this.stopSweeps?.(); this.stopSweeps = undefined;
+    }
+
     async inspectTaskLiveness(taskId: string): Promise<AgentRunLiveness> {
-        const api = this.client ?? new MachinesClient(flyConfig(this.environment));
-        const machines = await api.listTaskMachines?.(taskId);
-        if (!Array.isArray(machines)) return 'unavailable';
-        let liveness: AgentRunLiveness = 'not_found';
-        for (const machine of machines) {
-            const state = machine.state ?? '';
-            if (LIVE_MACHINE_STATES.has(state)) return 'running';
-            if (STOPPED_MACHINE_STATES.has(state)) {
-                if (liveness === 'not_found') liveness = 'stopped';
-            } else if (state !== 'destroyed') {
-                liveness = 'unavailable';
-            }
-        }
-        return liveness;
+        return inspectFlyTaskLiveness(flyRecoveryTarget(this.client, this.environment), taskId);
     }
 
     /**
@@ -118,8 +121,10 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
             spec.mcpGrant?.network || spec.mcpGrant?.transport === 'private-network') throw new Error('Fly Machines requires open networking and a reachable MCP URL');
         assertNativeLogAdmission(options.diagnostics);
         const config = flyConfig(this.environment);
-        const prepared = prepareLaunch(spec, options, config, extension);
-        const api = this.client ?? new MachinesClient(config, prepared.secrets);
+        // Credentials recovered from an orphaned Machine after this point make the ones staged here stale (see execute).
+        const credentials = new FlyRunCredentials(name => prepareLaunch(spec, options, config, { extension, name }), { app: config.app, provider: spec.profile.agentType, taskId: options.taskId, run: spec.name });
+        let prepared = credentials.prepared;
+        const api = this.client ?? new MachinesClient(config, credentials.secrets);
         const ownership = getExecutionOwnershipContext();
         const external = AbortSignal.any([options.signal, ownership?.signal].filter((s): s is AbortSignal => !!s));
         const workspace = new WorkspaceFiles();
@@ -167,6 +172,7 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
                 return destroyed ??= retryCleanup(machine, 'destroy', () => slot.destroy(machine));
         };
         let mayHaveStarted = false;
+        let disown = () => {};
         const requestStop = (signal: NodeJS.Signals = 'SIGTERM', grace = 10_000) => {
             if (exited || stopping || settled) return false;
             stopping = credentialsPending && signal === 'SIGKILL' ? 'SIGTERM' : signal;
@@ -186,6 +192,10 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
             if (stopping) throw new Error('Fly run stopped before creation');
             const signal = AbortSignal.any([external, forced.signal]);
             const beforeCreation = (error: unknown): never => { external.throwIfAborted(); throw stopping ? new Error('Fly run stopped before creation') : error; };
+            // Orphans of a lost worker would otherwise keep their Machines, and Fly capacity, until their guests give up.
+            // One may hold this login's only valid token, which its recovery (this sweep, or a task's liveness check)
+            // is writing back: the credentials are staged again once it is back.
+            prepared = await startupStep(signal, () => credentials.beforeDispatch(() => sweepOrphanedFlyAgentMachines(api, config.app))).catch(beforeCreation);
             // Compute time for every Fly run is measured from here: waiting for a derived image (or a
             // shared build that then failed) and for a capacity slot are part of the run, each its own field.
             const dispatchedAt = Date.now();
@@ -309,6 +319,8 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
                     // Each create attempt starts its own boot window; its provider timestamps can only move it earlier.
                     mayRetry: () => !stopping && !external.aborted, onAttempt: () => { bootStart = Date.now(); },
                     onBootStart: timestamp => { bootStart = Math.min(bootStart, timestamp); } });
+                // Recovery in this process never treats a Machine it is still driving as orphaned.
+                disown = ownFlyMachine(id);
                 // A retry after a refused derived image may have selected the start-time install instead.
                 installs = new FlyStartInstalls(spec.name, dispatch.image.selection.install, prepared.packageServers);
                 void api.logs(id, display, logs.signal).catch(() => {});
@@ -399,6 +411,9 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
         };
         const result = execute().finally(async () => {
             settled = true;
+            disown();
+            // Kept while credentials are pending: recovery collects them from the Machine later.
+            if (!id || !credentialsPending) credentials.removeRecoveryRecord();
             clearTimeout(graceTimer);
             clearTimeout(timeoutTimer);
             external.removeEventListener('abort', abort);

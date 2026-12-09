@@ -70,7 +70,8 @@ test('a rejected Machine create surfaces Fly\'s validation message without the e
         assert.ok(!error.message.includes(token));
         return true;
     });
-    assert.deepEqual(requests, [`GET ${machinesUrl}`, `POST ${machinesUrl}`], 'a 4xx create is never retried or adopted');
+    // The listings are the launch's search for orphaned agent Machines and for leftover build Machines.
+    assert.deepEqual(requests, [`GET ${machinesUrl}`, `GET ${machinesUrl}`, `POST ${machinesUrl}`], 'a 4xx create is never retried or adopted');
     assert.ok(posted?.config.files.some(f => f.guest_path === RUN + '/packages.json'), 'the rejected request carried the package install');
 });
 

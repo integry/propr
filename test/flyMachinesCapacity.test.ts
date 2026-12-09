@@ -463,7 +463,8 @@ test('a create refused for the organization machine limit keeps its slot and ret
     assert.equal(api.attempts.length, 3, 'two refusals, then the create that succeeds');
     assert.equal(new Set(api.attempts).size, 1, 'every retry posts the same launch name');
     assert.deepEqual(api.created, ['m0'], 'one Machine launched');
-    assert.deepEqual(api.listed, [{ prefix: '', includeDeleted: true }, { prefix: '', includeDeleted: true }],
+    // Each launch first looks for orphaned agent Machines; only the refusals list destroyed Machines too.
+    assert.deepEqual(api.listed.filter(({ prefix }) => prefix !== 'propr-'), [{ prefix: '', includeDeleted: true }, { prefix: '', includeDeleted: true }],
         'each refusal lists the agent app\'s Machines, destroyed ones included');
     const listedRecords = logs.filter(([message]) => message.endsWith('; Machines in the agent app'));
     assert.deepEqual(listedRecords.map(([, fields]) => [fields.attempt, fields.machines]),
