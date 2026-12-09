@@ -314,6 +314,20 @@ export interface FlyMachineSnapshot {
   instance_id?: string;
   image_ref?: { registry?: string; repository?: string; tag?: string; digest?: string; labels?: Record<string, string> | null } | null;
   config?: JsonRecord;
+  /** The Machine's recent events, as the Machines API lists them (newest first). */
+  events?: FlyMachineEvent[] | null;
+}
+
+/** One Machines API event: `exit` events carry how the Machine's process ended. */
+export interface FlyMachineEvent {
+  type?: string;
+  status?: string;
+  source?: string;
+  /** Epoch ms. */
+  timestamp?: number;
+  request?: {
+    exit_event?: { exit_code?: number; guest_exit_code?: number; oom_killed?: boolean; requested_stop?: boolean; restarting?: boolean } | null;
+  } | null;
 }
 
 function isRecord(value: unknown): value is JsonRecord {

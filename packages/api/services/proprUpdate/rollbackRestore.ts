@@ -159,8 +159,16 @@ function recordFailure(deps: RollbackRestoreDeps, message: string, now: () => nu
   }
 }
 
-/** The restore-only boot process: the plan and the token (a Fly secret, by name) from its env, the database from @propr/core. */
-export async function runRollbackRestoreFromEnv(env: NodeJS.ProcessEnv = process.env): Promise<RollbackRestoreResult> {
+/** What a test replaces in {@link runRollbackRestoreFromEnv}: the Machines API, the database restore, the release of held work. */
+export type RollbackRestoreOverrides = Partial<Pick<RollbackRestoreDeps, 'client' | 'restoreDatabase' | 'releaseHeldWork'>>;
+
+/**
+ * The restore-only boot process: the plan and the token (a Fly secret, by
+ * name) from its env, the database from @propr/core. Started by
+ * rollbackRestoreEnv.ts once the environment is prepared (F3): this module
+ * loads @propr/core, which reads that environment when it loads.
+ */
+export async function runRollbackRestoreFromEnv(env: NodeJS.ProcessEnv = process.env, overrides: RollbackRestoreOverrides = {}): Promise<RollbackRestoreResult> {
   let plan: FlyRollbackRestorePlan | null = null;
   try {
     plan = JSON.parse(env[FLY_ROLLBACK_RESTORE_ENV] ?? '') as FlyRollbackRestorePlan;
@@ -173,23 +181,30 @@ export async function runRollbackRestoreFromEnv(env: NodeJS.ProcessEnv = process
   if (!app || !machineId) throw new Error('FLY_APP_NAME and FLY_MACHINE_ID are not set');
   if (!plan.tokenSecret) throw new Error(`${FLY_ROLLBACK_RESTORE_ENV} names no Fly secret for the token`);
   const token = readFlyTokenSecret(env, plan.tokenSecret);
-  const client = createFlyMachineUpdateClient({ app, machineId, token, baseUrl: 'http://_api.internal:4280' });
+  const client = overrides.client ?? createFlyMachineUpdateClient({ app, machineId, token, baseUrl: 'http://_api.internal:4280' });
   const log = (message: string) => console.log(`[update-rollback] ${message}`);
   log(`rolling Machine ${machineId} back from ${plan.fromImage} to ${plan.toImage}`);
   const core = await import('@propr/core');
-  const redisConfig = core.buildRedisRuntimeConfig(env);
-  const redis = redisConfig.url
-    ? new Redis(redisConfig.url, { ...redisConfig.options, maxRetriesPerRequest: 2, connectTimeout: 5_000 })
-    : new Redis({ ...redisConfig.options, maxRetriesPerRequest: 2, connectTimeout: 5_000 });
-  redis.on('error', () => undefined);
+  let redis: Redis | null = null;
+  const connectRedis = (): Redis => {
+    if (redis) return redis;
+    const redisConfig = core.buildRedisRuntimeConfig(env);
+    redis = redisConfig.url
+      ? new Redis(redisConfig.url, { ...redisConfig.options, maxRetriesPerRequest: 2, connectTimeout: 5_000 })
+      : new Redis({ ...redisConfig.options, maxRetriesPerRequest: 2, connectTimeout: 5_000 });
+    redis.on('error', () => undefined);
+    return redis;
+  };
+  const toVersion = proprImageVersion(plan.toImage);
   try {
     return await runRollbackRestore({
       plan, client, store: createUpdateStore(env), log,
-      restoreDatabase: () => core.restoreDatabaseForRollbackFrom(PROPR_VERSION, log, proprImageVersion(plan.toImage)),
-      releaseHeldWork: () => releaseHeldWorkBeforeSwitch(createDefaultRestartGate({ redis: () => redis, database: core.db }), log),
+      restoreDatabase: overrides.restoreDatabase ?? (() => core.restoreDatabaseForRollbackFrom(PROPR_VERSION, log, toVersion)),
+      releaseHeldWork: overrides.releaseHeldWork
+        ?? (() => releaseHeldWorkBeforeSwitch(createDefaultRestartGate({ redis: connectRedis, database: core.db }), log)),
     });
   } finally {
-    redis.disconnect();
+    (redis as Redis | null)?.disconnect();
     await core.closeConnection().catch(() => undefined);
   }
 }

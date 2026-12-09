@@ -4,6 +4,7 @@ import {
   FLY_ROLE_METADATA_KEY,
   FLY_UPDATE_GUARD_ROLE,
   FlyUpdateApiError,
+  buildFlyMachineRollbackSwitch,
   buildFlyRollbackRestoreBoot,
   flyMachineAppImage,
   flyPublicUrl,
@@ -53,6 +54,12 @@ import {
  *    back to may predate the version in /health and every update endpoint,
  *    so the page cannot ask it (#4118). A rollback from Settings starts a
  *    guard of its own on the image it leaves, for this alone;
+ *  - takes the rollback over when the restore-only boot keeps failing (F3):
+ *    after {@link RESTORE_BOOT_FAILED_EXITS} exits of it that nobody asked
+ *    for, or once it has run {@link RESTORE_BOOT_STALL_MS} without switching
+ *    (a rollback under way keeps the guard up until then), it switches the Machine to
+ *    the previous image with its own command itself. Fly would otherwise
+ *    restart that boot until it gives up, and the instance stays down;
  *  - exits once the instance reports the new version, a minute after a
  *    rollback it ran (or watches) ended, or at its deadline; `auto_destroy`
  *    then removes it.
@@ -348,6 +355,32 @@ export const RESTARTING_ANSWER: RollbackGuardAnswer = {
 /** How long a guard stays up after a rollback ended, so the page polling it reads how. */
 export const ROLLBACK_GUARD_LINGER_MS = 60_000;
 
+/** Unrequested exits of a restore-only boot after which the guard switches the Machine itself (F3). */
+export const RESTORE_BOOT_FAILED_EXITS = 3;
+/** How long a restore-only boot may run without switching before the guard switches the Machine itself. */
+export const RESTORE_BOOT_STALL_MS = 10 * 60_000;
+/**
+ * How long a guard stays after it could take a stuck rollback over, to see
+ * how it ends: a rollback started near the deadline moves the deadline out.
+ */
+export const RESTORE_BOOT_TAKEOVER_MARGIN_MS = 5 * 60_000;
+
+/**
+ * The exits since `sinceMs` that nobody asked for (a crash, an exit code
+ * other than 0, an OOM kill), from the events the Machines API lists with a
+ * Machine. A stop Fly made for an update, or an exit 0, is not one.
+ */
+export function flyMachineFailedExitsSince(machine: FlyMachineSnapshot, sinceMs: number): number {
+  const events = Array.isArray(machine.events) ? machine.events : [];
+  return events.filter(event => {
+    if (!isRecord(event) || event.type !== 'exit' || typeof event.timestamp !== 'number' || event.timestamp < sinceMs) return false;
+    const exit = isRecord(event.request) && isRecord(event.request.exit_event) ? event.request.exit_event : null;
+    if (!exit || exit.requested_stop === true) return false;
+    const code = typeof exit.exit_code === 'number' ? exit.exit_code : exit.guest_exit_code;
+    return exit.oom_killed === true || (typeof code === 'number' && code !== 0);
+  }).length;
+}
+
 /** The guard's decisions, without the HTTP server (tested directly). */
 export function createRollbackGuard(deps: RollbackGuardDeps): RollbackGuard {
   const { config } = deps;
@@ -362,6 +395,47 @@ export function createRollbackGuard(deps: RollbackGuardDeps): RollbackGuard {
   /** A rollback request Fly never answered: the Machine may have been rolled back all the same. */
   let unconfirmed = false;
   let inFlight: Promise<{ status: number; body: unknown }> | null = null;
+  /** Why the guard switched the Machine itself, once it did (the restore-only boot kept failing). */
+  let tookOver: string | null = null;
+  let takingOver: Promise<void> | null = null;
+
+  /**
+   * Whether a restore-only boot set up since `startedAt` is stuck: it keeps
+   * exiting, or it has run long enough (and always before the deadline)
+   * without switching. Null when it is not (yet).
+   */
+  const restoreBootStuck = (machine: FlyMachineSnapshot, startedAt: string): string | null => {
+    const since = Date.parse(startedAt);
+    const exits = Number.isFinite(since) ? flyMachineFailedExitsSince(machine, since) : 0;
+    if (exits >= RESTORE_BOOT_FAILED_EXITS) return `the restore-only boot failed ${exits} times`;
+    if (Number.isFinite(since) && now() >= since + RESTORE_BOOT_STALL_MS) {
+      return `the restore-only boot did not switch the Machine within ${Math.round(RESTORE_BOOT_STALL_MS / 60_000)} minutes`;
+    }
+    return null;
+  };
+
+  /**
+   * Switches the Machine to the previous image with its own command (no
+   * PROPR_UPDATE_ROLLBACK), as the restore-only boot would have: left alone,
+   * Fly restarts that boot until it gives up, and the instance serves nothing.
+   * The database is left as it is; the copy taken before the update migrated
+   * it stays on the volume.
+   */
+  const takeOver = async (machine: FlyMachineSnapshot, reason: string): Promise<void> => {
+    log(`${reason}; switching Machine ${config.machineId} to ${config.fromImage} without it`);
+    const update = buildFlyMachineRollbackSwitch(machine, config.fromImage);
+    try {
+      await deps.client.updateMachine(update.body);
+    } catch (error) {
+      const { outcome } = await reconcileFailedFlySwitch(error, () => deps.client.getMachine(),
+        shown => !flyRollbackRestorePlan(shown.config) && flyMachineAppImage(shown.config) === config.fromImage);
+      if (outcome !== 'switched') {
+        log(`switching Machine ${config.machineId} to ${config.fromImage} failed (${(error as Error).message}); retrying`);
+        return;
+      }
+    }
+    tookOver = reason;
+  };
 
   const rollbackRecord = (startedAt: string) => ({
     phase: 'rolling_back', action: 'rollback',
@@ -420,7 +494,14 @@ export function createRollbackGuard(deps: RollbackGuardDeps): RollbackGuard {
     const machine = await deps.client.getMachine();
     const image = flyMachineAppImage(machine.config);
     const progress = flyRollbackProgress(machine, { fromImage: config.toImage, toImage: config.fromImage });
-    if (progress === 'restoring') restoreSeen = true;
+    if (progress === 'restoring') {
+      restoreSeen = true;
+      const stuck = tookOver ? null : restoreBootStuck(machine, rollback.startedAt);
+      if (stuck) {
+        takingOver ??= takeOver(machine, stuck).finally(() => { takingOver = null; });
+        await takingOver;
+      }
+    }
     // Before the instance's own switch (a watching guard starts first), the Machine still runs toImage as it did.
     const restarted = restoreSeen || (!!config.watch?.instanceId && !!machine.instance_id && machine.instance_id !== config.watch.instanceId);
     let status: GuardRollbackStatus | null = null;
@@ -464,7 +545,12 @@ export function createRollbackGuard(deps: RollbackGuardDeps): RollbackGuard {
       return { ...RESTARTING_ANSWER, headers: { ...RESTARTING_ANSWER.headers, 'fly-replay': `instance=${config.machineId}` } };
     },
     async watch() {
-      if (now() >= config.deadlineAt) {
+      // A rollback under way keeps the guard until it could take it over and see how that ended.
+      const started = rollback ? Date.parse(rollback.startedAt) : NaN;
+      const deadlineAt = rollback && !ended && Number.isFinite(started)
+        ? Math.max(config.deadlineAt, started + RESTORE_BOOT_STALL_MS + RESTORE_BOOT_TAKEOVER_MARGIN_MS)
+        : config.deadlineAt;
+      if (now() >= deadlineAt) {
         log('deadline reached; exiting');
         return true;
       }
