@@ -113,18 +113,34 @@ export function createDevChannelChecker(options: DevChannelCheckerOptions = {}):
     if (releaseCheckDisabledReason(env())) return Promise.resolve(snapshot());
     inFlight ??= (async () => {
       const problems: string[] = [];
+      // A build and its comparison are committed together: a move is never shown against another build.
+      let build: ProprDevBuild | null = null;
+      let read = false;
       try {
-        const build = await fetchLatestDev();
-        latest = build;
-        move = build ? await checkMove(build.version) : null;
+        build = await fetchLatestDev();
+        read = true;
       } catch (reason) {
         problems.push(reason instanceof Error ? reason.message : String(reason));
+      }
+      if (read) {
+        let nextMove: ChannelMove | null = null;
+        try {
+          nextMove = build ? await checkMove(build.version) : null;
+        } catch (reason) {
+          // Only the last comparison of this same build may stand in for the one that failed.
+          nextMove = build && move?.target === build.version ? move : null;
+          problems.push(reason instanceof Error ? reason.message : String(reason));
+        }
+        latest = build;
+        move = nextMove;
       }
       const stable = release();
       try {
         stableMove = stable ? await checkMove(stable.version) : null;
         stableTarget = stable?.version ?? null;
       } catch (reason) {
+        // The move read for another release no longer describes the latest one.
+        if (stableMove && stableMove.target !== stable?.version) stableMove = null;
         problems.push(reason instanceof Error ? reason.message : String(reason));
       }
       error = problems.length ? problems.join('; ') : null;

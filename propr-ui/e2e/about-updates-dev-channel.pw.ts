@@ -124,3 +124,28 @@ test('a dev instance shows its build and explains why an older release is not of
     ], toolSuggestions: [] }, null, 2));
   }
 });
+
+test('a newer nightly build whose comparison failed is shown without the comparison read for the build before it', async ({ page }) => {
+  const NEWER = 'c7a1e5d9b3f20846ae1c5b9d3f7a2e6c0b4d8f13';
+  await mockApi(page, {
+    ...stableInstance,
+    dev: {
+      ...stableInstance.dev,
+      // The comparison the instance holds was read for the previous build, NEW.
+      latest: { version: `dev-${NEWER}`, sha: NEWER, builtAt: '2026-12-10T05:41:00.000Z' },
+      error: `GitHub compare v0.9.4...${NEWER} returned HTTP 503`,
+    },
+  });
+  await page.setViewportSize({ width: 1280, height: 1100 });
+  await page.goto('/settings?tab=about');
+  const section = page.getByRole('region', { name: 'About & updates', exact: true });
+  await section.getByRole('radio', { name: /Development/ }).check();
+  await expect(section.getByTestId('dev-latest')).toHaveText('dev @ c7a1e5d (2026-12-10)');
+  await expect(section.getByTestId('dev-ahead')).toHaveCount(0);
+  await expect(section.getByTestId('dev-update')).toHaveCount(0);
+  await expect(section.getByText(/could not be read from GitHub: GitHub compare .* returned HTTP 503/)).toBeVisible();
+  if (capture) {
+    await mkdir(directory, { recursive: true });
+    await section.screenshot({ path: path.join(directory, 'about-updates-dev-comparison-failed.png') });
+  }
+});

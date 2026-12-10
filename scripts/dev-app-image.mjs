@@ -2,8 +2,8 @@
 /**
  * The nightly development app image (#4119), for .github/workflows/dev-app-image.yml.
  *
- *   decide  — whether to build today: main moved since the last dev build and
- *             the PR's CI passed — the merged PR that produced the new head
+ *   decide  — whether to build today: no dev build was published yet today
+ *             (UTC), main moved since the last dev build, and the PR's CI passed — the merged PR that produced the new head
  *             passed every check on its final head, and no push run on the
  *             head failed (writes publish/sha/reason outputs)
  *   tags    — the tags a build of <sha> publishes
@@ -117,22 +117,50 @@ export function classifyCommitCi({ pullRequest, prChecks, pushRuns }) {
   return { state: 'green', detail: `${name} passed CI` };
 }
 
+/** The UTC calendar day (`2026-12-10`) of a time, or null when it is not one. */
+function utcDay(value) {
+  const time = typeof value === 'number' ? value : Date.parse(value ?? '');
+  return Number.isFinite(time) ? new Date(time).toISOString().slice(0, 10) : null;
+}
+
 /**
- * Whether to build today: only when main moved since the last dev build
- * (`lastDevSha`, null when none was published) and the PR's CI passed
- * (`ci`, from {@link classifyCommitCi}, or just its state). `force` (a manual
- * dispatch) rebuilds an unchanged head, still only when CI passed.
+ * Whether to build today: at most once a UTC day (`lastBuiltAt`, when the
+ * last dev build was published, null when none was; `now`, the time of this
+ * run), only when main moved since the last dev build (`lastDevSha`, null
+ * when none was published), and only when the PR's CI passed (`ci`, from
+ * {@link classifyCommitCi}, or just its state). The limits apply to scheduled
+ * and manual runs alike: nothing overrides them.
  */
-export function decideDevBuild({ headSha, lastDevSha, ci, force = false }) {
+export function decideDevBuild({ headSha, lastDevSha, lastBuiltAt = null, now = Date.now(), ci }) {
   const { state, detail } = typeof ci === 'string' ? { state: ci, detail: null } : (ci ?? { state: 'none', detail: null });
   if (!SHA.test(headSha ?? '')) return { publish: false, reason: `main has no readable head commit (${headSha})` };
-  if (!force && lastDevSha === headSha) return { publish: false, reason: `main is unchanged since the last dev build (${headSha.slice(0, 7)})` };
+  if (lastDevSha === headSha) return { publish: false, reason: `main is unchanged since the last dev build (${headSha.slice(0, 7)})` };
+  const today = utcDay(now);
+  if (!today) return { publish: false, reason: 'the current time cannot be read, so the daily limit cannot be checked' };
+  if (lastBuiltAt && utcDay(lastBuiltAt) === today) {
+    return { publish: false, reason: `a dev build was already published today (${lastBuiltAt}); at most one is published a day` };
+  }
   if (state !== 'green') {
     const why = state === 'red' ? 'is red' : state === 'pending' ? 'is still running' : 'has not run';
     return { publish: false, reason: `CI on ${headSha.slice(0, 7)} ${why}${detail ? `: ${detail}` : ''}` };
   }
   const passed = detail ?? 'CI green';
   return { publish: true, reason: lastDevSha ? `main moved from ${lastDevSha.slice(0, 7)} to ${headSha.slice(0, 7)}, ${passed}` : `first dev build (${headSha.slice(0, 7)}), ${passed}` };
+}
+
+/**
+ * When the last dev build was published: the newest push of any dev tag
+ * (`dev` or `dev-<sha>`, Docker Hub's `tag_last_pushed`), so a run that
+ * pushed its `dev-<sha>` but not `dev` still counts. Null when none was.
+ */
+export function lastDevBuildAt(tags) {
+  let newest = null;
+  for (const tag of tags ?? []) {
+    if (!tag || (tag.name !== DEV_MOVING_TAG && !DEV_TAG.test(tag.name ?? ''))) continue;
+    const time = Date.parse(tag.tag_last_pushed ?? tag.last_updated ?? '');
+    if (Number.isFinite(time) && (newest === null || time > newest)) newest = time;
+  }
+  return newest === null ? null : new Date(newest).toISOString();
 }
 
 /**
@@ -222,7 +250,7 @@ export async function readCommitCi({ fetchImpl = fetch, repository, sha, token }
   return classifyCommitCi({ pullRequest, prChecks, pushRuns });
 }
 
-export async function decideCommand({ fetchImpl = fetch, env = process.env } = {}) {
+export async function decideCommand({ fetchImpl = fetch, env = process.env, now = Date.now } = {}) {
   const headSha = env.HEAD_SHA?.trim().toLowerCase();
   const repository = env.GITHUB_REPOSITORY ?? 'integry/propr';
   if (!SHA.test(headSha ?? '')) return { ...decideDevBuild({ headSha, lastDevSha: null, ci: 'none' }), sha: headSha };
@@ -230,7 +258,7 @@ export async function decideCommand({ fetchImpl = fetch, env = process.env } = {
     listDevTags({ fetchImpl }),
     readCommitCi({ fetchImpl, repository, sha: headSha, token: env.GITHUB_TOKEN }),
   ]);
-  const decision = decideDevBuild({ headSha, lastDevSha: lastDevBuildSha(tags), ci, force: env.FORCE === 'true' });
+  const decision = decideDevBuild({ headSha, lastDevSha: lastDevBuildSha(tags), lastBuiltAt: lastDevBuildAt(tags), now: now(), ci });
   return { ...decision, sha: headSha };
 }
 

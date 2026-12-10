@@ -12,6 +12,7 @@ import {
   decideDevBuild,
   findMergedPullRequest,
   devImageTags,
+  lastDevBuildAt,
   lastDevBuildSha,
   pruneDevTags,
   selectDevTagsToPrune,
@@ -27,9 +28,29 @@ test('skips when main is unchanged since the last dev build', () => {
   const decision = decideDevBuild({ headSha: HEAD, lastDevSha: HEAD, ci: 'green' });
   assert.equal(decision.publish, false);
   assert.match(decision.reason, /unchanged/);
-  // A manual dispatch can force a rebuild of an unchanged head, on green CI only.
-  assert.equal(decideDevBuild({ headSha: HEAD, lastDevSha: HEAD, ci: 'green', force: true }).publish, true);
-  assert.equal(decideDevBuild({ headSha: HEAD, lastDevSha: HEAD, ci: 'red', force: true }).publish, false);
+  // Nothing overrides it: a manual dispatch never rebuilds an unchanged head.
+  assert.equal(decideDevBuild({ headSha: HEAD, lastDevSha: HEAD, ci: 'green', force: true }).publish, false);
+});
+
+test('publishes at most one dev build a UTC day, even when main moved again', () => {
+  const lastBuiltAt = '2026-12-10T05:41:00.000Z';
+  // Main moved to a green commit the same day: a second (manual) run publishes nothing.
+  const sameDay = decideDevBuild({ headSha: HEAD, lastDevSha: sha(1), lastBuiltAt, now: Date.parse('2026-12-10T21:00:00Z'), ci: 'green' });
+  assert.equal(sameDay.publish, false);
+  assert.match(sameDay.reason, /already published today/);
+  // The next UTC day, the scheduled run publishes it, even under 24 hours later.
+  assert.equal(decideDevBuild({ headSha: HEAD, lastDevSha: sha(1), lastBuiltAt, now: Date.parse('2026-12-11T05:30:00Z'), ci: 'green' }).publish, true);
+});
+
+test('the last publication is the newest push of any dev tag', () => {
+  assert.equal(lastDevBuildAt([]), null);
+  assert.equal(lastDevBuildAt([
+    { name: 'dev', tag_last_pushed: '2026-12-09T05:41:00Z' },
+    // A run that pushed its dev-<sha> but failed to move dev still published today.
+    { name: `dev-${sha(2)}`, tag_last_pushed: '2026-12-10T05:40:00Z' },
+    { name: `dev-${sha(1)}`, last_updated: '2026-12-08T05:40:00Z' },
+    { name: '0.10.0', tag_last_pushed: '2026-12-10T23:00:00Z' },
+  ]), '2026-12-10T05:40:00.000Z');
 });
 
 test('skips when CI on the new head is red, still running, or never ran', () => {
@@ -102,12 +123,13 @@ test('commit CI combines the PR checks and the push runs', () => {
 });
 
 /** A fake GitHub and Docker Hub for `decide`: main moved from sha(1) to HEAD. */
-function decideFetch({ pulls = [mergedPr()], checkPages = [[check('test', 'completed', 'success')]], pushRuns = [run('CodeQL', 'completed', 'success')] } = {}) {
+function decideFetch({ pulls = [mergedPr()], checkPages = [[check('test', 'completed', 'success')]], pushRuns = [run('CodeQL', 'completed', 'success')], pushedAt } = {}) {
   const requested = [];
   const fetchImpl = async url => {
     requested.push(url);
     if (url.startsWith('https://hub.docker.com/')) {
-      return Response.json({ results: [{ name: 'dev', digest: 'sha256:1' }, { name: `dev-${sha(1)}`, digest: 'sha256:1' }], next: null });
+      const pushed = pushedAt ? { tag_last_pushed: pushedAt } : {};
+      return Response.json({ results: [{ name: 'dev', digest: 'sha256:1', ...pushed }, { name: `dev-${sha(1)}`, digest: 'sha256:1', ...pushed }], next: null });
     }
     if (url.includes('/actions/runs?')) return Response.json({ workflow_runs: pushRuns });
     if (url.includes(`/commits/${HEAD}/pulls`)) return Response.json(pulls);
@@ -131,6 +153,18 @@ test('decide publishes when the PR that produced the head passed every check', a
   assert.equal(decision.sha, HEAD);
   assert.match(decision.reason, /#4200 passed CI/);
   assert.equal(requested.filter(url => url.includes('/check-runs')).length, 2, 'check runs are paginated');
+});
+
+test('decide publishes nothing on a repeated same-day dispatch, though main moved to a green commit', async () => {
+  const { fetchImpl } = decideFetch({ pushedAt: '2026-12-10T05:41:00Z' });
+  const env = { ...decideEnv, FORCE: 'true' };
+  const sameDay = await decideCommand({ fetchImpl, env, now: () => Date.parse('2026-12-10T14:00:00Z') });
+  assert.equal(sameDay.publish, false);
+  assert.match(sameDay.reason, /already published today/);
+  const later = await decideCommand({ fetchImpl, env, now: () => Date.parse('2026-12-10T23:59:00Z') });
+  assert.equal(later.publish, false);
+  const nextDay = await decideCommand({ fetchImpl, env, now: () => Date.parse('2026-12-11T00:01:00Z') });
+  assert.equal(nextDay.publish, true, nextDay.reason);
 });
 
 test('decide skips when one PR check failed, even on its second page', async () => {
@@ -222,6 +256,9 @@ test('the workflow runs nightly and on dispatch, and publishes only after decide
   assert.ok(workflow.on.schedule.length === 1, 'one scheduled run a day');
   assert.match(workflow.on.schedule[0].cron, /^\d+ \d+ \* \* \*$/);
   assert.ok('workflow_dispatch' in workflow.on);
+  // A manual run has no override of the daily limit or of an unchanged main.
+  assert.equal(workflow.on.workflow_dispatch?.inputs, undefined);
+  assert.ok(workflow.jobs.decide.steps.every(step => !('FORCE' in (step.env ?? {}))));
   assert.match(workflow.jobs.decide.if, /refs\/heads\/main/);
   assert.equal(workflow.jobs.publish.if, "needs.decide.outputs.publish == 'true'");
   assert.ok(workflow.jobs.decide.steps.some(step => /dev-app-image\.mjs decide/.test(step.run ?? '')));

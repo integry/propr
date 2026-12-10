@@ -91,7 +91,9 @@ export function DevelopmentChannel({ status, canUpdate, busy, active, onUpdate }
 }) {
   const dev = status.dev;
   if (!dev || !dev.enabled) return <p className="text-slate-600">The development channel is unavailable while the release check is off.</p>;
-  const { latest, move } = dev;
+  const { latest } = dev;
+  // Only a comparison read for the build shown describes it (commits ahead, compare link, whether it may be installed).
+  const move = latest && dev.move?.target === latest.version ? dev.move : null;
   const refused = move?.problem && move.problem.code !== 'same_version' ? move : null;
   const offer = latest && move?.allowed && canUpdate && !active ? latest : null;
   return (
@@ -117,7 +119,8 @@ export function DevelopmentChannel({ status, canUpdate, busy, active, onUpdate }
 /** On a development build with the Stable channel chosen: why the latest release is not offered, when it is not. */
 export function StableFromDevelopment({ status }: { status: ProprUpdateStatus }) {
   const move = status.dev?.stableMove;
-  if (status.build?.channel !== 'dev' || !move || move.allowed) return null;
+  // A refusal read for another release does not describe the latest one.
+  if (status.build?.channel !== 'dev' || !move || move.allowed || move.target !== status.latest?.version) return null;
   return <MoveRefused move={move} />;
 }
 

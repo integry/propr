@@ -25,11 +25,11 @@ const devBuild = (sha: string): ProprDevBuild => ({ version: proprDevVersion(sha
  * Git history as the compare API answers it: `ahead` for each `base...head`
  * listed, `behind` for the reverse, `diverged` otherwise.
  */
-function history(descends: Array<[base: string, head: string]>, compared: string[] = []) {
+function history(descends: Array<[base: string, head: string]>, compared: string[] = [], same: Array<[string, string]> = []) {
   return async (base: string, head: string): Promise<ProprCommitComparison> => {
     compared.push(`${base}...${head}`);
     const url = `https://github.com/integry/propr/compare/${base}...${head}`;
-    if (base === head) return { status: 'identical', aheadBy: 0, behindBy: 0, url };
+    if (base === head || same.some(([a, b]) => (a === base && b === head) || (a === head && b === base))) return { status: 'identical', aheadBy: 0, behindBy: 0, url };
     if (descends.some(([b, h]) => b === base && h === head)) return { status: 'ahead', aheadBy: 12, behindBy: 0, url };
     if (descends.some(([b, h]) => b === head && h === base)) return { status: 'behind', aheadBy: 0, behindBy: 12, url };
     return { status: 'diverged', aheadBy: 3, behindBy: 4, url };
@@ -42,6 +42,8 @@ function channelHarness(options: {
   latestDev?: ProprDevBuild | null;
   latestRelease?: string;
   descends: Array<[string, string]>;
+  /** Refs naming the same commit (a release tagged on a dev commit). */
+  same?: Array<[string, string]>;
   compareFails?: boolean;
 }): Harness & { digests: string[]; compared: string[] } {
   const h = harness({
@@ -52,7 +54,7 @@ function channelHarness(options: {
   const digests: string[] = [];
   h.deps.imageDigest = async version => { digests.push(version); return TARGET_DIGEST; };
   const compared: string[] = [];
-  const compare = history(options.descends, compared);
+  const compare = history(options.descends, compared, options.same);
   h.deps.devChannel = createDevChannelChecker({
     env: {},
     currentVersion: options.running,
@@ -146,6 +148,15 @@ describe('development channel: dev → stable', () => {
     const prepared = await update.prepare({});
     assert.equal(prepared.plan.toVersion, '0.10.0');
     assert.equal(prepared.plan.toImage, `docker.io/propr/app:0.10.0@${TARGET_DIGEST}`);
+  });
+
+  test('moves to a release cut from the running dev commit itself', async () => {
+    const h = channelHarness({ running: `dev-${OLD}`, latestRelease: '0.10.0', descends: [], same: [[OLD, 'v0.10.0']] });
+    const update = createFlySelfUpdate(h.deps);
+    const prepared = await update.prepare({});
+    assert.equal(prepared.plan.toVersion, '0.10.0');
+    assert.equal(prepared.plan.toImage, `docker.io/propr/app:0.10.0@${TARGET_DIGEST}`);
+    assert.deepEqual(h.events, ['guard']);
   });
 
   test('refuses a release that lacks the running dev commit (an older stable), explaining the migrations', async () => {
@@ -266,5 +277,82 @@ describe('development channel status', () => {
     const res = { body: undefined as unknown, json(body: unknown) { this.body = body; return this; }, status() { return this; } };
     await routes.checkNow({} as Request, res as unknown as Response);
     assert.equal((res.body as { updateAvailable: boolean }).updateAvailable, true);
+  });
+
+  test('on a dev build, a release cut from the running commit is offered', async () => {
+    const h = channelHarness({ running: `dev-${OLD}`, latestRelease: '0.10.0', latestDev: devBuild(OLD), descends: [], same: [[OLD, 'v0.10.0']] });
+    await h.deps.releases.refresh();
+    const routes = createProprUpdateRoutes({
+      releases: h.deps.releases as never,
+      devChannel: h.deps.devChannel as never,
+      fly: createFlySelfUpdate(h.deps),
+      build: { channel: 'dev', packageVersion: '0.9.4', sha: OLD, builtAt: null, version: `dev-${OLD}`, label: 'dev @ aaaaaaa' },
+    });
+    const res = { body: undefined as unknown, json(body: unknown) { this.body = body; return this; }, status() { return this; } };
+    await routes.checkNow({} as Request, res as unknown as Response);
+    const body = res.body as { updateAvailable: boolean; dev: { stableMove: { allowed: boolean; target: string } } };
+    assert.equal(body.dev.stableMove.allowed, true);
+    assert.equal(body.dev.stableMove.target, '0.10.0');
+    assert.equal(body.updateAvailable, true);
+    // The nightly build is the running one: still not offered.
+    assert.equal((body.dev as unknown as { move: { problem: { code: string } } }).move.problem.code, 'same_version');
+  });
+
+  test('a newer build whose comparison fails never keeps the comparison read for the build before it', async () => {
+    const LATER = 'c'.repeat(40);
+    let build = devBuild(NEW);
+    let fail = false;
+    const compare = history([[OLD, NEW], [OLD, LATER]]);
+    const checker = createDevChannelChecker({
+      env: {},
+      currentVersion: `dev-${OLD}`,
+      fetchLatestDev: async () => build,
+      compare: async (base, head) => {
+        if (fail) throw new Error('GitHub compare returned HTTP 503');
+        return compare(base, head);
+      },
+    });
+    const first = await checker.refresh();
+    assert.equal(first.move?.target, `dev-${NEW}`);
+    assert.equal(first.move?.allowed, true);
+
+    // The same build again: its last comparison may still stand.
+    fail = true;
+    const again = await checker.refresh();
+    assert.equal(again.move?.target, `dev-${NEW}`);
+    assert.match(again.error ?? '', /HTTP 503/);
+
+    build = devBuild(LATER);
+    const second = await checker.refresh();
+    assert.equal(second.latest?.version, `dev-${LATER}`);
+    assert.equal(second.move, null, 'no comparison is shown against another build');
+    assert.match(second.error ?? '', /HTTP 503/);
+
+    fail = false;
+    const recovered = await checker.refresh();
+    assert.equal(recovered.move?.target, `dev-${LATER}`);
+    assert.equal(recovered.error, null);
+  });
+
+  test('a newer release whose comparison fails drops the move read for the release before it', async () => {
+    let latestRelease = '0.10.0';
+    let fail = false;
+    const compare = history([[OLD, 'v0.10.0'], [OLD, 'v0.11.0']]);
+    const checker = createDevChannelChecker({
+      env: {},
+      currentVersion: `dev-${OLD}`,
+      fetchLatestDev: async () => devBuild(OLD),
+      compare: async (base, head) => {
+        if (fail && head.startsWith('v')) throw new Error('GitHub compare returned HTTP 503');
+        return compare(base, head);
+      },
+      latestRelease: () => release(latestRelease),
+    });
+    assert.equal((await checker.refresh()).stableMove?.target, '0.10.0');
+    fail = true;
+    latestRelease = '0.11.0';
+    const status = await checker.refresh();
+    assert.equal(status.stableMove, null);
+    assert.match(status.error ?? '', /HTTP 503/);
   });
 });

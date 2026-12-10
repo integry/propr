@@ -224,7 +224,10 @@ export function channelMoveProblem(
   }
   const fromLabel = describeProprVersion(from);
   const toLabel = describeProprVersion(to);
-  if (from === to || comparison.status === 'identical') return { code: 'same_version', message: `${toLabel} is already running` };
+  if (from === to) return { code: 'same_version', message: `${toLabel} is already running` };
+  // A release cut from the running dev commit contains it (and its migrations): moving to it is a channel change.
+  if (comparison.status === 'identical' && isProprDevVersion(from) && isStableVersion(to)) return null;
+  if (comparison.status === 'identical') return { code: 'same_version', message: `${toLabel} is already running` };
   if (comparison.status === 'ahead') return null;
   if (isProprDevVersion(from) && isStableVersion(to)) {
     return {

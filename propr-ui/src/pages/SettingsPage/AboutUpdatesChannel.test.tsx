@@ -130,6 +130,41 @@ describe('About & updates: update channel', () => {
     expect(screen.queryByRole('button', { name: 'Update to v0.10.0' })).toBeNull();
   });
 
+  it('never shows or offers a newer nightly build on the comparison read for an older one', async () => {
+    const NEWER = 'c'.repeat(40);
+    vi.mocked(api.getProprUpdateStatus).mockResolvedValue({
+      ...base,
+      // The status names build C, but the only comparison it holds was read for build B.
+      dev: { ...dev, latest: { version: `dev-${NEWER}`, sha: NEWER, builtAt: '2026-12-10T05:42:00Z' }, error: 'GitHub compare returned HTTP 503' },
+    });
+    render(<AboutUpdatesSection canUpdate />);
+    fireEvent.click(await screen.findByRole('radio', { name: /Development/ }));
+    expect(screen.getByTestId('dev-latest')).toHaveTextContent('dev @ ccccccc (2026-12-10)');
+    expect(screen.queryByTestId('dev-ahead')).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Compare changes' })).toBeNull();
+    expect(screen.queryByTestId('dev-update')).toBeNull();
+    expect(screen.getByText(/could not be read from GitHub: GitHub compare returned HTTP 503/)).toBeInTheDocument();
+  });
+
+  it('on a dev build, does not explain a refusal read for another release', async () => {
+    vi.mocked(api.getProprUpdateStatus).mockResolvedValue({
+      ...base,
+      currentVersion: `dev-${OLD}`,
+      build: { channel: 'dev', packageVersion: '0.9.4', sha: OLD, builtAt: '2026-12-08T05:40:00Z', label: 'dev @ aaaaaaa (2026-12-08)' },
+      updateAvailable: false,
+      dev: {
+        ...dev,
+        stableMove: {
+          target: '0.9.5', allowed: false, aheadBy: 0, compareUrl: `https://github.com/integry/propr/compare/${OLD}...v0.9.5`,
+          problem: { code: 'dev_not_in_release', message: 'Release 0.9.5 does not include the running development build.' },
+        },
+      },
+    });
+    render(<AboutUpdatesSection canUpdate />);
+    fireEvent.click(await screen.findByRole('radio', { name: /Stable/ }));
+    expect(screen.queryByTestId('channel-move-refused')).toBeNull();
+  });
+
   it('does not offer a nightly build that is not ahead of the running build', async () => {
     vi.mocked(api.getProprUpdateStatus).mockResolvedValue({
       ...base,

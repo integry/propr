@@ -63,6 +63,9 @@ test('moves involving a dev build follow git ancestry', () => {
   assert.equal(channelMoveProblem(dev, newer, { status: 'diverged' })?.code, 'not_descendant');
   assert.equal(channelMoveProblem('0.9.4', dev, { status: 'behind' })?.code, 'not_descendant');
   assert.equal(channelMoveProblem(dev, dev, { status: 'identical' })?.code, 'same_version');
+  assert.equal(channelMoveProblem(dev, `dev-${SHA.toUpperCase()}`, { status: 'identical' })?.code, 'same_version');
+  // dev → a release cut from the running dev commit: the release contains it, so the move is allowed.
+  assert.equal(channelMoveProblem(dev, '0.10.0', { status: 'identical' }), null);
   // dev → an older stable (or one cut on a branch without the dev commit): the migrations explanation.
   for (const status of ['behind', 'diverged'] as const) {
     const problem = channelMoveProblem(dev, '0.9.4', { status });

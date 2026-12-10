@@ -3,7 +3,8 @@ name: Dev App Image
 # The nightly development build of main (#4119): docker.io/propr/app:dev-<full sha>
 # and the moving docker.io/propr/app:dev, linux/amd64 only, so a Fly instance can
 # move to a recent main build from Settings → About & updates (Development
-# channel) without waiting for a release. At most one build a day, and only
+# channel) without waiting for a release. At most one build a UTC day (scheduled
+# or manual: the last dev tag's push date), and only
 # when main moved since the last one and the PR's CI passed: the merged pull
 # request that produced the new head passed every check on its final head
 # (main is squash-merged, and the tests run on pull_request, not on push), and
@@ -19,13 +20,9 @@ on:
   schedule:
     # Once a day, well after the last merges' push runs (CodeQL, docs) on main have finished.
     - cron: '30 5 * * *'
+  # A manual run follows the same rules: at most one dev build a UTC day, and
+  # only when main moved and the PR's CI passed. Nothing overrides them.
   workflow_dispatch:
-    inputs:
-      force:
-        description: Rebuild even if main is unchanged since the last dev build (the PR's CI must still have passed)
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   contents: read
@@ -55,10 +52,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Skip unless main moved and the PR's CI passed
+      - name: Skip unless no dev build was published today, main moved and the PR's CI passed
         id: decide
         env:
-          FORCE: ${{ inputs.force && 'true' || 'false' }}
           GITHUB_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.sha }}
         run: |
