@@ -291,6 +291,23 @@ describe('AgentConfigModal Pi model discovery', () => {
     expect(onSave.mock.calls[0][0]).toMatchObject({ defaultModel: argon.id });
   });
 
+  it('forgets a chosen default once it is disabled, so re-enabling it makes it automatic', async () => {
+    vi.mocked(discoverPiModels).mockResolvedValue(googleDiscovery);
+    const onSave = vi.fn();
+    render(<AgentConfigModal agent={keyedAgent} existingAliases={[]} onClose={vi.fn()} onSave={onSave} />);
+    const google = await screen.findByRole('region', { name: 'Google Gemini' });
+    fireEvent.click(within(google).getByRole('radio', { name: 'Set Pi Gemini 4 Argon as default' }));
+    fireEvent.change(screen.getByLabelText(/^GEMINI_API_KEY/), { target: { value: '' } });
+    const argonBox = () => screen.getByRole('checkbox', { name: 'Pi Gemini 4 Argon', hidden: true });
+    const codex = screen.getByRole('region', { name: 'OpenAI (ChatGPT subscription)' });
+    const astraBox = () => within(codex).getByRole('checkbox', { name: 'Pi GPT-6.2 Astra' });
+    [argonBox, astraBox, argonBox, astraBox].forEach(box => fireEvent.click(box()));
+
+    expect(within(codex).getByRole('radio', { name: 'Set Pi GPT-6.2 Astra as default' })).toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    expect(onSave.mock.calls[0][0]).toMatchObject({ defaultModel: piAgent.defaultModel });
+  });
+
   it('moves an automatic default to the only ready model when a provider key is entered', async () => {
     vi.mocked(discoverPiModels).mockResolvedValue(discovery);
     const onSave = vi.fn();

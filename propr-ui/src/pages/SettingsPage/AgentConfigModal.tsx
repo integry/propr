@@ -108,7 +108,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const [discoveredOpenCodeModels, setDiscoveredOpenCodeModels] = useState<string[]>([]);
   const { runtime, typeUnsupported, pinnedVersion, cliRestriction, refusal } = runtimeFormState(runtimeData, formData, agent);
   const [piDiscovery, setPiDiscovery] = useState<PiModelDiscoveryResult | null>(null);
-  // The default the user picked from the radios; defaults the form picks itself may be replaced.
+  // The default the user picked from the radios, forgotten once it is unchecked; defaults the form picks itself may be replaced.
   const [explicitDefaultModel, setExplicitDefaultModel] = useState<string>();
   const pi = formData.type === 'pi';
   const modelFields = getModelFields(pi, isEditing, modelsOnly);
@@ -226,11 +226,11 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   };
 
   const updateModelSelection = (modelId: string, selected: boolean) => {
+    const explicitDefault = !selected && modelId === explicitDefaultModel ? undefined : explicitDefaultModel;
+    setExplicitDefaultModel(explicitDefault);
     setFormData(prev => {
-      const supportedModels = selected
-        ? [...new Set([...prev.supportedModels, modelId])]
-        : prev.supportedModels.filter(id => id !== modelId);
-      return { ...prev, supportedModels, defaultModel: resolveDefaultModel(prev, supportedModels, defaultModelContext) };
+      const supportedModels = selected ? [...new Set([...prev.supportedModels, modelId])] : prev.supportedModels.filter(id => id !== modelId);
+      return { ...prev, supportedModels, defaultModel: resolveDefaultModel(prev, supportedModels, { ...defaultModelContext, explicitDefault }) };
     });
   };
 
@@ -300,7 +300,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     onModelToggle: modelId => updateModelSelection(modelId, !formData.supportedModels.includes(modelId)),
     onDefaultModelChange: handleDefaultModelChange,
     onSelectAll: handleSelectAllModels,
-    onDeselectAll: () => setFormData(prev => ({ ...prev, supportedModels: [] })),
+    onDeselectAll: () => { setExplicitDefaultModel(undefined); setFormData(prev => ({ ...prev, supportedModels: [] })); },
     onCustomLabelChange: (modelId, label) => setFormData(prev => ({
       ...prev,
       modelCustomLabels: { ...prev.modelCustomLabels, [modelId]: label },
