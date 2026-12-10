@@ -105,7 +105,7 @@ export async function checkWorkerIntakeReadiness(registry: AgentRegistry): Promi
             // With no agent, use the built-in Claude runtime requirements to
             // distinguish a missing runtime from a configured one awaiting login.
             const probe = agent ?? { type: 'claude', cliVersionType: 'default' } as AgentConfig;
-            const readiness = await checkRemoteRuntimeReadiness(probe, runtime, environment, {}, id);
+            const readiness = await checkRemoteRuntimeReadiness(probe, runtime, environment, { runnerId: id });
             return readiness?.ready ?? true;
         } catch {
             return false;

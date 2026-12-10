@@ -32,6 +32,8 @@ export interface RemoteRuntimeReadinessDeps {
     resolveFlyImage?: (config: FlyConfig) => Promise<void>;
     /** Whether an API process holds a session of the remote runner; defaults to this process's hub, then the session directory. */
     remoteRunnerConnected?: (runnerId: string) => Promise<boolean>;
+    /** The runner whose readiness is checked, for the `remote` kind; defaults to the runtime kind. */
+    runnerId?: string;
 }
 
 function statusOf(error: unknown): number | undefined {
@@ -108,13 +110,13 @@ async function remoteRunnerReadiness(config: AgentConfig, runnerId: string, envi
     return { runtime, ready: true, detail: `Remote runner ${id}` };
 }
 
-/** Readiness for agents on Sprites, Fly Machines or a remote runner (`runnerId`, default the kind); undefined for any other runtime (Docker keeps its image checks). */
+/** Readiness for agents on Sprites, Fly Machines or a remote runner (`deps.runnerId`, default the kind); undefined for any other runtime (Docker keeps its image checks). */
 export async function checkRemoteRuntimeReadiness(
-    config: AgentConfig, runtime: string, environment: NodeJS.ProcessEnv = process.env, deps: RemoteRuntimeReadinessDeps = {}, runnerId: string = runtime,
+    config: AgentConfig, runtime: string, environment: NodeJS.ProcessEnv = process.env, deps: RemoteRuntimeReadinessDeps = {},
 ): Promise<RemoteRuntimeReadiness | undefined> {
     if (runtime === SPRITES_AGENT_RUNTIME) return spritesReadiness(config, environment, deps);
     if (runtime === FLY_MACHINES_AGENT_RUNTIME) return flyReadiness(config, environment, deps);
-    if (runtime === 'remote') return remoteRunnerReadiness(config, runnerId, environment, deps);
+    if (runtime === 'remote') return remoteRunnerReadiness(config, deps.runnerId ?? runtime, environment, deps);
     return undefined;
 }
 
@@ -131,5 +133,5 @@ export async function checkAgentRunnerReadiness(
     // A disabled runner refuses launches of any kind; the health check reports this as the runtime being unavailable.
     const refusal = disabledAgentRunnerRefusal(runner);
     if (refusal) throw new Error(refusal);
-    return checkRemoteRuntimeReadiness(config, runner.kind, runner.environment, deps, runner.id);
+    return checkRemoteRuntimeReadiness(config, runner.kind, runner.environment, { ...deps, runnerId: runner.id });
 }

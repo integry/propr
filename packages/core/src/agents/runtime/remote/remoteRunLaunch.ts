@@ -113,93 +113,112 @@ function validate(spec: AgentRunSpec, options: AgentRunOptions) {
     return clone;
 }
 
-/** Prepares `spec` for the runner: the rendered spec, its uploads and what to collect after the run. */
-export function prepareRemoteRun(spec: AgentRunSpec, options: AgentRunOptions, extension?: RemoteRunExtension): PreparedRemoteRun {
-    const clone = validate(spec, options);
-    const provider = spec.profile.agentType;
-    const files: RunnerUploadFile[] = [];
-    const installs: StagedInstall[] = [];
-    const directories = new Map<string, string>();
-    const upload = (target: string, content: Buffer | string, purpose: RunnerUploadFile['purpose'], executable = false) => {
-        files.push({ path: target, contentBase64: Buffer.from(content).toString('base64'), purpose, ...(executable ? { executable } : {}) });
-    };
-    const stage = (target: string, content: Buffer, mode: number, purpose: RunnerUploadFile['purpose']) => {
-        const staged = `${REMOTE_RUN_STAGE}/files/${installs.length}`;
-        upload(staged, content, purpose);
-        installs.push({ stage: staged, target, mode, owner: ownerOf(target) });
-    };
+/** The run's uploads, and the staged files and directories the preamble installs. */
+interface RunUploads {
+    files: RunnerUploadFile[];
+    installs: StagedInstall[];
+    directories: Map<string, string>;
+    upload(target: string, content: Buffer | string, purpose: RunnerUploadFile['purpose'], executable?: boolean): void;
+    stage(target: string, content: Buffer, mode: number, purpose: RunnerUploadFile['purpose']): void;
+}
 
-    const env = resolveEnvironment(spec, options);
-    const requests: CredentialStoreRequest[] = [];
-    const storePaths = new Map<string, string>();
-    const runtimeHomes: RemoteRuntimeHome[] = [];
-    const mounts: RunnerRunSpec['mounts'] = [];
+function runUploads(): RunUploads {
+    const uploads: RunUploads = {
+        files: [],
+        installs: [],
+        directories: new Map<string, string>(),
+        upload(target, content, purpose, executable = false) {
+            uploads.files.push({ path: target, contentBase64: Buffer.from(content).toString('base64'), purpose, ...(executable ? { executable } : {}) });
+        },
+        stage(target, content, mode, purpose) {
+            const staged = `${REMOTE_RUN_STAGE}/files/${uploads.installs.length}`;
+            uploads.upload(staged, content, purpose);
+            uploads.installs.push({ stage: staged, target, mode, owner: ownerOf(target) });
+        },
+    };
+    return uploads;
+}
+
+interface RemoteRunMounts {
+    requests: CredentialStoreRequest[];
+    storePaths: Map<string, string>;
+    runtimeHomes: RemoteRuntimeHome[];
+    mounts: RunnerRunSpec['mounts'];
+}
+
+/** Turns the spec's binds into credential store requests, uploads and directories the runner can provide. */
+function remoteRunMounts(spec: AgentRunSpec, uploads: RunUploads): RemoteRunMounts {
+    const provider = spec.profile.agentType;
+    const result: RemoteRunMounts = { requests: [], storePaths: new Map(), runtimeHomes: [], mounts: [] };
     for (const mount of spec.mounts) {
         if (mount.type === 'tmpfs') {
-            mounts.push({ type: 'tmpfs', target: mount.target, options: mount.options, order: mount.order });
+            result.mounts.push({ type: 'tmpfs', target: mount.target, options: mount.options, order: mount.order });
             continue;
         }
         const reason = unsupportedRemoteRunnerMount(mount);
         if (reason) throw new Error(`A remote runner ${reason}`);
         if (mount.credentialStore && isRemoteCredentialStoreMount(mount)) {
             const { store } = mount.credentialStore;
-            if (mount.credentialStore.provider !== provider || storePaths.has(store)) throw new Error('Mismatched credential store for the remote run');
-            requests.push({ provider, id: store, store, canonicalRoot: mount.source, readOnly: provider === 'pi' && mount.readOnly });
-            storePaths.set(store, mount.target);
+            if (mount.credentialStore.provider !== provider || result.storePaths.has(store)) throw new Error('Mismatched credential store for the remote run');
+            result.requests.push({ provider, id: store, store, canonicalRoot: mount.source, readOnly: provider === 'pi' && mount.readOnly });
+            result.storePaths.set(store, mount.target);
         } else if (mount.target === SEED) {
             const file = readRegularFileInside(path.dirname(mount.source), path.basename(mount.source), MAX_RETURNED_CREDENTIAL_BYTES);
             if (!file || file === 'oversized') throw new Error('Invalid Claude configuration seed');
             // Root-only, like the read-only bind the setup wrapper reads as root.
-            stage(SEED, file.content, 0o600, 'credential');
-            directories.set(path.posix.dirname(SEED), '0:0');
+            uploads.stage(SEED, file.content, 0o600, 'credential');
+            uploads.directories.set(path.posix.dirname(SEED), '0:0');
         } else if (isRemotePromptMount(mount)) {
-            upload(mount.target, readRemotePromptFile(mount), 'prompt');
+            uploads.upload(mount.target, readRemotePromptFile(mount), 'prompt');
         } else {
             const home = remoteRuntimeHome(mount);
-            if (home) runtimeHomes.push(home);
-            directories.set(mount.target, 'node:node');
+            if (home) result.runtimeHomes.push(home);
+            uploads.directories.set(mount.target, 'node:node');
         }
     }
-    if (mounts.some(mount => mount.target === CLAUDE_BACKUPS_CONTAINER_PATH)) directories.set(path.posix.dirname(CLAUDE_BACKUPS_CONTAINER_PATH), 'node:node');
+    if (result.mounts.some(mount => mount.target === CLAUDE_BACKUPS_CONTAINER_PATH)) uploads.directories.set(path.posix.dirname(CLAUDE_BACKUPS_CONTAINER_PATH), 'node:node');
+    return result;
+}
 
-    const broker = new CredentialBroker({ lock: { lockRoot: path.join(credentialRunRoot(), '.locks') } });
-    const bundle: CredentialBundle = broker.materialize(requests, { definedEnv: [...env].filter(([, value]) => value).map(([name]) => name) });
+/** Stages the per-run credential store copies; returns the secrets their files hold. */
+function stageCredentialStores(bundle: CredentialBundle, storePath: (store: CredentialStoreBundle) => string, uploads: RunUploads): string[] {
     const storeSecrets: string[] = [];
-    const storePath = (store: CredentialStoreBundle) => storePaths.get(store.id)!;
     for (const store of bundle.stores) {
         const root = storePath(store);
-        directories.set(root, ownerOf(root));
-        for (const directory of store.directories) directories.set(path.posix.join(root, directory), ownerOf(root));
+        uploads.directories.set(root, ownerOf(root));
+        for (const directory of store.directories) uploads.directories.set(path.posix.join(root, directory), ownerOf(root));
         for (const file of store.files) {
             const target = path.posix.join(root, file.path);
-            directories.set(path.posix.dirname(target), ownerOf(root));
-            stage(target, file.content, file.mode & 0o111 ? 0o700 : 0o600, 'credential');
+            uploads.directories.set(path.posix.dirname(target), ownerOf(root));
+            uploads.stage(target, file.content, file.mode & 0o111 ? 0o700 : 0o600, 'credential');
             storeSecrets.push(...storeFileSecrets(file.content, file.refresh));
         }
     }
-    for (const [name, value] of Object.entries(bundle.secretEnv)) if (!env.has(name)) env.set(name, value);
-    const returning = bundle.stores.filter(store => store.outputs.length);
+    return storeSecrets;
+}
 
-    for (const file of extension?.skillFiles ?? []) upload(`${EXTENSION_SKILLS_ROOT}/${extensionSkillPath(file.path)}`, file.content, 'skill');
-    const packageServers = extension?.packageInstall?.servers ?? [];
-    if (packageServers.length) {
-        upload(PACKAGE_SERVER_INSTALLER_PATH, PACKAGE_SERVER_INSTALLER, 'other');
-        upload(PACKAGE_SERVER_SPEC_PATH, packageServerInstallSpec(extension!.packageInstall!), 'package-lock');
-    }
+/** Uploads the extension's skill bundles and package server installer; returns the number of package servers. */
+function uploadExtension(extension: RemoteRunExtension | undefined, uploads: RunUploads): number {
+    for (const file of extension?.skillFiles ?? []) uploads.upload(`${EXTENSION_SKILLS_ROOT}/${extensionSkillPath(file.path)}`, file.content, 'skill');
+    const packageInstall = extension?.packageInstall;
+    if (!packageInstall?.servers.length) return 0;
+    uploads.upload(PACKAGE_SERVER_INSTALLER_PATH, PACKAGE_SERVER_INSTALLER, 'other');
+    uploads.upload(PACKAGE_SERVER_SPEC_PATH, packageServerInstallSpec(packageInstall), 'package-lock');
+    return packageInstall.servers.length;
+}
 
-    const preamble = preparationScript({ directories, installs, packageServers: packageServers.length > 0 });
-    const transportToken = env.get(WORKSPACE_TRANSPORT_TOKEN_ENV);
-    const credentialNames = credentialEnvNames(provider, env);
-    const secrets = redactableSecrets([transportToken, ...(extension?.secrets ?? []), ...Object.values(bundle.secretEnv), ...storeSecrets, ...credentialNames.map(name => env.get(name))]);
+function assertPassable(env: Map<string, string>, files: readonly RunnerUploadFile[]) {
     const multiline = [...env].find(([, value]) => /[\r\n\0]/.test(value));
     if (multiline) throw new Error(`Variable ${multiline[0]} has a multi-line value, which a remote runner cannot pass to the run`);
-
     const total = files.reduce((sum, file) => sum + file.contentBase64.length, 0);
     if (total > MAX_REMOTE_RUN_UPLOAD_BYTES) {
         throw new Error(`The run's uploads are ${(total / 1024 / 1024).toFixed(1)} MiB, over the ${MAX_REMOTE_RUN_UPLOAD_BYTES / 1024 / 1024} MiB a remote runner accepts in one start; remove large skill bundles or package MCP servers from the run`);
     }
+}
 
-    const runnerSpec: RunnerRunSpec = {
+function renderRunnerSpec(spec: AgentRunSpec, clone: { script: string; resultDir: string }, env: Map<string, string>, mounts: RunnerRunSpec['mounts']): RunnerRunSpec {
+    const network = spec.network.mode === 'none' ? 'none' : 'bridge';
+    return {
         profile: { image: spec.profile.image },
         name: spec.name,
         args: [...spec.args],
@@ -208,17 +227,45 @@ export function prepareRemoteRun(spec: AgentRunSpec, options: AgentRunOptions, e
         ...(spec.pull ? { pull: spec.pull } : {}),
         workdir: spec.workdir,
         ...(spec.user ? { user: spec.user } : {}),
-        workspace: { mode: 'clone', clone: { resultDir: clone.resultDir, script: `${preamble}\n${clone.script}` } },
+        workspace: { mode: 'clone', clone: { resultDir: clone.resultDir, script: clone.script } },
         env: [...env].map(([name, value], order) => ({ name, value, order })),
         mounts,
         envFiles: [],
         ...(spec.resources ? { resources: { ...spec.resources } } : {}),
-        network: { mode: spec.network.mode === 'none' ? 'none' : 'bridge', name: spec.network.mode === 'none' ? 'none' : 'bridge' },
+        network: { mode: network, name: network },
         security: { ...spec.security, securityOpts: [...spec.security.securityOpts], capAdd: [...spec.security.capAdd], capDrop: [...spec.security.capDrop] },
         labels: { ...spec.labels },
         // Its variables are resolved into the run's own above (later ones win, as in Docker's flag order).
         ...(spec.repoSetup ? { repoSetup: { shell: spec.repoSetup.shell, script: spec.repoSetup.script, providerEntrypoint: spec.repoSetup.providerEntrypoint, env: [] } } : {}),
     };
+}
+
+/** Prepares `spec` for the runner: the rendered spec, its uploads and what to collect after the run. */
+export function prepareRemoteRun(spec: AgentRunSpec, options: AgentRunOptions, extension?: RemoteRunExtension): PreparedRemoteRun {
+    const clone = validate(spec, options);
+    const provider = spec.profile.agentType;
+    const uploads = runUploads();
+    const { files } = uploads;
+
+    const env = resolveEnvironment(spec, options);
+    const { requests, storePaths, runtimeHomes, mounts } = remoteRunMounts(spec, uploads);
+
+    const broker = new CredentialBroker({ lock: { lockRoot: path.join(credentialRunRoot(), '.locks') } });
+    const bundle: CredentialBundle = broker.materialize(requests, { definedEnv: [...env].filter(([, value]) => value).map(([name]) => name) });
+    const storePath = (store: CredentialStoreBundle) => storePaths.get(store.id)!;
+    const storeSecrets = stageCredentialStores(bundle, storePath, uploads);
+    for (const [name, value] of Object.entries(bundle.secretEnv)) if (!env.has(name)) env.set(name, value);
+    const returning = bundle.stores.filter(store => store.outputs.length);
+
+    const packageServers = uploadExtension(extension, uploads);
+
+    const preamble = preparationScript({ directories: uploads.directories, installs: uploads.installs, packageServers: packageServers > 0 });
+    const transportToken = env.get(WORKSPACE_TRANSPORT_TOKEN_ENV);
+    const credentialNames = credentialEnvNames(provider, env);
+    const secrets = redactableSecrets([transportToken, ...(extension?.secrets ?? []), ...Object.values(bundle.secretEnv), ...storeSecrets, ...credentialNames.map(name => env.get(name))]);
+    assertPassable(env, files);
+
+    const runnerSpec = renderRunnerSpec(spec, { script: `${preamble}\n${clone.script}`, resultDir: clone.resultDir }, env, mounts);
     const stdin = spec.stdin ? Buffer.from(options.stdinData ?? '').toString('base64') : undefined;
     const collectPaths = [
         ...returning.flatMap(store => store.outputs.map(relative => path.posix.join(storePath(store), relative))),
@@ -229,7 +276,7 @@ export function prepareRemoteRun(spec: AgentRunSpec, options: AgentRunOptions, e
         markerArgs: env.get('PROPR_REPO_SETUP') === '0' || !spec.repoSetup ? [] : [spec.repoSetup.script],
         collectPaths,
         ...(returning.length ? { credentialPath: returning.map(storePath).join(', ') } : {}),
-        packageServers: packageServers.length,
+        packageServers,
         async commitCredentials(collected) {
             if (!bundle.stores.length) return;
             const returned: ReturnedCredentialFile[] = [];

@@ -535,11 +535,11 @@ test('an agent whose runner list names a remote runner completes a task: clone, 
 test('readiness of an agent on a remote runner: its agent type, and the runner connected', async () => {
     const { checkRemoteRuntimeReadiness } = await import('../packages/core/src/agents/runtime/remoteRuntimeReadiness.ts');
     const claude = { type: 'claude' } as never;
-    const connected = await checkRemoteRuntimeReadiness(claude, 'remote', {}, { remoteRunnerConnected: async id => id === 'laptop' }, 'laptop');
+    const connected = await checkRemoteRuntimeReadiness(claude, 'remote', {}, { remoteRunnerConnected: async id => id === 'laptop', runnerId: 'laptop' });
     assert.deepEqual(connected, { runtime: 'remote', ready: true, detail: 'Remote runner laptop' });
-    const offline = await checkRemoteRuntimeReadiness(claude, 'remote', {}, { remoteRunnerConnected: async () => false }, 'laptop');
+    const offline = await checkRemoteRuntimeReadiness(claude, 'remote', {}, { remoteRunnerConnected: async () => false, runnerId: 'laptop' });
     assert.equal(offline?.ready, false);
     assert.match(offline?.error ?? '', /Runner laptop is not connected/);
-    const unsupported = await checkRemoteRuntimeReadiness({ type: 'gemini' } as never, 'remote', {}, { remoteRunnerConnected: async () => true }, 'laptop');
+    const unsupported = await checkRemoteRuntimeReadiness({ type: 'gemini' } as never, 'remote', {}, { remoteRunnerConnected: async () => true, runnerId: 'laptop' });
     assert.equal(unsupported?.ready, false);
 });
