@@ -29,6 +29,10 @@ let runs = 0;
 let lastArgs: string[] = [];
 /** How the stand-in run ends: by itself, interrupted at a goal boundary after Pi started, or before it started. */
 let outcome: 'ran' | 'interrupted' | 'not-started' = 'ran';
+/** What Pi printed: everything, nothing (stopped during the clone or `.propr/setup.sh`), or all but its session line. */
+let printed: 'all' | 'setup-only' | 'no-session-line' = 'all';
+/** The remote runtime the stand-in reports; the goal logic must not depend on which one. */
+let runtimeKind: 'sprites' | 'fly-machines' = 'sprites';
 
 function archive(files: Array<[string, Buffer]>): Buffer {
     return gzipSync(JSON.stringify({ version: 1, files: files.map(([name, content]) => [name, content.toString('base64')]) }));
@@ -65,7 +69,11 @@ async function fakeRemoteRun(spec: AgentRunSpec, options: { stdinData?: string }
         none: undefined,
     }[returned];
     if (payload) fs.writeFileSync(path.join(outDir, `${GOAL_SESSION_PART_PREFIX}0`), payload);
-    const stdout = FIXTURE.replaceAll(FIXTURE_SESSION_ID, sessionId);
+    const stdout = {
+        all: FIXTURE.replaceAll(FIXTURE_SESSION_ID, sessionId),
+        'setup-only': 'Cloning into \'/workspace\'...\nRunning .propr/setup.sh\n',
+        'no-session-line': FIXTURE.replaceAll(FIXTURE_SESSION_ID, sessionId).split('\n').filter(line => !line.startsWith('{"type":"session"')).join('\n'),
+    }[printed];
     if (outcome === 'interrupted') return { stdout, stderr: '', exitCode: 143, interrupted: true, timedOut: false, messageTimestamps: new Map() };
     return { stdout, stderr: '', exitCode: 0, timedOut: false, messageTimestamps: new Map() };
 }
@@ -79,7 +87,7 @@ const realRegistry = await import('../packages/core/src/agents/runtime/registry.
 await mock.module('../packages/core/src/agents/runtime/registry.js', { namedExports: {
     ...realRegistry,
     assertNativeGoalRuntime: () => {},
-    getAgentRuntime: () => ({ kind: 'sprites', capabilities: { supportsBindMounts: false } }),
+    getAgentRuntime: () => ({ kind: runtimeKind, capabilities: { supportsBindMounts: false } }),
     runAgent: async (_config: unknown, spec: AgentRunSpec, options: { stdinData?: string }) => fakeRemoteRun(spec, options),
 } });
 
@@ -128,7 +136,7 @@ async function startedGoal(goalId: string): Promise<{ sessionId: string; file: s
 }
 
 describe('remote Pi goal session reporting', () => {
-    beforeEach(() => { runs = 0; outcome = 'ran'; });
+    beforeEach(() => { runs = 0; outcome = 'ran'; printed = 'all'; runtimeKind = 'sprites'; });
 
     test('a resumed step that returns its updated session reports it after saving it', async () => {
         const { sessionId, file } = await startedGoal('goal-remote-ok');
@@ -263,5 +271,91 @@ describe('remote Pi goal session reporting', () => {
         assert.notEqual(result.goalSessionUnusable, true);
         assert.deepEqual(saved, []);
         assert.equal(fs.readFileSync(path.join(piGoalSessionDir('goal-remote-not-started'), file), 'utf8'), content);
+    });
+    for (const kind of ['sprites', 'fly-machines'] as const) {
+        test(`${kind}: a first step stopped during the clone or setup pauses as not started, and the next step starts from the objective`, async () => {
+            runtimeKind = kind;
+            const goalId = `goal-remote-first-setup-stop-${kind}`;
+            const saved: string[] = [];
+            // The stop landed before the carry wrapper ran Pi: no session state, no Pi output.
+            returned = 'none';
+            printed = 'setup-only';
+            outcome = 'interrupted';
+            const stopped = await createAgent().executeTask(goalOptions({ goalId, prompt: '/goal Ship it', onSessionId: id => { saved.push(id); } }));
+            assert.equal(stopped.success, false);
+            assert.equal(stopped.goalStepNotStarted, true);
+            assert.notEqual(stopped.goalSessionUnusable, true);
+            assert.deepEqual(saved, [], 'no session is reported, so the input stays pending');
+            assert.deepEqual(fs.existsSync(piGoalSessionDir(goalId)) ? fs.readdirSync(piGoalSessionDir(goalId)) : [], []);
+
+            returned = 'appended';
+            printed = 'all';
+            outcome = 'ran';
+            const next = await createAgent().executeTask(goalOptions({ goalId, prompt: '/goal Ship it', onSessionId: id => { saved.push(id); } }));
+            assert.equal(next.success, true, next.error);
+            assert.ok(lastArgs.includes('--session-id'), 'the next step starts the goal\'s session');
+            assert.equal(saved.length, 1);
+            assert.match(fs.readFileSync(path.join(piGoalSessionDir(goalId), findPiGoalSessionFile(piGoalSessionDir(goalId), saved[0])!), 'utf8'), /\/goal Ship it/);
+        });
+
+        for (const state of ['none', 'unchanged'] as const) {
+            test(`${kind}: a later step stopped during the clone or setup (${state === 'none' ? 'no state' : 'state unchanged'}) pauses as not started and resumes the saved session`, async () => {
+                runtimeKind = kind;
+                const goalId = `goal-remote-later-setup-stop-${kind}-${state}`;
+                const { sessionId, file, content } = await startedGoal(goalId);
+                const saved: string[] = [];
+                returned = state;
+                printed = 'setup-only';
+                outcome = 'interrupted';
+                const stopped = await createAgent().executeTask(goalOptions({
+                    goalId, resumeSessionId: sessionId, prompt: 'Add STRINGS_VERSION.', onSessionId: id => { saved.push(id); },
+                }));
+                assert.equal(stopped.goalStepNotStarted, true);
+                assert.notEqual(stopped.goalSessionUnusable, true);
+                assert.deepEqual(saved, [], 'the input is not acknowledged');
+                assert.equal(fs.readFileSync(path.join(piGoalSessionDir(goalId), file), 'utf8'), content, 'the saved session is untouched');
+
+                returned = 'appended';
+                printed = 'all';
+                outcome = 'ran';
+                const resumed = await createAgent().executeTask(goalOptions({
+                    goalId, resumeSessionId: sessionId, prompt: 'Add STRINGS_VERSION.', onSessionId: id => { saved.push(id); },
+                }));
+                assert.equal(resumed.success, true, resumed.error);
+                assert.equal(lastArgs[lastArgs.indexOf('--session') + 1], `${REMOTE_GOAL_SESSION_DIR}/${file}`);
+                assert.deepEqual(saved, [sessionId]);
+                assert.match(fs.readFileSync(path.join(piGoalSessionDir(goalId), file), 'utf8'), /Add STRINGS_VERSION/);
+            });
+        }
+    }
+
+    test('an interrupted step whose Pi printed output but returned no session state still fails as unusable', async () => {
+        const { sessionId } = await startedGoal('goal-remote-ran-then-lost');
+        returned = 'unchanged';
+        outcome = 'interrupted';
+        const result = await createAgent().executeTask(goalOptions({ goalId: 'goal-remote-ran-then-lost', resumeSessionId: sessionId, prompt: 'Operator correction' }));
+        assert.equal(result.goalSessionUnusable, true);
+        assert.notEqual(result.goalStepNotStarted, true);
+    });
+
+    test('an interrupted first step with no session line in its output reports and resumes the assigned session', async () => {
+        const goalId = 'goal-remote-first-truncated';
+        const saved: string[] = [];
+        returned = 'appended';
+        printed = 'no-session-line';
+        outcome = 'interrupted';
+        const interrupted = await createAgent().executeTask(goalOptions({ goalId, prompt: '/goal Ship it', onSessionId: id => { saved.push(id); } }));
+        const assigned = lastArgs[lastArgs.indexOf('--session-id') + 1];
+        assert.ok(assigned);
+        assert.equal(interrupted.sessionId, assigned, 'the result carries the assigned ID although stdout had none');
+        assert.notEqual(interrupted.goalSessionUnusable, true);
+        assert.deepEqual(saved, [assigned]);
+
+        printed = 'all';
+        outcome = 'ran';
+        const resumed = await createAgent().executeTask(goalOptions({ goalId, resumeSessionId: assigned, prompt: 'Add STRINGS_VERSION.', onSessionId: id => { saved.push(id); } }));
+        assert.equal(resumed.success, true, resumed.error);
+        assert.equal(lastArgs.includes('--session-id'), false);
+        assert.deepEqual(saved, [assigned, assigned]);
     });
 });

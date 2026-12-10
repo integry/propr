@@ -15,7 +15,7 @@ import type { ExecutionType } from '../../utils/llmMetrics.types.js';
 import { analysisReasoningLevelField, buildAnalysisSafetySuffix, executeWithUsageTracking } from './utils/index.js';
 import { buildPromptWithRetryContext, buildLogMetadata, resolveHostBindPath } from './utils/vibeAgentHelpers.js';
 import { buildPiRunSpec, renderPiDockerInvocation, type PiDockerArgsParams, type PiRunInvocation } from './utils/piDockerArgsBuilder.js';
-import { buildPiFailureMessage, isSuccessfulPiResult, parsePiOutput, type ParsedPiOutput } from './utils/piOutputParser.js';
+import { buildPiFailureMessage, isSuccessfulPiResult, parsePiJsonLines, parsePiOutput, type ParsedPiOutput } from './utils/piOutputParser.js';
 import { buildPiAuthCheckRunSpec, checkStoredPiCredentials, piAuthProvider, resolvePiConfigPath, runPiAuthCheck, runRemotePiAuthCheck, withStoredPiProviderStatuses, type PiAuthCheckRunner } from './utils/piAuthCheck.js';
 import { buildPiModelDiscoveryRunSpec, runPiModelDiscovery } from './utils/piModelDiscovery.js';
 import type { PiDiscoveredModel } from '@propr/shared';
@@ -29,7 +29,7 @@ import { effectiveAgentRuntimeName } from '../runtime/agentRuntimePackageProfile
 import { FLY_MACHINES_AGENT_RUNTIME, selectedAgentRuntimeName, SPRITES_AGENT_RUNTIME } from '../runtime/runtimeSelection.js';
 import { attachComputeUsage } from '../runtime/computeUsage.js';
 import { createPiSessionSavedDetector, findPiGoalSessionFile, preparePiGoalSession, type PiGoalSession } from './utils/piGoalSession.js';
-import { stageRemoteGoalSession } from '../runtime/goalSessionState.js';
+import { stageRemoteGoalSession, type CollectedGoalSession } from '../runtime/goalSessionState.js';
 import { AgentRunInterruptedBeforeStartError } from '../runtime/remoteRunStop.js';
 
 export { UsageLimitError };
@@ -86,6 +86,9 @@ function createSessionReporter(onSessionId: AgentTaskOptions['onSessionId'], goa
         streamOptions: goalSession?.remote ? {} : { onSessionId: report, ...(goalSession && { sessionIdFromLine: createPiSessionSavedDetector(goalSession.sessionId) }) },
         /** `remoteSessionSaved`: a remote step returned this session's file, changed, and it was written to the store. */
         async afterRun(sessionId: string | undefined, remoteSessionSaved = false): Promise<void> {
+            // A saved remote step holds the session ProPR assigned or resumed, so that ID is reported: stdout
+            // may be cut short before Pi's session line. A different session Pi reported still blocks it.
+            if (goalSession?.remote && remoteSessionSaved) sessionId ??= goalSession.sessionId;
             if (!sessionId || !report || reported) return;
             if (goalSession && sessionId !== goalSession.sessionId) return;
             if (goalSession?.remote ? !remoteSessionSaved : goalSession && !findPiGoalSessionFile(goalSession.hostDir, sessionId)) return;
@@ -105,6 +108,18 @@ function isInterruptedBeforeStart(error: unknown): boolean {
 /** Removes a remote goal step's staged session state from the worker. */
 function cleanupRemoteGoalSession(session: PiGoalSession | undefined): void {
     session?.remote?.cleanup();
+}
+
+/**
+ * A remote goal step interrupted (pause, input, model change) before Pi did
+ * anything: the stop landed during the clone or `.propr/setup.sh`, or before
+ * Pi printed a line. Pi printed no event and the step returned no changed
+ * session file, so the goal's saved session (or none, on a first step) is
+ * still exact.
+ */
+function remoteStepInterruptedBeforePi(result: Pick<DockerCommandResult, 'interrupted' | 'stdout'>, collected: CollectedGoalSession | undefined): boolean {
+    if (!result.interrupted || collected?.changed.length) return false;
+    return !parsePiJsonLines(result.stdout ?? '').some(event => typeof event.type === 'string');
 }
 
 /** A goal step stopped before Pi started: its session and input are untouched. */
@@ -167,7 +182,7 @@ export class PiAgent implements Agent {
 
             const built = buildPiExecutionResult({ result, modelUsed: effectiveModel, thinkingLevel, prompt, executionTimeMs: Date.now() - startTime, usageMetrics });
             const parsed = built.parsed;
-            const finished = this.finishGoalResponse(built.response, parsed, goalSession);
+            const finished = this.finishGoalResponse(built.response, parsed, goalSession, result);
             const response = attachComputeUsage(finished.response, result);
             completed = { response, parsed, result };
             await sessionReporter.afterRun(parsed.sessionId, finished.remoteSessionSaved);
@@ -217,10 +232,10 @@ export class PiAgent implements Agent {
     }
 
     /** A goal run's result after its session checks; a remote step's session state is saved to the store first. */
-    private finishGoalResponse(response: AgentExecutionResult, parsed: ParsedPiOutput, session: PiGoalSession | undefined): { response: AgentExecutionResult; remoteSessionSaved?: boolean } {
+    private finishGoalResponse(response: AgentExecutionResult, parsed: ParsedPiOutput, session: PiGoalSession | undefined, result: DockerCommandResult): { response: AgentExecutionResult; remoteSessionSaved?: boolean } {
         if (!session) return { response };
         const checked = withGoalSessionCheck(response, parsed, session);
-        return session.remote ? this.collectRemoteGoalSession(checked, session) : { response: checked };
+        return session.remote ? this.collectRemoteGoalSession(checked, session, result) : { response: checked };
     }
 
     /**
@@ -231,8 +246,12 @@ export class PiAgent implements Agent {
      * archive, invalid state) the step fails and its session is not reported:
      * resuming the stale saved conversation would silently drop the step's work
      * and acknowledge input it never recorded.
+     *
+     * A step interrupted before Pi did anything is not a failure: it is marked
+     * not started, so the goal pauses (or resumes with the input) from its
+     * saved session, and the input stays pending.
      */
-    private collectRemoteGoalSession(response: AgentExecutionResult, session: PiGoalSession): { response: AgentExecutionResult; remoteSessionSaved: boolean } {
+    private collectRemoteGoalSession(response: AgentExecutionResult, session: PiGoalSession, result: DockerCommandResult): { response: AgentExecutionResult; remoteSessionSaved: boolean } {
         // An interrupted step (pause, input, model change) is already a failed run; its own error
         // would hide why the goal cannot resume, so the session error leads.
         const fail = (error: string) => ({
@@ -246,6 +265,13 @@ export class PiAgent implements Agent {
             logger.error({ agentAlias: this.config.alias, sessionId: session.sessionId, error: (error as Error).message }, 'Could not save the Pi session state returned by a remote goal step');
             return fail(`Could not save the Pi session state returned by the remote goal step: ${(error as Error).message}`);
         }
+        if (remoteStepInterruptedBeforePi(result, collected)) {
+            logger.info({ agentAlias: this.config.alias, sessionId: session.sessionId }, 'A remote goal step was stopped at its boundary before Pi started');
+            return {
+                response: { ...response, success: false, error: 'The goal step was stopped at its boundary before Pi started', goalStepNotStarted: true },
+                remoteSessionSaved: false,
+            };
+        }
         if (!collected) return fail('The remote goal step did not return its Pi session state, so the goal cannot resume it');
         const suffix = `_${session.sessionId}.jsonl`;
         if (!collected.files.some(name => name.endsWith(suffix))) {
@@ -256,7 +282,8 @@ export class PiAgent implements Agent {
             logger.error({ agentAlias: this.config.alias, sessionId: session.sessionId }, 'A remote goal step returned its Pi session file unchanged');
             return fail(`The remote goal step did not record anything in Pi session ${session.sessionId}`);
         }
-        return { response, remoteSessionSaved: true };
+        // The saved file is the session ProPR assigned or resumed; Pi's stdout may have been cut short before its session line.
+        return { response: { ...response, sessionId: session.sessionId }, remoteSessionSaved: true };
     }
 
     private async persistTaskLog(response: AgentExecutionResult, parsed: ParsedPiOutput, context: {

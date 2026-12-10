@@ -108,6 +108,26 @@ test('a step stopped before its agent started pauses at the boundary as usual', 
   assert.equal(finalize.mock.callCount(), 0);
 });
 
+for (const runtime of ['sprites', 'fly-machines']) {
+  test(`${runtime}: a first step stopped during its clone or setup pauses instead of failing, and its input stays pending`, async () => {
+    // Nothing ran: Pi printed nothing and returned no session, and the goal has no saved session yet.
+    const firstStep = { ...pausedGoal, session_id: null };
+    const result = { ...base, error: 'The goal step was stopped at its boundary before Pi started', goalStepNotStarted: true };
+    const { deps, finalize, markFailed, handleStopped } = dependencies(firstStep, result);
+    assert.deepEqual(await processGoalJob({ data } as never, deps as never), { status: 'paused' });
+    assert.equal(handleStopped.mock.callCount(), 1);
+    assert.equal(finalize.mock.callCount(), 0, 'the goal does not fail');
+    assert.equal(markFailed.mock.callCount(), 0);
+
+    const { job, goal, pendingInput } = await piGoalWithInput(`setup-stop-${runtime}`);
+    await db('goals').where({ goal_id: goal.goal_id }).update({ session_id: null });
+    const unsaved = await db('goals').where({ goal_id: goal.goal_id }).first() as GoalRow;
+    await acknowledgeWholeSessionInput(job, { goal: unsaved, pendingInput } as never, result as never);
+    await acknowledgeWholeSessionInput(job, { goal, pendingInput } as never, result as never);
+    assert.equal((await db('goal_inputs').where({ input_id: pendingInput.input_id }).first()).state, 'pending');
+  });
+}
+
 test('an input sent during a remote first step goes into the session that step was assigned, not a new one', async () => {
   // The interrupted first step returned and saved its assigned session; the goal paused and its next step was claimed.
   const { job, goal } = await piGoalWithInput('first-step-input');
