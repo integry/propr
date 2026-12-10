@@ -408,7 +408,7 @@ ${RUNNER_JOIN_TOKEN_ENV} instead of passing arguments.
     .command("status")
     .description("Show this machine's runner identity and whether it is connected")
     .option("--config-dir <dir>", "Runner config directory (default: $PROPR_RUNNER_HOME or ~/.propr/runner)")
-    .option("--json", "Print the status as JSON")
+    .option("-j, --json", "Print the status as JSON")
     .action((options: { configDir?: string; json?: boolean }) => {
       const report = readRunnerStatus(configDirOf(options.configDir));
       if (options.json) out(JSON.stringify(report, null, 2));
