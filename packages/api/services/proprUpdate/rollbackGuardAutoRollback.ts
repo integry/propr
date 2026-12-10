@@ -19,8 +19,9 @@ import { isRecord, type RollbackGuardConfig } from './rollbackGuardConfig.js';
  * page may ask once to move the rollback {@link AUTO_ROLLBACK_EXTENSION_MS}
  * later ([Keep waiting]). With no page, the guard acts at the deadline.
  * Once Fly stops restarting it (its `restart.max_retries` used up, the
- * Machine `stopped` after a crash), waiting cannot help: the guard rolls
- * back at once, [Keep waiting] or not (G6).
+ * Machine `stopped` after a crash whose exit reports `restarting: false`),
+ * waiting cannot help: the guard rolls back at once, [Keep waiting] or not
+ * (G6). A Machine stopped while Fly restarts it keeps the normal trigger.
  */
 
 /** Unrequested exits of the updated image after the switch that make the guard roll the update back by itself. */
@@ -47,12 +48,21 @@ function isFailedExit(event: unknown): event is { timestamp: number } {
   return exit.oom_killed === true || (typeof code === 'number' && code !== 0);
 }
 
-/** Whether the Machine's newest exit in view is one nobody asked for (a crash, not a stop). */
-function lastExitFailed(machine: FlyMachineSnapshot): boolean {
+/**
+ * Whether Fly says it has stopped restarting the Machine: its newest exit in
+ * view is one nobody asked for (a crash, not a stop) and reports
+ * `restarting: false`. A `stopped` state alone is not that: between a crash
+ * and its restart the Machine is stopped too, with the exit reporting
+ * `restarting: true`; an exit that says neither is no evidence either.
+ */
+function flyGaveUpRestarting(machine: FlyMachineSnapshot): boolean {
   const exits = (Array.isArray(machine.events) ? machine.events : [])
     .filter(event => isRecord(event) && event.type === 'exit' && typeof event.timestamp === 'number')
     .sort((a, b) => (b.timestamp as number) - (a.timestamp as number));
-  return exits.length > 0 && isFailedExit(exits[0]);
+  const last = exits[0];
+  if (!isRecord(last)) return false;
+  const exit = isRecord(last.request) && isRecord(last.request.exit_event) ? last.request.exit_event : null;
+  return isFailedExit(last) && exit?.restarting === false;
 }
 
 /**
@@ -199,8 +209,9 @@ export function createAutoRollback(deps: {
       crashed = { at: now(), dueAt: Math.max(now() + grace, extendedAt !== null ? extendedAt + AUTO_ROLLBACK_EXTENSION_MS : 0) };
       log(`the new version exited ${exits} times${grace ? `; rolling back in ${grace / 1000} s unless the page asks to keep waiting` : ''}`);
     }
-    // Stopped after a crash: Fly's restarts are used up, and nothing starts it again. Waiting longer cannot help (G6).
-    if (!gaveUp && exits > 0 && isFlyMachineStopped(machine) && lastExitFailed(machine)) {
+    // Stopped after a crash Fly says it will not restart: its restarts are used up, and nothing starts it
+    // again. Waiting longer cannot help (G6). A stopped Machine awaiting its restart keeps the normal trigger.
+    if (!gaveUp && exits > 0 && isFlyMachineStopped(machine) && flyGaveUpRestarting(machine)) {
       gaveUp = true;
       crashed = { at: crashed?.at ?? now(), dueAt: now() };
       log(`Machine ${config.machineId} is ${machine.state}: Fly stopped restarting the new version after it crashed; rolling back now`);

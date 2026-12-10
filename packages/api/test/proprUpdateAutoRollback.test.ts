@@ -38,9 +38,9 @@ const START = Date.parse('2026-12-09T10:00:00.000Z');
 const KEY = 'one-time-key';
 const TOKEN = { secretName: 'PROPR_FLY_UPDATE_TOKEN' };
 
-const exit = (at: number, code: number, requested = false): FlyMachineEvent => ({
+const exit = (at: number, code: number, requested = false, restarting = !requested): FlyMachineEvent => ({
   type: 'exit', status: 'stopped', source: 'flyd', timestamp: at,
-  request: { exit_event: { exit_code: code, requested_stop: requested, restarting: !requested } },
+  request: { exit_event: { exit_code: code, requested_stop: requested, restarting } },
 });
 
 /** An update's guard, from before the switch: the Machine on OLD, the update to NEW. */
@@ -99,7 +99,8 @@ function updateGuard(options: { version?: string | null } = {}) {
       machine = { ...machine, config: buildFlyMachineImageUpdate(machine, NEW).body.config, events: [exit(clock, 143, true)] };
       version = null;
     },
-    crash: () => { machine = { ...machine, events: [exit(clock, 1), ...(machine.events ?? [])] }; },
+    /** An unrequested exit; `finalExit`: Fly's restarts are used up, so it reports `restarting: false`. */
+    crash: (finalExit = false) => { machine = { ...machine, events: [exit(clock, 1, false, !finalExit), ...(machine.events ?? [])] }; },
     post,
     status: async () => (await post('rollback/status')).body as {
       rollback: { phase: string; automatic?: string } | null;
@@ -192,7 +193,7 @@ describe('a rollback that leaves the Machine stopped is started (G6)', () => {
     g.switchToUpdate();
     await run(g, 5_000);
     // Fly used up restart.max_retries and left the Machine stopped.
-    g.crash();
+    g.crash(true);
     g.setState('stopped');
     assert.equal((await g.post('rollback')).status, 202);
     assert.equal(g.updates.length, 1);
@@ -266,7 +267,7 @@ describe('a rollback that leaves the Machine stopped is started (G6)', () => {
     assert.equal((await g.post('keep-waiting')).status, 200);
     await run(g, 60_000);
     assert.equal(g.updates.length, 0, 'extended');
-    g.crash();
+    g.crash(true);
     g.setState('stopped');
     await g.status();
     await run(g, 5_000);
@@ -279,12 +280,52 @@ describe('a rollback that leaves the Machine stopped is started (G6)', () => {
     const g = updateGuard();
     g.switchToUpdate();
     await run(g, 5_000);
-    g.crash();
+    g.crash(true);
     g.setState('stopped');
     await g.status();
     await run(g, 5_000);
     assert.equal(g.updates.length, 1, 'no grace window: nothing restarts the Machine meanwhile');
     assert.match(flyRollbackRestorePlan(g.updates[0].config)?.automatic?.reason ?? '', /crashed 1 time on boot and Fly stopped restarting it/);
+  });
+
+  test('a Machine stopped between a crash and the restart Fly reports for it keeps the threshold and the grace window', async () => {
+    const g = updateGuard();
+    g.switchToUpdate();
+    await run(g, 5_000);
+    g.crash();
+    g.setState('stopped');
+    await g.status();
+    await run(g, 15_000);
+    assert.equal(g.updates.length, 0, 'one exit awaiting its restart: no rollback');
+    const status = await g.status();
+    assert.equal(status.update.canKeepWaiting, true);
+    assert.doesNotMatch(status.update.autoRollback?.reason ?? '', /Fly stopped restarting it/);
+    assert.ok(!g.logs.some(line => /Fly stopped restarting/.test(line)));
+  });
+
+  test('after [Keep waiting], a crash Fly is restarting does not override the extended deadline', async () => {
+    const g = updateGuard();
+    g.switchToUpdate();
+    await run(g, 5_000);
+    for (let crash = 0; crash < 3; crash++) {
+      g.crash();
+      await g.status();
+      await run(g, 5_000);
+    }
+    assert.equal((await g.post('keep-waiting')).status, 200);
+    await run(g, 60_000);
+    g.crash();
+    g.setState('stopped');
+    await g.status();
+    await run(g, 60_000);
+    assert.equal(g.updates.length, 0, 'Fly will restart it: the extended deadline stands');
+    // Then Fly gives up: its last exit reports it will not restart the Machine.
+    g.advance(1_000);
+    g.crash(true);
+    await g.status();
+    await run(g, 5_000);
+    assert.equal(g.updates.length, 1, 'rolled back at once once Fly stopped restarting it');
+    assert.match(flyRollbackRestorePlan(g.updates[0].config)?.automatic?.reason ?? '', /Fly stopped restarting it/);
   });
 
   test('a Machine stopped on request (not after a crash) is not a crash loop', async () => {
