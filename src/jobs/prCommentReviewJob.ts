@@ -232,7 +232,20 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
         historyMetadata: { commandMode: 'review' }
     });
 
-    const assignments = await resolveReviewAssignments(job.data.requestedModels, llm, correlatedLogger, job.data.ultrafixMeta ? { ultrafixPanel: { panelSizeOverride: job.data.ultrafixMeta.reviewPanelSize, repoOwner, repoName, pullRequestNumber } } : undefined);
+    const panelHeadSha = prData!.data.head.sha;
+    const panelOctokit = state.octokit;
+    const assignments = await resolveReviewAssignments(job.data.requestedModels, llm, correlatedLogger, job.data.ultrafixMeta ? { ultrafixPanel: {
+        panelSizeOverride: job.data.ultrafixMeta.reviewPanelSize, repoOwner, repoName, pullRequestNumber,
+        // The `ProPR-Agent:` trailer on the head commit is the first author source; read only when a panel excludes the author.
+        loadHeadCommitMessage: async () => {
+            if (!panelHeadSha) return null;
+            const commit = await withRetry(
+                () => panelOctokit.request('GET /repos/{owner}/{repo}/git/commits/{commit_sha}', { owner: repoOwner, repo: repoName, commit_sha: panelHeadSha }),
+                { ...retryConfigs.githubApi, correlationId }, 'get_review_panel_head_commit',
+            );
+            return (commit as { data?: { message?: string } }).data?.message ?? null;
+        },
+    } } : undefined);
     correlatedLogger.info({ pullRequestNumber, assignmentCount: assignments.length, models: assignments.map(a => a.model) }, 'Resolved review assignments');
 
     const {

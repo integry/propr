@@ -30,6 +30,12 @@ export interface UltrafixReviewPanelContext {
     pullRequestNumber?: number;
     /** Optional head commit message carrying a `ProPR-Agent:` trailer. */
     headCommitMessage?: string | null;
+    /**
+     * Reads the PR head commit message on demand. Called only when author
+     * exclusion is about to run for an active panel and `headCommitMessage`
+     * was not supplied, so single-reviewer cycles make no extra GitHub call.
+     */
+    loadHeadCommitMessage?: () => Promise<string | null | undefined>;
 }
 
 export interface ResolveReviewAssignmentsOptions {
@@ -102,7 +108,15 @@ async function resolvePrAuthorIdentity(
 ): Promise<ReviewAuthorIdentity | null> {
     if (ctx.author !== undefined) return ctx.author;
 
-    const fromTrailer = parseAuthorFromCommitMessage(ctx.headCommitMessage);
+    let headCommitMessage = ctx.headCommitMessage;
+    if (headCommitMessage === undefined && ctx.loadHeadCommitMessage) {
+        try {
+            headCommitMessage = await ctx.loadHeadCommitMessage();
+        } catch (err) {
+            correlatedLogger.warn({ error: (err as Error).message }, 'Could not read PR head commit message for review panel author detection');
+        }
+    }
+    const fromTrailer = parseAuthorFromCommitMessage(headCommitMessage);
     if (fromTrailer) return fromTrailer;
 
     if (ctx.repoOwner && ctx.repoName && typeof ctx.pullRequestNumber === 'number') {

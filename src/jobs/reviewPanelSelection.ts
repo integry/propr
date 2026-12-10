@@ -68,7 +68,9 @@ export function parseAuthorFromCommitMessage(commitMessage: string | null | unde
     const second = match[2]?.trim();
     const agentAlias = second ? first : undefined;
     const model = second || first;
-    if (!model) return null;
+    // `proprAgentTrailer` writes `unknown` when neither alias nor model was known;
+    // that carries no author, so the task and label fallbacks must still run.
+    if (!model || model.toLowerCase() === 'unknown') return null;
     return {
         ...(agentAlias ? { agentAlias } : {}),
         model,
