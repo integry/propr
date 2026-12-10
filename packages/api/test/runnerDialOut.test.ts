@@ -1,190 +1,26 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
-import { createServer, type Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { after, afterEach, beforeEach, describe, test } from 'node:test';
-import express from 'express';
-import type { Knex } from 'knex';
+import { statSync } from 'node:fs';
+import { describe, test } from 'node:test';
 import ssh2 from 'ssh2';
 import WebSocket, { createWebSocketStream } from 'ws';
-import {
-    RUNNER_SESSION_CLOSE, RUNNER_SESSION_FORWARD_HOST, RUNNER_SESSION_FORWARD_PORT, RUNNER_SESSION_SUBPROTOCOL,
-    type RunnerRunSpec
-} from '@propr/shared';
-import {
-    RemoteRunnerService, RunnerNotConnectedError, RunnerSessionHub, closeConnection, createMemoryRunnerFenceSchedule,
-    createMemoryRunnerSessionDirectory, idleActivity, loadRunnerHostPrivateKey, openRunnerChannel, opensshPrivateKey,
-    RUNNER_SESSION_RECORD_TTL_MS, setRunnerRevocationPublisher, type RunnerFenceSchedule
-} from '@propr/core';
+import { RUNNER_SESSION_CLOSE, RUNNER_SESSION_FORWARD_HOST, RUNNER_SESSION_FORWARD_PORT, RUNNER_SESSION_SUBPROTOCOL } from '@propr/shared';
+import { RunnerNotConnectedError, idleActivity, openRunnerChannel } from '@propr/core';
 import { runnerSessionAdvertiseUrl } from '../runnerSessionSetup.js';
-import { createRunnerRoutes } from '../routes/runnerRoutes.js';
-import { attachRunnerSockets } from '../runnerSockets.js';
-import { createIdleActivityMiddleware } from '../idleShutdownIntegration.js';
 import { DialOutConnector, DialOutRefusedError, type DialOutStatus } from '../../cli/src/runner/dialOut.js';
 import { opensshPrivateKeyText, pinnedHostKeyBlob, runnerKeyPath, runnerConfigPath } from '../../cli/src/runner/joinConfig.js';
 import { joinInstance, runDialOutRunner, dialOutStateDir } from '../../cli/src/commands/runnerDialOutCommands.js';
 import { DockerSimulator } from '../../cli/src/runner/testing/dockerSimulator.js';
 import { TestInstance, eventually } from '../../cli/src/runner/testing/testInstance.js';
-import { admin, openRunnerFixture } from './runnerTestHelpers.js';
+import { admin } from './runnerTestHelpers.js';
+import {
+    FAST_DIAL, IMAGE, configDir, dialOut, directory, enrolledRunner, fenced, fences, installDialOutHarness,
+    secretEnvironment, service, spec, startApi, cleanups
+} from './runnerDialOutHarness.js';
 
 const { Client } = ssh2;
 
-after(async () => closeConnection());
-
-const secretEnvironment = {
-    PROPR_CREDENTIAL_ENCRYPTION_KEY: 'runner-enrolment-test-root',
-    SYSTEM_TASK_SECRET: 'runner-dial-out-test-secret',
-} as NodeJS.ProcessEnv;
-
-const IMAGE = `ghcr.io/integry/propr-agent@sha256:${'e'.repeat(64)}`;
-const spec: RunnerRunSpec = {
-    profile: { image: IMAGE },
-    name: 'run',
-    args: ['--print', 'task'],
-    entrypoint: 'claude',
-    stdin: false,
-    workdir: '/home/node/workspace',
-    user: '0:0',
-    workspace: { mode: 'clone', clone: { resultDir: '/run/propr-result', script: 'transport' } },
-    env: [],
-    mounts: [],
-    envFiles: [],
-    network: { mode: 'bridge', name: 'bridge' },
-    security: { noNewPrivileges: true, securityOpts: [], capAdd: [], capDrop: [], readOnlyRootFilesystem: false },
-    labels: {},
-};
-
-interface ApiProcess {
-    server: Server;
-    hub: RunnerSessionHub;
-    url: string;
-    close(): Promise<void>;
-}
-
-let database: Knex;
-let service: RemoteRunnerService;
-let fenced: string[];
-let configDir: string;
-const directory = createMemoryRunnerSessionDirectory();
-const fences = createMemoryRunnerFenceSchedule();
-const watches = createMemoryRunnerFenceSchedule();
-const cleanups: Array<() => Promise<void> | void> = [];
-
-/** One API process: the enrolment route behind the idle middleware, and the runner sockets. */
-async function startApi(options: {
-    port?: number; keepaliveIntervalMs?: number; keepaliveCountMax?: number; leaseWindowMs?: number; onClose?: (code: number) => void;
-    fences?: RunnerFenceSchedule; now?: () => number; advertise?: boolean; checkActive?: boolean; fenceSweepMs?: number;
-} = {}): Promise<ApiProcess> {
-    const app = express();
-    app.use(express.json());
-    app.use(createIdleActivityMiddleware(() => null));
-    app.post('/api/runners/enrol', createRunnerRoutes({ database, service }).enrol);
-    const server = createServer(app);
-    let advertised = '';
-    const hub = new RunnerSessionHub({
-        hostKey: async () => opensshPrivateKey(await loadRunnerHostPrivateKey(database, secretEnvironment)),
-        authenticate: attempt => service.authenticateConnection(attempt),
-        onConnected: async runnerId => { await service.recordConnected(runnerId); },
-        onDisconnected: runnerId => service.recordDisconnected(runnerId),
-        fenceHolders: async runnerId => { fenced.push(runnerId); return 1; },
-        ...(options.checkActive === false ? {} : { isActive: (runnerId: string) => service.isActive(runnerId) }),
-        directory,
-        fences: options.fences ?? fences,
-        watches,
-        advertiseUrl: () => advertised,
-        keepaliveIntervalMs: options.keepaliveIntervalMs ?? 1_000,
-        keepaliveCountMax: options.keepaliveCountMax ?? 3,
-        leaseWindowMs: options.leaseWindowMs ?? 60_000,
-        fenceSweepMs: options.fenceSweepMs ?? 20,
-        ...(options.now ? { now: options.now } : {}),
-    });
-    if (options.onClose) {
-        // Observe the close code the hub gives each runner session.
-        const accept = hub.acceptSocket.bind(hub);
-        hub.acceptSocket = (stream, transport) => accept(stream, {
-            close: (code, reason) => { options.onClose!(code); transport.close(code, reason); },
-        });
-    }
-    const sockets = attachRunnerSockets(server, { hub, environment: secretEnvironment });
-    await new Promise<void>(resolve => server.listen(options.port ?? 0, '127.0.0.1', resolve));
-    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    // The hub reads the advertised URL when a runner connects; set it now that the port is known.
-    if (options.advertise !== false) advertised = url;
-    let closed = false;
-    const api: ApiProcess = {
-        server, hub, url,
-        async close() {
-            if (closed) return;
-            closed = true;
-            sockets.close();
-            await hub.close('restarting');
-            server.closeAllConnections();
-            await new Promise<void>(resolve => server.close(() => resolve()));
-        },
-    };
-    cleanups.push(() => api.close());
-    return api;
-}
-
-async function enrolledRunner(api: ApiProcess, id = 'laptop') {
-    const { enrolment } = await service.createRunner(admin, { name: `Runner ${id}`, id });
-    return joinInstance({ configDir, instanceUrl: api.url, token: enrolment.token, log: () => undefined });
-}
-
-type Joined = Awaited<ReturnType<typeof enrolledRunner>>;
-
-/** A runner session opened by hand (no reconnects), to the API at `url`. */
-async function rawSession(url: string, joined: Joined): Promise<{ socket: WebSocket; client: InstanceType<typeof Client> }> {
-    const socket = new WebSocket(`${url.replace('http', 'ws')}/api/runners/connect`, RUNNER_SESSION_SUBPROTOCOL);
-    // The stream attaches as the socket opens: the server's SSH banner follows at once.
-    const stream = await new Promise<ReturnType<typeof createWebSocketStream>>((resolve, reject) => {
-        socket.once('open', () => resolve(createWebSocketStream(socket)));
-        socket.once('error', reject);
-    });
-    stream.on('error', () => undefined);
-    const client = new Client();
-    client.on('error', () => undefined);
-    await new Promise<void>((resolve, reject) => {
-        client.once('ready', () => client.forwardIn(RUNNER_SESSION_FORWARD_HOST, RUNNER_SESSION_FORWARD_PORT, error => error ? reject(error) : resolve()));
-        client.once('error', reject);
-        client.connect({
-            sock: stream as never, username: joined.config.runnerId,
-            privateKey: opensshPrivateKeyText(joined.key.privateKey),
-            hostVerifier: (key: Buffer) => key.equals(pinnedHostKeyBlob(joined.config.hostKey)),
-        });
-    });
-    cleanups.push(() => { client.end(); socket.terminate(); });
-    return { socket, client };
-}
-
-function dialOut(api: ApiProcess, joined: Joined, extra: Partial<ConstructorParameters<typeof DialOutConnector>[0]> = {}): DialOutConnector {
-    return new DialOutConnector({
-        instanceUrl: api.url, runnerId: joined.config.runnerId,
-        privateKey: opensshPrivateKeyText(joined.key.privateKey), hostKeyBlob: pinnedHostKeyBlob(joined.config.hostKey),
-        onChannel: () => undefined, log: () => undefined, ...FAST_DIAL, ...extra,
-    });
-}
-
-const FAST_DIAL = { initialBackoffMs: 30, maxBackoffMs: 150, stableSessionMs: 60_000, keepaliveIntervalMs: 1_000, keepaliveCountMax: 3, handshakeTimeoutMs: 5_000 };
-
-beforeEach(async () => {
-    ({ database, service, fenced } = await openRunnerFixture(Date.now));
-    // The fixture's service has no system secret; rebuild it with one, sharing its database and fence record.
-    service = new RemoteRunnerService({ database, environment: secretEnvironment, fenceHolders: async runnerId => { fenced.push(runnerId); return 1; } });
-    configDir = mkdtempSync(join(tmpdir(), 'propr-runner-join-'));
-    directory.records.clear();
-    fences.entries.clear();
-    watches.entries.clear();
-});
-
-afterEach(async () => {
-    for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-    await database.destroy();
-    rmSync(configDir, { recursive: true, force: true });
-});
+installDialOutHarness();
 
 describe('dial-out runner transport', () => {
     test('join enrols, stores the key owner-only with the pinned instance key, connects, and a worker in another process drives a run through the API', async () => {
@@ -393,126 +229,6 @@ describe('dial-out runner transport', () => {
         connector.stop();
         await running;
     });
-    test('a runner revoked through another API process loses its session here: no new channel opens, and the next refresh closes it', async () => {
-        const api = await startApi();
-        const joined = await enrolledRunner(api);
-        const connector = dialOut(api, joined);
-        const running = connector.run();
-        await eventually(() => api.hub.hasSession('laptop'), 5_000, 'the runner session');
-        // The revocation reaches another API process, whose registry holds no connection of this runner.
-        const elsewhere = new RemoteRunnerService({ database, environment: secretEnvironment, closeConnections: async () => 0, fenceHolders: async () => 0 });
-        assert.equal((await elsewhere.revokeRunner(admin, 'laptop')).closedConnections, 0);
-        // A worker asking this process for a channel is refused at once, and the session goes with it.
-        await assert.rejects(api.hub.openStream('laptop'), /revoked/);
-        await assert.rejects(running, DialOutRefusedError);
-        await eventually(() => !api.hub.hasSession('laptop'), 5_000, 'the session to close');
-    });
-
-    test('a revoked runner whose session opens no channel is closed on the next record refresh', async () => {
-        const api = await startApi();
-        const joined = await enrolledRunner(api);
-        const connector = dialOut(api, joined);
-        const running = connector.run();
-        await eventually(() => api.hub.hasSession('laptop'), 5_000, 'the runner session');
-        const elsewhere = new RemoteRunnerService({ database, environment: secretEnvironment, closeConnections: async () => 0, fenceHolders: async () => 0 });
-        await elsewhere.revokeRunner(admin, 'laptop');
-        assert.equal(api.hub.hasSession('laptop'), true, 'no notice reached this process');
-        await api.hub.refreshRecords();
-        await assert.rejects(running, DialOutRefusedError);
-        await eventually(() => !api.hub.hasSession('laptop'), 5_000, 'the session to close');
-    });
-
-    test('a revocation is published to the other API processes', async () => {
-        const published: Array<{ runnerId: string; reason: string }> = [];
-        setRunnerRevocationPublisher(async (runnerId, reason) => { published.push({ runnerId, reason }); });
-        cleanups.push(() => setRunnerRevocationPublisher(undefined));
-        await service.createRunner(admin, { name: 'Runner laptop', id: 'laptop' });
-        await service.revokeRunner(admin, 'laptop');
-        assert.deepEqual(published, [{ runnerId: 'laptop', reason: 'Runner revoked' }]);
-    });
-
-    test('an obsolete session in another API process closes instead of reclaiming the record of the newer one', async () => {
-        const first = await startApi();
-        const second = await startApi();
-        const joined = await enrolledRunner(first);
-        await rawSession(first.url, joined);
-        await eventually(async () => (await directory.lookup('laptop'))?.url === first.url, 5_000, 'the first session record');
-        // The runner's newer session lands on the other process, which takes the record.
-        await rawSession(second.url, joined);
-        await eventually(async () => (await directory.lookup('laptop'))?.url === second.url, 5_000, 'the newer session record');
-        const newer = (await directory.lookup('laptop'))!.sessionId;
-
-        await first.hub.refreshRecords();
-        await eventually(() => !first.hub.hasSession('laptop'), 5_000, 'the obsolete session to close');
-        const record = await directory.lookup('laptop');
-        assert.equal(record?.sessionId, newer, 'the newer session keeps its record');
-        assert.equal(record?.url, second.url);
-        // The obsolete session's end is not a disconnect: the runner is still connected through the newer one.
-        assert.ok((await service.getRunner('laptop'))?.connectedAt);
-        assert.equal(fences.entries.has('laptop'), false);
-
-        // A record that is gone (Redis restarted) is written again by its own session.
-        directory.records.delete('laptop');
-        await second.hub.refreshRecords();
-        assert.equal((await directory.lookup('laptop'))?.sessionId, newer);
-        assert.equal(second.hub.hasSession('laptop'), true);
-    });
-
-    test('a session that ends while it is being announced is not published as connected', async () => {
-        let release!: () => void;
-        const gate = new Promise<void>(resolve => { release = resolve; });
-        // Cancelling the pending fence (the announcement's first step) waits until the session has ended.
-        const gated: RunnerFenceSchedule = { ...fences, cancel: async runnerId => { await gate; await fences.cancel(runnerId); } };
-        const api = await startApi({ fences: gated });
-        const joined = await enrolledRunner(api);
-        const { client, socket } = await rawSession(api.url, joined);
-        await eventually(() => api.hub.hasSession('laptop'), 5_000, 'the session');
-        client.end();
-        socket.terminate();
-        await eventually(() => !api.hub.hasSession('laptop'), 5_000, 'the session to end');
-        release();
-
-        await eventually(() => fences.entries.has('laptop'), 5_000, 'the fence owed to the disconnect');
-        assert.equal(await directory.lookup('laptop'), null, 'no record of the ended session');
-        const runner = await service.getRunner('laptop');
-        assert.equal(runner?.connectedAt, null);
-        assert.ok(runner?.disconnectedAt);
-    });
-
-    test('a runner whose API process died without ending its session is marked disconnected and fenced by another process', async () => {
-        const crashed = await startApi({ fenceSweepMs: 60_000 });
-        const joined = await enrolledRunner(crashed);
-        await rawSession(crashed.url, joined);
-        await eventually(async () => Boolean((await service.getRunner('laptop'))?.connectedAt) && watches.entries.has('laptop'), 5_000, 'the session and its watch');
-        // The process dies: it stops refreshing, and its record expires with it (nothing ends the session).
-        directory.records.delete('laptop');
-
-        // A surviving process, once the record's lifetime has passed.
-        let offset = RUNNER_SESSION_RECORD_TTL_MS + 1;
-        const survivor = await startApi({ now: () => Date.now() + offset, leaseWindowMs: 1_000, fenceSweepMs: 60_000 });
-        assert.deepEqual(await survivor.hub.sweepWatches(), ['laptop']);
-        const runner = await service.getRunner('laptop');
-        assert.equal(runner?.connectedAt, null);
-        assert.ok(runner?.disconnectedAt);
-        assert.equal(watches.entries.has('laptop'), false);
-        // Its holders stay for the lease window, then they are fenced.
-        assert.deepEqual(await survivor.hub.sweepFences(), []);
-        offset += 1_000;
-        assert.deepEqual(await survivor.hub.sweepFences(), ['laptop']);
-        assert.deepEqual(fenced, ['laptop']);
-    });
-
-    test('a live session\'s watch is kept while its holder still records it', async () => {
-        const api = await startApi({ fenceSweepMs: 60_000 });
-        const joined = await enrolledRunner(api);
-        await rawSession(api.url, joined);
-        await eventually(() => watches.entries.has('laptop'), 5_000, 'the watch');
-        const other = await startApi({ now: () => Date.now() + RUNNER_SESSION_RECORD_TTL_MS + 1, fenceSweepMs: 60_000 });
-        assert.deepEqual(await other.hub.sweepWatches(), []);
-        assert.ok((await service.getRunner('laptop'))?.connectedAt);
-        assert.ok(watches.entries.has('laptop'));
-    });
-
     test('without an advertised URL, a worker reaches the session through its own internal API URL', async () => {
         assert.equal(runnerSessionAdvertiseUrl({}), '');
         assert.equal(runnerSessionAdvertiseUrl({ PROPR_INTERNAL_API_URL: 'http://api:4000/' }), 'http://api:4000');

@@ -13,7 +13,6 @@ import {
 } from '@propr/shared';
 import logger from '../utils/logger.js';
 import { registerRunnerConnection } from './runnerConnections.js';
-import type { RemoteRunnerConnectionAttempt } from './remoteRunnerService.js';
 import { RemoteRunnerError } from './remoteRunnerInput.js';
 import {
     RUNNER_SESSION_RECORD_REFRESH_MS,
@@ -24,96 +23,20 @@ import {
 import type { RunnerSessionHolderRecord } from '@propr/shared';
 import { spkiPemFromSshBlob } from './runnerSshKeys.js';
 import { createInstanceStreamChannel } from './runnerStreamChannel.js';
+import {
+    RunnerNotConnectedError,
+    createMemoryRunnerFenceSchedule,
+    sweepDueRunnerFences,
+    sweepLostRunnerSessions,
+    type RunnerFenceSchedule,
+    type RunnerSweepContext,
+} from './runnerSessionFences.js';
+import type { RunnerSessionHubOptions, RunnerSessionTransport, RunnerHubSession as Session } from './runnerSessionHubOptions.js';
+
+export type { RunnerSessionHubOptions, RunnerSessionTransport } from './runnerSessionHubOptions.js';
+export { RunnerNotConnectedError, createMemoryRunnerFenceSchedule, type RunnerFenceSchedule } from './runnerSessionFences.js';
 
 const { Server } = ssh2;
-
-/** The WebSocket (or other byte transport) a runner session arrived on. */
-export interface RunnerSessionTransport {
-    /** Ends the transport with a close code the runner reads (see `RUNNER_SESSION_CLOSE`). */
-    close(code: number, reason: string): void;
-}
-
-/** No session of this runner is held by this API process. */
-export class RunnerNotConnectedError extends Error {
-    readonly code = 'RUNNER_NOT_CONNECTED';
-    constructor(readonly runnerId: string, detail = 'is not connected') {
-        super(`Runner ${runnerId} ${detail}`);
-        this.name = 'RunnerNotConnectedError';
-    }
-}
-
-/** Pending fences of runners whose session ended, so another process can carry them out after a restart. */
-export interface RunnerFenceSchedule {
-    schedule(runnerId: string, dueAt: number): Promise<void>;
-    cancel(runnerId: string): Promise<void>;
-    /** Runner ids whose fence is due at `now`. */
-    due(now: number): Promise<string[]>;
-    /** Removes the entry when it is still the one due at or before `now`. */
-    complete(runnerId: string, now: number): Promise<void>;
-}
-
-export function createMemoryRunnerFenceSchedule(): RunnerFenceSchedule & { entries: Map<string, number> } {
-    const entries = new Map<string, number>();
-    return {
-        entries,
-        async schedule(runnerId, dueAt) { entries.set(runnerId, dueAt); },
-        async cancel(runnerId) { entries.delete(runnerId); },
-        async due(now) { return [...entries].filter(([, dueAt]) => dueAt <= now).map(([runnerId]) => runnerId); },
-        async complete(runnerId, now) { if ((entries.get(runnerId) ?? Infinity) <= now) entries.delete(runnerId); },
-    };
-}
-
-export interface RunnerSessionHubOptions {
-    /** The instance host private key, in the OpenSSH format (see `opensshPrivateKey`). */
-    hostKey: () => Promise<string>;
-    /** Accepts only the enrolled key of an active runner; throws a `RemoteRunnerError` to refuse. */
-    authenticate: (attempt: RemoteRunnerConnectionAttempt) => Promise<unknown>;
-    onConnected?: (runnerId: string) => Promise<void>;
-    /** Called when a runner has no session left anywhere: it is marked disconnected. */
-    onDisconnected?: (runnerId: string) => Promise<void>;
-    /** Fences the admission holders on a runner whose session stayed gone past the lease window. */
-    fenceHolders?: (runnerId: string) => Promise<number>;
-    /**
-     * Whether the runner may still use its session (it is not revoked). Checked
-     * before each protocol channel is opened and on every record refresh, so a
-     * runner revoked through another API process loses its session here too.
-     */
-    isActive?: (runnerId: string) => Promise<boolean>;
-    directory?: RunnerSessionDirectory;
-    fences?: RunnerFenceSchedule;
-    /** Deadlines live sessions' holders keep pushing forward; one that passes means the holder died. */
-    watches?: RunnerFenceSchedule;
-    /** How often the holder refreshes its session records (default `RUNNER_SESSION_RECORD_REFRESH_MS`). */
-    recordRefreshMs?: number;
-    /** This API process, as recorded in the directory. */
-    holderId?: string;
-    /** The internal base URL other processes reach this API process at (read when a runner connects). */
-    advertiseUrl?: string | (() => string);
-    keepaliveIntervalMs?: number;
-    keepaliveCountMax?: number;
-    /** How long a disconnected runner's holders stay before they are fenced (the runner's grace window). */
-    leaseWindowMs?: number;
-    /** How long a connection may take to authenticate. */
-    handshakeTimeoutMs?: number;
-    /** How often due fences are checked. */
-    fenceSweepMs?: number;
-    now?: () => number;
-}
-
-interface Session {
-    id: string;
-    runnerId: string;
-    client: Connection;
-    transport: RunnerSessionTransport;
-    forwardReady: Promise<void>;
-    markForwardReady: () => void;
-    /** Set when another session of this runner replaced this one. */
-    replaced: boolean;
-    ended: boolean;
-    end: (code: number, reason: string) => void;
-    /** Announcement, refreshes and teardown of the session run one after another, in this chain. */
-    lifecycle: Promise<void>;
-}
 
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 30_000;
 const FORWARD_READY_TIMEOUT_MS = 10_000;
@@ -482,66 +405,24 @@ export class RunnerSessionHub {
         return active;
     }
 
-    /**
-     * Marks disconnected the runners whose session holder stopped refreshing
-     * them without ending them (its process was killed or crashed), and
-     * schedules their fence after the lease window.
-     */
-    async sweepWatches(): Promise<string[]> {
-        const lost: string[] = [];
-        let due: string[];
-        try {
-            due = await this.watches.due(this.now());
-        } catch (error) {
-            logger.debug({ err: String(error) }, '[runners] Could not read due runner session watches');
-            return lost;
-        }
-        for (const runnerId of due) {
-            try {
-                if (this.sessions.has(runnerId) || await this.directory.lookup(runnerId)) {
-                    // A holder still records the session: keep watching it.
-                    await this.watches.schedule(runnerId, this.now() + RUNNER_SESSION_RECORD_TTL_MS);
-                    continue;
-                }
-                logger.warn({ runnerId }, '[runners] The API process holding a runner session stopped without ending it; marking the runner disconnected');
-                await this.options.onDisconnected?.(runnerId);
-                // The fence is owed before the watch goes, so a failure in between only repeats this.
-                await this.fences.schedule(runnerId, this.now() + this.leaseWindowMs);
-                await this.watches.complete(runnerId, this.now());
-                lost.push(runnerId);
-            } catch (error) {
-                logger.warn({ runnerId, err: String(error) }, '[runners] Could not recover a lost runner session; retrying');
-            }
-        }
-        return lost;
+    private get sweepContext(): RunnerSweepContext {
+        return {
+            directory: this.directory,
+            fences: this.fences,
+            watches: this.watches,
+            now: this.now,
+            leaseWindowMs: this.leaseWindowMs,
+            hasSession: runnerId => this.sessions.has(runnerId),
+            onDisconnected: this.options.onDisconnected,
+            fenceHolders: this.options.fenceHolders,
+        };
     }
 
+    /** Marks disconnected the runners whose holder died without ending their session; see `sweepLostRunnerSessions`. */
+    sweepWatches(): Promise<string[]> { return sweepLostRunnerSessions(this.sweepContext); }
+
     /** Fences the holders of runners that stayed disconnected past the lease window. */
-    async sweepFences(): Promise<string[]> {
-        const fenced: string[] = [];
-        let due: string[];
-        try {
-            due = await this.fences.due(this.now());
-        } catch (error) {
-            logger.debug({ err: String(error) }, '[runners] Could not read due runner fences');
-            return fenced;
-        }
-        for (const runnerId of due) {
-            try {
-                if (this.sessions.has(runnerId) || await this.directory.lookup(runnerId)) {
-                    await this.fences.cancel(runnerId);
-                    continue;
-                }
-                const count = await (this.options.fenceHolders?.(runnerId) ?? Promise.resolve(0));
-                await this.fences.complete(runnerId, this.now());
-                fenced.push(runnerId);
-                logger.warn({ runnerId, fencedHolders: count }, '[runners] Runner stayed disconnected past the lease window; its holders are fenced');
-            } catch (error) {
-                logger.warn({ runnerId, err: String(error) }, '[runners] Could not fence a disconnected runner; retrying');
-            }
-        }
-        return fenced;
-    }
+    sweepFences(): Promise<string[]> { return sweepDueRunnerFences(this.sweepContext); }
 
     /** Opens a protocol connection to a runner whose session this process holds, as a byte stream. */
     async openStream(runnerId: string): Promise<ServerChannel> {
