@@ -1487,3 +1487,65 @@ test("a missing image is never pulled for a run whose pull policy is never: the 
   assert.equal(h.simulator.containers.has(containerOf("unpulled")), false);
   assert.deepEqual(h.runner.activeRunIds, []);
 });
+
+/** Runs one lease check now (the harness's own timer is set far out). */
+const checkLeasesNow = (runner: ProprRunner) => (runner as unknown as { checkLeases(): Promise<void> }).checkLeases();
+
+test("a run whose lease reap failed and that is then removed explicitly is reported as reaped, and its run id is free again", async (t) => {
+  const h = await harness(t, { leaseCheckMs: 600_000 });
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "r", spec: cloneSpec(), files: [], leaseMs: 20 });
+  await new Promise(resolve => setTimeout(resolve, 50));
+  h.simulator.failRemovals = 1;
+  await checkLeasesNow(h.runner);
+  assert.ok(h.simulator.containers.has(containerOf("r")), "the reap's removal failed");
+  assert.deepEqual(h.runner.activeRunIds, ["r"]);
+  assert.deepEqual(h.runner.pendingReapedRuns, [], "no report before the container is gone");
+
+  assert.deepEqual(await h.instance.request<"remove">({ op: "remove", runId: "r" }), { removed: true });
+  assert.equal(h.simulator.containers.has(containerOf("r")), false);
+  await h.instance.waitFor(() => h.instance.reaped.some(report => report.runId === "r"), 2000, "reap report");
+  assert.deepEqual(h.instance.reaped.map(report => [report.runId, report.reason]), [["r", "lease-expired"]]);
+  assert.deepEqual(JSON.parse(readFileSync(join(h.stateDir, "reaping.json"), "utf8")), [], "the reap obligation is settled durably");
+
+  await h.instance.request<"start">({ op: "start", runId: "r", spec: cloneSpec(), files: [] });
+  assert.deepEqual(h.runner.activeRunIds, ["r"]);
+  assert.equal(h.simulator.containers.get(containerOf("r"))?.state, "running");
+});
+
+for (const settledBy of ["the lease check", "an explicit removal"] as const) test(`a doomed start retired after its reap and its removal failed is reported as reaped once ${settledBy} removes its container`, async (t) => {
+  const h = await harness(t, { leaseCheckMs: 600_000 });
+  h.simulator.program = () => undefined;
+  let releaseStart!: () => void;
+  h.simulator.beforeStart = () => new Promise(resolve => { releaseStart = resolve; });
+  const start = h.instance.request<"start">({ op: "start", runId: "r", spec: cloneSpec(), files: [], leaseMs: 20 });
+  await eventually(() => releaseStart !== undefined, 2000, "start pending");
+  h.simulator.beforeStart = undefined;
+  await new Promise(resolve => setTimeout(resolve, 50));
+
+  // The lease lapses mid-startup: the reap is committed, but its removal fails.
+  h.simulator.failRemovals = 1;
+  await checkLeasesNow(h.runner);
+  // The start gives up and its own cleanup fails; so does an explicit removal, which retires the run.
+  h.simulator.failRemovals = 2;
+  releaseStart();
+  await assert.rejects(start, /removed while it was starting/);
+  await assert.rejects(h.instance.request<"remove">({ op: "remove", runId: "r" }), /Cannot connect/);
+  assert.deepEqual(h.runner.activeRunIds, []);
+  assert.deepEqual(h.runner.pendingCleanups, [containerOf("r")]);
+  assert.deepEqual(h.runner.pendingReapedRuns, []);
+
+  if (settledBy === "the lease check") await checkLeasesNow(h.runner);
+  else assert.deepEqual(await h.instance.request<"remove">({ op: "remove", runId: "r" }), { removed: false });
+  assert.equal(h.simulator.containers.has(containerOf("r")), false);
+  if (settledBy === "an explicit removal") {
+    await h.instance.waitFor(() => h.instance.reaped.some(report => report.runId === "r"), 2000, "reap report from the removal itself");
+    // The plain removal it also owed is settled by the next lease check.
+    await checkLeasesNow(h.runner);
+  }
+  assert.deepEqual(h.runner.pendingCleanups, []);
+  await h.instance.waitFor(() => h.instance.reaped.some(report => report.runId === "r"), 2000, "reap report");
+  assert.deepEqual(h.instance.reaped.map(report => [report.runId, report.reason]), [["r", "lease-expired"]]);
+  await h.instance.request<"start">({ op: "start", runId: "r", spec: cloneSpec(), files: [] });
+  assert.deepEqual(h.runner.activeRunIds, ["r"]);
+});

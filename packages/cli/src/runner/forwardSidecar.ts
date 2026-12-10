@@ -181,7 +181,11 @@ export class ForwardRelay {
     sidecar.stderr.on("data", (chunk: Buffer) => { if (stderr.length < 4096) stderr += chunk.toString("utf8"); });
     sidecar.stdout.on("data", (chunk: Buffer) => this.receive(chunk));
     void sidecar.exited.then((code) => {
-      this.rejectReady(new Error(`Forward sidecar exited (${code ?? "signal"})${stderr.trim() ? `: ${stderr.trim()}` : ""}`));
+      const exit = `exited (${code ?? "signal"})${stderr.trim() ? `: ${stderr.trim()}` : ""}`;
+      this.rejectReady(new Error(`Forward sidecar ${exit}`));
+      // A sidecar that exits without the runner closing it ends every connection abnormally, including one
+      // the run already half-closed: the instance must stop sending on it.
+      if (!this.closed) this.failure ??= `the forward was ended: its sidecar ${exit}`;
       this.shutdown();
     });
   }

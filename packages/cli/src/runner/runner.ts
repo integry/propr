@@ -1271,7 +1271,10 @@ export class ProprRunner {
     if (!run) {
       // A container the runner no longer tracks is removed only when its labels show it is this runner's.
       const name = this.containerName(runId);
-      if (this.owns(await this.backend.inspect(name), runId) && !this.runs.has(runId)) await this.onContainer(name, () => this.backend.remove(name));
+      if (this.owns(await this.backend.inspect(name), runId) && !this.runs.has(runId)) {
+        await this.onContainer(name, () => this.backend.remove(name));
+        this.settleReapOfRemoved(name);
+      }
       return { removed: false };
     }
     if (run.ending) throw new Error(`Run ${runId} is already being stopped and removed`);
@@ -1285,10 +1288,18 @@ export class ProprRunner {
     }
     run.attachment?.detach();
     this.recordExit(run, run.exitCode, "removed");
+    // A run whose lapsed lease committed the runner to reaping it (a reap whose own removal failed)
+    // is reaped by this removal: its report is durable before the obligation and the run's state go.
+    const obligation = this.reapObligations.get(run.container);
+    const owed = obligation && obligation.runId === run.runId ? obligation : undefined;
+    if (owed) {
+      this.recordReaped({ runId: run.runId, reason: "lease-expired", leaseExpiredAt: owed.leaseExpiredAt, reapedAt: this.now(), whileDown: owed.whileDown });
+    }
     // Removal is final: the event is not spooled, since the spool goes with the run.
     const end = run.spool.endOffset;
     this.send({ type: "event", runId, offset: end, end, event: { kind: "lifecycle", state: "removed", exitCode: run.exitCode } });
     this.discard(run);
+    if (owed) this.dropReapObligation(run.container);
     return { removed: true };
   }
 
@@ -1520,6 +1531,17 @@ export class ProprRunner {
     }
     this.orphans.delete(container);
     this.saveOrphans();
+    this.settleReapOfRemoved(container);
+  }
+
+  /**
+   * A container removed by a plain removal may still be owed a committed reap (a doomed run retired
+   * after its reap failed): with no run tracked under the obligation's id to settle it, the removal
+   * settles it, reporting the reap.
+   */
+  private settleReapOfRemoved(container: string): void {
+    const obligation = this.reapObligations.get(container);
+    if (obligation && !this.runs.has(obligation.runId)) this.completeReap(obligation);
   }
 
   /** Records durably that the runner owes a container's removal. */

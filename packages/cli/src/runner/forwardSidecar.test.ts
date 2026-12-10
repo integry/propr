@@ -215,3 +215,46 @@ test("a forward closed normally does not report a half-closed connection again",
   relay.close();
   assert.deepEqual(ended, [[1, undefined], [2, undefined]]);
 });
+
+/** A fake sidecar whose exit the test decides. */
+function exitingSidecar(): BackendProcess & { stdout: PassThrough; stderr: PassThrough; exit(code: number | null): Promise<void> } {
+  let resolveExit!: (code: number | null) => void;
+  const exited = new Promise<number | null>(resolve => { resolveExit = resolve; });
+  return {
+    stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), exited, kill: () => undefined,
+    async exit(code) { resolveExit(code); await exited; await new Promise(resolve => setImmediate(resolve)); },
+  };
+}
+
+test("a sidecar that exits on its own ends every connection with a reason, including one the run had already half-closed", async () => {
+  const sidecar = exitingSidecar();
+  const ended: Array<[number, string | undefined]> = [];
+  const relay = new ForwardRelay(sidecar, { onOpen: () => undefined, onData: () => undefined, onEnd: (connection, reason) => ended.push([connection, reason]) });
+  sidecar.stdout.write(encodeForwardFrame(FORWARD_FRAME.listening, 0, Buffer.from("4000")));
+  assert.equal(await relay.ready, 4000);
+  sidecar.stdout.write(encodeForwardFrame(FORWARD_FRAME.open, 1));
+  sidecar.stdout.write(encodeForwardFrame(FORWARD_FRAME.end, 1));
+  sidecar.stdout.write(encodeForwardFrame(FORWARD_FRAME.open, 2));
+  assert.deepEqual(ended, [[1, undefined]], "the agent's half-close is a normal end");
+  sidecar.stderr.write("boom");
+  await new Promise(resolve => setImmediate(resolve));
+  await sidecar.exit(1);
+  assert.deepEqual(ended.map(([connection]) => connection), [1, 1, 2]);
+  for (const [, reason] of ended.slice(1)) assert.match(reason!, /the forward was ended: its sidecar exited \(1\): boom/);
+  const written = sidecar.stdin.readableLength;
+  relay.write(1, Buffer.from("response"));
+  assert.equal(sidecar.stdin.readableLength, written, "nothing is sent to a sidecar that is gone");
+});
+
+test("a sidecar exiting after the runner closed its forward reports nothing more", async () => {
+  const sidecar = exitingSidecar();
+  const ended: Array<[number, string | undefined]> = [];
+  const relay = new ForwardRelay(sidecar, { onOpen: () => undefined, onData: () => undefined, onEnd: (connection, reason) => ended.push([connection, reason]) });
+  const ready = relay.ready.catch(() => undefined);
+  sidecar.stdout.write(encodeForwardFrame(FORWARD_FRAME.open, 1));
+  sidecar.stdout.write(encodeForwardFrame(FORWARD_FRAME.end, 1));
+  relay.close();
+  await sidecar.exit(null);
+  await ready;
+  assert.deepEqual(ended, [[1, undefined]]);
+});
