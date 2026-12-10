@@ -403,13 +403,33 @@ export function buildHttpService(plan: FlyDeployPlan): JsonObject {
   };
 }
 
+/** Public port of the runner service: dial-out runners join `https://<app>.fly.dev:8443`. */
+export const FLY_RUNNER_PORT = 8443;
+
+/**
+ * The dial-out runner endpoint on its own port, which never starts a stopped
+ * Machine (`autostart: false`). A runner retries its connection while the
+ * control plane is stopped by idle shutdown; through the main service every
+ * attempt would wake it. Here an attempt fails until something else wakes the
+ * instance, and the runner's next attempt then reconnects.
+ */
+export function buildRunnerService(): JsonObject {
+  return {
+    protocol: "tcp",
+    internal_port: FLY_API_PORT,
+    autostop: "off",
+    autostart: false,
+    ports: [{ port: FLY_RUNNER_PORT, handlers: ["tls", "http"] }],
+  };
+}
+
 /** The Machines API `config` (POST /v1/apps/{app}/machines). */
 export function buildMachineConfig(plan: FlyDeployPlan, volume: string = plan.volumeName): JsonObject {
   const config: JsonObject = {
     guest: { cpu_kind: plan.cpuKind, cpus: plan.cpus, memory_mb: plan.memoryMb },
     containers: buildContainers(plan),
     mounts: [{ volume, path: FLY_DATA_PATH }],
-    services: [buildHttpService(plan)],
+    services: [buildHttpService(plan), buildRunnerService()],
     restart: { policy: restartPolicy(plan), ...(plan.idleShutdownAfter ? { max_retries: 10 } : {}) },
     // allInOne drains on SIGTERM; give it time to finish acks and close SQLite.
     stop_config: { signal: "SIGTERM", timeout: "60s" },

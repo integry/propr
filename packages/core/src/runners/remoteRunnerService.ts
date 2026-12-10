@@ -31,6 +31,8 @@ interface RunnerRow {
     enrolment_token_expires_at: string | number | Date | null;
     state: RemoteRunnerState;
     last_seen_at: string | number | Date | null;
+    connected_at?: string | number | Date | null;
+    disconnected_at?: string | number | Date | null;
     reported_capacity: string | null;
     labels: string;
     provider_plugin: string | null;
@@ -110,6 +112,8 @@ function toRunner(row: RunnerRow): RemoteRunner {
         publicKeyFingerprint: row.public_key_fingerprint,
         enrolmentTokenExpiresAt: row.enrolment_token_hash ? toIso(row.enrolment_token_expires_at) : null,
         lastSeenAt: toIso(row.last_seen_at),
+        connectedAt: toIso(row.connected_at ?? null),
+        disconnectedAt: toIso(row.disconnected_at ?? null),
         reportedCapacity: capacity && typeof capacity === 'object' && !Array.isArray(capacity) ? capacity as RemoteRunnerCapacity : null,
         labels: Array.isArray(labels) ? labels.filter((label): label is string => typeof label === 'string') : [],
         providerPlugin: row.provider_plugin,
@@ -375,6 +379,7 @@ export class RemoteRunnerService {
             const now = this.nowIso();
             await trx('runners').where({ id: runnerId }).update({
                 last_seen_at: now,
+                connected_at: now,
                 ...(details.capacity !== undefined ? { reported_capacity: details.capacity === null ? null : JSON.stringify(details.capacity) } : {}),
                 updated_at: now
             });
@@ -383,12 +388,13 @@ export class RemoteRunnerService {
         });
     }
 
-    /** Record that a runner's connection ended. */
+    /** Record that a runner's connection ended: it is marked disconnected. */
     async recordDisconnected(runnerId: string): Promise<void> {
         await this.database.transaction(async trx => {
             const row = await this.row(trx, runnerId);
             if (!row) return;
-            await trx('runners').where({ id: runnerId }).update({ last_seen_at: this.nowIso() });
+            const now = this.nowIso();
+            await trx('runners').where({ id: runnerId }).update({ last_seen_at: now, connected_at: null, disconnected_at: now });
             await writeInstanceAudit(trx, { actor: runnerParty(row), target: runnerParty(row), action: 'runner_disconnected' });
         });
     }

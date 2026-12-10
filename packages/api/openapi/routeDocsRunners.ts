@@ -12,6 +12,8 @@ export const RemoteRunner = component('RemoteRunner', z.object({
   publicKeyFingerprint: z.string().nullable().describe('`SHA256:<base64>` of the enrolled public key; null until enrolment.'),
   enrolmentTokenExpiresAt: isoDateTime.nullable().describe('Expiry of the outstanding enrolment token; null when none is outstanding.'),
   lastSeenAt: isoDateTime.nullable(),
+  connectedAt: isoDateTime.nullable().describe('When the runner\'s current dial-out session was established; null while it has none.'),
+  disconnectedAt: isoDateTime.nullable().describe('When the runner\'s last session ended; null before the first.'),
   reportedCapacity: z.record(z.string(), z.unknown()).nullable().describe('What the runner last reported about its capacity.'),
   labels: z.array(z.string()),
   providerPlugin: z.string().nullable().describe('Plugin that provisioned this runner, if a provider plugin did.'),

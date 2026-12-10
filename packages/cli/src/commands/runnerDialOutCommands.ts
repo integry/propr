@@ -1,0 +1,428 @@
+/**
+ * The dial-out runner commands: `propr runner join` enrols this machine with
+ * an instance and connects out to it; `propr runner run --transport websocket`
+ * (the default once joined) reconnects with the stored key, with no token;
+ * `propr runner status` reports the stored identity and the live connection;
+ * `propr runner install` writes a service definition that starts it at boot.
+ */
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import type { Command } from "commander";
+import { DEFAULT_RUNNER_GRACE_MS, DEFAULT_RUNNER_SPOOL_CAP_BYTES, RUNNER_JOIN_TOKEN_ENV, RUNNER_JOIN_URL_ENV, type RemoteRunnerEnrolmentResult } from "@propr/shared";
+import type { RunnerExecutionBackend } from "../runner/backend.js";
+import { DialOutConnector, DialOutRefusedError, type DialOutOptions, type DialOutStatus } from "../runner/dialOut.js";
+import {
+  RUNNER_CONFIG_VERSION,
+  fingerprint,
+  instanceHashFromHostKey,
+  loadOrCreateRunnerKey,
+  normalizeInstanceUrl,
+  opensshPrivateKeyText,
+  pinnedHostKeyBlob,
+  readRunnerConfig,
+  runnerConfigDir,
+  runnerConfigPath,
+  runnerKeyPath,
+  runnerStatusPath,
+  writePrivateFile,
+  writeRunnerConfig,
+  type RunnerJoinConfig,
+  type RunnerKey,
+} from "../runner/joinConfig.js";
+import { ProprRunner, RunnerRefusedError, StateDirInUseError, runnerIdentityKey } from "../runner/runner.js";
+import { RUNNER_REFUSED_EXIT_CODE, runnerServiceDefinition, servicePath } from "../runner/serviceInstall.js";
+import { createStreamRunnerChannel } from "../runner/stdioChannel.js";
+
+export interface DialOutRunnerOptions {
+  config: RunnerJoinConfig;
+  key: RunnerKey;
+  stateDir: string;
+  spoolCapBytes: number;
+  graceMs: number;
+  backend: RunnerExecutionBackend;
+  log: (line: string) => void;
+  /** Where the live connection status is written for `propr runner status`. */
+  statusPath?: string;
+  onRunner?: (runner: ProprRunner) => void;
+  onConnector?: (connector: DialOutConnector) => void;
+  /** Overrides for the connector (tests shorten timings). */
+  dialOut?: Partial<DialOutOptions>;
+  sampleIntervalMs?: number;
+  leaseCheckMs?: number;
+  /** Stop on SIGINT and SIGTERM (default true). */
+  handleSignals?: boolean;
+}
+
+/** The state directory of a joined runner: under its config directory, one per runner id and instance. */
+export function dialOutStateDir(configDir: string, config: RunnerJoinConfig): string {
+  return join(configDir, config.runnerId, runnerIdentityKey({ runnerId: config.runnerId, instanceHash: config.instanceHash }));
+}
+
+function writeStatus(path: string | undefined, config: RunnerJoinConfig, status: DialOutStatus): void {
+  if (!path) return;
+  try {
+    writePrivateFile(path, `${JSON.stringify({ pid: process.pid, runnerId: config.runnerId, instanceUrl: config.instanceUrl, ...status }, null, 2)}\n`);
+  } catch {
+    // Status is informational; a full disk must not stop the runner.
+  }
+}
+
+/**
+ * Runs a joined runner: supervises its runs in Docker and keeps a dial-out
+ * session to the instance, reconnecting with backoff. Every protocol
+ * connection the instance opens through the session attaches to the runner
+ * (a newer one replaces an older one), so a worker reattaches after an API
+ * restart, a dropped network or the machine sleeping; runs whose lease lapsed
+ * meanwhile were removed by the runner and are reported when it reconnects.
+ */
+export async function runDialOutRunner(options: DialOutRunnerOptions): Promise<void> {
+  const { config, log } = options;
+  let runner: ProprRunner;
+  try {
+    runner = new ProprRunner({
+      runnerId: config.runnerId,
+      instanceHash: config.instanceHash,
+      stateDir: options.stateDir,
+      backend: options.backend,
+      spoolCapBytes: options.spoolCapBytes,
+      graceMs: options.graceMs,
+      log,
+      ...(options.sampleIntervalMs !== undefined ? { sampleIntervalMs: options.sampleIntervalMs } : {}),
+      ...(options.leaseCheckMs !== undefined ? { leaseCheckMs: options.leaseCheckMs } : {}),
+    });
+  } catch (error) {
+    if (error instanceof StateDirInUseError) {
+      throw new Error(`Another runner process already serves runner ${config.runnerId} from ${options.stateDir}`);
+    }
+    throw error;
+  }
+  try {
+    await runner.start();
+  } catch (error) {
+    await runner.shutdown();
+    throw error;
+  }
+  options.onRunner?.(runner);
+  const connector = new DialOutConnector({
+    instanceUrl: config.instanceUrl,
+    runnerId: config.runnerId,
+    privateKey: opensshPrivateKeyText(options.key.privateKey),
+    hostKeyBlob: pinnedHostKeyBlob(config.hostKey),
+    onChannel: (stream) => {
+      const channel = createStreamRunnerChannel(stream, stream);
+      runner.connect(channel).then(
+        () => log(`The instance attached (${runner.activeRunIds.length} run(s) in flight)`),
+        (error: unknown) => {
+          if (error instanceof RunnerRefusedError) log(`The instance refused this runner: ${error.message}`);
+          else log(`Protocol connection failed: ${error instanceof Error ? error.message : String(error)}`);
+        },
+      );
+    },
+    log,
+    onStatus: status => writeStatus(options.statusPath, config, status),
+    ...options.dialOut,
+  });
+  options.onConnector?.(connector);
+  const stop = () => connector.stop();
+  if (options.handleSignals !== false) {
+    process.once("SIGINT", stop);
+    process.once("SIGTERM", stop);
+  }
+  try {
+    await connector.run();
+  } finally {
+    process.off("SIGINT", stop);
+    process.off("SIGTERM", stop);
+    await runner.shutdown();
+  }
+}
+
+export interface RunnerDialOutDependencies {
+  environment?: NodeJS.ProcessEnv;
+  fetchImpl?: typeof fetch;
+  platform?: NodeJS.Platform;
+  /** Standard output of the commands (status, install). */
+  out?: (line: string) => void;
+  log?: (line: string) => void;
+  createBackend?: () => RunnerExecutionBackend;
+  onRunner?: (runner: ProprRunner) => void;
+  onConnector?: (connector: DialOutConnector) => void;
+  dialOut?: Partial<DialOutOptions>;
+  sampleIntervalMs?: number;
+  leaseCheckMs?: number;
+  handleSignals?: boolean;
+  /** The program a service starts (`node <cli entry>`); defaults to this process's. */
+  serviceCommand?: string[];
+}
+
+/** Exchanges the one-time enrolment token and the runner's public key for its identity and the instance host key. */
+export async function enrolRunner(
+  instanceUrl: string,
+  token: string,
+  publicKeyPem: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<RemoteRunnerEnrolmentResult> {
+  let response: Response;
+  try {
+    response = await fetchImpl(`${instanceUrl}/api/runners/enrol`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ token, publicKey: publicKeyPem }),
+    });
+  } catch (error) {
+    throw new Error(`Could not reach ${instanceUrl}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const body = await response.json().catch(() => ({})) as Partial<RemoteRunnerEnrolmentResult> & { error?: string };
+  if (!response.ok) throw new Error(`Enrolment refused (HTTP ${response.status}): ${body.error ?? response.statusText}`);
+  if (typeof body.runnerId !== "string" || typeof body.hostKey !== "string") {
+    throw new Error("The instance answered the enrolment without a runner id and host key");
+  }
+  return { runnerId: body.runnerId, hostKey: body.hostKey, hostKeyFingerprint: body.hostKeyFingerprint ?? fingerprint(body.hostKey) };
+}
+
+/**
+ * Enrols this machine on first use, or returns the stored identity when it
+ * already joined the same instance. A token is needed only for the first join.
+ */
+export async function joinInstance(input: {
+  configDir: string;
+  instanceUrl?: string;
+  token?: string;
+  fetchImpl?: typeof fetch;
+  log: (line: string) => void;
+}): Promise<{ config: RunnerJoinConfig; key: RunnerKey; enrolled: boolean }> {
+  const existing = readRunnerConfig(input.configDir);
+  const instanceUrl = input.instanceUrl ? normalizeInstanceUrl(input.instanceUrl) : undefined;
+  if (existing) {
+    if (instanceUrl && instanceUrl !== existing.instanceUrl) {
+      throw new Error(`This runner already joined ${existing.instanceUrl}. Use another --config-dir (or PROPR_RUNNER_HOME) to join ${instanceUrl}, or remove ${runnerConfigPath(input.configDir)} to leave.`);
+    }
+    const { key } = loadJoinedRunner(input.configDir);
+    if (input.token) input.log(`Already joined ${existing.instanceUrl} as runner ${existing.runnerId}; the token is not needed and was not used.`);
+    return { config: existing, key, enrolled: false };
+  }
+  if (!instanceUrl) throw new Error(`The instance URL is required to join: pass it as an argument or set ${RUNNER_JOIN_URL_ENV}`);
+  if (!input.token) throw new Error(`An enrolment token is required to join: pass --token or set ${RUNNER_JOIN_TOKEN_ENV}`);
+  const key = loadOrCreateRunnerKey(input.configDir);
+  const result = await enrolRunner(instanceUrl, input.token, key.publicKeyPem, input.fetchImpl);
+  const config: RunnerJoinConfig = {
+    version: RUNNER_CONFIG_VERSION,
+    instanceUrl,
+    runnerId: result.runnerId,
+    hostKey: result.hostKey,
+    hostKeyFingerprint: result.hostKeyFingerprint,
+    instanceHash: instanceHashFromHostKey(result.hostKeyFingerprint),
+    publicKeyFingerprint: key.fingerprint,
+    enrolledAt: new Date().toISOString(),
+  };
+  writeRunnerConfig(input.configDir, config);
+  input.log(`Enrolled as runner ${config.runnerId}; pinned instance host key ${config.hostKeyFingerprint}`);
+  return { config, key, enrolled: true };
+}
+
+function processAlive(pid: unknown): boolean {
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+export interface RunnerStatusReport {
+  joined: boolean;
+  configDir: string;
+  instanceUrl?: string;
+  runnerId?: string;
+  publicKeyFingerprint?: string;
+  hostKeyFingerprint?: string;
+  enrolledAt?: string;
+  process: { running: boolean; pid?: number };
+  connection?: DialOutStatus;
+}
+
+export function readRunnerStatus(configDir: string): RunnerStatusReport {
+  const config = readRunnerConfig(configDir);
+  if (!config) return { joined: false, configDir, process: { running: false } };
+  let live: (DialOutStatus & { pid?: number }) | undefined;
+  const statusPath = runnerStatusPath(configDir);
+  if (existsSync(statusPath)) {
+    try { live = JSON.parse(readFileSync(statusPath, "utf8")) as DialOutStatus & { pid?: number }; } catch { live = undefined; }
+  }
+  const running = processAlive(live?.pid) && live?.state !== "stopped" && live?.state !== "refused";
+  return {
+    joined: true,
+    configDir,
+    instanceUrl: config.instanceUrl,
+    runnerId: config.runnerId,
+    publicKeyFingerprint: config.publicKeyFingerprint,
+    hostKeyFingerprint: config.hostKeyFingerprint,
+    enrolledAt: config.enrolledAt,
+    process: { running, ...(live?.pid ? { pid: live.pid } : {}) },
+    ...(live ? { connection: { state: live.state, since: live.since, failures: live.failures, ...(live.nextAttemptAt ? { nextAttemptAt: live.nextAttemptAt } : {}), ...(live.lastError ? { lastError: live.lastError } : {}) } } : {}),
+  };
+}
+
+function describeStatus(report: RunnerStatusReport): string[] {
+  if (!report.joined) return [`Not joined (config directory ${report.configDir}). Run \`propr runner join <instance-url> --token <token>\`.`];
+  const lines = [
+    `Runner:       ${report.runnerId}`,
+    `Instance:     ${report.instanceUrl}`,
+    `Runner key:   ${report.publicKeyFingerprint}`,
+    `Instance key: ${report.hostKeyFingerprint} (pinned)`,
+    `Enrolled:     ${report.enrolledAt}`,
+  ];
+  if (!report.process.running) {
+    lines.push(`Process:      not running${report.connection?.state === "refused" ? ` (refused: ${report.connection.lastError ?? "by the instance"})` : ""}`);
+    return lines;
+  }
+  const connection = report.connection;
+  const since = connection ? new Date(connection.since).toISOString() : "";
+  lines.push(`Process:      running (pid ${report.process.pid})`);
+  if (connection?.state === "connected") lines.push(`Connection:   connected since ${since}`);
+  else if (connection) {
+    lines.push(`Connection:   ${connection.state} since ${since}${connection.nextAttemptAt ? `, next attempt ${new Date(connection.nextAttemptAt).toISOString()}` : ""}`);
+    if (connection.lastError) lines.push(`Last error:   ${connection.lastError}`);
+  }
+  return lines;
+}
+
+export function addDialOutRunnerCommands(runner: Command, dependencies: RunnerDialOutDependencies & {
+  parseRunOptions: (options: { spoolCapMib: string; graceSeconds: string }) => { spoolCapBytes: number; graceMs: number };
+  defaultBackend: () => RunnerExecutionBackend;
+}): { startJoined: (configDir: string, config: RunnerJoinConfig, key: RunnerKey, options: { spoolCapMib: string; graceSeconds: string; stateDir?: string }) => Promise<void> } {
+  const environment = dependencies.environment ?? process.env;
+  const log = dependencies.log ?? ((line: string) => process.stderr.write(`[propr runner] ${line}\n`));
+  const out = dependencies.out ?? ((line: string) => process.stdout.write(`${line}\n`));
+  const configDirOf = (option?: string) => resolve(option ?? runnerConfigDir(environment));
+
+  const startJoined = async (configDir: string, config: RunnerJoinConfig, key: RunnerKey, options: { spoolCapMib: string; graceSeconds: string; stateDir?: string }) => {
+    const limits = dependencies.parseRunOptions(options);
+    try {
+      await runDialOutRunner({
+        config,
+        key,
+        stateDir: options.stateDir ?? dialOutStateDir(configDir, config),
+        ...limits,
+        backend: dependencies.createBackend?.() ?? dependencies.defaultBackend(),
+        log,
+        statusPath: runnerStatusPath(configDir),
+        ...(dependencies.onRunner ? { onRunner: dependencies.onRunner } : {}),
+        ...(dependencies.onConnector ? { onConnector: dependencies.onConnector } : {}),
+        ...(dependencies.dialOut ? { dialOut: dependencies.dialOut } : {}),
+        ...(dependencies.sampleIntervalMs !== undefined ? { sampleIntervalMs: dependencies.sampleIntervalMs } : {}),
+        ...(dependencies.leaseCheckMs !== undefined ? { leaseCheckMs: dependencies.leaseCheckMs } : {}),
+        ...(dependencies.handleSignals !== undefined ? { handleSignals: dependencies.handleSignals } : {}),
+      });
+    } catch (error) {
+      if (!(error instanceof DialOutRefusedError)) throw error;
+      // A refused runner exits 78, which its service definition does not restart.
+      log(`Stopped: ${error.message}`);
+      process.exitCode = RUNNER_REFUSED_EXIT_CODE;
+    }
+  };
+
+  runner
+    .command("join")
+    .description("Enrol this machine with an instance (first use) and connect out to it")
+    .argument("[instance-url]", `Instance URL the runner dials (public API URL or hosted UI tunnel); default: $${RUNNER_JOIN_URL_ENV}`)
+    .option("--token <token>", `One-time enrolment token from Settings or the admin API; default: $${RUNNER_JOIN_TOKEN_ENV}`)
+    .option("--config-dir <dir>", "Where the runner key and identity are stored (default: $PROPR_RUNNER_HOME or ~/.propr/runner)")
+    .option("--state-dir <dir>", "Directory for spools and leases (default: under the config directory)")
+    .option("--spool-cap-mib <n>", "Per-run spool cap in MiB", String(DEFAULT_RUNNER_SPOOL_CAP_BYTES / (1024 * 1024)))
+    .option("--grace-seconds <n>", "How long runs survive a dropped connection", String(DEFAULT_RUNNER_GRACE_MS / 1000))
+    .option("--no-connect", "Enrol and store the identity, but do not connect")
+    .addHelpText("after", `
+On first use the runner generates an Ed25519 key (stored with owner-only
+permissions), presents the one-time token with its public key, and pins the
+instance host key it receives. Later starts (\`propr runner join\` again, or
+\`propr runner run\`) need no token.
+
+The runner opens only outbound connections: a WebSocket to
+<instance-url>/api/runners/connect carrying an SSH session. Nothing listens on
+this machine. It reconnects with backoff after the instance restarts and
+after this machine sleeps.
+
+For a boot script or container entrypoint, set ${RUNNER_JOIN_URL_ENV} and
+${RUNNER_JOIN_TOKEN_ENV} instead of passing arguments.
+`)
+    .action(async (urlArgument: string | undefined, options: {
+      token?: string; configDir?: string; stateDir?: string; spoolCapMib: string; graceSeconds: string; connect: boolean;
+    }) => {
+      const configDir = configDirOf(options.configDir);
+      const instanceUrl = urlArgument ?? (environment[RUNNER_JOIN_URL_ENV]?.trim() || undefined);
+      const token = options.token ?? (environment[RUNNER_JOIN_TOKEN_ENV]?.trim() || undefined);
+      const { config, key } = await joinInstance({
+        configDir, ...(instanceUrl ? { instanceUrl } : {}), ...(token ? { token } : {}),
+        ...(dependencies.fetchImpl ? { fetchImpl: dependencies.fetchImpl } : {}), log,
+      });
+      if (!options.connect) return;
+      await startJoined(configDir, config, key, options);
+    });
+
+  runner
+    .command("status")
+    .description("Show this machine's runner identity and whether it is connected")
+    .option("--config-dir <dir>", "Runner config directory (default: $PROPR_RUNNER_HOME or ~/.propr/runner)")
+    .option("--json", "Print the status as JSON")
+    .action((options: { configDir?: string; json?: boolean }) => {
+      const report = readRunnerStatus(configDirOf(options.configDir));
+      if (options.json) out(JSON.stringify(report, null, 2));
+      else for (const line of describeStatus(report)) out(line);
+    });
+
+  runner
+    .command("install")
+    .description("Write a service definition that starts the joined runner at boot (systemd on Linux, a launchd user agent on macOS)")
+    .option("--config-dir <dir>", "Runner config directory (default: $PROPR_RUNNER_HOME or ~/.propr/runner)")
+    .option("--system", "Linux: write a system unit to /etc/systemd/system (needs root) instead of a user unit")
+    .option("--user <name>", "Linux system unit: the account the runner runs as (default: the current user)")
+    .option("--output <path>", "Write the definition here instead of the default location")
+    .option("--print", "Print the definition instead of writing it")
+    .action((options: { configDir?: string; system?: boolean; user?: string; output?: string; print?: boolean }) => {
+      const configDir = configDirOf(options.configDir);
+      const config = readRunnerConfig(configDir);
+      if (!config) throw new Error(`This machine has not joined an instance (config directory ${configDir}); run \`propr runner join\` first.`);
+      const platform = dependencies.platform ?? process.platform;
+      const command = dependencies.serviceCommand ?? [process.execPath, resolve(process.argv[1] ?? "propr")];
+      const definition = runnerServiceDefinition({
+        platform,
+        command: [...command, "runner", "run", "--transport", "websocket"],
+        environment: {
+          PROPR_RUNNER_HOME: configDir,
+          HOME: environment.HOME ?? homedir(),
+          PATH: servicePath(platform, environment.PATH),
+        },
+        ...(options.system ? { system: true } : {}),
+        ...(options.user ? { user: options.user } : {}),
+        ...(options.output ? { path: resolve(options.output) } : {}),
+        ...(environment.HOME ? { home: environment.HOME } : {}),
+      });
+      if (options.print) {
+        out(definition.content);
+        return;
+      }
+      writePrivateFile(definition.path, definition.content);
+      out(`Wrote ${definition.path}`);
+      out("Start it now and at every boot with:");
+      for (const line of definition.activate) out(`  ${line}`);
+    });
+
+  return { startJoined };
+}
+
+/** Loads a joined runner for `propr runner run --transport websocket`. */
+export function loadJoinedRunner(configDir: string): { config: RunnerJoinConfig; key: RunnerKey } {
+  const config = readRunnerConfig(configDir);
+  if (!config) throw new Error(`This machine has not joined an instance (config directory ${configDir}); run \`propr runner join <instance-url> --token <token>\` first.`);
+  if (!existsSync(runnerKeyPath(configDir))) {
+    throw new Error(`The runner key ${runnerKeyPath(configDir)} is missing; remove ${runnerConfigPath(configDir)} and join again with a new token.`);
+  }
+  const key = loadOrCreateRunnerKey(configDir);
+  if (key.fingerprint !== config.publicKeyFingerprint) {
+    throw new Error(`The runner key in ${runnerKeyPath(configDir)} is not the key enrolled as ${config.runnerId}; restore it, or remove ${runnerConfigPath(configDir)} and join again with a new token.`);
+  }
+  return { config, key };
+}

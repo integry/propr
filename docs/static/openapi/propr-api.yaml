@@ -18219,6 +18219,18 @@ components:
             - type: string
               format: date-time
             - type: "null"
+        connectedAt:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+          description: When the runner's current dial-out session was established; null while it has none.
+        disconnectedAt:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+          description: When the runner's last session ended; null before the first.
         reportedCapacity:
           anyOf:
             - type: object
@@ -18268,6 +18280,8 @@ components:
         - publicKeyFingerprint
         - enrolmentTokenExpiresAt
         - lastSeenAt
+        - connectedAt
+        - disconnectedAt
         - reportedCapacity
         - labels
         - providerPlugin

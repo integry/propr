@@ -4,6 +4,7 @@ import knex, { type Knex } from 'knex';
 import { RemoteRunnerService, type RemoteRunnerError } from '@propr/core';
 import { up as createInstanceMemberTables } from '../../core/src/db/migrations/20260730000000_create_instance_members.js';
 import { up as createRunnerTables } from '../../core/src/db/migrations/20261207000000_create_runners.js';
+import { up as addRunnerConnectionState } from '../../core/src/db/migrations/20261210000000_add_runner_connection_state.js';
 import type { GitHubUser } from '../authTypes.js';
 
 export const admin: GitHubUser = {
@@ -49,6 +50,7 @@ export async function openRunnerFixture(now: () => number): Promise<{ database: 
     const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
     await createInstanceMemberTables(database);
     await createRunnerTables(database);
+    await addRunnerConnectionState(database);
     const fenced: string[] = [];
     const service = new RemoteRunnerService({
         database,

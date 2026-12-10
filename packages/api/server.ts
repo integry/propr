@@ -152,6 +152,7 @@ import { createInstanceSpritesRoutes } from './routes/instanceSpritesRoutes.js';
 import { createRunnerRouteEntries } from './runnerRouteRegistry.js';
 import { createRunnerRoutes } from './routes/runnerRoutes.js';
 import { createIdleActivityMiddleware, createWakeHandler, startApiIdleShutdown } from './idleShutdownIntegration.js';
+import { startRunnerSessions } from './runnerSessionSetup.js';
 import { registerDesktopApiBoundary } from './desktopApiBoundary.js';
 import {
   startVisualPreviewOAuthRefreshScheduler,
@@ -365,6 +366,7 @@ let desktopPairingCleanupTimer: NodeJS.Timeout | undefined;
 let visualPreviewOAuthRefreshScheduler: VisualPreviewOAuthRefreshScheduler | undefined;
 let connectMcpRegistration: ConnectRegistrationManager | undefined;
 let stopApiIdleShutdown: (() => Promise<void>) | undefined;
+let runnerSessions: ReturnType<typeof startRunnerSessions> | undefined;
 
 function createDemoTaskQueue(): Queue {
   return {
@@ -887,6 +889,9 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
         countSessions: () => socketService.getConnectedClientCount(),
         log: { info: (details, message) => console.log(`[idle-shutdown] ${message}`, details) },
       });
+      // Dial-out runner sessions: their own WebSocket endpoint and authentication,
+      // outside the Express pipeline, so they are not idle-shutdown activity.
+      runnerSessions = startRunnerSessions({ server: httpServer, database: db, redis: getIoRedisClient(), port: PORT });
       await initializeUltrafix(getIoRedisClient());
       // Register the webhook processors in THIS (API) process ONLY when the API
       // actually serves webhooks — i.e. direct_webhook mode, where this process
@@ -953,6 +958,7 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
           { name: 'config reload subscriber', close: () => configReloadSubscription?.close() ?? Promise.resolve() },
           { name: 'ultrafix state redis', close: () => closeUltrafixStateRedis() },
           { name: 'idle shutdown activity', close: () => stopApiIdleShutdown?.() ?? Promise.resolve() },
+          { name: 'runner sessions', close: () => runnerSessions?.close() ?? Promise.resolve() },
           { name: 'socket service', close: () => closeSocketService() },
           { name: 'browser sessions', close: () => socketAuthMiddleware.close() },
           { name: 'io redis client', close: () => getIoRedisClient().quit() }

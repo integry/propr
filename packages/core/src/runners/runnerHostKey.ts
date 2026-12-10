@@ -114,6 +114,18 @@ export async function requireUsableRunnerHostKey(
     return hostKey;
 }
 
+/**
+ * The instance host private key, for the runner session server that proves
+ * to a connecting runner it is the instance the runner pinned. Never leaves
+ * the process.
+ */
+export async function loadRunnerHostPrivateKey(
+    database: Knex,
+    environment: NodeJS.ProcessEnv = process.env
+): Promise<KeyObject> {
+    return hostPrivateKey(database, environment);
+}
+
 /** Sign a runner's challenge with the host key, proving this is the instance it pinned. */
 export async function signWithRunnerHostKey(
     database: Knex,
