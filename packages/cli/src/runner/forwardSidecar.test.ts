@@ -253,7 +253,7 @@ test("a forward closed normally does not report a half-closed connection again",
 });
 
 /** A fake sidecar whose exit the test decides. */
-function exitingSidecar(): BackendProcess & { stdout: PassThrough; stderr: PassThrough; exit(code: number | null): Promise<void> } {
+function exitingSidecar(): BackendProcess & { stdin: PassThrough; stdout: PassThrough; stderr: PassThrough; exit(code: number | null): Promise<void> } {
   let resolveExit!: (code: number | null) => void;
   const exited = new Promise<number | null>(resolve => { resolveExit = resolve; });
   return {
