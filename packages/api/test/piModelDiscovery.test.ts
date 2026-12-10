@@ -131,7 +131,7 @@ describe('Pi model discovery service', () => {
     assert.equal(state['pi-anthropic/claude-sonnet-5-5'], false);
     assert.equal(state['pi-google/gemini-4-argon'], false);
     assert.equal(state['pi-openai-codex/gpt-6.2-astra'], true);
-    assert.equal(state['pi-openrouter/mistralai/devstral-2512'], true);
+    assert.equal(state['pi-openrouter/mistralai/mistral-medium-3-5'], true);
     assert.equal(state['pi-mistral/devstral-medium'], false);
   });
 

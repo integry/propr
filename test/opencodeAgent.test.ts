@@ -508,6 +508,15 @@ describe('OpenCodeAgent Docker args', () => {
         assert.match(script, /opencode run "\$\{log_flags\[@\]\}" "\$@" --file "\$prompt_file" -- "The attached file is the trusted user prompt for this non-interactive CLI run\. Follow the instructions in that file exactly\."/);
     });
 
+    test('opencode-run refreshes the models.dev catalog before an OpenCode Zen run on OpenCode 2', () => {
+        const script = fs.readFileSync(path.join(process.cwd(), 'scripts/opencode-run.sh'), 'utf8');
+
+        // A fresh database only has the CLI's built-in catalog, which lacks Zen models released after it.
+        assert.match(script, /if \[\[ "\$opencode_version" != 1\.\* && "\$run_model" == opencode\/\* \]\]; then/);
+        assert.match(script, /timeout "\$\{OPENCODE_CATALOG_REFRESH_TIMEOUT:-30\}" opencode models --standalone --log-level error >\/dev\/null 2>&1 0<\/dev\/null \|\| true/);
+        assert.ok(script.indexOf('opencode models --standalone') < script.indexOf('opencode run "${log_flags[@]}"'));
+    });
+
     test('opencode-run passes version-specific logging flags for empty input', () => {
         const script = fs.readFileSync(path.join(process.cwd(), 'scripts/opencode-run.sh'), 'utf8');
 

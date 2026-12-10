@@ -461,7 +461,7 @@ Implementation prompts are written to a temporary prompt file and passed to Vibe
 
 ### Pi
 
-Pi uses `Dockerfile.agent` and the `propr/agent` image. The `pi-cli` build stage installs `@earendil-works/pi-coding-agent` at `PI_CLI_VERSION` (1.6.1 by default) and checks that `pi --help` lists every flag ProPR passes. `scripts/agent-entrypoint.sh` hands a container started with `PROPR_AGENT_TYPE=pi` (or a `pi` command) to `scripts/pi-entrypoint.sh`.
+Pi uses `Dockerfile.agent` and the `propr/agent` image. The `pi-cli` build stage installs `@earendil-works/pi-coding-agent` at `PI_CLI_VERSION` (1.9.0 by default) and checks that `pi --help` lists every flag ProPR passes. `scripts/agent-entrypoint.sh` hands a container started with `PROPR_AGENT_TYPE=pi` (or a `pi` command) to `scripts/pi-entrypoint.sh`.
 
 Common settings:
 

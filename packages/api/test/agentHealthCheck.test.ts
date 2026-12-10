@@ -187,7 +187,7 @@ test('distinguishes authentication, quota, HTTP 429, and unrelated failures for 
 test('Pi checks the default model provider without running a prompt', async () => {
   const pi: AgentConfig = {
     id: 'pi', type: 'pi', alias: 'pi', enabled: true, configPath: '~/.pi/agent', dockerImage: 'propr/agent:test',
-    supportedModels: ['pi-openrouter/mistralai/devstral-2512', 'pi-anthropic/claude-sonnet-5-5'], defaultModel: 'pi-openrouter/mistralai/devstral-2512',
+    supportedModels: ['pi-openrouter/mistralai/mistral-medium-3-5', 'pi-anthropic/claude-sonnet-5-5'], defaultModel: 'pi-openrouter/mistralai/mistral-medium-3-5',
   };
   const outcomes = [
     { status: 'ready', provider: 'openrouter', authType: 'api_key' },
@@ -228,7 +228,7 @@ test('Pi checks the default model provider without running a prompt', async () =
 
 test('Pi rechecks readiness when the default provider changes during the credential probe', async () => {
   const anthropic = 'pi-anthropic/claude-sonnet-5-5';
-  const openrouter = 'pi-openrouter/mistralai/devstral-2512';
+  const openrouter = 'pi-openrouter/mistralai/mistral-medium-3-5';
   let pi: AgentConfig = { ...config, id: 'pi', type: 'pi', supportedModels: [anthropic, openrouter], defaultModel: anthropic };
   const checkedModels: string[] = [];
   let finish!: () => void;

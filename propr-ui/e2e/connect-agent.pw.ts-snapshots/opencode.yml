@@ -7,5 +7,5 @@
   - paragraph: Run opencode mcp auth propr to sign in, then opencode mcp list to check its status.
   - paragraph:
     - text: Syntax checked against
-    - link "OpenCode 2.4.2":
+    - link "OpenCode 2.5.1":
       - /url: https://opencode.ai/docs/mcp-servers/

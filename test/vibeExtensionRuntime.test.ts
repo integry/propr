@@ -231,7 +231,7 @@ describe('Vibe entrypoint exclusive MCP', { skip: tomlPython() ? false : 'needs 
 
 // Optional contract check against the pinned PyPI package (no API calls):
 // PROPR_VIBE_PYTHON=/path/to/venv/bin/python npx tsx --test test/vibeExtensionRuntime.test.ts
-// Install mistral-vibe==3.1.5 in that venv first.
+// Install mistral-vibe==3.2.2 in that venv first.
 test('installed Vibe 3 resolves only the run catalog and skills, and reaches a stub stdio server through the bridge', {
     skip: !process.env.PROPR_VIBE_PYTHON,
 }, () => {

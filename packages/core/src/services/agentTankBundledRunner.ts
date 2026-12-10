@@ -21,6 +21,7 @@ import {
     settleClaudeHostRefresh,
     type ClaudeOAuthRefreshStatus,
 } from './agentTankClaudeOAuthRefresh.js';
+import { noteClaudeProbeMeasured, noteClaudeProbeRefresh, stageClaudeProbeLogin } from './agentTankClaudeLoginOutcome.js';
 import { parseAgentTankStatusMap, toProprAgent, type AgentStatusResponse } from './agentTankTypes.js';
 import { buildBundledUsageView, describesConfiguredAccount, noteUnmeasured, outstandingProbeIssue, recordLastKnown, resetLastKnown, type BundledUsageView } from './agentTankBundledLastKnown.js';
 
@@ -261,6 +262,7 @@ async function runDockerProbe(dockerSources: BundledCredentialSource[]): Promise
         for (const source of sources) {
             if (source.entry.provider === 'claude') {
                 const status = await refreshClaudeCredentials(source, image);
+                await noteClaudeProbeRefresh(source.agent.id, source.hostPath, status);
                 // Anything else is either still expired or unknown. Agent Tank
                 // would then retry the refresh inside the container: traffic the
                 // cooldown must stop, and a rotated token that dies with the
@@ -283,6 +285,9 @@ async function runDockerProbe(dockerSources: BundledCredentialSource[]): Promise
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
             const entries = sources.map(source => source.entry);
             const aliases = Object.fromEntries(entries.map(entry => [entry.provider, entry.alias]));
+            // The Claude login the container is about to read from its mount.
+            const claude = sources.find(source => source.entry.provider === 'claude');
+            const claudeLogin = claude && stageClaudeProbeLogin(claude.agent.id, claude.hostPath);
 
             const result = await executeDockerCommand('docker', [
                 'run', '--rm', '--user', '0:0', '--entrypoint', '/bin/sh',
@@ -307,7 +312,9 @@ async function runDockerProbe(dockerSources: BundledCredentialSource[]): Promise
             });
 
             if (result.exitCode === 0) {
-                return { agents: parseBundledAgentTankOutput(result.stdout || ''), aliases, unmeasured };
+                const agents = parseBundledAgentTankOutput(result.stdout || '');
+                await noteClaudeProbeMeasured(claudeLogin, agents.claude, Date.now());
+                return { agents, aliases, unmeasured };
             }
 
             const stderr = result.stderr || '';
@@ -361,6 +368,7 @@ async function runBundledAgentTank(options: { operator?: boolean } = {}): Promis
         const measured: BundledRunResult & { measuredAt: Record<string, number> } = { agents: {}, aliases: {}, measuredAt: {} };
         for (const result of run.results) {
             const agents = parseBundledAgentTankOutput(result.stdout);
+            await noteClaudeProbeMeasured(result.claudeLogin, agents.claude, result.measuredAt);
             Object.assign(measured.agents, agents);
             Object.assign(measured.aliases, result.aliases);
             for (const provider of Object.keys(agents)) measured.measuredAt[provider] = result.measuredAt;

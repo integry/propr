@@ -1,0 +1,86 @@
+/**
+ * A Claude login the provider rejected keeps its Usage line, marked
+ * "Login expired", instead of the block quietly dropping Claude.
+ */
+
+import { mock, test } from 'node:test';
+import assert from 'node:assert/strict';
+
+process.env.NODE_ENV = 'test';
+
+const CLAUDE_UNUSABLE = 'Claude Code credentials could not be refreshed, so its usage was not measured this time.';
+
+let snapshot: Record<string, unknown> | undefined;
+let view: { agents: Record<string, unknown>; measuredAt: Record<string, string>; stale: string[]; detail?: string };
+
+await mock.module('@propr/core', {
+  namedExports: {
+    loadAgentTankSettings: async () => ({ mode: 'bundled', enabled: true, url: 'http://0.0.0.0:3456' }),
+    getAgentTankStatuses: async () => snapshot,
+    getBundledUsageView: async () => view,
+    getBundledAgentTankProbeIssue: () => view.detail,
+    observeAgentTankUsageSnapshot: async () => {},
+  },
+});
+
+const { readAgentTankUsageResponse } = await import('../services/agentTankUsageResponse.js');
+
+const codex = { name: 'codex', usage: { session: { percentUsed: 7 } } };
+const claude = { name: 'claude', usage: { session: { percentUsed: 25 } } };
+
+test('a failed Claude probe with an expired login keeps the Claude row with an auth error', async () => {
+  snapshot = { codex };
+  view = { agents: { codex }, measuredAt: { codex: '2026-12-09T09:00:00.000Z' }, stale: [], detail: CLAUDE_UNUSABLE };
+
+  const response = await readAgentTankUsageResponse({ claudeLoginsExpired: async () => true });
+  assert.deepEqual(Object.keys(response.agents ?? {}).sort(), ['claude', 'codex']);
+  assert.equal((response.agents?.claude as { authError?: string }).authError, 'expired');
+  assert.match(response.agents?.claude.error ?? '', /Claude login has expired/);
+  assert.equal(response.agents?.codex, codex);
+});
+
+test('the Claude row replaces a stale measurement taken before the login was rejected', async () => {
+  snapshot = { codex };
+  view = {
+    agents: { codex, claude },
+    measuredAt: { codex: '2026-12-09T09:00:00.000Z', claude: '2026-12-09T07:00:00.000Z' },
+    stale: ['claude'],
+    detail: CLAUDE_UNUSABLE,
+  };
+  const response = await readAgentTankUsageResponse({ claudeLoginsExpired: async () => true });
+  assert.equal((response.agents?.claude as { authError?: string }).authError, 'expired');
+  assert.equal(response.stale, undefined);
+  assert.equal(response.measuredAt?.claude, undefined);
+});
+
+test('only Claude failing still shows the block with the Claude row', async () => {
+  snapshot = {};
+  view = { agents: {}, measuredAt: {}, stale: [], detail: CLAUDE_UNUSABLE };
+  const response = await readAgentTankUsageResponse({ claudeLoginsExpired: async () => true });
+  assert.equal(response.error, undefined);
+  assert.deepEqual(Object.keys(response.agents ?? {}), ['claude']);
+});
+
+test('a current Claude measurement, or a login not known to be expired, is left alone', async () => {
+  snapshot = { codex, claude };
+  view = { agents: { codex, claude }, measuredAt: {}, stale: [] };
+  let asked = false;
+  const current = await readAgentTankUsageResponse({ claudeLoginsExpired: async () => { asked = true; return true; } });
+  assert.equal(current.agents?.claude, claude);
+  assert.equal(asked, false, 'a measured Claude row needs no login check');
+
+  snapshot = { codex };
+  view = { agents: { codex }, measuredAt: {}, stale: [], detail: CLAUDE_UNUSABLE };
+  const unknown = await readAgentTankUsageResponse({ claudeLoginsExpired: async () => false });
+  assert.deepEqual(Object.keys(unknown.agents ?? {}), ['codex']);
+});
+
+test('a Claude row measured now with an OAuth-expired error is kept with the expired state', async () => {
+  const refused = { name: 'claude', usage: {}, error: 'Failed to authenticate: OAuth session expired and could not be refreshed' };
+  snapshot = { codex, claude: refused };
+  view = { agents: { codex, claude: refused }, measuredAt: { codex: '2026-12-09T09:00:00.000Z', claude: '2026-12-09T09:00:00.000Z' }, stale: [] };
+  const response = await readAgentTankUsageResponse({ claudeLoginsExpired: async () => true });
+  assert.equal((response.agents?.claude as { authError?: string }).authError, 'expired');
+  assert.match(response.agents?.claude.error ?? '', /Claude login has expired/);
+  assert.equal(response.agents?.codex, codex);
+});

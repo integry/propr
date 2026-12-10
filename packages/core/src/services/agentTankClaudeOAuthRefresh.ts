@@ -18,8 +18,11 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomBytes, scryptSync } from 'node:crypto';
+import { createHash, randomBytes, scryptSync } from 'node:crypto';
 import logger from '../utils/logger.js';
+import { claudeTokenFingerprint, noteClaudeRefreshRejection, resetClaudeRefreshRejections } from './agentTankClaudeRefreshRejection.js';
+
+export { claudeAcceptedRefreshLogin, claudeRejectedRefreshLogin, claudeTokenFingerprint } from './agentTankClaudeRefreshRejection.js';
 
 // Public, non-secret request parameters of Claude Code's refresh flow. They are
 // named neutrally because they are embedded in the refresh script handed to
@@ -98,6 +101,8 @@ interface RefreshDependencies {
     now: () => number;
     /** Rotation file names by refresh token, so each token is derived once per process. */
     rotationNames?: Map<string, string>;
+    /** {@link claudeTokenFingerprint} of a token, so a rejection names the login it rejected. */
+    fingerprint?: (token: string) => string;
 }
 
 interface RefreshOutcome {
@@ -106,6 +111,8 @@ interface RefreshOutcome {
     mtimeMs: number | null;
     /** Failure category, free of credential material. */
     detail?: string;
+    /** Fingerprint of the login the token endpoint refused, or accepted (see {@link claudeTokenFingerprint}). */
+    login?: string;
 }
 
 const failureCooldowns = new Map<string, FailureRecord>();
@@ -115,6 +122,7 @@ const rotationNameCache = new Map<string, string>();
 export function resetClaudeOAuthRefreshState(): void {
     failureCooldowns.clear();
     rotationNameCache.clear();
+    resetClaudeRefreshRejections();
 }
 
 /**
@@ -321,7 +329,11 @@ async function refreshCredentialsFile(request: RefreshRequest, deps: RefreshDepe
                 }),
                 signal: AbortSignal.timeout(request.timeoutMs),
             });
-            if (!response.ok) return { outcome: { status: 'failed', mtimeMs, detail: `HTTP ${response.status}` } };
+            if (!response.ok) {
+                // The login this refresh read: the file may hold another one by the time this is noted.
+                const login = deps.fingerprint ? { login: deps.fingerprint(refreshToken) } : {};
+                return { outcome: { status: 'failed', mtimeMs, detail: `HTTP ${response.status}`, ...login } };
+            }
             const data = await response.json() as Record<string, unknown>;
             if (typeof data.access_token !== 'string' || !data.access_token.trim()) {
                 return { outcome: { status: 'failed', mtimeMs, detail: 'no access token in response' } };
@@ -380,8 +392,9 @@ async function refreshCredentialsFile(request: RefreshRequest, deps: RefreshDepe
             try { fs.rmSync(rotationPath, { force: true }); } catch { /* matches no token any more */ }
             const rotatedToken = typeof updated.refreshToken === 'string' ? updated.refreshToken.trim() : '';
             tidy(rotatedToken);
+            // Report the login the token endpoint accepted: the one this refresh read and spent.
             return !isExpired(updated.expiresAt) && updated.expiresAt
-                ? { status: 'refreshed', mtimeMs: writtenAt }
+                ? { status: 'refreshed', mtimeMs: writtenAt, ...(deps.fingerprint ? { login: deps.fingerprint(refreshToken) } : {}) }
                 : { status: 'failed', mtimeMs: writtenAt, detail: 'no usable expiry in rotated credentials' };
         };
         /**
@@ -455,6 +468,7 @@ function refreshRequest(
 
 /** Update the cooldown for an outcome and hand back its status. */
 function settleOutcome(key: string, outcome: RefreshOutcome, now: () => number, cooldownMs: number): ClaudeOAuthRefreshStatus {
+    noteClaudeRefreshRejection(key, outcome);
     if (outcome.status === 'failed') {
         failureCooldowns.set(key, { mtimeMs: outcome.mtimeMs, retryAt: now() + cooldownMs });
         logger.warn({ detail: outcome.detail },
@@ -486,6 +500,7 @@ export async function ensureFreshClaudeCredentials(
             fs, path, randomBytes, scryptSync: options.scryptImpl ?? scryptSync,
             fetchImpl: options.fetchImpl ?? globalThis.fetch, now,
             rotationNames: rotationNameCache,
+            fingerprint: token => claudeTokenFingerprint(createHash, token),
         },
     );
     return settleOutcome(credentialsPath, outcome, now, options.cooldownMs ?? FAILURE_COOLDOWN_MS);
@@ -513,6 +528,7 @@ export function buildClaudeRefreshScript(
         '  fs: require("node:fs"), path: require("node:path"),',
         '  randomBytes: require("node:crypto").randomBytes, scryptSync: require("node:crypto").scryptSync,',
         '  fetchImpl: fetch, now: Date.now,',
+        `  fingerprint: token => (${claudeTokenFingerprint.toString()})(require("node:crypto").createHash, token),`,
         '}).then(',
         '  outcome => console.log(JSON.stringify(outcome)),',
         '  error => console.log(JSON.stringify({ status: "failed", mtimeMs: null, detail: String(error && error.name) })),',
@@ -536,6 +552,7 @@ export function settleClaudeHostRefresh(hostConfigPath: string, stdout: string):
                 status,
                 mtimeMs: typeof parsed.mtimeMs === 'number' ? parsed.mtimeMs : null,
                 ...(typeof parsed.detail === 'string' ? { detail: parsed.detail } : {}),
+                ...(typeof parsed.login === 'string' && /^[0-9a-f]{32}$/.test(parsed.login) ? { login: parsed.login } : {}),
             };
         }
     } catch { /* keep the unknown outcome */ }

@@ -6,7 +6,7 @@ Usage of agy:
   --conversation                  Resume a previous conversation by ID
   --dangerously-skip-permissions  Auto-approve all tool permission requests without prompting
   --disable-slash-commands        Disable slash command and skill expansion in print mode
-  --effort                        Reasoning effort for the current CLI session (low|medium|high|xhigh|max)
+  --effort                        Reasoning effort for the current CLI session (none|low|medium|high|xhigh|max)
   -i                              Short alias for --prompt-interactive
   --input-format                  Input format for print mode (text, stream-json). stream-json reads one NDJSON message per line from stdin and runs a turn for each; it requires --output-format stream-json (default text)
   --json-schema                   Optional JSON schema string or path to a schema file to enforce structured output (for stream-json, only applicable to the final result)
@@ -21,8 +21,10 @@ Usage of agy:
   --project                       Project ID or project name for the current CLI session
   --prompt                        Alias for --print
   --prompt-interactive            Run an initial prompt interactively and continue the session
+  -r                              Short alias for --conversation
   --remote-agent                  Run this session's conversations using remote agents; --project then names a remote project by ID or name, otherwise they open in this machine's default remote project
   --remote-control                Create a remote connection for the CLI session on start up
+  --resume                        Alias for --conversation
   --sandbox                       Run in a sandbox with terminal restrictions enabled
   --settings                      Settings for this session only, never saved: a JSON object of settings.json keys, inline or as a file path
 
@@ -31,12 +33,16 @@ Available subcommands:
   agent           List available agents
   agents          List available agents
   changelog       Show changelog and release notes
+  conversations   Manage saved conversations (list, clean, compact)
   help            Show help for subcommands
   install         Configure environment paths and shell settings
+  login           Sign in to your account
+  logout          Sign out and clear saved credentials
   mcp             Manage MCP servers (add, remove, list, enable, disable)
   mic-serve       Serve this machine's microphone to a CLI on another host
   models          List available models
   plugin          Manage plugins (install, uninstall, list, enable, disable)
   plugins         Alias for plugin
-  remote-control  Manage the remote-control background daemon (start, status, stop)
+  remote-control  Connect this machine to web/mobile Remote Control (start, status, stop)
   update          Update CLI
+  usage           Show account quota usage

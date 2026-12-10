@@ -1,7 +1,8 @@
 /**
  * Minimal Fly Machines API client (https://api.machines.dev/v1) for
  * `propr deploy fly` when flyctl is not installed. Only the calls the deploy
- * needs: app, shared IPs, volume, secrets, Machine create/update and wait.
+ * and `propr deploy fly --update` need: app, shared IPs, volume, secrets,
+ * Machine create/update/start and wait.
  *
  * The token is a user-provided Fly token (`fly tokens create org` or a deploy
  * token). Macaroon tokens already carry their `FlyV1 ` scheme; anything else is
@@ -70,7 +71,7 @@ export class FlyMachinesApi {
     this.authorization = flyAuthorizationHeader(options.token);
   }
 
-  private async request<T>(method: string, path: string, body?: unknown, allowStatus: number[] = []): Promise<{ status: number; data: T | undefined }> {
+  private async request<T>(method: string, path: string, body?: unknown, allowStatus: number[] = [], timeoutMs?: number): Promise<{ status: number; data: T | undefined }> {
     const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
       method,
       headers: {
@@ -79,6 +80,7 @@ export class FlyMachinesApi {
         ...(body === undefined ? {} : { "Content-Type": "application/json" }),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
+      ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(timeoutMs) }),
     });
     const text = await response.text();
     if (!response.ok && !allowStatus.includes(response.status)) {
@@ -188,10 +190,16 @@ export class FlyMachinesApi {
     return data;
   }
 
-  async updateMachine(app: string, machineId: string, input: { region: string; config: unknown }): Promise<FlyMachine> {
-    const { data } = await this.request<FlyMachine>("POST", this.appPath(app, `/machines/${encodeURIComponent(machineId)}`), input);
+  /** Updates a Machine; `skip_launch: false` restarts it on the new config. */
+  async updateMachine(app: string, machineId: string, input: { region?: string; config: unknown; skip_launch?: boolean }, options: { timeoutMs?: number } = {}): Promise<FlyMachine> {
+    const { data } = await this.request<FlyMachine>("POST", this.appPath(app, `/machines/${encodeURIComponent(machineId)}`), input, [], options.timeoutMs);
     if (!data?.id) throw new Error("Fly did not return the updated Machine");
     return data;
+  }
+
+  /** Starts a stopped Machine (`POST …/machines/<id>/start`). */
+  async startMachine(app: string, machineId: string, options: { timeoutMs?: number } = {}): Promise<void> {
+    await this.request("POST", this.appPath(app, `/machines/${encodeURIComponent(machineId)}/start`), undefined, [], options.timeoutMs);
   }
 
   /**

@@ -178,3 +178,14 @@ test('newer-database check names how many migrations are newer and the latest on
         );
     });
 });
+
+test('on Fly, a database newer than the image explains the fly.toml pin', async () => {
+    const { describeDatabaseNewerThanCode } = await import('../packages/core/src/db/migrationGate.js');
+    const error = new DatabaseNewerThanCodeError(['20261201000000_newer.ts']);
+    assert.equal(describeDatabaseNewerThanCode(error, {}), error.message);
+    const message = describeDatabaseNewerThanCode(error, { FLY_APP_NAME: 'my-propr', FLY_IMAGE_REF: 'docker.io/propr/app:0.9.4' });
+    assert.match(message, /migrated by a newer ProPR version/);
+    assert.match(message, /fly\.toml that pins an older image \(this Machine runs docker\.io\/propr\/app:0\.9\.4\)/);
+    assert.match(message, /propr deploy fly --update --app my-propr/);
+    assert.match(message, /The database was not changed/);
+});

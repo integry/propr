@@ -72,7 +72,11 @@ For Antigravity, an existing `~/.gemini` works only if it contains the file toke
 
 ### Pi
 
-Pi routes to many providers, so its model IDs name the provider: `pi-<provider>/<model>` runs as `pi --model <provider>/<model>` (for example `pi-openrouter/mistralai/devstral-2512`). Add any provider/model Pi knows to the agent's supported models; an optional `:<thinking>` suffix (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) pins a thinking level. ProPR sends exactly one level, as `--thinking` (the suffix never reaches `--model`): a task's explicit reasoning level wins, then the agent's reasoning setting for that model, then the suffix, then the global default (`ultra` and `ultracode` run at `max`). Provider IDs are stored lowercase. PR titles show the underlying model.
+Pi routes to many providers, so its model IDs name the provider: `pi-<provider>/<model>` runs as `pi --model <provider>/<model>` (for example `pi-openrouter/mistralai/mistral-medium-3-5`). Add any provider/model Pi knows to the agent's supported models; an optional `:<thinking>` suffix (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) pins a thinking level. ProPR sends exactly one level, as `--thinking` (the suffix never reaches `--model`): a task's explicit reasoning level wins, then the agent's reasoning setting for that model, then the suffix, then the global default (`ultra` and `ultracode` run at `max`). Provider IDs are stored lowercase. PR titles show the underlying model.
+
+Mistral retired Devstral 2 (`devstral-2512`) on 2026-07-31, and OpenRouter and Pi 1.9.0 no longer offer it. The Pi preset `pi-openrouter/mistralai/devstral-2512` is replaced by Mistral Medium 3.5 through OpenRouter (`pi-openrouter/mistralai/mistral-medium-3-5`, label `llm-pi-mistral-medium35`), the model Mistral names as its replacement. Saved Devstral 2 selections, the `llm-pi-devstral2` label and the `pi-devstral2` alias run on Mistral Medium 3.5, and on startup Pi agents replace the Devstral 2 preset with it, keeping its custom label and reasoning setting.
+
+The bundled Pi is 1.9.0. Its `codemode.inlineBudget` now defaults to 0 (was 3000) and the `codemode` tool description is about a third as long; this mainly changes runs with tools on.
 
 Pi has three credential choices in the agent dialog:
 
@@ -177,13 +181,14 @@ Claude Opus 5.5 is the default Claude model and the target of the plain `opus` a
 | Claude Opus 4.7 | `llm-claude-opus47` | 1M |
 | Claude Opus 4.6 | `llm-claude-opus46` | 1M |
 | Claude Sonnet 4.6 | `llm-claude-sonnet46` | 1M |
-| Claude Opus 4.5 | `llm-claude-opus45` | 200K |
-| Claude Sonnet 4.5 (deprecated) | `llm-claude-sonnet45` | 200K |
+| Claude Opus 4.5 (deprecated) | `llm-claude-opus45` | 200K |
 | Claude Haiku 4.5 | `llm-claude-haiku45` | 200K |
 
 Some models require a minimum agent CLI version (for example, Fable 5.2 requires Claude Code ≥ 2.1.321); ProPR records this in the catalog and the agent image is kept current. A model missing from a CLI's bundled model catalog is still added once that CLI runs it, with `minAgentVersion` set to the version verified to run it.
 
-Anthropic retires Claude Sonnet 4.5 on 2026-11-30. Until then it runs as selected; from that date, Claude runs launched with a saved Sonnet 4.5 selection, alias or `llm-claude-sonnet45` label use Claude Sonnet 5.5.
+Anthropic retired Claude Sonnet 4.5 on 2026-11-30, and it is no longer offered for new selections. Claude runs launched with a saved Sonnet 4.5 selection, alias or `llm-claude-sonnet45` label use Claude Sonnet 5.5.
+
+Anthropic retires Claude Opus 4.5 on 2027-01-22. Until then it runs as selected; from that date, Claude runs launched with a saved Opus 4.5 selection, alias or `llm-claude-opus45` label use Claude Opus 5.5.
 
 ## Codex Models
 
@@ -246,7 +251,7 @@ From Antigravity CLI 1.5.9, the agent has a `run_workflow` tool that runs a Pyth
 
 Antigravity CLI 1.5.10 waits longer before it gives up. When the model API asks it to wait before retrying, it now waits up to 4 minutes instead of ending the turn. It also waits up to 10 minutes, instead of 5, before it treats a silent high-effort response as stalled. ProPR's stall watchdog (`AGENT_STALL_TIMEOUT_MS`, default 10 minutes of silence) is not shorter than either wait, and `--print-timeout` follows the task timeout (`ANTIGRAVITY_TIMEOUT_MS`), so neither cuts these waits short. If XHigh runs are stopped as stalled, raise `AGENT_STALL_TIMEOUT_MS`. In 1.5.10 the `--sandbox` terminal sandbox that ProPR uses for repository inspection also blocks reading `~/.config` and `~/.git-credentials`. Repository inspection runs without git credentials, so this changes nothing for ProPR.
 
-The bundled Antigravity CLI is 1.5.15. Gemini 4 Neon was first added to the model list in 1.5.12. From 1.5.11, with a Gemini API key (`GEMINI_API_KEY`), which has no account quota, `/usage`, `/quota` and `/credits` explain that and point to the key's usage in AI Studio, and in `-p` runs they exit with code 2. ProPR's own prompts do not use these commands. From 1.5.12 the CLI retries a request automatically after a brief connection problem, such as a reset connection or a response that broke off partway through, instead of ending the turn with an error. Before 1.5.13, a `--output-format stream-json` run that succeeded after such a retry still reported result status `ERROR` with the failed attempt's error, so ProPR could count a recovered goal step as failed; 1.5.13 reports `SUCCESS`. 1.5.13 also runs independent searches, reads and edits together, so tasks take fewer turns, and no longer starts a swarm unless you type `/swarm`. The `-p` and `--print-timeout` options and exit codes ProPR relies on are unchanged.
+The bundled Antigravity CLI is 1.5.28; 1.5.25 to 1.5.28 add no new built-in models. From 1.5.28 a resumed conversation whose model was removed from the catalog falls back to an available default model instead of failing, a non-retryable quota-exceeded response fails at once instead of being retried as a rate limit, `agy login --status` reports whether the CLI is signed in (exit code 0 or 1), `/codesearch` is removed, and the CLI caps its own `GOMAXPROCS` at 4 without changing the value shell commands inherit. From 1.5.25 a user or workspace `PreToolUse` hook in `hooks.json` that fails to run no longer blocks the tool call, and from 1.5.27 a hook that answers `ask` or `deny` for a tool without static permission resources is denied in headless `-p` runs instead of being allowed. ProPR adds no hooks of its own, so this only affects tasks in repositories or accounts that define such hooks. Gemini 4 Neon was first added to the model list in 1.5.12. From 1.5.11, with a Gemini API key (`GEMINI_API_KEY`), which has no account quota, `/usage`, `/quota` and `/credits` explain that and point to the key's usage in AI Studio, and in `-p` runs they exit with code 2. ProPR's own prompts do not use these commands. From 1.5.12 the CLI retries a request automatically after a brief connection problem, such as a reset connection or a response that broke off partway through, instead of ending the turn with an error. Before 1.5.13, a `--output-format stream-json` run that succeeded after such a retry still reported result status `ERROR` with the failed attempt's error, so ProPR could count a recovered goal step as failed; 1.5.13 reports `SUCCESS`. 1.5.13 also runs independent searches, reads and edits together, so tasks take fewer turns, and no longer starts a swarm unless you type `/swarm`. The `-p` and `--print-timeout` options and exit codes ProPR relies on are unchanged.
 
 :::note[Gemini Enterprise review policy]
 ProPR runs Antigravity tasks with `--dangerously-skip-permissions` and repository inspection with `--sandbox`, so the Auto Agent Mode that Antigravity CLI 1.5.7 made the default for headless runs does not change how ProPR runs approve actions. From Antigravity CLI 1.5.2, when a Gemini Enterprise admin requires review of agent actions, that flag no longer approves actions outside the workspace in headless runs: the CLI denies them. Work inside the task's worktree is unaffected, but a step that needs a path outside it fails instead of running. Ask the admin to relax the review requirement for the account ProPR uses if tasks need such actions.
@@ -259,17 +264,17 @@ Built-in free models:
 | Model | Label | Context |
 |-------|-------|---------|
 | Big Pickle | `llm-opencode-big-pickle` | 200K |
-| Beam Free | `llm-opencode-beam-free` | 1M |
 | DeepSeek V4.1 Flash Free | `llm-opencode-deepseek-v41-flash-free` | 200K |
-| Flint 40B Free | `llm-opencode-flint-40b-free` | 262K |
+| Flint 1.1 Free | `llm-opencode-flint11-free` | 262K |
 | Hy4 Flash Free | `llm-opencode-hy4-flash-free` | 1M |
 | Iceman Free | `llm-opencode-iceman-free` | 262K |
-| LongCat 2.5 Free | `llm-opencode-longcat25-free` | 1M |
 | MiMo V2.6 Flash Free | `llm-opencode-mimo-v26-flash-free` | 200K |
 | Nemotron 3.5 Lightning Free | `llm-opencode-nemotron35-lightning-free` | 262K |
 | Nemotron 3.5 Super VL Free | `llm-opencode-nemotron35-super-vl-free` | 1M |
 
-OpenCode rotates its free models on its servers, and a retired one fails with "Model not found". When ProPR starts, it removes retired free models from OpenCode agents and moves a retired default to the model that replaced it. Saved selections, aliases and labels for a retired model also run on its replacement: Ling 3.0 Flash Fin Free and GLM 5.3 Flash Free on DeepSeek V4.1 Flash Free, MiMo V2.5 Free on MiMo V2.6 Flash Free, Nemotron 3 Ultra Free on Nemotron 3.5 Super VL Free, and Muse Spark 1.2/1.3 Contributor Free on Big Pickle.
+OpenCode rotates its free models on its servers, and a retired one fails with "Model not found". When ProPR starts, it removes retired free models from OpenCode agents and moves a retired default to the model that replaced it. Saved selections, aliases and labels for a retired model also run on its replacement: Ling 3.0 Flash Fin Free and GLM 5.3 Flash Free on DeepSeek V4.1 Flash Free, MiMo V2.5 Free on MiMo V2.6 Flash Free, Nemotron 3 Ultra Free on Nemotron 3.5 Super VL Free, Muse Spark 1.2/1.3 Contributor Free, Beam Free and LongCat 2.5 Free on Big Pickle, and Flint 40B Free on Flint 1.1 Free.
+
+OpenCode resolves its free models against the models.dev catalog. Each ProPR run starts OpenCode with a fresh database, which knows only the catalog built into the CLI, so before running an OpenCode Zen model ProPR lists the models once to fetch the current catalog (at most `OPENCODE_CATALOG_REFRESH_TIMEOUT` seconds, default 30). This lets OpenCode 2.5.1 run Flint 1.1 Free, which is newer than the CLI. If models.dev cannot be reached, the run uses the built-in catalog. From OpenCode 2.5.1, Claude plan limits come back as quota errors with their reset time instead of being retried.
 
 OpenCode can also use any provider/model authenticated through its direct-login dialog or on the host. Run `opencode models` after a host `opencode auth login`, then register the IDs with ProPR's `opencode-` prefix (for example `opencode-openai/gpt-5.5`). Dynamic OpenCode labels use a `~` separator — `llm-<agent-alias>~<propr-opencode-model-id>`, for example `llm-opencode~opencode-openai/gpt-5.5`. The `~` format is a stable public contract: the labels persist on GitHub issues and are resolved for routing at execution time.
 
@@ -283,7 +288,7 @@ For an existing host account, install the CLI, run `opencode auth login`, and us
 | GLM 5.3 | `llm-vibe-glm53` | 1M |
 | GLM 5.2 | `llm-vibe-glm52` | 1M |
 
-Vibe uses CLI 3.1.5. GLM runs through Mistral with the same `MISTRAL_API_KEY` or Vibe credentials; no separate Z.ai account is needed. Select `zai-glm-5-3` (or `zai-glm-5-2`) in **AI Agents**, per-task model controls, or the CLI. Mistral Medium remains the default. Existing agents gain these choices on load; custom/local models, credentials, explicit CLI pins, and supported defaults are preserved. Retired hosted Devstral defaults move to Mistral Medium. Use the default CLI version for the verified GLM integration.
+Vibe uses CLI 3.2.2. Vibe 3.2 signs in with OIDC by default; ProPR sets `VIBE_CLI_OIDC_ENABLED=0` for its runs so stored `MISTRAL_API_KEY` credentials keep working. From 3.2, commands the agent runs no longer get `CI=true` from Vibe. Vibe 3.2 no longer builds in Mistral Medium 3.5: it runs only when Mistral's model catalog lists it for your plan, and otherwise Vibe warns and runs Mistral Large 4. GLM runs through Mistral with the same `MISTRAL_API_KEY` or Vibe credentials; no separate Z.ai account is needed. Select `zai-glm-5-3` (or `zai-glm-5-2`) in **AI Agents**, per-task model controls, or the CLI. Mistral Medium remains the default. Existing agents gain these choices on load; custom/local models, credentials, explicit CLI pins, and supported defaults are preserved. Retired hosted Devstral defaults move to Mistral Medium. Use the default CLI version for the verified GLM integration.
 
 ## Choosing Models per Phase
 

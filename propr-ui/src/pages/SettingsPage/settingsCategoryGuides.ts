@@ -117,6 +117,18 @@ export const SETTINGS_CATEGORY_GUIDES: Record<SettingsCategoryId, SettingsCatego
       { label: 'Removing ProPR from Fly', href: `${DOCS}/tutorials/setup-fly#removing-propr` },
     ],
   },
+  about: {
+    summary: 'The running ProPR version and the latest stable release. Only instance administrators see this category.',
+    notes: [
+      'The release check runs in the background and is cached for a few hours. Turn it off with PROPR_UPDATE_CHECK=off; PROPR_AIR_GAPPED=1 turns it off too.',
+      'On Fly, Update switches this Machine to the new image with an app-scoped deploy token. Only newer stable releases are offered, and the previous image is kept for rollback.',
+      'A later Deploy from the Fly dashboard uses the image your repository’s fly.toml pins. To keep the new version, redeploy from an up-to-date integry/propr main.',
+    ],
+    links: [
+      { label: 'Updating on Fly', href: `${DOCS}/tutorials/setup-fly#updates` },
+      { label: 'Fly deployment', href: `${DOCS}/operations/deploy-fly` },
+    ],
+  },
   experimental: {
     summary: 'Opt-in features and preferences for how ProPR presents work to you. Nothing here changes how agents run.',
     notes: [

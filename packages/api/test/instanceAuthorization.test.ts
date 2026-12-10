@@ -152,6 +152,9 @@ describe('instance authorization', () => {
         assert.equal(response.authorizationSource, 'local');
         assert.equal('accessToken' in response, false);
         assert.equal('refreshToken' in response, false);
+        // Passport reports a null display name for GitHub accounts with an empty public profile Name;
+        // the response must fall back to the login instead of exposing null.
+        assert.equal(authenticatedUserResponse({ ...actor, displayName: null as unknown as string }, adminAuthorization).displayName, 'owner');
     });
 });
 

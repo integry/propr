@@ -189,11 +189,40 @@ Or open the app's **Scaling** page in the dashboard and pick 1 GB. The change re
 
 ### Updates
 
-Without a fork, use **Deploy** in the app's dashboard to redeploy from `integry/propr` `main`. Fly pulls the image version now pinned in its `fly.toml`.
+ProPR checks GitHub for the latest stable release in the background (cached for a few hours, never on the startup path). **Settings → About & updates** shows the running version, the latest version and a link to its release notes, and administrators see an **Update** badge on **Settings** when a newer release is out. Set `PROPR_UPDATE_CHECK=off` to turn the check off; `PROPR_AIR_GAPPED=1` turns it off on a deployment without internet access, together with the one-click update.
+
+There are three ways to update a Fly deployment.
+
+**From the UI (one click).** On Fly, **Settings → About & updates** offers **Update to vX.Y.Z** to administrators who manage the runtime. ProPR switches its own Machine to `docker.io/propr/app:<version>` through the Machines API, Fly restarts the Machine, and migrations run on boot as on every deploy. The page shows the progress and waits until the instance reports the new version (it asks through `/api/admin/updates`, so this works through a [Connect](../operations/hosted-ui-tunnel.md) tunnel too).
+
+- The first time, it asks for a Fly deploy token scoped to this app: run `fly tokens create deploy -a <app>` and paste it. The token is checked against this Machine and stored encrypted on the volume (`propr-update/`). ProPR cannot verify the token's scope: an organization token also passes the check and would give the instance access to other apps, so don't paste one. A deployment made with `propr deploy fly` already has one in the `PROPR_FLY_UPDATE_TOKEN` Fly secret. ProPR never uses the agent-runtime token for this.
+- Only newer stable releases are installed, never a downgrade. The target image must exist on Docker Hub before the Machine is switched.
+- The update restarts the Machine like any Fly deploy. Before it starts, the page shows what is running (from the idle detector's current status) as a warning, such as "2 runs in progress will be interrupted"; **Update anyway** goes on. Nothing is paused or waited for, and a rollback from Settings warns the same way.
+- The image the Machine ran before is recorded in its metadata and on the volume. **Roll back** switches back to it; once the rollback is confirmed, it is not offered again for that image. Before switching, the update also starts a small temporary Machine on the current image (the rollback guard). The page receives the guard before it asks for the switch, so it keeps waiting, with the guard, even when the restart cuts off the answer (or the tab is reloaded). **Roll back** on the page goes through that guard, so it works while the instance itself is down, also after a reload: the guard then answers with a small rollback page of its own. If the new version exits three times, or is not healthy within ten minutes of the switch, the guard rolls back by itself (an open page shows a countdown first, with **Roll back now** and **Keep waiting**, which adds ten minutes once), restoring the database first, and Settings then says why. The guard removes itself once the instance is back, or once the rollback ended. From a terminal, `propr deploy fly --update --rollback --app <app>` does the same.
+- Before the new version migrates the database, it copies the database to the volume (if the copy cannot be made, it does not migrate, so the previous version still starts). If you roll back after the new version migrated it, the Machine first restarts on the new version once more, which restores that copy and then switches the Machine to the previous version: the previous version only has to start, so this works for any earlier release. Changes made since the update are discarded, so Settings asks you to confirm; the replaced database is kept on the volume. When the copy is missing, or the previous version recorded no list of the migrations it ships (a release published before these records), Settings does not offer the rollback and says why.
+
+#### Development channel
+
+**Settings → About & updates** has an **Update channel**: **Stable** (the default) offers releases as above; **Development** offers the current dev build, so the instance can run recent `main` without waiting for a release.
+
+- **"Current dev build" means the latest nightly build.** A scheduled workflow builds `main` at most once a UTC day (a manual run included), and only when `main` moved since the last build and the PR's CI passed: the pull request merged as that commit passed every check on its final head, and no push-triggered run on the commit (CodeQL, docs) failed. A commit pushed to `main` without a pull request is not built. It publishes `docker.io/propr/app:dev-<full sha>` and moves `docker.io/propr/app:dev` to it (linux/amd64 only; the last seven `dev-<sha>` tags are kept). There is no build for every commit, and the agent image does not change: Fly Machines agent runs keep using the agent image they use today.
+- The Development panel shows the latest nightly build as `dev @ <short sha> (<date>)`, how many commits it is ahead of the running build, and a link comparing the two on GitHub. A dev instance shows its own version the same way, here and in `/health` (`build`).
+- Dev builds are unreleased. **Update to dev @ …** shows a warning and needs an administrator to confirm it. The update then goes through the same steps as a stable one: the Machine is switched to `docker.io/propr/app:dev-<sha>@sha256:<digest>` (pinned by digest, never the moving `:dev` tag, so a restart runs the same bits and a rollback has an exact target), with the same rollback guard, automatic rollback and database restore.
+- Which moves are allowed follows git history, not version numbers: a newer dev build must include the commit you run; a move from a release to a dev build needs the dev build to include that release; and a move from a dev build to a release needs the release to include the dev commit you run.
+- **You can't move back to an older stable release from a dev build** until a newer release ships that includes it: the dev build may already have applied database migrations the older release lacks. Settings says so and offers to wait for the next release. **Roll back** (and `propr deploy fly --update --rollback`) still returns to the image the last update replaced, restoring the database copy taken before it.
+- The CLI keeps stable updates only. A Fly dashboard **Deploy** still runs the stable image pinned in `fly.toml`.
+
+**From the CLI.** `propr deploy fly --update --app <app>` does the same without an environment file or a full redeploy; see [Deploy to Fly](../operations/deploy-fly.md#update-a-running-deployment).
+
+**With the Fly dashboard's Deploy.** Without a fork, use **Deploy** in the app's dashboard to redeploy from `integry/propr` `main`. Fly pulls the image version now pinned in its `fly.toml`.
 
 With a fork, keep it current with GitHub's **Sync fork** button. If the app is connected with deploy-on-push (the dashboard's GitHub deployment settings), each sync triggers a deploy. Otherwise, use **Deploy** in the dashboard. With the default config, Fly pulls the image version pinned in the updated `fly.toml`.
 
 If the pin has changed and the release image is still being published, wait for publication and deploy again. Database migrations run on boot, and the volume keeps every secret and setting.
+
+:::caution The `fly.toml` pin
+After an update from the UI or the CLI, the Machine runs a newer image than the one your repository's `fly.toml` pins. A later **Deploy** from the Fly dashboard with the older pin puts the Machine back on the older image. Because the newer version already migrated the database, the older image refuses to start with a message naming the newer migrations and this cause, and it does not change the database. To keep the new version on future dashboard deploys, redeploy from an up-to-date integry/propr `main` (with a fork, sync it first).
+:::
 
 ### Removing ProPR
 
@@ -217,7 +246,7 @@ Then delete the app; Fly deletes its Machines and volume with it. With the Fly M
 | Agent runtime | Sprites or Fly Machines, chosen and checked in the wizard | `--agent-runtime` and the env file; also legacy Docker |
 | Idle shutdown | On by default at 15 minutes. The ProPR App path registers the Connect wake URL during setup. | On by default at 15 minutes with an app-scoped stop token. Use `--no-idle-shutdown` to keep the Machine running. |
 | Machine memory | 512 MB plus 512 MB swap; `fly scale memory 1024` for more | 1 GB |
-| Updates | Redeploy from the dashboard (or sync your fork) | Rerun `propr deploy fly` |
+| Updates | **Settings → About & updates**, or redeploy from the dashboard (or sync your fork) | **Settings → About & updates**, `propr deploy fly --update`, or rerun `propr deploy fly` |
 
 Both use the same env, health check, volume, CPU and stop settings. The dashboard launch defaults to 512 MB plus swap, and the CLI defaults to 1 GB. The released-image config and the build-from-source config are generated from the CLI's builders with `npx tsx packages/cli/scripts/render-fly-launch-toml.ts`.
 

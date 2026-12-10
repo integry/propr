@@ -4,6 +4,8 @@
  * line is what a reader of the pull request or issue sees first.
  */
 
+import { CLAUDE_LOGIN_EXPIRED_FAILURE_SENTENCE, isClaudeLoginExpiredFailure } from '@propr/shared';
+
 const CAUSES: ReadonlyArray<{ pattern: RegExp; sentence: string }> = [
     {
         pattern: /failed to authenticate|authentication[_ ]error|authentication failed|invalid (?:api[ -]?key|x-api-key|bearer token)|oauth token (?:has )?expired|not logged in|please run \/login|\b401\b|unauthorized/i,
@@ -22,5 +24,7 @@ const CAUSES: ReadonlyArray<{ pattern: RegExp; sentence: string }> = [
 /** The plain cause sentence for a failure message, or null when it fits no known cause. */
 export function describeFailureCause(message: string | null | undefined): string | null {
     if (!message) return null;
+    // The stored Claude login was rejected: say what to do, not just that authentication failed.
+    if (isClaudeLoginExpiredFailure(message)) return CLAUDE_LOGIN_EXPIRED_FAILURE_SENTENCE;
     return CAUSES.find(cause => cause.pattern.test(message))?.sentence ?? null;
 }

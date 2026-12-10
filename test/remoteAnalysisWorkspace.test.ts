@@ -55,7 +55,7 @@ const adapters = [
         JSON.stringify({ event: 'result', result: { conversation_id: 'analysis', status: 'SUCCESS', response: 'OK' } }),
     ].join('\n')],
     ['opencode', OpenCodeAgent, 'test-model', JSON.stringify({ type: 'text', text: 'OK' })],
-    ['pi', PiAgent, 'pi-openrouter/mistralai/devstral-2512', [
+    ['pi', PiAgent, 'pi-openrouter/mistralai/mistral-medium-3-5', [
         JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'OK' }], stopReason: 'stop' } }),
         JSON.stringify({ type: 'agent_settled', aborted: false }),
     ].join('\n')],

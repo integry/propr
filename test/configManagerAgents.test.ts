@@ -156,7 +156,8 @@ describe('agent config migration', () => {
         assert.ok(agent.supportedModels.includes('claude-sonnet-5'));
         assert.ok(agent.supportedModels.includes('claude-fable-5-2'));
         assert.ok(agent.supportedModels.includes('claude-fable-5-1'));
-        assert.ok(agent.supportedModels.includes('claude-sonnet-4-5-20250929'));
+        // Retired; no longer added to new or migrated agents.
+        assert.ok(!agent.supportedModels.includes('claude-sonnet-4-5-20250929'));
         assert.ok(agent.supportedModels.includes('claude-opus-4-6'));
         assert.ok(agent.supportedModels.includes('claude-sonnet-4-6'));
     });
@@ -436,7 +437,7 @@ test('retired Vibe defaults migrate to Medium even when it was already enabled',
             cliVersionType: 'default', cliVersionResolved: '2.25.4' });
         assert.equal(migrateAgentConfig(agent), true);
         assert.equal(agent.defaultModel, 'mistral-medium-3.5');
-        assert.equal(agent.cliVersionResolved, '3.1.5');
+        assert.equal(agent.cliVersionResolved, '3.2.2');
         assert.ok(!agent.supportedModels.includes(retired));
         assert.ok(agent.supportedModels.includes('zai-glm-5-3'));
         assert.equal(migrateAgentConfig(agent), false);
@@ -450,6 +451,25 @@ test('Pi model selection stays empty until setup is complete', () => {
     assert.deepEqual(agent.supportedModels, []);
     assert.equal(agent.defaultModel, undefined);
     assert.equal(migrateAgentConfig(agent), false);
+});
+
+test('Pi agents move from the retired Devstral 2 preset to Mistral Medium 3.5', () => {
+    const devstral = 'pi-openrouter/mistralai/devstral-2512';
+    const medium = 'pi-openrouter/mistralai/mistral-medium-3-5';
+    const agent = createAgent({ type: 'pi', supportedModels: [devstral, `${devstral}:high`, 'pi-anthropic/claude-sonnet-5-5'],
+        defaultModel: devstral, modelCustomLabels: { [devstral]: 'mistral-coder' }, modelReasoningLevels: { [devstral]: 'high' } });
+    assert.equal(migrateAgentConfig(agent), true);
+    assert.deepEqual(agent.supportedModels, [medium, `${medium}:high`, 'pi-anthropic/claude-sonnet-5-5']);
+    assert.equal(agent.defaultModel, medium);
+    assert.deepEqual(agent.modelCustomLabels, { [medium]: 'mistral-coder' });
+    assert.deepEqual(agent.modelReasoningLevels, { [medium]: 'high' });
+    assert.equal(migrateAgentConfig(agent), false);
+
+    const both = createAgent({ type: 'pi', supportedModels: [medium, devstral], defaultModel: medium,
+        modelCustomLabels: { [medium]: 'medium', [devstral]: 'devstral' } });
+    assert.equal(migrateAgentConfig(both), true);
+    assert.deepEqual(both.supportedModels, [medium]);
+    assert.deepEqual(both.modelCustomLabels, { [medium]: 'medium', [devstral]: 'devstral' });
 });
 
 test('Antigravity migration preserves colliding custom labels and default effort', () => {
