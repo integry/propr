@@ -35,6 +35,7 @@ import {
   envVarsAfterTypeChange,
   getPiDiscoveryFormState,
   isPiModelReady,
+  resolveDefaultModel,
   updatePiApiKey,
 } from './piAgentFieldsUtils';
 import { buildSelectableModels } from './modelSelectionHelpers';
@@ -224,13 +225,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
       const supportedModels = selected
         ? [...new Set([...prev.supportedModels, modelId])]
         : prev.supportedModels.filter(id => id !== modelId);
-      const fallback = pi
-        ? supportedModels.find(id => isPiModelReady(id, prev.envVars, agent?.envVars, discovery))
-        : prev.defaultModel === modelId && !selected ? supportedModels[0] : prev.defaultModel;
-      const defaultModel = prev.defaultModel && supportedModels.includes(prev.defaultModel)
-        ? prev.defaultModel
-        : fallback;
-      return { ...prev, supportedModels, defaultModel };
+      return { ...prev, supportedModels, defaultModel: resolveDefaultModel(prev, supportedModels, agent, discovery) };
     });
   };
 
@@ -254,7 +249,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
       formData.type,
       [...(formData.type === 'opencode' ? discoveredOpenCodeModels : []), ...formData.supportedModels]
     ).map(m => m.id);
-    setFormData(prev => ({ ...prev, supportedModels: allModels }));
+    setFormData(prev => ({ ...prev, supportedModels: allModels, defaultModel: resolveDefaultModel(prev, allModels, agent, discovery) }));
   };
 
   const handleReasoningLevelChange = (modelId: string, level: ReasoningLevel | '') => {

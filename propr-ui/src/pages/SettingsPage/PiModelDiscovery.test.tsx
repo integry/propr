@@ -86,7 +86,35 @@ describe('Pi model discovery helpers', () => {
 });
 
 describe('AgentConfigModal Pi model discovery', () => {
-  it('keeps an unavailable first checkbox selection from setting a default while the probe is pending or failed', async () => {
+  it('makes the first enabled ready model the default', async () => {
+    vi.mocked(discoverPiModels).mockResolvedValueOnce(discovery);
+    const onSave = vi.fn();
+    render(<AgentConfigModal agent={{ ...piAgent, supportedModels: [], defaultModel: undefined }}
+      existingAliases={[]} onClose={vi.fn()} onSave={onSave} modelsOnly />);
+    const openAI = await screen.findByRole('region', { name: 'OpenAI (ChatGPT subscription)' });
+    fireEvent.click(within(openAI).getByRole('checkbox', { name: 'Pi GPT-6.2 Astra' }));
+    expect(within(openAI).getByRole('radio', { name: 'Set Pi GPT-6.2 Astra as default' })).toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    expect(onSave.mock.calls[0][0]).toMatchObject({ defaultModel: piAgent.defaultModel, supportedModels: [piAgent.defaultModel] });
+  });
+
+  it('makes the first enabled model the default before its credentials are confirmed and explains what is missing', async () => {
+    vi.mocked(discoverPiModels).mockRejectedValueOnce(new Error('Could not discover models'));
+    const onSave = vi.fn();
+    render(<AgentConfigModal agent={{ ...piAgent, supportedModels: [], defaultModel: undefined }}
+      existingAliases={[]} onClose={vi.fn()} onSave={onSave} modelsOnly />);
+    await screen.findByRole('alert');
+    const unavailable = screen.getByText('Available after login').closest('details')!;
+    unavailable.open = true;
+    fireEvent.click(within(unavailable).getByRole('checkbox', { name: 'Pi Claude Opus 5.5', hidden: true }));
+    expect(screen.getByRole('radio', { name: 'Set Pi Claude Opus 5.5 as default', hidden: true })).toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    expect(screen.getByText('Select a default model from a provider with credentials.')).toBeInTheDocument();
+    expect(screen.queryByText(/choose a default model/i)).not.toBeInTheDocument();
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('makes an unavailable first checkbox selection the default but blocks saving while the probe is pending or failed', async () => {
     let rejectDiscovery!: (error: Error) => void;
     vi.mocked(discoverPiModels).mockImplementationOnce(() => new Promise((_, reject) => { rejectDiscovery = reject; }));
     const onSave = vi.fn();
@@ -100,7 +128,7 @@ describe('AgentConfigModal Pi model discovery', () => {
       fireEvent.click(gemini());
       const radio = screen.getByRole('radio', { name: 'Set Pi Gemini 4 Argon as default' });
       expect(radio).toBeDisabled();
-      expect(radio).not.toBeChecked();
+      expect(radio).toBeChecked();
       fireEvent.click(save);
       expect(screen.getByText('Select a default model from a provider with credentials.')).toBeInTheDocument();
       expect(onSave).not.toHaveBeenCalled();
@@ -142,7 +170,7 @@ describe('AgentConfigModal Pi model discovery', () => {
     const customDefault = screen.getByRole('radio', { name: /Custom Gemini/ });
     expect(customModel).toBeChecked();
     expect(customDefault).toBeDisabled();
-    expect(customDefault).not.toBeChecked();
+    expect(customDefault).toBeChecked();
     fireEvent.click(save);
     expect(screen.getByText('Select a default model from a provider with credentials.')).toBeInTheDocument();
     expect(onSave).not.toHaveBeenCalled();
@@ -150,7 +178,7 @@ describe('AgentConfigModal Pi model discovery', () => {
     await act(async () => rejectDiscovery(new Error('Could not discover models')));
     fireEvent.click(customModel);
     addCustomModel('another-gemini');
-    expect(screen.getByRole('radio', { name: /Another Gemini/ })).not.toBeChecked();
+    expect(screen.getByRole('radio', { name: /Another Gemini/ })).toBeChecked();
     fireEvent.click(save);
     expect(onSave).not.toHaveBeenCalled();
 
@@ -211,7 +239,7 @@ describe('AgentConfigModal Pi model discovery', () => {
 
     fireEvent.click(within(codex).getByRole('checkbox', { name: 'Pi GPT-6.2 Astra' }));
     fireEvent.change(gemini, { target: { value: '  test-saved-key  ' } });
-    expect(within(unavailable).getByRole('radio', { name: defaultName, hidden: true })).not.toBeChecked();
+    expect(within(unavailable).getByRole('radio', { name: defaultName, hidden: true })).toBeChecked();
     fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
     expect(onSave).not.toHaveBeenCalled();
 
@@ -273,7 +301,7 @@ describe('AgentConfigModal Pi model discovery', () => {
     expect(onSave.mock.calls[0][0]).toMatchObject({ defaultModel: piAgent.defaultModel, envVars: undefined });
   });
 
-  it('skips cleared-key providers when choosing a fallback on model removal or a key edit', async () => {
+  it('falls back to a cleared-key provider model only with the credentials message on model removal or a key edit', async () => {
     vi.mocked(discoverPiModels).mockResolvedValue(googleDiscovery);
     const onSave = vi.fn();
     render(<AgentConfigModal agent={keyedAgent} existingAliases={[]} onClose={vi.fn()} onSave={onSave} />);
@@ -282,8 +310,9 @@ describe('AgentConfigModal Pi model discovery', () => {
     fireEvent.click(within(codex).getByRole('checkbox', { name: 'Pi GPT-6.2 Astra' }));
     fireEvent.change(screen.getByLabelText(/^GEMINI_API_KEY/), { target: { value: '   ' } });
     const unavailable = screen.getByText('Available after login').closest('details')!;
-    expect(within(unavailable).getByRole('radio', { name: 'Set Pi Gemini 4 Argon as default', hidden: true })).not.toBeChecked();
+    expect(within(unavailable).getByRole('radio', { name: 'Set Pi Gemini 4 Argon as default', hidden: true })).toBeChecked();
     fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    expect(screen.getByText('Select a default model from a provider with credentials.')).toBeInTheDocument();
     expect(onSave).not.toHaveBeenCalled();
   });
 

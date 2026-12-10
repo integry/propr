@@ -134,6 +134,26 @@ export function isPiModelReady(
   return discovered && (!savedKeys || savedKeys.names.some(hasKey));
 }
 
+/**
+ * The default model after the enabled models change. An enabled default is kept; otherwise the first
+ * enabled model is used. Pi prefers a model whose provider is ready, and a not-ready default (set
+ * automatically, since an explicitly chosen Pi default must be ready) gives way to a ready one,
+ * except the agent's saved default.
+ */
+export function resolveDefaultModel(
+  formData: AgentFormData,
+  supportedModels: string[],
+  agent: AgentConfig | null,
+  discovery: PiModelDiscoveryResult | null,
+): string | undefined {
+  const { defaultModel, envVars, type } = formData;
+  const current = defaultModel && supportedModels.includes(defaultModel) ? defaultModel : undefined;
+  if (type !== 'pi') return current ?? supportedModels[0];
+  const isReady = (id: string) => isPiModelReady(id, envVars, agent?.envVars, discovery);
+  if (current && (isReady(current) || current === agent?.defaultModel)) return current;
+  return supportedModels.find(isReady) ?? current ?? supportedModels[0];
+}
+
 const PI_DEFAULT_CREDENTIALS_ERROR = 'Select a default model from a provider with credentials.';
 
 function getPiDefaultModelError(
