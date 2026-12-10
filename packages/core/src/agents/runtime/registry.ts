@@ -338,6 +338,19 @@ function remoteGoalRuntimeRefusal(kind: string, agentType: string | undefined): 
 }
 
 /**
+ * The refusal for a runtime with no goal path, naming only the runtimes that
+ * run goals for `agentType`: Docker for every goal-capable agent, plus Sprites
+ * and Fly Machines for {@link REMOTE_GOAL_AGENT_TYPES}.
+ */
+function unsupportedGoalRuntimeRefusal(kind: string, agentType: string | undefined): string {
+    if (agentType && (REMOTE_GOAL_AGENT_TYPES as readonly string[]).includes(agentType)) {
+        return `${GOAL_AGENT_LABELS[agentType] ?? agentType} goal sessions support only the "${DEFAULT_AGENT_RUNTIME}", "${SPRITES_AGENT_RUNTIME}" and "${FLY_MACHINES_AGENT_RUNTIME}" agent runtimes; "${kind}" is selected`;
+    }
+    const subject = agentType ? `${GOAL_AGENT_LABELS[agentType] ?? agentType} goal sessions` : 'Native goal sessions';
+    return `${subject} support only the "${DEFAULT_AGENT_RUNTIME}" agent runtime; "${kind}" is selected`;
+}
+
+/**
  * Whether a goal for `agentType` can run on runtime `kind`. Resolve the
  * selection before every launch (unknown names fail there) and refuse rather
  * than silently using another runtime.
@@ -352,9 +365,7 @@ export function nativeGoalRuntimeRefusal(
     agentType?: string,
 ): string | undefined {
     if (isRemoteGoalRuntime(kind) && registrations.has(kind)) return remoteGoalRuntimeRefusal(kind, agentType);
-    if (kind !== DEFAULT_AGENT_RUNTIME) {
-        return `Native goal sessions support only the "${DEFAULT_AGENT_RUNTIME}", "${SPRITES_AGENT_RUNTIME}" and "${FLY_MACHINES_AGENT_RUNTIME}" agent runtimes; "${kind}" is selected`;
-    }
+    if (kind !== DEFAULT_AGENT_RUNTIME) return unsupportedGoalRuntimeRefusal(kind, agentType);
     const { capabilities } = getAgentRuntime({ runtime: kind });
     if (!capabilities.supportsBindMounts || !runtimeWorkspaceTransports(capabilities).includes('bind')) {
         return 'Native goal sessions need a runtime that can bind-mount the workspace';

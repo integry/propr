@@ -185,12 +185,22 @@ const { ClaudeAgent } = await import('../packages/core/src/agents/impl/ClaudeAge
 const { CodexAgent } = await import('../packages/core/src/agents/impl/CodexAgent.js');
 registerAgentRuntime('goal-remote', () => new DockerRuntime());
 
-for (const [selection, select, expected] of [
-    ['a registered non-Docker runtime', { runtime: 'goal-remote' }, /support only the "docker" agent runtime; "goal-remote" is selected/],
-    ['an unknown PROPR_AGENT_RUNTIME', { env: 'unknown' }, /Unknown agent runtime "unknown"/],
+for (const [selection, select, expectedByProvider] of [
+    // These agents still run goals only on Docker, so the refusal must not offer Sprites or Fly Machines.
+    ['a registered non-Docker runtime', { runtime: 'goal-remote' }, {
+        claude: /Claude Code goal sessions support only the "docker" agent runtime; "goal-remote" is selected$/,
+        antigravity: /Antigravity CLI goal sessions support only the "docker" agent runtime; "goal-remote" is selected$/,
+        codex: /Codex goal sessions support only the "docker" agent runtime; "goal-remote" is selected$/,
+    }],
+    ['an unknown PROPR_AGENT_RUNTIME', { env: 'unknown' }, {
+        claude: /Unknown agent runtime "unknown"/,
+        antigravity: /Unknown agent runtime "unknown"/,
+        codex: /Unknown agent runtime "unknown"/,
+    }],
 ] as const) {
     for (const provider of ['claude', 'antigravity', 'codex'] as const) {
         test(`${provider} native goal refuses ${selection} before preparing a Docker launch`, async () => {
+            const expected = expectedByProvider[provider];
             const previous = process.env[AGENT_RUNTIME_ENV];
             if ('env' in select) process.env[AGENT_RUNTIME_ENV] = select.env;
             const runtime = 'runtime' in select ? select.runtime : undefined;
