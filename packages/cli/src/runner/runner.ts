@@ -1536,12 +1536,20 @@ export class ProprRunner {
 
   /**
    * A container removed by a plain removal may still be owed a committed reap (a doomed run retired
-   * after its reap failed): with no run tracked under the obligation's id to settle it, the removal
-   * settles it, reporting the reap.
+   * after its reap failed, or a reap from startup whose removal failed): with no run tracked under
+   * the obligation's id to settle it, the removal settles it, reporting the reap. A reap still
+   * scheduled for the container goes with it, so the next lease check does not reap (and report)
+   * the removed run again.
    */
   private settleReapOfRemoved(container: string): void {
+    const pending = this.pendingReapEntries.get(container);
+    const scheduled = pending && !this.runs.has(pending.runId) ? pending : undefined;
+    if (scheduled) this.pendingReapEntries.delete(container);
     const obligation = this.reapObligations.get(container);
     if (obligation && !this.runs.has(obligation.runId)) this.completeReap(obligation);
+    // Scheduled without a commitment yet (a run that could not be adopted, its lease still running):
+    // nothing is owed a report, and the run's state goes with its container.
+    else if (scheduled && !obligation) rmSync(scheduled.dir, { recursive: true, force: true });
   }
 
   /** Records durably that the runner owes a container's removal. */

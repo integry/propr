@@ -191,6 +191,42 @@ test("a half-closed connection the sidecar then ends for overflow is reported ag
   assert.match(ended[1]![1]!, /the forwarded connection was ended: more than 65536 bytes from the instance were waiting/);
 });
 
+test("a connection the agent resets after half-closing it is reported again, with the reason", async (t) => {
+  const child = spawn(process.execPath, forwardSidecarCommand(0).slice(1), { stdio: ["pipe", "pipe", "pipe"] });
+  t.after(() => { child.kill("SIGKILL"); });
+  const process_: BackendProcess = {
+    stdin: child.stdin, stdout: child.stdout, stderr: child.stderr,
+    exited: new Promise(resolve => child.once("exit", code => resolve(code))), kill: () => { child.kill(); },
+  };
+  const ended: Array<[number, string | undefined]> = [];
+  const relay = new ForwardRelay(process_, { onOpen: () => undefined, onData: () => undefined, onEnd: (connection, reason) => ended.push([connection, reason]) });
+  t.after(() => relay.close());
+  const port = await relay.ready;
+
+  // The agent sends its FIN and keeps its receiving direction open.
+  const agent = connect({ port, host: "127.0.0.1", allowHalfOpen: true });
+  t.after(() => agent.destroy());
+  agent.on("error", () => undefined);
+  await new Promise<void>((resolve) => { agent.once("connect", resolve); });
+  agent.end("request");
+  await until(() => ended.length === 1, 5000, "the agent's half-close");
+  assert.deepEqual(ended, [[1, undefined]]);
+
+  // Before the instance finished its response, the agent resets the connection.
+  agent.resetAndDestroy();
+  for (let index = 0; index < 256 && ended.length === 1; index += 1) {
+    relay.write(1, Buffer.from("response"));
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  await until(() => ended.length === 2, 5000, "the abnormal end");
+  assert.equal(ended[1]![0], 1);
+  assert.match(ended[1]![1]!, /the forwarded connection was ended: its socket failed \((ECONNRESET|EPIPE)\)/);
+  // The sidecar itself, and its other connections, go on.
+  const other = await connectTo(t, port);
+  other.end("more");
+  await until(() => ended.some(([connection, reason]) => connection === 2 && reason === undefined), 5000, "a later connection's normal end");
+});
+
 test("a forward ended past its bound reports the reason for a connection the run had already half-closed", () => {
   const stdin = new Writable({ highWaterMark: 1024, write: () => undefined });
   const sidecar = fakeSidecar(stdin);

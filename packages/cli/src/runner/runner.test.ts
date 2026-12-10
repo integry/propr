@@ -1513,6 +1513,80 @@ test("a run whose lease reap failed and that is then removed explicitly is repor
   assert.equal(h.simulator.containers.get(containerOf("r"))?.state, "running");
 });
 
+test("an expired run whose startup reap failed and that is then removed explicitly is reported once, and no later lease check reaps it again", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "propr-runner-"));
+  const simulator = new DockerSimulator();
+  simulator.program = () => undefined;
+  const first = await harness(t, { stateDir, backend: simulator });
+  await first.instance.request<"start">({ op: "start", runId: "expires", spec: cloneSpec(), files: [], leaseMs: 50 });
+  await first.runner.shutdown();
+  await new Promise(resolve => setTimeout(resolve, 80));
+
+  // The restart's reap fails, so it stays scheduled with its reap committed and no run tracked.
+  simulator.failRemovals = 1_000;
+  const restarted = new ProprRunner({ ...first.options, stateDir, backend: simulator, leaseCheckMs: 600_000 });
+  t.after(() => restarted.shutdown());
+  await restarted.start();
+  assert.deepEqual(restarted.pendingReaps, [containerOf("expires")]);
+  const pair = createInProcessRunnerChannelPair();
+  const instance = new TestInstance(pair.instance);
+  await restarted.connect(pair.runner);
+
+  // The instance removes the run before the next lease check: the removal is the reap.
+  simulator.failRemovals = 0;
+  assert.deepEqual(await instance.request<"remove">({ op: "remove", runId: "expires" }), { removed: false });
+  assert.equal(simulator.containers.has(containerOf("expires")), false);
+  assert.deepEqual(restarted.pendingReaps, [], "the scheduled reap went with the removal");
+  await instance.waitFor(() => instance.reaped.length === 1, 2000, "reap report");
+  await eventually(() => restarted.pendingReapedRuns.length === 0, 2000, "the report acknowledged");
+  assert.equal(existsSync(join(stateDir, "runs", "expires")), false);
+
+  // The next lease check has nothing left to reap or report.
+  await new Promise(resolve => setTimeout(resolve, 5));
+  await checkLeasesNow(restarted);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.deepEqual(instance.reaped.map(report => [report.runId, report.reason, report.whileDown]), [["expires", "lease-expired", true]]);
+  assert.deepEqual(restarted.pendingReapedRuns, []);
+  assert.deepEqual(JSON.parse(readFileSync(join(stateDir, "reaping.json"), "utf8")), []);
+  assert.equal(restarted.hasOutstandingWork, false);
+  await instance.request<"start">({ op: "start", runId: "expires", spec: cloneSpec(), files: [] });
+  assert.deepEqual(restarted.activeRunIds, ["expires"]);
+});
+
+test("a run that could not be adopted and is removed explicitly before its lease lapses is never reaped or reported afterwards", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "propr-runner-"));
+  const simulator = new DockerSimulator();
+  simulator.program = () => undefined;
+  const first = await harness(t, { stateDir, backend: simulator });
+  await first.instance.request<"start">({ op: "start", runId: "broken", spec: cloneSpec(), files: [], leaseMs: 300 });
+  await first.runner.shutdown();
+  // Its spool cannot be opened, so the restarted runner cannot take the run over.
+  rmSync(join(stateDir, "runs", "broken", "spool"), { recursive: true, force: true });
+  writeFileSync(join(stateDir, "runs", "broken", "spool"), "not a directory");
+
+  const restarted = new ProprRunner({ ...first.options, stateDir, backend: simulator, leaseCheckMs: 600_000 });
+  t.after(() => restarted.shutdown());
+  await restarted.start();
+  assert.deepEqual(restarted.activeRunIds, []);
+  assert.deepEqual(restarted.pendingReaps, [containerOf("broken")], "the run is reaped once its lease lapses");
+  const pair = createInProcessRunnerChannelPair();
+  const instance = new TestInstance(pair.instance);
+  await restarted.connect(pair.runner);
+
+  assert.deepEqual(await instance.request<"remove">({ op: "remove", runId: "broken" }), { removed: false });
+  assert.equal(simulator.containers.has(containerOf("broken")), false);
+  assert.deepEqual(restarted.pendingReaps, []);
+  assert.equal(existsSync(join(stateDir, "runs", "broken")), false, "its state went with its container");
+
+  // Past its lease, a lease check finds nothing to reap: the run was removed, not reaped.
+  await new Promise(resolve => setTimeout(resolve, 350));
+  await checkLeasesNow(restarted);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.deepEqual(instance.reaped, []);
+  assert.deepEqual(restarted.pendingReapedRuns, []);
+  assert.equal(restarted.hasOutstandingWork, false);
+});
+
 for (const settledBy of ["the lease check", "an explicit removal"] as const) test(`a doomed start retired after its reap and its removal failed is reported as reaped once ${settledBy} removes its container`, async (t) => {
   const h = await harness(t, { leaseCheckMs: 600_000 });
   h.simulator.program = () => undefined;

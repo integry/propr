@@ -71,7 +71,7 @@ function send(type, id, payload) {
 // while the instance can still answer, and an end frame from the instance
 // half-closes the socket while the agent can still write. A connection is
 // retired only once the socket closes, which a close frame reports (with
-// the reason when this process ended it).
+// the reason when this process ended it or its socket failed).
 function finishLocal(entry) {
   if (entry.localEnded) return;
   entry.localEnded = true;
@@ -84,10 +84,15 @@ function admit(socket) {
   send(${FORWARD_FRAME.open}, entry.id);
   socket.on("data", (data) => send(${FORWARD_FRAME.data}, entry.id, data));
   socket.on("end", () => finishLocal(entry));
+  // A socket that failed (a reset, say) did not end normally, even after the agent's FIN: its
+  // error is the reason its close frame carries, so the instance stops sending.
+  socket.on("error", (error) => {
+    if (!entry.reason) entry.reason = "the forwarded connection was ended: its socket failed (" + (error && (error.code || error.message) || "error") + ")";
+  });
   socket.on("close", () => {
     if (sockets.get(entry.id) !== entry) return;
     sockets.delete(entry.id);
-    // A connection this process ended goes out as one close frame carrying the reason, which ends it for the instance.
+    // A connection this process ended, or whose socket failed, goes out as one close frame carrying the reason, which ends it for the instance.
     if (!entry.reason) finishLocal(entry);
     send(${FORWARD_FRAME.close}, entry.id, entry.reason ? Buffer.from(entry.reason) : undefined);
   });
