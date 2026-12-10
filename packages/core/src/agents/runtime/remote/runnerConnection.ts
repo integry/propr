@@ -184,7 +184,11 @@ export class RemoteRunnerConnection {
                     return;
                 }
                 if (message.offset > listener.received) {
-                    logger.warn({ runner: this.runnerId, run: message.runId, offset: message.offset, expected: listener.received }, 'Remote runner event does not continue the run stream');
+                    // An earlier event was not accepted: this one is neither delivered nor acknowledged
+                    // past it. The channel is dropped so the reattach replays from what this side holds.
+                    logger.warn({ runner: this.runnerId, run: message.runId, offset: message.offset, expected: listener.received }, 'Remote runner event does not continue the run stream; reattaching to replay it');
+                    this.drop('run stream gap');
+                    return;
                 }
                 try {
                     listener.onEvent(message.event, message.offset, message.end);

@@ -216,6 +216,64 @@ test('an offset is acknowledged only after the listener accepted its event; a re
     await connection.request({ op: 'remove', runId: 'run-ack' });
 });
 
+test('an event after a refused one is not delivered or acknowledged past it; the stream resumes at the refused offset', async t => {
+    const h = await harness(t);
+    h.simulator.program = (container, docker) => {
+        docker.emit(container.name, 'stdout', 'one\n');
+        setTimeout(() => docker.emit(container.name, 'stdout', 'two\n'), 20);
+        setTimeout(() => docker.emit(container.name, 'stdout', 'three\n'), 60);
+    };
+    const connection: RemoteRunnerConnection = h.runtime.connection;
+    const log: string[] = [];
+    const received: string[] = [];
+    let refusedEnd: number | undefined;
+    let refusedOffset = 0;
+    connection.register('run-gap', {
+        received: 0,
+        onEvent(event, offset, end) {
+            const text = event.kind === 'output' ? Buffer.from(event.dataBase64, 'base64').toString() : undefined;
+            if (text === 'two\n' && refusedEnd === undefined) { refusedEnd = end; refusedOffset = offset; throw new Error('pipeline refused'); }
+            log.push(`event ${end}`);
+            if (text) received.push(text);
+        },
+    });
+    const original = h.sent.push.bind(h.sent);
+    h.sent.push = (...messages) => {
+        for (const message of messages) if (message.type === 'ack' && message.runId === 'run-gap') log.push(`ack ${message.offset}`);
+        return original(...messages);
+    };
+    await connection.request({ op: 'start', runId: 'run-gap', spec: { ...cloneSpec(), env: [], workspace: { mode: 'clone', clone: { resultDir: RESULT, script: 'true' } } } as never, files: [] });
+    await eventually(() => received.length === 3, 5_000, 'all three events, the refused one replayed');
+    assert.deepEqual(received, ['one\n', 'two\n', 'three\n']);
+    const replayedAt = log.indexOf(`event ${refusedEnd}`);
+    assert.ok(replayedAt >= 0, log.join(', '));
+    const acksBeyond = log.map((entry, index) => ({ entry, index })).filter(({ entry }) => entry.startsWith('ack ') && Number(entry.slice(4)) > refusedOffset);
+    for (const { entry, index } of acksBeyond) assert.ok(index > replayedAt, `${entry} before the refused event was accepted: ${log.join(', ')}`);
+    connection.unregister('run-gap');
+    await connection.request({ op: 'remove', runId: 'run-gap' });
+});
+
+test('a stop requested while the runner is disconnected is sent on reconnect and ends the run', async t => {
+    const h = await harness(t);
+    h.simulator.program = (container, docker) => docker.emit(container.name, 'stdout', 'working\n');
+    const handle = h.runtime.start(cloneSpec(), { taskId: 'task-1', timeout: 60_000 });
+    await eventually(() => containerOf(h.simulator)?.state === 'running', 5_000, 'the run to start');
+    await eventually(async () => (await handle.inspect()).id !== undefined, 5_000, 'the run id');
+    h.offline = true;
+    h.drop();
+    await eventually(() => !h.runtime.connection.connected, 5_000, 'the disconnect');
+    const waited = handle.wait().catch(error => error as Error);
+    const stopped = handle.stop('SIGTERM', 1_000);
+    // Let the failed stop request settle while the runner is offline.
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.ok(!h.simulator.operations.some(operation => operation.startsWith('stop SIGTERM')));
+    h.offline = false;
+    await eventually(() => h.simulator.operations.some(operation => operation.startsWith('stop SIGTERM')), 5_000, 'the stop resent after the reconnect');
+    await stopped;
+    assert.ok(await waited instanceof Error, 'a stopped run rejects like any aborted run');
+    await handle.release!();
+});
+
 test('the cost guard stops a run from its streamed output', async t => {
     const h = await harness(t);
     h.simulator.program = (container, docker) => {

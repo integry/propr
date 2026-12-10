@@ -131,17 +131,32 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
         announce(error.message);
         exit.resolve();
     };
+    /** The stop asked for, kept until the runner accepted it so a failed request is sent again. */
+    let stopIntent: { signal: NodeJS.Signals; grace: number } | undefined;
+    let stopInFlight = false;
+    let stopDelivered = false;
+    const sendStop = () => {
+        if (!stopIntent || exited || stopInFlight || stopDelivered || acceptedAt === undefined || record.removed) return;
+        const { signal, grace } = stopIntent;
+        stopInFlight = true;
+        void connection.request<'stop'>({ op: 'stop', runId, signal, timeoutMs: grace }, { timeoutMs: grace + 60_000 }).then(() => {
+            stopDelivered = true;
+        }, error => {
+            // Not delivered: the next reconnect, lease renewal or stop request sends it again.
+            logger.debug({ runner: runnerId, run: runId, err: (error as Error).message }, 'Remote run stop request failed; it is retried');
+        }).finally(() => { stopInFlight = false; });
+    };
     const requestStop = (signal: NodeJS.Signals = 'SIGTERM', grace = 10_000) => {
-        if (exited || stopping) return false;
+        if (exited) return false;
+        if (stopping) { sendStop(); return false; }
         stopping = true;
-        if (!record.mayExist) return true;
-        void connection.request<'stop'>({ op: 'stop', runId, signal, timeoutMs: grace }, { timeoutMs: grace + 60_000 }).catch(error => {
-            logger.debug({ runner: runnerId, run: runId, err: (error as Error).message }, 'Remote run stop request failed');
-        });
+        stopIntent = { signal, grace };
+        sendStop();
         return true;
     };
     const renew = () => {
         if (!connection.connected || record.removed || released) return;
+        sendStop();
         void connection.request<'renew-lease'>({ op: 'renew-lease', runId, leaseMs }, { timeoutMs: 30_000 }).then(() => {
             record.leaseExpiresAt = Math.max(record.leaseExpiresAt, Date.now() + leaseMs);
         }, error => {
@@ -227,6 +242,8 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
                 fail(new RemoteRunnerTransportError(`Runner ${runnerId} no longer has run ${runId}`));
                 return;
             }
+            // A stop that did not reach the runner before the drop is sent again.
+            sendStop();
             if (since === undefined) return;
             const message = `Runner ${runnerId} reconnected after ${Math.round((Date.now() - since) / 1000)} s; replaying the output missed meanwhile.`;
             diagnostics.push(message);
@@ -310,7 +327,8 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
         (renewTimer = setInterval(renew, Math.max(25, Math.floor(leaseMs / 3)))).unref?.();
         (timeoutTimer = setTimeout(() => { timedOut = requestStop(); }, timeout)).unref?.();
         external.addEventListener('abort', onAbort, { once: true });
-        if (stopping) void connection.request<'stop'>({ op: 'stop', runId, signal: 'SIGTERM', timeoutMs: 10_000 }).catch(() => {});
+        // A stop asked for while the start request was in flight.
+        sendStop();
         await startForward();
         await exit.promise;
     };
