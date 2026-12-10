@@ -4,8 +4,12 @@ name: Dev App Image
 # and the moving docker.io/propr/app:dev, linux/amd64 only, so a Fly instance can
 # move to a recent main build from Settings → About & updates (Development
 # channel) without waiting for a release. At most one build a day, and only
-# when main moved since the last one and CI on the new head is green;
-# otherwise nothing happens. App image only: there is no dev agent image.
+# when main moved since the last one and the PR's CI passed: the merged pull
+# request that produced the new head passed every check on its final head
+# (main is squash-merged, and the tests run on pull_request, not on push), and
+# no push run on the head itself (CodeQL, docs) failed. A direct push with no
+# merged PR is skipped. The Nightly Test Suite is not the gate. Otherwise
+# nothing happens. App image only: there is no dev agent image.
 #
 # The decisions (and the tag pruning) live in scripts/dev-app-image.mjs,
 # tested by test/devAppImage.test.mjs. The image is built by
@@ -13,12 +17,12 @@ name: Dev App Image
 
 on:
   schedule:
-    # After the nightly test suite (02:00 UTC), so its run on main has finished.
+    # Once a day, well after the last merges' push runs (CodeQL, docs) on main have finished.
     - cron: '30 5 * * *'
   workflow_dispatch:
     inputs:
       force:
-        description: Rebuild even if main is unchanged since the last dev build (CI must still be green)
+        description: Rebuild even if main is unchanged since the last dev build (the PR's CI must still have passed)
         required: false
         default: false
         type: boolean
@@ -40,6 +44,8 @@ jobs:
     permissions:
       contents: read
       actions: read
+      checks: read
+      pull-requests: read
     outputs:
       publish: ${{ steps.decide.outputs.publish }}
       sha: ${{ steps.decide.outputs.sha }}
@@ -49,7 +55,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Skip unless main moved and CI on it is green
+      - name: Skip unless main moved and the PR's CI passed
         id: decide
         env:
           FORCE: ${{ inputs.force && 'true' || 'false' }}

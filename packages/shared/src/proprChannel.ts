@@ -44,7 +44,7 @@ export const OCI_REVISION_LABEL = 'org.opencontainers.image.revision';
 export const OCI_CREATED_LABEL = 'org.opencontainers.image.created';
 
 /** The warning shown (and confirmed by an administrator) before a move to a development build. */
-export const PROPR_DEV_BUILD_WARNING = 'Development builds are unreleased nightly builds of main: they have passed CI but not release testing, and may contain unfinished features or bugs. '
+export const PROPR_DEV_BUILD_WARNING = "Development builds are unreleased nightly builds of main: the PR's CI passed, but they have not had release testing, and may contain unfinished features or bugs. "
   + 'Once a development build has migrated the database, you cannot go back to an older release: you can only move to a newer development build, '
   + 'or to the next release that includes it.';
 

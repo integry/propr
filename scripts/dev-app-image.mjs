@@ -3,7 +3,9 @@
  * The nightly development app image (#4119), for .github/workflows/dev-app-image.yml.
  *
  *   decide  — whether to build today: main moved since the last dev build and
- *             CI on the new head is green (writes publish/sha/reason outputs)
+ *             the PR's CI passed — the merged PR that produced the new head
+ *             passed every check on its final head, and no push run on the
+ *             head failed (writes publish/sha/reason outputs)
  *   tags    — the tags a build of <sha> publishes
  *   prune   — keeps the newest KEEP (7) `dev-<sha>` tags on Docker Hub and deletes the rest
  *
@@ -46,21 +48,49 @@ export function devImageTags(sha, namespace = DEV_NAMESPACE) {
 }
 
 /**
- * Whether CI on a commit is green, from the GitHub Actions runs its push to
- * main started (`GET /repos/{repo}/actions/runs?head_sha=…&event=push`).
- * This workflow's own runs never count. `green`: at least one run, all
- * finished, none failed; `pending`: some still run; `red`: one failed (or was
- * cancelled); `none`: no CI ran on it.
+ * The pull request that produced `sha` on main, from
+ * `GET /repos/{repo}/commits/{sha}/pulls`: merged, with `sha` as its merge
+ * commit. Main is squash-merged, so the commit has no PR checks of its own and
+ * is judged by this PR's final head. Null for a direct push.
  */
-export function classifyCi(runs) {
-  const relevant = (runs ?? []).filter(run => run && run.name !== DEV_WORKFLOW_NAME);
-  if (relevant.length === 0) return 'none';
-  // A workflow re-run keeps only its latest attempt: the newest run per workflow decides.
+export function findMergedPullRequest(pulls, sha) {
+  return (pulls ?? []).find(pull => pull && pull.merged_at && pull.merge_commit_sha === sha && SHA.test(pull.head?.sha ?? '')) ?? null;
+}
+
+/**
+ * The state of a pull request's final head, from its check runs
+ * (`GET /repos/{repo}/commits/{pr head sha}/check-runs`, the latest run per
+ * check). `green`: every run completed with success, skipped or neutral;
+ * `red`: one completed otherwise; `pending`: some still run; `none`: no checks.
+ */
+export function classifyPrChecks(checkRuns) {
+  const runs = (checkRuns ?? []).filter(Boolean);
+  if (runs.length === 0) return 'none';
+  if (runs.some(run => run.status === 'completed' && !PASSING.has(run.conclusion))) return 'red';
+  if (runs.some(run => run.status !== 'completed')) return 'pending';
+  return 'green';
+}
+
+const runTime = run => Date.parse(run.created_at ?? 0) || 0;
+
+/**
+ * The state of the GitHub Actions runs a push of the commit to main started
+ * (`GET /repos/{repo}/actions/runs?head_sha=…&event=push`; on main these are
+ * CodeQL and the docs push, not the tests). This workflow's own runs never
+ * count. The newest run of each workflow decides, so a cancelled run is not
+ * red when a newer run of the same workflow on the commit succeeded, and a
+ * re-run replaces the attempt before it. `red`: one failed (or the newest was
+ * cancelled); `pending`: some still run; `green`: all passed or none ran.
+ */
+export function classifyPushRuns(runs) {
   const latest = new Map();
-  for (const run of relevant) {
+  for (const run of (runs ?? []).filter(run => run && run.name !== DEV_WORKFLOW_NAME)) {
     const key = run.workflow_id ?? run.name;
     const previous = latest.get(key);
-    if (!previous || (run.run_attempt ?? 1) > (previous.run_attempt ?? 1) || Date.parse(run.created_at ?? 0) > Date.parse(previous.created_at ?? 0)) latest.set(key, run);
+    const newer = !previous
+      || runTime(run) > runTime(previous)
+      || (runTime(run) === runTime(previous) && ((run.run_attempt ?? 1) > (previous.run_attempt ?? 1) || (run.id ?? 0) > (previous.id ?? 0)));
+    if (newer) latest.set(key, run);
   }
   const runsNow = [...latest.values()];
   if (runsNow.some(run => run.status === 'completed' && !PASSING.has(run.conclusion))) return 'red';
@@ -69,19 +99,40 @@ export function classifyCi(runs) {
 }
 
 /**
+ * Whether the head of main passed CI: the PR that produced it passed every
+ * check on its final head, and no push run on the commit itself failed.
+ * Returns `{ state, detail }`; `state` is `green`, `red`, `pending` or `none`
+ * (no merged PR for the commit, e.g. a direct push, or a PR with no checks).
+ * The Nightly Test Suite is deliberately not the gate.
+ */
+export function classifyCommitCi({ pullRequest, prChecks, pushRuns }) {
+  const push = classifyPushRuns(pushRuns);
+  if (push === 'red') return { state: 'red', detail: 'a push run on it failed' };
+  if (!pullRequest) return { state: 'none', detail: 'it has no merged pull request (a direct push)' };
+  const pr = classifyPrChecks(prChecks);
+  const name = `#${pullRequest.number}`;
+  if (pr === 'red') return { state: 'red', detail: `a check on ${name} failed` };
+  if (pr === 'none') return { state: 'none', detail: `${name} has no checks` };
+  if (pr === 'pending' || push === 'pending') return { state: 'pending', detail: pr === 'pending' ? `checks on ${name} are still running` : 'a push run on it is still running' };
+  return { state: 'green', detail: `${name} passed CI` };
+}
+
+/**
  * Whether to build today: only when main moved since the last dev build
- * (`lastDevSha`, null when none was published) and CI on the new head is
- * green. `force` (a manual dispatch) rebuilds an unchanged head, still only
- * on green CI.
+ * (`lastDevSha`, null when none was published) and the PR's CI passed
+ * (`ci`, from {@link classifyCommitCi}, or just its state). `force` (a manual
+ * dispatch) rebuilds an unchanged head, still only when CI passed.
  */
 export function decideDevBuild({ headSha, lastDevSha, ci, force = false }) {
+  const { state, detail } = typeof ci === 'string' ? { state: ci, detail: null } : (ci ?? { state: 'none', detail: null });
   if (!SHA.test(headSha ?? '')) return { publish: false, reason: `main has no readable head commit (${headSha})` };
   if (!force && lastDevSha === headSha) return { publish: false, reason: `main is unchanged since the last dev build (${headSha.slice(0, 7)})` };
-  if (ci !== 'green') {
-    const why = ci === 'red' ? 'is red' : ci === 'pending' ? 'is still running' : 'has not run';
-    return { publish: false, reason: `CI on ${headSha.slice(0, 7)} ${why}` };
+  if (state !== 'green') {
+    const why = state === 'red' ? 'is red' : state === 'pending' ? 'is still running' : 'has not run';
+    return { publish: false, reason: `CI on ${headSha.slice(0, 7)} ${why}${detail ? `: ${detail}` : ''}` };
   }
-  return { publish: true, reason: lastDevSha ? `main moved from ${lastDevSha.slice(0, 7)} to ${headSha.slice(0, 7)}, CI green` : `first dev build (${headSha.slice(0, 7)}), CI green` };
+  const passed = detail ?? 'CI green';
+  return { publish: true, reason: lastDevSha ? `main moved from ${lastDevSha.slice(0, 7)} to ${headSha.slice(0, 7)}, ${passed}` : `first dev build (${headSha.slice(0, 7)}), ${passed}` };
 }
 
 /**
@@ -134,21 +185,52 @@ export async function listDevTags({ fetchImpl = fetch, namespace = DEV_NAMESPACE
   return tags;
 }
 
+const githubHeaders = token => ({ Accept: 'application/vnd.github+json', Authorization: `Bearer ${token}`, 'X-GitHub-Api-Version': '2022-11-28' });
+
 /** The workflow runs a push of `sha` started (GitHub Actions API). */
-async function listPushRuns({ fetchImpl, repository, sha, token }) {
-  const headers = { Accept: 'application/vnd.github+json', Authorization: `Bearer ${token}`, 'X-GitHub-Api-Version': '2022-11-28' };
+async function listPushRuns({ fetchImpl, repository, sha, headers }) {
   const body = await json(fetchImpl, `https://api.github.com/repos/${repository}/actions/runs?head_sha=${sha}&event=push&branch=main&per_page=100`, { headers });
   return body.workflow_runs ?? [];
 }
 
-async function decideCommand({ fetchImpl = fetch, env = process.env } = {}) {
+/** The pull requests associated with commit `sha`. */
+async function listCommitPulls({ fetchImpl, repository, sha, headers }) {
+  const body = await json(fetchImpl, `https://api.github.com/repos/${repository}/commits/${sha}/pulls?per_page=100`, { headers });
+  return Array.isArray(body) ? body : [];
+}
+
+/** Every check run on commit `sha` (the latest run of each check), paginated. */
+export async function listCheckRuns({ fetchImpl = fetch, repository, sha, headers = {} }) {
+  const runs = [];
+  for (let page = 1; ; page += 1) {
+    const body = await json(fetchImpl, `https://api.github.com/repos/${repository}/commits/${sha}/check-runs?filter=latest&per_page=100&page=${page}`, { headers });
+    const batch = body.check_runs ?? [];
+    runs.push(...batch);
+    if (batch.length < 100 || (typeof body.total_count === 'number' && runs.length >= body.total_count)) return runs;
+  }
+}
+
+/** Gathers what {@link classifyCommitCi} needs for `sha` on main. */
+export async function readCommitCi({ fetchImpl = fetch, repository, sha, token }) {
+  const headers = githubHeaders(token);
+  const [pushRuns, pulls] = await Promise.all([
+    listPushRuns({ fetchImpl, repository, sha, headers }),
+    listCommitPulls({ fetchImpl, repository, sha, headers }),
+  ]);
+  const pullRequest = findMergedPullRequest(pulls, sha);
+  const prChecks = pullRequest ? await listCheckRuns({ fetchImpl, repository, sha: pullRequest.head.sha, headers }) : [];
+  return classifyCommitCi({ pullRequest, prChecks, pushRuns });
+}
+
+export async function decideCommand({ fetchImpl = fetch, env = process.env } = {}) {
   const headSha = env.HEAD_SHA?.trim().toLowerCase();
   const repository = env.GITHUB_REPOSITORY ?? 'integry/propr';
-  const [tags, runs] = await Promise.all([
+  if (!SHA.test(headSha ?? '')) return { ...decideDevBuild({ headSha, lastDevSha: null, ci: 'none' }), sha: headSha };
+  const [tags, ci] = await Promise.all([
     listDevTags({ fetchImpl }),
-    listPushRuns({ fetchImpl, repository, sha: headSha, token: env.GITHUB_TOKEN }),
+    readCommitCi({ fetchImpl, repository, sha: headSha, token: env.GITHUB_TOKEN }),
   ]);
-  const decision = decideDevBuild({ headSha, lastDevSha: lastDevBuildSha(tags), ci: classifyCi(runs), force: env.FORCE === 'true' });
+  const decision = decideDevBuild({ headSha, lastDevSha: lastDevBuildSha(tags), ci, force: env.FORCE === 'true' });
   return { ...decision, sha: headSha };
 }
 

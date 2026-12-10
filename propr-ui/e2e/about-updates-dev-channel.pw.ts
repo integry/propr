@@ -7,7 +7,7 @@ import path from 'node:path';
 const OLD = '5c3e9a1f0b7d24e6a8c1f3b5d7e9a0c2e4f6b8d1';
 const NEW = '9f2d7b4e1a6c3f8b0d5e2a7c4f1b8e3d6a9c0f25';
 const pinNote = 'To keep this version on future dashboard deploys, redeploy from an up-to-date integry/propr `main`.';
-const warning = 'Development builds are unreleased nightly builds of main: they have passed CI but not release testing, and may contain unfinished features or bugs. '
+const warning = "Development builds are unreleased nightly builds of main: the PR's CI passed, but they have not had release testing, and may contain unfinished features or bugs. "
   + 'Once a development build has migrated the database, you cannot go back to an older release: you can only move to a newer development build, or to the next release that includes it.';
 
 const stableInstance = {

@@ -5,8 +5,12 @@ import { parse } from 'yaml';
 import {
   DEV_TAGS_KEPT,
   DEV_WORKFLOW_NAME,
-  classifyCi,
+  classifyCommitCi,
+  classifyPrChecks,
+  classifyPushRuns,
+  decideCommand,
   decideDevBuild,
+  findMergedPullRequest,
   devImageTags,
   lastDevBuildSha,
   pruneDevTags,
@@ -39,18 +43,127 @@ test('skips when CI on the new head is red, still running, or never ran', () => 
   assert.equal(decideDevBuild({ headSha: 'main', lastDevSha: null, ci: 'green' }).publish, false);
 });
 
-test('CI is green only when every push run on the commit passed, ignoring this workflow', () => {
-  assert.equal(classifyCi([]), 'none');
-  assert.equal(classifyCi([run(DEV_WORKFLOW_NAME, 'completed', 'failure')]), 'none');
-  assert.equal(classifyCi([run('CodeQL', 'completed', 'success'), run('Desktop', 'completed', 'skipped')]), 'green');
-  assert.equal(classifyCi([run('CodeQL', 'completed', 'success'), run('Desktop', 'in_progress', null)]), 'pending');
-  assert.equal(classifyCi([run('CodeQL', 'completed', 'failure'), run('Desktop', 'in_progress', null)]), 'red');
-  assert.equal(classifyCi([run('CodeQL', 'completed', 'cancelled')]), 'red');
-  // A successful re-run replaces the failed attempt.
-  assert.equal(classifyCi([
-    run('CodeQL', 'completed', 'failure'),
-    run('CodeQL', 'completed', 'success', { run_attempt: 2, created_at: '2026-12-09T01:00:00Z' }),
+const PR_HEAD = 'b'.repeat(40);
+const check = (name, status, conclusion) => ({ name, status, conclusion });
+const mergedPr = (extra = {}) => ({ number: 4200, merged_at: '2026-12-09T12:00:00Z', merge_commit_sha: HEAD, head: { sha: PR_HEAD }, ...extra });
+
+test('the head of main is judged by the merged PR that produced it', () => {
+  assert.equal(findMergedPullRequest([mergedPr()], HEAD).number, 4200);
+  // Not merged, or merged as another commit (a PR that only contains the commit): not the producer.
+  assert.equal(findMergedPullRequest([mergedPr({ merged_at: null })], HEAD), null);
+  assert.equal(findMergedPullRequest([mergedPr({ merge_commit_sha: sha(9) })], HEAD), null);
+  assert.equal(findMergedPullRequest([], HEAD), null);
+});
+
+test('PR checks pass only when every check run completed with success, skipped or neutral', () => {
+  assert.equal(classifyPrChecks([]), 'none');
+  assert.equal(classifyPrChecks([check('test', 'completed', 'success'), check('e2e', 'completed', 'skipped'), check('lint', 'completed', 'neutral')]), 'green');
+  for (const conclusion of ['failure', 'cancelled', 'timed_out', 'action_required']) {
+    assert.equal(classifyPrChecks([check('test', 'completed', 'success'), check('e2e', 'completed', conclusion)]), 'red', conclusion);
+  }
+  assert.equal(classifyPrChecks([check('test', 'completed', 'success'), check('e2e', 'in_progress', null)]), 'pending');
+});
+
+test('push runs on the head still count, ignoring this workflow and superseded cancelled runs', () => {
+  assert.equal(classifyPushRuns([]), 'green');
+  assert.equal(classifyPushRuns([run(DEV_WORKFLOW_NAME, 'completed', 'failure')]), 'green');
+  assert.equal(classifyPushRuns([run('CodeQL', 'completed', 'success'), run('Docs', 'completed', 'skipped')]), 'green');
+  assert.equal(classifyPushRuns([run('CodeQL', 'completed', 'success'), run('Docs', 'in_progress', null)]), 'pending');
+  assert.equal(classifyPushRuns([run('CodeQL', 'completed', 'failure'), run('Docs', 'in_progress', null)]), 'red');
+  assert.equal(classifyPushRuns([run('CodeQL', 'completed', 'cancelled')]), 'red');
+  // A cancelled run is not red when a newer run of the same workflow on the commit succeeded.
+  assert.equal(classifyPushRuns([
+    run('CodeQL', 'completed', 'cancelled', { id: 1 }),
+    run('CodeQL', 'completed', 'success', { id: 2, created_at: '2026-12-09T00:05:00Z' }),
   ]), 'green');
+  // ...but it is when the newer run is the cancelled one.
+  assert.equal(classifyPushRuns([
+    run('CodeQL', 'completed', 'success', { id: 1 }),
+    run('CodeQL', 'completed', 'cancelled', { id: 2, created_at: '2026-12-09T00:05:00Z' }),
+  ]), 'red');
+  // A successful re-run replaces the failed attempt.
+  assert.equal(classifyPushRuns([
+    run('CodeQL', 'completed', 'failure'),
+    run('CodeQL', 'completed', 'success', { run_attempt: 2 }),
+  ]), 'green');
+});
+
+test('commit CI combines the PR checks and the push runs', () => {
+  const green = [check('test', 'completed', 'success')];
+  const codeql = [run('CodeQL', 'completed', 'success')];
+  assert.equal(classifyCommitCi({ pullRequest: mergedPr(), prChecks: green, pushRuns: codeql }).state, 'green');
+  assert.equal(classifyCommitCi({ pullRequest: mergedPr(), prChecks: green, pushRuns: [] }).state, 'green');
+  assert.equal(classifyCommitCi({ pullRequest: mergedPr(), prChecks: [...green, check('e2e', 'completed', 'failure')], pushRuns: codeql }).state, 'red');
+  assert.equal(classifyCommitCi({ pullRequest: mergedPr(), prChecks: green, pushRuns: [run('CodeQL', 'completed', 'failure')] }).state, 'red');
+  assert.equal(classifyCommitCi({ pullRequest: null, prChecks: [], pushRuns: codeql }).state, 'none');
+  assert.equal(classifyCommitCi({ pullRequest: mergedPr(), prChecks: [], pushRuns: codeql }).state, 'none');
+  assert.equal(classifyCommitCi({ pullRequest: mergedPr(), prChecks: [check('test', 'queued', null)], pushRuns: codeql }).state, 'pending');
+  assert.equal(classifyCommitCi({ pullRequest: mergedPr(), prChecks: green, pushRuns: [run('CodeQL', 'in_progress', null)] }).state, 'pending');
+});
+
+/** A fake GitHub and Docker Hub for `decide`: main moved from sha(1) to HEAD. */
+function decideFetch({ pulls = [mergedPr()], checkPages = [[check('test', 'completed', 'success')]], pushRuns = [run('CodeQL', 'completed', 'success')] } = {}) {
+  const requested = [];
+  const fetchImpl = async url => {
+    requested.push(url);
+    if (url.startsWith('https://hub.docker.com/')) {
+      return Response.json({ results: [{ name: 'dev', digest: 'sha256:1' }, { name: `dev-${sha(1)}`, digest: 'sha256:1' }], next: null });
+    }
+    if (url.includes('/actions/runs?')) return Response.json({ workflow_runs: pushRuns });
+    if (url.includes(`/commits/${HEAD}/pulls`)) return Response.json(pulls);
+    const page = /\/commits\/([0-9a-f]{40})\/check-runs\?.*page=(\d+)/.exec(url);
+    if (page) {
+      assert.equal(page[1], PR_HEAD, 'the checks are read on the PR head, not on main');
+      const total = checkPages.flat().length;
+      return Response.json({ total_count: total, check_runs: checkPages[Number(page[2]) - 1] ?? [] });
+    }
+    throw new Error(`unexpected ${url}`);
+  };
+  return { fetchImpl, requested };
+}
+const decideEnv = { HEAD_SHA: HEAD, GITHUB_REPOSITORY: 'integry/propr', GITHUB_TOKEN: 't' };
+
+test('decide publishes when the PR that produced the head passed every check', async () => {
+  const many = Array.from({ length: 100 }, (_, index) => check(`job ${index}`, 'completed', 'success'));
+  const { fetchImpl, requested } = decideFetch({ checkPages: [many, [check('last', 'completed', 'skipped')]] });
+  const decision = await decideCommand({ fetchImpl, env: decideEnv });
+  assert.equal(decision.publish, true, decision.reason);
+  assert.equal(decision.sha, HEAD);
+  assert.match(decision.reason, /#4200 passed CI/);
+  assert.equal(requested.filter(url => url.includes('/check-runs')).length, 2, 'check runs are paginated');
+});
+
+test('decide skips when one PR check failed, even on its second page', async () => {
+  const many = Array.from({ length: 100 }, (_, index) => check(`job ${index}`, 'completed', 'success'));
+  const { fetchImpl } = decideFetch({ checkPages: [many, [check('Unit tests', 'completed', 'failure')]] });
+  const decision = await decideCommand({ fetchImpl, env: decideEnv });
+  assert.equal(decision.publish, false);
+  assert.match(decision.reason, /is red: a check on #4200 failed/);
+});
+
+test('decide skips a commit with no merged PR (a direct push)', async () => {
+  for (const pulls of [[], [mergedPr({ merge_commit_sha: sha(9) })], [mergedPr({ merged_at: null })]]) {
+    const { fetchImpl, requested } = decideFetch({ pulls });
+    const decision = await decideCommand({ fetchImpl, env: decideEnv });
+    assert.equal(decision.publish, false);
+    assert.match(decision.reason, /no merged pull request/);
+    assert.ok(!requested.some(url => url.includes('/check-runs')));
+  }
+});
+
+test('decide skips when a push run on the head failed, even with green PR checks', async () => {
+  const { fetchImpl } = decideFetch({ pushRuns: [run('CodeQL', 'completed', 'failure'), run('Push Docs to solv.chat', 'completed', 'success')] });
+  const decision = await decideCommand({ fetchImpl, env: decideEnv });
+  assert.equal(decision.publish, false);
+  assert.match(decision.reason, /is red: a push run on it failed/);
+});
+
+test('the decide job can read the PR and its check runs', () => {
+  const permissions = workflow.jobs.decide.permissions;
+  assert.equal(permissions['pull-requests'], 'read');
+  assert.equal(permissions.checks, 'read');
+  assert.equal(permissions.actions, 'read');
+  assert.doesNotMatch(read('.github/workflows/dev-app-image.yml'), /After the nightly test suite/);
 });
 
 test('a build publishes dev-<full sha> and the moving dev tag of propr/app only', () => {
