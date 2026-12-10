@@ -35,7 +35,8 @@ after(async () => { await db.destroy(); });
 
 test('get_task compute usage sums measured runs beside the LLM cost of the same task', async () => {
   assert.deepEqual(await taskComputeUsage(db, 'measured'), {
-    runs: 2, runtimes: ['docker', 'fly'], wallTimeMs: 90_000, queueMs: 800, cpuSeconds: 20.25, peakMemoryBytes: 2048, costUsd: 0.004, llmCostUsd: 3,
+    runs: 2, runtimes: ['docker', 'fly'], wallTimeMs: 90_000, queueMs: 800, cpuSeconds: 20.25, peakMemoryBytes: 2048, costUsd: 0.004,
+    costSources: ['rate_table'], runners: ['docker', 'fly'], llmCostUsd: 3,
   });
 });
 

@@ -18,6 +18,12 @@ export interface AgentRunnerPlacementDetail {
      * one an earlier listed placement recorded stays accurate.
      */
     replaceOnly?: boolean;
+    /**
+     * Estimated hourly list price of a run on each capable candidate, in
+     * preference order (null where no rate is known or the rate depends on
+     * usage not yet measured). Shown with the decision; it does not reorder runners.
+     */
+    estimates?: ReadonlyArray<{ runner: string; hourlyUsd: number | null }>;
 }
 
 async function database(given?: Knex): Promise<Knex> {
@@ -37,6 +43,7 @@ export async function recordTaskAgentRunner(taskId: string, runner: string, deta
     const changed = row.agent_runner !== runner;
     if (changed) await knex('tasks').where({ task_id: taskId }).update({ agent_runner: runner });
     if (!changed && !detail.skipped?.length) return;
+    const estimates = detail.estimates?.filter(entry => entry.hourlyUsd !== null) ?? [];
     const latest = await knex('task_history').where({ task_id: taskId }).orderBy('timestamp', 'desc').orderBy('history_id', 'desc').first('state') as { state?: string } | undefined;
     const skipped = detail.skipped ?? [];
     const reason = skipped.length
@@ -48,7 +55,10 @@ export async function recordTaskAgentRunner(taskId: string, runner: string, deta
         state: latest?.state ?? 'processing',
         timestamp: new Date().toISOString(),
         reason,
-        metadata: JSON.stringify({ event: 'agent.runner', agentRunner: { runner, ...(detail.run ? { run: detail.run } : {}), ...(skipped.length ? { skipped } : {}) } }),
+        metadata: JSON.stringify({ event: 'agent.runner', agentRunner: {
+            runner, ...(detail.run ? { run: detail.run } : {}), ...(skipped.length ? { skipped } : {}),
+            ...(estimates.length ? { estimates: detail.estimates } : {}),
+        } }),
     });
 }
 

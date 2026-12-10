@@ -263,12 +263,15 @@ export interface ComputeUsage {
   provisioningMs?: number;
   restoreMs?: number;
   runtime: string;
+  /** Runner the run was placed on, when it says more than the runtime kind. */
+  runner?: string;
   wallTimeMs: number;
   cpuSeconds: number | null;
   peakMemoryBytes: number | null;
   avgMemoryBytes: number | null;
   costUsd: number | null;
-  costSource: 'runtime' | 'rate_table' | null;
+  /** Where the cost came from: the runtime's own figure, the provider's price, the operator's runner rate, or the `PROPR_COMPUTE_RATES` table. */
+  costSource: 'runtime' | 'provider_price' | 'runner_rate' | 'rate_table' | null;
 }
 
 export interface AgentRuntimeSummary {

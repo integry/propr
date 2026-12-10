@@ -16,7 +16,7 @@ import { flyMachinesMax } from './fly/capacity.js';
 import type { AdmissionRunnerHooks, AdmissionRunnerRef } from '../agentRunAdmission.js';
 import { placedAgentAdmission, type AgentExecutionHold } from '../agentRunAdmissionHold.js';
 import { AgentRunnerListAdmissionError, planAgentRunPlacement } from './agentRunPlacement.js';
-import { admissionHooksOf, admitPlacedRun, loadAdmission, loadRuntimePackagesOnce, notePlacement, withAdmissionDeadline, withPlacedRunner } from './agentRunPlacementLaunch.js';
+import { admissionHooksOf, admitPlacedRun, loadAdmission, loadRuntimePackagesOnce, notePlacement, priceOnRunner, withAdmissionDeadline, withPlacedRunner } from './agentRunPlacementLaunch.js';
 import logger from '../../utils/logger.js';
 
 import { isBuiltInAgentRunnerId, type AgentRunnerDefinition } from '@propr/shared';
@@ -427,10 +427,10 @@ export async function runAgent(
     if (placement.candidates.length === 1 || !admission?.config) {
         // One capable runner, or a probe outside admission: the first capable runner, admitted as before.
         const [{ runner, runtime, mode }] = placement.candidates;
-        await notePlacement({ runner, spec, options, refusals: placement.refusals, listed: listed.length > 1 });
+        await notePlacement({ runner, spec, options, refusals: placement.refusals, listed: listed.length > 1, candidates: placement.candidates.map(item => item.runner) });
         const hold = await admitDispatchedRun(runtime, runner, spec, options);
         try {
-            return withPlacedRunner(runner, await launchResolvedRun(runtime, resolved, mode, hold ? { ...options, executionAdmission: executionAdmissionOf(hold) } : options), listed.length > 1);
+            return await priceOnRunner(runner, withPlacedRunner(runner, await launchResolvedRun(runtime, resolved, mode, hold ? { ...options, executionAdmission: executionAdmissionOf(hold) } : options), listed.length > 1));
         } finally {
             // The run settled (and was released): confirm its execution gone before its capacity is reused.
             if (hold) await settleDispatchedRun(runtime, hold);
@@ -444,13 +444,13 @@ export async function runAgent(
     })), admission, spec, options);
     const candidate = placement.candidates.find(item => item.runner.id === hold.runner) ?? placement.candidates[0];
     const { runner, runtime, mode } = candidate;
-    await notePlacement({ runner, spec, options, refusals: placement.refusals, listed: true });
+    await notePlacement({ runner, spec, options, refusals: placement.refusals, listed: true, candidates: placement.candidates.map(item => item.runner) });
     const dispatched = runtime.admission?.boundary !== 'launch';
     try {
         const launchOptions: AgentRunOptions = dispatched
             ? { ...options, executionAdmission: executionAdmissionOf(hold) }
             : { ...options, placedAdmission: placedAgentAdmission(hold) };
-        return withPlacedRunner(runner, await launchResolvedRun(runtime, resolved, mode, launchOptions), true);
+        return await priceOnRunner(runner, withPlacedRunner(runner, await launchResolvedRun(runtime, resolved, mode, launchOptions), true));
     } finally {
         if (dispatched) await settleDispatchedRun(runtime, hold);
         // Docker finishes the holder with its container; this releases one no container ever took.

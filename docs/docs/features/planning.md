@@ -154,24 +154,25 @@ ProPR adds up what a plan has cost so far, in USD, and shows it in one place:
 - **REST API and MCP**: the plan read (`GET /api/planner/drafts/{id}`) and MCP `get_plan` return a `spend` object.
 - **CLI**: `propr plan get <draft-id>` (also `propr plan show`) prints a Spend section.
 
-All three show the same numbers. The total has three parts:
+All three show the same numbers. The total has four parts:
 
 - **Planning**: plan generation and refinement.
 - **Implementation**: every implementation attempt of every plan issue, including retries and provider replacements, not only the latest task of each issue.
 - **Pull requests**: follow-ups, `/fix`, reviews, Ultrafix cycles and merge-conflict resolution on the plan issues' pull requests, and the reviews and fixes of the epic pull request itself.
+- **Compute** (`breakdown.computeUsd`): the [compute cost](../architecture/coding-agent-integration.md#compute-usage) of all those runs, the sandbox's measured usage (wall time, CPU seconds, memory) priced at its runner's rate. It is the provider's list price for the measured usage, not its invoice: discounts, free allowances and taxes are not reflected. A run on a runner with no known rate (a local Docker run, by default) adds nothing. A runner's idle cost (uptime nobody's run paid for) is never part of plan spend.
 
-`spend.issues` gives each issue's amount (its implementation attempts plus the work on its pull request), and `spend.epicPullRequest` the work on the epic pull request, so the issue amounts plus planning plus the epic pull request add up to the total. When a linked task is still running, or ran without a recorded cost, `lowerBound` is true and the Studio and CLI show the total as "at least". Planner Studio reads the total again every minute while it is a lower bound or could not be read (keeping the last known total meanwhile), and every five minutes once it has settled, so new reviews or fixes on an existing pull request show up too.
+Planning, Implementation and Pull requests are model cost; Compute is kept apart. `spend.issues` gives each issue's amount (its implementation attempts plus the work on its pull request, with `computeUsd` the compute part of it), and `spend.epicPullRequest` the work on the epic pull request (`totalUsd` model cost, `computeUsd` compute cost), so the issue amounts plus planning plus the epic pull request add up to the total. When a linked task is still running, or ran without a recorded cost, `lowerBound` is true and the Studio and CLI show the total as "at least". Planner Studio reads the total again every minute while it is a lower bound or could not be read (keeping the last known total meanwhile), and every five minutes once it has settled, so new reviews or fixes on an existing pull request show up too.
 
 How work is linked to a plan:
 
 - Implementation tasks are matched by repository and issue number, and must have started after the plan published the issue, so an older task on a reused issue number is not counted. Replacement attempts are followed through their lineage.
 - Pull request work is matched by repository and pull request number. Tasks of another plan, or of an issue with the same number in another repository, are never counted.
 - The epic pull request is the one ProPR created or found for the plan's epic branch; its number is recorded on the plan. For older plans it is found from a follow-up or merge-conflict run on the epic branch, and work on an epic pull request that cannot be identified this way is not counted.
-- A pull request run recorded without a task row is counted from its LLM log, which names the repository and pull request. Lightweight analysis calls recorded only in the LLM log of an existing task are not counted.
+- A pull request run recorded without a task row is counted from its LLM log, which names the repository and pull request; its compute cost comes from the run's execution record, found through the agent session the log records. Lightweight analysis calls recorded only in the LLM log of an existing task are not counted.
 
 ### Spend Ceiling
 
-A plan can have a spend ceiling in USD that bounds what an unattended run may spend. Once the plan's spend (the total above) reaches the ceiling, the plan stops starting new issues and tells its owner instead of running to the end.
+A plan can have a spend ceiling in USD that bounds what an unattended run may spend. Once the plan's spend (the total above, model cost and compute cost together, so an unattended epic on billed runners is bounded too) reaches the ceiling, the plan stops starting new issues and tells its owner instead of running to the end.
 
 **Setting it.** The ceiling is stored with the plan's other execution settings (`context_config.maxPlanCostUsd`):
 
@@ -191,7 +192,7 @@ However often the check runs (each webhook, the recovery sweep), one pause produ
 
 **What it does not stop.** Tasks already running, and the review and fix cycles (`/review`, `/fix`, Ultrafix, follow-ups) of pull requests already open, are not cancelled or held: the ceiling only stops new issues from starting. The final spend can therefore exceed the ceiling by what that in-flight work costs. Starts that dispatch right away without a queue (a single issue, or the issues of a parallel start) are checked once before anything starts.
 
-**Remaining budget for each issue.** When an issue starts under a ceiling, its implementation run's [spend cap](./execution-safety.md#spend-caps) is lowered to what is left of the plan's ceiling, if that is lower than the cap it would otherwise get. With 3 USD left and a 10 USD instance run cap the run is capped at 3 USD; with 30 USD left it keeps its 10 USD cap. Once the ceiling is cleared, an issue started again runs without the plan budget it was given before.
+**Remaining budget for each issue.** When an issue starts under a ceiling, its implementation run's [spend cap](./execution-safety.md#spend-caps) (which counts model cost only) is lowered to what is left of the plan's ceiling, if that is lower than the cap it would otherwise get. With 3 USD left and a 10 USD instance run cap the run is capped at 3 USD; with 30 USD left it keeps its 10 USD cap. Once the ceiling is cleared, an issue started again runs without the plan budget it was given before.
 
 **Resuming.** Resuming a plan paused for `spend_ceiling` (**Resume** in Planner Studio, `POST /api/planner/drafts/{id}/resume`, MCP `resume_plan`) is refused while its spend is still at or above the ceiling that applies; the message names both amounts (MCP error code and REST `code`: `PLAN_SPEND_CEILING_REACHED`). Raise or clear the ceiling first, then resume: the plan continues with its next issue. Starting a plan whose spend already reached its ceiling is refused with the same message. A manual pause has no reason (`pause_reason: null`) and always resumes; `get_plan` and the REST plan read return `pause_reason`, `pause_details` and `spendCeiling` (`ceilingUsd`, `source`, `spentUsd`, `remainingUsd`, `reached`), so the two are told apart.
 
