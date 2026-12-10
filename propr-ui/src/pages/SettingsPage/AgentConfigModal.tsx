@@ -108,10 +108,13 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const [discoveredOpenCodeModels, setDiscoveredOpenCodeModels] = useState<string[]>([]);
   const { runtime, typeUnsupported, pinnedVersion, cliRestriction, refusal } = runtimeFormState(runtimeData, formData, agent);
   const [piDiscovery, setPiDiscovery] = useState<PiModelDiscoveryResult | null>(null);
+  // The default the user picked from the radios; defaults the form picks itself may be replaced.
+  const [explicitDefaultModel, setExplicitDefaultModel] = useState<string>();
   const pi = formData.type === 'pi';
   const modelFields = getModelFields(pi, isEditing, modelsOnly);
   const { agentId: piAgentId, discovery, waitingForKeyEvidence, defaultModelError, modelErrors } =
     getPiDiscoveryFormState(formData, agent, piDiscovery, errors);
+  const defaultModelContext = { agent, discovery, explicitDefault: explicitDefaultModel };
 
   const loadVersionData = useCallback(async (agentType: AgentType) => {
     setVersionLoading(true);
@@ -154,6 +157,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   useEffect(() => {
     if (!agent) return;
     setCredentialSetup('existing');
+    setExplicitDefaultModel(undefined);
     setFormData(editAgentFormData(agent));
   }, [agent]);
 
@@ -164,6 +168,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
     setPendingCredential(null);
     const usesManagedPath = credentialSetup === 'login' || credentialSetup === 'paste';
     setPiDiscovery(null);
+    setExplicitDefaultModel(undefined);
     if (credentialSetup === 'paste' && !supportsPastedAgentCredentials(newType)) setCredentialSetup('login');
     setFormData(prev => ({
       ...prev,
@@ -225,31 +230,32 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
       const supportedModels = selected
         ? [...new Set([...prev.supportedModels, modelId])]
         : prev.supportedModels.filter(id => id !== modelId);
-      return { ...prev, supportedModels, defaultModel: resolveDefaultModel(prev, supportedModels, agent, discovery) };
+      return { ...prev, supportedModels, defaultModel: resolveDefaultModel(prev, supportedModels, defaultModelContext) };
     });
   };
 
   const handlePiEnvVarChange = (name: string, value: string) => {
-    setFormData(prev => updatePiApiKey(prev, name, value, agent?.envVars, discovery));
+    setFormData(prev => updatePiApiKey(prev, name, value, defaultModelContext));
   };
 
-  const handleDefaultModelChange = (modelId: string) => setFormData(prev => {
-    if (pi && !isPiModelReady(modelId, prev.envVars, agent?.envVars, discovery)) return prev;
-    return {
+  const handleDefaultModelChange = (modelId: string) => {
+    if (pi && !isPiModelReady(modelId, formData.envVars, agent?.envVars, discovery)) return;
+    setExplicitDefaultModel(modelId);
+    setFormData(prev => ({
       ...prev,
       defaultModel: modelId,
       supportedModels: pi && !prev.supportedModels.includes(modelId)
         ? [...prev.supportedModels, modelId]
         : prev.supportedModels,
-    };
-  });
+    }));
+  };
 
   const handleSelectAllModels = () => {
     const allModels = buildSelectableModels(
       formData.type,
       [...(formData.type === 'opencode' ? discoveredOpenCodeModels : []), ...formData.supportedModels]
     ).map(m => m.id);
-    setFormData(prev => ({ ...prev, supportedModels: allModels, defaultModel: resolveDefaultModel(prev, allModels, agent, discovery) }));
+    setFormData(prev => ({ ...prev, supportedModels: allModels, defaultModel: resolveDefaultModel(prev, allModels, defaultModelContext) }));
   };
 
   const handleReasoningLevelChange = (modelId: string, level: ReasoningLevel | '') => {
