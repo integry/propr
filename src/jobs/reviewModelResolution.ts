@@ -5,6 +5,9 @@ import {
     loadSyntheticAgents,
     loadUltrafixReviewPanelSettings,
     resolveLlmLabel,
+    retryConfigs,
+    withRetry,
+    type getAuthenticatedOctokit,
 } from '@propr/core';
 import type { Logger } from 'pino';
 import { resolveDefaultAgentAndModel } from './prCommentAgentUtils.js';
@@ -40,6 +43,34 @@ export interface UltrafixReviewPanelContext {
 
 export interface ResolveReviewAssignmentsOptions {
     ultrafixPanel?: UltrafixReviewPanelContext;
+}
+
+/**
+ * Builds the Ultrafix panel context for a review job. The `ProPR-Agent:` trailer
+ * on the head commit is the first author source; it is read lazily, only when a
+ * panel actually excludes the author.
+ */
+export function buildUltrafixReviewPanelContext(params: {
+    octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>;
+    repoOwner: string;
+    repoName: string;
+    pullRequestNumber: number;
+    headSha: string | null | undefined;
+    panelSizeOverride?: number;
+    correlationId?: string;
+}): UltrafixReviewPanelContext {
+    const { octokit, repoOwner, repoName, pullRequestNumber, headSha, panelSizeOverride, correlationId } = params;
+    return {
+        panelSizeOverride, repoOwner, repoName, pullRequestNumber,
+        loadHeadCommitMessage: async () => {
+            if (!headSha) return null;
+            const commit = await withRetry(
+                () => octokit.request('GET /repos/{owner}/{repo}/git/commits/{commit_sha}', { owner: repoOwner, repo: repoName, commit_sha: headSha }),
+                { ...retryConfigs.githubApi, correlationId }, 'get_review_panel_head_commit',
+            );
+            return (commit as { data?: { message?: string } }).data?.message ?? null;
+        },
+    };
 }
 
 async function resolveAuthorFromLatestTask(
