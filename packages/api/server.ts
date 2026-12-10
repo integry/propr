@@ -22,7 +22,7 @@ import { GOAL_TASK_GUARD_MOUNTS } from './openapi/directRoutes.js';
 import { createRepositoryMediaRoutes } from './routes/repositoryMediaRoutes.js';
 import { createPreviewMediaRoutes } from './routes/previewMediaRoutes.js';
 import { createMcpSetupHandler } from './routes/mcpSetupRoutes.js';
-import { PROPR_VERSION, ROUTING_STATUS_REDIS_KEY } from '@propr/shared';
+import { proprBuildInfo, ROUTING_STATUS_REDIS_KEY } from '@propr/shared';
 /* eslint-disable max-lines -- route registration and coordinated shutdown share startup state */
 import express, { Request, Response } from 'express';
 import { mountMcp, mcpResponseHeaders, isMcpEndpointPath } from './mcp/server.js';
@@ -153,6 +153,7 @@ import { createIdleShutdownRouteEntries } from './idleShutdownRouteRegistry.js';
 import { createProprUpdateRouteEntries } from './proprUpdateRouteRegistry.js';
 import { createProprUpdateRoutes } from './routes/proprUpdateRoutes.js';
 import { createReleaseChecker } from './services/proprUpdate/releaseChecker.js';
+import { createDevChannelChecker } from './services/proprUpdate/devChannel.js';
 import { createUpdateStore } from './services/proprUpdate/updateStore.js';
 import { readUpdateRunningWork } from './services/proprUpdate/runningWork.js';
 import { createFlySelfUpdate, notifyFlyUpdateOutcome, reconcileFlyUpdateAtBoot } from './services/proprUpdate/flySelfUpdate.js';
@@ -540,6 +541,8 @@ export function setupRoutes(): void {
   const idleShutdownRoutes = createIdleShutdownRoutes({ redisClient });
   // Release check (#4118): cached, in the background, never on the startup path.
   const releaseChecker = createReleaseChecker();
+  // The development channel (#4119): the latest nightly build of main, and how it relates to the running build in git history.
+  const devChannel = createDevChannelChecker({ latestRelease: () => releaseChecker.status().latest });
   const updateStore = createUpdateStore();
   if (!demoMode) {
     try {
@@ -554,7 +557,8 @@ export function setupRoutes(): void {
   }
   const proprUpdateRoutes = createProprUpdateRoutes({
     releases: releaseChecker,
-    fly: createFlySelfUpdate({ store: updateStore, releases: releaseChecker }),
+    devChannel,
+    fly: createFlySelfUpdate({ store: updateStore, releases: releaseChecker, devChannel }),
     runningWork: () => readUpdateRunningWork(redisClient),
   });
   const instanceSpritesRoutes = createInstanceSpritesRoutes({ redis: redisClient });
@@ -739,7 +743,16 @@ function setupWebhookRoute(): void {
   console.log('[webhook] Webhook endpoint enabled at POST /webhook');
 }
 
-app.get('/health', (_req: Request, res: Response) => { res.json({ status: 'ok', version: PROPR_VERSION, connect_mcp: getConnectMcpState() }); });
+// `version` is what updates compare (`dev-<sha>` on a development build, #4119); `build` says what it was built from.
+const healthBuild = proprBuildInfo();
+app.get('/health', (_req: Request, res: Response) => {
+  res.json({
+    status: 'ok',
+    version: healthBuild.version,
+    build: { channel: healthBuild.channel, packageVersion: healthBuild.packageVersion, sha: healthBuild.sha, builtAt: healthBuild.builtAt, label: healthBuild.label },
+    connect_mcp: getConnectMcpState(),
+  });
+});
 
 // Create HTTP server to wrap Express app (required for Socket.IO)
 const httpServer: HttpServer = createServer(app);

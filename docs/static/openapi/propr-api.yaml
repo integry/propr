@@ -1064,7 +1064,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/FlyUpdatePrepared"
         "400":
-          description: Not a newer stable release (`INVALID_TARGET`) or an invalid body.
+          description: Not a newer stable release, or a move git ancestry does not allow (`INVALID_TARGET`, with `reason`), or an invalid body.
           content:
             application/json:
               schema:
@@ -1078,7 +1078,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/LegacyError"
         "409":
-          description: The image does not exist (`IMAGE_NOT_FOUND`), the Machine does not run the ProPR image (`NOT_PROPR_IMAGE`), or not on Fly (`NOT_FLY`).
+          description: A development build needs `confirmDevelopment` (`DEVELOPMENT_CONFIRMATION_REQUIRED`), the image does not exist (`IMAGE_NOT_FOUND`), the Machine does not run the ProPR image (`NOT_PROPR_IMAGE`), or not on Fly (`NOT_FLY`).
           content:
             application/json:
               schema:
@@ -1090,13 +1090,13 @@ paths:
               schema:
                 $ref: "#/components/schemas/LegacyError"
         "502":
-          description: The Machines API or the registry failed, or the rollback guard could not be started (`ROLLBACK_GUARD_FAILED`).
+          description: The Machines API or the registry failed, GitHub could not tell whether the target contains the running commit (`ANCESTRY_UNAVAILABLE`), or the rollback guard could not be started (`ROLLBACK_GUARD_FAILED`).
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/LegacyError"
         "503":
-          description: The latest release could not be read; code `NO_RELEASE`.
+          description: The latest release (or development build) could not be read; code `NO_RELEASE`.
           content:
             application/json:
               schema:
@@ -14910,8 +14910,17 @@ components:
       type: object
       properties:
         version:
-          description: Stable release to install; the latest when omitted. Never older than the running version.
+          description: A stable release (`X.Y.Z`) or a development build (`dev-<full sha>`) to install; the latest of `channel` when omitted. A stable release over a stable release must be newer; any move involving a development build must contain the running commit in git history.
           type: string
+        channel:
+          description: "`dev`: the latest nightly build of main. Default `stable`."
+          type: string
+          enum:
+            - stable
+            - dev
+        confirmDevelopment:
+          description: "The administrator confirmed installing an unreleased development build (required for one: `DEVELOPMENT_CONFIRMATION_REQUIRED` otherwise)."
+          type: boolean
       additionalProperties: false
       description: Prepare a Fly self-update.
     FlyUpdatePrepared:
@@ -15296,8 +15305,37 @@ components:
           type: string
           const: ok
         version:
-          description: The running ProPR version; the Fly self-update compares it after the restart.
+          description: The running ProPR version (`X.Y.Z`, or `dev-<full sha>` on a nightly development build); the Fly self-update compares it after the restart.
           type: string
+        build:
+          description: What the running image was built from.
+          type: object
+          properties:
+            channel:
+              type: string
+              enum:
+                - stable
+                - dev
+            packageVersion:
+              type: string
+            sha:
+              type:
+                - string
+                - "null"
+            builtAt:
+              type:
+                - string
+                - "null"
+            label:
+              type: string
+              description: "`0.9.4`, or `dev @ abc1234 (2026-12-09)`."
+          required:
+            - channel
+            - packageVersion
+            - sha
+            - builtAt
+            - label
+          additionalProperties: false
       required:
         - status
       additionalProperties: {}
@@ -18788,6 +18826,175 @@ components:
             - "null"
         currentVersion:
           type: string
+          description: "The running version: `X.Y.Z`, or `dev-<full sha>` on a development build."
+        build:
+          type: object
+          properties:
+            channel:
+              type: string
+              enum:
+                - stable
+                - dev
+            packageVersion:
+              type: string
+            sha:
+              type:
+                - string
+                - "null"
+            builtAt:
+              anyOf:
+                - type: string
+                  format: date-time
+                - type: "null"
+            label:
+              type: string
+              description: "For people: `0.9.4`, or `dev @ abc1234 (2026-12-09)`."
+          required:
+            - channel
+            - packageVersion
+            - sha
+            - builtAt
+            - label
+          additionalProperties: false
+          description: What the running image was built from.
+        dev:
+          anyOf:
+            - type: object
+              properties:
+                enabled:
+                  type: boolean
+                latest:
+                  anyOf:
+                    - type: object
+                      properties:
+                        version:
+                          type: string
+                          description: "`dev-<full sha>`."
+                        sha:
+                          type: string
+                        builtAt:
+                          anyOf:
+                            - type: string
+                              format: date-time
+                            - type: "null"
+                      required:
+                        - version
+                        - sha
+                        - builtAt
+                      additionalProperties: false
+                    - type: "null"
+                  description: The latest nightly build of main (what `docker.io/propr/app:dev` names); null when none was read.
+                move:
+                  anyOf:
+                    - type: object
+                      properties:
+                        target:
+                          type: string
+                          description: "The version moved to: a stable `X.Y.Z` release or a development build `dev-<full sha>`."
+                        allowed:
+                          type: boolean
+                          description: "Git ancestry allows the move: the target contains the running commit."
+                        problem:
+                          anyOf:
+                            - type: object
+                              properties:
+                                code:
+                                  type: string
+                                  enum:
+                                    - same_version
+                                    - not_a_version
+                                    - not_descendant
+                                    - dev_not_in_release
+                                message:
+                                  type: string
+                              required:
+                                - code
+                                - message
+                              additionalProperties: false
+                            - type: "null"
+                          description: "Why the move is refused; null when allowed. `dev_not_in_release`: the release does not contain the running dev commit, so the database may hold migrations it lacks (wait for the next release)."
+                        aheadBy:
+                          type: integer
+                          description: Commits the target is ahead of the running build.
+                        compareUrl:
+                          type: string
+                          description: The GitHub page listing the commits between the running build and the target.
+                      required:
+                        - target
+                        - allowed
+                        - problem
+                        - aheadBy
+                        - compareUrl
+                      additionalProperties: false
+                    - type: "null"
+                  description: The move from the running build to `latest`.
+                stableMove:
+                  anyOf:
+                    - type: object
+                      properties:
+                        target:
+                          type: string
+                          description: "The version moved to: a stable `X.Y.Z` release or a development build `dev-<full sha>`."
+                        allowed:
+                          type: boolean
+                          description: "Git ancestry allows the move: the target contains the running commit."
+                        problem:
+                          anyOf:
+                            - type: object
+                              properties:
+                                code:
+                                  type: string
+                                  enum:
+                                    - same_version
+                                    - not_a_version
+                                    - not_descendant
+                                    - dev_not_in_release
+                                message:
+                                  type: string
+                              required:
+                                - code
+                                - message
+                              additionalProperties: false
+                            - type: "null"
+                          description: "Why the move is refused; null when allowed. `dev_not_in_release`: the release does not contain the running dev commit, so the database may hold migrations it lacks (wait for the next release)."
+                        aheadBy:
+                          type: integer
+                          description: Commits the target is ahead of the running build.
+                        compareUrl:
+                          type: string
+                          description: The GitHub page listing the commits between the running build and the target.
+                      required:
+                        - target
+                        - allowed
+                        - problem
+                        - aheadBy
+                        - compareUrl
+                      additionalProperties: false
+                    - type: "null"
+                  description: "On a development build: the move to the latest stable release."
+                warning:
+                  type: string
+                  description: What an administrator confirms before moving to a development build.
+                checkedAt:
+                  anyOf:
+                    - type: string
+                      format: date-time
+                    - type: "null"
+                error:
+                  type:
+                    - string
+                    - "null"
+              required:
+                - enabled
+                - latest
+                - move
+                - stableMove
+                - warning
+                - checkedAt
+                - error
+              additionalProperties: false
+            - type: "null"
+          description: The development channel (nightly builds of main); null when not offered.
         latest:
           anyOf:
             - type: object
@@ -18937,6 +19144,8 @@ components:
         - enabled
         - disabledReason
         - currentVersion
+        - build
+        - dev
         - latest
         - updateAvailable
         - checkedAt

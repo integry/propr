@@ -19,6 +19,42 @@ export const PROPR_APP_IMAGE_REPOSITORY = 'docker.io/propr/app';
 export const PROPR_GITHUB_REPOSITORY = 'integry/propr';
 export const PROPR_RELEASES_API_URL = `https://api.github.com/repos/${PROPR_GITHUB_REPOSITORY}/releases?per_page=30`;
 
+/**
+ * The moving tag of the nightly development build (#4119). It is never
+ * deployed as it is: it is only read to find the build it names, which is
+ * deployed as `dev-<full sha>` pinned to its digest.
+ */
+export const PROPR_DEV_TAG = 'dev';
+const DEV_VERSION = /^dev-([0-9a-f]{40})$/;
+
+/** `dev-<full sha>`: the version (and image tag) of the development build of commit `sha`. */
+export function proprDevVersion(sha: string): string {
+  const normalized = sha.trim().toLowerCase();
+  if (!/^[0-9a-f]{40}$/.test(normalized)) throw new Error(`${sha} is not a full git commit sha`);
+  return `dev-${normalized}`;
+}
+
+/** The commit of a development build version (`dev-<full sha>`), or null for anything else. */
+export function proprDevVersionSha(value: string | null | undefined): string | null {
+  return DEV_VERSION.exec(value?.trim().toLowerCase() ?? '')?.[1] ?? null;
+}
+
+/** Whether `value` is a development build version (`dev-<full sha>`). */
+export function isProprDevVersion(value: string | null | undefined): boolean {
+  return proprDevVersionSha(value) !== null;
+}
+
+/** A stable release (`X.Y.Z`) or a development build (`dev-<full sha>`), normalised; null for anything else. */
+export function normalizeProprImageVersion(value: string | null | undefined): string | null {
+  const sha = proprDevVersionSha(value);
+  return sha ? `dev-${sha}` : normalizeStableVersion(value);
+}
+
+/** The registry tag a version reads: a stable release, a development build, or the moving `dev` tag. */
+function registryTag(version: string): string | null {
+  return normalizeProprImageVersion(version) ?? (version.trim() === PROPR_DEV_TAG ? PROPR_DEV_TAG : null);
+}
+
 /** Set to `off`/`false`/`0` to turn the release check off. */
 export const PROPR_UPDATE_CHECK_ENV = 'PROPR_UPDATE_CHECK';
 /** Set to `1`/`true` on hosts without internet access: no release check and no self-update. */
@@ -167,9 +203,10 @@ export function compareStableVersions(a: string, b: string): number {
   return 0;
 }
 
+/** `docker.io/propr/app:<version>`, for a stable release or a development build (`dev-<full sha>`). */
 export function proprAppImage(version: string): string {
-  const normalized = normalizeStableVersion(version);
-  if (!normalized) throw new Error(`${version} is not a stable ProPR release`);
+  const normalized = normalizeProprImageVersion(version);
+  if (!normalized) throw new Error(`${version} is not a stable ProPR release or a development build`);
   return `${PROPR_APP_IMAGE_REPOSITORY}:${normalized}`;
 }
 
@@ -184,11 +221,15 @@ export function isProprAppImage(image: string | null | undefined): boolean {
   return /^(?:(?:docker\.io|index\.docker\.io|registry-1\.docker\.io)\/)?propr\/app$/.test(repository);
 }
 
-/** The stable version tag of a ProPR app image reference, or null (no tag, `latest`, a digest only, another image). */
+/**
+ * The version a ProPR app image reference names: its stable version tag, or
+ * `dev-<full sha>` for a development build; null otherwise (no tag, `latest`,
+ * the moving `dev` tag, a digest only, another image).
+ */
 export function proprImageVersion(image: string | null | undefined): string | null {
   if (!image || !isProprAppImage(image)) return null;
   const tag = /:([^/:@]+)(?:@sha256:[a-f0-9]+)?$/i.exec(image.trim())?.[1];
-  return normalizeStableVersion(tag);
+  return normalizeProprImageVersion(tag);
 }
 
 export type UpdateTargetProblem = 'not_stable' | 'downgrade' | 'same_version' | 'current_unknown';
@@ -200,6 +241,12 @@ export type UpdateTargetProblem = 'not_stable' | 'downgrade' | 'same_version' | 
 export function updateTargetProblem(current: string | null | undefined, target: string): { code: UpdateTargetProblem; message: string } | null {
   if (!isStableVersion(target)) {
     return { code: 'not_stable', message: `${target} is not a stable ProPR release; only X.Y.Z releases are installed` };
+  }
+  if (isProprDevVersion(current)) {
+    return {
+      code: 'current_unknown',
+      message: `The running version is a development build (${current}): a move to a release is checked against git history, not version numbers. Update it from Settings → About & updates`,
+    };
   }
   if (!isStableVersion(current)) {
     return { code: 'current_unknown', message: `The running version (${current ?? 'unknown'}) is not a stable release, so an update cannot be checked against it` };
@@ -289,8 +336,8 @@ export function pinProprAppImage(image: string, digest: string): string {
  */
 export async function resolveProprAppImageDigest(version: string, options: { fetchImpl?: typeof fetch; timeoutMs?: number } = {}): Promise<string | null> {
   const fetchImpl = options.fetchImpl ?? fetch;
-  const tag = normalizeStableVersion(version);
-  if (!tag) throw new Error(`${version} is not a stable ProPR release`);
+  const tag = registryTag(version);
+  if (!tag) throw new Error(`${version} is not a stable ProPR release or a development build`);
   const timeout = () => AbortSignal.timeout(options.timeoutMs ?? 10_000);
   const tokenResponse = await fetchImpl('https://auth.docker.io/token?service=registry.docker.io&scope=repository:propr/app:pull', { signal: timeout() });
   if (!tokenResponse.ok) throw new Error(`Docker Hub token request returned HTTP ${tokenResponse.status}`);
@@ -304,7 +351,7 @@ export async function resolveProprAppImageDigest(version: string, options: { fet
   if (manifest.status === 404) return null;
   if (!manifest.ok) throw new Error(`Docker Hub manifest check returned HTTP ${manifest.status}`);
   const digest = manifest.headers.get('docker-content-digest')?.trim().toLowerCase() ?? '';
-  if (!SHA256_DIGEST.test(digest)) throw new Error(`Docker Hub named no sha256 digest for ${proprAppImage(tag)}`);
+  if (!SHA256_DIGEST.test(digest)) throw new Error(`Docker Hub named no sha256 digest for ${PROPR_APP_IMAGE_REPOSITORY}:${tag}`);
   return digest;
 }
 
@@ -320,8 +367,9 @@ export async function proprAppImageExists(version: string, options: { fetchImpl?
  */
 export async function proprAppImageLabels(version: string, options: { fetchImpl?: typeof fetch; timeoutMs?: number } = {}): Promise<Record<string, string>> {
   const fetchImpl = options.fetchImpl ?? fetch;
-  const tag = normalizeStableVersion(version);
-  if (!tag) throw new Error(`${version} is not a stable ProPR release`);
+  const tag = registryTag(version);
+  if (!tag) throw new Error(`${version} is not a stable ProPR release or a development build`);
+  const image = `${PROPR_APP_IMAGE_REPOSITORY}:${tag}`;
   const timeout = () => AbortSignal.timeout(options.timeoutMs ?? 10_000);
   const tokenResponse = await fetchImpl('https://auth.docker.io/token?service=registry.docker.io&scope=repository:propr/app:pull', { signal: timeout() });
   if (!tokenResponse.ok) throw new Error(`Docker Hub token request returned HTTP ${tokenResponse.status}`);
@@ -338,11 +386,11 @@ export async function proprAppImageLabels(version: string, options: { fetchImpl?
   if (Array.isArray(manifest.manifests)) {
     const entries = manifest.manifests.filter(isRecord);
     const amd64 = entries.find(entry => isRecord(entry.platform) && entry.platform.os === 'linux' && entry.platform.architecture === 'amd64') ?? entries[0];
-    if (!amd64 || typeof amd64.digest !== 'string') throw new Error(`${proprAppImage(tag)} lists no image`);
+    if (!amd64 || typeof amd64.digest !== 'string') throw new Error(`${image} lists no image`);
     manifest = await get(`manifests/${amd64.digest}`, MANIFEST_ACCEPT);
   }
   const digest = isRecord(manifest.config) ? manifest.config.digest : undefined;
-  if (typeof digest !== 'string') throw new Error(`${proprAppImage(tag)} has no image config`);
+  if (typeof digest !== 'string') throw new Error(`${image} has no image config`);
   const config = await get(`blobs/${digest}`, 'application/json');
   const labels = isRecord(config.config) && isRecord(config.config.Labels) ? config.config.Labels : {};
   return Object.fromEntries(Object.entries(labels).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));

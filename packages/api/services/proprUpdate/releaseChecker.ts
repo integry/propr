@@ -1,7 +1,7 @@
 import {
   PROPR_AIR_GAPPED_ENV,
   PROPR_UPDATE_CHECK_ENV,
-  PROPR_VERSION,
+  proprRunningVersion,
   compareStableVersions,
   fetchLatestProprRelease,
   isStableVersion,
@@ -67,7 +67,7 @@ export function isUpdateAvailable(currentVersion: string, latest: ProprRelease |
 
 export function createReleaseChecker(options: ReleaseCheckerOptions = {}): ReleaseChecker {
   const env = () => options.env ?? process.env;
-  const currentVersion = options.currentVersion ?? PROPR_VERSION;
+  const currentVersion = options.currentVersion ?? proprRunningVersion(options.env);
   const fetchLatest = options.fetchLatest ?? (() => fetchLatestProprRelease());
   const now = options.now ?? Date.now;
   const ttlMs = options.ttlMs ?? RELEASE_CHECK_TTL_MS;

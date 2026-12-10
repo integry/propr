@@ -3,7 +3,7 @@ import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import logger from '../utils/logger.js';
-import { PROPR_VERSION } from '@propr/shared';
+import { proprRunningVersion } from '@propr/shared';
 import { applyDatabaseMigrations, assertDatabaseNotNewerThanCode, DatabaseNewerThanCodeError, describeDatabaseNewerThanCode } from './migrationGate.js';
 import { DatabaseSnapshotError, snapshotDatabaseBeforeMigrations } from './databaseSnapshot.js';
 import { installSqliteRetry } from './sqliteRetry.js';
@@ -188,7 +188,7 @@ export async function runMigrations(): Promise<void> {
         await assertDatabaseNotNewerThanCode(db, migrationsDirectory);
         // On Fly, what the database had (and a copy of it) is recorded before migrations, so a rollback can undo them.
         await snapshotDatabaseBeforeMigrations({
-            database: db, directory: migrationsDirectory, dbFilename, version: PROPR_VERSION, log: (message: string) => logger.warn(message),
+            database: db, directory: migrationsDirectory, dbFilename, version: proprRunningVersion(), log: (message: string) => logger.warn(message),
         });
         await applyDatabaseMigrations(db);
         logger.info('Database migrations completed successfully');

@@ -1,4 +1,4 @@
-import { FLY_UPDATE_PIN_NOTE, PROPR_VERSION, compareStableVersions, isStableVersion } from '@propr/shared';
+import { FLY_UPDATE_PIN_NOTE, compareStableVersions, isStableVersion, proprRunningVersion } from '@propr/shared';
 import type { FlyUpdateRecord, UpdateStore } from './updateStore.js';
 
 /** What Settings says about an update a rollback undid: why (when the guard rolled it back by itself), and where the database it left is kept. */
@@ -60,7 +60,7 @@ export function reconcileFlyUpdateAtBoot(
 ): FlyUpdateRecord | null {
   const record = store.readRecord();
   if (!record) return null;
-  const settled = settleRecord(record, options.currentVersion ?? PROPR_VERSION, options.log ?? (message => console.warn(message)));
+  const settled = settleRecord(record, options.currentVersion ?? proprRunningVersion(), options.log ?? (message => console.warn(message)));
   if (!settled) return record;
   const next: FlyUpdateRecord = { ...settled, finishedAt: new Date((options.now ?? Date.now)()).toISOString() };
   store.writeRecord(next);

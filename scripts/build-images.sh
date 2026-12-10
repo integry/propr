@@ -50,6 +50,13 @@ PUSH_LATEST="${PUSH_LATEST:-true}"
 VERSION="$(node -p "require('./package.json').version")"
 GIT_SHA="${GIT_SHA:-$(git rev-parse HEAD 2>/dev/null || echo 'nogit')}"
 BUILD_DATE="${BUILD_DATE:-$(git show -s --format=%cI HEAD 2>/dev/null || date -u +'%Y-%m-%dT%H:%M:%SZ')}"
+# `dev` for the nightly development build of main (.github/workflows/dev-app-image.yml, #4119);
+# every other build is a release (or a preview of one).
+PROPR_BUILD_CHANNEL="${PROPR_BUILD_CHANNEL:-stable}"
+if [[ "$PROPR_BUILD_CHANNEL" != stable && "$PROPR_BUILD_CHANNEL" != dev ]]; then
+  echo "PROPR_BUILD_CHANNEL must be stable or dev; got '$PROPR_BUILD_CHANNEL'" >&2
+  exit 1
+fi
 IMAGE_SOURCE="${IMAGE_SOURCE:-https://github.com/integry/propr}"
 IMAGE_URL="${IMAGE_URL:-https://github.com/integry/propr}"
 PACKAGE_LICENSE="$(node -p "require('./package.json').license || 'Apache-2.0'")"
@@ -614,7 +621,12 @@ build_image() {
 
   case "$name" in
     app)
-      build_args+=("--build-arg" "GIT_SHA=$GIT_SHA")
+      build_args+=(
+        "--build-arg" "GIT_SHA=$GIT_SHA"
+        "--build-arg" "PROPR_BUILD_CHANNEL=$PROPR_BUILD_CHANNEL"
+        "--build-arg" "PROPR_BUILD_SHA=$GIT_SHA"
+        "--build-arg" "PROPR_BUILD_DATE=$BUILD_DATE"
+      )
       ;;
     agent)
       build_args+=(

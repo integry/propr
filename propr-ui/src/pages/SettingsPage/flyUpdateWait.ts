@@ -59,9 +59,9 @@ export function recallWait(): UpdateWait | null {
   }
 }
 
-/** The X.Y.Z tag of an image reference, or null. */
+/** The version tag of an image reference (`X.Y.Z`, or `dev-<full sha>` for a development build), or null. */
 export function versionFromImage(image: string | null | undefined): string | null {
-  return /:(\d+\.\d+\.\d+)(?:@|$)/.exec(image ?? '')?.[1] ?? null;
+  return /:(\d+\.\d+\.\d+|dev-[0-9a-f]{40})(?:@|$)/.exec(image ?? '')?.[1] ?? null;
 }
 
 /** How long before the wait a record may say it started and still be this update's: the instance's clock may differ from this browser's. */

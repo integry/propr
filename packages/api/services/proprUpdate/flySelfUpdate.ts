@@ -3,14 +3,18 @@ import {
   FLY_UPDATE_PIN_NOTE,
   PROPR_AIR_GAPPED_ENV,
   PROPR_APP_IMAGE_REPOSITORY,
-  PROPR_VERSION,
+  PROPR_DEV_BUILD_WARNING,
+  describeProprVersion,
+  isChannelMove,
+  isProprDevVersion,
+  normalizeProprImageVersion,
+  proprRunningVersion,
   buildFlyMachineImageUpdate,
   FlyPreviousImageUnpinnedError,
   flyApiErrorStatus,
   flyMachineAppImage,
   isFlyTokenDenied,
   flyMachineRunningImage,
-  normalizeStableVersion,
   pinProprAppImage,
   proprAppImage,
   resolveProprAppImageDigest,
@@ -21,6 +25,7 @@ import {
   type FlyMachineUpdateClient,
 } from '@propr/shared';
 import type { ReleaseChecker } from './releaseChecker.js';
+import { createDevChannelChecker, type DevChannelChecker } from './devChannel.js';
 import { flyTokenCandidates, flyTokenFileSource, flyTokenFormatProblem, type FlyTokenCandidate, type FlyTokenSource } from './flyTokens.js';
 import { createFlyTokenSecret, machinesApiTokenSecrets, type FlyTokenSecrets } from './flyTokenSecret.js';
 import { launchRollbackGuard } from './rollbackGuard.js';
@@ -113,6 +118,12 @@ export interface FlySelfUpdateDeps {
   currentVersion?: string;
   store: UpdateStore;
   releases: Pick<ReleaseChecker, 'status' | 'refresh'>;
+  /**
+   * The development channel (#4119): the latest nightly build and whether a
+   * move that involves a dev build is allowed by git ancestry. Built from the
+   * release checker when not given.
+   */
+  devChannel?: Pick<DevChannelChecker, 'status' | 'refresh' | 'checkMove'>;
   /** Builds the Machines API client for a token (stubbed in tests). */
   createClient?: (context: FlyUpdateContext, token: string) => FlyMachineUpdateClient;
   launchGuard?: RollbackGuardLauncher;
@@ -177,7 +188,7 @@ export interface FlySelfUpdate {
 
 export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
   const env = () => deps.env ?? process.env;
-  const currentVersion = deps.currentVersion ?? PROPR_VERSION;
+  const currentVersion = deps.currentVersion ?? proprRunningVersion(env());
   const now = deps.now ?? Date.now;
   const createClient = deps.createClient
     ?? ((context, token) => flyMachineUpdateClient(flyMachines(context.app, token, FLY_INTERNAL_MACHINES_API_URL), context.machineId));
@@ -195,6 +206,8 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
   const ensureTokenSecret = (context: FlyUpdateContext, candidate: FlyTokenCandidate) => tokenSecret.ensure(context.app, candidate);
   const rollbackDatabase = deps.rollbackDatabase
     ?? (async (target: string) => (await import('@propr/core')).describeDatabaseForRollback(currentVersion, proprImageVersion(target)));
+  const devChannel = deps.devChannel
+    ?? createDevChannelChecker({ env: deps.env, currentVersion, latestRelease: () => deps.releases.status().latest });
   const prepared = createPreparedUpdates({ ttlMs: deps.preparedTtlMs ?? PREPARED_UPDATE_TTL_MS, now });
   /** The last read of this Machine, for the rollback target in Settings. */
   let machineRead: { at: number; config: Record<string, unknown> | null } | null = null;
@@ -375,6 +388,59 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
     }
   };
 
+  /** The version an update asks for: the one given, else the latest of its channel. */
+  const resolveTarget = async (input: PrepareFlyUpdateInput): Promise<string> => {
+    const requested = input.version?.trim() || null;
+    const channel = input.channel ?? (isProprDevVersion(requested) ? 'dev' : 'stable');
+    if (channel === 'dev' && requested && !isProprDevVersion(requested)) {
+      throw new FlyUpdateError('INVALID_TARGET', 400, `${requested} is not a development build (dev-<full commit sha>).`, { reason: 'not_dev' });
+    }
+    if (requested) return requested;
+    if (channel === 'dev') {
+      const latest = devChannel.status().latest ?? (await devChannel.refresh()).latest;
+      if (!latest) throw new FlyUpdateError('NO_RELEASE', 503, 'No development build could be read: none was published yet, or Docker Hub did not answer. Try again later.');
+      return latest.version;
+    }
+    const latest = deps.releases.status().latest ?? (await deps.releases.refresh()).latest;
+    if (!latest) throw new FlyUpdateError('NO_RELEASE', 503, 'The latest ProPR release could not be read. Try again, or give a version.');
+    return latest.version;
+  };
+
+  /** A move that involves a development build: allowed only when the target contains the running commit (git ancestry, read now). */
+  const requireAncestry = async (target: string): Promise<void> => {
+    if (!normalizeProprImageVersion(target)) {
+      throw new FlyUpdateError('INVALID_TARGET', 400, `${target} is not a stable ProPR release or a development build.`, { reason: 'not_stable' });
+    }
+    let move: Awaited<ReturnType<DevChannelChecker['checkMove']>>;
+    try {
+      move = await devChannel.checkMove(target);
+    } catch (error) {
+      throw new FlyUpdateError('ANCESTRY_UNAVAILABLE', 502, `Whether ${describeProprVersion(target)} includes the running ${describeProprVersion(currentVersion)} could not be read from GitHub, so nothing was changed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (move.problem) throw new FlyUpdateError('INVALID_TARGET', 400, move.problem.message, { reason: move.problem.code });
+  };
+
+  /**
+   * The version an update installs, checked against the running one. A stable
+   * release over a stable release must be newer (semver). Any move that
+   * involves a development build (#4119) follows git ancestry instead: the
+   * target must contain the running commit (see `channelMoveProblem`). A move
+   * to a development build needs the administrator's confirmation.
+   */
+  const checkTarget = async (input: PrepareFlyUpdateInput): Promise<string> => {
+    const target = await resolveTarget(input);
+    if (isChannelMove(currentVersion, target)) await requireAncestry(target);
+    else {
+      const problem = updateTargetProblem(currentVersion, target);
+      if (problem) throw new FlyUpdateError('INVALID_TARGET', 400, problem.message, { reason: problem.code });
+    }
+    const version = normalizeProprImageVersion(target) as string;
+    if (isProprDevVersion(version) && input.confirmDevelopment !== true) {
+      throw new FlyUpdateError('DEVELOPMENT_CONFIRMATION_REQUIRED', 409, PROPR_DEV_BUILD_WARNING, { reason: 'development_build' });
+    }
+    return version;
+  };
+
   /**
    * Checks the update (a newer stable release, a token covering the app, a
    * ProPR image, the target image in the registry) and starts the rollback
@@ -384,15 +450,7 @@ export function createFlySelfUpdate(deps: FlySelfUpdateDeps): FlySelfUpdate {
    */
   const prepare = async (input: PrepareFlyUpdateInput): Promise<PreparedFlyUpdate> => {
     const context = requireContext();
-    let target = input.version?.trim() ? input.version.trim() : null;
-    if (!target) {
-      const latest = deps.releases.status().latest ?? (await deps.releases.refresh()).latest;
-      if (!latest) throw new FlyUpdateError('NO_RELEASE', 503, 'The latest ProPR release could not be read. Try again, or give a version.');
-      target = latest.version;
-    }
-    const problem = updateTargetProblem(currentVersion, target);
-    if (problem) throw new FlyUpdateError('INVALID_TARGET', 400, problem.message, { reason: problem.code });
-    const version = normalizeStableVersion(target) as string;
+    const version = await checkTarget(input);
 
     const { machine, candidate } = await authorize(context);
     if (!flyMachineAppImage(machine.config)) {

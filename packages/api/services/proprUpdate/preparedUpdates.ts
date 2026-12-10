@@ -11,7 +11,12 @@ export interface FlyUpdatePlan {
 }
 
 export interface PrepareFlyUpdateInput {
+  /** A stable release (`X.Y.Z`) or a development build (`dev-<full sha>`); the latest of `channel` when absent. */
   version?: string;
+  /** `stable` (the default) or `dev`: the latest nightly build of main (#4119). */
+  channel?: 'stable' | 'dev';
+  /** The administrator confirmed installing an unreleased development build. */
+  confirmDevelopment?: boolean;
 }
 
 export interface PreparedFlyUpdate {

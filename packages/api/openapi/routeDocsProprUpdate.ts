@@ -49,10 +49,43 @@ const RollbackDatabaseState = component('FlyRollbackDatabase', z.discriminatedUn
 
 const IdleBlockerSchema = z.object({ signal: z.string(), detail: z.string() });
 
+const ChannelMove = z.object({
+  target: z.string().describe('The version moved to: a stable `X.Y.Z` release or a development build `dev-<full sha>`.'),
+  allowed: z.boolean().describe('Git ancestry allows the move: the target contains the running commit.'),
+  problem: z.object({
+    code: z.enum(['same_version', 'not_a_version', 'not_descendant', 'dev_not_in_release']),
+    message: z.string(),
+  }).nullable().describe('Why the move is refused; null when allowed. `dev_not_in_release`: the release does not contain the running dev commit, so the database may hold migrations it lacks (wait for the next release).'),
+  aheadBy: z.number().int().describe('Commits the target is ahead of the running build.'),
+  compareUrl: z.string().describe('The GitHub page listing the commits between the running build and the target.'),
+});
+
+const DevChannelStatus = z.object({
+  enabled: z.boolean(),
+  latest: z.object({
+    version: z.string().describe('`dev-<full sha>`.'),
+    sha: z.string(),
+    builtAt: isoDateTime.nullable(),
+  }).nullable().describe('The latest nightly build of main (what `docker.io/propr/app:dev` names); null when none was read.'),
+  move: ChannelMove.nullable().describe('The move from the running build to `latest`.'),
+  stableMove: ChannelMove.nullable().describe('On a development build: the move to the latest stable release.'),
+  warning: z.string().describe('What an administrator confirms before moving to a development build.'),
+  checkedAt: isoDateTime.nullable(),
+  error: z.string().nullable(),
+});
+
 export const ProprUpdateStatus = component('ProprUpdateStatus', z.object({
   enabled: z.boolean().describe('Whether the release check runs. Off with `PROPR_UPDATE_CHECK=off` or `PROPR_AIR_GAPPED=1`.'),
   disabledReason: z.string().nullable(),
-  currentVersion: z.string(),
+  currentVersion: z.string().describe('The running version: `X.Y.Z`, or `dev-<full sha>` on a development build.'),
+  build: z.object({
+    channel: z.enum(['stable', 'dev']),
+    packageVersion: z.string(),
+    sha: z.string().nullable(),
+    builtAt: isoDateTime.nullable(),
+    label: z.string().describe('For people: `0.9.4`, or `dev @ abc1234 (2026-12-09)`.'),
+  }).describe('What the running image was built from.'),
+  dev: DevChannelStatus.nullable().describe('The development channel (nightly builds of main); null when not offered.'),
   latest: ProprRelease.nullable().describe('Latest stable release on GitHub, cached for six hours.'),
   updateAvailable: z.boolean(),
   checkedAt: isoDateTime.nullable(),
@@ -85,7 +118,9 @@ export const FlyUpdateTokenRequest = component('FlyUpdateTokenRequest', z.object
 }).strict(), 'Store the token the Machine updates itself with.');
 
 export const FlyUpdatePrepareRequest = component('FlyUpdatePrepareRequest', z.object({
-  version: z.string().optional().describe('Stable release to install; the latest when omitted. Never older than the running version.'),
+  version: z.string().optional().describe('A stable release (`X.Y.Z`) or a development build (`dev-<full sha>`) to install; the latest of `channel` when omitted. A stable release over a stable release must be newer; any move involving a development build must contain the running commit in git history.'),
+  channel: z.enum(['stable', 'dev']).optional().describe('`dev`: the latest nightly build of main. Default `stable`.'),
+  confirmDevelopment: z.boolean().optional().describe('The administrator confirmed installing an unreleased development build (required for one: `DEVELOPMENT_CONFIRMATION_REQUIRED` otherwise).'),
 }).strict(), 'Prepare a Fly self-update.');
 
 export const FlyUpdateRequest = component('FlyUpdateRequest', z.object({
@@ -202,12 +237,12 @@ export const PROPR_UPDATE_ROUTE_DOCS: Record<string, RouteDoc> = {
     requestBody: { schema: FlyUpdatePrepareRequest },
     responses: {
       200: { description: 'The update is prepared and its guard is up.', schema: FlyUpdatePrepared },
-      400: { description: 'Not a newer stable release (`INVALID_TARGET`) or an invalid body.' },
+      400: { description: 'Not a newer stable release, or a move git ancestry does not allow (`INVALID_TARGET`, with `reason`), or an invalid body.' },
       403: TOKEN_ERRORS[403],
-      409: { description: 'The image does not exist (`IMAGE_NOT_FOUND`), the Machine does not run the ProPR image (`NOT_PROPR_IMAGE`), or not on Fly (`NOT_FLY`).' },
+      409: { description: 'A development build needs `confirmDevelopment` (`DEVELOPMENT_CONFIRMATION_REQUIRED`), the image does not exist (`IMAGE_NOT_FOUND`), the Machine does not run the ProPR image (`NOT_PROPR_IMAGE`), or not on Fly (`NOT_FLY`).' },
       428: { description: 'No Fly token is configured; code `TOKEN_REQUIRED`.' },
-      502: { description: 'The Machines API or the registry failed, or the rollback guard could not be started (`ROLLBACK_GUARD_FAILED`).' },
-      503: { description: 'The latest release could not be read; code `NO_RELEASE`.' },
+      502: { description: 'The Machines API or the registry failed, GitHub could not tell whether the target contains the running commit (`ANCESTRY_UNAVAILABLE`), or the rollback guard could not be started (`ROLLBACK_GUARD_FAILED`).' },
+      503: { description: 'The latest release (or development build) could not be read; code `NO_RELEASE`.' },
     },
   },
   'DELETE /api/admin/updates/fly/prepare': {
