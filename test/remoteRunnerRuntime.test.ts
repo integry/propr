@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import http from 'node:http';
@@ -12,7 +12,7 @@ import { DockerSimulator, type SimulatedContainer } from '../packages/cli/src/ru
 import { eventually } from '../packages/cli/src/runner/testing/testInstance.ts';
 import { RemoteRunnerRuntime, REMOTE_AGENT_RUNTIME } from '../packages/core/src/agents/runtime/remoteRunnerRuntime.ts';
 import { RemoteRunnerConnection, RemoteRunnerTransportError } from '../packages/core/src/agents/runtime/remote/runnerConnection.ts';
-import { REMOTE_RUN_STAGE } from '../packages/core/src/agents/runtime/remote/remoteRunLaunch.ts';
+import { REMOTE_RUN_PREPARATION_FAILURE_EXIT, REMOTE_RUN_STAGE } from '../packages/core/src/agents/runtime/remote/remoteRunLaunch.ts';
 import type { RemoteRunTimelineEvent } from '../packages/core/src/agents/runtime/remote/remoteRunTimeline.ts';
 import { RUNNER_MCP_FORWARD_PORT } from '../packages/core/src/agents/runtime/remote/runnerMcpForwardConfig.ts';
 import { AgentRunSpecBuilder, agentRunMcpGrant, agentRunNetwork } from '../packages/core/src/agents/runtime/agentRunSpec.ts';
@@ -107,6 +107,26 @@ function cloneSpec(overrides: Partial<AgentRunSpec> = {}): AgentRunSpec {
         labels: { 'propr.task.id': 'task-1' },
         ...overrides,
     };
+}
+
+/**
+ * Runs the root preamble of `script` in real bash, the clone transport replaced by
+ * `echo transport-ran`. The privileged commands are PATH shims that log their
+ * arguments; those named in `failing` exit 1.
+ */
+function runPreamble(t: TestContext, script: string, failing: string[] = []): { status: number | null; stdout: string; calls: string[] } {
+    const call = '\nif ! ( propr_runner_prepare );';
+    const end = script.indexOf('\n', script.indexOf(call) + 1);
+    assert.ok(script.includes(call) && end > 0, 'the script carries the preparation preamble');
+    const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-remote-preamble-'));
+    t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
+    const log = path.join(bin, 'calls.log');
+    for (const name of ['mkdir', 'chown', 'chmod', 'install', 'rm', 'python3']) {
+        fs.writeFileSync(path.join(bin, name), `#!/bin/bash\necho "${name} $*" >> ${JSON.stringify(log)}\nexit ${failing.includes(name) ? 1 : 0}\n`, { mode: 0o755 });
+    }
+    const preamble = script.slice(0, end).replaceAll('/usr/bin/python3', path.join(bin, 'python3'));
+    const child = spawnSync('/bin/bash', ['-c', `${preamble}\necho transport-ran`], { encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } });
+    return { status: child.status, stdout: child.stdout, calls: fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : [] };
 }
 
 const runIdOf = async (handle: { inspect(): Promise<{ id?: string }> }) => (await handle.inspect()).id!;
@@ -366,6 +386,15 @@ test('credentials are uploaded per run and refreshed files are written back thro
     assert.match(script, /install -m 0600 -o node -g node '\/opt\/propr\/runner-stage\/files\/0' '\/home\/node\/\.claude\/\.credentials\.json'/);
     assert.match(script, /rm -rf '\/opt\/propr\/runner-stage'/);
     assert.ok(script.endsWith('\necho transport'), 'the preamble runs ahead of the clone workspace transport');
+    // Executed in bash: a failed credential install ends the run before the clone, and the staged copies are still removed.
+    const prepared = runPreamble(t, script);
+    assert.equal(prepared.status, 0);
+    assert.match(prepared.stdout, /transport-ran/);
+    const failed = runPreamble(t, script, ['install']);
+    assert.equal(failed.status, REMOTE_RUN_PREPARATION_FAILURE_EXIT);
+    assert.doesNotMatch(failed.stdout, /transport-ran/, 'the clone does not run after a failed credential install');
+    assert.ok(failed.calls.includes(`rm -rf ${REMOTE_RUN_STAGE}`), 'the staging directory is removed on failure');
+    assert.equal(runPreamble(t, script, ['mkdir']).status, REMOTE_RUN_PREPARATION_FAILURE_EXIT, 'a failed directory creation ends the run');
     assert.equal(fs.readFileSync(path.join(store, '.credentials.json'), 'utf8'), refreshed, 'the refreshed token is written back to the canonical store');
     await handle.release!();
 });
@@ -441,6 +470,12 @@ test('skill bundles and package MCP servers (plugin-managed ones too) are upload
     assert.equal(spec.servers[0].package, '@plugin/managed-server');
     assert.ok(container!.files.has(`${REMOTE_RUN_STAGE}/package-servers.py`));
     assert.match(container!.command[1], /\/usr\/bin\/python3 -I '\/opt\/propr\/runner-stage\/package-servers\.py' '\/opt\/propr\/runner-stage\/package-servers\.json'/);
+    // Executed in bash: a failed package server install ends the run before the clone, and the staging directory is still removed.
+    assert.equal(runPreamble(t, container!.command[1]).status, 0);
+    const failed = runPreamble(t, container!.command[1], ['python3']);
+    assert.equal(failed.status, REMOTE_RUN_PREPARATION_FAILURE_EXIT);
+    assert.doesNotMatch(failed.stdout, /transport-ran/, 'the clone does not run after a failed package server install');
+    assert.ok(failed.calls.includes(`rm -rf ${REMOTE_RUN_STAGE}`), 'the staging directory is removed on failure');
 });
 
 test('a restricted-network run is not placed on a remote runner', async () => {

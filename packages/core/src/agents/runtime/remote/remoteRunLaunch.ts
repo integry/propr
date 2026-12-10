@@ -307,23 +307,27 @@ export function prepareRemoteRun(spec: AgentRunSpec, options: AgentRunOptions, e
 /**
  * The root preamble ahead of the clone workspace transport: creates the run's
  * directories, installs the staged credential files with their owner and mode,
- * removes the staging directory, and installs the package servers. Any failure
- * ends the run before the clone, with {@link REMOTE_RUN_PREPARATION_FAILURE_EXIT}.
+ * installs the package servers, and removes the staging directory. Any failure
+ * ends the run before the clone, with {@link REMOTE_RUN_PREPARATION_FAILURE_EXIT},
+ * and still removes the staging directory.
+ *
+ * Every step ends in `|| return 1`: the function runs as the test of an `if`,
+ * where bash ignores `set -e` even when it is set inside the function.
  */
 function preparationScript({ directories, installs, packageServers }: { directories: Map<string, string>; installs: StagedInstall[]; packageServers: boolean }): string {
-    const lines = ['propr_runner_prepare() {', '    set -e', '    umask 077'];
+    const lines = ['propr_runner_prepare() {', '    umask 077 || return 1'];
     // Parents first.
     for (const [directory, owner] of [...directories].sort(([a], [b]) => a.split('/').length - b.split('/').length || a.localeCompare(b))) {
-        lines.push(`    mkdir -p ${quote(directory)} && chown ${owner} ${quote(directory)} && chmod 0700 ${quote(directory)}`);
+        lines.push(`    mkdir -p ${quote(directory)} && chown ${owner} ${quote(directory)} && chmod 0700 ${quote(directory)} || return 1`);
     }
     for (const install of installs) {
         const [user, group] = install.owner.split(':');
-        lines.push(`    install -m ${install.mode.toString(8).padStart(4, '0')} -o ${user} -g ${group} ${quote(install.stage)} ${quote(install.target)}`);
+        lines.push(`    install -m ${install.mode.toString(8).padStart(4, '0')} -o ${user} -g ${group} ${quote(install.stage)} ${quote(install.target)} || return 1`);
     }
     if (packageServers) {
-        lines.push(`    /usr/bin/python3 -I ${quote(PACKAGE_SERVER_INSTALLER_PATH)} ${quote(PACKAGE_SERVER_SPEC_PATH)} >&2`);
+        lines.push(`    /usr/bin/python3 -I ${quote(PACKAGE_SERVER_INSTALLER_PATH)} ${quote(PACKAGE_SERVER_SPEC_PATH)} >&2 || return 1`);
     }
-    lines.push(`    rm -rf ${quote(REMOTE_RUN_STAGE)}`, '}');
-    lines.push(`if ! ( propr_runner_prepare ); then echo "ProPR runner: preparing the run (credentials, package MCP servers) failed" >&2; exit ${REMOTE_RUN_PREPARATION_FAILURE_EXIT}; fi`);
+    lines.push(`    rm -rf ${quote(REMOTE_RUN_STAGE)} || return 1`, '}');
+    lines.push(`if ! ( propr_runner_prepare ); then rm -rf ${quote(REMOTE_RUN_STAGE)}; echo "ProPR runner: preparing the run (credentials, package MCP servers) failed" >&2; exit ${REMOTE_RUN_PREPARATION_FAILURE_EXIT}; fi`);
     return lines.join('\n');
 }
