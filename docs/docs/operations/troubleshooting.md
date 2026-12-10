@@ -99,7 +99,7 @@ Where to look:
 - **Agent session logs** under `/tmp/claude-logs`, surfaced per task in the task detail view.
 - **The LLM Log page** (or `propr log list --failed`) for per-call status when the failure is a model call.
 
-Then check credentials, branch settings, and agent configuration — the usual culprits for repeated failures. Transient git and GitHub failures retry automatically with exponential backoff, so a one-off network error often needs no action at all.
+Then check credentials, branch settings, and agent configuration — the usual culprits for repeated failures. Some transient git and GitHub failures retry automatically with exponential backoff.
 
 Recovery runs through the PR conversation:
 
@@ -108,6 +108,14 @@ Recovery runs through the PR conversation:
 - `/review` then `/fix`, or `/ultrafix` for an automated review-fix loop (remove the `ultrafix` PR label to stop it).
 - Re-run with a smaller scope — see [Work Splitting](../features/work-splitting.md).
 - Undo a bad commit with `propr task revert owner/repo <pr> <sha> [comment-id]`, which runs a signed system task (authorized via `SYSTEM_TASK_SECRET`) that resets the branch and force-pushes.
+
+### Pull request creation failed after the branch was pushed
+
+If the task shows `Opening the pull request failed`, find the pushed branch, commit SHA, and intended base branch in the task details or worker logs. A timeout or HTTP 5xx from GitHub can leave the result of the creation request unclear.
+
+1. Check GitHub for a pull request with the same head and base branches.
+2. If none exists, verify that the remote branch still points to the task's commit and has changes against the intended base.
+3. Open a pull request from that branch and reference the original issue. The commit is already on GitHub, so the agent does not need to run again. The original task can still show **Failed** in ProPR.
 
 ## A Task Was Re-Run Automatically, Or Was Not
 
