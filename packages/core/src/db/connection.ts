@@ -3,7 +3,9 @@ import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import logger from '../utils/logger.js';
-import { applyDatabaseMigrations, assertDatabaseNotNewerThanCode, DatabaseNewerThanCodeError } from './migrationGate.js';
+import { PROPR_VERSION } from '@propr/shared';
+import { applyDatabaseMigrations, assertDatabaseNotNewerThanCode, DatabaseNewerThanCodeError, describeDatabaseNewerThanCode } from './migrationGate.js';
+import { DatabaseSnapshotError, snapshotDatabaseBeforeMigrations } from './databaseSnapshot.js';
 import { installSqliteRetry } from './sqliteRetry.js';
 import { assertRelativeDatabaseOnDataMount } from './dataMountGuard.js';
 
@@ -120,6 +122,9 @@ function createKnexConfig(): Record<KnexEnvironment, Knex.Config> {
 }
 
 let db: Knex;
+/** The SQLite file `db` opens (its directory also holds the pre-migration copy, see databaseSnapshot.ts). */
+let dbFilename: string;
+const migrationsDirectory = path.join(__dirname, 'migrations');
 
 try {
     const environment = (process.env.NODE_ENV ?? 'development') as KnexEnvironment;
@@ -130,7 +135,7 @@ try {
         throw new Error(`No database configuration found for environment: ${environment}`);
     }
 
-    const dbFilename = (config.connection as { filename: string }).filename;
+    dbFilename = (config.connection as { filename: string }).filename;
 
     // Ensure data directory exists
     ensureDataDirectory(dbFilename);
@@ -180,14 +185,18 @@ export async function runMigrations(): Promise<void> {
     try {
         logger.info('Running database migrations...');
 
-        await assertDatabaseNotNewerThanCode(db, path.join(__dirname, 'migrations'));
+        await assertDatabaseNotNewerThanCode(db, migrationsDirectory);
+        // On Fly, what the database had (and a copy of it) is recorded before migrations, so a rollback can undo them.
+        await snapshotDatabaseBeforeMigrations({
+            database: db, directory: migrationsDirectory, dbFilename, version: PROPR_VERSION, log: (message: string) => logger.warn(message),
+        });
         await applyDatabaseMigrations(db);
         logger.info('Database migrations completed successfully');
     } catch (error) {
-        if (error instanceof DatabaseNewerThanCodeError) {
-            // A version mismatch, not a bug: one plain line (no stack trace) and stop, because
-            // retrying or continuing on a schema this build does not know cannot succeed.
-            console.error(error.message);
+        if (error instanceof DatabaseNewerThanCodeError || error instanceof DatabaseSnapshotError) {
+            // A version mismatch or a missing copy, not a bug: one plain line (no stack trace) and stop,
+            // because retrying or continuing cannot succeed, and the database was not migrated.
+            console.error(error instanceof DatabaseNewerThanCodeError ? describeDatabaseNewerThanCode(error) : error.message);
             process.exit(1);
         }
         const err = error as Error;

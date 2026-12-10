@@ -49,7 +49,7 @@ export const CreatedPlannerDraft = component('CreatedPlannerDraft', z.object({
   context_config: z.string().nullable().describe('Serialized draft configuration, including mode when specified.'),
 }).loose());
 
-export const Health = component('Health', z.object({ status: z.literal('ok') }), 'Liveness probe result.');
+export const Health = component('Health', z.object({ status: z.literal('ok'), version: z.string().optional().describe('The running ProPR version; the Fly self-update compares it after the restart.') }).loose(), 'Liveness probe result.');
 
 export const DesktopAuthenticationCapabilities = component('DesktopAuthenticationCapabilities', z.object({
   protocolVersion: z.literal(2),

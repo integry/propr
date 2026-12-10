@@ -44,6 +44,8 @@ export interface NavigationState {
   goalCount: number;
   generatingPlansCount: number;
   unreadCount: number | null;
+  /** A newer ProPR release is available; shown to administrators on Settings (#4118). */
+  updateAvailable?: string | null;
 }
 
 const CORE_NAVIGATION: NavItem[] = [
@@ -143,6 +145,19 @@ function InboxBadge({ name, unreadCount }: { name: string; unreadCount: number |
   return <NavBadge>{unreadCount > 99 ? '99+' : unreadCount}</NavBadge>;
 }
 
+function UpdateBadge({ name, version }: { name: string; version: string | null | undefined }) {
+  if (name !== 'Settings' || !version) return null;
+  return (
+    <span
+      className="inline-flex h-4 flex-none items-center rounded-full bg-amber-100 px-1.5 text-[10px] font-semibold leading-none text-amber-800"
+      title={`ProPR ${version} is available`}
+      aria-label={`ProPR ${version} is available`}
+    >
+      Update
+    </span>
+  );
+}
+
 function PlansBadge({ name, count }: { name: string; count: number }) {
   if (name !== 'Plans' || count <= 0) return null;
   return <NavBadge>{count}</NavBadge>;
@@ -195,6 +210,7 @@ function NavigationItem({ item, state, dense, nested = false }: { item: NavItem;
         <WorkCountBadge name={item.name} taskCount={state.taskCount} goalCount={state.goalCount} />
         <InboxBadge name={item.name} unreadCount={state.unreadCount} />
         <PlansBadge name={item.name} count={state.generatingPlansCount} />
+        <UpdateBadge name={item.name} version={state.updateAvailable} />
       </span>
     </Link>
   );
