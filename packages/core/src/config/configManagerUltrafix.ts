@@ -3,7 +3,10 @@ import { getConfig, saveConfig } from './configManager.js';
 import { validatePrReviewModelValue } from './prReviewModelValidator.js';
 import { MAX_RUN_COST_CAP_USD, parseCostCapUsd } from '../budget/runCostCap.js';
 import {
-    DEFAULT_ULTRAFIX_VALIDATION_MODE, isUltrafixValidationMode, ultrafixValidationModeError, type UltrafixValidationMode,
+    DEFAULT_ULTRAFIX_REVIEW_EXCLUDE_AUTHOR, DEFAULT_ULTRAFIX_REVIEW_PANEL_SIZE,
+    DEFAULT_ULTRAFIX_VALIDATION_MODE, isUltrafixReviewPanelSize, isUltrafixValidationMode,
+    ultrafixReviewPanelSizeError, ultrafixValidationModeError,
+    type UltrafixReviewPanelSettings, type UltrafixValidationMode,
 } from '@propr/shared';
 
 // --- PR Review Model ---
@@ -273,4 +276,77 @@ export async function loadUltrafixEscalationSettings(): Promise<UltrafixEscalati
         patience: typeof patience === 'number' && Number.isSafeInteger(patience) && patience >= 1 ? patience : 3,
         maxReasoningLevels: typeof levels === 'number' && Number.isSafeInteger(levels) && levels >= 0 ? levels : 2,
     };
+}
+
+// --- Multi-agent review panel ---
+
+export async function loadUltrafixReviewPanelSize(): Promise<number> {
+    const stored = await getConfig<unknown>('ultrafix_review_panel_size', DEFAULT_ULTRAFIX_REVIEW_PANEL_SIZE);
+    if (!isUltrafixReviewPanelSize(stored)) {
+        logger.warn({ stored_value: stored }, 'Invalid ultrafix_review_panel_size in DB, using default');
+        return DEFAULT_ULTRAFIX_REVIEW_PANEL_SIZE;
+    }
+    return stored;
+}
+
+export async function saveUltrafixReviewPanelSize(size: number): Promise<boolean> {
+    if (!isUltrafixReviewPanelSize(size)) {
+        throw new Error(ultrafixReviewPanelSizeError('ultrafix_review_panel_size', size));
+    }
+    await saveConfig('ultrafix_review_panel_size', size);
+    logger.info({ ultrafix_review_panel_size: size }, 'Successfully saved ultrafix review panel size');
+    return true;
+}
+
+export async function loadUltrafixReviewModels(): Promise<string[]> {
+    const stored = await getConfig<unknown>('ultrafix_review_models', []);
+    if (!Array.isArray(stored)) {
+        logger.warn({ stored_value: stored }, 'Invalid ultrafix_review_models in DB, using default');
+        return [];
+    }
+    return [...new Set(stored.filter((m): m is string => typeof m === 'string' && m.trim().length > 0).map(m => m.trim()))];
+}
+
+export async function saveUltrafixReviewModels(models: string[]): Promise<boolean> {
+    if (!Array.isArray(models) || models.some(m => typeof m !== 'string' || !m.trim())) {
+        throw new Error('ultrafix_review_models must be an ordered array of nonempty model names');
+    }
+    const normalized = [...new Set(models.map(m => m.trim()))];
+    for (const model of normalized) {
+        const result = await validatePrReviewModelValue(model);
+        if (!result.valid) {
+            throw new Error((result.error ?? 'ultrafix_review_models validation failed').replaceAll('pr_review_model', 'ultrafix_review_models'));
+        }
+    }
+    await saveConfig('ultrafix_review_models', normalized);
+    logger.info({ ultrafix_review_models: normalized }, 'Successfully saved ultrafix review models');
+    return true;
+}
+
+export async function loadUltrafixReviewExcludeAuthor(): Promise<boolean> {
+    const stored = await getConfig<unknown>('ultrafix_review_exclude_author', DEFAULT_ULTRAFIX_REVIEW_EXCLUDE_AUTHOR);
+    if (typeof stored !== 'boolean') {
+        logger.warn({ stored_value: stored }, 'Invalid ultrafix_review_exclude_author in DB, using default');
+        return DEFAULT_ULTRAFIX_REVIEW_EXCLUDE_AUTHOR;
+    }
+    return stored;
+}
+
+export async function saveUltrafixReviewExcludeAuthor(enabled: boolean): Promise<boolean> {
+    if (typeof enabled !== 'boolean') {
+        throw new Error('ultrafix_review_exclude_author must be a boolean');
+    }
+    await saveConfig('ultrafix_review_exclude_author', enabled);
+    logger.info({ ultrafix_review_exclude_author: enabled }, 'Successfully saved ultrafix review exclude author setting');
+    return true;
+}
+
+/** Instance-wide multi-agent review panel settings used by Ultrafix review cycles. */
+export async function loadUltrafixReviewPanelSettings(): Promise<UltrafixReviewPanelSettings> {
+    const [panelSize, models, excludeAuthor] = await Promise.all([
+        loadUltrafixReviewPanelSize(),
+        loadUltrafixReviewModels(),
+        loadUltrafixReviewExcludeAuthor(),
+    ]);
+    return { panelSize, models, excludeAuthor };
 }

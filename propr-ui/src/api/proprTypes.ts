@@ -259,6 +259,12 @@ export interface SystemSettings {
   ultrafix_rating_goal?: number;
   ultrafix_max_cycles?: number;
   ultrafix_pause_seconds?: number;
+  /** Distinct reviewers per Ultrafix review cycle (1-5, default 1). */
+  ultrafix_review_panel_size?: number;
+  /** Optional reviewer pool models for multi-agent Ultrafix cycles. */
+  ultrafix_review_models?: string[];
+  /** Prefer reviewer pool members from a different provider/model than the PR author (default true). */
+  ultrafix_review_exclude_author?: boolean;
   /** Ultrafix reviews without a better score before the loop ends as stalled; 0 = off. */
   ultrafix_stall_limit?: number;
   /** When Ultrafix validates findings before a fix: off, static or on_stall. */

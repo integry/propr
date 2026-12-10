@@ -1,4 +1,4 @@
-import { AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MAX, AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MIN, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MAX, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MIN, MAX_PROVIDER_REPLACEMENTS_LIMIT, TOKEN_OUTLIER_SETTING_NAMES, describeTokenOutlierSettingRange, isTokenOutlierSettingName, parseMaxProviderReplacements, parseTokenOutlierSetting, isUltrafixValidationMode, ULTRAFIX_VALIDATION_MODES, type TokenOutlierSettings, type UltrafixValidationMode } from '@propr/shared';
+import { AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MAX, AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MIN, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MAX, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MIN, MAX_PROVIDER_REPLACEMENTS_LIMIT, TOKEN_OUTLIER_SETTING_NAMES, ULTRAFIX_REVIEW_PANEL_SIZE_MAX, ULTRAFIX_REVIEW_PANEL_SIZE_MIN, describeTokenOutlierSettingRange, isTokenOutlierSettingName, parseMaxProviderReplacements, parseTokenOutlierSetting, parseUltrafixReviewPanelSize, isUltrafixValidationMode, ULTRAFIX_VALIDATION_MODES, type TokenOutlierSettings, type UltrafixValidationMode } from '@propr/shared';
 /**
  * System Settings API
  *
@@ -146,6 +146,9 @@ export interface SystemSettings extends Partial<TokenOutlierSettings> {
   ultrafix_escalation_models: string[];
   ultrafix_escalation_patience: number;
   ultrafix_escalation_max_reasoning_levels: number;
+  ultrafix_review_panel_size?: number;
+  ultrafix_review_models?: string[];
+  ultrafix_review_exclude_author?: boolean;
   ultrafix_rating_goal: number;
 
   /**
@@ -346,6 +349,9 @@ export interface UpdateSettingsOptions extends Partial<TokenOutlierSettings> {
   ultrafix_escalation_models?: string[];
   ultrafix_escalation_patience?: number;
   ultrafix_escalation_max_reasoning_levels?: number;
+  ultrafix_review_panel_size?: number;
+  ultrafix_review_models?: string[];
+  ultrafix_review_exclude_author?: boolean;
   ultrafix_rating_goal?: number;
 
   /**
@@ -461,6 +467,9 @@ export const VALID_SETTING_KEYS: SettingKey[] = [
   "ultrafix_escalation_models",
   "ultrafix_escalation_patience",
   "ultrafix_escalation_max_reasoning_levels",
+  "ultrafix_review_panel_size",
+  "ultrafix_review_models",
+  "ultrafix_review_exclude_author",
   "ultrafix_rating_goal",
   "ultrafix_max_cycles",
   "ultrafix_pause_seconds",
@@ -654,13 +663,22 @@ export function parseSettingValue(key: SettingKey, value: string): number | stri
       }
       return normalized;
     }
+    case "ultrafix_review_panel_size": {
+      const parsed = parseUltrafixReviewPanelSize(value);
+      if (parsed === null) {
+        throw new Error(`Invalid value for ${key}: must be an integer from ${ULTRAFIX_REVIEW_PANEL_SIZE_MIN} to ${ULTRAFIX_REVIEW_PANEL_SIZE_MAX}`);
+      }
+      return parsed;
+    }
+    case "ultrafix_review_models":
     case "ultrafix_escalation_models": {
       const parsed: unknown = JSON.parse(value);
       if (!Array.isArray(parsed) || parsed.some(m => typeof m !== 'string' || !m.trim())) {
-        throw new Error('Escalation models must be a JSON array of nonempty model names');
+        throw new Error(`${key} must be a JSON array of nonempty model names`);
       }
       return parsed.map(m => m.trim());
     }
+    case "ultrafix_review_exclude_author":
     case "ultrafix_escalation_enabled":
     case "usage_tips_enabled":
     case "dashboard_summary_enabled":

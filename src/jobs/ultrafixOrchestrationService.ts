@@ -64,8 +64,8 @@ export interface UltrafixLoopState extends UltrafixLoopWaitFields, UltrafixStall
     maxCycles: number;
     /** Seconds to pause between actions */
     pauseSeconds: number;
-    /** Model to use for reviews (empty string = default) */
-    reviewModel: string;
+    /** Model to use for reviews (empty string = default), plus optional `/ultrafix reviewers=<N>` override */
+    reviewModel: string; reviewPanelSize?: number;
     /** Current cycle number (starts at 0, incremented after each fix) */
     cycleCount: number;
     /** Number of completed review steps in this loop */
@@ -172,7 +172,7 @@ export interface StartLoopOptions {
     goal?: number;
     maxCycles?: number;
     pauseSeconds?: number;
-    reviewModel?: string;
+    reviewModel?: string; reviewPanelSize?: number;
     /** Validation before fixes; absent: `off`. */
     validation?: UltrafixValidationMode;
     workEpoch?: number;
@@ -227,7 +227,7 @@ export function createDefaultState(options: StartLoopOptions): UltrafixLoopState
         goal: options.goal ?? DEFAULT_GOAL,
         maxCycles: options.maxCycles ?? DEFAULT_MAX_CYCLES,
         pauseSeconds: options.pauseSeconds ?? DEFAULT_PAUSE_SECONDS,
-        reviewModel: options.reviewModel ?? '', ...(options.validation && options.validation !== 'off' ? { validationMode: options.validation } : {}),
+        reviewModel: options.reviewModel ?? '', ...(options.reviewPanelSize !== undefined ? { reviewPanelSize: options.reviewPanelSize } : {}), ...(options.validation && options.validation !== 'off' ? { validationMode: options.validation } : {}),
         cycleCount: 0,
         reviewCount: 0,
         fixCount: 0,
