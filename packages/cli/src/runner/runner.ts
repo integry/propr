@@ -60,6 +60,7 @@ const RUN_FILE = "run.json";
 const REAPED_FILE = "reaped.json";
 const ORPHANS_FILE = "orphans.json";
 const REAPING_FILE = "reaping.json";
+const UNCONFIRMED_FILE = "unconfirmed.json";
 const IDENTITY_FILE = "identity.json";
 const OWNER_FILE = "owner.lock";
 
@@ -555,6 +556,14 @@ export class ProprRunner {
   private readonly pendingReapEntries = new Map<string, { runId: string; dir: string; leaseExpiresAt: number; whileDown: boolean }>();
   /** Reaps committed to (by container) whose report is not durable yet; persisted in {@link REAPING_FILE}. */
   private readonly reapObligations = new Map<string, ReapObligation>();
+  /**
+   * Containers (by name, with their run id) a failed `create` may have left behind: the engine can
+   * create the container and the client still fail (a lost connection, the command timeout), so a
+   * failed create proves nothing either way. Each is reconciled by its labels (removed when it is
+   * this runner's container for the run, left alone otherwise); until an inspection answered, the
+   * entry is persisted, the lease check retries it, and its run id stays reserved.
+   */
+  private readonly unconfirmed = new Map<string, string>();
   /** This process's ownership of the state directory. */
   private ownership?: string;
 
@@ -573,6 +582,11 @@ export class ProprRunner {
       mkdirSync(this.runsDir, { recursive: true, mode: 0o700 });
       this.pendingReaped = readJson<RunnerReapedRun[]>(join(options.stateDir, REAPED_FILE)) ?? [];
       for (const container of readJson<string[]>(join(options.stateDir, ORPHANS_FILE)) ?? []) this.orphans.add(container);
+      for (const entry of readJson<Array<{ container: string; runId: string }>>(join(options.stateDir, UNCONFIRMED_FILE)) ?? []) {
+        if (entry && typeof entry.container === "string" && typeof entry.runId === "string" && RUN_ID_PATTERN.test(entry.runId)) {
+          this.unconfirmed.set(entry.container, entry.runId);
+        }
+      }
       for (const obligation of readJson<ReapObligation[]>(join(options.stateDir, REAPING_FILE)) ?? []) {
         if (obligation && typeof obligation.container === "string" && typeof obligation.runId === "string" && RUN_ID_PATTERN.test(obligation.runId)) {
           this.reapObligations.set(obligation.container, obligation);
@@ -596,9 +610,12 @@ export class ProprRunner {
   get pendingCleanups(): string[] { return [...this.orphans]; }
   /** Containers found at startup whose reap is still owed (retried by the lease check). */
   get pendingReaps(): string[] { return [...this.pendingReapEntries.keys()]; }
-  /** Whether the runner still has runs, starts settling, removals or reaps owed, or container operations outstanding: its process must not exit yet. */
+  /** Containers a failed `create` may have left behind, not reconciled yet (retried by the lease check). */
+  get pendingReconciliations(): string[] { return [...this.unconfirmed.keys()]; }
+  /** Whether the runner still has runs, starts settling, removals, reaps or reconciliations owed, or container operations outstanding: its process must not exit yet. */
   get hasOutstandingWork(): boolean {
-    return this.runs.size > 0 || this.settling.size > 0 || this.orphans.size > 0 || this.pendingReapEntries.size > 0 || this.nameOperations.size > 0;
+    return this.runs.size > 0 || this.settling.size > 0 || this.orphans.size > 0 || this.pendingReapEntries.size > 0 || this.nameOperations.size > 0
+      || this.unconfirmed.size > 0;
   }
   /** Whether a channel is attached (handshaking or connected) and not closed. */
   get connectionOpen(): boolean { return Boolean(this.channel && !this.channel.closed); }
@@ -653,8 +670,9 @@ export class ProprRunner {
       const committed = this.reapObligations.get(container.name);
       // A reap committed to outranks an owed plain removal of the same container (a start whose lease
       // lapsed mid-startup leaves both): the removal goes on as the reap, so its report is not lost.
-      if (this.orphans.has(container.name) && !(committed && committed.runId === runId)) {
-        // A container an earlier process dropped and still owed a removal: removed, never reported as a reap.
+      if ((this.orphans.has(container.name) || this.unconfirmed.get(container.name) === runId) && !(committed && committed.runId === runId)) {
+        // A container an earlier process dropped and still owed a removal (or left behind by a create
+        // that failed, confirmed as this runner's by the labels checked above): removed, never reported as a reap.
         await this.removeOrRetry(container.name);
         continue;
       }
@@ -702,6 +720,12 @@ export class ProprRunner {
     // An owed removal whose container is gone is settled.
     for (const orphan of [...this.orphans]) if (!present.has(orphan)) this.orphans.delete(orphan);
     this.saveOrphans();
+    // The engine's list answered every reconciliation owed: a listed container was handled above
+    // (removed, or its removal is owed), and one not listed is absent or not this runner's.
+    if (this.unconfirmed.size > 0) {
+      this.unconfirmed.clear();
+      this.saveUnconfirmed();
+    }
     const interval = this.options.leaseCheckMs ?? DEFAULT_LEASE_CHECK_MS;
     this.leaseTimer = setInterval(() => {
       this.checkLeases().catch((error: unknown) => this.log(`Lease check failed: ${errorMessage(error)}`));
@@ -909,7 +933,7 @@ export class ProprRunner {
     if (this.runs.has(runId)) throw new Error(`Run ${runId} already exists on this runner`);
     const name = this.containerName(runId);
     if (this.settling.has(runId) || this.orphans.has(name) || this.pendingReapEntries.has(name) || this.nameOperations.has(name)
-      || this.reapObligations.has(name) || this.readers.has(name)) {
+      || this.reapObligations.has(name) || this.readers.has(name) || this.unconfirmed.has(name)) {
       throw new Error(`Run ${runId} is still being cleaned up on this runner; retry the start later`);
     }
     const unsupported = unsupportedRunnerSpec(spec);
@@ -955,6 +979,8 @@ export class ProprRunner {
     };
     // `run.containerOwned` is set once this start's own `create` succeeded: only then is the
     // container this start's (or anyone's acting for the run) to stop, remove or read.
+    // A `create` that failed may still have created it: that is reconciled by label before the start settles.
+    let createFailed = false;
     // A `remove` request or a lapsed lease may tear the run down while startup awaits the backend;
     // after every await, startup stops unless the run is still the live one it registered.
     const proceed = () => {
@@ -974,7 +1000,9 @@ export class ProprRunner {
       const envFile = join(dir, "env");
       writeFileSync(envFile, runnerEnvFileContent(spec), { mode: 0o600 });
       try {
-        await this.backend.create(runnerCreateArgs(spec, container, labels, envFile));
+        const created = this.backend.create(runnerCreateArgs(spec, container, labels, envFile));
+        await created.catch(() => { createFailed = true; });
+        await created;
         run.containerOwned = true;
         // From here until it is removed the container is owed a removal, even across a crash.
         this.addOrphan(container);
@@ -1015,10 +1043,13 @@ export class ProprRunner {
         // (see resumeAfterFailedTeardown), since it will never start.
         run.startAbandoned = true;
       }
-      // Only a container this start created is removed (a failed create may mean the name is someone
-      // else's). Whoever cancelled the start before then touched nothing under the name.
+      // Only a container this start created is removed. Whoever cancelled the start before then
+      // touched nothing under the name. A failed create is ambiguous (the engine may have created
+      // the container although its client failed, or the name may be someone else's): the labels
+      // of whatever holds the name decide, and an undecided name stays owed a reconciliation.
       // The run id stays reserved until this settles, so the name cannot belong to a replacement yet.
       if (run.containerOwned) await this.removeOrRetry(container);
+      else if (createFailed) await this.reconcileCreate(container, runId);
       throw cancelled ? new RunCancelledError(`Run ${runId} was removed while it was starting`) : error;
     }
     return { runId, container, leaseExpiresAt: run.leaseExpiresAt };
@@ -1453,6 +1484,11 @@ export class ProprRunner {
       if (pending.leaseExpiresAt > this.now() || this.nameOperations.has(container)) continue;
       await this.reapPending(container);
     }
+    for (const [container, runId] of [...this.unconfirmed]) {
+      // A reconciliation already outstanding (an overlapping check, or the failed start's own) is not issued again.
+      if (this.nameOperations.has(container)) continue;
+      await this.reconcileCreate(container, runId);
+    }
     for (const container of [...this.orphans]) {
       if ([...this.runs.values()].some(run => run.container === container)) continue;
       // A removal already outstanding (an overlapping check, or a failed start's own cleanup) is not issued again.
@@ -1575,6 +1611,41 @@ export class ProprRunner {
     // Scheduled without a commitment yet (a run that could not be adopted, its lease still running):
     // nothing is owed a report, and the run's state goes with its container.
     else if (scheduled && !obligation) rmSync(scheduled.dir, { recursive: true, force: true });
+  }
+
+  /**
+   * Settles a `create` that failed without proving the container was not created: whatever holds
+   * the name is removed only when its labels show it is this runner's container for the run (then
+   * its removal is owed like any dropped container's). The reconciliation is owed durably from
+   * before the engine is asked until it answered; a failed inspection leaves it to the lease check.
+   * Never rejects.
+   */
+  private async reconcileCreate(container: string, runId: string): Promise<void> {
+    if (this.unconfirmed.get(container) !== runId) {
+      this.unconfirmed.set(container, runId);
+      this.saveUnconfirmed();
+    }
+    let found: BackendContainer | null;
+    try {
+      found = await this.onContainer(container, () => this.backend.inspect(container));
+    } catch (error) {
+      this.log(`Checking whether the failed create of run ${runId} left ${container} behind failed: ${errorMessage(error)}; retrying from the lease check`);
+      return;
+    }
+    if (this.unconfirmed.get(container) !== runId) return;
+    // The removal is owed durably before the reconciliation is settled.
+    const owned = this.owns(found, runId);
+    if (owned) this.addOrphan(container);
+    this.unconfirmed.delete(container);
+    this.saveUnconfirmed();
+    if (owned) {
+      this.log(`Run ${runId}: its failed create left ${container} behind; removing it`);
+      await this.removeOrRetry(container);
+    }
+  }
+
+  private saveUnconfirmed(): void {
+    writeJsonAtomic(join(this.options.stateDir, UNCONFIRMED_FILE), [...this.unconfirmed].map(([container, runId]) => ({ container, runId })));
   }
 
   /** Records durably that the runner owes a container's removal. */

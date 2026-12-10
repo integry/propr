@@ -1073,6 +1073,121 @@ test("a start whose create fails after a removal cancelled it leaves nothing reg
   assert.deepEqual(h.runner.activeRunIds, ["r"]);
 });
 
+/** The engine creates the container, but its client fails before answering (a lost connection, the command timeout). */
+function failCreateAfterCreating(simulator: DockerSimulator) {
+  simulator.afterCreate = async () => { simulator.afterCreate = undefined; throw new Error("docker create failed: exit null"); };
+}
+
+test("a create that fails after the engine created the container has that container removed before the start settles", async (t) => {
+  const h = await harness(t, { leaseCheckMs: 60_000 });
+  failCreateAfterCreating(h.simulator);
+  await assert.rejects(h.instance.request<"start">({ op: "start", runId: "r", spec: cloneSpec(), files: [] }), /docker create failed/);
+
+  assert.equal(h.simulator.containers.has(containerOf("r")), false, "the container the failed create left behind is removed");
+  assert.deepEqual(h.runner.activeRunIds, []);
+  assert.deepEqual(h.runner.pendingCleanups, []);
+  assert.deepEqual(h.runner.pendingReconciliations, []);
+  assert.equal(h.runner.hasOutstandingWork, false);
+  // The name is free again: the run can be started anew.
+  h.simulator.program = () => undefined;
+  await h.instance.request<"start">({ op: "start", runId: "r", spec: cloneSpec(), files: [] });
+  assert.equal(h.simulator.containers.get(containerOf("r"))?.state, "running");
+});
+
+test("a create that failed and cannot be checked stays owed a reconciliation, reserving its run id, until the engine answers", async (t) => {
+  const h = await harness(t, { leaseCheckMs: 600_000 });
+  failCreateAfterCreating(h.simulator);
+  h.simulator.inspectError = "cannot connect to the Docker daemon";
+  await assert.rejects(h.instance.request<"start">({ op: "start", runId: "r", spec: cloneSpec(), files: [] }), /docker create failed/);
+
+  assert.ok(h.simulator.containers.has(containerOf("r")), "the engine created it");
+  assert.deepEqual(h.runner.activeRunIds, []);
+  assert.deepEqual(h.runner.pendingReconciliations, [containerOf("r")]);
+  assert.ok(h.runner.hasOutstandingWork, "an owed reconciliation keeps the supervisor alive");
+  assert.deepEqual(JSON.parse(readFileSync(join(h.stateDir, "unconfirmed.json"), "utf8")), [{ container: containerOf("r"), runId: "r" }]);
+  await assert.rejects(h.instance.request<"start">({ op: "start", runId: "r", spec: cloneSpec(), files: [] }), /still being cleaned up/);
+
+  // Still unreachable: the reconciliation stays owed, and nothing is removed unconfirmed.
+  await checkLeasesNow(h.runner);
+  assert.deepEqual(h.runner.pendingReconciliations, [containerOf("r")]);
+  assert.ok(!h.simulator.operations.some(op => op.startsWith("rm")));
+
+  // Reachable, but the removal fails (as does the same check's retry of owed removals): the reconciliation became an owed removal.
+  h.simulator.inspectError = undefined;
+  h.simulator.failRemovals = 2;
+  await checkLeasesNow(h.runner);
+  assert.deepEqual(h.runner.pendingReconciliations, []);
+  assert.deepEqual(h.runner.pendingCleanups, [containerOf("r")]);
+  await assert.rejects(h.instance.request<"start">({ op: "start", runId: "r", spec: cloneSpec(), files: [] }), /still being cleaned up/);
+
+  await checkLeasesNow(h.runner);
+  assert.equal(h.simulator.containers.has(containerOf("r")), false);
+  assert.deepEqual(h.runner.pendingCleanups, []);
+  assert.equal(h.runner.hasOutstandingWork, false);
+  assert.deepEqual(h.runner.pendingReapedRuns, [], "a failed start is not a lease reap");
+});
+
+test("a failed create never removes a foreign container holding the run's name, even once the engine answers late", async (t) => {
+  const h = await harness(t, { leaseCheckMs: 600_000 });
+  h.simulator.program = () => undefined;
+  const name = await squat(h.simulator, "task-42");
+  h.simulator.inspectError = "cannot connect to the Docker daemon";
+  await assert.rejects(h.instance.request<"start">({ op: "start", runId: "task-42", spec: cloneSpec(), files: [] }), /in use/);
+  assert.deepEqual(h.runner.pendingReconciliations, [name]);
+
+  h.simulator.inspectError = undefined;
+  await checkLeasesNow(h.runner);
+  assert.deepEqual(h.runner.pendingReconciliations, []);
+  assert.deepEqual(h.runner.pendingCleanups, []);
+  assert.deepEqual(touching(h.simulator, name), []);
+  assert.equal(h.simulator.containers.get(name)?.state, "running", "the foreign container still runs");
+  assert.equal(h.runner.hasOutstandingWork, false);
+});
+
+for (const cancel of ["removal", "lapsed lease"] as const) {
+  test(`a start cancelled by a ${cancel} whose create then fails after creating the container still has it removed`, async (t) => {
+    const h = await harness(t, cancel === "removal" ? { leaseCheckMs: 60_000 } : {});
+    let failCreate!: (error: Error) => void;
+    h.simulator.afterCreate = () => new Promise((_, reject) => { failCreate = reject; });
+    const start = h.instance.request<"start">({ op: "start", runId: "r", spec: cloneSpec(), files: [], ...(cancel === "removal" ? {} : { leaseMs: 20 }) });
+    start.catch(() => undefined);
+    await eventually(() => failCreate !== undefined, 2000, "create pending");
+    h.simulator.afterCreate = undefined;
+    if (cancel === "removal") assert.deepEqual(await h.instance.request<"remove">({ op: "remove", runId: "r" }), { removed: true });
+    else await h.instance.waitFor(() => h.instance.reaped.some(report => report.runId === "r"), 3000, "reap report");
+    assert.ok(h.simulator.containers.has(containerOf("r")), "the cancellation touched nothing under the name");
+
+    failCreate(new Error("docker create failed: exit null"));
+    await assert.rejects(start, /removed while it was starting/);
+    assert.equal(h.simulator.containers.has(containerOf("r")), false, "the cancelled start's cleanup removed what its create left behind");
+    assert.deepEqual(h.runner.pendingReconciliations, []);
+    assert.deepEqual(h.runner.pendingCleanups, []);
+    assert.equal(h.instance.reaped.filter(report => report.runId === "r").length, cancel === "removal" ? 0 : 1);
+  });
+}
+
+test("a restarted runner removes the container an unchecked failed create left behind, without reporting it as reaped", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "propr-runner-"));
+  const simulator = new DockerSimulator();
+  const h = await harness(t, { stateDir, backend: simulator, leaseCheckMs: 600_000 });
+  failCreateAfterCreating(simulator);
+  simulator.inspectError = "cannot connect to the Docker daemon";
+  await assert.rejects(h.instance.request<"start">({ op: "start", runId: "r", spec: cloneSpec(), files: [] }), /docker create failed/);
+  assert.ok(simulator.containers.has(containerOf("r")));
+  await h.runner.shutdown();
+  simulator.inspectError = undefined;
+
+  const restarted = new ProprRunner({ ...h.options });
+  t.after(() => restarted.shutdown());
+  await restarted.start();
+  assert.equal(simulator.containers.has(containerOf("r")), false);
+  assert.deepEqual(restarted.pendingReconciliations, []);
+  assert.deepEqual(restarted.pendingCleanups, []);
+  assert.deepEqual(restarted.pendingReapedRuns, [], "a failed start is not a lease reap");
+  assert.equal(readFileSync(join(stateDir, "unconfirmed.json"), "utf8").trim(), "[]");
+  assert.equal(restarted.hasOutstandingWork, false);
+});
+
 test("a container whose removal is still owed reserves its run id until the retried removal succeeds", async (t) => {
   const h = await harness(t, { leaseCheckMs: 60_000 });
   h.simulator.startError = "engine refused";

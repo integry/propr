@@ -67,6 +67,8 @@ export class DockerSimulator implements RunnerExecutionBackend {
   pulledArchitecture = "amd64";
   /** Awaited before a `create` takes effect (a slow engine). */
   beforeCreate?: () => Promise<void>;
+  /** Awaited once a `create` took effect, before it answers; rejecting models a client that failed after the engine created the container. */
+  afterCreate?: (container: string) => Promise<void>;
   /** Awaited before an `inspect` answers. */
   beforeInspect?: () => Promise<void>;
   /** Awaited before a `copyOut` reads (a slow engine). */
@@ -135,6 +137,7 @@ export class DockerSimulator implements RunnerExecutionBackend {
       name, image, labels, env, binds, createArgs: args, command: args.slice(index + 1),
       state: "created", exitCode: null, files: new Map(), cpuSeconds: 0,
     });
+    await this.afterCreate?.(name);
   }
 
   async copyIn(container: string, archive: Uint8Array): Promise<void> {
