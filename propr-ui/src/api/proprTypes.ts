@@ -16,7 +16,7 @@ export type {
 
 export interface SystemAgentStatus {
   id: string;
-  type: 'claude' | 'codex' | 'antigravity' | 'vibe' | 'pi' | string;
+  type: 'claude' | 'codex' | 'antigravity' | 'vibe' | 'grok' | 'pi' | string;
   alias: string;
   status: string;
 }
@@ -207,7 +207,7 @@ export interface DeleteTaskResponse {
 
 export interface AgentConfig {
   id: string;
-  type: 'claude' | 'codex' | 'antigravity' | 'opencode' | 'vibe' | 'pi';
+  type: 'claude' | 'codex' | 'antigravity' | 'opencode' | 'vibe' | 'grok' | 'pi';
   alias: string;
   enabled: boolean;
   dockerImage: string;

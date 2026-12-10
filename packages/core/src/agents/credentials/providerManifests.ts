@@ -86,6 +86,11 @@ const MANIFESTS: readonly ProviderCredentialManifest[] = Object.freeze([
         ],
     },
     {
+        provider: 'grok', store: 'config',
+        entries: [file('auth.json', true), file('config.toml')],
+        apiKeyEnv: ['XAI_API_KEY'],
+    },
+    {
         provider: 'pi', store: 'config',
         entries: [
             file('auth.json', true),

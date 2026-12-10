@@ -11,6 +11,7 @@ export function nativeCredentialValues(root: string, provider: string, pinned?: 
     const names: Record<string, string[]> = {
         codex: ['auth.json'], claude: ['.credentials.json'],
         opencode: ['auth.json', 'account.json'], antigravity: ['oauth_creds.json', 'antigravity-cli/antigravity-oauth-token'], vibe: ['credentials.json', '.env'],
+        grok: ['auth.json'],
         pi: ['auth.json', 'models.json'],
     };
     let dir: PinnedDirectory;

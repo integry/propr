@@ -9,9 +9,15 @@ interface ProviderLogoProps {
 export const ProviderLogo: React.FC<ProviderLogoProps> = ({ provider, className = "w-4 h-4" }) => {
   const normalized = provider?.toLowerCase() || '';
 
+  if (/^grok(?:-|$)/.test(normalized)) {
+    return <svg className={className} viewBox="0 0 24 24" fill="currentColor" aria-label="Grok">
+      <path d="M21 2 9 15l7-3-4 7L23 5l-7 3zM16 4a9 9 0 1 0 4 12l-3 1a6.5 6.5 0 1 1-4-11z" />
+    </svg>;
+  }
+
   // Pi agent type or alias (`pi`, `pi-work`). Pi model ids
   // (`pi-anthropic/...`) fall through to their model provider's logo.
-  if (normalized === 'pi' || (normalized.startsWith('pi-') && !normalized.includes('/'))) {
+  if (/^pi(?:-[^/]*)?$/.test(normalized)) {
     // Pi Icon (π glyph)
     return (
       <svg className={className} viewBox="0 0 24 24" fill="currentColor" xmlns="http://www.w3.org/2000/svg" aria-label="Pi">

@@ -1,3 +1,15 @@
+diff --git a/src/agent-config.js b/src/agent-config.js
+--- a/src/agent-config.js
++++ b/src/agent-config.js
+@@ -3,7 +3,7 @@
+ const path = require('node:path');
+ const os = require('node:os');
+ 
+-const SUPPORTED_PROVIDERS = new Set(['claude', 'agy', 'codex']);
++const SUPPORTED_PROVIDERS = new Set(['claude', 'agy', 'codex', 'grok']);
+ const AGENT_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
+ 
+ function resolveConfigPath(configPath, baseDir) {
 diff --git a/src/agents/agy.js b/src/agents/agy.js
 index f6ca9f2..fa697e6 100644
 --- a/src/agents/agy.js
@@ -208,11 +220,251 @@ index 0390da1..e8ce8fa 100644
    }
  
    // Fetch metadata by sending /status command once on first refresh
+diff --git a/src/agents/grok.js b/src/agents/grok.js
+new file mode 100644
+--- /dev/null
++++ b/src/agents/grok.js
+@@ -0,0 +1,180 @@
++const fs = require('node:fs');
++const https = require('node:https');
++const os = require('node:os');
++const path = require('node:path');
++const { BaseAgent } = require('./base.js');
++const logger = require('../logger.js');
++
++const GROK_USAGE_URL = 'https://cli-chat-proxy.grok.com/v1/billing?format=credits';
++const REQUEST_TIMEOUT_MS = 10000;
++
++function formatResetsIn(resetsAtIso, nowMs = Date.now()) {
++  if (!resetsAtIso) return null;
++  const targetMs = Date.parse(resetsAtIso);
++  if (Number.isNaN(targetMs)) return null;
++  const diffSec = Math.max(0, Math.floor((targetMs - nowMs) / 1000));
++  if (diffSec < 60) return '<1m';
++  const days = Math.floor(diffSec / 86400);
++  const hours = Math.floor((diffSec % 86400) / 3600);
++  const mins = Math.floor((diffSec % 3600) / 60);
++  if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
++  if (hours > 0) return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
++  return `${mins}m`;
++}
++
++function defaultHttpGet(url, headers, timeoutMs = REQUEST_TIMEOUT_MS) {
++  return new Promise((resolve, reject) => {
++    const req = https.get(url, { headers, timeout: timeoutMs }, (res) => {
++      let body = '';
++      res.setEncoding('utf8');
++      res.on('error', reject);
++      res.on('data', chunk => {
++        body += chunk;
++        if (body.length > 1024 * 1024) req.destroy(new Error('Grok billing response is too large'));
++      });
++      res.on('end', () => resolve({ statusCode: res.statusCode || 0, body }));
++    });
++    req.on('error', reject);
++    req.on('timeout', () => {
++      req.destroy(new Error('Grok usage request timed out'));
++    });
++  });
++}
++
++function resolveGrokAccount({ configPath } = {}) {
++  try {
++    const auth = JSON.parse(fs.readFileSync(path.join(configPath || path.join(os.homedir(), '.grok'), 'auth.json'), 'utf8'));
++    return Object.entries(auth).find(([issuer, entry]) =>
++      issuer.startsWith('https://auth.x.ai::') && typeof entry?.key === 'string' && entry.key.trim() &&
++      typeof entry.user_id === 'string' && entry.user_id.trim())?.[1];
++  } catch {
++    return null;
++  }
++}
++
++function normalizeWindowEntry(entry, label, nowMs = Date.now()) {
++  if (!entry || typeof entry !== 'object') return null;
++  const rawPercent = entry.percent;
++  if (typeof rawPercent !== 'number' || !Number.isFinite(rawPercent)) return null;
++  const percentUsed = Math.round(Math.min(100, Math.max(0, rawPercent)) * 100) / 100;
++  const percentLeft = Math.round((100 - percentUsed) * 100) / 100;
++  const resetsAt = typeof entry.resetsAt === 'string' && entry.resetsAt ? entry.resetsAt : null;
++  const resetsInSeconds = resetsAt && !Number.isNaN(Date.parse(resetsAt))
++    ? Math.max(0, Math.floor((Date.parse(resetsAt) - nowMs) / 1000))
++    : null;
++  return {
++    percentUsed,
++    percentLeft,
++    resetsAt,
++    resetsIn: formatResetsIn(resetsAt, nowMs),
++    resetsInSeconds,
++    label,
++  };
++}
++
++function parseGrokUsagePayload(body, nowMs) {
++  const { config } = JSON.parse(body);
++  const usage = {};
++  const period = config?.currentPeriod?.type;
++  const cycle = period === 'USAGE_PERIOD_TYPE_WEEKLY' ? 'weekly' : period === 'USAGE_PERIOD_TYPE_MONTHLY' ? 'monthly' : null;
++  if (cycle) {
++    const label = cycle === 'weekly' ? 'Weekly limit' : 'Monthly limit';
++    const window = normalizeWindowEntry({ percent: config.creditUsagePercent, resetsAt: config.currentPeriod.end }, label, nowMs);
++    if (window) usage[cycle] = window;
++  }
++  const limit = Number(config?.monthlyLimit?.val);
++  if (!usage.monthly && limit > 0 && config.used) {
++    const percent = Number(config.used.val ?? 0) * 100 / limit;
++    const monthly = normalizeWindowEntry({ percent, resetsAt: config.billingPeriodEnd }, 'Monthly limit', nowMs);
++    if (monthly) usage.monthly = monthly;
++  }
++  if (!Object.keys(usage).length) throw new Error('Grok billing response contained no recognized quota');
++  return usage;
++}
++
++class GrokAgent extends BaseAgent {
++  constructor(options = {}) {
++    super('grok', 'grok');
++    this.configPath = options.configPath || null;
++    this.httpGet = options.httpGet || defaultHttpGet;
++  }
++
++  getTimeout() {
++    return REQUEST_TIMEOUT_MS;
++  }
++
++  async spawnProcess() {
++    this.processReady = true;
++  }
++
++  killProcess() {
++    this.processReady = false;
++  }
++
++  async refresh() {
++    if (this.isStopping()) {
++      logger.agent(this.name, 'Skipping refresh while stopping');
++      return;
++    }
++    if (this.isRefreshing) {
++      logger.agent(this.name, 'Already refreshing, skipping...');
++      return;
++    }
++
++    this.isRefreshing = true;
++    this.error = null;
++    this.auth = null;
++
++    try {
++      const account = resolveGrokAccount({ configPath: this.configPath });
++      if (!account) {
++        const msg = 'Missing Grok subscription credentials';
++        this.auth = { state: 'unauthenticated', message: msg };
++        this.error = this.usage ? `${msg} — using cached data` : msg;
++        this.lastUpdated = new Date().toISOString();
++        return;
++      }
++
++      const response = await this.httpGet(GROK_USAGE_URL, {
++        Authorization: `Bearer ${account.key}`,
++        'X-XAI-Token-Auth': 'xai-grok-cli',
++        'x-userid': account.user_id,
++        'x-grok-client-version': '1.0.92',
++        'x-grok-client-mode': 'cli',
++        Accept: 'application/json',
++        'User-Agent': 'agent-tank/0.10.0',
++      }, this.getTimeout());
++
++      if (response.statusCode === 401 || response.statusCode === 403) {
++        const msg = `Grok authentication failed (HTTP ${response.statusCode})`;
++        this.auth = { state: 'unauthenticated', message: msg };
++        this.error = this.usage ? `${msg} — using cached data` : msg;
++        this.lastUpdated = new Date().toISOString();
++        return;
++      }
++
++      if (response.statusCode < 200 || response.statusCode >= 300) {
++        throw new Error(`Grok usage API returned HTTP ${response.statusCode}`);
++      }
++
++      const nowMs = Date.now();
++      this.usage = parseGrokUsagePayload(response.body, nowMs);
++      const nowIso = new Date(nowMs).toISOString();
++      this.usageUpdatedAt = nowIso;
++      this.lastUpdated = nowIso;
++    } catch (err) {
++      this.error = this.usage ? `${err.message} — using cached data` : err.message;
++      this.lastUpdated = new Date().toISOString();
++    } finally {
++      this.isRefreshing = false;
++    }
++  }
++}
++
++module.exports = {
++  GrokAgent,
++  GROK_USAGE_URL,
++  formatResetsIn,
++  parseGrokUsagePayload,
++  resolveGrokAccount,
++};
+diff --git a/src/discovery.js b/src/discovery.js
+--- a/src/discovery.js
++++ b/src/discovery.js
+@@ -1,5 +1,6 @@
+ const { execSync } = require('node:child_process');
+ const logger = require('./logger.js');
++const { resolveGrokAccount } = require('./agents/grok.js');
+ 
+ async function discoverAgents() {
+   const found = [];
+@@ -42,6 +43,12 @@
+       logger.success('✅ Codex CLI detected (version unknown)');
+     }
+     found.push('codex');
++  }
++
++  // Check for Grok subscription key
++  if (resolveGrokAccount()) {
++    logger.success('✅ Grok credentials detected');
++    found.push('grok');
+   }
+ 
+   return found;
+diff --git a/src/icons.js b/src/icons.js
+--- a/src/icons.js
++++ b/src/icons.js
+@@ -17,6 +17,11 @@
+   </svg>`,
+   codex: `<svg class="agent-icon" viewBox="0 0 24 24" fill="currentColor" xmlns="http://www.w3.org/2000/svg">
+     <path d="M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z" />
++  </svg>`,
++  grok: `<svg class="agent-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" xmlns="http://www.w3.org/2000/svg" aria-label="Grok">
++    <rect x="3" y="4" width="18" height="16" rx="2"/>
++    <path d="M8 9l3 3-3 3"/>
++    <line x1="13" y1="15" x2="16" y2="15"/>
+   </svg>`
+ };
+ 
 diff --git a/src/index.js b/src/index.js
-index fec9282..f24b3b4 100644
 --- a/src/index.js
 +++ b/src/index.js
-@@ -449,16 +449,19 @@ class AgentTank {
+@@ -6,6 +6,7 @@
+ const { ClaudeAgent } = require('./agents/claude.js');
+ const { AgyAgent } = require('./agents/agy.js');
+ const { CodexAgent } = require('./agents/codex.js');
++const { GrokAgent } = require('./agents/grok.js');
+ const { discoverAgents } = require('./discovery.js');
+ const { fetchPublicStatus } = require('./public-status.js');
+ const { createServer, displayServerBanner } = require('./server.js');
+@@ -356,6 +357,9 @@
+       case 'codex':
+         agent = new CodexAgent({ configPath: spec.configPath });
+         break;
++      case 'grok':
++        agent = new GrokAgent({ configPath: spec.configPath });
++        break;
+       default:
+         logger.warn(`Unknown agent: ${spec.provider}`);
+         return null;
+@@ -449,16 +453,19 @@
    }
  
    _getRefreshCooldownRemainingMs(name, now = Date.now()) {
@@ -236,3 +488,216 @@ index fec9282..f24b3b4 100644
    }
  
    async _refreshAgentWithCooldown(name) {
+diff --git a/src/pace-attachment.js b/src/pace-attachment.js
+--- a/src/pace-attachment.js
++++ b/src/pace-attachment.js
+@@ -76,6 +76,11 @@
+   }
+ }
+ 
++function attachGrokPace(usage) {
++  attachPaceToData(usage.weekly, 'percentUsed', 'weekly');
++  attachPaceToData(usage.monthly, 'percentUsed', 'monthly');
++}
++
+ /**
+  * Attach pace evaluation data to usage metrics based on agent type.
+  * @param {string} agentName - Name of the agent
+@@ -92,6 +97,9 @@
+     case 'codex':
+       attachCodexPace(usage);
+       break;
++    case 'grok':
++      attachGrokPace(usage);
++      break;
+   }
+ }
+ 
+@@ -100,5 +108,6 @@
+   attachClaudePace,
+   attachAgyPace,
+   attachCodexPace,
++  attachGrokPace,
+   attachPaceToData
+ };
+diff --git a/src/snapshot-metrics.js b/src/snapshot-metrics.js
+--- a/src/snapshot-metrics.js
++++ b/src/snapshot-metrics.js
+@@ -168,10 +168,41 @@
+   return metrics;
+ }
+ 
++const GROK_SECTIONS = [
++  { key: 'weekly', label: 'Weekly limit', cycle: 'weekly' },
++  { key: 'monthly', label: 'Monthly limit', cycle: 'monthly' },
++];
++
++/**
++ * Extract Grok metric rows.
++ * @param {Object} usage - Raw Grok usage
++ * @returns {Object[]} Metric rows
++ */
++function extractGrokMetrics(usage) {
++  const metrics = [];
++  for (const { key, label, cycle } of GROK_SECTIONS) {
++    const entry = usage[key];
++    if (!entry) continue;
++    const percentUsed = isFiniteNumber(entry.percentUsed)
++      ? entry.percentUsed
++      : (isFiniteNumber(entry.percentLeft) ? 100 - entry.percentLeft : null);
++    const metric = percentMetric({
++      key,
++      label: entry.label || label,
++      model: null,
++      cycle,
++      percentUsed,
++    });
++    if (metric) metrics.push(metric);
++  }
++  return metrics;
++}
++
+ const EXTRACTORS = {
+   claude: extractClaudeMetrics,
+   agy: extractAgyMetrics,
+   codex: extractCodexMetrics,
++  grok: extractGrokMetrics,
+ };
+ 
+ /**
+@@ -191,4 +222,5 @@
+   extractClaudeMetrics,
+   extractAgyMetrics,
+   extractCodexMetrics,
++  extractGrokMetrics,
+ };
+diff --git a/src/usage-formatters.js b/src/usage-formatters.js
+--- a/src/usage-formatters.js
++++ b/src/usage-formatters.js
+@@ -4,9 +4,10 @@
+ // Cycle duration constants in seconds
+ const CYCLE_DURATIONS = {
+   session: 5 * 60 * 60,        // 5 hours = 18000 seconds
+-  sessionAgy: 24 * 60 * 60, // 24 hours = 86400 seconds
++  sessionAgy: 24 * 60 * 60,    // 24 hours = 86400 seconds
+   weekly: 7 * 24 * 60 * 60,    // 7 days = 604800 seconds
+-  fiveHour: 5 * 60 * 60        // 5 hours = 18000 seconds
++  fiveHour: 5 * 60 * 60,       // 5 hours = 18000 seconds
++  monthly: 30 * 24 * 60 * 60,  // 30 days = 2592000 seconds
+ };
+ 
+ // Parse "Resets in" time string to seconds
+diff --git a/src/usage-normalizer.js b/src/usage-normalizer.js
+--- a/src/usage-normalizer.js
++++ b/src/usage-normalizer.js
+@@ -17,13 +17,14 @@
+ const { detectContextWindow } = require('./context-window.js');
+ 
+ /** Canonical window types. */
+-const WINDOW_TYPES = Object.freeze(['session', 'five_hour', 'weekly']);
++const WINDOW_TYPES = Object.freeze(['session', 'five_hour', 'weekly', 'monthly']);
+ 
+ /** Canonical provider family names, keyed by internal agent provider. */
+ const PROVIDER_FAMILIES = Object.freeze({
+   claude: 'claude',
+   codex: 'codex',
+   agy: 'antigravity',
++  grok: 'grok',
+ });
+ 
+ /**
+@@ -351,6 +352,41 @@
+ }
+ 
+ // ---------------------------------------------------------------------------
++// Grok
++// ---------------------------------------------------------------------------
++
++const GROK_SECTIONS = [
++  { key: 'weekly', type: 'weekly', label: 'Weekly limit' },
++  { key: 'monthly', type: 'monthly', label: 'Monthly limit' },
++];
++
++/** @returns {CanonicalWindow[]} Windows for raw Grok `usage` */
++function normalizeGrokWindows(usage, context) {
++  const windows = [];
++  for (const { key, type, label } of GROK_SECTIONS) {
++    const entry = usage[key];
++    if (!entry) continue;
++    const window = buildWindow({
++      type,
++      label: entry.label || label,
++      model: null,
++      usedPercent: entry.percentUsed,
++      remainingPercent: entry.percentLeft,
++      resetsAt: entry.resetsAt,
++      resetsInSeconds: entry.resetsInSeconds,
++      entry,
++    }, context);
++    if (window) windows.push(window);
++  }
++  return windows;
++}
++
++function grokPlan(agentStatus) {
++  const plan = agentStatus.metadata?.plan;
++  return plan ? String(plan).toLowerCase() : null;
++}
++
++// ---------------------------------------------------------------------------
+ // Context window
+ // ---------------------------------------------------------------------------
+ 
+@@ -382,6 +418,7 @@
+   claude: { windows: normalizeClaudeWindows, plan: claudePlan, credits: () => null },
+   agy: { windows: normalizeAgyWindows, plan: agyPlan, credits: () => null },
+   codex: { windows: normalizeCodexWindows, plan: codexPlan, credits: codexCredits },
++  grok: { windows: normalizeGrokWindows, plan: grokPlan, credits: () => null },
+ };
+ 
+ function deriveStatus(agentStatus) {
+@@ -453,6 +490,7 @@
+   normalizeClaudeWindows,
+   normalizeAgyWindows,
+   normalizeCodexWindows,
++  normalizeGrokWindows,
+   normalizePace,
+   normalizeContextWindow,
+   resolveResetsAt,
+diff --git a/test/unit/grok-billing.test.cjs b/test/unit/grok-billing.test.cjs
+new file mode 100644
+--- /dev/null
++++ b/test/unit/grok-billing.test.cjs
+@@ -0,0 +1,32 @@
++const { test } = require('node:test');
++const assert = require('node:assert/strict');
++const { mkdtempSync, writeFileSync, rmSync } = require('node:fs');
++const { tmpdir } = require('node:os');
++const { join } = require('node:path');
++const { GrokAgent, parseGrokUsagePayload } = require('../../src/agents/grok.js');
++
++test('Grok reads only the configured account and sends its billing request', async () => {
++  const root = mkdtempSync(join(tmpdir(), 'tank-grok-'));
++  try {
++    writeFileSync(join(root, 'auth.json'), JSON.stringify({ 'https://auth.x.ai::test': { key: 'test-token', user_id: 'test-account' } }));
++    const agent = new GrokAgent({ configPath: root, httpGet: async (url, headers) => {
++      assert.equal(url, 'https://cli-chat-proxy.grok.com/v1/billing?format=credits');
++      assert.equal(headers.Authorization, 'Bearer test-token');
++      assert.equal(headers['X-XAI-Token-Auth'], 'xai-grok-cli');
++      assert.equal(headers['x-userid'], 'test-account');
++      assert.equal(headers['x-grok-client-version'], '1.0.92');
++      assert.equal(headers['x-grok-client-mode'], 'cli');
++      return { statusCode: 200, body: JSON.stringify({ config: {
++        currentPeriod: { type: 'USAGE_PERIOD_TYPE_WEEKLY' }, creditUsagePercent: 0,
++        monthlyLimit: { val: '10000' }, used: { val: '2500' },
++      } }) };
++    } });
++    await agent.refresh();
++    assert.equal(agent.error, null);
++    assert.equal(agent.usage.weekly.percentUsed, 0);
++    assert.equal(agent.usage.monthly.percentUsed, 25);
++    assert.throws(() => parseGrokUsagePayload('{"config":{}}'));
++  } finally {
++    rmSync(root, { recursive: true, force: true });
++  }
++});

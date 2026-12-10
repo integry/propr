@@ -13,6 +13,7 @@ export type PastedAgentCredentialKind =
   | 'anthropic-api-key'
   | 'claude-oauth-token'
   | 'openai-api-key'
+  | 'grok-auth-json'
   | 'codex-auth-json'
   | 'opencode-auth-json';
 
@@ -65,6 +66,11 @@ export const PASTED_AGENT_CREDENTIALS: readonly PastedAgentCredentialDefinition[
     multiline: false,
     description: 'Written to the agent\'s Codex auth.json, as `codex login --with-api-key` does. Runs are billed to the key\'s OpenAI project.',
     links: [{ label: 'OpenAI API keys', url: 'https://platform.openai.com/api-keys' }],
+  },
+  {
+    kind: 'grok-auth-json', provider: 'grok', store: 'config', path: 'auth.json',
+    label: 'Grok subscription login', placeholder: '{ "https://auth.x.ai::…": { … } }', multiline: true,
+    description: 'Paste ~/.grok/auth.json after running grok login --device-auth.', links: [],
   },
   {
     kind: 'codex-auth-json',

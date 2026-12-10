@@ -74,6 +74,20 @@ function requireDefinition(kind: string): PastedAgentCredentialDefinition {
     return definition;
 }
 
+function grokSecret(auth: JsonObject): string | undefined {
+    for (const [issuer, entry] of Object.entries(auth)) {
+        if (issuer.startsWith('https://auth.x.ai::') && isObject(entry) &&
+            typeof entry.user_id === 'string' && entry.user_id.trim() &&
+            typeof entry.key === 'string' && entry.key.trim()) return entry.key;
+    }
+    return undefined;
+}
+
+export function hasGrokSubscription(content: Buffer | undefined): boolean {
+    const account = safeObject(content);
+    return !!account && grokSecret(account) !== undefined;
+}
+
 function validateCodexAuth(auth: JsonObject): void {
     const apiKey = auth.OPENAI_API_KEY;
     const tokens = auth.tokens;
@@ -147,6 +161,11 @@ export function applyPastedCredential(kind: PastedAgentCredentialKind, value: st
         case 'openai-api-key':
             // The shape `codex login --with-api-key` writes.
             return serialize({ OPENAI_API_KEY: singleToken(value, definition.label), tokens: null, last_refresh: null });
+        case 'grok-auth-json': {
+            const auth = parseObject(value, 'The pasted auth.json');
+            if (!grokSecret(auth)) throw new PastedCredentialError('Missing Grok account key or user ID');
+            return serialize(auth);
+        }
         case 'codex-auth-json': {
             const auth = parseObject(value.trim(), 'The pasted auth.json');
             validateCodexAuth(auth);
@@ -236,6 +255,7 @@ const STORED_SECRET: Record<PastedAgentCredentialKind, (file: JsonObject) => str
     'anthropic-api-key': file => nonEmpty(isObject(file.env) ? file.env.ANTHROPIC_API_KEY : undefined),
     'claude-oauth-token': file => nonEmpty(isObject(file.env) ? file.env.CLAUDE_CODE_OAUTH_TOKEN : undefined),
     'openai-api-key': file => nonEmpty(file.OPENAI_API_KEY),
+    'grok-auth-json': grokSecret,
     'codex-auth-json': file => {
         const tokens = isObject(file.tokens) ? file.tokens : undefined;
         return nonEmpty(tokens?.refresh_token) ?? nonEmpty(tokens?.access_token);

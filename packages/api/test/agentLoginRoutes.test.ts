@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -52,6 +53,40 @@ describe('agent login session manager', () => {
     assert.ok(args.includes('PROPR_AGENT_TYPE=codex'));
     assert.equal(args.some(value => value.includes('GH_TOKEN')), false);
     assert.equal(args.some(value => value.includes('ANTHROPIC_API_KEY')), false);
+  });
+
+  test('launches Grok device login with the selected account mounted writable', () => {
+    const config = agent({ type: 'grok', configPath: '/tmp/grok-account' });
+    const args = buildAgentLoginCreateArgs(config, AGENT_LOGIN_DESCRIPTORS.grok, resolveAgentLoginConfigPath(config), 'grok-login');
+    assert.deepEqual(args.slice(-3), ['grok', 'login', '--device-auth']);
+    assert.ok(args.includes('/tmp/grok-account:/home/node/.grok:rw'));
+    assert.ok(args.includes('PROPR_AGENT_TYPE=grok'));
+  });
+
+  test('Grok personal login uses the mounted directory owner without changing private files', t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-login-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(dir, 'auth.json'), '{}', { mode: 0o600 });
+    fs.writeFileSync(path.join(dir, 'config.toml'), '', { mode: 0o600 });
+    // Exercise the root entrypoint branch without requiring host root or Docker.
+    const entrypoint = fs.readFileSync(new URL('../../../scripts/grok-entrypoint.sh', import.meta.url), 'utf8')
+      .replace('/usr/bin/id -u', 'echo 0')
+      .replace('store=/home/node/.grok', 'store="$TEST_STORE"')
+      .replace('export PATH=', 'export PATH="$TEST_STORE":');
+    const stub = (name: string, command: string) =>
+      fs.writeFileSync(path.join(dir, name), '#!/bin/sh\n' + command, { mode: 0o755 });
+    stub('stat', 'test "$1" = -c && test "$2" = "%u:%g" && test "$3" = "$TEST_STORE" && echo 2301:2302');
+    stub('chown', 'exit 99');
+    // gosu must replace the root shell so no privileged work can follow the login.
+    stub('gosu', 'test "$$" = "$ENTRYPOINT_PID" || exit 98\nprintf "%s\\n" "$@"');
+    const args = AGENT_LOGIN_DESCRIPTORS.grok.command;
+    const output = execFileSync('/bin/sh', ['-c', 'export ENTRYPOINT_PID=$$\n' + entrypoint, 'entrypoint', ...args], { encoding: 'utf8', env: { TEST_STORE: dir } });
+    assert.deepEqual(output.trim().split('\n'), ['2301:2302', 'env', 'HOME=/home/node', ...args]);
+    const chownLog = path.join(dir, 'chown.log');
+    stub('chown', 'printf "%s\\n" "$*" >> "$CHOWN_LOG"');
+    const managedOutput = execFileSync('/bin/sh', ['-c', 'export ENTRYPOINT_PID=$$\n' + entrypoint, 'entrypoint', ...args], { encoding: 'utf8', env: { TEST_STORE: dir, PROPR_MANAGED_CREDENTIALS: '1', CHOWN_LOG: chownLog } });
+    assert.deepEqual(managedOutput.trim().split('\n'), ['node', 'env', 'HOME=/home/node', ...args]);
+    assert.deepEqual(fs.readFileSync(chownLog, 'utf8').trim().split('\n'), [`-h node:node ${dir}`, `-h node:node ${path.join(dir, 'auth.json')}`, `-h node:node ${path.join(dir, 'config.toml')}`]);
   });
 
   test('maps a ProPR-managed account to the managed host root and marks its container ownership as safe to normalize', () => {

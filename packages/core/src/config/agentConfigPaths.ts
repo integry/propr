@@ -12,6 +12,7 @@ export const DEFAULT_CONFIG_PATHS: Record<AgentType, string> = {
     antigravity: '~/.gemini',
     opencode: '~/.config/opencode',
     vibe: '~/.vibe',
+    grok: '~/.grok',
     pi: '~/.pi/agent'
 };
 
@@ -46,6 +47,7 @@ export const DEFAULT_CONFIG_PATH_MAPPINGS: Record<AgentType, readonly string[]> 
     antigravity: ['ANTIGRAVITY_CONFIG_PATH', 'HOST_ANTIGRAVITY_DIR'],
     opencode: ['OPENCODE_CONFIG_PATH', 'HOST_OPENCODE_XDG_DIR'],
     vibe: ['VIBE_CONFIG_PATH', 'HOST_VIBE_DIR'],
+    grok: ['GROK_CONFIG_PATH', 'HOST_GROK_DIR'],
     pi: ['PI_CONFIG_PATH', 'HOST_PI_DIR']
 };
 
@@ -55,6 +57,7 @@ const PROVIDER_NAMES: Record<AgentType, string> = {
     antigravity: 'Antigravity',
     opencode: 'OpenCode',
     vibe: 'Vibe',
+    grok: 'Grok',
     pi: 'Pi'
 };
 

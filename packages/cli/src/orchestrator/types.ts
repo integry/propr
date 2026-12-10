@@ -52,6 +52,7 @@ export interface OrchestratorConfig {
   readonly hostVibePromptCacheDir?: string;
   /** Host Pi agent dir (HOST_PI_DIR, usually ~/.pi/agent), mounted writable for OAuth refresh write-back. */
   readonly hostPiDir?: string;
+  readonly hostGrokDir?: string;
   readonly hostGhPrivateKey?: string;
   readonly uiTunnelEnabled: boolean;
   readonly uiTunnelToken?: string;

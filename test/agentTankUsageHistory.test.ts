@@ -203,3 +203,29 @@ test('concurrent attempts are serialized, so a failed one cannot undo a later su
     // The failed older capture is not resurrected behind it.
     assert.equal(await recordAgentTankUsageHistory(claude(10, T0), { database, now: T0 + 2 * MINUTE }), 0);
 });
+
+test('Grok windows (weekly, monthly) are recorded and read back with their cycles', async () => {
+    const snapshot = {
+        grok: {
+            name: 'grok',
+            usage: {
+                weekly: { percentUsed: 11 },
+                monthly: { percentUsed: 55 },
+            },
+            lastUpdated: new Date(T0).toISOString(),
+        },
+    };
+    const written = await recordAgentTankUsageHistory(snapshot, { database, now: T0 });
+    assert.equal(written, 2);
+
+    const history = await readLocalAgentTankUsageHistory(range, database);
+    assert.equal(history.length, 1);
+    assert.equal(history[0].agent, 'grok');
+    assert.deepEqual(
+        history[0].series.map(s => ({ key: s.key, cycle: s.cycle, percent: s.points[0]?.percent })),
+        [
+            { key: 'monthly', cycle: 'monthly', percent: 55 },
+            { key: 'weekly', cycle: 'weekly', percent: 11 },
+        ],
+    );
+});

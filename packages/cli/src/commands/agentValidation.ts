@@ -521,6 +521,21 @@ const DESCRIPTORS: AgentValidationDescriptor[] = [
     // pre-populated ~/.vibe — so loginArgs is intentionally omitted.
   },
   {
+    type: "grok",
+    imageKey: "agent",
+    hostDirKey: "hostGrokDir",
+    envKey: "HOST_GROK_DIR",
+    defaultHostDir: join(home, ".grok"),
+    hostBin: "grok",
+    hostInvocation: ({ prompt }) => ({ args: ["-p", prompt] }),
+    imageInvocation: ({ image, hostDir, workspaceDir }) => ({
+      args: [...baseArgs(image, hostDir, "/home/node/.grok", workspaceDir, { agentType: "grok" }), "grok", "-p", VALIDATION_PROMPT],
+    }),
+    versionArgs: ["grok", "--version"],
+    containerConfigPath: AGENT_LOGIN_DESCRIPTORS.grok.containerConfigPath,
+    loginArgs: [...AGENT_LOGIN_DESCRIPTORS.grok.command],
+  },
+  {
     type: "pi",
     imageKey: "agent",
     hostDirKey: "hostPiDir",

@@ -66,14 +66,10 @@ const usageResponse = (): AgentTankUsageResponse => ({
 });
 
 // The widget holds its place with a placeholder until the first fetch resolves.
-async function renderSidebarWith(element: React.ReactElement): Promise<HTMLElement> {
+async function renderSidebar(element = <AgentTankSidebar />): Promise<void> {
   render(element);
   await waitFor(() => expect(screen.queryByTestId('usage-loading')).not.toBeInTheDocument());
-  return (await screen.findByText('Usage')).closest('div')!.parentElement!;
-}
-
-async function renderSidebar(): Promise<HTMLElement> {
-  return renderSidebarWith(<AgentTankSidebar />);
+  await screen.findByText('Usage');
 }
 
 function providerRow(name: string): HTMLElement {
@@ -126,6 +122,23 @@ describe('AgentTankSidebar Claude metrics', () => {
   });
 });
 
+it('renders Grok with weekly and monthly quota bars', async () => {
+  const usage = {
+    weekly: { percentUsed: 11, resetsIn: '3d 6h' },
+    monthly: { percentUsed: 55, resetsIn: '12d 4h' },
+  };
+  mockGetAgentTankUsage.mockResolvedValue({ enabled: true, agents: { grok: { name: 'grok', usage } } });
+
+  await renderSidebar();
+
+  expect(providerRow('Grok')).toBeInTheDocument();
+  const weekly = screen.getByText('Weekly');
+  const monthly = screen.getByText('Monthly');
+  expect(weekly).toHaveAttribute('title', 'Resets in 3d 6h');
+  expect(monthly).toHaveAttribute('title', 'Resets in 12d 4h');
+  expect(weekly.parentElement).toHaveTextContent('11%');
+  expect(monthly.parentElement).toHaveTextContent('55%');
+});
 describe('AgentTankSidebar expansion persistence', () => {
   it('saves an expanded provider to localStorage', async () => {
     await renderSidebar();
@@ -205,7 +218,7 @@ describe('AgentTankSidebar expansion persistence', () => {
   });
 
   it('opens every provider with expandAll until a preference is saved', async () => {
-    await renderSidebarWith(<AgentTankSidebar expandAll />);
+    await renderSidebar(<AgentTankSidebar expandAll />);
 
     expect(providerRow('Claude')).toHaveAttribute('aria-expanded', 'true');
     expect(providerRow('Codex')).toHaveAttribute('aria-expanded', 'true');
@@ -217,7 +230,7 @@ describe('AgentTankSidebar expansion persistence', () => {
   it('follows the saved sidebar preference with expandAll', async () => {
     window.localStorage.setItem(EXPANDED_AGENTS_STORAGE_KEY, JSON.stringify(['codex']));
 
-    await renderSidebarWith(<AgentTankSidebar expandAll />);
+    await renderSidebar(<AgentTankSidebar expandAll />);
 
     expect(providerRow('Claude')).toHaveAttribute('aria-expanded', 'false');
     expect(providerRow('Codex')).toHaveAttribute('aria-expanded', 'true');

@@ -121,6 +121,7 @@ function detectCredentials(): DetectedCred[] {
     { envKey: "HOST_OPENCODE_XDG_DIR", path: join(home, ".config", "opencode") },
     { envKey: "HOST_OPENCODE_DATA_DIR", path: join(home, ".local", "share", "opencode") },
     { envKey: "HOST_VIBE_DIR", path: join(home, ".vibe") },
+    { envKey: "HOST_GROK_DIR", path: join(home, ".grok") },
     { envKey: "HOST_PI_DIR", path: process.env.PI_CODING_AGENT_DIR?.trim() || join(home, ".pi", "agent") },
   ];
   // Only keep dirs that exist and are safe as Docker bind mounts (no ':').

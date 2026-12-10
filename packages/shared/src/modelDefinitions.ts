@@ -2,8 +2,8 @@
 // This file provides a single source of truth for model information
 // Both backend (packages/core) and frontend (propr-ui) import from this package
 
-export type AgentType = 'claude' | 'codex' | 'antigravity' | 'opencode' | 'vibe' | 'pi';
-export const AGENT_TYPES: AgentType[] = ['claude', 'codex', 'antigravity', 'opencode', 'vibe', 'pi'];
+export type AgentType = 'claude' | 'codex' | 'antigravity' | 'opencode' | 'vibe' | 'pi' | 'grok';
+export const AGENT_TYPES: AgentType[] = ['claude', 'codex', 'antigravity', 'opencode', 'vibe', 'pi', 'grok'];
 
 export interface ModelInfo {
   id: string;
@@ -172,8 +172,16 @@ export const PI_MODELS: ModelInfo[] = [
   { id: 'pi-openrouter/mistralai/mistral-medium-3-5', name: 'Pi Mistral Medium 3.5 (OpenRouter)', shortName: 'Mistral Medium 3.5', shortAlias: 'mistral-medium35', githubLabel: 'llm-pi-mistral-medium35', contextWindow: '262K', maxTokens: 262144, openRouterId: 'mistralai/mistral-medium-3-5' },
 ];
 
+export const GROK_MODELS: ModelInfo[] = ['4.7', '4.7-build-fast', '4.6', '4.5'].map(version => {
+  const id = `grok-${version}`;
+  const name = `Grok ${version.replace('-build-fast', ' Build Fast')}`;
+  const shortAlias = version.replace(/[.-]/g, '');
+  return { id, name, shortName: name, shortAlias, githubLabel: `llm-grok-${shortAlias}`,
+    contextWindow: '500K', maxTokens: 500000, openRouterId: `x-ai/${id}` };
+});
+
 // All models combined
-export const ALL_MODELS: ModelInfo[] = [...CLAUDE_MODELS, ...CODEX_MODELS, ...ANTIGRAVITY_MODELS, ...OPENCODE_MODELS, ...VIBE_MODELS, ...PI_MODELS];
+export const ALL_MODELS: ModelInfo[] = [...CLAUDE_MODELS, ...CODEX_MODELS, ...ANTIGRAVITY_MODELS, ...OPENCODE_MODELS, ...VIBE_MODELS, ...PI_MODELS, ...GROK_MODELS];
 
 // Map of agent types to their models
 export const AGENT_MODELS: Record<AgentType, ModelInfo[]> = {
@@ -182,6 +190,7 @@ export const AGENT_MODELS: Record<AgentType, ModelInfo[]> = {
   antigravity: ANTIGRAVITY_MODELS,
   opencode: OPENCODE_MODELS,
   vibe: VIBE_MODELS,
+  grok: GROK_MODELS,
   pi: PI_MODELS,
 };
 
@@ -191,6 +200,7 @@ export const AGENT_DISPLAY: Record<AgentType, AgentDisplayInfo> = {
   codex: { label: 'Codex (OpenAI)', order: 30 },
   opencode: { label: 'OpenCode', order: 40 },
   vibe: { label: 'Vibe', order: 50 },
+  grok: { label: 'Grok', order: 70 },
   pi: { label: 'Pi', order: 60 },
 };
 
@@ -258,6 +268,11 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     npmPackage: 'mistral-vibe',
     defaultCliVersion: '3.2.2'
   },
+  grok: {
+    dockerImage: 'propr/agent:latest', configPath: '~/.grok',
+    defaultModels: GROK_MODELS.map(m => m.id), defaultAlias: 'grok',
+    npmPackage: 'https://x.ai/cli/unified/install.sh', defaultCliVersion: '2.0.13'
+  },
   pi: {
     dockerImage: 'propr/agent:latest',
     configPath: '~/.pi/agent',
@@ -275,5 +290,6 @@ export const typeBadgeColors: Record<AgentType, string> = {
   antigravity: 'bg-violet-100 text-violet-800 border-violet-300',
   opencode: 'bg-cyan-100 text-cyan-800 border-cyan-300',
   vibe: 'bg-red-100 text-red-700 border-red-400',  // Mistral Vibe brand orange-red (#FA500F)
+  grok: 'bg-neutral-100 text-neutral-800 border-neutral-300',
   pi: 'bg-slate-100 text-slate-800 border-slate-300'
 };
