@@ -29,7 +29,7 @@ beforeEach(() => {
 
 describe('runtime capability notes', () => {
   it.each([
-    ['goals', /Goals need Docker with a bind-mounted workspace/],
+    ['goals', /Goals run on Docker, Sprites and Fly Machines/],
     ['network', /Fly Machines refuses restricted-network runs/],
     ['repository-network', /Set the repository’s network mode in .propr\/workflow.yml/],
   ] as const)('shows the %s reason on Fly Machines and has no note on Docker', (feature, reason) => {
@@ -40,6 +40,13 @@ describe('runtime capability notes', () => {
     vi.mocked(useAgentExecutionCapabilities).mockReturnValue(summary(docker));
     view.rerender(<ActiveRuntimeNotes feature={feature} />);
     expect(screen.queryByRole('note')).not.toBeInTheDocument();
+  });
+
+  it('shows the boundary-steering note for goals on Sprites and Fly Machines', () => {
+    const sprites = { ...fly, runtime: 'sprites', goals: true, goalAgentTypes: ['pi'] as const, goalSteering: 'boundary' as const };
+    vi.mocked(useAgentExecutionCapabilities).mockReturnValue(summary(sprites));
+    render(<ActiveRuntimeNotes feature="goals" />);
+    expect(screen.getByRole('note')).toHaveTextContent(/Goals on Sprites run in steps: corrections, pause, cancel and model changes apply at the next boundary, not live\. Supported agents: Pi\./);
   });
 
   it('only shows agent MCP guidance for active runtimes that cannot reach MCP', () => {

@@ -23,6 +23,19 @@ Goals retain an objective, provider session, goal branch, and delivery history a
 
 Synthetic pools cannot run goals. Availability is also checked against the configured runtime image: an agent listed for ordinary tasks is not necessarily goal-capable in your installation. If no goal-capable agent is available, use the capability diagnostics and recheck after updating the runtime.
 
+## Where goals run
+
+Goals run on the Docker, Sprites and Fly Machines runtimes. The goal uses the runtime of its agent.
+
+| Runtime | Agents | How a running goal takes corrections |
+| --- | --- | --- |
+| Docker | Claude Code, Codex, Antigravity CLI, Pi | Claude Code and Codex corrections reach the running session live. Antigravity and Pi apply them at the next boundary. |
+| Sprites, Fly Machines | Pi | In steps. Each step is one ordinary run on the runtime, admitted and charged to the goal's agent, so a goal holds a Sprite or Machine only while a step runs. When a step ends, ProPR validates, commits and pushes its checkpoint from the returned workspace and starts the next step. Corrections, pause, cancel and model changes apply at the next boundary. |
+
+On Sprites and Fly Machines the goal's provider session is kept on the worker and carried into each step and back, because nothing survives on the runtime between steps. The saved session can be up to 1.5 MiB compressed; a goal whose session grows past that fails with a message, and can continue on Docker. Restricted network mode follows the runtime, as for tasks: Sprites enforce it with their DNS allowlist, and Fly Machines refuse restricted runs.
+
+Claude Code, Codex and Antigravity CLI goals are refused on Sprites and Fly Machines, with that reason shown at goal creation: their goal sessions are steered live over stdin, which those runtimes cannot provide. Run their goals on Docker. OpenCode and Mistral Vibe have no goal support on any runtime.
+
 ## Start and monitor a goal
 
 1. Open **Goals**, choose **New Goal**, then select a repository.

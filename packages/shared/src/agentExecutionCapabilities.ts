@@ -10,7 +10,16 @@ export const isBetaAgentRuntime = (runtime: string) => runtime === 'sprites' || 
 export interface AgentExecutionRuntimeCapability {
   runtime: string;
   bindMounts: boolean;
+  /** Goals run on this runtime for at least one agent type ({@link goalAgentTypes}). */
   goals: boolean;
+  /** The agent types whose goals the runtime runs. */
+  goalAgentTypes?: readonly AgentType[];
+  /**
+   * How a running goal takes corrections: `live` into the running session
+   * (Docker), or `boundary`, where every agent's corrections, pause, cancel and
+   * model changes apply at the next step boundary (Sprites, Fly Machines).
+   */
+  goalSteering?: 'live' | 'boundary';
   playgroundWithoutRepository: boolean;
   restrictedNetwork: 'proxy' | 'dns-allowlist' | 'supported' | 'refused';
   runtimePackages: boolean;
@@ -23,6 +32,20 @@ export interface AgentExecutionRuntimeCapability {
   extensions: { skills: boolean; remoteMcp: boolean; packageMcp: boolean; catalogMcp: boolean };
   agentTypes: readonly AgentType[];
   cliVersion: 'selectable' | 'pinned' | 'image';
+}
+
+/** What goals need from a runtime, for "Unavailable on …" notes. */
+export const GOAL_RUNTIME_REQUIREMENT = 'Goals run on Docker, Sprites and Fly Machines.';
+
+/** The note shown for goals on a runtime that steers them at boundaries. */
+export function goalBoundarySteeringNote(runtime: string): string {
+  return `Goals on ${runtimeLabel(runtime)} run in steps: corrections, pause, cancel and model changes apply at the next boundary, not live.`;
+}
+
+/** The note for a goal agent whose runtime runs goals, but not for its agent type. */
+export function goalAgentRuntimeNote(runtime: AgentExecutionRuntimeCapability, agentType: string | undefined): string | undefined {
+  if (!runtime.goals || !agentType || !runtime.goalAgentTypes || runtime.goalAgentTypes.includes(agentType as AgentType)) return undefined;
+  return `This agent's goals are not available on ${runtimeLabel(runtime.runtime)}. Run them on Docker.`;
 }
 
 export interface AgentExecutionCapabilities {

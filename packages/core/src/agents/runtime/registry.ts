@@ -1,10 +1,11 @@
+import { AGENT_EXECUTION_RUNTIME_LABELS } from '@propr/shared';
 import { extensionLaunchForRun } from '../../extensions/extensionLaunchContext.js';
 import type { ExecutionResult } from '../../claude/docker/dockerExecutor.js';
 import { createWorkspaceTransport, runWithWorkspaceTransport } from '../../git/workspaceTransport.js';
 import { resolveWorkspaceTransportMode, runtimeWorkspaceTransports, WORKSPACE_TRANSPORT_ENV } from '../../git/workspaceTransportMode.js';
 import { NetworkPolicyError, resolveAgentRunNetworkPolicy, sameNetworkPolicy } from '../../network/egressExecution.js';
 import { stageAgentRunCredentials } from '../credentials/hostCredentialStaging.js';
-import type { AgentConfig } from '../types.js';
+import type { AgentConfig, AgentType } from '../types.js';
 import { agentRunSpecNetworkPolicy, assertAgentRunNetworkRepresentationsAgree, isValidRestrictedAgentRunNetworkPolicy, sameAgentRunNetworkPolicy, withAgentRunNetworkPolicy } from './agentRunNetworkPolicy.js';
 import { withComputeCost } from './computeUsage.js';
 import { DOCKER_RUNTIME_CAPABILITIES, DockerRuntime, type AgentRunOptions } from './dockerRuntime.js';
@@ -294,17 +295,65 @@ function finalizeRunResult(kind: string, startedAt: number, result: ExecutionRes
 }
 
 /**
- * Native goal sessions keep stdin open for steering and still launch Docker
- * directly from rendered argv. Until runtimes offer an interactive handle,
- * resolve the selection before every launch (unknown names fail here too) and
- * refuse any runtime other than Docker rather than silently using Docker.
+ * Agent types whose goals run on runtimes without bind mounts (Sprites, Fly
+ * Machines). There every goal step is one ordinary run through the clone
+ * workspace transport: input, pause, cancel and model changes apply at the
+ * next boundary, and the provider session travels with each step (see
+ * goalSessionState.ts).
+ *
+ * Claude Code, Codex and Antigravity goal sessions still keep stdin open for
+ * live steering and launch Docker directly from rendered argv, so they stay
+ * Docker-only until their boundary-mode steps exist.
+ */
+export const REMOTE_GOAL_AGENT_TYPES: readonly AgentType[] = Object.freeze(['pi']);
+const REMOTE_GOAL_RUNTIMES: readonly string[] = Object.freeze([SPRITES_AGENT_RUNTIME, FLY_MACHINES_AGENT_RUNTIME]);
+const GOAL_AGENT_LABELS: Readonly<Record<string, string>> = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity CLI', pi: 'Pi' };
+/** The agent types with a goal-session execution path (OpenCode and Mistral Vibe have none). */
+const GOAL_AGENT_TYPES: readonly AgentType[] = Object.freeze(['claude', 'codex', 'antigravity', 'pi']);
+const runtimeLabel = (kind: string) => AGENT_EXECUTION_RUNTIME_LABELS[kind] ?? kind;
+
+/** Whether `kind` runs goals as boundary steps (no bind-mounted goal workspace, no live stdin). */
+export function isRemoteGoalRuntime(kind: string): boolean {
+    return REMOTE_GOAL_RUNTIMES.includes(kind);
+}
+
+/** The agent types whose goals `kind` runs; empty when it runs none. */
+export function goalRuntimeAgentTypes(kind: string, environment: NodeJS.ProcessEnv = process.env): readonly AgentType[] {
+    if (isRemoteGoalRuntime(kind)) return nativeGoalRuntimeRefusal(kind, environment, REMOTE_GOAL_AGENT_TYPES[0]) ? [] : REMOTE_GOAL_AGENT_TYPES;
+    return nativeGoalRuntimeRefusal(kind, environment) ? [] : GOAL_AGENT_TYPES;
+}
+
+function remoteGoalRuntimeRefusal(kind: string, agentType: string | undefined): string | undefined {
+    if (!agentType || !(REMOTE_GOAL_AGENT_TYPES as readonly string[]).includes(agentType)) {
+        const runtime = runtimeLabel(kind);
+        const supported = REMOTE_GOAL_AGENT_TYPES.map(type => GOAL_AGENT_LABELS[type]).join(', ');
+        if (!agentType) return `Goals on ${runtime} run only for ${supported}; the agent type was not given`;
+        return `${GOAL_AGENT_LABELS[agentType] ?? agentType} goals are not available on ${runtime}: its goal session is steered live over stdin, which ${runtime} runs cannot provide. `
+            + `Run its goals on Docker; on ${runtime} goals run for ${supported}.`;
+    }
+    const { capabilities } = getAgentRuntime({ runtime: kind });
+    if (!runtimeWorkspaceTransports(capabilities).includes('clone')) {
+        return `Goal sessions on ${runtimeLabel(kind)} need the clone workspace transport`;
+    }
+}
+
+/**
+ * Whether a goal for `agentType` can run on runtime `kind`. Resolve the
+ * selection before every launch (unknown names fail there) and refuse rather
+ * than silently using another runtime.
+ *
+ * Docker runs every goal-capable agent with a bind-mounted workspace and live
+ * steering. Sprites and Fly Machines run the agents in
+ * {@link REMOTE_GOAL_AGENT_TYPES} as boundary steps.
  */
 export function nativeGoalRuntimeRefusal(
     kind: string,
     environment: NodeJS.ProcessEnv = process.env,
+    agentType?: string,
 ): string | undefined {
+    if (isRemoteGoalRuntime(kind) && registrations.has(kind)) return remoteGoalRuntimeRefusal(kind, agentType);
     if (kind !== DEFAULT_AGENT_RUNTIME) {
-        return `Native goal sessions support only the "${DEFAULT_AGENT_RUNTIME}" agent runtime; "${kind}" is selected`;
+        return `Native goal sessions support only the "${DEFAULT_AGENT_RUNTIME}", "${SPRITES_AGENT_RUNTIME}" and "${FLY_MACHINES_AGENT_RUNTIME}" agent runtimes; "${kind}" is selected`;
     }
     const { capabilities } = getAgentRuntime({ runtime: kind });
     if (!capabilities.supportsBindMounts || !runtimeWorkspaceTransports(capabilities).includes('bind')) {
@@ -317,9 +366,9 @@ export function nativeGoalRuntimeRefusal(
 }
 
 export function assertNativeGoalRuntime(
-    config?: Pick<AgentConfig, 'runtime'> | null,
+    config?: (Pick<AgentConfig, 'runtime'> & Partial<Pick<AgentConfig, 'type'>>) | null,
     environment: NodeJS.ProcessEnv = process.env,
 ): void {
-    const refusal = nativeGoalRuntimeRefusal(resolveAgentRuntimeKind(config, environment), environment);
+    const refusal = nativeGoalRuntimeRefusal(resolveAgentRuntimeKind(config, environment), environment, config?.type);
     if (refusal) throw new Error(refusal);
 }

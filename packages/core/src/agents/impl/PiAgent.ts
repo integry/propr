@@ -29,6 +29,7 @@ import { effectiveAgentRuntimeName } from '../runtime/agentRuntimePackageProfile
 import { FLY_MACHINES_AGENT_RUNTIME, selectedAgentRuntimeName, SPRITES_AGENT_RUNTIME } from '../runtime/runtimeSelection.js';
 import { attachComputeUsage } from '../runtime/computeUsage.js';
 import { createPiSessionSavedDetector, findPiGoalSessionFile, preparePiGoalSession, type PiGoalSession } from './utils/piGoalSession.js';
+import { stageRemoteGoalSession } from '../runtime/goalSessionState.js';
 
 export { UsageLimitError };
 export { parsePiOutput, parsePiConversationLog, isSuccessfulPiResult } from './utils/piOutputParser.js';
@@ -75,13 +76,19 @@ function createSessionReporter(onSessionId: AgentTaskOptions['onSessionId'], goa
         await onSessionId(sessionId, conversationId);
     });
     return {
-        streamOptions: { onSessionId: report, ...(goalSession && { sessionIdFromLine: createPiSessionSavedDetector(goalSession.sessionId) }) },
+        // A remote goal step's session reaches the worker's store only after the run, so it is reported then.
+        streamOptions: goalSession?.remote ? {} : { onSessionId: report, ...(goalSession && { sessionIdFromLine: createPiSessionSavedDetector(goalSession.sessionId) }) },
         async afterRun(sessionId: string | undefined): Promise<void> {
             if (!sessionId || !report || reported) return;
             if (goalSession && (sessionId !== goalSession.sessionId || !findPiGoalSessionFile(goalSession.hostDir, sessionId))) return;
             await report(sessionId);
         },
     };
+}
+
+/** Removes a remote goal step's staged session state from the worker. */
+function cleanupRemoteGoalSession(session: PiGoalSession | undefined): void {
+    session?.remote?.cleanup();
 }
 
 export class PiAgent implements Agent {
@@ -115,6 +122,7 @@ export class PiAgent implements Agent {
         // A finished run whose later step throws still spent tokens and produced a trace.
         let completed: { response: AgentExecutionResult; parsed: ParsedPiOutput; result: DockerCommandResult } | undefined;
         let logsPersisted = false;
+        let goalSession: PiGoalSession | undefined;
         try {
             if (!effectiveModel) throw new NoDefaultModelConfiguredError();
             assertToolPolicySupported(options);
@@ -125,7 +133,7 @@ export class PiAgent implements Agent {
             const thinkingLevel = await this.resolveThinkingLevel(options.reasoningLevel, effectiveModel);
             await setWorktreeOwnership(worktreePath, issueRef.number, { protectGitMetadata: goalMode && environment?.PROPR_GOAL_LAUNCH_STRATEGY === 'direct' });
             const worktreeGitContent = verifyWorktreeStructure(worktreePath, issueRef.number);
-            const goalSession = goalMode ? this.prepareGoalSession(options) : undefined;
+            goalSession = goalMode ? this.prepareGoalSession(options) : undefined;
             const { githubToken, gitMountArgs } = await prepareAgentGitAccess(options);
             const invocation = this.buildRunSpec({ worktreePath, gitMountArgs, modelName: effectiveModel, thinkingLevel, issueNumber: issueRef.number, taskId, toolPolicy: options.toolPolicy, goalSession, environment }, githubToken);
             const sessionReporter = createSessionReporter(onSessionId, goalSession);
@@ -138,7 +146,7 @@ export class PiAgent implements Agent {
 
             const built = buildPiExecutionResult({ result, modelUsed: effectiveModel, thinkingLevel, prompt, executionTimeMs: Date.now() - startTime, usageMetrics });
             const parsed = built.parsed;
-            const response = attachComputeUsage(goalSession ? withGoalSessionCheck(built.response, parsed, goalSession) : built.response, result);
+            const response = attachComputeUsage(this.finishGoalResponse(built.response, parsed, goalSession), result);
             completed = { response, parsed, result };
             await sessionReporter.afterRun(parsed.sessionId);
             await this.persistTaskLog(response, parsed, { result, metadata, issueNumber: issueRef.number, repository, taskId, prNumber, isRetry, retryReason });
@@ -166,15 +174,45 @@ export class PiAgent implements Agent {
                 }
             }
             return failed;
+        } finally {
+            cleanupRemoteGoalSession(goalSession);
         }
     }
 
-    /** The goal's persisted session store, and the exact session to resume when the goal has one. */
+    /**
+     * The goal's persisted session store, and the exact session to resume when
+     * the goal has one. On a runtime without bind mounts the store is staged to
+     * travel with the run (see goalSessionState.ts).
+     */
     private prepareGoalSession(options: AgentTaskOptions): PiGoalSession {
         if (!options.goalId) throw new Error('Pi goal runs need the goal identity to keep their session');
         const session = preparePiGoalSession(options.goalId, options.resumeSessionId || options.resumeConversationId);
-        logger.info({ agentAlias: this.config.alias, goalId: options.goalId, sessionId: session.sessionId, resume: !!session.resumeFile }, session.resumeFile ? 'Resuming Pi goal session' : 'Starting Pi goal session');
+        const runtime = getAgentRuntime(this.config);
+        if (!runtime.capabilities.supportsBindMounts) session.remote = stageRemoteGoalSession(session.hostDir);
+        logger.info({ agentAlias: this.config.alias, goalId: options.goalId, sessionId: session.sessionId, resume: !!session.resumeFile, runtime: runtime.kind }, session.resumeFile ? 'Resuming Pi goal session' : 'Starting Pi goal session');
         return session;
+    }
+
+    /** A goal run's result after its session checks; a remote step's session state is saved to the store first. */
+    private finishGoalResponse(response: AgentExecutionResult, parsed: ParsedPiOutput, session: PiGoalSession | undefined): AgentExecutionResult {
+        if (!session) return response;
+        const checked = withGoalSessionCheck(response, parsed, session);
+        return session.remote ? this.collectRemoteGoalSession(checked, session) : checked;
+    }
+
+    /**
+     * Unpacks the session state a remote goal step returned into the goal's
+     * store. A step that returns none (or invalid state) fails: resuming the
+     * stale saved conversation would silently drop the step's work.
+     */
+    private collectRemoteGoalSession(response: AgentExecutionResult, session: PiGoalSession): AgentExecutionResult {
+        try {
+            if (session.remote!.collect()) return response;
+            return response.success ? { ...response, success: false, error: 'The remote goal step did not return its Pi session state, so the goal cannot resume it' } : response;
+        } catch (error) {
+            logger.error({ agentAlias: this.config.alias, sessionId: session.sessionId, error: (error as Error).message }, 'Could not save the Pi session state returned by a remote goal step');
+            return { ...response, success: false, error: `Could not save the Pi session state returned by the remote goal step: ${(error as Error).message}` };
+        }
     }
 
     private async persistTaskLog(response: AgentExecutionResult, parsed: ParsedPiOutput, context: {
