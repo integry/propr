@@ -427,6 +427,61 @@ describe('structured review finding extraction', () => {
         assert.deepStrictEqual(state.unprocessedComments.map(comment => comment.id), [53, 54]);
     });
 
+    test('a valid review with blockers still triggers fixes when a sibling multi-model review is invalid or missing', async () => {
+        const now = Date.now();
+        const invalidBody = [
+            '## 🔍 AI Code Review — antigravity:antigravity-gemini-4-neon',
+            '',
+            '⚠️ **Review output was invalid.** Rejected at Actionable Findings F1: unknown field.',
+            '<!-- propr:ai-review model="antigravity-gemini-4-neon" error="true" -->',
+        ].join('\n');
+        const stateWithInvalidSibling = await getStructuredPendingReviewState([
+            {
+                id: 55,
+                body: invalidBody,
+                user: { login: 'propr-bot', type: 'Bot' },
+                created_at: new Date(now - 1_000).toISOString(),
+            },
+            {
+                id: 56,
+                body: `${STRUCTURED_REVIEW}\n<!-- propr:ai-review model="claude-opus-5-5" -->`,
+                user: { login: 'propr-bot', type: 'Bot' },
+                created_at: new Date(now).toISOString(),
+            },
+        ], {
+            repoOwner: 'o', repoName: 'r', pullRequestNumber: 1,
+            redisClient: { smembers: async () => [] } as any,
+            correlatedLogger: { debug() {}, info() {}, warn() {} } as any,
+            currentReviewCommentIds: [55, 56],
+            currentReviewResultCount: 2,
+        });
+
+        assert.strictEqual(stateWithInvalidSibling.reviewStatus, 'valid_with_blockers');
+        assert.strictEqual(stateWithInvalidSibling.hasPendingReview, true);
+        assert.strictEqual(stateWithInvalidSibling.latestScore, 6);
+
+        // A missing sibling still allows valid blockers through so Ultrafix advances to /fix,
+        // while a clean-only partial set remains invalid (tested above).
+        const stateWithMissingSibling = await getStructuredPendingReviewState([
+            {
+                id: 57,
+                body: `${STRUCTURED_REVIEW}\n<!-- propr:ai-review model="claude-opus-5-5" -->`,
+                user: { login: 'propr-bot', type: 'Bot' },
+                created_at: new Date(now).toISOString(),
+            },
+        ], {
+            repoOwner: 'o', repoName: 'r', pullRequestNumber: 1,
+            redisClient: { smembers: async () => [] } as any,
+            correlatedLogger: { debug() {}, info() {}, warn() {} } as any,
+            currentReviewCommentIds: [57],
+            currentReviewResultCount: 2,
+        });
+
+        assert.strictEqual(stateWithMissingSibling.reviewStatus, 'valid_with_blockers');
+        assert.strictEqual(stateWithMissingSibling.hasPendingReview, true);
+        assert.strictEqual(stateWithMissingSibling.latestScore, 6);
+    });
+
     for (const order of ['lower review first', 'lower review last'] as const) {
         test(`a complete multi-model result set scores as its lowest review (${order})`, async () => {
             const now = Date.now();
