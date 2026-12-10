@@ -37,6 +37,7 @@ import {
 import { credentialEnvNames, redactableSecrets, storeFileSecrets } from '../remoteRunSecrets.js';
 import { extensionSkillPath } from '../sprites/spritesRun.js';
 import type { AgentRunMount, AgentRunSpec } from '../types.js';
+import type { RemoteRunnerConnection } from './runnerConnection.js';
 
 type Bind = Extract<AgentRunMount, { type: 'bind' }>;
 
@@ -330,4 +331,23 @@ function preparationScript({ directories, installs, packageServers }: { director
     lines.push(`    rm -rf ${quote(REMOTE_RUN_STAGE)} || return 1`, '}');
     lines.push(`if ! ( propr_runner_prepare ); then rm -rf ${quote(REMOTE_RUN_STAGE)}; echo "ProPR runner: preparing the run (credentials, package MCP servers) failed" >&2; exit ${REMOTE_RUN_PREPARATION_FAILURE_EXIT}; fi`);
     return lines.join('\n');
+}
+
+/**
+ * After the run exited: collects its runtime files and refreshed credentials and writes them back.
+ * Returns the failures to report with the run's output.
+ */
+export async function collectRemoteRunResults(connection: RemoteRunnerConnection, runnerId: string, runId: string, prepared: PreparedRemoteRun): Promise<string[]> {
+    if (!prepared.collectPaths.length) return [];
+    try {
+        const { files } = await connection.request<'collect'>({ op: 'collect', runId, files: prepared.collectPaths }, { timeoutMs: 120_000 });
+        prepared.writeRuntimeFiles(files);
+        try { await prepared.commitCredentials(files); }
+        catch (error) {
+            return [`Credential write-back from the remote run failed (${(error as Error).message}). Recover them from runner ${runnerId}, run ${runId}, ${prepared.credentialPath}`];
+        }
+    } catch (error) {
+        return [`Could not collect files from remote run ${runId} on runner ${runnerId}: ${(error as Error).message}`];
+    }
+    return [];
 }

@@ -6,7 +6,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test, type TestContext } from 'node:test';
-import { createInProcessRunnerChannelPair, type InstanceSideChannel, type InstanceToRunnerMessage } from '@propr/shared';
+import { createInProcessRunnerChannelPair, type InstanceSideChannel, type InstanceToRunnerMessage, type RunnerToInstanceMessage } from '@propr/shared';
 import { ProprRunner, type ProprRunnerOptions } from '../packages/cli/src/runner/runner.ts';
 import { DockerSimulator, type SimulatedContainer } from '../packages/cli/src/runner/testing/dockerSimulator.ts';
 import { eventually } from '../packages/cli/src/runner/testing/testInstance.ts';
@@ -42,6 +42,8 @@ interface Harness {
     sent: InstanceToRunnerMessage[];
     /** While true, a reconnect attempt fails (the runner is offline). */
     offline: boolean;
+    /** Runner-side messages for which this returns true are not delivered: the channel carrying them drops instead. */
+    dropOnRunnerSend?: (message: RunnerToInstanceMessage) => boolean;
     drop(): void;
 }
 
@@ -69,6 +71,11 @@ async function harness(t: TestContext, { runner: runnerOptions = {}, graceMs = 6
                 const pair = createInProcessRunnerChannelPair();
                 const send = pair.instance.send.bind(pair.instance);
                 pair.instance.send = message => { sent.push(message); send(message); };
+                const reply = pair.runner.send.bind(pair.runner);
+                pair.runner.send = message => {
+                    if (h.dropOnRunnerSend?.(message)) { pair.instance.close('dropped'); return; }
+                    reply(message);
+                };
                 current = pair;
                 // The runner says hello once the instance listens, as over a real transport.
                 setTimeout(() => { void runner.connect(pair.runner).catch(() => {}); }, 0);
@@ -550,6 +557,59 @@ test('past the grace window the run fails with a transport error, and its slot i
     assert.ok(Date.now() - droppedAt >= graceMs, 'not before the lease lapsed');
     await eventually(() => h.simulator.containers.size === 0, 5_000, 'the runner reaps the run');
     h.offline = false;
+});
+
+test('a cold image pull that outlasts the initial lease does not lose a connected run: the lease is renewed while the runner prepares it', async t => {
+    const graceMs = 200;
+    const h = await harness(t, { graceMs });
+    h.simulator.images.delete(IMAGE);
+    const pull = h.simulator.pullImage.bind(h.simulator);
+    h.simulator.pullImage = async (image, onProgress) => {
+        await new Promise(resolve => setTimeout(resolve, 350));
+        await pull(image, onProgress);
+    };
+    h.simulator.program = (container, docker) => {
+        docker.emit(container.name, 'stdout', 'pulled and running\n');
+        setTimeout(() => docker.exit(container.name, 0), 50);
+    };
+    const handle = h.runtime.start(cloneSpec(), { taskId: 'task-1' });
+    const result = await handle.wait();
+    assert.equal(result.exitCode, 0);
+    assert.match(result.stdout, /pulled and running/);
+    assert.deepEqual(h.simulator.pulls, [IMAGE]);
+    const runId = await runIdOf(handle);
+    const renewals = h.sent.filter(message => message.type === 'request' && message.request.op === 'renew-lease' && message.request.runId === runId);
+    assert.ok(renewals.length >= 2, 'the lease was renewed during the pull');
+    await handle.release!();
+});
+
+test('a lost reply to a successful start is reconciled on reconnect: the same run completes, and it is never started twice', async t => {
+    const h = await harness(t);
+    let finish!: () => void;
+    h.simulator.program = (container, docker) => {
+        docker.emit(container.name, 'stdout', 'first output\n');
+        finish = () => { docker.emit(container.name, 'stdout', 'last output\n'); docker.exit(container.name, 0); };
+    };
+    let dropped = false;
+    h.dropOnRunnerSend = message => {
+        if (dropped || message.type !== 'response' || !message.ok || !(message.result as { container?: string } | undefined)?.container) return false;
+        dropped = true;
+        return true;
+    };
+    const handle = h.runtime.start(cloneSpec(), { taskId: 'task-1' });
+    await eventually(() => dropped, 5_000, 'the start reply to be lost');
+    assert.equal(containerOf(h.simulator)?.state, 'running', 'the container had started');
+    let settled = false;
+    void handle.wait().then(() => { settled = true; }, () => { settled = true; });
+    await eventually(() => h.timeline.some(entry => entry.event === 'agent.runner.connection' && entry.state === 'reconnected'), 5_000, 'the reconnect');
+    assert.equal(settled, false, 'the run is not failed by the lost reply');
+    finish();
+    const result = await handle.wait();
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.stdout, 'first output\nlast output\n');
+    assert.equal(h.simulator.containers.size, 1, 'one container');
+    assert.equal(h.sent.filter(message => message.type === 'request' && message.request.op === 'start').length, 1, 'one start request');
+    await handle.release!();
 });
 
 test('the runner reports its capacity from its engine, and an unknown run counts as removed', async t => {

@@ -26,9 +26,10 @@ import { AgentRunStoppedError, LazyOutputStreams, type AgentRunOptions } from '.
 import { startRunPipeline, type RunPipeline } from '../runPipeline.js';
 import { startupStep } from '../startupStep.js';
 import type { AgentRunHandle, AgentRunSpec } from '../types.js';
-import { prepareRemoteRun, type RemoteRunExtension } from './remoteRunLaunch.js';
+import { collectRemoteRunResults, prepareRemoteRun, type RemoteRunExtension } from './remoteRunLaunch.js';
 import { describeStartupStep, type RemoteRunTimelineEvent, type RemoteRunTimelineRecorder } from './remoteRunTimeline.js';
 import { RemoteRunnerTransportError, type RemoteRunnerConnection, type RunnerRunListener } from './runnerConnection.js';
+import { RemoteRunStart } from './remoteRunStart.js';
 import { RemoteRunStop } from './remoteRunStop.js';
 import { RunnerForwardRelay } from './runnerForwardRelay.js';
 import type { RunnerMcpForwardTarget } from './runnerMcpForwardConfig.js';
@@ -100,6 +101,7 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
     let cloneTail = '';
     let cloneReported = false;
     let released: Promise<void> | undefined;
+    const start = new RemoteRunStart();
     const reads = new Set<Promise<unknown>>();
     const dispatchedAt = Date.now();
     let timelineChain = Promise.resolve();
@@ -142,6 +144,8 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
         }, error => {
             if (UNKNOWN_RUN.test((error as Error).message)) {
                 record.removed = true;
+                // While the start is unanswered its own reply (or the reconnect) tells why the run is gone.
+                if (acceptedAt === undefined) return;
                 fail(new RemoteRunnerTransportError(`Runner ${runnerId} no longer has run ${runId}`));
             }
         });
@@ -166,6 +170,7 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
     const onLifecycle = (event: Extract<RunnerRunEvent, { kind: 'lifecycle' }>) => {
         if (event.state === 'started') {
             startedAt ??= Date.now();
+            start.markStarted();
             if (spec.workspace.mode === 'clone') step('clone', 'started');
         } else if (event.state === 'exited' && !exited) {
             exited = true;
@@ -218,7 +223,14 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
                 fail(new RemoteRunnerTransportError(`Runner ${runnerId} removed run ${runId} after its lease lapsed at ${new Date(reaped.leaseExpiredAt).toISOString()}`));
                 return;
             }
-            if (record.mayExist && acceptedAt !== undefined && !state) {
+            if (start.reconciling) {
+                // The reply to the start request was lost: the runner's record decides, so the run is never started twice.
+                if (!state) {
+                    fail(new RemoteRunnerTransportError(`Runner ${runnerId} does not have run ${runId}: the connection dropped before the runner answered its start request, and the run was not started`));
+                    return;
+                }
+                start.reconciled(state);
+            } else if (record.mayExist && acceptedAt !== undefined && !state) {
                 fail(new RemoteRunnerTransportError(`Runner ${runnerId} no longer has run ${runId}`));
                 return;
             }
@@ -239,20 +251,6 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
             record.removed = true;
             fail(new RemoteRunnerTransportError(`Runner ${runnerId} removed run ${runId} after its lease lapsed at ${new Date(report.leaseExpiredAt).toISOString()}`));
         },
-    };
-
-    const collectResults = async (prepared: ReturnType<typeof prepareRemoteRun>) => {
-        if (!prepared.collectPaths.length) return;
-        try {
-            const { files } = await connection.request<'collect'>({ op: 'collect', runId, files: prepared.collectPaths }, { timeoutMs: 120_000 });
-            prepared.writeRuntimeFiles(files);
-            try { await prepared.commitCredentials(files); }
-            catch (error) {
-                failures.push(`Credential write-back from the remote run failed (${(error as Error).message}). Recover them from runner ${runnerId}, run ${runId}, ${prepared.credentialPath}`);
-            }
-        } catch (error) {
-            failures.push(`Could not collect files from remote run ${runId} on runner ${runnerId}: ${(error as Error).message}`);
-        }
     };
 
     const connect = async () => {
@@ -298,17 +296,23 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
         external.throwIfAborted();
         if (stop.requested) throw new AgentRunStoppedError(spec.name);
         Object.assign(record, { mayExist: true, leaseExpiresAt: Date.now() + leaseMs });
-        await startupStep(external, () => connection.request<'start'>({
-            op: 'start', runId, spec: prepared.spec, files: prepared.files, leaseMs,
-            ...(prepared.stdinBase64 !== undefined ? { stdinBase64: prepared.stdinBase64 } : {}),
-        }));
-        acceptedAt = Date.now();
-        record.leaseExpiresAt = acceptedAt + leaseMs;
+        // The runner starts the lease when it receives the start, before it pulls the image and creates the
+        // container: it is renewed from then on (only while this worker is there to renew it).
         (renewTimer = setInterval(renew, Math.max(25, Math.floor(leaseMs / 3)))).unref?.();
+        const state = await start.send({
+            connection, runnerId, signal: external, ended: exit.promise, reconcilable: () => !transportError && !record.removed,
+            request: { op: 'start', runId, spec: prepared.spec, files: prepared.files, leaseMs, ...(prepared.stdinBase64 !== undefined ? { stdinBase64: prepared.stdinBase64 } : {}) },
+        });
+        if (!state) return;
+        acceptedAt = Date.now();
+        record.leaseExpiresAt = Math.max(record.leaseExpiresAt, acceptedAt + leaseMs);
         (timeoutTimer = setTimeout(() => { timedOut = requestStop(); }, timeout)).unref?.();
         external.addEventListener('abort', onAbort, { once: true });
         // A stop asked for while the start request was in flight.
         sendStop();
+        // A reconciled run may still be starting on the runner (or have exited already): the forward needs it running.
+        if (state === 'exited') { await exit.promise; return; }
+        if (state === 'created') await Promise.race([start.started, exit.promise]);
         await startForward();
         await exit.promise;
     };
@@ -379,7 +383,7 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
         }
         if (callbackError) throw callbackError;
         if (transportError) throw transportError;
-        if (exited) await collectResults(prepared);
+        if (exited) failures.push(...await collectRemoteRunResults(connection, runnerId, runId, prepared));
         return settleResult(buildResult(activePipeline), activePipeline);
     };
 
