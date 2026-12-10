@@ -121,7 +121,7 @@ test('the in-run wrapper unpacks the seed, runs the provider and returns the ses
         assert.equal(command[3], GOAL_SESSION_CARRY_SCRIPT);
         const args = [...command.slice(1, 4), stage.outDir, stage.seedPath!, ...command.slice(6)];
         execFileSync('python3', args, { input: 'line 2\n' });
-        assert.equal(stage.collect(), true);
+        assert.deepEqual(stage.collect(), { files: ['new_session.jsonl', 'old_session.jsonl'], changed: ['new_session.jsonl', 'old_session.jsonl'] });
         assert.equal(fs.readFileSync(path.join(store, 'old_session.jsonl'), 'utf8'), 'line 1\nline 2\n');
         assert.equal(fs.readFileSync(path.join(store, 'new_session.jsonl'), 'utf8'), 'created\n');
     } finally {
@@ -138,7 +138,7 @@ test('the in-run wrapper keeps the provider exit status and returns state for a 
         const command = goalSessionCarryCommand(['/bin/sh', '-c', 'echo s > "$0/first.jsonl"; exit 3', stage.outDir]);
         const result = spawnSync('python3', [...command.slice(1, 4), stage.outDir, path.join(stage.outDir, 'missing-seed.gz'), ...command.slice(6)]);
         assert.equal(result.status, 3);
-        assert.equal(stage.collect(), true);
+        assert.deepEqual(stage.collect(), { files: ['first.jsonl'], changed: ['first.jsonl'] });
         assert.equal(fs.readFileSync(path.join(store, 'first.jsonl'), 'utf8'), 's\n');
     } finally {
         stage.cleanup();
@@ -147,6 +147,27 @@ test('the in-run wrapper keeps the provider exit status and returns state for a 
 
 test('a run that returns no session state is reported as such', () => {
     const stage = stageRemoteGoalSession(dir('carry-none'), dir('carry-none-staging'));
-    try { assert.equal(stage.collect(), false); }
+    try { assert.equal(stage.collect(), undefined); }
     finally { stage.cleanup(); }
+});
+
+test('a run whose provider changed nothing returns its files as unchanged, and an empty archive as no files', { skip: !python && 'python3 is not installed' }, () => {
+    const store = dir('carry-unchanged');
+    fs.writeFileSync(path.join(store, 'old_session.jsonl'), 'line 1\n');
+    const stage = stageRemoteGoalSession(store, dir('carry-unchanged-staging'));
+    try {
+        const command = goalSessionCarryCommand(['/bin/true']);
+        execFileSync('python3', [...command.slice(1, 4), stage.outDir, stage.seedPath!, ...command.slice(6)]);
+        assert.deepEqual(stage.collect(), { files: ['old_session.jsonl'], changed: [] });
+    } finally {
+        stage.cleanup();
+    }
+    const empty = stageRemoteGoalSession(dir('carry-empty'), dir('carry-empty-staging'));
+    try {
+        const command = goalSessionCarryCommand(['/bin/true']);
+        execFileSync('python3', [...command.slice(1, 4), empty.outDir, path.join(empty.outDir, 'missing-seed.gz'), ...command.slice(6)]);
+        assert.deepEqual(empty.collect(), { files: [], changed: [] });
+    } finally {
+        empty.cleanup();
+    }
 });

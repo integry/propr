@@ -1,0 +1,165 @@
+import { after, beforeEach, describe, mock, test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { gzipSync } from 'node:zlib';
+import { fileURLToPath } from 'node:url';
+
+/**
+ * A remote (Sprites / Fly Machines) Pi goal step reports its session, which
+ * acknowledges the step's operator input, only after the step returned the
+ * goal's session file, changed, and the worker saved it. The worker's store
+ * still holds the previous step's file, so its existence is no evidence.
+ */
+
+const sessionsRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-pi-remote-goal-report-'));
+process.env.PI_GOAL_SESSIONS_PATH = sessionsRoot;
+
+const FIXTURE = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures/pi/pi-1.6.1-json-tool-task.jsonl'), 'utf8');
+const FIXTURE_SESSION_ID = '01a21d71-9198-74eb-978e-565639986934';
+
+const { REMOTE_GOAL_SESSION_DIR, GOAL_SESSION_PART_PREFIX } = await import('../packages/core/src/agents/runtime/goalSessionState.js');
+type AgentRunSpec = import('../packages/core/src/agents/runtime/types.js').AgentRunSpec;
+
+/** What the stand-in remote run returns as session state. */
+let returned: 'appended' | 'none' | 'empty' | 'unchanged' | 'other-session' = 'appended';
+let runs = 0;
+
+function archive(files: Array<[string, Buffer]>): Buffer {
+    return gzipSync(JSON.stringify({ version: 1, files: files.map(([name, content]) => [name, content.toString('base64')]) }));
+}
+
+/** Stands in for the carry wrapper on a remote runtime: the seed is unpacked, Pi runs, the directory comes back as parts. */
+async function fakeRemoteRun(spec: AgentRunSpec, options: { stdinData?: string }) {
+    runs++;
+    const binds = spec.mounts.filter(mount => mount.type === 'bind') as Array<{ source: string; target: string; purpose?: string }>;
+    const outDir = binds.find(mount => mount.target === REMOTE_GOAL_SESSION_DIR)!.source;
+    const seed = binds.find(mount => mount.purpose === 'prompt' && mount.target.endsWith('seed.gz'));
+    const sessionArg = spec.args[spec.args.indexOf('--session') + 1];
+    const sessionId = spec.args.includes('--session-id')
+        ? spec.args[spec.args.indexOf('--session-id') + 1]
+        : path.posix.basename(sessionArg).replace(/^.*_/, '').replace(/\.jsonl$/, '');
+    const fileName = spec.args.includes('--session') ? path.posix.basename(sessionArg) : `2026-12-10T00-00-00-000Z_${sessionId}.jsonl`;
+    const { parseGoalSessionArchive } = await import('../packages/core/src/agents/runtime/goalSessionState.js');
+    const seeded = seed ? parseGoalSessionArchive(fs.readFileSync(seed.source)) : [];
+    const previous = seeded.find(file => file.name === fileName)?.content ?? Buffer.from(`${JSON.stringify({ type: 'session', id: sessionId })}\n`);
+    const files: Array<[string, Buffer]> = seeded.map(file => [file.name, file.content]);
+    const recorded = Buffer.concat([previous, Buffer.from(`${JSON.stringify({ type: 'prompt', text: options.stdinData })}\n`)]);
+    const without = files.filter(([name]) => name !== fileName);
+    const payload = {
+        appended: archive([...without, [fileName, recorded]]),
+        unchanged: archive(files),
+        empty: archive([]),
+        'other-session': archive([...without, ['2026-12-10T00-00-00-000Z_other.jsonl', recorded]]),
+        none: undefined,
+    }[returned];
+    if (payload) fs.writeFileSync(path.join(outDir, `${GOAL_SESSION_PART_PREFIX}0`), payload);
+    const stdout = FIXTURE.replaceAll(FIXTURE_SESSION_ID, sessionId);
+    return { stdout, stderr: '', exitCode: 0, timedOut: false, messageTimestamps: new Map() };
+}
+
+const realExecutor = await import('../packages/core/src/claude/docker/dockerExecutor.js');
+await mock.module('../packages/core/src/claude/docker/dockerExecutor.js', { namedExports: {
+    ...realExecutor,
+    executeDockerCommand: async () => ({ stdout: '', stderr: '', exitCode: 0, timedOut: false }),
+} });
+const realRegistry = await import('../packages/core/src/agents/runtime/registry.js');
+await mock.module('../packages/core/src/agents/runtime/registry.js', { namedExports: {
+    ...realRegistry,
+    assertNativeGoalRuntime: () => {},
+    getAgentRuntime: () => ({ kind: 'sprites', capabilities: { supportsBindMounts: false } }),
+    runAgent: async (_config: unknown, spec: AgentRunSpec, options: { stdinData?: string }) => fakeRemoteRun(spec, options),
+} });
+
+const { PiAgent } = await import('../packages/core/src/agents/impl/PiAgent.js');
+const { findPiGoalSessionFile, piGoalSessionDir } = await import('../packages/core/src/agents/impl/utils/piGoalSession.js');
+const { closeConnection } = await import('../packages/core/src/db/connection.js');
+type AgentTaskOptions = import('../packages/core/src/agents/types.js').AgentTaskOptions;
+
+const MODEL = 'pi-openrouter/mistralai/mistral-medium-3-5';
+const worktreePath = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-pi-remote-goal-worktree-'));
+fs.mkdirSync(path.join(worktreePath, '.git'));
+
+after(async () => {
+    fs.rmSync(sessionsRoot, { recursive: true, force: true });
+    fs.rmSync(worktreePath, { recursive: true, force: true });
+    await closeConnection();
+});
+
+function createAgent() {
+    const agent = new PiAgent({
+        id: 'pi-test', type: 'pi', alias: 'pi-test', enabled: true, dockerImage: 'propr/agent:latest',
+        configPath: '/nonexistent/propr-pi-test/agent', supportedModels: [MODEL], defaultModel: MODEL,
+    });
+    (agent as unknown as { persistTaskLog: () => Promise<void> }).persistTaskLog = async () => {};
+    return agent;
+}
+
+function goalOptions(overrides: Partial<AgentTaskOptions>): AgentTaskOptions {
+    return {
+        worktreePath, issueRef: { repoOwner: 'integry', repoName: 'propr', number: 0 }, prompt: '/goal add subtract(a, b)',
+        model: MODEL, githubToken: 'gh-token', repositoryAccess: 'none', taskId: 'goal-task-1', executionMode: 'goal',
+        environment: { PROPR_EXECUTION_MODE: 'goal' }, ...overrides,
+    } as AgentTaskOptions;
+}
+
+/** Runs a first remote step that returns its session, so the goal has a saved session to resume. */
+async function startedGoal(goalId: string): Promise<{ sessionId: string; file: string; content: string }> {
+    returned = 'appended';
+    const saved: string[] = [];
+    const first = await createAgent().executeTask(goalOptions({ goalId, onSessionId: id => { saved.push(id); } }));
+    assert.equal(first.success, true, first.error);
+    assert.equal(saved.length, 1);
+    const file = findPiGoalSessionFile(piGoalSessionDir(goalId), saved[0])!;
+    assert.ok(file);
+    return { sessionId: saved[0], file, content: fs.readFileSync(path.join(piGoalSessionDir(goalId), file), 'utf8') };
+}
+
+describe('remote Pi goal session reporting', () => {
+    beforeEach(() => { runs = 0; });
+
+    test('a resumed step that returns its updated session reports it after saving it', async () => {
+        const { sessionId, file } = await startedGoal('goal-remote-ok');
+        const saved: string[] = [];
+        returned = 'appended';
+        const resumed = await createAgent().executeTask(goalOptions({
+            goalId: 'goal-remote-ok', resumeSessionId: sessionId, prompt: 'Operator correction', onSessionId: id => { saved.push(id); },
+        }));
+        assert.equal(resumed.success, true, resumed.error);
+        assert.deepEqual(saved, [sessionId]);
+        assert.match(fs.readFileSync(path.join(piGoalSessionDir('goal-remote-ok'), file), 'utf8'), /Operator correction/);
+    });
+
+    for (const [kind, error] of [
+        ['none', /did not return its Pi session state/],
+        ['empty', /did not return the Pi session file/],
+        ['other-session', /did not return the Pi session file/],
+        ['unchanged', /did not record anything/],
+    ] as const) {
+        test(`a resumed step that returns ${kind === 'none' ? 'no' : kind} session state fails without reporting its session`, async () => {
+            const goalId = `goal-remote-${kind}`;
+            const { sessionId, file, content } = await startedGoal(goalId);
+            const saved: string[] = [];
+            returned = kind;
+            const resumed = await createAgent().executeTask(goalOptions({
+                goalId, resumeSessionId: sessionId, prompt: 'Operator correction', onSessionId: id => { saved.push(id); },
+            }));
+            assert.equal(runs, 2);
+            assert.equal(resumed.success, false);
+            assert.match(resumed.error ?? '', error);
+            // The pending input is not acknowledged against the older saved conversation.
+            assert.deepEqual(saved, []);
+            assert.equal(fs.readFileSync(path.join(piGoalSessionDir(goalId), file), 'utf8'), content, 'the saved conversation is the previous step\'s');
+        });
+    }
+
+    test('a first step that returns an empty archive reports no session', async () => {
+        returned = 'empty';
+        const saved: string[] = [];
+        const result = await createAgent().executeTask(goalOptions({ goalId: 'goal-remote-first-empty', onSessionId: id => { saved.push(id); } }));
+        assert.equal(result.success, false);
+        assert.match(result.error ?? '', /did not return the Pi session file/);
+        assert.deepEqual(saved, []);
+    });
+});

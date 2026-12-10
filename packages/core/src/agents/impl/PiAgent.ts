@@ -68,6 +68,12 @@ function withGoalSessionCheck(response: AgentExecutionResult, parsed: ParsedPiOu
  * as soon as Pi has written the prompt to the session file, so a run
  * interrupted later still resumes the same conversation; otherwise it is
  * reported after the run, and for a goal only if its session file was saved.
+ *
+ * A remote goal step's session reaches the worker's store only after the run,
+ * and only {@link PiGoalSession.remote} collection can say that this step
+ * returned and saved the session file. Checking the store alone is not enough:
+ * it still holds the previous step's file, and reporting that would
+ * acknowledge input the saved conversation never recorded.
  */
 function createSessionReporter(onSessionId: AgentTaskOptions['onSessionId'], goalSession?: PiGoalSession) {
     let reported = false;
@@ -76,11 +82,12 @@ function createSessionReporter(onSessionId: AgentTaskOptions['onSessionId'], goa
         await onSessionId(sessionId, conversationId);
     });
     return {
-        // A remote goal step's session reaches the worker's store only after the run, so it is reported then.
         streamOptions: goalSession?.remote ? {} : { onSessionId: report, ...(goalSession && { sessionIdFromLine: createPiSessionSavedDetector(goalSession.sessionId) }) },
-        async afterRun(sessionId: string | undefined): Promise<void> {
+        /** `remoteSessionSaved`: a remote step returned this session's file, changed, and it was written to the store. */
+        async afterRun(sessionId: string | undefined, remoteSessionSaved = false): Promise<void> {
             if (!sessionId || !report || reported) return;
-            if (goalSession && (sessionId !== goalSession.sessionId || !findPiGoalSessionFile(goalSession.hostDir, sessionId))) return;
+            if (goalSession && sessionId !== goalSession.sessionId) return;
+            if (goalSession?.remote ? !remoteSessionSaved : goalSession && !findPiGoalSessionFile(goalSession.hostDir, sessionId)) return;
             await report(sessionId);
         },
     };
@@ -146,9 +153,10 @@ export class PiAgent implements Agent {
 
             const built = buildPiExecutionResult({ result, modelUsed: effectiveModel, thinkingLevel, prompt, executionTimeMs: Date.now() - startTime, usageMetrics });
             const parsed = built.parsed;
-            const response = attachComputeUsage(this.finishGoalResponse(built.response, parsed, goalSession), result);
+            const finished = this.finishGoalResponse(built.response, parsed, goalSession);
+            const response = attachComputeUsage(finished.response, result);
             completed = { response, parsed, result };
-            await sessionReporter.afterRun(parsed.sessionId);
+            await sessionReporter.afterRun(parsed.sessionId, finished.remoteSessionSaved);
             await this.persistTaskLog(response, parsed, { result, metadata, issueNumber: issueRef.number, repository, taskId, prNumber, isRetry, retryReason });
             logsPersisted = true;
             if (response.success) {
@@ -194,25 +202,41 @@ export class PiAgent implements Agent {
     }
 
     /** A goal run's result after its session checks; a remote step's session state is saved to the store first. */
-    private finishGoalResponse(response: AgentExecutionResult, parsed: ParsedPiOutput, session: PiGoalSession | undefined): AgentExecutionResult {
-        if (!session) return response;
+    private finishGoalResponse(response: AgentExecutionResult, parsed: ParsedPiOutput, session: PiGoalSession | undefined): { response: AgentExecutionResult; remoteSessionSaved?: boolean } {
+        if (!session) return { response };
         const checked = withGoalSessionCheck(response, parsed, session);
-        return session.remote ? this.collectRemoteGoalSession(checked, session) : checked;
+        return session.remote ? this.collectRemoteGoalSession(checked, session) : { response: checked };
     }
 
     /**
      * Unpacks the session state a remote goal step returned into the goal's
-     * store. A step that returns none (or invalid state) fails: resuming the
-     * stale saved conversation would silently drop the step's work.
+     * store. The step must return the goal's session file, and a file this step
+     * wrote: the archive always carries the uploaded copy back, so an unchanged
+     * file shows the step recorded nothing. Otherwise (no state, an empty
+     * archive, invalid state) the step fails and its session is not reported:
+     * resuming the stale saved conversation would silently drop the step's work
+     * and acknowledge input it never recorded.
      */
-    private collectRemoteGoalSession(response: AgentExecutionResult, session: PiGoalSession): AgentExecutionResult {
+    private collectRemoteGoalSession(response: AgentExecutionResult, session: PiGoalSession): { response: AgentExecutionResult; remoteSessionSaved: boolean } {
+        const fail = (error: string) => ({ response: response.success ? { ...response, success: false, error } : response, remoteSessionSaved: false });
+        let collected;
         try {
-            if (session.remote!.collect()) return response;
-            return response.success ? { ...response, success: false, error: 'The remote goal step did not return its Pi session state, so the goal cannot resume it' } : response;
+            collected = session.remote!.collect();
         } catch (error) {
             logger.error({ agentAlias: this.config.alias, sessionId: session.sessionId, error: (error as Error).message }, 'Could not save the Pi session state returned by a remote goal step');
-            return { ...response, success: false, error: `Could not save the Pi session state returned by the remote goal step: ${(error as Error).message}` };
+            return { response: { ...response, success: false, error: `Could not save the Pi session state returned by the remote goal step: ${(error as Error).message}` }, remoteSessionSaved: false };
         }
+        if (!collected) return fail('The remote goal step did not return its Pi session state, so the goal cannot resume it');
+        const suffix = `_${session.sessionId}.jsonl`;
+        if (!collected.files.some(name => name.endsWith(suffix))) {
+            logger.error({ agentAlias: this.config.alias, sessionId: session.sessionId, returnedFiles: collected.files.length }, 'A remote goal step returned no Pi session file for the goal\'s session');
+            return fail(`The remote goal step did not return the Pi session file for session ${session.sessionId}, so the goal cannot resume it`);
+        }
+        if (!collected.changed.some(name => name.endsWith(suffix))) {
+            logger.error({ agentAlias: this.config.alias, sessionId: session.sessionId }, 'A remote goal step returned its Pi session file unchanged');
+            return fail(`The remote goal step did not record anything in Pi session ${session.sessionId}`);
+        }
+        return { response, remoteSessionSaved: true };
     }
 
     private async persistTaskLog(response: AgentExecutionResult, parsed: ParsedPiOutput, context: {

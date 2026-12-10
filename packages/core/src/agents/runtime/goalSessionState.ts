@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { MAX_RETURNED_CREDENTIAL_BYTES, readRegularFileInside } from '../credentials/broker.js';
 
@@ -235,10 +236,23 @@ export interface RemoteGoalSessionStage {
     seedPath?: string;
     /** Host directory of the runtime home at {@link REMOTE_GOAL_SESSION_DIR}; returned parts are written here. */
     outDir: string;
-    /** Unpacks the returned state into the store; false when the run returned none. */
-    collect(): boolean;
+    /**
+     * Validates the returned state and unpacks it into the store; undefined when
+     * the run returned none. Throws when the returned state is invalid.
+     */
+    collect(): CollectedGoalSession | undefined;
     cleanup(): void;
 }
+
+/** What one remote goal step returned and the worker saved into the store. */
+export interface CollectedGoalSession {
+    /** Every session file the step returned, now written to the store. */
+    files: string[];
+    /** The returned files that are new or differ from the copy uploaded with the step. */
+    changed: string[];
+}
+
+const digest = (content: Buffer) => createHash('sha256').update(content).digest('hex');
 
 export function stageRemoteGoalSession(storeDir: string, stagingRoot: string = os.tmpdir()): RemoteGoalSessionStage {
     const seed = packGoalSessionState(storeDir);
@@ -247,7 +261,9 @@ export function stageRemoteGoalSession(storeDir: string, stagingRoot: string = o
         const outDir = path.join(staging, 'out');
         fs.mkdirSync(outDir, { mode: 0o700 });
         let seedPath: string | undefined;
+        const seeded = new Map<string, string>();
         if (seed) {
+            for (const file of parseGoalSessionArchive(seed)) seeded.set(file.name, digest(file.content));
             seedPath = path.join(staging, 'seed.gz');
             fs.writeFileSync(seedPath, seed, { mode: 0o600, flag: 'wx' });
         }
@@ -255,9 +271,13 @@ export function stageRemoteGoalSession(storeDir: string, stagingRoot: string = o
             seedPath, outDir,
             collect() {
                 const archive = readReturnedGoalSessionArchive(outDir);
-                if (!archive) return false;
-                writeGoalSessionFiles(storeDir, parseGoalSessionArchive(archive));
-                return true;
+                if (!archive) return undefined;
+                const files = parseGoalSessionArchive(archive);
+                writeGoalSessionFiles(storeDir, files);
+                return {
+                    files: files.map(file => file.name),
+                    changed: files.filter(file => seeded.get(file.name) !== digest(file.content)).map(file => file.name),
+                };
             },
             cleanup: () => fs.rmSync(staging, { recursive: true, force: true }),
         };
