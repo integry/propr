@@ -9,6 +9,7 @@ export const ULTRAFIX_REVIEW_PANEL_SIZE_MIN = 1;
 export const ULTRAFIX_REVIEW_PANEL_SIZE_MAX = 5;
 export const DEFAULT_ULTRAFIX_REVIEW_PANEL_SIZE = 1;
 export const DEFAULT_ULTRAFIX_REVIEW_EXCLUDE_AUTHOR = true;
+export const DEFAULT_PR_REVIEW_USE_PANEL = false;
 
 export interface UltrafixReviewPanelSettings {
   panelSize: number;

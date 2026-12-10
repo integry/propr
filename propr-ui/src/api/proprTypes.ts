@@ -247,6 +247,8 @@ export interface SystemSettings {
   plan_dependency_links_readback?: boolean;
   model_reasoning_level?: string;
   pr_review_model?: string;
+  /** When true, plain `/review` commands also use the configured multi-agent review panel (default false). */
+  pr_review_use_panel?: boolean;
   pr_review_prompt?: string;
   pr_review_context_enabled?: boolean;
   pr_review_context_model?: string;

@@ -2,6 +2,7 @@ import {
     AgentRegistry,
     db,
     loadPrReviewModel,
+    loadPrReviewUsePanel,
     loadSyntheticAgents,
     loadUltrafixReviewPanelSettings,
     resolveLlmLabel,
@@ -34,6 +35,8 @@ export interface UltrafixReviewPanelContext {
 
 export interface ResolveReviewAssignmentsOptions {
     ultrafixPanel?: UltrafixReviewPanelContext;
+    /** Enables panel selection for plain `/review` when `pr_review_use_panel` is true. */
+    reviewPanel?: UltrafixReviewPanelContext;
 }
 
 async function resolveAuthorFromLatestTask(
@@ -239,6 +242,20 @@ async function tryResolveUltrafixReviewPanel(
     return selected;
 }
 
+async function resolveEffectivePanelContext(
+    options: ResolveReviewAssignmentsOptions | undefined,
+    correlatedLogger: Logger,
+): Promise<UltrafixReviewPanelContext | undefined> {
+    if (options?.ultrafixPanel) return options.ultrafixPanel;
+    if (!options?.reviewPanel) return undefined;
+    try {
+        return (await loadPrReviewUsePanel()) ? options.reviewPanel : undefined;
+    } catch (err) {
+        correlatedLogger.debug({ error: (err as Error).message }, 'Failed to load pr_review_use_panel setting');
+        return undefined;
+    }
+}
+
 export async function resolveReviewAssignments(
     requestedModels: string[] | undefined,
     llm: string | null | undefined,
@@ -248,9 +265,10 @@ export async function resolveReviewAssignments(
     const registry = AgentRegistry.getInstance();
     await registry.ensureInitialized();
 
-    if (options?.ultrafixPanel) {
+    const panelContext = await resolveEffectivePanelContext(options, correlatedLogger);
+    if (panelContext) {
         const panelAssignments = await tryResolveUltrafixReviewPanel(
-            { requestedModels, llm, ctx: options.ultrafixPanel },
+            { requestedModels, llm, ctx: panelContext },
             registry,
             correlatedLogger,
         );

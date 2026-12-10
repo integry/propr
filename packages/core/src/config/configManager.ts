@@ -398,6 +398,8 @@ export async function hasValidTriggerLabel(labels: Array<{ name: string } | stri
 export {
     loadPrReviewModel,
     savePrReviewModel,
+    loadPrReviewUsePanel,
+    savePrReviewUsePanel,
     loadUltrafixEscalationSettings, type UltrafixEscalationSettings,
     loadUltrafixReviewPanelSize, saveUltrafixReviewPanelSize, loadUltrafixReviewModels, saveUltrafixReviewModels,
     loadUltrafixReviewExcludeAuthor, saveUltrafixReviewExcludeAuthor, loadUltrafixReviewPanelSettings,

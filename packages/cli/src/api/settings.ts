@@ -138,6 +138,7 @@ export interface SystemSettings extends Partial<TokenOutlierSettings> {
 
   /** Read-only checkout of the reviewed head for reviewers: off, partial or always. */
   pr_review_repository_access: ReviewRepositoryAccessMode;
+  pr_review_use_panel?: boolean;
 
   /**
    * Target quality rating (1-10) that ultrafix cycles aim to reach.
@@ -352,6 +353,7 @@ export interface UpdateSettingsOptions extends Partial<TokenOutlierSettings> {
   ultrafix_review_panel_size?: number;
   ultrafix_review_models?: string[];
   ultrafix_review_exclude_author?: boolean;
+  pr_review_use_panel?: boolean;
   ultrafix_rating_goal?: number;
 
   /**
@@ -463,6 +465,7 @@ export const VALID_SETTING_KEYS: SettingKey[] = [
   "pr_review_max_context_tokens",
   "pr_review_context_budget_percent",
   "pr_review_repository_access",
+  "pr_review_use_panel",
   "ultrafix_escalation_enabled",
   "ultrafix_escalation_models",
   "ultrafix_escalation_patience",
@@ -678,6 +681,7 @@ export function parseSettingValue(key: SettingKey, value: string): number | stri
       }
       return parsed.map(m => m.trim());
     }
+    case "pr_review_use_panel":
     case "ultrafix_review_exclude_author":
     case "ultrafix_escalation_enabled":
     case "usage_tips_enabled":

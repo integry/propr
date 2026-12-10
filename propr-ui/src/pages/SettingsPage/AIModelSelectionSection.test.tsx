@@ -216,4 +216,46 @@ describe('AIModelSelectionSection', () => {
     expect(buildAiAgentsSettingsHref('app.propr.dev')).toBe(`/ai-agents?flow=${flowId}`);
     expect(buildAiAgentsSettingsHref('localhost')).toBe('/ai-agents');
   });
+
+  it('renders the multi-agent review panel toggle and shows a hint when panel size is 1', () => {
+    const onSettingChange = vi.fn();
+    render(
+      <AIModelSelectionSection
+        settings={{
+          analysis_model_fast: '',
+          planner_context_model: '',
+          planner_generation_model: '',
+          default_agent_alias: '',
+          model_reasoning_level: '',
+          pr_review_model: '',
+          pr_review_use_panel: true,
+          ultrafix_review_panel_size: 1,
+          pr_review_prompt: '',
+          pr_review_context_enabled: true,
+          pr_review_context_model: '',
+          pr_review_max_context_tokens: 0,
+          pr_review_context_budget_percent: 100,
+          pr_review_repository_access: 'off',
+        }}
+        summarizationSettings={{ enabled: true, agent_alias: '' }}
+        agents={[]}
+        onSettingChange={onSettingChange}
+        onReviewPromptChange={vi.fn()}
+        onReviewPromptBlur={vi.fn()}
+        onReviewContextEnabledChange={vi.fn()}
+        onReviewContextBudgetPercentChange={vi.fn()}
+        onReviewContextBudgetPercentCommit={vi.fn()}
+        onRemoveLegacyReviewCap={vi.fn()}
+        onSummarizationModelChange={vi.fn()}
+        onSummarizationFallbackModelChange={vi.fn()}
+        onDefaultAgentChange={vi.fn()}
+      />
+    );
+
+    const checkbox = screen.getByLabelText('Use multi-agent review panel');
+    expect(checkbox).toBeChecked();
+    expect(screen.getByText(/Reviewers per cycle is currently set to 1/i)).toBeInTheDocument();
+    fireEvent.click(checkbox);
+    expect(onSettingChange).toHaveBeenCalledTimes(1);
+  });
 });

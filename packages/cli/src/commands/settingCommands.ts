@@ -83,6 +83,7 @@ function getSettingDescription(key: SettingKey): string {
     plan_dependency_links_readback: "Graph epics read the GitHub \"blocked by\" links of unstarted issues at start, resume and retry, and schedule by them (on by default)",
     model_reasoning_level: "Reasoning level for GPT and Claude agents (empty = agent default)",
     pr_review_model: "Model for full PR reviews",
+    pr_review_use_panel: "Use the configured multi-agent review panel for plain /review commands (true/false, default false)",
     pr_review_prompt: "Override for the PR review prompt guidance (empty = built-in default)",
     pr_review_context_enabled: "Gather related unchanged code before PR reviews",
     pr_review_context_model: "Model for read-only PR review context scouting",

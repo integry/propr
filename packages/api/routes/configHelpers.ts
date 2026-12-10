@@ -17,6 +17,7 @@ export const SPECIALIZED_SETTING_NAMES = [
   'epic_tracking_issue_enabled',
   'model_reasoning_level',
   'pr_review_model',
+  'pr_review_use_panel',
   'ultrafix_escalation_enabled',
   'ultrafix_escalation_models',
   'ultrafix_escalation_patience',

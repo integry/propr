@@ -14,6 +14,7 @@ export interface Settings {
   dashboard_summary_enabled?: boolean;
   model_reasoning_level: string;
   pr_review_model: string;
+  pr_review_use_panel: boolean;
   pr_review_prompt: string;
   pr_review_context_enabled: boolean;
   pr_review_context_model: string;

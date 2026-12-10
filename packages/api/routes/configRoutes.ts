@@ -284,6 +284,7 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
         review_status_check_enabled: await configManager.loadReviewStatusCheckEnabled((key, fallback) => configStore.getConfig(key, fallback)), plan_dependency_links_readback: await configManager.loadPlanDependencyLinksReadback((key, fallback) => configStore.getConfig(key, fallback)), epic_tracking_issue_enabled: await configManager.loadEpicTrackingIssueEnabled((key, fallback) => configStore.getConfig(key, fallback)),
         model_reasoning_level: modelReasoningLevel,
         pr_review_model: prReviewModel,
+        pr_review_use_panel: await configStore.loadPrReviewUsePanel(),
         ...await configStore.loadUltrafixEscalationSettings().then(escalation => ({
           ultrafix_escalation_enabled: escalation.enabled,
           ultrafix_escalation_models: escalation.models,

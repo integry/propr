@@ -13,6 +13,7 @@ interface SettingFields extends Partial<Record<TokenOutlierSettingName, unknown>
   epic_tracking_issue_enabled?: unknown;
   model_reasoning_level?: unknown;
   pr_review_model?: unknown;
+  pr_review_use_panel?: unknown;
   ultrafix_escalation_enabled?: unknown;
   ultrafix_escalation_models?: unknown;
   ultrafix_escalation_patience?: unknown;
@@ -53,6 +54,7 @@ export type SettingSaveName =
   | 'epic_tracking_issue_enabled'
   | 'model_reasoning_level'
   | 'pr_review_model'
+  | 'pr_review_use_panel'
   | 'ultrafix_escalation_enabled'
   | 'ultrafix_escalation_models'
   | 'ultrafix_escalation_patience'
@@ -333,6 +335,11 @@ async function extractEscalationSettingSaves(fields: SettingFields, result: Sett
 
 async function extractReviewPanelSettingSaves(fields: SettingFields, result: SettingSavesResult): Promise<SettingSavesResult> {
   const { saves, normalized } = result;
+  if (fields.pr_review_use_panel !== undefined) {
+    if (typeof fields.pr_review_use_panel !== 'boolean') return { error: 'pr_review_use_panel must be a boolean', saves: [], normalized };
+    normalized.pr_review_use_panel = fields.pr_review_use_panel;
+    saves.push({ name: 'pr_review_use_panel' });
+  }
   if (fields.ultrafix_review_panel_size !== undefined) {
     const size = validateStrictInt(fields.ultrafix_review_panel_size, ULTRAFIX_REVIEW_PANEL_SIZE_MIN, ULTRAFIX_REVIEW_PANEL_SIZE_MAX);
     if (size === null) return { error: ultrafixReviewPanelSizeError('ultrafix_review_panel_size', fields.ultrafix_review_panel_size), saves: [], normalized };
