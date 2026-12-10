@@ -395,8 +395,14 @@ test("tar archives carry root ownership and read-only modes and round-trip throu
 
 test("the runner uses no Linux-only host facilities", () => {
   const dir = dirname(fileURLToPath(import.meta.url));
+  // serviceInstall.ts only renders a per-platform service definition (a
+  // systemd unit on Linux, a launchd agent on macOS) for `propr runner
+  // install`; the running runner never depends on it.
+  const platformServiceFiles = new Set(["serviceInstall.ts"]);
   const sources = [
-    ...readdirSync(dir).filter(name => name.endsWith(".ts") && !name.endsWith(".test.ts")).map(name => join(dir, name)),
+    ...readdirSync(dir)
+      .filter(name => name.endsWith(".ts") && !name.endsWith(".test.ts") && !platformServiceFiles.has(name))
+      .map(name => join(dir, name)),
     join(dir, "..", "commands", "runnerCommands.ts"),
   ];
   for (const source of sources) {
