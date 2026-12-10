@@ -71,7 +71,7 @@ export function startRunnerSessions(options: {
     authenticate: attempt => service.authenticateConnection(attempt),
     onConnected: async runnerId => { await service.recordConnected(runnerId); },
     onDisconnected: runnerId => service.recordDisconnected(runnerId),
-    fenceHolders: runnerId => fenceAgentRunnerHolders(runnerId),
+    fenceHolders: (runnerId, scope) => fenceAgentRunnerHolders(runnerId, { admittedUntil: scope.admittedUntil }),
     isActive: runnerId => service.isActive(runnerId),
     directory: createRedisRunnerSessionDirectory(options.redis),
     fences: createRedisRunnerFenceSchedule(options.redis),

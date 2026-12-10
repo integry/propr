@@ -15,7 +15,8 @@ import WebSocket, { createWebSocketStream } from 'ws';
 import { RUNNER_SESSION_FORWARD_HOST, RUNNER_SESSION_FORWARD_PORT, RUNNER_SESSION_SUBPROTOCOL, type RunnerRunSpec } from '@propr/shared';
 import {
     RemoteRunnerService, RunnerSessionHub, closeConnection, createMemoryRunnerFenceQueue, createMemoryRunnerFenceSchedule,
-    createMemoryRunnerSessionDirectory, loadRunnerHostPrivateKey, opensshPrivateKey, type RunnerFenceQueue
+    createMemoryRunnerSessionDirectory, loadRunnerHostPrivateKey, opensshPrivateKey, type RunnerFenceQueue, type RunnerFenceSchedule,
+    type RunnerFenceScope, type RunnerSessionDirectory, type RunnerSessionHubOptions
 } from '@propr/core';
 import { createRunnerRoutes } from '../routes/runnerRoutes.js';
 import { attachRunnerSockets } from '../runnerSockets.js';
@@ -70,7 +71,8 @@ export const cleanups: Array<() => Promise<void> | void> = [];
 export async function startApi(options: {
     port?: number; keepaliveIntervalMs?: number; keepaliveCountMax?: number; leaseWindowMs?: number; onClose?: (code: number) => void;
     fences?: RunnerFenceQueue; now?: () => number; advertise?: boolean; checkActive?: boolean; fenceSweepMs?: number;
-    fenceHolders?: (runnerId: string) => Promise<number>;
+    fenceHolders?: (runnerId: string, scope: RunnerFenceScope) => Promise<number>;
+    authenticate?: RunnerSessionHubOptions['authenticate']; watches?: RunnerFenceSchedule; directory?: RunnerSessionDirectory;
 } = {}): Promise<ApiProcess> {
     const app = express();
     app.use(express.json());
@@ -80,14 +82,14 @@ export async function startApi(options: {
     let advertised = '';
     const hub = new RunnerSessionHub({
         hostKey: async () => opensshPrivateKey(await loadRunnerHostPrivateKey(database, secretEnvironment)),
-        authenticate: attempt => service.authenticateConnection(attempt),
+        authenticate: options.authenticate ?? (attempt => service.authenticateConnection(attempt)),
         onConnected: async runnerId => { await service.recordConnected(runnerId); },
         onDisconnected: runnerId => service.recordDisconnected(runnerId),
         fenceHolders: options.fenceHolders ?? (async runnerId => { fenced.push(runnerId); return 1; }),
         ...(options.checkActive === false ? {} : { isActive: (runnerId: string) => service.isActive(runnerId) }),
-        directory,
+        directory: options.directory ?? directory,
         fences: options.fences ?? fences,
-        watches,
+        watches: options.watches ?? watches,
         advertiseUrl: () => advertised,
         keepaliveIntervalMs: options.keepaliveIntervalMs ?? 1_000,
         keepaliveCountMax: options.keepaliveCountMax ?? 3,

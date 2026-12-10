@@ -101,6 +101,28 @@ describe('dial-out runner transport', () => {
         await assert.rejects(stranger.run(), DialOutRefusedError);
     });
 
+    test('a runner whose login cannot be checked (the database failed) is not refused, and connects once it recovers', async () => {
+        let outage = 2;
+        const codes: number[] = [];
+        const api = await startApi({
+            onClose: code => codes.push(code),
+            authenticate: async attempt => {
+                if (outage-- > 0) throw new Error('connect ECONNREFUSED 127.0.0.1:5432');
+                return service.authenticateConnection(attempt);
+            },
+        });
+        const joined = await enrolledRunner(api);
+        const statuses: DialOutStatus[] = [];
+        const connector = dialOut(api, joined, { onStatus: status => statuses.push(status) });
+        const running = connector.run();
+        await eventually(() => api.hub.hasSession('laptop'), 5_000, 'the session once the database is back');
+        assert.equal(statuses.some(status => status.state === 'refused'), false, 'a failure to check the login is not a refusal');
+        assert.equal(statuses.filter(status => status.state === 'waiting').length, 2, 'each failed attempt is retried with backoff');
+        assert.deepEqual(codes.slice(0, 2), [RUNNER_SESSION_CLOSE.unavailable, RUNNER_SESSION_CLOSE.unavailable]);
+        connector.stop();
+        await running;
+    });
+
     test('an instance without the pinned host key is refused by the runner', async () => {
         const api = await startApi();
         const joined = await enrolledRunner(api);

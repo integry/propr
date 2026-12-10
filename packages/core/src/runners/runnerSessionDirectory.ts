@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Redis } from 'ioredis';
 import { runnerSessionHolderKey, type RunnerSessionHolderRecord } from '@propr/shared';
-import type { RunnerFenceQueue, RunnerFenceSchedule } from './runnerSessionFences.js';
+import type { RunnerFenceClaim, RunnerFenceQueue, RunnerFenceSchedule } from './runnerSessionFences.js';
 
 /**
  * Which API process holds each runner's session, so a worker in any process
@@ -126,12 +126,14 @@ return 0
 `;
 
 // KEYS: the fence schedule, the fence's claim, the runner's session holder record.
+// Replies {token, claimed at (Redis TIME, ms)}, or false.
 const CLAIM_FENCE = `
 local score = redis.call('ZSCORE', KEYS[1], ARGV[1])
 if not score or tonumber(score) > tonumber(ARGV[2]) then return false end
 if redis.call('EXISTS', KEYS[2]) == 1 or redis.call('EXISTS', KEYS[3]) == 1 then return false end
+local t = redis.call('TIME')
 redis.call('SET', KEYS[2], ARGV[3], 'PX', ARGV[4])
-return ARGV[3]
+return {ARGV[3], tostring(t[1] * 1000 + math.floor(t[2] / 1000))}
 `;
 
 const CANCEL_UNCLAIMED_FENCE = `
@@ -182,11 +184,14 @@ export function createRedisRunnerFenceSchedule(redis: ScheduleRedis, key: string
         async cancel(runnerId) {
             return Number(await redis.eval(CANCEL_UNCLAIMED_FENCE, 2, key, claimKey(runnerId), runnerId)) === 1 ? 'cancelled' : 'fencing';
         },
-        async claim(runnerId, now, holdMs) {
+        async claim(runnerId, now, holdMs): Promise<RunnerFenceClaim | null> {
             const token = randomUUID();
             const result = await redis.eval(CLAIM_FENCE, 3, key, claimKey(runnerId), runnerSessionHolderKey(runnerId),
                 runnerId, String(now), token, String(Math.max(1, Math.round(holdMs))));
-            return result === token ? token : null;
+            if (!Array.isArray(result) || result[0] !== token) return null;
+            const claimedAt = Number(result[1]);
+            if (!Number.isFinite(claimedAt)) throw new Error('The fence claim did not report its time');
+            return { token, claimedAt };
         },
         async finish(runnerId, token) {
             await redis.eval(FINISH_CLAIMED_FENCE, 2, key, claimKey(runnerId), runnerId, token, '1');

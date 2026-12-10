@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import type { RunnerFenceQueue } from '@propr/core';
+import type { RunnerFenceQueue, RunnerFenceSchedule, RunnerFenceScope, RunnerSessionDirectory } from '@propr/core';
 import { eventually } from '../../cli/src/runner/testing/testInstance.js';
 import {
-    directory, enrolledRunner, fenced, fences, installDialOutHarness, rawSession, service, startApi, watches
+    cleanups, directory, enrolledRunner, fenced, fences, installDialOutHarness, rawSession, service, startApi, watches
 } from './runnerDialOutHarness.js';
 
 installDialOutHarness();
@@ -112,5 +112,86 @@ describe('dial-out runner fences', () => {
         assert.equal(await opening, true, 'the channel opens once the fence is done');
         assert.equal(fences.entries.has('laptop'), false);
         assert.ok((await service.getRunner('laptop'))?.connectedAt);
+    });
+
+    test('a sweep stalled past its claim fences only the holders admitted by its claim, never work admitted after the reconnect', async () => {
+        const api = await startApi({ leaseWindowMs: 1_000, fenceSweepMs: 60_000 });
+        const joined = await enrolledRunner(api);
+        const first = await rawSession(api.url, joined);
+        await eventually(() => api.hub.hasSession('laptop'), 5_000, 'the session');
+        first.client.end();
+        first.socket.terminate();
+        await eventually(() => fences.entries.has('laptop'), 5_000, 'the fence owed to the disconnect');
+
+        // Another API process claims the due fence (its claim lapses fast here), then stalls before fencing.
+        const entered = gate();
+        const resume = gate();
+        const scopes: RunnerFenceScope[] = [];
+        const lapsing: RunnerFenceQueue = { ...fences, claim: (runnerId, now) => fences.claim(runnerId, now, 50) };
+        const sweeper = await startApi({
+            fences: lapsing, now: () => Date.now() + 1_000, fenceSweepMs: 60_000,
+            fenceHolders: async (runnerId, scope) => { scopes.push(scope); entered.open(); await resume.wait; fenced.push(runnerId); return 0; },
+        });
+        const sweep = sweeper.hub.sweepFences();
+        await entered.wait;
+
+        // The claim lapses; the runner reconnects, its announcement cancels the fence, and new work is admitted from then on.
+        await new Promise(resolve => setTimeout(resolve, 100));
+        await rawSession(api.url, joined);
+        await eventually(async () => Boolean(await directory.lookup('laptop')), 5_000, 'the new session record');
+        assert.equal(fences.entries.has('laptop'), false);
+        const admittedAfterReconnect = Date.now();
+
+        resume.open();
+        await sweep;
+        assert.equal(scopes.length, 1);
+        assert.ok(scopes[0]!.admittedUntil < admittedAfterReconnect, 'the stale sweep cannot reach work admitted on the new session');
+    });
+
+    test('a reconnecting runner records its session watch before its pending fence goes, so a crash in between stays recoverable', async () => {
+        const api = await startApi({ leaseWindowMs: 1_000, fenceSweepMs: 60_000 });
+        const joined = await enrolledRunner(api);
+        const first = await rawSession(api.url, joined);
+        await eventually(() => api.hub.hasSession('laptop'), 5_000, 'the session');
+        first.client.end();
+        first.socket.terminate();
+        await eventually(() => fences.entries.has('laptop') && !watches.entries.has('laptop'), 5_000, 'the fence owed, and no watch');
+
+        // The next API process cannot write the watch at first, and dies right after the fence is cancelled
+        // (it never records the session).
+        let watchFailures = 2;
+        const flakyWatches: RunnerFenceSchedule = {
+            ...watches,
+            schedule: async (runnerId, dueAt) => {
+                if (watchFailures-- > 0) throw new Error('Redis connection lost');
+                await watches.schedule(runnerId, dueAt);
+            },
+        };
+        const watchedAtCancel: boolean[] = [];
+        const observed: RunnerFenceQueue = {
+            ...fences,
+            cancel: async runnerId => { watchedAtCancel.push(watches.entries.has(runnerId)); return fences.cancel(runnerId); },
+        };
+        const died = gate();
+        const revive = gate();
+        const dead: RunnerSessionDirectory = { ...directory, claim: async () => { died.open(); await revive.wait; } };
+        const dying = await startApi({ fences: observed, watches: flakyWatches, directory: dead, fenceSweepMs: 60_000 });
+        // The stalled announcement resumes only at cleanup (cleanups run in reverse), so the process can close.
+        cleanups.push(() => revive.open());
+        await rawSession(dying.url, joined);
+        await died.wait;
+        assert.equal(fences.entries.has('laptop'), false, 'the fence was cancelled');
+        assert.ok(watchedAtCancel.length > 0 && watchedAtCancel.every(Boolean), 'never cancelled without the watch in place');
+        assert.ok(watchFailures < 0, 'the cancel waited for the watch to be written');
+
+        // A surviving process finds the watch overdue and no session recorded: the fence is owed again.
+        let offset = 0;
+        const survivor = await startApi({ now: () => Date.now() + offset, leaseWindowMs: 1_000, fenceSweepMs: 60_000 });
+        offset += 61_000;
+        assert.deepEqual(await survivor.hub.sweepWatches(), ['laptop']);
+        assert.ok(fences.entries.has('laptop'));
+        offset += 1_000;
+        assert.deepEqual(await survivor.hub.sweepFences(), ['laptop']);
+        assert.deepEqual(fenced, ['laptop']);
     });
 });

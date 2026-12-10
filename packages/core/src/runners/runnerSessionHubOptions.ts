@@ -1,7 +1,7 @@
 import type { Connection } from 'ssh2';
 import type { RemoteRunnerConnectionAttempt } from './remoteRunnerService.js';
 import type { RunnerSessionDirectory } from './runnerSessionDirectory.js';
-import type { RunnerFenceQueue, RunnerFenceSchedule } from './runnerSessionFences.js';
+import type { RunnerFenceQueue, RunnerFenceSchedule, RunnerFenceScope } from './runnerSessionFences.js';
 
 /** The WebSocket (or other byte transport) a runner session arrived on. */
 export interface RunnerSessionTransport {
@@ -17,8 +17,12 @@ export interface RunnerSessionHubOptions {
     onConnected?: (runnerId: string) => Promise<void>;
     /** Called when a runner has no session left anywhere: it is marked disconnected. */
     onDisconnected?: (runnerId: string) => Promise<void>;
-    /** Fences the admission holders on a runner whose session stayed gone past the lease window. */
-    fenceHolders?: (runnerId: string) => Promise<number>;
+    /**
+     * Fences the admission holders on a runner whose session stayed gone past
+     * the lease window: only those admitted by `scope.admittedUntil`, never
+     * work admitted after the runner reconnected.
+     */
+    fenceHolders?: (runnerId: string, scope: RunnerFenceScope) => Promise<number>;
     /**
      * Whether the runner may still use its session (it is not revoked). Checked
      * before each protocol channel is opened and on every record refresh, so a

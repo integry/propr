@@ -68,6 +68,8 @@ export const DEFAULT_RUNNER_KEEPALIVE_COUNT_MAX = 3;
 export const RUNNER_SESSION_CLOSE = {
     /** The API process is stopping (restart, deploy or idle shutdown): reconnect with backoff. */
     serverStopping: 1012,
+    /** The instance could not check the runner (its database or Redis failed): reconnect with backoff. */
+    unavailable: 1011,
     /** The runner was refused: wrong key, unknown, not enrolled or revoked. Reconnecting will not help. */
     refused: 4403,
     /** Another session of the same runner replaced this one. */

@@ -31,7 +31,8 @@ import type { RunnerSessionHubOptions, RunnerSessionTransport, RunnerHubSession 
 
 export type { RunnerSessionHubOptions, RunnerSessionTransport } from './runnerSessionHubOptions.js';
 export {
-    RunnerNotConnectedError, createMemoryRunnerFenceQueue, createMemoryRunnerFenceSchedule, type RunnerFenceQueue, type RunnerFenceSchedule,
+    RunnerNotConnectedError, createMemoryRunnerFenceQueue, createMemoryRunnerFenceSchedule, type RunnerFenceClaim, type RunnerFenceQueue,
+    type RunnerFenceSchedule, type RunnerFenceScope,
 } from './runnerSessionFences.js';
 
 const { Server } = ssh2;
@@ -111,7 +112,7 @@ export class RunnerSessionHub {
             key => this.serve(stream, transport, key),
             (error: unknown) => {
                 logger.error({ err: error instanceof Error ? error.message : String(error) }, '[runners] The runner host key is unusable; refusing runner sessions');
-                transport.close(1011, 'The instance cannot use its runner host key');
+                transport.close(RUNNER_SESSION_CLOSE.unavailable, 'The instance cannot use its runner host key');
             },
         );
     }
@@ -168,12 +169,14 @@ export class RunnerSessionHub {
                         ctx.accept();
                     },
                     (error: unknown) => {
-                        ctx.reject([]);
                         if (error instanceof RemoteRunnerError) {
+                            ctx.reject([]);
                             closeTransport(RUNNER_SESSION_CLOSE.refused, 'Runner connection refused');
                         } else {
+                            // Not a refusal: no SSH authentication failure is sent (the runner reads one as permanent).
+                            // The transport closes as retryable and the runner reconnects with backoff.
                             logger.error({ runnerId: claimed, err: error instanceof Error ? error.message : String(error) }, '[runners] Could not authenticate a runner session');
-                            closeTransport(1011, 'Runner authentication is unavailable');
+                            closeTransport(RUNNER_SESSION_CLOSE.unavailable, 'Runner authentication is unavailable');
                         }
                         client.end();
                     },
@@ -294,7 +297,10 @@ export class RunnerSessionHub {
 
     private async announce(session: Session): Promise<void> {
         // The fence owed to an earlier disconnect is cancelled, or waited out when a sweep is carrying it out, before the session is used.
-        await cancelPendingFence(this.fences, session.runnerId, () => session.ended);
+        // The session watch is written first, before every attempt: should this process die once the fence is gone, the
+        // watch falls due and a sweep marks the runner disconnected and owes the fence again.
+        await cancelPendingFence(this.fences, session.runnerId, () => session.ended,
+            () => this.watches.schedule(session.runnerId, this.now() + RUNNER_SESSION_RECORD_TTL_MS));
         session.markFenceCleared();
         // A session that ended meanwhile is not published: its teardown runs next.
         if (session.ended) return;
