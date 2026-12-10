@@ -14,8 +14,8 @@ import ssh2 from 'ssh2';
 import WebSocket, { createWebSocketStream } from 'ws';
 import { RUNNER_SESSION_FORWARD_HOST, RUNNER_SESSION_FORWARD_PORT, RUNNER_SESSION_SUBPROTOCOL, type RunnerRunSpec } from '@propr/shared';
 import {
-    RemoteRunnerService, RunnerSessionHub, closeConnection, createMemoryRunnerFenceSchedule, createMemoryRunnerSessionDirectory,
-    loadRunnerHostPrivateKey, opensshPrivateKey, type RunnerFenceSchedule
+    RemoteRunnerService, RunnerSessionHub, closeConnection, createMemoryRunnerFenceQueue, createMemoryRunnerFenceSchedule,
+    createMemoryRunnerSessionDirectory, loadRunnerHostPrivateKey, opensshPrivateKey, type RunnerFenceQueue
 } from '@propr/core';
 import { createRunnerRoutes } from '../routes/runnerRoutes.js';
 import { attachRunnerSockets } from '../runnerSockets.js';
@@ -62,14 +62,15 @@ export let service: RemoteRunnerService;
 export let fenced: string[];
 export let configDir: string;
 export const directory = createMemoryRunnerSessionDirectory();
-export const fences = createMemoryRunnerFenceSchedule();
+export const fences = createMemoryRunnerFenceQueue(directory);
 export const watches = createMemoryRunnerFenceSchedule();
 export const cleanups: Array<() => Promise<void> | void> = [];
 
 /** One API process: the enrolment route behind the idle middleware, and the runner sockets. */
 export async function startApi(options: {
     port?: number; keepaliveIntervalMs?: number; keepaliveCountMax?: number; leaseWindowMs?: number; onClose?: (code: number) => void;
-    fences?: RunnerFenceSchedule; now?: () => number; advertise?: boolean; checkActive?: boolean; fenceSweepMs?: number;
+    fences?: RunnerFenceQueue; now?: () => number; advertise?: boolean; checkActive?: boolean; fenceSweepMs?: number;
+    fenceHolders?: (runnerId: string) => Promise<number>;
 } = {}): Promise<ApiProcess> {
     const app = express();
     app.use(express.json());
@@ -82,7 +83,7 @@ export async function startApi(options: {
         authenticate: attempt => service.authenticateConnection(attempt),
         onConnected: async runnerId => { await service.recordConnected(runnerId); },
         onDisconnected: runnerId => service.recordDisconnected(runnerId),
-        fenceHolders: async runnerId => { fenced.push(runnerId); return 1; },
+        fenceHolders: options.fenceHolders ?? (async runnerId => { fenced.push(runnerId); return 1; }),
         ...(options.checkActive === false ? {} : { isActive: (runnerId: string) => service.isActive(runnerId) }),
         directory,
         fences: options.fences ?? fences,
@@ -173,6 +174,7 @@ export function installDialOutHarness(): void {
         configDir = mkdtempSync(join(tmpdir(), 'propr-runner-join-'));
         directory.records.clear();
         fences.entries.clear();
+        fences.claims.clear();
         watches.entries.clear();
     });
 

@@ -1,7 +1,7 @@
 import type { Connection } from 'ssh2';
 import type { RemoteRunnerConnectionAttempt } from './remoteRunnerService.js';
 import type { RunnerSessionDirectory } from './runnerSessionDirectory.js';
-import type { RunnerFenceSchedule } from './runnerSessionFences.js';
+import type { RunnerFenceQueue, RunnerFenceSchedule } from './runnerSessionFences.js';
 
 /** The WebSocket (or other byte transport) a runner session arrived on. */
 export interface RunnerSessionTransport {
@@ -26,7 +26,7 @@ export interface RunnerSessionHubOptions {
      */
     isActive?: (runnerId: string) => Promise<boolean>;
     directory?: RunnerSessionDirectory;
-    fences?: RunnerFenceSchedule;
+    fences?: RunnerFenceQueue;
     /** Deadlines live sessions' holders keep pushing forward; one that passes means the holder died. */
     watches?: RunnerFenceSchedule;
     /** How often the holder refreshes its session records (default `RUNNER_SESSION_RECORD_REFRESH_MS`). */
@@ -54,6 +54,9 @@ export interface RunnerHubSession {
     transport: RunnerSessionTransport;
     forwardReady: Promise<void>;
     markForwardReady: () => void;
+    /** Settles once the fence owed to an earlier disconnect is cancelled (or carried out); no channel opens before. */
+    fenceCleared: Promise<void>;
+    markFenceCleared: () => void;
     /** Set when another session of this runner replaced this one. */
     replaced: boolean;
     ended: boolean;

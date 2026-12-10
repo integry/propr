@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import { RemoteRunnerService, RUNNER_SESSION_RECORD_TTL_MS, setRunnerRevocationPublisher, type RunnerFenceSchedule } from '@propr/core';
+import { RemoteRunnerService, RUNNER_SESSION_RECORD_TTL_MS, setRunnerRevocationPublisher, type RunnerFenceQueue } from '@propr/core';
 import { DialOutRefusedError } from '../../cli/src/runner/dialOut.js';
 import { eventually } from '../../cli/src/runner/testing/testInstance.js';
 import { admin } from './runnerTestHelpers.js';
@@ -82,7 +82,7 @@ describe('dial-out runner sessions across API processes', () => {
         let release!: () => void;
         const gate = new Promise<void>(resolve => { release = resolve; });
         // Cancelling the pending fence (the announcement's first step) waits until the session has ended.
-        const gated: RunnerFenceSchedule = { ...fences, cancel: async runnerId => { await gate; await fences.cancel(runnerId); } };
+        const gated: RunnerFenceQueue = { ...fences, cancel: async runnerId => { await gate; return fences.cancel(runnerId); } };
         const api = await startApi({ fences: gated });
         const joined = await enrolledRunner(api);
         const { client, socket } = await rawSession(api.url, joined);

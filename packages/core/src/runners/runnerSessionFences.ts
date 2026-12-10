@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import logger from '../utils/logger.js';
 import { RUNNER_SESSION_RECORD_TTL_MS, type RunnerSessionDirectory } from './runnerSessionDirectory.js';
 
@@ -10,15 +11,47 @@ export class RunnerNotConnectedError extends Error {
     }
 }
 
-/** Pending fences of runners whose session ended, so another process can carry them out after a restart. */
+/** Deadlines kept per runner (the watch over live sessions). */
 export interface RunnerFenceSchedule {
     schedule(runnerId: string, dueAt: number): Promise<void>;
     cancel(runnerId: string): Promise<void>;
-    /** Runner ids whose fence is due at `now`. */
+    /** Runner ids whose deadline is due at `now`. */
     due(now: number): Promise<string[]>;
     /** Removes the entry when it is still the one due at or before `now`. */
     complete(runnerId: string, now: number): Promise<void>;
 }
+
+/** What cancelling a pending fence found: none is pending any more, or a sweep is carrying it out. */
+export type RunnerFenceCancel = 'cancelled' | 'fencing';
+
+/**
+ * Pending fences of runners whose session ended, so another process can carry
+ * them out after a restart. A sweep claims a fence before carrying it out,
+ * and only while it is due, unclaimed and no session of the runner is
+ * recorded; a reconnecting runner's announcement cancels the fence only while
+ * it is unclaimed. Claim and cancel exclude each other, so a fence is either
+ * cancelled by the reconnect or carried out before the new session is used.
+ */
+export interface RunnerFenceQueue {
+    schedule(runnerId: string, dueAt: number): Promise<void>;
+    /** Removes a pending, unclaimed fence; `fencing` (nothing removed) while a sweep holds its claim. */
+    cancel(runnerId: string): Promise<RunnerFenceCancel>;
+    /** Runner ids whose fence is due at `now`. */
+    due(now: number): Promise<string[]>;
+    /**
+     * Claims the fence for carrying it out: only when it is due at `now`, not
+     * claimed, and no session of the runner is recorded. The claim lapses after
+     * `holdMs`. Returns the claim token, or null.
+     */
+    claim(runnerId: string, now: number, holdMs: number): Promise<string | null>;
+    /** Removes the fence carried out under `token`, with its claim. */
+    finish(runnerId: string, token: string): Promise<void>;
+    /** Gives up the claim `token` (the fence stays pending, to be retried). */
+    release(runnerId: string, token: string): Promise<void>;
+}
+
+/** How long a sweep's claim on a fence it carries out lasts; a reconnect waits at most this long for it. */
+export const RUNNER_FENCE_CLAIM_HOLD_MS = 60_000;
 
 export function createMemoryRunnerFenceSchedule(): RunnerFenceSchedule & { entries: Map<string, number> } {
     const entries = new Map<string, number>();
@@ -31,10 +64,70 @@ export function createMemoryRunnerFenceSchedule(): RunnerFenceSchedule & { entri
     };
 }
 
+/** A fence queue in this process's memory; `directory` is consulted for a recorded session when claiming. */
+export function createMemoryRunnerFenceQueue(directory?: Pick<RunnerSessionDirectory, 'lookup'>): RunnerFenceQueue & {
+    entries: Map<string, number>; claims: Map<string, { token: string; expiresAt: number }>;
+} {
+    const entries = new Map<string, number>();
+    const claims = new Map<string, { token: string; expiresAt: number }>();
+    const claimed = (runnerId: string) => {
+        const claim = claims.get(runnerId);
+        if (claim && claim.expiresAt <= Date.now()) claims.delete(runnerId);
+        return claims.get(runnerId);
+    };
+    return {
+        entries,
+        claims,
+        async schedule(runnerId, dueAt) { entries.set(runnerId, dueAt); },
+        async cancel(runnerId) {
+            if (claimed(runnerId)) return 'fencing';
+            entries.delete(runnerId);
+            return 'cancelled';
+        },
+        async due(now) { return [...entries].filter(([, dueAt]) => dueAt <= now).map(([runnerId]) => runnerId); },
+        async claim(runnerId, now, holdMs) {
+            const recorded = directory ? await directory.lookup(runnerId) : null;
+            // Checked together after the lookup, with no await between them and the claim.
+            if (recorded || (entries.get(runnerId) ?? Infinity) > now || claimed(runnerId)) return null;
+            const token = randomUUID();
+            claims.set(runnerId, { token, expiresAt: Date.now() + holdMs });
+            return token;
+        },
+        async finish(runnerId, token) {
+            if (claimed(runnerId)?.token !== token) return;
+            claims.delete(runnerId);
+            entries.delete(runnerId);
+        },
+        async release(runnerId, token) {
+            if (claimed(runnerId)?.token === token) claims.delete(runnerId);
+        },
+    };
+}
+
+/**
+ * Cancels the pending fence of a runner whose new session is being announced,
+ * waiting out a fence a sweep is carrying out (and retrying when the schedule
+ * cannot be reached), so the new session is never used while its runner's
+ * holders are being fenced. Gives up when `ended` turns true.
+ */
+export async function cancelPendingFence(fences: RunnerFenceQueue, runnerId: string, ended: () => boolean): Promise<void> {
+    let delayMs = 50;
+    while (!ended()) {
+        try {
+            if (await fences.cancel(runnerId) === 'cancelled') return;
+            logger.info({ runnerId }, '[runners] A reconnected runner\'s fence is being carried out; waiting for it before using the session');
+        } catch (error) {
+            logger.warn({ runnerId, err: String(error) }, '[runners] Could not cancel the pending fence of a reconnected runner; retrying');
+        }
+        await new Promise(resolve => setTimeout(resolve, delayMs));
+        delayMs = Math.min(delayMs * 2, 2_000);
+    }
+}
+
 /** What the session hub's sweeps read and act on. */
 export interface RunnerSweepContext {
     directory: RunnerSessionDirectory;
-    fences: RunnerFenceSchedule;
+    fences: RunnerFenceQueue;
     watches: RunnerFenceSchedule;
     now: () => number;
     leaseWindowMs: number;
@@ -95,12 +188,24 @@ export async function sweepDueRunnerFences(context: RunnerSweepContext): Promise
     }
     for (const runnerId of due) {
         try {
-            if (await sessionHeld(context, runnerId)) {
+            if (context.hasSession(runnerId)) {
                 await context.fences.cancel(runnerId);
                 continue;
             }
-            const count = await (context.fenceHolders?.(runnerId) ?? Promise.resolve(0));
-            await context.fences.complete(runnerId, context.now());
+            // The claim checks, with the fence still pending, that no session is recorded; a reconnect cannot cancel it meanwhile.
+            const token = await context.fences.claim(runnerId, context.now(), RUNNER_FENCE_CLAIM_HOLD_MS);
+            if (!token) {
+                if (await sessionHeld(context, runnerId)) await context.fences.cancel(runnerId);
+                continue;
+            }
+            let count: number;
+            try {
+                count = await (context.fenceHolders?.(runnerId) ?? Promise.resolve(0));
+            } catch (error) {
+                await context.fences.release(runnerId, token).catch(() => undefined);
+                throw error;
+            }
+            await context.fences.finish(runnerId, token);
             fenced.push(runnerId);
             logger.warn({ runnerId, fencedHolders: count }, '[runners] Runner stayed disconnected past the lease window; its holders are fenced');
         } catch (error) {

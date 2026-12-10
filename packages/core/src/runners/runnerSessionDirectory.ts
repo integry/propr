@@ -1,5 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import type { Redis } from 'ioredis';
 import { runnerSessionHolderKey, type RunnerSessionHolderRecord } from '@propr/shared';
+import type { RunnerFenceQueue, RunnerFenceSchedule } from './runnerSessionFences.js';
 
 /**
  * Which API process holds each runner's session, so a worker in any process
@@ -123,23 +125,74 @@ if score and tonumber(score) <= tonumber(ARGV[2]) then redis.call('ZREM', KEYS[1
 return 0
 `;
 
+// KEYS: the fence schedule, the fence's claim, the runner's session holder record.
+const CLAIM_FENCE = `
+local score = redis.call('ZSCORE', KEYS[1], ARGV[1])
+if not score or tonumber(score) > tonumber(ARGV[2]) then return false end
+if redis.call('EXISTS', KEYS[2]) == 1 or redis.call('EXISTS', KEYS[3]) == 1 then return false end
+redis.call('SET', KEYS[2], ARGV[3], 'PX', ARGV[4])
+return ARGV[3]
+`;
+
+const CANCEL_UNCLAIMED_FENCE = `
+if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
+redis.call('ZREM', KEYS[1], ARGV[1])
+return 1
+`;
+
+const FINISH_CLAIMED_FENCE = `
+if redis.call('GET', KEYS[2]) ~= ARGV[2] then return 0 end
+redis.call('DEL', KEYS[2])
+if ARGV[3] == '1' then redis.call('ZREM', KEYS[1], ARGV[1]) end
+return 1
+`;
+
+type ScheduleRedis = Pick<Redis, 'zadd' | 'zrem' | 'zrangebyscore' | 'eval'>;
+
+/** Deadlines per runner in a sorted set of the instance Redis. */
+function createRedisDeadlineSchedule(redis: ScheduleRedis, key: string): RunnerFenceSchedule {
+    return {
+        async schedule(runnerId, dueAt) {
+            await redis.zadd(key, dueAt, runnerId);
+        },
+        async cancel(runnerId) {
+            await redis.zrem(key, runnerId);
+        },
+        async due(now) {
+            return redis.zrangebyscore(key, '-inf', now);
+        },
+        async complete(runnerId, now) {
+            await redis.eval(COMPLETE_IF_DUE, 1, key, runnerId, String(now));
+        },
+    };
+}
+
 /**
  * Fences owed to runners whose session ended, in the instance Redis, so a
  * fence is still carried out when the API process that scheduled it restarts.
+ * Claiming a fence and cancelling it are atomic with each other and with the
+ * runner's session holder record (see `RunnerFenceQueue`).
  */
-export function createRedisRunnerFenceSchedule(redis: Pick<Redis, 'zadd' | 'zrem' | 'zrangebyscore' | 'eval'>, key: string = FENCE_SCHEDULE_KEY) {
+export function createRedisRunnerFenceSchedule(redis: ScheduleRedis, key: string = FENCE_SCHEDULE_KEY): RunnerFenceQueue {
+    const deadlines = createRedisDeadlineSchedule(redis, key);
+    const claimKey = (runnerId: string) => `${key}:claim:${runnerId}`;
     return {
-        async schedule(runnerId: string, dueAt: number): Promise<void> {
-            await redis.zadd(key, dueAt, runnerId);
+        schedule: deadlines.schedule,
+        due: deadlines.due,
+        async cancel(runnerId) {
+            return Number(await redis.eval(CANCEL_UNCLAIMED_FENCE, 2, key, claimKey(runnerId), runnerId)) === 1 ? 'cancelled' : 'fencing';
         },
-        async cancel(runnerId: string): Promise<void> {
-            await redis.zrem(key, runnerId);
+        async claim(runnerId, now, holdMs) {
+            const token = randomUUID();
+            const result = await redis.eval(CLAIM_FENCE, 3, key, claimKey(runnerId), runnerSessionHolderKey(runnerId),
+                runnerId, String(now), token, String(Math.max(1, Math.round(holdMs))));
+            return result === token ? token : null;
         },
-        async due(now: number): Promise<string[]> {
-            return redis.zrangebyscore(key, '-inf', now);
+        async finish(runnerId, token) {
+            await redis.eval(FINISH_CLAIMED_FENCE, 2, key, claimKey(runnerId), runnerId, token, '1');
         },
-        async complete(runnerId: string, now: number): Promise<void> {
-            await redis.eval(COMPLETE_IF_DUE, 1, key, runnerId, String(now));
+        async release(runnerId, token) {
+            await redis.eval(FINISH_CLAIMED_FENCE, 2, key, claimKey(runnerId), runnerId, token, '0');
         },
     };
 }
@@ -151,6 +204,6 @@ export function createRedisRunnerFenceSchedule(redis: Pick<Redis, 'zadd' | 'zrem
  * passes and any surviving or restarted API process marks the runner
  * disconnected and schedules its fence.
  */
-export function createRedisRunnerSessionWatch(redis: Pick<Redis, 'zadd' | 'zrem' | 'zrangebyscore' | 'eval'>) {
-    return createRedisRunnerFenceSchedule(redis, SESSION_WATCH_KEY);
+export function createRedisRunnerSessionWatch(redis: ScheduleRedis): RunnerFenceSchedule {
+    return createRedisDeadlineSchedule(redis, SESSION_WATCH_KEY);
 }

@@ -24,17 +24,15 @@ import type { RunnerSessionHolderRecord } from '@propr/shared';
 import { spkiPemFromSshBlob } from './runnerSshKeys.js';
 import { createInstanceStreamChannel } from './runnerStreamChannel.js';
 import {
-    RunnerNotConnectedError,
-    createMemoryRunnerFenceSchedule,
-    sweepDueRunnerFences,
-    sweepLostRunnerSessions,
-    type RunnerFenceSchedule,
-    type RunnerSweepContext,
+    RunnerNotConnectedError, cancelPendingFence, createMemoryRunnerFenceQueue, createMemoryRunnerFenceSchedule, sweepDueRunnerFences,
+    sweepLostRunnerSessions, type RunnerFenceQueue, type RunnerFenceSchedule, type RunnerSweepContext,
 } from './runnerSessionFences.js';
 import type { RunnerSessionHubOptions, RunnerSessionTransport, RunnerHubSession as Session } from './runnerSessionHubOptions.js';
 
 export type { RunnerSessionHubOptions, RunnerSessionTransport } from './runnerSessionHubOptions.js';
-export { RunnerNotConnectedError, createMemoryRunnerFenceSchedule, type RunnerFenceSchedule } from './runnerSessionFences.js';
+export {
+    RunnerNotConnectedError, createMemoryRunnerFenceQueue, createMemoryRunnerFenceSchedule, type RunnerFenceQueue, type RunnerFenceSchedule,
+} from './runnerSessionFences.js';
 
 const { Server } = ssh2;
 
@@ -58,7 +56,7 @@ const MAX_AUTH_ATTEMPTS = 3;
 export class RunnerSessionHub {
     private readonly sessions = new Map<string, Session>();
     private readonly directory: RunnerSessionDirectory;
-    private readonly fences: RunnerFenceSchedule;
+    private readonly fences: RunnerFenceQueue;
     private readonly watches: RunnerFenceSchedule;
     private readonly holderId: string;
     private readonly now: () => number;
@@ -69,7 +67,7 @@ export class RunnerSessionHub {
 
     constructor(private readonly options: RunnerSessionHubOptions) {
         this.directory = options.directory ?? createMemoryRunnerSessionDirectory();
-        this.fences = options.fences ?? createMemoryRunnerFenceSchedule();
+        this.fences = options.fences ?? createMemoryRunnerFenceQueue(this.directory);
         this.watches = options.watches ?? createMemoryRunnerFenceSchedule();
         this.holderId = options.holderId ?? `${hostname()}:${process.pid}`;
         this.now = options.now ?? Date.now;
@@ -235,6 +233,8 @@ export class RunnerSessionHub {
     private register(runnerId: string, client: Connection, transport: RunnerSessionTransport): Session {
         let markForwardReady!: () => void;
         const forwardReady = new Promise<void>(resolve => { markForwardReady = resolve; });
+        let markFenceCleared!: () => void;
+        const fenceCleared = new Promise<void>(resolve => { markFenceCleared = resolve; });
         let unregister: () => void = () => undefined;
         const session: Session = {
             id: randomUUID(),
@@ -243,6 +243,8 @@ export class RunnerSessionHub {
             transport,
             forwardReady,
             markForwardReady,
+            fenceCleared,
+            markFenceCleared,
             replaced: false,
             ended: false,
             end: (code, reason) => {
@@ -291,11 +293,9 @@ export class RunnerSessionHub {
     }
 
     private async announce(session: Session): Promise<void> {
-        try {
-            await this.fences.cancel(session.runnerId);
-        } catch (error) {
-            logger.warn({ runnerId: session.runnerId, err: String(error) }, '[runners] Could not cancel the pending fence of a reconnected runner');
-        }
+        // The fence owed to an earlier disconnect is cancelled, or waited out when a sweep is carrying it out, before the session is used.
+        await cancelPendingFence(this.fences, session.runnerId, () => session.ended);
+        session.markFenceCleared();
         // A session that ended meanwhile is not published: its teardown runs next.
         if (session.ended) return;
         try {
@@ -344,7 +344,10 @@ export class RunnerSessionHub {
         try {
             await this.fences.schedule(runnerId, this.now() + this.leaseWindowMs);
         } catch (error) {
-            logger.warn({ runnerId, err: String(error) }, '[runners] Could not schedule the fence of a disconnected runner');
+            logger.warn({ runnerId, err: String(error) }, '[runners] Could not schedule the fence of a disconnected runner; its session watch is kept for a sweep to schedule it');
+            // The watch is the only record left of the fence owed: make it due now (failing that, it falls due at its deadline).
+            await this.watches.schedule(runnerId, this.now()).catch(() => undefined);
+            return;
         }
         // The fence is owed now; the watch over the live session is not.
         try {
@@ -430,7 +433,8 @@ export class RunnerSessionHub {
         if (!session) throw new RunnerNotConnectedError(runnerId);
         let timer: NodeJS.Timeout | undefined;
         const ready = await Promise.race([
-            session.forwardReady.then(() => true),
+            // A channel opens only once the session's runner has no fence pending or being carried out.
+            Promise.all([session.forwardReady, session.fenceCleared]).then(() => true),
             new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), FORWARD_READY_TIMEOUT_MS); timer.unref(); }),
         ]);
         clearTimeout(timer);
