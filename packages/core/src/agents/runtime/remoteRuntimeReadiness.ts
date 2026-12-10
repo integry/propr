@@ -17,7 +17,7 @@ import { isRemoteAgentType } from './remoteRunMounts.js';
  * busy task and login Sprites cannot block it.
  */
 export interface RemoteRuntimeReadiness {
-    runtime: typeof SPRITES_AGENT_RUNTIME | typeof FLY_MACHINES_AGENT_RUNTIME;
+    runtime: typeof SPRITES_AGENT_RUNTIME | typeof FLY_MACHINES_AGENT_RUNTIME | 'remote';
     ready: boolean;
     /** Why the runtime cannot run this agent, when not ready. */
     error?: string;
@@ -30,6 +30,8 @@ export interface RemoteRuntimeReadinessDeps {
     machines?: (config: FlyConfig) => Pick<MachinesApi, 'list'>;
     /** Resolves PROPR_FLY_IMAGE in its registry; throws when it does not resolve. */
     resolveFlyImage?: (config: FlyConfig) => Promise<void>;
+    /** Whether an API process holds a session of the remote runner; defaults to this process's hub, then the session directory. */
+    remoteRunnerConnected?: (runnerId: string) => Promise<boolean>;
 }
 
 function statusOf(error: unknown): number | undefined {
@@ -93,12 +95,26 @@ async function flyReadiness(config: AgentConfig, environment: NodeJS.ProcessEnv,
     return { runtime, ready: true, detail: `Fly Machines, image ${fly.image}` };
 }
 
-/** Readiness for agents on Sprites or Fly Machines; undefined for any other runtime (Docker keeps its image checks). */
+/** A remote runner: it runs this agent type, and the runner is connected (it dials out to the instance). */
+async function remoteRunnerReadiness(config: AgentConfig, runnerId: string, environment: NodeJS.ProcessEnv, deps: RemoteRuntimeReadinessDeps): Promise<RemoteRuntimeReadiness> {
+    const runtime = 'remote' as const;
+    if (!isRemoteAgentType(config.type)) return { runtime, ready: false, error: `Remote runners do not run ${config.type} agents.` };
+    const { remoteRunnerConnected, REMOTE_RUNNER_ID_SETTING } = await import('./remoteRunnerRuntime.js');
+    const id = environment[REMOTE_RUNNER_ID_SETTING]?.trim() || runnerId;
+    let connected: boolean;
+    try { connected = await (deps.remoteRunnerConnected ?? (value => remoteRunnerConnected(value, environment)))(id); }
+    catch (error) { return { runtime, ready: false, error: `Could not look up runner ${id}: ${redactSecrets((error as Error).message).slice(0, 300)}` }; }
+    if (!connected) return { runtime, ready: false, error: `Runner ${id} is not connected. Start it with propr runner run (or install it as a service), then check again.` };
+    return { runtime, ready: true, detail: `Remote runner ${id}` };
+}
+
+/** Readiness for agents on Sprites, Fly Machines or a remote runner (`runnerId`, default the kind); undefined for any other runtime (Docker keeps its image checks). */
 export async function checkRemoteRuntimeReadiness(
-    config: AgentConfig, runtime: string, environment: NodeJS.ProcessEnv = process.env, deps: RemoteRuntimeReadinessDeps = {},
+    config: AgentConfig, runtime: string, environment: NodeJS.ProcessEnv = process.env, deps: RemoteRuntimeReadinessDeps = {}, runnerId: string = runtime,
 ): Promise<RemoteRuntimeReadiness | undefined> {
     if (runtime === SPRITES_AGENT_RUNTIME) return spritesReadiness(config, environment, deps);
     if (runtime === FLY_MACHINES_AGENT_RUNTIME) return flyReadiness(config, environment, deps);
+    if (runtime === 'remote') return remoteRunnerReadiness(config, runnerId, environment, deps);
     return undefined;
 }
 
@@ -115,5 +131,5 @@ export async function checkAgentRunnerReadiness(
     // A disabled runner refuses launches of any kind; the health check reports this as the runtime being unavailable.
     const refusal = disabledAgentRunnerRefusal(runner);
     if (refusal) throw new Error(refusal);
-    return checkRemoteRuntimeReadiness(config, runner.kind, runner.environment, deps);
+    return checkRemoteRuntimeReadiness(config, runner.kind, runner.environment, deps, runner.id);
 }

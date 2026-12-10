@@ -435,6 +435,8 @@ export {
     REMOTE_LOGIN_HOME, REMOTE_LOGIN_SLOT_WAIT_MS, RemoteLoginCapacityError, sizeOpenCodeLoginPty, type RemoteLoginProcess, type RemoteLoginRequest,
 } from './agents/runtime/remoteLogin.js';
 export { checkAgentRunnerReadiness, checkRemoteRuntimeReadiness, type RemoteRuntimeReadiness, type RemoteRuntimeReadinessDeps } from './agents/runtime/remoteRuntimeReadiness.js';
+export { REMOTE_AGENT_RUNTIME, RemoteRunnerRuntime, remoteRunnerConnected, type RemoteRunnerRuntimeOptions } from './agents/runtime/remoteRunnerRuntime.js';
+export { RemoteRunnerConnection, RemoteRunnerTransportError } from './agents/runtime/remote/runnerConnection.js';
 export {
     FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME, agentRunnerKind, disabledAgentRunnerRefusal, operatorAgentRunners, selectedAgentRunner, selectedAgentRuntimeKind, selectedAgentRuntimeName, setAgentRunnerDefinitions,
     AGENT_RUNNER_SPILL_SECONDS_ENV, DEFAULT_AGENT_RUNNER_SPILL_SECONDS, agentRunnerSpillAfterMs, agentRuntimeConfigured, parseAgentRunnerList, selectedAgentRuntimeNames,

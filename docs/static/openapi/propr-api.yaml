@@ -11860,6 +11860,9 @@ components:
                 type: boolean
               mcpReverseForward:
                 type: boolean
+              mcpRunnerForward:
+                description: ProPR MCP reaches the run over a forward on a remote runner connection.
+                type: boolean
               mcpUnavailable:
                 description: Configuration guidance when agent runs cannot reach ProPR MCP.
                 type: string
@@ -12336,6 +12339,9 @@ components:
             mcpReachableUrl:
               type: boolean
               description: Runs can reach ProPR MCP at a reachable URL with a per-run token (the fallback without private networking).
+            mcpRunnerForward:
+              description: Runs on a remote runner reach ProPR MCP over a forward on the runner connection to the internal API.
+              type: boolean
             reattach:
               type: boolean
           required:
@@ -12404,6 +12410,7 @@ components:
                 - private-network
                 - reachable-url
                 - ssh-reverse-forward
+                - runner-forward
                 - unavailable
               description: How runs granted ProPR MCP reach it on this runtime.
             reason:

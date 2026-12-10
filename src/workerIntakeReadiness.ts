@@ -97,7 +97,7 @@ export async function checkWorkerIntakeReadiness(registry: AgentRegistry): Promi
     const runtimeReady = async (agent?: AgentConfig): Promise<boolean> => {
         try {
             // The runner's own settings (e.g. its token) configure the check, as they configure its runs.
-            const { kind: runtime, environment } = selectedAgentRunner(resolveAgentRunner(agent).id);
+            const { kind: runtime, environment, id } = selectedAgentRunner(resolveAgentRunner(agent).id);
             if (runtime === 'docker') {
                 docker ??= probeDockerApi().then(() => true, () => false);
                 return docker;
@@ -105,7 +105,7 @@ export async function checkWorkerIntakeReadiness(registry: AgentRegistry): Promi
             // With no agent, use the built-in Claude runtime requirements to
             // distinguish a missing runtime from a configured one awaiting login.
             const probe = agent ?? { type: 'claude', cliVersionType: 'default' } as AgentConfig;
-            const readiness = await checkRemoteRuntimeReadiness(probe, runtime, environment);
+            const readiness = await checkRemoteRuntimeReadiness(probe, runtime, environment, {}, id);
             return readiness?.ready ?? true;
         } catch {
             return false;

@@ -1,0 +1,419 @@
+/**
+ * One agent run on a remote runner, as an {@link AgentRunHandle}.
+ *
+ * The runner's event stream feeds the same run pipeline as a local Docker
+ * run, chunk by chunk as it arrives (live log, session message inspection,
+ * workflow report detection, secret redaction and the cost guard act on it);
+ * each offset is acknowledged only after the pipeline accepted its chunk
+ * (see `RemoteRunnerConnection`). The run's lease is renewed while the
+ * connection is up. When it drops the run goes on on the runner for the grace
+ * window and the task shows the runner disconnected and since when; a
+ * reattach replays the missed output in order. Past the window the run fails
+ * with a {@link RemoteRunnerTransportError}, and the runner removes it once
+ * its lease lapses.
+ */
+import { randomUUID } from 'node:crypto';
+import type { RunnerRunEvent } from '@propr/shared';
+import type { ExecutionResult } from '../../../claude/docker/dockerExecutor.js';
+import { admitCostExecution, refuseCostExecution, settleCostCapStop } from '../../../claude/docker/dockerCostCap.js';
+import { settleTimeoutStop, settleWatchdogStop } from '../../../claude/docker/dockerExecutionSettlement.js';
+import { getExecutionOwnershipContext } from '../../../claude/docker/dockerExecutionOwnership.js';
+import { WORKSPACE_RESULT_BUNDLE_FILE, WORKSPACE_RESULT_STATUS_FILE } from '../../../git/workspaceTransportScript.js';
+import logger from '../../../utils/logger.js';
+import { LiveOutputLog } from '../../impl/utils/liveOutputLog.js';
+import { ComputeUsageAccumulator } from '../computeUsageSampler.js';
+import { AgentRunStoppedError, LazyOutputStreams, type AgentRunOptions } from '../dockerRuntime.js';
+import { startRunPipeline, type RunPipeline } from '../runPipeline.js';
+import { startupStep } from '../startupStep.js';
+import type { AgentRunHandle, AgentRunSpec } from '../types.js';
+import { prepareRemoteRun, type RemoteRunExtension } from './remoteRunLaunch.js';
+import { describeStartupStep, type RemoteRunTimelineEvent, type RemoteRunTimelineRecorder } from './remoteRunTimeline.js';
+import { RemoteRunnerTransportError, type RemoteRunnerConnection, type RunnerRunListener } from './runnerConnection.js';
+import { RunnerForwardRelay } from './runnerForwardRelay.js';
+import type { RunnerMcpForwardTarget } from './runnerMcpForwardConfig.js';
+
+/** What the runtime keeps of each execution, for admission removal and liveness. */
+export interface RemoteExecutionRecord {
+    runId: string;
+    taskId?: string;
+    /** A start request was sent: the run may exist on the runner. */
+    mayExist: boolean;
+    /** The runner confirmed the run removed (or reported it reaped, or does not hold it). */
+    removed: boolean;
+    /** Local time by which the runner's lease has surely lapsed without a renewal. */
+    leaseExpiresAt: number;
+    settled: boolean;
+}
+
+export interface RemoteRunContext {
+    kind: string;
+    runnerId: string;
+    connection: RemoteRunnerConnection;
+    leaseMs: number;
+    graceMs: number;
+    timeline: RemoteRunTimelineRecorder;
+    records: Map<string, RemoteExecutionRecord>;
+    forwardTarget?: RunnerMcpForwardTarget;
+    extension?: RemoteRunExtension & { beforeLaunch?: () => Promise<void> };
+}
+
+const UNKNOWN_RUN = /Unknown run/;
+const CLONED = 'ProPR workspace transport: cloned';
+
+export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, options: AgentRunOptions): AgentRunHandle<ExecutionResult> {
+    const { connection, runnerId, kind, leaseMs, graceMs } = context;
+    const runId = `propr-${randomUUID()}`;
+    const record: RemoteExecutionRecord = { runId, ...(options.taskId ? { taskId: options.taskId } : {}), mayExist: false, removed: false, leaseExpiresAt: 0, settled: false };
+    context.records.set(runId, record);
+    const output = new LazyOutputStreams();
+    const cancellation = new AbortController();
+    const ownership = getExecutionOwnershipContext();
+    const external = AbortSignal.any([cancellation.signal, options.signal, ownership?.signal, options.executionAdmission?.signal].filter((s): s is AbortSignal => !!s));
+    const runOptions = { ...options, agentRun: { spec, onOutput: output.write.bind(output) } };
+    const timeout = options.timeout ?? 300_000;
+    const preserve = options.preserveOutputOnTimeout ?? false;
+    const diagnostics: string[] = [];
+    const failures: string[] = [];
+    const callbacks = new Set<Promise<void>>();
+    let resolveExit!: () => void;
+    const exited$ = new Promise<void>(resolve => { resolveExit = resolve; });
+    const exit = { promise: exited$, resolve: () => resolveExit() };
+    let pipeline: RunPipeline | undefined;
+    let exited = false;
+    let exitCode: number | null = null;
+    let exitAt: number | undefined;
+    let settled = false;
+    let stopping = false;
+    let timedOut = false;
+    let costMessage: string | undefined;
+    let callbackError: unknown;
+    let transportError: RemoteRunnerTransportError | undefined;
+    let emulation: string | undefined;
+    let startedAt: number | undefined;
+    let acceptedAt: number | undefined;
+    let usage: ComputeUsageAccumulator | undefined;
+    let clockSkew: number | undefined;
+    let renewTimer: NodeJS.Timeout | undefined;
+    let timeoutTimer: NodeJS.Timeout | undefined;
+    let graceTimer: NodeJS.Timeout | undefined;
+    let forward: RunnerForwardRelay | undefined;
+    let cloneTail = '';
+    let cloneReported = false;
+    let released: Promise<void> | undefined;
+    const reads = new Set<Promise<unknown>>();
+    const dispatchedAt = Date.now();
+    let timelineChain = Promise.resolve();
+
+    const announce = (message: string) => {
+        output.write('stderr', message + '\n');
+        if (options.taskId && options.streamToRedis) {
+            const log = new LiveOutputLog(options.taskId);
+            log.append(message + '\n', 'stderr');
+            void log.close().catch(() => {});
+        }
+    };
+    const timeline = (reason: string, entry: RemoteRunTimelineEvent) => {
+        if (!options.taskId || options.costCapExempt) return;
+        const taskId = options.taskId;
+        timelineChain = timelineChain.then(() => context.timeline(taskId, reason, entry)).catch(() => {});
+    };
+    const step = (name: string, status: 'started' | 'progress' | 'completed' | 'failed', detail?: string) => {
+        const line = describeStartupStep(runnerId, name, status, detail);
+        if (status !== 'progress' || name === 'reattach') {
+            timeline(line, { event: 'agent.runner.startup', runner: runnerId, run: spec.name, step: name, status, ...(detail ? { detail } : {}) });
+            logger.info({ runner: runnerId, run: spec.name, taskId: options.taskId, step: name, status }, line);
+        }
+    };
+    const fail = (error: RemoteRunnerTransportError) => {
+        if (exited || transportError) return;
+        transportError = error;
+        diagnostics.push(error.message);
+        announce(error.message);
+        exit.resolve();
+    };
+    const requestStop = (signal: NodeJS.Signals = 'SIGTERM', grace = 10_000) => {
+        if (exited || stopping) return false;
+        stopping = true;
+        if (!record.mayExist) return true;
+        void connection.request<'stop'>({ op: 'stop', runId, signal, timeoutMs: grace }, { timeoutMs: grace + 60_000 }).catch(error => {
+            logger.debug({ runner: runnerId, run: runId, err: (error as Error).message }, 'Remote run stop request failed');
+        });
+        return true;
+    };
+    const renew = () => {
+        if (!connection.connected || record.removed || released) return;
+        void connection.request<'renew-lease'>({ op: 'renew-lease', runId, leaseMs }, { timeoutMs: 30_000 }).then(() => {
+            record.leaseExpiresAt = Math.max(record.leaseExpiresAt, Date.now() + leaseMs);
+        }, error => {
+            if (UNKNOWN_RUN.test((error as Error).message)) {
+                record.removed = true;
+                fail(new RemoteRunnerTransportError(`Runner ${runnerId} no longer has run ${runId}`));
+            }
+        });
+    };
+
+    const onEvent = (event: RunnerRunEvent) => {
+        switch (event.kind) {
+            case 'output': {
+                const data = Buffer.from(event.dataBase64, 'base64');
+                pipeline!.write(event.stream, data);
+                if (event.stream === 'stderr' && !cloneReported) {
+                    cloneTail = (cloneTail + data.toString('utf8')).slice(-4096);
+                    if (cloneTail.includes(CLONED)) { cloneReported = true; step('clone', 'completed'); }
+                }
+                return;
+            }
+            case 'sample': {
+                clockSkew ??= event.atMs - Date.now();
+                usage ??= new ComputeUsageAccumulator((startedAt ?? acceptedAt ?? dispatchedAt) + clockSkew);
+                usage.record({ atMs: event.atMs, ...(event.cpuSeconds !== undefined && { cpuSeconds: event.cpuSeconds }), ...(event.memoryBytes !== undefined && { memoryBytes: event.memoryBytes }) });
+                return;
+            }
+            case 'startup':
+                step(event.step, event.status, event.detail);
+                if (event.status !== 'progress') announce(describeStartupStep(runnerId, event.step, event.status, event.detail));
+                return;
+            case 'lifecycle':
+                if (event.state === 'started') {
+                    startedAt ??= Date.now();
+                    if (spec.workspace.mode === 'clone') step('clone', 'started');
+                } else if (event.state === 'exited' && !exited) {
+                    exited = true;
+                    exitAt = Date.now();
+                    exitCode = event.exitCode ?? null;
+                    exit.resolve();
+                } else if (event.state === 'removed') {
+                    record.removed = true;
+                    if (!exited) fail(new RemoteRunnerTransportError(`Runner ${runnerId} removed run ${runId} before it exited${event.reason ? ` (${event.reason})` : ''}`));
+                }
+                return;
+            case 'truncated': {
+                const message = `Runner ${runnerId} dropped ${event.droppedBytes} bytes of run output past its spool cap before they were delivered.`;
+                failures.push(message);
+                pipeline!.write('stderr', Buffer.from(`\n${message}\n`));
+                return;
+            }
+        }
+    };
+    const listener: RunnerRunListener = {
+        received: 0,
+        onEvent,
+        onDisconnected(since, reason) {
+            // The runner keeps its runs for its grace window after losing the connection, past their lease.
+            if (record.mayExist) record.leaseExpiresAt = Math.max(record.leaseExpiresAt, since + graceMs);
+            if (exited || transportError || !record.mayExist) return;
+            const at = new Date(since).toISOString();
+            const message = `Runner ${runnerId} disconnected at ${at} (${reason}); the run continues on the runner for up to ${Math.round(graceMs / 1000)} s while it reconnects.`;
+            diagnostics.push(message);
+            announce(message);
+            timeline(message, { event: 'agent.runner.connection', runner: runnerId, run: spec.name, state: 'disconnected', since: at, graceMs });
+            clearTimeout(graceTimer);
+            graceTimer = setTimeout(() => {
+                const lost = `Runner ${runnerId} stayed disconnected past the ${Math.round(graceMs / 1000)} s grace window (since ${at}); the run failed and the runner removes it once its lease lapses.`;
+                timeline(lost, { event: 'agent.runner.connection', runner: runnerId, run: spec.name, state: 'lost', since: at, graceMs });
+                fail(new RemoteRunnerTransportError(lost));
+            }, Math.max(0, graceMs - (Date.now() - since)));
+        },
+        onReconnected(state, since, reaped) {
+            clearTimeout(graceTimer);
+            if (exited || transportError) return;
+            if (reaped) {
+                record.removed = true;
+                fail(new RemoteRunnerTransportError(`Runner ${runnerId} removed run ${runId} after its lease lapsed at ${new Date(reaped.leaseExpiredAt).toISOString()}`));
+                return;
+            }
+            if (record.mayExist && acceptedAt !== undefined && !state) {
+                fail(new RemoteRunnerTransportError(`Runner ${runnerId} no longer has run ${runId}`));
+                return;
+            }
+            if (since === undefined) return;
+            const message = `Runner ${runnerId} reconnected after ${Math.round((Date.now() - since) / 1000)} s; replaying the output missed meanwhile.`;
+            diagnostics.push(message);
+            announce(message);
+            timeline(message, { event: 'agent.runner.connection', runner: runnerId, run: spec.name, state: 'reconnected', since: new Date(since).toISOString() });
+            renew();
+            // The dropped channel closed the forward listener on the runner.
+            if (forward && state?.state === 'running') {
+                void forward.start().catch(error => logger.warn({ runner: runnerId, run: runId, err: (error as Error).message }, 'Could not reopen the runner forward after a reconnect'));
+            }
+        },
+        onReaped(report) {
+            record.removed = true;
+            fail(new RemoteRunnerTransportError(`Runner ${runnerId} removed run ${runId} after its lease lapsed at ${new Date(report.leaseExpiredAt).toISOString()}`));
+        },
+    };
+
+    const collectResults = async (prepared: ReturnType<typeof prepareRemoteRun>) => {
+        if (!prepared.collectPaths.length) return;
+        try {
+            const { files } = await connection.request<'collect'>({ op: 'collect', runId, files: prepared.collectPaths }, { timeoutMs: 120_000 });
+            prepared.writeRuntimeFiles(files);
+            try { await prepared.commitCredentials(files); }
+            catch (error) {
+                failures.push(`Credential write-back from the remote run failed (${(error as Error).message}). Recover them from runner ${runnerId}, run ${runId}, ${prepared.credentialPath}`);
+            }
+        } catch (error) {
+            failures.push(`Could not collect files from remote run ${runId} on runner ${runnerId}: ${(error as Error).message}`);
+        }
+    };
+
+    const execute = async (): Promise<ExecutionResult> => {
+        external.throwIfAborted();
+        const refusal = await startupStep(external, () => admitCostExecution(kind, [], runOptions));
+        if (refusal) return refuseCostExecution(refusal, preserve);
+        const prepared = prepareRemoteRun(spec, options, context.extension);
+        step('connect', 'started');
+        await startupStep(external, () => connection.ensure()).catch(error => { step('connect', 'failed', (error as Error).message); throw error; });
+        step('connect', 'completed');
+        // An agent image the runner executes under emulation is slower: shown with the run, timeouts unchanged.
+        const capabilities = await startupStep(external, () => connection.request<'capabilities'>({ op: 'capabilities', image: spec.profile.image }, { timeoutMs: 60_000 })).catch(() => undefined);
+        if (capabilities?.agentImage?.execution === 'emulated') {
+            emulation = `Runner ${runnerId} executes the agent image under emulation (image ${capabilities.agentImage.architecture ?? 'unknown'}, host ${capabilities.docker.engineArchitecture}); the run is slower than on a native runner, and its timeout is not extended.`;
+            diagnostics.push(emulation);
+            announce(emulation);
+            timeline(emulation, { event: 'agent.runner.emulation', runner: runnerId, run: spec.name, image: spec.profile.image, architecture: capabilities.agentImage.architecture });
+        }
+        const admission = options.executionAdmission;
+        if (admission) {
+            // Admission: the run id is recorded on the holder before the runner can create anything.
+            await startupStep(external, () => admission.attach(runId));
+            step('slot', 'completed', `admitted on runner ${runnerId}`);
+        }
+        const started = startRunPipeline(runOptions, {
+            markerArgs: prepared.markerArgs, diagnosticArgs: prepared.markerArgs, attempt: ownership?.attemptGeneration, secrets: prepared.secrets,
+            command: kind, stopForWatchdog: () => requestStop(),
+            stopForCostCap: message => { costMessage = message; requestStop(); },
+            invokeExecutionCallback: cb => {
+                const pending = Promise.resolve().then(cb).catch(error => { callbackError = error; requestStop(); });
+                callbacks.add(pending);
+                void pending.finally(() => callbacks.delete(pending));
+            },
+        });
+        if (started.refusal) return started.refusal;
+        const activePipeline = pipeline = started.pipeline;
+        connection.register(runId, listener);
+        const onAbort = () => { requestStop(); };
+        try {
+            // The physical launch boundary: revalidates the library items and activates the run's gateway grant.
+            if (context.extension?.beforeLaunch) await startupStep(external, () => context.extension!.beforeLaunch!());
+            if (admission) await startupStep(external, () => admission.confirmHeld());
+            external.throwIfAborted();
+            if (stopping) throw new AgentRunStoppedError(spec.name);
+            record.mayExist = true;
+            record.leaseExpiresAt = Date.now() + leaseMs;
+            await startupStep(external, () => connection.request<'start'>({
+                op: 'start', runId, spec: prepared.spec, files: prepared.files, leaseMs,
+                ...(prepared.stdinBase64 !== undefined ? { stdinBase64: prepared.stdinBase64 } : {}),
+            }));
+            acceptedAt = Date.now();
+            record.leaseExpiresAt = acceptedAt + leaseMs;
+            renewTimer = setInterval(renew, Math.max(25, Math.floor(leaseMs / 3)));
+            renewTimer.unref?.();
+            timeoutTimer = setTimeout(() => { timedOut = requestStop(); }, timeout);
+            timeoutTimer.unref?.();
+            external.addEventListener('abort', onAbort, { once: true });
+            if (stopping) void connection.request<'stop'>({ op: 'stop', runId, signal: 'SIGTERM', timeoutMs: 10_000 }).catch(() => {});
+            if (context.forwardTarget && !exited && !transportError) {
+                forward = new RunnerForwardRelay({ connection, runId, target: context.forwardTarget });
+                await forward.start();
+                const message = `ProPR MCP transport: runner-forward (loopback listener in the run, relayed over runner ${runnerId}'s connection to the internal API)`;
+                diagnostics.push(message);
+                announce(message);
+            }
+            await exit.promise;
+        } catch (error) {
+            if (!external.aborted && !transportError) {
+                if (error instanceof RemoteRunnerTransportError && record.mayExist) failures.push(`Run ${runId} may still exist on runner ${runnerId}; it is removed when its lease lapses`);
+                throw error;
+            }
+        } finally {
+            external.removeEventListener('abort', onAbort);
+            clearTimeout(timeoutTimer);
+            clearTimeout(graceTimer);
+            await forward?.close();
+            activePipeline.finishOutput({ disconnected: !!transportError || !exited });
+            const finalCost = await activePipeline.finishCost();
+            costMessage ??= finalCost ?? undefined;
+            await Promise.all(callbacks);
+            await activePipeline.watchdog.settled();
+            await activePipeline.closeLive();
+            await timelineChain;
+        }
+        if (callbackError) throw callbackError;
+        if (transportError) throw transportError;
+        if (exited) await collectResults(prepared);
+        const result: ExecutionResult = activePipeline.result(exitCode);
+        const end = exitAt ?? Date.now();
+        const begin = startedAt ?? acceptedAt ?? end;
+        const measured = usage?.finish(end + (clockSkew ?? 0), kind);
+        result.computeUsage = {
+            runtime: kind, wallTimeMs: Math.max(0, end - begin), provisioningMs: Math.max(0, begin - dispatchedAt),
+            cpuSeconds: measured?.cpuSeconds ?? null, peakMemoryBytes: measured?.peakMemoryBytes ?? null, avgMemoryBytes: measured?.avgMemoryBytes ?? null,
+            costUsd: null, costSource: null,
+        };
+        if (failures.length) result.stderr += '\n' + failures.join('\n');
+        if (timedOut && emulation) result.stderr += '\n' + emulation;
+        return new Promise((resolve, reject) => {
+            if (costMessage) settleCostCapStop(costMessage, result, { preserveOutput: preserve, resolve, reject });
+            else if (activePipeline.watchdog.trip) settleWatchdogStop(activePipeline.watchdog.trip, result, preserve, { resolve, reject });
+            else if (timedOut) settleTimeoutStop(timeout, result, preserve, { resolve, reject });
+            else if (external.aborted) reject(external.reason);
+            else resolve(result);
+        });
+    };
+
+    const result = execute().finally(() => {
+        settled = true;
+        record.settled = true;
+        clearTimeout(timeoutTimer);
+        clearTimeout(graceTimer);
+        output.end();
+    });
+    const release = () => released ??= (async () => {
+        requestStop();
+        await result.catch(() => {});
+        await Promise.allSettled(reads);
+        clearInterval(renewTimer);
+        if (!record.mayExist) record.removed = true;
+        if (!record.removed && connection.connected) {
+            try {
+                await connection.request<'remove'>({ op: 'remove', runId }, { timeoutMs: 60_000 });
+                record.removed = true;
+            } catch (error) {
+                if (UNKNOWN_RUN.test((error as Error).message)) record.removed = true;
+                else logger.warn({ runner: runnerId, run: runId, err: (error as Error).message }, 'Remote run removal failed; the runner removes it once its lease lapses');
+            }
+        }
+        connection.unregister(runId);
+        if (record.removed) context.records.delete(runId);
+    })();
+    // A rejected run has no result for the caller to retrieve.
+    void result.catch(() => release()).catch(() => {});
+
+    const resultDir = spec.workspace.clone?.resultDir;
+    return {
+        spec,
+        get stdout() { return output.get('stdout'); },
+        get stderr() { return output.get('stderr'); },
+        get recoveryLocation() { return record.mayExist && !record.removed && resultDir ? `runner ${runnerId}, run ${runId}, ${resultDir}` : undefined; },
+        wait: () => result,
+        stop: async (signal, grace) => {
+            if (!record.mayExist) cancellation.abort(new AgentRunStoppedError(spec.name));
+            else { requestStop(signal, grace); cancellation.abort(new AgentRunStoppedError(spec.name)); }
+            await result.catch(() => {});
+        },
+        inspect: async () => ({ name: spec.name, id: runId, liveness: settled ? 'stopped' : 'running', ...(diagnostics.length ? { diagnostics: [...diagnostics] } : {}) }),
+        isAlive: async () => !settled,
+        readFile: async file => {
+            if (!settled || released || !exited || !resultDir || record.removed) return null;
+            if (![WORKSPACE_RESULT_STATUS_FILE, WORKSPACE_RESULT_BUNDLE_FILE].some(name => file === `${resultDir}/${name}`)) return null;
+            const read = connection.request<'collect'>({ op: 'collect', runId, files: [file] }, { timeoutMs: 120_000 });
+            reads.add(read);
+            try {
+                const content = (await read).files.find(item => item.path === file)?.contentBase64;
+                return content == null ? null : Buffer.from(content, 'base64');
+            } finally { reads.delete(read); }
+        },
+        release,
+    };
+}

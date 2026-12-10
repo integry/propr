@@ -219,9 +219,12 @@ export interface AgentRunSecurity {
  *   with its per-run grant token only;
  * - `ssh-reverse-forward`: the URL is a loopback listener inside the run that a
  *   per-run SSH reverse forward from the worker carries to the internal API
- *   (Sprites without a public MCP URL); the grant token is still required.
+ *   (Sprites without a public MCP URL); the grant token is still required;
+ * - `runner-forward`: the URL is a loopback listener inside a run on a remote
+ *   runner, whose connections the runner's own protocol connection carries to
+ *   the worker and on to the internal API; the grant token is still required.
  */
-export type AgentRunMcpTransport = 'private-network' | 'reachable-url' | 'ssh-reverse-forward';
+export type AgentRunMcpTransport = 'private-network' | 'reachable-url' | 'ssh-reverse-forward' | 'runner-forward';
 
 export interface AgentRunMcpGrant {
     servers: string[];
@@ -305,6 +308,11 @@ export interface AgentRuntimeCapabilities {
      * forward from the worker (`ssh-reverse-forward`), so no public URL is needed.
      */
     supportsMcpReverseForward?: boolean;
+    /**
+     * The runtime can carry ProPR MCP into the run over a forward on a remote
+     * runner's connection (`runner-forward`), so no public URL is needed.
+     */
+    supportsMcpRunnerForward?: boolean;
     /** A worker can reattach to a run it did not start (after restart). */
     reattach: boolean;
     /** Workspace transports the runtime can run; `['bind']` when bind mounts are supported and this is omitted. */

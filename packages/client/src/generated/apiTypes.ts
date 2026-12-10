@@ -21,6 +21,8 @@ export interface AgentExecutionCapabilitySummary {
     mcpPrivateNetwork: boolean;
     mcpReachableUrl: boolean;
     mcpReverseForward: boolean;
+    /** ProPR MCP reaches the run over a forward on a remote runner connection. */
+    mcpRunnerForward?: boolean;
     /** Configuration guidance when agent runs cannot reach ProPR MCP. */
     mcpUnavailable?: string;
     reattach: boolean;
@@ -179,6 +181,8 @@ export interface AgentRunAdmissionRuntime {
     mcpPrivateNetwork: boolean;
     /** Runs can reach ProPR MCP at a reachable URL with a per-run token (the fallback without private networking). */
     mcpReachableUrl: boolean;
+    /** Runs on a remote runner reach ProPR MCP over a forward on the runner connection to the internal API. */
+    mcpRunnerForward?: boolean;
     reattach: boolean;
   };
   network: {
@@ -200,7 +204,7 @@ export interface AgentRunAdmissionRuntime {
   };
   mcp: {
     /** How runs granted ProPR MCP reach it on this runtime. */
-    transport: "private-network" | "reachable-url" | "ssh-reverse-forward" | "unavailable";
+    transport: "private-network" | "reachable-url" | "ssh-reverse-forward" | "runner-forward" | "unavailable";
     reason: string;
   };
 }

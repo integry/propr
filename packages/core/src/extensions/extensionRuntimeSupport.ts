@@ -61,7 +61,7 @@ export async function extensionRuntimeSupport(config: Pick<AgentConfig, 'runtime
   // as well as /api/mcp. Without either, URL servers have no gateway to call.
   // The gateway sits beside ProPR MCP: an endpoint it cannot be derived from
   // (a proxy path not ending in /api/mcp) leaves URL servers unsupported too.
-  const mcpEndpoint = plan.transport === 'reachable-url' || plan.transport === 'ssh-reverse-forward' ? plan.url : undefined;
+  const mcpEndpoint = plan.transport === 'reachable-url' || plan.transport === 'ssh-reverse-forward' || plan.transport === 'runner-forward' ? plan.url : undefined;
   if (!mcpEndpoint || !tryExtensionGatewayBaseUrl(environment, mcpEndpoint)) capabilities.remoteMcp = false;
   return { kind: runtime.kind, runner, capabilities, bindMounts: runtime.capabilities.supportsBindMounts, ...(mcpEndpoint ? { mcpEndpoint } : {}) };
 }

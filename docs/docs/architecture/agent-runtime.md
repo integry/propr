@@ -216,17 +216,31 @@ PROPR_RUNNER_URL=https://propr.example.com PROPR_RUNNER_TOKEN=prre_... propr run
 - **Idle shutdown.** Runner sessions and their keepalives are not idle-shutdown activity: a connected idle runner does not keep the control plane awake. On Fly, `propr deploy fly` also publishes the runner endpoint on port 8443 with `autostart` off, so a runner retrying while the Machine is stopped does not start it; join with `https://<app>.fly.dev:8443` and the runner reconnects once something else wakes the instance. Through the main URL each retry would start the Machine.
 - **Status and service.** `propr runner status` shows the identity, the pinned key and whether the process is connected (`--json` for scripts). `propr runner install` writes a systemd unit on Linux (a user unit, or `--system` for `/etc/systemd/system`) and a launchd user agent on macOS (`~/Library/LaunchAgents/dev.propr.runner.plist`, since Docker Desktop runs in the user session), and prints the commands that enable it. Runs survive a restart of the runner process: it re-adopts its containers.
 
+### Remote runners as an agent runtime (kind `remote`)
+
+A joined runner is placed on like any built-in runner: define a runner of kind `remote` in Settings whose id is the enrolled runner's id (or set `PROPR_REMOTE_RUNNER_ID` in its settings), and name it in an agent's runner list. The worker drives it over the runner's dial-out session (`packages/core/src/agents/runtime/remoteRunnerRuntime.ts`), one protocol connection per runner.
+
+- **Workspace.** Clone transport only. The run pushes its result to the temporary result ref; when that push fails, the worker reads the bundle back from the stopped container (`collect`) before the run is removed.
+- **Credentials.** The agent configuration's credential stores travel as per-run copies made by the credential broker. A root preamble ahead of the clone transport installs them at the provider's paths, owned by the agent user, and deletes the staged copies before anything else runs. After the run the refreshed token files are collected and written back through the broker, as on Sprites and Fly Machines. Prompt files are uploaded read-only; Vibe's usage export is copied back to the worker.
+- **ProPR MCP and URL extension servers.** A public MCP URL is used when one is configured (an unpinned `PROPR_AGENT_MCP_URL` or `API_PUBLIC_URL` on a public address). Otherwise the run reaches `http://127.0.0.1:39081/api/mcp` (and the extension gateway beside it), a loopback listener the runner opens in the run; its connections are carried over the runner connection to the worker and relayed to `PROPR_INTERNAL_API_URL`, which must be a plain `http://` URL on a loopback, private or internal address. `PROPR_RUNNER_MCP_TRANSPORT=forward` uses the forward even when a public URL exists.
+- **Extensions.** Skill bundles are uploaded read-only under `/opt/propr/extensions`; package MCP servers, plugin-managed ones included, are installed by the preamble from the worker's verified lock files before the clone. Operator catalog stdio servers run when the runner's agent image contains them (it runs the instance's agent image); set `PROPR_REMOTE_RUNNER_CATALOG_MCP=0` on a runner whose image lacks them. Runtime packages are not installed on remote runners.
+- **Restricted network.** Unsupported: placement skips a remote runner for a restricted run, and a run that lists only remote runners is refused.
+- **Live output.** The runner's output stream feeds the same run pipeline as a local Docker run, chunk by chunk as it arrives, so the live log, session message inspection, workflow reports, secret redaction and the cost guard act on it. Each offset is acknowledged to the runner only after the pipeline accepted its chunk, so nothing the runner dropped from its spool was lost.
+- **Timeline.** Connecting to the runner, its slot, image pull, container create, upload, start and the clone are recorded on the task timeline as they happen (`agent.runner.startup`). A runner that executes the agent image under emulation is noted there too (`agent.runner.emulation`) and in the output; its timeouts are not changed, so a timeout on such a runner is explained by the note.
+- **Disconnects.** The run continues during the grace window (`PROPR_REMOTE_RUNNER_GRACE_MS`, 3 minutes by default, also the run's lease); the task timeline and live log show the runner disconnected and since when (`agent.runner.connection`). On reattach the missed output is replayed in order. Past the window the run fails with a transport error and the runner removes it once its lease lapses; the run's slot is released only after the runner confirms the removal or the lease has lapsed. Keep the runner's own grace (`propr runner run --grace-seconds`) no longer than the runtime's.
+- **Compute usage.** Wall time, CPU seconds and peak and average memory come from the runner's samples; the capability report lists the `remote` kind.
+
 ## Extensions by runtime
 
-| What the agent gets | Docker | Sprites | Fly Machines |
-| --- | --- | --- | --- |
-| Skills, commands, agents and instruction files in the provider config directory | Yes, in the per-run credential copy | Yes, in the uploaded credential copy | Yes, in the Machine's credential copy |
-| Repository skills, `AGENTS.md` and `CLAUDE.md` | Yes, with the worktree | Yes, with the clone | Yes, with the clone |
-| Library skill bundles | Yes, read-only mount | Yes, uploaded read-only | Yes, as read-only Machine files |
-| Library URL MCP servers | Yes | Yes | Yes |
-| Library package (stdio) MCP servers | Yes, read-only mount | Yes, installed in the clean checkpoint | Yes, installed at Machine start |
-| Operator catalog stdio servers (`catalogMcp`) | Yes | No: dropped with a note when auto-applied, run refused when added explicitly | No: dropped with a note when auto-applied, run refused when added explicitly |
-| ProPR MCP | Private network or reachable URL | Reachable URL or SSH reverse forward | Reachable URL |
+| What the agent gets | Docker | Sprites | Fly Machines | Remote runner |
+| --- | --- | --- | --- | --- |
+| Skills, commands, agents and instruction files in the provider config directory | Yes, in the per-run credential copy | Yes, in the uploaded credential copy | Yes, in the Machine's credential copy | Yes, in the uploaded credential copy |
+| Repository skills, `AGENTS.md` and `CLAUDE.md` | Yes, with the worktree | Yes, with the clone | Yes, with the clone | Yes, with the clone |
+| Library skill bundles | Yes, read-only mount | Yes, uploaded read-only | Yes, as read-only Machine files | Yes, uploaded read-only |
+| Library URL MCP servers | Yes | Yes | Yes | Yes |
+| Library package (stdio) MCP servers | Yes, read-only mount | Yes, installed in the clean checkpoint | Yes, installed at Machine start | Yes, installed before the clone |
+| Operator catalog stdio servers (`catalogMcp`) | Yes | No: dropped with a note when auto-applied, run refused when added explicitly | No: dropped with a note when auto-applied, run refused when added explicitly | Yes, from the agent image |
+| ProPR MCP | Private network or reachable URL | Reachable URL or SSH reverse forward | Reachable URL | Public URL or runner forward |
 
 Library skill bundles appear at `/opt/propr/extensions/<bundle id>/` in every runtime, and the run prompt points the agent at each `SKILL.md`. Docker bind-mounts the worker's validated staging directory. Sprites and Fly Machines receive the same files, checked against the bundle digest the run resolved, in the run's upload: root-owned and read-only for the agent, and gone when the Sprite is restored or the Machine destroyed, like the per-run credential copies.
 

@@ -192,6 +192,8 @@ export async function requestAgentRunMcpGrant(runId: string, phase: AgentRunPhas
     if (plan.transport === 'reachable-url') return { grantId, phase, url: plan.url, token, expiresAt, network: null, transport: 'reachable-url', scopes };
     // The URL is the loopback end of the runtime's per-run SSH reverse forward.
     if (plan.transport === 'ssh-reverse-forward') return { grantId, phase, url: plan.url, token, expiresAt, network: null, transport: 'ssh-reverse-forward', scopes };
+    // The URL is the loopback end of the forward on the remote runner's connection.
+    if (plan.transport === 'runner-forward') return { grantId, phase, url: plan.url, token, expiresAt, network: null, transport: 'runner-forward', scopes };
     // An explicit worker-side URL wins: it describes the network the worker launches containers on.
     const mcpUrl = environment.PROPR_AGENT_MCP_URL || (typeof url === 'string' && url ? url : agentContainerMcpUrl(environment));
     // A custom endpoint does not authorize joining any Compose network.

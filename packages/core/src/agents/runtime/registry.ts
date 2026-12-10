@@ -9,6 +9,7 @@ import { withComputeCost } from './computeUsage.js';
 import { DOCKER_RUNTIME_CAPABILITIES, DockerRuntime, type AgentRunOptions } from './dockerRuntime.js';
 import { FlyMachinesRuntime } from './flyMachinesRuntime.js';
 import { SpritesRuntime } from './spritesRuntime.js';
+import { REMOTE_AGENT_RUNTIME, RemoteRunnerRuntime, remoteRunnerRuntimeFor } from './remoteRunnerRuntime.js';
 import { AgentRuntimeCapabilityError, runtimeAppliesAnyExtension, type AgentRuntimeCapability, type ExtensionRuntime } from './extensionCapabilities.js';
 import type { AgentExecutionAdmission, AgentRunConfigSelection, AgentRunNetworkRestriction, AgentRunSpec, AgentRuntime, AgentRuntimeCapabilities, AgentRuntimeCapacity, WorkspaceTransportMode } from './types.js';
 import { effectiveAgentRunnerLimit } from './agentRunnerLimits.js';
@@ -20,10 +21,8 @@ import { admissionHooksOf, admitPlacedRun, loadAdmission, loadRuntimePackagesOnc
 import logger from '../../utils/logger.js';
 
 import { isBuiltInAgentRunnerId, type AgentRunnerDefinition } from '@propr/shared';
-import {
-    AGENT_RUNTIME_ENV, DEFAULT_AGENT_RUNTIME, FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME,
-    agentRunnerEnvironment, agentRunnerKind, agentRuntimeConfigured, noteAgentRuntimeRegistered, onAgentRunnerDefinitionsChange, operatorAgentRunner, operatorAgentRunners, selectedAgentRuntimeNames,
-} from './runtimeSelection.js';
+import { AGENT_RUNTIME_ENV, DEFAULT_AGENT_RUNTIME, FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME, agentRunnerEnvironment, agentRunnerKind, agentRuntimeConfigured,
+    noteAgentRuntimeRegistered, onAgentRunnerDefinitionsChange, operatorAgentRunner, operatorAgentRunners, selectedAgentRuntimeNames } from './runtimeSelection.js';
 export { AGENT_RUNTIME_ENV, DEFAULT_AGENT_RUNTIME, FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME, agentRunnerEnvironment };
 
 /** Every runtime accepts the same launch options and settles with the executor result shape. */
@@ -39,6 +38,8 @@ const registrations = new Map<string, { factory: AgentRuntimeFactory; capabiliti
     [FLY_MACHINES_AGENT_RUNTIME, { factory: runner => new FlyMachinesRuntime(undefined, agentRunnerEnvironment(runner), undefined,
         { runner: { id: runner.id, operatorLimit: () => currentOperatorLimit(runner) } }), capabilities: FlyMachinesRuntime.capabilities }],
     [SPRITES_AGENT_RUNTIME, { factory: runner => new SpritesRuntime(undefined, agentRunnerEnvironment(runner)), capabilities: SpritesRuntime.capabilities }],
+    // An enrolled `propr runner`: the definition's id names it, unless its settings name another.
+    [REMOTE_AGENT_RUNTIME, { factory: runner => remoteRunnerRuntimeFor(runner, agentRunnerEnvironment(runner)), capabilities: RemoteRunnerRuntime.capabilities }],
 ]);
 /** One runtime instance per runner id, with the definition it was built from. */
 const instances = new Map<string, { runtime: ProviderAgentRuntime; runner: AgentRunnerDefinition }>();
@@ -325,8 +326,8 @@ export function assertMcpGrantSupported(runtime: Pick<ProviderAgentRuntime, 'kin
     if (grant.transport === 'reachable-url' && !runtimeSupportsMcpReachableUrl(capabilities)) {
         throw new AgentRuntimeCapabilityError(`Agent runtime "${kind}" cannot reach the ProPR MCP endpoint at a reachable URL for ${spec.name}`, kind, 'mcp_reachable_url');
     }
-    if (grant.transport === 'ssh-reverse-forward' && !capabilities.supportsMcpReverseForward) {
-        throw new AgentRuntimeCapabilityError(`Agent runtime "${kind}" cannot carry ProPR MCP over an SSH reverse forward for ${spec.name}`, kind, 'mcp_reverse_forward');
+    if ((grant.transport === 'ssh-reverse-forward' && !capabilities.supportsMcpReverseForward) || (grant.transport === 'runner-forward' && !capabilities.supportsMcpRunnerForward)) {
+        throw new AgentRuntimeCapabilityError(`Agent runtime "${kind}" cannot carry ProPR MCP over ${grant.transport === 'runner-forward' ? 'a remote runner forward' : 'an SSH reverse forward'} for ${spec.name}`, kind, 'mcp_reverse_forward');
     }
 }
 
