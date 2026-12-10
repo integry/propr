@@ -306,13 +306,17 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
         if (!state) return;
         acceptedAt = Date.now();
         record.leaseExpiresAt = Math.max(record.leaseExpiresAt, acceptedAt + leaseMs);
-        (timeoutTimer = setTimeout(() => { timedOut = requestStop(); }, timeout)).unref?.();
         external.addEventListener('abort', onAbort, { once: true });
         // A stop asked for while the start request was in flight.
         sendStop();
         // A reconciled run may still be starting on the runner (or have exited already): the forward needs it running.
         if (state === 'exited') { await exit.promise; return; }
+        // The execution timeout covers the command, not the provisioning: a run reconciled while the runner
+        // still pulls the image or creates the container arms it only once the runner reports it started
+        // (the lease is renewed meanwhile).
         if (state === 'created') await Promise.race([start.started, exit.promise]);
+        if (exited || transportError) { await exit.promise; return; }
+        (timeoutTimer = setTimeout(() => { timedOut = requestStop(); }, timeout)).unref?.();
         await startForward();
         await exit.promise;
     };

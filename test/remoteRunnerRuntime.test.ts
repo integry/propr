@@ -612,6 +612,38 @@ test('a lost reply to a successful start is reconciled on reconnect: the same ru
     await handle.release!();
 });
 
+test('a reconnect while the runner still pulls the image arms the execution timeout only once the command started', async t => {
+    const h = await harness(t);
+    h.simulator.images.delete(IMAGE);
+    let pulling = false;
+    let finishPull!: () => void;
+    const held = new Promise<void>(resolve => { finishPull = resolve; });
+    const pull = h.simulator.pullImage.bind(h.simulator);
+    h.simulator.pullImage = async (image, onProgress) => {
+        pulling = true;
+        await held;
+        await pull(image, onProgress);
+    };
+    h.simulator.program = (container, docker) => {
+        docker.emit(container.name, 'stdout', 'ran after the pull\n');
+        setTimeout(() => docker.exit(container.name, 0), 30);
+    };
+    const handle = h.runtime.start(cloneSpec(), { taskId: 'task-1', timeout: 100 });
+    await eventually(() => pulling, 5_000, 'the runner to start pulling');
+    // The start reply is lost with the channel: the reconnect reconciles the run while it is still provisioning.
+    h.drop();
+    await eventually(() => h.timeline.some(entry => entry.event === 'agent.runner.connection' && entry.state === 'reconnected'), 5_000, 'the reconnect');
+    await new Promise(resolve => setTimeout(resolve, 200));
+    finishPull();
+    const result = await handle.wait();
+    assert.equal(result.exitCode, 0);
+    assert.match(result.stdout, /ran after the pull/);
+    assert.equal(h.sent.filter(message => message.type === 'request' && message.request.op === 'start').length, 1, 'one start request');
+    const runId = await runIdOf(handle);
+    assert.ok(h.sent.some(message => message.type === 'request' && message.request.op === 'renew-lease' && message.request.runId === runId), 'the lease was renewed while provisioning');
+    await handle.release!();
+});
+
 test('the runner reports its capacity from its engine, and an unknown run counts as removed', async t => {
     const h = await harness(t);
     const capacity = await h.runtime.capacity();
