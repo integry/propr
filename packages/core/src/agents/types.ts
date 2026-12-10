@@ -404,6 +404,15 @@ export interface AgentExecutionResult {
     error?: string;
     /** Why an otherwise publishable implementation run stopped before completion. */
     terminationReason?: AgentTerminationReason;
+    /**
+     * A goal step on a runtime without bind mounts ran but did not return and
+     * save a usable provider session. The goal's store still holds the previous
+     * step's session, so the goal must fail rather than resume it (that would
+     * drop this step's work and acknowledge input the session never recorded).
+     */
+    goalSessionUnusable?: boolean;
+    /** A goal step stopped at its boundary before its agent started: it delivered no input and changed no session. */
+    goalStepNotStarted?: boolean;
     commitMessage?: string | null;
     /** Set when the small summary-selection call decided the published summary. */
     summarySelection?: 'selected' | 'none';

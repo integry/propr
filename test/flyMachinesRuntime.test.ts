@@ -1213,3 +1213,45 @@ test('a capped run stops if an individual usage record cannot fit in the capture
         await run.release!();
     });
 });
+
+test('a goal-boundary interrupt signals a running agent and returns its workspace and runtime results', async () => {
+    const { runtime, api, builder } = fixture();
+    api.status = 'running';
+    const run = runtime.start(builder.build());
+    await api.probing.promise;
+    run.interrupt!();
+    run.interrupt!();
+    const result = await run.wait();
+    assert.equal(result.exitCode, 143);
+    assert.equal(result.interrupted, true);
+    assert.deepEqual(api.signals, ['SIGTERM'], 'signalled once, gracefully');
+    assert.equal(api.destroyed, 1);
+    assert.deepEqual(await run.readFile!(RESULT + '/result.bundle'), Buffer.from([0, 255, 42]));
+    await run.release!();
+});
+
+test('a goal-boundary interrupt during Machine creation never starts the agent and reports it as not started', async () => {
+    const { AgentRunInterruptedBeforeStartError } = await import('../packages/core/src/agents/runtime/remoteRunStop.ts');
+    for (const boundary of ['create', 'ready']) {
+        const { runtime, api, builder } = fixture();
+        const pending = Promise.withResolvers<void>();
+        const resume = Promise.withResolvers<void>();
+        api.create = async () => {
+            if (boundary === 'create') { pending.resolve(); await resume.promise; }
+            return 'machine';
+        };
+        const exec = api.exec.bind(api);
+        api.exec = async (id, args) => {
+            if (args[3] === 'probe' && boundary === 'ready') { pending.resolve(); await resume.promise; }
+            return exec(id, args);
+        };
+        const run = runtime.start(builder.build());
+        await pending.promise;
+        run.interrupt!();
+        resume.resolve();
+        await assert.rejects(run.wait(), (error: Error) => error instanceof AgentRunInterruptedBeforeStartError, boundary);
+        await run.release!();
+        assert.equal(api.started, false, boundary);
+        assert.equal(api.destroyed, 1, boundary);
+    }
+});

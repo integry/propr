@@ -25,6 +25,8 @@ type AgentRunSpec = import('../packages/core/src/agents/runtime/types.js').Agent
 /** What the stand-in remote run returns as session state. */
 let returned: 'appended' | 'none' | 'empty' | 'unchanged' | 'other-session' = 'appended';
 let runs = 0;
+/** How the stand-in run ends: by itself, interrupted at a goal boundary after Pi started, or before it started. */
+let outcome: 'ran' | 'interrupted' | 'not-started' = 'ran';
 
 function archive(files: Array<[string, Buffer]>): Buffer {
     return gzipSync(JSON.stringify({ version: 1, files: files.map(([name, content]) => [name, content.toString('base64')]) }));
@@ -33,6 +35,11 @@ function archive(files: Array<[string, Buffer]>): Buffer {
 /** Stands in for the carry wrapper on a remote runtime: the seed is unpacked, Pi runs, the directory comes back as parts. */
 async function fakeRemoteRun(spec: AgentRunSpec, options: { stdinData?: string }) {
     runs++;
+    if (outcome === 'not-started') {
+        const { AgentRunInterruptedBeforeStartError } = await import('../packages/core/src/agents/runtime/remoteRunStop.js');
+        // As the Fly runtime reports it when a Machine kept for recovery adds its location.
+        throw new Error('stopped. Check for a workspace result', { cause: new AgentRunInterruptedBeforeStartError(spec.name) });
+    }
     const binds = spec.mounts.filter(mount => mount.type === 'bind') as Array<{ source: string; target: string; purpose?: string }>;
     const outDir = binds.find(mount => mount.target === REMOTE_GOAL_SESSION_DIR)!.source;
     const seed = binds.find(mount => mount.purpose === 'prompt' && mount.target.endsWith('seed.gz'));
@@ -56,6 +63,7 @@ async function fakeRemoteRun(spec: AgentRunSpec, options: { stdinData?: string }
     }[returned];
     if (payload) fs.writeFileSync(path.join(outDir, `${GOAL_SESSION_PART_PREFIX}0`), payload);
     const stdout = FIXTURE.replaceAll(FIXTURE_SESSION_ID, sessionId);
+    if (outcome === 'interrupted') return { stdout, stderr: '', exitCode: 143, interrupted: true, timedOut: false, messageTimestamps: new Map() };
     return { stdout, stderr: '', exitCode: 0, timedOut: false, messageTimestamps: new Map() };
 }
 
@@ -117,7 +125,7 @@ async function startedGoal(goalId: string): Promise<{ sessionId: string; file: s
 }
 
 describe('remote Pi goal session reporting', () => {
-    beforeEach(() => { runs = 0; });
+    beforeEach(() => { runs = 0; outcome = 'ran'; });
 
     test('a resumed step that returns its updated session reports it after saving it', async () => {
         const { sessionId, file } = await startedGoal('goal-remote-ok');
@@ -161,5 +169,57 @@ describe('remote Pi goal session reporting', () => {
         assert.equal(result.success, false);
         assert.match(result.error ?? '', /did not return the Pi session file/);
         assert.deepEqual(saved, []);
+    });
+
+    test('a step interrupted for a pause, input or model change saves the session it returned and reports it for resume', async () => {
+        const { sessionId, file } = await startedGoal('goal-remote-interrupted');
+        const saved: string[] = [];
+        returned = 'appended';
+        outcome = 'interrupted';
+        const interrupted = await createAgent().executeTask(goalOptions({
+            goalId: 'goal-remote-interrupted', resumeSessionId: sessionId, prompt: 'Work interrupted by a pause', onSessionId: id => { saved.push(id); },
+        }));
+        assert.notEqual(interrupted.goalSessionUnusable, true);
+        assert.notEqual(interrupted.goalStepNotStarted, true);
+        // The goal resumes this exact session, which now holds the interrupted step's work.
+        assert.deepEqual(saved, [sessionId]);
+        assert.match(fs.readFileSync(path.join(piGoalSessionDir('goal-remote-interrupted'), file), 'utf8'), /Work interrupted by a pause/);
+
+        outcome = 'ran';
+        const resumed = await createAgent().executeTask(goalOptions({
+            goalId: 'goal-remote-interrupted', resumeSessionId: sessionId, prompt: 'Operator correction', onSessionId: id => { saved.push(id); },
+        }));
+        assert.equal(resumed.success, true, resumed.error);
+        const conversation = fs.readFileSync(path.join(piGoalSessionDir('goal-remote-interrupted'), file), 'utf8');
+        assert.match(conversation, /Work interrupted by a pause[\s\S]*Operator correction/, 'the next step resumed the interrupted step\'s session');
+    });
+
+    test('an interrupted step that returned no session state fails as unusable without reporting its session', async () => {
+        const { sessionId, file, content } = await startedGoal('goal-remote-interrupted-lost');
+        const saved: string[] = [];
+        returned = 'none';
+        outcome = 'interrupted';
+        const result = await createAgent().executeTask(goalOptions({
+            goalId: 'goal-remote-interrupted-lost', resumeSessionId: sessionId, prompt: 'Operator correction', onSessionId: id => { saved.push(id); },
+        }));
+        assert.equal(result.success, false);
+        assert.equal(result.goalSessionUnusable, true);
+        assert.match(result.error ?? '', /did not return its Pi session state/);
+        assert.deepEqual(saved, []);
+        assert.equal(fs.readFileSync(path.join(piGoalSessionDir('goal-remote-interrupted-lost'), file), 'utf8'), content);
+    });
+
+    test('a step stopped before Pi started is marked not started and leaves the session untouched', async () => {
+        const { sessionId, file, content } = await startedGoal('goal-remote-not-started');
+        const saved: string[] = [];
+        outcome = 'not-started';
+        const result = await createAgent().executeTask(goalOptions({
+            goalId: 'goal-remote-not-started', resumeSessionId: sessionId, prompt: 'Operator correction', onSessionId: id => { saved.push(id); },
+        }));
+        assert.equal(result.success, false);
+        assert.equal(result.goalStepNotStarted, true);
+        assert.notEqual(result.goalSessionUnusable, true);
+        assert.deepEqual(saved, []);
+        assert.equal(fs.readFileSync(path.join(piGoalSessionDir('goal-remote-not-started'), file), 'utf8'), content);
     });
 });

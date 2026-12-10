@@ -12,7 +12,8 @@ import { DOCKER_RUNTIME_CAPABILITIES, DockerRuntime, type AgentRunOptions } from
 import { FlyMachinesRuntime } from './flyMachinesRuntime.js';
 import { SpritesRuntime } from './spritesRuntime.js';
 import { AgentRuntimeCapabilityError, extensionLaunchRefusal, runtimeAppliesAnyExtension, type AgentRuntimeCapability, type ExtensionRuntime } from './extensionCapabilities.js';
-import type { AgentRunConfigSelection, AgentRunNetworkRestriction, AgentRunSpec, AgentRuntime, AgentRuntimeCapabilities } from './types.js';
+import type { AgentRunConfigSelection, AgentRunHandle, AgentRunNetworkRestriction, AgentRunSpec, AgentRuntime, AgentRuntimeCapabilities } from './types.js';
+import { watchRemoteRunStops } from './remoteRunStop.js';
 
 import { AGENT_RUNTIME_ENV, DEFAULT_AGENT_RUNTIME, FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME, noteAgentRuntimeRegistered, selectedAgentRuntimeName } from './runtimeSelection.js';
 export { AGENT_RUNTIME_ENV, DEFAULT_AGENT_RUNTIME, FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME };
@@ -253,11 +254,12 @@ export async function runAgent(
     const staged = runtime.capabilities.supportsBindMounts
         ? stageAgentRunCredentials(resolved, { launchEnvironment: options.extraEnvVars })
         : undefined;
+    const stops = remoteRunStops(runtime, options);
     try {
         const runSpec = staged?.spec ?? resolved;
         const runOptions = staged && Object.keys(staged.secretEnv).length > 0
-            ? { ...options, extraEnvVars: { ...options.extraEnvVars, ...staged.secretEnv } }
-            : options;
+            ? { ...stops.options, extraEnvVars: { ...options.extraEnvVars, ...staged.secretEnv } }
+            : stops.options;
         const startedAt = Date.now();
         // Workspace-free probes are ready to launch. Scratch runs still need
         // the transport to prepare their launch spec.
@@ -265,6 +267,7 @@ export async function runAgent(
         if (mode === 'bind' || workspaceFree) {
             assertAgentRuntimeSupports(runtime, runSpec);
             const handle = runtime.start(runSpec, runOptions);
+            stops.watch(handle);
             try {
                 return finalizeRunResult(runtime.kind, startedAt, await handle.wait());
             } finally {
@@ -274,10 +277,36 @@ export async function runAgent(
         return finalizeRunResult(runtime.kind, startedAt, await runWithWorkspaceTransport(runtime, runSpec, runOptions, {
             transport: await createWorkspaceTransport(mode),
             assertSupported: prepared => assertAgentRuntimeSupports(runtime, prepared),
+            onStart: stops.watch,
         }));
     } finally {
+        await stops.close();
         await staged?.complete();
     }
+}
+
+/**
+ * Stop requests for a task's run on a runtime whose handle can interrupt it
+ * (Sprites, Fly Machines). Docker runs watch them in the executor (the abort
+ * checker kills the container); a remote run has no local process, so without
+ * this a pause, input, model change or withdrawn comment would wait for the
+ * agent to end on its own. See {@link watchRemoteRunStops}.
+ */
+function remoteRunStops(runtime: AgentRuntime, options: AgentRunOptions): {
+    options: AgentRunOptions; watch(handle: AgentRunHandle): void; close(): Promise<void>;
+} {
+    const taskId = options.taskId;
+    if (!taskId || runtime.capabilities.supportsBindMounts) return { options, watch: () => {}, close: async () => {} };
+    const aborted = new AbortController();
+    const closers: Array<() => Promise<void>> = [];
+    return {
+        options: { ...options, signal: options.signal ? AbortSignal.any([options.signal, aborted.signal]) : aborted.signal },
+        watch: handle => {
+            if (!handle.interrupt) return;
+            closers.push(watchRemoteRunStops(taskId, { interrupt: () => handle.interrupt!() }, reason => aborted.abort(reason)));
+        },
+        close: async () => { await Promise.all(closers.map(close => close())); },
+    };
 }
 
 /**

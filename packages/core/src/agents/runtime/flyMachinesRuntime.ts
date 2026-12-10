@@ -30,6 +30,7 @@ import type { AgentRuntimePackageLoader } from './agentRuntimePackageIndex.js';
 import { remoteRuntimePackageSource } from './agentRuntimeRemotePackages.js';
 import { startRunPipeline } from './runPipeline.js';
 import { startupStep } from './startupStep.js';
+import { AgentRunInterruptedBeforeStartError } from './remoteRunStop.js';
 import type { AgentRunConfigSelection, AgentRunHandle, AgentRunLiveness, AgentRunSpec, AgentRuntime } from './types.js';
 import type { RemoteLoginProcess, RemoteLoginRequest } from './remoteLogin.js';
 import { isRemoteAgentType } from './remoteRunMounts.js';
@@ -172,6 +173,8 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
                 return destroyed ??= retryCleanup(machine, 'destroy', () => slot.destroy(machine));
         };
         let mayHaveStarted = false;
+        // Set by interrupt (a goal boundary): a started agent is signalled and its results come back.
+        let interrupted = false;
         let disown = () => {};
         const requestStop = (signal: NodeJS.Signals = 'SIGTERM', grace = 10_000) => {
             if (exited || stopping || settled) return false;
@@ -406,10 +409,21 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
                 else if (pipeline.watchdog.trip) settleWatchdogStop(pipeline.watchdog.trip, result, preserve, { resolve, reject });
                 else if (timedOut) settleTimeoutStop(timeout, result, preserve, { resolve, reject });
                 else if (external.aborted) reject(external.reason);
-                else resolve(result);
+                else resolve(interrupted ? { ...result, interrupted: true } : result);
             });
         };
-        const result = execute().finally(async () => {
+        // An interrupt before the agent could start ends the run before it does anything.
+        const interruptedBeforeStart = (cause?: unknown) => interrupted && !mayHaveStarted && !external.aborted
+            ? new AgentRunInterruptedBeforeStartError(spec.name, { cause }) : undefined;
+        const run = async (): Promise<ExecutionResult> => {
+            let outcome: ExecutionResult;
+            try { outcome = await execute(); }
+            catch (error) { throw interruptedBeforeStart(error) ?? error; }
+            const unstarted = interruptedBeforeStart();
+            if (unstarted) throw unstarted;
+            return outcome;
+        };
+        const result = run().finally(async () => {
             settled = true;
             disown();
             // Kept while credentials are pending: recovery collects them from the Machine later.
@@ -443,6 +457,12 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
             spec, get stdout() { return output.get('stdout'); }, get stderr() { return output.get('stderr'); },
             wait: () => result,
             stop: async (signal, grace) => { requestStop(signal, grace); await result.catch(() => {}); await destroy(); },
+            interrupt: () => {
+                // A stop already under way (timeout, watchdog, release) keeps its own outcome.
+                if (exited || settled || stopping) return;
+                interrupted = true;
+                requestStop('SIGTERM');
+            },
             isAlive: async () => !settled && !exited,
             inspect: async () => ({ name: spec.name, id, liveness: settled || exited ? 'stopped' : 'running' }),
             get recoveryLocation() {

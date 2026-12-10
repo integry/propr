@@ -30,6 +30,7 @@ import { FLY_MACHINES_AGENT_RUNTIME, selectedAgentRuntimeName, SPRITES_AGENT_RUN
 import { attachComputeUsage } from '../runtime/computeUsage.js';
 import { createPiSessionSavedDetector, findPiGoalSessionFile, preparePiGoalSession, type PiGoalSession } from './utils/piGoalSession.js';
 import { stageRemoteGoalSession } from '../runtime/goalSessionState.js';
+import { AgentRunInterruptedBeforeStartError } from '../runtime/remoteRunStop.js';
 
 export { UsageLimitError };
 export { parsePiOutput, parsePiConversationLog, isSuccessfulPiResult } from './utils/piOutputParser.js';
@@ -91,6 +92,14 @@ function createSessionReporter(onSessionId: AgentTaskOptions['onSessionId'], goa
             await report(sessionId);
         },
     };
+}
+
+/** Whether a run was stopped at a goal boundary before its agent started (possibly wrapped with recovery details). */
+function isInterruptedBeforeStart(error: unknown): boolean {
+    for (let current = error, depth = 0; current && depth < 5; current = (current as Error).cause, depth++) {
+        if (current instanceof AgentRunInterruptedBeforeStartError) return true;
+    }
+    return false;
 }
 
 /** Removes a remote goal step's staged session state from the worker. */
@@ -173,6 +182,8 @@ export class PiAgent implements Agent {
             const err = error as Error;
             logger.error({ issueNumber: issueRef.number, repository, executionTimeMs, error: err.message, agentAlias: this.config.alias, hadCompletedRun: !!completed }, 'Error during Pi agent execution');
             const failed = buildFailedExecutionResult(err, { executionTimeMs, model: effectiveModel, prompt, completed: completed?.response });
+            // A goal step stopped before Pi started: its session and input are untouched.
+            if (goalMode && !completed && isInterruptedBeforeStart(err)) failed.goalStepNotStarted = true;
             if (completed && !logsPersisted) {
                 // The run's log row was never written: write it as failed, with the run's tokens and provider cost.
                 try {
@@ -218,13 +229,18 @@ export class PiAgent implements Agent {
      * and acknowledge input it never recorded.
      */
     private collectRemoteGoalSession(response: AgentExecutionResult, session: PiGoalSession): { response: AgentExecutionResult; remoteSessionSaved: boolean } {
-        const fail = (error: string) => ({ response: response.success ? { ...response, success: false, error } : response, remoteSessionSaved: false });
+        // An interrupted step (pause, input, model change) is already a failed run; its own error
+        // would hide why the goal cannot resume, so the session error leads.
+        const fail = (error: string) => ({
+            response: { ...response, success: false, error: response.success ? error : `${error}. ${response.error ?? ''}`.trim(), goalSessionUnusable: true },
+            remoteSessionSaved: false,
+        });
         let collected;
         try {
             collected = session.remote!.collect();
         } catch (error) {
             logger.error({ agentAlias: this.config.alias, sessionId: session.sessionId, error: (error as Error).message }, 'Could not save the Pi session state returned by a remote goal step');
-            return { response: { ...response, success: false, error: `Could not save the Pi session state returned by the remote goal step: ${(error as Error).message}` }, remoteSessionSaved: false };
+            return fail(`Could not save the Pi session state returned by the remote goal step: ${(error as Error).message}`);
         }
         if (!collected) return fail('The remote goal step did not return its Pi session state, so the goal cannot resume it');
         const suffix = `_${session.sessionId}.jsonl`;
