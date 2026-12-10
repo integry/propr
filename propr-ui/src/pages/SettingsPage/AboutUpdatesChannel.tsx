@@ -76,6 +76,22 @@ function DevBuildDetails({ latest, move }: { latest: NonNullable<DevChannelStatu
   );
 }
 
+/** The latest nightly build, or why it is missing, and why moving to it is refused or could not be judged. */
+function DevBuildSummary({ dev, move }: { dev: DevChannelStatus; move: ChannelMove | null }) {
+  const { latest, error } = dev;
+  if (!latest) {
+    return <p className="text-slate-600">{error ? `The latest nightly build could not be read: ${error}` : 'No nightly build has been published yet.'}</p>;
+  }
+  const refused = move?.problem && move.problem.code !== 'same_version' ? move : null;
+  return (
+    <>
+      <DevBuildDetails latest={latest} move={move} />
+      {refused && <MoveRefused move={refused} />}
+      {!move && error && <p className="text-amber-700">Whether it includes the running build could not be read from GitHub: {error}</p>}
+    </>
+  );
+}
+
 /**
  * The Development channel: the latest nightly build (its date, how many
  * commits it is ahead of the running build and a compare link), the warning,
@@ -94,16 +110,11 @@ export function DevelopmentChannel({ status, canUpdate, busy, active, onUpdate }
   const { latest } = dev;
   // Only a comparison read for the build shown describes it (commits ahead, compare link, whether it may be installed).
   const move = latest && dev.move?.target === latest.version ? dev.move : null;
-  const refused = move?.problem && move.problem.code !== 'same_version' ? move : null;
   const offer = latest && move?.allowed && canUpdate && !active ? latest : null;
   return (
     <div className="space-y-2" data-testid="dev-channel">
       <p className="rounded border border-amber-300 bg-amber-50 px-3 py-2 text-amber-900" role="note" data-testid="dev-build-warning">{dev.warning}</p>
-      {latest
-        ? <DevBuildDetails latest={latest} move={move} />
-        : <p className="text-slate-600">{dev.error ? `The latest nightly build could not be read: ${dev.error}` : 'No nightly build has been published yet.'}</p>}
-      {refused && <MoveRefused move={refused} />}
-      {latest && !move && dev.error && <p className="text-amber-700">Whether it includes the running build could not be read from GitHub: {dev.error}</p>}
+      <DevBuildSummary dev={dev} move={move} />
       {offer && (
         <button type="button" className={PRIMARY_BUTTON} disabled={busy} onClick={() => onUpdate(offer.version)} data-testid="dev-update">
           {busy ? 'Starting…' : `Update to ${describeProprVersion(offer.version, offer.builtAt)}`}
