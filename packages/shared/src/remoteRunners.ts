@@ -43,6 +43,10 @@ export interface RemoteRunner {
     /** When the outstanding enrolment token expires; null when none is outstanding. */
     enrolmentTokenExpiresAt: string | null;
     lastSeenAt: string | null;
+    /** When the runner's current session was established; null while it has none. */
+    connectedAt: string | null;
+    /** When the runner's last session ended (keepalive timeout, close or revocation); null before the first. */
+    disconnectedAt: string | null;
     reportedCapacity: RemoteRunnerCapacity | null;
     labels: string[];
     /** Plugin that provisioned this runner, for runners a provider plugin created. */

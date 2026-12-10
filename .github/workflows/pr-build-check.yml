@@ -166,6 +166,7 @@ jobs:
           npx tsx --test
           packages/cli/src/runner/*.test.ts
           packages/cli/src/commands/runnerCommands.test.ts
+          packages/cli/src/commands/runnerDialOutCommands.test.ts
 
       - name: Build the CLI and verify packaged skill and native assets
         id: cli_build
@@ -294,7 +295,8 @@ jobs:
             packages/cli/src/commands/setupCommand.test.ts
           npx tsx --test \
             packages/cli/src/runner/*.test.ts \
-            packages/cli/src/commands/runnerCommands.test.ts
+            packages/cli/src/commands/runnerCommands.test.ts \
+            packages/cli/src/commands/runnerDialOutCommands.test.ts
           npm run build -w @propr/cli
           test -f packages/cli/dist/native/prebuilds/darwin-arm64/directory-operations.node
           skill_fixture="$RUNNER_TEMP/propr-skill-built-cli"

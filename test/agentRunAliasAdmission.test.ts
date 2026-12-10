@@ -201,21 +201,21 @@ test('a configured policy refuses launches whose direct agent is unknown; exempt
     await exempt!.finish(); await local!.finish();
 });
 
-test('unset policy: same decisions and holder data, plus only the alias field (every holder records its runner)', integration(), async () => {
+test('unset policy: same decisions and holder data, plus only the alias field (every holder records its runner and admission time)', integration(), async () => {
     const { runtime } = lifecycle();
     const name = instance('unset');
     const config = resolveAgentRunAdmission({ PROPR_AGENT_RUN_LIMIT: '1', PROPR_INSTANCE_ID: name })!;
     assert.equal(config.aliasLimits, undefined);
     const anonymous = await prepareAdmittedAgent(['run', 'agent'], { client: client(), docker: runtime, config });
     const [record] = await holderRecords(name);
-    assert.deepEqual(Object.keys(record).sort(), ['deadline', 'id', 'runner', 'state', 'token']);
+    assert.deepEqual(Object.keys(record).sort(), ['admitted', 'deadline', 'id', 'runner', 'state', 'token']);
     assert.equal(record.runner, 'docker', 'a launch that names no runner is charged to the built-in docker runner');
     const blocked = waiting({ client: client(), docker: runtime, config, agentAlias: 'local' });
     assert.equal(await blocked.reason, 'global_limit');
     await anonymous!.finish();
     const named = await blocked.admission;
     const [aliased] = await holderRecords(name);
-    assert.deepEqual(Object.keys(aliased).sort(), ['alias', 'deadline', 'id', 'runner', 'state', 'token']);
+    assert.deepEqual(Object.keys(aliased).sort(), ['admitted', 'alias', 'deadline', 'id', 'runner', 'state', 'token']);
     assert.equal(aliased.alias, 'local');
     assert.equal(await client().get(agentAdmissionKeys(name)[1]), admissionConfigurationIdentity({ limit: 1 }), 'fenced identity carries no alias data');
     await named!.finish();

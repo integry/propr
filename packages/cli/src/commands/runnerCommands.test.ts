@@ -161,7 +161,8 @@ test("a failed handshake after a restart still enforces the leases of adopted ru
   const first = createInProcessRunnerChannelPair();
   const firstInstance = new TestInstance(first.instance);
   await earlier.connect(first.runner);
-  const { container } = await firstInstance.request<"start">({ op: "start", runId: "adopted", spec, files: [], leaseMs: 200 });
+  // The lease must outlive the restart below (a lapsed lease is reaped at startup, not adopted), even on a slow machine.
+  const { container } = await firstInstance.request<"start">({ op: "start", runId: "adopted", spec, files: [], leaseMs: 2_000 });
   await earlier.shutdown();
 
   // The restarted process adopts it, then its channel closes before the instance welcomes it.

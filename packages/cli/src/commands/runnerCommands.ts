@@ -7,7 +7,7 @@
  */
 import { Command } from "commander";
 import { homedir, hostname } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   DEFAULT_RUNNER_GRACE_MS,
   DEFAULT_RUNNER_SPOOL_CAP_BYTES,
@@ -19,6 +19,8 @@ import { attachToSupervisor, openAttachEndpoint, type AttachEndpoint } from "../
 import { ProprRunner, RunnerRefusedError, StateDirInUseError, runnerIdentityKey } from "../runner/runner.js";
 import { createStreamRunnerChannel } from "../runner/stdioChannel.js";
 import { parsePositiveInteger } from "../utils/positiveInteger.js";
+import { readRunnerConfig, runnerConfigDir } from "../runner/joinConfig.js";
+import { addDialOutRunnerCommands, loadJoinedRunner, type RunnerDialOutDependencies } from "./runnerDialOutCommands.js";
 
 const IDLE_CHECK_MS = 1_000;
 
@@ -148,7 +150,7 @@ async function superviseRunner(runner: ProprRunner, options: RunnerProcessOption
   if (connectError !== undefined && !reattached) throw connectError;
 }
 
-export interface RunnerCommandDependencies {
+export interface RunnerCommandDependencies extends Omit<RunnerDialOutDependencies, "createBackend" | "onRunner" | "log" | "sampleIntervalMs" | "leaseCheckMs"> {
   createBackend?: () => RunnerExecutionBackend;
   createChannel?: (transport: string) => RunnerSideChannel;
   onRunner?: (runner: ProprRunner) => void;
@@ -173,6 +175,11 @@ function defaultRunnerId(): string {
 
 export function createRunnerCommand(dependencies: RunnerCommandDependencies = {}): Command {
   const runner = new Command("runner").description("Run agent runs for a ProPR instance on this machine's Docker");
+  const environment = dependencies.environment ?? process.env;
+  const parseRunOptions = (options: { spoolCapMib: string; graceSeconds: string }) => ({
+    spoolCapBytes: parsePositiveInteger(options.spoolCapMib, "--spool-cap-mib") * 1024 * 1024,
+    graceMs: parsePositiveInteger(options.graceSeconds, "--grace-seconds") * 1000,
+  });
 
   runner
     .command("run")
@@ -182,8 +189,14 @@ export function createRunnerCommand(dependencies: RunnerCommandDependencies = {}
     .option("--state-dir <dir>", "Directory for spools and leases, one per runner id and instance (default: ~/.propr/runner/<runner-id>/<identity-key>)")
     .option("--spool-cap-mib <n>", "Per-run spool cap in MiB", String(DEFAULT_RUNNER_SPOOL_CAP_BYTES / (1024 * 1024)))
     .option("--grace-seconds <n>", "How long runs survive a dropped connection", String(DEFAULT_RUNNER_GRACE_MS / 1000))
-    .option("--transport <transport>", "Channel transport: stdio", "stdio")
+    .option("--transport <transport>", "Channel transport: stdio, websocket, or auto (websocket once joined, else stdio)", "auto")
+    .option("--config-dir <dir>", "Joined runner config directory, for the websocket transport (default: $PROPR_RUNNER_HOME or ~/.propr/runner)")
+    .option("--refused-exit-code <n>", "Websocket transport: exit code when the instance refuses this runner (default 78; the launchd agent uses 0)")
     .addHelpText("after", `
+The websocket transport dials out to the instance this machine joined with
+\`propr runner join\`, using the stored key: no token is needed. The runner id
+and instance come from the join; --runner-id and --instance are ignored.
+
 The stdio transport carries one JSON protocol message per line on stdin and
 stdout; logs go to stderr. Runs execute in Docker (Docker Engine on Linux,
 Docker Desktop or another Linux-container engine on macOS).
@@ -195,20 +208,29 @@ channel to the supervising one, so runs that survived the grace window are
 resumed rather than refused.
 `)
     .action(async (options: {
-      runnerId: string; instance?: string; stateDir?: string; spoolCapMib: string; graceSeconds: string; transport: string;
+      runnerId: string; instance?: string; stateDir?: string; spoolCapMib: string; graceSeconds: string; transport: string; configDir?: string;
+      refusedExitCode?: string;
     }) => {
-      if (options.transport !== "stdio" && !dependencies.createChannel) {
-        throw new Error(`Unsupported runner transport: ${options.transport} (supported: stdio)`);
+      const configDir = resolve(options.configDir ?? runnerConfigDir(environment));
+      const transport = options.transport === "auto"
+        ? (!dependencies.createChannel && readRunnerConfig(configDir) ? "websocket" : "stdio")
+        : options.transport;
+      if (transport === "websocket") {
+        const { config, key } = loadJoinedRunner(configDir);
+        await dialOut.startJoined(configDir, config, key, options);
+        return;
+      }
+      if (transport !== "stdio" && !dependencies.createChannel) {
+        throw new Error(`Unsupported runner transport: ${transport} (supported: stdio, websocket)`);
       }
       const log = dependencies.log ?? ((line: string) => process.stderr.write(`[propr runner] ${line}\n`));
-      const channel = dependencies.createChannel?.(options.transport) ?? createStreamRunnerChannel(process.stdin, process.stdout);
+      const channel = dependencies.createChannel?.(transport) ?? createStreamRunnerChannel(process.stdin, process.stdout);
       try {
         await runRunnerProcess({
           runnerId: options.runnerId,
           ...(options.instance ? { instanceHash: options.instance } : {}),
           stateDir: options.stateDir ?? defaultRunnerStateDir(options.runnerId, options.instance),
-          spoolCapBytes: parsePositiveInteger(options.spoolCapMib, "--spool-cap-mib") * 1024 * 1024,
-          graceMs: parsePositiveInteger(options.graceSeconds, "--grace-seconds") * 1000,
+          ...parseRunOptions(options),
           backend: dependencies.createBackend?.() ?? new DockerRunnerBackend(),
           channel,
           log,
@@ -221,6 +243,13 @@ resumed rather than refused.
         throw error;
       }
     });
+
+  const dialOut = addDialOutRunnerCommands(runner, {
+    ...dependencies,
+    environment,
+    parseRunOptions,
+    defaultBackend: () => new DockerRunnerBackend(),
+  });
 
   return runner;
 }

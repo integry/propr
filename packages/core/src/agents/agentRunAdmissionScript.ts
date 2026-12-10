@@ -16,7 +16,7 @@
  * unique token.
  *
  * Holder record fields: `state` (reserved | running | draining | recovering),
- * `deadline`, `id` (the execution handle on its runner: an immutable Docker
+ * `deadline`, `admitted` (Redis TIME of admission), `id` (the execution handle on its runner: an immutable Docker
  * container ID, a Sprite, a Fly Machine name), `runner` (the runner id the
  * execution runs on), `alias`, and for nesting: `parent` (the parent's token),
  * `depth`, `shared` (charged under the parent's slot of the same alias),
@@ -45,7 +45,9 @@
  * 0, 1, or {1, parent token, parent handle, parent alias, parent runner} when
  * the last nested execution hands a finished parent's slot back.
  *
- * Fence-runner (ARGV[4] = runner id) fences every live holder on that runner,
+ * Fence-runner (ARGV[4] = runner id) fences every live holder on that runner
+ * (with ARGV[5] set, only those admitted at or before that time; a holder
+ * recorded without an admission time counts as admitted before it),
  * and every nested execution charged under one of them, as a revoked runner's
  * work must stop: its owners' next renew fails and recovery removes and
  * releases them. Replies with the number of holders it fenced.
@@ -127,7 +129,7 @@ if op == 'acquire' then
     if c.usage then n = n + redis.call('ZCARD', c.usage) end
     return n
   end
-  local record = {deadline=now+tonumber(ARGV[3]), state='reserved'}
+  local record = {deadline=now+tonumber(ARGV[3]), state='reserved', admitted=now}
   if alias ~= '' then record.alias = alias end
   local result, chosen = 1, nil
   if parent then
@@ -227,9 +229,13 @@ end
 if op == 'fence-runner' then
   local runner = ARGV[4] or ''
   if runner == '' then return redis.error_reply('A runner id is required') end
+  local cutoff = tonumber(ARGV[5] or '')
   local list = records()
   local fenced, count = {}, 0
-  for _,e in ipairs(list) do if e[2].runner == runner then fenced[e[1]] = true end end
+  for _,e in ipairs(list) do
+    local r = e[2]
+    if r.runner == runner and (not cutoff or not r.admitted or r.admitted <= cutoff) then fenced[e[1]] = true end
+  end
   -- A nested execution never outlives the fencing of its parent, on any runner.
   local changed = true
   while changed do

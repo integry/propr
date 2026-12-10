@@ -2116,6 +2116,10 @@ export interface RemoteRunner {
   /** Expiry of the outstanding enrolment token; null when none is outstanding. */
   enrolmentTokenExpiresAt: string | null;
   lastSeenAt: string | null;
+  /** When the runner's current dial-out session was established; null while it has none. */
+  connectedAt: string | null;
+  /** When the runner's last session ended; null before the first. */
+  disconnectedAt: string | null;
   /** What the runner last reported about its capacity. */
   reportedCapacity: {
     [key: string]: unknown;

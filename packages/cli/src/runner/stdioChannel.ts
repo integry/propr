@@ -3,7 +3,7 @@
  * line, e.g. the runner's stdin and stdout when an instance starts it as a
  * child process (locally or through `ssh`).
  */
-import type { Readable, Writable } from "node:stream";
+import type { Duplex, Readable, Writable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import { isInstanceToRunnerMessage, type RunnerSideChannel } from "@propr/shared";
 
@@ -59,4 +59,19 @@ export function createStreamRunnerChannel(input: Readable, output: Writable): Ru
     onClose(listener) { closeListeners.push(listener); },
     close(reason = "closed") { shut(reason); },
   };
+}
+
+/**
+ * A runner channel over one byte stream the channel owns, such as a protocol
+ * connection the instance forwarded through a dial-out session. Closing the
+ * channel (say, when a newer connection replaces it) also ends the stream, so
+ * the instance side sees the connection close. The stdio channel above never
+ * does this: the process's own stdin and stdout are not the channel's to end.
+ */
+export function createOwnedStreamRunnerChannel(stream: Duplex): RunnerSideChannel {
+  const channel = createStreamRunnerChannel(stream, stream);
+  channel.onClose(() => {
+    if (!stream.destroyed) stream.destroy();
+  });
+  return channel;
 }
