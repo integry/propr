@@ -140,12 +140,18 @@ export interface DefaultModelContext {
   explicitDefault?: string;
 }
 
+/** The agent's saved default when it is still enabled, treated like a default the user chose until it is unchecked. */
+export function savedDefaultChoice(agent: AgentConfig | null): string | undefined {
+  const saved = agent?.defaultModel;
+  return saved && agent.supportedModels.includes(saved) ? saved : undefined;
+}
+
 /**
  * The default model after the enabled models or provider keys change. An enabled default is kept;
- * otherwise the first enabled model is used. On Pi, a default the user chose (`explicitDefault`) or
- * the agent's saved default stays selected even while its provider isn't ready, so the credentials
- * error shows until the key is restored or another default is chosen. A default the form picked
- * automatically gives way to the first enabled model whose provider is ready.
+ * otherwise the first enabled model is used. On Pi, a default the user chose (`explicitDefault`,
+ * which starts as the saved default) stays selected even while its provider isn't ready, so the
+ * credentials error shows until the key is restored or another default is chosen. A default the form
+ * picked automatically gives way to the first enabled model whose provider is ready.
  */
 export function resolveDefaultModel(
   formData: AgentFormData,
@@ -156,12 +162,8 @@ export function resolveDefaultModel(
   const current = defaultModel && supportedModels.includes(defaultModel) ? defaultModel : undefined;
   if (type !== 'pi') return current ?? supportedModels[0];
   const isReady = (id: string) => isPiModelReady(id, envVars, agent?.envVars, discovery);
-  if (current && (isPiDefaultKept(current, agent, explicitDefault) || isReady(current))) return current;
+  if (current && (current === explicitDefault || isReady(current))) return current;
   return supportedModels.find(isReady) ?? current ?? supportedModels[0];
-}
-
-function isPiDefaultKept(defaultModel: string, agent: AgentConfig | null, explicitDefault: string | undefined) {
-  return defaultModel === explicitDefault || defaultModel === agent?.defaultModel;
 }
 
 const PI_DEFAULT_CREDENTIALS_ERROR = 'Select a default model from a provider with credentials.';
@@ -212,6 +214,6 @@ export function getPiDiscoveryFormState(
 export function updatePiApiKey(formData: AgentFormData, name: string, value: string, context: DefaultModelContext): AgentFormData {
   const next = { ...formData, envVars: { ...formData.envVars, [name]: value } };
   const { defaultModel } = formData;
-  if (defaultModel && isPiDefaultKept(defaultModel, context.agent, context.explicitDefault)) return next;
+  if (defaultModel && defaultModel === context.explicitDefault) return next;
   return { ...next, defaultModel: resolveDefaultModel(next, next.supportedModels, context) };
 }

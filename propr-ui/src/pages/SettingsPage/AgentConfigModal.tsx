@@ -32,11 +32,7 @@ import ModelSelector, { type ModelSelectorProps } from './ModelSelector';
 import { PiModelEditor } from './PiModelDiscovery';
 import type { PiModelDiscoveryResult } from '../../api/piModelDiscoveryApi';
 import {
-  envVarsAfterTypeChange,
-  getPiDiscoveryFormState,
-  isPiModelReady,
-  resolveDefaultModel,
-  updatePiApiKey,
+  envVarsAfterTypeChange, getPiDiscoveryFormState, isPiModelReady, resolveDefaultModel, savedDefaultChoice, updatePiApiKey,
 } from './piAgentFieldsUtils';
 import { buildSelectableModels } from './modelSelectionHelpers';
 
@@ -108,8 +104,8 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   const [discoveredOpenCodeModels, setDiscoveredOpenCodeModels] = useState<string[]>([]);
   const { runtime, typeUnsupported, pinnedVersion, cliRestriction, refusal } = runtimeFormState(runtimeData, formData, agent);
   const [piDiscovery, setPiDiscovery] = useState<PiModelDiscoveryResult | null>(null);
-  // The default the user picked from the radios, forgotten once it is unchecked; defaults the form picks itself may be replaced.
-  const [explicitDefaultModel, setExplicitDefaultModel] = useState<string>();
+  // The default the user picked from the radios (or the saved one), forgotten once it is unchecked; defaults the form picks itself may be replaced.
+  const [explicitDefaultModel, setExplicitDefaultModel] = useState(() => savedDefaultChoice(agent));
   const pi = formData.type === 'pi';
   const modelFields = getModelFields(pi, isEditing, modelsOnly);
   const { agentId: piAgentId, discovery, waitingForKeyEvidence, defaultModelError, modelErrors } =
@@ -157,7 +153,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
   useEffect(() => {
     if (!agent) return;
     setCredentialSetup('existing');
-    setExplicitDefaultModel(undefined);
+    setExplicitDefaultModel(savedDefaultChoice(agent));
     setFormData(editAgentFormData(agent));
   }, [agent]);
 
