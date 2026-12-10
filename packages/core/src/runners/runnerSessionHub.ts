@@ -21,6 +21,7 @@ import {
     createMemoryRunnerSessionDirectory,
     type RunnerSessionDirectory,
 } from './runnerSessionDirectory.js';
+import type { RunnerSessionHolderRecord } from '@propr/shared';
 import { spkiPemFromSshBlob } from './runnerSshKeys.js';
 import { createInstanceStreamChannel } from './runnerStreamChannel.js';
 
@@ -72,8 +73,18 @@ export interface RunnerSessionHubOptions {
     onDisconnected?: (runnerId: string) => Promise<void>;
     /** Fences the admission holders on a runner whose session stayed gone past the lease window. */
     fenceHolders?: (runnerId: string) => Promise<number>;
+    /**
+     * Whether the runner may still use its session (it is not revoked). Checked
+     * before each protocol channel is opened and on every record refresh, so a
+     * runner revoked through another API process loses its session here too.
+     */
+    isActive?: (runnerId: string) => Promise<boolean>;
     directory?: RunnerSessionDirectory;
     fences?: RunnerFenceSchedule;
+    /** Deadlines live sessions' holders keep pushing forward; one that passes means the holder died. */
+    watches?: RunnerFenceSchedule;
+    /** How often the holder refreshes its session records (default `RUNNER_SESSION_RECORD_REFRESH_MS`). */
+    recordRefreshMs?: number;
     /** This API process, as recorded in the directory. */
     holderId?: string;
     /** The internal base URL other processes reach this API process at (read when a runner connects). */
@@ -100,6 +111,8 @@ interface Session {
     replaced: boolean;
     ended: boolean;
     end: (code: number, reason: string) => void;
+    /** Announcement, refreshes and teardown of the session run one after another, in this chain. */
+    lifecycle: Promise<void>;
 }
 
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 30_000;
@@ -123,6 +136,7 @@ export class RunnerSessionHub {
     private readonly sessions = new Map<string, Session>();
     private readonly directory: RunnerSessionDirectory;
     private readonly fences: RunnerFenceSchedule;
+    private readonly watches: RunnerFenceSchedule;
     private readonly holderId: string;
     private readonly now: () => number;
     private hostKeyText?: Promise<string>;
@@ -133,11 +147,12 @@ export class RunnerSessionHub {
     constructor(private readonly options: RunnerSessionHubOptions) {
         this.directory = options.directory ?? createMemoryRunnerSessionDirectory();
         this.fences = options.fences ?? createMemoryRunnerFenceSchedule();
+        this.watches = options.watches ?? createMemoryRunnerFenceSchedule();
         this.holderId = options.holderId ?? `${hostname()}:${process.pid}`;
         this.now = options.now ?? Date.now;
-        this.refreshTimer = setInterval(() => void this.refreshRecords(), RUNNER_SESSION_RECORD_REFRESH_MS);
+        this.refreshTimer = setInterval(() => void this.refreshRecords(), options.recordRefreshMs ?? RUNNER_SESSION_RECORD_REFRESH_MS);
         this.refreshTimer.unref();
-        this.fenceTimer = setInterval(() => void this.sweepFences(), options.fenceSweepMs ?? 15_000);
+        this.fenceTimer = setInterval(() => void this.sweepWatches().then(() => this.sweepFences()), options.fenceSweepMs ?? 15_000);
         this.fenceTimer.unref();
     }
 
@@ -311,6 +326,7 @@ export class RunnerSessionHub {
                 transport.close(code, reason);
                 client.end();
             },
+            lifecycle: Promise.resolve(),
         };
         const previous = this.sessions.get(runnerId);
         if (previous) {
@@ -322,8 +338,33 @@ export class RunnerSessionHub {
         unregister = registerRunnerConnection(runnerId, reason => session.end(RUNNER_SESSION_CLOSE.refused, reason));
         client.once('close', () => unregister());
         logger.info({ runnerId, sessionId: session.id }, '[runners] Runner session connected');
-        void this.announce(session);
+        void this.serial(session, () => this.announce(session));
         return session;
+    }
+
+    /**
+     * Runs `step` after every earlier lifecycle step of `session`. Teardown is
+     * queued behind announcement, so an ended session never publishes itself
+     * after its teardown released it, and teardown sees the announcement's
+     * effects to undo.
+     */
+    private serial(session: Session, step: () => Promise<void>): Promise<void> {
+        const next = session.lifecycle.then(step, step);
+        session.lifecycle = next.catch(() => undefined);
+        return session.lifecycle;
+    }
+
+    private record(session: Session): RunnerSessionHolderRecord {
+        return { runnerId: session.runnerId, sessionId: session.id, holder: this.holderId, url: this.advertiseUrl, connectedAt: this.now() };
+    }
+
+    /** Pushes forward the deadline by which this holder must refresh the runner's session again. */
+    private async watch(runnerId: string): Promise<void> {
+        try {
+            await this.watches.schedule(runnerId, this.now() + RUNNER_SESSION_RECORD_TTL_MS);
+        } catch (error) {
+            logger.warn({ runnerId, err: String(error) }, '[runners] Could not record the runner session watch');
+        }
     }
 
     private async announce(session: Session): Promise<void> {
@@ -332,17 +373,15 @@ export class RunnerSessionHub {
         } catch (error) {
             logger.warn({ runnerId: session.runnerId, err: String(error) }, '[runners] Could not cancel the pending fence of a reconnected runner');
         }
+        // A session that ended meanwhile is not published: its teardown runs next.
+        if (session.ended) return;
         try {
-            await this.directory.claim({
-                runnerId: session.runnerId,
-                sessionId: session.id,
-                holder: this.holderId,
-                url: this.advertiseUrl,
-                connectedAt: this.now(),
-            }, RUNNER_SESSION_RECORD_TTL_MS);
+            await this.directory.claim(this.record(session), RUNNER_SESSION_RECORD_TTL_MS);
         } catch (error) {
             logger.warn({ runnerId: session.runnerId, err: String(error) }, '[runners] Could not record the runner session holder');
         }
+        await this.watch(session.runnerId);
+        if (session.ended) return;
         try {
             await this.options.onConnected?.(session.runnerId);
         } catch (error) {
@@ -350,11 +389,15 @@ export class RunnerSessionHub {
         }
     }
 
-    private async ended(session: Session): Promise<void> {
-        if (session.ended) return;
+    private ended(session: Session): Promise<void> {
+        if (session.ended) return session.lifecycle;
         session.ended = true;
+        if (this.sessions.get(session.runnerId) === session) this.sessions.delete(session.runnerId);
+        return this.serial(session, () => this.teardown(session));
+    }
+
+    private async teardown(session: Session): Promise<void> {
         const { runnerId } = session;
-        if (this.sessions.get(runnerId) === session) this.sessions.delete(runnerId);
         try {
             await this.directory.release(runnerId, session.id);
         } catch (error) {
@@ -380,22 +423,97 @@ export class RunnerSessionHub {
         } catch (error) {
             logger.warn({ runnerId, err: String(error) }, '[runners] Could not schedule the fence of a disconnected runner');
         }
+        // The fence is owed now; the watch over the live session is not.
+        try {
+            await this.watches.cancel(runnerId);
+        } catch (error) {
+            logger.debug({ runnerId, err: String(error) }, '[runners] Could not remove the runner session watch');
+        }
     }
 
-    private async refreshRecords(): Promise<void> {
-        for (const session of this.sessions.values()) {
+    /**
+     * Keeps this process's session records alive. A record that is gone is
+     * written again only when no other session took it; a session whose record
+     * another session holds (a newer one, through another API process) is
+     * obsolete and closed, never written back over the newer one. A runner
+     * revoked meanwhile has its session closed.
+     */
+    async refreshRecords(): Promise<void> {
+        await Promise.allSettled([...this.sessions.values()].map(session => this.serial(session, () => this.refreshSession(session))));
+    }
+
+    private async refreshSession(session: Session): Promise<void> {
+        const { runnerId } = session;
+        if (session.ended || this.sessions.get(runnerId) !== session) return;
+        if (!await this.stillActive(session)) return;
+        try {
+            let state = await this.directory.refresh(runnerId, session.id, RUNNER_SESSION_RECORD_TTL_MS);
+            if (state === 'absent' && !session.ended) {
+                // The record expired (Redis restarted, or a refresh was missed): write it again, unless another session did.
+                state = await this.directory.claimIfAbsent(this.record(session), RUNNER_SESSION_RECORD_TTL_MS) ? 'refreshed' : 'superseded';
+            }
+            if (state === 'superseded') {
+                if (session.ended) return;
+                logger.info({ runnerId, sessionId: session.id }, '[runners] Another session of this runner holds its record; closing this obsolete one');
+                session.replaced = true;
+                session.end(RUNNER_SESSION_CLOSE.replaced, 'Replaced by a newer session of this runner');
+                return;
+            }
+            if (state === 'refreshed' && !session.ended) await this.watch(runnerId);
+        } catch (error) {
+            logger.debug({ runnerId, err: String(error) }, '[runners] Could not refresh the runner session holder record');
+        }
+    }
+
+    /** Whether the runner of `session` may still use it; a revoked runner's session is closed. Unknown counts as active. */
+    private async stillActive(session: Session): Promise<boolean> {
+        if (!this.options.isActive) return true;
+        let active: boolean;
+        try {
+            active = await this.options.isActive(session.runnerId);
+        } catch (error) {
+            logger.debug({ runnerId: session.runnerId, err: String(error) }, '[runners] Could not check whether a runner is still active');
+            return true;
+        }
+        if (!active) {
+            logger.warn({ runnerId: session.runnerId }, '[runners] Runner revoked; closing its session');
+            session.end(RUNNER_SESSION_CLOSE.refused, 'Runner revoked');
+        }
+        return active;
+    }
+
+    /**
+     * Marks disconnected the runners whose session holder stopped refreshing
+     * them without ending them (its process was killed or crashed), and
+     * schedules their fence after the lease window.
+     */
+    async sweepWatches(): Promise<string[]> {
+        const lost: string[] = [];
+        let due: string[];
+        try {
+            due = await this.watches.due(this.now());
+        } catch (error) {
+            logger.debug({ err: String(error) }, '[runners] Could not read due runner session watches');
+            return lost;
+        }
+        for (const runnerId of due) {
             try {
-                const owned = await this.directory.refresh(session.runnerId, session.id, RUNNER_SESSION_RECORD_TTL_MS);
-                if (!owned && this.sessions.get(session.runnerId) === session) {
-                    // The record expired (Redis restarted, or a refresh was missed): write it again.
-                    await this.directory.claim({
-                        runnerId: session.runnerId, sessionId: session.id, holder: this.holderId, url: this.advertiseUrl, connectedAt: this.now(),
-                    }, RUNNER_SESSION_RECORD_TTL_MS);
+                if (this.sessions.has(runnerId) || await this.directory.lookup(runnerId)) {
+                    // A holder still records the session: keep watching it.
+                    await this.watches.schedule(runnerId, this.now() + RUNNER_SESSION_RECORD_TTL_MS);
+                    continue;
                 }
+                logger.warn({ runnerId }, '[runners] The API process holding a runner session stopped without ending it; marking the runner disconnected');
+                await this.options.onDisconnected?.(runnerId);
+                // The fence is owed before the watch goes, so a failure in between only repeats this.
+                await this.fences.schedule(runnerId, this.now() + this.leaseWindowMs);
+                await this.watches.complete(runnerId, this.now());
+                lost.push(runnerId);
             } catch (error) {
-                logger.debug({ runnerId: session.runnerId, err: String(error) }, '[runners] Could not refresh the runner session holder record');
+                logger.warn({ runnerId, err: String(error) }, '[runners] Could not recover a lost runner session; retrying');
             }
         }
+        return lost;
     }
 
     /** Fences the holders of runners that stayed disconnected past the lease window. */
@@ -436,6 +554,12 @@ export class RunnerSessionHub {
         ]);
         clearTimeout(timer);
         if (!ready) throw new RunnerNotConnectedError(runnerId, 'has not offered its protocol channel');
+        if (session.ended) throw new RunnerNotConnectedError(runnerId);
+        // A revocation committed through any API process refuses new channels at once, even before its notice arrives.
+        if (this.options.isActive && !await this.options.isActive(runnerId)) {
+            session.end(RUNNER_SESSION_CLOSE.refused, 'Runner revoked');
+            throw new RunnerNotConnectedError(runnerId, 'is revoked');
+        }
         if (session.ended) throw new RunnerNotConnectedError(runnerId);
         return new Promise((resolve, reject) => {
             session.client.forwardOut(RUNNER_SESSION_FORWARD_HOST, RUNNER_SESSION_FORWARD_PORT, 'propr-instance', 0, (error, channel) => {

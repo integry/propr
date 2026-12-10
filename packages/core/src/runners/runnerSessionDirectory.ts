@@ -8,10 +8,16 @@ import { runnerSessionHolderKey, type RunnerSessionHolderRecord } from '@propr/s
  * its own when the holder dies), and removes it, only if it is still its own,
  * when the session ends.
  */
+/** What a refresh found: the session's own record (now extended), none, or another session's. */
+export type RunnerSessionRefresh = 'refreshed' | 'absent' | 'superseded';
+
 export interface RunnerSessionDirectory {
+    /** Records a newly authenticated session as the runner's, replacing any older one. */
     claim(record: RunnerSessionHolderRecord, ttlMs: number): Promise<void>;
-    /** Extends the record's lifetime when it is still `sessionId`'s; false when it is not. */
-    refresh(runnerId: string, sessionId: string, ttlMs: number): Promise<boolean>;
+    /** Records the session only when no record exists; false when another session's record is there. */
+    claimIfAbsent(record: RunnerSessionHolderRecord, ttlMs: number): Promise<boolean>;
+    /** Extends the record's lifetime when it is still `sessionId`'s. */
+    refresh(runnerId: string, sessionId: string, ttlMs: number): Promise<RunnerSessionRefresh>;
     /** Removes the record when it is still `sessionId`'s. */
     release(runnerId: string, sessionId: string): Promise<void>;
     lookup(runnerId: string): Promise<RunnerSessionHolderRecord | null>;
@@ -38,7 +44,7 @@ const REFRESH_IF_OWNED = `
 local raw = redis.call('GET', KEYS[1])
 if not raw then return 0 end
 local ok, record = pcall(cjson.decode, raw)
-if not ok or record.sessionId ~= ARGV[1] then return 0 end
+if not ok or record.sessionId ~= ARGV[1] then return -1 end
 redis.call('PEXPIRE', KEYS[1], ARGV[2])
 return 1
 `;
@@ -60,9 +66,13 @@ export function createRedisRunnerSessionDirectory(redis: DirectoryRedis): Runner
         async claim(record, ttlMs) {
             await redis.set(runnerSessionHolderKey(record.runnerId), JSON.stringify(record), 'PX', Math.max(1, Math.round(ttlMs)));
         },
+        async claimIfAbsent(record, ttlMs) {
+            const result = await redis.set(runnerSessionHolderKey(record.runnerId), JSON.stringify(record), 'PX', Math.max(1, Math.round(ttlMs)), 'NX');
+            return result === 'OK';
+        },
         async refresh(runnerId, sessionId, ttlMs) {
-            const result = await redis.eval(REFRESH_IF_OWNED, 1, runnerSessionHolderKey(runnerId), sessionId, String(Math.max(1, Math.round(ttlMs))));
-            return Number(result) === 1;
+            const result = Number(await redis.eval(REFRESH_IF_OWNED, 1, runnerSessionHolderKey(runnerId), sessionId, String(Math.max(1, Math.round(ttlMs)))));
+            return result === 1 ? 'refreshed' : result === 0 ? 'absent' : 'superseded';
         },
         async release(runnerId, sessionId) {
             await redis.eval(DELETE_IF_OWNED, 1, runnerSessionHolderKey(runnerId), sessionId);
@@ -84,11 +94,17 @@ export function createMemoryRunnerSessionDirectory(now: () => number = Date.now)
     return {
         records,
         async claim(record, ttlMs) { records.set(record.runnerId, { record: { ...record }, expiresAt: now() + ttlMs }); },
+        async claimIfAbsent(record, ttlMs) {
+            if (live(record.runnerId)) return false;
+            records.set(record.runnerId, { record: { ...record }, expiresAt: now() + ttlMs });
+            return true;
+        },
         async refresh(runnerId, sessionId, ttlMs) {
             const entry = live(runnerId);
-            if (!entry || entry.record.sessionId !== sessionId) return false;
+            if (!entry) return 'absent';
+            if (entry.record.sessionId !== sessionId) return 'superseded';
             entry.expiresAt = now() + ttlMs;
-            return true;
+            return 'refreshed';
         },
         async release(runnerId, sessionId) {
             if (live(runnerId)?.record.sessionId === sessionId) records.delete(runnerId);
@@ -98,6 +114,8 @@ export function createMemoryRunnerSessionDirectory(now: () => number = Date.now)
 }
 
 const FENCE_SCHEDULE_KEY = 'propr:runner-session-fences';
+/** Deadlines by which a live session's holder must have refreshed it (see `createRedisRunnerSessionWatch`). */
+const SESSION_WATCH_KEY = 'propr:runner-session-watch';
 
 const COMPLETE_IF_DUE = `
 local score = redis.call('ZSCORE', KEYS[1], ARGV[1])
@@ -109,19 +127,30 @@ return 0
  * Fences owed to runners whose session ended, in the instance Redis, so a
  * fence is still carried out when the API process that scheduled it restarts.
  */
-export function createRedisRunnerFenceSchedule(redis: Pick<Redis, 'zadd' | 'zrem' | 'zrangebyscore' | 'eval'>) {
+export function createRedisRunnerFenceSchedule(redis: Pick<Redis, 'zadd' | 'zrem' | 'zrangebyscore' | 'eval'>, key: string = FENCE_SCHEDULE_KEY) {
     return {
         async schedule(runnerId: string, dueAt: number): Promise<void> {
-            await redis.zadd(FENCE_SCHEDULE_KEY, dueAt, runnerId);
+            await redis.zadd(key, dueAt, runnerId);
         },
         async cancel(runnerId: string): Promise<void> {
-            await redis.zrem(FENCE_SCHEDULE_KEY, runnerId);
+            await redis.zrem(key, runnerId);
         },
         async due(now: number): Promise<string[]> {
-            return redis.zrangebyscore(FENCE_SCHEDULE_KEY, '-inf', now);
+            return redis.zrangebyscore(key, '-inf', now);
         },
         async complete(runnerId: string, now: number): Promise<void> {
-            await redis.eval(COMPLETE_IF_DUE, 1, FENCE_SCHEDULE_KEY, runnerId, String(now));
+            await redis.eval(COMPLETE_IF_DUE, 1, key, runnerId, String(now));
         },
     };
+}
+
+/**
+ * The watch over live sessions, in the instance Redis: while a session lives
+ * its holder keeps pushing the runner's deadline forward. A holder that dies
+ * without ending its sessions (killed, crashed) stops doing so; the deadline
+ * passes and any surviving or restarted API process marks the runner
+ * disconnected and schedules its fence.
+ */
+export function createRedisRunnerSessionWatch(redis: Pick<Redis, 'zadd' | 'zrem' | 'zrangebyscore' | 'eval'>) {
+    return createRedisRunnerFenceSchedule(redis, SESSION_WATCH_KEY);
 }

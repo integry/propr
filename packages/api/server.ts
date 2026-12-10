@@ -891,7 +891,7 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
       });
       // Dial-out runner sessions: their own WebSocket endpoint and authentication,
       // outside the Express pipeline, so they are not idle-shutdown activity.
-      runnerSessions = startRunnerSessions({ server: httpServer, database: db, redis: getIoRedisClient(), port: PORT });
+      runnerSessions = startRunnerSessions({ server: httpServer, database: db, redis: getIoRedisClient() });
       await initializeUltrafix(getIoRedisClient());
       // Register the webhook processors in THIS (API) process ONLY when the API
       // actually serves webhooks — i.e. direct_webhook mode, where this process

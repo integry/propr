@@ -3,8 +3,10 @@
  * at boot and restarts it when it exits. On Linux a systemd unit; on macOS a
  * launchd user agent, since Docker Desktop runs in the user's session.
  */
+import { randomBytes } from "node:crypto";
+import { chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 /** Exit code of a runner the instance refused: the service manager does not restart it. */
 export const RUNNER_REFUSED_EXIT_CODE = 78;
@@ -117,6 +119,26 @@ export function servicePath(platform: NodeJS.Platform, current: string | undefin
   return [...new Set(entries)].join(":");
 }
 
+/**
+ * Writes a service definition atomically, readable by everyone (as service
+ * managers expect). Missing parent directories are created with the default
+ * permissions; an existing parent (`/etc/systemd/system`, `~/Library/LaunchAgents`,
+ * or whatever `--output` names) keeps its permissions. The definition holds no
+ * secret: the runner key stays in its owner-only config directory.
+ */
+export function writeServiceFile(path: string, content: string): void {
+  mkdirSync(dirname(path), { recursive: true });
+  const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    writeFileSync(temporary, content, { mode: 0o644 });
+    if (process.platform !== "win32") chmodSync(temporary, 0o644);
+    renameSync(temporary, path);
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    throw error;
+  }
+}
+
 /** The service definition for this platform, and where it goes. */
 export function runnerServiceDefinition(input: RunnerServiceInput): RunnerServiceDefinition {
   const home = input.home ?? homedir();
@@ -139,10 +161,13 @@ export function runnerServiceDefinition(input: RunnerServiceInput): RunnerServic
   }
   if (input.platform === "darwin") {
     const path = input.path ?? join(home, "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`);
+    // launchd restarts every unsuccessful exit and cannot exempt one exit code, so a refused
+    // runner exits 0 under it instead of 78: KeepAlive/SuccessfulExit=false does not restart that.
+    const command = [...input.command, "--refused-exit-code", "0"];
     return {
       platform: "darwin",
       path,
-      content: launchdAgent(input, join(home, "Library", "Logs")),
+      content: launchdAgent({ ...input, command }, join(home, "Library", "Logs")),
       activate: [`launchctl bootstrap gui/$(id -u) ${path}`, `launchctl kickstart -k gui/$(id -u)/${LAUNCHD_LABEL}`],
     };
   }

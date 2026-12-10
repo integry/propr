@@ -31,8 +31,8 @@ import {
   type RunnerKey,
 } from "../runner/joinConfig.js";
 import { ProprRunner, RunnerRefusedError, StateDirInUseError, runnerIdentityKey } from "../runner/runner.js";
-import { RUNNER_REFUSED_EXIT_CODE, runnerServiceDefinition, servicePath } from "../runner/serviceInstall.js";
-import { createStreamRunnerChannel } from "../runner/stdioChannel.js";
+import { RUNNER_REFUSED_EXIT_CODE, runnerServiceDefinition, servicePath, writeServiceFile } from "../runner/serviceInstall.js";
+import { createOwnedStreamRunnerChannel } from "../runner/stdioChannel.js";
 
 export interface DialOutRunnerOptions {
   config: RunnerJoinConfig;
@@ -52,6 +52,8 @@ export interface DialOutRunnerOptions {
   leaseCheckMs?: number;
   /** Stop on SIGINT and SIGTERM (default true). */
   handleSignals?: boolean;
+  /** How often a refused runner checks whether its last runs were removed (default 1s). */
+  drainCheckMs?: number;
 }
 
 /** The state directory of a joined runner: under its config directory, one per runner id and instance. */
@@ -110,7 +112,8 @@ export async function runDialOutRunner(options: DialOutRunnerOptions): Promise<v
     privateKey: opensshPrivateKeyText(options.key.privateKey),
     hostKeyBlob: pinnedHostKeyBlob(config.hostKey),
     onChannel: (stream) => {
-      const channel = createStreamRunnerChannel(stream, stream);
+      // Closing the channel (a newer connection replaces it) ends the forwarded stream, so its worker sees the close.
+      const channel = createOwnedStreamRunnerChannel(stream);
       runner.connect(channel).then(
         () => log(`The instance attached (${runner.activeRunIds.length} run(s) in flight)`),
         (error: unknown) => {
@@ -124,13 +127,36 @@ export async function runDialOutRunner(options: DialOutRunnerOptions): Promise<v
     ...options.dialOut,
   });
   options.onConnector?.(connector);
-  const stop = () => connector.stop();
+  let stopRequested = false;
+  let wakeDrain: (() => void) | undefined;
+  const stop = () => {
+    stopRequested = true;
+    connector.stop();
+    wakeDrain?.();
+  };
   if (options.handleSignals !== false) {
-    process.once("SIGINT", stop);
-    process.once("SIGTERM", stop);
+    process.on("SIGINT", stop);
+    process.on("SIGTERM", stop);
   }
   try {
-    await connector.run();
+    try {
+      await connector.run();
+    } catch (error) {
+      // A refused runner is not restarted, so no successor would enforce the leases of its runs:
+      // it keeps supervising them until they lapse and are removed, then exits.
+      if (error instanceof DialOutRefusedError && runner.hasOutstandingWork && !stopRequested) {
+        log(`Refused by the instance; supervising ${runner.activeRunIds.length} run(s) until their leases lapse and they are removed`);
+        const checkMs = options.drainCheckMs ?? 1_000;
+        while (runner.hasOutstandingWork && !stopRequested) {
+          await new Promise<void>(resolve => {
+            const timer = setTimeout(done, checkMs);
+            function done() { clearTimeout(timer); wakeDrain = undefined; resolve(); }
+            wakeDrain = done;
+          });
+        }
+      }
+      throw error;
+    }
   } finally {
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
@@ -289,17 +315,33 @@ function describeStatus(report: RunnerStatusReport): string[] {
   return lines;
 }
 
+export interface JoinedRunOptions {
+  spoolCapMib: string;
+  graceSeconds: string;
+  stateDir?: string;
+  /** The exit code when the instance refuses the runner (default 78). */
+  refusedExitCode?: string;
+}
+
+function parseRefusedExitCode(value: string | undefined): number {
+  if (value === undefined) return RUNNER_REFUSED_EXIT_CODE;
+  const code = Number(value);
+  if (!Number.isInteger(code) || code < 0 || code > 255) throw new Error(`--refused-exit-code must be an exit code from 0 to 255, not ${value}`);
+  return code;
+}
+
 export function addDialOutRunnerCommands(runner: Command, dependencies: RunnerDialOutDependencies & {
   parseRunOptions: (options: { spoolCapMib: string; graceSeconds: string }) => { spoolCapBytes: number; graceMs: number };
   defaultBackend: () => RunnerExecutionBackend;
-}): { startJoined: (configDir: string, config: RunnerJoinConfig, key: RunnerKey, options: { spoolCapMib: string; graceSeconds: string; stateDir?: string }) => Promise<void> } {
+}): { startJoined: (configDir: string, config: RunnerJoinConfig, key: RunnerKey, options: JoinedRunOptions) => Promise<void> } {
   const environment = dependencies.environment ?? process.env;
   const log = dependencies.log ?? ((line: string) => process.stderr.write(`[propr runner] ${line}\n`));
   const out = dependencies.out ?? ((line: string) => process.stdout.write(`${line}\n`));
   const configDirOf = (option?: string) => resolve(option ?? runnerConfigDir(environment));
 
-  const startJoined = async (configDir: string, config: RunnerJoinConfig, key: RunnerKey, options: { spoolCapMib: string; graceSeconds: string; stateDir?: string }) => {
+  const startJoined = async (configDir: string, config: RunnerJoinConfig, key: RunnerKey, options: JoinedRunOptions) => {
     const limits = dependencies.parseRunOptions(options);
+    const refusedExitCode = parseRefusedExitCode(options.refusedExitCode);
     try {
       await runDialOutRunner({
         config,
@@ -318,9 +360,9 @@ export function addDialOutRunnerCommands(runner: Command, dependencies: RunnerDi
       });
     } catch (error) {
       if (!(error instanceof DialOutRefusedError)) throw error;
-      // A refused runner exits 78, which its service definition does not restart.
+      // A refused runner exits 78, which its systemd unit does not restart (its launchd agent passes 0).
       log(`Stopped: ${error.message}`);
-      process.exitCode = RUNNER_REFUSED_EXIT_CODE;
+      process.exitCode = refusedExitCode;
     }
   };
 
@@ -404,7 +446,8 @@ ${RUNNER_JOIN_TOKEN_ENV} instead of passing arguments.
         out(definition.content);
         return;
       }
-      writePrivateFile(definition.path, definition.content);
+      // Not the owner-only writer: the parent is a shared service directory whose permissions stay as they are.
+      writeServiceFile(definition.path, definition.content);
       out(`Wrote ${definition.path}`);
       out("Start it now and at every boot with:");
       for (const line of definition.activate) out(`  ${line}`);

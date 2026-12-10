@@ -191,6 +191,7 @@ export function createRunnerCommand(dependencies: RunnerCommandDependencies = {}
     .option("--grace-seconds <n>", "How long runs survive a dropped connection", String(DEFAULT_RUNNER_GRACE_MS / 1000))
     .option("--transport <transport>", "Channel transport: stdio, websocket, or auto (websocket once joined, else stdio)", "auto")
     .option("--config-dir <dir>", "Joined runner config directory, for the websocket transport (default: $PROPR_RUNNER_HOME or ~/.propr/runner)")
+    .option("--refused-exit-code <n>", "Websocket transport: exit code when the instance refuses this runner (default 78; the launchd agent uses 0)")
     .addHelpText("after", `
 The websocket transport dials out to the instance this machine joined with
 \`propr runner join\`, using the stored key: no token is needed. The runner id
@@ -208,6 +209,7 @@ resumed rather than refused.
 `)
     .action(async (options: {
       runnerId: string; instance?: string; stateDir?: string; spoolCapMib: string; graceSeconds: string; transport: string; configDir?: string;
+      refusedExitCode?: string;
     }) => {
       const configDir = resolve(options.configDir ?? runnerConfigDir(environment));
       const transport = options.transport === "auto"

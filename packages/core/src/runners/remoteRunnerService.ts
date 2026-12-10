@@ -371,6 +371,12 @@ export class RemoteRunnerService {
         return toRunner(row);
     }
 
+    /** Whether the runner is active: a revoked, pending or deleted runner may not use a session it still holds. */
+    async isActive(runnerId: string): Promise<boolean> {
+        const row = await this.row(this.database, runnerId);
+        return row?.state === 'active';
+    }
+
     /** Record an authenticated connection: last seen, reported capacity and an audit entry. */
     async recordConnected(runnerId: string, details: { capacity?: RemoteRunnerCapacity | null } = {}): Promise<RemoteRunner> {
         return this.database.transaction(async trx => {
