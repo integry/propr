@@ -328,7 +328,7 @@ export function buildReviewPrompt(options: ReviewPromptOptions): string {
 **REQUIRED OUTPUT FORMAT (full details at the end of this prompt):**
 Your response MUST contain exactly four markdown sections, in this order:
 1. \`## Overall Evaluation\`
-2. \`## Actionable Findings\` — structured merge blockers with IDs \`### F1:\`, \`### F2:\`, ... (or the exact line \`No actionable findings.\`). Every \`### F#:\` record MUST use ONLY these exact unindented field keys: \`- **category:**\`, \`- **violatedRequirement:**\`, \`- **evidence:**\`, \`- **introducedByPR:**\`, \`- **requiredForMerge:**\`, \`- **minimumCorrection:**\` (optional \`- **reraises:**\`). Never invent other keys such as \`Severity\`, \`Location\`, or \`Details\`.
+2. \`## Actionable Findings\` — structured merge blockers with IDs \`### F1:\`, \`### F2:\`, ... (or the exact line \`No actionable findings.\`). Every \`### F#:\` record MUST use ONLY these exact unindented field keys: \`- **category:**\`, \`- **violatedRequirement:**\`, \`- **evidence:**\`, \`- **introducedByPR:**\` (must be \`true — <brief explanation>\`, never bare \`true\`), \`- **requiredForMerge:**\`, \`- **minimumCorrection:**\` (optional \`- **reraises:**\`). Never invent other keys such as \`Severity\`, \`Location\`, or \`Details\`.
 3. \`## Suggestions and Follow-ups\` — non-blocking items with IDs \`### S1:\`, \`### S2:\`, ... followed by a concise paragraph (or the exact line \`No suggestions.\`).
 4. \`## Score\` — ending with the exact line \`Score: N/10\`
 Do not omit any section; the **Score** section is mandatory. The detailed instructions for each section appear at the very end of this prompt — follow them exactly. (This format is restated here because the diff below can be long.)
@@ -380,7 +380,7 @@ Use sequential IDs and this exact record shape for every blocker:
 - **category:** one of ${CATEGORY_LIST}
 - **violatedRequirement:** The original requirement, acceptance criterion, or correctness/safety invariant of changed behavior that is violated
 - **evidence:** \`changed/file.ts:123\` — trigger, ordered failure sequence, observable consequence, why existing protections do not prevent it, and how it was verified
-- **introducedByPR:** true — why this PR introduced or exposed the problem
+- **introducedByPR:** true — why this PR introduced or exposed the problem (required explanation; never write bare \`true\`)
 - **requiredForMerge:** true
 - **minimumCorrection:** the smallest correction that removes the demonstrated failure
 
