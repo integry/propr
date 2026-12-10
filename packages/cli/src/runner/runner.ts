@@ -127,6 +127,13 @@ interface ActiveRun extends PersistedRun {
   /** Set once the runner dropped the run's state; it is never active again. */
   discarded: boolean;
   /**
+   * Whether the container under the run's name is known to be this run's: its own `create`
+   * succeeded, or it was adopted by its labels. Until then the name may be held by a container
+   * that is someone else's, so nothing reaches the engine by that name on the run's behalf: a
+   * removal or a lapsed lease only cancels the start, whose own cleanup removes whatever it creates.
+   */
+  containerOwned: boolean;
+  /**
    * Its start was cancelled and gave up: the start's own cleanup owns its container (if it
    * created one), so a teardown that fails afterwards retires the run instead of resuming it.
    */
@@ -879,11 +886,11 @@ export class ProprRunner {
     return run;
   }
 
-  private newRun(persisted: PersistedRun, dir: string, spool: RunSpool): ActiveRun {
+  private newRun(persisted: PersistedRun, dir: string, spool: RunSpool, containerOwned: boolean): ActiveRun {
     let markExited!: () => void;
     const exited = new Promise<void>((resolve) => { markExited = resolve; });
     const run: ActiveRun = {
-      ...persisted, dir, spool, sentOffset: spool.ackedOffset, cpu: null, forwards: new Map(), ending: false, discarded: false, exited, markExited,
+      ...persisted, dir, spool, sentOffset: spool.ackedOffset, cpu: null, forwards: new Map(), ending: false, discarded: false, containerOwned, exited, markExited,
     };
     if (persisted.state === "exited") markExited();
     return run;
@@ -937,7 +944,7 @@ export class ProprRunner {
       runId, container, leaseExpiresAt: this.now() + leaseMs, state: "created", exitCode: null,
       streamOffsets: { stdout: 0, stderr: 0 },
       ...(spec.workspace.mode === "clone" && spec.workspace.clone ? { resultDir: spec.workspace.clone.resultDir } : {}),
-    }, dir, RunSpool.create(join(dir, "spool"), this.spoolOptions()));
+    }, dir, RunSpool.create(join(dir, "spool"), this.spoolOptions()), false);
     this.runs.set(runId, run);
     this.persist(run);
 
@@ -946,8 +953,8 @@ export class ProprRunner {
       [RUNNER_CONTAINER_LABELS.run]: runId,
       ...(request.admissionToken ? { [RUNNER_CONTAINER_LABELS.admission]: admissionTokenDigest(request.admissionToken) } : {}),
     };
-    // Set once this start's own `create` succeeded: only then is the container this start's to remove.
-    let created = false;
+    // `run.containerOwned` is set once this start's own `create` succeeded: only then is the
+    // container this start's (or anyone's acting for the run) to stop, remove or read.
     // A `remove` request or a lapsed lease may tear the run down while startup awaits the backend;
     // after every await, startup stops unless the run is still the live one it registered.
     const proceed = () => {
@@ -968,7 +975,7 @@ export class ProprRunner {
       writeFileSync(envFile, runnerEnvFileContent(spec), { mode: 0o600 });
       try {
         await this.backend.create(runnerCreateArgs(spec, container, labels, envFile));
-        created = true;
+        run.containerOwned = true;
         // From here until it is removed the container is owed a removal, even across a crash.
         this.addOrphan(container);
       } finally {
@@ -1009,9 +1016,9 @@ export class ProprRunner {
         run.startAbandoned = true;
       }
       // Only a container this start created is removed (a failed create may mean the name is someone
-      // else's). Whoever cancelled the start may have removed the name before this container existed.
+      // else's). Whoever cancelled the start before then touched nothing under the name.
       // The run id stays reserved until this settles, so the name cannot belong to a replacement yet.
-      if (created) await this.removeOrRetry(container);
+      if (run.containerOwned) await this.removeOrRetry(container);
       throw cancelled ? new RunCancelledError(`Run ${runId} was removed while it was starting`) : error;
     }
     return { runId, container, leaseExpiresAt: run.leaseExpiresAt };
@@ -1220,7 +1227,9 @@ export class ProprRunner {
     const run = this.runs.get(runId);
     const name = run?.container ?? this.containerName(runId);
     // A tracked run's container is read under a reservation, so a replacement cannot answer for it.
-    const container = await (run ? this.reading(name, () => this.backend.inspect(name)) : this.backend.inspect(name));
+    // A run still starting has no container of its own yet: whatever holds its name is not reported as the run's.
+    const container = !run ? await this.backend.inspect(name)
+      : run.containerOwned ? await this.reading(name, () => this.backend.inspect(name)) : null;
     return {
       runId,
       exists: Boolean(run && container),
@@ -1234,6 +1243,8 @@ export class ProprRunner {
 
   private async collect(request: RunnerRequestMap["collect"]["request"]): Promise<RunnerRequestMap["collect"]["result"]> {
     const run = this.requireRun(request.runId);
+    // Before the run's own container exists, its name may be held by someone else's: nothing is read from it.
+    if (!run.containerOwned) throw new Error(`Run ${request.runId} has no container yet`);
     return this.reading(run.container, () => this.collectFrom(run, request));
   }
 
@@ -1279,12 +1290,17 @@ export class ProprRunner {
     }
     if (run.ending) throw new Error(`Run ${runId} is already being stopped and removed`);
     run.ending = true;
-    try {
-      await this.onContainer(run.container, () => this.backend.remove(run.container));
-    } catch (error) {
-      // The run stays tracked, so the instance can retry and its lease still applies.
-      this.resumeAfterFailedTeardown(run);
-      throw error;
+    // A start that has not created its container yet owns nothing under the name (a container
+    // already holding it is someone else's): the removal only cancels the start, and the start's
+    // own cleanup removes the container should its `create` still succeed.
+    if (run.containerOwned) {
+      try {
+        await this.onContainer(run.container, () => this.backend.remove(run.container));
+      } catch (error) {
+        // The run stays tracked, so the instance can retry and its lease still applies.
+        this.resumeAfterFailedTeardown(run);
+        throw error;
+      }
     }
     run.attachment?.detach();
     this.recordExit(run, run.exitCode, "removed");
@@ -1397,6 +1413,15 @@ export class ProprRunner {
       run.doomed ??= { leaseExpiredAt: run.leaseExpiresAt };
       run.ending = true;
       run.attachment?.detach();
+      if (!run.containerOwned) {
+        // Its start has not created a container yet, so nothing under the name is this run's to stop
+        // or remove (a container already holding it is someone else's): the lapse only cancels the
+        // start, whose own cleanup removes the container should its `create` still succeed.
+        this.recordExit(run, run.exitCode, "lease-expired");
+        this.recordReaped({ runId: run.runId, reason: "lease-expired", leaseExpiredAt: run.doomed.leaseExpiredAt ?? run.leaseExpiresAt, reapedAt: this.now(), whileDown: false });
+        this.discard(run);
+        continue;
+      }
       // The reap is owed a report from before the removal starts, even across a crash.
       if (run.doomed.leaseExpiredAt !== undefined) {
         this.commitReap({ runId: run.runId, container: run.container, leaseExpiredAt: run.doomed.leaseExpiredAt, whileDown: false });
@@ -1626,7 +1651,8 @@ export class ProprRunner {
       stdout: Math.max(persisted.streamOffsets?.stdout ?? 0, recovered.stdout),
       stderr: Math.max(persisted.streamOffsets?.stderr ?? 0, recovered.stderr),
     };
-    const run = this.newRun({ ...persisted, streamOffsets }, dir, spool);
+    // Adopted by its labels: the container is this runner's for the run.
+    const run = this.newRun({ ...persisted, streamOffsets }, dir, spool, true);
     this.runs.set(run.runId, run);
     this.persist(run);
     this.log(`Adopting run ${run.runId} (lease until ${new Date(run.leaseExpiresAt).toISOString()})`);

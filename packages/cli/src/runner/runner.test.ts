@@ -685,6 +685,90 @@ test("runners sharing a Docker engine never remove each other's containers", asy
   assert.equal(simulator.containers.get(containerOf("task-42"))?.state, "running");
 });
 
+/** Someone else's container holding the name runner-1 gives `runId`, running and carrying a file. */
+async function squat(simulator: DockerSimulator, runId: string) {
+  const name = containerOf(runId);
+  await simulator.create(["--name", name, "--label", `${RUNNER_CONTAINER_LABELS.runner}=someone-else`, IMAGE]);
+  await simulator.start(name, { onStdout: () => undefined, onStderr: () => undefined });
+  simulator.writeFile(name, "/run/propr-result/secret", "not this runner's");
+  return name;
+}
+
+/** Operations that stop, remove or read the named container. */
+const touching = (simulator: DockerSimulator, name: string) => simulator.operations.filter(op => /^(stop|rm)/.test(op) && op.endsWith(name));
+
+/** Holds a start at one of the engine calls it makes before its own container exists. */
+function holdStartAt(simulator: DockerSimulator, step: "image inspection" | "image pull" | "create") {
+  let release: (() => void) | undefined;
+  const held = () => new Promise<void>(resolve => { release = resolve; });
+  if (step === "image inspection") {
+    const inspectImage = simulator.imageArchitecture.bind(simulator);
+    simulator.imageArchitecture = async (image) => { await held(); return inspectImage(image); };
+  } else if (step === "image pull") {
+    simulator.images.delete(IMAGE);
+    const pull = simulator.pullImage.bind(simulator);
+    simulator.pullImage = async (image, onProgress) => { await held(); return pull(image, onProgress); };
+  } else {
+    simulator.beforeCreate = held;
+  }
+  return { get reached() { return release !== undefined; }, release: () => release!() };
+}
+
+for (const step of ["image inspection", "image pull", "create"] as const) {
+  test(`removing a run whose start is pending at ${step} never touches a foreign container holding its name`, async (t) => {
+    const h = await harness(t, { leaseCheckMs: 60_000 });
+    h.simulator.program = () => undefined;
+    const name = await squat(h.simulator, "task-42");
+    const hold = holdStartAt(h.simulator, step);
+    const starting = h.instance.request<"start">({ op: "start", runId: "task-42", spec: cloneSpec(), files: [] });
+    await eventually(() => hold.reached, 2000, `${step} pending`);
+
+    // The registered start owns nothing yet: nothing of the foreign container is read or reported as the run's...
+    await assert.rejects(h.instance.request<"collect">({ op: "collect", runId: "task-42" }), /has no container yet/);
+    const inspected = await h.instance.request<"inspect">({ op: "inspect", runId: "task-42" });
+    assert.equal(inspected.exists, false);
+    assert.equal(inspected.running, false);
+    // ...and its removal cancels the start without a name-based operation.
+    assert.deepEqual(await h.instance.request<"remove">({ op: "remove", runId: "task-42" }), { removed: true });
+    assert.deepEqual(touching(h.simulator, name), []);
+    assert.equal(h.simulator.containers.get(name)?.state, "running", "the foreign container still runs");
+
+    hold.release();
+    await assert.rejects(starting, /removed while it was starting/);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.deepEqual(touching(h.simulator, name), [], "the cancelled start's cleanup removes nothing it did not create");
+    assert.equal(h.simulator.containers.get(name)?.state, "running");
+    assert.equal(h.simulator.containers.get(name)?.labels[RUNNER_CONTAINER_LABELS.runner], "someone-else");
+    assert.deepEqual(h.runner.activeRunIds, []);
+    assert.deepEqual(h.runner.pendingCleanups, []);
+    assert.equal(h.runner.hasOutstandingWork, false);
+  });
+
+  test(`a lease lapsing while a start is pending at ${step} never stops or removes a foreign container holding its name`, async (t) => {
+    const h = await harness(t);
+    h.simulator.program = () => undefined;
+    const name = await squat(h.simulator, "task-42");
+    const hold = holdStartAt(h.simulator, step);
+    const starting = h.instance.request<"start">({ op: "start", runId: "task-42", spec: cloneSpec(), files: [], leaseMs: 20 });
+    await eventually(() => hold.reached, 2000, `${step} pending`);
+    await h.instance.waitFor(() => h.instance.reaped.some(report => report.runId === "task-42"), 3000, "reap report");
+    assert.deepEqual(touching(h.simulator, name), []);
+    assert.equal(h.simulator.containers.get(name)?.state, "running", "the foreign container still runs");
+    assert.deepEqual(h.runner.activeRunIds, []);
+
+    hold.release();
+    await assert.rejects(starting, /removed while it was starting/);
+    // Later lease checks owe nothing under the name either.
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.deepEqual(touching(h.simulator, name), []);
+    assert.equal(h.simulator.containers.get(name)?.state, "running");
+    assert.deepEqual(h.runner.pendingCleanups, []);
+    assert.deepEqual(h.runner.pendingReaps, []);
+    assert.equal(h.instance.reaped.filter(report => report.runId === "task-42").length, 1, "reported once");
+    assert.equal(existsSync(join(h.stateDir, "reaping.json")) ? readFileSync(join(h.stateDir, "reaping.json"), "utf8") : "[]", "[]", "no reap of the name is committed");
+  });
+}
+
 test("a forward id is unique across runs, so replies cannot reach another run's connection", async (t) => {
   const h = await harness(t);
   h.simulator.program = () => undefined;
@@ -964,7 +1048,7 @@ test("a cancelled start retired after a failed removal keeps its container's rem
   await assert.rejects(h.instance.request<"start">({ op: "start", runId: "r", spec: cloneSpec(), files: [] }), /still being cleaned up/);
 });
 
-test("a start whose create fails while a removal cancels it is retired once that removal fails", async (t) => {
+test("a start whose create fails after a removal cancelled it leaves nothing registered or owed", async (t) => {
   const h = await harness(t, { leaseCheckMs: 60_000 });
   let failCreate!: (error: Error) => void;
   h.simulator.beforeCreate = () => new Promise((_, reject) => { failCreate = reject; });
@@ -972,17 +1056,18 @@ test("a start whose create fails while a removal cancels it is retired once that
   await eventually(() => failCreate !== undefined, 2000, "create pending");
   h.simulator.beforeCreate = undefined;
 
-  const removal = holdRemoval(h.simulator, containerOf("r"));
+  // The start owns no container yet: the removal cancels it without asking the engine for anything.
   h.simulator.failRemovals = 1;
-  const remove = h.instance.request<"remove">({ op: "remove", runId: "r" });
-  await eventually(() => removal.reached, 2000, "removal outstanding");
+  assert.deepEqual(await h.instance.request<"remove">({ op: "remove", runId: "r" }), { removed: true });
+  assert.equal(h.simulator.failRemovals, 1, "no removal reached the engine");
+  await assert.rejects(h.instance.request<"start">({ op: "start", runId: "r", spec: cloneSpec(), files: [] }), /still being cleaned up/);
   failCreate(new Error("engine refused the create"));
   await assert.rejects(start, /removed while it was starting/);
-  removal.release();
-  await assert.rejects(remove);
+  h.simulator.failRemovals = 0;
 
   assert.deepEqual(h.runner.activeRunIds, [], "the cancelled start leaves no registered run");
   assert.deepEqual(h.runner.pendingCleanups, [], "a start that created nothing owes no removal");
+  assert.ok(!h.simulator.operations.some(op => op.startsWith("rm")), "nothing was removed by name");
   h.simulator.program = () => undefined;
   await h.instance.request<"start">({ op: "start", runId: "r", spec: cloneSpec(), files: [] });
   assert.deepEqual(h.runner.activeRunIds, ["r"]);
