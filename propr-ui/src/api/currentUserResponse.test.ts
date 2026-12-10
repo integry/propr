@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PACKAGED_ACCEPTANCE_CURRENT_USER_PREFIX } from '../desktop/packagedAcceptanceCurrentUserValidation';
-import { getCurrentUser, isCurrentUserResponse } from './proprApi';
+import {
+  CurrentUserResponseSchemaError,
+  getCurrentUser,
+  isCurrentUserResponse,
+  parseCurrentUserResponse,
+} from './proprApi';
 
 const apiFetch = vi.hoisted(() => vi.fn());
 
@@ -41,6 +46,27 @@ describe('current-user response schema', () => {
     expect(isCurrentUserResponse({ ...validUser, id: undefined })).toBe(false);
     expect(isCurrentUserResponse({ ...validUser, permissions: ['instance.unknown'] })).toBe(false);
     expect(isCurrentUserResponse({ code: 'INVALID_INSTANCE_TOKEN' })).toBe(false);
+  });
+
+  it('accepts a null or missing display name and falls back to the GitHub login (#4168)', async () => {
+    expect(isCurrentUserResponse({ ...validUser, displayName: null })).toBe(true);
+    expect(parseCurrentUserResponse({ ...validUser, displayName: null })).toEqual({ ...validUser, displayName: 'operator' });
+    const { displayName: _omitted, ...withoutDisplayName } = validUser;
+    expect(parseCurrentUserResponse(withoutDisplayName)).toEqual({ ...validUser, displayName: 'operator' });
+    expect(parseCurrentUserResponse({ ...validUser, displayName: '' })?.displayName).toBe('operator');
+    expect(isCurrentUserResponse({ ...validUser, displayName: 42 })).toBe(false);
+
+    apiFetch.mockResolvedValueOnce(new Response(JSON.stringify({ ...validUser, displayName: null }), {
+      status: 200, headers: { 'Content-Type': 'application/json' },
+    }));
+    await expect(getCurrentUser()).resolves.toEqual({ ...validUser, displayName: 'operator', role: 'admin' });
+  });
+
+  it('reports schema failures with a dedicated error type', async () => {
+    apiFetch.mockResolvedValueOnce(new Response('{"authenticated":true}', {
+      status: 200, headers: { 'Content-Type': 'application/json' },
+    }));
+    await expect(getCurrentUser()).rejects.toBeInstanceOf(CurrentUserResponseSchemaError);
   });
 
   it('reports fixed accepted and rejected parse outcomes for an active scope', async () => {
