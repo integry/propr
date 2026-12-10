@@ -30,7 +30,7 @@ after(async () => {
     await closeConnection();
 });
 
-const MODEL = 'pi-openrouter/mistralai/devstral-2512';
+const MODEL = 'pi-openrouter/mistralai/mistral-medium-3-5';
 const PARSED = parsePiOutput(FIXTURE);
 const worktreePath = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-pi-post-exec-'));
 after(() => fs.rmSync(worktreePath, { recursive: true, force: true }));

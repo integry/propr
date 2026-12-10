@@ -453,6 +453,25 @@ test('Pi model selection stays empty until setup is complete', () => {
     assert.equal(migrateAgentConfig(agent), false);
 });
 
+test('Pi agents move from the retired Devstral 2 preset to Mistral Medium 3.5', () => {
+    const devstral = 'pi-openrouter/mistralai/devstral-2512';
+    const medium = 'pi-openrouter/mistralai/mistral-medium-3-5';
+    const agent = createAgent({ type: 'pi', supportedModels: [devstral, `${devstral}:high`, 'pi-anthropic/claude-sonnet-5-5'],
+        defaultModel: devstral, modelCustomLabels: { [devstral]: 'mistral-coder' }, modelReasoningLevels: { [devstral]: 'high' } });
+    assert.equal(migrateAgentConfig(agent), true);
+    assert.deepEqual(agent.supportedModels, [medium, `${medium}:high`, 'pi-anthropic/claude-sonnet-5-5']);
+    assert.equal(agent.defaultModel, medium);
+    assert.deepEqual(agent.modelCustomLabels, { [medium]: 'mistral-coder' });
+    assert.deepEqual(agent.modelReasoningLevels, { [medium]: 'high' });
+    assert.equal(migrateAgentConfig(agent), false);
+
+    const both = createAgent({ type: 'pi', supportedModels: [medium, devstral], defaultModel: medium,
+        modelCustomLabels: { [medium]: 'medium', [devstral]: 'devstral' } });
+    assert.equal(migrateAgentConfig(both), true);
+    assert.deepEqual(both.supportedModels, [medium]);
+    assert.deepEqual(both.modelCustomLabels, { [medium]: 'medium', [devstral]: 'devstral' });
+});
+
 test('Antigravity migration preserves colliding custom labels and default effort', () => {
     const low = 'antigravity-gemini-4-carbon-low';
     const high = 'antigravity-gemini-4-carbon-high';

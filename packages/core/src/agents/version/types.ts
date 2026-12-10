@@ -41,10 +41,10 @@ export const AGENT_CLI_TAGS: Record<AgentType, string[]> = {
 export const AGENT_DEFAULT_VERSIONS: Record<AgentType, string> = {
     claude: '2.1.332',
     codex: '0.175.0',
-    antigravity: '1.5.27',
-    opencode: '2.5.0',
+    antigravity: '1.5.28',
+    opencode: '2.5.1',
     vibe: '3.2.2',
-    pi: '1.8.0'
+    pi: '1.9.0'
 };
 
 /** The single repository used for every managed agent execution. */

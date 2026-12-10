@@ -31,8 +31,8 @@ vi.mock('../../api/piModelDiscoveryApi', () => ({ discoverPiModels: vi.fn().mock
 const piAgent = {
   id: 'pi-1', type: 'pi' as const, alias: 'pi', enabled: true, dockerImage: 'propr/agent:test',
   configPath: getManagedAgentConfigPath('pi-1', 'pi'),
-  supportedModels: ['pi-openrouter/mistralai/devstral-2512', 'pi-anthropic/claude-sonnet-5-5'],
-  defaultModel: 'pi-openrouter/mistralai/devstral-2512',
+  supportedModels: ['pi-openrouter/mistralai/mistral-medium-3-5', 'pi-anthropic/claude-sonnet-5-5'],
+  defaultModel: 'pi-openrouter/mistralai/mistral-medium-3-5',
 };
 
 describe('Pi agent settings helpers', () => {
@@ -110,7 +110,7 @@ describe('AgentConfigModal type changes drop hidden provider keys', () => {
     fireEvent.click(screen.getByRole('button', { name: 'pi' }));
     expect(screen.queryByLabelText(/MISTRAL_API_KEY/)).not.toBeInTheDocument();
     fireEvent.change(screen.getByLabelText('Pi model provider'), { target: { value: 'openrouter' } });
-    fireEvent.change(screen.getByLabelText('Pi model'), { target: { value: 'Pi Devstral 2 (OpenRouter)' } });
+    fireEvent.change(screen.getByLabelText('Pi model'), { target: { value: 'Pi Mistral Medium 3.5 (OpenRouter)' } });
     fireEvent.click(screen.getByRole('button', { name: /^Add$/ }));
     fireEvent.change(screen.getByLabelText(/^OPENROUTER_API_KEY/), { target: { value: 'sk-or-test' } });
 

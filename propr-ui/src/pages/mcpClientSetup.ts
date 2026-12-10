@@ -84,7 +84,7 @@ export const mcpClients: McpClientSetup[] = [
     instruction: 'Add the propr entry under mcp.servers in your OpenCode project config.',
     signIn: 'Run opencode mcp auth propr to sign in, then opencode mcp list to check its status.',
     snippets: [{ label: 'opencode.jsonc', content: url => JSON.stringify({ mcp: { servers: { propr: { type: 'remote', url } } } }, null, 2) }],
-    version: 'OpenCode 2.5.0',
+    version: 'OpenCode 2.5.1',
     docs: 'https://opencode.ai/docs/mcp-servers/',
   },
 ];

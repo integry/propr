@@ -3,6 +3,8 @@
 // free model run on a current one. Routes are deliberately absent from the
 // selectable catalog.
 const RETIRED_OPENCODE_FREE_MODELS: ReadonlyArray<readonly [id: string, shortAlias: string, successor: string]> = [
+    // Replaced by Flint 1.1 Free on OpenCode Zen and marked deprecated in the model feed (2026-12-10).
+    ['opencode-flint-40b-free', 'flint-40b-free', 'opencode-flint-v1.1-free'],
     // Not served by OpenCode Zen and marked deprecated in the model feed (2026-12-09).
     ['opencode-beam-free', 'beam-free', 'opencode-big-pickle'],
     ['opencode-longcat-2.5-free', 'longcat25-free', 'opencode-big-pickle'],

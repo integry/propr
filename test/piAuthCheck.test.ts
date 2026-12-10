@@ -110,7 +110,7 @@ describe('buildPiAuthCheckDockerArgs', () => {
 
 test('Pi status health checks credentials for the default model or the first supported model', async () => {
     const anthropic = 'pi-anthropic/claude-sonnet-5-5';
-    const openrouter = 'pi-openrouter/mistralai/devstral-2512';
+    const openrouter = 'pi-openrouter/mistralai/mistral-medium-3-5';
     for (const defaultModel of [openrouter, undefined]) {
         const agent = new PiAgent(piConfig({ runtime: 'docker', supportedModels: [anthropic, openrouter], defaultModel }));
         const credentials = mock.method(agent, 'checkCredentials', async (model: string) => model === openrouter
@@ -221,7 +221,7 @@ describe('PiAgent.checkCredentials', () => {
     test('checks the model provider and reports runner failures as errors', async () => {
         const agent = new PiAgent(piConfig());
         let seen: string[] = [];
-        const result = await agent.checkCredentials('pi-openrouter/mistralai/devstral-2512', async args => {
+        const result = await agent.checkCredentials('pi-openrouter/mistralai/mistral-medium-3-5', async args => {
             seen = args;
             return { stdout: '{"status":"not_ready","provider":"openrouter","reason":"credentials_not_configured"}\n', stderr: '', exitCode: 1 };
         });

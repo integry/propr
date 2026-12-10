@@ -1,3 +1,4 @@
+import { currentPiModel } from '@propr/shared';
 import type { PiThinkingLevel } from '../../config/configManagerReasoning.js';
 
 /**
@@ -37,9 +38,9 @@ export interface PiCliModel {
     thinking?: PiThinkingLevel;
 }
 
-/** Converts a ProPR Pi model id to the `--model` value and its parts. */
+/** Converts a ProPR Pi model id to the `--model` value and its parts. A retired preset runs on its successor. */
 export function toPiCliModel(modelId: string): PiCliModel {
-    let model = withoutRoutePrefix(modelId.trim());
+    let model = currentPiModel(withoutRoutePrefix(modelId.trim()));
     if (model.toLowerCase().startsWith(PI_MODEL_PREFIX)) model = model.slice(PI_MODEL_PREFIX.length);
     let thinking: PiThinkingLevel | undefined;
     const suffixAt = model.lastIndexOf(':');

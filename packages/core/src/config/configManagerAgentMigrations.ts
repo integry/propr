@@ -9,7 +9,8 @@ import {
     AGENT_DEFAULTS,
     MODEL_INFO_MAP,
     OPENCODE_MODELS,
-    OPENCODE_RETIRED_MODEL_ROUTES
+    OPENCODE_RETIRED_MODEL_ROUTES,
+    currentPiModel
 } from '@propr/shared';
 import logger from '../utils/logger.js';
 import { AGENT_DEFAULT_VERSIONS } from '../agents/version/types.js';
@@ -272,6 +273,35 @@ function updateOpenCodeDefaultModels(agent: AgentConfig): boolean {
     return migrated;
 }
 
+/** Moves Pi agents off presets the provider no longer serves, keeping per-model settings. */
+function replaceRetiredPiModels(agent: AgentConfig): boolean {
+    if (agent.type !== 'pi' || !agent.supportedModels) {
+        return false;
+    }
+
+    const replaced = agent.supportedModels.filter(model => currentPiModel(model) !== model);
+    const defaultSuccessor = agent.defaultModel ? currentPiModel(agent.defaultModel) : undefined;
+    if (replaced.length === 0 && defaultSuccessor === agent.defaultModel) {
+        return false;
+    }
+
+    agent.supportedModels = [...new Set(agent.supportedModels.map(currentPiModel))];
+    if (agent.defaultModel) agent.defaultModel = defaultSuccessor;
+    for (const key of ['modelCustomLabels', 'modelReasoningLevels'] as const) {
+        const settings = agent[key] as Record<string, string> | undefined;
+        if (!settings) continue;
+        for (const model of Object.keys(settings)) {
+            const successor = currentPiModel(model);
+            // A setting the successor already has wins; the old key still routes.
+            if (successor === model || Object.hasOwn(settings, successor)) continue;
+            settings[successor] = settings[model];
+            delete settings[model];
+        }
+    }
+    logger.info({ agentAlias: agent.alias, replacedModels: replaced, defaultModel: agent.defaultModel }, 'Replaced retired Pi models');
+    return true;
+}
+
 function removeDeprecatedModels(agent: AgentConfig): boolean {
     if (!agent.supportedModels) {
         return false;
@@ -320,6 +350,7 @@ export function migrateAgentConfig(agent: AgentConfig): boolean {
     migrated = updateAntigravityDefaults(agent) || migrated;
     migrated = normalizeOpenCodeModelIds(agent) || migrated;
     migrated = updateOpenCodeDefaultModels(agent) || migrated;
+    migrated = replaceRetiredPiModels(agent) || migrated;
     migrated = removeDeprecatedModels(agent) || migrated;
     return migrated;
 }
