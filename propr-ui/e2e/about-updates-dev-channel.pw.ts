@@ -100,10 +100,26 @@ test('the Development channel offers the latest nightly build and asks for confi
   }
   await section.getByTestId('dev-update').click();
   await expect(section.getByRole('button', { name: 'I understand: update to dev @ 9f2d7b4' })).toBeVisible();
+  // The warning is shown once, above the confirmation.
+  await expect(section.getByText(warning.trim().slice(0, 60))).toHaveCount(1);
   expect(prepares).toEqual([]);
   if (capture) await section.screenshot({ path: path.join(directory, 'about-updates-dev-confirm.png') });
   await section.getByRole('button', { name: 'I understand: update to dev @ 9f2d7b4' }).click();
   await expect.poll(() => prepares).toEqual([{ version: `dev-${NEW}`, channel: 'dev', confirmDevelopment: true }]);
+});
+
+test('before the first read of the latest nightly build finishes, says it is checking rather than that none exists', async ({ page }) => {
+  await mockApi(page, { ...stableInstance, dev: { ...stableInstance.dev, latest: null, move: null, checkedAt: null, error: null } });
+  await page.setViewportSize({ width: 1280, height: 1100 });
+  await page.goto('/settings?tab=about');
+  const section = page.getByRole('region', { name: 'About & updates', exact: true });
+  await section.getByRole('radio', { name: /Development/ }).check();
+  await expect(section.getByTestId('dev-latest-missing')).toHaveText('Checking for the latest nightly build…');
+  await expect(section.getByTestId('dev-update')).toHaveCount(0);
+  if (capture) {
+    await mkdir(directory, { recursive: true });
+    await section.screenshot({ path: path.join(directory, 'about-updates-dev-checking.png') });
+  }
 });
 
 test('a dev instance shows its build and explains why an older release is not offered', async ({ page }) => {
@@ -119,7 +135,8 @@ test('a dev instance shows its build and explains why an older release is not of
     await section.screenshot({ path: path.join(directory, 'about-updates-dev-to-stable-refused.png') });
     await writeFile(path.join(directory, 'manifest.json'), JSON.stringify({ previews: [
       { path: '.propr/previews/about-updates-dev-channel.png', title: 'Development channel', description: 'Settings → About & updates with the Development channel chosen: the latest nightly build (dev @ short sha and date), how many commits it is ahead of the running build, the compare link, the unreleased-build warning and the update button (sample data).' },
-      { path: '.propr/previews/about-updates-dev-confirm.png', title: 'Confirm a development build', description: 'Updating to a dev build first asks the administrator to confirm the unreleased-build warning; nothing is prepared before.' },
+      { path: '.propr/previews/about-updates-dev-confirm.png', title: 'Confirm a development build', description: 'Updating to a dev build first asks the administrator to confirm; the unreleased-build warning is shown once, above, and the confirmation adds one short line. Nothing is prepared before.' },
+      { path: '.propr/previews/about-updates-dev-checking.png', title: 'Checking for the latest nightly build', description: 'Right after a boot, before the first read of the latest nightly build finishes, the Development channel says it is checking instead of that no nightly build has been published.' },
       { path: '.propr/previews/about-updates-dev-to-stable-refused.png', title: 'Dev instance, Stable channel', description: 'A dev instance shows its version as dev @ sha (date); the Stable channel explains that release 0.10.0 does not include the running dev build and offers to wait for the next release.' },
     ], toolSuggestions: [] }, null, 2));
   }

@@ -331,10 +331,13 @@ function TokenPrompt({ reason, app, action, busy, onSave, onCancel }: { reason: 
   );
 }
 
+const DEV_CONFIRM_LINE = 'Install this unreleased development build? It has not had release testing.';
+
 function RunningWorkPrompt({ progress, busy, onConfirm, onCancel }: { progress: Extract<Progress, { kind: 'confirm' }>; busy: boolean; onConfirm(): void; onCancel(): void }) {
   return (
     <div className="rounded border border-amber-200 bg-amber-50 p-3" role="alert">
-      <p className="mb-2 text-amber-900">{progress.message}</p>
+      {/* The development warning is already shown in full just above, on the Development channel: one short line here. */}
+      <p className="mb-2 text-amber-900">{progress.confirms === 'development' ? DEV_CONFIRM_LINE : progress.message}</p>
       {progress.blockers && progress.blockers.length > 0 && (
         <ul className="mb-2 list-disc pl-5 text-amber-900">{progress.blockers.map(blocker => <li key={blocker.detail}>{blocker.detail}</li>)}</ul>
       )}

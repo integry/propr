@@ -89,12 +89,30 @@ describe('About & updates: update channel', () => {
     fireEvent.click(await screen.findByRole('radio', { name: /Development/ }));
     fireEvent.click(screen.getByTestId('dev-update'));
     const confirm = await screen.findByRole('button', { name: 'I understand: update to dev @ bbbbbbb' });
-    expect(screen.getAllByText(WARNING).length).toBeGreaterThan(1);
+    // The warning is shown once, above; the confirmation only adds a short line.
+    expect(screen.getAllByText(WARNING)).toHaveLength(1);
+    expect(screen.getByText(/Install this unreleased development build\?/)).toBeInTheDocument();
     expect(api.prepareFlyUpdate).not.toHaveBeenCalled();
     fireEvent.click(confirm);
     await waitFor(() => expect(api.prepareFlyUpdate).toHaveBeenCalledWith({ version: `dev-${NEW}`, channel: 'dev', confirmDevelopment: true }));
     await waitFor(() => expect(api.startFlyUpdate).toHaveBeenCalledWith({ operationId: 'op-dev' }));
     expect(await screen.findByText(/Updating to dev @ bbbbbbb/)).toBeInTheDocument();
+  });
+
+  it('says it is checking, not that none exists, before the first read of the latest nightly build finishes', async () => {
+    vi.mocked(api.getProprUpdateStatus).mockResolvedValue({ ...base, dev: { ...dev, latest: null, move: null, checkedAt: null, error: null } });
+    render(<AboutUpdatesSection canUpdate />);
+    fireEvent.click(await screen.findByRole('radio', { name: /Development/ }));
+    expect(screen.getByTestId('dev-latest-missing')).toHaveTextContent('Checking for the latest nightly build…');
+    expect(screen.queryByText(/No nightly build has been published yet/)).toBeNull();
+    expect(screen.queryByTestId('dev-update')).toBeNull();
+  });
+
+  it('says no nightly build has been published once a finished check found none', async () => {
+    vi.mocked(api.getProprUpdateStatus).mockResolvedValue({ ...base, dev: { ...dev, latest: null, move: null, error: null } });
+    render(<AboutUpdatesSection canUpdate />);
+    fireEvent.click(await screen.findByRole('radio', { name: /Development/ }));
+    expect(screen.getByTestId('dev-latest-missing')).toHaveTextContent('No nightly build has been published yet.');
   });
 
   it('cancelling the confirmation installs nothing', async () => {

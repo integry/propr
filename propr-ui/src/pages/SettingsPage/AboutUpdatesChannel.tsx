@@ -80,7 +80,11 @@ function DevBuildDetails({ latest, move }: { latest: NonNullable<DevChannelStatu
 function DevBuildSummary({ dev, move }: { dev: DevChannelStatus; move: ChannelMove | null }) {
   const { latest, error } = dev;
   if (!latest) {
-    return <p className="text-slate-600">{error ? `The latest nightly build could not be read: ${error}` : 'No nightly build has been published yet.'}</p>;
+    // Right after a boot the first background read has not finished yet: that is not "none published".
+    const text = error ? `The latest nightly build could not be read: ${error}`
+      : dev.checkedAt ? 'No nightly build has been published yet.'
+        : 'Checking for the latest nightly build…';
+    return <p className="text-slate-600" data-testid="dev-latest-missing">{text}</p>;
   }
   const refused = move?.problem && move.problem.code !== 'same_version' ? move : null;
   return (
