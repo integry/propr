@@ -290,6 +290,11 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
           ultrafix_escalation_patience: escalation.patience,
           ultrafix_escalation_max_reasoning_levels: escalation.maxReasoningLevels,
         })),
+        ...await configStore.loadUltrafixReviewPanelSettings().then(panel => ({
+          ultrafix_review_panel_size: panel.panelSize,
+          ultrafix_review_models: panel.models,
+          ultrafix_review_exclude_author: panel.excludeAuthor,
+        })),
         ultrafix_rating_goal: ultrafixGoal.value,
         ultrafix_max_cycles: ultrafixCycles.value,
         ultrafix_pause_seconds: ultrafixPause.value,
@@ -365,31 +370,19 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
   const getAiPrimaryTag = createJsonGetHandler(() => configStore.loadAiPrimaryTag(), ai_primary_tag => ({ ai_primary_tag }), 'Failed to load AI primary tag', '/api/config/ai-primary-tag GET');
   const postAiPrimaryTag = createJsonPostHandler<string>({ lockKey: 'config:ai-primary-tag:lock', pickValue: body => body.ai_primary_tag, validate: ai_primary_tag => typeof ai_primary_tag === 'string' && ai_primary_tag.trim() !== '' ? success(ai_primary_tag.trim()) : failure('ai_primary_tag must be a non-empty string'), save: ai_primary_tag => configStore.saveAiPrimaryTag(ai_primary_tag), subtype: 'ai_primary_tag_update', body: ai_primary_tag => ({ ai_primary_tag }), committedErrorMessage: 'AI primary tag was saved, but publishing the config update notification failed. Persisted config may require a follow-up check.', activity: { description: ai_primary_tag => `Updated AI primary tag to "${ai_primary_tag}"`, idSuffix: 'ai-primary-tag-update', type: 'config_updated' } });
 
-  const getPrimaryProcessingLabels = createJsonGetHandler(
-    () => configStore.loadPrimaryProcessingLabels(),
-    primary_processing_labels => ({ primary_processing_labels }),
-    'Failed to load primary processing labels',
-    '/api/config/primary-processing-labels GET'
-  );
-
+  const getPrimaryProcessingLabels = createJsonGetHandler(() => configStore.loadPrimaryProcessingLabels(), primary_processing_labels => ({ primary_processing_labels }), 'Failed to load primary processing labels', '/api/config/primary-processing-labels GET');
   const postPrimaryProcessingLabels = createJsonPostHandler<string[]>({
-    lockKey: 'config:primary-processing-labels:lock',
-    pickValue: body => body.primary_processing_labels,
+    lockKey: 'config:primary-processing-labels:lock', pickValue: body => body.primary_processing_labels,
     validate: value => {
       const labels = validateStringArray(value, 'primary_processing_labels');
       if (typeof labels === 'string' || labels.length === 0) return failure('primary_processing_labels must be a non-empty array of strings');
       const normalized = normalizeStringEntries(labels);
       return normalized.length > 0 ? success(normalized) : failure('At least one valid label is required');
     },
-    save: labels => configStore.savePrimaryProcessingLabels(labels),
-    subtype: 'primary_processing_labels_update',
+    save: labels => configStore.savePrimaryProcessingLabels(labels), subtype: 'primary_processing_labels_update',
     body: labels => ({ primary_processing_labels: labels }),
     committedErrorMessage: 'Primary processing labels were saved, but publishing the config update notification failed. Persisted config may require a follow-up check.',
-    activity: {
-      description: labels => `Updated primary processing labels (${labels.length} labels)`,
-      idSuffix: 'primary-processing-labels-update',
-      type: 'config_updated'
-    }
+    activity: { description: labels => `Updated primary processing labels (${labels.length} labels)`, idSuffix: 'primary-processing-labels-update', type: 'config_updated' }
   });
 
   async function getSummarizationSettings(_req: Request, res: Response): Promise<void> {

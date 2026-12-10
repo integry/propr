@@ -52,6 +52,7 @@ const AdminSettingsPage: React.FC = () => {
     triggerSettingsSave,
     handleModelSelectionChange,
     handleEscalationModelsChange,
+    handleReviewPanelModelsChange,
     handleReviewContextEnabledChange,
     handleAgentRunSettingChange,
     handleReviewContextBudgetPercentCommit,
@@ -73,7 +74,7 @@ const AdminSettingsPage: React.FC = () => {
   const handleGeneralSettingChange = (event: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
     const settingName = event.target.name;
     let value: string | number | boolean;
-    const numericFields = ['max_provider_replacements', 'ultrafix_escalation_patience', 'ultrafix_escalation_max_reasoning_levels', 'ultrafix_rating_goal', 'ultrafix_max_cycles', 'ultrafix_pause_seconds', 'ultrafix_stall_limit'];
+    const numericFields = ['max_provider_replacements', 'ultrafix_escalation_patience', 'ultrafix_escalation_max_reasoning_levels', 'ultrafix_review_panel_size', 'ultrafix_rating_goal', 'ultrafix_max_cycles', 'ultrafix_pause_seconds', 'ultrafix_stall_limit'];
     if (numericFields.includes(settingName)) {
       const raw = event.target.value;
       // Only accept strings that are strictly integer digits (with optional leading minus)
@@ -82,7 +83,7 @@ const AdminSettingsPage: React.FC = () => {
       const parsed = Number(raw);
       if (!Number.isSafeInteger(parsed)) return;
       value = parsed;
-    } else if (settingName === 'ultrafix_escalation_enabled' || settingName === 'auto_resolve_merge_conflicts' || settingName === 'followup_requires_assignment' || settingName === 'review_status_check_enabled' || settingName === 'plan_dependency_links_readback' || settingName === 'epic_tracking_issue_enabled' || settingName === 'usage_tips_enabled') {
+    } else if (settingName === 'ultrafix_escalation_enabled' || settingName === 'ultrafix_review_exclude_author' || settingName === 'auto_resolve_merge_conflicts' || settingName === 'followup_requires_assignment' || settingName === 'review_status_check_enabled' || settingName === 'plan_dependency_links_readback' || settingName === 'epic_tracking_issue_enabled' || settingName === 'usage_tips_enabled') {
       value = (event.target as HTMLInputElement).checked;
     } else {
       value = event.target.value;
@@ -264,22 +265,13 @@ const AdminSettingsPage: React.FC = () => {
     {
       id: 'ultrafix',
       category: 'ultrafix',
-      searchText: 'ultrafix target review score rating goal maximum max cycles pause seconds stall limit stalled not improving validation validate before fixes not reproduced automatic escalation chain models fallback order patience reasoning levels',
+      searchText: 'ultrafix target review score rating goal maximum max cycles pause seconds stall limit stalled not improving validation validate before fixes not reproduced multi-agent review panel reviewers per cycle synthetic pool exclude author cross-provider automatic escalation chain models fallback order patience reasoning levels',
       content: (
         <UltrafixSettingsSection
           modelAgents={catalogAgents?.length ? catalogAgents : agents}
           onEscalationModelsChange={handleEscalationModelsChange}
-          settings={{
-            ultrafix_escalation_enabled: settings.ultrafix_escalation_enabled,
-            ultrafix_escalation_models: settings.ultrafix_escalation_models,
-            ultrafix_escalation_patience: settings.ultrafix_escalation_patience,
-            ultrafix_escalation_max_reasoning_levels: settings.ultrafix_escalation_max_reasoning_levels,
-            ultrafix_rating_goal: settings.ultrafix_rating_goal,
-            ultrafix_max_cycles: settings.ultrafix_max_cycles,
-            ultrafix_pause_seconds: settings.ultrafix_pause_seconds,
-            ultrafix_stall_limit: settings.ultrafix_stall_limit,
-            ultrafix_validation: settings.ultrafix_validation
-          }}
+          onReviewPanelModelsChange={handleReviewPanelModelsChange}
+          settings={settings}
           onSettingChange={handleGeneralSettingChange}
           onBlur={triggerSettingsSave}
         />

@@ -23,6 +23,9 @@ const ULTRAFIX_SETTINGS = {
   ultrafix_escalation_models: [],
   ultrafix_escalation_patience: 3,
   ultrafix_escalation_max_reasoning_levels: 2,
+  ultrafix_review_panel_size: 1,
+  ultrafix_review_models: [],
+  ultrafix_review_exclude_author: true,
   ultrafix_rating_goal: 7,
   ultrafix_max_cycles: 5,
   ultrafix_pause_seconds: 60,
@@ -121,7 +124,7 @@ it('loads and saves the unattended plan issue limit, empty meaning the default',
 });
 
 it('names the ultrafix goal a target review score out of 10', () => {
-  render(<UltrafixSettingsSection settings={ULTRAFIX_SETTINGS} onSettingChange={vi.fn()} modelAgents={[]} onEscalationModelsChange={vi.fn()} />);
+  render(<UltrafixSettingsSection settings={ULTRAFIX_SETTINGS} onSettingChange={vi.fn()} modelAgents={[]} onEscalationModelsChange={vi.fn()} onReviewPanelModelsChange={vi.fn()} />);
   const target = screen.getByLabelText('Target review score');
   expect(target).toHaveValue('7');
   expect(screen.getByRole('option', { name: '7/10 (default)' })).toBeInTheDocument();
@@ -130,7 +133,7 @@ it('names the ultrafix goal a target review score out of 10', () => {
 });
 
 it('links the ultrafix docs to an existing docs page and heading', () => {
-  render(<UltrafixSettingsSection settings={ULTRAFIX_SETTINGS} onSettingChange={vi.fn()} modelAgents={[]} onEscalationModelsChange={vi.fn()} />);
+  render(<UltrafixSettingsSection settings={ULTRAFIX_SETTINGS} onSettingChange={vi.fn()} modelAgents={[]} onEscalationModelsChange={vi.fn()} onReviewPanelModelsChange={vi.fn()} />);
   expectExistingDocsRoute(screen.getByRole('link', { name: 'Ultrafix docs' }).getAttribute('href'));
 });
 
@@ -141,7 +144,7 @@ it.each([
   const onEscalationModelsChange = vi.fn();
   render(<UltrafixSettingsSection
     settings={{ ...ULTRAFIX_SETTINGS, ultrafix_escalation_enabled: true, ultrafix_escalation_models: [modelId] }}
-    onSettingChange={vi.fn()} modelAgents={[]} onEscalationModelsChange={onEscalationModelsChange}
+    onSettingChange={vi.fn()} modelAgents={[]} onEscalationModelsChange={onEscalationModelsChange} onReviewPanelModelsChange={vi.fn()}
   />);
 
   const modelSelect = screen.getByRole('combobox', { name: 'Escalation model 1' });
@@ -152,4 +155,28 @@ it.each([
 
   fireEvent.change(modelSelect, { target: { value: modelId } });
   expect(onEscalationModelsChange).toHaveBeenCalledWith([modelId]);
+});
+
+it('reveals multi-agent review panel controls when reviewers per cycle is 2 or more and formats model names cleanly', () => {
+  const onReviewPanelModelsChange = vi.fn();
+  const { rerender } = render(<UltrafixSettingsSection
+    settings={ULTRAFIX_SETTINGS}
+    onSettingChange={vi.fn()} modelAgents={[]} onEscalationModelsChange={vi.fn()} onReviewPanelModelsChange={onReviewPanelModelsChange}
+  />);
+  expect(screen.queryByLabelText("Exclude PR author's provider")).toBeNull();
+
+  rerender(<UltrafixSettingsSection
+    settings={{
+      ...ULTRAFIX_SETTINGS,
+      ultrafix_review_panel_size: 2,
+      ultrafix_review_models: ['claude-sonnet-9-1-20990101'],
+      ultrafix_review_exclude_author: true,
+    }}
+    onSettingChange={vi.fn()} modelAgents={[]} onEscalationModelsChange={vi.fn()} onReviewPanelModelsChange={onReviewPanelModelsChange}
+  />);
+  expect(screen.getByLabelText("Exclude PR author's provider")).toBeChecked();
+  const poolSelect = screen.getByRole('combobox', { name: 'Reviewer pool model 1' });
+  expect(poolSelect).toHaveValue('claude-sonnet-9-1-20990101');
+  expect(screen.getByRole('option', { name: 'Claude Sonnet 9.1 (unavailable)' })).toBeInTheDocument();
+  expect(screen.queryByText('claude-sonnet-9-1-20990101 (unavailable)')).toBeNull();
 });
