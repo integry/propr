@@ -10,15 +10,15 @@ test("cost rows put the grouped dimensions first and show unknowns as a dash", (
   const rows = formatCostRows({
     period: "30d", repository: "all", group_by: ["day", "model"],
     rows: [
-      { day: "2026-11-10", model: "claude-opus-5-5", executions: 3, ...figures, cost_usd: 2.345 },
+      { day: "2026-11-10", model: "claude-opus-5-5", executions: 3, ...figures, cost_usd: 2.345, compute_cost_usd: 0.0042 },
       { day: "2026-11-11", model: null, executions: 1, ...figures, cost_usd: null },
     ],
     totals: { executions: 4, ...figures, cost_usd: 2.345 },
   });
   assert.deepEqual(rows, [
-    ["Day", "Model", "Runs", "Tasks", "Input", "Output", "Cache write", "Cache read", "Cost"],
-    ["2026-11-10", "claude-opus-5-5", "3", "1", "1200", "80", "300", "400", "$2.35"],
-    ["2026-11-11", "—", "1", "1", "1200", "80", "300", "400", "—"],
+    ["Day", "Model", "Runs", "Tasks", "Input", "Output", "Cache write", "Cache read", "Cost", "Compute"],
+    ["2026-11-10", "claude-opus-5-5", "3", "1", "1200", "80", "300", "400", "$2.35", "$0.0042"],
+    ["2026-11-11", "—", "1", "1", "1200", "80", "300", "400", "—", "—"],
   ]);
 });
 
