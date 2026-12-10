@@ -1,6 +1,7 @@
 import type { Request, Response } from 'express';
 import type { ReleaseChecker, ReleaseCheckStatus } from '../services/proprUpdate/releaseChecker.js';
-import { FLY_UPDATE_PIN_NOTE } from '@propr/shared';
+import { FLY_UPDATE_PIN_NOTE, proprBuildInfo, type ProprBuildInfo } from '@propr/shared';
+import type { DevChannelChecker, DevChannelStatus } from '../services/proprUpdate/devChannel.js';
 import { FlyUpdateError, type FlySelfUpdate, type FlyUpdateStatus } from '../services/proprUpdate/flySelfUpdate.js';
 import type { UpdateRunningWork } from '../services/proprUpdate/runningWork.js';
 
@@ -13,12 +14,20 @@ import type { UpdateRunningWork } from '../services/proprUpdate/runningWork.js';
 
 export interface ProprUpdateRouteDeps {
   releases: ReleaseChecker;
+  /** The development channel (#4119); absent, the status reports none. */
+  devChannel?: Pick<DevChannelChecker, 'status' | 'refresh'>;
   fly: FlySelfUpdate;
+  /** What this process was built from (stubbed in tests). */
+  build?: ProprBuildInfo;
   /** What a restart would interrupt now, from the idle detector's status; null when unknown. */
   runningWork?: () => Promise<UpdateRunningWork | null>;
 }
 
 export interface ProprUpdateStatusResponse extends ReleaseCheckStatus {
+  /** The running build: its channel, commit and build date (`dev @ abc1234 (2026-12-09)`). */
+  build: Pick<ProprBuildInfo, 'channel' | 'packageVersion' | 'sha' | 'builtAt' | 'label'>;
+  /** The development channel: the latest nightly build and the moves git ancestry allows; null when not offered. */
+  dev: DevChannelStatus | null;
   fly: FlyUpdateStatus;
   runningWork: UpdateRunningWork | null;
 }
@@ -61,9 +70,13 @@ function sendError(res: Response, error: unknown, fallback: string): void {
 }
 
 export function createProprUpdateRoutes(deps: ProprUpdateRouteDeps) {
-  const describe = async (status: ReleaseCheckStatus): Promise<ProprUpdateStatusResponse> => {
+  const buildInfo = deps.build ?? proprBuildInfo();
+  const build = { channel: buildInfo.channel, packageVersion: buildInfo.packageVersion, sha: buildInfo.sha, builtAt: buildInfo.builtAt, label: buildInfo.label };
+  const describe = async (status: ReleaseCheckStatus, dev: DevChannelStatus | null = deps.devChannel?.status() ?? null): Promise<ProprUpdateStatusResponse> => {
     const [fly, runningWork] = await Promise.all([deps.fly.status(), deps.runningWork ? deps.runningWork().catch(() => null) : Promise.resolve(null)]);
-    return { ...status, fly, runningWork };
+    // On a dev build the semver check offers no release: the latest one is offered when it contains the running commit.
+    const updateAvailable = status.updateAvailable || Boolean(buildInfo.channel === 'dev' && status.latest && dev?.stableMove?.allowed && dev.stableMove.target === status.latest.version);
+    return { ...status, updateAvailable, build, dev, fly, runningWork };
   };
 
   async function getStatus(_req: Request, res: Response): Promise<void> {
@@ -76,7 +89,8 @@ export function createProprUpdateRoutes(deps: ProprUpdateRouteDeps) {
 
   async function checkNow(_req: Request, res: Response): Promise<void> {
     try {
-      res.json(await describe(await deps.releases.refresh()));
+      const [status, dev] = await Promise.all([deps.releases.refresh(), deps.devChannel ? deps.devChannel.refresh() : Promise.resolve(null)]);
+      res.json(await describe(status, dev));
     } catch (error) {
       sendError(res, error, 'The release check failed');
     }
@@ -108,12 +122,19 @@ export function createProprUpdateRoutes(deps: ProprUpdateRouteDeps) {
   /** Checks the update and starts its rollback guard; the page keeps the guard before it asks for the switch. */
   async function prepareFlyUpdate(req: Request, res: Response): Promise<void> {
     const body = (req.body ?? {}) as Record<string, unknown>;
-    if (Object.keys(body).some(key => key !== 'version') || (body.version !== undefined && typeof body.version !== 'string')) {
-      res.status(400).json({ error: 'Body must be { version?: string }', code: 'INVALID_INPUT' });
+    if (Object.keys(body).some(key => key !== 'version' && key !== 'channel' && key !== 'confirmDevelopment')
+      || (body.version !== undefined && typeof body.version !== 'string')
+      || (body.channel !== undefined && body.channel !== 'stable' && body.channel !== 'dev')
+      || (body.confirmDevelopment !== undefined && typeof body.confirmDevelopment !== 'boolean')) {
+      res.status(400).json({ error: "Body must be { version?: string, channel?: 'stable' | 'dev', confirmDevelopment?: boolean }", code: 'INVALID_INPUT' });
       return;
     }
     try {
-      const prepared = await deps.fly.prepare({ version: body.version as string | undefined });
+      const prepared = await deps.fly.prepare({
+        version: body.version as string | undefined,
+        channel: body.channel as 'stable' | 'dev' | undefined,
+        confirmDevelopment: body.confirmDevelopment === true,
+      });
       res.json({ ...prepared, pinNote: FLY_UPDATE_PIN_NOTE });
     } catch (error) {
       sendError(res, error, 'The update could not be prepared');

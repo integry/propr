@@ -1,4 +1,4 @@
-import { PROPR_VERSION } from '@propr/shared';
+import { proprRunningVersion } from '@propr/shared';
 import { db } from './connection.js';
 import { describeRollbackDatabase, restoreDatabaseBeforeRollback, type RollbackDatabaseState, type RollbackRestoreOutcome } from './databaseSnapshot.js';
 
@@ -17,13 +17,13 @@ function databaseFilename(): string {
 }
 
 /** What a Fly rollback from the running version (to `rollbackTo`, a version, when known) would do to this database. */
-export function describeDatabaseForRollback(version: string = PROPR_VERSION, rollbackTo: string | null = null): Promise<RollbackDatabaseState> {
+export function describeDatabaseForRollback(version: string = proprRunningVersion(), rollbackTo: string | null = null): Promise<RollbackDatabaseState> {
     return describeRollbackDatabase({ database: db, dbFilename: databaseFilename(), version, rollbackTo });
 }
 
 /** Run by a rollback's restore-only boot of the running version: puts the database back as the previous image (`rollbackTo`) left it. */
 export function restoreDatabaseForRollbackFrom(
-    version: string = PROPR_VERSION,
+    version: string = proprRunningVersion(),
     log?: (message: string) => void,
     rollbackTo: string | null = null,
 ): Promise<RollbackRestoreOutcome> {

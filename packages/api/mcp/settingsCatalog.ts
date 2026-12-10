@@ -156,7 +156,7 @@ export const SETTINGS_CATALOG: SettingEntry[] = [
     description: 'Sleep when idle to save compute, including on Fly. ProPR stops after the idle window and wakes on demand when the host supports it. Off by default. Environment configuration can lock the setting. Administrator only (instance.manage_settings).',
     ui: 'Settings → Maintenance → Idle shutdown', env: ['PROPR_IDLE_SHUTDOWN', 'PROPR_IDLE_SHUTDOWN_AFTER'], mcpStatus: 'browser_only',
     reason: 'Change it in the Web UI, with PUT /api/admin/idle-shutdown, or in .env; propr check reports it.', docs: 'operations/idle-shutdown' },
-  { id: 'maintenance.updates', label: 'About & updates', aliases: ['update', 'upgrade', 'version', 'latest release', 'release notes', 'update fly', 'rollback', 'PROPR_UPDATE_CHECK', 'PROPR_AIR_GAPPED', 'PROPR_FLY_UPDATE_TOKEN'], scope: 'instance',
+  { id: 'maintenance.updates', label: 'About & updates', aliases: ['update', 'upgrade', 'version', 'latest release', 'release notes', 'update fly', 'rollback', 'development channel', 'dev build', 'nightly build', 'PROPR_UPDATE_CHECK', 'PROPR_AIR_GAPPED', 'PROPR_FLY_UPDATE_TOKEN'], scope: 'instance',
     description: 'The running and latest stable ProPR version. On Fly, a one-click update of the control-plane Machine to a newer release, with rollback. Administrator only (instance.manage_settings to read, instance.manage_runtime to update).',
     ui: 'Settings → About & updates', cli: 'propr deploy fly --update --app <app>', env: ['PROPR_UPDATE_CHECK', 'PROPR_AIR_GAPPED', 'PROPR_FLY_UPDATE_TOKEN'], mcpStatus: 'browser_only',
     reason: 'Update from the Web UI, with POST /api/admin/updates/fly, or with propr deploy fly --update.', docs: 'tutorials/setup-fly' },

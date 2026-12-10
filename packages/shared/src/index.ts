@@ -718,3 +718,4 @@ export {
   parseAutoResolveMergeConflictsMaxAttempts,
   isAutoResolveMergeConflictsMaxAttempts,
 } from './mergeConflictSettings.js';
+export * from './proprChannel.js';

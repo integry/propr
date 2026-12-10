@@ -948,8 +948,12 @@ export interface FlyUpdateCancelled {
 
 /** Prepare a Fly self-update. */
 export interface FlyUpdatePrepareRequest {
-  /** Stable release to install; the latest when omitted. Never older than the running version. */
+  /** A stable release (`X.Y.Z`) or a development build (`dev-<full sha>`) to install; the latest of `channel` when omitted. A stable release over a stable release must be newer; any move involving a development build must contain the running commit in git history. */
   version?: string;
+  /** `dev`: the latest nightly build of main. Default `stable`. */
+  channel?: "stable" | "dev";
+  /** The administrator confirmed installing an unreleased development build (required for one: `DEVELOPMENT_CONFIRMATION_REQUIRED` otherwise). */
+  confirmDevelopment?: boolean;
 }
 
 /** The update was checked and its rollback guard started; nothing restarted yet. */
@@ -1111,8 +1115,17 @@ export interface FollowupHandoffStatus {
 /** Liveness probe result. */
 export interface Health {
   status: "ok";
-  /** The running ProPR version; the Fly self-update compares it after the restart. */
+  /** The running ProPR version (`X.Y.Z`, or `dev-<full sha>` on a nightly development build); the Fly self-update compares it after the restart. */
   version?: string;
+  /** What the running image was built from. */
+  build?: {
+    channel: "stable" | "dev";
+    packageVersion: string;
+    sha: string | null;
+    builtAt: string | null;
+    /** `0.9.4`, or `dev @ abc1234 (2026-12-09)`. */
+    label: string;
+  };
   [key: string]: unknown;
 }
 
@@ -2248,7 +2261,64 @@ export interface ProprUpdateStatus {
   /** Whether the release check runs. Off with `PROPR_UPDATE_CHECK=off` or `PROPR_AIR_GAPPED=1`. */
   enabled: boolean;
   disabledReason: string | null;
+  /** The running version: `X.Y.Z`, or `dev-<full sha>` on a development build. */
   currentVersion: string;
+  /** What the running image was built from. */
+  build: {
+    channel: "stable" | "dev";
+    packageVersion: string;
+    sha: string | null;
+    builtAt: string | null;
+    /** For people: `0.9.4`, or `dev @ abc1234 (2026-12-09)`. */
+    label: string;
+  };
+  /** The development channel (nightly builds of main); null when not offered. */
+  dev: {
+    enabled: boolean;
+    /** The latest nightly build of main (what `docker.io/propr/app:dev` names); null when none was read. */
+    latest: {
+      /** `dev-<full sha>`. */
+      version: string;
+      sha: string;
+      builtAt: string | null;
+    } | null;
+    /** The move from the running build to `latest`. */
+    move: {
+      /** The version moved to: a stable `X.Y.Z` release or a development build `dev-<full sha>`. */
+      target: string;
+      /** Git ancestry allows the move: the target contains the running commit. */
+      allowed: boolean;
+      /** Why the move is refused; null when allowed. `dev_not_in_release`: the release does not contain the running dev commit, so the database may hold migrations it lacks (wait for the next release). */
+      problem: {
+        code: "same_version" | "not_a_version" | "not_descendant" | "dev_not_in_release";
+        message: string;
+      } | null;
+      /** Commits the target is ahead of the running build. */
+      aheadBy: number;
+      /** The GitHub page listing the commits between the running build and the target. */
+      compareUrl: string;
+    } | null;
+    /** On a development build: the move to the latest stable release. */
+    stableMove: {
+      /** The version moved to: a stable `X.Y.Z` release or a development build `dev-<full sha>`. */
+      target: string;
+      /** Git ancestry allows the move: the target contains the running commit. */
+      allowed: boolean;
+      /** Why the move is refused; null when allowed. `dev_not_in_release`: the release does not contain the running dev commit, so the database may hold migrations it lacks (wait for the next release). */
+      problem: {
+        code: "same_version" | "not_a_version" | "not_descendant" | "dev_not_in_release";
+        message: string;
+      } | null;
+      /** Commits the target is ahead of the running build. */
+      aheadBy: number;
+      /** The GitHub page listing the commits between the running build and the target. */
+      compareUrl: string;
+    } | null;
+    /** What an administrator confirms before moving to a development build. */
+    warning: string;
+    checkedAt: string | null;
+    error: string | null;
+  } | null;
   /** Latest stable release on GitHub, cached for six hours. */
   latest: {
     /** Stable `X.Y.Z` release version. */

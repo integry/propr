@@ -1,3 +1,4 @@
+import { describeProprVersion } from '@propr/shared';
 import type { FlyUpdateRecord, ProprUpdateStatus } from '../../api/proprUpdateApi';
 import { formatDateTime } from '../../utils/dateFormat';
 import { lastUpdateLabel, versionFromImage } from './flyUpdateWait';
@@ -40,12 +41,12 @@ export function MachineSummary({ fly }: { fly: ProprUpdateStatus['fly'] }) {
 /** What rolling back does to the database, said before the administrator asks for it. */
 export function RollbackDatabaseNote({ fly, current }: { fly: ProprUpdateStatus['fly']; current: string }) {
   const database = fly.rollbackDatabase;
-  const target = versionFromImage(fly.rollbackImage) ?? fly.rollbackImage;
+  const target = describeProprVersion(versionFromImage(fly.rollbackImage) ?? fly.rollbackImage);
   if (!database || database.kind === 'compatible') return null;
   if (database.kind === 'unknown') {
     return <p className="text-red-700" data-testid="rollback-database">Rolling back to {target} is not offered: whether {target} can start on the database is unknown ({database.reason}).</p>;
   }
-  const migrated = `${current} migrated the database (${database.migrations.length} migration${database.migrations.length === 1 ? '' : 's'} ${target} does not have)`;
+  const migrated = `${describeProprVersion(current)} migrated the database (${database.migrations.length} migration${database.migrations.length === 1 ? '' : 's'} ${target} does not have)`;
   if (database.kind === 'unavailable') {
     return <p className="text-red-700" data-testid="rollback-database">Rolling back to {target} is not offered: {migrated}, and the copy taken before the update is missing, so {target} would not start.</p>;
   }
@@ -64,7 +65,7 @@ export function VersionSummary({ status }: { status: ProprUpdateStatus | null })
     <dl className="mb-6 grid max-w-2xl grid-cols-1 gap-x-6 gap-y-3 text-[12px] leading-5 sm:grid-cols-2">
       <div>
         <dt className="text-slate-500">Current version</dt>
-        <dd className="mt-0.5 font-medium text-slate-900" data-testid="current-version">{status?.currentVersion ?? '—'}</dd>
+        <dd className="mt-0.5 font-medium text-slate-900" data-testid="current-version">{status?.build?.label ?? (status ? describeProprVersion(status.currentVersion) : '—')}</dd>
       </div>
       <div>
         <dt className="text-slate-500">Latest version</dt>

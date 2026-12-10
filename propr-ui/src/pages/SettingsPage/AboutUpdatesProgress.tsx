@@ -1,4 +1,5 @@
-import type { FlyRollbackPrepared, FlyUpdatePrepared } from '../../api/proprUpdateApi';
+import { describeProprVersion } from '@propr/shared';
+import type { FlyRollbackPrepared, FlyUpdatePrepared, UpdateChannel } from '../../api/proprUpdateApi';
 import type { GuardRecovery } from './flyUpdateWait';
 import { CliFallback } from './AboutUpdatesNotes';
 
@@ -20,9 +21,18 @@ export type UpdateAction = 'update' | 'rollback';
  * `confirmRunningWork`: the administrator saw the warning about running work (the restart
  * interrupts it; nothing waits for it), so it is not shown again.
  */
+/** What an update installs: a stable release, or a development build (#4119) the administrator confirms. */
+export interface UpdateTarget {
+  version: string;
+  channel: UpdateChannel;
+  /** The administrator confirmed installing an unreleased development build. */
+  confirmDevelopment?: boolean;
+}
 export interface PendingAction {
   action: UpdateAction;
   confirmRunningWork: boolean;
+  /** The update's target; the latest stable release when absent. */
+  target?: UpdateTarget;
   restoreDatabase?: boolean;
   prepared?: FlyUpdatePrepared;
   preparedRollback?: FlyRollbackPrepared;
@@ -30,7 +40,7 @@ export interface PendingAction {
 export type Progress =
   | { kind: 'idle' }
   | { kind: 'token'; reason: string; pending: PendingAction }
-  | { kind: 'confirm'; confirms: 'running_work' | 'database'; message: string; blockers: Array<{ signal: string; detail: string }> | null; pending: PendingAction }
+  | { kind: 'confirm'; confirms: 'running_work' | 'database' | 'development'; message: string; blockers: Array<{ signal: string; detail: string }> | null; pending: PendingAction }
   | { kind: 'restarting' | 'done' | 'timeout'; target: string; action: UpdateAction; recovery?: GuardRecovery; app?: string }
   /** A rollback the guard watching it saw refused (the Machine is back on the image it ran). */
   | { kind: 'failed'; target: string; action: UpdateAction; message: string; app?: string }
@@ -39,13 +49,13 @@ export type Progress =
 
 export function ProgressMessage({ progress, app, busy, onRollbackUnbooted }: { progress: Progress; app: string; busy: boolean; onRollbackUnbooted(recovery: GuardRecovery): void }) {
   if (progress.kind === 'restarting') {
-    const doing = progress.action === 'update' ? `Updating to ${progress.target}` : `Rolling back to ${progress.target}`;
+    const doing = progress.action === 'update' ? `Updating to ${describeProprVersion(progress.target)}` : `Rolling back to ${describeProprVersion(progress.target)}`;
     return (
       <div role="status">
-        <p className="text-slate-700">{doing}: Fly is restarting the Machine. Waiting for the instance to report {progress.target}…</p>
+        <p className="text-slate-700">{doing}: Fly is restarting the Machine. Waiting for the instance to report {describeProprVersion(progress.target)}…</p>
         {progress.action === 'update' && progress.recovery && (
           <p className="mt-1 text-slate-600">
-            If it does not come up (it exits 3 times, or is not healthy within 10 minutes), the rollback guard rolls back to {progress.recovery.fromVersion} by itself.
+            If it does not come up (it exits 3 times, or is not healthy within 10 minutes), the rollback guard rolls back to {describeProprVersion(progress.recovery.fromVersion)} by itself.
           </p>
         )}
         <CliFallback app={app} />
@@ -54,7 +64,7 @@ export function ProgressMessage({ progress, app, busy, onRollbackUnbooted }: { p
   }
   if (progress.kind === 'done') {
     const done = progress.action === 'update' ? 'Updated' : 'Rolled back';
-    const reports = progress.action === 'update' ? `the instance reports ${progress.target}` : `the Machine runs ${progress.target} and answers`;
+    const reports = progress.action === 'update' ? `the instance reports ${describeProprVersion(progress.target)}` : `the Machine runs ${describeProprVersion(progress.target)} and answers`;
     return <p className="text-emerald-700" role="status">{done}: {reports}. Reload the page to load the {progress.action === 'update' ? 'new' : 'earlier'} dashboard.</p>;
   }
   if (progress.kind === 'failed') {
@@ -75,16 +85,16 @@ export function ProgressMessage({ progress, app, busy, onRollbackUnbooted }: { p
   if (progress.kind === 'timeout') {
     return (
       <div className="rounded border border-red-200 bg-red-50 p-3 text-red-800" role="alert">
-        <p>The Machine did not report {progress.target} within {UPDATE_HEALTH_TIMEOUT_MS / 60_000} minutes. Check <code>fly logs --app {app}</code>.</p>
+        <p>The Machine did not report {describeProprVersion(progress.target)} within {UPDATE_HEALTH_TIMEOUT_MS / 60_000} minutes. Check <code>fly logs --app {app}</code>.</p>
         {progress.action === 'update' && progress.recovery && (
           <div className="mt-2">
             <button type="button" className={PRIMARY_BUTTON} disabled={busy} onClick={() => onRollbackUnbooted(progress.recovery as GuardRecovery)}>
-              {busy ? 'Rolling back…' : `Roll back to ${progress.recovery.fromVersion}`}
+              {busy ? 'Rolling back…' : `Roll back to ${describeProprVersion(progress.recovery.fromVersion)}`}
             </button>
             <p className="mt-1 text-red-700">
-              Works while the instance is down: a temporary Machine on {progress.recovery.fromVersion} starts the rollback. The Machine restarts once more on
-              {' '}{progress.target}, which restores the copy of the database taken before the update if it already migrated it (changes since are discarded;
-              the migrated database is kept on the volume), then switches to {progress.recovery.fromVersion}.
+              Works while the instance is down: a temporary Machine on {describeProprVersion(progress.recovery.fromVersion)} starts the rollback. The Machine restarts once more on
+              {' '}{describeProprVersion(progress.target)}, which restores the copy of the database taken before the update if it already migrated it (changes since are discarded;
+              the migrated database is kept on the volume), then switches to {describeProprVersion(progress.recovery.fromVersion)}.
             </p>
           </div>
         )}

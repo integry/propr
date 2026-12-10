@@ -26,10 +26,41 @@ export interface FlyUpdateRecord {
   keptDatabase?: string;
 }
 
+/** Whether a move between builds is allowed by git ancestry (#4119): the target must contain the running commit. */
+export interface ChannelMove {
+  target: string;
+  allowed: boolean;
+  problem: { code: 'same_version' | 'not_a_version' | 'not_descendant' | 'dev_not_in_release'; message: string } | null;
+  /** Commits the target is ahead of the running build. */
+  aheadBy: number;
+  compareUrl: string;
+}
+
+/** The development channel: the latest nightly build of main and the moves git ancestry allows. */
+export interface DevChannelStatus {
+  enabled: boolean;
+  latest: { version: string; sha: string; builtAt: string | null } | null;
+  /** The move from the running build to `latest`. */
+  move: ChannelMove | null;
+  /** On a development build: the move to the latest stable release. */
+  stableMove: ChannelMove | null;
+  /** What an administrator confirms before moving to a development build. */
+  warning: string;
+  checkedAt: string | null;
+  error: string | null;
+}
+
+export type UpdateChannel = 'stable' | 'dev';
+
 export interface ProprUpdateStatus {
   enabled: boolean;
   disabledReason: string | null;
+  /** `X.Y.Z`, or `dev-<full sha>` on a development build. */
   currentVersion: string;
+  /** What the running image was built from (absent from instances older than #4119). */
+  build?: { channel: UpdateChannel; packageVersion: string; sha: string | null; builtAt: string | null; label: string };
+  /** The development channel; null (or absent) when not offered. */
+  dev?: DevChannelStatus | null;
   latest: ProprRelease | null;
   updateAvailable: boolean;
   checkedAt: string | null;
@@ -198,7 +229,7 @@ async function sendRestartRequest<T>(url: string, init: RequestInit): Promise<T>
 }
 
 /** Checks the update and starts its rollback guard; nothing restarts yet. */
-export async function prepareFlyUpdate(input: { version?: string }): Promise<FlyUpdatePrepared> {
+export async function prepareFlyUpdate(input: { version?: string; channel?: UpdateChannel; confirmDevelopment?: boolean }): Promise<FlyUpdatePrepared> {
   return readUpdateResponse(await apiFetch(`${API_BASE_URL}/api/admin/updates/fly/prepare`, json('POST', input)));
 }
 

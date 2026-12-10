@@ -1,7 +1,7 @@
 import { readFlyTokenSecret } from './rollbackGuard.js';
 import {
   FLY_ROLLBACK_RESTORE_ENV,
-  PROPR_VERSION,
+  proprRunningVersion,
   buildFlyMachineRollbackSwitch,
   buildFlyRollbackRestoreAbort,
   flyMachineAppImage,
@@ -137,7 +137,7 @@ export async function runRollbackRestoreFromEnv(env: NodeJS.ProcessEnv = process
   try {
     return await runRollbackRestore({
       plan, client, store: createUpdateStore(env), log,
-      restoreDatabase: overrides.restoreDatabase ?? (() => core.restoreDatabaseForRollbackFrom(PROPR_VERSION, log, toVersion)),
+      restoreDatabase: overrides.restoreDatabase ?? (() => core.restoreDatabaseForRollbackFrom(proprRunningVersion(), log, toVersion)),
     });
   } finally {
     await core.closeConnection().catch(() => undefined);
