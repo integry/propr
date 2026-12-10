@@ -878,17 +878,18 @@ describe('PR check routing', () => {
         assert.ok(!jobNames(buildCheck).includes('cli-init-json'));
         // Constituents do not mask each other: a failing Agent Skill suite
         // still lets init JSON and the CLI build report their own results.
-        for (const id of ['agent_skill', 'init_json', 'cli_build']) {
+        for (const id of ['agent_skill', 'init_json', 'runner_suite', 'cli_build']) {
             assert.match(cli, new RegExp(`id: ${id}\\n\\s+continue-on-error: true\\n`), id);
         }
 
         const gate = extractRunBlock(cli, 'Enforce combined CLI validation results');
         assert.match(cli, /- name: Enforce combined CLI validation results\n\s+if: always\(\)\n/);
-        const outcomes = ['WORKSPACE_BUILD_RESULT', 'AGENT_SKILL_RESULT', 'INIT_JSON_RESULT', 'CLI_BUILD_RESULT'];
+        const outcomes = ['WORKSPACE_BUILD_RESULT', 'AGENT_SKILL_RESULT', 'INIT_JSON_RESULT', 'RUNNER_SUITE_RESULT', 'CLI_BUILD_RESULT'];
         const labels = [
             'Workspace dependency build',
             'CLI Agent Skill typecheck and tests',
             'CLI init JSON output',
+            'Runner unit suite',
             'CLI build and packaged asset assertions',
         ];
         const evaluate = environment => spawnSync('bash', ['-c', gate], {

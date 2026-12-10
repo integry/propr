@@ -253,6 +253,10 @@ Package search and validation inspect the unified agent image with the local Doc
 
 Run `propr runtime packages verify` after replacing or pulling an agent base image, after applying runtime-package changes, or when local Docker images may have been pruned. Verification is read-only: it compares desired and active profiles, checks the current base-image lineage and derived-image labels/final user, and queries installed Debian packages in a short-lived container with networking disabled. It does not install packages or rebuild images. An unhealthy result exits nonzero and identifies missing images or packages, pinned-version mismatches, stale lineage, and profile drift; repair these with `propr runtime packages apply --wait` and verify again. An empty profile reports `DISABLED` successfully.
 
+## Runner Process
+
+`propr runner run` starts a runner that executes agent runs for an instance on this machine's Docker (Docker Engine on Linux, Docker Desktop on macOS). It speaks the runner protocol over the selected transport (`--transport stdio`: JSON lines on stdin/stdout, logs on stderr). Options: `--runner-id`, `--instance <hash>`, `--state-dir` (default `~/.propr/runner/<runner-id>/<identity-key>`, one per runner id and instance; a directory another runner id or instance claimed is refused, and so is a directory another live runner process is using; a lock left by a process that died is broken, by one starting process only), `--spool-cap-mib` (default 64) and `--grace-seconds` (default 180). After the channel closes, or when the handshake fails, it keeps enforcing the leases of its runs and retrying container removals it still owes until none remain, then exits. Meanwhile, and while a connection is open, it accepts a replacement connection: running `propr runner run` again with the same runner id, instance and state directory relays the new process's channel to the supervising one, so the instance reconnects within the grace window, resumes output from its offsets and renews leases. See [Agent Runtime](../architecture/agent-runtime.md#runner-process-propr-runner).
+
 ## Plans
 
 ```bash
