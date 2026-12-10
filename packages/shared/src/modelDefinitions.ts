@@ -100,7 +100,7 @@ export const CODEX_MODELS: ModelInfo[] = [
 // Antigravity models. Antigravity can route to multiple model families, so
 // these IDs are intentionally namespaced instead of treating every model as a
 // Google/Gemini model.
-// None declares `cliEffort`: agy 1.5.27 decides per model from the signed-in
+// None declares `cliEffort`: agy 1.5.28 decides per model from the signed-in
 // account's model list whether `--effort` is accepted, so it cannot be checked
 // offline. It rejects `--model gemini-3.8-flash --effort medium` with
 // "--effort is not supported for model", and accepts every base model without
@@ -122,7 +122,7 @@ export const ANTIGRAVITY_MODELS: ModelInfo[] = [
 // Retired models the pinned Antigravity CLI no longer serves. Saved references
 // resolve through compatibility routes; metadata identifies historical runs.
 export const ANTIGRAVITY_RETAINED_MODELS: ModelInfo[] = [
-  // Discontinued; agy 1.5.27 rejects gemini-3.8-flash-* selections.
+  // Discontinued; agy 1.5.28 rejects gemini-3.8-flash-* selections.
   { id: 'antigravity-gemini-3.8-flash', name: 'Antigravity Gemini 3.8 Flash', shortName: 'Gemini 3.8 Flash', shortAlias: 'flash38', githubLabel: 'llm-antigravity-flash38', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-3.8-flash', minAgentVersion: '1.1.25' },
   { id: 'antigravity-gemini-4-argon', name: 'Antigravity Gemini 4 Argon', shortName: 'Gemini 4 Argon', shortAlias: 'argon', githubLabel: 'llm-antigravity-argon', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-4-argon', minAgentVersion: '1.4.0' },
   { id: 'antigravity-gemini-3.7-flash', name: 'Antigravity Gemini 3.7 Flash', shortName: 'Gemini 3.7 Flash', shortAlias: 'flash37', githubLabel: 'llm-antigravity-flash37', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-3.7-flash', minAgentVersion: '1.1.12' },
@@ -141,7 +141,7 @@ export const ANTIGRAVITY_RETAINED_MODELS: ModelInfo[] = [
 export const OPENCODE_MODELS: ModelInfo[] = [
   { id: 'opencode-big-pickle', name: 'Big Pickle', shortName: 'Big Pickle', shortAlias: 'big-pickle', githubLabel: 'llm-opencode-big-pickle', contextWindow: '200K', maxTokens: 200000, openRouterId: 'opencode/big-pickle' },
   { id: 'opencode-deepseek-v4.1-flash-free', name: 'DeepSeek V4.1 Flash Free', shortName: 'DeepSeek V4.1 Flash Free', shortAlias: 'deepseek-v41-flash-free', githubLabel: 'llm-opencode-deepseek-v41-flash-free', contextWindow: '200K', maxTokens: 200000, openRouterId: 'deepseek/deepseek-v4.1-flash' },
-  { id: 'opencode-flint-40b-free', name: 'Flint 40B Free', shortName: 'Flint 40B Free', shortAlias: 'flint-40b-free', githubLabel: 'llm-opencode-flint-40b-free', contextWindow: '262K', maxTokens: 262144, openRouterId: 'recursive/flint-v1.0:free' },
+  { id: 'opencode-flint-v1.1-free', name: 'Flint 1.1 Free', shortName: 'Flint 1.1 Free', shortAlias: 'flint11-free', githubLabel: 'llm-opencode-flint11-free', contextWindow: '262K', maxTokens: 262144, openRouterId: 'recursive/flint-v1.1:free' },
   { id: 'opencode-hy4-flash-free', name: 'Hy4 Flash Free', shortName: 'Hy4 Flash Free', shortAlias: 'hy4-flash-free', githubLabel: 'llm-opencode-hy4-flash-free', contextWindow: '1M', maxTokens: 1048576, openRouterId: 'tencent/hy4-flash' },
   { id: 'opencode-iceman-free', name: 'Iceman Free', shortName: 'Iceman Free', shortAlias: 'iceman-free', githubLabel: 'llm-opencode-iceman-free', contextWindow: '262K', maxTokens: 262144, openRouterId: 'opencode/iceman-free' },
   { id: 'opencode-mimo-v2.6-flash-free', name: 'MiMo V2.6 Flash Free', shortName: 'MiMo V2.6 Flash Free', shortAlias: 'mimo-v26-flash-free', githubLabel: 'llm-opencode-mimo-v26-flash-free', contextWindow: '200K', maxTokens: 200000, openRouterId: 'xiaomi/mimo-v2.6-flash' },
@@ -161,13 +161,15 @@ export const VIBE_MODELS: ModelInfo[] = [
 // Pi coding agent models. ProPR IDs are `pi-<provider>/<model>` and run as
 // `pi --model <provider>/<model>`; any provider/model Pi knows can be added to
 // an agent's supportedModels the same way. Defaults use providers on Pi's
-// egress allowlist, checked against the Pi 1.6.1 bundled catalog (2026-11-27).
+// egress allowlist, checked against the Pi 1.9.0 bundled catalog (2026-12-10).
 export const PI_MODELS: ModelInfo[] = [
   { id: 'pi-anthropic/claude-opus-5-5', name: 'Pi Claude Opus 5.5', shortName: 'Claude Opus 5.5', shortAlias: 'opus55', githubLabel: 'llm-pi-opus55', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-opus-5.5' },
   { id: 'pi-anthropic/claude-sonnet-5-5', name: 'Pi Claude Sonnet 5.5', shortName: 'Claude Sonnet 5.5', shortAlias: 'sonnet55', githubLabel: 'llm-pi-sonnet55', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-sonnet-5.5' },
   { id: 'pi-openai-codex/gpt-6.2-astra', name: 'Pi GPT-6.2 Astra', shortName: 'GPT-6.2 Astra', shortAlias: 'astra', githubLabel: 'llm-pi-astra', contextWindow: '1.05M', maxTokens: 1050000, openRouterId: 'openai/gpt-6.2-astra' },
   { id: 'pi-google/gemini-4-argon', name: 'Pi Gemini 4 Argon', shortName: 'Gemini 4 Argon', shortAlias: 'argon', githubLabel: 'llm-pi-argon', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-4-argon' },
-  { id: 'pi-openrouter/mistralai/devstral-2512', name: 'Pi Devstral 2 (OpenRouter)', shortName: 'Devstral 2', shortAlias: 'devstral2', githubLabel: 'llm-pi-devstral2', contextWindow: '262K', maxTokens: 262144, openRouterId: 'mistralai/devstral-2512' },
+  // Replaces Devstral 2, which Mistral retired; saved Devstral 2 IDs and the
+  // `llm-pi-devstral2` label run on it (piCompatibility.ts).
+  { id: 'pi-openrouter/mistralai/mistral-medium-3-5', name: 'Pi Mistral Medium 3.5 (OpenRouter)', shortName: 'Mistral Medium 3.5', shortAlias: 'mistral-medium35', githubLabel: 'llm-pi-mistral-medium35', contextWindow: '262K', maxTokens: 262144, openRouterId: 'mistralai/mistral-medium-3-5' },
 ];
 
 // All models combined
@@ -238,7 +240,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: ANTIGRAVITY_MODELS.map(m => m.id),
     defaultAlias: 'antigravity',
     npmPackage: 'https://antigravity.google/cli/install.sh',
-    defaultCliVersion: '1.5.27'
+    defaultCliVersion: '1.5.28'
   },
   opencode: {
     dockerImage: 'propr/agent:latest',
@@ -246,7 +248,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: OPENCODE_MODELS.map(m => m.id),
     defaultAlias: 'opencode',
     npmPackage: '@opencode/cli',
-    defaultCliVersion: '2.5.0'
+    defaultCliVersion: '2.5.1'
   },
   vibe: {
     dockerImage: 'propr/agent:latest',
@@ -262,7 +264,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: PI_MODELS.map(m => m.id),
     defaultAlias: 'pi',
     npmPackage: '@earendil-works/pi-coding-agent',
-    defaultCliVersion: '1.8.0'
+    defaultCliVersion: '1.9.0'
   }
 };
 

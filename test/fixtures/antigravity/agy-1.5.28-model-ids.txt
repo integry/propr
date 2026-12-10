@@ -1,4 +1,4 @@
-# Model IDs built into Antigravity CLI 1.5.27 (agy), read offline from the binary's
+# Model IDs built into Antigravity CLI 1.5.28 (agy), read offline from the binary's
 # catalog tables by scripts/record-antigravity-model-ids.mjs. `agy models` needs sign-in.
 # `--model <base> --effort <level>` selects the variant `<base>-<level>` listed here.
 claude-opus-5-5-high

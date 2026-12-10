@@ -56,6 +56,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Bundled agent versions (December 10 update).** Antigravity CLI 1.5.28,
+  OpenCode 2.5.1 and Pi 1.9.0, with ProPR's own `@earendil-works/pi-ai` moved
+  to 1.9.0 to match Pi. Before an OpenCode Zen run, the run wrapper now lists
+  the models once so OpenCode fetches the current models.dev catalog into its
+  fresh database. (#4165)
+- **Model catalog (December 10 update).** Pi's Devstral 2 preset, retired by
+  Mistral, is replaced by Mistral Medium 3.5 through OpenRouter, and OpenCode
+  Flint 40B Free by Flint 1.1 Free. Saved selections, aliases and labels of
+  the retired models run on their replacements, and Pi agents move to Mistral
+  Medium 3.5 on startup. (#4165)
 - **Bundled agent versions.** Claude Code 2.1.332, Codex 0.175.0, Antigravity
   CLI 1.5.27, OpenCode 2.5.0, Mistral Vibe 3.2.2 and Pi 1.8.0. Codex 0.175.0
   exits on `-c` keys outside its legacy list, so the repository scout now turns

@@ -183,7 +183,7 @@ RUN npm install -g "@openai/codex@${CODEX_CLI_VERSION}" \
 
 
 FROM agent-base AS opencode-cli
-ARG OPENCODE_CLI_VERSION=2.5.0
+ARG OPENCODE_CLI_VERSION=2.5.1
 USER root
 # Series 1 pins remain available for installations that selected an exact version.
 RUN case "$OPENCODE_CLI_VERSION" in 1.*) package=opencode-ai ;; *) package=@opencode/cli ;; esac \
@@ -203,7 +203,7 @@ RUN case "$OPENCODE_CLI_VERSION" in 1.*) package=opencode-ai ;; *) package=@open
 
 FROM agent-base AS pi-cli
 # Pi needs Node >= 22.19.0; agent-base pins AGENT_NODE_VERSION (22.23.x).
-ARG PI_CLI_VERSION=1.8.0
+ARG PI_CLI_VERSION=1.9.0
 USER root
 RUN npm install -g "@earendil-works/pi-coding-agent@${PI_CLI_VERSION}" \
     && npm cache clean --force \
@@ -260,9 +260,9 @@ RUN npm install -g "agent-tank@${AGENT_TANK_CLI_VERSION}" \
 
 
 FROM agent-base AS antigravity-cli
-ARG ANTIGRAVITY_CLI_VERSION=1.5.27
-ARG ANTIGRAVITY_CLI_RELEASE_ID=6126849739325440
-ARG ANTIGRAVITY_CLI_SHA512=10e4b681c388e020d56f25e07c1838d5dee2a23a57b2cd36bc354c02a58d212b6cbc3b0b7e713c8acd697ac1e74317abbd60aeebb6351ae21c3a158c7ecef8be
+ARG ANTIGRAVITY_CLI_VERSION=1.5.28
+ARG ANTIGRAVITY_CLI_RELEASE_ID=5974023193100288
+ARG ANTIGRAVITY_CLI_SHA512=011437903a2f6ecd91e7ad84730a8601429ae143efdbd3ffe1878147674bd5d083a692d6af5324dd85bb81806d7e78deacf0b97b2cb24e5a75711699597ebc11
 ENV PATH="/home/node/.local/bin:${PATH}" \
     AGY_CLI_DISABLE_AUTO_UPDATE=true
 # Both download URLs resolve the same pinned public GCS object. The JSON API
@@ -435,10 +435,10 @@ ARG AGENT_NODE_VERSION
 ARG AGENT_YARN_VERSION
 ARG CLAUDE_CLI_VERSION=2.1.332
 ARG CODEX_CLI_VERSION=0.175.0
-ARG ANTIGRAVITY_CLI_VERSION=1.5.27
-ARG OPENCODE_CLI_VERSION=2.5.0
+ARG ANTIGRAVITY_CLI_VERSION=1.5.28
+ARG OPENCODE_CLI_VERSION=2.5.1
 ARG VIBE_CLI_VERSION=3.2.2
-ARG PI_CLI_VERSION=1.8.0
+ARG PI_CLI_VERSION=1.9.0
 ARG AGENT_TANK_CLI_VERSION=0.10.0
 
 LABEL dev.propr.agent-bundle="true" \

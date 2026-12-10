@@ -36,6 +36,8 @@ Available subcommands:
   conversations   Manage saved conversations (list, clean, compact)
   help            Show help for subcommands
   install         Configure environment paths and shell settings
+  login           Sign in to your account
+  logout          Sign out and clear saved credentials
   mcp             Manage MCP servers (add, remove, list, enable, disable)
   mic-serve       Serve this machine's microphone to a CLI on another host
   models          List available models

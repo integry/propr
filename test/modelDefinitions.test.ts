@@ -3,7 +3,8 @@ import { test } from 'node:test';
 import assert from 'node:assert';
 import { claudeModelRetirement, claudeRetainedModelForLabel, currentClaudeModel, isClaudeModelRetired } from '../packages/shared/src/claudeCompatibility.ts';
 import { OPENCODE_RETIRED_MODEL_ALIASES, OPENCODE_RETIRED_MODEL_ROUTES, currentOpenCodeModel, retiredOpenCodeModelLabel } from '../packages/shared/src/openCodeCompatibility.ts';
-import { AGENT_DEFAULTS, AGENT_MODELS, ALL_MODELS, ANTIGRAVITY_MODELS, ANTIGRAVITY_RETAINED_MODELS, CLAUDE_MODELS, CODEX_MODELS, MODEL_INFO_MAP, OPENCODE_MODELS, VIBE_MODELS } from '../packages/shared/src/modelDefinitions.ts';
+import { PI_RETIRED_MODEL_ALIASES, PI_RETIRED_MODEL_ROUTES, currentPiModel } from '../packages/shared/src/piCompatibility.ts';
+import { AGENT_DEFAULTS, AGENT_MODELS, ALL_MODELS, ANTIGRAVITY_MODELS, ANTIGRAVITY_RETAINED_MODELS, CLAUDE_MODELS, CODEX_MODELS, MODEL_INFO_MAP, OPENCODE_MODELS, PI_MODELS, VIBE_MODELS } from '../packages/shared/src/modelDefinitions.ts';
 import { ANTIGRAVITY_COMPATIBILITY_ALIASES, ANTIGRAVITY_COMPATIBILITY_ROUTES, agentSupportsSavedModel, currentAntigravityModel, getModelInfoWithAntigravityCompatibility } from '../packages/shared/src/antigravityCompatibility.ts';
 import { getReasoningLevelsForAgentType } from '../packages/shared/src/reasoningLevels.ts';
 import { buildAgentModelLlmLabel } from '../packages/shared/src/labelUtils.ts';
@@ -181,7 +182,7 @@ test('OpenCode catalog matches the current built-in free model set', () => {
     assert.deepStrictEqual(OPENCODE_MODELS.map(model => model.id), [
         'opencode-big-pickle',
         'opencode-deepseek-v4.1-flash-free',
-        'opencode-flint-40b-free',
+        'opencode-flint-v1.1-free',
         'opencode-hy4-flash-free',
         'opencode-iceman-free',
         'opencode-mimo-v2.6-flash-free',
@@ -232,6 +233,50 @@ test('Beam Free and LongCat 2.5 Free, deprecated in the OpenCode feed, route to 
         assert.strictEqual(OPENCODE_RETIRED_MODEL_ALIASES[label.replace(/^llm-/, '')], 'opencode-big-pickle');
         assert.deepStrictEqual(retiredOpenCodeModelLabel(id), { id, githubLabel: label });
     }
+});
+
+test('Flint 40B Free, replaced on OpenCode Zen, routes to Flint 1.1 Free', () => {
+    assert.ok(!MODEL_INFO_MAP['opencode-flint-40b-free'], 'the retired model must not stay in the catalog');
+    const flint = MODEL_INFO_MAP['opencode-flint-v1.1-free'];
+    assert.strictEqual(flint?.name, 'Flint 1.1 Free');
+    assert.strictEqual(flint?.githubLabel, 'llm-opencode-flint11-free');
+    assert.strictEqual(flint?.openRouterId, 'recursive/flint-v1.1:free');
+    for (const id of ['opencode-flint-40b-free', 'opencode/flint-40b-free', 'opencode:opencode-flint-40b-free']) {
+        assert.strictEqual(currentOpenCodeModel(id), 'opencode-flint-v1.1-free', id);
+    }
+    assert.strictEqual(OPENCODE_RETIRED_MODEL_ALIASES['opencode-flint-40b-free'], 'opencode-flint-v1.1-free');
+    assert.deepStrictEqual(retiredOpenCodeModelLabel('opencode-flint-40b-free'), {
+        id: 'opencode-flint-40b-free', githubLabel: 'llm-opencode-flint-40b-free',
+    });
+    assert.ok(agentSupportsSavedModel({ type: 'opencode', supportedModels: ['opencode-flint-v1.1-free'] }, 'opencode-flint-40b-free'));
+});
+
+test('Pi Devstral 2, retired by Mistral, is replaced by Mistral Medium 3.5 through OpenRouter', () => {
+    const medium = 'pi-openrouter/mistralai/mistral-medium-3-5';
+    const devstral = 'pi-openrouter/mistralai/devstral-2512';
+    assert.ok(!PI_MODELS.some(model => model.id === devstral), 'Devstral 2 must not stay selectable');
+    assert.ok(!MODEL_INFO_MAP[devstral]);
+    assert.strictEqual(MODEL_INFO_MAP[medium]?.openRouterId, 'mistralai/mistral-medium-3-5');
+    assert.strictEqual(MODEL_INFO_MAP[medium]?.githubLabel, 'llm-pi-mistral-medium35');
+    assert.strictEqual(MODEL_INFO_MAP[medium]?.maxTokens, 262144);
+    assert.strictEqual(currentPiModel(devstral), medium);
+    assert.strictEqual(currentPiModel(`${devstral}:high`), `${medium}:high`);
+    assert.strictEqual(currentPiModel(`pi:${devstral}`), `pi:${medium}`);
+    assert.strictEqual(currentPiModel('pi-OpenRouter/mistralai/devstral-2512'), medium);
+    assert.strictEqual(currentPiModel(medium), medium);
+    assert.strictEqual(currentPiModel('pi-anthropic/claude-sonnet-5-5'), 'pi-anthropic/claude-sonnet-5-5');
+    assert.strictEqual(PI_RETIRED_MODEL_ALIASES['pi-devstral2'], medium);
+    const current = new Set(PI_MODELS.map(model => model.id));
+    for (const [retired, successor] of Object.entries(PI_RETIRED_MODEL_ROUTES)) {
+        assert.ok(!current.has(retired), retired);
+        assert.ok(current.has(successor), successor);
+    }
+    for (const alias of Object.keys(PI_RETIRED_MODEL_ALIASES)) {
+        assert.ok(!PI_MODELS.some(model => `pi-${model.shortAlias}` === alias), `${alias} must not shadow a current label`);
+    }
+    const agent = { type: 'pi', supportedModels: [medium] };
+    assert.ok(agentSupportsSavedModel(agent, devstral));
+    assert.ok(!agentSupportsSavedModel({ type: 'opencode', supportedModels: [medium] }, devstral));
 });
 
 test('GPT-6.2 Astra is the preferred Codex default', () => {

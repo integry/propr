@@ -191,6 +191,16 @@ test('resolveLlmLabel - 7-step model resolution', async (t) => {
         assert.strictEqual(getModelShortName('claude-sonnet-4-5-20250929'), 'Claude Sonnet 4.5');
     });
 
+    await t.test('the retired Pi Devstral 2 label and saved ID run on Mistral Medium 3.5', async () => {
+        const medium = 'pi-openrouter/mistralai/mistral-medium-3-5';
+        for (const label of ['pi-devstral2', 'llm-pi-devstral2', 'pi-mistral-medium35']) {
+            const result = await resolveLlmLabel(label);
+            assert.strictEqual(result.agentAlias, 'pi', label);
+            assert.strictEqual(result.model, medium, label);
+        }
+        assert.strictEqual(resolveModelAlias('pi-openrouter/mistralai/devstral-2512'), medium);
+    });
+
     await t.test('Step 1: resolves exact githubLabel for antigravity models', async () => {
         // "antigravity-g3-flash-preview" should match the githubLabel "llm-antigravity-g3-flash-preview"
         const result = await resolveLlmLabel('antigravity-g3-flash-preview');
