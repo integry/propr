@@ -346,6 +346,25 @@ export function isRemoteGoalRuntime(kind: string): boolean {
     return REMOTE_GOAL_RUNTIMES.includes(kind);
 }
 
+/**
+ * Whether a goal for this agent runs as boundary steps on Sprites or Fly
+ * Machines. Each such step is assigned its provider session before it starts
+ * (Pi `--session-id`) and reports it only after the run returns, so a running
+ * step can be interrupted and resumed before any session ID is saved. False
+ * when the runtime cannot be resolved: the goal then keeps Docker's rules.
+ */
+export function runsRemoteGoalSteps(
+    config: (Pick<AgentConfig, 'runtime'> & Partial<Pick<AgentConfig, 'type'>>) | null | undefined,
+    environment: NodeJS.ProcessEnv = process.env,
+): boolean {
+    if (!config?.type || !(REMOTE_GOAL_AGENT_TYPES as readonly string[]).includes(config.type)) return false;
+    try {
+        return isRemoteGoalRuntime(resolveAgentRuntimeKind(config, environment));
+    } catch {
+        return false;
+    }
+}
+
 /** The agent types whose goals `kind` runs; empty when it runs none. */
 export function goalRuntimeAgentTypes(kind: string, environment: NodeJS.ProcessEnv = process.env): readonly AgentType[] {
     if (isRemoteGoalRuntime(kind)) return nativeGoalRuntimeRefusal(kind, environment, REMOTE_GOAL_AGENT_TYPES[0]) ? [] : REMOTE_GOAL_AGENT_TYPES;

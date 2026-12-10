@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, mock, test } from 'node:test';
 import type { GoalJobData } from '../packages/core/src/goalExports.ts';
-import { acknowledgeWholeSessionInput, processGoalJob } from '../src/jobs/processGoalJob.ts';
+import { acknowledgeWholeSessionInput, executePreparedGoal, prepareGoalAttemptInputs, processGoalJob } from '../src/jobs/processGoalJob.ts';
 import type { GoalRow } from '../src/jobs/goalAttemptState.ts';
 
 /**
@@ -106,4 +106,21 @@ test('a step stopped before its agent started pauses at the boundary as usual', 
   assert.deepEqual(await processGoalJob({ data } as never, deps as never), { status: 'paused' });
   assert.equal(handleStopped.mock.callCount(), 1);
   assert.equal(finalize.mock.callCount(), 0);
+});
+
+test('an input sent during a remote first step goes into the session that step was assigned, not a new one', async () => {
+  // The interrupted first step returned and saved its assigned session; the goal paused and its next step was claimed.
+  const { job, goal } = await piGoalWithInput('first-step-input');
+  await db('goal_inputs').where({ input_id: 'input-first-step-input' }).update({ kind: 'input' });
+  await db('goals').where({ goal_id: goal.goal_id }).update({ desired_state: 'running', session_id: 'assigned-session' });
+  const next = await db('goals').where({ goal_id: goal.goal_id }).first() as GoalRow;
+  const calls: Array<Record<string, unknown>> = [];
+  const agent = { executeTask: async (options: Record<string, unknown>) => { calls.push(options); return { ...base, success: true }; } };
+  const inputs = await prepareGoalAttemptInputs(next);
+  await executePreparedGoal(job, {
+    goal: next, agent, githubToken: 't', worktree: { worktreePath: '/tmp/goal-first-step-input', branchName: 'goal/x' }, ...inputs,
+  } as never);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].resumeSessionId, 'assigned-session');
+  assert.equal(calls[0].prompt, 'Add STRINGS_VERSION.', 'the step carries the input, not the objective again');
 });

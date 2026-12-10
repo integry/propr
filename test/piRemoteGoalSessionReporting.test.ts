@@ -25,6 +25,8 @@ type AgentRunSpec = import('../packages/core/src/agents/runtime/types.js').Agent
 /** What the stand-in remote run returns as session state. */
 let returned: 'appended' | 'none' | 'empty' | 'unchanged' | 'other-session' = 'appended';
 let runs = 0;
+/** The arguments of the last stand-in run, to see how Pi opened the goal's session. */
+let lastArgs: string[] = [];
 /** How the stand-in run ends: by itself, interrupted at a goal boundary after Pi started, or before it started. */
 let outcome: 'ran' | 'interrupted' | 'not-started' = 'ran';
 
@@ -35,6 +37,7 @@ function archive(files: Array<[string, Buffer]>): Buffer {
 /** Stands in for the carry wrapper on a remote runtime: the seed is unpacked, Pi runs, the directory comes back as parts. */
 async function fakeRemoteRun(spec: AgentRunSpec, options: { stdinData?: string }) {
     runs++;
+    lastArgs = spec.args;
     if (outcome === 'not-started') {
         const { AgentRunInterruptedBeforeStartError } = await import('../packages/core/src/agents/runtime/remoteRunStop.js');
         // As the Fly runtime reports it when a Machine kept for recovery adds its location.
@@ -193,6 +196,45 @@ describe('remote Pi goal session reporting', () => {
         const conversation = fs.readFileSync(path.join(piGoalSessionDir('goal-remote-interrupted'), file), 'utf8');
         assert.match(conversation, /Work interrupted by a pause[\s\S]*Operator correction/, 'the next step resumed the interrupted step\'s session');
     });
+
+    test('a first step interrupted for a pause, input or model change saves its assigned session, and the next step resumes it', async () => {
+        const goalId = 'goal-remote-first-interrupted';
+        const saved: string[] = [];
+        returned = 'appended';
+        outcome = 'interrupted';
+        const interrupted = await createAgent().executeTask(goalOptions({ goalId, prompt: '/goal Ship it', onSessionId: id => { saved.push(id); } }));
+        // The step was started under a session ID ProPR assigned; no ID was saved while it ran.
+        assert.ok(lastArgs.includes('--session-id'));
+        const assigned = lastArgs[lastArgs.indexOf('--session-id') + 1];
+        assert.notEqual(interrupted.goalSessionUnusable, true);
+        assert.notEqual(interrupted.goalStepNotStarted, true);
+        assert.deepEqual(saved, [assigned], 'the interrupted first step reports the assigned session once its state is saved');
+        const file = findPiGoalSessionFile(piGoalSessionDir(goalId), assigned)!;
+        assert.ok(file);
+
+        outcome = 'ran';
+        const resumed = await createAgent().executeTask(goalOptions({
+            goalId, resumeSessionId: assigned, prompt: 'Add STRINGS_VERSION.', onSessionId: id => { saved.push(id); },
+        }));
+        assert.equal(resumed.success, true, resumed.error);
+        assert.equal(lastArgs.includes('--session-id'), false, 'the next step does not start a new session');
+        assert.equal(lastArgs[lastArgs.indexOf('--session') + 1], `${REMOTE_GOAL_SESSION_DIR}/${file}`);
+        assert.deepEqual(saved, [assigned, assigned]);
+        const conversation = fs.readFileSync(path.join(piGoalSessionDir(goalId), file), 'utf8');
+        assert.match(conversation, /\/goal Ship it[\s\S]*Add STRINGS_VERSION/, 'the input continues the first step\'s conversation');
+    });
+
+    for (const kind of ['none', 'empty'] as const) {
+        test(`a first step interrupted with ${kind === 'none' ? 'no' : 'an empty'} session state fails as unusable instead of starting over`, async () => {
+            const saved: string[] = [];
+            returned = kind;
+            outcome = 'interrupted';
+            const result = await createAgent().executeTask(goalOptions({ goalId: `goal-remote-first-lost-${kind}`, onSessionId: id => { saved.push(id); } }));
+            assert.equal(result.success, false);
+            assert.equal(result.goalSessionUnusable, true);
+            assert.deepEqual(saved, [], 'no session is saved, so the goal cannot quietly start a new one');
+        });
+    }
 
     test('an interrupted step that returned no session state fails as unusable without reporting its session', async () => {
         const { sessionId, file, content } = await startedGoal('goal-remote-interrupted-lost');
