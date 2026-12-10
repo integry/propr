@@ -86,3 +86,16 @@ export function watchRemoteRunStops(
         await closeAbortRedis(redis);
     })();
 }
+
+/**
+ * Runs a remote agent run and, when `unstarted` reports it was interrupted
+ * before its agent could start, rejects with
+ * {@link AgentRunInterruptedBeforeStartError} instead of its own outcome.
+ */
+export async function rejectInterruptedBeforeStart<T>(name: string, run: () => Promise<T>, unstarted: () => boolean): Promise<T> {
+    let outcome: T;
+    try { outcome = await run(); }
+    catch (error) { throw unstarted() && !(error instanceof AgentRunInterruptedBeforeStartError) ? new AgentRunInterruptedBeforeStartError(name, { cause: error }) : error; }
+    if (unstarted()) throw new AgentRunInterruptedBeforeStartError(name);
+    return outcome;
+}

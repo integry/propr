@@ -107,6 +107,11 @@ function cleanupRemoteGoalSession(session: PiGoalSession | undefined): void {
     session?.remote?.cleanup();
 }
 
+/** A goal step stopped before Pi started: its session and input are untouched. */
+function markGoalStepNotStarted(failed: AgentExecutionResult, error: Error, ran: boolean): void {
+    if (!ran && isInterruptedBeforeStart(error)) failed.goalStepNotStarted = true;
+}
+
 export class PiAgent implements Agent {
     readonly config: AgentConfig;
     /** Goals run as whole sessions: each boundary resumes the goal's saved Pi session with `--session`. */
@@ -182,8 +187,7 @@ export class PiAgent implements Agent {
             const err = error as Error;
             logger.error({ issueNumber: issueRef.number, repository, executionTimeMs, error: err.message, agentAlias: this.config.alias, hadCompletedRun: !!completed }, 'Error during Pi agent execution');
             const failed = buildFailedExecutionResult(err, { executionTimeMs, model: effectiveModel, prompt, completed: completed?.response });
-            // A goal step stopped before Pi started: its session and input are untouched.
-            if (goalMode && !completed && isInterruptedBeforeStart(err)) failed.goalStepNotStarted = true;
+            if (goalMode) markGoalStepNotStarted(failed, err, !!completed);
             if (completed && !logsPersisted) {
                 // The run's log row was never written: write it as failed, with the run's tokens and provider cost.
                 try {
