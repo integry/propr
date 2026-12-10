@@ -153,6 +153,15 @@ describe('instance authorization', () => {
         assert.equal('accessToken' in response, false);
         assert.equal('refreshToken' in response, false);
     });
+
+    test('current-user responses fall back to the login when GitHub has no profile name', () => {
+        // Passport reports a null display name for accounts with an empty public profile Name.
+        const unnamed = { ...actor, displayName: null as unknown as string };
+        const response = authenticatedUserResponse(unnamed, adminAuthorization);
+
+        assert.equal(response.displayName, 'owner');
+        assert.equal(response.role, 'admin');
+    });
 });
 
 describe('instance member service', () => {
