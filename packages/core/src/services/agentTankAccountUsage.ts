@@ -1,51 +1,112 @@
+import { agentTankWindowKey } from '@propr/shared';
 import type { AgentStatusResponse, AgentTankUsageWindow } from './agentTankTypes.js';
 
-interface AccountWindow {
-  percent: number;
-  resetsAt?: Date;
+type Value = Record<string, unknown>;
+
+function record(value: unknown): Value | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Value : undefined;
 }
 
 function percent(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100 ? value : undefined;
 }
 
-function resetTime(absolute: unknown, seconds: unknown, capturedAt: Date): Date | undefined {
-  const absoluteMs = typeof absolute === 'string' ? Date.parse(absolute) : NaN;
-  if (Number.isFinite(absoluteMs)) return new Date(absoluteMs);
-  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return undefined;
+function resetTime(absolute: unknown, seconds: unknown, capturedAt: Date): string | null {
+  const ms = typeof absolute === 'string' ? Date.parse(absolute) : NaN;
+  if (Number.isFinite(ms)) return new Date(ms).toISOString();
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return null;
   const reset = new Date(capturedAt.getTime() + seconds * 1000);
-  return Number.isFinite(reset.getTime()) ? reset : undefined;
+  return Number.isFinite(reset.getTime()) ? reset.toISOString() : null;
 }
 
-function legacyWindow(usage: Record<string, unknown>, keys: string[], capturedAt: Date): AccountWindow | undefined {
-  for (const key of keys) {
-    const entry = usage[key];
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
-    const window = entry as Record<string, unknown>;
-    const used = percent(window.percentUsed) ?? percent(window.percent);
-    if (used !== undefined) return { percent: used, resetsAt: resetTime(window.resetsAt, window.resetsInSeconds, capturedAt) };
-  }
-  return undefined;
-}
-
-function canonicalWindow(windows: AgentTankUsageWindow[] | undefined, types: string[], capturedAt: Date): AccountWindow | undefined {
-  // A model/group quota is never evidence for an account-wide cap.
-  for (const window of windows ?? []) {
-    if (window.model !== null || !types.includes(window.type)) continue;
-    const used = percent(window.used_percent);
-    const remaining = percent(window.remaining_percent);
-    const value = used ?? (remaining !== undefined ? 100 - remaining : undefined);
-    if (value !== undefined) return { percent: value, resetsAt: resetTime(window.resets_at, window.resets_in_seconds, capturedAt) };
-  }
-  return undefined;
-}
-
-/** One projection of account-wide windows for both synthetic admission and the run cost gate. */
-export function accountUsageWindows(status: AgentStatusResponse, capturedAt: Date) {
-  return {
-    session: canonicalWindow(status.windows, ['session', 'five_hour'], capturedAt)
-      ?? legacyWindow(status.usage, ['session', 'fiveHour'], capturedAt),
-    weekly: canonicalWindow(status.windows, ['weekly'], capturedAt)
-      ?? legacyWindow(status.usage, ['weeklyAll', 'weekly', 'week'], capturedAt),
+function makeWindow(type: string, label: string, model: string | null, used: unknown, remaining: unknown,
+  absolute: unknown, seconds: unknown, capturedAt: Date, metricKey?: string): AgentTankUsageWindow | undefined {
+  const left = percent(remaining);
+  const value = percent(used) ?? (left !== undefined ? 100 - left : undefined);
+  if (!type || type === 'unknown' || value === undefined) return undefined;
+  return { type, label: label || type, model, used_percent: value, remaining_percent: 100 - value,
+    resets_at: resetTime(absolute, seconds, capturedAt),
+    // Relative offsets describe the original capture. Never rebase them when a snapshot is re-read.
+    resets_in_seconds: typeof seconds === 'number' && Number.isFinite(seconds) && seconds >= 0 ? seconds : null,
+    ...(metricKey ? { metricKey } : {}),
   };
+}
+
+const sections: ReadonlyArray<readonly [string, string, string, string | null]> = [
+  ['session', 'session', 'Current session', null], ['fiveHour', 'five_hour', '5h limit', null],
+  ['weeklyAll', 'weekly', 'Current week (all models)', null], ['weekly', 'weekly', 'Weekly limit', null],
+  ['week', 'weekly', 'Current week', null], ['weeklySonnet', 'weekly', 'Current week (Sonnet)', 'Sonnet'],
+  ['weeklyFable', 'weekly', 'Current week (Fable)', 'Fable'],
+];
+const modelCycles: Record<string, string> = { fiveHour: 'five_hour', sessionAgy: 'session' };
+
+function legacyWindows(usage: Value, capturedAt: Date): AgentTankUsageWindow[] {
+  const windows: AgentTankUsageWindow[] = [];
+  function addSections(source: Value, scope: string | null) {
+    for (const [key, type, defaultLabel, implicitScope] of sections) {
+      const row = record(source[key]);
+      if (!row) continue;
+      const model = scope || implicitScope;
+      const label = typeof row.label === 'string' && row.label ? row.label : defaultLabel;
+      const window = makeWindow(type, scope ? `${scope} ${label}` : label, model, percent(row.percentUsed) ?? row.percent,
+        row.percentLeft, row.resetsAt, row.resetsInSeconds, capturedAt, scope ? `${scope}:${key}` : key);
+      if (window) windows.push(window);
+    }
+  }
+  addSections(usage, null);
+  for (const value of Array.isArray(usage.modelLimits) ? usage.modelLimits : []) {
+    const row = record(value);
+    if (row && typeof row.name === 'string' && row.name) addSections(row, row.name);
+  }
+  for (const value of Array.isArray(usage.models) ? usage.models : []) {
+    const row = record(value);
+    if (!row || typeof row.model !== 'string' || !row.model) continue;
+    const type = typeof row.cycle === 'string' ? (modelCycles[row.cycle] ?? row.cycle) : 'session';
+    const model = typeof row.group === 'string' && row.group ? row.group : row.model;
+    const left = percent(row.usageLeft);
+    const window = makeWindow(type, row.model, model, left !== undefined ? 100 - left : row.percentUsed,
+      left, row.resetsAt, row.resetsInSeconds, capturedAt, `model:${row.model}`);
+    if (window) windows.push(window);
+  }
+  return windows;
+}
+
+/** Preserve every measured scope, deriving absolute reset instants only at capture time. */
+export function normalizeUsageWindows(status: AgentStatusResponse, provider: string, capturedAt: Date): AgentTankUsageWindow[] {
+  const legacy = legacyWindows(status.usage ?? {}, capturedAt);
+  const normalized: AgentTankUsageWindow[] = [];
+  const covered = new Set<string>();
+  const scope = (w: AgentTankUsageWindow) => JSON.stringify([w.type === 'five_hour' ? 'session' : w.type, w.model,
+    w.model && (provider === 'agy' || provider === 'antigravity') ? w.label : '']);
+  for (const input of status.windows ?? []) {
+    if (!input || typeof input.type !== 'string' || (input.model !== null && typeof input.model !== 'string')) continue;
+    const w = makeWindow(input.type, input.label, input.model, input.used_percent, input.remaining_percent,
+      input.resets_at, input.resets_in_seconds, capturedAt, input.metricKey);
+    if (!w) continue;
+    const id = scope(w);
+    if (covered.has(id)) continue;
+    const raw = legacy.find(row => scope(row) === id);
+    w.metricKey ??= raw?.metricKey ?? agentTankWindowKey(provider, w);
+    w.resets_at ??= raw?.resets_at ?? null;
+    normalized.push(w);
+    covered.add(id);
+  }
+  for (const row of legacy) {
+    if (covered.has(scope(row))) continue;
+    normalized.push(row);
+    covered.add(scope(row));
+  }
+  return normalized;
+}
+
+/** Only an account-level observation can stand in for an account-wide cap. */
+export function accountUsageWindows(status: AgentStatusResponse, capturedAt: Date) {
+  const windows = normalizeUsageWindows(status, status.accountProvider ?? status.name, capturedAt);
+  function pick(types: string[]) {
+    const window = windows.find(w => w.model === null && types.includes(w.type));
+    return window && window.used_percent !== null ? {
+      percent: window.used_percent, resetsAt: window.resets_at ? new Date(window.resets_at) : undefined,
+    } : undefined;
+  }
+  return { session: pick(['session', 'five_hour']), weekly: pick(['weekly']) };
 }

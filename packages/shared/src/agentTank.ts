@@ -78,3 +78,35 @@ export function supportsAgentTankModes(response: unknown): boolean {
 export const AGENT_TANK_LEGACY_BACKEND_MESSAGE =
   'This ProPR backend is too old to support bundled Agent Tank mode. '
   + 'Upgrade the backend, or choose external mode.';
+
+/** One rate-limit window in Agent Tank 0.10's canonical provider shape. */
+export interface AgentTankUsageWindow {
+    /** `session`, `five_hour` or `weekly` upstream; kept open for new cycles. */
+    type: string;
+    label: string;
+    /** Model or model group the window is specific to; null for all models. */
+    model: string | null;
+    used_percent: number | null;
+    remaining_percent: number | null;
+    resets_at: string | null;
+    resets_in_seconds: number | null;
+    /** Stable key for the history series; part of ProPR’s normalized projection. */
+    metricKey?: string;
+}
+
+export type AgentTankAccountState = 'fresh' | 'stale' | 'unknown' | 'error';
+
+/** Metric identity is shared by the recorder and the sidebar drill-down. */
+export function agentTankWindowKey(provider: string, window: AgentTankUsageWindow): string {
+  if (window.metricKey) return window.metricKey;
+  const { type, model } = window;
+  if (provider === 'agy' || provider === 'antigravity') {
+    if (model) return `model:${window.label || model}`;
+  }
+  if (provider === 'claude' && type === 'weekly') {
+    if (!model) return 'weeklyAll';
+    if (/^(sonnet|fable)$/i.test(model)) return `weekly${model[0].toUpperCase()}${model.slice(1).toLowerCase()}`;
+  }
+  const key = type === 'five_hour' ? 'fiveHour' : type;
+  return model ? `${model}:${key}` : key;
+}

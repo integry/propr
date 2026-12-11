@@ -1,3 +1,5 @@
+import type { AgentTankAccountState, AgentTankUsageWindow } from '@propr/shared';
+
 /**
  * Agent Tank vocabulary shared by both transports (HTTP and bundled).
  *
@@ -39,6 +41,9 @@ export function toProprAgent(agent: string): string {
  */
 export interface AgentStatusResponse {
     name: string;
+    /** When present, name is the exact configured account alias, not a provider ID. */
+    accountProvider?: string;
+    accountState?: AgentTankAccountState;
     usage: Record<string, unknown>;
     metadata?: Record<string, unknown>;
     lastUpdated?: string;
@@ -52,18 +57,7 @@ export interface AgentStatusResponse {
     plan?: string | null;
 }
 
-/** One rate-limit window in Agent Tank 0.10's canonical provider shape. */
-export interface AgentTankUsageWindow {
-    /** `session`, `five_hour` or `weekly` upstream; kept open for new cycles. */
-    type: string;
-    label: string;
-    /** Model or model group the window is specific to; null for all models. */
-    model: string | null;
-    used_percent: number | null;
-    remaining_percent: number | null;
-    resets_at: string | null;
-    resets_in_seconds: number | null;
-}
+export type { AgentTankUsageWindow } from '@propr/shared';
 
 /**
  * Whether a status map describes any provider at all.
@@ -88,8 +82,8 @@ export function hasAgentTankStatuses(agents: Record<string, AgentStatusResponse>
  * produce a single number for the capacity gauge, so it is not usable evidence.
  */
 export function isUsableAgentTankStatus(status: AgentStatusResponse | undefined): boolean {
-    if (!status || status.error) return false;
-    if (status.windows?.some(window => typeof window.used_percent === 'number')) return true;
+    if (!status || status.error || (status.accountState && status.accountState !== 'fresh')) return false;
+    if (status.windows?.some(window => [window.used_percent, window.remaining_percent].some(value => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100))) return true;
     return !!status.usage && typeof status.usage === 'object' && Object.keys(status.usage).length > 0;
 }
 
@@ -106,13 +100,14 @@ export function hasUsableAgentTankStatuses(agents: Record<string, AgentStatusRes
 
 /** Normalize a single Agent Tank status object to ProPR-facing agent names. */
 export function normalizeAgentTankStatus(status: AgentStatusResponse): AgentStatusResponse {
-    return { ...status, name: toProprAgent(status.name) };
+    return status.accountProvider ? status : { ...status, name: toProprAgent(status.name) };
 }
 
 /** Normalize a GET /status response map to ProPR-facing agent keys and names. */
 export function normalizeAgentTankAgents(agents: Record<string, AgentStatusResponse>): Record<string, AgentStatusResponse> {
     return Object.fromEntries(
         Object.entries(agents).map(([agent, status]) => {
+            if (status.accountProvider) return [agent, status];
             const proprAgent = toProprAgent(agent);
             return [proprAgent, { ...status, name: toProprAgent(status.name || agent) }];
         })

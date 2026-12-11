@@ -1,0 +1,29 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { normalizeUsageWindows, accountUsageWindows } from '../packages/core/src/services/agentTankAccountUsage.js';
+
+const captured = new Date('2026-10-17T12:00:00Z');
+test('merges mixed transports without losing model-only rows or moving absolute resets on a later read', () => {
+  const usage = { fiveHour: { percentLeft: 81, resetsInSeconds: 30 }, weekly: { percentUsed: 0 },
+    modelLimits: [{ name: 'GPT Pro', weekly: { percentLeft: 60, resetsInSeconds: 900 } }] };
+  const windows = [{ type: 'weekly', label: 'Premium models', model: 'GPT Pro', used_percent: null,
+    remaining_percent: 62, resets_in_seconds: 600, resets_at: null }];
+  const normalized = normalizeUsageWindows({ name: 'night shift', usage, windows }, 'codex', captured);
+  assert.deepEqual(normalized.map(w => [w.metricKey, w.model, w.used_percent, w.resets_at]), [
+    ['GPT Pro:weekly', 'GPT Pro', 38, '2026-10-17T12:10:00.000Z'],
+    ['fiveHour', null, 19, '2026-10-17T12:00:30.000Z'], ['weekly', null, 0, null],
+  ]);
+  assert.deepEqual(normalizeUsageWindows({ name: 'night shift', usage: {}, windows: normalized }, 'codex',
+    new Date('2026-10-17T12:09:00Z')), normalized);
+  assert.equal(accountUsageWindows({ name: 'night shift', usage: {}, windows: [normalized[0]] }, captured).weekly, undefined);
+});
+
+test('legacy model pools retain identities, percentages and resets without becoming account caps', () => {
+  const usage = { models: [{ model: 'GPT pool – weekly', group: 'GPT pool', cycle: 'weekly', usageLeft: 3,
+    resetsAt: '2026-10-20T09:00:00Z' }, { model: 'broken', percentUsed: -10 }] };
+  const rows = normalizeUsageWindows({ name: 'arbitrary', usage }, 'antigravity', captured);
+  assert.deepEqual(rows.map(w => [w.metricKey, w.model, w.type, w.used_percent, w.resets_at]), [
+    ['model:GPT pool – weekly', 'GPT pool', 'weekly', 97, '2026-10-20T09:00:00.000Z'],
+  ]);
+  assert.equal(accountUsageWindows({ name: 'arbitrary', usage }, captured).weekly, undefined);
+});
