@@ -1,5 +1,6 @@
 import { up as blockedEvents } from '../src/db/migrations/20261113000000_add_epic_queue_blocked_events.js';
 import { up as epicQueueIssueStates } from '../src/db/migrations/20261112130000_add_epic_queue_issue_states.js';
+import { up as issueDispatchLedger } from '../src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
 import assert from 'node:assert/strict';
 import { after, beforeEach, mock, test } from 'node:test';
 import knex from 'knex';
@@ -35,7 +36,9 @@ await mock.module('../src/config/planIssueManager.js', { namedExports: {
   },
 } });
 // The real start stores (or, without a spend ceiling, clears) the plan budget in Redis.
-await mock.module('../src/budget/runCostCapStore.js', { namedExports: { storeIssuePlanBudget: async () => {} } });
+await mock.module('../src/budget/runCostCapStore.js', { namedExports: {
+  storeIssuePlanBudget: async () => {}, readIssueCostCapOverride: async () => undefined,
+} });
 await mock.module('../src/daemon/configLoader.js', { namedExports: { getPrimaryProcessingLabels: () => ['AI'] } });
 await mock.module('../src/agents/AgentRegistry.js', { namedExports: { AgentRegistry: { getInstance: () => ({
   ensureInitialized: async () => {}, getAgentByAlias: () => undefined, getAllAgents: () => [],
@@ -87,6 +90,8 @@ await epicQueueParallel(database);
 await epicQueueRecovery(database);
 await epicQueueIssueStates(database);
 await blockedEvents(database);
+// These tests exercise recovery of legacy, label-based selector publication.
+await issueDispatchLedger(database);
 after(async () => database.destroy());
 beforeEach(async () => {
   await database.raw('DROP TRIGGER IF EXISTS reject_context_write');

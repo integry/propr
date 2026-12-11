@@ -4,7 +4,8 @@ import { db } from '../db/connection.js';
 import { DURABLE_ISSUE_JOB } from './issueDispatchDelivery.js';
 import { deferIssueJobOnDiskPressure, endIssueDiskPressureWait, isFinalJobFailure, ISSUE_JOB_NAME } from './issueDiskPressureDeferral.js';
 // Task queue module for processing GitHub issues and PR comments
-import { DelayedError, Queue, Worker, Job, QueueOptions, WorkerOptions } from 'bullmq';
+import { Queue, Worker, Job, QueueOptions, WorkerOptions } from 'bullmq';
+import * as bullmq from 'bullmq';
 import { Redis, RedisOptions } from 'ioredis';
 import logger from '../utils/logger.js';
 import { resolveMaxStalledCount } from './stallPolicy.js';
@@ -298,7 +299,7 @@ export async function createWorker<T extends JobData = JobData, R extends JobRes
             const mode = await readIssueDispatchMode(db);
             if (mode === 'transition') {
                 await job.moveToDelayed(Date.now() + 30_000, job.token);
-                throw new DelayedError();
+                throw new bullmq.DelayedError();
             }
             if (mode === 'durable' && job.name === ISSUE_JOB_NAME || mode === 'legacy' && job.name === DURABLE_ISSUE_JOB) {
                 logger.warn({ jobId: job.id, jobName: job.name, mode }, 'Skipped issue delivery on the wrong side of cutover');
