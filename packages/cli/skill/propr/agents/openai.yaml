@@ -1,4 +1,4 @@
 interface:
   display_name: "ProPR Operator"
-  short_description: "Delegate GitHub issue-to-PR work through ProPR"
-  default_prompt: "Use $propr to delegate this change through GitHub and independently verify the resulting pull request."
+  short_description: "Plan, delegate, monitor, and review work through ProPR"
+  default_prompt: "Use $propr to plan or delegate this work, follow its progress, and verify any resulting pull request."
