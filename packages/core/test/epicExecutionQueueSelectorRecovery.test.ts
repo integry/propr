@@ -1,6 +1,5 @@
 import { up as blockedEvents } from '../src/db/migrations/20261113000000_add_epic_queue_blocked_events.js';
 import { up as epicQueueIssueStates } from '../src/db/migrations/20261112130000_add_epic_queue_issue_states.js';
-import { up as issueDispatchLedger } from '../src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
 import assert from 'node:assert/strict';
 import { after, beforeEach, mock, test } from 'node:test';
 import knex from 'knex';
@@ -9,6 +8,7 @@ import { up as epicQueueFinalization } from '../src/db/migrations/20261003010000
 import { up as epicQueueUseEpic } from '../src/db/migrations/20261003020000_add_epic_queue_use_epic.js';
 import { up as epicQueueParallel } from '../src/db/migrations/20261003030000_add_epic_queue_parallel.js';
 import { up as epicQueueRecovery } from '../src/db/migrations/20261003040000_add_epic_queue_recovery_intent.js';
+import { up as issueDispatchLedger } from '../src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
 
 /**
  * Dispatch can create the epic PR and label its children while saving `context_config.epicLabel` fails.
@@ -37,7 +37,8 @@ await mock.module('../src/config/planIssueManager.js', { namedExports: {
 } });
 // The real start stores (or, without a spend ceiling, clears) the plan budget in Redis.
 await mock.module('../src/budget/runCostCapStore.js', { namedExports: {
-  storeIssuePlanBudget: async () => {}, readIssueCostCapOverride: async () => undefined,
+  storeIssuePlanBudget: async () => {},
+  readIssueCostCapOverride: async () => undefined,
 } });
 await mock.module('../src/daemon/configLoader.js', { namedExports: { getPrimaryProcessingLabels: () => ['AI'] } });
 await mock.module('../src/agents/AgentRegistry.js', { namedExports: { AgentRegistry: { getInstance: () => ({
@@ -90,7 +91,7 @@ await epicQueueParallel(database);
 await epicQueueRecovery(database);
 await epicQueueIssueStates(database);
 await blockedEvents(database);
-// These tests exercise recovery of legacy, label-based selector publication.
+// Setup repair reads the dispatch mode; this suite covers the legacy (pre-cutover) path.
 await issueDispatchLedger(database);
 after(async () => database.destroy());
 beforeEach(async () => {
