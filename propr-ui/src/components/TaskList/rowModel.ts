@@ -24,11 +24,10 @@ import { getDisplayStatus } from './utils.tsx';
 import type { AttributedUser } from '@propr/shared';
 import type { Task, TaskGroup } from './types';
 
-/** The ledger's columns. Fixed: expanding a row or resizing the list never changes them. */
+/** Canonical column order, independent of the order the user toggled them. */
 export const TASK_QUEUE_COLUMNS = ['Task / PR', 'Repo', 'Status', 'Agent', 'Assignees', 'Duration', 'Updated', 'Score'] as const;
 
-/** Expanded runs span TASK / PR through STATUS, keeping each run summary beside its timestamp. */
-export const TASK_RUNS_COLUMN_SPAN = 3;
+export type TaskColumn = typeof TASK_QUEUE_COLUMNS[number];
 
 export interface TaskRunView {
   task: Task;

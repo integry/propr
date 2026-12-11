@@ -42,7 +42,24 @@ describe('task ledger rows', () => {
     render(<Fixture />);
     const table = screen.getByRole('table', { name: 'Tasks' });
     expect(within(table).getAllByRole('columnheader').map(header => header.textContent))
-      .toEqual(['Task / PR', 'Repo', 'Status', 'Agent', 'Assignees', 'Duration', 'Updated', 'Score']);
+      .toEqual(['Task / PR', 'Repository', 'Status', 'Agent', 'Assignees', 'Duration', 'Updated', 'Score']);
+  });
+
+  it('keeps chosen columns aligned, with the run timeline spanning through Status and full metadata on cards', () => {
+    render(<TaskTableContent columns={['Score', 'Agent']} groupedTasks={[group]} expandedGroups={new Set([group.key])}
+      onRowClick={vi.fn()} onToggleGroup={vi.fn()} />);
+    const table = screen.getByRole('table');
+    expect(within(table).getAllByRole('columnheader').map(header => header.textContent))
+      .toEqual(['Task / PR', 'Status', 'Agent', 'Score']);
+    const [, row, history] = within(table).getAllByRole('row');
+    const cells = within(row).getAllByRole('cell');
+    expect(cells).toHaveLength(4);
+    expect(cells[1]).toHaveTextContent('Implementing');
+    expect(cells[2]).toHaveTextContent(/Astra/);
+    expect(cells[3]).toHaveTextContent('—');
+    expect(within(history).getByRole('cell')).toHaveAttribute('aria-colspan', '2');
+    expect(within(table).queryByTestId('task-repository')).toBeNull();
+    expect(screen.getByTestId('task-card-repository')).toHaveTextContent('propr');
   });
 
   it('keeps all eight columns when earlier runs are expanded, and spans runs over TASK / PR to STATUS', () => {

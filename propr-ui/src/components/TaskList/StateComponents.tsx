@@ -2,7 +2,7 @@ import React, { useMemo } from 'react';
 import type { TaskGroup } from './types';
 import { TaskQueueRow } from './TaskRows';
 import { MobileTaskCard } from './MobileTaskCard';
-import { buildTaskRow, TASK_QUEUE_COLUMNS } from './rowModel';
+import { buildTaskRow, TASK_QUEUE_COLUMNS, type TaskColumn } from './rowModel';
 import { ListSkeleton } from '../ui/Skeleton';
 import { SystemAlert } from '../ui/SystemAlert';
 import './task-queue.css';
@@ -37,6 +37,8 @@ export const FullPageErrorState: React.FC<{ error: string }> = ({ error }) => (
 
 interface TaskTableContentProps {
   groupedTasks: TaskGroup[];
+  /** Table preferences do not remove metadata from narrow cards. */
+  columns?: readonly TaskColumn[];
   expandedGroups: Set<string>;
   onRowClick: (taskId: string) => void;
   onToggleGroup: (groupKey: string, e: React.MouseEvent) => void;
@@ -46,7 +48,19 @@ interface TaskTableContentProps {
   selectsInPlace?: boolean;
 }
 
-const columnHeader = 'text-[10px] font-bold uppercase tracking-wider text-slate-500';
+// The header, rows and open run histories inherit one template. Container
+// widths follow a resized list pane, not the width of the browser.
+const columnWidth: Record<TaskColumn, string> = {
+  'Task / PR': 'minmax(0, 1fr)',
+  Repo: 'clamp(7rem, 12cqi, 10rem)',
+  Status: 'clamp(6.875rem, 9cqi, 8rem)',
+  Agent: 'clamp(7.25rem, 13cqi, 12rem)',
+  Assignees: '4.875rem',
+  Duration: '4.5rem',
+  Updated: '5.25rem',
+  Score: '3.25rem',
+};
+const numericColumns: readonly TaskColumn[] = ['Duration', 'Updated', 'Score'];
 
 /** The times and the score after ASSIGNEES are right-aligned, as their cells are. */
 const RIGHT_ALIGNED_FROM = TASK_QUEUE_COLUMNS.indexOf('Assignees');
@@ -57,6 +71,7 @@ const RIGHT_ALIGNED_FROM = TASK_QUEUE_COLUMNS.indexOf('Assignees');
  */
 export const TaskTableContent: React.FC<TaskTableContentProps> = ({
   groupedTasks,
+  columns = TASK_QUEUE_COLUMNS,
   expandedGroups,
   onRowClick,
   onToggleGroup,
@@ -64,6 +79,9 @@ export const TaskTableContent: React.FC<TaskTableContentProps> = ({
   selectsInPlace = false,
 }) => {
   const rows = useMemo(() => groupedTasks.map(group => ({ group, row: buildTaskRow(group) })), [groupedTasks]);
+
+  const visible = TASK_QUEUE_COLUMNS.filter(column => column === 'Task / PR' || column === 'Status' || columns.includes(column));
+  const grid = { '--task-grid': visible.map(column => columnWidth[column]).join(' ') } as React.CSSProperties;
 
   return (
     <div className="task-ledger">
@@ -88,11 +106,13 @@ export const TaskTableContent: React.FC<TaskTableContentProps> = ({
       </div>
 
       {/* Ledger */}
-      <div role="table" aria-label="Tasks" className="task-queue task-ledger-table">
+      <div role="table" aria-label="Tasks" className="task-queue task-ledger-table" style={grid}>
         <div role="rowgroup" className="sticky top-0 z-10 border-b border-slate-200 bg-slate-50">
-          <div role="row" className="task-queue-grid pl-8 pr-6 py-2">
-            {TASK_QUEUE_COLUMNS.map((column, index) => (
-              <span key={column} role="columnheader" className={`${index > RIGHT_ALIGNED_FROM ? 'text-right ' : ''}${columnHeader}`}>{column}</span>
+          <div role="row" className="task-queue-grid py-2.5 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+            {visible.map(column => (
+              <span key={column} role="columnheader" className={numericColumns.includes(column) ? 'text-right' : undefined}>
+                {column === 'Repo' ? 'Repository' : column}
+              </span>
             ))}
           </div>
         </div>
@@ -100,6 +120,7 @@ export const TaskTableContent: React.FC<TaskTableContentProps> = ({
           {rows.map(({ group, row }) => (
             <TaskQueueRow
               key={group.key}
+              columns={visible}
               row={row}
               prNumber={group.prNumber}
               expanded={expandedGroups.has(group.key)}

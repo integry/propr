@@ -13,7 +13,7 @@ import { ScoreBadge } from './ScoreBadge';
 import { RepositoryChip } from '../ui/RepositoryChip';
 import { AssigneeStack } from '../AssigneeList';
 import {
-  buildTaskRuns, describeRun, pluralize, RUN_TRACK_LIMIT, rowContainsTask, rowScore, runScore, SELECTED_ROW_CLASSES, TASK_RUNS_COLUMN_SPAN, taskPath,
+  buildTaskRuns, describeRun, pluralize, RUN_TRACK_LIMIT, rowContainsTask, rowScore, runScore, SELECTED_ROW_CLASSES, taskPath, type TaskColumn,
   type TaskRowView, type TaskRunView,
 } from './rowModel';
 
@@ -287,6 +287,7 @@ export const EarlierRunsList: React.FC<{
 );
 
 interface TaskQueueRowProps {
+  columns: readonly TaskColumn[];
   row: TaskRowView;
   prNumber?: number | null;
   expanded: boolean;
@@ -298,8 +299,9 @@ interface TaskQueueRowProps {
 }
 
 /** One ledger row: TASK / PR · REPO · STATUS · AGENT · ASSIGNEES · DURATION · UPDATED · SCORE. */
-export const TaskQueueRow: React.FC<TaskQueueRowProps> = ({ row, prNumber, expanded, onRowClick, onToggle, selectedTaskId, selectsInPlace = false }) => {
+export const TaskQueueRow: React.FC<TaskQueueRowProps> = ({ columns, row, prNumber, expanded, onRowClick, onToggle, selectedTaskId, selectsInPlace = false }) => {
   const { task } = row;
+  const runSpan = columns.indexOf('Status') + 1;
   const runsId = `task-runs-${row.key.replace(/[^A-Za-z0-9_-]/g, '-')}`;
   const selected = rowContainsTask(row, selectedTaskId);
   return (
@@ -307,7 +309,7 @@ export const TaskQueueRow: React.FC<TaskQueueRowProps> = ({ row, prNumber, expan
       <div
         role="row"
         aria-selected={selected}
-        className={`task-queue-grid task-queue-row pl-8 pr-6 cursor-pointer py-2 transition-colors ${selected ? SELECTED_ROW_CLASSES : 'hover:bg-slate-50'}`}
+        className={`task-queue-grid task-queue-row cursor-pointer py-2 transition-colors ${selected ? SELECTED_ROW_CLASSES : 'hover:bg-slate-50'}`}
         onClick={event => openRow(event, task.id, onRowClick)}
       >
         <div role="cell" className="min-w-0">
@@ -318,19 +320,21 @@ export const TaskQueueRow: React.FC<TaskQueueRowProps> = ({ row, prNumber, expan
           </div>
           <RollupLine row={row} expanded={expanded} runsId={runsId} onToggle={onToggle} selectsInPlace={selectsInPlace} />
         </div>
-        <div role="cell" className="min-w-0"><TaskRepository row={row} /></div>
+        {columns.includes('Repo') && <div role="cell" className="min-w-0"><TaskRepository row={row} /></div>}
         <div role="cell" className="min-w-0">{getStatusPill(getDisplayStatus(task), row.type)}</div>
-        <div role="cell" className="min-w-0"><TaskAgent task={task} /></div>
-        <div role="cell" className="min-w-0"><TaskAssignees row={row} /></div>
-        <div role="cell" className="whitespace-nowrap text-right font-mono text-xs tabular-nums text-slate-700">{taskDuration(task)}</div>
-        <div role="cell" className="whitespace-nowrap text-right text-xs tabular-nums text-slate-500">
-          <time dateTime={task.createdAt} title={formatDateTime(task.createdAt)}>{formatRelativeTime(task.createdAt)}</time>
-        </div>
-        <div role="cell" className="justify-items-end"><TaskScore row={row} /></div>
+        {columns.includes('Agent') && <div role="cell" className="min-w-0"><TaskAgent task={task} /></div>}
+        {columns.includes('Assignees') && <div role="cell" className="min-w-0"><TaskAssignees row={row} /></div>}
+        {columns.includes('Duration') && <div role="cell" className="whitespace-nowrap text-right font-mono text-xs tabular-nums text-slate-700">{taskDuration(task)}</div>}
+        {columns.includes('Updated') && (
+          <div role="cell" className="whitespace-nowrap text-right text-xs tabular-nums text-slate-500">
+            <time dateTime={task.createdAt} title={formatDateTime(task.createdAt)}>{formatRelativeTime(task.createdAt)}</time>
+          </div>
+        )}
+        {columns.includes('Score') && <div role="cell" className="justify-items-end"><TaskScore row={row} /></div>}
       </div>
       {!selectsInPlace && expanded && row.earlierRuns.length > 0 && (
-        <div role="row" className="task-queue-grid pl-8 pr-6 pb-2">
-          <div role="cell" aria-colspan={TASK_RUNS_COLUMN_SPAN} className="task-runs-cell min-w-0">
+        <div role="row" className="task-queue-grid pb-2">
+          <div role="cell" aria-colspan={runSpan} style={{ gridColumn: `1 / span ${runSpan}` }} className="min-w-0">
             <EarlierRunsList id={runsId} runs={row.earlierRuns} onRowClick={onRowClick} selectedTaskId={selectedTaskId} />
           </div>
         </div>
