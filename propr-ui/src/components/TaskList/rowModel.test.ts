@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildTaskRuns, buildTaskRow, runOutcome, runOutcomeOf, sanitizeTaskTitle } from './rowModel';
+import { buildTaskRuns, buildTaskRow, ledgerSummary, runOutcome, runOutcomeOf, sanitizeTaskTitle } from './rowModel';
 import type { Task, TaskGroup } from './types';
 
 const base: Task = { id: 'task-1', status: 'completed', createdAt: '2026-09-15T10:00:00Z' };
@@ -182,5 +182,48 @@ describe('runOutcomeOf', () => {
   it('keeps queued work apart from work in flight', () => {
     for (const status of ['queued', 'pending', 'waiting']) expect(runOutcomeOf({ ...base, status })).toBe('waiting');
     for (const status of ['processing', 'claude_execution', 'post_processing']) expect(runOutcomeOf({ ...base, status })).toBe('active');
+  });
+});
+
+describe('task ledger outcome', () => {
+  it('removes workflow markers before splitting the title, even on hard-cut subtitles and older runs', () => {
+    const row = buildTaskRow(group([
+      { title: '<!-- task --> Fix PR #92: Improve <!-- reason --> merging', subtitle: '<!-- dot-batch-self-review-20261211-4225-abc...' },
+      { title: 'Followup: Update', subtitle: '<!-- hidden\nmetadata --> Restore previous state <!-- id -->' },
+    ]));
+    expect(row).toMatchObject({ title: 'Improve merging', fullTitle: 'Improve merging', type: 'Fix', detail: null });
+    expect(row.earlierRuns[0].delta).toBe('Restore previous state');
+    expect(JSON.stringify(buildTaskRuns(row).map(run => run.summary))).not.toContain('<!--');
+  });
+
+  it('prefers the failure over the request, without showing hidden markers or stack traces', () => {
+    const row = buildTaskRow(group([{
+      title: 'Fix PR #1: Build', subtitle: 'Try the build again', status: 'failed',
+      failedReason: '<!-- attempt -->\nRunner unavailable\n at runner.ts:5',
+    }]));
+    expect(ledgerSummary(row)).toBe('Runner unavailable');
+    expect(row.detail).toBe('Try the build again');
+  });
+
+  it.each([
+    ['clean', 'No findings', 'passed'],
+    ['findings', 'Findings reported', 'findings'],
+    ['reviewer_failed', 'Review incomplete: a reviewer failed', 'incomplete'],
+    [null, 'Review finished', 'passed'],
+  ] as const)('reports an actual review outcome (%s) independently of a high score', (reviewOutcome, summary, marker) => {
+    const row = buildTaskRow(group([{
+      title: 'Review PR #12: Publish artifacts', subtitle: 'Review requested without additional context.',
+      score: 10, reviewOutcome,
+    }]));
+    expect(ledgerSummary(row)).toBe(summary);
+    expect(runOutcomeOf(row.task)).toBe(marker);
+  });
+
+  it('preserves explicit blocker counts but does not infer a number from the request', () => {
+    const review = { title: 'Review PR #1: Import', reviewOutcome: 'findings' } as const;
+    const summary = (subtitle: string) => ledgerSummary(buildTaskRow(group([{ ...review, subtitle }])));
+    expect(summary('2 blockers found')).toBe('2 blockers found');
+    expect(summary('Score 5/10 · 3 issues found: missing tests')).toBe('3 issues found: missing tests');
+    expect(summary('Check the 2 blockers found last time')).toBe('Findings reported');
   });
 });

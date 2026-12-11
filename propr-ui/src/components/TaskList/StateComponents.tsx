@@ -62,9 +62,6 @@ const columnWidth: Record<TaskColumn, string> = {
 };
 const numericColumns: readonly TaskColumn[] = ['Duration', 'Updated', 'Score'];
 
-/** The times and the score after ASSIGNEES are right-aligned, as their cells are. */
-const RIGHT_ALIGNED_FROM = TASK_QUEUE_COLUMNS.indexOf('Assignees');
-
 /**
  * Renders the task ledger: a flat table where the list is wide enough for its fixed
  * metadata columns plus a readable title, and one card per group anywhere narrower.

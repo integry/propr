@@ -92,7 +92,11 @@ const LEADING_REFERENCE = /^(?:(?:PR|Pull request|Issue)\s*)?#\d+\s*[:\-–—]\
 const GENERIC_TITLE = /^(?:updates?|follow-?up|changes?|task|untitled(?: task| pull request)?)(?:\s+#?\d+)?\.?$/i;
 
 /** Backend placeholders written before a run has produced anything. */
-const PLACEHOLDER_SUBTITLE = /^Preparing a PR\b/i;
+const PLACEHOLDER_SUBTITLE = /^(?:Preparing a PR\b|(?:Fix|Review|Ultrafix cycle|Follow-up) requested without additional context\.?$|Merge conflict resolution requested without conflict details\.?$)/i;
+
+// GitHub automation puts private bookkeeping markers in comments. The API can
+// cut a title or subtitle in the middle of a marker, leaving no closing token.
+const withoutComments = (text: string) => text.replace(/<!--[\s\S]*?(?:-->|$)/g, ' ');
 
 /**
  * Workflow labels that say a run happened, not what it did. A follow-up is
@@ -136,7 +140,7 @@ interface SanitizedTitle {
  * title, and marks a title the backend cut mid-word with `…`.
  */
 export function sanitizeTaskTitle(raw: string | null | undefined): SanitizedTitle {
-  const work = splitWorkTitle(raw);
+  const work = splitWorkTitle(withoutComments(raw ?? ''));
   const title = (work.title ?? '')
     .replace(MODEL_TAG, ' ')
     .replace(LEADING_REFERENCE, '')
@@ -185,7 +189,7 @@ function runDelta(task: Task, rowTitle: string): { type: string | null; delta: s
 }
 
 /** One line of a failure reason; stack traces and log dumps stay on the task page. */
-const firstLine = (text: string | null | undefined): string | null => text?.trim().split('\n')[0].trim() || null;
+const firstLine = (text: string | null | undefined): string | null => withoutComments(text ?? '').trim().split('\n')[0].trim() || null;
 
 /**
  * What an unsummarized run did, from the facts the run recorded. The status
@@ -257,9 +261,9 @@ export function buildTaskRow(group: TaskGroup): TaskRowView {
  * mark it: a failure, a review that left findings to fix, a pass, a run still
  * in flight, one queued that has not started, or one that was stopped.
  */
-export type RunOutcome = 'failed' | 'findings' | 'passed' | 'active' | 'waiting' | 'stopped';
+export type RunOutcome = 'failed' | 'findings' | 'incomplete' | 'passed' | 'active' | 'waiting' | 'stopped';
 
-/** A score at or below this left findings to fix. */
+/** Legacy threshold for the run track when no review outcome was supplied. */
 export const LOW_SCORE = 6;
 
 /**
@@ -287,6 +291,10 @@ export function runOutcomeOf(task: Task): RunOutcome {
     case 'cancelled': return 'stopped';
     case 'completed':
     case 'merged':
+      // A 10/10 can still have findings or a reviewer that never finished.
+      if (task.reviewOutcome === 'reviewer_failed') return 'incomplete';
+      if (task.reviewOutcome === 'findings') return 'findings';
+      if (task.reviewOutcome === 'clean') return 'passed';
       return score != null && score <= LOW_SCORE ? 'findings' : 'passed';
     // Queued work has not started: it is neither running nor timed.
     case 'waiting':
@@ -295,6 +303,25 @@ export function runOutcomeOf(task: Task): RunOutcome {
       return 'waiting';
     default: return 'active';
   }
+}
+
+/** A subtitle can be the instruction that started the run, not its result.
+ * Prefer evidence from the worker and keep the original recap in the timeline.
+ * Only repeat a count if a recorded finding has that explicit recap; a score
+ * never tells us how many issues were found or whether they were blockers. */
+export function ledgerSummary({ task, type, detail, outcome }: TaskRowView): string {
+  const status = getDisplayStatus(task);
+  if (status === 'failed' || status === 'cancelled') return runOutcome(task);
+  if (status === 'completed' || status === 'merged') {
+    if (task.reviewOutcome === 'reviewer_failed') return 'Review incomplete: a reviewer failed';
+    if (task.reviewOutcome === 'clean') return 'No findings';
+    if (task.reviewOutcome === 'findings') {
+      const recap = detail?.match(/^(?:Score [\d.]+\/10 · )?([1-9]\d* (?:issues?|findings?|blockers?) found\b.*)$/i);
+      return recap?.[1] ?? 'Findings reported';
+    }
+    if (!detail && isReviewRun(type)) return 'Review finished';
+  }
+  return detail ?? outcome ?? runOutcome(task);
 }
 
 export interface TaskRunEntry {
@@ -330,13 +357,15 @@ export function rowScore(row: TaskRowView): number | null {
 export const RUN_TRACK_LIMIT = 4;
 
 const OUTCOME_WORDS: Record<RunOutcome, string> = {
-  failed: 'failed', findings: 'left findings', passed: 'passed', active: 'running', waiting: 'waiting to start', stopped: 'stopped',
+  failed: 'failed', findings: 'left findings', incomplete: 'had a failed reviewer', passed: 'passed', active: 'running', waiting: 'waiting to start', stopped: 'stopped',
 };
 
 /** One run in words, for tooltips and screen readers: `Run 3 left findings (6/10)`. */
 export const describeRun = (run: TaskRunEntry): string => {
   const score = runScore(run);
-  return `Run ${run.number} ${OUTCOME_WORDS[run.outcome]}${score != null ? ` (${score}/10)` : ''}`;
+  const result = run.outcome === 'passed' && isReviewRun(run.type) && !run.task.reviewOutcome
+    ? 'finished' : OUTCOME_WORDS[run.outcome];
+  return `Run ${run.number} ${result}${score != null ? ` (${score}/10)` : ''}`;
 };
 
 export const pluralize = (count: number, noun: string): string => `${count} ${noun}${count === 1 ? '' : 's'}`;

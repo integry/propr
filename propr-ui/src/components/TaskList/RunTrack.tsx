@@ -18,6 +18,8 @@ export const RunOutcomeMarker: React.FC<{ outcome: RunOutcome; size?: 'sm' | 'md
           <path d="M5 0.5 9.6 9.5H0.4Z" fill="currentColor" />
         </svg>
       );
+    case 'incomplete':
+      return <span data-outcome={outcome} aria-hidden="true" className={`${box} flex-none rounded-[1px] border border-amber-600`} />;
     case 'findings':
       return <span data-outcome={outcome} aria-hidden="true" className={`${box} flex-none rounded-[1px] bg-amber-500`} />;
     case 'active':
