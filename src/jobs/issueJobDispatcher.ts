@@ -2,7 +2,7 @@ import { Job } from 'bullmq';
 import type { Logger } from 'pino';
 import {
     db, findIssueSubmission, resolveTaskSubmissionRetry, admittedSubmissionTriggers, logger, selectRetryRun, consumeIssueRetryRequest,
-    confirmIssueRetryPublication, redisRetryOutcomeEvidence, queueRetryRunEvidence, enqueueIssueRetryRun, recordIssueRetryRunReceipt,
+    confirmIssueRetryPublication, redisRetryOutcomeEvidence, queueRetryRunEvidence, enqueueIssueRetryRun, recordIssueRetryRunReceipt, guardIssueQueueMode,
     submissionTriggerEvents, settleDispatchedIssueCommand, generateCorrelationId, parentScopeFromIssueBody,
     getAuthenticatedOctokit, withRetry, retryConfigs, validateRepositoryInfo, issueQueue, AgentRegistry,
     getDefaultModel, resolveLlmLabel, findPlanBaseBranchForIssue, resolvePlanBaseBranch, loadSettings, resolveCustomLabel, getAllCustomLabels, NoDefaultModelConfiguredError,
@@ -170,7 +170,10 @@ export async function handleDispatch(job: Job<IssueJobData>, persistMatrix?: Per
                 : { runs: request => retryRuns.read(request), accepted: request => retryRuns.accepted(request) }),
             evidence: (_issue, request) => retryOutcomes.read(request),
             confirm: async (_issue, request, publication) => { await confirmIssueRetryPublication({ database: db, evidence: retryOutcomes }, request, publication); },
-            enqueue: (_issue, request, children, receiptEventId) => enqueueIssueRetryRun(issueQueue, request, children, { receiptEventId }),
+            enqueue: async (_issue, request, children, receiptEventId) => {
+                await guardIssueQueueMode(db, 'processGitHubIssue');
+                return enqueueIssueRetryRun(issueQueue, request, children, { receiptEventId });
+            },
             accepted: (_issue, request) => retryRuns.accepted(request),
             consume: async (_issue, request) => consumeIssueRetryRequest({ database: db, evidence: retryOutcomes, runs: retryRuns }, request),
         },

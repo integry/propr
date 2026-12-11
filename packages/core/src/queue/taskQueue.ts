@@ -1,8 +1,10 @@
 import { repositoryStorageLifecycle, protectStorageQueue, isWorktreeDiskPressureError, worktreeDiskPressureLogFields } from '../storage/lifecycle.js';
+import { guardIssueQueueMode, readIssueDispatchMode } from './issueDispatchCutover.js';
+import { db } from '../db/connection.js';
 import { DURABLE_ISSUE_JOB } from './issueDispatchDelivery.js';
 import { deferIssueJobOnDiskPressure, endIssueDiskPressureWait, isFinalJobFailure, ISSUE_JOB_NAME } from './issueDiskPressureDeferral.js';
 // Task queue module for processing GitHub issues and PR comments
-import { Queue, Worker, Job, QueueOptions, WorkerOptions } from 'bullmq';
+import { DelayedError, Queue, Worker, Job, QueueOptions, WorkerOptions } from 'bullmq';
 import { Redis, RedisOptions } from 'ioredis';
 import logger from '../utils/logger.js';
 import { resolveMaxStalledCount } from './stallPolicy.js';
@@ -49,6 +51,7 @@ import type {
 
 import {
     getRepoFullName,
+    issueQueueTelemetryData,
     updateCompletedMetrics,
     updateFailedMetrics,
     logActivity,
@@ -113,6 +116,11 @@ async function ensureInitialized(): Promise<void> {
     };
 
     _issueQueue = protectStorageQueue(new Queue<IssueJobData | CommentJobData | GoalJobData>(GITHUB_ISSUE_QUEUE_NAME, issueQueueOptions));
+    const addIssueQueueJob = _issueQueue.add.bind(_issueQueue);
+    _issueQueue.add = async (name, data, options) => {
+        await guardIssueQueueMode(db, name);
+        return addIssueQueueJob(name, data, options);
+    };
     _issueQueue.on('error', (err: Error) => {
         logger.error({ queue: GITHUB_ISSUE_QUEUE_NAME, err }, 'Queue error');
     });
@@ -286,6 +294,17 @@ export async function createWorker<T extends JobData = JobData, R extends JobRes
     };
 
     const worker = new Worker<T, R>(queueName, async job => {
+        if (job.name === ISSUE_JOB_NAME || job.name === DURABLE_ISSUE_JOB) {
+            const mode = await readIssueDispatchMode(db);
+            if (mode === 'transition') {
+                await job.moveToDelayed(Date.now() + 30_000, job.token);
+                throw new DelayedError();
+            }
+            if (mode === 'durable' && job.name === ISSUE_JOB_NAME || mode === 'legacy' && job.name === DURABLE_ISSUE_JOB) {
+                logger.warn({ jobId: job.id, jobName: job.name, mode }, 'Skipped issue delivery on the wrong side of cutover');
+                return { status: 'skipped', reason: 'dispatch_mode_mismatch' } as unknown as R;
+            }
+        }
         // A versioned job has to claim the SQLite occurrence before storage
         // admission can defer or terminally refuse it.
         if (job.name === DURABLE_ISSUE_JOB) return processorFunction(job);
@@ -314,14 +333,15 @@ export async function createWorker<T extends JobData = JobData, R extends JobRes
             const metricsRedis = createMetricsRedis();
             const repoFullName = getRepoFullName(job as unknown as Job<JobData>);
             await updateCompletedMetrics(metricsRedis, job as unknown as Job<JobData>, result as unknown as JobResult, { duration, repoFullName });
-            const issueData = job.data as unknown as IssueJobData;
+            const issueData = issueQueueTelemetryData(job as unknown as Job<JobData>);
+            const issueJob = job.name === ISSUE_JOB_NAME || job.name === DURABLE_ISSUE_JOB;
             const activity: ActivityLog = {
                 id: `activity-${Date.now()}-${job.id}`,
-                type: job.name === 'processGitHubIssue' ? 'issue_processed' : 'pr_processed',
+                type: issueJob ? 'issue_processed' : 'pr_processed',
                 timestamp: new Date().toISOString(),
                 repository: repoFullName,
                 issueNumber: issueData?.issueNumber,
-                description: `Successfully processed ${job.name === 'processGitHubIssue' ? 'issue' : 'PR'} #${issueData?.issueNumber || 'unknown'}`,
+                description: `Successfully processed ${issueJob ? 'issue' : 'PR'} #${issueData.number ?? issueData.issueNumber ?? 'unknown'}`,
                 status: 'success'
             };
             await logActivity(metricsRedis, activity);
@@ -343,7 +363,8 @@ export async function createWorker<T extends JobData = JobData, R extends JobRes
             void finalizeSubmissionIntakeAttempt(job as unknown as Job | undefined, err)
                 .then(() => settleIssueDiskPressureFailure(job as unknown as Job | undefined, err));
         }
-        const jobData = job?.data as unknown as IssueJobData | undefined;
+        const jobData = issueQueueTelemetryData(job as unknown as Job<JobData> | undefined);
+        const issueJob = job?.name === ISSUE_JOB_NAME || job?.name === DURABLE_ISSUE_JOB;
         logger.error({
             jobId: job?.id,
             jobName: job?.name,
@@ -363,7 +384,7 @@ export async function createWorker<T extends JobData = JobData, R extends JobRes
                 timestamp: new Date().toISOString(),
                 repository: repoFullName,
                 issueNumber: jobData?.issueNumber,
-                description: `Failed to process ${job?.name === 'processGitHubIssue' ? 'issue' : 'PR'} #${jobData?.issueNumber || 'unknown'}: ${err.message}`,
+                description: `Failed to process ${issueJob ? 'issue' : 'PR'} #${jobData.number ?? jobData.issueNumber ?? 'unknown'}: ${err.message}`,
                 status: 'error'
             };
             await logActivity(metricsRedis, activity);

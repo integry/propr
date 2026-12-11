@@ -62,6 +62,15 @@ export async function readIssueDispatchMode(database: Knex): Promise<DispatchMod
     return row.mode;
 }
 
+/** Defence in depth for old enqueue sites in a new binary. The deployment
+ * still has to stop old binaries, which cannot observe the SQLite marker. */
+export async function guardIssueQueueMode(database: Knex, name: string): Promise<void> {
+    if (name !== 'processGitHubIssue' && name !== DURABLE_ISSUE_JOB) return;
+    const mode = await readIssueDispatchMode(database);
+    if ((name === 'processGitHubIssue' && mode === 'legacy') || (name === DURABLE_ISSUE_JOB && mode === 'durable')) return;
+    throw new Error(`Issue dispatch mode ${mode} does not accept ${name} deliveries`);
+}
+
 export async function lockIssueDispatchForCutover(database: Knex, now = Date.now): Promise<boolean> {
     const changed = await database(MODE_TABLE).where({ id: 1, mode: 'legacy' }).update({ mode: 'transition', changed_at: now() });
     return changed === 1;

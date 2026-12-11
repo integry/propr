@@ -324,16 +324,21 @@ test('a delayed handoff survives restart without replacing the old job or shorte
 test('cutover persists only from the transition lock and keeps a paused legacy child out of activation',
     { skip: !redisPort, timeout: 15_000 }, async t => {
         const { database, second } = await setup(t);
-        const { activateIssueDispatchCutover, lockIssueDispatchForCutover, readIssueDispatchMode } =
+        const { activateIssueDispatchCutover, guardIssueQueueMode, lockIssueDispatchForCutover, readIssueDispatchMode } =
             await import('../src/queue/issueDispatchCutover.js');
         const queue = new Queue(`propr-issue-activate-${randomUUID()}`, {
             connection: { host: '127.0.0.1', port: redisPort },
         });
         t.after(async () => { await queue.obliterate({ force: true }); await queue.close(); });
         const proof = { producersStopped: true, executionsReconciled: true };
+        await guardIssueQueueMode(database, 'processGitHubIssue');
+        await assert.rejects(guardIssueQueueMode(database, 'dispatchIssueV3'), /legacy/);
         assert.deepEqual(await activateIssueDispatchCutover(database, queue, proof), { state: 'not_locked' });
         assert.equal(await lockIssueDispatchForCutover(database), true);
         assert.equal(await lockIssueDispatchForCutover(second), false);
+        await assert.rejects(guardIssueQueueMode(second, 'processGitHubIssue'), /transition/);
+        await assert.rejects(guardIssueQueueMode(second, 'dispatchIssueV3'), /transition/);
+        await guardIssueQueueMode(second, 'processPullRequestComment');
         assert.equal((await activateIssueDispatchCutover(second, queue, proof)).state, 'not_quiesced');
         await queue.pause();
         await queue.add('processGitHubIssue', { repoOwner: 'o', repoName: 'r', number: 42, isChildJob: true }, { delay: 5000 });
@@ -345,5 +350,7 @@ test('cutover persists only from the transition lock and keeps a paused legacy c
         assert.equal((await activateIssueDispatchCutover(second, queue, { ...proof, executionsReconciled: false })).state, 'not_quiesced');
         assert.deepEqual(await activateIssueDispatchCutover(second, queue, proof), { state: 'activated' });
         assert.equal(await readIssueDispatchMode(database), 'durable');
+        await guardIssueQueueMode(database, 'dispatchIssueV3');
+        await assert.rejects(guardIssueQueueMode(database, 'processGitHubIssue'), /durable/);
         assert.equal(await queue.isPaused(), true);
     });
