@@ -22,7 +22,8 @@ function legacyWindow(usage: Record<string, unknown>, keys: string[], capturedAt
     const entry = usage[key];
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
     const window = entry as Record<string, unknown>;
-    const used = percent(window.percentUsed) ?? percent(window.percent);
+    const left = percent(window.percentLeft);
+    const used = percent(window.percentUsed) ?? percent(window.percent) ?? (left !== undefined ? 100 - left : undefined);
     if (used !== undefined) return { percent: used, resetsAt: resetTime(window.resetsAt, window.resetsInSeconds, capturedAt) };
   }
   return undefined;

@@ -176,8 +176,10 @@ function parseLegacyStatus(value: Record<string, unknown>, fallbackName: string)
 export function parseAgentTankStatus(value: unknown, fallbackName = ''): AgentStatusResponse | undefined {
     if (!isRecord(value)) return undefined;
     if (!isCanonicalAgentTankProvider(value)) return parseLegacyStatus(value, fallbackName);
-    const id = typeof value.id === 'string' && value.id ? value.id : fallbackName;
-    const status = parseLegacyStatus(isRecord(value.raw) ? value.raw : {}, id || stringOrNull(value.provider) || '');
+    const status = parseLegacyStatus(isRecord(value.raw) ? value.raw : {}, '');
+    // raw.name is a display label. Neither it nor the requested URL proves
+    // account identity when a canonical daemon omits its ID.
+    status.name = stringOrNull(value.id) ?? '';
     // The canonical object is the newer, authoritative view of freshness and failure.
     if (typeof value.last_updated === 'string') status.lastUpdated = value.last_updated;
     if (typeof value.error === 'string' && value.error) status.error = value.error;
@@ -201,7 +203,8 @@ export function parseAgentTankStatusMap(value: unknown): Record<string, AgentSta
             const key = stringOrNull(provider.id) || stringOrNull(provider.provider);
             if (!key) continue;
             const status = parseAgentTankStatus(provider, key);
-            if (status) agents[key] = status;
+            // Aggregate display may fall back to the provider key, unlike admission.
+            if (status) agents[key] = status.name ? status : { ...status, name: key };
         }
         return agents;
     }
