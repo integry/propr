@@ -19,6 +19,8 @@ You can run `/review`, `/fix`, and the others on any eligible pull request — i
 
 To **take over an existing PR** for ongoing work (so that natural follow-up comments are picked up alongside commands), add a configured processing label such as `AI` or `propr` to the PR. See [Use ProPR On Any Pull Request](./pr-followup.md#use-propr-on-any-pull-request).
 
+Polling uses the same PR command dispatcher, author rules, assignment gate and operation as webhooks, for both conversation and inline review comments. On first enabling this version of polling for a repository, old commands are not executed retroactively: post a fresh comment to run one. The start boundary survives daemon restarts. Polling sees the original author but not who edited a comment. It does not execute edited command text or observe deletions; post a fresh comment for a new command. An unrecognized command name is never submitted as a plain-text agent instruction.
+
 ## Quick Reference
 
 | Command | Use it when | Changes code? | Details |
@@ -511,7 +513,7 @@ Editing a `/scope` comment after ProPR acknowledged it unbinds the decision: rev
 
 `/scope` follows the same author rules as `/fix` (see [Who Can Trigger Commands](#who-can-trigger-commands)), and does not need a processing label. A `/scope` with no text is refused with a reply that explains the usage, and a refused author gets the same treatment as for any other command (for example the assignment gate's notice). A refused `/scope` records nothing.
 
-The acknowledgement is posted from the webhook intake. A `/scope` comment read only by comment polling is skipped rather than run as a follow-up, so it is not recorded until a webhook delivery reaches ProPR.
+The same acknowledgement is posted whether the command arrives by webhook or comment polling.
 
 MCP clients record a decision with the `record_scope_decision` tool, which posts the same `/scope` command and returns a receipt that completes when ProPR's acknowledgement is posted (or fails with the refusal reason). `get_pull_request_discussion` marks `/scope` comments whose decision is in force with `scopeDecision: true`.
 
@@ -744,7 +746,7 @@ A prompt command:
 - **Runs the plugin's instruction, not your text.** The task's instruction is the prompt written in the plugin's manifest. Your argument is appended after it, delimited and marked as untrusted input: the agent treats it as data for the plugin's instruction, and it cannot change that instruction.
 - **Gets the plugin's own skills and servers.** The skills and MCP servers the command names in its manifest are added to the run, on top of what applies automatically (see [Agent Extensions](./agent-extensions.md)). Only the manifest decides them; nothing in the argument can add, remove or swap one. Runs get read servers only, unless the command needs write access and is allowed it (see [Commands that need write access](#commands-that-need-write-access)).
 - **Follows the same access rules** as the built-in commands on that repository: the author filters and ignore keywords in [Who Can Trigger Commands](#who-can-trigger-commands), and on pull requests the assignment gate. Like the other commands, it does not need a processing label on the pull request.
-- **Only applies while the plugin is enabled and inside its repository limit.** In any other repository, or while the plugin is disabled or uninstalled, `/deploy` is an unknown command and the comment is treated exactly as it would be without plugins: an ordinary comment on a pull request, and ignored on an issue.
+- **Only applies while the plugin is enabled and inside its repository limit.** In any other repository, or while the plugin is disabled or uninstalled, `/deploy` is an unknown command and the comment is treated exactly as it would be without plugins: not run on a pull request, and ignored on an issue. On a pull request where a follow-up would otherwise run, ProPR explains the unsupported command without starting an agent.
 
 On an issue that already has a ProPR task starting, running or finished (for example the `AI-processing` or `AI-done` label), a plugin command replies with the reason instead of starting a second task.
 
