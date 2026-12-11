@@ -8,7 +8,8 @@ import {
     type AbortRedisFactory,
 } from '../../claude/docker/dockerAbortController.js';
 import { ExecutionAbortedError } from '../../claude/docker/dockerExecutionOwnership.js';
-import type { AgentRunHandle } from './types.js';
+import type { AgentRunOptions } from './dockerRuntime.js';
+import type { AgentRunHandle, AgentRuntime } from './types.js';
 
 /**
  * A goal step stopped at its boundary before its agent started: nothing ran,
@@ -98,4 +99,28 @@ export async function rejectInterruptedBeforeStart<T>(name: string, run: () => P
     catch (error) { throw unstarted() && !(error instanceof AgentRunInterruptedBeforeStartError) ? new AgentRunInterruptedBeforeStartError(name, { cause: error }) : error; }
     if (unstarted()) throw new AgentRunInterruptedBeforeStartError(name);
     return outcome;
+}
+
+/**
+ * Stop requests for a task's run on a runtime whose handle can interrupt it
+ * (Sprites, Fly Machines). Docker runs watch them in the executor (the abort
+ * checker kills the container); a remote run has no local process, so without
+ * this a pause, input, model change or withdrawn comment would wait for the
+ * agent to end on its own. See `watchRemoteRunStops`.
+ */
+export function remoteRunStops(runtime: AgentRuntime, options: AgentRunOptions): {
+    options: AgentRunOptions; watch(handle: AgentRunHandle): void; close(): Promise<void>;
+} {
+    const taskId = options.taskId;
+    if (!taskId || runtime.capabilities.supportsBindMounts) return { options, watch: () => {}, close: async () => {} };
+    const aborted = new AbortController();
+    const closers: Array<() => Promise<void>> = [];
+    return {
+        options: { ...options, signal: options.signal ? AbortSignal.any([options.signal, aborted.signal]) : aborted.signal },
+        watch: handle => {
+            if (!handle.interrupt) return;
+            closers.push(watchRemoteRunStops(taskId, { interrupt: () => handle.interrupt!() }, reason => aborted.abort(reason)));
+        },
+        close: async () => { await Promise.all(closers.map(close => close())); },
+    };
 }

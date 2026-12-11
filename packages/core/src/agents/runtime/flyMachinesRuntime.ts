@@ -1,10 +1,9 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { isAgentLoginSupported } from '@propr/shared';
-import { admitCostExecution, refuseCostExecution, settleCostCapStop } from '../../claude/docker/dockerCostCap.js';
+import { admitCostExecution, refuseCostExecution } from '../../claude/docker/dockerCostCap.js';
 import logger from '../../utils/logger.js';
 import { repositoryWorkflowExecution } from '../../workflow/workflowExecution.js';
 import { getExecutionOwnershipContext } from '../../claude/docker/dockerExecutionOwnership.js';
-import { settleTimeoutStop, settleWatchdogStop } from '../../claude/docker/dockerExecutionSettlement.js';
 import type { ExecutionResult } from '../../claude/docker/dockerExecutor.js';
 import { startLiveOutputStreaming } from '../../claude/docker/dockerLiveOutputStreaming.js';
 import { assertNativeLogAdmission } from '../../diagnostics/managedLogRuntime.js';
@@ -17,7 +16,8 @@ import { FlyMachineSlot, flySlotCharge } from './fly/capacity.js';
 import { flyConfig, type FlyConfig } from './fly/config.js';
 import { FlyRunnerCapacity, type FlyMachinesRunner, type FlyRunnerUsage } from './fly/flyRunnerCapacity.js';
 import { FlyPackageImages } from './fly/derivedImage.js';
-import { createFlyAgentMachine, dispatchFlyRun, flyDispatchUsage } from './fly/dispatch.js';
+import { createFlyAgentMachine, dispatchFlyRun } from './fly/dispatch.js';
+import { assertFlyRunNetwork, flyRunComputeUsage, settleFlyRun, throwWithFlyRecovery } from './fly/runSettlement.js';
 import { applyOutputDiagnostics, OUTPUT_READ_LIMIT, scanFile, WorkspaceFiles } from './fly/files.js';
 import { prepareLaunch, unsupportedFlyAgentType, unsupportedFlyMount } from './fly/launch.js';
 import { flyCliVersionRefusal } from './fly/flyCliVersions.js';
@@ -142,8 +142,7 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
         const extension = extensionLaunchForRun(this.kind, [], { ...options, agentRun: { spec } });
         const extensionRefusal = extension && extensionLaunchRefusal(this, extension.requires);
         if (extensionRefusal) throw extensionRefusal;
-        if ((spec.network.mode !== 'bridge' && !(spec.workspace.mode === 'none' && spec.network.mode === 'none')) || spec.network.restriction || spec.network.policy?.mode === 'restricted' ||
-            spec.mcpGrant?.network || spec.mcpGrant?.transport === 'private-network') throw new Error('Fly Machines requires open networking and a reachable MCP URL');
+        assertFlyRunNetwork(spec);
         assertNativeLogAdmission(options.diagnostics);
         const config = this.config();
         // Credentials recovered from an orphaned Machine after this point make the ones staged here stale (see execute).
@@ -420,22 +419,9 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
             if (callbackError) throw callbackError;
             if (admissionLost) throw admissionLost;
             const result: ExecutionResult = pipeline.result(exitCode);
-            // Every Fly run on the same basis: wall time from dispatch, provisioning up to the agent start,
-            // with the derived-image wait, the capacity queue and each start-time install (runtime packages,
-            // package MCP servers) as their own fields.
-            result.computeUsage = { runtime: this.kind, wallTimeMs: Date.now() - dispatchedAt,
-                ...(agentStartedAt !== undefined && { provisioningMs: agentStartedAt - dispatchedAt }),
-                ...flyDispatchUsage(dispatch, config),
-                ...installs.usage(),
-                cpuSeconds: null, peakMemoryBytes: null, avgMemoryBytes: null, costUsd: null, costSource: null };
+            result.computeUsage = flyRunComputeUsage(this.kind, { dispatchedAt, agentStartedAt, dispatch, config, installs });
             applyOutputDiagnostics(result, truncated, missing, failures);
-            return new Promise((resolve, reject) => {
-                if (costMessage) settleCostCapStop(costMessage, result, { preserveOutput: preserve, resolve, reject });
-                else if (pipeline.watchdog.trip) settleWatchdogStop(pipeline.watchdog.trip, result, preserve, { resolve, reject });
-                else if (timedOut) settleTimeoutStop(timeout, result, preserve, { resolve, reject });
-                else if (external.aborted) reject(external.reason);
-                else resolve(interrupted ? { ...result, interrupted: true } : result);
-            });
+            return settleFlyRun(result, { costMessage, trip: pipeline.watchdog.trip, timedOut, timeout, preserve, external, interrupted });
         };
         // An interrupt before the agent could start ends the run before it does anything.
         const result = rejectInterruptedBeforeStart(spec.name, execute, () => interrupted && !mayHaveStarted && !external.aborted).finally(async () => {
@@ -456,17 +442,7 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
         }).catch(async error => {
             // Transport cleanup calls release even when wait rejected before complete.
             keepLocalBundle = workspace.hasBundle;
-            const recovery: string[] = [];
-            if (keepLocalBundle) recovery.push('Recover the workspace bundle from ' + workspace.location);
-            else {
-                if (id && !workspaceSafeToDestroy) recovery.push('Check for a workspace result at ' + machineLocation());
-                await workspace.release();
-            }
-            if (id && credentialsPending) recovery.push(credentialRecovery());
-            if (!recovery.length) throw error;
-            const instructions = recovery.join('. ');
-            logger.warn({ run: spec.name }, instructions);
-            throw new Error(`${error instanceof Error ? error.message : String(error)}. ${instructions}`, { cause: error });
+            return throwWithFlyRecovery(error, { name: spec.name, workspace, machine: id, workspaceSafeToDestroy, credentialsPending, machineLocation, credentialRecovery });
         });
         void result.catch(() => {});
         return {
