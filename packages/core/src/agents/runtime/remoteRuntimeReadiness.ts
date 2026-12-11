@@ -1,5 +1,5 @@
 import type { AgentConfig } from '../types.js';
-import { isDigestImageReference, type RemoteRunnerAgentImageStatus, type RunnerImageProbe } from '@propr/shared';
+import { type RemoteRunnerAgentImageStatus, type RunnerImageProbe } from '@propr/shared';
 import { redactSecrets } from '../../utils/secretRedaction.js';
 import { MachinesClient, MachinesHttpError, type MachinesApi } from './fly/api.js';
 import { flyCliVersionRefusal } from './fly/flyCliVersions.js';
@@ -114,24 +114,27 @@ async function remoteRunnerReadiness(config: AgentConfig, runnerId: string, envi
     if (!isRemoteAgentType(config.type)) return { runtime, ready: false, error: `Remote runners do not run ${config.type} agents.` };
     const { remoteRunnerConnected, REMOTE_RUNNER_ID_SETTING } = await import('./remoteRunnerRuntime.js');
     const id = environment[REMOTE_RUNNER_ID_SETTING]?.trim() || runnerId;
-    const configError = await remoteRunnerConfigRefusal(config, environment);
-    if (configError) return { runtime, ready: false, error: configError };
+    const resolution = await remoteRunnerImageResolution(config, id, environment);
+    if ('error' in resolution) return { runtime, ready: false, error: resolution.error };
     let connected: boolean;
     try { connected = await (deps.remoteRunnerConnected ?? (value => remoteRunnerConnected(value, environment)))(id); }
     catch (error) { return { runtime, ready: false, error: `Could not look up runner ${id}: ${redactSecrets((error as Error).message).slice(0, 300)}` }; }
     if (!connected) return { runtime, ready: false, error: `Runner ${id} is not connected. Start it with propr runner run (or install it as a service), then check again.` };
-    return remoteRunnerImageReadiness(id, environment, deps);
+    return remoteRunnerImageReadiness(id, resolution.image, environment, deps);
 }
 
-/** Why an agent's configuration cannot run on a remote runner (a pinned CLI version, an agent image not named by digest), or undefined. */
-async function remoteRunnerConfigRefusal(config: AgentConfig, environment: NodeJS.ProcessEnv): Promise<string | undefined> {
-    const { remoteRunnerCliVersionRefusal, REMOTE_RUNNER_IMAGE_SETTING } = await import('./remote/remoteRunnerImage.js');
+/**
+ * The agent image by digest a run of this agent would pull on the runner, resolved and validated as
+ * execution does (`PROPR_REMOTE_RUNNER_IMAGE`, else the run's own image when it is a digest reference),
+ * or why the agent's configuration cannot run on a remote runner (a pinned CLI version, an image not
+ * named by digest).
+ */
+async function remoteRunnerImageResolution(config: AgentConfig, runnerId: string, environment: NodeJS.ProcessEnv): Promise<{ image: string } | { error: string }> {
+    const { remoteRunnerAgentImage, remoteRunnerCliVersionRefusal } = await import('./remote/remoteRunnerImage.js');
     const cliRefusal = remoteRunnerCliVersionRefusal(config);
-    if (cliRefusal) return `${cliRefusal}.`;
-    const configuredImage = environment[REMOTE_RUNNER_IMAGE_SETTING]?.trim();
-    if (configuredImage && !isDigestImageReference(configuredImage)) {
-        return `${REMOTE_RUNNER_IMAGE_SETTING} must name the agent image by digest (registry/name@sha256:<64 hex>), not ${configuredImage}.`;
-    }
+    if (cliRefusal) return { error: `${cliRefusal}.` };
+    try { return { image: remoteRunnerAgentImage(runnerId, environment, config.dockerImage?.trim() || undefined) }; }
+    catch (error) { return { error: (error as Error).message }; }
 }
 
 /** Readiness from a probe outcome of the configured image (fresh, or the one last recorded). */
@@ -145,38 +148,31 @@ function imageStatusReadiness(id: string, status: RemoteRunnerAgentImageStatus |
 }
 
 /**
- * A connected runner: the configured agent image (by digest) is probed on it now, through the
+ * A connected runner: the agent image a run would use (by digest) is probed on it now, through the
  * runner's probe channel, so the check neither trusts a result recorded before an emulation fix
  * nor reports a runner that was never probed as ready; the outcome is recorded on the runner. The
- * probe channel never replaces the protocol connection a worker drives runs over. Without a
- * configured image, or when the runner cannot be probed that way (it predates probe channels),
- * the outcome last recorded (enrolment, or a run) stands, and the check says so.
+ * probe channel never replaces the protocol connection a worker drives runs over. When the runner
+ * cannot be probed that way (it predates probe channels), the outcome last recorded for that image
+ * (enrolment, or a run) stands, and the check says so.
  */
-async function remoteRunnerImageReadiness(id: string, environment: NodeJS.ProcessEnv, deps: RemoteRuntimeReadinessDeps): Promise<RemoteRuntimeReadiness> {
-    const {
-        agentImageStatus, readRemoteRunnerAgentImageStatus, recordRemoteRunnerAgentImageStatus, REMOTE_RUNNER_IMAGE_SETTING,
-    } = await import('./remote/remoteRunnerImage.js');
-    const configuredImage = environment[REMOTE_RUNNER_IMAGE_SETTING]?.trim();
-    const recorded = async () => {
-        const status = await (deps.remoteRunnerImageStatus ?? readRemoteRunnerAgentImageStatus)(id).catch(() => undefined);
-        // A probe of another image than the one configured now says nothing about it.
-        return status && (!configuredImage || status.image === configuredImage) ? status : undefined;
-    };
-    if (!configuredImage) return imageStatusReadiness(id, await recorded());
+async function remoteRunnerImageReadiness(id: string, image: string, environment: NodeJS.ProcessEnv, deps: RemoteRuntimeReadinessDeps): Promise<RemoteRuntimeReadiness> {
+    const { agentImageStatus, readRemoteRunnerAgentImageStatus, recordRemoteRunnerAgentImageStatus } = await import('./remote/remoteRunnerImage.js');
     let probeFailure: string;
     try {
-        const probe = deps.probeRemoteRunnerImage ?? (async (runnerId: string, image: string) => {
+        const probe = deps.probeRemoteRunnerImage ?? (async (runnerId: string, value: string) => {
             const { probeRemoteRunnerAgentImage } = await import('./remoteRunnerRuntime.js');
-            return probeRemoteRunnerAgentImage(runnerId, image, environment);
+            return probeRemoteRunnerAgentImage(runnerId, value, environment);
         });
-        const outcome = await probe(id, configuredImage);
-        const status = agentImageStatus(configuredImage, outcome.ok ? { probe: outcome.probe } : { error: outcome.error });
+        const outcome = await probe(id, image);
+        const status = agentImageStatus(image, outcome.ok ? { probe: outcome.probe } : { error: outcome.error });
         await (deps.recordRemoteRunnerImageStatus ?? recordRemoteRunnerAgentImageStatus)(id, status).catch(() => undefined);
         return imageStatusReadiness(id, status);
     } catch (error) {
         probeFailure = redactSecrets((error as Error).message).slice(0, 300);
     }
-    const status = await recorded();
+    // A probe of another image than the one a run would use says nothing about it.
+    const recorded = await (deps.remoteRunnerImageStatus ?? readRemoteRunnerAgentImageStatus)(id).catch(() => undefined);
+    const status = recorded?.image === image ? recorded : undefined;
     const note = status
         ? ` (from the probe recorded ${status.probedAt}; the image could not be probed now: ${probeFailure})`
         : ` (the agent image has not been probed on it: ${probeFailure}; its first run probes it)`;
