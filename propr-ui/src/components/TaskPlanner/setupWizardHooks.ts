@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { uploadAttachment, removeAttachment, generatePlan, abortGeneration, getInstanceCatalog, getRepoBranches, updateDraft, PlannerDraft, PlannerAttachment, Granularity } from '../../api/proprApi';
 import { getRepositoriesIndexingStatus, getRepoStatusKey, RepositoryIndexingStatus } from '../../api/repoIndexingApi';
 import { getUserRepoPreferences, UserRepoPreferences } from '../../api/userRepoPreferencesApi';
+import { useHistoryEntryOwnership } from '../../hooks/useHistoryEntryOwnership';
 import { savePlannerSettings } from '../../hooks/usePlannerSettings';
 import { resizeImage } from './imageUtils';
 import { IndexedRepository } from './ContextRepositoriesSection';
@@ -170,6 +171,7 @@ export function useFileHandling(isNewMode: boolean, draft: PlannerDraft | undefi
   const [localFiles, setLocalFiles] = useState<File[]>([]);
   const [isUploading, setIsUploading] = useState(false);
   const [failedUploads, setFailedUploads] = useState<File[]>([]);
+  const claimHistoryEntry = useHistoryEntryOwnership();
   const currentDraftId = useRef(draft?.draft_id);
   currentDraftId.current = draft?.draft_id;
   useEffect(() => { setFailedUploads([]); }, [draft?.draft_id]);
@@ -180,13 +182,14 @@ export function useFileHandling(isNewMode: boolean, draft: PlannerDraft | undefi
   const handleUpload = useCallback(async (file: File) => {
     setIsUploading(true);
     setError(null);
+    const stillInComposer = claimHistoryEntry();
     let target = draft?.draft_id;
     try {
       if (importing && file.type.startsWith('image/')) throw new Error('Upload a text file to import a plan.');
       const processedFile = await processFileForUpload(file);
       // The initial autosave may have finished while an image was being processed.
       if (isNewMode) target = currentDraftId.current;
-      if (target !== currentDraftId.current) return;
+      if (target !== currentDraftId.current || !stillInComposer(target ? `/studio/${target}` : undefined)) return;
       if (!target) setLocalFiles(prev => [...prev, processedFile]);
       else {
         const uploadedFile = await uploadAttachment(target, processedFile);
@@ -202,7 +205,7 @@ export function useFileHandling(isNewMode: boolean, draft: PlannerDraft | undefi
     } finally {
       setIsUploading(false);
     }
-  }, [isNewMode, draft, setConfig, setError, importing]);
+  }, [isNewMode, draft, setConfig, setError, importing, claimHistoryEntry]);
   const handleRemoveFile = useCallback(async (attachmentId: string) => {
     if (!draft) return;
     try {
@@ -221,7 +224,8 @@ export function useFileHandling(isNewMode: boolean, draft: PlannerDraft | undefi
     const blob = imageItem.getAsFile();
     if (!blob) return;
     try {
-      await handleUpload(await resizeImage(new File([blob], `pasted-image-${Date.now()}.png`, { type: blob.type })));
+      // Claim the composer before asynchronous resizing, just as for the file picker.
+      await handleUpload(new File([blob], `pasted-image-${Date.now()}.png`, { type: blob.type }));
     } catch (err) {
       setError('Failed to process pasted image');
       console.error('Paste error:', err);
