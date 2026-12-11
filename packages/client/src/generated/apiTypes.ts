@@ -21,6 +21,8 @@ export interface AgentExecutionCapabilitySummary {
     mcpPrivateNetwork: boolean;
     mcpReachableUrl: boolean;
     mcpReverseForward: boolean;
+    /** ProPR MCP reaches the run over a forward on a remote runner connection. */
+    mcpRunnerForward?: boolean;
     /** Configuration guidance when agent runs cannot reach ProPR MCP. */
     mcpUnavailable?: string;
     reattach: boolean;
@@ -66,7 +68,7 @@ export interface AgentRunAdmissionAgent {
   tasks: AgentRunAdmissionTask[];
 }
 
-/** The stored admission configuration compared with the configured global limit and generation. The admission protocol prefix is checked; the Docker daemon identity is neither shown nor compared. */
+/** The stored admission configuration compared with the configured global limit and generation. The admission protocol is checked; runner identities (Docker daemon IDs) are neither shown nor compared. */
 export interface AgentRunAdmissionConfiguration {
   /** current: compatible protocol; the stored limit and generation equal the configured ones. uninitialized: nothing stored yet; the first admission stores the configured ones. pending_generation: compatible protocol and the configured generation is higher; the next admission attempt fences and removes every older reservation, then switches. mismatch: incompatible protocol, same generation with another limit, a lower generation, or an unreadable stored record; every launch is refused. A higher generation resolves limit/generation mismatches only within a compatible protocol. For incompatible protocols, draining and raising the generation are insufficient: follow "Rolling restarts with mixed versions" in the agent-run capacity operations docs. Drain with the existing version, stop every execution process, confirm Redis holders and physical Docker work are empty, then reset only the admission configuration key; never clear holder records to force an upgrade. missing: nothing stored while holder records remain; every launch is refused. */
   status: "current" | "uninitialized" | "pending_generation" | "mismatch" | "missing";
@@ -111,6 +113,8 @@ export interface AgentRunAdmissionReport {
     unavailable?: string;
   };
   agents: AgentRunAdmissionAgent[];
+  /** Holders and waiters per runner, from the same ledger as `agents`. */
+  runners: AgentRunAdmissionRunner[];
   spritePool?: {
     cap: number;
     inUse: number;
@@ -145,6 +149,23 @@ export interface AgentRunAdmissionReport {
   subscriptionUsage: string;
 }
 
+/** Admission state of one runner. Every runner shares the one global limit and the agent ceilings. */
+export interface AgentRunAdmissionRunner {
+  /** Runner id (`docker`, `sprites`, `fly-machines` or an operator-defined runner). */
+  runner: string;
+  /** The runner's operator limit; null = global limit only. */
+  limit: number | null;
+  /** What the limit is compared with: executions on this runner, except nested executions charged under a parent on the same runner. */
+  inUse: number;
+  holders: AgentRunAdmissionStateCounts;
+  nested: {
+    total: number;
+    chargedUnderParent: number;
+    countedAgainstLimit: number;
+  };
+  waiting: AgentRunAdmissionWaitingCounts;
+}
+
 /** What the default agent runtime can enforce. Admission refuses a run whose spec needs a capability its runtime lacks. */
 export interface AgentRunAdmissionRuntime {
   /** Default agent runtime (an agent's own `runtime` setting can select another, checked the same way at launch). */
@@ -160,6 +181,8 @@ export interface AgentRunAdmissionRuntime {
     mcpPrivateNetwork: boolean;
     /** Runs can reach ProPR MCP at a reachable URL with a per-run token (the fallback without private networking). */
     mcpReachableUrl: boolean;
+    /** Runs on a remote runner reach ProPR MCP over a forward on the runner connection to the internal API. */
+    mcpRunnerForward?: boolean;
     reattach: boolean;
   };
   network: {
@@ -181,7 +204,7 @@ export interface AgentRunAdmissionRuntime {
   };
   mcp: {
     /** How runs granted ProPR MCP reach it on this runtime. */
-    transport: "private-network" | "reachable-url" | "ssh-reverse-forward" | "unavailable";
+    transport: "private-network" | "reachable-url" | "ssh-reverse-forward" | "runner-forward" | "unavailable";
     reason: string;
   };
   /** Whether runs on this runtime can capture visual previews. */
@@ -212,8 +235,10 @@ export interface AgentRunAdmissionStateCounts {
 export interface AgentRunAdmissionTask {
   taskId: string;
   alias: string | null;
+  /** The runner the execution runs (or will run) on. */
+  runner?: string;
   state: "reserved" | "running" | "draining" | "recovering" | "waiting";
-  waitReason?: "global_limit" | "alias_limit" | "recovering" | "starting";
+  waitReason?: "global_limit" | "alias_limit" | "runner_limit" | "recovering" | "starting";
   nested: boolean;
   since?: string;
 }
@@ -225,6 +250,8 @@ export interface AgentRunAdmissionWaitingCounts {
   globalLimit: number;
   /** Waiting because the agent's own ceiling is full. */
   agentCeiling: number;
+  /** Waiting because the runner's own limit is full. */
+  runnerLimit: number;
   /** Waiting until an unconfirmed holder is removed. */
   recovering: number;
   /** Registered; first admission reply still pending. */
@@ -291,10 +318,16 @@ export interface CostExport {
   /** `all` or `owner/repo`. */
   repository: string;
   /** The grouping dimensions, in column order. */
-  group_by: Array<"day" | "repository" | "agent" | "model" | "reasoning_level" | "execution_type" | "outcome">;
+  group_by: Array<"day" | "repository" | "agent" | "model" | "reasoning_level" | "execution_type" | "outcome" | "runner" | "compute_cost_source">;
   /** Ascending by each dimension in column order; unrecorded values last. */
   rows: CostRow[];
   totals: CostFigures;
+  /** Per-runner compute totals, by runner id. */
+  runners?: RunnerCostRow[];
+  /** Idle cost of every runner billed while idle; null in a repository-scoped export or when no such runner has a known hourly rate. */
+  idle_cost_usd?: number | null;
+  /** Compute cost is the list price of the measured usage, not the provider's invoice. */
+  compute_cost_note?: string;
 }
 
 /** Execution, task, token and cost totals. */
@@ -312,6 +345,15 @@ export interface CostFigures {
   cache_read_input_tokens: number;
   /** Recorded cost in USD; null when no execution in the row recorded a cost. */
   cost_usd: number | null;
+  /** Executions whose runtime reported compute usage. */
+  compute_runs?: number;
+  /** Sandbox wall time of those executions. */
+  compute_wall_time_ms?: number;
+  compute_queue_ms?: number | null;
+  /** Null when no execution in the row measured CPU. */
+  compute_cpu_seconds?: number | null;
+  /** Compute cost: the list price of the measured usage, not the provider's invoice. Null when no execution in the row was priced. */
+  compute_cost_usd?: number | null;
 }
 
 /** One group of recorded executions. */
@@ -330,6 +372,10 @@ export interface CostRow {
   execution_type?: string | null;
   /** Present when grouped by outcome. */
   outcome?: "success" | "failed";
+  /** Runner the run was placed on (the runtime kind for built-in runners). Present when grouped by it; null when unrecorded. */
+  runner?: string | null;
+  /** Where the compute cost came from: `runtime`, `provider_price`, `runner_rate` or `rate_table`; null when the run was not priced. Present when grouped by it; null when unrecorded. */
+  compute_cost_source?: string | null;
   /** Agent executions in the row. */
   executions: number;
   /** Distinct tasks with at least one execution in the row. */
@@ -343,6 +389,15 @@ export interface CostRow {
   cache_read_input_tokens: number;
   /** Recorded cost in USD; null when no execution in the row recorded a cost. */
   cost_usd: number | null;
+  /** Executions whose runtime reported compute usage. */
+  compute_runs?: number;
+  /** Sandbox wall time of those executions. */
+  compute_wall_time_ms?: number;
+  compute_queue_ms?: number | null;
+  /** Null when no execution in the row measured CPU. */
+  compute_cpu_seconds?: number | null;
+  /** Compute cost: the list price of the measured usage, not the provider's invoice. Null when no execution in the row was priced. */
+  compute_cost_usd?: number | null;
 }
 
 export interface CreatePlannerDraftRequest {
@@ -1465,12 +1520,14 @@ export interface PlanIssueSpend {
   issueNumber: number;
   repository: string;
   prNumber: number | null;
-  /** Implementation attempts plus the work on the issue's pull request. */
+  /** Implementation attempts plus the work on the issue's pull request, model and compute cost. */
   totalUsd: number;
-  /** Every implementation attempt, retries and provider replacements included. */
+  /** Model cost of every implementation attempt, retries and provider replacements included. */
   implementationUsd: number;
-  /** Follow-ups, `/fix`, reviews, Ultrafix cycles and merge-conflict resolution on the issue's pull request. */
+  /** Model cost of follow-ups, `/fix`, reviews, Ultrafix cycles and merge-conflict resolution on the issue's pull request. */
   pullRequestUsd: number;
+  /** Compute cost of the issue's runs: the list price of their measured sandbox usage, not the provider's invoice. */
+  computeUsd: number;
   taskCount: number;
 }
 
@@ -1558,22 +1615,28 @@ export interface PlanResumeRefusal {
 /** What a plan has cost so far, in USD. */
 export interface PlanSpend {
   draftId: string;
-  /** Planning plus implementation plus pull request work. */
+  /** Planning plus implementation plus pull request work plus the compute cost of the plan's runs. The plan spend ceiling counts this total. */
   totalUsd: number;
   breakdown: {
     /** Plan generation and refinement. */
     planningUsd: number;
+    /** Model cost of implementation attempts. */
     implementationUsd: number;
-    /** Work on the plan issues' pull requests and on the epic pull request. */
+    /** Model cost of work on the plan issues' pull requests and on the epic pull request. */
     pullRequestsUsd: number;
+    /** Compute cost of the plan's runs: the list price of their measured sandbox usage, not the provider's invoice. Runs on a runner with no known rate add nothing; idle runner cost is never included. */
+    computeUsd: number;
   };
   /** Per plan issue, in publication order. */
   issues: PlanIssueSpend[];
-  /** Reviews and fixes of the epic pull request itself; included in `pullRequestsUsd`. */
+  /** Reviews and fixes of the epic pull request itself. */
   epicPullRequest: {
     /** Null when the plan has no epic pull request known to ProPR. */
     prNumber: number | null;
+    /** Model cost; included in `pullRequestsUsd`. */
     totalUsd: number;
+    /** Compute cost; included in `breakdown.computeUsd`. */
+    computeUsd: number;
     taskCount: number;
   };
   /** True when a linked task is still running or has a run whose cost was not recorded: the total is a lower bound. */
@@ -2426,6 +2489,101 @@ export interface QueueRemainingRequest {
   [key: string]: unknown;
 }
 
+/** A remote runner. Never carries its enrolment token or token hash. */
+export interface RemoteRunner {
+  /** Runner id; shares the runner id syntax of `agent_runners`. */
+  id: string;
+  name: string;
+  kind: string;
+  /** `pending` until the runner enrols, `active` after, `revoked` for good. */
+  state: "pending" | "active" | "revoked";
+  /** `SHA256:<base64>` of the enrolled public key; null until enrolment. */
+  publicKeyFingerprint: string | null;
+  /** Expiry of the outstanding enrolment token; null when none is outstanding. */
+  enrolmentTokenExpiresAt: string | null;
+  lastSeenAt: string | null;
+  /** When the runner's current dial-out session was established; null while it has none. */
+  connectedAt: string | null;
+  /** When the runner's last session ended; null before the first. */
+  disconnectedAt: string | null;
+  /** What the runner last reported about its capacity. */
+  reportedCapacity: {
+    [key: string]: unknown;
+  } | null;
+  labels: string[];
+  /** Plugin that provisioned this runner, if a provider plugin did. */
+  providerPlugin: string | null;
+  providerMachineId: string | null;
+  createdByUserId: string | null;
+  enrolledAt: string | null;
+  revokedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  [key: string]: unknown;
+}
+
+/** Create a runner. */
+export interface RemoteRunnerCreateRequest {
+  name: string;
+  /** Runner id (lowercase letters, digits and hyphens, starting with a letter); generated when omitted. Built-in runner ids are refused. */
+  id?: string;
+  /** Runner kind; default `remote`. */
+  kind?: string;
+  labels?: string[];
+  /** Enrolment token lifetime in seconds; default 3600 (one hour), at most one day. */
+  expiresInSeconds?: number;
+}
+
+/** A runner's enrolment exchange. */
+export interface RemoteRunnerEnrolRequest {
+  /** The one-time enrolment token. */
+  token: string;
+  /** The runner's Ed25519 public key, as SPKI PEM or base64 SPKI DER. */
+  publicKey: string;
+}
+
+/** The result of a runner's enrolment. */
+export interface RemoteRunnerEnrolment {
+  runnerId: string;
+  /** The instance host key (Ed25519, SPKI PEM) the runner pins. */
+  hostKey: string;
+  /** `SHA256:<base64>` of the host key. */
+  hostKeyFingerprint: string;
+}
+
+/** A one-time enrolment token. */
+export interface RemoteRunnerEnrolmentToken {
+  /** One-time enrolment token (`prre_<runner id>.<secret>`). Shown only in this response. */
+  token: string;
+  expiresAt: string;
+}
+
+/** Every runner of this instance. */
+export interface RemoteRunnerList {
+  runners: RemoteRunner[];
+}
+
+/** Result of revoking a runner. */
+export interface RemoteRunnerRevocation {
+  runner: RemoteRunner;
+  /** Live connections of the runner this API process closed. */
+  closedConnections: number;
+  /** Admission ledger holders on this runner that were fenced. */
+  fencedHolders: number;
+}
+
+/** Issue a new enrolment token. */
+export interface RemoteRunnerTokenRequest {
+  /** Enrolment token lifetime in seconds; default 3600 (one hour), at most one day. */
+  expiresInSeconds?: number;
+}
+
+/** A pending runner and its one-time enrolment token. */
+export interface RemoteRunnerWithToken {
+  runner: RemoteRunner;
+  enrolment: RemoteRunnerEnrolmentToken;
+}
+
 /** One durable repository change event. */
 export interface RepositoryEvent {
   /** Resumes immediately after this event. */
@@ -2470,6 +2628,25 @@ export interface RepositoryEventWait {
   truncated: boolean;
   waitedMs: number;
   timeoutSeconds: number;
+}
+
+/** Compute totals and idle cost of one runner. */
+export interface RunnerCostRow {
+  runner: string;
+  compute_runs: number;
+  compute_wall_time_ms: number;
+  /** What runs on the runner were charged; null when none was priced. */
+  compute_cost_usd: number | null;
+  /** The runner is billed while no run is on it (a monthly cost, or a rate marked `billedWhileIdle`). */
+  billed_while_idle: boolean;
+  /** Uptime counted in the period for a runner billed while idle; null otherwise. */
+  uptime_ms: number | null;
+  /** Hourly rate the uptime is priced at; null when unknown. */
+  hourly_usd: number | null;
+  /** `runner_rate`, `provider_price` or `rate_table`. */
+  rate_source: string | null;
+  /** Uptime priced at the hourly rate minus what runs were charged, per day; null when not billed while idle, the rate is unknown, or the export is repository-scoped. Never attributed to a task. */
+  idle_cost_usd: number | null;
 }
 
 /** Sprites available for tasks and the job concurrency per worker. One additional Sprite is reserved for interactive login. */
@@ -2842,7 +3019,7 @@ export interface CostExportQuery {
   period?: "24h" | "7d" | "30d" | "90d" | "1y" | "all";
   /** `owner/repo` of a configured repository (any capitalization; the response echoes its configured name), or `all` (default). */
   repository?: string;
-  /** Comma-separated list of `day`, `repository`, `agent`, `model`, `reasoning_level`, `execution_type`, `outcome`; defaults to `day`. */
+  /** Comma-separated list of `day`, `repository`, `agent`, `model`, `reasoning_level`, `execution_type`, `outcome`, `runner`, `compute_cost_source`; defaults to `day`. */
   group_by?: string;
 }
 

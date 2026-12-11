@@ -3,18 +3,49 @@
  * the LLM token cost the provider reports.
  *
  * A runtime reports it when the run settles ({@link AgentRunResult.computeUsage}).
- * Its cost is the runtime's own figure when it bills per run (`runtime`), else
- * priced from the operator's rate table in `PROPR_COMPUTE_RATES` (`rate_table`),
- * else unknown (null): a local Docker run costs nothing ProPR can know.
+ * Its cost is the measured usage (wall time, CPU seconds, memory) priced at the
+ * first rate known, in this order:
+ *
+ * 1. `runtime`: the runtime's own figure, when it bills per run;
+ * 2. `runner_rate`: the rate the operator set on the runner (`AgentRunnerDefinition.rate`,
+ *    a monthly cost converted to hourly);
+ * 3. `provider_price`: the price the runner's provider publishes through an API
+ *    for its machine size and region (see `computePriceSource.ts`);
+ * 4. `rate_table`: the operator's table in `PROPR_COMPUTE_RATES`, by runner id,
+ *    then by runtime kind;
+ *
+ * else unknown (null), never a guess: a local Docker run costs nothing ProPR
+ * can know. The cost is the provider's list price for the measured usage, not
+ * its invoice: discounts, free allowances and taxes are not reflected.
  */
 
+import { HOURS_PER_MONTH, type AgentRunnerRate } from '@propr/shared';
 import logger from '../../utils/logger.js';
 
-export type ComputeCostSource = 'runtime' | 'rate_table';
+export const COMPUTE_COST_SOURCES = ['runtime', 'provider_price', 'runner_rate', 'rate_table'] as const;
+export type ComputeCostSource = typeof COMPUTE_COST_SOURCES[number];
+
+export { COMPUTE_LIST_PRICE_NOTE } from '@propr/shared';
+
+export function isComputeCostSource(value: unknown): value is ComputeCostSource {
+    return typeof value === 'string' && (COMPUTE_COST_SOURCES as readonly string[]).includes(value);
+}
+
+/** How a cost source reads in summaries. */
+export function describeComputeCostSource(source: ComputeCostSource): string {
+    switch (source) {
+        case 'runtime': return 'reported by the runtime';
+        case 'provider_price': return 'provider price';
+        case 'runner_rate': return 'runner rate';
+        case 'rate_table': return 'rate table';
+    }
+}
 
 export interface AgentRunComputeUsage {
     /** Runtime kind the run used (`docker`, `fly`, `sprites`, ...). */
     runtime: string;
+    /** Runner id the run was placed on (an agent may list several runners of one kind); absent on older records. */
+    runner?: string;
     /** From the sandbox starting to its exit. */
     wallTimeMs: number;
     queueMs?: number;
@@ -110,15 +141,79 @@ export function priceComputeUsage(usage: AgentRunComputeUsage, rate: ComputeRate
     return Math.round(cost * 1e6) / 1e6;
 }
 
+/** A runner's operator-set rate as a `ComputeRate`: a monthly cost becomes an hourly one, added to any hourly rate. Undefined without a rate. */
+export function runnerComputeRate(rate: AgentRunnerRate | undefined): ComputeRate | undefined {
+    if (!rate) return undefined;
+    const monthlyHourly = rate.monthlyUsd !== undefined ? rate.monthlyUsd / HOURS_PER_MONTH : undefined;
+    const perHourUsd = rate.perHourUsd !== undefined || monthlyHourly !== undefined ? (rate.perHourUsd ?? 0) + (monthlyHourly ?? 0) : undefined;
+    const result: ComputeRate = {
+        ...(perHourUsd !== undefined && { perHourUsd }),
+        ...(rate.perCpuSecondUsd !== undefined && { perCpuSecondUsd: rate.perCpuSecondUsd }),
+        ...(rate.perGiBHourUsd !== undefined && { perGiBHourUsd: rate.perGiBHourUsd }),
+    };
+    return Object.keys(result).length ? result : undefined;
+}
+
+/** The runner a run is priced for: its id, kind and the operator's rate on it. */
+export interface ComputeRateRunner {
+    id: string;
+    kind: string;
+    rate?: AgentRunnerRate;
+}
+
+export interface ResolvedComputeRate {
+    rate: ComputeRate;
+    source: Exclude<ComputeCostSource, 'runtime'>;
+}
+
+export interface ComputeRateInputs {
+    /** The runner the run was placed on; absent prices by the usage's runner id and runtime kind in the table only. */
+    runner?: ComputeRateRunner;
+    /** The provider's price for the runner's machine size and region, when its price source has one. */
+    providerRate?: ComputeRate | null;
+    table?: ComputeRateTable;
+}
+
+/**
+ * The rate a run on `runner` is priced at, and where it came from: the
+ * runner's own rate, then the provider's price, then the rate table by runner
+ * id and then by kind. Null when none is known: the cost stays unknown.
+ */
+export function resolveComputeRate(inputs: ComputeRateInputs & { runnerId?: string; kind?: string }): ResolvedComputeRate | null {
+    const own = runnerComputeRate(inputs.runner?.rate);
+    if (own) return { rate: own, source: 'runner_rate' };
+    if (inputs.providerRate && Object.keys(inputs.providerRate).length) return { rate: inputs.providerRate, source: 'provider_price' };
+    const table = inputs.table ?? loadComputeRateTable();
+    const id = (inputs.runner?.id ?? inputs.runnerId)?.toLowerCase();
+    const kind = (inputs.runner?.kind ?? inputs.kind)?.toLowerCase();
+    const entry = (id && table[id]) || (kind && table[kind]);
+    return entry ? { rate: entry, source: 'rate_table' } : null;
+}
+
+/** The hourly list price of a run on a runner, for placement estimates: only the wall-time part of its rate is known before the run. */
+export function estimatedHourlyComputeCost(resolved: ResolvedComputeRate | null): number | null {
+    if (!resolved) return null;
+    const { perHourUsd, perCpuSecondUsd, perGiBHourUsd } = resolved.rate;
+    // CPU and memory rates depend on usage not yet measured; a rate made only of them has no hourly estimate.
+    if (perHourUsd === undefined) return perCpuSecondUsd === undefined && perGiBHourUsd === undefined ? 0 : null;
+    return Math.round(perHourUsd * 1e6) / 1e6;
+}
+
 /**
  * The usage with its cost settled: a runtime-provided cost is kept, otherwise
- * the rate table for its runtime prices it, otherwise the cost stays unknown.
+ * the first known rate prices it (see {@link resolveComputeRate}): the
+ * runner's own rate, the provider's price, then `table` by runner id and kind.
+ * Otherwise the cost stays unknown.
  */
-export function withComputeCost(usage: AgentRunComputeUsage, table: ComputeRateTable = loadComputeRateTable()): AgentRunComputeUsage {
+export function withComputeCost(
+    usage: AgentRunComputeUsage,
+    table: ComputeRateTable = loadComputeRateTable(),
+    inputs: Omit<ComputeRateInputs, 'table'> = {},
+): AgentRunComputeUsage {
     if (usage.costUsd !== null && usage.costSource === 'runtime') return usage;
-    const rate = table[usage.runtime.toLowerCase()];
-    const costUsd = rate ? priceComputeUsage(usage, rate) : null;
-    return { ...usage, costUsd, costSource: costUsd === null ? null : 'rate_table' };
+    const resolved = resolveComputeRate({ ...inputs, table, runnerId: usage.runner, kind: usage.runtime });
+    const costUsd = resolved ? priceComputeUsage(usage, resolved.rate) : null;
+    return { ...usage, costUsd, costSource: costUsd === null ? null : resolved!.source };
 }
 
 /** Copies the run's compute usage onto the result built from it, when the runtime reported one. */
@@ -136,10 +231,11 @@ export function normalizeComputeUsage(value: unknown): AgentRunComputeUsage | nu
     const record = value as Record<string, unknown>;
     const wallTimeMs = finiteOrNull(record.wallTimeMs);
     if (typeof record.runtime !== 'string' || wallTimeMs === null) return null;
-    const costSource = record.costSource === 'runtime' || record.costSource === 'rate_table' ? record.costSource : null;
+    const costSource = isComputeCostSource(record.costSource) ? record.costSource : null;
     const costUsd = finiteOrNull(record.costUsd);
     return {
         runtime: record.runtime,
+        ...(typeof record.runner === 'string' && record.runner ? { runner: record.runner } : {}),
         wallTimeMs,
         ...(finiteOrNull(record.queueMs) !== null && { queueMs: Number(record.queueMs) }),
         ...(finiteOrNull(record.provisioningMs) !== null && { provisioningMs: Number(record.provisioningMs) }),
@@ -183,10 +279,11 @@ export function formatComputeCost(costUsd: number): string {
 
 /**
  * One line for run summaries: `docker · 4m 12s wall · 182.4 CPU-s · peak 1.2 GiB (avg 640 MiB) · $0.03 (rate table)`.
+ * The cost names its source unless the runtime reported it.
  * Unmeasured figures are left out rather than shown as zero.
  */
 export function formatComputeUsage(usage: AgentRunComputeUsage): string {
-    const parts = [usage.runtime, `${formatComputeDuration(usage.wallTimeMs)} wall`];
+    const parts = [usage.runner && usage.runner !== usage.runtime ? `${usage.runtime} (${usage.runner})` : usage.runtime, `${formatComputeDuration(usage.wallTimeMs)} wall`];
     if (usage.queueMs) parts.push(`${formatComputeDuration(usage.queueMs)} queued`);
     if (usage.imageWaitMs) parts.push(`${formatComputeDuration(usage.imageWaitMs)} waiting for the package image`);
     if (usage.packageInstallMs) parts.push(`${formatComputeDuration(usage.packageInstallMs)} installing packages`);
@@ -199,7 +296,7 @@ export function formatComputeUsage(usage: AgentRunComputeUsage): string {
         parts.push(`avg ${formatMemoryBytes(usage.avgMemoryBytes)}`);
     }
     if (usage.costUsd !== null) {
-        parts.push(`${formatComputeCost(usage.costUsd)}${usage.costSource === 'rate_table' ? ' (rate table)' : ''}`);
+        parts.push(`${formatComputeCost(usage.costUsd)}${usage.costSource && usage.costSource !== 'runtime' ? ` (${describeComputeCostSource(usage.costSource)})` : ''}`);
     }
     return parts.join(' · ');
 }

@@ -42,6 +42,11 @@
  * 5. Drops the token and exits with the agent's status.
  */
 
+import { WORKSPACE_DIRECT_AGENT_LAUNCH } from '@propr/shared';
+
+/** Defined in `@propr/shared` so the `propr runner` process renders clone runs the same way. */
+export { WORKSPACE_DIRECT_AGENT_LAUNCH, cloneRunStartsAsRoot } from '@propr/shared';
+
 export const WORKSPACE_TRANSPORT_TOKEN_ENV = 'PROPR_WORKSPACE_GIT_TOKEN';
 export const WORKSPACE_TRANSPORT_RESULT_DIR = '/tmp/propr-workspace-result';
 export const WORKSPACE_RESULT_STATUS_FILE = 'status';
@@ -52,13 +57,6 @@ export const WORKSPACE_RESULT_BUNDLE_REF = 'refs/propr/result';
 export const WORKSPACE_BOOTSTRAP_FAILURE_EXIT = 86;
 /** Unprivileged identity the setup hook, agent and snapshot run as; never the credential-holding wrapper's. */
 export const WORKSPACE_AGENT_USER = 'node';
-/**
- * Inner launcher (`$0` of the wrapper) of a run without the repository setup
- * wrapper. Nothing trusted between this wrapper and such an entrypoint drops
- * privileges, so the wrapper starts the entrypoint and arguments that follow
- * as {@link WORKSPACE_AGENT_USER} itself, instead of running a root wrapper.
- */
-export const WORKSPACE_DIRECT_AGENT_LAUNCH = 'propr-workspace-transport:run-as-agent';
 
 /** The remote runtimes launch scratch runs from a clean image or checkpoint. */
 export const SCRATCH_WORKSPACE_SCRIPT = `set -eu
@@ -74,16 +72,6 @@ fi
 chown ${WORKSPACE_AGENT_USER}:${WORKSPACE_AGENT_USER} .
 exec su-exec ${WORKSPACE_AGENT_USER} "$@"`;
 
-/**
- * Whether a run's `user` (`uid[:gid]` or `name[:group]`) starts the transport
- * wrapper as root, the one identity that can drop the setup hook and agent to
- * {@link WORKSPACE_AGENT_USER} and keep its credential out of their reach.
- * An unset user is the image's own (`node` for ProPR agent images), so it does not.
- */
-export function cloneRunStartsAsRoot(user: string | undefined): boolean {
-    const uid = user?.split(':')[0]?.trim();
-    return uid === '0' || uid === 'root';
-}
 
 /** Variables the wrapper reads, besides the token. */
 export const WORKSPACE_TRANSPORT_ENVIRONMENT = {

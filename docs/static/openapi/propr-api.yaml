@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 383
-    documented: 143
+    total: 389
+    documented: 149
     undocumented: 240
 servers:
   - url: "{origin}"
@@ -68,7 +68,7 @@ tags:
   - name: Automations
     description: Saved automation definitions, their runs, reports and approvals. The agent-definitions and agent-runs paths are deprecated compatibility aliases.
   - name: Administration
-    description: Instance members and MCP administration.
+    description: Instance members, remote runners and MCP administration.
   - name: MCP
     description: The Model Context Protocol endpoint, its OAuth 2.1 authorization server and its browser pages.
   - name: Webhooks
@@ -768,6 +768,234 @@ paths:
       x-propr-auth: member
       x-propr-permission: instance.manage_members
       x-undocumented: true
+      x-legacy-error: true
+  /api/admin/runners:
+    get:
+      operationId: listRunners
+      summary: List remote runners
+      description: |-
+        Administrators only (`instance.manage_members`).
+
+        Requires the `instance.manage_members` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Every runner, by name.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RemoteRunnerList"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_members
+      x-legacy-error: true
+    post:
+      operationId: createRunner
+      summary: Create a remote runner and its one-time enrolment token
+      description: |-
+        The runner is `pending` until a machine enrols with the token, which expires (one hour by default) and works once. Administrators only (`instance.manage_members`). Written to the instance audit log (`GET /api/admin/role-audit`).
+
+        Requires the `instance.manage_members` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RemoteRunnerCreateRequest"
+      responses:
+        "201":
+          description: The pending runner and its enrolment token.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RemoteRunnerWithToken"
+        "400":
+          description: Invalid name, id, kind, labels or token lifetime.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "409":
+          description: A runner with this id or name exists; code `RUNNER_EXISTS`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_members
+      x-legacy-error: true
+  /api/admin/runners/{runnerId}:
+    delete:
+      operationId: deleteRunner
+      summary: Delete a remote runner
+      description: |-
+        An enrolled runner is revoked first. Administrators only (`instance.manage_members`). Written to the instance audit log (`GET /api/admin/role-audit`).
+
+        Requires the `instance.manage_members` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: runnerId
+          in: path
+          required: true
+          description: The runner id.
+          schema:
+            type: string
+      responses:
+        "204":
+          description: The runner is deleted.
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "404":
+          description: No such runner; code `RUNNER_NOT_FOUND`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "503":
+          description: The runner was revoked, but its admission holders could not be fenced, so it was not deleted; code `RUNNER_FENCE_FAILED`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_members
+      x-legacy-error: true
+  /api/admin/runners/{runnerId}/enrolment-token:
+    post:
+      operationId: rotateRunnerEnrolmentToken
+      summary: Replace a pending runner's enrolment token
+      description: |-
+        The previous token stops working. An enrolled runner keeps its key: revoke it and create a new runner to enrol another machine. Administrators only (`instance.manage_members`). Written to the instance audit log (`GET /api/admin/role-audit`).
+
+        Requires the `instance.manage_members` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: runnerId
+          in: path
+          required: true
+          description: The runner id.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        description: Optional; `{}` issues a token with the default lifetime.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RemoteRunnerTokenRequest"
+      responses:
+        "200":
+          description: The runner and its new enrolment token.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RemoteRunnerWithToken"
+        "400":
+          description: Invalid token lifetime.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "404":
+          description: No such runner; code `RUNNER_NOT_FOUND`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "409":
+          description: The runner is enrolled (`RUNNER_ALREADY_ENROLLED`) or revoked (`RUNNER_REVOKED`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_members
+      x-legacy-error: true
+  /api/admin/runners/{runnerId}/revoke:
+    post:
+      operationId: revokeRunner
+      summary: Revoke a remote runner
+      description: |-
+        Closes the runner's connection, refuses every reconnect and fences its holders in the agent-run admission ledger, so its running executions stop. Revoking again repeats the closing and fencing. Administrators only (`instance.manage_members`). Written to the instance audit log (`GET /api/admin/role-audit`).
+
+        Requires the `instance.manage_members` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: runnerId
+          in: path
+          required: true
+          description: The runner id.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The runner is revoked.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RemoteRunnerRevocation"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "404":
+          description: No such runner; code `RUNNER_NOT_FOUND`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "503":
+          description: The runner is revoked, but its admission holders could not be fenced; code `RUNNER_FENCE_FAILED`. Revoke again to retry.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_members
       x-legacy-error: true
   /api/admin/sprites:
     get:
@@ -10087,6 +10315,49 @@ paths:
           $ref: "#/components/responses/EnvelopeUnexpectedError"
       x-propr-query-type: RepositoryEventsWaitQuery
       x-propr-auth: member
+  /api/runners/enrol:
+    post:
+      operationId: enrolRunner
+      summary: Enrol a runner with its one-time token
+      description: Called by the runner on first start. The token is compared in constant time and consumed; the public key is stored and from then on is the only key accepted for this runner id. The response carries the instance host key the runner pins. Written to the instance audit log.
+      tags:
+        - Administration
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RemoteRunnerEnrolRequest"
+      responses:
+        "200":
+          description: The runner is enrolled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RemoteRunnerEnrolment"
+        "400":
+          description: The public key is not an Ed25519 key; code `INVALID_RUNNER_PUBLIC_KEY`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "401":
+          description: The token is unknown or already used (`ENROLMENT_TOKEN_INVALID`) or has expired (`ENROLMENT_TOKEN_EXPIRED`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "429":
+          description: Too many requests from this address.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: public
+      x-legacy-error: true
   /api/stats/cost:
     get:
       operationId: getCostExport
@@ -10120,7 +10391,7 @@ paths:
         - name: group_by
           in: query
           required: false
-          description: Comma-separated list of `day`, `repository`, `agent`, `model`, `reasoning_level`, `execution_type`, `outcome`; defaults to `day`.
+          description: Comma-separated list of `day`, `repository`, `agent`, `model`, `reasoning_level`, `execution_type`, `outcome`, `runner`, `compute_cost_source`; defaults to `day`.
           schema:
             type: string
       responses:
@@ -10182,7 +10453,7 @@ paths:
         - name: group_by
           in: query
           required: false
-          description: Comma-separated list of `day`, `repository`, `agent`, `model`, `reasoning_level`, `execution_type`, `outcome`; defaults to `day`.
+          description: Comma-separated list of `day`, `repository`, `agent`, `model`, `reasoning_level`, `execution_type`, `outcome`, `runner`, `compute_cost_source`; defaults to `day`.
           schema:
             type: string
       responses:
@@ -12137,6 +12408,9 @@ components:
                 type: boolean
               mcpReverseForward:
                 type: boolean
+              mcpRunnerForward:
+                description: ProPR MCP reaches the run over a forward on a remote runner connection.
+                type: boolean
               mcpUnavailable:
                 description: Configuration guidance when agent runs cannot reach ProPR MCP.
                 type: string
@@ -12320,7 +12594,7 @@ components:
         - admitting
         - stored
       additionalProperties: false
-      description: The stored admission configuration compared with the configured global limit and generation. The admission protocol prefix is checked; the Docker daemon identity is neither shown nor compared.
+      description: The stored admission configuration compared with the configured global limit and generation. The admission protocol is checked; runner identities (Docker daemon IDs) are neither shown nor compared.
     AgentRunAdmissionReport:
       type: object
       properties:
@@ -12420,6 +12694,11 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/AgentRunAdmissionAgent"
+        runners:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentRunAdmissionRunner"
+          description: Holders and waiters per runner, from the same ledger as `agents`.
         spritePool:
           type: object
           properties:
@@ -12525,12 +12804,59 @@ components:
         - asOf
         - admission
         - agents
+        - runners
         - queueWorkers
         - repositoryWorkflowSlots
         - runtime
         - subscriptionUsage
       additionalProperties: false
       description: What physical agent-run admission enforces, globally and per agent, with the other limits a scheduler must respect.
+    AgentRunAdmissionRunner:
+      type: object
+      properties:
+        runner:
+          type: string
+          description: Runner id (`docker`, `sprites`, `fly-machines` or an operator-defined runner).
+        limit:
+          anyOf:
+            - type: integer
+              exclusiveMinimum: 0
+            - type: "null"
+          description: The runner's operator limit; null = global limit only.
+        inUse:
+          type: integer
+          minimum: 0
+          description: "What the limit is compared with: executions on this runner, except nested executions charged under a parent on the same runner."
+        holders:
+          $ref: "#/components/schemas/AgentRunAdmissionStateCounts"
+        nested:
+          type: object
+          properties:
+            total:
+              type: integer
+              minimum: 0
+            chargedUnderParent:
+              type: integer
+              minimum: 0
+            countedAgainstLimit:
+              type: integer
+              minimum: 0
+          required:
+            - total
+            - chargedUnderParent
+            - countedAgainstLimit
+          additionalProperties: false
+        waiting:
+          $ref: "#/components/schemas/AgentRunAdmissionWaitingCounts"
+      required:
+        - runner
+        - limit
+        - inUse
+        - holders
+        - nested
+        - waiting
+      additionalProperties: false
+      description: Admission state of one runner. Every runner shares the one global limit and the agent ceilings.
     AgentRunAdmissionRuntime:
       type: object
       properties:
@@ -12561,6 +12887,9 @@ components:
             mcpReachableUrl:
               type: boolean
               description: Runs can reach ProPR MCP at a reachable URL with a per-run token (the fallback without private networking).
+            mcpRunnerForward:
+              description: Runs on a remote runner reach ProPR MCP over a forward on the runner connection to the internal API.
+              type: boolean
             reattach:
               type: boolean
           required:
@@ -12629,6 +12958,7 @@ components:
                 - private-network
                 - reachable-url
                 - ssh-reverse-forward
+                - runner-forward
                 - unavailable
               description: How runs granted ProPR MCP reach it on this runtime.
             reason:
@@ -12717,6 +13047,9 @@ components:
           type:
             - string
             - "null"
+        runner:
+          description: The runner the execution runs (or will run) on.
+          type: string
         state:
           type: string
           enum:
@@ -12730,6 +13063,7 @@ components:
           enum:
             - global_limit
             - alias_limit
+            - runner_limit
             - recovering
             - starting
         nested:
@@ -12758,6 +13092,10 @@ components:
           type: integer
           minimum: 0
           description: Waiting because the agent's own ceiling is full.
+        runnerLimit:
+          type: integer
+          minimum: 0
+          description: Waiting because the runner's own limit is full.
         recovering:
           type: integer
           minimum: 0
@@ -12770,6 +13108,7 @@ components:
         - total
         - globalLimit
         - agentCeiling
+        - runnerLimit
         - recovering
         - starting
       additionalProperties: false
@@ -12951,6 +13290,8 @@ components:
               - reasoning_level
               - execution_type
               - outcome
+              - runner
+              - compute_cost_source
           description: The grouping dimensions, in column order.
         rows:
           type: array
@@ -12959,6 +13300,20 @@ components:
           description: Ascending by each dimension in column order; unrecorded values last.
         totals:
           $ref: "#/components/schemas/CostFigures"
+        runners:
+          description: Per-runner compute totals, by runner id.
+          type: array
+          items:
+            $ref: "#/components/schemas/RunnerCostRow"
+        idle_cost_usd:
+          description: Idle cost of every runner billed while idle; null in a repository-scoped export or when no such runner has a known hourly rate.
+          anyOf:
+            - type: number
+              minimum: 0
+            - type: "null"
+        compute_cost_note:
+          description: Compute cost is the list price of the measured usage, not the provider's invoice.
+          type: string
       required:
         - period
         - repository
@@ -12999,6 +13354,31 @@ components:
               minimum: 0
             - type: "null"
           description: Recorded cost in USD; null when no execution in the row recorded a cost.
+        compute_runs:
+          description: Executions whose runtime reported compute usage.
+          type: integer
+          minimum: 0
+        compute_wall_time_ms:
+          description: Sandbox wall time of those executions.
+          type: integer
+          minimum: 0
+        compute_queue_ms:
+          anyOf:
+            - type: number
+              minimum: 0
+            - type: "null"
+        compute_cpu_seconds:
+          description: Null when no execution in the row measured CPU.
+          anyOf:
+            - type: number
+              minimum: 0
+            - type: "null"
+        compute_cost_usd:
+          description: "Compute cost: the list price of the measured usage, not the provider's invoice. Null when no execution in the row was priced."
+          anyOf:
+            - type: number
+              minimum: 0
+            - type: "null"
       required:
         - executions
         - tasks
@@ -13048,6 +13428,16 @@ components:
           enum:
             - success
             - failed
+        runner:
+          description: Runner the run was placed on (the runtime kind for built-in runners). Present when grouped by it; null when unrecorded.
+          type:
+            - string
+            - "null"
+        compute_cost_source:
+          description: "Where the compute cost came from: `runtime`, `provider_price`, `runner_rate` or `rate_table`; null when the run was not priced. Present when grouped by it; null when unrecorded."
+          type:
+            - string
+            - "null"
         executions:
           type: integer
           minimum: 0
@@ -13077,6 +13467,31 @@ components:
               minimum: 0
             - type: "null"
           description: Recorded cost in USD; null when no execution in the row recorded a cost.
+        compute_runs:
+          description: Executions whose runtime reported compute usage.
+          type: integer
+          minimum: 0
+        compute_wall_time_ms:
+          description: Sandbox wall time of those executions.
+          type: integer
+          minimum: 0
+        compute_queue_ms:
+          anyOf:
+            - type: number
+              minimum: 0
+            - type: "null"
+        compute_cpu_seconds:
+          description: Null when no execution in the row measured CPU.
+          anyOf:
+            - type: number
+              minimum: 0
+            - type: "null"
+        compute_cost_usd:
+          description: "Compute cost: the list price of the measured usage, not the provider's invoice. Null when no execution in the row was priced."
+          anyOf:
+            - type: number
+              minimum: 0
+            - type: "null"
       required:
         - executions
         - tasks
@@ -16474,15 +16889,19 @@ components:
         totalUsd:
           type: number
           minimum: 0
-          description: Implementation attempts plus the work on the issue's pull request.
+          description: Implementation attempts plus the work on the issue's pull request, model and compute cost.
         implementationUsd:
           type: number
           minimum: 0
-          description: Every implementation attempt, retries and provider replacements included.
+          description: Model cost of every implementation attempt, retries and provider replacements included.
         pullRequestUsd:
           type: number
           minimum: 0
-          description: Follow-ups, `/fix`, reviews, Ultrafix cycles and merge-conflict resolution on the issue's pull request.
+          description: Model cost of follow-ups, `/fix`, reviews, Ultrafix cycles and merge-conflict resolution on the issue's pull request.
+        computeUsd:
+          type: number
+          minimum: 0
+          description: "Compute cost of the issue's runs: the list price of their measured sandbox usage, not the provider's invoice."
         taskCount:
           type: integer
           minimum: 0
@@ -16493,6 +16912,7 @@ components:
         - totalUsd
         - implementationUsd
         - pullRequestUsd
+        - computeUsd
         - taskCount
       additionalProperties: false
       description: What one plan issue has cost so far.
@@ -16733,7 +17153,7 @@ components:
         totalUsd:
           type: number
           minimum: 0
-          description: Planning plus implementation plus pull request work.
+          description: Planning plus implementation plus pull request work plus the compute cost of the plan's runs. The plan spend ceiling counts this total.
         breakdown:
           type: object
           properties:
@@ -16744,14 +17164,20 @@ components:
             implementationUsd:
               type: number
               minimum: 0
+              description: Model cost of implementation attempts.
             pullRequestsUsd:
               type: number
               minimum: 0
-              description: Work on the plan issues' pull requests and on the epic pull request.
+              description: Model cost of work on the plan issues' pull requests and on the epic pull request.
+            computeUsd:
+              type: number
+              minimum: 0
+              description: "Compute cost of the plan's runs: the list price of their measured sandbox usage, not the provider's invoice. Runs on a runner with no known rate add nothing; idle runner cost is never included."
           required:
             - planningUsd
             - implementationUsd
             - pullRequestsUsd
+            - computeUsd
           additionalProperties: false
         issues:
           type: array
@@ -16770,15 +17196,21 @@ components:
             totalUsd:
               type: number
               minimum: 0
+              description: Model cost; included in `pullRequestsUsd`.
+            computeUsd:
+              type: number
+              minimum: 0
+              description: Compute cost; included in `breakdown.computeUsd`.
             taskCount:
               type: integer
               minimum: 0
           required:
             - prNumber
             - totalUsd
+            - computeUsd
             - taskCount
           additionalProperties: false
-          description: Reviews and fixes of the epic pull request itself; included in `pullRequestsUsd`.
+          description: Reviews and fixes of the epic pull request itself.
         lowerBound:
           type: boolean
           description: "True when a linked task is still running or has a run whose cost was not recorded: the total is a lower bound."
@@ -19360,6 +19792,235 @@ components:
           description: Start despite preflight errors. Applies to epic and auto-merge starts only; the acknowledgement is recorded in the plan's history.
           type: boolean
       additionalProperties: {}
+    RemoteRunner:
+      type: object
+      properties:
+        id:
+          type: string
+          description: Runner id; shares the runner id syntax of `agent_runners`.
+        name:
+          type: string
+        kind:
+          type: string
+        state:
+          type: string
+          enum:
+            - pending
+            - active
+            - revoked
+          description: "`pending` until the runner enrols, `active` after, `revoked` for good."
+        publicKeyFingerprint:
+          description: "`SHA256:<base64>` of the enrolled public key; null until enrolment."
+          type:
+            - string
+            - "null"
+        enrolmentTokenExpiresAt:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+          description: Expiry of the outstanding enrolment token; null when none is outstanding.
+        lastSeenAt:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+        connectedAt:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+          description: When the runner's current dial-out session was established; null while it has none.
+        disconnectedAt:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+          description: When the runner's last session ended; null before the first.
+        reportedCapacity:
+          anyOf:
+            - type: object
+              propertyNames:
+                type: string
+              additionalProperties: {}
+            - type: "null"
+          description: What the runner last reported about its capacity.
+        labels:
+          type: array
+          items:
+            type: string
+        providerPlugin:
+          description: Plugin that provisioned this runner, if a provider plugin did.
+          type:
+            - string
+            - "null"
+        providerMachineId:
+          type:
+            - string
+            - "null"
+        createdByUserId:
+          type:
+            - string
+            - "null"
+        enrolledAt:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+        revokedAt:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+      required:
+        - id
+        - name
+        - kind
+        - state
+        - publicKeyFingerprint
+        - enrolmentTokenExpiresAt
+        - lastSeenAt
+        - connectedAt
+        - disconnectedAt
+        - reportedCapacity
+        - labels
+        - providerPlugin
+        - providerMachineId
+        - createdByUserId
+        - enrolledAt
+        - revokedAt
+        - createdAt
+        - updatedAt
+      additionalProperties: {}
+      description: A remote runner. Never carries its enrolment token or token hash.
+    RemoteRunnerCreateRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 80
+        id:
+          description: Runner id (lowercase letters, digits and hyphens, starting with a letter); generated when omitted. Built-in runner ids are refused.
+          type: string
+        kind:
+          description: Runner kind; default `remote`.
+          type: string
+        labels:
+          maxItems: 32
+          type: array
+          items:
+            type: string
+        expiresInSeconds:
+          description: Enrolment token lifetime in seconds; default 3600 (one hour), at most one day.
+          type: integer
+          minimum: 60
+          maximum: 86400
+      required:
+        - name
+      additionalProperties: false
+      description: Create a runner.
+    RemoteRunnerEnrolRequest:
+      type: object
+      properties:
+        token:
+          type: string
+          description: The one-time enrolment token.
+        publicKey:
+          type: string
+          description: The runner's Ed25519 public key, as SPKI PEM or base64 SPKI DER.
+      required:
+        - token
+        - publicKey
+      additionalProperties: false
+      description: A runner's enrolment exchange.
+    RemoteRunnerEnrolment:
+      type: object
+      properties:
+        runnerId:
+          type: string
+        hostKey:
+          type: string
+          description: The instance host key (Ed25519, SPKI PEM) the runner pins.
+        hostKeyFingerprint:
+          type: string
+          description: "`SHA256:<base64>` of the host key."
+      required:
+        - runnerId
+        - hostKey
+        - hostKeyFingerprint
+      additionalProperties: false
+      description: The result of a runner's enrolment.
+    RemoteRunnerEnrolmentToken:
+      type: object
+      properties:
+        token:
+          type: string
+          description: One-time enrolment token (`prre_<runner id>.<secret>`). Shown only in this response.
+        expiresAt:
+          type: string
+          format: date-time
+      required:
+        - token
+        - expiresAt
+      additionalProperties: false
+      description: A one-time enrolment token.
+    RemoteRunnerList:
+      type: object
+      properties:
+        runners:
+          type: array
+          items:
+            $ref: "#/components/schemas/RemoteRunner"
+      required:
+        - runners
+      additionalProperties: false
+      description: Every runner of this instance.
+    RemoteRunnerRevocation:
+      type: object
+      properties:
+        runner:
+          $ref: "#/components/schemas/RemoteRunner"
+        closedConnections:
+          type: integer
+          description: Live connections of the runner this API process closed.
+        fencedHolders:
+          type: integer
+          description: Admission ledger holders on this runner that were fenced.
+      required:
+        - runner
+        - closedConnections
+        - fencedHolders
+      additionalProperties: false
+      description: Result of revoking a runner.
+    RemoteRunnerTokenRequest:
+      type: object
+      properties:
+        expiresInSeconds:
+          description: Enrolment token lifetime in seconds; default 3600 (one hour), at most one day.
+          type: integer
+          minimum: 60
+          maximum: 86400
+      additionalProperties: false
+      description: Issue a new enrolment token.
+    RemoteRunnerWithToken:
+      type: object
+      properties:
+        runner:
+          $ref: "#/components/schemas/RemoteRunner"
+        enrolment:
+          $ref: "#/components/schemas/RemoteRunnerEnrolmentToken"
+      required:
+        - runner
+        - enrolment
+      additionalProperties: false
+      description: A pending runner and its one-time enrolment token.
     RepositoryEvent:
       type: object
       properties:
@@ -19464,6 +20125,61 @@ components:
         - timeoutSeconds
       additionalProperties: false
       description: Outcome of a bounded wait for repository change events.
+    RunnerCostRow:
+      type: object
+      properties:
+        runner:
+          type: string
+        compute_runs:
+          type: integer
+          minimum: 0
+        compute_wall_time_ms:
+          type: integer
+          minimum: 0
+        compute_cost_usd:
+          anyOf:
+            - type: number
+              minimum: 0
+            - type: "null"
+          description: What runs on the runner were charged; null when none was priced.
+        billed_while_idle:
+          type: boolean
+          description: The runner is billed while no run is on it (a monthly cost, or a rate marked `billedWhileIdle`).
+        uptime_ms:
+          anyOf:
+            - type: integer
+              minimum: 0
+            - type: "null"
+          description: Uptime counted in the period for a runner billed while idle; null otherwise.
+        hourly_usd:
+          anyOf:
+            - type: number
+              minimum: 0
+            - type: "null"
+          description: Hourly rate the uptime is priced at; null when unknown.
+        rate_source:
+          description: "`runner_rate`, `provider_price` or `rate_table`."
+          type:
+            - string
+            - "null"
+        idle_cost_usd:
+          anyOf:
+            - type: number
+              minimum: 0
+            - type: "null"
+          description: Uptime priced at the hourly rate minus what runs were charged, per day; null when not billed while idle, the rate is unknown, or the export is repository-scoped. Never attributed to a task.
+      required:
+        - runner
+        - compute_runs
+        - compute_wall_time_ms
+        - compute_cost_usd
+        - billed_while_idle
+        - uptime_ms
+        - hourly_usd
+        - rate_source
+        - idle_cost_usd
+      additionalProperties: false
+      description: Compute totals and idle cost of one runner.
     SpriteCapacity:
       type: object
       properties:

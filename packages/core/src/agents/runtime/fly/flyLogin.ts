@@ -174,7 +174,7 @@ export async function startFlyLogin(api: MachinesApi, config: FlyConfig, request
     await reclaimLeftoverLoginMachines(api, config);
     request.signal.throwIfAborted();
     const name = FLY_LOGIN_PREFIX + randomUUID();
-    const slot = new FlyMachineSlot(api, config, name, 'agent-login');
+    const slot = new FlyMachineSlot(api, config, name, { run: 'agent-login' });
     const waitSignal = AbortSignal.any([request.signal, AbortSignal.timeout(slotWaitMs)]);
     try { await slot.acquire(waitSignal); }
     catch (error) {
@@ -198,7 +198,8 @@ export async function startFlyLogin(api: MachinesApi, config: FlyConfig, request
             processes: [{ user: 'root', ignore_app_secrets: true, entrypoint: ['/bin/sh', '-c'], cmd: [flyLoginRelayScript(request)] }], files,
         } };
         request.onProgress?.(`Starting a Fly Machine from ${config.image} for the login…`);
-        try { id = await slot.create(() => api.create(launch)); }
+        // A slot this worker lost while stalled (its entry taken over) creates nothing.
+        try { id = await slot.create(async () => { await slot.confirm(); return api.create(launch); }); }
         catch (error) {
             if (machineLimitRefusal(error)) {
                 throw new RemoteLoginCapacityError('Fly refused the login Machine: the organization is at its machine limit (the Free Plan allows 3 Machines). '
@@ -208,7 +209,7 @@ export async function startFlyLogin(api: MachinesApi, config: FlyConfig, request
         }
     } catch (error) {
         disown?.();
-        slot.releaseUndeleted(id);
+        void slot.releaseUndeleted(id);
         throw error;
     }
     const machine = id;
@@ -219,7 +220,7 @@ export async function startFlyLogin(api: MachinesApi, config: FlyConfig, request
         try { await slot.destroy(machine); }
         catch (error) {
             logger.warn({ app: config.app, machine, err: error }, 'Could not destroy the Fly Machine used for an agent login');
-            slot.releaseUndeleted(machine);
+            void slot.releaseUndeleted(machine);
         } finally {
             // Destroyed, or left to the next sweep (by its deadline, or its lapsed lease).
             disown?.();

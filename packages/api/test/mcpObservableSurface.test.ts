@@ -339,7 +339,7 @@ test('observable MCP surface keeps receipts, errors, overview, docs and previews
     'queue', 'queued', 'read', 'refining', 'repositories', 'repository', 'resource', 'retryable', 'review',
     // The resources capability the Skills extension requires alongside it.
     'resources',
-    'role', 'running', 'section', 'since', 'stage', 'started', 'state', 'status', 'stopped', 'submitted', 'success', 'true',
+    'role', 'runners', 'running', 'section', 'since', 'stage', 'started', 'state', 'status', 'stopped', 'submitted', 'success', 'true',
     'timing', 'token_endpoint_auth_methods_supported', 'tool', 'transport', 'truncated', 'tunnel_id',
     'ultrafix', 'unknown', 'until', 'validation', 'workflow',
     // Comment attachment fields and selectors returned by get_pull_request_discussion.

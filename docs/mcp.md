@@ -1012,8 +1012,10 @@ protocol envelopes, tool inputs, and tool results are excluded.
 `admission.enabled`, the global limit and its source, and globally and per
 direct agent the ceiling, the executions holding a slot by state, nested
 executions apart from those holders, launches waiting split by reason
-(`globalLimit`, `agentCeiling`, a recovering holder, or a first reply still
-pending) and queue jobs deferred until their agent has capacity. It also
+(`globalLimit`, `agentCeiling`, `runnerLimit`, a recovering holder, or a first
+reply still pending) and queue jobs deferred until their agent has capacity.
+`runners` gives the same holder and waiter counts per runner (Docker, Sprites,
+Fly Machines, operator runners), with each runner's own limit. It also
 lists queue worker concurrency and repository workflow slots, each labelled.
 With admission off it says so and still returns those limits. `global.configuration`
 compares the stored limit and generation with the configured ones; when

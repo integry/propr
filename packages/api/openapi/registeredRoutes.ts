@@ -3,6 +3,7 @@ import { createPluginRouteEntries } from '../pluginRouteRegistry.js';
 import { createIdleShutdownRouteEntries } from '../idleShutdownRouteRegistry.js';
 import { createProprUpdateRouteEntries } from '../proprUpdateRouteRegistry.js';
 import { createInstanceSpritesRouteEntries } from '../instanceSpritesRouteRegistry.js';
+import { createRunnerRouteEntries } from '../runnerRouteRegistry.js';
 import type { RequestHandler } from 'express';
 import type { InstancePermission } from '@propr/shared';
 import {
@@ -51,6 +52,7 @@ export function listRegistryRouteEntries(): RouteEntry[] {
     ...createIdleShutdownRouteEntries(placeholderDeps()),
     ...createProprUpdateRouteEntries(placeholderDeps()),
     ...createInstanceSpritesRouteEntries(placeholderDeps()),
+    ...createRunnerRouteEntries(placeholderDeps()),
     ...createManagementRouteEntries(placeholderDeps()),
   ];
 }

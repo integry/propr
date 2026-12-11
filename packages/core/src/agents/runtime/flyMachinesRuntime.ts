@@ -1,10 +1,9 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { isAgentLoginSupported } from '@propr/shared';
-import { admitCostExecution, refuseCostExecution, settleCostCapStop } from '../../claude/docker/dockerCostCap.js';
+import { admitCostExecution, refuseCostExecution } from '../../claude/docker/dockerCostCap.js';
 import logger from '../../utils/logger.js';
 import { repositoryWorkflowExecution } from '../../workflow/workflowExecution.js';
 import { getExecutionOwnershipContext } from '../../claude/docker/dockerExecutionOwnership.js';
-import { settleTimeoutStop, settleWatchdogStop } from '../../claude/docker/dockerExecutionSettlement.js';
 import type { ExecutionResult } from '../../claude/docker/dockerExecutor.js';
 import { startLiveOutputStreaming } from '../../claude/docker/dockerLiveOutputStreaming.js';
 import { assertNativeLogAdmission } from '../../diagnostics/managedLogRuntime.js';
@@ -13,10 +12,12 @@ import { extensionLaunchRefusal } from './extensionCapabilities.js';
 import { MAX_PROVIDER_OUTPUT_BYTES } from '../impl/utils/boundedProviderOutput.js';
 import { LazyOutputStreams, type AgentRunOptions } from './dockerRuntime.js';
 import { MachinesClient, type MachinesApi } from './fly/api.js';
-import { FlyMachineSlot } from './fly/capacity.js';
-import { flyConfig } from './fly/config.js';
+import { FlyMachineSlot, flySlotCharge } from './fly/capacity.js';
+import { flyConfig, type FlyConfig } from './fly/config.js';
+import { FlyRunnerCapacity, type FlyMachinesRunner, type FlyRunnerUsage } from './fly/flyRunnerCapacity.js';
 import { FlyPackageImages } from './fly/derivedImage.js';
-import { createFlyAgentMachine, dispatchFlyRun, flyDispatchUsage } from './fly/dispatch.js';
+import { createFlyAgentMachine, dispatchFlyRun } from './fly/dispatch.js';
+import { assertFlyRunNetwork, flyRunComputeUsage, settleFlyRun, throwWithFlyRecovery } from './fly/runSettlement.js';
 import { applyOutputDiagnostics, OUTPUT_READ_LIMIT, scanFile, WorkspaceFiles } from './fly/files.js';
 import { prepareLaunch, unsupportedFlyAgentType, unsupportedFlyMount } from './fly/launch.js';
 import { flyCliVersionRefusal } from './fly/flyCliVersions.js';
@@ -31,7 +32,8 @@ import { remoteRuntimePackageSource } from './agentRuntimeRemotePackages.js';
 import { startRunPipeline } from './runPipeline.js';
 import { startupStep } from './startupStep.js';
 import { rejectInterruptedBeforeStart } from './remoteRunStop.js';
-import type { AgentRunConfigSelection, AgentRunHandle, AgentRunLiveness, AgentRunSpec, AgentRuntime } from './types.js';
+import type { AgentRunConfigSelection, AgentRunConfigSpec, AgentRunHandle, AgentRunLiveness, AgentRunSpec, AgentRuntime, AgentRuntimeCapacity } from './types.js';
+import { flyRuntimeAdmission } from './fly/flyAdmission.js';
 import type { RemoteLoginProcess, RemoteLoginRequest } from './remoteLogin.js';
 import { isRemoteAgentType } from './remoteRunMounts.js';
 import type { AgentType } from '../types.js';
@@ -51,15 +53,36 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
     readonly capabilities = FlyMachinesRuntime.capabilities;
     readonly unsupportedMount = unsupportedFlyMount;
 
+    /** Admitted at dispatch; see `flyRuntimeAdmission`. */
+    readonly admission = flyRuntimeAdmission(() => this.client ?? new MachinesClient(flyConfig(this.environment)), () => flyConfig(this.environment).app);
+
+    private readonly images: FlyPackageImages | undefined;
+    private readonly limits: FlyRunnerCapacity;
+
     constructor(private readonly client?: MachinesApi, private readonly environment = process.env,
         // The list Fly Machines accepted. It is re-checked against the agent image's package index before
         // a Machine is created to install it (a build or a start-time install), not when a derived image already has it.
         private readonly loadPackages: AgentRuntimePackageLoader = remoteRuntimePackageSource('fly-machines'),
         // Configured runtime packages run from a derived image built once per base image and list. A
         // custom Machines client comes without the registry, so its runs install them at Machine start.
-        private readonly images: FlyPackageImages | undefined = client ? undefined : new FlyPackageImages()) {}
+        // `runner`: the runner served (its id and operator limit); `usage`: a test seam for its usage set.
+        options: FlyPackageImages | { images?: FlyPackageImages; runner?: FlyMachinesRunner; usage?: FlyRunnerUsage } = {}) {
+        const settings = options instanceof FlyPackageImages ? { images: options } : options;
+        this.images = 'images' in settings ? settings.images : client ? undefined : new FlyPackageImages();
+        this.limits = new FlyRunnerCapacity(environment, settings.runner, settings.usage, () => this.client ?? new MachinesClient(flyConfig(this.environment)));
+    }
 
-    unsupportedAgentConfig(config: AgentRunConfigSelection | null, spec: AgentRunSpec) {
+    /** Inferred from `PROPR_FLY_MACHINES_MAX` (unlimited without it); see `FlyRunnerCapacity.capacity`. */
+    capacity(): Promise<AgentRuntimeCapacity> {
+        return this.limits.capacity();
+    }
+
+    /** The run configuration, with the runner's shared usage set while agent-run admission is on. */
+    private config(): FlyConfig {
+        return this.limits.config();
+    }
+
+    unsupportedAgentConfig(config: AgentRunConfigSelection | null, spec: AgentRunConfigSpec) {
         const refusal = unsupportedFlyAgentType(spec.profile.agentType);
         if (refusal) return refusal;
         return flyCliVersionRefusal(config);
@@ -82,6 +105,7 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
 
     async close() {
         this.stopSweeps?.(); this.stopSweeps = undefined;
+        this.limits.close();
     }
 
     async inspectTaskLiveness(taskId: string): Promise<AgentRunLiveness> {
@@ -94,7 +118,7 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
      */
     async startLogin(request: RemoteLoginRequest): Promise<RemoteLoginProcess> {
         if (!flyLoginSupported(request.agentType)) throw new Error(`Fly Machines cannot run the ${request.agentType} login`);
-        const config = flyConfig(this.environment);
+        const config = this.config();
         const { startFlyLogin } = await import('./fly/flyLogin.js');
         return startFlyLogin(this.client ?? new MachinesClient(config), config, request);
     }
@@ -118,16 +142,15 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
         const extension = extensionLaunchForRun(this.kind, [], { ...options, agentRun: { spec } });
         const extensionRefusal = extension && extensionLaunchRefusal(this, extension.requires);
         if (extensionRefusal) throw extensionRefusal;
-        if ((spec.network.mode !== 'bridge' && !(spec.workspace.mode === 'none' && spec.network.mode === 'none')) || spec.network.restriction || spec.network.policy?.mode === 'restricted' ||
-            spec.mcpGrant?.network || spec.mcpGrant?.transport === 'private-network') throw new Error('Fly Machines requires open networking and a reachable MCP URL');
+        assertFlyRunNetwork(spec);
         assertNativeLogAdmission(options.diagnostics);
-        const config = flyConfig(this.environment);
+        const config = this.config();
         // Credentials recovered from an orphaned Machine after this point make the ones staged here stale (see execute).
         const credentials = new FlyRunCredentials(name => prepareLaunch(spec, options, config, { extension, name }), { app: config.app, provider: spec.profile.agentType, taskId: options.taskId, run: spec.name });
         let prepared = credentials.prepared;
         const api = this.client ?? new MachinesClient(config, credentials.secrets);
         const ownership = getExecutionOwnershipContext();
-        const external = AbortSignal.any([options.signal, ownership?.signal].filter((s): s is AbortSignal => !!s));
+        const external = AbortSignal.any([options.signal, ownership?.signal, options.executionAdmission?.signal].filter((s): s is AbortSignal => !!s));
         const workspace = new WorkspaceFiles();
         const output = new LazyOutputStreams();
         const forced = new AbortController();
@@ -141,11 +164,13 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
         let timedOut = false;
         let costMessage: string | undefined;
         let callbackError: unknown;
+        let admissionLost: unknown;
         const hasWorkspaceResult = spec.workspace.mode === 'clone';
         let workspaceSafeToDestroy = !hasWorkspaceResult;
         let credentialsPending = !!prepared.credentialPath;
         let keepLocalBundle = false;
-        const slot = new FlyMachineSlot(api, config, prepared.launch.name, spec.name);
+        const { admitted, nestedShared } = flySlotCharge(options.executionAdmission, config);
+        const slot = new FlyMachineSlot(api, config, prepared.launch.name, { run: spec.name, holder: admitted, refuse: nestedShared });
         const machineLocation = () => `Fly app ${config.app}, Machine ${id}, ${RUN}/workspace`;
         const credentialRecovery = () => `Recover credentials from Fly app ${config.app}, Machine ${id}, ${prepared.credentialPath}`;
         let destroyed: Promise<void> | undefined;
@@ -193,6 +218,10 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
             if (refusal) return refuseCostExecution(refusal, preserve);
             external.throwIfAborted();
             if (stopping) throw new Error('Fly run stopped before creation');
+            // Admission: record the Machine's unique launch name before it can exist. The Machine
+            // is created inert (its agent waits on the start gate); the gate opens only after
+            // `confirmHeld` below, so a Machine whose create outlived a recovery never runs.
+            await options.executionAdmission?.attach(prepared.launch.name);
             const signal = AbortSignal.any([external, forced.signal]);
             const beforeCreation = (error: unknown): never => { external.throwIfAborted(); throw stopping ? new Error('Fly run stopped before creation') : error; };
             // Orphans of a lost worker would otherwise keep their Machines, and Fly capacity, until their guests give up.
@@ -202,7 +231,7 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
             // Compute time for every Fly run is measured from here: waiting for a derived image (or a
             // shared build that then failed) and for a capacity slot are part of the run, each its own field.
             const dispatchedAt = Date.now();
-            const dispatch = await dispatchFlyRun({ images: this.images, loadPackages: this.loadPackages, api, config, prepared, signal, run: spec.name, slot })
+            const dispatch = await dispatchFlyRun({ images: this.images, loadPackages: this.loadPackages, api, config, prepared, signal, run: spec.name, slot, admitted, nestedShared })
                 .catch(beforeCreation);
             let agentStartedAt: number | undefined;
             let installs = new FlyStartInstalls(spec.name, dispatch.image.selection.install, prepared.packageServers);
@@ -325,6 +354,12 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
                     async start(machine) {
                         if (stopping) return false;
                         await installs.readCompleted(api, machine, forced.signal);
+                        // Admission fence: the Machine exists and stays inert behind its start gate, so a
+                        // recovery from here on finds and destroys it. A recovery that ran while the create
+                        // was still in flight saw no Machine and may have released the holder; then the
+                        // holder is gone and the gate must never open.
+                        try { await options.executionAdmission?.confirmHeld(); }
+                        catch (error) { admissionLost = error; requestStop(); return false; }
                         // A lost exec response can still have opened the guest gate.
                         mayHaveStarted = true;
                         const response = await api.exec(machine, ['/usr/bin/touch', RUN + '/start'], forced.signal).catch(() => undefined);
@@ -382,23 +417,11 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
                 await live?.close().catch(() => {});
             }
             if (callbackError) throw callbackError;
+            if (admissionLost) throw admissionLost;
             const result: ExecutionResult = pipeline.result(exitCode);
-            // Every Fly run on the same basis: wall time from dispatch, provisioning up to the agent start,
-            // with the derived-image wait, the capacity queue and each start-time install (runtime packages,
-            // package MCP servers) as their own fields.
-            result.computeUsage = { runtime: this.kind, wallTimeMs: Date.now() - dispatchedAt,
-                ...(agentStartedAt !== undefined && { provisioningMs: agentStartedAt - dispatchedAt }),
-                ...flyDispatchUsage(dispatch, config),
-                ...installs.usage(),
-                cpuSeconds: null, peakMemoryBytes: null, avgMemoryBytes: null, costUsd: null, costSource: null };
+            result.computeUsage = flyRunComputeUsage(this.kind, { dispatchedAt, agentStartedAt, dispatch, config, installs });
             applyOutputDiagnostics(result, truncated, missing, failures);
-            return new Promise((resolve, reject) => {
-                if (costMessage) settleCostCapStop(costMessage, result, { preserveOutput: preserve, resolve, reject });
-                else if (pipeline.watchdog.trip) settleWatchdogStop(pipeline.watchdog.trip, result, preserve, { resolve, reject });
-                else if (timedOut) settleTimeoutStop(timeout, result, preserve, { resolve, reject });
-                else if (external.aborted) reject(external.reason);
-                else resolve(interrupted ? { ...result, interrupted: true } : result);
-            });
+            return settleFlyRun(result, { costMessage, trip: pipeline.watchdog.trip, timedOut, timeout, preserve, external, interrupted });
         };
         // An interrupt before the agent could start ends the run before it does anything.
         const result = rejectInterruptedBeforeStart(spec.name, execute, () => interrupted && !mayHaveStarted && !external.aborted).finally(async () => {
@@ -414,21 +437,12 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
             // A confirmed deletion frees the slot (see destroy). Only a run that never created a Machine
             // frees it now; a Machine kept for recovery, or one a lost create may have launched, keeps
             // its slot until Fly confirms it is gone.
-            try { await destroy(); } finally { if (!destroyed) slot.releaseUndeleted(id); }
+            // Awaited: a Machine kept past an admitted run takes its usage entry before the run's holder is released.
+            try { await destroy(); } finally { if (!destroyed) await slot.releaseUndeleted(id); }
         }).catch(async error => {
             // Transport cleanup calls release even when wait rejected before complete.
             keepLocalBundle = workspace.hasBundle;
-            const recovery: string[] = [];
-            if (keepLocalBundle) recovery.push('Recover the workspace bundle from ' + workspace.location);
-            else {
-                if (id && !workspaceSafeToDestroy) recovery.push('Check for a workspace result at ' + machineLocation());
-                await workspace.release();
-            }
-            if (id && credentialsPending) recovery.push(credentialRecovery());
-            if (!recovery.length) throw error;
-            const instructions = recovery.join('. ');
-            logger.warn({ run: spec.name }, instructions);
-            throw new Error(`${error instanceof Error ? error.message : String(error)}. ${instructions}`, { cause: error });
+            return throwWithFlyRecovery(error, { name: spec.name, workspace, machine: id, workspaceSafeToDestroy, credentialsPending, machineLocation, credentialRecovery });
         });
         void result.catch(() => {});
         return {

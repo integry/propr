@@ -20,7 +20,7 @@ import {
   buildAgentConfig,
   getAgentSubmitLabel,
   shouldLoginAfterSave,
-  showsPastedCredentials, storedCredentialAgentId,
+  showsPastedCredentials, storedCredentialAgentId, agentRuntimeIds,
   updateModelReasoningLevel,
   validateAgentFormData,
   type AgentFormData,
@@ -48,7 +48,8 @@ interface AgentConfigModalProps {
 }
 
 function runtimeFormState(runtimeData: AgentExecutionCapabilities | undefined, formData: AgentFormData, agent: AgentConfig | null) {
-  const runtimeName = formData.runtime || runtimeData?.defaultRuntime;
+  // With a runner list, its preferred (first) runner.
+  const runtimeName = agentRuntimeIds(formData.runtime)[0] || runtimeData?.defaultRuntime;
   const runtime = runtimeData?.runtimes.find(item => item.runtime === runtimeName);
   const typeUnsupported = !!runtime && !runtime.agentTypes.includes(formData.type);
   const savedRuntime = runtimeData?.agents.find(item => item.id === agent?.id && item.runtime === runtimeName);
@@ -69,7 +70,8 @@ function editAgentFormData(agent: AgentConfig): AgentFormData {
   const cliVersionType = getCliVersionType(agent);
   return {
     ...config,
-    ...(runtime && { runtime: runtime.trim().toLowerCase() }),
+    // A runner list is edited as its comma-separated ids; the API stores it as an ordered list again.
+    ...(runtime && { runtime: agentRuntimeIds(runtime).join(',') }),
     defaultModel: agent.type === 'pi' ? agent.defaultModel : agent.defaultModel || agent.supportedModels[0],
     modelCustomLabels: agent.modelCustomLabels || {},
     modelReasoningLevels: agent.modelReasoningLevels || {},
@@ -323,7 +325,7 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
 
         <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto p-4 space-y-3">
           {!modelsOnly && <>
-            <AgentRuntimeSelector data={runtimeData} value={formData.runtime}
+            <AgentRuntimeSelector data={runtimeData} value={agentRuntimeIds(formData.runtime).join(',') || undefined}
               onChange={runtime => setFormData(current => ({ ...current, runtime }))} />
             <AgentTypeSelector value={formData.type} onChange={handleTypeChange} runtime={runtime} />
 

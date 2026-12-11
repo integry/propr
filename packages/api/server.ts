@@ -160,7 +160,10 @@ import { createFlySelfUpdate, notifyFlyUpdateOutcome, reconcileFlyUpdateAtBoot }
 import { notifyAdministratorsOfFlyUpdate } from './services/proprUpdate/flyUpdateNotice.js';
 import { createInstanceSpritesRouteEntries } from './instanceSpritesRouteRegistry.js';
 import { createInstanceSpritesRoutes } from './routes/instanceSpritesRoutes.js';
+import { createRunnerRouteEntries } from './runnerRouteRegistry.js';
+import { createRunnerRoutes } from './routes/runnerRoutes.js';
 import { createIdleActivityMiddleware, createWakeHandler, startApiIdleShutdown } from './idleShutdownIntegration.js';
+import { startRunnerSessions } from './runnerSessionSetup.js';
 import { registerDesktopApiBoundary } from './desktopApiBoundary.js';
 import {
   startVisualPreviewOAuthRefreshScheduler,
@@ -375,6 +378,7 @@ let desktopPairingCleanupTimer: NodeJS.Timeout | undefined;
 let visualPreviewOAuthRefreshScheduler: VisualPreviewOAuthRefreshScheduler | undefined;
 let connectMcpRegistration: ConnectRegistrationManager | undefined;
 let stopApiIdleShutdown: (() => Promise<void>) | undefined;
+let runnerSessions: ReturnType<typeof startRunnerSessions> | undefined;
 
 function createDemoTaskQueue(): Queue {
   return {
@@ -468,6 +472,11 @@ export function setupRoutes(): void {
   app.get('/api/instance/extensions/v1/oauth/client-metadata.json', extensionRoutes.clientMetadata);
   // MCP authenticates its own bearer tokens before the shared API guard.
   mountMcp(app, { db, taskQueue, redisClient, runtimeBuildQueue });
+  // INTENTIONALLY UNAUTHENTICATED: a runner's enrolment exchange. The
+  // one-time, short-lived enrolment token an administrator issued is the
+  // credential; it is compared in constant time and consumed on success.
+  const runnerRoutes = createRunnerRoutes({ database: db });
+  app.post('/api/runners/enrol', createDiscoveryRequestRateLimiter(), runnerRoutes.enrol);
   // Starts plans that wait for prerequisite plans once those land.
   if (!demoMode) installPlanStartRunner();
   // Worker-only: run-scoped MCP grants for agent containers, authenticated by
@@ -633,6 +642,7 @@ export function setupRoutes(): void {
     ...createIdleShutdownRouteEntries(idleShutdownRoutes),
     ...createProprUpdateRouteEntries(proprUpdateRoutes),
     ...createInstanceSpritesRouteEntries(instanceSpritesRoutes),
+    ...createRunnerRouteEntries(runnerRoutes),
     ...createManagementRouteEntries({
       adminRoutes,
       adminMcpRoutes,
@@ -938,6 +948,9 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
         countSessions: () => socketService.getConnectedClientCount(),
         log: { info: (details, message) => console.log(`[idle-shutdown] ${message}`, details) },
       });
+      // Dial-out runner sessions: their own WebSocket endpoint and authentication,
+      // outside the Express pipeline, so they are not idle-shutdown activity.
+      runnerSessions = startRunnerSessions({ server: httpServer, database: db, redis: getIoRedisClient() });
       await initializeUltrafix(getIoRedisClient());
       // A plan that lands here (its epic PR's webhook) closes its epic tracking issue.
       registerEpicTrackingIssueLandingSubscriber();
@@ -1006,6 +1019,7 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
           { name: 'config reload subscriber', close: () => configReloadSubscription?.close() ?? Promise.resolve() },
           { name: 'ultrafix state redis', close: () => closeUltrafixStateRedis() },
           { name: 'idle shutdown activity', close: () => stopApiIdleShutdown?.() ?? Promise.resolve() },
+          { name: 'runner sessions', close: () => runnerSessions?.close() ?? Promise.resolve() },
           { name: 'socket service', close: () => closeSocketService() },
           { name: 'browser sessions', close: () => socketAuthMiddleware.close() },
           { name: 'io redis client', close: () => getIoRedisClient().quit() }

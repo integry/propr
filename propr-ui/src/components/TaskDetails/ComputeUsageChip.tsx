@@ -3,30 +3,34 @@ import { runtimeLabel, isBetaAgentRuntime } from '@propr/shared';
 import React from 'react';
 import { Cpu } from 'lucide-react';
 import type { ComputeUsage } from './types';
-import { formatComputeCost, formatMemory, formatWallTime, isFiniteNumber } from './computeUsage';
+import { COMPUTE_COST_SOURCE_LABELS, COMPUTE_LIST_PRICE_NOTE, formatComputeCost, formatMemory, formatWallTime, isFiniteNumber } from './computeUsage';
 
 /**
  * The sandbox's own consumption beside the token cost:
- * `⚙ 4m 12s · 182.4 CPU-s · 1.2 GiB peak · $0.03`. Unmeasured figures are left out.
+ * `⚙ 4m 12s · 182.4 CPU-s · 1.2 GiB peak · $0.03 (runner rate)`. Unmeasured figures
+ * are left out. The cost names where it came from, and the tooltip says it is
+ * the list price of the measured usage, not the provider's invoice.
  */
 export const ComputeUsageChip: React.FC<{ computeUsage?: ComputeUsage }> = ({ computeUsage }) => {
   if (!computeUsage) return null;
-  const { runtime, wallTimeMs, queueMs, cpuSeconds, peakMemoryBytes, avgMemoryBytes, costUsd, costSource } = computeUsage;
+  const { runtime, runner, wallTimeMs, queueMs, cpuSeconds, peakMemoryBytes, avgMemoryBytes, costUsd, costSource } = computeUsage;
+  const sourceLabel = costSource ? COMPUTE_COST_SOURCE_LABELS[costSource] ?? costSource : undefined;
   const parts = [formatWallTime(wallTimeMs)];
   if (isFiniteNumber(queueMs)) parts.push(`${formatWallTime(queueMs)} queued`);
   if (isFiniteNumber(cpuSeconds)) parts.push(`${cpuSeconds.toFixed(1)} CPU-s`);
   if (isFiniteNumber(peakMemoryBytes)) parts.push(`${formatMemory(peakMemoryBytes)} peak`);
-  if (isFiniteNumber(costUsd)) parts.push(formatComputeCost(costUsd));
+  if (isFiniteNumber(costUsd)) parts.push(`${formatComputeCost(costUsd)}${sourceLabel ? ` (${sourceLabel})` : ''}`);
   const details = [
     `Runtime: ${runtime}`,
+    ...(runner && runner !== runtime ? [`Runner: ${runner}`] : []),
     `Wall time: ${formatWallTime(wallTimeMs)}`,
     ...(isFiniteNumber(queueMs) ? [`Queue time: ${formatWallTime(queueMs)}`] : []),
     isFiniteNumber(cpuSeconds) ? `CPU: ${cpuSeconds.toFixed(1)} s` : 'CPU: not measured',
     isFiniteNumber(peakMemoryBytes) ? `Peak memory: ${formatMemory(peakMemoryBytes)}` : 'Memory: not measured',
     ...(isFiniteNumber(avgMemoryBytes) ? [`Average memory: ${formatMemory(avgMemoryBytes)}`] : []),
     isFiniteNumber(costUsd)
-      ? `Compute cost: ${formatComputeCost(costUsd)} (${costSource === 'runtime' ? 'reported by the runtime' : 'from the rate table'})`
-      : 'Compute cost: not priced',
+      ? `Compute cost: ${formatComputeCost(costUsd)} (${sourceLabel ?? 'source unknown'}). ${COMPUTE_LIST_PRICE_NOTE}`
+      : 'Compute cost: not priced (no rate is known for this runner)',
   ];
   return (
     <span

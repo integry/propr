@@ -50,8 +50,8 @@ for (const width of [390, 1440]) {
     const consumption = page.getByRole('group', { name: 'Consumption' }).locator('visible=true').first();
     await expect(consumption).toContainText('↑2.5M↓41.3k');
     const chip = consumption.getByTestId('compute-usage-chip');
-    await expect(chip).toHaveText('16m 52s · 384.6 CPU-s · 1.4 GiB peak · $0.02');
-    await expect(chip).toHaveAttribute('title', /Runtime: docker .*Average memory: 922 MiB .*Compute cost: \$0\.02 \(from the rate table\)/);
+    await expect(chip).toHaveText('16m 52s · 384.6 CPU-s · 1.4 GiB peak · $0.02 (rate table)');
+    await expect(chip).toHaveAttribute('title', /Runtime: docker .*Average memory: 922 MiB .*Compute cost: \$0\.02 \(rate table\)\. .*not the provider.s invoice/);
     if (process.env.PROPR_CAPTURE_PREVIEWS) {
       await mkdir('../.propr/previews', { recursive: true });
       await page.screenshot({ animations: 'disabled', path: `../.propr/previews/task-compute-usage-${width}.png` });

@@ -647,6 +647,8 @@ export * from './proprRuntimePaths.js';
 // Agents: definition/run contract and the UTC cron evaluator shared by the
 // API, MCP, CLI, UI, worker and scheduler.
 export * from './agentRuntimeCapabilities.js';
+export * from './agentRunners.js';
+export * from './remoteRunners.js';
 export * from './agentExecutionCapabilities.js';
 export * from './automationDefinitions.js';
 export * from './automationTemplates.js';
@@ -719,4 +721,11 @@ export {
   parseAutoResolveMergeConflictsMaxAttempts,
   isAutoResolveMergeConflictsMaxAttempts,
 } from './mergeConflictSettings.js';
+
+// The agent run Docker renderer and the `propr runner` protocol, shared by core and the CLI.
+export * from './agentRunDocker.js';
+export * from './tarArchive.js';
+export * from './computeUsageParsers.js';
+export * from './runnerProtocol.js';
+export * from './runnerTransport.js';
 export * from './proprChannel.js';

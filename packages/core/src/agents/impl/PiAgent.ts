@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { executeWithExtensions } from '../../extensions/extensionLaunch.js';
+import { executeWithExtensions, isExtensionAgentLaunch } from '../../extensions/extensionLaunch.js';
 import { assertToolPolicySupported, withPromptOnlyToolPolicy } from '../agentToolPolicy.js';
 import { prepareAgentGitAccess, prepareAnalysisGitAccess } from '../agentGitAccess.js';
 import logger from '../../utils/logger.js';
@@ -25,8 +25,8 @@ import { failedExecutionResult } from './utils/failedAgentExecution.js';
 import { DEFAULT_AGENT_EXECUTION_TIMEOUT_MS } from '../constants.js';
 import { NoDefaultModelConfiguredError } from '../../config/modelAliases.js';
 import { assertNativeGoalRuntime, getAgentRuntime, runAgent } from '../runtime/registry.js';
-import { effectiveAgentRuntimeName } from '../runtime/agentRuntimePackageProfile.js';
-import { FLY_MACHINES_AGENT_RUNTIME, selectedAgentRuntimeName, SPRITES_AGENT_RUNTIME } from '../runtime/runtimeSelection.js';
+import { effectiveAgentRuntimeKind } from '../runtime/agentRuntimePackageProfile.js';
+import { FLY_MACHINES_AGENT_RUNTIME, agentRuntimeConfigured, selectedAgentRuntimeKind, SPRITES_AGENT_RUNTIME } from '../runtime/runtimeSelection.js';
 import { attachComputeUsage } from '../runtime/computeUsage.js';
 import { createPiSessionSavedDetector, findPiGoalSessionFile, preparePiGoalSession, type PiGoalSession } from './utils/piGoalSession.js';
 import { stageRemoteGoalSession, type CollectedGoalSession } from '../runtime/goalSessionState.js';
@@ -174,7 +174,7 @@ export class PiAgent implements Agent {
             const invocation = this.buildRunSpec({ worktreePath, gitMountArgs, modelName: effectiveModel, thinkingLevel, issueNumber: issueRef.number, taskId, toolPolicy: options.toolPolicy, goalSession, environment }, githubToken);
             const sessionReporter = createSessionReporter(onSessionId, goalSession);
             const { result, usageMetrics } = await executeWithUsageTracking('pi', async () => runAgent(this.config, invocation.spec, {
-                agentAlias: this.config.alias, extensionAgentLaunch: !!options.extensions, diagnostics: this.diagnosticContext(invocation),
+                agentAlias: this.config.alias, extensionAgentLaunch: isExtensionAgentLaunch(options), diagnostics: this.diagnosticContext(invocation),
                 timeout: this.timeoutMs, cwd: worktreePath, ...sessionReporter.streamOptions, onContainerId, worktreePath, taskId,
                 stdinData: prompt, extraEnvVars: { ...invocation.configEnv, ...invocation.secretEnv },
                 streamToRedis: true, streamStderrToRedis: true, preserveOutputOnTimeout: true, model: effectiveModel,
@@ -376,7 +376,7 @@ export class PiAgent implements Agent {
         const model = this.config.defaultModel || this.config.supportedModels[0];
         if (!model) return false;
         try {
-            const runtime = this.config.runtime?.trim() ? selectedAgentRuntimeName(this.config) : await effectiveAgentRuntimeName(this.config);
+            const runtime = agentRuntimeConfigured(this.config) ? selectedAgentRuntimeKind(this.config) : await effectiveAgentRuntimeKind(this.config);
             if (isRemoteRuntime(runtime)) return checkStoredPiCredentials(this.config, model).status === 'ready';
             return (await this.checkCredentials(model)).status === 'ready';
         } catch {
@@ -393,7 +393,7 @@ export class PiAgent implements Agent {
     async checkCredentials(model: string, run?: PiAuthCheckRunner): Promise<AgentCredentialCheckResult> {
         const provider = piAuthProvider(model);
         const configPath = resolvePiConfigPath(this.config);
-        const result = !run && isRemoteRuntime(selectedAgentRuntimeName(this.config))
+        const result = !run && isRemoteRuntime(selectedAgentRuntimeKind(this.config))
             ? await runRemotePiAuthCheck(this.config, provider, configPath)
             : withStoredPiProviderStatuses(
                 await runPiAuthCheck(buildPiAuthCheckRunSpec({ config: this.config, configPath, provider }), provider, { config: this.config, run }),

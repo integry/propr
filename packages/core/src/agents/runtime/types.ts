@@ -219,9 +219,12 @@ export interface AgentRunSecurity {
  *   with its per-run grant token only;
  * - `ssh-reverse-forward`: the URL is a loopback listener inside the run that a
  *   per-run SSH reverse forward from the worker carries to the internal API
- *   (Sprites without a public MCP URL); the grant token is still required.
+ *   (Sprites without a public MCP URL); the grant token is still required;
+ * - `runner-forward`: the URL is a loopback listener inside a run on a remote
+ *   runner, whose connections the runner's own protocol connection carries to
+ *   the worker and on to the internal API; the grant token is still required.
  */
-export type AgentRunMcpTransport = 'private-network' | 'reachable-url' | 'ssh-reverse-forward';
+export type AgentRunMcpTransport = 'private-network' | 'reachable-url' | 'ssh-reverse-forward' | 'runner-forward';
 
 export interface AgentRunMcpGrant {
     servers: string[];
@@ -305,6 +308,11 @@ export interface AgentRuntimeCapabilities {
      * forward from the worker (`ssh-reverse-forward`), so no public URL is needed.
      */
     supportsMcpReverseForward?: boolean;
+    /**
+     * The runtime can carry ProPR MCP into the run over a forward on a remote
+     * runner's connection (`runner-forward`), so no public URL is needed.
+     */
+    supportsMcpRunnerForward?: boolean;
     /** A worker can reattach to a run it did not start (after restart). */
     reattach: boolean;
     /** Workspace transports the runtime can run; `['bind']` when bind mounts are supported and this is omitted. */
@@ -382,9 +390,95 @@ export interface AgentRunHandle<Result extends AgentRunResult = AgentRunResult> 
 export type AgentRunConfigSelection = Pick<AgentConfig, 'runtime'>
     & Partial<Pick<AgentConfig, 'type' | 'id' | 'alias' | 'cliVersionType' | 'cliVersion' | 'cliVersionResolved'>>;
 
+/**
+ * What of a run `unsupportedAgentConfig` reads: its agent type. Extension
+ * preparation asks it before the run's spec exists, so it must not need more.
+ */
+export interface AgentRunConfigSpec { profile: Pick<AgentRunProfile, 'agentType'> }
+
+/**
+ * The runner's side of physical agent-run admission: every execution on any
+ * runner holds a slot in the one Redis ledger, and capacity is released only
+ * once the runner confirms the execution gone.
+ */
+export interface AgentRuntimeAdmission {
+    /**
+     * Where the holder is taken: `launch` when the runtime's own launch path
+     * admits (Docker: `executeDockerCommand` keeps its create, register, start
+     * sequence); `dispatch` when `runAgent` takes it before `start` and passes
+     * it in {@link AgentExecutionAdmission}.
+     */
+    readonly boundary: 'launch' | 'dispatch';
+    /** Fenced per runner in the ledger (a Docker daemon ID, a provider account and app); must not change while its holders remain. */
+    identity(): Promise<string>;
+    /** Refuses the runner's first registration in a ledger while executions of `instance` survive on it. */
+    assertEmpty(instance: string, runner: string): Promise<void>;
+    /**
+     * Removes one execution by the handle it attached (Docker `rm -f` of the
+     * container, killing the Sprite session or deleting the Sprite, destroying
+     * the Fly Machine) and resolves only once the runner confirms it gone.
+     * Recovery calls it for a holder whose owner stopped renewing.
+     */
+    removeExecution(handle: string): Promise<void>;
+    /**
+     * The owner's own confirmation once its run settled, before its capacity is
+     * released. Absent: a settled run is gone (the runtime's wait observed its exit).
+     */
+    confirmExecutionGone?(handle: string): Promise<void>;
+}
+
+/** The admission holder a `dispatch`-boundary run executes under (taken by `runAgent`). */
+export interface AgentExecutionAdmission {
+    /** The runner the holder is charged to. */
+    readonly runner: string;
+    /**
+     * A nested execution charged under its parent's slot on the same runner. The runner limit was not
+     * applied to it, so the provider resources it creates take their own, separately counted capacity.
+     */
+    readonly runnerShared?: boolean;
+    /**
+     * Records the execution handle on the holder. Call it before the execution
+     * can start (after reserving the provider resource, before the agent runs);
+     * it rejects when the holder was lost, and the run must then not start.
+     */
+    attach(handle: string): Promise<void>;
+    /**
+     * Confirms the holder is still live, immediately before the attached
+     * execution begins running (the Fly start gate, the Sprite session spawn).
+     * Absence seen by a recovery is only safe to release if nothing can start
+     * afterwards; this rejects once recovery released the holder, and the run
+     * must then not start.
+     */
+    confirmHeld(): Promise<void>;
+    /** Aborted when the holder is lost: the run must stop. */
+    readonly signal: AbortSignal;
+}
+
+/**
+ * How many runs a runner can hold, as the runner itself infers it. The
+ * effective limit admission enforces is the lower of this and the operator's
+ * limit on the runner definition (see `effectiveAgentRunnerLimit`).
+ */
+export interface AgentRuntimeCapacity {
+    /** Runs the runner can hold; null when nothing bounds it (e.g. Fly Machines without `PROPR_FLY_MACHINES_MAX`). */
+    limit: number | null;
+    /** Where the inference came from, for operators: e.g. `docker info: 8 CPUs / 2 per run, 15.6 GiB / 4 GiB per run`. */
+    source: string;
+    /**
+     * Provider-side usage counted against the limit beside admitted runs, when
+     * known: Sprites checked out of the task pool, Fly build Machines and
+     * Machines kept past their run.
+     */
+    used?: number;
+}
+
 export interface AgentRuntime<Options = unknown, Result extends AgentRunResult = AgentRunResult> {
     readonly kind: string;
     readonly capabilities: AgentRuntimeCapabilities;
+    /** How this runtime's executions take part in admission. Absent: refused while admission is enabled. */
+    readonly admission?: AgentRuntimeAdmission;
+    /** The runner's inferred limit and its source. Absent: the runner infers no limit (only the operator's applies). */
+    capacity?(): Promise<AgentRuntimeCapacity>;
     close?(): Promise<void>;
     /** Check for an execution by task ID, including runs started by another worker. */
     inspectTaskLiveness?(taskId: string): Promise<AgentRunLiveness>;
@@ -400,5 +494,5 @@ export interface AgentRuntime<Options = unknown, Result extends AgentRunResult =
      * does not provide), or undefined when it can. Checked before every launch;
      * `config` is null for the instance's default agent.
      */
-    unsupportedAgentConfig?(config: AgentRunConfigSelection | null, spec: AgentRunSpec): string | undefined;
+    unsupportedAgentConfig?(config: AgentRunConfigSelection | null, spec: AgentRunConfigSpec): string | undefined;
 }

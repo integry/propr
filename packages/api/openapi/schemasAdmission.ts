@@ -24,6 +24,7 @@ export const AgentRunAdmissionWaitingCounts = component('AgentRunAdmissionWaitin
   total: count,
   globalLimit: count.describe('Waiting because the instance-wide limit is full.'),
   agentCeiling: count.describe('Waiting because the agent\'s own ceiling is full.'),
+  runnerLimit: count.describe('Waiting because the runner\'s own limit is full.'),
   recovering: count.describe('Waiting until an unconfirmed holder is removed.'),
   starting: count.describe('Registered; first admission reply still pending.'),
 }), 'Launches waiting at the admission boundary, by reason. Jobs deferred to the queue are counted separately.');
@@ -31,8 +32,9 @@ export const AgentRunAdmissionWaitingCounts = component('AgentRunAdmissionWaitin
 export const AgentRunAdmissionTask = component('AgentRunAdmissionTask', z.object({
   taskId: z.string(),
   alias: z.string().nullable(),
+  runner: z.string().optional().describe('The runner the execution runs (or will run) on.'),
   state: z.enum(['reserved', 'running', 'draining', 'recovering', 'waiting']),
-  waitReason: z.enum(['global_limit', 'alias_limit', 'recovering', 'starting']).optional(),
+  waitReason: z.enum(['global_limit', 'alias_limit', 'runner_limit', 'recovering', 'starting']).optional(),
   nested: z.boolean(),
   since: isoDateTime.optional(),
 }), 'A task holding or waiting for a slot. Listed only when the caller may see the task.');
@@ -48,6 +50,15 @@ export const AgentRunAdmissionAgent = component('AgentRunAdmissionAgent', z.obje
   tasks: z.array(AgentRunAdmissionTask),
 }), 'Admission state of one direct agent.');
 
+export const AgentRunAdmissionRunner = component('AgentRunAdmissionRunner', z.object({
+  runner: z.string().describe('Runner id (`docker`, `sprites`, `fly-machines` or an operator-defined runner).'),
+  limit: z.number().int().positive().nullable().describe('The runner\'s operator limit; null = global limit only.'),
+  inUse: count.describe('What the limit is compared with: executions on this runner, except nested executions charged under a parent on the same runner.'),
+  holders: AgentRunAdmissionStateCounts,
+  nested: z.object({ total: count, chargedUnderParent: count, countedAgainstLimit: count }),
+  waiting: AgentRunAdmissionWaitingCounts,
+}), 'Admission state of one runner. Every runner shares the one global limit and the agent ceilings.');
+
 export const AgentRunAdmissionConfiguration = component('AgentRunAdmissionConfiguration', z.object({
   status: z.enum(['current', 'uninitialized', 'pending_generation', 'mismatch', 'missing']).describe(
     'current: compatible protocol; the stored limit and generation equal the configured ones. uninitialized: nothing stored yet; the first admission stores the configured ones. '
@@ -57,7 +68,7 @@ export const AgentRunAdmissionConfiguration = component('AgentRunAdmissionConfig
   admitting: z.boolean().describe('False when admission refuses every launch with the configured limit and generation: `limit` minus `inUse` is then not usable capacity.'),
   stored: z.object({ limit: z.number().int().positive(), generation: count }).nullable()
     .describe('Limit and generation of the stored admission configuration; null when none (or none readable) is stored.'),
-}), 'The stored admission configuration compared with the configured global limit and generation. The admission protocol prefix is checked; the Docker daemon identity is neither shown nor compared.');
+}), 'The stored admission configuration compared with the configured global limit and generation. The admission protocol is checked; runner identities (Docker daemon IDs) are neither shown nor compared.');
 
 export const AgentRunAdmissionRuntime = component('AgentRunAdmissionRuntime', z.object({
   runtime: z.string().describe('Default agent runtime (an agent\'s own `runtime` setting can select another, checked the same way at launch).'),
@@ -68,6 +79,7 @@ export const AgentRunAdmissionRuntime = component('AgentRunAdmissionRuntime', z.
     restrictedNetwork: z.boolean().describe('Outbound traffic can be confined to the run\'s host/port allowlist.'),
     mcpPrivateNetwork: z.boolean().describe('Runs can join the private network that reaches ProPR MCP.'),
     mcpReachableUrl: z.boolean().describe('Runs can reach ProPR MCP at a reachable URL with a per-run token (the fallback without private networking).'),
+    mcpRunnerForward: z.boolean().optional().describe('Runs on a remote runner reach ProPR MCP over a forward on the runner connection to the internal API.'),
     reattach: z.boolean(),
   }),
   network: z.object({
@@ -80,7 +92,7 @@ export const AgentRunAdmissionRuntime = component('AgentRunAdmissionRuntime', z.
     unavailable: z.string().optional(),
   }),
   mcp: z.object({
-    transport: z.enum(['private-network', 'reachable-url', 'ssh-reverse-forward', 'unavailable']).describe('How runs granted ProPR MCP reach it on this runtime.'),
+    transport: z.enum(['private-network', 'reachable-url', 'ssh-reverse-forward', 'runner-forward', 'unavailable']).describe('How runs granted ProPR MCP reach it on this runtime.'),
     reason: z.string(),
   }),
   visualPreviews: z.object({
@@ -113,6 +125,7 @@ export const AgentRunAdmissionReport = component('AgentRunAdmissionReport', z.ob
     unavailable: z.string().optional().describe('Why the admission state is missing although admission is enabled.'),
   }),
   agents: z.array(AgentRunAdmissionAgent),
+  runners: z.array(AgentRunAdmissionRunner).describe('Holders and waiters per runner, from the same ledger as `agents`.'),
   spritePool: z.object({ cap: count, inUse: count, idle: count, provisioning: count, orphansDeleted: count, awaitingCleanup: count }).optional(),
   queueWorkers: z.object({
     label: z.string(),
@@ -141,6 +154,7 @@ const ExecutionRuntimeCapability = z.object({
   mcpPrivateNetwork: z.boolean(),
   mcpReachableUrl: z.boolean(),
   mcpReverseForward: z.boolean(),
+  mcpRunnerForward: z.boolean().optional().describe('ProPR MCP reaches the run over a forward on a remote runner connection.'),
   mcpUnavailable: z.string().optional().describe('Configuration guidance when agent runs cannot reach ProPR MCP.'),
   reattach: z.boolean(),
   workspaceTransports: z.array(z.enum(['bind', 'clone', 'none'])),

@@ -58,21 +58,49 @@ export function isContainerCollisionCancellation(state: TaskStateData | null): b
     return state.lastError?.message.includes('agent_container_already_running') === true;
 }
 
-/** Check the selected runtime for collisions with the current task and any recovery ancestor. */
+/**
+ * The runtime task `taskId`'s latest run was placed on, when one is recorded
+ * (an agent listing several runners); undefined otherwise. Suites that mock
+ * `@propr/core` with a fixed export list may not provide the lookup.
+ */
+async function recordedTaskRuntime(taskId: string): Promise<ProviderAgentRuntime | undefined> {
+    const core = await import('@propr/core') as { taskAgentRunnerRuntime?: (taskId: string) => Promise<ProviderAgentRuntime | undefined> };
+    if (typeof core.taskAgentRunnerRuntime !== 'function') return undefined;
+    try { return await core.taskAgentRunnerRuntime(taskId); } catch { return undefined; }
+}
+
+/**
+ * Check for collisions with the current task and any recovery ancestor. Each
+ * task is asked of the runner its run was placed on, when recorded; otherwise
+ * of the runtime the agent selects.
+ */
 export async function inspectPRCommentContainerCollision(
     taskIds: string[],
     getRuntime = async () => (await import('@propr/core')).getAgentRuntime(),
+    getRecordedRuntime: (taskId: string) => Promise<ProviderAgentRuntime | undefined> = recordedTaskRuntime,
 ): Promise<PRCommentContainerCollision | null> {
     const uniqueTaskIds = [...new Set(taskIds)];
     const firstTaskId = uniqueTaskIds[0];
     if (!firstTaskId) return null;
-    let runtime: ProviderAgentRuntime;
-    try {
-        runtime = await getRuntime();
-    } catch {
-        return { taskId: firstTaskId, inspection: { liveness: 'unavailable', container: null }, source: 'runtime' };
+    let selected: Promise<ProviderAgentRuntime | null> | undefined;
+    const selectedRuntime = () => selected ??= getRuntime().catch(() => null);
+    let unavailable: PRCommentContainerCollision | null = null;
+    for (const taskId of uniqueTaskIds) {
+        const runtime = await getRecordedRuntime(taskId) ?? await selectedRuntime();
+        if (!runtime) return { taskId: firstTaskId, inspection: { liveness: 'unavailable', container: null }, source: 'runtime' };
+        if (runtime.kind === 'docker') {
+            const collision = await inspectDockerTaskCollision([taskId]);
+            if (collision) return collision;
+            continue;
+        }
+        const collision = await inspectRemoteTaskCollision(runtime, [taskId]);
+        if (collision?.inspection.liveness === 'running') return collision;
+        unavailable ??= collision;
     }
-    if (runtime.kind !== 'docker') return inspectRemoteTaskCollision(runtime, uniqueTaskIds);
+    return unavailable;
+}
+
+async function inspectDockerTaskCollision(uniqueTaskIds: string[]): Promise<PRCommentContainerCollision | null> {
     for (const taskId of uniqueTaskIds) {
         const inspection = await inspectTaskContainerLivenessForTask(taskId);
         if (inspection.liveness === 'running' || inspection.liveness === 'unavailable') {

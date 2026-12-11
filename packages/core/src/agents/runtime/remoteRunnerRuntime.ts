@@ -1,0 +1,253 @@
+/**
+ * Remote runners as an agent runtime (kind `remote`): a machine running
+ * `propr runner` that executes runs placed on it like on any built-in runner.
+ * One runtime instance per runner id, over one protocol connection to that
+ * runner (see `remote/runnerConnection.ts`) opened through the transport
+ * layer's channel provider (the runner's dial-out session).
+ *
+ * - Workspace: the clone transport only; the result comes back through the
+ *   temporary result ref, with the bundle (read back with `collect`) as fallback.
+ * - Credentials: per-run copies uploaded with the run; refreshed files are
+ *   collected and written back through the credential broker.
+ * - ProPR MCP and URL extension servers: a public MCP URL when one is
+ *   configured and preferred, otherwise a forward on the runner connection to
+ *   the internal API (`runner-forward`).
+ * - Restricted networking: unsupported, so placement filters restricted runs
+ *   away from remote runners.
+ * - Admission: dispatch boundary; an execution is removed only once the runner
+ *   confirms it, or once its lease lapsed (the runner then removes it itself).
+ *   While the connection is lost the runner keeps its runs for its own grace
+ *   window, so the runner's grace (`propr runner run --grace-seconds`) must not exceed
+ *   this runtime's (`PROPR_REMOTE_RUNNER_GRACE_MS`, both 3 minutes by default).
+ */
+import type { AgentRunnerDefinition, InstanceSideChannel } from '@propr/shared';
+import { DEFAULT_RUNNER_GRACE_MS } from '@propr/shared';
+import type { ExecutionResult } from '../../claude/docker/dockerExecutor.js';
+import { assertNativeLogAdmission } from '../../diagnostics/managedLogRuntime.js';
+import { extensionLaunchForRun } from '../../extensions/extensionLaunchContext.js';
+import logger from '../../utils/logger.js';
+import { dockerCapacityFromResources } from './dockerCapacity.js';
+import type { AgentRunOptions } from './dockerRuntime.js';
+import { extensionLaunchRefusal } from './extensionCapabilities.js';
+import { isRemoteAgentType } from './remoteRunMounts.js';
+import { unsupportedRemoteRunnerMount } from './remote/remoteRunLaunch.js';
+import { startRemoteRun, type RemoteExecutionRecord } from './remote/remoteRunExecution.js';
+import { recordRemoteRunTimeline, type RemoteRunTimelineRecorder } from './remote/remoteRunTimeline.js';
+import { RemoteRunnerConnection } from './remote/runnerConnection.js';
+import { isRunnerMcpForwardUrl, runnerMcpForwardTarget, type RunnerMcpForwardTarget } from './remote/runnerMcpForwardConfig.js';
+import type {
+    AgentRunConfigSelection, AgentRunConfigSpec, AgentRunHandle, AgentRunLiveness, AgentRunSpec, AgentRuntime, AgentRuntimeAdmission, AgentRuntimeCapabilities, AgentRuntimeCapacity,
+} from './types.js';
+
+export const REMOTE_AGENT_RUNTIME = 'remote';
+/** Runner setting naming the enrolled runner a `remote` runner definition drives (default: the definition's id). */
+export const REMOTE_RUNNER_ID_SETTING = 'PROPR_REMOTE_RUNNER_ID';
+/** Runner setting: how long a run survives a lost connection (its lease), in ms. */
+export const REMOTE_RUNNER_GRACE_SETTING = 'PROPR_REMOTE_RUNNER_GRACE_MS';
+/** Runner setting: `0` when the runner's agent image lacks the operator catalog executables. */
+export const REMOTE_RUNNER_CATALOG_MCP_SETTING = 'PROPR_REMOTE_RUNNER_CATALOG_MCP';
+
+const RUN_HANDLE = /^propr-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const UNKNOWN_RUN = /Unknown run/;
+
+export interface RemoteRunnerRuntimeOptions {
+    /** The enrolled runner this runtime drives. */
+    runnerId: string;
+    environment?: NodeJS.ProcessEnv;
+    /** Opens a protocol channel to the runner; defaults to its dial-out session (in-process hub, or the API's internal endpoint). */
+    channel?: () => Promise<InstanceSideChannel>;
+    /** Lease given to each run, and the grace window a run survives a lost connection (default 3 minutes). */
+    graceMs?: number;
+    timeline?: RemoteRunTimelineRecorder;
+    /** Waited past a run's estimated lease lapse before its slot is released without the runner's confirmation (default 30 s). */
+    leaseMarginMs?: number;
+    reconnectDelayMs?: number;
+    maxReconnectDelayMs?: number;
+}
+
+let directory: Promise<import('../../runners/runnerSessionDirectory.js').RunnerSessionDirectory> | undefined;
+
+/** Where the API processes record the runner sessions they hold: the session directory over the instance Redis. */
+function sessionDirectory(environment: NodeJS.ProcessEnv) {
+    return directory ??= (async () => {
+        const [{ Redis }, { createRedisRunnerSessionDirectory }] = await Promise.all([import('ioredis'), import('../../runners/runnerSessionDirectory.js')]);
+        const redis = new Redis({ host: environment.REDIS_HOST || 'redis', port: Number(environment.REDIS_PORT || 6379), connectTimeout: 5000, maxRetriesPerRequest: 2 });
+        redis.on('error', error => logger.debug({ error: error.message }, 'Runner session directory Redis unavailable'));
+        return createRedisRunnerSessionDirectory(redis);
+    })();
+}
+
+/** The worker's way to a dial-out runner: in-process when this process holds its session, else through the API holding it. */
+async function defaultRunnerChannel(runnerId: string, environment: NodeJS.ProcessEnv): Promise<InstanceSideChannel> {
+    const { openRunnerChannel } = await import('../../runners/runnerChannelClient.js');
+    return openRunnerChannel(runnerId, { directory: await sessionDirectory(environment), environment });
+}
+
+/** Whether an API process holds a session of runner `runnerId` (this process's hub first, then the session directory). */
+export async function remoteRunnerConnected(runnerId: string, environment: NodeJS.ProcessEnv = process.env): Promise<boolean> {
+    const { getProcessRunnerSessionHub } = await import('../../runners/runnerSessionHub.js');
+    if (getProcessRunnerSessionHub()?.hasSession(runnerId)) return true;
+    return !!await (await sessionDirectory(environment)).lookup(runnerId);
+}
+
+function settingNumber(value: string | undefined): number | undefined {
+    const parsed = Number(value);
+    return value?.trim() && Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, ExecutionResult> {
+    readonly kind = REMOTE_AGENT_RUNTIME;
+    // Skill bundles and package servers travel with the run's upload; URL MCP servers go through the extension gateway.
+    // Catalog stdio servers run from the agent image's own executables: the runner runs the instance's agent image.
+    static readonly capabilities: AgentRuntimeCapabilities = {
+        extensions: Object.freeze({ skills: true, remoteMcp: true, packageMcp: true, catalogMcp: true }),
+        supportsRuntimePackages: false, supportsBindMounts: false, supportsRestrictedNetwork: false, supportsMcpPrivateNetwork: false,
+        supportsMcpReachableUrl: true, supportsMcpRunnerForward: true, reattach: false, workspaceTransports: ['clone'] as const,
+    };
+    readonly capabilities: AgentRuntimeCapabilities;
+    readonly unsupportedMount = unsupportedRemoteRunnerMount;
+    readonly connection: RemoteRunnerConnection;
+    readonly runnerId: string;
+    private readonly environment: NodeJS.ProcessEnv;
+    private readonly graceMs: number;
+    private readonly timeline: RemoteRunTimelineRecorder;
+    private readonly leaseMarginMs: number;
+    /** Executions of this process, by run id (the admission handle). */
+    private readonly records = new Map<string, RemoteExecutionRecord>();
+    private lastCapacity?: { at: number; capacity: AgentRuntimeCapacity };
+    private closing = false;
+
+    /** Admitted at dispatch: the run id is attached before the start request, and the slot is freed only once the runner confirms removal or the lease lapsed. */
+    readonly admission: AgentRuntimeAdmission = {
+        boundary: 'dispatch',
+        identity: async () => `remote:${this.runnerId}`,
+        assertEmpty: async () => {
+            await this.connection.ensure();
+            const runs = this.connection.hello?.runs ?? [];
+            if (runs.length) throw new Error(`Agent admission state missing while runner ${this.runnerId} still holds ${runs.length} run(s); drain it before recovery`);
+        },
+        removeExecution: handle => this.removeExecution(handle),
+        confirmExecutionGone: handle => this.confirmExecutionGone(handle),
+    };
+
+    constructor(options: RemoteRunnerRuntimeOptions) {
+        this.runnerId = options.runnerId;
+        this.environment = options.environment ?? process.env;
+        this.graceMs = options.graceMs ?? settingNumber(this.environment[REMOTE_RUNNER_GRACE_SETTING]) ?? DEFAULT_RUNNER_GRACE_MS;
+        this.timeline = options.timeline ?? recordRemoteRunTimeline;
+        this.leaseMarginMs = options.leaseMarginMs ?? 30_000;
+        const catalogMcp = !['0', 'false', 'off', 'no'].includes(this.environment[REMOTE_RUNNER_CATALOG_MCP_SETTING]?.trim().toLowerCase() ?? '');
+        this.capabilities = catalogMcp ? RemoteRunnerRuntime.capabilities
+            : { ...RemoteRunnerRuntime.capabilities, extensions: Object.freeze({ skills: true, remoteMcp: true, packageMcp: true, catalogMcp: false }) };
+        const environment = this.environment;
+        this.connection = new RemoteRunnerConnection({
+            runnerId: this.runnerId,
+            channel: options.channel ?? (() => defaultRunnerChannel(this.runnerId, environment)),
+            ...(options.reconnectDelayMs !== undefined ? { reconnectDelayMs: options.reconnectDelayMs } : {}),
+            ...(options.maxReconnectDelayMs !== undefined ? { maxReconnectDelayMs: options.maxReconnectDelayMs } : {}),
+        });
+    }
+
+    unsupportedAgentConfig(_config: AgentRunConfigSelection | null, spec: AgentRunConfigSpec): string | undefined {
+        return isRemoteAgentType(spec.profile.agentType) ? undefined : 'Remote runners run Claude Code, Codex, Antigravity, OpenCode, Mistral Vibe and Pi';
+    }
+
+    /**
+     * Inferred from the runner's own report (its Docker engine's CPUs and
+     * memory over the per-run limits), cached for a minute. While the runner
+     * cannot be reached its last report stands; before any, nothing is inferred.
+     */
+    async capacity(): Promise<AgentRuntimeCapacity> {
+        if (this.lastCapacity && Date.now() - this.lastCapacity.at < 60_000) return this.lastCapacity.capacity;
+        try {
+            const report = await this.connection.request<'capabilities'>({ op: 'capabilities' }, { timeoutMs: 15_000 });
+            const inferred = dockerCapacityFromResources({ cpus: report.docker.cpus, memoryBytes: report.docker.memoryBytes }, this.environment);
+            const capacity = { limit: inferred.limit, source: `runner ${this.runnerId} reports ${inferred.source.replace(/^docker info: /, '')}` };
+            this.lastCapacity = { at: Date.now(), capacity };
+            return capacity;
+        } catch (error) {
+            logger.debug({ runner: this.runnerId, error: (error as Error).message }, 'Remote runner capacity unavailable');
+            return this.lastCapacity?.capacity ?? { limit: null, source: `runner ${this.runnerId} has not reported its capacity (not connected)` };
+        }
+    }
+
+    async inspectTaskLiveness(taskId: string): Promise<AgentRunLiveness> {
+        const records = [...this.records.values()].filter(record => record.taskId === taskId);
+        if (records.some(record => !record.settled)) return 'running';
+        return records.length ? 'stopped' : 'unavailable';
+    }
+
+    async close(): Promise<void> {
+        this.closing = true;
+        this.connection.close();
+    }
+
+    /** The forward a run needs: for its ProPR MCP grant over the runner forward, or for an extension gateway on the forward listener. */
+    private forwardTarget(spec: AgentRunSpec, gatewayUrl: string | undefined): RunnerMcpForwardTarget | undefined {
+        const grant = spec.mcpGrant?.transport === 'runner-forward' ? spec.mcpGrant : undefined;
+        const gateway = gatewayUrl && isRunnerMcpForwardUrl(gatewayUrl) ? gatewayUrl : undefined;
+        if (!grant && !gateway) return undefined;
+        const target = runnerMcpForwardTarget(this.environment);
+        if ('reason' in target) throw new Error(`Runner ${this.runnerId} cannot forward ProPR MCP: ${target.reason}`);
+        if (grant && grant.url !== target.url) throw new Error('The ProPR MCP grant URL does not match the runner forward listener');
+        if (gateway && gateway.replace(/\/+$/, '') !== target.url.replace(/\/api\/mcp$/, '/api/extensions/mcp')) {
+            throw new Error('The extension gateway URL does not match the runner forward listener');
+        }
+        return target;
+    }
+
+    start(spec: AgentRunSpec, options: AgentRunOptions = {}): AgentRunHandle<ExecutionResult> {
+        if (this.closing) throw new Error(`The runtime of runner ${this.runnerId} is closed`);
+        // Library items arrive filtered for this runtime; refuse a launch that still carries a class it cannot apply.
+        const extension = extensionLaunchForRun(this.kind, [], { ...options, agentRun: { spec } });
+        const extensionRefusal = extension && extensionLaunchRefusal(this, extension.requires);
+        if (extensionRefusal) throw extensionRefusal;
+        assertNativeLogAdmission(options.diagnostics);
+        const forwardTarget = this.forwardTarget(spec, extension?.gatewayUrl);
+        return startRemoteRun({
+            kind: this.kind, runnerId: this.runnerId, connection: this.connection, leaseMs: this.graceMs, graceMs: this.graceMs,
+            timeline: this.timeline, records: this.records, ...(forwardTarget ? { forwardTarget } : {}),
+            ...(extension ? { extension: { skillFiles: extension.skillFiles, secrets: extension.secrets, packageInstall: extension.packageInstall, beforeLaunch: () => extension.beforeLaunch() } } : {}),
+        }, spec, options);
+    }
+
+    /** Removes a run on the runner and resolves once the runner confirms it gone (or reports it does not hold it). */
+    async removeExecution(handle: string): Promise<void> {
+        if (!RUN_HANDLE.test(handle)) throw new Error('Invalid remote runner execution handle');
+        const record = this.records.get(handle);
+        if (record?.removed || this.connection.reapedRun(handle)) return;
+        try {
+            await this.connection.request<'remove'>({ op: 'remove', runId: handle }, { timeoutMs: 60_000 });
+        } catch (error) {
+            if (!UNKNOWN_RUN.test((error as Error).message) && !this.connection.reapedRun(handle)) throw error;
+        }
+        if (record) record.removed = true;
+    }
+
+    /**
+     * Before a settled run's slot is reused: the runner confirms the run
+     * removed, or, while it cannot be reached, the run's lease lapses (the
+     * runner removes a run whose lease lapsed on its own).
+     */
+    async confirmExecutionGone(handle: string): Promise<void> {
+        const record = this.records.get(handle);
+        if (record && (!record.mayExist || record.removed)) { this.records.delete(handle); return; }
+        try {
+            await this.removeExecution(handle);
+            this.records.delete(handle);
+            return;
+        } catch (error) {
+            if (!record) throw error;
+            const wait = record.leaseExpiresAt + this.leaseMarginMs - Date.now();
+            logger.warn({ runner: this.runnerId, run: handle, waitMs: Math.max(0, wait), error: (error as Error).message },
+                'Remote runner unreachable; the run slot is released once the run lease lapses');
+            if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
+            this.records.delete(handle);
+        }
+    }
+}
+
+/** The runtime of a `remote` runner definition: the enrolled runner its id names, unless its settings name another. */
+export function remoteRunnerRuntimeFor(runner: Pick<AgentRunnerDefinition, 'id' | 'settings'>, environment: NodeJS.ProcessEnv): RemoteRunnerRuntime {
+    return new RemoteRunnerRuntime({ runnerId: String(runner.settings?.[REMOTE_RUNNER_ID_SETTING] ?? runner.id), environment });
+}

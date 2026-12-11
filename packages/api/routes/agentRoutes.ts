@@ -6,8 +6,7 @@ import { promisify } from 'util';
 import {
   getAgentRegistry,
   agentDockerImageExists,
-  checkRemoteRuntimeReadiness,
-  effectiveAgentRuntimeName,
+  checkAgentRunnerReadiness,
   enqueueAgentImagePreparation,
   loadAgents,
   resolveConfigPath,
@@ -252,7 +251,7 @@ export function createAgentRoutes() {
     prepareImage: enqueueAgentImagePreparation,
     createAgent: config => getAgentRegistry().createAgentFromConfig(config),
     resolveExecutionImage: resolveHealthCheckImage,
-    remoteReadiness: async config => checkRemoteRuntimeReadiness(config, await effectiveAgentRuntimeName(config)),
+    remoteReadiness: config => checkAgentRunnerReadiness(config),
     remoteCredentialProblem,
   });
 

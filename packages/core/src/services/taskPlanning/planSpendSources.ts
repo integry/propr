@@ -56,6 +56,12 @@ export interface TaskCostRow {
     runs: number;
     /** Execution rows that carry a cost. */
     costed: number;
+    /**
+     * Compute cost of the task's runs (`llm_executions.compute_cost_usd`): the
+     * list price of the sandbox's measured usage. Runs without a known rate add
+     * nothing; they do not make the total a lower bound.
+     */
+    computeUsd?: number;
 }
 
 const normalizeRepository = (repository: string): string => repository.toLowerCase();
@@ -195,10 +201,15 @@ export async function loadTaskCosts(database: Knex, taskIds: readonly string[]):
         .select('task_id')
         .sum({ total: 'cost_usd' })
         .count({ runs: '*' })
-        .count({ costed: 'cost_usd' }) as Array<{ task_id: string; total: number | string | null; runs: number | string; costed: number | string }>;
+        .count({ costed: 'cost_usd' })
+        .sum({ compute: 'compute_cost_usd' }) as Array<{ task_id: string; total: number | string | null; runs: number | string; costed: number | string; compute: number | string | null }>;
     for (const row of rows) {
         const total = Number(row.total ?? 0);
-        costs.set(row.task_id, { totalUsd: Number.isFinite(total) ? total : 0, runs: Number(row.runs) || 0, costed: Number(row.costed) || 0 });
+        const compute = Number(row.compute ?? 0);
+        costs.set(row.task_id, {
+            totalUsd: Number.isFinite(total) ? total : 0, runs: Number(row.runs) || 0, costed: Number(row.costed) || 0,
+            computeUsd: Number.isFinite(compute) ? compute : 0,
+        });
     }
     return costs;
 }
@@ -220,20 +231,16 @@ export interface TasklessPullRequestCost {
     totalUsd: number;
     /** Runs (task ids) on the pull request with a log recorded without a cost: the total is a lower bound. */
     missingCostTaskCount: number;
+    /**
+     * Compute cost of those runs: `llm_executions.compute_cost_usd` of their
+     * task-less execution rows, found through the session id their log shares.
+     */
+    computeUsd?: number;
 }
 
-/**
- * Agent runs on the plan's pull requests that have no `tasks` row. Their
- * `llm_executions` rows carry only a task id (no repository or pull request),
- * so they are read from their `llm_logs` row, which records the repository
- * and the pull request. Only task-attributed logs whose task id has no
- * `tasks` row are read, so no run is counted twice. Runs logged without a
- * cost are counted, so the reader can report the total as a lower bound.
- */
-export async function loadTasklessPullRequestCosts(database: Knex, numbers: ReadonlyMap<string, RepositoryNumbers>): Promise<TasklessPullRequestCost[]> {
-    const scopes = [...numbers].filter(([, wanted]) => wanted.pullRequests.length > 0);
-    if (scopes.length === 0) return [];
-    const rows = await database('llm_logs')
+/** Logs of agent runs on the plan's pull requests whose task id has no `tasks` row. */
+function tasklessPullRequestLogs(database: Knex, scopes: ReadonlyArray<[string, RepositoryNumbers]>): Knex.QueryBuilder {
+    return database('llm_logs')
         .whereNotNull('llm_logs.task_id')
         .whereNotExists(function existingTask(this: Knex.QueryBuilder) {
             this.select(database.raw('1')).from('tasks').whereRaw('tasks.task_id = llm_logs.task_id');
@@ -243,14 +250,66 @@ export async function loadTasklessPullRequestCosts(database: Knex, numbers: Read
                 outer.orWhere(scope => scope.whereRaw('lower(llm_logs.work_repository) = ?', [normalizeRepository(repository)])
                     .whereIn('llm_logs.pr_number', wanted.pullRequests));
             }
-        })
-        .groupBy('llm_logs.work_repository', 'llm_logs.pr_number')
-        .select('llm_logs.work_repository as repository', 'llm_logs.pr_number as pr_number')
-        .sum({ total: 'llm_logs.cost_usd' })
-        .select(database.raw('COUNT(DISTINCT CASE WHEN llm_logs.cost_usd IS NULL THEN llm_logs.task_id END) AS missing')) as
-        Array<{ repository: string; pr_number: number; total: number | string | null; missing: number | string | null }>;
-    return rows.map(row => ({
-        repository: row.repository, prNumber: Number(row.pr_number), totalUsd: Number(row.total ?? 0) || 0,
-        missingCostTaskCount: Number(row.missing ?? 0) || 0,
-    }));
+        });
+}
+
+/**
+ * Compute cost of the task-less runs on the plan's pull requests, by
+ * repository and pull request. Their `llm_executions` row (recorded with a
+ * null `task_id`, so never read by `loadTaskCosts`) carries no repository or
+ * pull request; it is found through the agent session id its `llm_logs` row
+ * shares. Each execution row is counted once per pull request, however many
+ * log rows its session has.
+ */
+async function loadTasklessPullRequestCompute(database: Knex, scopes: ReadonlyArray<[string, RepositoryNumbers]>): Promise<Map<string, number>> {
+    const sessions = tasklessPullRequestLogs(database, scopes)
+        .whereNotNull('llm_logs.session_id').whereNot('llm_logs.session_id', 'unknown')
+        .distinct(database.raw('lower(llm_logs.work_repository) AS repository'), 'llm_logs.pr_number', 'llm_logs.session_id')
+        .as('runs');
+    const rows = await database.from(sessions)
+        .join('llm_executions', 'llm_executions.session_id', 'runs.session_id')
+        .whereNull('llm_executions.task_id')
+        .groupBy('runs.repository', 'runs.pr_number')
+        .select('runs.repository', 'runs.pr_number')
+        .sum({ compute: 'llm_executions.compute_cost_usd' }) as Array<{ repository: string; pr_number: number; compute: number | string | null }>;
+    const compute = new Map<string, number>();
+    for (const row of rows) {
+        const usd = Number(row.compute ?? 0);
+        if (Number.isFinite(usd) && usd > 0) compute.set(`${row.repository}#${Number(row.pr_number)}`, usd);
+    }
+    return compute;
+}
+
+/**
+ * Agent runs on the plan's pull requests that have no `tasks` row. Their
+ * `llm_executions` rows carry only a task id (no repository or pull request),
+ * so their model cost is read from their `llm_logs` row, which records the
+ * repository and the pull request, and their compute cost from the execution
+ * rows of the same session (`loadTasklessPullRequestCompute`). Only
+ * task-attributed logs whose task id has no `tasks` row are read, so no run is
+ * counted twice. Runs logged without a cost are counted, so the reader can
+ * report the total as a lower bound.
+ */
+export async function loadTasklessPullRequestCosts(database: Knex, numbers: ReadonlyMap<string, RepositoryNumbers>): Promise<TasklessPullRequestCost[]> {
+    const scopes = [...numbers].filter(([, wanted]) => wanted.pullRequests.length > 0);
+    if (scopes.length === 0) return [];
+    const [rows, compute] = await Promise.all([
+        tasklessPullRequestLogs(database, scopes)
+            .groupBy('llm_logs.work_repository', 'llm_logs.pr_number')
+            .select('llm_logs.work_repository as repository', 'llm_logs.pr_number as pr_number')
+            .sum({ total: 'llm_logs.cost_usd' })
+            .select(database.raw('COUNT(DISTINCT CASE WHEN llm_logs.cost_usd IS NULL THEN llm_logs.task_id END) AS missing')) as
+            Promise<Array<{ repository: string; pr_number: number; total: number | string | null; missing: number | string | null }>>,
+        loadTasklessPullRequestCompute(database, scopes),
+    ]);
+    return rows.map(row => {
+        // Rows differing only in the case of the repository share one compute figure; it goes to the first.
+        const key = `${normalizeRepository(row.repository)}#${Number(row.pr_number)}`;
+        const computeUsd = compute.get(key) ?? 0;
+        compute.delete(key);
+        return {
+            repository: row.repository, prNumber: Number(row.pr_number), totalUsd: Number(row.total ?? 0) || 0,
+            missingCostTaskCount: Number(row.missing ?? 0) || 0, computeUsd,
+        };
+    });
 }

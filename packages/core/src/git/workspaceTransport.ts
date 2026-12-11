@@ -4,7 +4,7 @@ import type {
 import { getExecutionAbortError, getExecutionOwnershipContext } from '../claude/docker/dockerExecutionOwnership.js';
 import logger from '../utils/logger.js';
 
-export { WORKSPACE_TRANSPORT_ENV, resolveWorkspaceTransportMode, runtimeWorkspaceTransports } from './workspaceTransportMode.js';
+export { WORKSPACE_TRANSPORT_ENV, configuredWorkspaceTransportRefusal, resolveWorkspaceTransportMode, runtimeWorkspaceTransports } from './workspaceTransportMode.js';
 
 /** What a finished run's workspace result did to the worker worktree. */
 export interface WorkspaceRunOutcome {

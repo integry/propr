@@ -156,6 +156,18 @@ jobs:
         continue-on-error: true
         run: npx tsx --test packages/cli/src/commands/initCommands.test.ts
 
+      # The `propr runner` unit suite (Docker lifecycle simulator, no Docker
+      # needed). It also runs on macOS below: the runner must not depend on
+      # Linux-only host facilities.
+      - name: Run the runner unit suite
+        id: runner_suite
+        continue-on-error: true
+        run: >-
+          npx tsx --test
+          packages/cli/src/runner/*.test.ts
+          packages/cli/src/commands/runnerCommands.test.ts
+          packages/cli/src/commands/runnerDialOutCommands.test.ts
+
       - name: Build the CLI and verify packaged skill and native assets
         id: cli_build
         continue-on-error: true
@@ -178,6 +190,7 @@ jobs:
           WORKSPACE_BUILD_RESULT: ${{ steps.workspace_build.outcome }}
           AGENT_SKILL_RESULT: ${{ steps.agent_skill.outcome }}
           INIT_JSON_RESULT: ${{ steps.init_json.outcome }}
+          RUNNER_SUITE_RESULT: ${{ steps.runner_suite.outcome }}
           CLI_BUILD_RESULT: ${{ steps.cli_build.outcome }}
         run: |
           status=0
@@ -191,6 +204,7 @@ jobs:
           require "Workspace dependency build" "$WORKSPACE_BUILD_RESULT"
           require "CLI Agent Skill typecheck and tests" "$AGENT_SKILL_RESULT"
           require "CLI init JSON output" "$INIT_JSON_RESULT"
+          require "Runner unit suite" "$RUNNER_SUITE_RESULT"
           require "CLI build and packaged asset assertions" "$CLI_BUILD_RESULT"
           exit "$status"
 
@@ -279,6 +293,10 @@ jobs:
             packages/cli/src/agentSkill.test.ts \
             packages/cli/src/agentSkill.forceRace.test.ts \
             packages/cli/src/commands/setupCommand.test.ts
+          npx tsx --test \
+            packages/cli/src/runner/*.test.ts \
+            packages/cli/src/commands/runnerCommands.test.ts \
+            packages/cli/src/commands/runnerDialOutCommands.test.ts
           npm run build -w @propr/cli
           test -f packages/cli/dist/native/prebuilds/darwin-arm64/directory-operations.node
           skill_fixture="$RUNNER_TEMP/propr-skill-built-cli"

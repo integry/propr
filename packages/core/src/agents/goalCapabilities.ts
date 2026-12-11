@@ -344,12 +344,17 @@ export class GoalCapabilityProbe {
 
     async getAll(agents: Agent[], options: { force?: boolean } = {}): Promise<GoalCapability[]> {
         const { goalRuntimeRefusal } = await import('./runtime/agentExecutionCapabilities.js');
-        const { isRemoteGoalRuntime } = await import('./runtime/registry.js');
+        const { isRemoteGoalRuntime, resolveAgentRuntimeKind, runsRemoteGoalSteps } = await import('./runtime/registry.js');
         const { effectiveAgentRuntimeName } = await import('./runtime/agentRuntimePackageProfile.js');
-        const { selectedAgentRuntimeName } = await import('./runtime/runtimeSelection.js');
+        const { agentRunnerKind, selectedAgentRuntimeNames } = await import('./runtime/runtimeSelection.js');
         const environment = { PROPR_AGENT_RUNTIME: await effectiveAgentRuntimeName(null) };
         return Promise.all(agents.map(async agent => {
-            const runtime = selectedAgentRuntimeName(agent.config, environment);
+            // Boundary-mode goals (Sprites, Fly Machines) run on the first runner listed; native goal
+            // sessions ignore a runner list's order and run on its Docker runner, when it lists one.
+            const kinds = selectedAgentRuntimeNames(agent.config, environment).map(agentRunnerKind);
+            const runtime = runsRemoteGoalSteps(agent.config, environment)
+                ? resolveAgentRuntimeKind(agent.config, environment)
+                : kinds.find(kind => !goalRuntimeRefusal(kind, agent.config.type)) ?? kinds[0];
             const refusal = goalRuntimeRefusal(runtime, agent.config.type);
             if (refusal) return unsupportedCapability(agent, refusal);
             if (isRemoteGoalRuntime(runtime)) return remoteGoalCapability(agent, runtime);

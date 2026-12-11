@@ -9,6 +9,7 @@ import signal
 import stat
 import subprocess
 import sys
+import time
 
 ROOT = Path('/opt/propr/run')
 RESULT = Path('/opt/propr/result')
@@ -18,6 +19,8 @@ LAUNCHER = '/opt/propr/launcher.py'
 EXTENSIONS = Path('/opt/propr/extensions')
 # Prompt files (Vibe's --prompt-file) land at these worker-validated paths.
 PROMPT_ROOTS = ('/home/node', '/tmp')
+# How long a launch session waits, inert, for the worker to open its start gate.
+START_GATE_TIMEOUT = 120
 
 
 def write_json(path, value):
@@ -63,7 +66,34 @@ def install_prompts(prompts):
             os.fchmod(file.fileno(), 0o444)
 
 
+def start_gate(upload):
+    return Path(str(upload) + '.start')
+
+
+def wait_for_start(upload):
+    # Admission fence: the session exists (and can be found and killed by its
+    # input path) before the worker confirms its admission holder, and nothing
+    # runs until the worker writes the start gate after that confirmation. A
+    # gate that never opens leaves the run unstarted; a late gate after this
+    # session was killed or gave up finds no one waiting.
+    gate = start_gate(upload)
+    deadline = time.monotonic() + START_GATE_TIMEOUT
+    while not os.path.lexists(gate):
+        if time.monotonic() >= deadline:
+            try:
+                upload.unlink()
+            except FileNotFoundError:
+                pass
+            sys.stderr.write('The run was not admitted before its start gate timed out; nothing started\n')
+            return False
+        time.sleep(0.1)
+    gate.unlink()
+    return True
+
+
 def install_and_launch(upload):
+    if not wait_for_start(upload):
+        return 75
     # This phase runs exactly once on a restored filesystem, before the first
     # process running as node. No path supplied by the repository is installed.
     os.umask(0o077)

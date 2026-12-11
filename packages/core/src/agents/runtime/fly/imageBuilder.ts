@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import logger from '../../../utils/logger.js';
+import { AgentRunnerUsageLostError } from '../../agentRunnerUsage.js';
 import type { AgentRuntimePackageAvailabilityCheck } from '../agentRuntimePackageIndex.js';
 import { AGENT_RUNTIME_PACKAGE_INSTALL_TIMEOUT_MS, agentRuntimePackagesLogFields } from '../agentRuntimePackageProfile.js';
 import { createRejected, type MachineLaunch, type MachinesApi } from './api.js';
@@ -91,6 +92,17 @@ export interface SelectOptions {
     run: string;
     /** The package source's archive check, run only before a new installation (a build or a start-time install). */
     checkAvailability?: AgentRuntimePackageAvailabilityCheck;
+    /**
+     * The run holds an admission holder in the shared ledger. A build Machine it starts then never waits for
+     * capacity: the run's holder already reserved the slot its agent Machine takes after the build.
+     */
+    admitted?: boolean;
+    /**
+     * A nested run charged under its parent's slot on the same runner: it reserved no capacity of its own, so a
+     * build Machine it starts takes its own entry, refused at once when the runner is full (waiting could deadlock
+     * on the parent). The refused build is not a build failure: the run installs at Machine start instead.
+     */
+    nestedShared?: boolean;
 }
 
 /** How long a build may take from create: boot, install, snapshot and the layer download, which the deadline bounds as well. */
@@ -116,14 +128,15 @@ export async function buildLayer({ options, timings, baseImage, target, publishe
     const name = FLY_BUILDER_PREFIX + randomUUID();
     // The build Machine counts against PROPR_FLY_MACHINES_MAX for as long as it may exist. The build is
     // shared, so no single run's cancellation ends the wait; the slot is freed once Fly confirms it gone.
-    const slot = new FlyMachineSlot(options.api, config, name, name);
+    // Counted from before its create until Fly confirms it gone; forced (no wait) under the run's admission holder.
+    const slot = new FlyMachineSlot(options.api, config, name, { run: name, force: options.admitted, refuse: options.nestedShared });
     await slot.acquire(AbortSignal.any([]));
     activeBuilders.add(name);
     let held = true;
     try {
         const existing = await published?.().catch(() => undefined);
         if (existing) return { existing };
-        return await runBuilder({ options, timings, baseImage, target, name });
+        return await runBuilder({ options, timings, baseImage, target, name, confirm: () => slot.confirm() });
     } catch (error) {
         // A build Machine that may still exist keeps the slot; the unresolved record frees it once it is gone.
         if (error instanceof FlyBuilderCleanupError) { error.release = () => slot.releaseUnused(); held = false; }
@@ -137,9 +150,10 @@ export async function buildLayer({ options, timings, baseImage, target, publishe
 
 interface LayerBuild { options: SelectOptions; timings: FlyPackageImageTimings; baseImage: string; target: string; published?: () => Promise<string | undefined> }
 
-interface BuilderRun { options: SelectOptions; timings: FlyPackageImageTimings; baseImage: string; target: string; name: string }
+/** `confirm`: the build slot's `FlyMachineSlot.confirm`, awaited before each create request. */
+interface BuilderRun { options: SelectOptions; timings: FlyPackageImageTimings; baseImage: string; target: string; name: string; confirm: () => Promise<void> }
 
-async function runBuilder({ options, timings, baseImage, target, name }: BuilderRun) {
+async function runBuilder({ options, timings, baseImage, target, name, confirm }: BuilderRun) {
     const { api, config, packages } = options;
     const file = (guest_path: string, content: string, mode = 0o600) => ({ guest_path, mode, raw_value: Buffer.from(content).toString('base64') });
     const launch: MachineLaunch = { name, skip_service_registration: true, skip_secrets: true, region: config.region, config: {
@@ -150,7 +164,7 @@ async function runBuilder({ options, timings, baseImage, target, name }: Builder
     // Boot, install, snapshot and transfer; the build is shared, so no single run's cancellation stops it.
     const deadline = Date.now() + buildDeadlineMs(config);
     // A machine-limit refusal is retried with the slot held; the build is shared, so no run's signal ends that wait.
-    const id = await createWithinMachineLimit(api, launch, { context: { app: config.app, builder: name } })
+    const id = await createWithinMachineLimit(api, launch, { context: { app: config.app, builder: name }, beforeCreate: confirm })
         .catch(error => settleLostBuilder(api, name, error, timings));
     try {
         const state = await waitForBuild(api, id, { bootDeadline: Date.now() + config.bootTimeout, deadline, timings });
@@ -184,8 +198,9 @@ async function runBuilder({ options, timings, baseImage, target, name }: Builder
  * the Machine is confirmed gone or absent, and fails the run when that cannot be confirmed.
  */
 async function settleLostBuilder(api: MachinesApi, name: string, error: unknown, timings: FlyPackageImageTimings): Promise<never> {
-    // Fly refused the request (or kept refusing it for the machine limit): nothing of this name exists.
-    if (createRejected(error) || error instanceof FlyMachineLimitError) throw error;
+    // Fly refused the request (or kept refusing it for the machine limit), or the slot was lost before it was
+    // sent: nothing of this name exists.
+    if (createRejected(error) || error instanceof FlyMachineLimitError || error instanceof AgentRunnerUsageLostError) throw error;
     const unconfirmed = (cause: unknown) => new FlyBuilderCleanupError('Fly image build Machine creation could not be confirmed', { name }, { cause });
     const deadline = Date.now() + timings.lostCreateWindowMs;
     let lookupError: unknown;

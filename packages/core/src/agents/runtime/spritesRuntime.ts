@@ -18,7 +18,9 @@ import type { SpritePackageSource } from './sprites/spritesPackageBase.js';
 import { remoteRuntimePackageSource } from './agentRuntimeRemotePackages.js';
 import { detectSpritePackageBase } from './agentRuntimePackageBases.js';
 import { prepareSpriteRun, spriteInbox, spriteRunWorkdir, unsupportedMount, validateSpriteRun } from './sprites/spritesRun.js';
-import type { AgentRunConfigSelection, AgentRunHandle, AgentRunLiveness, AgentRunSpec, AgentRuntime } from './types.js';
+import type { AgentRunConfigSelection, AgentRunConfigSpec, AgentRunHandle, AgentRunLiveness, AgentRunSpec, AgentRuntime, AgentRuntimeCapacity } from './types.js';
+import { spriteCapacityConfig } from '@propr/shared';
+import { spriteExecutionHandle, spritesRuntimeAdmission } from './sprites/spritesAdmission.js';
 import type { RemoteLoginProcess, RemoteLoginRequest } from './remoteLogin.js';
 import logger from '../../utils/logger.js';
 import { LiveOutputLog } from '../impl/utils/liveOutputLog.js';
@@ -58,8 +60,25 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
     readonly capabilities = SpritesRuntime.capabilities;
     readonly unsupportedMount = unsupportedMount;
     private readonly pools = new Map<string, Promise<SpritePool>>();
+    /** The shared task pool inventory of each pool (none for an embedded client without one). */
+    private readonly inventories = new Map<string, SpriteInventory | undefined>();
     private closing?: Promise<void>;
     private startupRetry?: NodeJS.Timeout;
+
+    /** Admitted at dispatch; see `spritesRuntimeAdmission`. */
+    readonly admission = spritesRuntimeAdmission(() => this.requireToken(), token => this.sdk(token), async token => (await this.getPool(token)).listTaskSprites());
+
+    private async sdk(token: string): Promise<SpriteClient> {
+        process.env.SPRITES_CLIENT_SIGNALS ??= '0';
+        const client = this.client;
+        return typeof client === 'function' ? await client(token) : client ?? new (await import('@fly/sprites')).SpritesClient(token);
+    }
+
+    private requireToken() {
+        const token = this.environment.PROPR_SPRITES_TOKEN || this.environment.SPRITES_TOKEN;
+        if (!token) throw new Error('Sprites admission needs SPRITES_TOKEN or PROPR_SPRITES_TOKEN to identify and reach the runner');
+        return token;
+    }
 
     constructor(private readonly client?: SpriteClient | ((token: string) => Promise<SpriteClient>), private readonly environment = process.env,
         private readonly poolRedis?: SpritePoolRedis,
@@ -69,12 +88,32 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
         // Each new Sprite also reports its distribution and apt sources (`detectBase`).
         private readonly loadPackages: SpritePackageSource = Object.assign(remoteRuntimePackageSource('sprites'), { detectBase: detectSpritePackageBase })) {}
 
+    /**
+     * Inferred from the task pool size: the Settings override (Redis), else `PROPR_SPRITES_MAX` or the
+     * default, within the token maximum. `used` is the task Sprites the shared pool counts. Without a
+     * token, or before the pool can be reached, the environment's pool size.
+     */
+    async capacity(): Promise<AgentRuntimeCapacity> {
+        const token = this.environment.PROPR_SPRITES_TOKEN || this.environment.SPRITES_TOKEN;
+        if (token && !this.closing) {
+            try {
+                await this.getPool(token);
+                const pooled = await this.inventories.get(token)?.capacity();
+                if (pooled) return pooled;
+            } catch (error) {
+                logger.debug({ error: String(error) }, 'Sprite pool unavailable; inferring the Sprites limit from the environment');
+            }
+        }
+        const { poolSize } = spriteCapacityConfig(this.environment);
+        return { limit: poolSize, source: `task pool size ${poolSize} (PROPR_SPRITES_MAX or the default, within PROPR_SPRITES_TOKEN_MAX)` };
+    }
+
     close(): Promise<void> {
         clearTimeout(this.startupRetry);
         return this.closing ??= Promise.allSettled([...this.pools.values()].map(async pool => (await pool).close())).then(() => {});
     }
 
-    unsupportedAgentConfig(config: AgentRunConfigSelection | null, spec: AgentRunSpec) {
+    unsupportedAgentConfig(config: AgentRunConfigSelection | null, spec: AgentRunConfigSpec) {
         const type = spec.profile.agentType;
         if (!SPRITES_AGENT_TYPES.includes(type)) return `unsupported agent type ${type}`;
         return spritesCliVersionRefusal({ ...config, type });
@@ -117,15 +156,14 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
     private getPool(token: string) {
         let pool = this.pools.get(token);
         if (!pool) {
-            const client = this.client;
             const load = async () => {
-                process.env.SPRITES_CLIENT_SIGNALS ??= '0';
-                const sdk = typeof client === 'function' ? await client(token) : client ?? new (await import('@fly/sprites')).SpritesClient(token);
+                const sdk = await this.sdk(token);
                 // Embedded clients can supply an already managed Sprite (including the live smoke test).
                 const inventory = sdk.listAllSprites && sdk.getSprite
                     ? await SpriteInventory.open({ listAllSprites: sdk.listAllSprites.bind(sdk), getSprite: sdk.getSprite.bind(sdk),
                         deleteSprite: sdk.deleteSprite.bind(sdk) }, this.environment, this.poolRedis)
                     : undefined;
+                this.inventories.set(token, inventory);
                 return new SpritePool(sdk, inventory, this.loadPackages);
             };
             pool = load();
@@ -212,6 +250,13 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
                 const checkedOutAt = Date.now();
                 if (acquired.lease) signal = AbortSignal.any([signal, acquired.lease]);
                 if (waitIndex >= 0) diagnostics.splice(waitIndex, 1);
+                // Admission: record which Sprite this run executes on before anything reaches it.
+                const admission = options.executionAdmission;
+                if (admission) {
+                    signal = AbortSignal.any([signal, admission.signal]);
+                    await startupStep(signal, () => admission.attach(spriteExecutionHandle(acquired.sprite.name, inputPath)))
+                        .catch(error => { ready.releaseInBackground(acquired); throw error; });
+                }
                 let prepared: ReturnType<typeof prepareSpriteRun> | undefined;
                 try {
                     if (networkPolicy) {
@@ -262,6 +307,9 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
                 const executionSignal = AbortSignal.any([signal, transportLost.signal, AbortSignal.timeout(options.timeout ?? 300_000)]);
                 const executed = await execute(sprite, launch, {
                     output, signal: executionSignal, interrupt: interruption.signal, prepared, onSpawn: () => { commit = () => prepared.commit(sprite); },
+                    // Admission fence: the inert session exists before this check; a recovery before it released the holder
+                    // (the check fails), a recovery after it finds and kills the session (its start gate opens on nothing).
+                    beforeStart: options.executionAdmission ? () => options.executionAdmission!.confirmHeld() : undefined,
                 });
                 // Before the release restores the checkpoint: runtime home results (Vibe's usage export) the provider's parsers read on the worker.
                 if (commit) await prepared.collect(sprite);

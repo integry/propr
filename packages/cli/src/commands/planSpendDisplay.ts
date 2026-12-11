@@ -9,7 +9,8 @@ export function formatUsd(value: number): string {
 /**
  * The plan spend section of `plan get`: the total (marked as a lower bound
  * while a linked task is running or has no recorded cost), the breakdown and
- * the amount per plan issue. Empty when the server returned no spend.
+ * (model cost per part, then the compute cost of the plan's runs) and the
+ * amount per plan issue. Empty when the server returned no spend.
  */
 export function formatPlanSpendLines(spend: PlanSpend | null | undefined): string[] {
   if (!spend) return [];
@@ -22,13 +23,18 @@ export function formatPlanSpendLines(spend: PlanSpend | null | undefined): strin
     `  Implementation: ${formatUsd(spend.breakdown.implementationUsd)}`,
     `  Pull requests:  ${formatUsd(spend.breakdown.pullRequestsUsd)}`,
   ];
+  if (spend.breakdown.computeUsd !== undefined) {
+    lines.push(`  Compute:        ${formatUsd(spend.breakdown.computeUsd)} (list price of measured usage, not the provider's invoice)`);
+  }
   for (const issue of spend.issues) {
     const pr = issue.prNumber === null ? "" : ` (PR #${issue.prNumber})`;
     lines.push(`  #${issue.issueNumber}${pr}: ${formatUsd(issue.totalUsd)}`
-      + ` (implementation ${formatUsd(issue.implementationUsd)}, pull request ${formatUsd(issue.pullRequestUsd)})`);
+      + ` (implementation ${formatUsd(issue.implementationUsd)}, pull request ${formatUsd(issue.pullRequestUsd)}`
+      + `${issue.computeUsd ? `, compute ${formatUsd(issue.computeUsd)}` : ""})`);
   }
   if (spend.epicPullRequest.prNumber !== null) {
-    lines.push(`  Epic PR #${spend.epicPullRequest.prNumber}: ${formatUsd(spend.epicPullRequest.totalUsd)}`);
+    const epicCompute = spend.epicPullRequest.computeUsd ? ` (compute ${formatUsd(spend.epicPullRequest.computeUsd)})` : "";
+    lines.push(`  Epic PR #${spend.epicPullRequest.prNumber}: ${formatUsd(spend.epicPullRequest.totalUsd)}${epicCompute}`);
   }
   return lines;
 }
