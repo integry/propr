@@ -51,7 +51,7 @@ Upgrades are transparent: an installation that had the integration enabled befor
 
 ### Bundled Mode (Recommended)
 
-The `propr/agent` image already contains `claude`, `codex`, and `agy`, and ProPR already knows where each configured agent's credentials live. Bundled mode uses both: for each refresh it starts a short-lived container from the same agent image your tasks run in, mounts every enabled agent's credential directory **read-only** at the path that agent's runtime uses, and runs `agent-tank --once --json`.
+The `propr/agent` image already contains `claude`, `codex`, and `agy`, and ProPR already knows where each configured agent's credentials live. Bundled mode uses both: for each configured account refresh it starts a short-lived container from the agent image, mounts only that account's credential directory **read-only** at the path that agent's runtime uses, and runs `agent-tank --once --json`.
 
 That means:
 
@@ -80,11 +80,26 @@ Only the files Agent Tank reads (Claude's `.credentials.json` and the account fi
 
 To keep costs bounded, the cache, refresh cadence and coalescing of concurrent refreshes stay the same as on Docker. A deployment can additionally set `AGENT_TANK_REMOTE_MIN_INTERVAL_MS` so each runtime starts at most one probe per interval (off by default; the Settings refresh button is not held back). A probe that finds no free capacity is skipped, not queued, and nothing starts while the instance drains for an idle stop. A `--legacy-docker` Fly deploy runs dockerd in its Machine and keeps using the Docker path.
 
-A skipped, still-running or failed probe never empties the sidebar. Each account's last successful measurement stays on display for up to a day (`AGENT_TANK_LAST_KNOWN_MAX_AGE_MS`), greyed and marked "as of 12m ago", with the probe's reason on hover. It is also kept in Redis, so a restarted control plane shows it at once instead of waiting for the next probe. Before the first measurement, the Usage block says what it waits for (for example a free Fly Machine). Capacity decisions never use these kept measurements: they expire after the polling cadence as before.
+A skipped, still-running or failed probe never empties the sidebar. Each account's last successful measurement stays on display for up to a day (`AGENT_TANK_LAST_KNOWN_MAX_AGE_MS`), greyed and marked "as of 12m ago", with the probe's reason on hover. Configured-account measurements are kept in the shared SQLite database, so a restarted control plane or worker can use them without waiting for a sidebar or a new probe. Before the first measurement, the Usage block says what it waits for (for example a free Fly Machine). Capacity decisions never use these kept measurements: they expire after the polling cadence as before.
 
 When neither a Docker daemon nor a Sprites / Fly Machines runtime is available, detection does not offer bundled mode, and Settings and `propr doctor` show why instead of a silent `bundled_run_failed`.
 
-If two enabled agents share a provider — two Claude accounts, for example — one run can only inspect one of them, and the first enabled one wins. The snapshot then describes that account only: capacity-aware routing for the other alias reports "no usage data" rather than borrowing the inspected account's numbers. Use external mode if you need every account measured.
+If two enabled agents use the same provider, each configured alias is probed separately with its own credential source. External daemons must serve a matching account ID at `/status/<alias>`. A provider-wide result is never substituted for a secondary alias.
+
+### Account measurements and admission
+
+The API, history recorder, pool router and unattended cost gate use the same normalized windows from the same account. Each window carries its provider-reported percentage, model scope (if any), measurement time and absolute reset time when supplied. A model-specific limit does not stand in for the whole account. Changing the credential path, runtime, daemon or configured account identity for an alias invalidates its old measurements. A credential replaced in-place outside ProPR without changing its configuration is not detected from the path alone; explicitly refresh before relying on its new reading.
+
+Both full and minimal deployments coordinate refreshes using short, renewable SQLite leases. A cold worker can request its own measurement. Other workers join an in-flight probe for that account; at most two account probes run concurrently across the deployment. A crashed owner ages out, a late result cannot overwrite a successor, and a failed refresh backs off for 15 seconds. The provider's timestamp is authoritative: reading a cached response never makes it newer.
+
+| Consumer | How it uses the observation |
+|---|---|
+| Sidebar and history | A failed probe is explicitly marked. The last measurement may remain visible for up to a day; a missed measurement is not a new data point or zero usage. |
+| Capped synthetic routing | Needs a fresh account-wide window for its configured cap (five minutes). Missing, stale or failed telemetry is not a quota reading. An uncapped entry does not start a probe. |
+| Unattended agent cost gate | Reads existing observations only. As before, unknown usage does not block a run. |
+| Per-task usage deltas | Requires two comparable measurements for the same configured account, approximately bracketing the call; a changed account or elapsed quota window is not subtracted. |
+
+A subscription cap is an admission threshold, not a reservation of future spend. Concurrent admitted calls may consume quota before the next measurement. Runner capacity is tracked separately: an available runner does not imply available provider quota, and refreshes do not reserve runner slots for tasks.
 
 ### External Mode
 

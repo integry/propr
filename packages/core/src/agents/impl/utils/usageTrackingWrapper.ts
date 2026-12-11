@@ -43,6 +43,7 @@
  */
 
 import logger from '../../../utils/logger.js';
+import { comparableUsageBefore } from '../../../services/accountUsageDelta.js';
 import { refreshAgent, getStatus, calculateDelta, type AgentStatusResponse } from '../../../services/agentTankService.js';
 import { loadAgentTankSettings } from '../../../config/configManager.js';
 
@@ -249,7 +250,7 @@ async function refreshAndGetStatus(
     alias: string,
     phase: 'pre-call' | 'post-call',
 ): Promise<AgentStatusResponse> {
-    await refreshAgent(agent, timeoutMs, phase);
+    await refreshAgent(agent, timeoutMs, phase, alias);
     return getStatus(agent, timeoutMs, alias);
 }
 
@@ -394,8 +395,10 @@ export async function executeWithUsageTracking<T>(
     }
 
     // Compute delta
+    const comparable = comparableUsageBefore(preCall, postCall);
+    if (!comparable || !Object.keys(comparable).length) return { result, usageMetrics: null };
     const delta = calculateDelta(
-        preCall.usage,
+        comparable,
         postCall.usage,
     );
 

@@ -1,0 +1,110 @@
+import { createHash, randomUUID } from 'node:crypto';
+import type { Knex } from 'knex';
+import type { AgentTankUsageWindow } from './agentTankTypes.js';
+
+export const ACCOUNT_USAGE_FRESH_MS = 5 * 60_000;
+const FAILURE_BACKOFF_MS = 15_000;
+const LEASE_MS = 30_000;
+// Shared by every API/worker against this database; bound real probe fan-out even for manual refresh-all.
+const MAX_ACTIVE_PROBES = 2;
+function retentionMs(): number {
+  const ms = Number(process.env.AGENT_TANK_LAST_KNOWN_MAX_AGE_MS);
+  return Number.isFinite(ms) && ms > 0 ? ms : 24 * 60 * 60_000;
+}
+const TABLE = 'account_usage_snapshots';
+export type UsageAccount = { alias: string; provider: string; scope: string };
+export type UsageSample = { measuredAt: number; windows: AgentTankUsageWindow[] };
+export type AccountUsage = { account: UsageAccount; state: 'fresh' | 'stale' | 'unknown' | 'error'; sample?: UsageSample };
+interface Row {
+  windows_json: string | null; measured_at: number | null; outcome: 'success' | 'error' | null;
+  lease_owner: string | null; lease_until: number; retry_after: number; touched_at: number;
+}
+
+/** Configuration identity, not provider name, owns the sample. Never persist URLs, credentials or paths. */
+export function usageAccount(alias: string, provider: string, identity: string[]): UsageAccount {
+  return { alias, provider, scope: createHash('sha256').update(JSON.stringify([alias, provider, ...identity])).digest('hex') };
+}
+
+export class AccountUsageLedger {
+  constructor(private readonly db: Knex, private readonly now = Date.now) {}
+
+  async read(account: UsageAccount, freshMs = ACCOUNT_USAGE_FRESH_MS): Promise<AccountUsage> {
+    const row = await this.row(account);
+    const now = this.now();
+    const captured = Number(row?.measured_at);
+    let sample: UsageSample | undefined;
+    if (row?.windows_json && row.measured_at != null && captured <= now && now - captured <= retentionMs()) {
+      let windows: unknown;
+      try { windows = JSON.parse(row.windows_json); } catch { return { account, state: 'error' }; }
+      if (Array.isArray(windows) && windows.length) sample = { measuredAt: captured, windows };
+    }
+    const state = row?.outcome === 'error' ? 'error' : !sample ? 'unknown' : now - sample.measuredAt > freshMs ? 'stale' : 'fresh';
+    return { account, state, sample };
+  }
+
+  private row(account: UsageAccount): Promise<Row | undefined> {
+    return this.db(TABLE).where({ scope: account.scope }).first<Row>();
+  }
+
+  /** Win in one conditional SQL update; independent processes cannot both own the same measurement. */
+  private async claim(account: UsageAccount, owner: string, force: boolean, freshMs: number) {
+    const now = this.now();
+    await this.db(TABLE).insert({ scope: account.scope, touched_at: now }).onConflict('scope').ignore();
+    const claim = this.db(TABLE).where({ scope: account.scope }).andWhere('lease_until', '<=', now).andWhere('retry_after', '<=', now);
+    claim.andWhereRaw('(SELECT COUNT(*) FROM ?? WHERE lease_until > ?) < ?', [TABLE, now, MAX_ACTIVE_PROBES]);
+    if (!force) claim.andWhere(q => q.whereNull('measured_at').orWhere('measured_at', '<', now - freshMs).orWhere('measured_at', '>', now).orWhere('outcome', 'error'));
+    return Number(await claim.update({ lease_owner: owner, lease_until: now + LEASE_MS, touched_at: now })) === 1;
+  }
+
+  /** A caller can stop waiting without releasing a live probe. Dead owners expire; their late replies cannot publish. */
+  async refresh(account: UsageAccount, measure: () => Promise<UsageSample | undefined>, options: { force?: boolean; freshMs?: number; waitMs?: number; onSettled?: () => Promise<void> } = {}) {
+    const freshMs = options.freshMs ?? ACCOUNT_USAGE_FRESH_MS;
+    const owner = randomUUID();
+    const won = await this.claim(account, owner, !!options.force, freshMs);
+    const budget = Math.max(0, options.waitMs ?? 2500);
+    const deadline = performance.now() + budget;
+    if (won) {
+      // Detach collection from the caller's wait budget. Fencing in collect is authoritative.
+      const collected = this.collect(account, owner, measure).catch(() => false);
+      void collected.then(changed => changed && options.onSettled ? options.onSettled() : undefined).catch(() => undefined);
+      if (budget) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try { await Promise.race([collected, new Promise<void>(resolve => { timer = setTimeout(resolve, budget); })]); }
+        finally { clearTimeout(timer); }
+      }
+    } else {
+      while (performance.now() < deadline) {
+        const row = await this.row(account);
+        if (!row?.lease_owner || row.lease_until <= this.now()) break;
+        await new Promise(resolve => setTimeout(resolve, Math.min(75, deadline - performance.now())));
+      }
+    }
+    return this.read(account, freshMs);
+  }
+
+  private async collect(account: UsageAccount, owner: string, measure: () => Promise<UsageSample | undefined>) {
+    const owned = () => this.db(TABLE).where({ scope: account.scope, lease_owner: owner }).andWhere('lease_until', '>', this.now());
+    const renewUntil = this.now() + 15 * 60_000;
+    const timer = setInterval(() => {
+      if (this.now() >= renewUntil) { clearInterval(timer); return; }
+      void owned().update({ lease_until: this.now() + LEASE_MS }).catch(() => {});
+    }, LEASE_MS / 3);
+    timer.unref();
+    try {
+      const sample = await measure().catch(() => undefined);
+      const now = this.now();
+      const release = { lease_owner: null, lease_until: 0, touched_at: now };
+      let changed: number;
+      if (!sample || !Number.isFinite(sample.measuredAt) || sample.measuredAt > now || now - sample.measuredAt > retentionMs() || !sample.windows.length) {
+        changed = await owned().update({ ...release, outcome: 'error', retry_after: now + FAILURE_BACKOFF_MS });
+      } else {
+        changed = await owned().andWhere(q => q.whereNull('measured_at').orWhere('measured_at', '<=', sample.measuredAt))
+          .update({ ...release, outcome: 'success', windows_json: JSON.stringify(sample.windows), measured_at: sample.measuredAt,
+            retry_after: now - sample.measuredAt > ACCOUNT_USAGE_FRESH_MS ? now + FAILURE_BACKOFF_MS : 0 });
+        if (!changed) changed = await owned().update({ ...release, retry_after: now + FAILURE_BACKOFF_MS });
+      }
+      await this.db(TABLE).where('touched_at', '<', now - retentionMs()).andWhere('lease_until', '<=', now).del();
+      return changed > 0;
+    } finally { clearInterval(timer); }
+  }
+}

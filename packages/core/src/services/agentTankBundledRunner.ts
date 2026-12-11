@@ -345,6 +345,27 @@ async function runDockerProbe(dockerSources: BundledCredentialSource[]): Promise
 }
 
 
+/** Probe only the explicitly selected account: provider-keyed Agent Tank never sees two
+ * credential stores for the same provider in one run. The caller owns cross-process fencing. */
+export async function probeBundledUsageAccount(agent: import('../agents/types.js').AgentConfig, operator = false): Promise<AgentStatusResponse | undefined> {
+    const sources = await collectBundledAgents([agent]);
+    const source = sources[0];
+    if (!source || source.entry.alias !== agent.alias) return;
+    const provider = source.entry.provider;
+    if (bundledDockerAvailable()) {
+        const run = await runDockerProbe(sources);
+        if (run?.aliases[provider] !== agent.alias) return;
+        return run.agents[provider];
+    }
+    const run = await runRemoteBundledProbes(sources, { operator });
+    for (const result of run.results) {
+        if (result.aliases[provider] !== agent.alias) continue;
+        const statuses = parseBundledAgentTankOutput(result.stdout);
+        await noteClaudeProbeMeasured(result.claudeLogin, statuses.claude, result.measuredAt);
+        return statuses[provider];
+    }
+}
+
 /** Run the Docker probe when there is a daemon; otherwise one remote probe per runtime the agents use. */
 async function runBundledAgentTank(options: { operator?: boolean } = {}): Promise<BundledRunOutcome> {
     let sources: BundledCredentialSource[];

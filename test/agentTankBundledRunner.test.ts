@@ -91,6 +91,10 @@ await mock.module('../packages/core/src/claude/docker/dockerExecutor.js', {
 // Two host credential directories that actually exist, because the runner
 // deliberately skips any agent whose credentials are not readable.
 const credentialRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-tank-test-'));
+process.env.DB_FILENAME = path.join(credentialRoot, 'usage.sqlite');
+const { db } = await import('../packages/core/src/db/connection.js');
+const { up } = await import('../packages/core/src/db/migrations/20261211020000_account_usage_snapshots.js');
+await up(db);
 const claudeHome = path.join(credentialRoot, 'claude');
 const codexHome = path.join(credentialRoot, 'codex');
 // A second Claude account, for the case where two aliases share one provider.
@@ -163,7 +167,8 @@ const SAMPLE_OUTPUT = JSON.stringify({
     codex: { name: 'codex', usage: { fiveHour: { percentUsed: 3 } } },
 });
 
-beforeEach(() => {
+beforeEach(async () => {
+    await db('account_usage_snapshots').del();
     resetClaudeOAuthRefreshState();
     dockerRuns = [];
     dockerStdin = [];
@@ -888,24 +893,23 @@ for (const executingAlias of ['claude-primary', 'claude-secondary']) {
             agent({ alias: 'claude-primary', configPath: claudeHome }),
             agent({ alias: 'claude-secondary', configPath: secondaryClaudeHome }),
         ];
-        await refreshBundledStatuses();
+        const { readAccountUsageForAlias } = await import('../packages/core/src/services/accountUsageSources.js');
+        dockerResult.stdout = JSON.stringify({ claude: { name: 'claude', lastUpdated: new Date().toISOString(), usage: { session: { percent: 42 } } } });
+        await readAccountUsageForAlias(executingAlias);
         const { result, usageMetrics } = await executeWithUsageTracking('claude', async () => {
-            // Let the baseline settle and change the provider response for the
-            // post-call refresh.
-            await new Promise(resolve => setImmediate(resolve));
+            // The pre-call read is asynchronous; use a model call that outlives that read.
+            await new Promise(resolve => setTimeout(resolve, 100));
             dockerResult = { ...dockerResult, stdout: JSON.stringify({
-                claude: { name: 'claude', usage: { session: { percent: 58 } }, lastUpdated: '2026-09-26T00:01:00.000Z' },
+                claude: { name: 'claude', usage: { session: { percent: 58 } }, lastUpdated: new Date().toISOString() },
             }) };
             return 'output';
         }, { alias: executingAlias });
         assert.equal(result, 'output');
-        assert.equal(dockerRuns.length, executingAlias === 'claude-primary' ? 2 : 1);
-        assert.ok(bindMounts(dockerRuns[0]).includes(mountSpec(claudeHome, '/home/node/.claude')));
-        if (executingAlias === 'claude-primary') {
-            assert.deepEqual(usageMetrics?.records, [{ agent: 'claude', metricKey: 'Session', metricValue: 16 }]);
-        } else {
-            assert.equal(usageMetrics, null, 'the uninspected account must not inherit the primary account delta');
-        }
+        assert.equal(dockerRuns.length, 2);
+        for (const run of dockerRuns) assert.deepEqual(bindMounts(run), [
+            mountSpec(executingAlias === 'claude-primary' ? claudeHome : secondaryClaudeHome, '/home/node/.claude'),
+        ], 'both probes mount only the executing account');
+        assert.deepEqual(usageMetrics?.records, [{ agent: 'claude', metricKey: 'Session', metricValue: 16 }]);
     });
 }
 
@@ -921,23 +925,24 @@ for (const provider of ['claude', 'codex', 'antigravity'] as const) {
                 [key]: { name: key, usage: { session: { percent } }, lastUpdated: new Date().toISOString() },
             });
             dockerResult.stdout = output(42);
-            if (baseline !== 'cold') await refreshBundledStatuses();
+            const { readAccountUsageForAlias } = await import('../packages/core/src/services/accountUsageSources.js');
+            if (baseline !== 'cold') await readAccountUsageForAlias(alias);
             if (baseline === 'stale') {
-                // Capacity gauges may accept older data; a per-call baseline
-                // must still obey its own freshness window.
-                process.env.AGENT_TANK_BUNDLED_CACHE_TTL_MS = '300000';
                 t.mock.timers.tick(91_000);
+                dockerResult.stdout = output(42);
             }
             const { result, usageMetrics } = await executeWithUsageTracking(provider, async () => {
-                // Wait for the wrapper's own cold-cache run, including its
-                // dynamic image import, without warming it from another caller.
-                for (let attempt = 0; !getBundledStatusForAlias(alias) && attempt < 100; attempt++) {
-                    await new Promise(resolve => setTimeout(resolve, 1));
+                // A cold worker must produce the baseline itself. Poll cache-only through the shared
+                // account contract; reading from this task never starts or re-times a refresh.
+                let ready = false;
+                for (let attempt = 0; attempt < 100; attempt++) {
+                    if ((await readAccountUsageForAlias(alias, { refresh: false, freshMs: 90_000 }))?.state === 'fresh') { ready = true; break; }
+                    await new Promise(resolve => setTimeout(resolve, 5));
                 }
-                assert.ok(getBundledStatusForAlias(alias), 'the wrapper populated its worker cache');
-                await new Promise(resolve => setImmediate(resolve));
+                assert.ok(ready, 'the wrapper populated the shared account baseline');
+                await new Promise(resolve => setTimeout(resolve, 50));
                 t.mock.timers.tick(91_000);
-                assert.equal(getBundledStatusForAlias(alias), undefined, 'the baseline has aged out of the shared cache');
+                assert.equal((await readAccountUsageForAlias(alias, { refresh: false, freshMs: 90_000 }))?.state, 'stale');
                 dockerResult.stdout = output(58);
                 return 'output';
             }, { alias });

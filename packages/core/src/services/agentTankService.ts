@@ -67,9 +67,17 @@ export async function refreshAgent(
     agent: string,
     timeoutMs: number = DEFAULT_TIMEOUT_MS,
     phase?: 'pre-call' | 'post-call',
+    alias?: string,
 ): Promise<void> {
     const settings = await loadAgentTankSettings();
     if (settings.mode === 'disabled') return;
+    if (alias) {
+        const { readAccountUsageForAlias, accountDeltaStatus } = await import('./accountUsageSources.js');
+        const result = await readAccountUsageForAlias(alias, { force: phase === 'post-call', freshMs: 90_000, waitMs: timeoutMs });
+        if (result) { accountDeltaStatus(result); return; }
+        // Never translate an unconfigured execution alias to a different account.
+        if (alias !== agent) throw new Error('No configured Agent Tank source for the executing alias');
+    }
     if (settings.mode === 'bundled') {
         if (phase) {
             const statuses = await refreshBundledStatuses({ phase });
@@ -124,6 +132,12 @@ export async function getStatus(
     const settings = await loadAgentTankSettings();
     if (settings.mode === 'disabled') {
         throw new Error('Agent Tank is disabled');
+    }
+    if (alias) {
+        const { readAccountUsageForAlias, accountDeltaStatus } = await import('./accountUsageSources.js');
+        const result = await readAccountUsageForAlias(alias, { refresh: false, freshMs: 90_000 });
+        if (result) return accountDeltaStatus(result);
+        if (settings.mode === 'external' && alias !== agent) throw new Error('No configured Agent Tank source for the executing alias');
     }
     if (settings.mode === 'bundled') {
         // Cache-only: bounded by the delta freshness window so a stale snapshot
@@ -194,6 +208,9 @@ export async function getStatusForAlias(
     if (settings.mode === 'disabled') {
         throw new Error('Agent Tank is disabled');
     }
+    const { readAccountUsageForAlias, accountUsageStatus } = await import('./accountUsageSources.js');
+    const result = await readAccountUsageForAlias(alias, { waitMs: Math.min(timeoutMs, 2500) });
+    if (result) return accountUsageStatus(result);
     if (settings.mode === 'bundled') {
         let status = getBundledStatusForAlias(alias);
         if (!status && !getBundledStatusesForDelta()) {
@@ -252,6 +269,11 @@ async function readAllStatuses(
 ): Promise<Record<string, AgentStatusResponse> | undefined> {
     const settings = await loadAgentTankSettings();
     if (settings.mode === 'disabled') return undefined;
+    const { readAccountUsageForDisplay } = await import('./accountUsageSources.js');
+    const configured = await readAccountUsageForDisplay(settings, options.refresh === true);
+    if (configured && settings.mode === 'bundled') return configured;
+    // Legacy standalone daemons need not correspond to a configured ProPR account. These
+    // display-only rows are not a source of account-scoped admission decisions.
     if (settings.mode === 'bundled') {
         // An explicit refresh is a person asking: it waits for the probe and is
         // not held back by the remote probe interval. Every other read answers
@@ -263,13 +285,16 @@ async function readAllStatuses(
     }
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), configured ? 2500 : DEFAULT_TIMEOUT_MS);
     try {
         const response = await fetch(`${settings.url}/status`, { signal: controller.signal });
-        if (!response.ok) return undefined;
-        return normalizeAgentTankAgents(parseAgentTankStatusMap(await response.json()));
+        if (!response.ok) return configured;
+        const unbound = normalizeAgentTankAgents(parseAgentTankStatusMap(await response.json()));
+        // Preserve the external daemon's unconfigured display-only accounts, but never override
+        // a configured alias (not even when its authoritative state is unknown or erroneous).
+        return configured ? { ...unbound, ...configured } : unbound;
     } catch {
-        return undefined;
+        return configured;
     } finally {
         clearTimeout(timer);
     }
