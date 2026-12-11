@@ -78,6 +78,8 @@ before(async () => {
     return;
   }
   redis = client;
+  const { up: createDispatchLedger } = await import('../src/db/migrations/20261211000000_create_issue_dispatch_ledger.js');
+  await createDispatchLedger(db);
   worker = await createWorker(GITHUB_ISSUE_QUEUE_NAME, async job => {
     processed.push(String(job.id));
     if (refuseAfterFailure.delete(String(job.id))) {
