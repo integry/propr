@@ -239,16 +239,14 @@ async function tryResolveUltrafixReviewPanel(
         correlatedLogger.debug({ error: (err as Error).message }, 'Failed to load synthetic agents for review panel');
     }
 
+    // A configured `ultrafix_review_models` list always defines the reviewer pool.
+    // Synthetic pool expansion (the single requested review model, or
+    // `pr_review_model`) is only the fallback when that list is empty.
     let candidates: ReviewPanelCandidate[] = [];
-    if (requestedModels && requestedModels.length === 1) {
-        const expanded = expandSyntheticPoolCandidates(requestedModels[0], syntheticAgents, registry);
-        if (expanded && expanded.length > 0) {
-            candidates = expanded;
-        } else if (panelSettings.models.length > 0) {
-            candidates = await resolveCandidatesFromModelList(panelSettings.models, syntheticAgents, registry, correlatedLogger);
-        }
-    } else if (panelSettings.models.length > 0) {
+    if (panelSettings.models.length > 0) {
         candidates = await resolveCandidatesFromModelList(panelSettings.models, syntheticAgents, registry, correlatedLogger);
+    } else if (requestedModels && requestedModels.length === 1) {
+        candidates = expandSyntheticPoolCandidates(requestedModels[0], syntheticAgents, registry) ?? [];
     } else {
         let prReviewModel = '';
         try {
