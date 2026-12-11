@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { UsageUpdatePayload } from '@propr/shared';
 import { getAgentTankUsage, refreshAgentTank } from '../api/revertApi';
 import type { AgentTankUsageResponse } from '../api/revertApi';
+import { formatDateTime } from '../utils/dateFormat';
 import AgentTankSidebar, { EXPANDED_AGENTS_STORAGE_KEY } from './AgentTankSidebar';
 import { USAGE_SHOWN_STORAGE_KEY } from './agentTankUsageShown';
 
@@ -117,7 +118,7 @@ describe('AgentTankSidebar Claude metrics', () => {
     expect(stale.parentElement).toHaveAttribute('data-stale', 'true');
     fireEvent.click(fresh);
     expect(screen.getByText('Pro model')).toBeInTheDocument();
-    expect(screen.getByText('Weekly quota')).toBeInTheDocument();
+    expect(screen.getByText('Weekly quota')).toHaveAttribute('title', `Weekly quota · Resets at ${formatDateTime(row.windows[0].resets_at)}`);
     expect(screen.getAllByText('Not measured').length).toBeGreaterThan(0);
     expect(screen.getAllByText('Unavailable').length).toBeGreaterThan(0);
   });

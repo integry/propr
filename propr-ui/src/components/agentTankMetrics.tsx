@@ -1,6 +1,7 @@
 import React from 'react';
 import { agentTankWindowKey } from '@propr/shared';
 import type { AgentUsageData } from '../api/revertApi';
+import { formatDateTime } from '../utils/dateFormat';
 import { getModelDisplayName } from '../utils/modelDisplay';
 import { stripRemainingSuffix } from '../utils/usageMetricLabels';
 
@@ -168,12 +169,12 @@ function canonicalMetrics(agent: AgentUsageData): UsageMetric[] {
       const percent = window.used_percent ?? (window.remaining_percent === null ? null : 100 - window.remaining_percent);
       if (typeof percent !== 'number' || !Number.isFinite(percent) || percent < 0 || percent > 100) continue;
       const label = window.label || window.type;
+      const resetTime = formatDateTime(window.resets_at);
       metrics.push({
         label, ...(window.model && window.model !== label ? { group: window.model } : {}), percent, cycle: window.type,
         historyKey: agentTankWindowKey(agent.accountProvider ?? agent.name, window),
         ...(agent.accountState === 'stale' ? { stale: true } : {}),
-        ...(window.resets_at ? { resetsAt: window.resets_at,
-          title: `${label} · Resets at ${new Date(window.resets_at).toLocaleString()}` } : {}),
+        ...(window.resets_at && resetTime ? { resetsAt: window.resets_at, title: `${label} · Resets at ${resetTime}` } : {}),
       });
     }
   }
