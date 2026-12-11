@@ -139,7 +139,8 @@ export function accountDeltaStatus(result: AccountUsage): AgentStatusResponse {
   if (result.state !== 'fresh' || !result.sample) throw new Error('Agent Tank refresh timed out: no fresh measurement for this account');
   const status = accountUsageStatus(result);
   status.usage = Object.fromEntries(result.sample.windows.map(w => [
-    windowMetricKey(w), { percentUsed: w.used_percent },
+    windowMetricKey(w), { [result.account.provider === 'claude' ? 'percent' : 'percentUsed']: w.used_percent,
+      ...(w.resets_in_seconds !== null && { resetsInSeconds: w.resets_in_seconds }) },
   ]));
   return status;
 }
