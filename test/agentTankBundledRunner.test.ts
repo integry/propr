@@ -1114,7 +1114,7 @@ test('Claude HTTP 429 retry-after backs off non-operator probes while keeping ot
     assert.equal(dockerRuns.length, 2);
     const secondConfig = JSON.parse(configEnvValue(dockerRuns[1])) as { agents: Array<{ provider: string }> };
     assert.deepEqual(secondConfig.agents.map(entry => entry.provider), ['codex']);
-    assert.equal(second?.claude, undefined);
+    assert.match(second?.claude?.error ?? '', /rate-limited/i);
     const manual = await refreshBundledStatuses({ force: true, operator: true });
     assert.equal(dockerRuns.length, 3);
     const thirdConfig = JSON.parse(configEnvValue(dockerRuns[2])) as { agents: Array<{ provider: string }> };
