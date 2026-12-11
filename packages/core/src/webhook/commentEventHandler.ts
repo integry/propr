@@ -21,7 +21,7 @@ import { handleMergeCommand } from './mergeConflictDetector.js';
 import { parseSlashCommand, buildCommandMeta } from './slashCommandParser.js';
 import { handleScopeCommand } from './scopeCommand.js';
 import type { CommandMeta, UltrafixCommandMeta } from './slashCommandParser.js';
-import { COMMAND_NAME_PATTERN, parseCommandLine, DEFAULT_ULTRAFIX_VALIDATION_MODE, ULTRAFIX_VALIDATION_MODES, type UltrafixValidationMode } from '@propr/shared';
+import { prCommandAttemptName, DEFAULT_ULTRAFIX_VALIDATION_MODE, ULTRAFIX_VALIDATION_MODES, type UltrafixValidationMode } from '@propr/shared';
 import { safeUpdateLabels } from '../utils/github/labelOperations.js';
 import { resolveModelAlias } from '../config/modelAliases.js';
 import { MODEL_INFO_MAP } from '../config/modelDefinitions.js';
@@ -130,7 +130,7 @@ export function getCommentRevisionIdentity(comment: Pick<PRComment, 'body'> & { 
     return comment.updated_at ? `${comment.updated_at}:${contentDigest}` : contentDigest;
 }
 
-function commandReceiptKey(context: RepoContext, eventType: CommentEventType, comment: PRComment): string {
+function commandReceiptKey(context: RepoContext, eventType: CommentEventType, comment: Pick<PRComment, 'id' | 'body' | 'updated_at'>): string {
     return `pr-command-processed:${context.owner.toLowerCase()}:${context.repo.toLowerCase()}:${context.prNumber}:${eventType}:${comment.id}:${getCommentRevisionIdentity(comment, eventType)}`;
 }
 
@@ -320,10 +320,17 @@ async function handleSlashCommand(opts: SlashCommandHandlerOptions): Promise<Com
 
     // A scope decision is recorded by its acknowledgement alone: no job, no fence.
     if (commandMeta.mode === 'scope') {
-        return handleScopeCommand(
+        const result = await handleScopeCommand(
             { owner, repo, prNumber, comment, commentAuthor, text: commandMeta.text, edited: (payload as { action?: string }).action === 'edited' },
             { redisClient, correlatedLogger },
         );
+        // A refusal has no GitHub work-evidence footer to reconcile on the next scan.
+        // Mark only replies that actually posted, and only for this exact revision.
+        if (result.state === 'refused' && result.replyPosted) {
+            await redisClient.set(commandReceiptKey(eventContext, eventContext.eventType, comment), '1');
+            return { state: 'refused', message: result.message };
+        }
+        return result;
     }
 
     if (commandMeta.mode === 'ultrafix') {
@@ -1030,7 +1037,7 @@ export async function dispatchPostedFollowup(
     if (parsedCommand) {
         const result = await handleSlashCommand({ parsedCommand, comment, commentAuthor: comment.user.login,
             eventContext, payload, config, correlationId, correlatedLogger: logger.withCorrelation(correlationId) });
-        if (result.state !== 'failed' && result.state !== 'unknown') await config.redisClient.set(commandReceiptKey({ owner, repo, prNumber }, eventContext.eventType, comment), '1');
+        if (parsedCommand.command !== 'scope' && result.state !== 'failed' && result.state !== 'unknown') await config.redisClient.set(commandReceiptKey({ owner, repo, prNumber }, eventContext.eventType, comment), '1');
         return result;
     }
     // Explicit prose submissions preserve their existing direct-queue behavior.
@@ -1073,15 +1080,15 @@ async function processPrCommand(opts: Omit<SlashCommentOptions, 'parsedCommand'>
     const { owner, repo, prNumber } = gateCheck.repoContext;
     const { redisClient } = config;
     const repoFullName = `${owner}/${repo}`;
-    const line = parseCommandLine(comment.body);
-    const commandName = line && COMMAND_NAME_PATTERN.test(line.name) ? line.name : undefined;
+    const commandName = prCommandAttemptName(comment.body);
     // Unlike the short in-flight claim, a completed command must survive the
     // next scan of this PR's entire history. Keep revisions and GitHub's two
     // comment ID namespaces separate; only command-shaped comments allocate keys.
     if (!commandName) return null;
-    // /scope reconciles its own GitHub acknowledgement, including an edited decision.
-    const receiptKey = commandName !== 'scope' ? commandReceiptKey({ owner, repo, prNumber }, eventType, comment) : undefined;
-    if (receiptKey && await redisClient.get(receiptKey)) return { status: 'ignored', reason: 'duplicate_delivery' };
+    const key = commandReceiptKey({ owner, repo, prNumber }, eventType, comment);
+    if (await redisClient.get(key)) return { status: 'ignored', reason: 'duplicate_delivery' };
+    // /scope handles refusal receipts itself; decisions still reconcile against GitHub.
+    const receiptKey = commandName !== 'scope' ? key : undefined;
     if (parsedCommand) {
         const skipped = await skipIfPaused();
         if (skipped) return skipped;

@@ -733,6 +733,67 @@ describe('pollForPullRequestComments with the assignment gate', () => {
         }
     }
 
+    test('a hot-added repository starts at its first poll, not daemon startup, and retains that boundary', async t => {
+        const redis = createMockRedis();
+        const enabled = Date.now() + 86_400_000;
+        const clock = t.mock.method(Date, 'now', () => enabled);
+        const repository = `${OWNER}/${REPO}`;
+        const key = `pr-command-polling:since:${repository}`;
+        const config = {
+            redisClient: redis as never, resolveReceiptAuthor: async () => BOT_LOGIN,
+            PR_FOLLOWUP_TRIGGER_KEYWORDS: [], MODEL_LABEL_PATTERN: '^llm-(.+)$',
+        };
+        const before = { ...comments[0], body: '/merge', created_at: new Date(enabled - 3_600_000).toISOString() };
+        await pollForPullRequestComments(pollingOctokit([before]), repository, 'first', config);
+        assert.equal(redis._store.get(key), String(enabled));
+        assert.equal(mockHandleMergeCommand.mock.callCount(), 0);
+        const whileOffline = { ...before, id: 2, created_at: new Date(enabled + 3_600_000).toISOString() };
+        clock.mock.mockImplementation(() => enabled + 86_400_000);
+        await pollForPullRequestComments(pollingOctokit([before, whileOffline]), repository, 'restart', config);
+        assert.equal(redis._store.get(key), String(enabled));
+        assert.equal(mockHandleMergeCommand.mock.callCount(), 1);
+        assert.equal(mockQueueAdd.mock.callCount(), 0);
+    });
+
+    test('a failed first GitHub read does not move the start past commands received during the outage', async () => {
+        const redis = createMockRedis();
+        const repository = `${OWNER}/${REPO}`;
+        const key = `pr-command-polling:since:${repository}`;
+        await assert.rejects(pollForPullRequestComments({ paginate: async () => { throw new Error('offline'); } }, repository, 'offline', {
+            redisClient: redis as never, resolveReceiptAuthor: async () => BOT_LOGIN,
+            PR_FOLLOWUP_TRIGGER_KEYWORDS: [], MODEL_LABEL_PATTERN: '^llm-(.+)$',
+        }), /offline/);
+        assert.ok(redis._store.has(key));
+    });
+
+    for (const first of ['polling', 'webhook'] as const) {
+        test(`${first} explains a mixed-case command once instead of merging or starting a prose job`, async () => {
+            const redis = createMockRedis();
+            const event = prCommentEvent('/Merge', ALICE);
+            event.comment.updated_at = event.comment.created_at;
+            const polling = () => poll(redis, [{ ...event.comment, user: ALICE }]);
+            const webhook = () => processCommentEvent(event, 'issue_comment', 'case-check', createConfig(redis));
+            await (first === 'polling' ? polling() : webhook());
+            assert.equal(github.posted.length, 1);
+            assert.match(github.posted[0].body, /did not start a run.*\/Merge/);
+            await (first === 'polling' ? webhook() : polling());
+            assert.equal(github.posted.length, 1);
+            assert.equal(mockHandleMergeCommand.mock.callCount(), 0);
+            assert.equal(mockQueueAdd.mock.callCount(), 0);
+        });
+    }
+
+    test('polling does not repost a /scope usage reply after the transient claim expires', async () => {
+        const redis = createMockRedis();
+        const original = { ...comments[0], body: '/scope' };
+        await poll(redis, [original]);
+        redis._store.delete(trackingKey(original.id));
+        await poll(redis, [original]);
+        assert.equal(github.posted.length, 1);
+        assert.match(github.posted[0].body, /did not record a scope decision/);
+        assert.equal(mockQueueAdd.mock.callCount(), 0);
+    });
+
     test('polling does not retroactively execute commands from before the first tracked cycle', async () => {
         const redis = createMockRedis();
         const key = `pr-command-polling:since:${OWNER}/${REPO}`;

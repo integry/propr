@@ -1,26 +1,25 @@
-import { COMMAND_NAME_PATTERN, parseCommandLine } from '@propr/shared';
+import { prCommandAttemptName } from '@propr/shared';
 import { logger, processCommentEvent, type CommentEventConfig, type CommentPayload } from '@propr/core';
 import type { Redis } from 'ioredis';
-
-const instanceStartedAt = Date.now();
 
 /**
  * Older releases polled the entire PR history as prose. Never replay a historical
  * /merge, /switch, etc. as a newly enabled operation after an upgrade. Retain the
- * first start boundary across restarts so commands posted while offline survive.
+ * first poll boundary for each repository across restarts so commands posted
+ * while offline survive, without inheriting history from before a hot-add.
  */
 export async function pollingCommandsSince(redis: Redis, repository: string): Promise<number> {
+    const startedAt = Date.now();
     const key = `pr-command-polling:since:${repository.toLowerCase()}`;
     const existing = await redis.get(key);
-    if (existing === null) await redis.set(key, String(instanceStartedAt), 'NX');
+    if (existing === null) await redis.set(key, String(startedAt), 'NX');
     const raw = existing ?? await redis.get(key);
     if (!raw || !/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) throw new Error('Missing PR command polling start boundary');
     return Number(raw);
 }
 
 export function isCommandCandidate(body: string | null): boolean {
-    const line = parseCommandLine(body);
-    return line !== null && COMMAND_NAME_PATTERN.test(line.name);
+    return prCommandAttemptName(body) !== undefined;
 }
 
 interface ListedComment {

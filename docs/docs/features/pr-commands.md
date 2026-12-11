@@ -19,7 +19,7 @@ You can run `/review`, `/fix`, and the others on any eligible pull request — i
 
 To **take over an existing PR** for ongoing work (so that natural follow-up comments are picked up alongside commands), add a configured processing label such as `AI` or `propr` to the PR. See [Use ProPR On Any Pull Request](./pr-followup.md#use-propr-on-any-pull-request).
 
-Polling uses the same PR command dispatcher, author rules, assignment gate and operation as webhooks, for both conversation and inline review comments. On first enabling this version of polling for a repository, old commands are not executed retroactively: post a fresh comment to run one. The start boundary survives daemon restarts. Polling sees the original author but not who edited a comment. It does not execute edited command text or observe deletions; post a fresh comment for a new command. An unrecognized command name is never submitted as a plain-text agent instruction.
+Polling uses the same PR command dispatcher, author rules, assignment gate and operation as webhooks, for both conversation and inline review comments. Commands older than the first polling cycle for each repository are not executed retroactively: post a fresh comment to run one. The start boundary survives daemon restarts. Polling sees the original author but not who edited a comment. It does not execute edited command text or observe deletions; post a fresh comment for a new command. Command names are lowercase. A typo such as `/Merge` gets an explanation instead of running a merge or starting a plain-text agent task on an eligible PR.
 
 ## Quick Reference
 

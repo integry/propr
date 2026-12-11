@@ -81,6 +81,8 @@ export async function pollForPullRequestComments(
     }, 'Checking for PR comments in repository');
 
     try {
+        // Start tracking before the first GitHub read, even if it fails or finds no PRs.
+        const commandsSince = await pollingCommandsSince(config.redisClient, repoFullName);
         const prs = await octokit.paginate<PullRequest>('GET /repos/{owner}/{repo}/pulls', {
             owner,
             repo,
@@ -93,7 +95,6 @@ export async function pollForPullRequestComments(
             openPRCount: prs.length
         }, `Found ${prs.length} open pull requests`);
 
-        const commandsSince = await pollingCommandsSince(config.redisClient, repoFullName);
         if (prs.length === 0) {
             correlatedLogger.debug({
                 repository: repoFullName
