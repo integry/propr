@@ -46,6 +46,15 @@ test('MCP repository configuration sets, reads and clears the merge-conflict aut
     const removed = await call('remove_repository_configuration', { repository: 'acme/one', selectBranch: 'prod-next' });
     assert.equal(removed.state, 'completed', JSON.stringify(removed));
     assert.deepEqual((await core.loadMonitoredReposRaw()).filter(r => r.name === 'acme/one').map(r => r.baseBranch), ['main', 'release']);
+    // An explicit blank selector never falls back to the default entry and never writes.
+    const before = await core.loadMonitoredReposRaw();
+    for (const [name, args] of [['remove_repository_configuration', { selectBranch: '   ' }], ['update_repository_configuration', { selectBranch: ' ', enabled: false }]] as const) {
+      const rejected = await call(name, { repository: 'acme/one', ...args });
+      assert.equal(rejected.state, 'failed', JSON.stringify(rejected));
+      assert.match(rejected.result.error.message, /must not be empty/);
+    }
+    await assert.rejects(call('get_repository_configuration', { repository: 'acme/two', selectBranch: ' ' }), /must not be empty/);
+    assert.deepEqual(await core.loadMonitoredReposRaw(), before);
 
     const inherited = await call('get_repository_configuration', { repository: 'acme/one', selectBranch: 'main' });
     assert.equal(inherited.autoResolveMergeConflicts, null);

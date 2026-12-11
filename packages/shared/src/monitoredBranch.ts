@@ -9,7 +9,10 @@ export function matchesMonitoredBranch(entry: BranchEntry, name: string, branch?
     && (entry.baseBranch?.trim() || DEFAULT_BRANCH_SELECTOR) === (branch?.trim() || DEFAULT_BRANCH_SELECTOR);
 }
 
+/** Omit `branch` to select the only entry of a repository; an explicit blank selector is rejected. */
 export function selectMonitoredBranch<T extends BranchEntry>(entries: readonly T[], name: string, branch?: string): T {
+  // An explicit blank is never a selection: omit the selector, or name `:default` literally.
+  if (branch !== undefined && !branch.trim()) throw new Error(`Repository "${name}": branch selector must not be empty. Use ${DEFAULT_BRANCH_SELECTOR} for an unspecified base branch.`);
   const named = entries.filter(entry => entry.name.toLowerCase() === name.toLowerCase());
   if (!named.length) throw new Error(`Repository "${name}" is not being monitored`);
   const matches = branch === undefined ? named : named.filter(entry => matchesMonitoredBranch(entry, name, branch));

@@ -90,3 +90,20 @@ test('ambiguity, missing branch, duplicate add and conflicting rename do not wri
   await removeRepo('acme/api', client, ':default');
   assert.deepEqual(postedRepos(), [other]);
 });
+
+test('an explicit blank branch selector is rejected without writing', async () => {
+  const first = { id: 'a', name: 'acme/api', enabled: true, autoFollowupOnFailedCi: false };
+  const other = { ...first, id: 'b', baseBranch: 'release' };
+  const { client, postedRepos } = createClient([first, other]);
+  for (const blank of ['', '   ']) {
+    await assert.rejects(removeRepo('acme/api', client, blank), /must not be empty/);
+    await assert.rejects(updateRepo('acme/api', { selectBranch: blank, enabled: false }, client), /must not be empty/);
+  }
+  assert.deepEqual(postedRepos(), [first, other]);
+
+  const single = createClient([first]);
+  await assert.rejects(removeRepo('acme/api', single.client, ''), /must not be empty/);
+  assert.deepEqual(single.postedRepos(), [first]);
+  await removeRepo('acme/api', single.client);
+  assert.deepEqual(single.postedRepos(), []);
+});

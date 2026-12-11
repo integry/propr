@@ -436,3 +436,42 @@ test('add-only repository setup preserves existing disabled entries and their st
   assert.equal(written[1].name, 'integry/fixture');
   assert.equal(written[1].enabled, true);
 });
+
+test('add-only setup of a second branch inherits repository-wide policy without rewriting existing rows', async () => {
+  const stored: RepoToMonitor[] = [{
+    id: 'main', name: 'acme/api', enabled: true, notificationsEnabled: false, githubPrTemplateFallback: false,
+    autoAssignPullRequests: true, autoAssignDefaultAssignee: 'octocat', autoAssignRequestReview: true, prTitleStatus: false,
+    autoResolveMergeConflicts: true, contextRepositories: ['acme/shared'],
+    visualPreview: { enabled: true, types: ['image', 'video'], instructions: 'Open the dashboard' },
+  }];
+  const save = mock.fn<(repos: RepoToMonitor[]) => Promise<boolean>>(async () => true);
+  const routes = createRepoPostRoutes(stored, save);
+  // The CLI submits default preview settings and omits repository-wide fields.
+  const body = { addOnly: true, repos_to_monitor: [{
+    id: 'release', name: 'acme/api', enabled: true, baseBranch: 'release', autoFollowupOnFailedCi: false,
+    visualPreview: { enabled: false, types: ['image'] }, prTitleStatus: true, notificationsEnabled: true,
+  }] };
+  const response = createResponse();
+  await routes.postRepos({ body } as never, response as never);
+
+  assert.equal(response.statusCode, 200);
+  const written = save.mock.calls[0]?.arguments[0] as RepoToMonitor[];
+  assert.equal(written.length, 2);
+  assert.deepEqual(written[0], stored[0]);
+  const added = written[1];
+  assert.equal(added.baseBranch, 'release');
+  assert.equal(added.notificationsEnabled, false);
+  assert.equal(added.githubPrTemplateFallback, false);
+  assert.deepEqual([added.autoAssignPullRequests, added.autoAssignDefaultAssignee, added.autoAssignRequestReview], [true, 'octocat', true]);
+  assert.equal(added.prTitleStatus, false);
+  assert.equal(added.autoResolveMergeConflicts, true);
+  assert.deepEqual(added.contextRepositories, ['acme/shared']);
+  assert.deepEqual(added.visualPreview, stored[0].visualPreview);
+
+  const repeat = createRepoPostRoutes(written, save);
+  const again = createResponse();
+  await repeat.postRepos({ body } as never, again as never);
+  assert.equal(again.statusCode, 200);
+  assert.equal(save.mock.callCount(), 1);
+  assert.deepEqual(again.body?.repos_to_monitor, written);
+});
