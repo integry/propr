@@ -1,3 +1,4 @@
+import type { Knex } from 'knex';
 import type { Queue } from 'bullmq';
 import { DURABLE_ISSUE_JOB } from './issueDispatchDelivery.js';
 
@@ -50,4 +51,37 @@ export async function inspectIssueDispatchCutover(
         else uncorrelated.push(id);
     }
     return live.length || uncorrelated.length ? { state: 'blocked', live, uncorrelated } : { state: 'empty' };
+}
+
+type DispatchMode = 'legacy' | 'transition' | 'durable';
+const MODE_TABLE = 'issue_dispatch_mode';
+
+export async function readIssueDispatchMode(database: Knex): Promise<DispatchMode> {
+    const row = await database<{ id: number; mode: DispatchMode }>(MODE_TABLE).where({ id: 1 }).first('mode');
+    if (!row) throw new Error('Issue dispatch mode is not initialized');
+    return row.mode;
+}
+
+export async function lockIssueDispatchForCutover(database: Knex, now = Date.now): Promise<boolean> {
+    const changed = await database(MODE_TABLE).where({ id: 1, mode: 'legacy' }).update({ mode: 'transition', changed_at: now() });
+    return changed === 1;
+}
+
+export type Activation = DispatchCutoverInventory | { state: 'activated' } | { state: 'not_locked' };
+
+/**
+ * An operator first stops old binaries/producers, drains live work and takes
+ * the database into transition. The queue stays paused until this commits.
+ * This intentionally does not auto-resume or claim that a missing job proves
+ * a process or remote run has stopped.
+ */
+export async function activateIssueDispatchCutover(
+    database: Knex, queue: ReadQueue, attestations: { producersStopped: boolean; executionsReconciled: boolean },
+    now = Date.now,
+): Promise<Activation> {
+    if (await readIssueDispatchMode(database) !== 'transition') return { state: 'not_locked' };
+    const inventory = await inspectIssueDispatchCutover(queue, attestations);
+    if (inventory.state !== 'empty') return inventory;
+    const updated = await database(MODE_TABLE).where({ id: 1, mode: 'transition' }).update({ mode: 'durable', changed_at: now() });
+    return updated === 1 ? { state: 'activated' } : { state: 'not_locked' };
 }

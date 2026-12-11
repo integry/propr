@@ -1,6 +1,12 @@
 // SQLite owns admission; BullMQ is a delivery mechanism. Keep receipts after
 // a slot advances, including after a queue retention policy removes the job.
 export async function up(knex) {
+  await knex.schema.createTable('issue_dispatch_mode', table => {
+    table.integer('id').primary().checkIn([1]);
+    table.text('mode').notNullable().checkIn(['legacy', 'transition', 'durable']);
+    table.bigInteger('changed_at').notNullable();
+  });
+  await knex('issue_dispatch_mode').insert({ id: 1, mode: 'legacy', changed_at: Date.now() });
   await knex.schema.createTable('issue_dispatch_attempts', table => {
     table.text('id').primary();
     table.text('issue').notNullable();
@@ -44,4 +50,5 @@ export async function down(knex) {
   await knex.schema.dropTable('issue_dispatch_jobs');
   await knex.schema.dropTable('issue_dispatch');
   await knex.schema.dropTable('issue_dispatch_attempts');
+  await knex.schema.dropTable('issue_dispatch_mode');
 }

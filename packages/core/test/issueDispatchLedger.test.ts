@@ -320,3 +320,30 @@ test('a delayed handoff survives restart without replacing the old job or shorte
         assert.equal(delayed?.data.notBefore, notBefore);
         assert.ok(await queue.getJob(previous.id));
     });
+
+test('cutover persists only from the transition lock and keeps a paused legacy child out of activation',
+    { skip: !redisPort, timeout: 15_000 }, async t => {
+        const { database, second } = await setup(t);
+        const { activateIssueDispatchCutover, lockIssueDispatchForCutover, readIssueDispatchMode } =
+            await import('../src/queue/issueDispatchCutover.js');
+        const queue = new Queue(`propr-issue-activate-${randomUUID()}`, {
+            connection: { host: '127.0.0.1', port: redisPort },
+        });
+        t.after(async () => { await queue.obliterate({ force: true }); await queue.close(); });
+        const proof = { producersStopped: true, executionsReconciled: true };
+        assert.deepEqual(await activateIssueDispatchCutover(database, queue, proof), { state: 'not_locked' });
+        assert.equal(await lockIssueDispatchForCutover(database), true);
+        assert.equal(await lockIssueDispatchForCutover(second), false);
+        assert.equal((await activateIssueDispatchCutover(second, queue, proof)).state, 'not_quiesced');
+        await queue.pause();
+        await queue.add('processGitHubIssue', { repoOwner: 'o', repoName: 'r', number: 42, isChildJob: true }, { delay: 5000 });
+        assert.equal((await activateIssueDispatchCutover(second, queue, proof)).state, 'blocked');
+        assert.equal(await readIssueDispatchMode(database), 'transition');
+        // Simulate the legacy drain before the operator re-pauses and rechecks.
+        await queue.obliterate({ force: true });
+        await queue.pause();
+        assert.equal((await activateIssueDispatchCutover(second, queue, { ...proof, executionsReconciled: false })).state, 'not_quiesced');
+        assert.deepEqual(await activateIssueDispatchCutover(second, queue, proof), { state: 'activated' });
+        assert.equal(await readIssueDispatchMode(database), 'durable');
+        assert.equal(await queue.isPaused(), true);
+    });
