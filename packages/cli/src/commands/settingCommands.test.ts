@@ -57,6 +57,7 @@ test("getAllDisplaySettings includes label and keyword config values", async () 
     "/api/config/ai-primary-tag": { ai_primary_tag: "ai" },
     "/api/config/primary-processing-labels": { primary_processing_labels: ["propr", "ai"] },
     "/api/config/followup-keywords": { followup_keywords: ["/fix", "/ultrafix"] },
+    "/api/config/followup-ignore-keywords": { followup_ignore_keywords: ["/skip"] },
   };
 
   const { settings: displaySettings, errors } = await getAllDisplaySettings(SETTINGS, async (endpoint) => responses[endpoint]);
@@ -67,6 +68,7 @@ test("getAllDisplaySettings includes label and keyword config values", async () 
   assert.equal(displaySettings["ai-primary-tag"], "ai");
   assert.deepEqual(displaySettings["primary-processing-labels"], ["propr", "ai"]);
   assert.deepEqual(displaySettings["followup-keywords"], ["/fix", "/ultrafix"]);
+  assert.deepEqual(displaySettings["followup-ignore-keywords"], ["/skip"]);
   assert.deepEqual(errors, []);
 });
 

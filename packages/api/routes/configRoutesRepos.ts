@@ -1,3 +1,4 @@
+import { matchesMonitoredBranch } from '@propr/shared';
 import type * as configManager from '@propr/core';
 import type { RepoToMonitor } from '@propr/core';
 import { withDefaultRepoOptions } from './configRepoValidation.js';
@@ -6,13 +7,14 @@ type RepoConfigStore = Pick<typeof configManager, 'loadMonitoredReposRaw' | 'loa
 
 /** Add by repository name and preserve all existing entries, including disabled ones. */
 export function appendMissingRepos(previous: RepoToMonitor[], candidates: RepoToMonitor[]): RepoToMonitor[] {
-  const names = new Set(previous.map(repo => repo.name.toLowerCase()));
-  const additions = candidates.filter(repo => {
-    const name = repo.name.toLowerCase();
-    if (names.has(name)) return false;
-    names.add(name);
-    return true;
-  });
+  const additions: RepoToMonitor[] = [];
+  for (const repo of candidates) {
+    // Setup without a branch must not disturb a previously configured entry.
+    const exists = (entry: RepoToMonitor) => repo.baseBranch
+      ? matchesMonitoredBranch(entry, repo.name, repo.baseBranch)
+      : entry.name.toLowerCase() === repo.name.toLowerCase();
+    if (!previous.some(exists) && !additions.some(exists)) additions.push(repo);
+  }
   return additions.length ? [...previous, ...additions] : previous;
 }
 

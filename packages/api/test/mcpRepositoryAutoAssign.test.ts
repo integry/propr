@@ -37,37 +37,37 @@ test('MCP repository configuration sets, reads and clears automatic pull request
       .map(repo => [repo.autoAssignPullRequests, repo.autoAssignDefaultAssignee, repo.autoAssignRequestReview]);
     const configured = (repo: Record<string, unknown>) => [repo.autoAssignPullRequests, repo.autoAssignDefaultAssignee, repo.autoAssignRequestReview];
 
-    assert.deepEqual(configured(await call('get_repository_configuration', { repository: 'acme/one' })), [false, null, false]);
+    assert.deepEqual(configured(await call('get_repository_configuration', { repository: 'acme/one', selectBranch: 'main' })), [false, null, false]);
 
-    const enabled = await call('update_repository_configuration', { repository: 'acme/one', autoAssignPullRequests: true, autoAssignDefaultAssignee: 'octocat', autoAssignRequestReview: true });
+    const enabled = await call('update_repository_configuration', { repository: 'acme/one', selectBranch: 'main', autoAssignPullRequests: true, autoAssignDefaultAssignee: 'octocat', autoAssignRequestReview: true });
     assert.equal(enabled.state, 'completed', JSON.stringify(enabled));
     assert.deepEqual(await stored('acme/one'), [[true, 'octocat', true], [true, 'octocat', true]], 'the options are shared by every branch entry');
     assert.deepEqual(await stored('acme/two'), [[false, null, false]]);
-    assert.deepEqual(configured(await call('get_repository_configuration', { repository: 'ACME/ONE' })), [true, 'octocat', true]);
+    assert.deepEqual(configured(await call('get_repository_configuration', { repository: 'ACME/ONE', selectBranch: 'main' })), [true, 'octocat', true]);
 
     // An unrelated update that omits the fields keeps them.
-    assert.equal((await call('update_repository_configuration', { repository: 'acme/one', alias: 'One' })).state, 'completed');
+    assert.equal((await call('update_repository_configuration', { repository: 'acme/one', selectBranch: 'main', alias: 'One' })).state, 'completed');
     assert.deepEqual(await stored('acme/one'), [[true, 'octocat', true], [true, 'octocat', true]]);
 
-    const cleared = await call('update_repository_configuration', { repository: 'acme/one', autoAssignDefaultAssignee: null, autoAssignRequestReview: false });
+    const cleared = await call('update_repository_configuration', { repository: 'acme/one', selectBranch: 'main', autoAssignDefaultAssignee: null, autoAssignRequestReview: false });
     assert.equal(cleared.state, 'completed', JSON.stringify(cleared));
-    assert.deepEqual(configured(await call('get_repository_configuration', { repository: 'acme/one' })), [true, null, false]);
+    assert.deepEqual(configured(await call('get_repository_configuration', { repository: 'acme/one', selectBranch: 'main' })), [true, null, false]);
 
     // The default assignee accepts what the shared GitHub login validator does, at its boundaries.
     const longestLogin = `a${'-b'.repeat(19)}`;
     const longestBot = `${'c'.repeat(39)}[bot]`;
     for (const [input, storedLogin] of [[longestBot, longestBot], [`@${longestLogin}`, longestLogin], [`@${'d'.repeat(39)}[bot]`, `${'d'.repeat(39)}[bot]`], ['x', 'x']] as const) {
-      const accepted = await call('update_repository_configuration', { repository: 'acme/one', autoAssignDefaultAssignee: input });
+      const accepted = await call('update_repository_configuration', { repository: 'acme/one', selectBranch: 'main', autoAssignDefaultAssignee: input });
       assert.equal(accepted.state, 'completed', `${input}: ${JSON.stringify(accepted)}`);
       assert.deepEqual((await stored('acme/one')).map(entry => entry[1]), [storedLogin, storedLogin], input);
     }
     for (const input of ['', '@', 'e'.repeat(40), `${'e'.repeat(40)}[bot]`, '-leading', 'trailing-', 'double--hyphen', 'has space', '@@octocat', 'octocat[bot]x', 'bot]']) {
-      await assert.rejects(call('update_repository_configuration', { repository: 'acme/one', autoAssignDefaultAssignee: input }), undefined, JSON.stringify(input));
+      await assert.rejects(call('update_repository_configuration', { repository: 'acme/one', selectBranch: 'main', autoAssignDefaultAssignee: input }), undefined, JSON.stringify(input));
       assert.deepEqual((await stored('acme/one')).map(entry => entry[1]), ['x', 'x'], `${JSON.stringify(input)} must not change the stored login`);
     }
-    assert.equal((await call('update_repository_configuration', { repository: 'acme/one', autoAssignDefaultAssignee: null })).state, 'completed');
+    assert.equal((await call('update_repository_configuration', { repository: 'acme/one', selectBranch: 'main', autoAssignDefaultAssignee: null })).state, 'completed');
 
-    const disabled = await call('update_repository_configuration', { repository: 'acme/one', autoAssignPullRequests: false });
+    const disabled = await call('update_repository_configuration', { repository: 'acme/one', selectBranch: 'main', autoAssignPullRequests: false });
     assert.equal(disabled.state, 'completed', JSON.stringify(disabled));
     assert.deepEqual(await stored('acme/one'), [[false, null, false], [false, null, false]]);
   } finally {

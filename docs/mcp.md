@@ -2043,3 +2043,7 @@ from launching an already requested issue again. Following an uncertain
 partial publication/implementation, an operator must reconcile the receipt,
 GitHub markers, issue labels and queue state before explicitly recovering it.
 No deployment, auto-merge activation or production migration was performed.
+
+### Multiple monitored branches of one repository
+
+Repository configuration entries use the repository name and the exact, case-sensitive base branch. Create a second entry with `create_repository_configuration` and its own `baseBranch`. To get, update or remove an entry, pass `selectBranch`; `baseBranch` on update changes the selected entry’s branch. Use `:default` to select an entry without an explicit base branch. The CLI equivalents are `propr repo add owner/repo -b release`, `propr repo toggle owner/repo -b release --disable`, and `propr repo remove owner/repo -b release`. Repository-wide settings still apply to every branch.

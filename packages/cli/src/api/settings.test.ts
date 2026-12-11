@@ -143,3 +143,12 @@ test('default plan spend ceiling accepts a USD amount from 0 (no ceiling) to 100
     assert.throws(() => parseSettingValue('default_max_plan_cost_usd', value), /default_max_plan_cost_usd: must be a USD amount from 0 \(no ceiling\) to 100000/);
   }
 });
+
+test('list settings accept comma-separated or JSON values, rejecting invalid JSON lists', async () => {
+  const { parseSettingValue } = await import('./settings.js');
+  for (const key of ['github_user_whitelist', 'ultrafix_escalation_models'] as const) {
+    assert.deepEqual(parseSettingValue(key, ' a, b '), ['a', 'b']);
+    assert.deepEqual(parseSettingValue(key, '["a", "b"]'), ['a', 'b']);
+    assert.throws(() => parseSettingValue(key, '[1]'));
+  }
+});

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { ApiClient } from './client.js';
-import { addRepo, updateRepo, type MonitoredRepo } from './repos.js';
+import { addRepo, updateRepo, removeRepo, type MonitoredRepo } from './repos.js';
 
 function createClient(repos: MonitoredRepo[]): { client: ApiClient; postedRepos: () => MonitoredRepo[] } {
   let savedRepos = repos;
@@ -75,4 +75,18 @@ test('updateRepo writes the failed-CI option without changing other repositories
 
   assert.equal(postedRepos()[0]?.autoFollowupOnFailedCi, true);
   assert.equal(postedRepos()[1]?.autoFollowupOnFailedCi, false);
+});
+
+test('ambiguity, missing branch, duplicate add and conflicting rename do not write', async () => {
+  const first = { id: 'a', name: 'acme/api', enabled: true, autoFollowupOnFailedCi: false };
+  const other = { ...first, id: 'b', baseBranch: 'Release' };
+  const { client, postedRepos } = createClient([first, other]);
+  await assert.rejects(removeRepo('acme/api', client), /:default, Release/);
+  await assert.rejects(updateRepo('acme/api', { enabled: false }, client), /ambiguous branch/);
+  await assert.rejects(removeRepo('acme/api', client, 'release'), /branch not found/);
+  await assert.rejects(addRepo('ACME/API', { baseBranch: 'Release' }, client), /already being monitored/);
+  await assert.rejects(updateRepo('acme/api', { selectBranch: ':default', baseBranch: 'Release' }, client), /already has/);
+  assert.deepEqual(postedRepos(), [first, other]);
+  await removeRepo('acme/api', client, ':default');
+  assert.deepEqual(postedRepos(), [other]);
 });

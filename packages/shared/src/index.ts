@@ -720,3 +720,5 @@ export {
   isAutoResolveMergeConflictsMaxAttempts,
 } from './mergeConflictSettings.js';
 export * from './proprChannel.js';
+
+export { DEFAULT_BRANCH_SELECTOR, matchesMonitoredBranch, selectMonitoredBranch } from './monitoredBranch.js';

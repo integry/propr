@@ -69,19 +69,19 @@ test('MCP repository configuration sets and reads prTitleStatus', async () => {
     };
     const stored = async (name: string) => (await core.loadMonitoredReposRaw()).filter(repo => repo.name === name).map(repo => repo.prTitleStatus);
 
-    assert.equal((await call('get_repository_configuration', { repository: 'acme/one' })).prTitleStatus, true, 'on by default');
-    const disabled = await call('update_repository_configuration', { repository: 'acme/one', prTitleStatus: false });
+    assert.equal((await call('get_repository_configuration', { repository: 'acme/one', selectBranch: 'main' })).prTitleStatus, true, 'on by default');
+    const disabled = await call('update_repository_configuration', { repository: 'acme/one', selectBranch: 'main', prTitleStatus: false });
     assert.equal(disabled.state, 'completed', JSON.stringify(disabled));
     assert.deepEqual(await stored('acme/one'), [false, false]);
     assert.deepEqual(await stored('acme/two'), [true]);
-    assert.equal((await call('get_repository_configuration', { repository: 'acme/one' })).prTitleStatus, false);
+    assert.equal((await call('get_repository_configuration', { repository: 'acme/one', selectBranch: 'main' })).prTitleStatus, false);
     assert.equal(await core.loadRepositoryPrTitleStatus('ACME/one'), false);
     assert.equal(await core.loadRepositoryPrTitleStatus('acme/two'), true);
 
-    assert.equal((await call('update_repository_configuration', { repository: 'acme/one', alias: 'One' })).state, 'completed');
+    assert.equal((await call('update_repository_configuration', { repository: 'acme/one', selectBranch: 'main', alias: 'One' })).state, 'completed');
     assert.deepEqual(await stored('acme/one'), [false, false], 'an update that omits the field keeps it');
 
-    assert.equal((await call('update_repository_configuration', { repository: 'acme/one', prTitleStatus: true })).state, 'completed');
+    assert.equal((await call('update_repository_configuration', { repository: 'acme/one', selectBranch: 'main', prTitleStatus: true })).state, 'completed');
     assert.deepEqual(await stored('acme/one'), [true, true]);
   } finally {
     await core.closeConnection();

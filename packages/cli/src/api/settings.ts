@@ -219,6 +219,7 @@ export const NAMED_CONFIG_ENDPOINTS = {
   aiPrimaryTag: "/api/config/ai-primary-tag",
   primaryProcessingLabels: "/api/config/primary-processing-labels",
   followupKeywords: "/api/config/followup-keywords",
+  followupIgnoreKeywords: "/api/config/followup-ignore-keywords",
 } as const;
 
 export type NamedConfigEndpoint =
@@ -229,6 +230,7 @@ export interface NamedConfigValueByEndpoint {
   "/api/config/ai-primary-tag": { ai_primary_tag: string };
   "/api/config/primary-processing-labels": { primary_processing_labels: string[] };
   "/api/config/followup-keywords": { followup_keywords: string[] };
+  "/api/config/followup-ignore-keywords": { followup_ignore_keywords: string[] };
 }
 
 export interface ReindexAllResponse {
@@ -509,6 +511,15 @@ export function isValidSettingKey(key: string): key is SettingKey {
  * @returns The parsed value.
  * @throws Error if the value cannot be parsed for the given key.
  */
+export function parseStringList(value: string): string[] {
+  if (!value.trimStart().startsWith('[')) return value.split(',').map(s => s.trim()).filter(Boolean);
+  const items: unknown = JSON.parse(value);
+  if (!Array.isArray(items) || items.some((v: unknown) => typeof v !== 'string' || !v.trim())) {
+    throw new Error('Expected a JSON array of nonempty strings or a comma-separated list');
+  }
+  return (items as string[]).map(s => s.trim());
+}
+
 export function parseSettingValue(key: SettingKey, value: string): number | string | string[] | boolean | null {
   if (isTokenOutlierSettingName(key)) {
     const parsed = parseTokenOutlierSetting(key, value.trim());
@@ -654,13 +665,8 @@ export function parseSettingValue(key: SettingKey, value: string): number | stri
       }
       return normalized;
     }
-    case "ultrafix_escalation_models": {
-      const parsed: unknown = JSON.parse(value);
-      if (!Array.isArray(parsed) || parsed.some(m => typeof m !== 'string' || !m.trim())) {
-        throw new Error('Escalation models must be a JSON array of nonempty model names');
-      }
-      return parsed.map(m => m.trim());
-    }
+    case "ultrafix_escalation_models":
+      return parseStringList(value);
     case "ultrafix_escalation_enabled":
     case "usage_tips_enabled":
     case "dashboard_summary_enabled":
@@ -695,7 +701,7 @@ export function parseSettingValue(key: SettingKey, value: string): number | stri
     }
     case "github_user_whitelist":
       // Parse comma-separated list
-      return value.split(",").map((s) => s.trim()).filter((s) => s.length > 0);
+      return parseStringList(value);
     case "analysis_model_fast":
     case "default_agent_alias":
     case "planner_context_model":

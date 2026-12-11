@@ -36,26 +36,37 @@ test('MCP repository configuration sets, reads and clears the merge-conflict aut
     };
     const stored = async (name: string) => (await core.loadMonitoredReposRaw()).filter(repo => repo.name === name).map(repo => repo.autoResolveMergeConflicts);
 
-    const inherited = await call('get_repository_configuration', { repository: 'acme/one' });
+    await assert.rejects(call('get_repository_configuration', { repository: 'acme/one' }), /main, release/);
+    const created = await call('create_repository_configuration', { repository: 'ACME/ONE', baseBranch: 'prod' });
+    assert.equal(created.state, 'completed', JSON.stringify(created));
+    const renamed = await call('update_repository_configuration', { repository: 'acme/one', selectBranch: 'prod', baseBranch: 'prod-next', alias: 'Next' });
+    assert.equal(renamed.state, 'completed', JSON.stringify(renamed));
+    assert.equal((await call('get_repository_configuration', { repository: 'acme/one', selectBranch: 'prod-next' })).alias, 'Next');
+    assert.equal((await call('get_repository_configuration', { repository: 'acme/one', selectBranch: 'main' })).alias, undefined);
+    const removed = await call('remove_repository_configuration', { repository: 'acme/one', selectBranch: 'prod-next' });
+    assert.equal(removed.state, 'completed', JSON.stringify(removed));
+    assert.deepEqual((await core.loadMonitoredReposRaw()).filter(r => r.name === 'acme/one').map(r => r.baseBranch), ['main', 'release']);
+
+    const inherited = await call('get_repository_configuration', { repository: 'acme/one', selectBranch: 'main' });
     assert.equal(inherited.autoResolveMergeConflicts, null);
     assert.deepEqual(inherited.effective.autoResolveMergeConflicts, { enabled: false, source: 'instance', repositoryOverride: null, instanceDefault: false });
 
-    const enabled = await call('update_repository_configuration', { repository: 'acme/one', autoResolveMergeConflicts: true });
+    const enabled = await call('update_repository_configuration', { repository: 'acme/one', selectBranch: 'main', autoResolveMergeConflicts: true });
     assert.equal(enabled.state, 'completed', JSON.stringify(enabled));
     assert.deepEqual(await stored('acme/one'), [true, true], 'the override is shared by every branch entry');
     assert.deepEqual(await stored('acme/two'), [undefined]);
-    const overridden = await call('get_repository_configuration', { repository: 'ACME/ONE' });
+    const overridden = await call('get_repository_configuration', { repository: 'ACME/ONE', selectBranch: 'main' });
     assert.equal(overridden.autoResolveMergeConflicts, true);
     assert.deepEqual(overridden.effective.autoResolveMergeConflicts, { enabled: true, source: 'repository', repositoryOverride: true, instanceDefault: false });
 
     // An unrelated update that omits the field keeps the override.
-    assert.equal((await call('update_repository_configuration', { repository: 'acme/one', alias: 'One' })).state, 'completed');
+    assert.equal((await call('update_repository_configuration', { repository: 'acme/one', selectBranch: 'main', alias: 'One' })).state, 'completed');
     assert.deepEqual(await stored('acme/one'), [true, true]);
 
-    const cleared = await call('update_repository_configuration', { repository: 'acme/one', autoResolveMergeConflicts: null });
+    const cleared = await call('update_repository_configuration', { repository: 'acme/one', selectBranch: 'main', autoResolveMergeConflicts: null });
     assert.equal(cleared.state, 'completed', JSON.stringify(cleared));
     assert.deepEqual(await stored('acme/one'), [undefined, undefined]);
-    const reverted = await call('get_repository_configuration', { repository: 'acme/one' });
+    const reverted = await call('get_repository_configuration', { repository: 'acme/one', selectBranch: 'main' });
     assert.equal(reverted.effective.autoResolveMergeConflicts.source, 'instance');
     assert.equal(reverted.effective.autoResolveMergeConflicts.enabled, false);
   } finally {

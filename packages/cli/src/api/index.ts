@@ -208,6 +208,7 @@ export {
   triggerSummarizationReindexAll,
   isValidSettingKey,
   parseSettingValue,
+  parseStringList,
   settingsApi,
   VALID_SETTING_KEYS,
   NAMED_CONFIG_ENDPOINTS,
