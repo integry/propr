@@ -397,7 +397,7 @@ export async function executeAntigravityNativeGoal(
     const startSegment: StartAntigravitySegment = async (message, segmentOptions) => {
         if (ownership?.signal.aborted) throw getExecutionAbortError(ownership.signal)!;
         if (expired) throw new Error('Antigravity native goal attempt exceeded its execution timeout');
-        assertNativeGoalRuntime({ runtime: launch.runtime });
+        assertNativeGoalRuntime({ runtime: launch.runtime, type: 'antigravity' });
         const dockerArgs = await launch.buildDockerArgs(segmentOptions);
         // Minting is asynchronous: cancellation or timeout may have won meanwhile.
         if (ownership?.signal.aborted) throw getExecutionAbortError(ownership.signal)!;

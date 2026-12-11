@@ -134,6 +134,38 @@ export function isPiModelReady(
   return discovered && (!savedKeys || savedKeys.names.some(hasKey));
 }
 
+export interface DefaultModelContext {
+  agent: AgentConfig | null;
+  discovery: PiModelDiscoveryResult | null;
+  explicitDefault?: string;
+}
+
+/** The agent's saved default when it is still enabled, treated like a default the user chose until it is unchecked. */
+export function savedDefaultChoice(agent: AgentConfig | null): string | undefined {
+  const saved = agent?.defaultModel;
+  return saved && agent.supportedModels.includes(saved) ? saved : undefined;
+}
+
+/**
+ * The default model after the enabled models or provider keys change. An enabled default is kept;
+ * otherwise the first enabled model is used. On Pi, a default the user chose (`explicitDefault`,
+ * which starts as the saved default) stays selected even while its provider isn't ready, so the
+ * credentials error shows until the key is restored or another default is chosen. A default the form
+ * picked automatically gives way to the first enabled model whose provider is ready.
+ */
+export function resolveDefaultModel(
+  formData: AgentFormData,
+  supportedModels: string[],
+  { agent, discovery, explicitDefault }: DefaultModelContext,
+): string | undefined {
+  const { defaultModel, envVars, type } = formData;
+  const current = defaultModel && supportedModels.includes(defaultModel) ? defaultModel : undefined;
+  if (type !== 'pi') return current ?? supportedModels[0];
+  const isReady = (id: string) => isPiModelReady(id, envVars, agent?.envVars, discovery);
+  if (current && (current === explicitDefault || isReady(current))) return current;
+  return supportedModels.find(isReady) ?? current ?? supportedModels[0];
+}
+
 const PI_DEFAULT_CREDENTIALS_ERROR = 'Select a default model from a provider with credentials.';
 
 function getPiDefaultModelError(
@@ -179,15 +211,9 @@ export function getPiDiscoveryFormState(
   return { agentId, discovery, waitingForKeyEvidence, defaultModelError, modelErrors };
 }
 
-export function updatePiApiKey(
-  formData: AgentFormData,
-  name: string,
-  value: string,
-  savedEnvVars: Record<string, string> | undefined,
-  discovery?: PiModelDiscoveryResult | null,
-): AgentFormData {
-  const envVars = { ...formData.envVars, [name]: value };
-  const defaultModel = formData.defaultModel
-    ?? formData.supportedModels.find(id => isPiModelReady(id, envVars, savedEnvVars, discovery));
-  return { ...formData, envVars, defaultModel };
+export function updatePiApiKey(formData: AgentFormData, name: string, value: string, context: DefaultModelContext): AgentFormData {
+  const next = { ...formData, envVars: { ...formData.envVars, [name]: value } };
+  const { defaultModel } = formData;
+  if (defaultModel && defaultModel === context.explicitDefault) return next;
+  return { ...next, defaultModel: resolveDefaultModel(next, next.supportedModels, context) };
 }

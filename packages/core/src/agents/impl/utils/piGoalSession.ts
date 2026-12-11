@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { randomUUID } from 'crypto';
+import { REMOTE_GOAL_SESSION_DIR, type RemoteGoalSessionStage } from '../../runtime/goalSessionState.js';
 
 /**
  * Pi keeps a goal's conversation in session files. The run's Pi home is
@@ -46,6 +47,16 @@ export interface PiGoalSession {
     sessionId: string;
     /** Saved session file name when resuming; absent for a new session. */
     resumeFile?: string;
+    /**
+     * Set on runtimes without bind mounts (Sprites, Fly Machines): the store is
+     * carried into the run and back instead of being mounted (see goalSessionState.ts).
+     */
+    remote?: RemoteGoalSessionStage;
+}
+
+/** Where the run sees the goal's session directory. */
+export function piGoalSessionRunDir(session: Pick<PiGoalSession, 'remote'>): string {
+    return session.remote ? REMOTE_GOAL_SESSION_DIR : PI_CONTAINER_GOAL_SESSION_DIR;
 }
 
 /**
@@ -122,10 +133,11 @@ export function preparePiGoalSession(goalId: string, resumeSessionId?: string, r
 
 /** `--session-id` creates the session under the assigned ID; `--session <file>` reopens the exact saved one. */
 export function piGoalSessionCliArgs(session: PiGoalSession): string[] {
+    const dir = piGoalSessionRunDir(session);
     return [
-        '--session-dir', PI_CONTAINER_GOAL_SESSION_DIR,
+        '--session-dir', dir,
         ...(session.resumeFile
-            ? ['--session', path.posix.join(PI_CONTAINER_GOAL_SESSION_DIR, session.resumeFile)]
+            ? ['--session', path.posix.join(dir, session.resumeFile)]
             : ['--session-id', session.sessionId]),
     ];
 }
