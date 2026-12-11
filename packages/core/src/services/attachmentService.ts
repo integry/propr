@@ -205,6 +205,8 @@ export interface MulterFile {
 
 export interface ProcessUploadOptions {
   planImport?: boolean;
+  /** Reject rather than silently truncating requirements for normal plan generation. */
+  fullTextRequired?: boolean;
   storageRoot?: string;
   tempRoot?: string;
   persistAttachment?: (draftId: string, attachment: Attachment) => Promise<void>;
@@ -286,13 +288,13 @@ async function persistAttachment(draftId: string, attachment: Attachment): Promi
   if (updated !== 1) throw new Error('Draft was removed while saving the attachment');
 }
 
-async function readTextUpload(tempPath: string, planImport = false): Promise<string> {
+async function readTextUpload(tempPath: string, options: ProcessUploadOptions): Promise<string> {
   const content = await fs.readFile(tempPath, 'utf-8');
   if (content.includes('\0')) {
     throw new Error('Binary files are not supported. The file appears to contain binary data.');
   }
   if (content.length > MAX_TEXT_CHARS) {
-    if (planImport) throw new Error(`Text files over ${MAX_TEXT_CHARS} characters are not supported for plan import.`);
+    if (options.planImport || options.fullTextRequired) throw new Error(`Text files over ${MAX_TEXT_CHARS} characters are not supported for ${options.planImport ? 'plan import' : 'plan generation'}. Shorten the attachment before uploading it.`);
     const head = content.slice(0, HEAD_CHARS);
     const tail = content.slice(content.length - TAIL_CHARS);
     const removed = content.length - (HEAD_CHARS + TAIL_CHARS);
@@ -343,7 +345,7 @@ export class AttachmentService {
         fileSize = optimization.size;
         tokenEstimate = calculateImageTokenEstimate(fileSize);
       } else {
-        const content = await readTextUpload(tempPath, options.planImport);
+        const content = await readTextUpload(tempPath, options);
         await fs.writeFile(finalPath, content, 'utf-8');
         const stats = await fs.stat(finalPath);
         fileSize = stats.size;

@@ -163,3 +163,16 @@ test('plan import preserves text attachments and rejects files that would be tru
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('normal planner uploads reject an oversized Markdown specification instead of storing a truncated requirement', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'propr-plan-upload-size-'));
+  const tempPath = join(root, 'upload');
+  try {
+    writeFileSync(tempPath, 'x'.repeat(100_001));
+    await assert.rejects(AttachmentService.processUpload(
+      { ...uploadedFile(tempPath), originalname: 'requirements.md', mimetype: 'text/markdown' }, DRAFT_ID,
+      { tempRoot: root, storageRoot: root, fullTextRequired: true, persistAttachment: async () => assert.fail('must not save a partial upload') },
+    ), /not supported for plan generation/);
+    assert.equal(existsSync(tempPath), false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

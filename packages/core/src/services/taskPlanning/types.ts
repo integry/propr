@@ -202,6 +202,7 @@ export interface ContextGenerationParams {
   candidateSummaries: { path: string; summary: string }[];
   budgets: TokenBudgetResult;
   base64Images: Base64Image[];
+  textSourceSection?: string;
   draft: TaskDraft;
   draftId: string;
   /** Active planner run used to guard trace mutations against abort/restart races. */
