@@ -197,6 +197,25 @@ describe('Ultrafix continuation entry point', () => {
         assert.equal(await loadDeferredContinuation(redis as never, 'acme', 'web', 42), null);
     });
 
+    test('a published final fix gets one verifying review, with the pinned model and no further fix', async () => {
+        const redis = createUltrafixRedis();
+        const identity = { owner: 'acme', repo: 'web', pr: 86 };
+        const meta = { mode: 'ultrafix' as const, goal: 9, maxCycles: 1, instructions: '' };
+        await saveState(redis as never, { ...createDefaultState({ ...identity, ...meta, reviewModel: 'pinned-reviewer' }), lastAction: 'review', reviewCount: 1 });
+        mockGetCheckRunsStatus.mock.mockImplementationOnce(async () => ({ count: 1, allPassing: true, anyPending: false, anyFailed: false }));
+        const params = { owner: 'acme', repo: 'web', pullRequestNumber: 86, redisClient: redis as never, correlatedLogger: logger as never, correlationId: 'final', ultrafixMeta: meta };
+        const afterFix = await continueUltrafixLoop({ ...params, completedAction: 'fix', publishedFixCommit: 'published-sha' });
+        assert.equal(afterFix.nextAction, 'review');
+        assert.equal(afterFix.continued, true);
+        assert.deepEqual((mockQueueAdd.mock.calls.at(-1)?.arguments as unknown as [string, { requestedModels: string[] }])[1].requestedModels, ['pinned-reviewer']);
+        assert.equal((await loadState(redis as never, 'acme', 'web', 86))?.terminalReviewCommit, 'published-sha');
+
+        const afterReview = await continueUltrafixLoop({ ...params, completedAction: 'review', currentReviewCommentIds: [862], currentReviewResultCount: 1 });
+        assert.equal(afterReview.outcome, 'cycles_exhausted');
+        assert.equal(afterReview.score, 5);
+        assert.equal(mockQueueAdd.mock.callCount(), 1);
+    });
+
     test('a completed fix defers the concrete review action while CI is red', async () => {
         const redis = createMockRedis();
         await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 43, goal: 8 }, false);
