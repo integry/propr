@@ -289,11 +289,25 @@ export function createGoalExecutionControl(job: GoalJobData): GoalExecutionContr
             }
             return recorded.blocker.inputBoundary;
         },
-        async awaitOperator() {
-            // Only a running goal pauses here; a pause, cancel or other stop that won keeps its own state.
-            return fencedGoalUpdate(job, {
-                desired_state: 'paused', paused_at: db.fn.now(), pause_confirmed_at: null, resume_requested: false,
-            }, { desired_state: 'running' });
+        async awaitOperator(inputBoundary) {
+            // One conditional write: only a running goal with no answer queued
+            // after the question pauses. A pause, cancel or other stop that won
+            // keeps its own state, and an answer that won keeps the goal running.
+            const answerQueued = (query: Knex.QueryBuilder) => query.select(db.raw('1')).from('goal_inputs')
+                .where({ goal_id: job.goalId, state: 'pending' }).where('sequence', '>', inputBoundary);
+            const paused = await attemptWhere(db('goals'), job).where({ desired_state: 'running' })
+                .whereNotExists(answerQueued)
+                .update({
+                    desired_state: 'paused', paused_at: db.fn.now(), pause_confirmed_at: null, resume_requested: false,
+                    updated_at: db.fn.now(),
+                }) === 1;
+            if (paused) {
+                void getEventPublisher().publishGoalUpdate({ goalId: job.goalId });
+                return 'paused';
+            }
+            const running = await attemptWhere(db('goals'), job).where({ desired_state: 'running' }).first('goal_id');
+            if (!running) return 'stopped';
+            return await answerQueued(db.queryBuilder()).first() ? 'answered' : 'stopped';
         },
         async resolveBlocker(requestKey, resolution) {
             if (await resolveGoalBlocker(db, attemptIdentity(job), requestKey, resolution)) {

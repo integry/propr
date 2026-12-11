@@ -269,9 +269,13 @@ export interface GoalExecutionControl {
     /**
      * A goal step on Sprites or Fly Machines ended on an operator question: pause
      * the running goal until the operator answers (or resumes or cancels it).
-     * False when the goal is no longer running or the attempt was fenced.
+     * The check for an answer (a pending input after `inputBoundary`) and the
+     * pause are one atomic write, so an answer queued meanwhile is never left
+     * behind a pause: `answered` means the goal kept running and the next step
+     * delivers the answer; `stopped` means the goal is no longer running or the
+     * attempt was fenced.
      */
-    awaitOperator?(): Promise<boolean>;
+    awaitOperator?(inputBoundary: number): Promise<'paused' | 'answered' | 'stopped'>;
 }
 
 export interface TokenUsage {

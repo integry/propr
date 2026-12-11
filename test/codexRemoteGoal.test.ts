@@ -362,7 +362,13 @@ function harness(): Harness {
         appendOutput: async () => undefined,
         reportBlocker: async report => { state.blockers.push(report); return 3; },
         resolveBlocker: async () => undefined,
-        awaitOperator: async () => { state.awaiting += 1; state.snapshot.desiredState = 'paused'; return true; },
+        awaitOperator: async boundary => {
+            if (state.snapshot.desiredState !== 'running') return 'stopped';
+            if (state.snapshot.pendingInputs.some(input => (input.sequence ?? 0) > boundary)) return 'answered';
+            state.awaiting += 1;
+            state.snapshot.desiredState = 'paused';
+            return 'paused';
+        },
     };
     return state;
 }

@@ -55,8 +55,10 @@ type Declaration = ReturnType<typeof parseGoalCheckpointDeclaration>;
 interface StepMessage {
     /** User messages written to the step's stdin, in order (a slash command must be a message of its own). */
     texts: string[];
-    /** Pending inputs the first message carries; settled once the step's session is saved. */
+    /** Pending inputs the step carries; settled once the saved transcript holds `carrier`. */
     inputIds: string[];
+    /** The message that carries the inputs: its user record in the saved transcript proves they arrived. */
+    carrier: string;
     /** Whether the messages set the native goal (`/goal <condition>`). */
     setsGoal: boolean;
 }
@@ -182,6 +184,49 @@ export function claudeTranscriptProblem(returned: ReturnedGoalSession, sessionId
     return undefined;
 }
 
+function messageText(content: unknown): string {
+    if (typeof content === 'string') return content;
+    if (!Array.isArray(content)) return '';
+    return content.map(block => {
+        const record = block as { type?: unknown; text?: unknown };
+        return record?.type === 'text' && typeof record.text === 'string' ? record.text : '';
+    }).join('\n');
+}
+
+/** The text of a transcript record that delivers a user message: a user record, or a message queued into a running turn. */
+function deliveredUserText(line: string): string {
+    if (!line.includes('"user"') && !line.includes('"queued_command"')) return '';
+    let record: { type?: unknown; message?: { role?: unknown; content?: unknown }; attachment?: { type?: unknown; prompt?: unknown } };
+    try { record = JSON.parse(line) as typeof record; } catch { return ''; }
+    if (record.type === 'user' && (record.message?.role ?? 'user') === 'user') return messageText(record.message?.content);
+    if (record.type === 'attachment' && record.attachment?.type === 'queued_command') return messageText(record.attachment.prompt);
+    return '';
+}
+
+/**
+ * Whether `saved` holds a user message carrying `text` that `prior` did not:
+ * the proof a step's input reached the session, not merely that the step
+ * wrote something to it.
+ */
+export function claudeTranscriptReceived(prior: string, saved: string, text: string): boolean {
+    const wanted = text.trim();
+    if (!wanted) return false;
+    const seen = new Map<string, number>();
+    for (const record of prior.split('\n')) {
+        if (record.trim()) seen.set(record, (seen.get(record) ?? 0) + 1);
+    }
+    for (const record of saved.split('\n')) {
+        if (!record.trim()) continue;
+        const remaining = seen.get(record) ?? 0;
+        if (remaining > 0) {
+            seen.set(record, remaining - 1);
+            continue;
+        }
+        if (deliveredUserText(record).trim().includes(wanted)) return true;
+    }
+    return false;
+}
+
 /** Starts one step: `resume` continues the session's transcript, otherwise the step creates it. */
 export type StartClaudeStep = (stdin: string, options: { resume: boolean }) => Promise<RemoteGoalStep>;
 
@@ -193,6 +238,8 @@ interface StepObservation {
     inputBoundary: boolean;
     declaration: Declaration;
     turnId: string;
+    /** The saved transcript before the step ran; empty when there was none. */
+    priorTranscript: string;
 }
 
 export interface ClaudeRemoteGoalCompletion {
@@ -232,6 +279,26 @@ class ClaudeRemoteGoalProtocol {
     ) {
         this.control = options.goalControl!;
         this.transcriptExists = Boolean(options.resumeSessionId);
+    }
+
+    /** The saved transcript, or empty when there is none or it cannot be read. */
+    private async readTranscript(): Promise<string> {
+        return fs.readFile(this.context.transcriptPath, 'utf8').catch(() => '');
+    }
+
+    /**
+     * Whether the saved transcript proves the step's inputs reached Claude: a
+     * user record of the carrying message that was not there before the step.
+     * A bare `/goal` carries them by setting the goal, which its `goal_status`
+     * sentinel records. A changed transcript alone proves nothing: a provider
+     * error can save an assistant record without the operator's message.
+     */
+    private async inputsReceived(message: StepMessage, priorTranscript: string, state: ClaudeGoalState): Promise<boolean> {
+        if (message.carrier === this.context.command) {
+            const prior = readClaudeGoalState(priorTranscript, this.context.condition).setCount ?? 0;
+            return (state.setCount ?? 0) > prior;
+        }
+        return claudeTranscriptReceived(priorTranscript, await this.readTranscript(), message.carrier);
     }
 
     private async goalState(): Promise<ClaudeGoalState> {
@@ -276,16 +343,19 @@ class ClaudeRemoteGoalProtocol {
         if (!this.options.resumeSessionId) {
             // A fresh session receives its launch context before the goal exists,
             // so the goal's first turn already works under ProPR's delivery policy.
-            if (!texts.length) return { texts: [this.context.command], inputIds, setsGoal: true };
+            const command = this.context.command;
+            if (!texts.length) return { texts: [command], inputIds, carrier: command, setsGoal: true };
             const launch = [...texts, ...(this.context.questions ? [CLAUDE_BOUNDARY_OPERATOR_QUESTION_POLICY] : [])].join('\n\n');
-            return { texts: [`${CLAUDE_GOAL_CONTEXT_PREAMBLE}\n\n${launch}`, this.context.command], inputIds, setsGoal: true };
+            const context = `${CLAUDE_GOAL_CONTEXT_PREAMBLE}\n\n${launch}`;
+            return { texts: [context, command], inputIds, carrier: context, setsGoal: true };
         }
         if (state.status === 'active') {
-            return { texts: [texts.length ? texts.join('\n\n') : GOAL_CONTINUE_INPUT], inputIds, setsGoal: false };
+            const body = texts.length ? texts.join('\n\n') : GOAL_CONTINUE_INPUT;
+            return { texts: [body], inputIds, carrier: body, setsGoal: false };
         }
         // A resumed session without a live goal (cleared, completed and continued,
         // or created before native goals) sets it again, then gets its messages.
-        return { texts: [this.context.command, ...(texts.length ? [texts.join('\n\n')] : [])], inputIds, setsGoal: true };
+        return this.goalMessage(texts, inputIds);
     }
 
     /** Whether a pause, cancel or new input calls for a boundary; input the step already carries is not new. */
@@ -296,6 +366,7 @@ class ClaudeRemoteGoalProtocol {
     }
 
     private async runStep(message: StepMessage): Promise<StepObservation> {
+        const priorTranscript = await this.readTranscript();
         const step = await this.startStep(claudeStepStdin(message.texts), { resume: this.transcriptExists });
         this.turn += 1;
         const turnId = `${this.context.sessionId}:${this.turn}`;
@@ -339,7 +410,7 @@ class ClaudeRemoteGoalProtocol {
         await step.done;
         read();
         await this.control.setActiveTurn(null);
-        return { step, output, stopRequested, interrupted, inputBoundary, declaration, turnId };
+        return { step, output, stopRequested, interrupted, inputBoundary, declaration, turnId, priorTranscript };
     }
 
     private async publish(declaration: NonNullable<Declaration>, turnId: string): Promise<string> {
@@ -380,8 +451,10 @@ class ClaudeRemoteGoalProtocol {
             await this.control.resolveBlocker?.(report.requestKey, 'answered');
             return null;
         }
-        if (!await this.control.awaitOperator?.()) {
-            await this.control.resolveBlocker?.(report.requestKey, 'turn_ended');
+        // Checked again atomically with the pause: an answer queued since the read above wins.
+        const outcome = await this.control.awaitOperator?.(boundary) ?? 'stopped';
+        if (outcome !== 'paused') {
+            await this.control.resolveBlocker?.(report.requestKey, outcome === 'answered' ? 'answered' : 'turn_ended');
             return null;
         }
         return { status: 'interrupted', awaitingOperator: true, error: 'The goal step ended on a question for the operator' };
@@ -398,12 +471,18 @@ class ClaudeRemoteGoalProtocol {
     private async nextMessage(feedback: string | undefined, setGoal: boolean): Promise<StepMessage> {
         const { pendingInputs } = await this.control.load();
         const texts = [feedback, ...pendingInputs.map(input => input.message)].filter((text): text is string => Boolean(text));
+        const inputIds = pendingInputs.map(input => input.id);
+        if (setGoal) return this.goalMessage(texts, inputIds);
         const body = texts.length ? texts.join('\n\n') : GOAL_CONTINUE_INPUT;
-        return {
-            texts: setGoal ? [this.context.command, ...(texts.length ? [body] : [])] : [body],
-            inputIds: pendingInputs.map(input => input.id),
-            setsGoal: setGoal,
-        };
+        return { texts: [body], inputIds, carrier: body, setsGoal: false };
+    }
+
+    /** Sets the native goal, then sends the texts as one message after it. */
+    private goalMessage(texts: readonly string[], inputIds: string[]): StepMessage {
+        const command = this.context.command;
+        if (!texts.length) return { texts: [command], inputIds, carrier: command, setsGoal: true };
+        const body = texts.join('\n\n');
+        return { texts: [command, body], inputIds, carrier: body, setsGoal: true };
     }
 
     async run(): Promise<ClaudeRemoteGoalCompletion> {
@@ -442,7 +521,7 @@ class ClaudeRemoteGoalProtocol {
     /** Decides what a step's end means: completion, stop, question, failure, or the next step. */
     // eslint-disable-next-line complexity -- each boundary kind settles differently
     private async settle(
-        { step, output, stopRequested, interrupted, inputBoundary, declaration, turnId }: StepObservation,
+        { step, output, stopRequested, interrupted, inputBoundary, declaration, turnId, priorTranscript }: StepObservation,
         message: StepMessage,
         counters: { nudges: number; rejections: number },
     ): Promise<StepMessage | ClaudeRemoteGoalCompletion> {
@@ -452,9 +531,12 @@ class ClaudeRemoteGoalProtocol {
         const failure = step.failure();
         if (failure) return { status: 'failed', error: failure };
         this.transcriptExists = true;
-        // The saved transcript holds the step's input now.
-        for (const id of message.inputIds) await this.control.markInputDelivered(id, turnId);
         const state = await this.goalState();
+        // Settled only once the saved transcript holds them; otherwise they stay
+        // pending, so the next step (or a Continue) sends them again.
+        if (message.inputIds.length && await this.inputsReceived(message, priorTranscript, state)) {
+            for (const id of message.inputIds) await this.control.markInputDelivered(id, turnId);
+        }
         if ((state.setCount ?? 0) > this.priorSetCount) await this.acknowledgeRearm();
         if (state.status === 'unknown') {
             return { status: 'failed', error: 'Could not verify the Claude native goal verdict: the session transcript is unreadable' };

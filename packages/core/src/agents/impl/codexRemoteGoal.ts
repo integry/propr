@@ -566,8 +566,10 @@ class CodexRemoteGoalProtocol {
             await this.control.resolveBlocker?.(report.requestKey, 'answered');
             return null;
         }
-        if (!await this.control.awaitOperator?.()) {
-            await this.control.resolveBlocker?.(report.requestKey, 'turn_ended');
+        // Checked again atomically with the pause: an answer queued since the read above wins.
+        const outcome = await this.control.awaitOperator?.(boundary) ?? 'stopped';
+        if (outcome !== 'paused') {
+            await this.control.resolveBlocker?.(report.requestKey, outcome === 'answered' ? 'answered' : 'turn_ended');
             return null;
         }
         return { status: 'interrupted', awaitingOperator: true, error: 'The goal step ended on a question for the operator' };

@@ -59,6 +59,8 @@ const assistant = (text: string) => line({ type: 'assistant', message: { model: 
 const askOperator = (question: string) => line({
     type: 'assistant', message: { model: 'claude-opus-5-5', content: [{ type: 'tool_use', id: 'toolu_01', name: OPERATOR_QUESTION_MCP_TOOL, input: { question, options: ['Yes', 'No'] } }] },
 });
+/** Stands for the user records of the messages a step sent, saved as Claude saves them. */
+const RECEIVED = '__received__';
 const result = (text = 'done', isError = false) => line({ type: 'result', subtype: isError ? 'error_during_execution' : 'success', is_error: isError, result: text, usage: { input_tokens: 10, output_tokens: 2 } });
 
 describe('Claude goal step run spec', () => {
@@ -195,7 +197,7 @@ interface Script {
     lines: string[];
     waitForInterrupt?: boolean;
     finalLines?: string[];
-    /** Transcript records the step appends; `none` returns no session. */
+    /** Transcript records the step appends (RECEIVED: a user record of each message sent); `none` returns no session. */
     appends?: string[] | 'none';
     stopBeforeStart?: boolean;
 }
@@ -231,7 +233,10 @@ function fakeRemote(storeDir: string, scripts: Script[], runtime = 'fly-machines
                 for (const text of script.finalLines ?? []) stdout.write(`${text}\n`);
                 stdout.end();
                 stderr.end();
-                returnTranscript(session, script.appends ?? [assistant(`step ${steps.length}`)]);
+                const appends = script.appends ?? [assistant(`step ${steps.length}`)];
+                returnTranscript(session, appends === 'none' ? appends : appends.flatMap(record => record === RECEIVED
+                    ? messages(step).map(text => userRecord(text))
+                    : [record]));
                 return {
                     stdout: '', stderr: '', exitCode: step.interrupted ? 130 : 0, messageTimestamps: new Map(), interrupted: step.interrupted,
                     computeUsage: { runtime, wallTimeMs: 1000, cpuSeconds: null, peakMemoryBytes: null, avgMemoryBytes: null, costUsd: 0.01, costSource: 'rate_table' },
@@ -290,7 +295,13 @@ function harness(onPublish?: (state: Harness) => void): Harness {
         appendOutput: async () => undefined,
         reportBlocker: async report => { state.blockers.push(report); return 4; },
         resolveBlocker: async (key, resolution) => { state.resolved.push([key, resolution]); },
-        awaitOperator: async () => { state.awaiting += 1; state.snapshot.desiredState = 'paused'; return true; },
+        awaitOperator: async boundary => {
+            if (state.snapshot.desiredState !== 'running') return 'stopped';
+            if (state.snapshot.pendingInputs.some(input => (input.sequence ?? 0) > boundary)) return 'answered';
+            state.awaiting += 1;
+            state.snapshot.desiredState = 'paused';
+            return 'paused';
+        },
     };
     return state;
 }
@@ -313,7 +324,7 @@ describe('Claude goal protocol on a remote runtime', () => {
         state.snapshot.pendingInputs.push({ id: 'context-1', message: 'Deliver as a draft PR.', sequence: 1 });
         const { launch, steps } = fakeRemote(store, [
             { lines: [init(), assistant(`Implemented subtract.\n${CHECKPOINT}`)], waitForInterrupt: true,
-                appends: [userRecord('context'), goalSet(), assistant(CHECKPOINT), goalEvaluated(false)] },
+                appends: [RECEIVED, goalSet(), assistant(CHECKPOINT), goalEvaluated(false)] },
             { lines: [init(), assistant('Done.'), result('Done.')], appends: [goalEvaluated(true, 'subtract works')] },
         ]);
         const response = await executeClaudeRemoteGoal(goalOptions(state, { initialControlInputId: 'context-1', initialControlInputMessage: 'Deliver as a draft PR.' }), launch);
@@ -340,7 +351,7 @@ describe('Claude goal protocol on a remote runtime', () => {
         const state = harness();
         const { launch, steps } = fakeRemote(store, [
             { lines: [init(), assistant('Working on subtract.')], waitForInterrupt: true, appends: [assistant('Working'), goalEvaluated(false)] },
-            { lines: [init(), result('ok')], appends: [goalEvaluated(true, 'met')] },
+            { lines: [init(), result('ok')], appends: [RECEIVED, goalEvaluated(true, 'met')] },
         ]);
         setTimeout(() => state.snapshot.pendingInputs.push({ id: 'input-1', message: 'Also handle negatives.', sequence: 2 }), 60);
         const response = await executeClaudeRemoteGoal(goalOptions(state, { resumeSessionId: SESSION }), launch);
@@ -374,7 +385,7 @@ describe('Claude goal protocol on a remote runtime', () => {
 
         // The operator answers; the next attempt resumes the same session with the answer.
         state.snapshot = { ...state.snapshot, desiredState: 'running', pendingInputs: [{ id: 'answer-1', message: 'Yes, keep it.', sequence: 5 }] };
-        const answered = fakeRemote(store, [{ lines: [init(), result('ok')], appends: [goalEvaluated(true, 'met')] }]);
+        const answered = fakeRemote(store, [{ lines: [init(), result('ok')], appends: [RECEIVED, goalEvaluated(true, 'met')] }]);
         const resumed = await executeClaudeRemoteGoal(goalOptions(state, {
             resumeSessionId: SESSION, initialControlInputId: 'answer-1', initialControlInputMessage: 'Yes, keep it.',
         }), answered.launch);
@@ -382,6 +393,61 @@ describe('Claude goal protocol on a remote runtime', () => {
         assert.equal(answered.steps[0].resume, true);
         assert.deepEqual(messages(answered.steps[0]), ['Yes, keep it.']);
         assert.deepEqual(state.delivered, ['answer-1']);
+    });
+
+    test('an answer queued between the read and the pause keeps the goal running and the next step delivers it', async () => {
+        const store = dir('protocol-question-race');
+        fs.writeFileSync(path.join(store, TRANSCRIPT), `${goalSet()}\n`);
+        const state = harness();
+        const pause = state.control.awaitOperator!;
+        // The answer lands after the protocol's own read, just before the pause.
+        state.control.awaitOperator = async boundary => {
+            state.snapshot.pendingInputs.push({ id: 'answer-1', message: 'Yes, keep it.', sequence: boundary + 1 });
+            return pause(boundary);
+        };
+        const { launch, steps } = fakeRemote(store, [
+            { lines: [init(), askOperator('Keep the old API?')], waitForInterrupt: true, appends: [assistant('asking'), goalEvaluated(false)] },
+            { lines: [init(), result('ok')], appends: [RECEIVED, goalEvaluated(true, 'met')] },
+        ]);
+        const response = await executeClaudeRemoteGoal(goalOptions(state, { resumeSessionId: SESSION }), launch);
+        assert.equal(response.success, true, response.error);
+        assert.equal(state.awaiting, 0, 'the goal never paused');
+        assert.equal(state.snapshot.desiredState, 'running');
+        assert.deepEqual(state.resolved.map(([, resolution]) => resolution), ['answered']);
+        assert.deepEqual(messages(steps[1]), ['Yes, keep it.']);
+        assert.deepEqual(state.delivered, ['answer-1']);
+    });
+
+    test('a correction stays pending when the saved transcript does not hold it, and the next step sends it again', async () => {
+        const store = dir('protocol-unreceived');
+        fs.writeFileSync(path.join(store, TRANSCRIPT), `${goalSet()}\n`);
+        const state = harness();
+        state.snapshot.pendingInputs.push({ id: 'input-1', message: 'Also handle negatives.', sequence: 1 });
+        const { launch, steps } = fakeRemote(store, [
+            // A provider error: the transcript changed, but only with an assistant record.
+            { lines: [init(), result('API Error: overloaded', true)], appends: [assistant('API Error: overloaded')] },
+        ]);
+        const response = await executeClaudeRemoteGoal(goalOptions(state, {
+            resumeSessionId: SESSION, initialControlInputId: 'input-1', initialControlInputMessage: 'Also handle negatives.',
+        }), launch);
+        assert.equal(response.success, false);
+        assert.equal(steps.length, 1);
+        assert.deepEqual(state.delivered, [], 'Continue replays the correction');
+        assert.deepEqual(state.snapshot.pendingInputs.map(input => input.id), ['input-1']);
+
+        // An interrupted step that saved no user record re-sends the input in the next step.
+        const retried = harness();
+        retried.snapshot.pendingInputs.push({ id: 'input-2', message: 'Use BigInt.', sequence: 2 });
+        const next = fakeRemote(store, [
+            { lines: [init(), assistant(`Done.\n${CHECKPOINT}`)], waitForInterrupt: true, appends: [assistant('partial'), goalEvaluated(false)] },
+            { lines: [init(), result('ok')], appends: [RECEIVED, goalEvaluated(true, 'met')] },
+        ]);
+        const resumed = await executeClaudeRemoteGoal(goalOptions(retried, {
+            resumeSessionId: SESSION, initialControlInputId: 'input-2', initialControlInputMessage: 'Use BigInt.',
+        }), next.launch);
+        assert.equal(resumed.success, true, resumed.error);
+        assert.match(messages(next.steps[1])[0], /Use BigInt\./, 'the unreceived input is sent again');
+        assert.deepEqual(retried.delivered, ['input-2']);
     });
 
     test('pause and cancel end the step at once; the session is kept for a resume', async () => {
