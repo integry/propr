@@ -527,6 +527,7 @@ export {
     getUserWhitelist,
     getBotUsername,
     detectBotUsername,
+    detectVerifiedBotUsername,
     loadReposFromConfig,
     loadSettingsFromConfig,
     loadAiPrimaryTagFromConfig,
@@ -929,3 +930,8 @@ export {
     skipAgentIntake, readAgentIntakeSkips, clearAgentIntakeIssueSkips,
     type AgentIntakeBlocker, type AgentIntakeReadiness,
 } from './intake/agentIntakeReadiness.js';
+
+export { readTriggerApplicationEvidence } from './daemon/triggerApplicationEvidence.js';
+export { issueExecutionKnownStopped, observeIssueAgentInvocation, withIssueExecutionEvidence, type IssueExecutionEvidence } from './agents/runtime/issueExecutionEvidence.js';
+
+export { durablePlanSelectors } from './services/taskPlanning/durablePlanSelectors.js';

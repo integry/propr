@@ -333,6 +333,9 @@ async function recreatePullRequest(
     const recoveredPr = await retryPRCreationViaAPI({ worktreeInfo, issueRef, repoValidation, correlatedLogger, labels: await recoveredPullRequestLabels(options) });
     await autoAssignCompletedPullRequest(assignmentContext, { pr: recoveredPr });
     if (!recoveredPr) return null;
+    if (issueRef.durableDispatchId !== undefined) {
+        await linkPRToPlanIssue(`${issueRef.repoOwner}/${issueRef.repoName}`, issueRef.number, recoveredPr.number, issueRef.durableDispatchId);
+    }
     await completeIssueLabelsBestEffort({ octokit, issueRef, AI_PROCESSING_TAG, AI_DONE_TAG, correlatedLogger });
     return {
         success: true,
@@ -361,7 +364,7 @@ export async function handlePRValidation(options: PRValidationOptions): Promise<
         if (finalPRValidation.pr?.number) {
             await addPullRequestProcessingLabels(octokit, { repoOwner: issueRef.repoOwner, repoName: issueRef.repoName, prNumber: finalPRValidation.pr.number }, await recoveredPullRequestLabels(options), { correlatedLogger, presentLabels: finalPRValidation.pr.labels });
             const repository = `${issueRef.repoOwner}/${issueRef.repoName}`;
-            await linkPRToPlanIssue(repository, issueRef.number, finalPRValidation.pr.number);
+            await linkPRToPlanIssue(repository, issueRef.number, finalPRValidation.pr.number, ...(issueRef.durableDispatchId === undefined ? [] as const : [issueRef.durableDispatchId] as const));
             correlatedLogger.info({ repository, issueNumber: issueRef.number, prNumber: finalPRValidation.pr.number }, 'Linked PR to plan issue (found during validation)');
         }
         // Post-processing never saw this pull request, so it was not assigned there.

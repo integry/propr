@@ -1,0 +1,147 @@
+import assert from 'node:assert/strict';
+import test, { type TestContext } from 'node:test';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import knex from 'knex';
+import { Queue } from 'bullmq';
+import { up } from '../src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
+import { up as occurrences } from '../src/db/migrations/20261211001000_link_issue_dispatch_occurrences.js';
+import { up as effects } from '../src/db/migrations/20261211002000_guard_issue_dispatch_effects.js';
+import { activateIssueDispatchCutover, inspectDurableDispatchWork, lockIssueDispatchForCutover, prepareIssueDispatchCutover, readIssueDispatchMode,
+    rollbackIssueDispatch, type ReadQueue } from '../src/queue/issueDispatchCutover.js';
+import { addCutoverLegacyFixture } from './fixtures/issueDispatchCutover.js';
+import { parseCutoverArgs } from '../../../scripts/issue-dispatch-cutover.js';
+
+const proof = { producersStopped: true, executionsReconciled: true };
+const empty = { isPaused: async () => true, getJobs: async () => [] };
+async function setup(t: TestContext) {
+    const dir = await mkdtemp(join(tmpdir(), 'propr-cutover-operator-'));
+    const filename = join(dir, 'test.sqlite');
+    const db = knex({ client: 'better-sqlite3', connection: { filename }, useNullAsDefault: true });
+    t.after(async () => { await db.destroy(); await rm(dir, { recursive: true, force: true }); });
+    await addCutoverLegacyFixture(db, false);
+    await up(db); await occurrences(db); await effects(db);
+    return { db, filename };
+}
+
+test('operator defaults to read-only status; both distinct acknowledgements required for every change', () => {
+    assert.equal(parseCutoverArgs([]).command, 'status');
+    for (const args of [['activate'], ['rollback', '--all-instances-stopped'], ['abort', '--all-instances-stopped', '--all-instances-stopped'],
+        ['activate', '--force'], ['status', '--all-executions-reconciled']]) assert.throws(() => parseCutoverArgs(args));
+    assert.deepEqual(parseCutoverArgs(['abort', '--all-executions-reconciled', '--all-instances-stopped']).proof, proof);
+});
+
+test('abort and rollback require the exact mode and an externally fenced, continuously paused queue', async t => {
+    const { db } = await setup(t);
+    assert.ok(await lockIssueDispatchForCutover(db));
+    assert.equal((await rollbackIssueDispatch(db, empty, proof, 'durable')).state, 'not_locked');
+    for (const missing of [{ ...proof, executionsReconciled: false }, { ...proof, producersStopped: false }]) {
+        assert.equal((await rollbackIssueDispatch(db, empty, missing, 'transition')).state, 'not_quiesced');
+    }
+    let checks = 0;
+    assert.equal((await activateIssueDispatchCutover(db, { ...empty, isPaused: async () => ++checks === 1 }, proof)).state, 'not_quiesced');
+    assert.equal(await readIssueDispatchMode(db), 'transition');
+    assert.equal((await rollbackIssueDispatch(db, empty, proof, 'transition')).state, 'legacy_restored');
+    assert.equal(await readIssueDispatchMode(db), 'legacy');
+});
+
+test('rollback blocks on detached versioned/legacy Redis jobs and SQLite ownership even after Redis retention', async t => {
+    const { db } = await setup(t);
+    await lockIssueDispatchForCutover(db);
+    assert.equal((await activateIssueDispatchCutover(db, empty, proof)).state, 'activated');
+    for (const [name, expected] of [['dispatchIssueV3', 'versioned_deliveries'], ['processGitHubIssue', 'blocked']]) {
+        const queue = { ...empty, getJobs: async () => [{ id: 'only-a-child', name, data: {} }] } as unknown as ReadQueue;
+        assert.equal((await rollbackIssueDispatch(db, queue, proof, 'durable')).state, expected);
+    }
+    await db('issue_dispatch_attempts').insert({ id: 'dispatch', issue: 'example#1', generation: 1, request_key: 'req', intent: '{}' });
+    await db('issue_dispatch').insert({ issue: 'example#1', generation: 1, dispatch_id: 'dispatch' });
+    await db('issue_dispatch_jobs').insert({ id: 'job', dispatch_id: 'dispatch', execution_key: 'child:1', kind: 'execution',
+        payload: '{}', state: 'running', task_key: 'task', run_key: 'run', claim_token: 'private-token', effects_started_at: 20,
+        reason: 'runner state unknown' });
+    const blocked = await rollbackIssueDispatch(db, empty, proof, 'durable');
+    assert.equal(blocked.state, 'durable_work');
+    const inv = await inspectDurableDispatchWork(db);
+    assert.equal(inv.jobs[0].reason, 'runner state unknown');
+    assert.equal(inv.jobs[0].task_key, 'task');
+    assert.ok(!JSON.stringify(inv).includes('private-token'));
+    // Critically, a detached running occurrence also blocks even without an occupied slot.
+    await db('issue_dispatch').update({ dispatch_id: null });
+    await db('issue_dispatch_attempts').update({ settled_at: 30 });
+    assert.equal((await rollbackIssueDispatch(db, empty, proof, 'durable')).state, 'durable_work');
+    await db('issue_dispatch_jobs').update({ state: 'failed' });
+    await db('issue_dispatch_refusal_reports').insert({ dispatch_id: 'dispatch', repository: 'owner/repo', issue_number: 1, reason: 'disk' });
+    assert.equal((await rollbackIssueDispatch(db, empty, proof, 'durable')).state, 'durable_work');
+    await db('issue_dispatch_refusal_reports').update({ delivered_at: 40 });
+    assert.equal((await rollbackIssueDispatch(db, empty, proof, 'durable')).state, 'legacy_restored');
+    assert.ok(await db('issue_dispatch_attempts').where({ id: 'dispatch' }).first(), 'historical receipt survives rollback');
+});
+
+test('unexpected durable activity after a staged lock cannot be abandoned by aborting or finishing cutover', async t => {
+    const { db } = await setup(t);
+    assert.equal((await prepareIssueDispatchCutover(db, empty, proof)).state, 'locked');
+    await db('issue_dispatch_attempts').insert({ id: 'legacy-writer-race', issue: 'example#2', generation: 1, request_key: 'req', intent: '{}' });
+    for (const result of [
+        await rollbackIssueDispatch(db, empty, proof, 'transition'),
+        await activateIssueDispatchCutover(db, empty, proof),
+    ]) assert.equal(result.state, 'durable_work');
+    assert.equal(await readIssueDispatchMode(db), 'transition');
+    assert.equal((await db('issue_dispatch_attempts').where({ id: 'legacy-writer-race' }).first()).settled_at, null);
+});
+
+test('a missing migration raises an error and does not change mode', async t => {
+    const { db } = await setup(t);
+    await lockIssueDispatchForCutover(db);
+    await db.schema.dropTable('issue_dispatch_refusal_reports');
+    await assert.rejects(activateIssueDispatchCutover(db, empty, proof), /no such table/);
+    assert.equal(await readIssueDispatchMode(db), 'transition');
+});
+
+test('local evidence blocks an empty queue with a stopped parent and no authoritative terminal result', async t => {
+    const { db } = await setup(t);
+    await db('tasks').insert({ task_id: 'detached', task_type: 'issue', repository: 'org/repo', issue_number: 1 });
+    await db('task_submissions').insert({ id: 'initial', repository: 'org/repo', issue_number: 2, state: 'queued' });
+    await db('plan_issues').insert({ id: 7, repository: 'org/repo', issue_number: 3, status: 'processing' });
+    assert.equal((await prepareIssueDispatchCutover(db, empty, proof)).state, 'legacy_work');
+    assert.equal(await readIssueDispatchMode(db), 'legacy', 'ordinary drain can continue');
+    // Simulate conflicting evidence appearing after the gate was locked.
+    await lockIssueDispatchForCutover(db);
+    const blocked = await activateIssueDispatchCutover(db, empty, proof);
+    assert.equal(blocked.state, 'legacy_work');
+    assert.equal((await rollbackIssueDispatch(db, empty, proof, 'transition')).state, 'legacy_work');
+    assert.equal(blocked.work.submissions[0].id, 'initial');
+    assert.equal(blocked.work.tasks[0].state, null);
+    assert.equal(blocked.work.plans[0].id, 7);
+    await db('task_history').insert([{ task_id: 'detached', state: 'completed' }, { task_id: 'detached', state: 'processing' }]);
+    await db('task_submissions').update({ state: 'failed' });
+    await db('plan_issues').update({ status: 'merged' });
+    assert.equal((await activateIssueDispatchCutover(db, empty, proof)).state, 'legacy_work');
+    await db('task_history').insert({ task_id: 'detached', state: 'failed' });
+    assert.equal((await activateIssueDispatchCutover(db, empty, proof)).state, 'activated');
+});
+
+const redisPort = Number(process.env.PROPR_TEST_REDIS_PORT);
+test('operator CLI describes, activates and rolls back only an isolated paused SQLite/BullMQ deployment',
+    { skip: !redisPort, timeout: 30_000 }, async t => {
+        const { db, filename } = await setup(t);
+        const queue = new Queue('test-dispatch-cutover-' + randomUUID(), { connection: { host: '127.0.0.1', port: redisPort } });
+        t.after(async () => { await queue.obliterate({ force: true }); await queue.close(); });
+        const env = { ...process.env, DB_FILENAME: filename, REDIS_HOST: '127.0.0.1', REDIS_PORT: String(redisPort), GITHUB_ISSUE_QUEUE_NAME: queue.name };
+        const cli = async (...args: string[]) => JSON.parse((await promisify(execFile)(process.execPath, ['--import', 'tsx',
+            new URL('../../../scripts/issue-dispatch-cutover.ts', import.meta.url).pathname, ...args], { env })).stdout);
+        const flags = ['--all-instances-stopped', '--all-executions-reconciled'];
+        assert.equal((await cli()).mode, 'legacy');
+        await assert.rejects(cli('activate', ...flags), /Command failed/);
+        assert.equal(await readIssueDispatchMode(db), 'legacy');
+        await queue.pause();
+        assert.equal((await cli('activate', ...flags)).state, 'activated');
+        await queue.add('dispatchIssueV3', {}, { delay: 600_000 });
+        await assert.rejects(cli('rollback', ...flags), /Command failed/);
+        assert.equal((await cli('status')).queueSnapshot.state, 'versioned_deliveries');
+        await queue.clean(0, 100, 'delayed'); // fixture only
+        assert.equal((await cli('rollback', ...flags)).state, 'legacy_restored');
+        assert.equal(await queue.isPaused(), true);
+    });

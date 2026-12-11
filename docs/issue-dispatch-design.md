@@ -1,6 +1,6 @@
-# Issue dispatch: design for review
+# Issue dispatch: design and verification contract
 
-Status: proposed, not implemented. See #3873 and the reviews on #3999 and #4075. This covers the legacy-queue handover as well as dispatch; green fresh-install tests alone did not catch the previous failures.
+Implementation is staged behind a persisted protocol gate, defaulting to legacy. See the [operator cutover and rollback runbook](issue-dispatch-cutover.md). See #3873 and the reviews on #3999 and #4075. This covers the legacy-queue handover as well as dispatch; green fresh-install tests alone did not catch the previous failures.
 
 ## Ownership and state
 
@@ -31,4 +31,4 @@ Migrate schema additively. Do not allow old binaries to publish against the same
 | Clean upgrade, live legacy child, removed legacy submission plus final-failure evidence | No double run or stranded submission; ambiguous correlation is surfaced |
 | Disk deferral, final refusal, relabel/re-detection | Same ID and no attempt spent for deferral; fresh ID after refusal; consistent evidence-based report |
 
-Use a table-driven SQLite transition suite and real SQLite + BullMQ/Redis fault-injection tests at public producer and worker entry points. Assert negative side effects and restart outcomes, not just row counts on a happy path. No production code, migration or test changes are included at the design-review stage.
+Use a table-driven SQLite transition suite and real SQLite + BullMQ/Redis fault-injection tests at public producer and worker entry points. Assert negative side effects and restart outcomes, not just row counts on a happy path. Running the focused suite alone is not evidence that every production integration passes this contract.

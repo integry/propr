@@ -3,7 +3,7 @@ import type { Queue } from 'bullmq';
 import { DURABLE_ISSUE_JOB } from './issueDispatchDelivery.js';
 
 const LIVE_STATES = ['active', 'paused', 'waiting', 'prioritized', 'delayed', 'waiting-children'] as const;
-type ReadQueue = Pick<Queue, 'isPaused' | 'getJobs'>;
+export type ReadQueue = Pick<Queue, 'isPaused' | 'getJobs'>;
 
 interface LegacyIssueJob {
     jobId: string;
@@ -15,6 +15,7 @@ interface LegacyIssueJob {
 export type DispatchCutoverInventory =
     | { state: 'not_quiesced'; reason: string }
     | { state: 'blocked'; live: LegacyIssueJob[]; uncorrelated: string[] }
+    | { state: 'versioned_deliveries'; jobs: string[] }
     | { state: 'empty' };
 
 function legacyRef(id: string, value: unknown): LegacyIssueJob | null {
@@ -38,19 +39,27 @@ export async function inspectIssueDispatchCutover(
     if (!options.producersStopped || !options.executionsReconciled || !await queue.isPaused()) {
         return { state: 'not_quiesced', reason: 'Pause the queue, stop all old producers, and reconcile in-flight executions before inspecting it.' };
     }
-    const jobs = await queue.getJobs([...LIVE_STATES], 0, -1);
+    const inventory = await listLiveIssueDeliveries(queue);
     if (!await queue.isPaused()) return { state: 'not_quiesced', reason: 'The queue resumed while it was inspected.' };
+    return inventory;
+}
+
+/** Informational on an unfenced queue; never authorizes switching by itself. */
+export async function listLiveIssueDeliveries(queue: ReadQueue): Promise<DispatchCutoverInventory> {
+    const jobs = await queue.getJobs([...LIVE_STATES], 0, -1);
     const live: LegacyIssueJob[] = [];
     const uncorrelated: string[] = [];
+    const versioned: string[] = [];
     for (const job of jobs) {
-        if (job.name === DURABLE_ISSUE_JOB) continue;
+        if (job.name === DURABLE_ISSUE_JOB) { versioned.push(job.id ?? '(missing job ID)'); continue; }
         if (job.name !== 'processGitHubIssue') continue;
         const id = job.id ?? '(missing job ID)';
         const entry = legacyRef(id, job.data);
         if (entry) live.push(entry);
         else uncorrelated.push(id);
     }
-    return live.length || uncorrelated.length ? { state: 'blocked', live, uncorrelated } : { state: 'empty' };
+    if (live.length || uncorrelated.length) return { state: 'blocked', live, uncorrelated };
+    return versioned.length ? { state: 'versioned_deliveries', jobs: versioned } : { state: 'empty' };
 }
 
 type DispatchMode = 'legacy' | 'transition' | 'durable';
@@ -76,7 +85,67 @@ export async function lockIssueDispatchForCutover(database: Knex, now = Date.now
     return changed === 1;
 }
 
-export type Activation = DispatchCutoverInventory | { state: 'activated' } | { state: 'not_locked' };
+/** Include orphaned jobs/attempts as well as the slot. Corruption or an incomplete
+ * migration should block a protocol switch, not turn into an empty inventory. */
+export async function inspectDurableDispatchWork(database: Knex) {
+    const slots = await database('issue_dispatch').whereNotNull('dispatch_id').select('issue', 'dispatch_id');
+    const attempts = await database('issue_dispatch_attempts').whereNull('settled_at').select('issue', 'id');
+    const jobs = await database('issue_dispatch_jobs').whereIn('state', ['pending', 'running'])
+        .select('id', 'dispatch_id', 'kind', 'state', 'task_key', 'run_key', 'effects_started_at', 'reason');
+    const reports = await database('issue_dispatch_refusal_reports').whereNull('delivered_at').select('dispatch_id');
+    return { slots, attempts, jobs, reports };
+}
+
+/** Local evidence complements (never replaces) fencing every provider/runner.
+ * An absent Redis parent cannot clear an unbound initial submission or an
+ * orphan task whose latest persisted state is still live or unknown. */
+export async function inspectLegacyDispatchWork(database: Knex) {
+    const submissions = await database('task_submissions').whereNull('issue_dispatch_id').whereNotNull('issue_number')
+        .where(q => q.whereNotNull('dispatch_claim').orWhere(inner => inner.whereIn('state', ['issue_created', 'queued'])
+            .whereNull('task_id').whereNull('latest_task_id')))
+        .select('id', 'repository', 'issue_number', 'state');
+    const plans = await database('plan_issues').whereNull('issue_dispatch_id').where({ status: 'processing' })
+        .select('id', 'repository', 'issue_number', 'status');
+    const tasks = await database('tasks').where('tasks.task_type', 'issue').leftJoin('task_history as h', function () {
+        this.on('h.task_id', '=', 'tasks.task_id').andOn('h.history_id', '=', database.raw(
+            '(SELECT MAX(last.history_id) FROM task_history AS last WHERE last.task_id = tasks.task_id)',
+        ));
+    }).where(q => q.whereNull('h.state').orWhereNotIn('h.state', ['completed', 'failed', 'cancelled']))
+        .select('tasks.task_id', 'tasks.repository', 'tasks.issue_number', 'h.state');
+    return { submissions, plans, tasks };
+}
+type LedgerBlock = { state: 'durable_work'; work: Awaited<ReturnType<typeof inspectDurableDispatchWork>> }
+    | { state: 'legacy_work'; work: Awaited<ReturnType<typeof inspectLegacyDispatchWork>> };
+export type Activation = DispatchCutoverInventory | LedgerBlock | { state: 'activated' } | { state: 'not_locked' };
+type Proof = { producersStopped: boolean; executionsReconciled: boolean };
+
+async function switchEmptyLedger(
+    database: Knex, expected: DispatchMode, next: DispatchMode, now: () => number,
+): Promise<'changed' | 'not_locked' | LedgerBlock> {
+    return database.transaction(async trx => {
+        // Acquire the SQLite write lock BEFORE inventory; admissions perform
+        // their protocol guard in their write transaction. External old
+        // binaries/Redis are fenced separately by the operator.
+        if (await trx(MODE_TABLE).where({ id: 1, mode: expected }).update({ mode: expected }) !== 1) return 'not_locked';
+        const work = await inspectDurableDispatchWork(trx);
+        if (work.slots.length || work.attempts.length || work.jobs.length || work.reports.length) {
+            return { state: 'durable_work', work };
+        }
+        const legacy = await inspectLegacyDispatchWork(trx);
+        if (legacy.submissions.length || legacy.plans.length || legacy.tasks.length) return { state: 'legacy_work', work: legacy };
+        await trx(MODE_TABLE).where({ id: 1, mode: expected }).update({ mode: next, changed_at: now() });
+        return 'changed';
+    });
+}
+
+/** Operator-facing lock. Do not strand ordinary legacy work behind a
+ * transition gate: check Redis, then check SQLite under its write lock. */
+export async function prepareIssueDispatchCutover(database: Knex, queue: ReadQueue, attestations: Proof, now = Date.now) {
+    const inventory = await inspectIssueDispatchCutover(queue, attestations);
+    if (inventory.state !== 'empty') return inventory;
+    const change = await switchEmptyLedger(database, 'legacy', 'transition', now);
+    return typeof change === 'string' ? { state: change === 'changed' ? 'locked' as const : 'not_locked' as const } : change;
+}
 
 /**
  * An operator first stops old binaries/producers, drains live work and takes
@@ -91,6 +160,18 @@ export async function activateIssueDispatchCutover(
     if (await readIssueDispatchMode(database) !== 'transition') return { state: 'not_locked' };
     const inventory = await inspectIssueDispatchCutover(queue, attestations);
     if (inventory.state !== 'empty') return inventory;
-    const updated = await database(MODE_TABLE).where({ id: 1, mode: 'transition' }).update({ mode: 'durable', changed_at: now() });
-    return updated === 1 ? { state: 'activated' } : { state: 'not_locked' };
+    const change = await switchEmptyLedger(database, 'transition', 'durable', now);
+    return typeof change === 'string' ? { state: change === 'changed' ? 'activated' : 'not_locked' } : change;
+}
+
+/** Roll back a quiesced deployment, or abort an unfinished activation.
+ * Never clears a slot, cancels work, deletes history, or resumes a queue. */
+export async function rollbackIssueDispatch(
+    database: Knex, queue: ReadQueue, attestations: Proof, expected: 'transition' | 'durable',
+): Promise<DispatchCutoverInventory | LedgerBlock | { state: 'legacy_restored' | 'not_locked' }> {
+    if (await readIssueDispatchMode(database) !== expected) return { state: 'not_locked' };
+    const inventory = await inspectIssueDispatchCutover(queue, attestations);
+    if (inventory.state !== 'empty') return inventory;
+    const change = await switchEmptyLedger(database, expected, 'legacy', Date.now);
+    return typeof change === 'string' ? { state: change === 'changed' ? 'legacy_restored' : 'not_locked' } : change;
 }

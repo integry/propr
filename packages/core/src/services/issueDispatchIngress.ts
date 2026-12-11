@@ -1,3 +1,4 @@
+import type { Knex } from 'knex';
 import type { IssueJobData } from '../queue/taskQueue.types.js';
 import type { issueDispatchLedger } from '../queue/issueDispatchLedger.js';
 import { reserveProjectedDispatch, type DispatchOccurrences } from './issueDispatchProjection.js';
@@ -6,7 +7,7 @@ type Ledger = ReturnType<typeof issueDispatchLedger>;
 
 export type DispatchSource =
     | { kind: 'label'; timelineEvent: string }
-    | { kind: 'submission'; submissionId: string }
+    | { kind: 'submission'; submissionId: string; generation: number }
     | { kind: 'retry'; requestId: number }
     | { kind: 'followup'; sourceTask: string; fingerprint: string }
     | { kind: 'plan'; occurrenceId: string }
@@ -17,7 +18,7 @@ export function dispatchSourceKey(source: DispatchSource): string {
         case 'label':
             if (!/^[1-9][0-9]*$/.test(source.timelineEvent)) throw new Error('Issue trigger needs a verified timeline event');
             return `github-label:${source.timelineEvent}`;
-        case 'submission': return `submission:${source.submissionId}`;
+        case 'submission': return `submission:${source.submissionId}:${source.generation}`;
         case 'followup': return `followup:${source.sourceTask}:${source.fingerprint}`;
         case 'retry': return `retry:${source.requestId}`;
         case 'plan': return `plan:${source.occurrenceId}`;
@@ -34,9 +35,10 @@ export function githubDispatchIdentity(issueId: number): string {
 
 export async function reserveIssueIngress(
     ledger: Ledger,
-    { issueId, observedGeneration, source, data, occurrence }: {
+    { issueId, observedGeneration, source, data, occurrence, validate }: {
         issueId: number; observedGeneration: number; source: DispatchSource;
         data: IssueJobData; occurrence?: Omit<DispatchOccurrences, 'repository' | 'issueNumber'>;
+        validate?: (trx: Knex.Transaction) => Promise<void>;
     },
 ) {
     if (![data.repoOwner, data.repoName].every(v => /^[A-Za-z0-9_.-]+$/.test(v))
@@ -45,9 +47,10 @@ export async function reserveIssueIngress(
     return reserveProjectedDispatch(ledger, {
         issue: githubDispatchIdentity(issueId),
         observedGeneration,
+        requireDurable: true,
         jobPrefix: `issue-${data.repoOwner.toLowerCase()}-${data.repoName.toLowerCase()}-${data.number}`,
         requestKey: dispatchSourceKey(source),
         parentPayload: { ...data, isChildJob: false },
         intent: source,
-    }, { ...occurrence, repository, issueNumber: data.number });
+    }, { ...occurrence, repository, issueNumber: data.number }, validate);
 }

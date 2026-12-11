@@ -151,7 +151,7 @@ export async function enqueueEpicImplementation(params: {
   headSelection?: { agent_alias: string; model_name: string };
   scheduling?: EpicScheduling;
   preflight?: StartPreflight;
-  implement: () => Promise<unknown>;
+  implement: (queue?: core.EpicExecutionQueue) => Promise<unknown>;
 }): Promise<unknown> {
   const {
     db,
@@ -186,7 +186,7 @@ export async function enqueueEpicImplementation(params: {
   // A rejected implementation can already have published labels or queued work.
   // Keep recovery and finalization owed when the external outcome is uncertain.
   let result: unknown;
-  try { result = await params.implement(); }
+  try { result = await params.implement(queue); }
   catch (error) {
     await core.cancelUnstartedEpicExecutionQueue(queue).catch(() => false);
     throw error;
@@ -264,7 +264,7 @@ export async function enqueueAutoMergeImplementation(params: {
   contextConfig: Record<string, unknown> | null;
   headSelection?: { agent_alias: string; model_name: string };
   preflight?: StartPreflight;
-  implement: () => Promise<unknown>;
+  implement: (queue?: core.EpicExecutionQueue) => Promise<unknown>;
 }): Promise<unknown> {
   const { createEpicExecutionQueue, getEpicExecutionQueue, getPlanIssuesByDraft, PlanIssueStatus } = core;
   const { draftId, issueNumber, repository } = params;
@@ -287,7 +287,7 @@ export async function enqueueAutoMergeImplementation(params: {
     return params.implement();
   }
   let result: unknown;
-  try { result = await params.implement(); }
+  try { result = await params.implement(queue); }
   catch (error) {
     await core.cancelUnstartedEpicExecutionQueue(queue).catch(() => false);
     throw error;
@@ -303,6 +303,9 @@ async function configureQueuedSuccessors(params: {
   contextConfig: Record<string, unknown> | null;
 }): Promise<void> {
   const { draftId, repository, epicLabel, autoMerge } = params;
+  const mode = await core.readIssueDispatchMode(core.db);
+  if (mode === 'transition') throw new EpicQueueRequestError('Issue dispatch is paused for cutover');
+  if (mode === 'durable') return; // each child binds and publishes its own selection
   const octokit = await core.getAuthenticatedOctokit();
   const canConfigure = async () => {
     const current = await core.getEpicExecutionQueue(draftId);
@@ -422,6 +425,12 @@ async function appendToActiveQueue(params: {
   queue: core.EpicExecutionQueue; issues: core.PlanIssue[]; epicLabel?: string; contextConfig: Record<string, unknown> | null;
 }): Promise<void> {
   const { queue, epicLabel } = params;
+  const mode = await core.readIssueDispatchMode(core.db);
+  if (mode === 'transition') throw new EpicQueueRequestError('Issue dispatch is paused for cutover');
+  if (mode === 'durable') {
+    if (!await core.appendEpicQueueIssues(queue, params.issues.map(issue => issue.issue_number))) throw new EpicQueueRequestError('The plan execution changed; refresh and queue again.');
+    return;
+  }
   const octokit = await core.getAuthenticatedOctokit();
   const owned = async () => {
     const current = await core.getEpicExecutionQueue(queue.draftId);

@@ -51,6 +51,7 @@ interface PostErrorCommentOptions {
     worktreeInfo: WorktreeInfo | undefined;
     AI_PROCESSING_TAG: string;
     correlatedLogger: Logger;
+    dispatchManaged?: boolean;
 }
 
 function toClaudeResult(response: ClaudeCodeResponse): ClaudeResult {
@@ -337,7 +338,7 @@ export async function handleGenericError(
     const fromAgentExecution = isAgentExecutionFailure(error);
     const replacementSection = isUserCancelled || options.dispatchManaged ? '' : await prepareProviderReplacement({ taskId, error, fromAgentExecution, correlatedLogger });
     if (octokit && !isUserCancelled) {
-        await postErrorComment(issueRef, error, { octokit, errorCategory, claudeResult, worktreeInfo, AI_PROCESSING_TAG, correlatedLogger, replacementSection });
+        await postErrorComment(issueRef, error, { octokit, errorCategory, claudeResult, worktreeInfo, AI_PROCESSING_TAG, correlatedLogger, replacementSection, dispatchManaged: options.dispatchManaged });
     } else if (octokit && isUserCancelled) {
         await postCancellationNotice(issueRef, options);
         try {
@@ -371,7 +372,7 @@ export async function handleGenericError(
 }
 
 async function postErrorComment(issueRef: IssueJobData, error: Error, options: PostErrorCommentOptions): Promise<void> {
-    const { octokit, errorCategory, claudeResult, worktreeInfo, AI_PROCESSING_TAG, correlatedLogger, replacementSection = '' } = options;
+    const { octokit, errorCategory, claudeResult, worktreeInfo, AI_PROCESSING_TAG, correlatedLogger, replacementSection = '', dispatchManaged = false } = options;
     try {
         const categoryHints: Record<string, string> = {
             github_server_error: 'GitHub API returned a server error (5xx). This is a temporary issue on GitHub\'s side. The system will automatically retry.\n\n',
@@ -383,8 +384,9 @@ async function postErrorComment(issueRef: IssueJobData, error: Error, options: P
         const sanitizedStack = error.stack ? sanitizeErrorMessage(error.stack) : sanitizedMessage;
         const retryNotice = error.name === 'RepositoryRepairRequiredError'
             ? 'Automatic retries stopped. Repair the repository cache, then request processing again.'
-            : 'The system will automatically retry this task. If the issue persists, please contact support.';
-        const errorMessage = `❌ **Failed to process this issue**\n\n**Error Category:** ${errorCategory.replaceAll('_', ' ')}\n**Error Message:** ${sanitizedMessage}\n\n${categoryHints[errorCategory] || ''}**Processing Stage:** ${claudeResult ? 'Post-processing (after AI analysis)' : 'Pre-processing (before AI analysis)'}\n${worktreeInfo ? `**Branch:** ${worktreeInfo.branchName}\n` : ''}\n<details><summary>Technical Details</summary>\n\n\`\`\`\n${sanitizedStack}\n\`\`\`\n</details>${replacementSection}\n\n---\n*${retryNotice}*`;
+            : dispatchManaged ? 'A new attempt will not start until this execution is confirmed stopped.'
+                : 'The system will automatically retry this task. If the issue persists, please contact support.';
+        const errorMessage = `❌ **Failed to process this issue**\n\n**Error Category:** ${errorCategory.replaceAll('_', ' ')}\n**Error Message:** ${sanitizedMessage}\n\n${dispatchManaged ? '' : categoryHints[errorCategory] || ''}**Processing Stage:** ${claudeResult ? 'Post-processing (after AI analysis)' : 'Pre-processing (before AI analysis)'}\n${worktreeInfo ? `**Branch:** ${worktreeInfo.branchName}\n` : ''}\n<details><summary>Technical Details</summary>\n\n\`\`\`\n${sanitizedStack}\n\`\`\`\n</details>${replacementSection}\n\n---\n*${retryNotice}*`;
         if (error.name === 'RepositoryRepairRequiredError') {
             await publishRepeatedNotice(octokit, { owner: issueRef.repoOwner, repo: issueRef.repoName, issueNumber: issueRef.number }, {
                 kind: 'repository-repair-required', scope: 'issue', fingerprint: 'repository-repair-required', body: errorMessage,

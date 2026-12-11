@@ -1,7 +1,8 @@
 import type { Knex } from 'knex';
 import type { DispatchIdentity, DispatchOwnership, DispatchProjection, DispatchSettlement, issueDispatchLedger } from '../queue/issueDispatchLedger.js';
 import { updatePlanIssuesWithStatusJournal } from '../config/planIssueStatusJournal.js';
-import { blockQueueIssue, ownedIssue } from './taskPlanning/epicQueueState.js';
+import { agentBlockedHeadReason } from './taskPlanning/epicQueueBlockedHead.js';
+import { blockQueueIssue, ownedIssue, unblockQueueIssue } from './taskPlanning/epicQueueState.js';
 
 export interface DispatchOccurrences {
     repository: string;
@@ -13,6 +14,7 @@ export interface DispatchOccurrences {
         taskId: string | null;
         updatedAt?: string;
         startProcessing?: boolean;
+        settings?: { agent_alias?: string; model_name?: string; run_ultrafix?: boolean; ultrafix_goal?: number | null; ultrafix_max_cycles?: number | null };
         epic?: { executionId: string; position: number; dispatchedAt: number };
     };
     submission?: { id: string; initialClaim?: string; retryOfTask?: string };
@@ -41,6 +43,30 @@ function epicKeys(occurrence: DispatchOccurrences, plan: NonNullable<DispatchOcc
     };
 }
 
+/** The active slot, saved occurrence, exact plan row and optional epic claim must
+ * all still agree when a worker mutates a plan. Recheck those predicates in
+ * the SQL write, not just when looking up the occurrence before it. */
+export async function activeDispatchPlan(database: Knex, dispatchId: string, repository: string, issueNumber: number) {
+    const attempt = await database('issue_dispatch_attempts').where({ id: dispatchId }).first<{ intent: string }>('intent');
+    const occurrence = attempt && (JSON.parse(attempt.intent) as { occurrence?: DispatchOccurrences } | null)?.occurrence;
+    const plan = occurrence?.plan;
+    if (!occurrence || !plan || occurrence.repository.toLowerCase() !== repository.toLowerCase() || occurrence.issueNumber !== issueNumber) return null;
+    const scope = matchedIssue(database, 'plan_issues', occurrence).where({
+        id: plan.id, draft_id: plan.draftId, issue_dispatch_id: dispatchId,
+    }).whereNotIn('status', ['merged', 'closed'])
+        .whereExists(database('issue_dispatch').where({ dispatch_id: dispatchId }).select('generation'))
+        .where(q => {
+            hasSameTask(q, plan.taskId).orWhereIn('task_id', database('issue_dispatch_jobs')
+                .where({ dispatch_id: dispatchId, kind: 'execution' }).whereNotNull('task_key').select('task_key'));
+        });
+    if (plan.epic) {
+        const { owner, item, dispatchedAt } = epicKeys(occurrence, plan, plan.epic);
+        scope.whereExists(ownedIssue(database, owner, item).where({ dispatched_at: dispatchedAt })
+            .whereIn('state', ['dispatched', 'blocked']).select('issue_number'));
+    }
+    return { rows: scope };
+}
+
 /** Passed to ledger.reserve: a stale caller cannot claim a different plan or
  * submission occurrence. This function performs no external side effect. */
 export function bindDispatchOccurrences(occurrence: DispatchOccurrences) {
@@ -51,11 +77,21 @@ export function bindDispatchOccurrences(occurrence: DispatchOccurrences) {
                 const { owner, item, dispatchedAt } = epicKeys(occurrence, plan, plan.epic);
                 const boundEpic = await ownedIssue(trx, owner, item).where({ dispatched_at: dispatchedAt }).whereIn('state', ['dispatched', 'blocked']).first('issue_number');
                 if (!boundEpic) throw new Error('Epic dispatch occurrence changed before reservation');
+            } else if (plan.startProcessing) {
+                // A manual start cannot silently adopt a queue head that became
+                // dispatched after ingress inspected the plan.
+                const claimed = await trx('epic_execution_queue_issues as item')
+                    .join('epic_execution_queues as queue', function () {
+                        this.on('item.draft_id', '=', 'queue.draft_id').andOn('item.execution_id', '=', 'queue.execution_id');
+                    }).where({ 'item.draft_id': plan.draftId, 'item.issue_number': occurrence.issueNumber, 'queue.status': 'active' })
+                    .whereIn('item.state', ['dispatched', 'blocked']).whereNotNull('item.dispatched_at').first('item.issue_number');
+                if (claimed) throw new Error('Active epic dispatch occurrence requires its exact claim');
             }
             const target = hasSameTask(activePlanIssue(trx, occurrence, plan), plan.taskId).whereNull('issue_dispatch_id');
             if (plan.updatedAt !== undefined) void target.where({ updated_at: plan.updatedAt });
             const bound = await target.update({
                 issue_dispatch_id: identity.dispatch_id,
+                ...plan.settings,
                 ...(plan.startProcessing ? { status: 'processing' } : {}),
             });
             if (bound !== 1) throw new Error('Plan issue changed before dispatch reservation');
@@ -86,6 +122,59 @@ export function dispatchDiskRefusalReason(issueNumber: number, startedAt: number
         + 'Free space on the worker host, then retry the issue.';
 }
 
+/** Ignore handoff predecessors: only the outcomes of each final sibling
+ * count. A published PR takes precedence over no-change or failure. */
+function matrixResult(evidence: DispatchSettlement, queued: boolean) {
+    const superseded = new Set(evidence.jobs.map(job => job.handoff_from).filter(Boolean));
+    const children = evidence.jobs.filter(job => job.kind === 'execution' && !superseded.has(job.id));
+    const prResults = children.filter(job => job.state === 'completed')
+        .map(job => /^(?:complete_with_pr|partial_with_pr)(?::([1-9]\d*))?$/u.exec(job.reason ?? ''))
+        .filter(match => match !== null);
+    const hasPr = prResults.length > 0;
+    const prNumber = prResults.map(match => Number(match[1])).find(n => Number.isSafeInteger(n) && n > 0);
+    const successful = hasPr || children.some(job => job.state === 'completed');
+    const blockedRun = !successful && children.some(job => job.state === 'failed' && job.reason === 'blocked');
+    const allFailed = children.length > 0 && children.every(job => job.state === 'failed' && job.reason === 'claude_processing_failed');
+    const mergeNoChange = !hasPr && children.some(job => job.state === 'completed' && (job.reason === 'no_change_auto_merge'
+        || (queued && job.reason === 'no_change_completed')));
+    // A terminal request with no successful implementation, PR, or reported
+    // blocker must not release the slot while leaving the plan "processing".
+    const retryable = !hasPr && !mergeNoChange && !blockedRun && !allFailed;
+    return { successful, blockedRun, allFailed, mergeNoChange, prNumber, retryable };
+}
+
+async function settleEpic(trx: Knex.Transaction, occurrence: DispatchOccurrences, plan: NonNullable<DispatchOccurrences['plan']>,
+    { refusal, retryable, successful, allFailed, blockedRun, status, startedAt, now }: {
+        refusal: boolean; retryable: boolean; successful: boolean; allFailed: boolean; blockedRun: boolean; status: string; startedAt: number | null; now: () => number;
+    }) {
+    if (!plan.epic) return true;
+    const { owner, item, dispatchedAt } = epicKeys(occurrence, plan, plan.epic);
+    const exact = await ownedIssue(trx, owner, item).where({ dispatched_at: dispatchedAt }).whereIn('state', ['dispatched', 'blocked']).first('state');
+    if (!exact) {
+        return false;
+    }
+    const timestamp = now();
+    const dispatchFailed = refusal || retryable;
+    if ((dispatchFailed || blockedRun) && status !== 'under_review') {
+        const blocked = await blockQueueIssue(trx, owner, item, {
+            kind: dispatchFailed ? 'dispatch_failed' : 'agent_blocked',
+            reason: refusal ? dispatchDiskRefusalReason(occurrence.issueNumber, startedAt)
+                : retryable ? `Issue #${occurrence.issueNumber} did not complete its dispatch. Check the run and retry the issue.`
+                : agentBlockedHeadReason(occurrence.issueNumber),
+            timestamp, guard: query => { void query.where({ dispatched_at: dispatchedAt }); },
+        });
+        if (!blocked) {
+            return false;
+        }
+        if (dispatchFailed) await ownedIssue(trx, owner, item).where({ dispatched_at: dispatchedAt, state: 'blocked', blocked_kind: 'dispatch_failed' })
+            .update({ dispatched_at: timestamp });
+    } else if (successful || allFailed || status === 'under_review') {
+        // The occurrence was checked inside this transaction; do not touch another kind of hold.
+        await unblockQueueIssue(trx, owner, item, { timestamp, kinds: ['agent_blocked'] });
+    }
+    return true;
+}
+
 async function settlePlan(trx: Knex.Transaction, identity: DispatchIdentity, occurrence: DispatchOccurrences, {
     plan, evidence, refusal, now,
 }: { plan: NonNullable<DispatchOccurrences['plan']>; evidence: DispatchSettlement; refusal: boolean; now: () => number }) {
@@ -96,32 +185,30 @@ async function settlePlan(trx: Knex.Transaction, identity: DispatchIdentity, occ
     if (!row) return;
     const runKeys = new Set(evidence.jobs.filter(job => job.kind === 'execution').flatMap(job => [job.task_key, job.run_key]).filter(Boolean));
     const stillOwned = row.task_id === plan.taskId || runKeys.has(row.task_id);
-    if (!refusal || !stillOwned || !['pending', 'processing'].includes(row.status)) {
-        await target().update({ issue_dispatch_id: null });
+    const release = () => target().update({ issue_dispatch_id: null });
+    if (!stillOwned || !['pending', 'processing', 'under_review'].includes(row.status)) {
+        await release();
         return;
     }
-    if (plan.epic) {
-        const { owner, item, dispatchedAt } = epicKeys(occurrence, plan, plan.epic);
-        const reason = dispatchDiskRefusalReason(occurrence.issueNumber, evidence.startedAt);
-        const timestamp = now();
-        const blocked = await blockQueueIssue(trx, owner, item, {
-            kind: 'dispatch_failed', reason, timestamp,
-            guard: query => { void query.where({ dispatched_at: dispatchedAt }); },
-        });
-        if (!blocked) {
-            // The occurrence was replaced or settled. Do not reset the shared plan row.
-            await target().update({ issue_dispatch_id: null });
-            return;
-        }
-        await ownedIssue(trx, owner, item).where({ dispatched_at: dispatchedAt, state: 'blocked', blocked_kind: 'dispatch_failed' })
-            .update({ dispatched_at: timestamp });
+    const { successful, blockedRun, allFailed, mergeNoChange, prNumber, retryable } = matrixResult(evidence, Boolean(plan.epic));
+    if (!await settleEpic(trx, occurrence, plan, { refusal, retryable, successful, blockedRun, allFailed, status: row.status, startedAt: evidence.startedAt, now })) {
+        await release();
+        return;
     }
-    await updatePlanIssuesWithStatusJournal(
+    const next = prNumber ? 'under_review' : refusal || retryable ? 'pending' : mergeNoChange ? 'merged' : allFailed ? 'closed' : null;
+    // A linked PR (including a sibling's) owns review/merge/closure.
+    if (!next || row.status === 'under_review') {
+        await release();
+        return;
+    }
+    const changed = await updatePlanIssuesWithStatusJournal(
         query => hasSameTask(query.where({
             id: plan.id, draft_id: plan.draftId, issue_dispatch_id: identity.dispatch_id, status: row.status,
         }), row.task_id),
-        { status: 'pending', issue_dispatch_id: null, updated_at: trx.fn.now() }, 'pending', { database: trx },
+        { status: next, ...(prNumber ? { pr_number: prNumber } : {}), issue_dispatch_id: null, updated_at: trx.fn.now() }, next, { database: trx },
     );
+    if (changed && next !== row.status) await trx('issue_dispatch_plan_refreshes')
+        .insert({ dispatch_id: identity.dispatch_id, draft_id: plan.draftId }).onConflict('dispatch_id').ignore();
 }
 
 /** Passed to ledger.settle. Writes commit with release of the dispatch slot;
@@ -166,8 +253,13 @@ type Reservation = Parameters<Ledger['reserve']>[0];
 
 /** Store the occurrence snapshot as part of the accepted request, not in an
  * in-memory callback only. The recovery process uses this same fenced scope. */
-export function reserveProjectedDispatch(ledger: Ledger, request: Reservation, occurrence: DispatchOccurrences) {
-    return ledger.reserve({ ...request, intent: { request: request.intent, occurrence } }, bindDispatchOccurrences(occurrence));
+export function reserveProjectedDispatch(
+    ledger: Ledger, request: Reservation, occurrence: DispatchOccurrences, validate?: (trx: Knex.Transaction) => Promise<void>,
+) {
+    return ledger.reserve({ ...request, intent: { request: request.intent, occurrence } }, async (trx, identity) => {
+        await validate?.(trx);
+        await bindDispatchOccurrences(occurrence)(trx, identity);
+    });
 }
 
 export function settleProjectedDispatch(ledger: Ledger, identity: DispatchIdentity, now = Date.now): Promise<boolean> {
@@ -185,9 +277,23 @@ export function settleProjectedDispatch(ledger: Ledger, identity: DispatchIdenti
  * plan link; its claim is still retained as refusal/settlement evidence. */
 export function bindProjectedDispatchTask(ledger: Ledger, owner: DispatchOwnership, task: string): Promise<boolean> {
     return ledger.bindTask(owner, task, async (trx, dispatch) => {
-        await trx('plan_issues').where({ issue_dispatch_id: dispatch.dispatch_id })
-            .whereIn('status', ['pending', 'processing']).whereNull('task_id')
-            .update({ task_id: task, updated_at: trx.fn.now() });
+        const attempt = await trx('issue_dispatch_attempts').where({ id: dispatch.dispatch_id }).first('intent');
+        const occurrence: DispatchOccurrences | undefined = attempt && JSON.parse(attempt.intent)?.occurrence;
+        const plan = occurrence?.plan;
+        if (occurrence && plan) {
+            const scope = await activeDispatchPlan(trx, dispatch.dispatch_id, occurrence.repository, occurrence.issueNumber);
+            if (scope) {
+                const child = await trx('issue_dispatch_jobs').where({ id: owner.jobId, dispatch_id: dispatch.dispatch_id }).first('handoff_from');
+                const predecessor = child?.handoff_from ? await trx('issue_dispatch_jobs')
+                    .where({ id: child.handoff_from, dispatch_id: dispatch.dispatch_id }).first('task_key') : null;
+                // Only an initial child can take the observed task, or its
+                // successor can take the task it replaces. Unrelated siblings
+                // and a different epic occurrence retain their own links.
+                const target = scope.rows.whereIn('status', ['pending', 'processing']);
+                const currentTask = predecessor?.task_key ?? plan.taskId;
+                await hasSameTask(target, currentTask).update({ task_id: task, updated_at: trx.fn.now() });
+            }
+        }
         await trx('task_submissions').where({ issue_dispatch_id: dispatch.dispatch_id }).where({ state: 'queued' })
             .update({
                 task_id: trx.raw('coalesce(task_id, ?)', [task]),

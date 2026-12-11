@@ -142,13 +142,18 @@ export function githubPluginProprBackend(options: GitHubPluginBackendOptions): P
       const created = await request<GitHubIssue>('POST /repos/{owner}/{repo}/issues', { ...split(repository), title: issue.title, body: issue.body, labels: issue.labels }, scope('createIssue', repository));
       return { repository, number: created.number, url: created.html_url };
     },
-    async createTask(repository, issueNumber, attribution) {
+    async createTask(repository, issueNumber, attribution, intent) {
       const { owner, repo } = split(repository);
       if (!custom && !options.issueQueue) {
         const { tryReservePluginTask } = await import('./durablePluginIssueDispatch.js');
+        const callId = intent?.callId ?? generateCorrelationId();
         const durable = await tryReservePluginTask(database, {
           repoOwner: owner, repoName: repo, number: issueNumber, requestedBy: attribution.requestedBy,
-          readIssue: () => issueOfKind(repository, issueNumber, 'issue', 'createTask'),
+          callId, intentId: intent?.id ?? callId,
+          readIssue: async () => {
+            const issue = await issueOfKind(repository, issueNumber, 'issue', 'createTask');
+            return { id: issue.id, state: issue.state, labels: labelNames(issue.labels) };
+          },
           authorize: () => authorized(scope('createTask', repository)),
         });
         if (durable) return { repository, issueNumber, jobId: durable };

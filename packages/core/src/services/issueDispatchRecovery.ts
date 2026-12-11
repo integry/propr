@@ -13,12 +13,11 @@ function splitRepository(repository: string): { owner: string; repo: string } {
 function githubReportTransport(): IssueDispatchReportTransport {
     return {
         async hasMarker({ repository, issueNumber }, marker) {
-            const [{ getAuthenticatedOctokit }, { getBotUsername }] = await Promise.all([
+            const [{ getAuthenticatedOctokit }, { detectVerifiedBotUsername }] = await Promise.all([
                 import('../auth/githubAuth.js'), import('../daemon/configLoader.js'),
             ]);
             const octokit = await getAuthenticatedOctokit();
-            const bot = getBotUsername()?.toLowerCase();
-            if (!bot) throw new Error('Could not verify the authenticated app login for dispatch reporting');
+            const bot = (await detectVerifiedBotUsername()).toLowerCase();
             const comments = await octokit.paginate('GET /repos/{owner}/{repo}/issues/{issue_number}/comments', {
                 ...splitRepository(repository), issue_number: issueNumber, per_page: 100,
             });
@@ -41,6 +40,38 @@ function githubReportTransport(): IssueDispatchReportTransport {
     };
 }
 
+/** Re-read draft state, never replay a stale terminal status into a newer
+ * epic occurrence. The epic scheduler independently reconciles current rows.
+ * The existing draft updater logs failures instead of throwing, so verify the
+ * aggregate before acknowledging. Re-running after a crash is idempotent. */
+export async function refreshSettledDispatchPlans(database: Knex, now = Date.now, limit = 50, refresh?: (draftId: string) => Promise<void>) {
+    const receipts = await database('issue_dispatch_plan_refreshes').orderBy('checked_at').orderBy('dispatch_id')
+        .limit(limit).select('dispatch_id', 'draft_id');
+    let refreshed = 0;
+    for (const receipt of receipts) {
+        const target = () => database('issue_dispatch_plan_refreshes').where({ dispatch_id: receipt.dispatch_id });
+        await target().update({ checked_at: now() });
+        try {
+            const update = refresh ?? (await import('./taskPlanning/draftStatus.js')).checkAndUpdateDraftStatus;
+            await update(receipt.draft_id);
+            const removed = await database.transaction(async trx => {
+                const draft = await trx('task_drafts').where({ draft_id: receipt.draft_id }).first('status');
+                if (draft) {
+                    const statuses: string[] = await trx('plan_issues').where({ draft_id: receipt.draft_id }).pluck('status');
+                    const activePr = statuses.some(status => ['under_review', 'in_refinement', 'refinement_processing'].includes(status));
+                    if (statuses.length) {
+                        if (statuses.every(status => status === 'merged') ? draft.status !== 'merged' : activePr
+                            ? draft.status !== 'pr_created' : ['merged', 'pr_created'].includes(draft.status)) return 0;
+                    }
+                }
+                return trx('issue_dispatch_plan_refreshes').where({ dispatch_id: receipt.dispatch_id }).delete();
+            });
+            refreshed += Number(removed);
+        } catch { /* Leave the obligation for the next recovery pass. */ }
+    }
+    return refreshed;
+}
+
 /** Run under the worker's existing task recovery lease. Missing Redis jobs
  * or stale heartbeats are not used to infer process exit. This sweep applies
  * only facts already committed to SQLite. */
@@ -57,6 +88,7 @@ export async function reconcileIssueDispatchEffects({
             settlementErrors++;
         }
     }
+    const refreshedPlans = await refreshSettledDispatchPlans(database, now, limit);
     const reports = await publishIssueDispatchRefusalReports(database, transport, { now, limit });
-    return { settled, settlementErrors, reports };
+    return { settled, settlementErrors, refreshedPlans, reports };
 }

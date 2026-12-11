@@ -2,6 +2,7 @@
  * Agent execution for GitHub issue job.
  */
 
+import { observeIssueAgentInvocation } from '@propr/core';
 import { randomUUID } from 'node:crypto';
 import {
   TaskStates, AgentRegistry, findIssueSubmission, submissionExtensionsForRun, generateClaudePrompt, updateFileChangesFromWorktree, recordLLMMetrics,
@@ -160,7 +161,12 @@ export async function executeAgentAndRecordMetrics(executionParams: ExecutionPar
     agentResult = await runRepositoryWorkflow({
       workflow: repositoryWorkflow, repoOwner: issueRef.repoOwner, repoName: issueRef.repoName,
       redisClient, taskId, stateManager, correlatedLogger,
-    }, () => agent.executeTask({
+    }, async () => {
+      if (context.lifecycle) {
+        await context.lifecycle.startWork();
+        observeIssueAgentInvocation(taskId, worktreeInfo.worktreePath);
+      }
+      return agent.executeTask({
       ...extensions,
       worktreePath: worktreeInfo.worktreePath,
       issueRef: agentIssueRef,
@@ -172,7 +178,8 @@ export async function executeAgentAndRecordMetrics(executionParams: ExecutionPar
       onSessionId: createSessionIdCallback(taskId, issueRef, { modelName, stateManager, correlatedLogger, redisClient }),
       onContainerId: createContainerIdCallback(taskId, stateManager, correlatedLogger, worktreeInfo.worktreePath),
       taskId
-    }).catch(error => { throw markAgentExecutionFailure(error); }));
+      }).catch(error => { throw markAgentExecutionFailure(error); });
+    });
   } finally {
     clearInterval(fileChangesInterval);
   }

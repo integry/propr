@@ -32,6 +32,8 @@ export interface TaskSubmission {
   dispatch_claim: string | null;
   retry_event_id: string | null;
   dispatch_complete: boolean;
+  /** When set, only the SQLite dispatch ledger may settle this intake. */
+  issue_dispatch_id?: string | null;
   /** Set together with completing the payload's to-dos, so replays never reapply it. */
   todos_linked: boolean;
   error: string | null;
@@ -69,9 +71,13 @@ export const submissionAssetPath = (file: SubmissionAttachment, issue: string | 
   `.propr/assets/${issue}/${file.id}${file.extension}`;
 
 export async function findIssueSubmission(issue: IssueJobData, database: Knex = db): Promise<TaskSubmission | undefined> {
-  return database<TaskSubmission>('task_submissions').where({
+  const match = database<TaskSubmission>('task_submissions').where({
     repository: `${issue.repoOwner}/${issue.repoName}`.toLowerCase(), issue_number: issue.number,
-  }).first();
+  });
+  // For a versioned child, extensions, budget and submission ownership
+  // come from the row bound to this dispatch, never from historical work.
+  if (issue.durableDispatchId) void match.where({ issue_dispatch_id: issue.durableDispatchId });
+  return match.first();
 }
 
 /** Persisted only by authenticated submission handling; issue text/labels cannot create authority. */

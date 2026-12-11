@@ -143,7 +143,9 @@ export async function issueRunCostCapTarget(
 ): Promise<RunCostCapTarget> {
     const { taskId, modelName, correlatedLogger } = context;
     let override: unknown = data.maxCostUsd;
-    if (override === undefined) {
+    const capturedOverride = data.durableDispatchId !== undefined && data.durableCostCapOverrideUsd !== undefined;
+    if (override === undefined && capturedOverride) override = data.durableCostCapOverrideUsd;
+    if (override === undefined && !capturedOverride) {
         const submission = await lookups.findSubmission(data);
         try {
             override = submission ? (JSON.parse(submission.payload) as SubmissionPayload).maxCostUsd : undefined;
@@ -151,9 +153,11 @@ export async function issueRunCostCapTarget(
             correlatedLogger.warn({ taskId, error: (error as Error).message }, 'Ignoring the malformed submission spend cap override');
         }
     }
-    override ??= await lookups.readOverride(`${data.repoOwner}/${data.repoName}`, data.number);
+    if (!capturedOverride) override ??= await lookups.readOverride(`${data.repoOwner}/${data.repoName}`, data.number);
     // Like the override, a failed read is thrown: the plan budget may be the cap.
-    const planBudget = await lookups.readPlanBudget?.(`${data.repoOwner}/${data.repoName}`, data.number);
+    const planBudget = data.durableDispatchId && data.durablePlanBudgetUsd !== undefined
+        ? data.durablePlanBudgetUsd
+        : await lookups.readPlanBudget?.(`${data.repoOwner}/${data.repoName}`, data.number);
     return {
         taskId, repoOwner: data.repoOwner, repoName: data.repoName, number: data.number, kind: 'issue',
         modelName, override, workflowCap: context.repositoryWorkflow?.config.limits?.max_cost_usd,

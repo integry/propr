@@ -1,7 +1,7 @@
 import type { Redis } from 'ioredis';
 import { DelayedError, type Job } from 'bullmq';
 import {
-    AgentRegistry, checkRemoteRuntimeReadiness, checkStoredPiCredentials, getPreferredModelForAgent,
+    AgentRegistry, DURABLE_ISSUE_JOB, checkRemoteRuntimeReadiness, checkStoredPiCredentials, getPreferredModelForAgent,
     loadAgents, loadSettings, loadSyntheticAgents, logger, publishAgentIntakeReadiness, resolveAgentRuntimeKind,
     type AgentConfig, type AgentIntakeReadiness, type JobResult,
 } from '@propr/core';
@@ -14,14 +14,17 @@ export function guardWorkerIntake(
     isReady: () => boolean, redis: Pick<Redis, 'get'>, preventWithdrawnJob: (job: IntakeJob) => Promise<string | null>,
 ): (job: IntakeJob) => Promise<JobResult | null> {
     return async job => {
-        const requiresReadiness = ['processGitHubIssue', 'processPullRequestComment', 'processMergeConflict'].includes(job.name);
+        const requiresReadiness = [DURABLE_ISSUE_JOB, 'processGitHubIssue', 'processPullRequestComment', 'processMergeConflict'].includes(job.name);
         const delay = async (): Promise<never> => {
             await job.moveToDelayed(Date.now() + 30_000, job.token);
             throw new DelayedError();
         };
         if (requiresReadiness && !isReady()) return delay();
 
-        const reason = await preventWithdrawnJob(job);
+        // Durable parents have not projected explicit trigger labels yet.
+        // They do their own read-only source check; the old withdrawal gate
+        // might mark a real task cancelled for that intentionally absent label.
+        const reason = job.name === DURABLE_ISSUE_JOB ? null : await preventWithdrawnJob(job);
         if (reason) return { status: 'cancelled', reason };
 
         // A webhook may have set the abort signal while we held the BullMQ

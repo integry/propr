@@ -138,7 +138,7 @@ export async function handleDispatch(job: Job<IssueJobData>, persistMatrix?: Per
     const retryRuns = queueRetryRunEvidence(() => issueQueue);
     return handleDispatchWithDeps(job, {
         persistMatrix,
-        findSubmission: job.data.durableFollowup ? async () => undefined : findIssueSubmission,
+        findSubmission: findIssueSubmission,
         resolveSubmissionRetry: resolveTaskSubmissionRetry,
         recordDispatchFailure: async (id, error) => { await db('task_submissions').where({ id, dispatch_complete: false }).update({ state: 'failed', error }); },
         recordDispatch: async (id, triggerEventId, fence) => { await recordIssueRetryRunReceipt(db, id, triggerEventId, fence); },
@@ -164,7 +164,7 @@ export async function handleDispatch(job: Job<IssueJobData>, persistMatrix?: Per
             const { registerNoChangeRequest, noChangeRequestId } = await import('./noChangeCompletionObligation.js');
             await registerNoChangeRequest(issue, noChangeRequestId(issue));
         },
-        retryRequests: job.data.durableFollowup ? undefined : {
+        retryRequests: persistMatrix ? undefined : {
             select: (issue, { submission }) => selectRetryRun(issue, submission
                 ? { admitted: events => admittedSubmissionTriggers(submission, events), consumedEventId: submission.retry_event_id, runs: request => retryRuns.read(request) }
                 : { runs: request => retryRuns.read(request), accepted: request => retryRuns.accepted(request) }),
@@ -432,17 +432,29 @@ async function settleCarriedCommand(issueRef: IssueJobData, storedData: IssueJob
     }
 }
 
+async function selectDispatcherInput(issueRef: IssueJobData, deps: DispatcherDeps) {
+    if (deps.persistMatrix) {
+        const run: Exclude<RetryRun, { deferred: unknown }> = { request: null };
+        return { submission: await deps.findSubmission(issueRef), run, trigger: null, retry: null, retryRequest: null };
+    }
+    const { submission, run, trigger } = await resolveCurrentRun(issueRef, deps);
+    if ('deferred' in run) return { skipped: deferredDispatch(issueRef, submission, run) };
+    const unowned = unownedRequest(issueRef, submission, run);
+    if (unowned) return { skipped: unowned };
+    const retry = submission?.dispatch_complete ? trigger : null;
+    if (submission?.dispatch_complete && !retry) {
+        return { skipped: { status: 'skipped', reason: 'submission_already_dispatched', issueNumber: issueRef.number } };
+    }
+    applyRunRequest(issueRef, submission, run.request, retry);
+    return { submission, run, trigger, retry, retryRequest: run.request };
+}
+
 export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: DispatcherDeps): Promise<JobResult> {
     const { id: jobId, name: jobName, data: issueRef } = job;
-    const { submission, run, trigger } = await resolveCurrentRun(issueRef, deps);
-    if ('deferred' in run) return deferredDispatch(issueRef, submission, run);
-    const unowned = unownedRequest(issueRef, submission, run);
-    if (unowned) return unowned;
-    const retry = submission?.dispatch_complete ? trigger : null;
-    if (submission?.dispatch_complete && !retry) return { status: 'skipped', reason: 'submission_already_dispatched', issueNumber: issueRef.number };
-    const retryRequest = run.request;
     const storedData = { ...issueRef };
-    applyRunRequest(issueRef, submission, retryRequest, retry);
+    const selected = await selectDispatcherInput(issueRef, deps);
+    if (selected.skipped) return selected.skipped;
+    const { submission, run, trigger, retry, retryRequest } = selected;
     const correlationId = issueRef.correlationId || generateCorrelationId();
     const correlatedLogger: Logger = logger.withCorrelation(correlationId);
     correlatedLogger.info({ jobId, issueRef: issueRef.number }, 'Running as matrix dispatcher...');

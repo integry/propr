@@ -6,28 +6,31 @@ import { up as queueIssueStates } from '../src/db/migrations/20261112130000_add_
 import { up as createEvents } from '../src/db/migrations/20261112160000_create_repository_events.js';
 import { up as blockedEvents } from '../src/db/migrations/20261113000000_add_epic_queue_blocked_events.js';
 import { up as createLedger } from '../src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
+import { up as createPlanRefreshes } from '../src/db/migrations/20261211006000_refresh_settled_dispatch_plans.js';
+import { up as createProjectedLabelReceipts } from '../src/db/migrations/20261211003000_remember_projected_issue_labels.js';
 import { up as linkOccurrences } from '../src/db/migrations/20261211001000_link_issue_dispatch_occurrences.js';
 import { issueDispatchLedger } from '../src/queue/issueDispatchLedger.js';
 
 const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
 await mock.module('../src/db/connection.js', { namedExports: { db: database } });
 await mock.module('../src/utils/eventPublisher.js', { namedExports: { getEventPublisher: () => ({ publishActivity: async () => true }) } });
+await mock.module('../src/config/planIssueDefaults.js', { namedExports: { resolvePlanIssueDefaultSelection: async () => ({}) } });
 const { projectDispatchOccurrences, reserveProjectedDispatch, settleProjectedDispatch } = await import('../src/services/issueDispatchProjection.js');
 const { setEpicQueueBlockedEventDelivery } = await import('../src/services/taskPlanning/epicQueueBlockedEvents.js');
 const previous = setEpicQueueBlockedEventDelivery(async () => {});
 after(async () => { setEpicQueueBlockedEventDelivery(previous); await database.destroy(); });
 
-await database.schema.createTable('task_drafts', table => { table.text('draft_id').primary(); });
+await database.schema.createTable('task_drafts', table => { table.text('draft_id').primary(); table.text('status').defaultTo('executed'); });
 await database.schema.createTable('plan_issues', table => {
     table.increments('id'); table.text('draft_id'); table.text('repository'); table.integer('issue_number');
-    table.text('status'); table.text('task_id'); table.timestamp('updated_at');
+    table.text('status'); table.text('task_id'); table.timestamp('updated_at'); table.integer('pr_number'); table.text('model_name');
 });
 await database.schema.createTable('task_submissions', table => {
     table.text('id').primary(); table.text('repository'); table.integer('issue_number');
     table.text('state'); table.boolean('dispatch_complete'); table.text('task_id'); table.text('latest_task_id');
     table.text('dispatch_claim'); table.text('error');
 });
-for (const migration of [createQueues, queueIssueStates, createEvents, blockedEvents, createLedger, linkOccurrences]) await migration(database);
+for (const migration of [createQueues, queueIssueStates, createEvents, blockedEvents, createLedger, linkOccurrences, createProjectedLabelReceipts, createPlanRefreshes]) await migration(database);
 
 const repository = 'org/repo';
 const issueNumber = 17;
@@ -39,7 +42,8 @@ const scope = {
 const ledger = issueDispatchLedger(database, () => 1000);
 
 beforeEach(async () => {
-    for (const table of ['issue_dispatch_refusal_reports', 'issue_dispatch_jobs', 'issue_dispatch', 'issue_dispatch_attempts', 'epic_queue_blocked_events',
+    await database('issue_dispatch_mode').where({ id: 1 }).update({ mode: 'durable' });
+    for (const table of ['issue_dispatch_plan_refreshes', 'issue_dispatch_refusal_reports', 'issue_dispatch_label_receipts', 'issue_dispatch_jobs', 'issue_dispatch', 'issue_dispatch_attempts', 'epic_queue_blocked_events',
         'epic_execution_queue_issues', 'epic_execution_queues', 'plan_issues', 'task_submissions', 'task_drafts', 'repository_events']) {
         await database(table).delete();
     }
@@ -218,6 +222,12 @@ test('the daemon’s durable intake converges when webhook and poll see the same
     const authorization = await mock.module('../src/daemon/issueTriggerAuthorization.js', { namedExports: {
         isAuthorizedIssueTriggerActor: (login: string) => login === 'author',
     } });
+    const noSubmission = await mock.module('../src/services/taskSubmissionService.js', { namedExports: {
+        findIssueSubmission: async () => undefined,
+    } });
+    const noRelabel = await mock.module('../src/daemon/durableSubmissionRelabel.js', { namedExports: {
+        prepareDurableSubmissionRelabel: async () => { throw new Error('ordinary label unexpectedly prepared a submission retry'); },
+    } });
     try {
         const { admitDurableDetectedIssue, isDurableIssueTriggerStillCurrent } = await import('../src/daemon/durableIssueDetection.js');
         const issue = {
@@ -240,6 +250,8 @@ test('the daemon’s durable intake converges when webhook and poll see the same
         timelineEvent = 901;
         assert.equal(await isDurableIssueTriggerStillCurrent(stored), false);
     } finally {
+        noRelabel.restore();
+        noSubmission.restore();
         authorization.restore();
         auth.restore();
     }
@@ -270,16 +282,20 @@ test('plan start rejects a prepared occurrence when it changed before the reserv
     const { reserveIssueIngress } = await import('../src/services/issueDispatchIngress.js');
     const input = {
         issueId: 123, observedGeneration: 0, source: { kind: 'plan' as const, occurrenceId: 'plan-revision' }, data,
-        occurrence: { plan: { id: 2, draftId: 'active', taskId: null, updatedAt: '2026-12-11 10:00:00', startProcessing: true } },
+        occurrence: { plan: { id: 2, draftId: 'active', taskId: null, updatedAt: '2026-12-11 10:00:00', startProcessing: true, settings: { model_name: 'selected' } } },
     };
     await database('plan_issues').where({ id: 2 }).update({ status: 'pending', updated_at: '2026-12-11 11:00:00' });
+    await assert.rejects(reserveIssueIngress(ledger, input), /requires its exact claim/);
+    await database('epic_execution_queue_issues').where({ draft_id: 'active' }).update({ state: 'pending', dispatched_at: null });
     await assert.rejects(reserveIssueIngress(ledger, input), /Plan issue changed/);
     assert.deepEqual(await ledger.unsettled(), []);
+    assert.equal((await database('plan_issues').where({ id: 2 }).first()).model_name, null);
     input.occurrence.plan.updatedAt = '2026-12-11 11:00:00';
     const accepted = await reserveIssueIngress(ledger, input);
     assert.equal(accepted.outcome, 'accepted');
     assert.deepEqual(await database('plan_issues').where({ id: 2 }).first('status', 'issue_dispatch_id'),
         { status: 'processing', issue_dispatch_id: accepted.identity.dispatch_id });
+    assert.deepEqual(await database('plan_issues').orderBy('id').pluck('model_name'), [null, 'selected']);
 });
 
 test('refusing a retry before it creates a task fails the exact original submission', async () => {
@@ -300,4 +316,146 @@ test('refusing a retry before it creates a task fails the exact original submiss
     assert.equal(submission?.latest_task_id, 'prior-failed-task');
     assert.match(submission?.error, /working-copy disk/);
     assert.equal(submission?.issue_dispatch_id, null);
+});
+
+
+test('a producer prepared before rollback cannot admit after the mode changed', async () => {
+    const { reserveIssueIngress } = await import('../src/services/issueDispatchIngress.js');
+    const data = { repoOwner: 'org', repoName: 'repo', number: 17 };
+    const observedGeneration = await ledger.readGeneration('github/issue/777');
+    await database('issue_dispatch_mode').where({ id: 1 }).update({ mode: 'transition' });
+    await assert.rejects(reserveIssueIngress(ledger, {
+        issueId: 777, observedGeneration, data, source: { kind: 'label', timelineEvent: '12345' },
+    }), /not in durable mode/);
+    assert.deepEqual(await ledger.unsettled(), []);
+    assert.equal(await database('issue_dispatch_attempts').first(), undefined);
+});
+
+async function matrix() {
+    const { identity, parent } = await startDispatch();
+    assert.equal(await ledger.completeParent(parent, ['a', 'b'].map(key => ({ key, payload: {} }))), true);
+    const jobs = await database('issue_dispatch_jobs').where({ dispatch_id: identity.dispatch_id, kind: 'execution' }).orderBy('execution_key');
+    const [a, b] = await Promise.all(jobs.map(job => ledger.admit(identity, job.id, job.id)));
+    assert.ok(a && b);
+    return { identity, a, b };
+}
+
+test('the first failed matrix child cannot close either plan; the successful sibling links just the exact PR', async () => {
+    const { identity, a, b } = await matrix();
+    const { linkPRToPlanIssue, findPlanIssueByRepoAndNumber } = await import('../src/config/planIssueManager.js');
+    assert.equal(await ledger.finish(a, 'failed', 'claude_processing_failed'), true);
+    assert.equal(await settleProjectedDispatch(ledger, identity), false);
+    assert.equal((await database('plan_issues').where({ id: 2 }).first()).status, 'processing');
+    // A prior closed PR can remain on a reprocessed row. New active review wins once.
+    await database('plan_issues').where({ id: 2 }).update({ pr_number: 71 });
+    await linkPRToPlanIssue('ORG/repo', issueNumber, 72, identity.dispatch_id);
+    await linkPRToPlanIssue(repository, issueNumber, 73, identity.dispatch_id);
+    assert.equal((await findPlanIssueByRepoAndNumber(repository, issueNumber, { durableDispatchId: identity.dispatch_id, throwOnError: true }))?.pr_number, 72);
+    assert.equal(await ledger.finish(b, 'completed', 'complete_with_pr'), true);
+    assert.equal(await settleProjectedDispatch(ledger, identity), true);
+    await linkPRToPlanIssue(repository, issueNumber, 74, identity.dispatch_id);
+    assert.deepEqual(await database('plan_issues').orderBy('id').select('status', 'pr_number'), [
+        { status: 'processing', pr_number: null }, { status: 'under_review', pr_number: 72 },
+    ]);
+    assert.equal(await findPlanIssueByRepoAndNumber(repository, issueNumber, { durableDispatchId: identity.dispatch_id }), null);
+    // The existing unversioned API remains compatible for legacy queue jobs.
+    await linkPRToPlanIssue(repository, issueNumber, 200);
+    assert.deepEqual(await database('plan_issues').orderBy('id').pluck('pr_number'), [200, 200]);
+});
+
+test('only all-final execution failures close the exact active plan row', async () => {
+    const { identity, a, b } = await matrix();
+    await ledger.finish(a, 'failed', 'claude_processing_failed');
+    await ledger.finish(b, 'failed', 'claude_processing_failed');
+    assert.equal(await settleProjectedDispatch(ledger, identity), true);
+    assert.deepEqual(await database('plan_issues').orderBy('id').pluck('status'), ['processing', 'closed']);
+});
+
+test('a late successful no-change sibling wins over a blocker; its exact queued plan merges on settlement', async () => {
+    const { identity, a, b } = await matrix();
+    await ledger.finish(a, 'failed', 'blocked');
+    assert.equal(await settleProjectedDispatch(ledger, identity), false);
+    assert.equal((await database('epic_execution_queue_issues').first()).blocked_kind, null);
+    await ledger.finish(b, 'completed', 'no_change_completed');
+    assert.equal(await settleProjectedDispatch(ledger, identity), true);
+    assert.deepEqual(await database('plan_issues').orderBy('id').pluck('status'), ['processing', 'merged']);
+    assert.equal((await database('epic_execution_queue_issues').first()).blocked_kind, null);
+});
+
+test('a blocked matrix holds the exact epic, without closing the plan or erasing history', async () => {
+    const { identity, a, b } = await matrix();
+    await ledger.finish(a, 'failed', 'blocked');
+    await ledger.finish(b, 'failed', 'claude_processing_failed');
+    assert.equal(await settleProjectedDispatch(ledger, identity), true);
+    assert.equal((await database('epic_execution_queue_issues').first()).blocked_kind, 'agent_blocked');
+    assert.deepEqual(await database('plan_issues').orderBy('id').pluck('status'), ['processing', 'processing']);
+});
+
+test('replaced plan task or epic occurrence fences stale PR linkage and matrix settlement', async () => {
+    const { identity, a, b } = await matrix();
+    const { linkPRToPlanIssue } = await import('../src/config/planIssueManager.js');
+    await database('plan_issues').where({ id: 2 }).update({ task_id: 'newer-task' });
+    await linkPRToPlanIssue(repository, issueNumber, 81, identity.dispatch_id);
+    assert.equal((await database('plan_issues').where({ id: 2 }).first()).pr_number, null);
+    await database('plan_issues').where({ id: 2 }).update({ task_id: null });
+    await database('epic_execution_queue_issues').update({ dispatched_at: 21 });
+    await linkPRToPlanIssue(repository, issueNumber, 82, identity.dispatch_id);
+    await ledger.finish(a, 'completed', 'no_change_auto_merge');
+    await ledger.finish(b, 'failed', 'blocked');
+    assert.equal(await settleProjectedDispatch(ledger, identity), true);
+    assert.deepEqual(await database('plan_issues').where({ id: 2 }).first('pr_number', 'status'), { pr_number: null, status: 'processing' });
+    assert.equal((await database('epic_execution_queue_issues').first()).blocked_kind, null);
+});
+
+test('draft refresh survives restart, retains a silently failed refresh, then acknowledges current status', async () => {
+    const { identity, a, b } = await matrix();
+    await ledger.finish(a, 'completed', 'no_change_completed');
+    await ledger.finish(b, 'completed', 'no_change_auto_merge');
+    assert.equal(await settleProjectedDispatch(ledger, identity), true);
+    assert.deepEqual(await database('issue_dispatch_plan_refreshes').pluck('draft_id'), ['active']);
+    const { refreshSettledDispatchPlans } = await import('../src/services/issueDispatchRecovery.js');
+    assert.equal(await refreshSettledDispatchPlans(database, () => 10, 5, async () => {}), 0);
+    assert.equal((await database('issue_dispatch_plan_refreshes').first()).checked_at, 10);
+    assert.equal(await refreshSettledDispatchPlans(database, () => 11, 5, async draftId => {
+        await database('task_drafts').where({ draft_id: draftId }).update({ status: 'merged' });
+    }), 1);
+    assert.deepEqual(await database('issue_dispatch_plan_refreshes'), []);
+    assert.equal((await database('task_drafts').where({ draft_id: 'history' }).first()).status, 'executed');
+});
+
+test('a late successful no-change child never supersedes a sibling with a published PR', async () => {
+    const { identity, a, b } = await matrix();
+    // Even if a PR linkage write itself was interrupted, positive evidence of a published PR wins.
+    await ledger.finish(a, 'completed', 'partial_with_pr:81');
+    await ledger.finish(b, 'completed', 'no_change_auto_merge');
+    assert.equal(await settleProjectedDispatch(ledger, identity), true);
+    assert.deepEqual(await database('plan_issues').orderBy('id').select('status', 'pr_number'), [
+        { status: 'processing', pr_number: null }, { status: 'under_review', pr_number: 81 },
+    ]);
+});
+
+test('no-change publication survives slot release, but a new generation fences it even before Redis admission', async () => {
+    const { currentNoChangeDispatch } = await import('../../../src/jobs/noChangeDispatchGeneration.js');
+    const { identity, parent } = await startDispatch();
+    const issue = { repoOwner: 'ORG', repoName: 'Repo', number: issueNumber };
+    assert.equal(await currentNoChangeDispatch(issue, identity.dispatch_id, database), true);
+    assert.equal(await currentNoChangeDispatch({ ...issue, number: issueNumber + 1 }, identity.dispatch_id, database), false);
+    await ledger.finish(parent, 'completed');
+    await settleProjectedDispatch(ledger, identity);
+    assert.equal(await currentNoChangeDispatch(issue, identity.dispatch_id, database), true);
+    const next = await reserveProjectedDispatch(ledger, {
+        issue: identity.issue, observedGeneration: identity.generation, jobPrefix: 'issue-17',
+        requestKey: 'trigger-2', intent: {}, parentPayload: {},
+    }, { repository, issueNumber });
+    assert.equal(next.outcome, 'accepted');
+    assert.equal(await currentNoChangeDispatch(issue, identity.dispatch_id, database), false);
+});
+
+test('a sole parent terminal exception releases only its plan for retry and records the exact epic failure', async () => {
+    const { identity, parent } = await startDispatch();
+    await ledger.finish(parent, 'failed', 'exception: queue lifecycle failed');
+    assert.equal(await settleProjectedDispatch(ledger, identity), true);
+    assert.deepEqual(await database('plan_issues').orderBy('id').pluck('status'), ['processing', 'pending']);
+    assert.equal((await database('epic_execution_queue_issues').first()).blocked_kind, 'dispatch_failed');
+    assert.deepEqual(await database('issue_dispatch_refusal_reports'), [], 'not a disk refusal');
 });

@@ -174,7 +174,8 @@ async function persistTaskUpdateFields(
 
 async function closeFailedPlanIssue(taskCompletionParams: TaskCompletionParams): Promise<void> {
   const { issueRef, claudeResult, postProcessingResult, correlatedLogger } = taskCompletionParams;
-  if (claudeResult?.success || postProcessingResult?.pr) return;
+  // The ledger owns the outcome for the whole matrix, not its first failed child.
+  if (issueRef.durableDispatchId !== undefined || claudeResult?.success || postProcessingResult?.pr) return;
 
   const repository = `${issueRef.repoOwner}/${issueRef.repoName}`;
   const planIssue = await findPlanIssueByRepoAndNumber(repository, issueRef.number);

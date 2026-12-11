@@ -280,9 +280,14 @@ export async function incrementFollowupCount(draftId: string, issueNumber: numbe
  * that must tell a failed read apart from an issue outside every plan.
  */
 export async function findPlanIssueByRepoAndNumber(
-    repository: string, issueNumber: number, { throwOnError = false }: { throwOnError?: boolean } = {}
+    repository: string, issueNumber: number, { throwOnError = false, durableDispatchId }: { throwOnError?: boolean; durableDispatchId?: string } = {}
 ): Promise<PlanIssue | null> {
     try {
+        if (durableDispatchId !== undefined) {
+            const { activeDispatchPlan } = await import('../services/issueDispatchProjection.js');
+            const scope = await activeDispatchPlan(db, durableDispatchId, repository, issueNumber);
+            return (await scope?.rows.first<PlanIssue>()) ?? null;
+        }
         const issue = await db('plan_issues')
             .where({ repository, issue_number: issueNumber })
             // Issue numbers can appear in multiple historical drafts; prefer the newest plan issue.
@@ -402,9 +407,17 @@ export async function updatePlanIssueTaskId(repository: string, issueNumber: num
 export async function linkPRToPlanIssue(
     repository: string,
     issueNumber: number,
-    prNumber: number
+    prNumber: number,
+    durableDispatchId?: string,
 ): Promise<void> {
     try {
+        if (durableDispatchId !== undefined) {
+            const { activeDispatchPlan } = await import('../services/issueDispatchProjection.js');
+            const scope = await activeDispatchPlan(db, durableDispatchId, repository, issueNumber);
+            if (scope) await scope.rows.whereIn('status', [PlanIssueStatus.PENDING, PlanIssueStatus.PROCESSING])
+                .update({ pr_number: prNumber, status: PlanIssueStatus.UNDER_REVIEW, updated_at: db.fn.now() });
+            return;
+        }
         await db('plan_issues')
             .where({ repository, issue_number: issueNumber })
             .update({

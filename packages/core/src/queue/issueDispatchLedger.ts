@@ -1,16 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import type { Knex } from 'knex';
+import { readIssueDispatchMode } from './issueDispatchCutover.js';
 
 const SLOTS = 'issue_dispatch';
 const ATTEMPTS = 'issue_dispatch_attempts';
 const JOBS = 'issue_dispatch_jobs';
+const LABEL_RECEIPTS = 'issue_dispatch_label_receipts';
 
 export interface DispatchIdentity { issue: string; generation: number; dispatch_id: string }
 interface Attempt { id: string; issue: string; generation: number; request_key: string; intent: string; started_at: number | null; settled_at: number | null }
 type Outcome = 'completed' | 'failed' | 'refused';
 interface Job {
     id: string; dispatch_id: string; execution_key: string; kind: 'parent' | 'execution'; payload: string;
-    effects_started_at: number | null;
+    effects_started_at: number | null; provider_retry_error: string | null;
     state: 'pending' | 'running' | Outcome; claim_token: string | null; run_key: string | null; published_at: number | null; reason: string | null;
     handoff_from: string | null; not_before: number | null; hold_until: number | null; last_finished_claim: string | null; runtime_payload: string | null; task_key: string | null;
 }
@@ -27,6 +29,7 @@ interface Request {
     requestKey: string;
     intent: unknown;
     parentPayload: unknown;
+    requireDurable?: boolean;
 }
 export interface DispatchOwnership { identity: DispatchIdentity; jobId: string; token: string }
 type Bind = (trx: Knex.Transaction, identity: DispatchIdentity) => Promise<void>;
@@ -48,7 +51,15 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
     async function reserve(input: Request, bind?: Bind): Promise<Reservation> {
         return database.transaction(async trx => {
             await trx<DispatchIdentity>(SLOTS).insert({ issue: input.issue, generation: 0 }).onConflict('issue').ignore();
-            const prior = await trx<Attempt>(ATTEMPTS).where({ issue: input.issue, request_key: input.requestKey }).first();
+            // The durable/legacy switch uses SQLite too. Check beneath the
+            // writer lock, not only in the producer's earlier preparation.
+            if (input.requireDurable && await readIssueDispatchMode(trx) !== 'durable') {
+                throw new Error('Issue dispatch is not in durable mode');
+            }
+            const prior = await trx<Attempt>(ATTEMPTS).where({ issue: input.issue, request_key: input.requestKey }).first()
+                ?? (input.requestKey.startsWith('github-label:') ? await trx<Attempt>(ATTEMPTS)
+                    .whereIn('id', trx(LABEL_RECEIPTS).where({ issue: input.issue, request_key: input.requestKey }).select('dispatch_id'))
+                    .first() : undefined);
             if (prior) {
                 const parent = await trx<Job>(JOBS).where({ dispatch_id: prior.id, kind: 'parent' }).first('id');
                 if (!parent) throw new Error('Issue dispatch receipt has no parent');
@@ -128,9 +139,25 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
         }));
     }
 
+    async function markUnresolved(owner: DispatchOwnership, reason: string): Promise<boolean> {
+        return Boolean(await ownedJob(database, owner).whereNull('reason').update({ reason }));
+    }
+
     async function revokeBeforeEffects(owner: DispatchOwnership): Promise<boolean> {
         return Boolean(await ownedJob(database, owner).whereNull('effects_started_at')
             .update({ state: 'pending', claim_token: null }));
+    }
+
+    /** Ordinary intake must see a projected app label as a receipt of the
+     * request that already owns it, including after the slot was released. */
+    async function recordProjectedLabel(owner: DispatchOwnership, key: string): Promise<boolean> {
+        if (!/^github-label:[1-9][0-9]*$/.test(key)) throw new Error('Invalid projected issue label receipt');
+        return database.transaction(async trx => {
+            if (!await ownedJob(trx, owner).where({ kind: 'parent' }).update({ claim_token: owner.token })) return false;
+            await trx(LABEL_RECEIPTS).insert({ issue: owner.identity.issue, request_key: key, dispatch_id: owner.identity.dispatch_id })
+                .onConflict(['issue', 'request_key']).ignore();
+            return true;
+        });
     }
 
     type Child = { key: string; payload: unknown };
@@ -196,6 +223,27 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
         return Boolean(await ownedJob(database, owner).update({ state, reason, claim_token: null }));
     }
 
+    /** The worker completed all child effects and confirmed its provider
+     * stopped. This records the retry obligation before asking the existing
+     * replacement policy to mint the successor task. */
+    async function recordProviderRetry(owner: DispatchOwnership, taskId: string, error: string): Promise<boolean> {
+        return Boolean(await ownedJob(database, owner).where({ kind: 'execution', task_key: taskId })
+            .whereNull('provider_retry_error').update({ provider_retry_error: error }));
+    }
+
+    async function pendingProviderRetries() {
+        const rows = await database<Job>(JOBS)
+            .join<DispatchIdentity>(SLOTS, `${JOBS}.dispatch_id`, `${SLOTS}.dispatch_id`)
+            .where(`${JOBS}.state`, 'running').whereNotNull('provider_retry_error')
+            .select<{ issue: string; generation: number; dispatch_id: string; id: string; claim_token: string; task_key: string; provider_retry_error: string }[]>(
+                `${SLOTS}.issue`, `${SLOTS}.generation`, `${SLOTS}.dispatch_id`, `${JOBS}.id`, 'claim_token', 'task_key', 'provider_retry_error',
+            );
+        return rows.map(({ issue, generation, dispatch_id, id, claim_token, task_key, provider_retry_error }) => ({
+            owner: { identity: { issue, generation, dispatch_id }, jobId: id, token: claim_token },
+            taskId: task_key, error: provider_retry_error,
+        }));
+    }
+
     /**
      * Accept a replacement only after the current executor has exited. The
      * predecessor and its single delayed successor commit together. Retrying
@@ -203,7 +251,7 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
      * The old job stays in BullMQ for inspection and cannot run again.
      */
     async function handoffExecution(
-        owner: DispatchOwnership, next: { payload: unknown; notBefore: number; reason: string },
+        owner: DispatchOwnership, next: { payload: unknown; notBefore: number; reason: string; successorId?: string },
     ): Promise<{ outcome: 'accepted' | 'replay'; jobId: string } | { outcome: 'stale' }> {
         if (!Number.isSafeInteger(next.notBefore) || next.notBefore < 0) throw new RangeError('Invalid dispatch handoff time');
         return database.transaction(async trx => {
@@ -219,9 +267,10 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
                 const successor = attempt && await trx<Job>(JOBS).where({
                     dispatch_id: owner.identity.dispatch_id, handoff_from: owner.jobId,
                 }).first('id');
-                return successor ? { outcome: 'replay', jobId: successor.id } : { outcome: 'stale' };
+                return successor && (!next.successorId || successor.id === next.successorId)
+                    ? { outcome: 'replay', jobId: successor.id } : { outcome: 'stale' };
             }
-            const jobId = `issue-handoff-${randomUUID()}`;
+            const jobId = next.successorId ?? `issue-handoff-${randomUUID()}`;
             await trx<Job>(JOBS).insert({
                 id: jobId, dispatch_id: owner.identity.dispatch_id, execution_key: `handoff:${owner.jobId}`,
                 kind: 'execution', state: 'pending', payload: encode(next.payload), handoff_from: owner.jobId, not_before: next.notBefore,
@@ -292,5 +341,5 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
         if (errors.length) throw new AggregateError(errors, 'Could not publish one or more issue dispatch jobs');
     }
 
-    return { readGeneration, reserve, admit, claimDelivery, deferredUntil, beginEffects, runningClaims, revokeBeforeEffects, registerChildren, completeParent, saveRuntimePayload, bindTask, recordExecutionStart, finish, handoffExecution, allowRetry, settle, unsettled, readyForSettlement, publishPending };
+    return { readGeneration, reserve, admit, claimDelivery, deferredUntil, beginEffects, runningClaims, markUnresolved, revokeBeforeEffects, recordProjectedLabel, registerChildren, completeParent, saveRuntimePayload, bindTask, recordExecutionStart, finish, recordProviderRetry, pendingProviderRetries, handoffExecution, allowRetry, settle, unsettled, readyForSettlement, publishPending };
 }

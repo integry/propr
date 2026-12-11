@@ -10,6 +10,7 @@ import { findIssueSubmission } from '../services/taskSubmissionService.js';
 import { generateCorrelationId } from '../utils/logger.js';
 import type { DetectedIssue } from '../webhook/webhookHandler.js';
 import { isAuthorizedIssueTriggerActor } from './issueTriggerAuthorization.js';
+import { prepareDurableSubmissionRelabel } from './durableSubmissionRelabel.js';
 import { readCurrentIssueLabels, readTriggerApplicationEvidence } from './triggerApplicationEvidence.js';
 
 const BOT_LOGIN_PATTERN = /\[bot\]$/i;
@@ -68,7 +69,7 @@ export async function admitDurableDetectedIssue(
     if (!current.open || !eligibleLabel(current.labels, trigger, triggers)) return noWork('intent_not_current');
 
     const data = { repoOwner, repoName, number, triggeringLabel: trigger, correlationId: generateCorrelationId() };
-    if (await findIssueSubmission(data, database) || await readIssueCommandIntent(redis, issueCommandIntentKey(repoOwner, repoName, number))) {
+    if (await readIssueCommandIntent(redis, issueCommandIntentKey(repoOwner, repoName, number))) {
         return noWork('explicit_issue_intent_requires_own_reservation');
     }
     const evidence = await readTriggerApplicationEvidence({ ...target, octokit, targetLabels: [trigger], staleMarkers: [] });
@@ -81,10 +82,17 @@ export async function admitDurableDetectedIssue(
     }
     if (issue.source === 'webhook' && issue.triggeredById !== actor.userId) return noWork('intent_not_current');
 
+    const submission = await findIssueSubmission(data, database);
+    if (submission && BOT_LOGIN_PATTERN.test(actor.login)) return noWork('explicit_issue_intent_requires_own_reservation');
+    const retry = submission ? await prepareDurableSubmissionRelabel(database, submission, {
+        timelineEvent: evidence.activeApplicationId, triggers, octokit,
+    }) : undefined;
+    if (retry === null) return noWork('submission_relabel_not_fresh');
+
     const admitted = await reserveIssueIngress(ledger, {
-        issueId: issue.id, observedGeneration,
+        issueId: issue.id, observedGeneration, ...retry,
         source: { kind: 'label', timelineEvent: evidence.activeApplicationId },
-        data: { ...data, userId: actor.userId, durableTriggerEventId: evidence.activeApplicationId },
+        data: { ...data, userId: actor.userId, durableTriggerEventId: evidence.activeApplicationId, durableRouteLabels: current.labels },
     });
     if (admitted.outcome !== 'accepted') return noWork(`dispatch_${admitted.outcome}`);
     return { status: 'accepted', billing: { seatConsumed: !BOT_LOGIN_PATTERN.test(actor.login) } };
@@ -95,12 +103,12 @@ export async function admitDurableDetectedIssue(
 export async function isDurableIssueTriggerStillCurrent(data: {
     repoOwner: string; repoName: string; number: number; triggeringLabel?: string; durableTriggerEventId?: string;
 }): Promise<boolean> {
-    if (!data.durableTriggerEventId) return true;
-    if (!data.triggeringLabel) return false;
     const octokit = await getAuthenticatedOctokit();
     const target = { owner: data.repoOwner, repo: data.repoName, issueNumber: data.number };
     const current = await readCurrentIssueLabels(target, octokit);
-    if (!current.open || !current.labels.includes(data.triggeringLabel)) return false;
+    if (!current.open) return false;
+    if (!data.durableTriggerEventId) return true;
+    if (!data.triggeringLabel || !current.labels.includes(data.triggeringLabel)) return false;
     const evidence = await readTriggerApplicationEvidence({
         ...target, octokit, targetLabels: [data.triggeringLabel], staleMarkers: [],
     });

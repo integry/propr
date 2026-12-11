@@ -1,4 +1,5 @@
 import { AGENT_EXECUTION_RUNTIME_LABELS } from '@propr/shared';
+import { witnessIssueRuntime, type StopEvidence } from './issueExecutionEvidence.js';
 import { extensionLaunchForRun } from '../../extensions/extensionLaunchContext.js';
 import type { ExecutionResult } from '../../claude/docker/dockerExecutor.js';
 import { createWorkspaceTransport, runWithWorkspaceTransport } from '../../git/workspaceTransport.js';
@@ -235,6 +236,18 @@ export async function runAgent(
     spec: AgentRunSpec,
     options: AgentRunOptions,
 ): Promise<ExecutionResult> {
+    return witnessIssueRuntime(options.taskId, spec.workspace.readOnly ? undefined : options.worktreePath || spec.workspace.hostPath,
+        (observe, starting) => runProviderAgent(config, spec, options, { observe, starting }));
+}
+
+type RunWitness = { observe: StopEvidence; starting: () => void };
+
+async function runProviderAgent(
+    config: AgentRunConfigSelection | null | undefined,
+    spec: AgentRunSpec,
+    options: AgentRunOptions,
+    witness: RunWitness,
+): Promise<ExecutionResult> {
     const runtime = getAgentRuntime(config);
     // e.g. a CLI version the runtime does not provide: refused, never run on another version.
     const configRefusal = runtime.unsupportedAgentConfig?.(config ?? null, spec);
@@ -260,29 +273,51 @@ export async function runAgent(
         const runOptions = staged && Object.keys(staged.secretEnv).length > 0
             ? { ...stops.options, extraEnvVars: { ...options.extraEnvVars, ...staged.secretEnv } }
             : stops.options;
-        const startedAt = Date.now();
-        // Workspace-free probes are ready to launch. Scratch runs still need
-        // the transport to prepare their launch spec.
-        const workspaceFree = mode === 'none' && !runSpec.workspace.kind;
-        if (mode === 'bind' || workspaceFree) {
-            assertAgentRuntimeSupports(runtime, runSpec);
-            const handle = runtime.start(runSpec, runOptions);
-            stops.watch(handle);
-            try {
-                return finalizeRunResult(runtime.kind, startedAt, await handle.wait());
-            } finally {
-                if (workspaceFree) await handle.release?.();
-            }
-        }
-        return finalizeRunResult(runtime.kind, startedAt, await runWithWorkspaceTransport(runtime, runSpec, runOptions, {
-            transport: await createWorkspaceTransport(mode),
-            assertSupported: prepared => assertAgentRuntimeSupports(runtime, prepared),
-            onStart: stops.watch,
-        }));
+        return await runProviderTransport({ runtime, spec: runSpec, options: runOptions, mode, watch: stops.watch, witness });
     } finally {
         await stops.close();
         await staged?.complete();
     }
+}
+
+async function runProviderTransport({ runtime, spec, options, mode, watch, witness }: {
+    runtime: ProviderAgentRuntime; spec: AgentRunSpec; options: AgentRunOptions;
+    mode: Parameters<typeof createWorkspaceTransport>[0]; watch: (handle: AgentRunHandle) => void; witness: RunWitness;
+}): Promise<ExecutionResult> {
+    const startedAt = Date.now();
+    // Workspace-free probes are ready to launch. Scratch runs still need
+    // the transport to prepare their launch spec.
+    const workspaceFree = mode === 'none' && !spec.workspace.kind;
+    if (mode === 'bind' || workspaceFree) {
+        assertAgentRuntimeSupports(runtime, spec);
+        witness.starting();
+        const handle = runtime.start(spec, options);
+        watch(handle);
+        try {
+            const result = await handle.wait();
+            await witness.observe(result, () => inspectFinishedRun(handle));
+            return finalizeRunResult(runtime.kind, startedAt, result);
+        } finally {
+            if (workspaceFree) await handle.release?.();
+        }
+    }
+    let launched: AgentRunHandle | undefined;
+    const result = await runWithWorkspaceTransport(runtime, spec, options, {
+        transport: await createWorkspaceTransport(mode),
+        assertSupported: prepared => assertAgentRuntimeSupports(runtime, prepared),
+        beforeStart: witness.starting,
+        onStart: handle => { launched = handle; watch(handle); },
+    });
+    const handle = launched;
+    if (handle) await witness.observe(result, () => inspectFinishedRun(handle));
+    return finalizeRunResult(runtime.kind, startedAt, result);
+}
+
+async function inspectFinishedRun(handle: AgentRunHandle): Promise<boolean> {
+    const { liveness } = await handle.inspect();
+    // In addition to a successful wait with an exit status, inspect the exact
+    // runtime handle. Bind-mode Docker normally removes its exited container.
+    return liveness === 'stopped' || liveness === 'not_found';
 }
 
 /**

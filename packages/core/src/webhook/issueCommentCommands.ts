@@ -283,9 +283,16 @@ export async function processIssueCommentCommand(payload: IssueCommentEvent, cor
     if (!deps.enqueue) {
       const { tryReservePluginCommand } = await import('../plugins/durablePluginIssueDispatch.js');
       const result = await tryReservePluginCommand({ issueId: issue.id, repoOwner: owner, repoName: repo, number: issue.number,
-        commentId: comment.id, userId, triggeringLabel, pluginCommand: run, busy: Boolean(busy) });
+        commentId: comment.id, userId, triggeringLabel, pluginCommand: run, primaryLabels,
+        readIssue: async () => {
+          const { data } = await github.request('GET /repos/{owner}/{repo}/issues/{issue_number}', {
+            owner, repo, issue_number: issue.number,
+          }) as { data: { id: number; state: string; labels: Array<string | { name?: string }>; pull_request?: unknown } };
+          return { ...data, labels: data.labels.map(label => typeof label === 'string' ? label : label.name ?? '').filter(Boolean) };
+        },
+      });
       if (result !== null) {
-        if (result === 'busy' || result === 'stale') return await refuse(`/${run.command} was not started: another dispatch owns this issue.`, 'job_already_queued');
+        if (result === 'busy' || result === 'stale') return await handled({ status: 'ignored', reason: 'job_already_queued' });
         if (result === 'accepted') intentMayBeRecorded = true;
         await markHandled();
         return result === 'accepted' ? { status: 'accepted', billing: { seatConsumed } }

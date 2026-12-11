@@ -8,6 +8,9 @@ import { Queue, Worker } from 'bullmq';
 import knex from 'knex';
 import { up, down } from '../src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
 import { up as addEffectsGuard } from '../src/db/migrations/20261211002000_guard_issue_dispatch_effects.js';
+import { up as addLabelReceipts, down as dropLabelReceipts } from '../src/db/migrations/20261211003000_remember_projected_issue_labels.js';
+import { up as addProviderRetries } from '../src/db/migrations/20261211004000_record_issue_dispatch_provider_retries.js';
+import { addCutoverLegacyFixture } from './fixtures/issueDispatchCutover.js';
 import { installSqliteRetry } from '../src/db/sqliteRetry.js';
 import { consumeIssueDispatch, deliverIssueDispatches, type IssueDispatchEnvelope } from '../src/queue/issueDispatchDelivery.js';
 import { issueDispatchLedger } from '../src/queue/issueDispatchLedger.js';
@@ -30,7 +33,14 @@ async function setup(t: TestContext) {
     t.after(async () => { await Promise.all([database.destroy(), second.destroy()]); await rm(dir, { force: true, recursive: true }); });
     await up(database);
     await addEffectsGuard(database);
+    await addLabelReceipts(database);
+    await addProviderRetries(database);
+    await addCutoverLegacyFixture(database);
     await database.schema.createTable('projections', table => { table.text('value'); });
+    await database.schema.createTable('issue_dispatch_refusal_reports', table => {
+        table.text('dispatch_id').primary();
+        table.bigInteger('delivered_at').nullable();
+    });
     let time = 0;
     const now = () => ++time;
     const ledger = issueDispatchLedger(database, now);
@@ -145,6 +155,7 @@ test('terminal projection survives restart, retains refusal facts and fences a l
 
 test('migration can run up, down and up on an empty SQLite database', async t => {
     const { database } = await setup(t);
+    await dropLabelReceipts(database);
     await down(database);
     assert.equal(await database.schema.hasTable('issue_dispatch'), false);
     await up(database);
@@ -398,3 +409,44 @@ test('a terminal delivery can be revived with the original ID after a safe claim
         assert.equal(await (await queue.getJob(accepted.jobId))?.getState(), 'waiting');
         assert.equal(await queue.getWaitingCount(), 1);
     });
+
+test('the app label projected by an explicit dispatch is a receipt, not a second request', async t => {
+    const { ledger, restart, request } = await setup(t);
+    const accepted = await ledger.reserve(request('explicit-plan'));
+    assert.equal(accepted.outcome, 'accepted');
+    const parent = await ledger.admit(accepted.identity, accepted.jobId, accepted.jobId);
+    assert.ok(parent);
+    assert.equal(await ledger.recordProjectedLabel(parent, 'github-label:967'), true);
+    assert.equal(await ledger.finish(parent, 'completed'), true);
+    assert.equal(await restart.settle(accepted.identity, async () => {}), true);
+    assert.equal(await ledger.recordProjectedLabel(parent, 'github-label:968'), false);
+    assert.deepEqual(await restart.reserve(request('github-label:967', 1)), { ...accepted, outcome: 'replay' });
+    const newHumanLabel = await restart.reserve(request('github-label:968', 1));
+    assert.equal(newHumanLabel.outcome, 'accepted');
+});
+
+test('a provider retry keeps the original slot across restart and accepts exactly its persisted successor', async t => {
+    const { ledger, restart, request } = await setup(t);
+    const accepted = await ledger.reserve(request('provider-failure'));
+    assert.equal(accepted.outcome, 'accepted');
+    const parent = await ledger.admit(accepted.identity, accepted.jobId, accepted.jobId);
+    assert.ok(parent);
+    await ledger.completeParent(parent, [{ key: 'agent/base', payload: {} }]);
+    let childId = '';
+    await ledger.publishPending(async child => { childId = child.jobId; });
+    const child = await ledger.admit(accepted.identity, childId, childId);
+    assert.ok(child);
+    assert.equal(await ledger.bindTask(child, 'task-for-first-attempt'), true);
+    assert.equal(await ledger.recordProviderRetry(child, 'unrelated-task', 'not ours'), false);
+    assert.equal(await ledger.recordProviderRetry(child, 'task-for-first-attempt', 'Provider returned HTTP 503'), true);
+    assert.equal(await restart.settle(accepted.identity, async () => assert.fail('replacement is unresolved')), false);
+    assert.deepEqual(await restart.pendingProviderRetries(), [{
+        owner: child, taskId: 'task-for-first-attempt', error: 'Provider returned HTTP 503',
+    }]);
+    const next = { payload: { correlationId: 'second-attempt' }, notBefore: 0, reason: 'provider_transient', successorId: 'persisted-next-job' };
+    assert.deepEqual(await restart.handoffExecution(child, next), { outcome: 'accepted', jobId: next.successorId });
+    assert.deepEqual(await restart.handoffExecution(child, { ...next, successorId: 'wrong-job' }), { outcome: 'stale' });
+    assert.deepEqual(await ledger.handoffExecution(child, next), { outcome: 'replay', jobId: next.successorId });
+    assert.deepEqual(await ledger.pendingProviderRetries(), []);
+    assert.deepEqual(await ledger.reserve(request('independent-request', 1)), { outcome: 'busy' });
+});

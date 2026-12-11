@@ -88,6 +88,13 @@ export interface IssueJobData extends RepositoryWorkflowDeferralData, AgentCapac
      * of one request so a sibling's completion label does not skip the others.
      */
     dispatchId?: string;
+    /** SQLite claim identifier; set by the durable worker, not by legacy queue payloads. */
+    durableDispatchId?: string;
+    /** Verified trigger written by a previously fenced explicit parent. */
+    durableProjectedTriggerId?: string;
+    /** Explicit plan start snapshots; null suppresses prior Redis overrides. */
+    durablePlanBudgetUsd?: number | null;
+    durableCostCapOverrideUsd?: number | null;
     /** The issue's label names when the dispatch first ran; its retries keep them. */
     dispatchIssueLabels?: string[];
     issuePayload?: Record<string, unknown>;

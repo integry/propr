@@ -12,6 +12,7 @@ export type { GitHubToken };
 export interface IssueExecutionLifecycle {
   bindTask(taskId: string): Promise<void>;
   startWork(): Promise<void>;
+  candidateProviderRetry(error: unknown, terminationReason?: string): void;
   waitForRateLimit(payload: IssueJobData, retryAt: number): Promise<void>;
 }
 

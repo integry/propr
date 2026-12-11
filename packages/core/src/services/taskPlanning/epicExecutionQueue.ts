@@ -102,7 +102,9 @@ export async function createEpicExecutionQueue(input: {
     await appendRepositoryEvent(trx, epicQueueStartedEvent({ draftId: input.draftId, executionId, repository: input.repository,
       issues: input.issues, advanceOn: row.advance_on, parallel }, timestamp));
   });
-  return (await getEpicExecutionQueue(input.draftId, { database }))!;
+  const created = await getEpicExecutionQueue(input.draftId, { database });
+  if (created?.executionId !== executionId) throw new Error('Epic execution was replaced before setup');
+  return created;
 }
 
 export function decideEpicAdvance(policy: EpicAdvancePolicy, status: PlanIssueStatus): 'advance' | 'wait' | 'ignore' {

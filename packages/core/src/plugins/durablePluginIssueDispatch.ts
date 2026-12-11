@@ -5,47 +5,55 @@ import { loadPrimaryProcessingLabels } from '../config/configManager.js';
 import { readIssueDispatchMode } from '../queue/issueDispatchCutover.js';
 import { issueDispatchLedger } from '../queue/issueDispatchLedger.js';
 import { githubDispatchIdentity, reserveIssueIngress } from '../services/issueDispatchIngress.js';
-import { generateCorrelationId } from '../utils/logger.js';
 import type { PluginCommandRun } from './pluginCommands.js';
 
 type Coordinates = { repoOwner: string; repoName: string; number: number };
+type Issue = { id?: number; state: string; labels: string[]; pull_request?: unknown };
+
+class IneligibleCommand extends Error {}
 
 export async function tryReservePluginCommand({
-    issueId, commentId, userId, triggeringLabel, pluginCommand, busy, ...target
+    issueId, commentId, userId, triggeringLabel, pluginCommand, readIssue, primaryLabels, ...target
 }: Coordinates & {
-    issueId: number; commentId: number; userId: string; triggeringLabel: string; pluginCommand: PluginCommandRun; busy: boolean;
-}) {
-    const mode = await readIssueDispatchMode(db);
+    issueId: number; commentId: number; userId: string; triggeringLabel: string; pluginCommand: PluginCommandRun; primaryLabels: string[]; readIssue: () => Promise<Issue>;
+}, database = db) {
+    const mode = await readIssueDispatchMode(database);
     if (mode === 'legacy') return null;
     if (mode === 'transition') throw new Error('Issue dispatch is paused for cutover');
-    if (busy) return 'busy';
-    const ledger = issueDispatchLedger(db);
+    const ledger = issueDispatchLedger(database);
     const observedGeneration = await ledger.readGeneration(githubDispatchIdentity(issueId));
+    const current = await readIssue();
+    const ineligible = current.id !== issueId || current.pull_request || current.state !== 'open'
+        || primaryLabels.some(label => ['processing', 'done', 'cancelled'].some(suffix => current.labels.includes(`${label}-${suffix}`)));
     const receipt = await reserveIssueIngress(ledger, {
         issueId, observedGeneration, source: { kind: 'plugin', commandIntent: `comment:${commentId}` },
-        data: { ...target, userId, triggeringLabel, pluginCommand, durableLabels: { add: [triggeringLabel] } },
+        data: { ...target, userId, triggeringLabel, pluginCommand, durableRouteLabels: current.labels, durableLabels: { add: [triggeringLabel] } },
+        validate: async () => { if (ineligible) throw new IneligibleCommand(); },
+    }).catch((error: unknown) => {
+        if (error instanceof IneligibleCommand) return { outcome: 'busy' as const };
+        throw error;
     });
     return receipt.outcome;
 }
 
 export async function tryReservePluginTask(database: Knex, {
-    requestedBy, readIssue, authorize, ...target
+    requestedBy, callId, intentId, readIssue, authorize, ...target
 }: Coordinates & {
-    requestedBy: string; readIssue: () => Promise<{ id?: number; state: string }>; authorize: () => Promise<void>;
+    requestedBy: string; callId: string; intentId: string; readIssue: () => Promise<{ id?: number; state: string; labels: string[] }>; authorize: () => Promise<void>;
 }): Promise<string | null> {
     const mode = await readIssueDispatchMode(database);
     if (mode === 'legacy') return null;
     if (mode === 'transition') throw new PluginSdkError('unavailable', 'Issue dispatch is paused for cutover');
     const issue = await readIssue();
-    if (issue.state !== 'open' || !issue.id) throw new PluginSdkError('unavailable', 'The issue is closed or has no stable ID');
+    if (!issue.id) throw new PluginSdkError('unavailable', 'The issue has no stable ID');
     const ledger = issueDispatchLedger(database);
     const observedGeneration = await ledger.readGeneration(githubDispatchIdentity(issue.id));
     const [triggeringLabel = 'AI'] = await loadPrimaryProcessingLabels();
-    const correlationId = generateCorrelationId();
     await authorize();
     const receipt = await reserveIssueIngress(ledger, {
-        issueId: issue.id, observedGeneration, source: { kind: 'plugin', commandIntent: `sdk:${correlationId}` },
-        data: { ...target, requestedBy, triggeringLabel, correlationId, durableLabels: { add: [triggeringLabel] } },
+        issueId: issue.id, observedGeneration, source: { kind: 'plugin', commandIntent: `sdk:${requestedBy}:${intentId}` },
+        data: { ...target, requestedBy, triggeringLabel, correlationId: callId, durableRouteLabels: issue.labels, durableLabels: { add: [triggeringLabel] } },
+        validate: async () => { if (issue.state !== 'open') throw new PluginSdkError('unavailable', 'The issue is closed'); },
     });
     if (receipt.outcome === 'busy' || receipt.outcome === 'stale') throw new PluginSdkError('unavailable', 'Another dispatch owns this issue');
     return 'jobId' in receipt ? receipt.jobId : null;

@@ -8,7 +8,7 @@ import { Job } from 'bullmq';
 import { postCancellationNotice } from './errorHandlers.js';
 import {
   isBookkeepingCancellation, taskIntentIssueRef, isIssueClosureProtected, withdrawnIntentReason, updateWithdrawnIssueLabels, excludeWithdrawnIssue, retainClosureCleanup, releaseWithdrawalCleanup, db, associateSubmissionTask, findIssueSubmission, logger, TaskStates, ensureRepoCloned, getRepoUrl, safeAddLabel, safeRemoveLabel, ensureGitRepository,
-  UsageLimitError, validateRepositoryInfo, addModelSpecificDelay, withRetry, retryConfigs, updatePlanIssueTaskId, runWithAgentAdmissionParent, parentScopeFromIssueBody
+  UsageLimitError, resolveAgentTerminationReason, validateRepositoryInfo, addModelSpecificDelay, withRetry, retryConfigs, updatePlanIssueTaskId, runWithAgentAdmissionParent, parentScopeFromIssueBody
 } from '@propr/core';
 import type { TaskStateData, TaskTerminalReason, IssueJobData, JobResult, WorktreeInfo, ClaudeCodeResponse, CommitResult, RepoValidationResult, RunCostGuard } from '@propr/core';
 import { issueRunCostCapDeps, issueRunCostCapTarget, withRunCostCap, type CommentOctokit } from './runCostCap.js';
@@ -29,6 +29,7 @@ import {
 } from './repositoryWorkflow.js';
 import { redisClient } from './issueJob/config.js';
 import { admitAgentCapacity, checkJobAgentCapacity, isAgentCapacityRefusal, persistAgentCapacityDeferral, runWithJobAgentCapacity } from './agentCapacityDeferral.js';
+import { isAgentExecutionFailure } from './providerReplacement.js';
 import { recordReplayableIssueTask } from '../taskReplacement/store.js';
 import { admitNoChangeRequest, noChangeRequestId, readNoChangeCompletions } from './noChangeCompletionObligation.js';
 
@@ -250,11 +251,20 @@ async function handleIssueProcessingError(error: unknown, progress: {
     return { status: 'requeued', reason: 'rate_limit' };
   } else {
     await handleGenericError(error as Error, job, issueRef, { octokit, claudeResult, worktreeInfo, correlatedLogger, stateManager, taskId, AI_PROCESSING_TAG, dispatchManaged: !!context.lifecycle });
+    if (isAgentExecutionFailure(error)) context.lifecycle?.candidateProviderRetry(error);
     const isUserCancelled = isUserCancellationError(error);
     if (isUserCancelled) {
       return { status: 'cancelled', reason: 'user_request' };
     }
     throw nonRetryableRepositoryWorkflowError(error);
+  }
+}
+
+function noteProviderFailure(
+  lifecycle: IssueExecutionLifecycle | undefined, outcome: ClaudeCodeResponse | null, published: PostProcessingResult | null,
+) {
+  if (outcome && !outcome.success && !published?.pr) {
+    lifecycle?.candidateProviderRetry(outcome.error, resolveAgentTerminationReason(outcome));
   }
 }
 
@@ -357,7 +367,6 @@ async function processIssueWithAdmission(
         reason: 'Starting issue processing', historyMetadata: repositoryWorkflowHistoryMetadata(context.repositoryWorkflow),
       });
 
-      await context.lifecycle?.startWork();
       await ensureProcessingLabel(currentLabels, context, octokit);
 
       const updatedIssueRef: IssueJobData = { ...issueRef, title: `New Issue: ${currentIssueData.data.title}`, subtitle: `Preparing a PR for issue #${issueRef.number}` };
@@ -398,6 +407,7 @@ async function processIssueWithAdmission(
         commitResult,
         correlatedLogger
       });
+      noteProviderFailure(context.lifecycle, claudeResult, postProcessingResult);
       return buildFinalResult(issueRef, localRepoPath || '', { worktreeInfo, claudeResult, postProcessingResult, commitResult });
 
     } catch (error) {
