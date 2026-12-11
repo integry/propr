@@ -356,10 +356,16 @@ test("past the spool cap the stream carries an explicit truncation marker", asyn
 test("when a lease lapses the runner stops and removes the run on its own and reports it", async (t) => {
   const h = await harness(t);
   h.simulator.program = () => undefined;
-  await h.instance.request<"start">({ op: "start", runId: "renewed", spec: cloneSpec(), files: [], leaseMs: 150 });
-  await h.instance.request<"start">({ op: "start", runId: "abandoned", spec: cloneSpec(), files: [], leaseMs: 150 });
-  const renew = setInterval(() => { void h.instance.request<"renew-lease">({ op: "renew-lease", runId: "renewed", leaseMs: 150 }); }, 40);
+  // The renewed run's first lease is short, but each renewal grants far more
+  // than the renewal interval, so a slow, loaded host that delays a renewal
+  // tick or two cannot let it lapse.
+  const renewedLeaseMs = 300;
+  const renewedStartedAt = Date.now();
+  await h.instance.request<"start">({ op: "start", runId: "renewed", spec: cloneSpec(), files: [], leaseMs: renewedLeaseMs });
+  const renew = setInterval(() => { void h.instance.request<"renew-lease">({ op: "renew-lease", runId: "renewed", leaseMs: 2000 }); }, 40);
   t.after(() => clearInterval(renew));
+  await h.instance.request<"renew-lease">({ op: "renew-lease", runId: "renewed", leaseMs: 2000 });
+  await h.instance.request<"start">({ op: "start", runId: "abandoned", spec: cloneSpec(), files: [], leaseMs: 150 });
 
   await h.instance.waitFor(() => h.instance.reaped.some(report => report.runId === "abandoned"), 3000, "reap report");
   assert.equal(h.simulator.containers.has(containerOf("abandoned")), false);
@@ -368,8 +374,11 @@ test("when a lease lapses the runner stops and removes the run on its own and re
   assert.equal(report.reason, "lease-expired");
   assert.equal(report.whileDown, false);
   assert.ok(h.simulator.operations.includes(`stop SIGTERM ${containerOf("abandoned")}`));
-  // A renewed lease keeps its run.
+  // A renewed lease keeps its run past the deadline its first lease set.
+  const pastFirstLease = renewedStartedAt + renewedLeaseMs * 2 - Date.now();
+  if (pastFirstLease > 0) await new Promise(resolve => setTimeout(resolve, pastFirstLease));
   assert.equal(h.simulator.containers.get(containerOf("renewed"))?.state, "running");
+  assert.equal(h.instance.reaped.some(report => report.runId === "renewed"), false);
 });
 
 test("a run survives a dropped channel for the grace window; past it the run is reaped and reported on reconnect", async (t) => {
