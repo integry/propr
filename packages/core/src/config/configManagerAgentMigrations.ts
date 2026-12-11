@@ -303,7 +303,7 @@ function replaceRetiredPiModels(agent: AgentConfig): boolean {
     return true;
 }
 
-function removeDeprecatedModels(agent: AgentConfig): boolean {
+function removeDeprecatedModels(agent: AgentConfig, previouslyOfferedVibeSuccessor: boolean): boolean {
     if (!agent.supportedModels) {
         return false;
     }
@@ -328,7 +328,9 @@ function removeDeprecatedModels(agent: AgentConfig): boolean {
     agent.supportedModels = validModels;
     if (!agent.defaultModel || !validModels.includes(agent.defaultModel)) {
         const vibeSuccessor = AGENT_DEFAULTS.vibe.defaultModels[0];
-        if (agent.type === 'vibe' && validModels.length === 0) validModels.push(vibeSuccessor);
+        if (agent.type === 'vibe' && validModels.length === 0 && !previouslyOfferedVibeSuccessor) {
+            validModels.push(vibeSuccessor);
+        }
         agent.defaultModel = agent.type === 'vibe' && validModels.includes(vibeSuccessor) ? vibeSuccessor : validModels[0];
     }
     logger.info({ agentAlias: agent.alias, removedModels, defaultModel: agent.defaultModel }, 'Removed deprecated models from agent');
@@ -342,6 +344,10 @@ export function migrateAgentConfig(agent: AgentConfig): boolean {
     let migrated = false;
     migrated = migrateCliVersion(agent) || migrated;
     migrated = applyDefaultAgentFields(agent) || migrated;
+    // Capture history before the catalog migrator records this release’s offers.
+    const previouslyOfferedVibeSuccessor = agent.type === 'vibe' &&
+        Array.isArray(agent.offeredCatalogModels) &&
+        agent.offeredCatalogModels.includes(AGENT_DEFAULTS.vibe.defaultModels[0]);
     const currentDefaultModels = CURRENT_DEFAULT_MODELS[agent.type];
     if (agent.type !== 'opencode' && currentDefaultModels) {
         migrated = offerNewCatalogModels(agent, currentDefaultModels) || migrated;
@@ -354,7 +360,7 @@ export function migrateAgentConfig(agent: AgentConfig): boolean {
     migrated = normalizeOpenCodeModelIds(agent) || migrated;
     migrated = updateOpenCodeDefaultModels(agent) || migrated;
     migrated = replaceRetiredPiModels(agent) || migrated;
-    migrated = removeDeprecatedModels(agent) || migrated;
+    migrated = removeDeprecatedModels(agent, previouslyOfferedVibeSuccessor) || migrated;
     if (currentDefaultModels && agent.type !== 'opencode' && agent.defaultModel !== undefined &&
         !agent.supportedModels.includes(agent.defaultModel)) {
         agent.defaultModel = agent.supportedModels[0];

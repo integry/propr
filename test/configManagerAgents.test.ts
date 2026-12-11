@@ -452,6 +452,24 @@ test('Vibe migration preserves configured models, credentials, defaults and expl
 });
 
 
+test('retiring the only selected Vibe model does not re-enable a deselected successor', () => {
+    const offered = ['devstral-small', ...AGENT_DEFAULTS.vibe.defaultModels];
+    const agent = createAgent({
+        type: 'vibe',
+        supportedModels: ['devstral-small'],
+        defaultModel: 'devstral-small',
+        offeredCatalogModels: offered,
+        cliVersionType: 'default',
+        cliVersionResolved: AGENT_DEFAULT_VERSIONS.vibe
+    });
+
+    assert.equal(migrateAgentConfig(agent), true);
+    assert.deepEqual(agent.supportedModels, []);
+    assert.equal(agent.defaultModel, undefined);
+    assert.deepEqual(agent.offeredCatalogModels, offered);
+    assert.equal(migrateAgentConfig(agent), false);
+});
+
 test('retired Vibe defaults migrate to Medium even when it was already enabled', () => {
     for (const retired of ['devstral-small', 'devstral-small-latest', 'devstral-2', 'devstral-2512']) {
         const agent = createAgent({ type: 'vibe',
