@@ -166,7 +166,7 @@ test('malformed window fields degrade to defaults and nulls', () => {
         windows: [{ used_percent: Number.NaN, model: 7, resets_in_seconds: '60' }, 'junk', null],
     }));
     assert.deepEqual(status?.windows, [{
-        type: 'session',
+        type: 'unknown',
         label: '',
         model: null,
         used_percent: null,

@@ -134,7 +134,8 @@ function stringOrNull(value: unknown): string | null {
 function parseWindows(value: unknown): AgentTankUsageWindow[] {
     if (!Array.isArray(value)) return [];
     return value.filter(isRecord).map(window => ({
-        type: typeof window.type === 'string' ? window.type : 'session',
+        // Do not turn malformed scopes into account-wide session quotas.
+        type: typeof window.type === 'string' && (window.model == null || typeof window.model === 'string') ? window.type : 'unknown',
         label: typeof window.label === 'string' ? window.label : '',
         model: stringOrNull(window.model),
         used_percent: finiteOrNull(window.used_percent),
