@@ -333,9 +333,6 @@ async function recreatePullRequest(
     const recoveredPr = await retryPRCreationViaAPI({ worktreeInfo, issueRef, repoValidation, correlatedLogger, labels: await recoveredPullRequestLabels(options) });
     await autoAssignCompletedPullRequest(assignmentContext, { pr: recoveredPr });
     if (!recoveredPr) return null;
-    if (issueRef.durableDispatchId !== undefined) {
-        await linkPRToPlanIssue(`${issueRef.repoOwner}/${issueRef.repoName}`, issueRef.number, recoveredPr.number, issueRef.durableDispatchId);
-    }
     await completeIssueLabelsBestEffort({ octokit, issueRef, AI_PROCESSING_TAG, AI_DONE_TAG, correlatedLogger });
     return {
         success: true,
