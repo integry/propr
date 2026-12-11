@@ -37,6 +37,8 @@ import { up as draftPauseReason } from '../../core/src/db/migrations/20261205010
 import { up as draftLanded } from '../../core/src/db/migrations/20261206020000_add_task_draft_landed.js';
 import { up as draftDependencies } from '../../core/src/db/migrations/20261207000000_add_task_draft_dependencies.js';
 import { up as draftStartAdmission } from '../../core/src/db/migrations/20261207010000_add_plan_start_admission_and_refusals.js';
+import { up as runGitHubTokenScopes } from '../../core/src/db/migrations/20261211000003_add_run_github_token_scopes.js';
+import { recordGitHubTokenScope } from '../../core/src/auth/githubTokenScopeStore.js';
 import { McpStore } from '../mcp/store.js';
 import { McpOAuthProvider } from '../mcp/oauth.js';
 import { McpError } from '../mcp/config.js';
@@ -57,6 +59,7 @@ test('both official SDK protocol eras execute real draft/revision/publication/ta
   await epicExecutionQueues(db); await epicQueueFinalization(db); await epicQueueUseEpic(db); await epicQueueParallel(db);
   await planIssueDependencies(db); await epicQueueIssueStates(db); await epicQueueBlockedEvents(db);
   await draftPaused(db); await draftPauseReason(db); await draftLanded(db); await draftDependencies(db); await draftStartAdmission(db);
+  await runGitHubTokenScopes(db);
   await db.schema.createTable('goals', table => {
     table.string('goal_id'); table.string('owner_id'); table.string('repository'); table.string('current_task_id');
     table.string('launch_strategy'); table.string('session_id'); table.timestamp('started_at'); table.timestamp('updated_at');
@@ -154,8 +157,18 @@ test('both official SDK protocol eras execute real draft/revision/publication/ta
         assert.equal(submissionData.progress.stage, 'running');
         assert.equal(submissionData.progress.task.id, `task-${modern}`);
         let task = await call('get_task', { repository: 'acme/repo', taskId: `task-${modern}` }); assert.equal(task.data.latestEvent.state, 'processing');
+        assert.deepEqual(task.data.githubGrants, { entries: [], hasMore: false });
+        const visibleRepo = { id: 1, fullName: 'acme/repo' };
+        await recordGitHubTokenScope({
+          kind: 'agent', authMode: 'relay', permissions: { contents: 'read' }, repositorySelection: 'selected',
+          repositories: [visibleRepo, { id: 2, fullName: 'private/other' }], droppedOptionalPermissions: [], expiresAt: null,
+        }, { repository: 'acme/repo', taskId: `task-${modern}` }, db);
         await db('task_history').insert({ task_id: `task-${modern}`, state: 'completed' });
         task = await call('get_task', { repository: 'acme/repo', taskId: `task-${modern}` }); assert.equal(task.data.latestEvent.state, 'completed');
+        assert.equal(task.data.githubGrants.entries.length, 1);
+        assert.deepEqual(task.data.githubGrants.entries[0].repositories, [visibleRepo]);
+        assert.equal(task.data.githubGrants.entries[0].omittedRepositories, 1);
+        assert.doesNotMatch(JSON.stringify(task.data), /private\/other/);
         const activity = await call('get_agent_activity', { repository: 'acme/repo', taskId: `task-${modern}` });
         assert.deepEqual(activity.data.activity, []);
         assert.equal(activity.data.target.taskId, `task-${modern}`);
