@@ -14,6 +14,9 @@ export async function up(knex) {
     table.text('reason').notNullable();
     table.text('measurement').nullable();
     table.bigInteger('delivered_at').nullable();
+    table.text('send_claim').nullable();
+    table.bigInteger('last_checked_at').nullable();
+    table.index(['delivered_at', 'last_checked_at']);
   });
 }
 

@@ -283,3 +283,40 @@ test('a producer paused before a completed generation cannot create a successor 
     assert.equal(fresh.identity.generation, currentGeneration + 1);
     assert.notEqual(fresh.jobId, accepted.jobId);
 });
+
+test('a delayed handoff survives restart without replacing the old job or shortening its wait',
+    { skip: !redisPort, timeout: 15_000 }, async t => {
+        const { ledger, restart, request } = await setup(t);
+        const queue = new Queue<IssueDispatchEnvelope>(`propr-issue-handoff-${randomUUID()}`, {
+            connection: { host: '127.0.0.1', port: redisPort },
+        });
+        t.after(async () => { await queue.obliterate({ force: true }); await queue.close(); });
+        const accepted = await ledger.reserve(request('handoff'));
+        assert.equal(accepted.outcome, 'accepted');
+        const parent = await ledger.admit(accepted.identity, accepted.jobId, 'matrix');
+        assert.ok(parent);
+        assert.equal(await ledger.completeParent(parent, [{ key: 'agent/base', payload: { version: 1 } }]), true);
+        await deliverIssueDispatches(ledger, queue);
+        const previous = (await queue.getWaiting())[0];
+        assert.ok(previous?.id);
+        const run = await ledger.admit(accepted.identity, previous.id, 'first-run');
+        assert.ok(run);
+        const notBefore = Date.now() + 600_000;
+        const cyclic: { self?: unknown } = {};
+        cyclic.self = cyclic;
+        await assert.rejects(ledger.handoffExecution(run, { payload: cyclic, notBefore, reason: 'transient' }), TypeError);
+
+        const saved = await ledger.handoffExecution(run, { payload: { version: 2 }, notBefore, reason: 'transient' });
+        assert.equal(saved.outcome, 'accepted');
+        assert.notEqual(saved.jobId, previous.id);
+        const replay = await restart.handoffExecution(run, { payload: { version: 3 }, notBefore: 0, reason: 'not the original' });
+        assert.deepEqual(replay, { outcome: 'replay', jobId: saved.jobId });
+        assert.equal(await restart.settle(accepted.identity, async () => assert.fail('successor still pending')), false);
+        assert.equal(await restart.admit(accepted.identity, saved.jobId, 'new-run'), null, 'cannot run ahead of durable delay');
+        await deliverIssueDispatches(restart, queue);
+        const delayed = await queue.getJob(saved.jobId);
+        assert.equal(await delayed?.getState(), 'delayed');
+        assert.deepEqual(delayed?.data.payload, { version: 2 });
+        assert.equal(delayed?.data.notBefore, notBefore);
+        assert.ok(await queue.getJob(previous.id));
+    });

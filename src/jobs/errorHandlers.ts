@@ -32,6 +32,7 @@ interface UsageLimitErrorOptions {
     taskId: string;
     AI_PROCESSING_TAG?: string;
     AI_WAITING_TAG?: string;
+    waitForRateLimit?: (payload: IssueJobData, retryAt: number) => void;
 }
 
 export interface GenericErrorOptions extends UsageLimitErrorOptions {
@@ -213,6 +214,10 @@ export async function handleUsageLimitError(
         isRetryFromRateLimit: true
     };
 
+    if (options.waitForRateLimit) {
+        if (!await issueRetryWasStopped(stateManager, taskId)) options.waitForRateLimit(requeuedJobData, Math.max(Date.now(), retryTimestamp * 1000));
+        return;
+    }
     const requeueJobId = issueUsageLimitRetryJobId(issueRef, attempt);
 
     if (await issueRetryWasStopped(stateManager, taskId)) return;

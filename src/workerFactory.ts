@@ -1,19 +1,22 @@
 import type { Job, Worker } from 'bullmq';
+import { DURABLE_ISSUE_JOB } from '@propr/core';
 import type {
     AgentRunJobData,
     CommentJobData,
     GoalJobData,
     IssueJobData,
+    IssueDispatchEnvelope,
     JobResult,
     MergeConflictJobData,
     SystemTaskJobData,
     TaskImportJobData,
 } from '@propr/core';
 
-export type MainJobData = IssueJobData | CommentJobData | GoalJobData | TaskImportJobData | SystemTaskJobData | MergeConflictJobData | AgentRunJobData;
+export type MainJobData = IssueDispatchEnvelope | IssueJobData | CommentJobData | GoalJobData | TaskImportJobData | SystemTaskJobData | MergeConflictJobData | AgentRunJobData;
 export type MainWorker = Worker<MainJobData, JobResult>;
 
 export interface MainJobProcessors {
+    processDurableIssueDispatch?: (job: Job<IssueDispatchEnvelope>, beforeProcess?: (job: Job<MainJobData>) => Promise<JobResult | null>) => Promise<JobResult>;
     processGitHubIssueJob: (job: Job<IssueJobData>) => Promise<JobResult>;
     processPullRequestCommentJob: (job: Job<CommentJobData>) => Promise<JobResult>;
     processTaskImportJob: (job: Job<TaskImportJobData>) => Promise<JobResult>;
@@ -32,6 +35,10 @@ export type MainWorkerFactory = (
 
 export function createMainJobProcessor(processors: MainJobProcessors, beforeProcess?: (job: Job<MainJobData>) => Promise<JobResult | null>) {
     return async (job: Job<MainJobData>): Promise<JobResult> => {
+        if (job.name === DURABLE_ISSUE_JOB) {
+            if (!processors.processDurableIssueDispatch) throw new Error('Versioned issue dispatch handler is unavailable');
+            return processors.processDurableIssueDispatch(job as Job<IssueDispatchEnvelope>, beforeProcess);
+        }
         const stopped = await beforeProcess?.(job);
         if (stopped) return stopped;
         switch (job.name) {

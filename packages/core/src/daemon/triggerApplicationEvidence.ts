@@ -23,6 +23,8 @@ export interface TriggerActor {
 export interface TriggerEvidence {
     actor: TriggerActor | null;
     appliedLabel?: string;
+    /** ID of the latest still-applied timeline event; absent if unknown. */
+    activeApplicationId?: string;
     staleSinceApplied: boolean;
     staleMarkedAt?: string;
     orderingUnverified?: boolean;
@@ -30,6 +32,7 @@ export interface TriggerEvidence {
 }
 
 interface TimelineEvent {
+    id?: number;
     event: string;
     actor?: { id: number; login: string } | null;
     label?: { name: string };
@@ -59,11 +62,22 @@ export function hasStaleTriggerLabels(labels: string[], trigger: string, trigger
 interface TimelineScan {
     actor: TriggerActor | null;
     appliedLabel?: string;
+    activeApplicationId?: string;
+    laterRemovals: Set<string>;
     staleSinceApplied: boolean;
     staleMarkedAt?: string;
     // Currently applied stale markers whose latest timeline event is not yet seen.
     pendingMarkers: Set<string>;
     appliedMarkerUnseen: boolean;
+}
+
+function recordTrigger(scan: TimelineScan, name: string, event: TimelineEvent): void {
+    if (!event.actor?.login || !Number.isSafeInteger(event.actor.id)) return;
+    scan.actor = { login: event.actor.login, userId: String(event.actor.id) };
+    scan.appliedLabel = name;
+    if (typeof event.id === 'number' && Number.isSafeInteger(event.id) && event.id > 0 && !scan.laterRemovals.has(name)) {
+        scan.activeApplicationId = String(event.id);
+    }
 }
 
 // Walks one page backwards. Returns true once the application and the latest
@@ -78,13 +92,16 @@ function scanTimelineEvents(events: TimelineEvent[], targetLabels: string[], sta
             // it applied: its current application is not visible yet.
             scan.appliedMarkerUnseen = true;
         }
-        if (scan.actor || ev.event !== 'labeled') continue;
+        if (scan.actor) continue;
+        if (ev.event === 'unlabeled') {
+            if (targetLabels.includes(name)) scan.laterRemovals.add(name);
+            continue;
+        }
         if (staleMarkers.includes(name)) {
             scan.staleSinceApplied = true;
             scan.staleMarkedAt ??= ev.created_at;
-        } else if (targetLabels.includes(name) && ev.actor?.login && Number.isSafeInteger(ev.actor.id)) {
-            scan.actor = { login: ev.actor.login, userId: String(ev.actor.id) };
-            scan.appliedLabel = name;
+        } else if (targetLabels.includes(name)) {
+            recordTrigger(scan, name, ev);
         }
         if (scan.actor && scan.pendingMarkers.size === 0) return true;
     }
@@ -96,6 +113,7 @@ function evidenceFromScan(scan: TimelineScan, orderingUnverified: boolean): Trig
     return {
         actor: scan.actor,
         ...(scan.appliedLabel ? { appliedLabel: scan.appliedLabel } : {}),
+        ...(scan.activeApplicationId && !orderingUnverified ? { activeApplicationId: scan.activeApplicationId } : {}),
         staleSinceApplied: scan.staleSinceApplied,
         ...(scan.staleMarkedAt ? { staleMarkedAt: scan.staleMarkedAt } : {}),
         ...(scan.actor && orderingUnverified ? { orderingUnverified: true } : {}),
@@ -140,6 +158,7 @@ export async function readTriggerApplicationEvidence(opts: {
     const staleMarkers = opts.staleMarkers.map(l => l.toLowerCase());
     const scan: TimelineScan = {
         actor: null,
+        laterRemovals: new Set(),
         staleSinceApplied: false,
         pendingMarkers: new Set((opts.appliedMarkers ?? []).map(l => l.toLowerCase()).filter(l => staleMarkers.includes(l))),
         appliedMarkerUnseen: false,

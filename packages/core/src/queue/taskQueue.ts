@@ -1,4 +1,5 @@
 import { repositoryStorageLifecycle, protectStorageQueue, isWorktreeDiskPressureError, worktreeDiskPressureLogFields } from '../storage/lifecycle.js';
+import { DURABLE_ISSUE_JOB } from './issueDispatchDelivery.js';
 import { deferIssueJobOnDiskPressure, endIssueDiskPressureWait, isFinalJobFailure, ISSUE_JOB_NAME } from './issueDiskPressureDeferral.js';
 // Task queue module for processing GitHub issues and PR comments
 import { Queue, Worker, Job, QueueOptions, WorkerOptions } from 'bullmq';
@@ -285,6 +286,9 @@ export async function createWorker<T extends JobData = JobData, R extends JobRes
     };
 
     const worker = new Worker<T, R>(queueName, async job => {
+        // A versioned job has to claim the SQLite occurrence before storage
+        // admission can defer or terminally refuse it.
+        if (job.name === DURABLE_ISSUE_JOB) return processorFunction(job);
         if ((job?.stalledCounter ?? 0) > 0) {
             // A redelivered attempt must not run beside the earlier attempt's agent.
             await stopStalledAttemptContainers({ jobId: job.id, correlationId: (job.data as { correlationId?: string })?.correlationId, jobName: job.name })

@@ -153,8 +153,15 @@ export {
     createWorker,
     shutdownQueue
 } from './queue/taskQueue.js';
+export { repositoryStorageLifecycle } from './storage/lifecycle.js';
+export { issueDispatchLedger, type DispatchOwnership } from './queue/issueDispatchLedger.js';
+export { consumeIssueDispatch, deliverIssueDispatches, DURABLE_ISSUE_JOB, type IssueDispatchEnvelope } from './queue/issueDispatchDelivery.js';
+export { bindProjectedDispatchTask, reserveProjectedDispatch, settleProjectedDispatch } from './services/issueDispatchProjection.js';
+export { reconcileIssueDispatchEffects } from './services/issueDispatchRecovery.js';
 export {
     decideIssueDiskPressure,
+    deferIssueJobOnDiskPressure,
+    endIssueDiskPressureWait,
     issueDiskPressureMaxWaitMs,
     ISSUE_DISK_PRESSURE_RETRY_DELAYS_MS,
     type IssueDiskPressureWaitData,

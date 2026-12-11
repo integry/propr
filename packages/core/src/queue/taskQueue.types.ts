@@ -1,5 +1,6 @@
 // Task queue type definitions
 import type { Job } from 'bullmq';
+import type { IssueDispatchEnvelope } from './issueDispatchDelivery.js';
 import type { ConversationStep, TokenUsage } from '../utils/llmMetrics.types.js';
 import type { SubscriptionUsageMetrics } from '../utils/github/formatSubscriptionUsage.js';
 import type { AgentRunComputeUsage } from '../agents/runtime/computeUsage.js';
@@ -310,7 +311,7 @@ export interface AgentRunJobData extends AgentCapacityDeferralData {
     actingMutationsOwed?: { actingMutations: number | null };
 }
 
-export type JobData = IssueJobData | CommentJobData | TaskImportJobData | GoalJobData | SystemTaskJobData | IndexingJobData | MergeConflictJobData | AgentRunJobData;
+export type JobData = IssueDispatchEnvelope | IssueJobData | CommentJobData | TaskImportJobData | GoalJobData | SystemTaskJobData | IndexingJobData | MergeConflictJobData | AgentRunJobData;
 
 export interface ClaudeOutputResult {
     type?: string;

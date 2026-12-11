@@ -25,6 +25,7 @@ import {
 } from '@propr/core';
 import { setCheckRunDeps } from './jobs/ultrafixLoopContinuation.js';
 import { createUltrafixDeps } from './jobs/ultrafixBootstrap.js';
+import { processDurableIssueDispatch, recoverDurableIssueDispatches } from './jobs/durableIssueDispatchWorker.js';
 import { processGitHubIssueJob } from './jobs/processGitHubIssueJob.js';
 import { processPullRequestCommentJob } from './jobs/processPullRequestCommentJob.js';
 import { processTaskImportJob } from './jobs/processTaskImportJob.js';
@@ -382,7 +383,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
         concurrency: workerConcurrency,
         workerFactory: createWorker,
         processors: {
-            processGitHubIssueJob,
+            processGitHubIssueJob, processDurableIssueDispatch,
             processPullRequestCommentJob,
             processTaskImportJob,
             processSystemTaskJob,
@@ -404,6 +405,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
             ...await reconcileFollowupCiSuspensions(),
             closedPullRequests: await cancelClosedPullRequestValidation(),
             epicQueues: await reconcileEpicExecutionQueues(),
+            issueDispatches: await recoverDurableIssueDispatches(),
         }),
         recoverFollowupHandoffs: () => recoverFollowupHandoffsAndClosedHolds(),
     });

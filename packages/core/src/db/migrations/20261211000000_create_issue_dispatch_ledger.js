@@ -28,6 +28,12 @@ export async function up(knex) {
     table.text('run_key').nullable();
     table.bigInteger('published_at').nullable();
     table.text('reason').nullable();
+    table.text('handoff_from').nullable().unique().references('id').inTable('issue_dispatch_jobs');
+    table.bigInteger('not_before').nullable();
+    table.bigInteger('hold_until').nullable();
+    table.text('last_finished_claim').nullable();
+    table.text('runtime_payload').nullable();
+    table.text('task_key').nullable();
     table.unique(['dispatch_id', 'execution_key']);
     table.index(['dispatch_id', 'state']);
     table.index(['state', 'published_at']);

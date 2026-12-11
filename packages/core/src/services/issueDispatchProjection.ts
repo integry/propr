@@ -1,5 +1,5 @@
 import type { Knex } from 'knex';
-import type { DispatchIdentity, DispatchProjection, DispatchSettlement, issueDispatchLedger } from '../queue/issueDispatchLedger.js';
+import type { DispatchIdentity, DispatchOwnership, DispatchProjection, DispatchSettlement, issueDispatchLedger } from '../queue/issueDispatchLedger.js';
 import { updatePlanIssuesWithStatusJournal } from '../config/planIssueStatusJournal.js';
 import { blockQueueIssue, ownedIssue } from './taskPlanning/epicQueueState.js';
 
@@ -76,7 +76,7 @@ async function settlePlan(trx: Knex.Transaction, identity: DispatchIdentity, occ
     });
     const row = await target().first<{ status: string; task_id: string | null }>('status', 'task_id');
     if (!row) return;
-    const runKeys = new Set(evidence.jobs.filter(job => job.kind === 'execution').map(job => job.run_key).filter(Boolean));
+    const runKeys = new Set(evidence.jobs.filter(job => job.kind === 'execution').flatMap(job => [job.task_key, job.run_key]).filter(Boolean));
     const stillOwned = row.task_id === plan.taskId || runKeys.has(row.task_id);
     if (!refusal || !stillOwned || !['pending', 'processing'].includes(row.status)) {
         await target().update({ issue_dispatch_id: null });
@@ -110,10 +110,12 @@ async function settlePlan(trx: Knex.Transaction, identity: DispatchIdentity, occ
  * a thrown write leaves the prior dispatch recoverable after restart. */
 export function projectDispatchOccurrences(occurrence: DispatchOccurrences, now = Date.now): DispatchProjection {
     return async (trx, identity, evidence) => {
-        const executed = evidence.jobs.some(job => job.kind === 'execution' && job.state === 'completed');
-        const refused = !executed && evidence.jobs.some(job => job.state === 'refused');
+        const superseded = new Set(evidence.jobs.map(job => job.handoff_from).filter(Boolean));
+        const finalJobs = evidence.jobs.filter(job => !superseded.has(job.id));
+        const executed = finalJobs.some(job => job.kind === 'execution' && job.state === 'completed');
+        const refused = !executed && finalJobs.some(job => job.state === 'refused');
         if (refused) {
-            const rejected = evidence.jobs.find(job => job.state === 'refused' && job.reason);
+            const rejected = finalJobs.find(job => job.state === 'refused' && job.reason);
             await trx('issue_dispatch_refusal_reports').insert({
                 dispatch_id: identity.dispatch_id, repository: occurrence.repository, issue_number: occurrence.issueNumber,
                 started_at: evidence.startedAt, reason: dispatchDiskRefusalReason(occurrence.issueNumber, evidence.startedAt),
@@ -124,9 +126,12 @@ export function projectDispatchOccurrences(occurrence: DispatchOccurrences, now 
         const { submission } = occurrence;
         if (submission) {
             const target = { id: submission.id, issue_dispatch_id: identity.dispatch_id };
-            const failed = evidence.jobs.find(job => job.state === 'failed' || job.state === 'refused');
+            const failed = finalJobs.find(job => job.state === 'failed' || job.state === 'refused');
             if (!executed && failed) {
-                await pendingSubmission(trx, occurrence, submission.id).where(target).update({
+                const ownedTasks = evidence.jobs.flatMap(job => [job.task_key, job.run_key]).filter((task): task is string => Boolean(task));
+                await matchedIssue(trx, 'task_submissions', occurrence).where(target).where({ state: 'queued' })
+                    .whereNull('dispatch_claim')
+                    .where(q => q.whereNull('latest_task_id').orWhereIn('latest_task_id', ownedTasks)).update({
                     state: 'failed',
                     error: refused ? dispatchDiskRefusalReason(occurrence.issueNumber, evidence.startedAt)
                         : `Issue dispatch failed: ${failed.reason ?? 'No execution completed.'}`,
@@ -153,5 +158,21 @@ export function settleProjectedDispatch(ledger: Ledger, identity: DispatchIdenti
             throw new Error('Issue dispatch missing its recorded occurrence');
         }
         return projectDispatchOccurrences(saved.occurrence, now)(trx, active, evidence);
+    });
+}
+
+/** Project task ownership only onto the exact rows already bound by reserve.
+ * A sibling remains a valid runner but cannot overwrite another sibling's
+ * plan link; its claim is still retained as refusal/settlement evidence. */
+export function bindProjectedDispatchTask(ledger: Ledger, owner: DispatchOwnership, task: string): Promise<boolean> {
+    return ledger.bindTask(owner, task, async (trx, dispatch) => {
+        await trx('plan_issues').where({ issue_dispatch_id: dispatch.dispatch_id })
+            .whereIn('status', ['pending', 'processing']).whereNull('task_id')
+            .update({ task_id: task, updated_at: trx.fn.now() });
+        await trx('task_submissions').where({ issue_dispatch_id: dispatch.dispatch_id }).where({ state: 'queued' })
+            .update({
+                task_id: trx.raw('coalesce(task_id, ?)', [task]),
+                latest_task_id: task,
+            });
     });
 }

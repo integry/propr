@@ -11,6 +11,7 @@ type Outcome = 'completed' | 'failed' | 'refused';
 interface Job {
     id: string; dispatch_id: string; execution_key: string; kind: 'parent' | 'execution'; payload: string;
     state: 'pending' | 'running' | Outcome; claim_token: string | null; run_key: string | null; published_at: number | null; reason: string | null;
+    handoff_from: string | null; not_before: number | null; hold_until: number | null; last_finished_claim: string | null; runtime_payload: string | null; task_key: string | null;
 }
 
 type Accepted = { outcome: 'accepted' | 'replay'; identity: DispatchIdentity; jobId: string };
@@ -72,6 +73,9 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
 
     const slotMatches = (db: Knex, identity: DispatchIdentity) => db<DispatchIdentity>(SLOTS).where(identity).select('dispatch_id');
     const exactJob = (db: Knex, identity: DispatchIdentity, jobId: string) => db<Job>(JOBS).where({ id: jobId }).whereIn('dispatch_id', slotMatches(db, identity));
+    const ready = (db: Knex, identity: DispatchIdentity, jobId: string) => exactJob(db, identity, jobId)
+        .where({ state: 'pending' }).where(q => q.whereNull('not_before').orWhere('not_before', '<=', now()))
+        .where(q => q.whereNull('hold_until').orWhere('hold_until', '<=', now()));
     const ownedJob = (db: Knex, owner: DispatchOwnership) => exactJob(db, owner.identity, owner.jobId).where({ state: 'running', claim_token: owner.token });
 
     /** Admission is a single fenced write, including before a publish ACK. A
@@ -79,7 +83,7 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
      * replace a live claim. runKey is the durable identity used by the executor. */
     async function admit(identity: DispatchIdentity, jobId: string, runKey: string): Promise<DispatchOwnership | null> {
         const token = randomUUID();
-        const claimed = await exactJob(database, identity, jobId).where({ state: 'pending' })
+        const claimed = await ready(database, identity, jobId)
             .where(q => q.whereNull('run_key').orWhere({ run_key: runKey }))
             .update({ state: 'running', claim_token: token, run_key: runKey, published_at: database.raw('coalesce(published_at, ?)', [now()]) });
         return claimed ? { identity, jobId, token } : null;
@@ -89,11 +93,18 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
      * Returning from the same UPDATE closes the claim-to-payload read window. */
     async function claimDelivery(identity: DispatchIdentity, jobId: string, kind: Job['kind'], runKey: string) {
         const token = randomUUID();
-        const [claimed] = await exactJob(database, identity, jobId).where({ state: 'pending', kind })
+        const [claimed] = await ready(database, identity, jobId).where({ kind })
             .where(q => q.whereNull('run_key').orWhere({ run_key: runKey }))
             .update({ state: 'running', claim_token: token, run_key: runKey, published_at: database.raw('coalesce(published_at, ?)', [now()]) })
-            .returning('payload');
-        return claimed ? { owner: { identity, jobId, token }, payload: JSON.parse(claimed.payload) as unknown } : null;
+            .returning(['payload', 'runtime_payload']);
+        return claimed ? { owner: { identity, jobId, token }, payload: JSON.parse(claimed.runtime_payload ?? claimed.payload) as unknown } : null;
+    }
+
+    async function deferredUntil(identity: DispatchIdentity, jobId: string, kind: Job['kind']): Promise<number | null> {
+        const job = await exactJob(database, identity, jobId).where({ state: 'pending', kind })
+            .first('not_before', 'hold_until');
+        const releaseAt = Math.max(job?.not_before ?? 0, job?.hold_until ?? 0);
+        return releaseAt > now() ? releaseAt : null;
     }
 
     type Child = { key: string; payload: unknown };
@@ -118,12 +129,32 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
     /** Publish the full matrix decision and end the parent in one transaction.
      * A restart sees either both or neither, never orphaned live children
      * behind a permanently claimed parent that already made its decision. */
-    async function completeParent(owner: DispatchOwnership, children: readonly Child[]): Promise<boolean> {
+    async function completeParent(owner: DispatchOwnership, children: readonly Child[], bind?: Bind): Promise<boolean> {
         return database.transaction(async trx => {
             const parent = await ownedJob(trx, owner).where({ kind: 'parent' })
                 .update({ state: 'completed', claim_token: null });
             if (!parent) return false;
             await writeChildren(trx, owner, children);
+            await bind?.(trx, owner.identity);
+            return true;
+        });
+    }
+
+    /** Store worker-owned deferral metadata separately from immutable intake.
+     * A stale job or oldest worker cannot change the restart snapshot. */
+    async function saveRuntimePayload(owner: DispatchOwnership, payload: unknown): Promise<boolean> {
+        return Boolean(await ownedJob(database, owner).update({ runtime_payload: encode(payload) }));
+    }
+
+    /** Bind the exact task from the production executor before it produces
+     * side effects. This ID can survive a capacity deferral or requeue. */
+    async function bindTask(owner: DispatchOwnership, task: string, bind?: Bind): Promise<boolean> {
+        return database.transaction(async trx => {
+            const updated = await ownedJob(trx, owner).where({ kind: 'execution' })
+                .where(q => q.whereNull('task_key').orWhere({ task_key: task }))
+                .update({ task_key: task });
+            if (!updated) return false;
+            await bind?.(trx, owner.identity);
             return true;
         });
     }
@@ -139,10 +170,44 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
         return Boolean(await ownedJob(database, owner).update({ state, reason, claim_token: null }));
     }
 
+    /**
+     * Accept a replacement only after the current executor has exited. The
+     * predecessor and its single delayed successor commit together. Retrying
+     * an uncertain commit with the same claim retrieves its original receipt.
+     * The old job stays in BullMQ for inspection and cannot run again.
+     */
+    async function handoffExecution(
+        owner: DispatchOwnership, next: { payload: unknown; notBefore: number; reason: string },
+    ): Promise<{ outcome: 'accepted' | 'replay'; jobId: string } | { outcome: 'stale' }> {
+        if (!Number.isSafeInteger(next.notBefore) || next.notBefore < 0) throw new RangeError('Invalid dispatch handoff time');
+        return database.transaction(async trx => {
+            const finished = await ownedJob(trx, owner).where({ kind: 'execution' })
+                .update({ state: 'failed', reason: next.reason, claim_token: null, last_finished_claim: owner.token });
+            if (!finished) {
+                const earlier = await trx<Job>(JOBS).where({
+                    id: owner.jobId, dispatch_id: owner.identity.dispatch_id, last_finished_claim: owner.token,
+                }).first('id');
+                const attempt = earlier && await trx<Attempt>(ATTEMPTS).where({
+                    id: owner.identity.dispatch_id, issue: owner.identity.issue, generation: owner.identity.generation,
+                }).first('id');
+                const successor = attempt && await trx<Job>(JOBS).where({
+                    dispatch_id: owner.identity.dispatch_id, handoff_from: owner.jobId,
+                }).first('id');
+                return successor ? { outcome: 'replay', jobId: successor.id } : { outcome: 'stale' };
+            }
+            const jobId = `issue-handoff-${randomUUID()}`;
+            await trx<Job>(JOBS).insert({
+                id: jobId, dispatch_id: owner.identity.dispatch_id, execution_key: `handoff:${owner.jobId}`,
+                kind: 'execution', state: 'pending', payload: encode(next.payload), handoff_from: owner.jobId, not_before: next.notBefore,
+            });
+            return { outcome: 'accepted', jobId };
+        });
+    }
+
     /** Call only when the processor exited or proved it never launched. A
      * timeout or missing BullMQ job does not constitute that proof. */
-    async function allowRetry(owner: DispatchOwnership): Promise<boolean> {
-        return Boolean(await ownedJob(database, owner).update({ state: 'pending', claim_token: null }));
+    async function allowRetry(owner: DispatchOwnership, notBefore: number | null = null): Promise<boolean> {
+        return Boolean(await ownedJob(database, owner).update({ state: 'pending', claim_token: null, hold_until: notBefore }));
     }
 
     /** Failed projections roll back the settlement marker and keep the slot
@@ -165,8 +230,17 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
         return database<DispatchIdentity>(SLOTS).whereNotNull('dispatch_id').select('issue', 'generation', 'dispatch_id');
     }
 
+    /** Sweep only slots that can settle. The transactional recheck in
+     * `settle` is still authoritative if a concurrent worker updates one. */
+    async function readyForSettlement(limit = 50): Promise<DispatchIdentity[]> {
+        return database<DispatchIdentity>(SLOTS).whereNotNull('dispatch_id')
+            .whereNotExists(database<Job>(JOBS).select('id').whereRaw(`${JOBS}.dispatch_id = ${SLOTS}.dispatch_id`)
+                .whereIn('state', ['pending', 'running']))
+            .orderBy('issue').select('issue', 'generation', 'dispatch_id').limit(limit);
+    }
+
     async function publishPending(
-        deliver: (item: { identity: DispatchIdentity; jobId: string; kind: Job['kind']; payload: unknown; previouslyPublished: boolean }) => Promise<void>,
+        deliver: (item: { identity: DispatchIdentity; jobId: string; kind: Job['kind']; payload: unknown; notBefore: number | null; holdUntil: number | null; previouslyPublished: boolean }) => Promise<void>,
         { includePublished = false } = {},
     ): Promise<void> {
         const query = database<Job>(JOBS).where({ state: 'pending' })
@@ -179,10 +253,10 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
             if (!owner) continue;
             const candidate = exactJob(database, owner, job.id).where({ state: 'pending' });
             if (!includePublished) void candidate.whereNull('published_at');
-            const current = await candidate.first('published_at');
+            const current = await candidate.first('published_at', 'hold_until');
             if (!current) continue;
             try {
-                await deliver({ identity: owner, jobId: job.id, kind: job.kind, payload: JSON.parse(job.payload), previouslyPublished: current.published_at !== null });
+                await deliver({ identity: owner, jobId: job.id, kind: job.kind, payload: JSON.parse(job.payload), notBefore: job.not_before, holdUntil: current.hold_until, previouslyPublished: current.published_at !== null });
                 // A late ACK cannot change execution state or a successor.
                 await exactJob(database, owner, job.id).whereNull('published_at').update({ published_at: now() });
             } catch (error) {
@@ -192,5 +266,5 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
         if (errors.length) throw new AggregateError(errors, 'Could not publish one or more issue dispatch jobs');
     }
 
-    return { readGeneration, reserve, admit, claimDelivery, registerChildren, completeParent, recordExecutionStart, finish, allowRetry, settle, unsettled, publishPending };
+    return { readGeneration, reserve, admit, claimDelivery, deferredUntil, registerChildren, completeParent, saveRuntimePayload, bindTask, recordExecutionStart, finish, handoffExecution, allowRetry, settle, unsettled, readyForSettlement, publishPending };
 }

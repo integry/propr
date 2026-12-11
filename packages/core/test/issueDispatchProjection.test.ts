@@ -134,3 +134,73 @@ test('stale plan occurrence fails without accepting the request or changing an u
     assert.deepEqual(await ledger.unsettled(), []);
     assert.equal((await database('task_submissions').first())?.issue_dispatch_id, null);
 });
+
+test('restart settles an exact refusal and reads back a lost comment acknowledgement without reposting', async () => {
+    const { identity, parent } = await startDispatch();
+    assert.equal(await ledger.finish(parent, 'refused', 'Available: 32 MiB; reserve: 2 GiB'), true);
+    const { reconcileIssueDispatchEffects } = await import('../src/services/issueDispatchRecovery.js');
+    const delivered: string[] = [];
+    let markerVisible = false;
+    const transport = {
+        hasMarker: async (_target: unknown, marker: string) => markerVisible && delivered.some(body => body.includes(marker)),
+        post: async (_target: unknown, body: string): Promise<'accepted' | 'rejected'> => {
+            delivered.push(body);
+            throw new Error('injected loss of successful GitHub response');
+        },
+    };
+    const first = await reconcileIssueDispatchEffects({ database, transport });
+    assert.equal(first.settled, 1);
+    assert.equal(first.reports.errors, 1);
+    assert.equal(first.reports.delivered, 0);
+    assert.equal(await database('task_submissions').where({ id: 'submission' }).first('state').then(row => row?.state), 'failed');
+    assert.match(delivered[0]!, /Available: 32 MiB; reserve: 2 GiB/);
+    const hidden = await reconcileIssueDispatchEffects({ database, transport });
+    assert.equal(hidden.reports.ambiguous, 1);
+    markerVisible = true;
+    const restart = await reconcileIssueDispatchEffects({ database, transport });
+    assert.equal(restart.settled, 0);
+    assert.equal(restart.reports.delivered, 1);
+    assert.equal(delivered.length, 1);
+    const row = await database('issue_dispatch_refusal_reports').where({ dispatch_id: identity.dispatch_id }).first('delivered_at');
+    assert.ok(row?.delivered_at);
+});
+
+test('a refused child settles its dispatched submission and preserves historical plan rows', async () => {
+    const { identity, parent } = await startDispatch();
+    assert.equal(await ledger.completeParent(parent, [{ key: 'agent/base', payload: {} }]), true);
+    await database('task_submissions').where({ id: 'submission' }).update({ dispatch_complete: true });
+    let childId = '';
+    await ledger.publishPending(async child => { childId = child.jobId; });
+    const child = await ledger.admit(identity, childId, 'runner');
+    assert.ok(child);
+    const { bindProjectedDispatchTask } = await import('../src/services/issueDispatchProjection.js');
+    assert.equal(await bindProjectedDispatchTask(ledger, child, 'owned-task'), true);
+    assert.equal(await ledger.finish(child, 'refused', 'disk reserve unavailable'), true);
+    assert.equal(await settleProjectedDispatch(ledger, identity), true);
+    assert.equal(await database('task_submissions').where({ id: 'submission' }).first('state').then(row => row?.state), 'failed');
+    assert.equal(await database('plan_issues').where({ id: 1 }).first('task_id').then(row => row?.task_id), 'historical');
+});
+
+test('webhook and polling intake use the same receipt for an applied GitHub trigger', async () => {
+    const { githubDispatchIdentity, reserveIssueIngress } = await import('../src/services/issueDispatchIngress.js');
+    const data = { repoOwner: 'Org', repoName: 'Repo', number: 17 };
+    const accepted = await reserveIssueIngress(ledger, {
+        issueId: 456, observedGeneration: 0, source: { kind: 'label', timelineEvent: '12345' }, data,
+    });
+    assert.equal(accepted.outcome, 'accepted');
+    const parent = await ledger.admit(accepted.identity, accepted.jobId, 'matrix');
+    assert.ok(parent);
+    await ledger.finish(parent, 'failed', 'test failure');
+    assert.equal(await settleProjectedDispatch(ledger, accepted.identity), true);
+    const observedGeneration = await ledger.readGeneration(githubDispatchIdentity(456));
+    const replay = await reserveIssueIngress(ledger, {
+        issueId: 456, observedGeneration, source: { kind: 'label', timelineEvent: '12345' },
+        data: { ...data, repoOwner: 'Renamed' },
+    });
+    assert.deepEqual(replay, { ...accepted, outcome: 'replay' });
+    const newTrigger = await reserveIssueIngress(ledger, {
+        issueId: 456, observedGeneration, source: { kind: 'label', timelineEvent: '12346' }, data,
+    });
+    assert.equal(newTrigger.outcome, 'accepted');
+    assert.equal(newTrigger.identity.generation, observedGeneration + 1);
+});

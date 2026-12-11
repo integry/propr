@@ -1,4 +1,5 @@
 import type { Job, JobsOptions, Queue } from 'bullmq';
+import * as bullmq from 'bullmq';
 import type { DispatchIdentity, DispatchOwnership, issueDispatchLedger } from './issueDispatchLedger.js';
 
 export const DURABLE_ISSUE_JOB = 'dispatchIssueV3';
@@ -8,6 +9,7 @@ export interface IssueDispatchEnvelope {
     jobId: string;
     kind: 'parent' | 'execution';
     payload: unknown;
+    notBefore?: number | null;
 }
 type DeliveryQueue = Pick<Queue<IssueDispatchEnvelope>, 'add' | 'getJob'>;
 type Ledger = ReturnType<typeof issueDispatchLedger>;
@@ -26,6 +28,7 @@ function matches(stored: Job<IssueDispatchEnvelope>, expected: IssueDispatchEnve
         && data?.identity?.issue === expected.identity.issue
         && data?.identity?.dispatch_id === expected.identity.dispatch_id
         && data?.identity?.generation === expected.identity.generation
+        && (data?.notBefore ?? null) === (expected.notBefore ?? null)
         && JSON.stringify(data.payload) === JSON.stringify(expected.payload);
 }
 
@@ -33,9 +36,9 @@ function matches(stored: Job<IssueDispatchEnvelope>, expected: IssueDispatchEnve
  * delivery pending; the next sweep can re-add the same ID. Refuse to acknowledge
  * a different job if Redis reports that the ID already belongs to one. */
 export function deliverIssueDispatches(
-    ledger: Ledger, queue: DeliveryQueue, options: { includePublished?: boolean } = {},
+    ledger: Ledger, queue: DeliveryQueue, options: { includePublished?: boolean; now?: () => number } = {},
 ): Promise<void> {
-    return ledger.publishPending(async ({ previouslyPublished, ...envelope }) => {
+    return ledger.publishPending(async ({ previouslyPublished, holdUntil, ...envelope }) => {
         if (previouslyPublished) {
             const existing = await queue.getJob(envelope.jobId);
             if (existing) {
@@ -43,7 +46,8 @@ export function deliverIssueDispatches(
                 return;
             }
         }
-        await queue.add(DURABLE_ISSUE_JOB, envelope, { ...OPTIONS, jobId: envelope.jobId });
+        const delay = Math.max(0, Math.max(envelope.notBefore ?? 0, holdUntil ?? 0) - (options.now ?? Date.now)());
+        await queue.add(DURABLE_ISSUE_JOB, envelope, { ...OPTIONS, jobId: envelope.jobId, delay });
         const stored = await queue.getJob(envelope.jobId);
         if (!stored || !matches(stored, envelope)) throw new Error(`Could not confirm dispatch delivery ${envelope.jobId}`);
     }, options);
@@ -55,7 +59,7 @@ export function deliverIssueDispatches(
  * in place for reconciliation instead of launching a duplicate. */
 export async function consumeIssueDispatch<T>(
     ledger: Ledger,
-    job: Pick<Job<IssueDispatchEnvelope>, 'name' | 'id' | 'data'>,
+    job: Pick<Job<IssueDispatchEnvelope>, 'name' | 'id' | 'data' | 'token' | 'moveToDelayed'>,
     execute: (claim: DispatchOwnership, payload: unknown) => Promise<T>,
 ): Promise<{ outcome: 'stale' } | { outcome: 'processed'; result: T }> {
     const identity = job.data?.identity;
@@ -66,9 +70,16 @@ export async function consumeIssueDispatch<T>(
         || typeof identity.dispatch_id !== 'string' || !identity.dispatch_id
         || !Number.isSafeInteger(generation) || generation < 1) return { outcome: 'stale' };
     // This identity is deterministic across BullMQ retries.
-    const claimed = await ledger.claimDelivery({
-        issue: identity.issue, generation, dispatch_id: identity.dispatch_id,
-    }, job.id, job.data.kind, job.id);
+    const exact = { issue: identity.issue, generation, dispatch_id: identity.dispatch_id };
+    // Read the delay before trying the claim. If it has just elapsed, an
+    // extra delayed delivery is harmless; a premature terminal ACK is not.
+    const notBefore = await ledger.deferredUntil(exact, job.id, job.data.kind);
+    if (notBefore !== null) {
+        if (!job.token) throw new Error('Cannot defer an issue dispatch without its queue lock');
+        await job.moveToDelayed(notBefore, job.token);
+        throw new bullmq.DelayedError();
+    }
+    const claimed = await ledger.claimDelivery(exact, job.id, job.data.kind, job.id);
     if (!claimed) return { outcome: 'stale' };
     return { outcome: 'processed', result: await execute(claimed.owner, claimed.payload) };
 }

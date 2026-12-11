@@ -9,7 +9,14 @@ import type { GitHubToken } from '../githubTypes.js';
 
 export type { GitHubToken };
 
+export interface IssueExecutionLifecycle {
+  bindTask(taskId: string): Promise<void>;
+  startWork(): Promise<void>;
+  waitForRateLimit(payload: IssueJobData, retryAt: number): void;
+}
+
 export interface JobContext {
+  lifecycle?: IssueExecutionLifecycle;
   repositoryWorkflow?: import('@propr/core').ResolvedRepositoryWorkflow;
   jobId: string | undefined;
   jobName: string;

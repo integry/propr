@@ -20,6 +20,7 @@ import {
   initializeJobContext, getAuthenticatedClient, checkLabelConditions,
   ensureProcessingLabel, executeWorktreeOperations, markTaskComplete
 } from './issueJob/index.js';
+import type { IssueExecutionLifecycle } from './issueJob/types.js';
 import type { GitHubToken, CurrentIssueData, JobContext } from './issueJob/index.js';
 
 import {
@@ -74,16 +75,18 @@ async function prepareIssueJob(job: Job<IssueJobData>, context: Awaited<ReturnTy
     // must now observe the retry job while preserving the task's parent link.
     await db('tasks').where({ task_id: taskId }).update({ job_id: String(jobId) });
   }
-  const submission = await findIssueSubmission(issueRef);
-  if (submission) await associateSubmissionTask(db, submission.id, taskId);
+  if (!context.lifecycle) {
+    const submission = await findIssueSubmission(issueRef);
+    if (submission) await associateSubmissionTask(db, submission.id, taskId);
 
-  // Update plan issue with task_id for progress tracking
-  const repository = `${issueRef.repoOwner}/${issueRef.repoName}`;
-  try {
-    await updatePlanIssueTaskId(repository, issueRef.number, taskId);
-    correlatedLogger.debug({ repository, issueNumber: issueRef.number, taskId }, 'Updated plan issue with task_id');
-  } catch (planIssueError) {
-    correlatedLogger.debug({ taskId, error: (planIssueError as Error).message }, 'Could not update plan issue task_id (may not be a plan issue)');
+    // Update plan issue with task_id for progress tracking
+    const repository = `${issueRef.repoOwner}/${issueRef.repoName}`;
+    try {
+      await updatePlanIssueTaskId(repository, issueRef.number, taskId);
+      correlatedLogger.debug({ repository, issueNumber: issueRef.number, taskId }, 'Updated plan issue with task_id');
+    } catch (planIssueError) {
+      correlatedLogger.debug({ taskId, error: (planIssueError as Error).message }, 'Could not update plan issue task_id (may not be a plan issue)');
+    }
   }
 
   correlatedLogger.info({ jobId, taskId, issueNumber: issueRef.number, repo: `${issueRef.repoOwner}/${issueRef.repoName}` }, 'Processing job started');
@@ -155,12 +158,12 @@ function prepareIssueRepositoryWorkflow(octokit: Awaited<ReturnType<typeof getAu
   });
 }
 
-export function processGitHubIssueJob(job: Job<IssueJobData>): Promise<JobResult> {
+export function processGitHubIssueJob(job: Job<IssueJobData>, lifecycle?: IssueExecutionLifecycle): Promise<JobResult> {
   // A task started by an orchestrating goal is charged under the goal session while it runs (#3480).
-  return runWithAgentAdmissionParent(parentScopeFromIssueBody(job.data.issuePayload?.body, job.data), () => deferRepositoryWorkflowJob(job, () => processAdmittedIssueJob(job)));
+  return runWithAgentAdmissionParent(parentScopeFromIssueBody(job.data.issuePayload?.body, job.data), () => deferRepositoryWorkflowJob(job, () => processAdmittedIssueJob(job, lifecycle)));
 }
 
-async function processAdmittedIssueJob(job: Job<IssueJobData>): Promise<JobResult> {
+async function processAdmittedIssueJob(job: Job<IssueJobData>, lifecycle?: IssueExecutionLifecycle): Promise<JobResult> {
   logger.debug({ jobId: job.id, isChildJob: job.data.isChildJob, hasModelName: !!job.data.modelName }, 'Checking if job should be dispatched');
 
   if (!job.data.isChildJob) {
@@ -169,6 +172,10 @@ async function processAdmittedIssueJob(job: Job<IssueJobData>): Promise<JobResul
   }
 
   const context = await initializeJobContext(job);
+  if (lifecycle) {
+    await lifecycle.bindTask(context.taskId);
+    context.lifecycle = lifecycle;
+  }
   const { issueRef, correlatedLogger, stateManager, taskId, AI_PROCESSING_TAG } = context;
 
   const prepared = await prepareIssueJob(job, context);
@@ -236,7 +243,7 @@ async function handleIssueProcessingError(error: unknown, progress: {
   if (error instanceof UsageLimitError) {
     await handleUsageLimitError(error, job, issueRef, {
       octokit, correlatedLogger, stateManager, taskId,
-      AI_PROCESSING_TAG, AI_WAITING_TAG
+      AI_PROCESSING_TAG, AI_WAITING_TAG, waitForRateLimit: context.lifecycle?.waitForRateLimit
     });
     const afterRetry = await stateManager.getTaskState(taskId);
     if (isStoppedTask(afterRetry)) return { status: 'cancelled', reason: afterRetry.terminalReason };
@@ -350,6 +357,7 @@ async function processIssueWithAdmission(
         reason: 'Starting issue processing', historyMetadata: repositoryWorkflowHistoryMetadata(context.repositoryWorkflow),
       });
 
+      await context.lifecycle?.startWork();
       await ensureProcessingLabel(currentLabels, context, octokit);
 
       const updatedIssueRef: IssueJobData = { ...issueRef, title: `New Issue: ${currentIssueData.data.title}`, subtitle: `Preparing a PR for issue #${issueRef.number}` };
