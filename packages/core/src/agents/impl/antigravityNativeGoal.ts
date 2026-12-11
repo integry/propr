@@ -1,6 +1,6 @@
 import { assertNativeLogAdmission, prepareProviderCapture, attachProviderCapture, type DiagnosticAgent } from '../../diagnostics/managedLogRuntime.js';
 import { antigravityRequestedCliModel } from './antigravityModelIds.js';
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { GOAL_CONTINUE_INPUT, NATIVE_GOAL_COMMAND_PREFIX, parseGoalCheckpointDeclaration } from '../../goals.js';
 import {
@@ -14,7 +14,6 @@ import type {
     AgentTaskOptions,
     GoalCheckpointOutcome,
     GoalExecutionControl,
-    TokenUsage,
 } from '../types.js';
 import {
     aggregateDeltaMessages,
@@ -27,11 +26,16 @@ import { splitAntigravityInvocations } from './utils/antigravityInvocations.js';
 import { LiveAgentOutput } from './utils/liveAgentOutput.js';
 import { spawnWithNetworkPolicy } from '../../claude/docker/dockerNetworkPolicy.js';
 import { assertNativeGoalRuntime } from '../runtime/registry.js';
+import { sumComputeUsage } from '../runtime/computeUsage.js';
+import { startRemoteAntigravityInvocation, type AntigravityRemoteGoalLaunch, type RemoteAntigravityInvocation } from './antigravityRemoteGoal.js';
 import {
     ANTIGRAVITY_GOAL_COMPLETE_MARKER,
     AntigravityGoalStream,
+    sumAntigravitySegmentUsage,
     type AntigravityGoalSegment,
 } from './antigravityGoalStream.js';
+
+export { sumAntigravitySegmentUsage };
 
 const execFileAsync = promisify(execFile);
 const CONTROL_POLL_MS = 400;
@@ -335,41 +339,18 @@ async function detectContainer(containerName: string | null, callback: AgentTask
     }
 }
 
-/** Whether a usage's cache breakdown is known: it reported one, or it carried no prompt to break down. */
-function cacheKnown(usage: TokenUsage): boolean {
-    return usage.cache_read_input_tokens !== undefined || !(usage.input_tokens ?? 0);
-}
-
-function addTokenUsage(total: TokenUsage, usage: TokenUsage): TokenUsage {
-    const sum: TokenUsage = { ...total };
-    for (const key of ['input_tokens', 'output_tokens', 'reasoning_output_tokens'] as const) {
-        sum[key] = (sum[key] ?? 0) + (usage[key] ?? 0);
-    }
-    // A cached subtotal either side counted keeps its discount, so the counts add whenever one
-    // exists. The sum measures the whole prompt only when every prompt-bearing segment reported
-    // one; otherwise it is marked incomplete so it is priced as cached but stays out of the hit rate.
-    if (total.cache_read_input_tokens !== undefined || usage.cache_read_input_tokens !== undefined) {
-        sum.cache_read_input_tokens = (total.cache_read_input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0);
-        if (total.cache_usage_incomplete || usage.cache_usage_incomplete || !cacheKnown(total) || !cacheKnown(usage)) {
-            sum.cache_usage_incomplete = true;
-        }
-    }
-    return sum;
-}
-
-/** The whole goal's usage: every segment's prompt and output, with a cache count marked complete only when every segment measured one. */
-export function sumAntigravitySegmentUsage(segments: ReadonlyArray<Pick<AntigravityGoalSegment, 'tokenUsage'>>): TokenUsage {
-    return segments.reduce<TokenUsage>((total, segment) => addTokenUsage(total, segment.tokenUsage), {
-        input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0,
-    });
-}
-
 export interface AntigravityNativeGoalLaunch {
     /** Direct agent alias charged by physical admission. */
     agentAlias: string;
     diagnostics?: DiagnosticAgent;
-    /** The agent's runtime selection, resolved before every segment: segments launch Docker directly. */
+    /** The agent's runtime selection, resolved before every segment: Docker segments launch `docker run` directly. */
     runtime?: string;
+    /**
+     * Set on Sprites and Fly Machines: every segment is one ordinary run that
+     * carries the goal's conversation store (see antigravityRemoteGoal.ts);
+     * `buildDockerArgs` is not used.
+     */
+    remote?: AntigravityRemoteGoalLaunch;
     /** Docker args for one invocation; `launch` keeps slash commands enabled for `/goal`. */
     buildDockerArgs(options: { conversationId?: string; launch: boolean }): string[] | Promise<string[]>;
     model: string;
@@ -389,15 +370,24 @@ export async function executeAntigravityNativeGoal(
     }
     const ownership = getExecutionOwnershipContext();
     const output = new LiveAgentOutput(options.taskId, records => control.appendOutput(records), 'antigravity-goal');
-    let current: ChildProcess | null = null;
+    let current: { stop(): void } | null = null;
+    const invocations: RemoteAntigravityInvocation[] = [];
     let expired = false;
-    const stopCurrent = (): void => { current?.kill('SIGTERM'); };
+    const stopCurrent = (): void => { current?.stop(); };
     ownership?.signal.addEventListener('abort', stopCurrent, { once: true });
     const deadline = setTimeout(() => { expired = true; stopCurrent(); }, launch.timeoutMs);
     const startSegment: StartAntigravitySegment = async (message, segmentOptions) => {
         if (ownership?.signal.aborted) throw getExecutionAbortError(ownership.signal)!;
         if (expired) throw new Error('Antigravity native goal attempt exceeded its execution timeout');
         assertNativeGoalRuntime({ runtime: launch.runtime, type: 'antigravity' });
+        const requestedCliModel = launch.requestedCliModel ?? (launch.model !== 'unknown' ? antigravityRequestedCliModel(launch.model, options.reasoningLevel) : undefined);
+        if (launch.remote) {
+            const cancel = new AbortController();
+            const invocation = await startRemoteAntigravityInvocation(launch.remote, message, { ...segmentOptions, signal: cancel.signal });
+            current = { stop: () => cancel.abort(new Error('Antigravity native goal invocation stopped')) };
+            invocations.push(invocation);
+            return new AntigravityGoalStream(invocation, output, requestedCliModel);
+        }
         const dockerArgs = await launch.buildDockerArgs(segmentOptions);
         // Minting is asynchronous: cancellation or timeout may have won meanwhile.
         if (ownership?.signal.aborted) throw getExecutionAbortError(ownership.signal)!;
@@ -410,11 +400,11 @@ export async function executeAntigravityNativeGoal(
             attachProviderCapture(spawned, capture);
             return spawned;
         }, { agentAlias: launch.agentAlias });
-        current = child;
+        current = { stop: () => child.kill('SIGTERM') };
         // Print mode reads the prompt from non-TTY stdin, avoiding argv limits.
         child.stdin?.end(message);
         void detectContainer(getDockerRunContainerName(args), options.onContainerId);
-        return new AntigravityGoalStream(child, output, launch.requestedCliModel ?? (launch.model !== 'unknown' ? antigravityRequestedCliModel(launch.model, options.reasoningLevel) : undefined));
+        return new AntigravityGoalStream(child, output, requestedCliModel);
     };
     let run: Awaited<ReturnType<typeof runAntigravityGoalProtocol>> | undefined;
     let failure: string | undefined;
@@ -433,10 +423,15 @@ export async function executeAntigravityNativeGoal(
         clearTimeout(deadline);
         ownership?.signal.removeEventListener('abort', stopCurrent);
         stopCurrent();
+        // A stopped remote invocation still returns its workspace before it settles.
+        await Promise.all(invocations.map(invocation => invocation.done.catch(() => undefined)));
         await control.setActiveTurn(null).catch(() => undefined);
         await output.close();
     }
-    return goalAttemptResult(run, { failure, raw: output.raw, model: launch.model, executionTimeMs: Date.now() - start });
+    const response = goalAttemptResult(run, { failure, raw: output.raw, model: launch.model, executionTimeMs: Date.now() - start });
+    const computeUsage = sumComputeUsage(invocations.flatMap(invocation => invocation.computeUsage ? [invocation.computeUsage] : []));
+    if (computeUsage) response.computeUsage = computeUsage;
+    return response;
 }
 
 /**

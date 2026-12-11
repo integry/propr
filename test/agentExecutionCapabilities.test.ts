@@ -59,7 +59,7 @@ for (const runtime of ['docker', 'sprites', 'fly-machines']) {
   });
 }
 
-test('goals run on Docker with live steering, and on Sprites and Fly Machines for Pi at boundaries', () => {
+test('goals run on Docker with live steering, and on Sprites and Fly Machines for Pi and Antigravity at boundaries', () => {
   const docker = describeAgentExecutionRuntime('docker', {});
   assert.equal(docker.goals, true);
   assert.equal(docker.goalSteering, 'live');
@@ -68,10 +68,12 @@ test('goals run on Docker with live steering, and on Sprites and Fly Machines fo
     const summary = describeAgentExecutionRuntime(runtime, {});
     assert.equal(summary.goals, true);
     assert.equal(summary.goalSteering, 'boundary');
-    assert.deepEqual(summary.goalAgentTypes, ['pi']);
+    assert.deepEqual(summary.goalAgentTypes, ['pi', 'antigravity']);
     assert.equal(goalRuntimeRefusal(runtime), undefined);
     assert.equal(goalRuntimeRefusal(runtime, 'pi'), undefined);
-    for (const type of ['claude', 'codex', 'antigravity']) {
+    assert.equal(goalRuntimeRefusal(runtime, 'antigravity'), undefined);
+    assert.doesNotThrow(() => assertNativeGoalRuntime({ runtime, type: 'antigravity' }, {}));
+    for (const type of ['claude', 'codex']) {
       assert.match(goalRuntimeRefusal(runtime, type) ?? '', /goals are not available on (Sprites|Fly Machines): its goal session is steered live over stdin/);
       assert.throws(() => assertNativeGoalRuntime({ runtime, type: type as AgentType }, {}), /steered live over stdin/);
     }
