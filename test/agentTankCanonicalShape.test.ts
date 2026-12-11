@@ -284,6 +284,24 @@ test('external getStatus reads one canonical provider object', async () => {
     assert.deepEqual(status.usage, { models: [{ model: 'Gemini 4 Argon Weekly Limit', usageLeft: 70 }] });
 });
 
+test('alias-specific admission trusts the daemon ID, not the raw display name or requested URL', async () => {
+    const { AliasSpecificAgentTankSnapshotProvider } = await import('../packages/core/src/services/syntheticUsageSnapshotProvider.js');
+    const alias = 'codex-secondary';
+    const now = new Date('2026-10-17T10:05:00Z');
+    const reader = new AliasSpecificAgentTankSnapshotProvider(() => now, 300_000, getStatus);
+    const status = (id: unknown, name: string) => provider({
+        id, provider: 'codex', raw: { name }, windows: [window({ type: 'five_hour' })],
+    });
+
+    for (const id of ['codex-primary', undefined, '', 7]) {
+        fetchBody = status(id, alias);
+        assert.equal(await reader.getSnapshot(alias), null);
+    }
+    fetchBody = status(alias, 'Codex secondary');
+    assert.equal((await reader.getSnapshot(alias))?.sessionPercent, 42);
+    assert.ok(fetchCalls.every(url => url === 'http://tank.test:3456/status/codex-secondary'));
+});
+
 test('external getStatus still accepts a bare 0.9.x payload', async () => {
     fetchBody = { usage: { session: { percent: 9 } } };
     const status = await getStatus('claude');

@@ -230,6 +230,31 @@ describe('SyntheticRoutingService', () => {
     }
   });
 
+  test('legacy Codex percentLeft supplies validated usage and same-window resets to both gates', async () => {
+    const db = await database();
+    const now = new Date('2026-12-10T12:00:00Z');
+    const codex = direct('small', 'gpt-5-mini');
+    const pool = config({ usageB: { sessionMaxPercent: 23 } });
+    const fiveHour: Record<string, unknown> = { percentLeft: 78, resetsInSeconds: 120 };
+    const status = { name: 'small', lastUpdated: now.toISOString(), usage: { fiveHour, weekly: { percentLeft: 90 } } };
+    const provider = new AliasSpecificAgentTankSnapshotProvider(() => now, 300_000, async () => status, async () => ({ enabled: true }));
+    const route = () => service(db, pool, [codex], provider).begin({ requestedAgentAlias: 'pool' }).select();
+    assert.equal((await route()).physicalAgent, codex);
+    assert.deepEqual(await evaluateProviderCapacity('small', 22, {
+      now: () => now.getTime(), snapshotProvider: provider, loadAgents: async () => [codex.config],
+    }), { status: 'near_limit', provider: 'codex', sessionPercent: 22, weeklyPercent: 10, resetsInMs: 120_000 });
+    for (const invalid of [-1, 101, NaN, Infinity, '78', null]) {
+      fiveHour.percentLeft = invalid;
+      await assert.rejects(route(), /session usage is unavailable/);
+    }
+    fiveHour.percentLeft = 0;
+    await assert.rejects(route(), /session usage cap reached/);
+    fiveHour.percentLeft = 100;
+    assert.equal((await provider.getSnapshot('small'))?.sessionPercent, 0);
+    fiveHour.percentUsed = 87;
+    await assert.rejects(route(), /session usage cap reached/);
+  });
+
   test('retained Antigravity member routes use base-model eligibility and context capacity', async () => {
     const db = await database();
     const base = 'antigravity-gemini-4-carbon';
