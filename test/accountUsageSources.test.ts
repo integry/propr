@@ -36,7 +36,7 @@ const server = createServer((req, res) => {
 await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
 settings.url = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
 after(async () => { await db.destroy(); await new Promise<void>(r => server.close(() => r())); });
-const { readAccountUsageForAlias, accountUsageStatus, accountDeltaStatus, configuredUsageHistoryScopes } =
+const { readAccountUsageForAlias, accountUsageStatus, accountDeltaStatus, configuredUsageHistoryScopes, readAccountUsageForDisplay } =
   await import('../packages/core/src/services/accountUsageSources.js');
 
 test('configured external accounts use exact endpoint and ID, share fresh data, reject wrong account, and recover independently', async () => {
@@ -62,6 +62,15 @@ test('configured external accounts use exact endpoint and ID, share fresh data, 
   }
   assert.equal(captured?.percent_used, 5);
   assert.equal(captured?.account_scope, a!.account.scope);
+  const { AliasSpecificAgentTankSnapshotProvider } = await import('../packages/core/src/services/syntheticUsageSnapshotProvider.js');
+  const routed = await new AliasSpecificAgentTankSnapshotProvider().getReading('alpha');
+  const costGate = new AliasSpecificAgentTankSnapshotProvider(undefined, 3_600_000, undefined, { refresh: false });
+  const manual = (await readAccountUsageForDisplay(settings, false))!;
+  assert.equal(manual.alpha.windows?.[0].used_percent, captured?.percent_used);
+  assert.equal(routed.snapshot?.sessionPercent, captured?.percent_used, 'router sees exactly the historical/display measurement');
+  assert.equal((await costGate.getSnapshot('alpha'))?.sessionPercent, captured?.percent_used, 'cost gate is cache only');
+  assert.equal((await costGate.getReading('beta')).state, 'error');
+  assert.equal(hits.length, 4, 'consumer comparisons did not trigger a new probe');
   const original = accountDeltaStatus(a!);
   assert.deepEqual(comparableUsageBefore(original, original), original.usage);
   wrongAccount = false;
