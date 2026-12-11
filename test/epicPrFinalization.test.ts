@@ -227,6 +227,8 @@ test('passing sub-PR coverage can complete a clean epic review for merge policy;
     assert.equal(await finalizeEpicPullRequest(loopEnd(decide(['a.ts', 'unreviewed.ts']) ? 'goal_reached' : 'cycles_exhausted'), log), 'needs_attention');
     assert.equal(gateAutoMergeArming.mock.callCount(), 0);
     assert.equal(decide(['a.ts']), true);
-    assert.equal(await finalizeEpicPullRequest(loopEnd('goal_reached'), log), 'merge_pending');
+    prMerged = true; // GitHub confirms the merge during the ordinary handoff.
+    assert.equal(await finalizeEpicPullRequest(loopEnd(decide(['a.ts']) ? 'goal_reached' : 'cycles_exhausted'), log), 'merged');
+    assert.equal(recorded().at(-1)?.result, 'merged');
     assert.equal(gateAutoMergeArming.mock.callCount(), 1);
 });

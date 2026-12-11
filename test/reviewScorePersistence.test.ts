@@ -128,7 +128,7 @@ describe('review score persistence', () => {
     test('records proof and exact heads in SQLite; an older, partial, blocking or below-goal round is never credited', async () => {
         const { passingReviewAtHead } = await import('../src/jobs/epicSubReviewCoverage.js');
         const { buildReviewStatusVerdict } = await import('../src/jobs/proprReviewVerdict.js');
-        const { summarizeReview } = await import('../packages/core/src/webhook/pullRequestReadinessGates.js');
+        const { summarizeReview, aiReviewGate } = await import('../packages/core/src/webhook/pullRequestReadinessGates.js');
         const { recordReviewScores } = await import('@propr/core');
         const head = 'a'.repeat(40);
         const context = { repository: 'acme/repo', pullRequestNumber: 40, taskId: 'round-1', headSha: head, manualGoal: 8 };
@@ -139,7 +139,9 @@ describe('review score persistence', () => {
         assert.equal(rows[0].verified_complete_goal, 8);
         assert.deepEqual(JSON.parse(rows[0].sub_pr_coverage!), credit);
         assert.equal(passingReviewAtHead(40, head, rows)?.task, 'round-1');
-        assert.equal(summarizeReview(rows, head, 8)?.coverage, 'sub_pr_reviews');
+        const summary = summarizeReview(rows, head, 8);
+        assert.equal(summary?.coverage, 'sub_pr_reviews');
+        assert.match(JSON.stringify(aiReviewGate({ review: summary, scoresUnavailable: false, ultrafixLabel: true })), /sub_pr_reviews/);
         assert.match(buildReviewStatusVerdict([complete], {}, 8)!.summary, /sub_pr_reviews/);
         const comment = buildReviewComment(complete.assignment, complete.analysisResult as never, undefined, { subReviewCoverage: credit });
         assert.match(comment, /#37/); assert.doesNotMatch(comment, /Review scope:\*\* Partial/);
