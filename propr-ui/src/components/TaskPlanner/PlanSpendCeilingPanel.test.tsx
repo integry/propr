@@ -42,6 +42,13 @@ describe('PlanSpendCeilingPanel', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1));
     expect(updateExecutionSettings).toHaveBeenCalledWith('d1', { maxPlanCostUsd: 35 });
+    // Let the first save settle (input re-enabled, value reset from the ceiling prop) before editing
+    // again, so the post-save reset cannot overwrite the cleared value.
+    await waitFor(() => {
+      expect(input.disabled).toBe(false);
+      expect(input.value).toBe('20');
+      expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+    });
     fireEvent.change(input, { target: { value: '' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(2));

@@ -120,7 +120,11 @@ export async function runWithWorkspaceTransport<Options extends LaunchOptions, R
     runtime: AgentRuntime<Options, Result>,
     spec: AgentRunSpec,
     options: Options,
-    { transport, assertSupported = () => undefined }: { transport: WorkspaceTransport; assertSupported?: (spec: AgentRunSpec) => void },
+    { transport, assertSupported = () => undefined, onStart }: {
+        transport: WorkspaceTransport; assertSupported?: (spec: AgentRunSpec) => void;
+        /** Receives the run's handle as soon as it is started (e.g. to watch for stop requests). */
+        onStart?: (handle: AgentRunHandle<Result>) => void;
+    },
 ): Promise<Result> {
     const signal = runCancellation(options);
     const prepared = await transport.prepare(spec);
@@ -131,6 +135,7 @@ export async function runWithWorkspaceTransport<Options extends LaunchOptions, R
             ? { extraEnvVars: { ...options.extraEnvVars, ...prepared.launchEnvironment } }
             : {};
         handle = runtime.start(prepared.spec, { ...options, ...launchEnvironment });
+        onStart?.(handle);
         const result = await handle.wait();
         try {
             const outcome = await prepared.complete(handle, result, { signal });

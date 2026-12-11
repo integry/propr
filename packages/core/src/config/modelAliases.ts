@@ -1,5 +1,5 @@
 import { ANTIGRAVITY_COMPATIBILITY_ALIASES, getAntigravityCompatibilityRoute, antigravitySupportedModel } from '../agents/impl/antigravityModelIds.js';
-import { OPENCODE_RETIRED_MODEL_ALIASES, OPENCODE_RETIRED_MODEL_ROUTES, getModelInfoWithAntigravityCompatibility } from '@propr/shared';
+import { OPENCODE_RETIRED_MODEL_ALIASES, OPENCODE_RETIRED_MODEL_ROUTES, PI_RETIRED_MODEL_ALIASES, PI_RETIRED_MODEL_ROUTES, claudeRetainedModelForLabel, currentClaudeModel, getModelInfoWithAntigravityCompatibility } from '@propr/shared';
 import { AgentRegistry } from '../agents/AgentRegistry.js';
 import type { AgentConfig } from '../agents/types.js';
 import { toProprOpenCodeModelId, toOpenCodeGoOpenRouterId } from '../agents/impl/openCodeModelIds.js';
@@ -234,6 +234,12 @@ function resolveModelAlias(modelNameOrAlias?: string | null): ModelId {
     const openCodeRoute = OPENCODE_RETIRED_MODEL_ROUTES[lowerCaseModel] ?? OPENCODE_RETIRED_MODEL_ALIASES[lowerCaseModel]
         ?? OPENCODE_RETIRED_MODEL_ALIASES[`opencode-${lowerCaseModel}`];
     if (openCodeRoute) return openCodeRoute;
+    // A retired Pi preset (`pi-devstral2`, or its saved ID) runs on its successor.
+    const piRoute = PI_RETIRED_MODEL_ROUTES[lowerCaseModel] ?? PI_RETIRED_MODEL_ALIASES[lowerCaseModel];
+    if (piRoute) return piRoute;
+    // `claude-sonnet45` (a retired Claude model's label) runs on its successor.
+    const retainedClaude = claudeRetainedModelForLabel(lowerCaseModel);
+    if (retainedClaude) return currentClaudeModel(retainedClaude);
 
     // 1. Check static MODEL_ALIASES (backwards compatibility for Claude aliases)
     if (MODEL_ALIASES[lowerCaseModel]) {

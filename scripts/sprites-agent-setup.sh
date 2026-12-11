@@ -39,6 +39,35 @@ pin_npm_cli() {
     installed_version "$bin_dir/$bin_name" | grep -qF "$version" || die "$bin_name is not at the pinned version $version"
 }
 
+# Installs Agent Tank <version> under $npm_prefix and applies <patch> (when
+# given), like Dockerfile.agent's agent-tank-cli stage. Its node-pty
+# dependency is native: npm's install-script allowlist covers agent-tank
+# only, so node-pty is built explicitly when it does not load.
+pin_agent_tank() {
+    local version="$1" patch="${2:-}" package_dir="$npm_prefix/lib/node_modules/agent-tank" marker pty npm_dir
+    marker="$package_dir/.propr-installed"
+    if [ "$(cat "$marker" 2>/dev/null)" != "$version $( [ -n "$patch" ] && sha256sum "$patch" | cut -d' ' -f1 )" ]; then
+        log "installing agent-tank@$version"
+        rm -rf "$package_dir"
+        npm install --global --no-fund --no-audit --allow-scripts=agent-tank --prefix "$npm_prefix" "agent-tank@$version" >&2
+        if [ -n "$patch" ]; then (cd "$package_dir" && git apply "$patch") || die "could not apply the Agent Tank patch"; fi
+        pty="$(find "$package_dir" -path '*/node_modules/node-pty' -type d -print -quit)"
+        if [ -n "$pty" ] && ! (cd "$pty" && node -e 'require(".")' >/dev/null 2>&1); then
+            log "building node-pty for Agent Tank"
+            if ! command -v make >/dev/null 2>&1 || ! command -v g++ >/dev/null 2>&1; then
+                DEBIAN_FRONTEND=noninteractive apt-get update -qq >&2
+                DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends build-essential >&2
+            fi
+            npm_dir="$(dirname "$(readlink -f "$(command -v npm)")")/.."
+            (cd "$pty" && node "$npm_dir/node_modules/node-gyp/bin/node-gyp.js" rebuild >&2) || die "could not build node-pty for Agent Tank"
+        fi
+        echo "$version $( [ -n "$patch" ] && sha256sum "$patch" | cut -d' ' -f1 )" > "$marker"
+    fi
+    ln -sf "$npm_prefix/bin/agent-tank" "$bin_dir/agent-tank"
+    ln -sf "$bin_dir/agent-tank" /usr/local/bin/agent-tank
+    installed_version "$bin_dir/agent-tank" | grep -qF "$version" || die "agent-tank is not at the pinned version $version"
+}
+
 # Verify the same CLI contract as Dockerfile.agent with an isolated Pi home.
 verify_pi_cli() (
     local cli="$1" version="$2" work flag
@@ -137,8 +166,10 @@ verify_node_sudo() {
 # Playwright Chromium's native dependencies for the Ubuntu 26.04 Sprite base.
 # Keep the libraries and fonts in the clean checkpoint. Repositories select
 # their own Playwright version and download its matching browser as node.
+# Dockerfile.agent installs the same set for Fly Machines and local Docker.
+# ffmpeg comes from install_static_ffmpeg, not apt.
 install_chromium_dependencies() {
-    command -v apt-get >/dev/null 2>&1 || { log "apt-get is unavailable; visual previews on this Sprite will be unavailable"; return 0; }
+    command -v apt-get >/dev/null 2>&1 || { log "Warning: apt-get is unavailable; visual previews on this Sprite will be unavailable"; return 0; }
     log "installing system libraries and fonts for Playwright Chromium previews"
     if ! DEBIAN_FRONTEND=noninteractive apt-get update -qq >&2 \
         || ! DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
@@ -148,7 +179,7 @@ install_chromium_dependencies() {
             libfontconfig1 libfreetype6 libgbm1 libglib2.0-0t64 libnspr4 libnss3 \
             libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 \
             libxfixes3 libxkbcommon0 libxrandr2 >&2; then
-        log "Chromium libraries could not be installed; visual previews on this Sprite will be unavailable"
+        log "Warning: Chromium libraries could not be installed; visual previews on this Sprite will be unavailable"
         return 0
     fi
 
@@ -158,6 +189,89 @@ install_chromium_dependencies() {
         case "$sans_serif" in :?*|0:?*) return 0 ;; esac
     fi
     log "Warning: could not verify a proportional sans-serif font for Chromium previews (${sans_serif:-no match})"
+}
+
+# Download limits for install_static_ffmpeg (seconds): one attempt, and the
+# window in which curl may start another.
+FFMPEG_ATTEMPT_MAX_SECONDS=240
+FFMPEG_RETRY_WINDOW_SECONDS=120
+
+# The static ffmpeg build Dockerfile.agent's ffmpeg-static stage installs
+# (H.264 MP4/GIF previews and shrinking recordings under the publication caps),
+# from the same FFMPEG_STATIC_* pins, checked against the pinned SHA-256 before
+# anything is installed. Debian/Ubuntu's ffmpeg package is several hundred MiB
+# larger. Python's tarfile extracts the .tar.xz, so xz need not be installed.
+# Installs to <target> (default /usr/local/bin/ffmpeg). A failure leaves video
+# previews unavailable; it never fails setup.
+install_static_ffmpeg() {
+    local version="$1" release="$2" archive="$3" sha256="$4" target="${5:-/usr/local/bin/ffmpeg}" work url installed=""
+    [ -x "$target" ] && installed="$("$target" -hide_banner -version 2>/dev/null)" || true
+    case "${installed%%$'\n'*}" in "ffmpeg version $version"*) return 0 ;; esac
+    case "$(uname -m)" in
+        x86_64|amd64) ;;
+        *) log "Warning: the pinned static ffmpeg is x86_64 only; video previews on this $(uname -m) Sprite will be unavailable"; return 0 ;;
+    esac
+    log "installing static ffmpeg $version"
+    work="$(mktemp -d)"
+    url="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/$release/$archive.tar.xz"
+    # The worker gives this whole script 20 minutes (spritesProvisioning.ts), and
+    # the steps after this one still have to run. Each attempt is capped by
+    # --max-time and a stalled transfer (under 16 KiB/s for 30 s) is cut short;
+    # curl starts no new attempt once --retry-max-time has passed, so the
+    # download gives up within FFMPEG_RETRY_WINDOW_SECONDS +
+    # FFMPEG_ATTEMPT_MAX_SECONDS (6 minutes) and falls through to the warning below.
+    if ! curl --fail --show-error --silent --location --connect-timeout 20 \
+            --max-time "$FFMPEG_ATTEMPT_MAX_SECONDS" --speed-limit 16384 --speed-time 30 \
+            --retry 3 --retry-delay 2 --retry-max-time "$FFMPEG_RETRY_WINDOW_SECONDS" --retry-all-errors \
+            -o "$work/ffmpeg.tar.xz" "$url" >&2; then
+        log "Warning: static ffmpeg $version could not be downloaded; video previews on this Sprite will be unavailable"
+    elif ! echo "$sha256  $work/ffmpeg.tar.xz" | sha256sum -c - >&2; then
+        log "Warning: static ffmpeg $version archive checksum mismatch; video previews on this Sprite will be unavailable"
+    elif ! /usr/bin/python3 -I -c 'import shutil, sys, tarfile; tar = tarfile.open(sys.argv[1], "r:xz"); shutil.copyfileobj(tar.extractfile(sys.argv[2] + "/bin/ffmpeg"), open(sys.argv[3], "wb"))' \
+            "$work/ffmpeg.tar.xz" "$archive" "$work/ffmpeg" >&2; then
+        log "Warning: static ffmpeg $version could not be extracted; video previews on this Sprite will be unavailable"
+    else
+        install -m 0755 "$work/ffmpeg" "$target"
+    fi
+    rm -rf "$work"
+}
+
+# Every shared library headless Chromium links against (its own NEEDED entries
+# plus those of the library packages above, one or more sonames per package,
+# and libexpat/libudev from the base system); a missing one means
+# Chromium cannot start. Keep in step with CHROMIUM_PROBE_LIBRARIES in
+# packages/cli/src/commands/visualPreviewToolsCheck.ts.
+CHROMIUM_PROBE_LIBRARIES="libasound.so.2 libatk-bridge-2.0.so.0 libatk-1.0.so.0 libatspi.so.0 libcairo.so.2 \
+libcups.so.2 libdbus-1.so.3 libdrm.so.2 libfontconfig.so.1 libfreetype.so.6 \
+libgbm.so.1 libglib-2.0.so.0 libgobject-2.0.so.0 libgio-2.0.so.0 \
+libnspr4.so libplc4.so libplds4.so libnss3.so libnssutil3.so libsmime3.so \
+libpango-1.0.so.0 libX11.so.6 libxcb.so.1 libXcomposite.so.1 libXdamage.so.1 \
+libXext.so.6 libXfixes.so.3 libxkbcommon.so.0 libXrandr.so.2 libexpat.so.1 libudev.so.1"
+
+# Reports what visual previews this Sprite can produce, as one machine-readable
+# line the worker records for the runtime capability report, plus a Warning
+# line (surfaced in the worker log) for each missing piece. Never fails setup.
+report_visual_preview_tools() {
+    local chromium=available ffmpeg=available missing="" lib cached
+    cached="$(ldconfig -p 2>/dev/null | awk 'NR > 1 { print $1 }')" || cached=""
+    for lib in $CHROMIUM_PROBE_LIBRARIES; do
+        grep -qxF "$lib" <<<"$cached" || missing="$missing $lib"
+    done
+    if [ -n "$missing" ]; then
+        chromium=unavailable
+        log "Warning: headless Chromium cannot start on this Sprite; missing shared libraries:$missing"
+    fi
+    if ! command -v ffmpeg >/dev/null 2>&1; then
+        ffmpeg=unavailable
+        log "Warning: ffmpeg is not installed on this Sprite; video previews cannot be encoded as MP4 or GIF"
+    elif ! ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc=duration=1:size=64x64:rate=5 \
+        -c:v libx264 -pix_fmt yuv420p -f mp4 -y /tmp/propr-ffmpeg-check.mp4 >&2 \
+        || [ ! -s /tmp/propr-ffmpeg-check.mp4 ]; then
+        ffmpeg=unavailable
+        log "Warning: ffmpeg on this Sprite cannot encode H.264 MP4; video previews cannot be encoded"
+    fi
+    rm -f /tmp/propr-ffmpeg-check.mp4
+    log "visual preview tools: chromium=$chromium ffmpeg=$ffmpeg"
 }
 
 # openssh-server for the per-run ProPR MCP reverse forward (scripts/sprites-mcp-forward.sh).
@@ -210,6 +324,11 @@ source_dir="${1:?usage: sprites-agent-setup.sh <directory with the entrypoint sc
 : "${VIBE_CLI_VERSION:?VIBE_CLI_VERSION is required}"
 : "${VIBE_PYTHON_VERSION:?VIBE_PYTHON_VERSION is required}"
 : "${UV_VERSION:?UV_VERSION is required}"
+: "${AGENT_TANK_CLI_VERSION:?AGENT_TANK_CLI_VERSION is required}"
+: "${FFMPEG_STATIC_VERSION:?FFMPEG_STATIC_VERSION is required}"
+: "${FFMPEG_STATIC_RELEASE:?FFMPEG_STATIC_RELEASE is required}"
+: "${FFMPEG_STATIC_ARCHIVE:?FFMPEG_STATIC_ARCHIVE is required}"
+: "${FFMPEG_STATIC_SHA256:?FFMPEG_STATIC_SHA256 is required}"
 
 
 [ "$(id -u)" = "0" ] || die "must run as root (sudo -n)"
@@ -265,6 +384,10 @@ case "$OPENCODE_CLI_VERSION" in 1.*) opencode_package=opencode-ai ;; *) opencode
 pin_npm_cli "$opencode_package" "$OPENCODE_CLI_VERSION" opencode
 pin_uv "$UV_VERSION"
 pin_vibe "$VIBE_CLI_VERSION" "$VIBE_PYTHON_VERSION"
+# The bundled usage probe (agent-tank --once --json) runs on a login Sprite.
+agent_tank_patch=""
+if [ -f "$source_dir/agent-tank.patch" ]; then agent_tank_patch="$source_dir/agent-tank.patch"; fi
+pin_agent_tank "$AGENT_TANK_CLI_VERSION" "$agent_tank_patch"
 
 if [ "$(installed_version "$bin_dir/agy")" != "$ANTIGRAVITY_CLI_VERSION" ]; then
     log "installing Antigravity CLI $ANTIGRAVITY_CLI_VERSION"
@@ -300,6 +423,8 @@ install -m 0644 "$source_dir/extension-stdio-bridge.mjs" /opt/propr/extension-st
 
 # Refresh apt once for both Chromium and the ProPR MCP reverse forward.
 install_chromium_dependencies
+install_static_ffmpeg "$FFMPEG_STATIC_VERSION" "$FFMPEG_STATIC_RELEASE" "$FFMPEG_STATIC_ARCHIVE" "$FFMPEG_STATIC_SHA256"
+report_visual_preview_tools
 install_forward_sshd
 disable_system_sshd
 ensure_forward_user

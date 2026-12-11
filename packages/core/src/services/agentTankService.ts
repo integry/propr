@@ -5,6 +5,8 @@ import { observeAgentTankUsage } from './agentTankUsageEvents.js';
 import {
     getBundledStatusForAlias,
     getBundledStatusesForDelta,
+    isBundledRefreshDeferred,
+    readBundledStatusesWithoutWaiting,
     refreshBundledStatuses,
     scheduleBundledRefresh,
 } from './agentTankBundledRunner.js';
@@ -71,7 +73,12 @@ export async function refreshAgent(
     if (settings.mode === 'bundled') {
         if (phase) {
             const statuses = await refreshBundledStatuses({ phase });
-            if (!statuses) throw new Error('Bundled Agent Tank refresh failed or timed out');
+            if (!statuses) {
+                // A remote probe deferred to bound its cost is expected, like a timeout: no per-call warning.
+                throw new Error(isBundledRefreshDeferred()
+                    ? 'Agent Tank refresh timed out: the bundled usage probe is deferred'
+                    : 'Bundled Agent Tank refresh failed or timed out');
+            }
         } else {
             scheduleBundledRefresh();
         }
@@ -232,6 +239,10 @@ export async function getAllStatuses(
     if (agents) {
         const { recordAgentTankUsageHistory } = await import('./agentTankUsageHistory.js');
         await recordAgentTankUsageHistory(agents);
+        // A provider whose refreshed login a lost worker could not write back fails to authenticate
+        // until someone recovers it: say so on the provider rather than leave an unexplained failure.
+        const { withCredentialRecoveryIssues } = await import('./credentialRecoveryIssues.js');
+        return withCredentialRecoveryIssues(agents);
     }
     return agents;
 }
@@ -242,7 +253,12 @@ async function readAllStatuses(
     const settings = await loadAgentTankSettings();
     if (settings.mode === 'disabled') return undefined;
     if (settings.mode === 'bundled') {
-        const agents = await refreshBundledStatuses({ force: options.refresh === true });
+        // An explicit refresh is a person asking: it waits for the probe and is
+        // not held back by the remote probe interval. Every other read answers
+        // at once and lets a background refresh push the new snapshot.
+        const agents = options.refresh === true
+            ? await refreshBundledStatuses({ force: true, operator: true })
+            : readBundledStatusesWithoutWaiting();
         return agents ? normalizeAgentTankAgents(agents) : undefined;
     }
 

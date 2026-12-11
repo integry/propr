@@ -32,7 +32,7 @@ https://pkgs.alpinelinux.org/packages
 
 ---
 
-## @anthropic-ai/claude-code@2.1.330
+## @anthropic-ai/claude-code@2.1.332
 
 ```
 © Anthropic PBC. All rights reserved. Use is subject to the Legal Agreements outlined here: https://code.claude.com/docs/en/legal-and-compliance.
@@ -78,6 +78,16 @@ Source: https://github.com/mistralai/mistral-vibe
 Licensed under the MIT License (verified from the published npm package
 metadata of the package and its @earendil-works dependencies).
 Source: https://github.com/earendil-works/pi
+
+## FFmpeg (installed in propr/agent image and on Sprites)
+
+A static GPL build from FFmpeg-Builds (it includes libx264 and other GPL
+libraries), installed as `/usr/local/bin/ffmpeg` for visual previews.
+Licensed under the GNU General Public License, version 3 or later. The
+build's license text is in the image at `/usr/share/licenses/ffmpeg/LICENSE.txt`.
+The pinned release and archive are the `FFMPEG_STATIC_*` ARGs in
+`Dockerfile.agent`.
+Source: https://ffmpeg.org/ and https://github.com/FFmpeg-Builds/FFmpeg-Builds
 
 ---
 
@@ -314,9 +324,9 @@ below is bundled in the propr/app image under the stated license.
 
 ```
 "module name","license","repository"
-"@anthropic-ai/claude-code-linux-x64-musl@2.1.330","Custom: https://www.npmjs.com/package/",""
-"@anthropic-ai/claude-code-linux-x64@2.1.330","Custom: https://www.npmjs.com/package/",""
-"@anthropic-ai/claude-code@2.1.330","Custom: https://img.shields.io/badge/Node.js-22",""
+"@anthropic-ai/claude-code-linux-x64-musl@2.1.332","Custom: https://www.npmjs.com/package/",""
+"@anthropic-ai/claude-code-linux-x64@2.1.332","Custom: https://www.npmjs.com/package/",""
+"@anthropic-ai/claude-code@2.1.332","Custom: https://img.shields.io/badge/Node.js-22",""
 "@anthropic-ai/sdk@0.71.2","MIT","https://github.com/anthropics/anthropic-sdk-typescript"
 "@babel/runtime@7.28.4","MIT","https://github.com/babel/babel"
 "@dnd-kit/accessibility@3.1.1","MIT","https://github.com/clauderic/dnd-kit"

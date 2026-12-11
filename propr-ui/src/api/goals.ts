@@ -20,6 +20,10 @@ export interface GoalCapability {
     operatorQuestions?: boolean;
   };
   reason?: string;
+  /** The runtime the agent's goals run on, when goals are supported. */
+  runtime?: string;
+  /** `boundary` on Sprites and Fly Machines: input, pause and model changes apply at the next step boundary. */
+  steering?: 'live' | 'boundary';
   models: string[];
   defaultModel: string | null;
   objectiveMaxCharacters: number | null;

@@ -3,7 +3,7 @@ import type { UnprocessedComment } from '@propr/core';
 import { getPendingPrCommentsKey } from '@propr/core';
 import type { Redis } from 'ioredis';
 
-export { applyPendingCommentCommandContext } from './prCommentCommandContext.js';
+export { applyPendingCommentCommandContext, partitionCommentsByModelOverride } from './prCommentCommandContext.js';
 
 export function parsePendingComment(commentJson: string, correlatedLogger: Logger): UnprocessedComment | null {
     try {

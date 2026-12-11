@@ -11,6 +11,7 @@ import { WORKSPACE_TRANSPORT_RESULT_DIR } from '../../git/workspaceTransportScri
 import { AgentRunStoppedError, LazyOutputStreams, type AgentRunOptions } from './dockerRuntime.js';
 import { SPRITES_AGENT_TYPES, spritesCliVersionRefusal } from './sprites/spritesCliVersions.js';
 import { execute } from './sprites/spritesExecution.js';
+import { AgentRunInterruptedBeforeStartError } from './remoteRunStop.js';
 import { applySpriteNetworkPolicy, spriteNetworkPolicy, SPRITES_RESTRICTED_NETWORK_ENFORCEMENT } from './sprites/spritesNetwork.js';
 import { SpritePool, startupStep, type Slot, type SpriteClient } from './sprites/spritesProvisioning.js';
 import type { SpritePackageSource } from './sprites/spritesPackageBase.js';
@@ -212,6 +213,8 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
             egressDiagnostics?.push(message);
         };
         const cancellation = new AbortController();
+        // A goal-boundary interrupt of a started agent: it is signalled and the run returns its results.
+        const interruption = new AbortController();
         const ownership = getExecutionOwnershipContext()?.signal;
         let signal = AbortSignal.any([cancellation.signal,
             ...(options.signal ? [options.signal] : []), ...(ownership ? [ownership] : [])]);
@@ -303,7 +306,7 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
                 }
                 const executionSignal = AbortSignal.any([signal, transportLost.signal, AbortSignal.timeout(options.timeout ?? 300_000)]);
                 const executed = await execute(sprite, launch, {
-                    output, signal: executionSignal, prepared, onSpawn: () => { commit = () => prepared.commit(sprite); },
+                    output, signal: executionSignal, interrupt: interruption.signal, prepared, onSpawn: () => { commit = () => prepared.commit(sprite); },
                     // Admission fence: the inert session exists before this check; a recovery before it released the holder
                     // (the check fails), a recovery after it finds and kills the session (its start gate opens on nothing).
                     beforeStart: options.executionAdmission ? () => options.executionAdmission!.confirmHeld() : undefined,
@@ -322,7 +325,13 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
                     slot = undefined;
                 }
             }
-        })().finally(() => { settled = true; output.end(); });
+        })().catch(error => {
+            // An interrupt before the agent was spawned ends the run before it does anything.
+            if (interruption.signal.aborted && !commit && !(options.signal?.aborted || ownership?.aborted)) {
+                throw error instanceof AgentRunInterruptedBeforeStartError ? error : new AgentRunInterruptedBeforeStartError(spec.name, { cause: error });
+            }
+            throw error;
+        }).finally(() => { settled = true; output.end(); });
         const release = () => released ??= (async () => {
             await result.catch(() => {});
             if (!slot) return;
@@ -335,6 +344,12 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
             get recoveryLocation() { return spec.workspace.mode === 'clone' && slot ? `Sprite ${slot.sprite.name} at /opt/propr/result` : undefined; },
             spec, get stdout() { return output.get('stdout'); }, get stderr() { return output.get('stderr'); },
             wait: () => result, stop: async () => { cancellation.abort(new AgentRunStoppedError(spec.name)); await result.catch(() => {}); },
+            interrupt: () => {
+                if (settled || cancellation.signal.aborted || interruption.signal.aborted) return;
+                interruption.abort();
+                // Not spawned yet: never start the agent (a Sprite being acquired or prepared is given back).
+                if (!commit) cancellation.abort(new AgentRunInterruptedBeforeStartError(spec.name));
+            },
             inspect: async () => ({ name: spec.name, id: slot?.sprite.name, liveness: settled ? 'stopped' : 'running',
                 ...(diagnostics.length ? { diagnostics: [...diagnostics] } : {}) }),
             isAlive: async () => !settled,

@@ -156,7 +156,8 @@ describe('agent config migration', () => {
         assert.ok(agent.supportedModels.includes('claude-sonnet-5'));
         assert.ok(agent.supportedModels.includes('claude-fable-5-2'));
         assert.ok(agent.supportedModels.includes('claude-fable-5-1'));
-        assert.ok(agent.supportedModels.includes('claude-sonnet-4-5-20250929'));
+        // Retired; no longer added to new or migrated agents.
+        assert.ok(!agent.supportedModels.includes('claude-sonnet-4-5-20250929'));
         assert.ok(agent.supportedModels.includes('claude-opus-4-6'));
         assert.ok(agent.supportedModels.includes('claude-sonnet-4-6'));
     });
@@ -390,7 +391,8 @@ describe('agent config migration', () => {
         });
 
         assert.strictEqual(migrateAgentConfig(agent), true);
-        assert.ok(agent.supportedModels.includes('antigravity-gemini-3.8-flash'));
+        assert.ok(agent.supportedModels.includes('antigravity-gemini-4-hydrogen'));
+        assert.ok(!agent.supportedModels.includes('antigravity-gemini-3.8-flash'));
         assert.strictEqual(agent.defaultModel, existingDefault);
         assert.strictEqual(agent.cliVersionResolved, AGENT_DEFAULT_VERSIONS.antigravity);
     });
@@ -435,7 +437,7 @@ test('retired Vibe defaults migrate to Medium even when it was already enabled',
             cliVersionType: 'default', cliVersionResolved: '2.25.4' });
         assert.equal(migrateAgentConfig(agent), true);
         assert.equal(agent.defaultModel, 'mistral-medium-3.5');
-        assert.equal(agent.cliVersionResolved, '3.1.5');
+        assert.equal(agent.cliVersionResolved, '3.2.2');
         assert.ok(!agent.supportedModels.includes(retired));
         assert.ok(agent.supportedModels.includes('zai-glm-5-3'));
         assert.equal(migrateAgentConfig(agent), false);
@@ -451,10 +453,29 @@ test('Pi model selection stays empty until setup is complete', () => {
     assert.equal(migrateAgentConfig(agent), false);
 });
 
+test('Pi agents move from the retired Devstral 2 preset to Mistral Medium 3.5', () => {
+    const devstral = 'pi-openrouter/mistralai/devstral-2512';
+    const medium = 'pi-openrouter/mistralai/mistral-medium-3-5';
+    const agent = createAgent({ type: 'pi', supportedModels: [devstral, `${devstral}:high`, 'pi-anthropic/claude-sonnet-5-5'],
+        defaultModel: devstral, modelCustomLabels: { [devstral]: 'mistral-coder' }, modelReasoningLevels: { [devstral]: 'high' } });
+    assert.equal(migrateAgentConfig(agent), true);
+    assert.deepEqual(agent.supportedModels, [medium, `${medium}:high`, 'pi-anthropic/claude-sonnet-5-5']);
+    assert.equal(agent.defaultModel, medium);
+    assert.deepEqual(agent.modelCustomLabels, { [medium]: 'mistral-coder' });
+    assert.deepEqual(agent.modelReasoningLevels, { [medium]: 'high' });
+    assert.equal(migrateAgentConfig(agent), false);
+
+    const both = createAgent({ type: 'pi', supportedModels: [medium, devstral], defaultModel: medium,
+        modelCustomLabels: { [medium]: 'medium', [devstral]: 'devstral' } });
+    assert.equal(migrateAgentConfig(both), true);
+    assert.deepEqual(both.supportedModels, [medium]);
+    assert.deepEqual(both.modelCustomLabels, { [medium]: 'medium', [devstral]: 'devstral' });
+});
+
 test('Antigravity migration preserves colliding custom labels and default effort', () => {
-    const low = 'antigravity-gemini-3.8-flash-low';
-    const high = 'antigravity-gemini-3.8-flash-high';
-    const base = 'antigravity-gemini-3.8-flash';
+    const low = 'antigravity-gemini-4-carbon-low';
+    const high = 'antigravity-gemini-4-carbon-high';
+    const base = 'antigravity-gemini-4-carbon';
     const agent = createAgent({ type: 'antigravity', supportedModels: [low, high], defaultModel: high,
         modelCustomLabels: { [low]: 'quick-work', [high]: 'deep-review' } });
     assert.equal(migrateAgentConfig(agent), true);
@@ -516,40 +537,53 @@ test('Antigravity migration rewrites legacy credential paths only', () => {
 });
 
 
-test('Antigravity migration moves retired Gemini 3.6/3.7 Flash selections to Gemini 3.8 Flash', () => {
-    const flash = 'antigravity-gemini-3.8-flash';
-    for (const version of ['3.6', '3.7']) {
+test('Antigravity migration moves retired Gemini 3.6/3.7/3.8 Flash selections to Gemini 4 Hydrogen', () => {
+    const hydrogen = 'antigravity-gemini-4-hydrogen';
+    for (const version of ['3.6', '3.7', '3.8']) {
         for (const effort of ['low', 'medium', 'high'] as const) {
             const base = `antigravity-gemini-${version}-flash`;
             const saved = `${base}-${effort}`;
             const agent = createAgent({ type: 'antigravity', supportedModels: [saved, base], defaultModel: saved,
                 modelCustomLabels: { [saved]: 'retained-flash' } });
             assert.equal(migrateAgentConfig(agent), true);
-            assert.equal(agent.defaultModel, flash);
+            assert.equal(agent.defaultModel, hydrogen);
             assert.ok(!agent.supportedModels.some(model => model.startsWith(base)));
-            assert.equal(agent.supportedModels.filter(model => model === flash).length, 1);
-            assert.equal(agent.modelReasoningLevels?.[flash], effort);
+            assert.equal(agent.supportedModels.filter(model => model === hydrogen).length, 1);
+            assert.equal(agent.modelReasoningLevels?.[hydrogen], effort);
             assert.equal(agent.modelReasoningLevels?.[saved], undefined);
-            // The custom label stays a durable route to 3.8 Flash at the saved effort.
+            // The custom label stays a durable route to Hydrogen at the saved effort.
             assert.equal(agent.modelCustomLabels?.[saved], 'retained-flash');
-            assert.equal(toAntigravityCliModelId(saved), `gemini-3.8-flash-${effort}`);
-            assert.equal(getOpenRouterId(saved), 'google/gemini-3.8-flash');
-            assert.equal(toAntigravityCliModelId(agent.defaultModel!, agent.modelReasoningLevels?.[flash]), `gemini-3.8-flash-${effort}`);
+            assert.equal(toAntigravityCliModelId(saved), `gemini-4-hydrogen-${effort}`);
+            assert.equal(getOpenRouterId(saved), 'google/gemini-4-hydrogen');
+            assert.equal(toAntigravityCliModelId(agent.defaultModel!, agent.modelReasoningLevels?.[hydrogen]), `gemini-4-hydrogen-${effort}`);
             // Runs that reported the old identity still match the selection.
             assert.equal(antigravityModelIdsMatch(saved, `Gemini ${version} Flash (${effort[0].toUpperCase()}${effort.slice(1)})`), true);
             assert.equal(migrateAgentConfig(agent), false);
         }
         const base = `antigravity-gemini-${version}-flash`;
-        // A saved base override carries over, and an existing 3.8 Flash override wins.
+        // A saved base override carries over, and an existing Hydrogen override wins.
         const withOverride = createAgent({ type: 'antigravity', supportedModels: [base], defaultModel: base,
             modelReasoningLevels: { [base]: 'high' } });
         migrateAgentConfig(withOverride);
-        assert.equal(withOverride.defaultModel, flash);
-        assert.deepEqual(withOverride.modelReasoningLevels, { [flash]: 'high' });
-        const both = createAgent({ type: 'antigravity', supportedModels: [base, flash], defaultModel: flash,
-            modelReasoningLevels: { [base]: 'high', [flash]: 'low' } });
+        assert.equal(withOverride.defaultModel, hydrogen);
+        assert.deepEqual(withOverride.modelReasoningLevels, { [hydrogen]: 'high' });
+        const both = createAgent({ type: 'antigravity', supportedModels: [base, hydrogen], defaultModel: hydrogen,
+            modelReasoningLevels: { [base]: 'high', [hydrogen]: 'low' } });
         migrateAgentConfig(both);
-        assert.deepEqual(both.modelReasoningLevels, { [flash]: 'low' });
-        assert.equal(both.supportedModels.filter(model => model === flash).length, 1);
+        assert.deepEqual(both.modelReasoningLevels, { [hydrogen]: 'low' });
+        assert.equal(both.supportedModels.filter(model => model === hydrogen).length, 1);
     }
+});
+
+test('Antigravity migration moves an agent defaulting to discontinued Gemini 3.8 Flash onto Hydrogen', () => {
+    // The config a fresh instance saved while Gemini 3.8 Flash was the catalog default.
+    const flash = 'antigravity-gemini-3.8-flash';
+    const hydrogen = 'antigravity-gemini-4-hydrogen';
+    const agent = createAgent({ type: 'antigravity', supportedModels: [flash, ...AGENT_DEFAULTS.antigravity.defaultModels],
+        defaultModel: flash, cliVersionType: 'default', cliVersionResolved: AGENT_DEFAULT_VERSIONS.antigravity });
+    assert.equal(migrateAgentConfig(agent), true);
+    assert.equal(agent.defaultModel, hydrogen);
+    assert.deepEqual(agent.supportedModels, AGENT_DEFAULTS.antigravity.defaultModels);
+    assert.equal(toAntigravityCliModelId(agent.defaultModel), 'gemini-4-hydrogen-medium');
+    assert.equal(migrateAgentConfig(agent), false);
 });

@@ -68,3 +68,27 @@ test('a failed append does not fail the timeline event', async () => {
     await createJournal(database);
   }
 });
+
+test('a direct merge decision recorded once per head writes one timeline event and one journal event however often it repeats', async () => {
+  await database('tasks').insert({ task_id: 'task-1', repository: 'acme/repo', issue_number: 70, created_at: '2026-11-12T09:00:00.000Z' });
+  const refusal = {
+    repository: 'acme/repo', prNumber: 70, taskId: 'task-1', opportunity: 'check_merge' as const, headSha: 'head1', action: 'refused' as const,
+    decision: { arm: false, reason: 'ultrafix_failed' as const, opportunity: 'check_merge' as const }, oncePerHead: true,
+  };
+  assert.equal(await recordAutoMergeDecisionEvent(refusal, deps, log), true);
+  assert.equal(await recordAutoMergeDecisionEvent(refusal, deps, log), false, 'a repeat for the same head records nothing');
+  const events = await journal();
+  assert.equal(events.length, 1);
+  assert.deepEqual(events[0].payload, {
+    reason: 'ultrafix_failed', arm: false, opportunity: 'check_merge', prNumber: 70, action: 'refused', headSha: 'head1',
+  });
+  const timeline = await database('task_history').where({ task_id: 'task-1' }).select('reason');
+  assert.deepEqual(timeline.map(row => row.reason), ['Auto-merge refused for PR #70: ultrafix_failed']);
+
+  // A different reason for the same head, and a merge, are new decisions.
+  await recordAutoMergeDecisionEvent({ ...refusal, decision: { ...refusal.decision, reason: 'review_failed' as const } }, deps, log);
+  await recordAutoMergeDecisionEvent({ ...refusal, action: 'merged' as const, decision: { arm: true, reason: 'armed' as const, opportunity: 'check_merge' as const } }, deps, log);
+  assert.deepEqual((await journal()).map(event => [event.payload.reason, event.payload.action]),
+    [['ultrafix_failed', 'refused'], ['review_failed', 'refused'], ['armed', 'merged']]);
+  assert.equal((await database('task_history').where({ task_id: 'task-1' })).length, 3);
+});

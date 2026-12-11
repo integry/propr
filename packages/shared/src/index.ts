@@ -8,6 +8,7 @@ export {
   CODEX_MODELS,
   ANTIGRAVITY_MODELS,
   ANTIGRAVITY_RETAINED_MODELS,
+  CLAUDE_RETAINED_MODELS,
   OPENCODE_MODELS,
   VIBE_MODELS,
   PI_MODELS,
@@ -291,7 +292,7 @@ export {
 } from './labelUtils.js';
 
 // Export the default review guidance (the overridable part of the /review prompt)
-export { ADDRESSED_FINDINGS_REVIEW_GUIDANCE, DECLINED_FINDINGS_REVIEW_GUIDANCE, DEFAULT_REVIEW_GUIDANCE, EPIC_INTEGRATION_REVIEW_GUIDANCE } from './reviewPrompt.js';
+export { ADDRESSED_FINDINGS_REVIEW_GUIDANCE, DECLINED_FINDINGS_REVIEW_GUIDANCE, DEFAULT_REVIEW_GUIDANCE, EPIC_INTEGRATION_REVIEW_GUIDANCE, OUT_OF_SCOPE_DECLINES_REVIEW_GUIDANCE, SCOPE_EXCLUSIONS_REVIEW_GUIDANCE } from './reviewPrompt.js';
 
 export {
   REVIEW_REPOSITORY_ACCESS_MODES,
@@ -331,6 +332,7 @@ export * from './reviewFeedbackIds.js';
 export * from './agentMarkerLines.js';
 export * from './declinedFindings.js';
 export * from './validatedFindings.js';
+export * from './scopeExclusions.js';
 
 // Export the owner/repo slug parser shared by the CLI and API
 export { parseProjectSlug } from './projectSlug.js';
@@ -627,7 +629,8 @@ export * from './goalCreation.js';
 export { ANTIGRAVITY_COMPATIBILITY_ROUTES, ANTIGRAVITY_COMPATIBILITY_ALIASES, getAntigravityCompatibilityRoute, getModelInfoWithAntigravityCompatibility, antigravitySupportedModel, agentSupportsSavedModel, currentAntigravityModel } from './antigravityCompatibility.js';
 export { ANTIGRAVITY_FILE_TOKEN_ENV, ANTIGRAVITY_FILE_TOKEN_SIGN_IN_COMMAND, ANTIGRAVITY_TOKEN_FILE, ANTIGRAVITY_KEYRING_MARKER_FILE, ANTIGRAVITY_KEYRING_LOGIN_GUIDANCE, ANTIGRAVITY_EXISTING_LOGIN_HINT, ANTIGRAVITY_MANAGED_LOGIN_HINT, antigravityMissingLoginReason, isAntigravityMissingLoginOutput, antigravityLoginFailureReason, type AntigravityMissingLoginOptions } from './antigravityKeyringLogin.js';
 export { OPENCODE_RETIRED_MODEL_ROUTES, OPENCODE_RETIRED_MODEL_ALIASES, currentOpenCodeModel, retiredOpenCodeModelLabel } from './openCodeCompatibility.js';
-export { claudeModelRetirement, currentClaudeModel, isClaudeModelRetired } from './claudeCompatibility.js';
+export { PI_RETIRED_MODEL_ROUTES, PI_RETIRED_MODEL_ALIASES, currentPiModel } from './piCompatibility.js';
+export { claudeModelRetirement, claudeRetainedModelForLabel, currentClaudeModel, isClaudeModelRetired } from './claudeCompatibility.js';
 export * from './goalBlockers.js';
 export * from './goalWait.js';
 
@@ -675,6 +678,7 @@ export * from './pluginContract.js';
 
 export { sqliteTimestampMs } from './sqliteTimestamp.js';
 export { AGENT_FAILURE_LINE_MAX_CHARS, agentFailureLine } from './agentFailureLine.js';
+export { CLAUDE_LOGIN_EXPIRED_FAILURE_SENTENCE, isClaudeLoginExpiredFailure } from './claudeLoginExpiry.js';
 export { UNFINISHED_NO_CHANGE_HEADLINE, UNFINISHED_RUN_HEADLINE, committedFilesList, isUnfinishedRun, unfinishedRunWarning } from './unfinishedRun.js';
 export * from './planItemGraph.js';
 export {
@@ -704,6 +708,7 @@ export * from './repositoryEventWait.js';
 // Opt-in control-plane idle shutdown: settings, Redis keys and wake hint shapes.
 export * from './idleShutdown.js';
 export * from './flyLaunch.js';
+export * from './proprRelease.js';
 // GitHub OAuth device flow (public client ID only): code request and token poll steps.
 export * from './githubDeviceFlow.js';
 export { DEFAULT_SPRITE_TASK_POOL_SIZE, DEFAULT_SPRITE_TOKEN_CAP, spriteCapacityConfig, spriteTaskPoolSizeKey } from './spriteCapacity.js';
@@ -723,3 +728,4 @@ export * from './tarArchive.js';
 export * from './computeUsageParsers.js';
 export * from './runnerProtocol.js';
 export * from './runnerTransport.js';
+export * from './proprChannel.js';

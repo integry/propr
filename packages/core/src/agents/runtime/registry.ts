@@ -1,9 +1,10 @@
+import { AGENT_EXECUTION_RUNTIME_LABELS } from '@propr/shared';
 import type { ExecutionResult } from '../../claude/docker/dockerExecutor.js';
 import { createWorkspaceTransport, runWithWorkspaceTransport } from '../../git/workspaceTransport.js';
 import { runtimeWorkspaceTransports, WORKSPACE_TRANSPORT_ENV } from '../../git/workspaceTransportMode.js';
 import { NetworkPolicyError, resolveAgentRunNetworkPolicy, sameNetworkPolicy } from '../../network/egressExecution.js';
 import { stageAgentRunCredentials } from '../credentials/hostCredentialStaging.js';
-import type { AgentConfig } from '../types.js';
+import type { AgentConfig, AgentType } from '../types.js';
 import { agentRunSpecNetworkPolicy, assertAgentRunNetworkRepresentationsAgree, isValidRestrictedAgentRunNetworkPolicy, sameAgentRunNetworkPolicy, withAgentRunNetworkPolicy } from './agentRunNetworkPolicy.js';
 import { withComputeCost } from './computeUsage.js';
 import { DOCKER_RUNTIME_CAPABILITIES, DockerRuntime, type AgentRunOptions } from './dockerRuntime.js';
@@ -11,7 +12,8 @@ import { FlyMachinesRuntime } from './flyMachinesRuntime.js';
 import { SpritesRuntime } from './spritesRuntime.js';
 import { REMOTE_AGENT_RUNTIME, RemoteRunnerRuntime, remoteRunnerRuntimeFor } from './remoteRunnerRuntime.js';
 import { AgentRuntimeCapabilityError, runtimeAppliesAnyExtension, type AgentRuntimeCapability, type ExtensionRuntime } from './extensionCapabilities.js';
-import type { AgentExecutionAdmission, AgentRunConfigSelection, AgentRunNetworkRestriction, AgentRunSpec, AgentRuntime, AgentRuntimeCapabilities, AgentRuntimeCapacity, WorkspaceTransportMode } from './types.js';
+import type { AgentExecutionAdmission, AgentRunConfigSelection, AgentRunHandle, AgentRunNetworkRestriction, AgentRunSpec, AgentRuntime, AgentRuntimeCapabilities, AgentRuntimeCapacity, WorkspaceTransportMode } from './types.js';
+import { watchRemoteRunStops } from './remoteRunStop.js';
 import { effectiveAgentRunnerLimit } from './agentRunnerLimits.js';
 import { flyMachinesMax } from './fly/capacity.js';
 import type { AdmissionRunnerHooks, AdmissionRunnerRef } from '../agentRunAdmission.js';
@@ -465,11 +467,12 @@ async function launchResolvedRun(runtime: ProviderAgentRuntime, resolved: AgentR
     const staged = runtime.capabilities.supportsBindMounts
         ? stageAgentRunCredentials(resolved, { launchEnvironment: options.extraEnvVars })
         : undefined;
+    const stops = remoteRunStops(runtime, options);
     try {
         const runSpec = staged?.spec ?? resolved;
         const runOptions = staged && Object.keys(staged.secretEnv).length > 0
-            ? { ...options, extraEnvVars: { ...options.extraEnvVars, ...staged.secretEnv } }
-            : options;
+            ? { ...stops.options, extraEnvVars: { ...options.extraEnvVars, ...staged.secretEnv } }
+            : stops.options;
         const startedAt = Date.now();
         // Workspace-free probes are ready to launch. Scratch runs still need
         // the transport to prepare their launch spec.
@@ -477,6 +480,7 @@ async function launchResolvedRun(runtime: ProviderAgentRuntime, resolved: AgentR
         if (mode === 'bind' || workspaceFree) {
             assertAgentRuntimeSupports(runtime, runSpec);
             const handle = runtime.start(runSpec, runOptions);
+            stops.watch(handle);
             try {
                 return finalizeRunResult(runtime.kind, startedAt, await handle.wait());
             } finally {
@@ -486,8 +490,10 @@ async function launchResolvedRun(runtime: ProviderAgentRuntime, resolved: AgentR
         return finalizeRunResult(runtime.kind, startedAt, await runWithWorkspaceTransport(runtime, runSpec, runOptions, {
             transport: await createWorkspaceTransport(mode),
             assertSupported: prepared => assertAgentRuntimeSupports(runtime, prepared),
+            onStart: stops.watch,
         }));
     } finally {
+        await stops.close();
         await staged?.complete();
     }
 }
@@ -536,6 +542,30 @@ async function settleDispatchedRun(runtime: ProviderAgentRuntime, hold: AgentExe
 }
 
 /**
+ * Stop requests for a task's run on a runtime whose handle can interrupt it
+ * (Sprites, Fly Machines). Docker runs watch them in the executor (the abort
+ * checker kills the container); a remote run has no local process, so without
+ * this a pause, input, model change or withdrawn comment would wait for the
+ * agent to end on its own. See {@link watchRemoteRunStops}.
+ */
+function remoteRunStops(runtime: AgentRuntime, options: AgentRunOptions): {
+    options: AgentRunOptions; watch(handle: AgentRunHandle): void; close(): Promise<void>;
+} {
+    const taskId = options.taskId;
+    if (!taskId || runtime.capabilities.supportsBindMounts) return { options, watch: () => {}, close: async () => {} };
+    const aborted = new AbortController();
+    const closers: Array<() => Promise<void>> = [];
+    return {
+        options: { ...options, signal: options.signal ? AbortSignal.any([options.signal, aborted.signal]) : aborted.signal },
+        watch: handle => {
+            if (!handle.interrupt) return;
+            closers.push(watchRemoteRunStops(taskId, { interrupt: () => handle.interrupt!() }, reason => aborted.abort(reason)));
+        },
+        close: async () => { await Promise.all(closers.map(close => close())); },
+    };
+}
+
+/**
  * The result with its compute usage priced: the runtime's own report, or for a
  * runtime that reports none, the wall time the dispatcher observed. The cost is
  * the runtime's, else the `PROPR_COMPUTE_RATES` rate for its kind, else unknown.
@@ -550,19 +580,97 @@ function finalizeRunResult(kind: string, startedAt: number, result: ExecutionRes
 }
 
 /**
- * Native goal sessions keep stdin open for steering and still launch Docker
- * directly from rendered argv. Until runtimes offer an interactive handle,
- * resolve the selection before every launch (unknown names fail here too) and
- * refuse any runtime other than Docker rather than silently using Docker.
+ * Agent types whose goals run on runtimes without bind mounts (Sprites, Fly
+ * Machines). There every goal step is one ordinary run through the clone
+ * workspace transport: input, pause, cancel and model changes apply at the
+ * next boundary, and the provider session travels with each step (see
+ * goalSessionState.ts).
+ *
+ * Claude Code, Codex and Antigravity goal sessions still keep stdin open for
+ * live steering and launch Docker directly from rendered argv, so they stay
+ * Docker-only until their boundary-mode steps exist.
+ */
+export const REMOTE_GOAL_AGENT_TYPES: readonly AgentType[] = Object.freeze(['pi']);
+const REMOTE_GOAL_RUNTIMES: readonly string[] = Object.freeze([SPRITES_AGENT_RUNTIME, FLY_MACHINES_AGENT_RUNTIME]);
+const GOAL_AGENT_LABELS: Readonly<Record<string, string>> = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity CLI', pi: 'Pi' };
+/** The agent types with a goal-session execution path (OpenCode and Mistral Vibe have none). */
+const GOAL_AGENT_TYPES: readonly AgentType[] = Object.freeze(['claude', 'codex', 'antigravity', 'pi']);
+const runtimeLabel = (kind: string) => AGENT_EXECUTION_RUNTIME_LABELS[kind] ?? kind;
+
+/** Whether `kind` runs goals as boundary steps (no bind-mounted goal workspace, no live stdin). */
+export function isRemoteGoalRuntime(kind: string): boolean {
+    return REMOTE_GOAL_RUNTIMES.includes(kind);
+}
+
+/**
+ * Whether a goal for this agent runs as boundary steps on Sprites or Fly
+ * Machines. Each such step is assigned its provider session before it starts
+ * (Pi `--session-id`) and reports it only after the run returns, so a running
+ * step can be interrupted and resumed before any session ID is saved. False
+ * when the runtime cannot be resolved: the goal then keeps Docker's rules.
+ */
+export function runsRemoteGoalSteps(
+    config: (Pick<AgentConfig, 'runtime'> & Partial<Pick<AgentConfig, 'type'>>) | null | undefined,
+    environment: NodeJS.ProcessEnv = process.env,
+): boolean {
+    if (!config?.type || !(REMOTE_GOAL_AGENT_TYPES as readonly string[]).includes(config.type)) return false;
+    try {
+        return isRemoteGoalRuntime(resolveAgentRuntimeKind(config, environment));
+    } catch {
+        return false;
+    }
+}
+
+/** The agent types whose goals `kind` runs; empty when it runs none. */
+export function goalRuntimeAgentTypes(kind: string, environment: NodeJS.ProcessEnv = process.env): readonly AgentType[] {
+    if (isRemoteGoalRuntime(kind)) return nativeGoalRuntimeRefusal(kind, environment, REMOTE_GOAL_AGENT_TYPES[0]) ? [] : REMOTE_GOAL_AGENT_TYPES;
+    return nativeGoalRuntimeRefusal(kind, environment) ? [] : GOAL_AGENT_TYPES;
+}
+
+function remoteGoalRuntimeRefusal(kind: string, agentType: string | undefined): string | undefined {
+    if (!agentType || !(REMOTE_GOAL_AGENT_TYPES as readonly string[]).includes(agentType)) {
+        const runtime = runtimeLabel(kind);
+        const supported = REMOTE_GOAL_AGENT_TYPES.map(type => GOAL_AGENT_LABELS[type]).join(', ');
+        if (!agentType) return `Goals on ${runtime} run only for ${supported}; the agent type was not given`;
+        return `${GOAL_AGENT_LABELS[agentType] ?? agentType} goals are not available on ${runtime}: its goal session is steered live over stdin, which ${runtime} runs cannot provide. `
+            + `Run its goals on Docker; on ${runtime} goals run for ${supported}.`;
+    }
+    const { capabilities } = getAgentRuntime({ runtime: kind });
+    if (!runtimeWorkspaceTransports(capabilities).includes('clone')) {
+        return `Goal sessions on ${runtimeLabel(kind)} need the clone workspace transport`;
+    }
+}
+
+/**
+ * The refusal for a runtime with no goal path, naming only the runtimes that
+ * run goals for `agentType`: Docker for every goal-capable agent, plus Sprites
+ * and Fly Machines for {@link REMOTE_GOAL_AGENT_TYPES}.
+ */
+function unsupportedGoalRuntimeRefusal(kind: string, agentType: string | undefined): string {
+    if (agentType && (REMOTE_GOAL_AGENT_TYPES as readonly string[]).includes(agentType)) {
+        return `${GOAL_AGENT_LABELS[agentType] ?? agentType} goal sessions support only the "${DEFAULT_AGENT_RUNTIME}", "${SPRITES_AGENT_RUNTIME}" and "${FLY_MACHINES_AGENT_RUNTIME}" agent runtimes; "${kind}" is selected`;
+    }
+    const subject = agentType ? `${GOAL_AGENT_LABELS[agentType] ?? agentType} goal sessions` : 'Native goal sessions';
+    return `${subject} support only the "${DEFAULT_AGENT_RUNTIME}" agent runtime; "${kind}" is selected`;
+}
+
+/**
+ * Whether a goal for `agentType` can run on runtime `kind`. Resolve the
+ * selection before every launch (unknown names fail there) and refuse rather
+ * than silently using another runtime.
+ *
+ * Docker runs every goal-capable agent with a bind-mounted workspace and live
+ * steering. Sprites and Fly Machines run the agents in
+ * {@link REMOTE_GOAL_AGENT_TYPES} as boundary steps.
  */
 export function nativeGoalRuntimeRefusal(
     kind: string,
     environment: NodeJS.ProcessEnv = process.env,
+    agentType?: string,
     runtime?: Pick<ProviderAgentRuntime, 'capabilities'>,
 ): string | undefined {
-    if (kind !== DEFAULT_AGENT_RUNTIME) {
-        return `Native goal sessions support only the "${DEFAULT_AGENT_RUNTIME}" agent runtime; "${kind}" is selected`;
-    }
+    if (isRemoteGoalRuntime(kind) && registrations.has(kind)) return remoteGoalRuntimeRefusal(kind, agentType);
+    if (kind !== DEFAULT_AGENT_RUNTIME) return unsupportedGoalRuntimeRefusal(kind, agentType);
     const { capabilities } = runtime ?? getAgentRuntime({ runtime: kind });
     if (!capabilities.supportsBindMounts || !runtimeWorkspaceTransports(capabilities).includes('bind')) {
         return 'Native goal sessions need a runtime that can bind-mount the workspace';
@@ -578,21 +686,30 @@ export function nativeGoalRuntimeRefusal(
  * admission charges it to. Native goal sessions launch on the local Docker
  * runner only: a runner list is not placed, its first Docker runner is used
  * (the built-in `docker` runner when listed), and a list without one is refused
- * as a lone non-Docker runner always was.
+ * as a lone non-Docker runner always was. A goal that runs as boundary steps
+ * on Sprites or Fly Machines (see {@link runsRemoteGoalSteps}) is checked and
+ * charged against the first usable runner it lists instead.
  */
 export function assertNativeGoalRuntime(
-    config?: Pick<AgentConfig, 'runtime'> | null,
+    config?: (Pick<AgentConfig, 'runtime'> & Partial<Pick<AgentConfig, 'type'>>) | null,
     environment: NodeJS.ProcessEnv = process.env,
 ): AdmissionRunnerRef {
     const listed = resolveAgentRunnerList(config, environment);
+    if (runsRemoteGoalSteps(config, environment)) {
+        // Boundary-mode goal steps (Sprites, Fly Machines) run on the first usable runner the agent lists.
+        const remote = listed.find(entry => !entry.refusal)!;
+        const refusal = nativeGoalRuntimeRefusal(remote.runner.kind, environment, config?.type);
+        if (refusal) throw new Error(refusal);
+        return effectiveAdmissionRunnerRef(remote.runner, runtimeForRunner(remote.runner));
+    }
     const docker = listed.find(entry => entry.runner.id === DEFAULT_AGENT_RUNTIME) ?? listed.find(entry => entry.runner.kind === DEFAULT_AGENT_RUNTIME);
     if (!docker) {
-        const refusal = nativeGoalRuntimeRefusal(listed[0].runner.kind, environment, undefined);
+        const refusal = nativeGoalRuntimeRefusal(listed[0].runner.kind, environment, config?.type);
         throw new Error(refusal ?? `Native goal sessions support only the "${DEFAULT_AGENT_RUNTIME}" agent runtime`);
     }
     if (docker.refusal) throw new Error(docker.refusal);
     const runtime = runtimeForRunner(docker.runner);
-    const refusal = nativeGoalRuntimeRefusal(docker.runner.kind, environment, runtime);
+    const refusal = nativeGoalRuntimeRefusal(docker.runner.kind, environment, config?.type, runtime);
     if (refusal) throw new Error(refusal);
     return effectiveAdmissionRunnerRef(docker.runner, runtime);
 }

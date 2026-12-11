@@ -5,7 +5,7 @@ import type {
   PluginCommandInput, PluginContext, PluginEventInput, PluginInvokeInput, PluginLogger, PluginSettingOptionsInput, PluginStateStore, PluginWebhookInput,
 } from './pluginSdk.js';
 import {
-  REPOSITORY_EVENT_TYPES, type EpicQueueAdvancedEventPayload, type EpicQueueBlockedEventPayload, type EpicQueueFinalizationFailedEventPayload, type EpicQueueFinalizedEventPayload, type PlanIssueStatusChangedEventPayload, type RepositoryEvent,
+  REPOSITORY_EVENT_TYPES, type EpicQueueAdvancedEventPayload, type EpicQueueBlockedEventPayload, type EpicQueueFinalizationFailedEventPayload, type EpicQueueFinalizedEventPayload, type PlanIssueStatusChangedEventPayload, type PlanLandedEventPayload, type PlanStartRefusedEventPayload, type PlanWaitingEventPayload, type PlanGenerationStartedEventPayload, type PlanGeneratedEventPayload, type PlanGenerationFailedEventPayload, type RepositoryEvent,
   type ReviewScoredEventPayload, type TaskEventPayload, type TaskTerminalEventPayload, type UltrafixEndedEventPayload,
   type UltrafixStartedEventPayload,
 } from './repositoryEvents.js';
@@ -79,6 +79,12 @@ export const PLUGIN_EVENT_PAYLOAD_FIELDS = {
     codes: 'string[]', errorIssues: 'number[]', warningCodes: 'string[]', issueCount: 'number', acknowledgedBy: 'string', source: 'string',
   },
   'plan.paused': { reason: 'string', spentUsd: 'number', ceilingUsd: 'number', source: 'string' },
+  'plan.landed': { baseBranch: 'string | null', epicPrNumber: 'number | null', mergeSha: 'string | null' },
+  'plan.waiting': { waitingFor: 'string[]', waitingForElsewhere: 'number', source: 'string', replaced: 'boolean' },
+  'plan.start_refused': { code: 'string', reason: 'string', source: 'string' },
+  'plan.generation_started': { runId: 'string', onPrerequisitesLanded: 'string' },
+  'plan.generated': { runId: 'string', onPrerequisitesLanded: 'string', itemCount: 'number' },
+  'plan.generation_failed': { runId: 'string', onPrerequisitesLanded: 'string', reason: 'string' },
   'task.queued': { taskId: 'string', kind: 'string', issueNumber: 'number | null', prNumber: 'number | null', agent: 'string | null', model: 'string | null', attempts: 'number' },
   'task.started': { taskId: 'string', kind: 'string', issueNumber: 'number | null', prNumber: 'number | null', agent: 'string | null', model: 'string | null', attempts: 'number' },
   'task.completed': taskTerminalFields(),
@@ -135,6 +141,12 @@ assertExact<Exact<FieldKey<EpicQueueBlockedEventPayload>, PayloadKeys<'epic_queu
 assertExact<Exact<FieldKey<EpicQueueFinalizationFailedEventPayload>, PayloadKeys<'epic_queue.finalization_failed'>>>();
 assertExact<Exact<FieldKey<EpicQueueFinalizedEventPayload>, PayloadKeys<'epic_queue.finalized'>>>();
 assertExact<Exact<FieldKey<PlanIssueStatusChangedEventPayload>, PayloadKeys<'plan_issue.status_changed'>>>();
+assertExact<Exact<FieldKey<PlanLandedEventPayload>, PayloadKeys<'plan.landed'>>>();
+assertExact<Exact<FieldKey<PlanWaitingEventPayload>, PayloadKeys<'plan.waiting'>>>();
+assertExact<Exact<FieldKey<PlanStartRefusedEventPayload>, PayloadKeys<'plan.start_refused'>>>();
+assertExact<Exact<FieldKey<PlanGenerationStartedEventPayload>, PayloadKeys<'plan.generation_started'>>>();
+assertExact<Exact<FieldKey<PlanGeneratedEventPayload>, PayloadKeys<'plan.generated'>>>();
+assertExact<Exact<FieldKey<PlanGenerationFailedEventPayload>, PayloadKeys<'plan.generation_failed'>>>();
 assertExact<Exact<FieldKey<TaskEventPayload>, PayloadKeys<'task.queued'>>>();
 assertExact<Exact<FieldKey<TaskTerminalEventPayload>, PayloadKeys<'task.completed'>>>();
 

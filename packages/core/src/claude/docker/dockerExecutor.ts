@@ -50,6 +50,8 @@ export interface ExecutionResult {
     watchdogTrip?: AgentWatchdogTrip;
     /** What the agent's sandbox consumed; set by the agent runtime for agent runs only. */
     computeUsage?: AgentRunComputeUsage;
+    /** Set when the run was ended at a goal boundary through its handle's `interrupt` after its agent started. */
+    interrupted?: boolean;
 }
 export interface RunningTaskContainer { id: string; name: string; }
 export type TaskContainerLiveness = 'running' | 'stopped' | 'not_found' | 'unavailable';

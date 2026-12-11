@@ -15,6 +15,8 @@ import {
 import { buildAntigravityTranscriptArgs } from './antigravityTranscriptPaths.js';
 
 const ANTIGRAVITY_CONTAINER_SOURCE_CONFIG_PATH = '/home/node/.gemini-source';
+/** Set to `none` when the run deliberately has no GitHub token. */
+export const ANTIGRAVITY_GITHUB_ACCESS_ENV = 'PROPR_GITHUB_ACCESS';
 const GITHUB_CREDENTIAL_ENV_PATTERN = /^(?:GH|GITHUB)_.*(?:TOKEN|KEY|SECRET|PASSWORD|PAT|PRIVATE_KEY)$/;
 
 export interface AntigravityDockerArgsParams {
@@ -116,6 +118,10 @@ export function buildAntigravityRunSpec(params: AntigravityDockerArgsParams): Ag
     }
     builder.credentialBind(configPath, configMountTarget, false, { provider: 'antigravity', store: 'config', perRun: executionMode === 'task' });
     if (!repositoryInspection) builder.env('GH_TOKEN', githubToken).env('GITHUB_TOKEN', githubToken);
+    // Runs given no GitHub token on purpose (repository inspection, analysis on a
+    // runtime without the worker's checkout) say so, so the entrypoint does not
+    // warn about a missing token the run never needed.
+    if (repositoryInspection || !githubToken) builder.env(ANTIGRAVITY_GITHUB_ACCESS_ENV, 'none');
     builder.env('ANTIGRAVITY_CLI', '1').env('ANTIGRAVITY_CLI_TRUST_WORKSPACE', 'true');
     if (readOnlyWorkspace) builder.env('PROPR_REPO_SETUP', '0');
     if (executionMode === 'task') builder.env('PROPR_EPHEMERAL_STATE', '1');

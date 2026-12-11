@@ -19,15 +19,27 @@ const runnerMock = await mock.module('../../core/src/services/agentTankBundledRu
   namedExports: {
     buildBundledAgentTankConfig: () => '',
     canRunBundledAgentTank: async () => true,
+    bundledAgentTankAvailability: async () => ({ usable: true, agents: 1, transports: ['docker'] }),
+    getBundledAgentTankProbeIssue: () => undefined,
     parseBundledAgentTankOutput: () => ({}),
     getCachedBundledStatuses: () => bundledSnapshot,
     getBundledStatusesForDelta: () => bundledSnapshot,
     getBundledStatusForAlias: () => undefined,
     clearBundledAgentTankCache: () => {},
+    getBundledUsageView: async (current: Record<string, AgentStatusResponse> | undefined) => {
+      await bundledGate;
+      return { agents: current ?? {}, measuredAt: {}, stale: [] };
+    },
+    isBundledRefreshDeferred: () => false,
     scheduleBundledRefresh: () => {},
     refreshBundledStatuses: async () => {
       bundledReads += 1;
       await bundledGate;
+      return bundledSnapshot;
+    },
+    // Display reads never wait for a probe; the held view stands in for one in flight.
+    readBundledStatusesWithoutWaiting: () => {
+      bundledReads += 1;
       return bundledSnapshot;
     },
   },
@@ -230,6 +242,13 @@ for (const kind of ['shell', 'watcher'] as const) {
     const watcher = new AgentTankUsageWatcher({
       hasListeners: () => true,
       publish: () => { events.push(USAGE_UPDATE); },
+      // Bundled reads answer without waiting for a probe; the gate holds the
+      // read the way a slow one would.
+      readStatuses: async () => {
+        const statuses = await core.getAgentTankStatuses();
+        await bundledGate;
+        return statuses;
+      },
     });
     return { sample: () => watcher.probeOnce(), close: () => watcher.close(), events };
   }

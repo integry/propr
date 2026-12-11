@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Visual previews on Fly and local Docker.** The agent image now includes
+  headless Chromium's system libraries and fonts (the list Sprite setup
+  installs) and a static `ffmpeg` with libx264, so screenshots and H.264
+  MP4/GIF recordings work on Fly Machines and local Docker. `ffmpeg` is a
+  pinned FFmpeg-Builds release checked against a SHA-256 committed in
+  `Dockerfile.agent`, not Debian's package, which would add about 420 MiB.
+  Sprite setup installs the same checksum-verified binary and logs a warning
+  when the libraries or `ffmpeg` cannot be installed. `propr admission`
+  and `propr doctor` report whether image and video previews are available, so
+  a failed install or a custom `PROPR_FLY_IMAGE` without them shows the reason. (#4115)
+
 - **`ProPR review` status on pull requests.** After every review ProPR
   publishes its result on the reviewed commit as a `ProPR review` check run,
   or a commit status when the GitHub App may not create check runs: success
@@ -17,6 +28,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runs. It is information only: ProPR never treats it as CI, waits on it or
   merges by it. New Apps request Checks write access; the
   `review_status_check_enabled` setting (on by default) turns it off. (#4047)
+- **MCP tools for `/scope` and `/validate`.** `record_scope_decision` posts a
+  `/scope` decision and its receipt completes when ProPR acknowledges it (or
+  fails with the refusal reason); `validate_review_findings` posts `/validate`
+  for named or all open findings and its receipt reports each finding's verdict
+  and evidence. `get_pull_request_discussion` marks `/scope` comments whose
+  decision is in force with `scopeDecision`, and `comment_on_pull_request`
+  names the tool to use when a message starts a slash command. (#4122)
+- **Graph epics follow dependencies edited on GitHub.** When a graph epic
+  starts, resumes or retries an issue, ProPR reads the GitHub "blocked by"
+  links of its unstarted issues: links between plan issues replace their
+  stored prerequisites, and an open issue outside the plan holds its dependant
+  until the recovery sweep sees it closed (shown as the blocked reason in
+  `get_plan`, the execution queue and the Planner). Only plans whose links were
+  all written at publish are read back; a cycle is a `DEPENDENCY_CYCLE`
+  preflight error and a failed read changes nothing. The
+  `plan_dependency_links_readback` setting (on by default) turns it off. (#4074)
+- **Epic tracking issue.** With the `epic_tracking_issue_enabled` setting on
+  (off by default), starting an epic plan creates one GitHub issue
+  `[Epic] <plan name>` with the plan's brief, a task list of its issues and a
+  link to the epic PR, and attaches each plan issue as a GitHub sub-issue
+  (the task list is the fallback when sub-issues are unavailable). Its number
+  is returned by `get_plan` and the REST plan response as `epicTrackingIssue`,
+  the epic PR links it, issues published later are attached, and ProPR closes
+  it as completed when the plan lands. Labels and comments on it start no
+  task. (#4073)
+
+### Changed
+
+- **Bundled agent versions (December 10 update).** Antigravity CLI 1.5.28,
+  OpenCode 2.5.1 and Pi 1.9.0, with ProPR's own `@earendil-works/pi-ai` moved
+  to 1.9.0 to match Pi. Before an OpenCode Zen run, the run wrapper now lists
+  the models once so OpenCode fetches the current models.dev catalog into its
+  fresh database. (#4165)
+- **Model catalog (December 10 update).** Pi's Devstral 2 preset, retired by
+  Mistral, is replaced by Mistral Medium 3.5 through OpenRouter, and OpenCode
+  Flint 40B Free by Flint 1.1 Free. Saved selections, aliases and labels of
+  the retired models run on their replacements, and Pi agents move to Mistral
+  Medium 3.5 on startup. (#4165)
+- **Bundled agent versions.** Claude Code 2.1.332, Codex 0.175.0, Antigravity
+  CLI 1.5.27, OpenCode 2.5.0, Mistral Vibe 3.2.2 and Pi 1.8.0. Codex 0.175.0
+  exits on `-c` keys outside its legacy list, so the repository scout now turns
+  off the image viewer with `features.view_image=false` instead of
+  `tools.view_image=false`. Vibe runs set `VIBE_CLI_OIDC_ENABLED=0` so stored
+  API keys keep working now that Vibe signs in with OIDC by default. (#4158)
+- **Model catalog.** Claude Sonnet 4.5, retired on 2026-11-30, and OpenCode
+  Beam Free and LongCat 2.5 Free are no longer offered for new selections.
+  Saved selections, aliases and labels run on Claude Sonnet 5.5 and Big
+  Pickle. Claude Opus 4.5 runs on Claude Opus 5.5 from its retirement on
+  2027-01-22. (#4158)
+
+### Fixed
+
+- **Antigravity no longer defaults to the discontinued Gemini 3.8 Flash.**
+  agy rejects `gemini-3.8-flash-*`, so every Antigravity run without an
+  explicit model failed. Gemini 3.8 Flash is gone from the catalog and new
+  Antigravity agents default to Gemini 4 Hydrogen. On startup, agents that
+  list or default to Gemini 3.6, 3.7 or 3.8 Flash move to Hydrogen, and
+  saved selections, the `flash38` alias and `llm-antigravity-flash38` labels
+  run on Hydrogen at the saved effort. Old reports still show Gemini 3.8
+  Flash. (#4151)
 
 ## [0.9.4] - 2026-12-01
 

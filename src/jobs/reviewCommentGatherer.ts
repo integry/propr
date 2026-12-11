@@ -279,6 +279,48 @@ export function extractReviewScore(body: string): number | null {
  * as its lowest member, whichever posted last; blockers from any member remain
  * authoritative.
  */
+function resolvePendingReviewStatusAndScore(
+    unprocessedComments: readonly AIReviewComment[],
+    expectedIds: ReadonlySet<number> | null,
+    expectedResultCount: number | undefined,
+): { reviewStatus: ReviewOutputStatus; latestScore: number | null } {
+    const sorted = [...unprocessedComments].sort(
+        (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime() || b.id - a.id,
+    );
+    const latestReview = sorted[0];
+    const gatheredIds = new Set(unprocessedComments.map(comment => comment.id));
+    const hasCompleteCurrentResultSet = expectedIds === null || (
+        expectedIds.size > 0
+        && expectedIds.size === expectedResultCount
+        && expectedIds.size === gatheredIds.size
+        && [...expectedIds].every(id => gatheredIds.has(id))
+    );
+    const validComments = unprocessedComments.filter(comment => comment.reviewStatus !== 'invalid');
+    const hasCurrentBatchBlocker = expectedIds !== null
+        && validComments.some(comment => comment.reviewStatus === 'valid_with_blockers');
+    const hasAnyInvalid = !hasCompleteCurrentResultSet
+        || unprocessedComments.length === 0
+        || unprocessedComments.some(comment => comment.reviewStatus === 'invalid');
+    const reviewStatus: ReviewOutputStatus = hasCurrentBatchBlocker
+        ? 'valid_with_blockers'
+        : hasAnyInvalid
+            ? 'invalid'
+            : unprocessedComments.some(comment => comment.reviewStatus === 'valid_with_blockers')
+                ? 'valid_with_blockers'
+                : 'valid_clean';
+
+    // A known result set (one multi-model job) scores as its lowest valid
+    // reviewer, as the PR status shows it; without one, the newest review
+    // scores. When a clean panel is incomplete/invalid, the set stays unscored.
+    const scoreSource = hasCurrentBatchBlocker ? validComments : unprocessedComments;
+    const roundScores = scoreSource.map(comment => comment.score);
+    const roundScore = expectedIds === null || roundScores.length === 0
+        ? latestReview?.score ?? null
+        : roundScores.every(score => typeof score === 'number') ? Math.min(...roundScores as number[]) : null;
+
+    return { reviewStatus, latestScore: reviewStatus === 'invalid' ? null : roundScore };
+}
+
 export async function getPendingReviewState(
     allComments: PRComment[],
     options: PendingReviewOptions,
@@ -291,40 +333,21 @@ export async function getPendingReviewState(
         : allComments.filter(comment => expectedIds.has(comment.id));
     const unprocessedComments = await gatherUnprocessedReviewComments(scopedComments, options);
 
-    // Every output produced by a multi-model job is authoritative. Missing or
-    // malformed output invalidates the result set, and any blocker takes
-    // precedence over otherwise-clean reviews.
-    const sorted = [...unprocessedComments].sort(
-        (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime() || b.id - a.id,
-    );
-    const latestReview = sorted[0];
-    const gatheredIds = new Set(unprocessedComments.map(comment => comment.id));
+    // Every output produced by a multi-model job is authoritative. Any valid
+    // reviewer reporting merge blockers takes precedence so Ultrafix advances
+    // straight to `/fix` instead of discarding valid blockers when a sibling
+    // reviewer fails parsing. Clean completion (`valid_clean`) still requires
+    // every expected result in the batch to be present and valid.
     const expectedResultCount = options.currentReviewResultCount ?? expectedIds?.size;
-    const hasCompleteCurrentResultSet = expectedIds === null || (
-        expectedIds.size > 0
-        && expectedIds.size === expectedResultCount
-        && expectedIds.size === gatheredIds.size
-        && [...expectedIds].every(id => gatheredIds.has(id))
+    const { reviewStatus, latestScore } = resolvePendingReviewStatusAndScore(
+        unprocessedComments,
+        expectedIds,
+        expectedResultCount,
     );
-    const reviewStatus: ReviewOutputStatus = !hasCompleteCurrentResultSet
-        || unprocessedComments.length === 0
-        || unprocessedComments.some(comment => comment.reviewStatus === 'invalid')
-        ? 'invalid'
-        : unprocessedComments.some(comment => comment.reviewStatus === 'valid_with_blockers')
-            ? 'valid_with_blockers'
-            : 'valid_clean';
-
-    // A known result set (one multi-model job) scores as its lowest reviewer,
-    // as the PR status shows it; without one, the newest review scores.
-    // A member without a score leaves the set unscored.
-    const roundScores = unprocessedComments.map(comment => comment.score);
-    const roundScore = expectedIds === null || roundScores.length === 0
-        ? latestReview?.score ?? null
-        : roundScores.every(score => typeof score === 'number') ? Math.min(...roundScores as number[]) : null;
 
     return {
         unprocessedComments,
-        latestScore: reviewStatus === 'invalid' ? null : roundScore,
+        latestScore,
         hasPendingReview: unprocessedComments.some(comment => comment.actionableFindings.length > 0),
         reviewStatus,
         isPartial: unprocessedComments.some(comment => comment.isPartial),

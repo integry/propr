@@ -33,6 +33,8 @@ function extractMarkdownTargets(markdown: string): Set<string> {
   const targets = new Set<string>();
   const markdownLink = /!?\[[^\]\r\n]*\]\((?:<([^>\r\n]+)>|([^\s)\r\n]+))\)/g;
   for (const match of markdown.matchAll(markdownLink)) targets.add(match[1] ?? match[2]);
+  // GitHub renders a video player only for a bare attachment URL on its own line.
+  for (const match of markdown.matchAll(/^(https:\/\/\S+)$/gm)) targets.add(match[1]);
   return targets;
 }
 

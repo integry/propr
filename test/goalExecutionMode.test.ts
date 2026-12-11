@@ -413,6 +413,25 @@ describe('native goal provider contract', () => {
     assert.match(capability.reason || '', /noninteractive native \/goal/);
   });
 
+  test('goals on Sprites and Fly Machines run Pi at boundaries without a Docker probe and refuse live-steered agents', async () => {
+    let probes = 0;
+    const capabilityProbe = new GoalCapabilityProbe(100, Date.now, async () => { probes += 1; throw new Error('no Docker daemon'); });
+    for (const runtime of ['sprites', 'fly-machines']) {
+      const agents = (['pi', 'claude', 'codex', 'antigravity'] as const).map(type => ({ config: { ...baseConfig(type), id: `${type}-${runtime}`, runtime }, goalCapable: true }) as Agent);
+      const [pi, ...live] = await capabilityProbe.getAll(agents);
+      assert.equal(pi.goalCapable, true);
+      assert.equal(pi.steering, 'boundary');
+      assert.equal(pi.runtime, runtime);
+      assert.equal(pi.controls.liveInput, false);
+      assert.equal(pi.lifecycle?.runningInput, 'safe-boundary-resume');
+      for (const capability of live) {
+        assert.equal(capability.goalCapable, false);
+        assert.match(capability.reason || '', /goals are not available on (Sprites|Fly Machines): its goal session is steered live over stdin/);
+      }
+    }
+    assert.equal(probes, 0, 'remote runtimes never start a local Docker probe');
+  });
+
   test('unsupported capability results expire and can be explicitly rechecked', async () => {
     let now = 1_000;
     let probes = 0;

@@ -1,5 +1,5 @@
 import { assertNativeLogAdmission, prepareProviderCapture, attachProviderCapture, type DiagnosticAgent } from '../../diagnostics/managedLogRuntime.js';
-import { toAntigravityCliModelId } from './antigravityModelIds.js';
+import { antigravityRequestedCliModel } from './antigravityModelIds.js';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { promisify } from 'node:util';
 import { GOAL_CONTINUE_INPUT, NATIVE_GOAL_COMMAND_PREFIX, parseGoalCheckpointDeclaration } from '../../goals.js';
@@ -397,7 +397,7 @@ export async function executeAntigravityNativeGoal(
     const startSegment: StartAntigravitySegment = async (message, segmentOptions) => {
         if (ownership?.signal.aborted) throw getExecutionAbortError(ownership.signal)!;
         if (expired) throw new Error('Antigravity native goal attempt exceeded its execution timeout');
-        const runner = assertNativeGoalRuntime({ runtime: launch.runtime });
+        const runner = assertNativeGoalRuntime({ runtime: launch.runtime, type: 'antigravity' });
         const dockerArgs = await launch.buildDockerArgs(segmentOptions);
         // Minting is asynchronous: cancellation or timeout may have won meanwhile.
         if (ownership?.signal.aborted) throw getExecutionAbortError(ownership.signal)!;
@@ -414,7 +414,7 @@ export async function executeAntigravityNativeGoal(
         // Print mode reads the prompt from non-TTY stdin, avoiding argv limits.
         child.stdin?.end(message);
         void detectContainer(getDockerRunContainerName(args), options.onContainerId);
-        return new AntigravityGoalStream(child, output, launch.requestedCliModel ?? (launch.model !== 'unknown' ? toAntigravityCliModelId(launch.model, options.reasoningLevel) : undefined));
+        return new AntigravityGoalStream(child, output, launch.requestedCliModel ?? (launch.model !== 'unknown' ? antigravityRequestedCliModel(launch.model, options.reasoningLevel) : undefined));
     };
     let run: Awaited<ReturnType<typeof runAntigravityGoalProtocol>> | undefined;
     let failure: string | undefined;

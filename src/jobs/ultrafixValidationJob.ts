@@ -5,7 +5,7 @@
  * - The run receives the selected findings the loop's validation mode calls
  *   for (ultrafixValidationStep.ts); none starts when there are none.
  * - Afterwards the loop continues with `validate` as the completed action:
- *   `not_reproduced` findings are declined, and the fix runs on what is left,
+ *   `not_reproduced` and `out_of_scope` findings are declined, and the fix runs on what is left,
  *   or the next review runs when nothing is left.
  * - A failed run declines nothing and the loop continues with the fix on all
  *   selected findings.

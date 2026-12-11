@@ -1,13 +1,11 @@
 import type { Knex } from 'knex';
 import type { PullRequestEvent } from '@octokit/webhooks-types';
-import { db } from '../db/connection.js';
-import { replayableTransaction } from '../db/sqliteRetry.js';
-import { appendRepositoryEvent } from './repositoryEventJournal.js';
 import logger from '../utils/logger.js';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { findPlanIssueByRepoAndPR } from '../config/planIssueManager.js';
 import { markEpicQueueAwaitingHumanMerge } from './taskPlanning/epicQueueHumanMerge.js';
 import { parseRepositoryWorkflow, WORKFLOW_MAX_BYTES, WORKFLOW_PATH } from '../workflow/repositoryWorkflow.js';
+import { recordAutoMergeDecisionEvent } from './autoMergeDecisionEvents.js';
 import {
     decideAutoMerge,
     describeAutoMergeDecision,
@@ -16,6 +14,8 @@ import {
     type AutoMergePolicyInput,
     type AutoMergePolicyMethod,
 } from '../workflow/autoMergePolicy.js';
+
+export { recordAutoMergeDecisionEvent, type AutoMergeDecisionEventReason, type CheckMergeRefusalReason } from './autoMergeDecisionEvents.js';
 
 /** The subset of Octokit the gate uses, so tests can supply a fake GitHub client. */
 export interface AutoMergeGateOctokit {
@@ -195,96 +195,6 @@ export async function resolveDirectMergeMethod(input: {
         return 'squash';
     }
     return (await resolveMergeMethod(octokit, input.owner, input.repo)).toLowerCase() as AutoMergePolicyMethod;
-}
-
-/** Find the task whose timeline records this decision. */
-async function resolveDecisionTaskId(database: Knex, repository: string, numbers: number[]): Promise<string | null> {
-    const row = await database('tasks').where({ repository }).whereIn('issue_number', numbers)
-        .orderBy('created_at', 'desc').first('task_id');
-    return row?.task_id ?? null;
-}
-
-interface AutoMergeDecisionEventInput {
-    repository: string; prNumber: number; issueNumber?: number; taskId?: string;
-    opportunity: AutoMergeOpportunity; decision: AutoMergeDecision; headSha?: string; baseRef?: string;
-    /** `branch_updated`/`waiting` are `require_up_to_date` decisions taken instead of a merge. */
-    action?: 'disarmed' | 'branch_updated' | 'waiting';
-    /** Base commit the head was compared with (`require_up_to_date`). */
-    baseSha?: string;
-}
-
-const DECISION_VERBS: Record<NonNullable<AutoMergeDecisionEventInput['action']>, string> = {
-    disarmed: 'disarmed', branch_updated: 'updated the branch', waiting: 'waiting',
-};
-
-function decisionEventMetadata(input: AutoMergeDecisionEventInput): Record<string, unknown> {
-    const { decision } = input;
-    return {
-        reason: decision.reason, arm: decision.arm, opportunity: input.opportunity, prNumber: input.prNumber,
-        ...(input.action ? { action: input.action } : {}),
-        ...(decision.matchedPaths?.length ? { matchedPaths: decision.matchedPaths } : {}),
-        ...(decision.method ? { method: decision.method } : {}),
-        ...(decision.detail ? { detail: decision.detail } : {}),
-        ...(input.headSha ? { headSha: input.headSha } : {}),
-        ...(input.baseRef ? { baseRef: input.baseRef, policyPath: WORKFLOW_PATH } : {}),
-        ...(input.baseSha ? { baseSha: input.baseSha } : {}),
-    };
-}
-
-/**
- * Journal an auto-merge decision. The same decision for the same head is one
- * event, however often the opportunity is re-evaluated. Never throws.
- */
-async function journalAutoMergeDecision(database: Knex, input: AutoMergeDecisionEventInput, occurredAt: number, log: Log): Promise<void> {
-    const outcome = input.action ?? (input.decision.arm ? 'armed' : 'not_armed');
-    await appendRepositoryEvent(database, {
-        repository: input.repository, domain: 'pull_request', type: 'auto_merge_decision', entityId: input.prNumber,
-        prNumber: input.prNumber, issueNumber: input.issueNumber ?? null, headSha: input.headSha ?? null,
-        payload: decisionEventMetadata(input), occurredAt: new Date(occurredAt),
-        dedupeKey: input.headSha ? `pr:${input.prNumber}:auto_merge:${input.headSha}:${input.opportunity}:${outcome}:${input.decision.reason}` : null,
-    }, { log });
-}
-
-/** Write one task timeline event (and one journal event) for an auto-merge decision. Never throws. */
-export async function recordAutoMergeDecisionEvent(input: AutoMergeDecisionEventInput, deps: AutoMergeGateDependencies = {}, log: Log = logger): Promise<boolean> {
-    const database = deps.database ?? db;
-    const { decision } = input;
-    const occurredAt = (deps.now ?? Date.now)();
-    let journaled = false;
-    try {
-        // Without a known issue, the PR's plan issue (or a PR follow-up task) owns the timeline.
-        const issueNumber = input.issueNumber ?? (input.taskId ? undefined : (await findPlanIssueByRepoAndPR(input.repository, input.prNumber))?.issue_number);
-        const numbers = [issueNumber, input.prNumber].filter((value): value is number => Number.isInteger(value));
-        const taskId = input.taskId ?? await resolveDecisionTaskId(database, input.repository, numbers);
-        if (!taskId) {
-            log.info({ repository: input.repository, prNumber: input.prNumber, reason: decision.reason }, 'No task found for auto-merge decision event');
-            journaled = true;
-            await journalAutoMergeDecision(database, input, occurredAt, log);
-            return false;
-        }
-        const verb = input.action ? DECISION_VERBS[input.action] : decision.arm ? 'armed' : 'not armed';
-        // Repeat the latest lifecycle state so the event never changes the task's derived state.
-        // The read and the append share one write transaction (SQLite opens it with BEGIN
-        // IMMEDIATE), so a lifecycle transition cannot land between them; "latest" uses the
-        // same history_id order lifecycle readers use, and a replay re-reads it.
-        await database.transaction(async trx => {
-            const latest = await trx('task_history').where({ task_id: taskId }).orderBy('history_id', 'desc').first('state');
-            await trx('task_history').insert({
-                task_id: taskId,
-                state: latest?.state ?? 'completed',
-                timestamp: new Date(occurredAt).toISOString(),
-                reason: `Auto-merge ${verb} for PR #${input.prNumber}: ${decision.reason}`,
-                metadata: JSON.stringify({ autoMergeDecision: decisionEventMetadata(input) }),
-            });
-            await journalAutoMergeDecision(trx, input, occurredAt, log);
-        }, replayableTransaction());
-        return true;
-    } catch (error) {
-        log.warn({ repository: input.repository, prNumber: input.prNumber, error: (error as Error).message }, 'Failed to record auto-merge decision event');
-        // The journal does not depend on the task timeline.
-        if (!journaled) await journalAutoMergeDecision(database, input, occurredAt, log);
-        return false;
-    }
 }
 
 async function postDecisionComment(target: { owner: string; repo: string; prNumber: number }, body: string, octokit: AutoMergeGateOctokit | null, log: Log): Promise<void> {

@@ -669,6 +669,8 @@ export interface PRAutoMergeInfo {
     hasUltrafixLabel?: boolean;
     hasActiveUltrafixLoop?: boolean;
     ultrafixCompletionStatus?: 'succeeded' | 'failed' | null;
+    /** When the loop reached its terminal state (ISO); a failed loop is lifted only by a later review. */
+    ultrafixCompletedAt?: string | null;
     ultrafixStateUnavailable?: boolean;
     isDraft: boolean;
     baseBranch: string;
@@ -683,6 +685,8 @@ export interface PRAutoMergeInfo {
     headLabel?: string;
     /** GitHub PR state (`open` or `closed`); absent when the PR could not be read. */
     state?: string;
+    /** The PR's current head commit; the auto-merge evaluation reads the review of this head. */
+    headSha?: string;
     /** Set when the PR could not be read; every other field is then a placeholder. */
     unavailable?: boolean;
 }
@@ -830,7 +834,7 @@ export async function getUltrafixLoopState(
     owner: string,
     repoName: string,
     prNumber: number
-): Promise<{ active: boolean; completionStatus: 'succeeded' | 'failed' | null; unavailable?: boolean } | null> {
+): Promise<{ active: boolean; completionStatus: 'succeeded' | 'failed' | null; completedAt?: string | null; unavailable?: boolean } | null> {
     try {
         const [rawState, rawCurrentWorkEpoch] = await getUltrafixStateRedis().mget(
             getUltrafixStateKey(owner, repoName, prNumber),
@@ -838,15 +842,20 @@ export async function getUltrafixLoopState(
         );
         if (!rawState) return null;
 
-        const parsedState = JSON.parse(rawState) as { active?: unknown; completionStatus?: unknown; workEpoch?: unknown };
+        const parsedState = JSON.parse(rawState) as { active?: unknown; completionStatus?: unknown; workEpoch?: unknown; completedAt?: unknown };
         const stateWorkEpoch = typeof parsedState.workEpoch === 'number' ? parsedState.workEpoch : 0;
         const currentWorkEpoch = Number(rawCurrentWorkEpoch ?? '0');
         const isCurrentWorkEpoch = stateWorkEpoch === currentWorkEpoch;
+        const storedCompletion = parsedState.completionStatus === 'succeeded' || parsedState.completionStatus === 'failed'
+            ? parsedState.completionStatus
+            : null;
         return {
             active: parsedState.active === true && isCurrentWorkEpoch,
-            completionStatus: isCurrentWorkEpoch && (parsedState.completionStatus === 'succeeded' || parsedState.completionStatus === 'failed')
-                ? parsedState.completionStatus
-                : null
+            // A manual `/review` or `/fix` raises the work epoch to fence queued automatic work, but a
+            // finished loop's failed result outlives it: only a later loop's result replaces it, so
+            // auto-merge stays blocked until then or until a review of the current head reaches the goal.
+            completionStatus: storedCompletion === 'failed' || isCurrentWorkEpoch ? storedCompletion : null,
+            ...(typeof parsedState.completedAt === 'string' ? { completedAt: parsedState.completedAt } : {}),
         };
     } catch (error) {
         logger.warn({
@@ -883,6 +892,7 @@ export async function getPRAutoMergeInfo(owner: string, repoName: string, prNumb
         const isDraft = prResponse.data.draft ?? false;
         const baseBranch = prResponse.data.base.ref;
         const headBranch = prResponse.data.head.ref;
+        const headSha = typeof prResponse.data.head.sha === 'string' ? prResponse.data.head.sha : undefined;
         const mergeable = typeof prResponse.data.mergeable === 'boolean' ? prResponse.data.mergeable : null;
         const mergeableState = typeof prResponse.data.mergeable_state === 'string'
             ? prResponse.data.mergeable_state
@@ -894,10 +904,12 @@ export async function getPRAutoMergeInfo(owner: string, repoName: string, prNumb
             hasUltrafixLabel,
             hasActiveUltrafixLoop: ultrafixState?.active ?? false,
             ultrafixCompletionStatus: ultrafixState?.completionStatus ?? null,
+            ...(ultrafixState?.completedAt ? { ultrafixCompletedAt: ultrafixState.completedAt } : {}),
             ultrafixStateUnavailable: ultrafixState?.unavailable === true,
             isDraft,
             baseBranch,
             headBranch,
+            ...(headSha ? { headSha } : {}),
             mergeable,
             mergeableState,
             autoMergeArmed: Boolean((prResponse.data as { auto_merge?: unknown }).auto_merge),

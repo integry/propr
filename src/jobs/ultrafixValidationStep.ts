@@ -28,7 +28,7 @@ import { recordValidationDeclines, type UltrafixDeclinedFinding } from './ultraf
 export interface UltrafixValidationResult {
     /** Selected findings still to fix; null when unknown (a failed run: the fix takes all of them). */
     remaining: number | null;
-    /** Findings the validation declined as not reproduced. */
+    /** Findings the validation declined (not reproduced, or out of scope). */
     declined: number;
     /** The validation run failed; nothing was declined. */
     failed?: boolean;

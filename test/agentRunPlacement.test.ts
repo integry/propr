@@ -336,7 +336,10 @@ test('runAgent launches on the first capable listed runner and records it in the
 test('native goal sessions ignore the runner order and run only on the listed Docker runner', () => {
     assert.equal(assertNativeGoalRuntime({ runtime: ['sprites', 'docker'] }, {}).id, 'docker');
     assert.equal(assertNativeGoalRuntime({ runtime: 'docker' }, {}).id, 'docker');
-    assert.throws(() => assertNativeGoalRuntime({ runtime: ['sprites', 'fly-machines'] }, {}), /Native goal sessions support only the "docker" agent runtime; "sprites" is selected/);
+    assert.throws(() => assertNativeGoalRuntime({ runtime: ['sprites', 'fly-machines'] }, {}), /Goals on Sprites run only for Pi; the agent type was not given/);
+    assert.throws(() => assertNativeGoalRuntime({ runtime: ['sprites', 'fly-machines'], type: 'claude' }, {}), /Claude Code goals are not available on Sprites/);
+    // Pi goals run as boundary steps on the first runner listed.
+    assert.equal(assertNativeGoalRuntime({ runtime: ['sprites', 'docker'], type: 'pi' }, { PROPR_SPRITES_TOKEN: 'token' }).id, 'sprites');
 });
 
 test('compute usage keeps the runner a run was placed on', () => {

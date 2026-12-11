@@ -1,7 +1,8 @@
 import { ANTIGRAVITY_MODELS, ANTIGRAVITY_RETAINED_MODELS, MODEL_INFO_MAP, type ModelInfo } from './modelDefinitions.js';
 import { currentOpenCodeModel } from './openCodeCompatibility.js';
+import { currentPiModel } from './piCompatibility.js';
 import { getDiscoveredModelInfo } from './piModelDiscovery.js';
-import { REASONING_LEVELS, getReasoningLevelsForAgentType, type ModelReasoningLevel, type ReasoningLevel } from './reasoningLevels.js';
+import { getReasoningLevelsForAgentType, type ModelReasoningLevel } from './reasoningLevels.js';
 
 // Compatibility routes are deliberately absent from the selectable catalog.
 export const ANTIGRAVITY_COMPATIBILITY_ROUTES: Record<string, { model: string; effort?: ModelReasoningLevel }> = Object.create(null);
@@ -13,32 +14,17 @@ for (const model of ANTIGRAVITY_MODELS) {
         ANTIGRAVITY_COMPATIBILITY_ALIASES[`antigravity-${model.shortAlias}-${effort}`] = id;
     }
 }
-// Antigravity CLI 1.4.0 no longer serves Gemini 3.6 or 3.7 Flash, so saved
-// selections, aliases and labels run on Gemini 3.8 Flash at the same effort.
-const FLASH = 'antigravity-gemini-3.8-flash';
-const FLASH_LEVELS = getReasoningLevelsForAgentType('antigravity', FLASH);
-function flashEffort(effort: ReasoningLevel): ReasoningLevel {
-    const index = REASONING_LEVELS.indexOf(effort);
-    // The closest supported level at or below the saved one, else the lowest.
-    return [...FLASH_LEVELS].reverse().find(level => REASONING_LEVELS.indexOf(level) <= index) ?? FLASH_LEVELS[0];
-}
+// Antigravity no longer serves Gemini 3.6, 3.7 or 3.8 Flash, Gemini 4 Argon or
+// Gemini 3.1 Pro. Saved selections, aliases and labels run on Gemini 4 Hydrogen,
+// which offers every effort these models had. Labels keep the old IDs so the
+// runtime can report the reroute and preserve effort.
 const HYDROGEN = 'antigravity-gemini-4-hydrogen';
-const ARGON = 'antigravity-gemini-4-argon';
-for (const model of ANTIGRAVITY_RETAINED_MODELS) {
-    if (model.id === ARGON) continue;
-    ANTIGRAVITY_COMPATIBILITY_ROUTES[model.id] = { model: FLASH };
-    ANTIGRAVITY_COMPATIBILITY_ALIASES[`antigravity-${model.shortAlias}`] = FLASH;
-    for (const effort of getReasoningLevelsForAgentType('antigravity', model.id)) {
-        const id = `${model.id}-${effort}`;
-        ANTIGRAVITY_COMPATIBILITY_ROUTES[id] = { model: FLASH, effort: flashEffort(effort) };
-        ANTIGRAVITY_COMPATIBILITY_ALIASES[`antigravity-${model.shortAlias}-${effort}`] = id;
-    }
-}
-// Keep old IDs in labels so the runtime can report the reroute and preserve effort.
-for (const [id, alias, efforts] of [
-    [ARGON, 'antigravity-argon', getReasoningLevelsForAgentType('antigravity', ARGON)],
+const RETIRED_GEMINI: ReadonlyArray<readonly [string, string, readonly ModelReasoningLevel[]]> = [
+    ...ANTIGRAVITY_RETAINED_MODELS.map(model => [model.id, `antigravity-${model.shortAlias}`,
+        getReasoningLevelsForAgentType('antigravity', model.id)] as const),
     ['antigravity-gemini-3.1-pro', 'antigravity-pro', ['low', 'high']],
-] as const) {
+];
+for (const [id, alias, efforts] of RETIRED_GEMINI) {
     ANTIGRAVITY_COMPATIBILITY_ROUTES[id] = { model: HYDROGEN };
     ANTIGRAVITY_COMPATIBILITY_ALIASES[alias] = id;
     for (const effort of efforts) {
@@ -53,29 +39,31 @@ for (const family of ['opus', 'sonnet']) {
     ANTIGRAVITY_COMPATIBILITY_ALIASES[`antigravity-${family}46-thinking`] = id;
 }
 
+// Retired aliases (antigravity-flash38, antigravity-argon-high, ...) also name saved selections.
+const RETIRED_ALIAS = new RegExp(`^(?:${RETIRED_GEMINI.map(([, alias]) => alias).join('|')})(?:-|$)`);
+
 export function getAntigravityCompatibilityRoute(id: string) {
     const clean = id.toLowerCase().replace(/^antigravity:/, '');
-    const saved = /^antigravity-(?:argon|pro)(?:-|$)/.test(clean)
-        ? ANTIGRAVITY_COMPATIBILITY_ALIASES[clean] ?? clean
-        : clean;
+    const saved = RETIRED_ALIAS.test(clean) ? ANTIGRAVITY_COMPATIBILITY_ALIASES[clean] ?? clean : clean;
     return ANTIGRAVITY_COMPATIBILITY_ROUTES[saved];
 }
 
 function savedModelBase(type: string, id: string): string {
     if (type === 'antigravity') return getAntigravityCompatibilityRoute(id)?.model ?? id;
+    if (type === 'pi') return currentPiModel(id);
     return type === 'opencode' ? currentOpenCodeModel(id) : id;
 }
 
-/** Antigravity and OpenCode also accept saved IDs of retired models routed to one the agent supports. */
+/** Antigravity, OpenCode and Pi also accept saved IDs of retired models routed to one the agent supports. */
 export function antigravitySupportedModel(config: { type: string; supportedModels: string[] }, id: string): boolean {
     const base = savedModelBase(config.type, id);
     return config.supportedModels.some(model => model.toLowerCase() === base.toLowerCase());
 }
 
-/** Exact for other agents; Antigravity and OpenCode also accept saved routes to a model they support. */
+/** Exact for other agents; Antigravity, OpenCode and Pi also accept saved routes to a model they support. */
 export function agentSupportsSavedModel(config: { type: string; supportedModels: string[] }, id: string): boolean {
     return config.supportedModels.includes(id)
-        || ((config.type === 'antigravity' || config.type === 'opencode') && antigravitySupportedModel(config, id));
+        || ((config.type === 'antigravity' || config.type === 'opencode' || config.type === 'pi') && antigravitySupportedModel(config, id));
 }
 
 /** A saved Antigravity base ID the CLI retired resolves to the model it now runs on; effort routes stay as saved. */

@@ -76,6 +76,8 @@ type Octokit = Awaited<ReturnType<typeof getAuthenticatedOctokit>>;
 /** Immutable once the child has merged; read once per update and reused. */
 export interface ChildMergeEvidence {
     defaultBranch: string;
+    /** The base branch set on the epic's plan, if known; epics merged into it carry children as into the default branch. */
+    planBaseBranch?: string | null;
     childMergedAt: string | null;
     childMergeCommitSha: string | null;
 }
@@ -101,9 +103,11 @@ export async function canCarryChild(
 ): Promise<boolean> {
     if (pr.state === 'open') return true;
     if (!pr.merged_at || context.mergedChildPrNumber === null) return false;
-    const { defaultBranch, childMergedAt, childMergeCommitSha } = typeof evidence === 'function' ? await evidence()
+    const { defaultBranch, planBaseBranch, childMergedAt, childMergeCommitSha } = typeof evidence === 'function' ? await evidence()
         : evidence ?? await readChildMergeEvidence(octokit, context, context.mergedChildPrNumber);
-    if (pr.base?.ref !== defaultBranch || !childMergedAt) return false;
+    if (!pr.base?.ref || !childMergedAt) return false;
+    // An epic ships into its plan's base branch, else the repository default branch.
+    if (pr.base.ref !== defaultBranch && pr.base.ref !== planBaseBranch) return false;
     // Missing, invalid, or later timestamps do not establish that the child
     // was included; an equal one needs the epic's pre-merge head to settle it.
     const childTime = Date.parse(childMergedAt);
@@ -114,7 +118,8 @@ export async function canCarryChild(
 }
 
 /**
- * The most recently merged epic PR of the branch into the default branch.
+ * The most recently merged epic PR of the branch into its target branch (the
+ * plan's base branch, else the default branch, passed as `defaultBranch`).
  * Used when GitHub refuses a successor because the branch has no commits
  * beyond the default branch: everything on it, including the child, has
  * then already shipped through that epic.

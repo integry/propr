@@ -11,6 +11,7 @@ import {
   Search,
   ShieldCheck,
   FlaskConical,
+  Info,
   Wrench
 } from 'lucide-react';
 import { SETTINGS_BLOCK, SETTINGS_CONTAINER } from './settingsStyles';
@@ -28,7 +29,8 @@ export type SettingsCategoryId =
   | 'integrations'
   | 'notifications'
   | 'maintenance'
-  | 'experimental';
+  | 'experimental'
+  | 'about';
 
 interface SettingsCategory {
   id: SettingsCategoryId;
@@ -98,6 +100,13 @@ export const SETTINGS_CATEGORIES: SettingsCategory[] = [
     label: 'Experimental',
     description: 'Opt-in features and preferences that do not change how agents run.',
     icon: FlaskConical
+  },
+  {
+    id: 'about',
+    label: 'About & updates',
+    description: 'The ProPR version this instance runs, the latest release and updates.',
+    icon: Info,
+    hideWhenEmpty: true
   }
 ];
 

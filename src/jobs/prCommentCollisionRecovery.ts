@@ -15,6 +15,7 @@ import {
     type WorkerStateManager,
 } from '@propr/core';
 import { restorePendingComments } from './prPendingComments.js';
+import { keepOwnCommandComment } from './prCommentCommandOwnership.js';
 
 export interface PRCommentContainerCollision {
     taskId: string;
@@ -173,14 +174,16 @@ export async function schedulePRCommentRecovery(
     params: ScheduleRecoveryParams,
 ): Promise<string | undefined> {
     const { job, taskId, redisClient, pickedUpComments, delay, reason, correlatedLogger } = params;
-    await restorePendingComments(pickedUpComments, {
+    // The replacement carries its own command comment; only the rest returns to the shared list.
+    const own = keepOwnCommandComment(job.data, pickedUpComments);
+    await restorePendingComments(own.restore, {
         repoOwner: job.data.repoOwner,
         repoName: job.data.repoName,
         pullRequestNumber: job.data.pullRequestNumber,
         redisClient,
     });
 
-    const recoveryData = { ...job.data };
+    const recoveryData = { ...job.data, ...(own.comments ? { comments: own.comments } : {}) };
     delete recoveryData.prProcessingLockToken;
     delete recoveryData.prLockWaitAttempts;
     delete recoveryData.predecessorWaitAttempts;
@@ -197,7 +200,7 @@ export async function schedulePRCommentRecovery(
             : {}),
     }, { delay });
     const replacementTaskId = recoveryJob?.id ? String(recoveryJob.id) : undefined;
-    correlatedLogger.info({ taskId, replacementTaskId, delay, reason, restoredCommentCount: pickedUpComments.length }, 'Scheduled PR comment recovery job');
+    correlatedLogger.info({ taskId, replacementTaskId, delay, reason, restoredCommentCount: own.restore.length }, 'Scheduled PR comment recovery job');
     if (replacementTaskId) await recordRecoveryLink(params, replacementTaskId);
     return replacementTaskId;
 }
@@ -273,7 +276,9 @@ export async function delayPRCommentJobInPlace(
 ): Promise<boolean> {
     const { job, taskId, redisClient, pickedUpComments, correlatedLogger } = params;
     if (!job.token || typeof job.moveToDelayed !== 'function') return false;
-    await restorePendingComments(pickedUpComments, {
+    // The waiting job keeps its own command comment; only the rest returns to the shared list.
+    const own = keepOwnCommandComment(job.data, pickedUpComments);
+    await restorePendingComments(own.restore, {
         repoOwner: job.data.repoOwner,
         repoName: job.data.repoName,
         pullRequestNumber: job.data.pullRequestNumber,
@@ -281,9 +286,9 @@ export async function delayPRCommentJobInPlace(
     });
     const attempt = job.data[options.attemptsField] ?? 0;
     const delay = options.delayFor(attempt);
-    await job.updateData({ ...job.data, [options.attemptsField]: attempt + 1 });
+    await job.updateData({ ...job.data, ...(own.comments ? { comments: own.comments } : {}), [options.attemptsField]: attempt + 1 });
     await job.moveToDelayed(Date.now() + delay, job.token);
-    correlatedLogger.info({ taskId, delay, attempt: attempt + 1, reason: options.reason, restoredCommentCount: pickedUpComments.length }, options.message);
+    correlatedLogger.info({ taskId, delay, attempt: attempt + 1, reason: options.reason, restoredCommentCount: own.restore.length }, options.message);
     return true;
 }
 

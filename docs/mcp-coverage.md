@@ -37,14 +37,16 @@ configuration. Live provider and chat-host acceptance are separate from this cat
 | Structured failure diagnosis | Every tool failure returns the shared `error` envelope: stable `code`, safe `message`, `stage`, `retryable`, `status`, optional bounded `details`, and optional sanitized `cause`. Mutations with uncertain external effects persist `OUTCOME_UNKNOWN` instead of claiming rollback or safe replay |
 | Delete inactive task history | `delete_task`; bulk cleanup uses explicit individual handles |
 | Pull request inventory across the grant | `list_pull_requests`; newest-first, with ProPR task/goal/plan correlation, `openedWithinMinutes`/`updatedWithinMinutes` recency filters, an optional newest comment and `propr.ultrafixActive`. Omit `repository` to cover the grant; `repositories/{owner}/{repo}/pulls` resource |
-| Ordinary PR follow-up comment | `comment_on_pull_request`; optional `expectedHead`, natural-language message only. An omitted head is resolved by the server and every receipt reports `resolvedHead`/`headSource`. A message that starts a slash command is rejected with `USE_EXPLICIT_TOOL` |
+| Ordinary PR follow-up comment | `comment_on_pull_request`; optional `expectedHead`, natural-language message only. An omitted head is resolved by the server and every receipt reports `resolvedHead`/`headSource`. A message that starts a slash command is rejected with `USE_EXPLICIT_TOOL`, naming the tool for that command (for example `record_scope_decision` for `/scope`, `validate_review_findings` for `/validate`) |
 | PR model routing by managed label | `set_pull_request_model`; converges the labels the repository already defines onto exactly one enabled agent model. No label is ever created |
 | Starting or re-arming an ultrafix loop | `start_ultrafix`; requires `expectedHead` and rejects a moved head with `STALE_HEAD`. Posts the same `/ultrafix` command a hand-typed comment does, whose intake re-adds the `ultrafix` label and starts the loop. Optional `ultrafixGoal`/`ultrafixMaxCycles` default to the instance `ultrafix_rating_goal`/`ultrafix_max_cycles`. Listed under execute scope and additionally requires review scope; returns a durable receipt tracked like `run_ultrafix` |
 | Stopping an ultrafix loop | `stop_ultrafix`; requires `expectedHead` because a moved head may contain a human fix the loop should still review. Removes the `ultrafix` label so the loop starts no further cycle. Listed under execute scope and additionally requires review scope; a cycle already running may still finish |
 | PR read/review/fix/ultrafix | `get_pull_request`, `get_pull_request_discussion`, `review_pull_request`, `fix_review_findings`, `run_ultrafix`; the three append-only commands accept optional `expectedHead` and report `resolvedHead`/`headSource`, plus exact comment and F#/S# selection (merge blockers required, named suggestions optional), reviewed head, partial coverage and consumed records. `review_pull_request` takes an optional `model` alias or list of aliases; each is validated against enabled models, fans out one independent `/review <model>` per model at the same head, returns one `reviews` receipt per model and never changes the PR's model labels |
-| Pull request readiness verdict | `get_pull_request_readiness` (read scope, read-only; args `repository`, `pullRequest`, with `number` accepted as an alias); the same verdict as `GET /api/pull-requests/{number}/readiness` and `propr pr readiness <number> --json`. Returns `verdict` (`merged`/`closed` from the PR state; otherwise `blocked` if any gate fails, else `waiting` if any gate waits, else `unknown` if any gate is unknown, else `ready`), every gate with `status` (`pass`, `waiting`, `fail`, `unknown`, `not_applicable`) and a stable `reason`, plus `blockingReasons` (failed gates) and `waitingReasons` (waiting or unknown gates). Gates and reason codes: `open` (`pull_request_open`, `pull_request_merged`, `pull_request_closed`); `not_draft` (`not_draft`, `draft`); `checks` (`checks_passing`, `checks_not_passing`, `no_ci`, `waiting_for_ci`, `unavailable`); `mergeable` (`mergeable`, `merge_conflict`, `branch_behind_base`, `branch_protection_blocked`, `merge_state_unknown`); `human_review` (`approved`, `no_changes_requested`, `changes_requested`, `review_required`, `review_state_unavailable`); `ai_review` (`goal_reached`, `no_review`, `review_stale_head`, `score_below_goal`, `review_scores_unavailable`; not applicable when ProPR has not reviewed the PR and it has no `ultrafix` label); `ultrafix` (`ultrafix_succeeded`, `ultrafix_active`, `ultrafix_pending`, `ultrafix_failed`, `ultrafix_state_unavailable`, `ultrafix_not_requested`); `active_work` (`no_active_work`, `propr_work_active`, `active_work_unavailable`; an unreadable queue is unknown, never idle); `policy` (the auto-merge policy reason such as `armed` or `skipped_protected_path`, or `auto_merge_not_requested`; unknown as `auto_merge_request_unavailable` when the linked issue cannot be read, or `pull_request_changed` when the head or base moved during the evaluation; it changes the verdict only when the PR or its linked issue carries `auto-merge`). Also reports `review`, `ultrafix`, `checks` and `autoMerge` (eligibility, its reason and the policy reason). Your repository access is checked as for `get_pull_request`; the evaluation runs as the ProPR GitHub App and never writes to GitHub or Redis, updates the branch, merges, or arms or withdraws auto-merge |
+| Pull request readiness verdict | `get_pull_request_readiness` (read scope, read-only; args `repository`, `pullRequest`, with `number` accepted as an alias); the same verdict as `GET /api/pull-requests/{number}/readiness` and `propr pr readiness <number> --json`. Returns `verdict` (`merged`/`closed` from the PR state; otherwise `blocked` if any gate fails, else `waiting` if any gate waits, else `unknown` if any gate is unknown, else `ready`), every gate with `status` (`pass`, `waiting`, `fail`, `unknown`, `not_applicable`) and a stable `reason`, plus `blockingReasons` (failed gates) and `waitingReasons` (waiting or unknown gates). Gates and reason codes: `open` (`pull_request_open`, `pull_request_merged`, `pull_request_closed`); `not_draft` (`not_draft`, `draft`); `checks` (`checks_passing`, `checks_not_passing`, `no_ci`, `waiting_for_ci`, `unavailable`); `mergeable` (`mergeable`, `merge_conflict`, `branch_behind_base`, `branch_protection_blocked`, `merge_state_unknown`); `human_review` (`approved`, `no_changes_requested`, `changes_requested`, `review_required`, `review_state_unavailable`); `ai_review` (`goal_reached`, `no_review`, `review_stale_head`, `score_below_goal`, `review_scores_unavailable`; not applicable when ProPR has not reviewed the PR and it has no `ultrafix` label); `ultrafix` (`ultrafix_succeeded`, `ultrafix_failed_review_reached`, `ultrafix_active`, `ultrafix_pending`, `ultrafix_failed`, `ultrafix_state_unavailable`, `ultrafix_not_requested`); `active_work` (`no_active_work`, `propr_work_active`, `active_work_unavailable`; an unreadable queue is unknown, never idle); `policy` (the auto-merge policy reason such as `armed` or `skipped_protected_path`, or `auto_merge_not_requested`; fails as `ultrafix_failed` or `review_failed` when a requested auto-merge is refused for that reason; unknown as `auto_merge_request_unavailable` when the linked issue cannot be read, or `pull_request_changed` when the head or base moved during the evaluation; it changes the verdict only when the PR or its linked issue carries `auto-merge`). Also reports `review`, `ultrafix`, `checks` and `autoMerge` (eligibility, its reason, including `ultrafix_failed` and `review_failed`, and the policy reason). Your repository access is checked as for `get_pull_request`; the evaluation runs as the ProPR GitHub App and never writes to GitHub or Redis, updates the branch, merges, or arms or withdraws auto-merge |
 | Repository change events (cursor read and bounded wait) | `list_repository_events` and `wait_repository_events` (read scope, read-only; args `repository`, `afterCursor?`, `fromStart?`, `domains?` (`pull_request`, `epic_queue`, `plan_issue`), `types?`, `pullRequest?`, `planId?`, `limit` (max 100); the wait adds `timeoutSeconds`, default 15, max 30, and receives the request's abort signal). The list returns `{events, cursor, truncated}`; the wait returns `{outcome: events\|timeout, events, cursor, waitedMs, timeoutSeconds}`, at once when matching events already exist after the cursor, with the cursor unchanged on a timeout. Each event is `{cursor, domain, type, repository, pullRequest?, issueNumber?, planId?, entityId, head?, payload, occurredAt}`. Cursors are opaque (`rec1.` + base64url of the repository and journal position); delivery is at-least-once and ordered by journal position, so a client resumes with the last cursor it processed. A call without a cursor starts at the current end of the journal (current cursor, no history) unless `fromStart` is true. Errors: `CURSOR_INVALID`, `CURSOR_WRONG_REPOSITORY`, `CURSOR_EXPIRED` (below the retention floor; never an empty result), `WAIT_LIMIT` (concurrent waits per owner per API process, shared with REST and the CLI), `WAIT_ABORTED`, `INVALID_INPUT`. Repository access is checked as for `list_pull_requests`. The same reads are `GET /api/repository-events`, `GET /api/repository-events/wait` and `propr events list\|wait [--json] [--follow]` |
 | Update branch (clean) | `update_pull_request_branch`; GitHub's update-branch for a branch that merges cleanly. `expectedHead` is required to avoid updating code the caller has not seen; a conflicting branch is rejected with `GITHUB_REJECTED` |
+| Scope decision (`/scope`) | `record_scope_decision`; `decision` text (multi-line), optional `expectedHead` (an omitted head is resolved by the server; the receipt reports `resolvedHead`/`headSource`, `commentId` and `url`; a moved given head fails with `STALE_HEAD`). An empty decision fails with `INVALID_INPUT` before anything is posted. Posts the same `/scope` command a hand-typed comment does, so the existing intake records and acknowledges it. Execute and review scope. `get_operation` reports `completed` once ProPR's acknowledgement is posted or `failed` (`SCOPE_DECISION_REFUSED`) with the refusal reason. `get_pull_request_discussion` marks acknowledged `/scope` comments with `scopeDecision: true` and unbound or unacknowledged ones with `false` |
+| Finding validation (`/validate`) | `validate_review_findings`; optional `findings` (F# ids; S# accepted, never validated; omitted means every open merge blocker) and optional `expectedHead`. Execute and review scope, like `record_scope_decision`; same head handling and receipt shape as `fix_review_findings`; unknown, consumed or expired ids fail with `FINDINGS_UNAVAILABLE` and per-id reasons. Posts the same `/validate` command a hand-typed comment does. `get_operation` follows the validation task to its terminal state and returns `result.validation` with the verdict and evidence per finding as the validation comment reports them |
 | Resolve merge conflicts (`/merge`) | `resolve_merge_conflicts`; requires `expectedHead` and rejects a moved head with `STALE_HEAD`. Posts the same `/merge` command a hand-typed comment does, whose intake merges the base into the PR branch and resolves conflicts with an agent. A PR without a ProPR processing label is rejected with `PULL_REQUEST_NOT_MANAGED` before anything is posted. Execute scope; returns a durable receipt that `get_operation` follows to the merge task |
 | Guarded PR merge | `merge_pull_request`; `expectedHead` is required to avoid merging code the caller has not seen |
 | Close a PR without merging | `close_pull_request`; for a submission that should not proceed (duplicate, out of scope, invalid or harmful). Requires `expectedHead` and a `reason`, which is posted as a comment before the PR is closed; a moved head fails with `STALE_HEAD`. The branch is kept and the PR can be reopened in GitHub |
@@ -120,6 +122,10 @@ settings that are intentionally browser-only or environment-only.
 - [x] Durable MCP access log with its bounded retention sweep, the
   permission-guarded admin read/stats API, and per-app last-used activity.
 - [x] Direct/Connect operator docs, wire contract, rollback and capability mapping.
+- [x] The bundled `propr` operator skill served through the MCP Skills extension
+  (`io.modelcontextprotocol/skills`, SEP-2640) with the SDK's `ext/skills`
+  helpers: declared capability, `skills/list`/`skills/get`, digest manifest and
+  byte-identical `resources/read`, one source of truth with the CLI.
 
 ## Verification checklist and known limits
 
@@ -229,6 +235,31 @@ Uncertain external side effects remain `unknown` and require inspecting the
 target. They are never reported as rolled back or blindly retried. In
 particular, a partly published plan remains busy with persisted created issue
 links. Cancelling a receipt cannot undo already published issues or comments.
+
+- [x] Skills extension: `packages/api/test/mcpSkills.test.ts` declares the
+  extension and `resources` (no `directoryRead`), lists and gets the `propr`
+  entry against a manifest computed independently from
+  `packages/cli/skill/propr` (SHA-256 and size per file), checks that the
+  frontmatter equals SKILL.md's and that its `name` is the last segment of the
+  skill path, reads every manifest URI back byte for byte (also through the
+  SDK's verifying `SkillsClient`), answers -32602 for unknown skills and skill
+  files, records each read in the access log, and keeps `resources/list` and
+  `prompts/list` unchanged for both protocol eras. It also runs the build's copy
+  step and requires the built server to load that copy. The app image smoke
+  check (`scripts/smoke-check-app-mcp-skill.sh`) hashes the copy inside the
+  image against the checkout and loads it through the built module.
+- [x] Official conformance: `packages/api/test/mcpSkillsConformance.test.ts`
+  runs every server scenario of the extension from the pinned
+  `@modelcontextprotocol/conformance` dev dependency (enumeration, manifest,
+  directory) against the endpoint on a loopback port, with nothing fetched at
+  test time. The manifest scenario's two SHOULD checks on the SKILL.md
+  resource's `name` and `description` report warnings, because SKILL.md is
+  deliberately kept out of `resources/list`; the directory scenario skips,
+  because `directoryRead` is not declared.
+- Known limit: hosts load the skill only if they implement the Skills
+  extension. It has been exercised against the official TypeScript SDK host
+  helper and the conformance scenarios, not against a chat host. Other clients
+  keep using `propr skill install`.
 
 ## Verification in CI
 
@@ -343,8 +374,8 @@ What this surface deliberately does **not** claim:
   is never dropped.
 - **Pull request titles, labels and comment prose remain untrusted data.**
   `comment_on_pull_request` posts ordinary prose only and rejects a message that
-  starts a slash command with `USE_EXPLICIT_TOOL`, so scope and optional head
-  preconditions are checked by the dedicated command tool. Append-only PR
+  starts a slash command with `USE_EXPLICIT_TOOL`, naming the dedicated command
+  tool, so scope and optional head preconditions are checked by that tool. Append-only PR
   commands resolve an omitted head from their single PR read, return
   `resolvedHead`/`headSource`, and put that resolved SHA in their marker.
 - **The access log deliberately stores no argument or payload content.** One row
@@ -373,4 +404,8 @@ configuration-discovery surface using the production catalog, policy, schemas,
 operation ledger, docs index and SQLite migrations. GitHub, queue/dispatch,
 Redis compatibility and preview-media fetches are the external fixtures. It
 also extracts every backticked `^[a-z_]+$` token in `docs/mcp.md` and requires it
-to be an admin-visible catalog tool or a named non-tool token.
+to be an admin-visible catalog tool or a named non-tool token. It connects the
+admin grant over the protocol and requires the Skills extension declaration,
+the `propr` skill entry and the server-instructions pointer, and requires
+`docs/mcp.md` to describe the extension, the clients it needs and
+`propr skill install` as the path for clients without it.

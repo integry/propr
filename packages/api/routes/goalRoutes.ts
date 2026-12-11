@@ -26,6 +26,7 @@ import {
   logger,
   parsePublishedVisualPreviews,
   removePiGoalSessions,
+  runsRemoteGoalSteps,
   type GoalCapability,
   type GoalJobData,
   type GoalLaunchStrategy,
@@ -288,6 +289,28 @@ async function resolveCreationAgent(
     return { error: capability?.reason || 'Selected agent does not support the required goal/session contract', status: 409 };
   }
   return { agent };
+}
+
+/**
+ * Whether a goal's claimed step is a whole-session step that can be stopped
+ * now and resumed in the same provider session.
+ *
+ * - Docker: only once the session ID is saved. Pi saves it as soon as it has
+ *   written the prompt, early in the first step; until then the worker itself
+ *   stops the step when the identity becomes durable (see processGoalJob).
+ * - Sprites and Fly Machines: always. The step's session ID is assigned before
+ *   it starts and is saved only from the state the run returns, so during the
+ *   first step no session ID is saved yet and the stop must not wait for one.
+ *   The interrupted step returns its session, which is saved and resumed; one
+ *   that returns no usable session fails the goal instead of starting over.
+ */
+async function canStopClaimedStep(row: GoalRow): Promise<boolean> {
+  if (hasNativeGoalControl(row.agent_type) || !row.claimed_at) return false;
+  if (row.session_id) return true;
+  const registry = AgentRegistry.getInstance();
+  await registry.ensureInitialized();
+  const agent = registry.getAgentById(row.agent_id) ?? registry.getAgentByAlias(row.agent_alias);
+  return runsRemoteGoalSteps(agent?.config ?? { type: row.agent_type as never });
 }
 
 export function createGoalRoutes(deps: GoalRoutesDeps) {
@@ -840,7 +863,7 @@ export function createGoalRoutes(deps: GoalRoutesDeps) {
     // Native goal providers pause through an interrupt on their live control
     // channel. Other proven providers stop their resumable noninteractive
     // invocation and resume the exact session.
-    if (!hasNativeGoalControl(row.agent_type) && row.claimed_at && row.session_id && !row.pause_confirmed_at) {
+    if (!row.pause_confirmed_at && await canStopClaimedStep(row)) {
       await stop(row.current_task_id, {
         redisClient: deps.redisClient,
         requestedBy: req.user!.username,
@@ -1142,7 +1165,7 @@ export function createGoalRoutes(deps: GoalRoutesDeps) {
       updated_at: deps.db.fn.now(),
     });
     if (changed !== 1) return void res.status(409).json({ error: 'Goal state changed before the model request was saved' });
-    if (row.desired_state === 'running' && !hasNativeGoalControl(row.agent_type) && row.claimed_at && row.session_id) {
+    if (row.desired_state === 'running' && await canStopClaimedStep(row)) {
       await stop(row.current_task_id, {
         redisClient: deps.redisClient, requestedBy: req.user!.username,
         reason: 'Goal model change requested at the next provider boundary.',
@@ -1238,10 +1261,12 @@ export function createGoalRoutes(deps: GoalRoutesDeps) {
       }).whereNull('result_state').update({
         control_generation: deps.db.raw('control_generation + 1'), updated_at: deps.db.fn.now(),
       });
-    } else if (!row.session_id) {
+    } else if (!row.session_id && !await canStopClaimedStep(row)) {
       // Accept input even before the provider identity is emitted. The first
       // invocation must still receive the immutable initial goal prompt; once
       // its identity is durable the worker stops and resumes that exact session.
+      // A remote first step is stopped at once below: its assigned session
+      // comes back with the interrupted run and is resumed with the input.
       if (inputDisposition === 'inserted') await deps.db('goals').where({
         goal_id: row.goal_id, owner_id: row.owner_id,
         run_generation: row.run_generation, run_claim: row.run_claim, desired_state: 'running',

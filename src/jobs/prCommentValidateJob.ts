@@ -11,11 +11,13 @@
 import type { Redis } from 'ioredis';
 import { formatGitHubActor } from '@propr/shared';
 import {
-    TaskStates, createLogFiles, ensureGitRepository, getAuthenticatedOctokit, recordLLMMetrics, redactSecrets, retryConfigs, withRetry,
+    TaskStates, createLogFiles, ensureGitRepository, getAuthenticatedOctokit, getBotUsername, recordLLMMetrics, redactSecrets, retryConfigs, withRetry,
 } from '@propr/core';
 import type { JobResult } from '@propr/core';
 import { buildCombinedComment, fetchAllComments, toClaudeResult } from './prCommentJobUtils.js';
-import { updateTaskTitleForPR } from './prCommentJobHelpers.js';
+import { fetchLinkedIssueContext, updateTaskTitleForPR } from './prCommentJobHelpers.js';
+import { collectAuthorizedFollowupRequests, formatAuthorizedFollowupRequests, validationScopeRequests } from './reviewFollowupRequests.js';
+import { loadPullRequestScopeExclusions, type IssueBodyGitHub } from './reviewScopeExclusions.js';
 import { prepareReviewRepositoryWorkflow, type ExecuteReviewParams } from './prCommentReviewJob.js';
 import type { ExecuteProcessingParams } from './prPublicationRecovery.js';
 import type { PRData } from './reviewContextHelpers.js';
@@ -28,7 +30,7 @@ import { markReviewFindingsProcessed } from './reviewCommentGatherer.js';
 import { buildWorkEvidenceMarker, buildDeclinedFindingMarkers, filterRealComments } from '../shared/workEvidenceMarker.js';
 import { buildAttributionLine, buildSlashCommandsBlock } from '../shared/slashCommandsBlock.js';
 import {
-    buildValidationPrompt, declinedComments, prepareValidationFindings, resolveValidationReports, type ValidationSelection,
+    buildValidationPrompt, declinedComments, validationCompletionHistory, prepareValidationFindings, resolveValidationReports, type ValidationSelection,
 } from './reviewFindingValidation.js';
 import { buildNothingToValidateBody, buildValidatedFindingMarkers, buildValidationCommentBody } from './reviewFindingValidationComment.js';
 import type { GitHubToken } from './githubTypes.js';
@@ -80,7 +82,38 @@ async function replyNothingToValidate(params: ExecuteValidationParams, octokit: 
     return { status: 'skipped', reason: 'no_open_merge_blockers', pullRequestNumber };
 }
 
-async function runValidationAgent(params: ExecuteValidationParams, octokit: Octokit, prData: PRData, selection: ValidationSelection) {
+/** What a validation judges `out_of_scope` against: the issue's and plan's exclusions, and the `/scope` decisions. */
+interface ValidationScope { scopeExclusions?: string; scopeDecisions?: string }
+
+/**
+ * The validation's exclusions, read like a review's: the linked issues' "Out of
+ * scope" / "Non-goals" sections and the plan's constraints, then the
+ * authorized requests ProPR's own identity acknowledged, newest first (see
+ * `validationScopeRequests`): with exclusions, every completed follow-up
+ * request and `/scope` decision, since any of them may put excluded work back
+ * in scope; without, the decisions and the requests newer than the oldest.
+ * A failed read of the linked issues leaves the run without their exclusions.
+ */
+async function readValidationScope(params: ExecuteValidationParams, octokit: Octokit, prData: PRData, allComments: Parameters<typeof collectAuthorizedFollowupRequests>[0]): Promise<ValidationScope> {
+    const { repoOwner, repoName, pullRequestNumber, correlationId, correlatedLogger } = params.context;
+    let linkedIssues: Array<{ number: number; body: string }> = [];
+    try {
+        linkedIssues = (await fetchLinkedIssueContext(octokit as unknown as Parameters<typeof fetchLinkedIssueContext>[0], prData,
+            { repoOwner, repoName, pullRequestNumber }, { correlationId, correlatedLogger })).issueBodies ?? [];
+    } catch (error) {
+        correlatedLogger.warn({ pullRequestNumber, error: (error as Error).message }, 'Could not read the linked issues for scope exclusions; validating without them');
+    }
+    const scopeExclusions = await loadPullRequestScopeExclusions({
+        repoOwner, repoName, pullRequestNumber, head: { ref: prData.data.head.ref, sha: prData.data.head.sha }, linkedIssues,
+        github: octokit as unknown as IssueBodyGitHub, logger: correlatedLogger,
+    });
+    // Every authorized request when there are exclusions (any may restore excluded work), else the decisions with the newer requests.
+    const decisions = validationScopeRequests(collectAuthorizedFollowupRequests(allComments, getBotUsername()), { exclusionsGiven: Boolean(scopeExclusions) });
+    const scopeDecisions = formatAuthorizedFollowupRequests(decisions) || undefined;
+    return { ...(scopeExclusions && { scopeExclusions }), ...(scopeDecisions && { scopeDecisions }) };
+}
+
+async function runValidationAgent(params: ExecuteValidationParams, octokit: Octokit, prData: PRData, { selection, scope }: { selection: ValidationSelection; scope: ValidationScope }) {
     const { job, taskId, stateManager, state, redisClient, context: { repoOwner, repoName, pullRequestNumber, correlationId, correlatedLogger } } = params;
     const headSha = prData.data.head.sha ?? '';
     await ensureGitRepository(correlatedLogger);
@@ -94,7 +127,7 @@ async function runValidationAgent(params: ExecuteValidationParams, octokit: Octo
     // Recorded at once, so the job's cleanup discards the worktree and everything written in it.
     state.localRepoPath = prepared.localRepoPath;
     state.worktreeInfo = prepared.worktreeInfo;
-    const prompt = buildValidationPrompt({ pullRequestNumber, repoOwner, repoName, headSha, selection });
+    const prompt = buildValidationPrompt({ pullRequestNumber, repoOwner, repoName, headSha, selection, ...scope });
     const agentCapacity = await checkJobAgentCapacity(job, async () => [await resolvePRCommentAgent(params.llm, correlatedLogger)]);
     await admitAgentCapacity(job);
     const { claudeResult } = await runWithJobAgentCapacity(agentCapacity, () => resolveAndExecuteAgent({
@@ -129,12 +162,12 @@ type UltrafixStepContext = Parameters<typeof settleFailedUltrafixValidation>[0];
  */
 async function runOrSettleValidation(
     params: ExecuteValidationParams, octokit: Octokit,
-    run: { prData: PRData; selection: ValidationSelection; ultrafix: Omit<UltrafixStepContext, 'error' | 'updateStartingComment'> | null },
+    run: { prData: PRData; selection: ValidationSelection; scope: ValidationScope; ultrafix: Omit<UltrafixStepContext, 'error' | 'updateStartingComment'> | null },
 ): Promise<{ claudeResult: Awaited<ReturnType<typeof runValidationAgent>> } | { settled: JobResult }> {
     const { taskId, stateManager, state, context: { repoOwner, repoName } } = params;
-    const { prData, selection, ultrafix } = run;
+    const { prData, selection, scope, ultrafix } = run;
     try {
-        const claudeResult = await runValidationAgent(params, octokit, prData, selection);
+        const claudeResult = await runValidationAgent(params, octokit, prData, { selection, scope });
         const current = await stateManager.getTaskState(taskId);
         if (current?.state === TaskStates.CANCELLED) throw new Error('Execution aborted by user request');
         // A failed run records no verdict: every finding stays open and unchanged.
@@ -187,11 +220,13 @@ export async function executeValidationProcessing(params: ExecuteValidationParam
     await postStartingComment(params, octokit, selection);
     await stateManager.updateTaskState(taskId, TaskStates.PROCESSING, { reason: 'Validating review findings', historyMetadata: { commandMode: 'validate' } });
 
-    const run = await runOrSettleValidation(params, octokit, { prData, selection, ultrafix });
+    const scope = await readValidationScope(params, octokit, prData, allComments);
+    const run = await runOrSettleValidation(params, octokit, { prData, selection, scope, ultrafix });
     if ('settled' in run) return run.settled;
     const { claudeResult } = run;
 
-    const { verdicts, declined } = resolveValidationReports(claudeResult.validatedFindings, selection, correlatedLogger);
+    const { verdicts, declined } = resolveValidationReports(claudeResult.validatedFindings, selection, correlatedLogger,
+        { scopeExclusionsGiven: Boolean(scope.scopeExclusions || scope.scopeDecisions) });
     const body = buildValidationCommentBody({
         authorsText: state.authorsText, headSha: prData.data.head.sha ?? '', findingIds: selection.findingIds, verdicts, declined,
         ignoredSuggestionIds: selection.ignoredSuggestionIds, taskUrl: taskPageUrl(taskId), redact: redactSecrets,
@@ -204,21 +239,15 @@ export async function executeValidationProcessing(params: ExecuteValidationParam
         owner: repoOwner, repo: repoName, comment_id: state.startingWorkComment!.data.id, body,
     }) as { data: { html_url: string } };
     if (declined.length > 0) {
-        // A not-reproduced finding is consumed and recorded as declined, exactly like a `/fix` decline.
+        // A not-reproduced or out-of-scope finding is consumed and recorded as declined, exactly like a `/fix` decline.
         await markReviewFindingsProcessed(declinedComments(selection.comments, declined), {
             repoOwner, repoName, pullRequestNumber, redisClient, correlatedLogger, prProcessingLockKey: lockKey, prProcessingLockToken: lockToken, declined,
         });
     }
-    const counts = verdicts.reduce<Record<string, number>>((acc, verdict) => ({ ...acc, [verdict.verdict]: (acc[verdict.verdict] ?? 0) + 1 }), {});
+    const { counts, ...history } = validationCompletionHistory(selection.findingIds, verdicts);
     await stateManager.updateTaskState(taskId, TaskStates.COMPLETED, {
         reason: 'Finding validation completed',
-        historyMetadata: {
-            commandMode: 'validate',
-            validation: { findingIds: selection.findingIds, verdicts: verdicts.map(({ findingId, commentId, verdict }) => ({ findingId, commentId, verdict })) },
-            notificationRecap: `Validated ${selection.findingIds.length} finding${selection.findingIds.length === 1 ? '' : 's'}: `
-                + (Object.entries(counts).map(([verdict, count]) => `${count} ${verdict}`).join(', ') || 'no verdicts'),
-            githubComment: { url: result.data.html_url, body },
-        },
+        historyMetadata: { commandMode: 'validate', ...history, githubComment: { url: result.data.html_url, body } },
     });
     correlatedLogger.info({ pullRequestNumber, verdicts: counts, declined: declined.map(decline => decline.findingId) }, 'Finding validation completed');
     if (ultrafix && plan) await continueAfterUltrafixValidation(ultrafix, plan, declined);

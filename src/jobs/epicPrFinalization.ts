@@ -16,6 +16,7 @@ import {
     safeAddLabel,
     settleEpicMergeHandoff,
     withRetry,
+    type EpicMergeLanding,
 } from '@propr/core';
 import { AUTO_MERGE_LABEL, armAutoMergeAfterUltrafix, type AutoMergeHandoff, type UltrafixPullRequest } from './ultrafixLoopGithub.js';
 
@@ -29,11 +30,17 @@ function refusalDetail(reason: string): string {
 }
 
 /** Whether GitHub reports the PR merged now; null when it could not be read. */
-async function readMerged(octokit: Octokit, pr: { owner: string; repo: string; pullRequestNumber: number }, log: Logger): Promise<boolean | null> {
+async function readMerged(octokit: Octokit, pr: { owner: string; repo: string; pullRequestNumber: number }, log: Logger): Promise<EpicMergeLanding | false | null> {
     const { owner, repo, pullRequestNumber: pullNumber } = pr;
     try {
         const { data } = await octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { owner, repo, pull_number: pullNumber });
-        return (data as { merged?: boolean }).merged === true;
+        const pull = data as { merged?: boolean; merge_commit_sha?: unknown; merged_at?: unknown; base?: { ref?: unknown } };
+        if (pull.merged !== true) return false;
+        return {
+            baseBranch: typeof pull.base?.ref === 'string' ? pull.base.ref : null,
+            mergeSha: typeof pull.merge_commit_sha === 'string' ? pull.merge_commit_sha : null,
+            mergedAt: typeof pull.merged_at === 'string' ? pull.merged_at : null,
+        };
     } catch (err) {
         log.warn({ error: (err as Error).message, pullRequestNumber: pullNumber }, 'Could not read the epic PR merge state after the auto-merge handoff');
         return null;
@@ -129,8 +136,9 @@ async function handOffEpicMerge(input: {
         const detail = refusalDetail(handoff.reason);
         return (await settleEpicMergeHandoff(target, { merged: false, detail }, { log }))?.result ?? needsAttention(detail);
     }
-    if (await readMerged(octokit, pr, log)) {
-        if (await settleEpicMergeHandoff(target, { merged: true }, { log })) return 'merged';
+    const merged = await readMerged(octokit, pr, log);
+    if (merged) {
+        if (await settleEpicMergeHandoff(target, { merged: true, landing: merged }, { log })) return 'merged';
         // Already settled by the merge webhook, or the hold could not be read: recording again is deduplicated.
         await recordEpicPRFinalizationWithRecovery({ ...finalization, result: 'merged' }, { log });
         return 'merged';

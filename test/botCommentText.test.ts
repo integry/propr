@@ -143,6 +143,20 @@ describe('failure comments (#3523, #3529, #3479)', () => {
         assert.strictEqual(describeFailureCause('Merge conflict in src/index.ts'), null);
     });
 
+    test('a rejected Claude login says to log in again, for runs, follow-ups and reviews', () => {
+        const message = 'Agent execution failed: Failed to authenticate: OAuth session expired and could not be refreshed';
+        const sentence = 'Claude login on this instance expired; log in again in Coding agents.';
+        assert.strictEqual(describeFailureCause(message), sentence);
+        assert.ok(buildFollowupFailureCommentBody({
+            authorsText: '@octocat', errorMessage: message, comments: [],
+        }).includes(sentence));
+        const review = buildReviewErrorComment('Claude Sonnet', 'claude-sonnet', message);
+        assert.ok(review.includes(`❌ **Review failed.** ${sentence}`));
+        assert.ok(!review.includes('The provider call failed'));
+        // Other provider failures keep their generic wording.
+        assert.strictEqual(describeFailureCause('API Error: 429 rate_limit_error'), null);
+    });
+
     test('upstream HTML page titles are reduced to the status code', () => {
         assert.strictEqual(stripUpstreamPageTitles('API Error: 403 Attention Required! | Cloudflare'), 'API Error: HTTP 403');
         assert.strictEqual(stripUpstreamPageTitles('API Error: 502 <!DOCTYPE html><html><head><title>502 Bad Gateway</title></head></html>'), 'API Error: HTTP 502');

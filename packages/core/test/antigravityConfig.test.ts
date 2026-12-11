@@ -6,7 +6,7 @@ import { after, test } from 'node:test';
 import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
-import { AGENT_TYPES } from '@propr/shared';
+import { AGENT_TYPES, ANTIGRAVITY_MODELS } from '@propr/shared';
 import {
     AGENT_DEFAULTS,
     AGENT_MODELS,
@@ -153,7 +153,8 @@ test('Antigravity execution lets agy read the prompt from non-TTY stdin', () => 
         assert.ok(!args.includes('--yolo'));
         assert.ok(!args.includes('--skip-trust'));
         assert.ok(args.includes('--model'));
-        assert.equal(args[args.indexOf('--model') + 1], 'gemini-4-hydrogen-medium');
+        assert.equal(args[args.indexOf('--model') + 1], 'gemini-4-hydrogen');
+        assert.ok(!args.includes('--effort'));
     });
 });
 
@@ -470,7 +471,7 @@ test('Antigravity output parser requires a non-empty init before stream updates'
 
 test('Antigravity agent rejects stream results from a different conversation', async () => {
     const stdout = [
-        JSON.stringify({ event: 'init', conversation_id: 'conversation-sanitized', init: { model: 'Gemini 3.8 Flash (High)', cwd: '/tmp', tools: [] } }),
+        JSON.stringify({ event: 'init', conversation_id: 'conversation-sanitized', init: { model: 'Gemini 4 Carbon (High)', cwd: '/tmp', tools: [] } }),
         JSON.stringify({ event: 'result', result: { conversation_id: 'conversation-unrelated', status: 'SUCCESS', response: 'must not succeed' } }),
     ].join('\n');
     const agent = new AntigravityAgent(createAntigravityConfig());
@@ -492,7 +493,7 @@ test('Antigravity agent rejects stream results from a different conversation', a
         result: { stdout, stderr: '', exitCode: 0 },
         executionTime: 10,
         issueRef: { number: 1884, repoOwner: 'integry', repoName: 'propr' },
-        effectiveModel: 'antigravity-gemini-3.8-flash',
+        effectiveModel: 'antigravity-gemini-4-carbon',
         prompt: 'test',
         worktreePath: '/tmp',
         worktreeGitContent: null,
@@ -502,7 +503,7 @@ test('Antigravity agent rejects stream results from a different conversation', a
     assert.equal(result.error, 'Antigravity result envelope expected conversation_id "conversation-sanitized", got "conversation-unrelated"');
     assert.equal(result.sessionId, 'conversation-sanitized');
     assert.equal(result.conversationId, 'conversation-sanitized');
-    assert.equal(result.modelUsed, 'antigravity-gemini-3.8-flash');
+    assert.equal(result.modelUsed, 'antigravity-gemini-4-carbon');
 });
 
 test('Antigravity agent rejects differing stdout and transcript conversation identities', async () => {
@@ -555,7 +556,7 @@ test('Antigravity agent rejects differing stdout and transcript conversation ide
 
 test('Antigravity agent rejects and persists a reported model that differs from the request', async () => {
     const stdout = [
-        JSON.stringify({ event: 'init', conversation_id: 'conversation-sanitized', init: { model: 'gemini-3.8-flash-low', cwd: '/tmp', tools: [] } }),
+        JSON.stringify({ event: 'init', conversation_id: 'conversation-sanitized', init: { model: 'gemini-4-carbon-low', cwd: '/tmp', tools: [] } }),
         JSON.stringify({ event: 'result', result: { conversation_id: 'conversation-sanitized', status: 'SUCCESS', response: 'unexpected fallback' } }),
     ].join('\n');
     const agent = new AntigravityAgent(createAntigravityConfig());
@@ -585,14 +586,14 @@ test('Antigravity agent rejects and persists a reported model that differs from 
     });
 
     assert.equal(result.success, false);
-    assert.equal(result.error, 'Antigravity reported model "antigravity-gemini-3.8-flash" but "antigravity-gemini-4-hydrogen" was requested');
-    assert.equal(result.modelUsed, 'antigravity-gemini-3.8-flash');
-    assert.equal(persistedModel, 'antigravity-gemini-3.8-flash');
+    assert.equal(result.error, 'Antigravity reported model "antigravity-gemini-4-carbon" but "antigravity-gemini-4-hydrogen" was requested');
+    assert.equal(result.modelUsed, 'antigravity-gemini-4-carbon');
+    assert.equal(persistedModel, 'antigravity-gemini-4-carbon');
 });
 
 test('Antigravity agent accepts a base model reported with its exact CLI effort argument', async () => {
     const stdout = [
-        JSON.stringify({ event: 'init', conversation_id: 'conversation-custom', init: { model: 'gemini-3.8-flash-low', cwd: '/tmp', tools: [] } }),
+        JSON.stringify({ event: 'init', conversation_id: 'conversation-custom', init: { model: 'gemini-4-carbon-low', cwd: '/tmp', tools: [] } }),
         JSON.stringify({ event: 'result', result: { conversation_id: 'conversation-custom', status: 'SUCCESS', response: 'custom model response' } }),
     ].join('\n');
     const agent = new AntigravityAgent(createAntigravityConfig());
@@ -615,7 +616,7 @@ test('Antigravity agent accepts a base model reported with its exact CLI effort 
         result: { stdout, stderr: '', exitCode: 0 },
         executionTime: 10,
         issueRef: { number: 1884, repoOwner: 'integry', repoName: 'propr' },
-        effectiveModel: 'antigravity-gemini-3.8-flash',
+        effectiveModel: 'antigravity-gemini-4-carbon',
         prompt: 'test',
         worktreePath: '/tmp',
         worktreeGitContent: null,
@@ -623,8 +624,8 @@ test('Antigravity agent accepts a base model reported with its exact CLI effort 
 
     assert.equal(result.success, true);
     assert.equal(result.error, undefined);
-    assert.equal(result.modelUsed, 'antigravity-gemini-3.8-flash');
-    assert.equal(persistedModel, 'antigravity-gemini-3.8-flash');
+    assert.equal(result.modelUsed, 'antigravity-gemini-4-carbon');
+    assert.equal(persistedModel, 'antigravity-gemini-4-carbon');
 });
 
 test('Antigravity agent accepts a configured custom model reported with its exact CLI identity', async () => {
@@ -970,6 +971,8 @@ test('Antigravity labels resolve to Antigravity models', async (t) => {
 
     const scopedResolution = await resolveLlmLabel('antigravity:antigravity-gemini-3.8-flash');
     assert.deepEqual(scopedResolution, resolution);
+    // agy no longer serves Gemini 3.8 Flash, so the retained label launches Hydrogen.
+    assert.equal(toAntigravityCliModelId(resolution.model), 'gemini-4-hydrogen-medium');
 });
 
 
@@ -993,8 +996,8 @@ test('Antigravity compatibility aliases, review values and custom labels retain 
     t.mock.method(registry, 'getAllAgents', () => [{ config } as Agent]);
     t.mock.method(registry, 'getAgentByAlias', alias => alias === config.alias ? { config } as Agent : undefined);
     for (const [label, id, cli] of [
-        ['antigravity-flash38-high', 'antigravity-gemini-3.8-flash-high', 'gemini-3.8-flash-high'],
-        // Legacy Pro and Argon routes keep their effort on Hydrogen.
+        // Legacy Flash, Pro and Argon routes keep their effort on Hydrogen.
+        ['antigravity-flash38-high', 'antigravity-gemini-3.8-flash-high', 'gemini-4-hydrogen-high'],
         ['antigravity-pro-high', 'antigravity-gemini-3.1-pro-high', 'gemini-4-hydrogen-high'],
         ['antigravity-pro-low', 'antigravity-gemini-3.1-pro-low', 'gemini-4-hydrogen-low'],
         ['antigravity-argon-high', 'antigravity-gemini-4-argon-high', 'gemini-4-hydrogen-high'],
@@ -1018,7 +1021,7 @@ test('Antigravity compatibility aliases, review values and custom labels retain 
     }
     for (const [label, effort] of [['quick-work', 'low'], ['deep-review', 'high']]) {
         const resolution = await resolveCustomLabel(label);
-        assert.equal(toAntigravityCliModelId(resolution!.model), `gemini-3.8-flash-${effort}`);
+        assert.equal(toAntigravityCliModelId(resolution!.model), `gemini-4-hydrogen-${effort}`);
     }
 });
 
@@ -1090,7 +1093,7 @@ test('Antigravity preserves explicit effort when merging base-only and effort-be
     internals.persistImplementationLog = async () => undefined;
     try {
         for (const [model, requestedCliModel, wrongEffort] of [
-            ['antigravity-gemini-3.8-flash', 'gemini-3.8-flash-low', 'gemini-3.8-flash-high'],
+            ['antigravity-gemini-4-carbon', 'gemini-4-carbon-low', 'gemini-4-carbon-high'],
             ['antigravity-claude-sonnet-5.5', 'claude-sonnet-5-5-low', 'claude-sonnet-5-5-high'],
         ]) {
             for (const stream of [true, false]) {
@@ -1125,41 +1128,49 @@ test('Antigravity preserves explicit effort when merging base-only and effort-be
 });
 
 test('Antigravity analysis inherits reasoning only when enabled', async t => {
-    const model = 'antigravity-gemini-3.8-flash';
-    for (const inherit of [undefined, false, true]) {
-        for (const explicit of [undefined, 'low'] as const) {
-            const agent = new AntigravityAgent(createAntigravityConfig({ modelReasoningLevels: { [model]: 'high' } }));
-            let args: string[] = [];
-            const internals = agent as unknown as AntigravityTestInternals;
-            // analyze() describes its launch as an AgentRunSpec; capture it there
-            // and render the argv the Docker runtime would launch.
-            const build = internals.buildRunSpec.bind(agent);
-            t.mock.method(internals, 'buildRunSpec', params => { args = renderDockerRunArgs(build(params)); throw new Error('captured launch'); });
-            await agent.analyze('test', { model, useConfiguredReasoningLevel: inherit, reasoningLevel: explicit, suppressLlmLog: true });
-            assert.equal(args[args.indexOf('--model') + 1], `gemini-3.8-flash-${explicit ?? (inherit ? 'high' : 'medium')}`);
+    const model = 'antigravity-gemini-4-carbon';
+    // The inherited level reaches agy only for a model that takes --effort;
+    // declare support on the catalog entry for this test.
+    const carbon = ANTIGRAVITY_MODELS.find(candidate => candidate.id === model)!;
+    carbon.cliEffort = true;
+    try {
+        for (const inherit of [undefined, false, true]) {
+            for (const explicit of [undefined, 'low'] as const) {
+                const agent = new AntigravityAgent(createAntigravityConfig({ modelReasoningLevels: { [model]: 'high' } }));
+                let args: string[] = [];
+                const internals = agent as unknown as AntigravityTestInternals;
+                // analyze() describes its launch as an AgentRunSpec; capture it there
+                // and render the argv the Docker runtime would launch.
+                const build = internals.buildRunSpec.bind(agent);
+                t.mock.method(internals, 'buildRunSpec', params => { args = renderDockerRunArgs(build(params)); throw new Error('captured launch'); });
+                await agent.analyze('test', { model, useConfiguredReasoningLevel: inherit, reasoningLevel: explicit, suppressLlmLog: true });
+                assert.equal(args[args.indexOf('--model') + 1], 'gemini-4-carbon');
+                assert.equal(args[args.indexOf('--effort') + 1], explicit ?? (inherit ? 'high' : 'medium'));
+            }
         }
-    }
+    } finally { delete carbon.cliEffort; }
 });
 
 
-test('retired Gemini 3.6/3.7 Flash labels, aliases and saved IDs run on Gemini 3.8 Flash', async t => {
+test('retired Gemini 3.6/3.7/3.8 Flash labels, aliases and saved IDs run on Gemini 4 Hydrogen', async t => {
     const config = createAntigravityConfig({ alias: 'my-agy', supportedModels: ANTIGRAVITY_MODELS.map(m => m.id) });
     const registry = AgentRegistry.getInstance();
     t.mock.method(registry, 'ensureInitialized', async () => undefined);
     t.mock.method(registry, 'getAllAgents', () => [{ config } as Agent]);
     t.mock.method(registry, 'getAgentByAlias', alias => alias === config.alias ? { config } as Agent : undefined);
-    const flash = 'antigravity-gemini-3.8-flash';
-    for (const version of ['3.6', '3.7']) {
+    for (const version of ['3.6', '3.7', '3.8']) {
         const base = `antigravity-gemini-${version}-flash`;
         const shortAlias = `flash${version.replace('.', '')}`;
-        assert.equal(resolveModelAlias(`antigravity-${shortAlias}`), flash);
-        assert.deepEqual(await resolveLlmLabel(`antigravity-${shortAlias}`), { agentAlias: config.alias, model: flash });
-        assert.deepEqual(await resolveLlmLabel(`my-agy-${shortAlias}`), { agentAlias: config.alias, model: flash });
-        assert.equal(toAntigravityCliModelId(base), 'gemini-3.8-flash-medium');
-        assert.equal(toAntigravityCliModelId(base, 'high'), 'gemini-3.8-flash-high');
-        assert.equal(toAntigravityCliModelId(`antigravity:${base}`), 'gemini-3.8-flash-medium');
-        assert.equal(getOpenRouterId(base), 'google/gemini-3.8-flash');
-        assert.equal(getModelShortName(base), 'Gemini 3.8 Flash');
+        // Labels keep the old ID so the runtime can report the reroute.
+        assert.equal(resolveModelAlias(`antigravity-${shortAlias}`), base);
+        assert.deepEqual(await resolveLlmLabel(`antigravity-${shortAlias}`), { agentAlias: config.alias, model: base });
+        assert.deepEqual(await resolveLlmLabel(`my-agy-${shortAlias}`), { agentAlias: config.alias, model: base });
+        assert.deepEqual(await resolveLlmLabel(`llm-antigravity-${shortAlias}`.replace(/^llm-/, '')), { agentAlias: config.alias, model: base });
+        assert.equal(toAntigravityCliModelId(base), 'gemini-4-hydrogen-medium');
+        assert.equal(toAntigravityCliModelId(base, 'high'), 'gemini-4-hydrogen-high');
+        assert.equal(toAntigravityCliModelId(`antigravity:${base}`), 'gemini-4-hydrogen-medium');
+        assert.equal(getOpenRouterId(base), 'google/gemini-4-hydrogen');
+        assert.equal(getModelShortName(base), 'Gemini 4 Hydrogen');
         assert.equal(getModelHardLimit(base), 980000);
         assert.equal(getEffectiveTokenLimit(base, 50), 490000);
         for (const effort of ['low', 'medium', 'high'] as const) {
@@ -1167,30 +1178,30 @@ test('retired Gemini 3.6/3.7 Flash labels, aliases and saved IDs run on Gemini 3
             const alias = `antigravity-${shortAlias}-${effort}`;
             assert.equal(resolveModelAlias(alias), saved);
             assert.deepEqual(await resolveLlmLabel(alias), { agentAlias: config.alias, model: saved });
-            assert.equal(toAntigravityCliModelId(saved), `gemini-3.8-flash-${effort}`);
-            assert.equal(getOpenRouterId(alias), 'google/gemini-3.8-flash');
-            assert.equal(getModelName(saved), 'Antigravity Gemini 3.8 Flash');
+            assert.equal(toAntigravityCliModelId(saved), `gemini-4-hydrogen-${effort}`);
+            assert.equal(getOpenRouterId(alias), 'google/gemini-4-hydrogen');
+            assert.equal(getModelName(saved), 'Antigravity Gemini 4 Hydrogen');
             assert.equal((await resolveReviewModels([alias]))[0].model, saved);
             assert.equal((await validatePrReviewModelValue(`${config.alias}:${saved}`)).valid, true);
         }
     }
 });
 
-test('retired Flash selections launch Gemini 3.8 Flash and still match old reported identities', async () => {
-    for (const version of ['3.6', '3.7']) {
+test('retired Flash selections launch Gemini 4 Hydrogen and still match old reported identities', async () => {
+    for (const version of ['3.6', '3.7', '3.8']) {
         for (const effort of ['low', 'medium', 'high'] as const) {
             const saved = `antigravity-gemini-${version}-flash-${effort}`;
             const level = `${effort[0].toUpperCase()}${effort.slice(1)}`;
             const requestedCliModel = toAntigravityCliModelId(saved);
-            assert.equal(requestedCliModel, `gemini-3.8-flash-${effort}`);
+            assert.equal(requestedCliModel, `gemini-4-hydrogen-${effort}`);
             const agent = new AntigravityAgent(createAntigravityConfig({ supportedModels: [saved], defaultModel: saved }));
             const internals = agent as unknown as AntigravityTestInternals;
             internals.persistImplementationLog = async () => undefined;
             const wrong = effort === 'low' ? 'High' : 'Low';
             for (const [reported, matches] of [
-                [requestedCliModel, true], [`Gemini 3.8 Flash (${level})`, true],
+                [requestedCliModel, true], [`Gemini 4 Hydrogen (${level})`, true],
                 [`Gemini ${version} Flash (${level})`, true], [`gemini-${version}-flash-${effort}`, true],
-                [`Gemini 3.8 Flash (${wrong})`, false], [`Gemini ${version} Flash (${wrong})`, false], ['gemini-4-argon-medium', false],
+                [`Gemini 4 Hydrogen (${wrong})`, false], [`Gemini ${version} Flash (${wrong})`, false], ['gemini-4-carbon-medium', false],
             ] as const) {
                 const stdout = [
                     JSON.stringify({ event: 'init', conversation_id: 'retained', init: { model: reported, cwd: '/tmp', tools: [] } }),
@@ -1202,7 +1213,7 @@ test('retired Flash selections launch Gemini 3.8 Flash and still match old repor
                     requestedCliModel, prompt: '', worktreePath: '/tmp', worktreeGitContent: null,
                 });
                 assert.equal(result.success, matches, `${reported}: ${result.error}`);
-                if (matches) assert.equal(result.modelUsed, 'antigravity-gemini-3.8-flash');
+                if (matches) assert.equal(result.modelUsed, 'antigravity-gemini-4-hydrogen');
             }
         }
     }

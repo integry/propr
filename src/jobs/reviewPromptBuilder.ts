@@ -14,6 +14,7 @@ import { ReviewTokenEstimator } from './reviewTokenEstimator.js';
 import { trimReviewTextSection } from './reviewTextSectionTrim.js';
 import { repositoryAccessPromptParts } from './reviewRepositoryAccessPrompt.js';
 import { buildChangesSinceReviewSection, type ChangesSinceReviewSectionInput } from './reviewSinceLastReviewText.js';
+import { buildScopeExclusionsSection, outOfScopeDeclinesGuidance } from './reviewScopeExclusionsSection.js';
 
 /** Heading `formatAuthorizedFollowupRequests` gives a `/scope` decision. */
 const SCOPE_DECISION_HEADING = '**Scope decision**';
@@ -40,6 +41,11 @@ export interface ReviewPromptOptions extends ChangesSinceReviewSectionInput {
      * ordinary comment history never does.
      */
     authorizedFollowups?: string;
+    /**
+     * Binding scope exclusions of the linked issues and plan (`reviewScopeExclusions.ts`). When defined, even
+     * trimmed to empty, the section and its rules follow the objective; absent, the prompt is unchanged.
+     */
+    scopeExclusions?: string;
     /**
      * Acceptance criteria parsed from the linked issue, with the ids the
      * implementation run reported against. Bounded by the parser, so never trimmed.
@@ -231,11 +237,11 @@ const REVIEW_OUTPUT_CONTRACT_TRANSITION = `Regardless of the guidance above, you
  * the output contract transition), then the fixed epic and declined-findings
  * guidance when they apply. Only the first part is overridable.
  */
-function buildTaskGuidance(reviewPromptOverride: string | undefined, epicReview: boolean, hasDeclines: boolean, hasAddressed: boolean): string {
+function buildTaskGuidance(reviewPromptOverride: string | undefined, epicReview: boolean, declinedFindings: string | undefined, hasAddressed: boolean): string {
     const overrideActive = !!reviewPromptOverride && reviewPromptOverride.trim() !== '';
     const parts = [overrideActive ? `${reviewPromptOverride}\n\n${REVIEW_OUTPUT_CONTRACT_TRANSITION}` : DEFAULT_REVIEW_GUIDANCE];
     if (epicReview) parts.push(EPIC_INTEGRATION_REVIEW_GUIDANCE);
-    if (hasDeclines) parts.push(DECLINED_FINDINGS_REVIEW_GUIDANCE);
+    if (declinedFindings !== undefined) parts.push(DECLINED_FINDINGS_REVIEW_GUIDANCE, ...outOfScopeDeclinesGuidance(declinedFindings));
     if (hasAddressed) parts.push(ADDRESSED_FINDINGS_REVIEW_GUIDANCE);
     return parts.join('\n\n');
 }
@@ -266,7 +272,7 @@ export function buildReviewPrompt(options: ReviewPromptOptions): string {
     } = options;
     const epicReview = epicPlan !== undefined;
 
-    const taskGuidance = buildTaskGuidance(reviewPromptOverride, epicReview, options.declinedFindings !== undefined, options.addressedFindings !== undefined);
+    const taskGuidance = buildTaskGuidance(reviewPromptOverride, epicReview, options.declinedFindings, options.addressedFindings !== undefined);
 
     const changesSinceReviewSection = buildChangesSinceReviewSection(options);
     const diffSection = prDiff
@@ -322,13 +328,13 @@ export function buildReviewPrompt(options: ReviewPromptOptions): string {
 **REQUIRED OUTPUT FORMAT (full details at the end of this prompt):**
 Your response MUST contain exactly four markdown sections, in this order:
 1. \`## Overall Evaluation\`
-2. \`## Actionable Findings\` — structured merge blockers with IDs F1, F2, ...
-3. \`## Suggestions and Follow-ups\` — non-blocking items with IDs S1, S2, ...
+2. \`## Actionable Findings\` — structured merge blockers with IDs \`### F1:\`, \`### F2:\`, ... (or the exact line \`No actionable findings.\`). Every \`### F#:\` record MUST use ONLY these exact unindented field keys: \`- **category:**\`, \`- **violatedRequirement:**\`, \`- **evidence:**\`, \`- **introducedByPR:**\` (must be \`true — <brief explanation>\`, never bare \`true\`), \`- **requiredForMerge:**\`, \`- **minimumCorrection:**\`${options.declinedFindings !== undefined ? ' (optional `- **reraises:**`)' : ''}. Never invent other keys such as \`Severity\`, \`Location\`, or \`Details\`.
+3. \`## Suggestions and Follow-ups\` — non-blocking items with IDs \`### S1:\`, \`### S2:\`, ... followed by a concise paragraph (or the exact line \`No suggestions.\`).
 4. \`## Score\` — ending with the exact line \`Score: N/10\`
 Do not omit any section; the **Score** section is mandatory. The detailed instructions for each section appear at the very end of this prompt — follow them exactly. (This format is restated here because the diff below can be long.)
 
 **PR Comment History and Context:**
-${commentHistory}${objectiveSection}${followupSection}${acceptanceCriteriaSection}${declinedFindingsSection}${addressedFindingsSection}${changeSizeSection}${epicPlanSection}${epicScopeSection}${epicSeamsSection}${epicCarriedFindingsSection}
+${commentHistory}${objectiveSection}${buildScopeExclusionsSection(options.scopeExclusions)}${followupSection}${acceptanceCriteriaSection}${declinedFindingsSection}${addressedFindingsSection}${changeSizeSection}${epicPlanSection}${epicScopeSection}${epicSeamsSection}${epicCarriedFindingsSection}
 ${checkSummarySection}${changesSinceReviewSection}${diffSection}${fileContentsSection}${relatedContextSection}${repositoryAccessSection}
 **Review Request:**
 ${combinedCommentBody}
@@ -374,7 +380,7 @@ Use sequential IDs and this exact record shape for every blocker:
 - **category:** one of ${CATEGORY_LIST}
 - **violatedRequirement:** The original requirement, acceptance criterion, or correctness/safety invariant of changed behavior that is violated
 - **evidence:** \`changed/file.ts:123\` — trigger, ordered failure sequence, observable consequence, why existing protections do not prevent it, and how it was verified
-- **introducedByPR:** true — why this PR introduced or exposed the problem
+- **introducedByPR:** true — why this PR introduced or exposed the problem (required explanation; never write bare \`true\`)
 - **requiredForMerge:** true
 - **minimumCorrection:** the smallest correction that removes the demonstrated failure
 
@@ -388,7 +394,7 @@ Use sequential IDs and this exact record shape for every blocker:
 
 For a \`requirement\`, \`tests\`, \`complexity\`, or \`style\` blocker, the demonstrated failure is that concrete gap: cite the requirement, objective text, or repository rule, cite the changed code, and state what merging it as is would leave behind. Do not invent a runtime failure sequence for it.
 
-**Field layout.** Start every field on its own unindented \`- **field:**\` line. A field may continue on the following lines when that makes it easier to read: indent every continuation line by two spaces, separate paragraphs with a blank line, and use indented numbered (\`1.\`) or bulleted (\`-\`) lists. Inline code and links are fine. Only unindented \`- **field:**\` lines, \`### F#\` headings, and \`## \` section headings are structural; indented text always belongs to the current field. Any other unindented line inside a finding — an unindented list item, heading, table, or stray paragraph — makes the whole review invalid, so never outdent continuation text. Do not add headings or tables inside a field. Keep simple fields on one line.
+**Field layout.** Start every field on its own unindented \`- **field:**\` line using ONLY the exact keys shown above (\`category\`, \`violatedRequirement\`, \`evidence\`, \`introducedByPR\`, \`requiredForMerge\`, \`minimumCorrection\`${options.declinedFindings !== undefined ? ', optional `reraises`' : ''}) — never invent extra keys such as \`Severity\`, \`Location\`, or \`Details\`, because any unknown field key rejects the entire review. A field may continue on the following lines when that makes it easier to read: indent every continuation line by two spaces, separate paragraphs with a blank line, and use indented numbered (\`1.\`) or bulleted (\`-\`) lists. Inline code and links are fine. Only unindented \`- **field:**\` lines, \`### F#\` headings, and \`## \` section headings are structural; indented text always belongs to the current field. Any other unindented line inside a finding — an unindented list item, heading, table, or stray paragraph — makes the whole review invalid, so never outdent continuation text. Do not add headings or tables inside a field. Keep simple fields on one line.
 
 **Demonstrated failure — required inside the evidence field.** Show the failure instead of naming its possibility; this is content the evidence must carry, not a per-finding checklist of headings. Start with a concise code reference — the exact changed-file path with line or symbol — then give the ordered failure sequence, then short explanatory paragraphs only where needed. The evidence field must carry: (1) the specific starting conditions or trigger that reach the changed code; (2) the ordered steps that produce the failure, grounded in this diff and the supplied context, written as an indented numbered list (\`1.\`, \`2.\`, \`3.\`) beneath the code reference; (3) the observable user impact, or the incorrect persistent or external state that remains; (4) why the protections already present — validation, locks, leases, heartbeats, transactions, retries, existing tests — do not prevent this exact sequence; and (5) verification provenance, labelled explicitly: ${executedProvenance}, \`static trace:\` for reasoning over the supplied code, \`proposed regression:\` for a scenario you propose but did not run. Executing a test is not required to establish a blocker, but never word an unexecuted scenario as though it had been run. A simple finding may need only a one-line reference, a short sequence, and one sentence; do not pad it.
 
@@ -443,7 +449,7 @@ Do NOT modify any files. This is a read-only review.`;
 }
 
 type TrimmableKey = 'relatedContext' | 'commentHistory' | 'fileContents' | 'prDiff' | 'changesSinceReview' | 'epicSeams' | 'epicCarriedFindings' | 'declinedFindings' | 'addressedFindings' | 'originalTaskSpec' | 'epicPlan'
-    | 'epicScopeIssues' | 'authorizedFollowups' | 'combinedCommentBody' | 'instructions' | 'reviewPromptOverride';
+    | 'epicScopeIssues' | 'scopeExclusions' | 'authorizedFollowups' | 'combinedCommentBody' | 'instructions' | 'reviewPromptOverride';
 
 /**
  * Trimming order. Redundant context (scout excerpts, comment history, copies of
@@ -460,7 +466,9 @@ type TrimmableKey = 'relatedContext' | 'commentHistory' | 'fileContents' | 'prDi
  * The epic plan and progress is scope text too: it outlasts the plan-derived
  * objective, whose issue summaries are the larger part. The epic scope's issue
  * lists outlast the plan, which repeats their titles; they shrink to issue
- * numbers before anything is omitted from them. Authorized follow-ups
+ * numbers before anything is omitted from them. Scope exclusions limit what
+ * counts as a blocker, so they outlast the objective and the plan; their fixed
+ * rules stay even when the list is gone. Authorized follow-ups
  * outlast the original objective they amend, and are listed newest first so a
  * prefix trim keeps the latest requested behavior.
  */
@@ -477,6 +485,7 @@ const TRIM_ORDER: ReadonlyArray<readonly [TrimmableKey, string]> = [
     ['originalTaskSpec', 'original PR objective'],
     ['epicPlan', 'epic plan and progress'],
     ['epicScopeIssues', 'epic review scope issue lists'],
+    ['scopeExclusions', 'binding scope exclusions'],
     ['authorizedFollowups', 'authorized follow-up requests'],
     ['combinedCommentBody', 'review request'],
     ['instructions', 'additional review instructions'],
@@ -484,7 +493,7 @@ const TRIM_ORDER: ReadonlyArray<readonly [TrimmableKey, string]> = [
 ];
 
 /** Sections whose mere presence, even empty, adds fixed guidance to the prompt. */
-const PRESENCE_KEYS: ReadonlySet<TrimmableKey> = new Set(['epicPlan', 'declinedFindings', 'addressedFindings']);
+const PRESENCE_KEYS: ReadonlySet<TrimmableKey> = new Set(['epicPlan', 'declinedFindings', 'addressedFindings', 'scopeExclusions']);
 
 const MAX_FIT_ATTEMPTS = 4;
 
