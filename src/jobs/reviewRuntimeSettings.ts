@@ -14,25 +14,27 @@ export interface ReviewRuntimeSettings {
     configuredReviewMaxContextTokens: number;
     /** Percentage of each reviewer's safe input capacity; missing/legacy 0 = 100. */
     reviewContextBudgetPercent: number;
-    /** Whether reviewers get a read-only checkout of the reviewed head; missing = `off`. */
     epicReviewSubPrCoverage: 'on' | 'off';
+    /** Whether reviewers get a read-only checkout of the reviewed head; missing = `off`. */
     reviewRepositoryAccess: ReviewRepositoryAccessMode;
 }
 
 export async function loadReviewRuntimeSettings(correlatedLogger: Logger): Promise<ReviewRuntimeSettings> {
     const fastAnalysisModelDefault = '';
-    const defaults: ReviewRuntimeSettings = {
+    const readFailureDefaults: ReviewRuntimeSettings = {
         reviewPromptOverride: '',
         reviewContextEnabled: true,
         reviewContextModel: '',
         fastAnalysisModel: fastAnalysisModelDefault,
         configuredReviewMaxContextTokens: 0,
         reviewContextBudgetPercent: DEFAULT_REVIEW_CONTEXT_BUDGET_PERCENT,
-        epicReviewSubPrCoverage: 'on',
+        epicReviewSubPrCoverage: 'off',
         reviewRepositoryAccess: DEFAULT_REVIEW_REPOSITORY_ACCESS,
     };
     try {
-        const configured = await loadSettings() as Record<string, unknown>;
+        // A best-effort read returns {} on failure, indistinguishable from an absent opt-out.
+        const configured = await loadSettings({ fresh: true }) as Record<string, unknown>;
+        if (!configured || typeof configured !== 'object' || Array.isArray(configured)) throw new Error('Invalid review settings');
         return {
             reviewPromptOverride: typeof configured.pr_review_prompt === 'string' ? configured.pr_review_prompt : '',
             reviewContextEnabled: typeof configured.pr_review_context_enabled === 'boolean' ? configured.pr_review_context_enabled : true,
@@ -47,6 +49,6 @@ export async function loadReviewRuntimeSettings(correlatedLogger: Logger): Promi
         };
     } catch (error) {
         correlatedLogger.warn({ error: (error as Error).message }, 'Failed to load review settings, using defaults');
-        return { ...defaults, epicReviewSubPrCoverage: 'off' };
+        return readFailureDefaults;
     }
 }

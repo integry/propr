@@ -22,6 +22,27 @@ export interface ChangesSinceReviewBudgetInput {
     fullyShownFiles: ReadonlySet<string>;
 }
 
+/**
+ * Recent changes normally outlast the base-to-head diff. If that hid unreviewed
+ * epic code behind a credited recent patch, try giving the full diff first
+ * claim on the same budget. It ranks unreviewed paths first. Only switch if
+ * that recovers coverage without losing any previously shown unreviewed path.
+ * Both passes do their own whole-file and "shown elsewhere" accounting.
+ */
+export function prioritizeUnreviewedFiles<T extends { budgetOmittedFiles: readonly string[] }>(
+    proven: ReadonlySet<string> | undefined,
+    recent: ChangesSinceReviewBudgetInput | undefined,
+    select: (trimRecentFirst: boolean) => T,
+): T {
+    const normal = select(false);
+    if (!proven?.size || !recent?.preparedDiff.files.some(file => proven.has(file.filename))) return normal;
+    const omitted = new Set(normal.budgetOmittedFiles.filter(file => !proven.has(file)));
+    if (!omitted.size) return normal;
+    const alternative = select(true);
+    const remaining = alternative.budgetOmittedFiles.filter(file => !proven.has(file));
+    return remaining.length < omitted.size && remaining.every(file => omitted.has(file)) ? alternative : normal;
+}
+
 interface SelectedDiff { diff: string; budgetOmittedFiles: string[]; includedFiles: string[]; shownElsewhereFiles: string[] }
 
 /**

@@ -188,6 +188,50 @@ describe('runSingleReview budgeting', () => {
         assert.equal((await run()).isPartial, true);
     });
 
+    test('a recent covered file cannot displace the only uncovered epic change on a repeat review', async () => {
+        const [covered, uncovered] = largeDiffFiles();
+        const coverage = new Map([[covered.filename, [{ pr: 91, head: 'a'.repeat(40), task: 'sub-review' }]]]);
+        const logs: Array<Record<string, unknown>> = [];
+        const ctx = {
+            ...createContext({ codex: { type: 'codex' } }, new Map(), logs),
+            epicPlan: 'Both issues merged', subReviewCoverage: coverage,
+            preparedDiff: preparePRDiffWithOrder([covered, uncovered], 4000000, { subReviewFiles: new Set(coverage.keys()) }),
+            reviewBudgetSettings: { percent: 100, legacyMaxContextTokens: 16500 },
+        };
+        const assignment = { agentAlias: 'codex', model: 'gpt-6-astra', label: 'Astra' };
+        const recent = {
+            status: 'changes', previousHeadSha: 'b'.repeat(40), preparedDiff: preparePRDiff([covered], 4000000),
+            fullyShownFiles: new Set([covered.filename]), notIsolatedFiles: [],
+        };
+        for (const changesSinceReview of [undefined, recent, { ...recent, fullyShownFiles: new Set() }]) {
+            const result = await runSingleReview(assignment, { ...ctx, changesSinceReview } as never);
+            assert.equal(result.isPartial, false);
+            assert.ok(result.prompt!.includes('## ' + uncovered.filename));
+            assert.ok(!result.prompt!.includes('## ' + covered.filename));
+            assert.ok(!result.prompt!.includes('Shown in full in the changes since the previous review'));
+            assert.deepEqual(renderCalls.at(-1)?.budgetOmittedFiles, [covered.filename]);
+            assert.deepEqual(renderCalls.at(-1)?.omittedDiffFiles, []);
+            assert.equal(result.subReviewCoverage?.covered, 1);
+            const budget = logs.filter(entry => 'safeInputTokens' in entry).at(-1)!;
+            assert.ok((budget.estimatedTokens as number) <= ctx.reviewBudgetSettings.legacyMaxContextTokens);
+        }
+        // A mixed recent section must still retain each uncovered path. Its
+        // removal cannot leave a stale claim that the file is shown above.
+        const small = { ...uncovered, filename: 'src/new.ts', patch: '+const newValue = 1;', additions: 1 };
+        const mixed = await runSingleReview(assignment, {
+            ...ctx,
+            preparedDiff: preparePRDiffWithOrder([covered, uncovered, small], 4000000, { subReviewFiles: new Set(coverage.keys()) }),
+            changesSinceReview: {
+                ...recent, preparedDiff: preparePRDiff([covered, small], 4000000),
+                fullyShownFiles: new Set([covered.filename, small.filename]),
+            },
+        } as never);
+        assert.equal(mixed.isPartial, false);
+        assert.ok(mixed.prompt!.includes('## ' + uncovered.filename));
+        assert.ok(mixed.prompt!.includes('## ' + small.filename));
+        assert.deepEqual(renderCalls.at(-1)?.budgetOmittedFiles, [covered.filename]);
+    });
+
     test('applies a retained legacy cap to a large reviewer', async () => {
         const prompts = new Map<string, string>();
         const logs: Array<Record<string, unknown>> = [];
