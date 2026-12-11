@@ -1,4 +1,5 @@
 diff --git a/src/agent-config.js b/src/agent-config.js
+index 4271693..352c029 100644
 --- a/src/agent-config.js
 +++ b/src/agent-config.js
 @@ -3,7 +3,7 @@
@@ -222,18 +223,26 @@ index 0390da1..e8ce8fa 100644
    // Fetch metadata by sending /status command once on first refresh
 diff --git a/src/agents/grok.js b/src/agents/grok.js
 new file mode 100644
+index 0000000..f1c8564
 --- /dev/null
 +++ b/src/agents/grok.js
-@@ -0,0 +1,180 @@
+@@ -0,0 +1,286 @@
++const { execFile } = require('node:child_process');
 +const fs = require('node:fs');
++const fsp = require('node:fs/promises');
 +const https = require('node:https');
 +const os = require('node:os');
 +const path = require('node:path');
++const { promisify } = require('node:util');
 +const { BaseAgent } = require('./base.js');
 +const logger = require('../logger.js');
 +
++const execFileAsync = promisify(execFile);
++
 +const GROK_USAGE_URL = 'https://cli-chat-proxy.grok.com/v1/billing?format=credits';
++const CURSOR_SESSION_SCOPE = 'cursor::session';
 +const REQUEST_TIMEOUT_MS = 10000;
++const CLI_USAGE_TIMEOUT_MS = 20000;
 +
 +function formatResetsIn(resetsAtIso, nowMs = Date.now()) {
 +  if (!resetsAtIso) return null;
@@ -268,15 +277,69 @@ new file mode 100644
 +  });
 +}
 +
-+function resolveGrokAccount({ configPath } = {}) {
++async function defaultExecGrokUsage(authPath, timeoutMs = CLI_USAGE_TIMEOUT_MS) {
++  const workDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'agent-tank-grok-'));
 +  try {
-+    const auth = JSON.parse(fs.readFileSync(path.join(configPath || path.join(os.homedir(), '.grok'), 'auth.json'), 'utf8'));
-+    return Object.entries(auth).find(([issuer, entry]) =>
++    const grokDir = path.join(workDir, '.grok');
++    const runtimeDir = path.join(workDir, 'runtime');
++    const leaderSocket = path.join(workDir, 'leader.sock');
++    await fsp.mkdir(grokDir, { recursive: true, mode: 0o700 });
++    await fsp.mkdir(runtimeDir, { recursive: true, mode: 0o700 });
++    await fsp.copyFile(authPath, path.join(grokDir, 'auth.json'));
++    const { stdout } = await execFileAsync('grok', ['usage', '--json', '--leader-socket', leaderSocket], {
++      timeout: timeoutMs,
++      env: { ...process.env, HOME: workDir, GROK_AGENT_HOST_RUNTIME_DIR: runtimeDir },
++      maxBuffer: 1024 * 1024,
++    });
++    return stdout;
++  } finally {
++    await fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
++  }
++}
++
++function isExpired(entry, nowMs = Date.now()) {
++  if (typeof entry?.expires_at !== 'string') return false;
++  const expiresMs = Date.parse(entry.expires_at);
++  return Number.isFinite(expiresMs) && expiresMs <= nowMs;
++}
++
++function entryTimestamp(entry) {
++  for (const field of ['expires_at', 'create_time']) {
++    if (typeof entry?.[field] === 'string') {
++      const parsed = Date.parse(entry[field]);
++      if (Number.isFinite(parsed)) return parsed;
++    }
++  }
++  return 0;
++}
++
++function resolveGrokAuth({ configPath } = {}) {
++  const authPath = path.join(configPath || path.join(os.homedir(), '.grok'), 'auth.json');
++  try {
++    const auth = JSON.parse(fs.readFileSync(authPath, 'utf8'));
++    const xai = Object.entries(auth || {}).find(([issuer, entry]) =>
 +      issuer.startsWith('https://auth.x.ai::') && typeof entry?.key === 'string' && entry.key.trim() &&
-+      typeof entry.user_id === 'string' && entry.user_id.trim())?.[1];
++      typeof entry.user_id === 'string' && entry.user_id.trim())?.[1] || null;
++    const cursorRaw = auth?.[CURSOR_SESSION_SCOPE];
++    const cursor = typeof cursorRaw?.key === 'string' && cursorRaw.key.trim() ? cursorRaw : null;
++    const nowMs = Date.now();
++    if (cursor && (!xai || isExpired(xai, nowMs) || (!isExpired(cursor, nowMs) && entryTimestamp(cursor) > entryTimestamp(xai)))) {
++      return { mode: 'cli', authPath, account: cursor };
++    }
++    if (xai) {
++      return { mode: 'xai', authPath, account: xai, hasCursorFallback: Boolean(cursor) };
++    }
++    if (cursor) {
++      return { mode: 'cli', authPath, account: cursor };
++    }
++    return null;
 +  } catch {
 +    return null;
 +  }
++}
++
++function resolveGrokAccount({ configPath } = {}) {
++  return resolveGrokAuth({ configPath })?.account || null;
 +}
 +
 +function normalizeWindowEntry(entry, label, nowMs = Date.now()) {
@@ -319,11 +382,29 @@ new file mode 100644
 +  return usage;
 +}
 +
++function parseGrokCliUsagePayload(body, nowMs = Date.now()) {
++  const payload = typeof body === 'string' ? JSON.parse(body) : body;
++  if (!payload || typeof payload !== 'object' || payload.status !== 'ok') {
++    throw new Error('Grok CLI usage query failed');
++  }
++  const period = typeof payload.period === 'string' ? payload.period.toLowerCase() : '';
++  const cycle = period === 'weekly' || period === 'monthly' ? period : null;
++  if (!cycle) throw new Error('Grok billing response contained no recognized quota');
++  const label = cycle === 'weekly' ? 'Weekly limit' : 'Monthly limit';
++  const window = normalizeWindowEntry({ percent: payload.usedPercent, resetsAt: payload.resetsAt }, label, nowMs);
++  if (!window) throw new Error('Grok billing response contained no recognized quota');
++  return {
++    usage: { [cycle]: window },
++    plan: typeof payload.plan === 'string' ? payload.plan : null,
++  };
++}
++
 +class GrokAgent extends BaseAgent {
 +  constructor(options = {}) {
 +    super('grok', 'grok');
 +    this.configPath = options.configPath || null;
 +    this.httpGet = options.httpGet || defaultHttpGet;
++    this.execCli = options.execCli || defaultExecGrokUsage;
 +  }
 +
 +  getTimeout() {
@@ -336,6 +417,22 @@ new file mode 100644
 +
 +  killProcess() {
 +    this.processReady = false;
++  }
++
++  async _refreshViaCli(authPath) {
++    let stdout;
++    try {
++      stdout = await this.execCli(authPath, CLI_USAGE_TIMEOUT_MS);
++    } catch {
++      throw new Error('Grok CLI usage request failed');
++    }
++    const nowMs = Date.now();
++    const parsed = parseGrokCliUsagePayload(stdout, nowMs);
++    this.usage = parsed.usage;
++    this.metadata = parsed.plan ? { plan: parsed.plan } : null;
++    const nowIso = new Date(nowMs).toISOString();
++    this.usageUpdatedAt = nowIso;
++    this.lastUpdated = nowIso;
 +  }
 +
 +  async refresh() {
@@ -353,8 +450,8 @@ new file mode 100644
 +    this.auth = null;
 +
 +    try {
-+      const account = resolveGrokAccount({ configPath: this.configPath });
-+      if (!account) {
++      const resolved = resolveGrokAuth({ configPath: this.configPath });
++      if (!resolved) {
 +        const msg = 'Missing Grok subscription credentials';
 +        this.auth = { state: 'unauthenticated', message: msg };
 +        this.error = this.usage ? `${msg} — using cached data` : msg;
@@ -362,6 +459,12 @@ new file mode 100644
 +        return;
 +      }
 +
++      if (resolved.mode === 'cli') {
++        await this._refreshViaCli(resolved.authPath);
++        return;
++      }
++
++      const { account, authPath, hasCursorFallback } = resolved;
 +      const response = await this.httpGet(GROK_USAGE_URL, {
 +        Authorization: `Bearer ${account.key}`,
 +        'X-XAI-Token-Auth': 'xai-grok-cli',
@@ -373,6 +476,10 @@ new file mode 100644
 +      }, this.getTimeout());
 +
 +      if (response.statusCode === 401 || response.statusCode === 403) {
++        if (hasCursorFallback) {
++          await this._refreshViaCli(authPath);
++          return;
++        }
 +        const msg = `Grok authentication failed (HTTP ${response.statusCode})`;
 +        this.auth = { state: 'unauthenticated', message: msg };
 +        this.error = this.usage ? `${msg} — using cached data` : msg;
@@ -402,10 +509,12 @@ new file mode 100644
 +  GrokAgent,
 +  GROK_USAGE_URL,
 +  formatResetsIn,
++  parseGrokCliUsagePayload,
 +  parseGrokUsagePayload,
 +  resolveGrokAccount,
 +};
 diff --git a/src/discovery.js b/src/discovery.js
+index 01d31dd..4f1d9f8 100644
 --- a/src/discovery.js
 +++ b/src/discovery.js
 @@ -1,5 +1,6 @@
@@ -415,23 +524,24 @@ diff --git a/src/discovery.js b/src/discovery.js
  
  async function discoverAgents() {
    const found = [];
-@@ -42,6 +43,12 @@
-       logger.success('✅ Codex CLI detected (version unknown)');
-     }
+@@ -44,6 +45,12 @@ async function discoverAgents() {
      found.push('codex');
-+  }
-+
+   }
+ 
 +  // Check for Grok subscription key
 +  if (resolveGrokAccount()) {
 +    logger.success('✅ Grok credentials detected');
 +    found.push('grok');
-   }
- 
++  }
++
    return found;
+ }
+ 
 diff --git a/src/icons.js b/src/icons.js
+index 0200a2a..304cbda 100644
 --- a/src/icons.js
 +++ b/src/icons.js
-@@ -17,6 +17,11 @@
+@@ -17,6 +17,11 @@ const agentIcons = {
    </svg>`,
    codex: `<svg class="agent-icon" viewBox="0 0 24 24" fill="currentColor" xmlns="http://www.w3.org/2000/svg">
      <path d="M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z" />
@@ -444,9 +554,10 @@ diff --git a/src/icons.js b/src/icons.js
  };
  
 diff --git a/src/index.js b/src/index.js
+index fec9282..f142631 100644
 --- a/src/index.js
 +++ b/src/index.js
-@@ -6,6 +6,7 @@
+@@ -6,6 +6,7 @@ const { execFileSync } = require('node:child_process');
  const { ClaudeAgent } = require('./agents/claude.js');
  const { AgyAgent } = require('./agents/agy.js');
  const { CodexAgent } = require('./agents/codex.js');
@@ -454,7 +565,7 @@ diff --git a/src/index.js b/src/index.js
  const { discoverAgents } = require('./discovery.js');
  const { fetchPublicStatus } = require('./public-status.js');
  const { createServer, displayServerBanner } = require('./server.js');
-@@ -356,6 +357,9 @@
+@@ -356,6 +357,9 @@ class AgentTank {
        case 'codex':
          agent = new CodexAgent({ configPath: spec.configPath });
          break;
@@ -464,7 +575,7 @@ diff --git a/src/index.js b/src/index.js
        default:
          logger.warn(`Unknown agent: ${spec.provider}`);
          return null;
-@@ -449,16 +453,19 @@
+@@ -449,16 +453,19 @@ class AgentTank {
    }
  
    _getRefreshCooldownRemainingMs(name, now = Date.now()) {
@@ -489,9 +600,10 @@ diff --git a/src/index.js b/src/index.js
  
    async _refreshAgentWithCooldown(name) {
 diff --git a/src/pace-attachment.js b/src/pace-attachment.js
+index 2a4c167..107c6dd 100644
 --- a/src/pace-attachment.js
 +++ b/src/pace-attachment.js
-@@ -76,6 +76,11 @@
+@@ -76,6 +76,11 @@ function attachCodexPace(usage) {
    }
  }
  
@@ -503,7 +615,7 @@ diff --git a/src/pace-attachment.js b/src/pace-attachment.js
  /**
   * Attach pace evaluation data to usage metrics based on agent type.
   * @param {string} agentName - Name of the agent
-@@ -92,6 +97,9 @@
+@@ -92,6 +97,9 @@ function attachPaceEvaluation(agentName, usage) {
      case 'codex':
        attachCodexPace(usage);
        break;
@@ -513,7 +625,7 @@ diff --git a/src/pace-attachment.js b/src/pace-attachment.js
    }
  }
  
-@@ -100,5 +108,6 @@
+@@ -100,5 +108,6 @@ module.exports = {
    attachClaudePace,
    attachAgyPace,
    attachCodexPace,
@@ -521,9 +633,10 @@ diff --git a/src/pace-attachment.js b/src/pace-attachment.js
    attachPaceToData
  };
 diff --git a/src/snapshot-metrics.js b/src/snapshot-metrics.js
+index abf74d8..cc70ccd 100644
 --- a/src/snapshot-metrics.js
 +++ b/src/snapshot-metrics.js
-@@ -168,10 +168,41 @@
+@@ -168,10 +168,41 @@ function extractCodexMetrics(usage) {
    return metrics;
  }
  
@@ -565,16 +678,17 @@ diff --git a/src/snapshot-metrics.js b/src/snapshot-metrics.js
  };
  
  /**
-@@ -191,4 +222,5 @@
+@@ -191,4 +222,5 @@ module.exports = {
    extractClaudeMetrics,
    extractAgyMetrics,
    extractCodexMetrics,
 +  extractGrokMetrics,
  };
 diff --git a/src/usage-formatters.js b/src/usage-formatters.js
+index efeddfd..840f15e 100644
 --- a/src/usage-formatters.js
 +++ b/src/usage-formatters.js
-@@ -4,9 +4,10 @@
+@@ -4,9 +4,10 @@ const { formatPaceWarning } = require('./pace-evaluator');
  // Cycle duration constants in seconds
  const CYCLE_DURATIONS = {
    session: 5 * 60 * 60,        // 5 hours = 18000 seconds
@@ -588,9 +702,10 @@ diff --git a/src/usage-formatters.js b/src/usage-formatters.js
  
  // Parse "Resets in" time string to seconds
 diff --git a/src/usage-normalizer.js b/src/usage-normalizer.js
+index 570f93b..ce86309 100644
 --- a/src/usage-normalizer.js
 +++ b/src/usage-normalizer.js
-@@ -17,13 +17,14 @@
+@@ -17,13 +17,14 @@ const logger = require('./logger.js');
  const { detectContextWindow } = require('./context-window.js');
  
  /** Canonical window types. */
@@ -606,10 +721,11 @@ diff --git a/src/usage-normalizer.js b/src/usage-normalizer.js
  });
  
  /**
-@@ -351,6 +352,41 @@
+@@ -350,6 +351,41 @@ function codexCredits(usage) {
+   return isFiniteNumber(remaining) ? { remaining, unit: 'credits' } : null;
  }
  
- // ---------------------------------------------------------------------------
++// ---------------------------------------------------------------------------
 +// Grok
 +// ---------------------------------------------------------------------------
 +
@@ -644,11 +760,10 @@ diff --git a/src/usage-normalizer.js b/src/usage-normalizer.js
 +  return plan ? String(plan).toLowerCase() : null;
 +}
 +
-+// ---------------------------------------------------------------------------
+ // ---------------------------------------------------------------------------
  // Context window
  // ---------------------------------------------------------------------------
- 
-@@ -382,6 +418,7 @@
+@@ -382,6 +418,7 @@ const NORMALIZERS = {
    claude: { windows: normalizeClaudeWindows, plan: claudePlan, credits: () => null },
    agy: { windows: normalizeAgyWindows, plan: agyPlan, credits: () => null },
    codex: { windows: normalizeCodexWindows, plan: codexPlan, credits: codexCredits },
@@ -656,7 +771,7 @@ diff --git a/src/usage-normalizer.js b/src/usage-normalizer.js
  };
  
  function deriveStatus(agentStatus) {
-@@ -453,6 +490,7 @@
+@@ -453,6 +490,7 @@ module.exports = {
    normalizeClaudeWindows,
    normalizeAgyWindows,
    normalizeCodexWindows,
@@ -666,9 +781,10 @@ diff --git a/src/usage-normalizer.js b/src/usage-normalizer.js
    resolveResetsAt,
 diff --git a/test/unit/grok-billing.test.cjs b/test/unit/grok-billing.test.cjs
 new file mode 100644
+index 0000000..2461b0c
 --- /dev/null
 +++ b/test/unit/grok-billing.test.cjs
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,58 @@
 +const { test } = require('node:test');
 +const assert = require('node:assert/strict');
 +const { mkdtempSync, writeFileSync, rmSync } = require('node:fs');
@@ -697,6 +813,32 @@ new file mode 100644
 +    assert.equal(agent.usage.weekly.percentUsed, 0);
 +    assert.equal(agent.usage.monthly.percentUsed, 25);
 +    assert.throws(() => parseGrokUsagePayload('{"config":{}}'));
++  } finally {
++    rmSync(root, { recursive: true, force: true });
++  }
++});
++
++test('Grok reads unified CLI usage via grok usage --json for cursor::session', async () => {
++  const root = mkdtempSync(join(tmpdir(), 'tank-grok-cli-'));
++  try {
++    writeFileSync(join(root, 'auth.json'), JSON.stringify({
++      'https://auth.x.ai::old': { key: 'expired', user_id: 'old-user', expires_at: '2020-01-01T00:00:00Z' },
++      'cursor::session': { key: 'unified-token', expires_at: '2099-01-01T00:00:00Z' },
++    }));
++    const agent = new GrokAgent({
++      configPath: root,
++      execCli: async () => JSON.stringify({
++        status: 'ok',
++        plan: 'Ultra',
++        period: 'weekly',
++        usedPercent: 1.25,
++        resetsAt: '2099-01-08T00:00:00Z',
++      }),
++    });
++    await agent.refresh();
++    assert.equal(agent.error, null);
++    assert.equal(agent.usage.weekly.percentUsed, 1.25);
++    assert.deepEqual(agent.metadata, { plan: 'Ultra' });
 +  } finally {
 +    rmSync(root, { recursive: true, force: true });
 +  }
