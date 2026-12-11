@@ -14,6 +14,10 @@ export interface GoalCapability {
         resume: 'native-goal' | 'whole-session';
         runningInput: 'live-steer' | 'safe-boundary-resume';
     } | null;
+    /** The runtime the agent's goals run on, when goals are supported. */
+    runtime?: string;
+    /** `boundary` on runtimes that run goals as steps (Sprites, Fly Machines): input applies at the next boundary. */
+    steering?: 'live' | 'boundary';
     controls: {
         liveInput: boolean;
         inputAtBoundary: boolean;
@@ -302,6 +306,24 @@ export async function probeGoalCapability(
     }
 }
 
+/**
+ * Goals on Sprites and Fly Machines run as boundary steps. Those runtimes run
+ * the agent CLI ProPR pins (Sprites) or builds into its agent image (Fly
+ * Machines), so the session flags a goal step uses ship with ProPR and are not
+ * probed with a local Docker run, which a Fly deployment has no daemon for.
+ * Input and model changes apply at the next boundary, never live.
+ */
+export function remoteGoalCapability(agent: Agent, runtime: string): GoalCapability {
+    if (!agent.goalCapable) return unsupportedCapability(agent, 'Provider does not implement goal-session mode');
+    return {
+        ...supportedCapability(agent),
+        lifecycle: { launch: 'goal-prompt', resume: 'whole-session', runningInput: 'safe-boundary-resume' },
+        controls: { ...controlsFor(agent), liveInput: false },
+        runtime,
+        steering: 'boundary',
+    };
+}
+
 interface CachedGoalCapability {
     capability: GoalCapability;
     expiresAt: number;
@@ -322,12 +344,15 @@ export class GoalCapabilityProbe {
 
     async getAll(agents: Agent[], options: { force?: boolean } = {}): Promise<GoalCapability[]> {
         const { goalRuntimeRefusal } = await import('./runtime/agentExecutionCapabilities.js');
+        const { isRemoteGoalRuntime } = await import('./runtime/registry.js');
         const { effectiveAgentRuntimeName } = await import('./runtime/agentRuntimePackageProfile.js');
         const { selectedAgentRuntimeName } = await import('./runtime/runtimeSelection.js');
         const environment = { PROPR_AGENT_RUNTIME: await effectiveAgentRuntimeName(null) };
         return Promise.all(agents.map(async agent => {
-            const refusal = goalRuntimeRefusal(selectedAgentRuntimeName(agent.config, environment));
+            const runtime = selectedAgentRuntimeName(agent.config, environment);
+            const refusal = goalRuntimeRefusal(runtime, agent.config.type);
             if (refusal) return unsupportedCapability(agent, refusal);
+            if (isRemoteGoalRuntime(runtime)) return remoteGoalCapability(agent, runtime);
             const cached = this.cache.get(agent.config.id);
             if (!options.force && cached && cached.expiresAt > this.now()) return cached.capability;
             const capability = await this.probe(agent);

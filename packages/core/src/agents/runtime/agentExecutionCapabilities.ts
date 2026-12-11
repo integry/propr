@@ -1,4 +1,4 @@
-import { AGENT_EXECUTION_RUNTIME_LABELS, AGENT_TYPES, isBetaAgentRuntime, type AgentExecutionCapabilities, type AgentExecutionRuntimeCapability, type ResolvedExtensionSet, type TaskExtensionsPreview } from '@propr/shared';
+import { AGENT_EXECUTION_RUNTIME_LABELS, AGENT_TYPES, GOAL_RUNTIME_REQUIREMENT, isBetaAgentRuntime, type AgentExecutionCapabilities, type AgentExecutionRuntimeCapability, type ResolvedExtensionSet, type TaskExtensionsPreview } from '@propr/shared';
 import type { OperatorCatalog } from '../../extensions/operatorCatalog.js';
 import { applyRuntimeSupport, extensionRuntimeSupport, serverExtensionClass } from '../../extensions/extensionRuntimeSupport.js';
 import { runtimeWorkspaceTransports } from '../../git/workspaceTransportMode.js';
@@ -7,7 +7,7 @@ import type { AgentConfig } from '../types.js';
 import { agentRunMcpRuntimeEndpoint, planAgentRunMcpTransport } from './agentRunMcpTransport.js';
 import { runtimeExtensionCapabilities } from './extensionCapabilities.js';
 import { flyCliVersionRefusal } from './fly/flyCliVersions.js';
-import { getAgentRuntime, nativeGoalRuntimeRefusal, registeredAgentRuntimes, restrictedNetworkRefusal, runtimePackagesRefusal, runtimeSupportsMcpReachableUrl } from './registry.js';
+import { getAgentRuntime, goalRuntimeAgentTypes, isRemoteGoalRuntime, nativeGoalRuntimeRefusal, registeredAgentRuntimes, restrictedNetworkRefusal, runtimePackagesRefusal, runtimeSupportsMcpReachableUrl } from './registry.js';
 import { REMOTE_AGENT_TYPES } from './remoteRunMounts.js';
 import { AGENT_RUNTIME_ENV, FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME, selectedAgentRuntimeName } from './runtimeSelection.js';
 import { SPRITES_AGENT_TYPES, spritesCliVersionRefusal, spritesProvidedCliVersion } from './sprites/spritesCliVersions.js';
@@ -50,10 +50,13 @@ export function describeAgentExecutionRuntime(
         : enforcement === 'egress-proxy-socket' ? 'proxy' : 'supported';
     const sprites = kind === SPRITES_AGENT_RUNTIME;
     const fly = kind === FLY_MACHINES_AGENT_RUNTIME;
+    const goalAgentTypes = goalRuntimeAgentTypes(kind, environment);
     return {
         runtime: kind,
         bindMounts,
-        goals: !nativeGoalRuntimeRefusal(kind, environment),
+        goals: goalAgentTypes.length > 0,
+        goalAgentTypes,
+        goalSteering: !goalAgentTypes.length ? undefined : isRemoteGoalRuntime(kind) ? 'boundary' : 'live',
         playgroundWithoutRepository: (bindMounts && workspaceTransports.includes('bind')) || workspaceTransports.includes('none'),
         restrictedNetwork,
         runtimePackages: !runtimePackagesRefusal(runtime, ['runtime package']),
@@ -69,9 +72,18 @@ export function describeAgentExecutionRuntime(
     };
 }
 
-export function goalRuntimeRefusal(kind: string): string | undefined {
-    if (registeredAgentRuntimes().includes(kind) && describeAgentExecutionRuntime(kind).goals) return undefined;
-    return `Unavailable on ${AGENT_EXECUTION_RUNTIME_LABELS[kind] ?? kind}. Goals need Docker with a bind-mounted workspace.`;
+/**
+ * Why goals for `agentType` cannot run on runtime `kind`, or undefined when
+ * they can. Without an agent type, whether the runtime runs goals for any agent.
+ */
+export function goalRuntimeRefusal(kind: string, agentType?: string): string | undefined {
+    const label = AGENT_EXECUTION_RUNTIME_LABELS[kind] ?? kind;
+    const unavailable = `Unavailable on ${label}. ${GOAL_RUNTIME_REQUIREMENT}`;
+    if (!registeredAgentRuntimes().includes(kind)) return unavailable;
+    if (!agentType) return describeAgentExecutionRuntime(kind).goals ? undefined : unavailable;
+    const refusal = nativeGoalRuntimeRefusal(kind, process.env, agentType);
+    if (!refusal) return undefined;
+    return isRemoteGoalRuntime(kind) ? refusal : unavailable;
 }
 
 export function buildAgentExecutionCapabilities(

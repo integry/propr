@@ -65,7 +65,8 @@ import { checkGoalAgentCapacity } from './goalCapacity.js';
 import { deferOnCapacityRefusal as deferCapacityJob } from './capacityDeferral.js';
 
 function isRecoverableInterruption(result: AgentExecutionResult): boolean {
-    if (result.terminationReason) return true;
+    if (result.goalSessionUnusable) return false;
+    if (result.terminationReason || result.goalStepNotStarted) return true;
     if (result.exitCode != null && [125, 137, 143].includes(result.exitCode)) return true;
     return /(?:docker|container|socket hang up|ECONNRESET|ECONNREFUSED|SIGKILL|terminated|execution aborted|App Server exited)/i
         .test(result.error || '');
@@ -526,6 +527,9 @@ export async function acknowledgeWholeSessionInput(
 ): Promise<void> {
     const { pendingInput, goal } = prepared;
     if (!pendingInput || hasNativeGoalControl(goal.agent_type) || !goal.session_id) return;
+    // The step never reached the provider, or its session (which would hold the
+    // input) was not saved: the input stays pending.
+    if (result.goalStepNotStarted || result.goalSessionUnusable) return;
     // A saved/resumed session ID alone does not prove that the prompt was sent.
     // Keep restoration obligations on startup/transport failure; native providers
     // instead acknowledge each message through goalControl.markInputDelivered.
@@ -675,6 +679,14 @@ async function handleGoalResult(
     }
     await operations.acknowledgeInput(data, prepared, result);
     await operations.recordMetrics(goal, data, result);
+    if (result.goalSessionUnusable) {
+        // Resuming would continue the previous step's saved session: fail clearly
+        // instead, whether the step ended by itself or was stopped for a pause,
+        // input or model change. A cancellation still ends as cancelled.
+        const current = await operations.fencedGoal(data);
+        if (current?.desired_state === 'cancelled') return await operations.handleStopped(data, goal, current) ?? { status: 'cancelled' };
+        return failGoalAttempt(data, goal, (result.error && agentFailureLine(result.error)) || 'The goal step did not return a usable provider session', operations);
+    }
     const boundary = await operations.fencedGoal(data);
     const declaration = result.success && goal.launch_strategy === 'direct' && !hasNativeGoalControl(goal.agent_type)
         ? parseGoalCheckpointDeclaration(result.summary)
@@ -735,9 +747,19 @@ async function handleGoalResult(
         await operations.markTaskReconciled(data, resultState);
         return { status: 'complete', goalId: goal.goal_id };
     }
+    return failGoalTask(data, goal, failure, operations);
+}
+
+async function failGoalAttempt(data: GoalJobData, goal: GoalRow, failure: string, operations: GoalResultOperations) {
+    const failed = await operations.finalizeGoal(data, 'failed', failure);
+    if (!failed) return { status: 'skipped', reason: 'goal_finalize_fence' };
+    return failGoalTask(data, goal, failure, operations);
+}
+
+async function failGoalTask(data: GoalJobData, goal: GoalRow, failure: string, operations: GoalResultOperations) {
     const task = await operations.stateManager().markTaskFailed(goal.current_task_id, new Error(failure));
     if (task.state !== TaskStates.FAILED) throw new Error('Failed goal could not reconcile its backing task');
-    await operations.markTaskReconciled(data, resultState);
+    await operations.markTaskReconciled(data, 'failed');
     return { status: 'failed', goalId: goal.goal_id };
 }
 
