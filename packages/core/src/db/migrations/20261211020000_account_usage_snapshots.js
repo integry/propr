@@ -4,6 +4,8 @@ export async function up(knex) {
     table.string('scope', 64).primary();
     table.text('windows_json');
     table.bigInteger('measured_at');
+    table.bigInteger('success_started_at');
+    table.string('success_owner', 36);
     table.string('outcome', 16);
     table.bigInteger('retry_after').notNullable().defaultTo(0);
     table.string('lease_owner', 36);

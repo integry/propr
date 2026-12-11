@@ -954,60 +954,60 @@ for (const provider of ['claude', 'codex', 'antigravity'] as const) {
     }
 }
 
+function quotaOutput(percent: number) {
+    return { ...dockerResult, stdout: JSON.stringify({ claude: { name: 'claude', usage: { session: { percent } }, lastUpdated: new Date().toISOString() } }) };
+}
+
 test('post-call capture waits past an older in-flight refresh and runs again', async () => {
     const { executeWithUsageTracking } = await import('../packages/core/src/agents/impl/utils/usageTrackingWrapper.js');
-    await refreshBundledStatuses();
+    const { readAccountUsageForAlias } = await import('../packages/core/src/services/accountUsageSources.js');
+    dockerResult = quotaOutput(42);
+    await readAccountUsageForAlias('claude');
     let release = () => {};
-    let olderRun: Promise<unknown> | undefined;
     const { usageMetrics } = await executeWithUsageTracking('claude', async () => {
-        await new Promise(resolve => setImmediate(resolve));
+        await new Promise(resolve => setTimeout(resolve, 50));
         dockerGate = new Promise<void>(resolve => { release = resolve; });
-        dockerResultQueue = [
-            { ...dockerResult, stdout: JSON.stringify({ claude: { name: 'claude', usage: { session: { percent: 45 } } } }) },
-            { ...dockerResult, stdout: JSON.stringify({ claude: { name: 'claude', usage: { session: { percent: 58 } } } }) },
-        ];
-        olderRun = refreshBundledStatuses({ force: true });
-        await new Promise(resolve => setImmediate(resolve));
-        // Finish this container only after the post-call phase has begun.
-        setImmediate(release);
+        dockerResultQueue = [quotaOutput(45), quotaOutput(58)];
+        await readAccountUsageForAlias('claude', { force: true, waitMs: 0 });
+        setTimeout(release, 25);
         return 'output';
     });
-    await olderRun;
     assert.equal(dockerRuns.length, 3);
     assert.deepEqual(usageMetrics?.records, [{ agent: 'claude', metricKey: 'Session', metricValue: 16 }]);
 });
 
 test('a failed post-call refresh cannot reuse a still-fresh baseline', async () => {
     const { executeWithUsageTracking } = await import('../packages/core/src/agents/impl/utils/usageTrackingWrapper.js');
-    await refreshBundledStatuses();
+    const { readAccountUsageForAlias } = await import('../packages/core/src/services/accountUsageSources.js');
+    dockerResult = quotaOutput(42);
+    await readAccountUsageForAlias('claude');
     const { result, usageMetrics } = await executeWithUsageTracking('claude', async () => {
-        await new Promise(resolve => setImmediate(resolve));
+        await new Promise(resolve => setTimeout(resolve, 50));
         dockerResult.exitCode = 1;
         return 'output';
     });
-    assert.equal(result, 'output');
-    assert.equal(usageMetrics, null);
-    assert.ok(getBundledStatusForAlias('claude'), 'failed refresh retains the capacity cache');
+    assert.equal(result, 'output'); assert.equal(usageMetrics, null);
+    const retained = await readAccountUsageForAlias('claude', { refresh: false });
+    assert.equal(retained?.state, 'error');
+    assert.equal(retained?.sample?.windows[0].used_percent, 42, 'failed refresh retains the last measurement for display only');
 });
 
 test('the post-call budget includes an older run and starts no deferred run after timeout', async () => {
     const { executeWithUsageTracking } = await import('../packages/core/src/agents/impl/utils/usageTrackingWrapper.js');
-    process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS = '10';
-    await refreshBundledStatuses();
+    const { readAccountUsageForAlias } = await import('../packages/core/src/services/accountUsageSources.js');
+    dockerResult = quotaOutput(42);
+    await readAccountUsageForAlias('claude');
     let release = () => {};
     let olderRun: Promise<unknown> | undefined;
     const { result, usageMetrics } = await executeWithUsageTracking('claude', async () => {
-        await new Promise(resolve => setImmediate(resolve));
+        await new Promise(resolve => setTimeout(resolve, 50));
         dockerGate = new Promise<void>(resolve => { release = resolve; });
-        olderRun = refreshBundledStatuses({ force: true });
-        await new Promise(resolve => setImmediate(resolve));
+        olderRun = readAccountUsageForAlias('claude', { force: true });
+        while (dockerRuns.length < 2) await new Promise(resolve => setTimeout(resolve, 2));
         return 'output';
-    });
-    assert.equal(result, 'output');
-    assert.equal(usageMetrics, null);
-    release();
-    await olderRun;
-    await new Promise(resolve => setImmediate(resolve));
+    }, { timeoutMs: 10 });
+    assert.equal(result, 'output'); assert.equal(usageMetrics, null);
+    release(); await olderRun;
     assert.equal(dockerRuns.length, 2);
 });
 

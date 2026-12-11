@@ -17,6 +17,7 @@ export type UsageSample = { measuredAt: number; windows: AgentTankUsageWindow[] 
 export type AccountUsage = { account: UsageAccount; state: 'fresh' | 'stale' | 'unknown' | 'error'; sample?: UsageSample };
 interface Row {
   windows_json: string | null; measured_at: number | null; outcome: 'success' | 'error' | null;
+  success_started_at: number | null; success_owner: string | null;
   lease_owner: string | null; lease_until: number; retry_after: number; touched_at: number;
 }
 
@@ -56,33 +57,58 @@ export class AccountUsageLedger {
     return Number(await claim.update({ lease_owner: owner, lease_until: now + LEASE_MS, touched_at: now })) === 1;
   }
 
-  /** A caller can stop waiting without releasing a live probe. Dead owners expire; their late replies cannot publish. */
-  async refresh(account: UsageAccount, measure: () => Promise<UsageSample | undefined>, options: { force?: boolean; freshMs?: number; waitMs?: number; onSettled?: () => Promise<void> } = {}) {
-    const freshMs = options.freshMs ?? ACCOUNT_USAGE_FRESH_MS;
-    const owner = randomUUID();
-    const won = await this.claim(account, owner, !!options.force, freshMs);
-    const budget = Math.max(0, options.waitMs ?? 2500);
-    const deadline = performance.now() + budget;
-    if (won) {
-      // Detach collection from the caller's wait budget. Fencing in collect is authoritative.
-      const collected = this.collect(account, owner, measure).catch(() => false);
-      void collected.then(changed => changed && options.onSettled ? options.onSettled() : undefined).catch(() => undefined);
-      if (budget) {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        try { await Promise.race([collected, new Promise<void>(resolve => { timer = setTimeout(resolve, budget); })]); }
-        finally { clearTimeout(timer); }
-      }
-    } else {
-      while (performance.now() < deadline) {
-        const row = await this.row(account);
-        if (!row?.lease_owner || row.lease_until <= this.now()) break;
-        await new Promise(resolve => setTimeout(resolve, Math.min(75, deadline - performance.now())));
-      }
+  /** Abandon only our own unused claim when SQLite contention consumed the remaining budget. */
+  private async startProbe(account: UsageAccount, owner: string, measure: () => Promise<UsageSample | undefined>,
+    timing: { started: number; deadline: number; afterCall?: boolean }, onSettled?: () => Promise<void>): Promise<void> {
+    if (timing.afterCall && performance.now() >= timing.deadline) {
+      await this.db(TABLE).where({ scope: account.scope, lease_owner: owner }).update({ lease_owner: null, lease_until: 0 });
+      return;
     }
-    return this.read(account, freshMs);
+    const collected = this.collect(account, owner, timing.started, measure).catch(() => false);
+    void collected.then(changed => changed && onSettled ? onSettled() : undefined).catch(() => undefined);
+    const remaining = timing.deadline - performance.now();
+    if (remaining <= 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try { await Promise.race([collected, new Promise<void>(resolve => { timer = setTimeout(resolve, remaining); })]); }
+    finally { clearTimeout(timer); }
   }
 
-  private async collect(account: UsageAccount, owner: string, measure: () => Promise<UsageSample | undefined>) {
+  private async waitForOwner(account: UsageAccount, deadline: number) {
+    while (performance.now() < deadline) {
+      const row = await this.row(account);
+      if (!row?.lease_owner || row.lease_until <= this.now()) break;
+      await new Promise(resolve => setTimeout(resolve, Math.min(75, deadline - performance.now())));
+    }
+  }
+
+  /** A caller can stop waiting without releasing a live probe. Dead owners expire; their late replies cannot publish. */
+  async refresh(account: UsageAccount, measure: () => Promise<UsageSample | undefined>, options: {
+    force?: boolean; afterCall?: boolean; freshMs?: number; waitMs?: number; onSettled?: () => Promise<void>
+  } = {}): Promise<AccountUsage> {
+    const freshMs = options.freshMs ?? ACCOUNT_USAGE_FRESH_MS;
+    const requested = this.now(), deadline = performance.now() + Math.max(0, options.waitMs ?? 2500);
+    const unavailable: AccountUsage = { account, state: 'unknown' };
+    let owner = randomUUID();
+    const won = await this.claim(account, owner, !!options.force, freshMs);
+    const timing = { started: requested, deadline, afterCall: options.afterCall };
+    if (won) await this.startProbe(account, owner, measure, timing, options.onSettled);
+    else await this.waitForOwner(account, deadline);
+    if (!options.afterCall) return this.read(account, freshMs);
+
+    // A joined probe may have already read the CLI before the model returned. Its commit time is
+    // not proof of a post-call observation. Join only provably later starts, or obtain our own claim.
+    const row = await this.row(account);
+    if (row?.outcome === 'success' && (row.success_owner === owner || Number(row.success_started_at) > requested))
+      return this.read(account, freshMs);
+    if (won || performance.now() >= deadline || !row || row.lease_owner || row.retry_after > this.now()) return unavailable;
+    owner = randomUUID();
+    if (!await this.claim(account, owner, true, freshMs)) return unavailable;
+    await this.startProbe(account, owner, measure, { ...timing, started: this.now() }, options.onSettled);
+    const completed = await this.row(account);
+    return completed?.success_owner === owner && completed.outcome === 'success' ? this.read(account, freshMs) : unavailable;
+  }
+
+  private async collect(account: UsageAccount, owner: string, startedAt: number, measure: () => Promise<UsageSample | undefined>) {
     const owned = () => this.db(TABLE).where({ scope: account.scope, lease_owner: owner }).andWhere('lease_until', '>', this.now());
     const renewUntil = this.now() + 15 * 60_000;
     const timer = setInterval(() => {
@@ -99,7 +125,7 @@ export class AccountUsageLedger {
         changed = await owned().update({ ...release, outcome: 'error', retry_after: now + FAILURE_BACKOFF_MS });
       } else {
         changed = await owned().andWhere(q => q.whereNull('measured_at').orWhere('measured_at', '<=', sample.measuredAt))
-          .update({ ...release, outcome: 'success', windows_json: JSON.stringify(sample.windows), measured_at: sample.measuredAt,
+          .update({ ...release, outcome: 'success', success_started_at: startedAt, success_owner: owner, windows_json: JSON.stringify(sample.windows), measured_at: sample.measuredAt,
             retry_after: now - sample.measuredAt > ACCOUNT_USAGE_FRESH_MS ? now + FAILURE_BACKOFF_MS : 0 });
         if (!changed) changed = await owned().update({ ...release, retry_after: now + FAILURE_BACKOFF_MS });
       }

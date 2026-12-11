@@ -1,4 +1,7 @@
 import { loadAgents, loadAgentTankSettings } from '../config/configManager.js';
+import path from 'node:path';
+import { resolveConfigPath, resolveCodexConfigPath } from '../config/agentConfigPaths.js';
+import { bindAccountUsageIdentity } from './accountUsageIdentity.js';
 import type { AgentConfig } from '../agents/types.js';
 import { getEventPublisher } from '../utils/eventPublisher.js';
 import { AccountUsageLedger, ACCOUNT_USAGE_FRESH_MS, usageAccount, type AccountUsage, type UsageAccount, type UsageSample } from './accountUsageLedger.js';
@@ -7,8 +10,8 @@ import { normalizeUsageWindows } from './agentTankAccountUsage.js';
 import { isCanonicalAgentTankProvider, parseAgentTankStatus, toAgentTankAgent, toProprAgent, type AgentStatusResponse } from './agentTankTypes.js';
 
 type Settings = Awaited<ReturnType<typeof loadAgentTankSettings>>;
-interface Source { account: UsageAccount; agent: AgentConfig; settings: Settings }
-interface ReadOptions { refresh?: boolean; freshMs?: number; waitMs?: number; force?: boolean; operator?: boolean }
+interface Source { account: UsageAccount; agent: AgentConfig; settings: Settings; credentialRoot?: string }
+interface ReadOptions { refresh?: boolean; freshMs?: number; waitMs?: number; force?: boolean; afterCall?: boolean; operator?: boolean }
 const SUPPORTED = new Set(['claude', 'agy', 'codex']);
 const HTTP_BUDGET = 25_000;
 const ledger = async () => new AccountUsageLedger((await import('../db/connection.js')).db);
@@ -19,9 +22,14 @@ async function resolveSources(settings: Settings): Promise<Source[]> {
   return agents.filter(agent => agent.enabled && (settings.mode === 'external' || SUPPORTED.has(toAgentTankAgent(agent.type)))).map(agent => {
     const provider = toAgentTankAgent(agent.type);
     // Replacing an alias or changing its credential store/transport must invalidate its old observations.
-    const account = usageAccount(agent.alias, provider, [agent.id, agent.configPath, agent.runtime ?? process.env.PROPR_AGENT_RUNTIME ?? 'docker',
+    let credentialRoot: string | undefined;
+    if (settings.mode === 'bundled') {
+      try { credentialRoot = path.resolve(agent.type === 'codex' ? resolveCodexConfigPath(agent.configPath) : resolveConfigPath(agent.configPath)); }
+      catch { /* Missing host mapping: do not infer a different provider's credentials. */ }
+    }
+    const account = usageAccount(agent.alias, provider, [agent.id, agent.configPath, credentialRoot ?? '', agent.runtime ?? process.env.PROPR_AGENT_RUNTIME ?? 'docker',
       settings.mode, settings.mode === 'external' ? settings.url : '']);
-    return { account, agent, settings };
+    return { account, agent, settings, credentialRoot };
   });
 }
 
@@ -35,10 +43,8 @@ async function externalMeasurement(source: Source) {
   const key = alias === 'antigravity' ? 'agy' : alias;
   const url = source.settings.url.replace(/\/$/, '');
   const signal = AbortSignal.timeout(HTTP_BUDGET);
-  {
-    const refreshed = await fetch(`${url}/refresh/${encodeURIComponent(key)}`, { method: 'POST', signal });
-    if (!refreshed.ok) return;
-  }
+  const refreshed = await fetch(`${url}/refresh/${encodeURIComponent(key)}`, { method: 'POST', signal });
+  if (!refreshed.ok) return;
   const response = await fetch(`${url}/status/${encodeURIComponent(key)}`, { signal });
   if (!response.ok) return;
   const data = await response.json();
@@ -65,11 +71,12 @@ async function measure(source: Source, options: ReadOptions): Promise<UsageSampl
 }
 
 async function readFromStore(source: Source, options: ReadOptions): Promise<AccountUsage> {
+  const start = performance.now();
   const store = await ledger();
   const cached = await store.read(source.account, options.freshMs);
   if (options.refresh === false || (!options.force && cached.state === 'fresh')) return cached;
   return store.refresh(source.account, () => measure(source, options), {
-    force: options.force, freshMs: options.freshMs, waitMs: options.waitMs,
+    force: options.force, afterCall: options.afterCall, freshMs: options.freshMs, waitMs: options.waitMs === undefined ? undefined : Math.max(0, options.waitMs - (performance.now() - start)),
     onSettled: async () => { await getEventPublisher().publishUsageUpdate(); },
   });
 }
@@ -80,23 +87,23 @@ async function readSource(source: Source, options: ReadOptions): Promise<Account
 }
 
 export async function readAccountUsageForAlias(alias: string, options: ReadOptions = {}): Promise<AccountUsage | undefined> {
+  const start = performance.now();
   const settings = await loadAgentTankSettings();
   const source = (await resolveSources(settings)).find(s => s.account.alias === alias);
   if (!source) return;
-  const result = await readSource(source, options);
+  const result = await readSource(source, { ...options, waitMs: options.waitMs === undefined ? undefined : Math.max(0, options.waitMs - (performance.now() - start)) });
   // A concurrent account edit must not release a sample for its former credentials to an admission reader.
   if (!options.waitMs && options.refresh === false) return result;
   const current = (await resolveSources(await loadAgentTankSettings())).find(s => s.account.alias === alias);
   return current?.account.scope === result.account.scope ? result : current && { account: current.account, state: 'unknown' };
 }
 
-export function accountUsageStatus(result: AccountUsage): AgentStatusResponse {
+export function accountUsageStatus(result: AccountUsage, credentialRoot?: string): AgentStatusResponse {
   const status: AgentStatusResponse = { name: result.account.alias, accountProvider: toProprAgent(result.account.provider),
     accountState: result.state, usage: {}, windows: result.sample?.windows ?? [],
     ...(result.sample && { lastUpdated: new Date(result.sample.measuredAt).toISOString() }),
     ...(result.state === 'error' && { error: 'The latest usage probe did not return a valid measurement for this account.' }) };
-  Object.defineProperty(status, 'accountScope', { value: result.account.scope });
-  return status;
+  return bindAccountUsageIdentity(status, result.account.scope, credentialRoot);
 }
 
 /** Normal reads return immediately; competing workers join the same SQLite-fenced account refresh. */
@@ -105,7 +112,7 @@ export async function readAccountUsageForDisplay(settings: Settings, refresh: bo
   if (!sources.length) return;
   const entries = await Promise.all(sources.map(async source => {
     const result = await readSource(source, { force: refresh, operator: refresh, freshMs: ACCOUNT_USAGE_FRESH_MS, waitMs: refresh ? 2500 : 0 });
-    return [source.account.alias, accountUsageStatus(result)] as const;
+    return [source.account.alias, accountUsageStatus(result, source.credentialRoot)] as const;
   }));
   return Object.fromEntries(entries);
 }

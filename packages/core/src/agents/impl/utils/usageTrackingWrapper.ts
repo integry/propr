@@ -250,7 +250,8 @@ async function refreshAndGetStatus(
     alias: string,
     phase: 'pre-call' | 'post-call',
 ): Promise<AgentStatusResponse> {
-    await refreshAgent(agent, timeoutMs, phase, alias);
+    const scoped = await refreshAgent(agent, timeoutMs, phase, alias);
+    if (scoped) return scoped;
     return getStatus(agent, timeoutMs, alias);
 }
 

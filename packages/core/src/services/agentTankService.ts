@@ -65,16 +65,19 @@ export {
  */
 export async function refreshAgent(
     agent: string,
-    timeoutMs: number = DEFAULT_TIMEOUT_MS,
+    timeoutMs: number | undefined = undefined,
     phase?: 'pre-call' | 'post-call',
     alias?: string,
-): Promise<void> {
+): Promise<AgentStatusResponse | void> {
     const settings = await loadAgentTankSettings();
     if (settings.mode === 'disabled') return;
     if (alias) {
         const { readAccountUsageForAlias, accountDeltaStatus } = await import('./accountUsageSources.js');
-        const result = await readAccountUsageForAlias(alias, { force: phase === 'post-call', freshMs: 90_000, waitMs: timeoutMs });
-        if (result) { accountDeltaStatus(result); return; }
+        const bundledTimeout = settings.mode === 'bundled' ? Number(process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS) : 0;
+        const waitMs = settings.mode === 'bundled' ? Math.min(timeoutMs ?? Infinity, bundledTimeout > 0 ? bundledTimeout : 120_000)
+            : timeoutMs ?? DEFAULT_TIMEOUT_MS;
+        const result = await readAccountUsageForAlias(alias, { force: phase === 'post-call', afterCall: phase === 'post-call', freshMs: 90_000, waitMs });
+        if (result) return accountDeltaStatus(result);
         // Never translate an unconfigured execution alias to a different account.
         if (alias !== agent) throw new Error('No configured Agent Tank source for the executing alias');
     }
@@ -92,6 +95,7 @@ export async function refreshAgent(
         }
         return;
     }
+    timeoutMs ??= DEFAULT_TIMEOUT_MS;
     const baseUrl = await getAgentTankBaseUrl();
     const tankAgent = toAgentTankAgent(agent);
     const url = `${baseUrl}/refresh/${encodeURIComponent(tankAgent)}`;
