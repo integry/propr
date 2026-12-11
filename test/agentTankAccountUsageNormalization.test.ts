@@ -35,3 +35,12 @@ test('two canonical model pools with the same window label do not fork or overwr
   const rows = normalizeUsageWindows(status, 'agy', captured);
   assert.equal(new Set(rows.map(row => row.metricKey)).size, 2);
 });
+
+test('canonical group and legacy cycle-suffixed Antigravity name describe one measurement, not two quotas', () => {
+  const status = { name: 'night', usage: { models: [{ model: 'Gemini 4 Argon Weekly Limit', usageLeft: 70 }] },
+    windows: [{ type: 'weekly', label: 'Gemini 4 Argon', model: 'Gemini 4 Argon', used_percent: 36,
+      remaining_percent: 64, resets_at: null, resets_in_seconds: 45 }] };
+  const rows = normalizeUsageWindows(status, 'agy', captured);
+  assert.deepEqual(rows.map(row => [row.type, row.used_percent, row.metricKey]),
+    [['weekly', 36, 'model:Gemini 4 Argon Weekly Limit']]);
+});

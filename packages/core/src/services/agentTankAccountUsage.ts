@@ -77,28 +77,50 @@ function legacyWindows(usage: Value, capturedAt: Date): AgentTankUsageWindow[] {
   return windows;
 }
 
+/**
+ * Older Antigravity names the quota "Gemini 4 Argon Weekly Limit" with no
+ * cycle/group metadata; its canonical counterpart calls the pool "Gemini 4
+ * Argon" and specifies `weekly`. Match explicit cycle suffixes only.
+ */
+function namedLegacyPool(raw: AgentTankUsageWindow, canonical: AgentTankUsageWindow): boolean {
+  if (!canonical.model || !raw.model) return false;
+  const match = /^(.*?)\s+(?:·\s*)?(weekly|daily|five hour|5h|session)\s+limit(?:\s+remaining)?$/i.exec(raw.label);
+  if (!match) return false;
+  const cycle = ['five hour', '5h'].includes(match[2].toLowerCase()) ? 'five_hour' : match[2].toLowerCase();
+  const pool = match[1].trim().toLowerCase();
+  return cycle === canonical.type && pool === canonical.model.trim().toLowerCase();
+}
+
+function canonicalWindow(input: AgentTankUsageWindow, capturedAt: Date) {
+  if (!input || typeof input.type !== 'string' || (input.model !== null && typeof input.model !== 'string')) return;
+  return makeWindow({ ...input, used: input.used_percent, remaining: input.remaining_percent,
+    absolute: input.resets_at, seconds: input.resets_in_seconds }, capturedAt);
+}
+
 /** Preserve every measured scope, deriving absolute reset instants only at capture time. */
 export function normalizeUsageWindows(status: AgentStatusResponse, provider: string, capturedAt: Date): AgentTankUsageWindow[] {
   const legacy = legacyWindows(status.usage ?? {}, capturedAt);
   const normalized: AgentTankUsageWindow[] = [];
   const covered = new Set<string>();
+  const consumed = new Set<AgentTankUsageWindow>();
+  const agy = provider === 'agy' || provider === 'antigravity';
   const scope = (w: AgentTankUsageWindow) => JSON.stringify([w.type === 'five_hour' ? 'session' : w.type, w.model,
-    w.model && (provider === 'agy' || provider === 'antigravity') ? w.label : '']);
+    w.model && agy ? w.label : '']);
   for (const input of status.windows ?? []) {
-    if (!input || typeof input.type !== 'string' || (input.model !== null && typeof input.model !== 'string')) continue;
-    const w = makeWindow({ ...input, used: input.used_percent, remaining: input.remaining_percent,
-      absolute: input.resets_at, seconds: input.resets_in_seconds }, capturedAt);
+    const w = canonicalWindow(input, capturedAt);
     if (!w) continue;
     const id = scope(w);
     if (covered.has(id)) continue;
-    const raw = legacy.find(row => scope(row) === id);
+    const matching = agy ? legacy.filter(row => !consumed.has(row) && namedLegacyPool(row, w)) : [];
+    const raw = legacy.find(row => scope(row) === id) ?? (matching.length === 1 ? matching[0] : undefined);
+    if (raw) consumed.add(raw);
     w.metricKey ??= raw?.metricKey ?? agentTankWindowKey(provider, w);
     w.resets_at ??= raw?.resets_at ?? null;
     normalized.push(w);
     covered.add(id);
   }
   for (const row of legacy) {
-    if (covered.has(scope(row))) continue;
+    if (consumed.has(row) || covered.has(scope(row))) continue;
     normalized.push(row);
     covered.add(scope(row));
   }
