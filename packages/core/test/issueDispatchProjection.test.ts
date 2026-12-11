@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test, { after, beforeEach, mock } from 'node:test';
 import knex from 'knex';
+import { up as createPullRequestState } from '../src/db/migrations/20260829010000_add_notification_pull_request_state.js';
+import { up as createReviewScores } from '../src/db/migrations/20261006000000_create_review_scores.js';
 import { up as createQueues } from '../src/db/migrations/20261003000000_add_epic_execution_queues.js';
 import { up as queueIssueStates } from '../src/db/migrations/20261112130000_add_epic_queue_issue_states.js';
 import { up as createEvents } from '../src/db/migrations/20261112160000_create_repository_events.js';
@@ -16,6 +18,7 @@ await mock.module('../src/db/connection.js', { namedExports: { db: database } })
 await mock.module('../src/utils/eventPublisher.js', { namedExports: { getEventPublisher: () => ({ publishActivity: async () => true }) } });
 await mock.module('../src/config/planIssueDefaults.js', { namedExports: { resolvePlanIssueDefaultSelection: async () => ({}) } });
 const { projectDispatchOccurrences, reserveProjectedDispatch, settleProjectedDispatch } = await import('../src/services/issueDispatchProjection.js');
+const { recordPullRequestOutcome } = await import('../src/services/reviewScoreStore.js');
 const { setEpicQueueBlockedEventDelivery } = await import('../src/services/taskPlanning/epicQueueBlockedEvents.js');
 const previous = setEpicQueueBlockedEventDelivery(async () => {});
 after(async () => { setEpicQueueBlockedEventDelivery(previous); await database.destroy(); });
@@ -30,7 +33,7 @@ await database.schema.createTable('task_submissions', table => {
     table.text('state'); table.boolean('dispatch_complete'); table.text('task_id'); table.text('latest_task_id');
     table.text('dispatch_claim'); table.text('error');
 });
-for (const migration of [createQueues, queueIssueStates, createEvents, blockedEvents, createLedger, linkOccurrences, createProjectedLabelReceipts, createPlanRefreshes]) await migration(database);
+for (const migration of [createPullRequestState, createReviewScores, createQueues, queueIssueStates, createEvents, blockedEvents, createLedger, linkOccurrences, createProjectedLabelReceipts, createPlanRefreshes]) await migration(database);
 
 const repository = 'org/repo';
 const issueNumber = 17;
@@ -43,7 +46,7 @@ const ledger = issueDispatchLedger(database, () => 1000);
 
 beforeEach(async () => {
     await database('issue_dispatch_mode').where({ id: 1 }).update({ mode: 'durable' });
-    for (const table of ['issue_dispatch_plan_refreshes', 'issue_dispatch_refusal_reports', 'issue_dispatch_label_receipts', 'issue_dispatch_jobs', 'issue_dispatch', 'issue_dispatch_attempts', 'epic_queue_blocked_events',
+    for (const table of ['notification_pull_request_state', 'issue_dispatch_plan_refreshes', 'issue_dispatch_refusal_reports', 'issue_dispatch_label_receipts', 'issue_dispatch_jobs', 'issue_dispatch', 'issue_dispatch_attempts', 'epic_queue_blocked_events',
         'epic_execution_queue_issues', 'epic_execution_queues', 'plan_issues', 'task_submissions', 'task_drafts', 'repository_events']) {
         await database(table).delete();
     }
@@ -458,4 +461,83 @@ test('a sole parent terminal exception releases only its plan for retry and reco
     assert.deepEqual(await database('plan_issues').orderBy('id').pluck('status'), ['processing', 'pending']);
     assert.equal((await database('epic_execution_queue_issues').first()).blocked_kind, 'dispatch_failed');
     assert.deepEqual(await database('issue_dispatch_refusal_reports'), [], 'not a disk refusal');
+});
+
+test('a verified merge received before the first durable link settles only that bound occurrence', async () => {
+    const { identity, a, b } = await matrix();
+    await recordPullRequestOutcome(database, {
+        repository: 'ORG/Repo', prNumber: 81, action: 'closed', merged: true, mergedAt: '2026-12-11T12:00:00Z',
+    });
+    // The webhook had no plan PR association yet. The journal and merge marker
+    // are still available when the worker settles the verified PR number.
+    assert.equal((await database('plan_issues').where({ id: 2 }).first()).pr_number, null);
+    await ledger.finish(a, 'completed', 'complete_with_pr:81');
+    await ledger.finish(b, 'failed', 'claude_processing_failed');
+    assert.equal(await settleProjectedDispatch(ledger, identity), true);
+    assert.deepEqual(await database('plan_issues').orderBy('id').select('status', 'pr_number'), [
+        { status: 'processing', pr_number: null }, { status: 'merged', pr_number: 81 },
+    ]);
+    assert.deepEqual(await database('issue_dispatch_plan_refreshes').pluck('draft_id'), ['active']);
+});
+
+test('a stale unmerged close received after a reopen is not proof of terminal PR state', async () => {
+    const { identity, a, b } = await matrix();
+    const closed = { repository, prNumber: 81, action: 'closed' as const, merged: false, closedAt: '2026-12-11T12:00:00Z' };
+    await recordPullRequestOutcome(database, closed);
+    await recordPullRequestOutcome(database, { ...closed, action: 'reopened' });
+    await recordPullRequestOutcome(database, closed);
+    assert.equal((await database('notification_pull_request_state').first()).outcome, 'closed', 'the mirror can contain reordered events');
+    await recordPullRequestOutcome(database, {
+        repository: 'other/repo', prNumber: 81, action: 'closed', merged: true, mergedAt: '2026-12-11T12:00:00Z',
+    });
+    await ledger.finish(a, 'completed', 'complete_with_pr:81');
+    await ledger.finish(b, 'failed', 'claude_processing_failed');
+    assert.equal(await settleProjectedDispatch(ledger, identity), true);
+    assert.deepEqual(await database('plan_issues').where({ id: 2 }).first('status', 'pr_number'),
+        { status: 'under_review', pr_number: 81 });
+});
+
+test('an already-linked PR wins over a different sibling PR that merged', async () => {
+    const { identity, a, b } = await matrix();
+    const { linkPRToPlanIssue } = await import('../src/config/planIssueManager.js');
+    await linkPRToPlanIssue(repository, issueNumber, 72, identity.dispatch_id);
+    await recordPullRequestOutcome(database, {
+        repository, prNumber: 81, action: 'closed', merged: true, mergedAt: '2026-12-11T12:00:00Z',
+    });
+    await ledger.finish(a, 'completed', 'complete_with_pr:81');
+    await ledger.finish(b, 'completed', 'complete_with_pr:72');
+    assert.equal(await settleProjectedDispatch(ledger, identity), true);
+    assert.deepEqual(await database('plan_issues').where({ id: 2 }).first('status', 'pr_number'),
+        { status: 'under_review', pr_number: 72 });
+});
+
+test('the exact first link to an already-merged PR converges from the journal even if the mirror row is absent', async () => {
+    const { identity, a, b } = await matrix();
+    const { linkPRToPlanIssue } = await import('../src/config/planIssueManager.js');
+    await recordPullRequestOutcome(database, {
+        repository, prNumber: 81, action: 'closed', merged: true, mergedAt: '2026-12-11T12:00:00Z',
+    });
+    await database('notification_pull_request_state').delete();
+    await linkPRToPlanIssue(repository, issueNumber, 81, identity.dispatch_id);
+    assert.equal((await database('plan_issues').where({ id: 2 }).first()).status, 'under_review');
+    await ledger.finish(a, 'completed', 'complete_with_pr:81');
+    await ledger.finish(b, 'completed', 'complete_with_pr:82');
+    assert.equal(await settleProjectedDispatch(ledger, identity), true);
+    assert.deepEqual(await database('plan_issues').where({ id: 2 }).first('status', 'pr_number'),
+        { status: 'merged', pr_number: 81 });
+});
+
+test('the immutable merge marker remains authoritative after journal pruning and stale lifecycle deliveries', async () => {
+    const { identity, a, b } = await matrix();
+    const merged = { repository, prNumber: 81, action: 'closed' as const, merged: true, mergedAt: '2026-12-11T12:00:00Z' };
+    await recordPullRequestOutcome(database, merged);
+    await recordPullRequestOutcome(database, { ...merged, merged: false, action: 'reopened' });
+    await recordPullRequestOutcome(database, { ...merged, merged: false, closedAt: '2026-12-11T11:00:00Z' });
+    await database('repository_events').delete();
+    assert.equal((await database('notification_pull_request_state').first()).outcome, 'closed');
+    await ledger.finish(a, 'completed', 'complete_with_pr:81');
+    await ledger.finish(b, 'failed', 'claude_processing_failed');
+    assert.equal(await settleProjectedDispatch(ledger, identity), true);
+    assert.deepEqual(await database('plan_issues').where({ id: 2 }).first('status', 'pr_number'),
+        { status: 'merged', pr_number: 81 });
 });

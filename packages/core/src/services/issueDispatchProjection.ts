@@ -143,6 +143,35 @@ function matrixResult(evidence: DispatchSettlement, queued: boolean) {
     return { successful, blockedRun, allFailed, mergeNoChange, prNumber, retryable };
 }
 
+const linkedReview = (status: string) => ['under_review', 'in_refinement', 'refinement_processing'].includes(status);
+type MatrixResult = ReturnType<typeof matrixResult>;
+
+async function observedPRMerge(database: Knex, repository: string, prNumber: number): Promise<boolean> {
+    // PR merges are permanent. Unlike the mirror's mutable "closed" outcome,
+    // a merged_at timestamp or merge event cannot be invalidated by a reopen.
+    const [durable, journal] = await Promise.all([
+        database('notification_pull_request_state').where({ pr_number: prNumber })
+            .whereRaw('lower(repository) = ?', [repository.toLowerCase()]).whereNotNull('merged_at').first('pr_number'),
+        database('repository_events').where({ domain: 'pull_request', type: 'merged', entity_id: String(prNumber), pr_number: prNumber })
+            .whereRaw('lower(repository) = ?', [repository.toLowerCase()]).first('seq'),
+    ]);
+    return Boolean(durable || journal);
+}
+
+async function projectedPlanOutcome(trx: Knex.Transaction, occurrence: DispatchOccurrences, row: {
+    status: string; pr_number: number | null;
+}, { matrix, refusal }: { matrix: MatrixResult; refusal: boolean }): Promise<{ status: string; pr_number?: number } | null> {
+    const linked = linkedReview(row.status);
+    const prNumber = linked ? row.pr_number : matrix.prNumber;
+    if (prNumber && await observedPRMerge(trx, occurrence.repository, prNumber)) return { status: 'merged', pr_number: prNumber };
+    // A linked PR (including a sibling's) owns review/merge/closure.
+    if (linked) return null;
+    if (prNumber) return { status: 'under_review', pr_number: prNumber };
+    if (refusal || matrix.retryable) return { status: 'pending' };
+    if (matrix.mergeNoChange) return { status: 'merged' };
+    return matrix.allFailed ? { status: 'closed' } : null;
+}
+
 async function settleEpic(trx: Knex.Transaction, occurrence: DispatchOccurrences, plan: NonNullable<DispatchOccurrences['plan']>,
     { refusal, retryable, successful, allFailed, blockedRun, status, startedAt, now }: {
         refusal: boolean; retryable: boolean; successful: boolean; allFailed: boolean; blockedRun: boolean; status: string; startedAt: number | null; now: () => number;
@@ -155,7 +184,7 @@ async function settleEpic(trx: Knex.Transaction, occurrence: DispatchOccurrences
     }
     const timestamp = now();
     const dispatchFailed = refusal || retryable;
-    if ((dispatchFailed || blockedRun) && status !== 'under_review') {
+    if ((dispatchFailed || blockedRun) && !linkedReview(status)) {
         const blocked = await blockQueueIssue(trx, owner, item, {
             kind: dispatchFailed ? 'dispatch_failed' : 'agent_blocked',
             reason: refusal ? dispatchDiskRefusalReason(occurrence.issueNumber, startedAt)
@@ -168,7 +197,7 @@ async function settleEpic(trx: Knex.Transaction, occurrence: DispatchOccurrences
         }
         if (dispatchFailed) await ownedIssue(trx, owner, item).where({ dispatched_at: dispatchedAt, state: 'blocked', blocked_kind: 'dispatch_failed' })
             .update({ dispatched_at: timestamp });
-    } else if (successful || allFailed || status === 'under_review') {
+    } else if (successful || allFailed || linkedReview(status)) {
         // The occurrence was checked inside this transaction; do not touch another kind of hold.
         await unblockQueueIssue(trx, owner, item, { timestamp, kinds: ['agent_blocked'] });
     }
@@ -181,23 +210,22 @@ async function settlePlan(trx: Knex.Transaction, identity: DispatchIdentity, occ
     const target = () => matchedIssue(trx, 'plan_issues', occurrence).where({
         id: plan.id, draft_id: plan.draftId, issue_dispatch_id: identity.dispatch_id,
     });
-    const row = await target().first<{ status: string; task_id: string | null }>('status', 'task_id');
+    const row = await target().first<{ status: string; task_id: string | null; pr_number: number | null }>('status', 'task_id', 'pr_number');
     if (!row) return;
     const runKeys = new Set(evidence.jobs.filter(job => job.kind === 'execution').flatMap(job => [job.task_key, job.run_key]).filter(Boolean));
     const stillOwned = row.task_id === plan.taskId || runKeys.has(row.task_id);
     const release = () => target().update({ issue_dispatch_id: null });
-    if (!stillOwned || !['pending', 'processing', 'under_review'].includes(row.status)) {
+    if (!stillOwned || !(['pending', 'processing'].includes(row.status) || linkedReview(row.status))) {
         await release();
         return;
     }
-    const { successful, blockedRun, allFailed, mergeNoChange, prNumber, retryable } = matrixResult(evidence, Boolean(plan.epic));
-    if (!await settleEpic(trx, occurrence, plan, { refusal, retryable, successful, blockedRun, allFailed, status: row.status, startedAt: evidence.startedAt, now })) {
+    const matrix = matrixResult(evidence, Boolean(plan.epic));
+    if (!await settleEpic(trx, occurrence, plan, { ...matrix, refusal, status: row.status, startedAt: evidence.startedAt, now })) {
         await release();
         return;
     }
-    const next = prNumber ? 'under_review' : refusal || retryable ? 'pending' : mergeNoChange ? 'merged' : allFailed ? 'closed' : null;
-    // A linked PR (including a sibling's) owns review/merge/closure.
-    if (!next || row.status === 'under_review') {
+    const next = await projectedPlanOutcome(trx, occurrence, row, { matrix, refusal });
+    if (!next) {
         await release();
         return;
     }
@@ -205,9 +233,9 @@ async function settlePlan(trx: Knex.Transaction, identity: DispatchIdentity, occ
         query => hasSameTask(query.where({
             id: plan.id, draft_id: plan.draftId, issue_dispatch_id: identity.dispatch_id, status: row.status,
         }), row.task_id),
-        { status: next, ...(prNumber ? { pr_number: prNumber } : {}), issue_dispatch_id: null, updated_at: trx.fn.now() }, next, { database: trx },
+        { ...next, issue_dispatch_id: null, updated_at: trx.fn.now() }, next.status, { database: trx },
     );
-    if (changed && next !== row.status) await trx('issue_dispatch_plan_refreshes')
+    if (changed && next.status !== row.status) await trx('issue_dispatch_plan_refreshes')
         .insert({ dispatch_id: identity.dispatch_id, draft_id: plan.draftId }).onConflict('dispatch_id').ignore();
 }
 
