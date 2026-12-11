@@ -899,17 +899,23 @@ test('the connection test reports a runner refused by the image probe, and an em
     const emulated = await checkRemoteRuntimeReadiness(claude, 'remote', {}, deps({ image: IMAGE, execution: 'emulated', engineArchitecture: 'arm64', probedAt }));
     assert.equal(emulated?.ready, true);
     assert.match(emulated?.detail ?? '', /^Remote runner laptop, agent image under emulation on its arm64 engine \(runs are slower\) \(from the probe recorded/);
-    // A probe of another image than the one now configured says nothing about it (and this runner cannot be probed now).
-    const stale = await checkRemoteRuntimeReadiness(claude, 'remote', { PROPR_REMOTE_RUNNER_IMAGE: `ghcr.io/integry/propr-agent@sha256:${'e'.repeat(64)}` },
-        deps({ image: IMAGE, execution: 'refused', probedAt, error: 'old' }));
-    assert.equal(stale?.ready, true);
-    assert.match(stale?.detail ?? '', /has not been probed on it: Runner laptop does not offer a probe channel/);
+    // A probe of another image than the one now configured says nothing about it; with no fresh probe either, the image is unverified, not ready.
+    const other = `ghcr.io/integry/propr-agent@sha256:${'e'.repeat(64)}`;
+    for (const recorded of [{ image: IMAGE, execution: 'refused' as const, probedAt, error: 'old' }, { image: IMAGE, execution: 'native' as const, probedAt }, undefined]) {
+        const stale = await checkRemoteRuntimeReadiness(claude, 'remote', { PROPR_REMOTE_RUNNER_IMAGE: other }, deps(recorded));
+        assert.equal(stale?.ready, false);
+        assert.equal(stale?.detail, undefined);
+        assert.match(stale?.error ?? '', /^Unverified: runner laptop is connected, but the agent image ghcr\.io\/integry\/propr-agent@sha256:e{64} has not been shown to start on it/);
+        assert.match(stale?.error ?? '', /could not be probed now \(Runner laptop does not offer a probe channel\)/);
+    }
     const pinned = await checkRemoteRuntimeReadiness({ type: 'claude', cliVersionType: 'specific', cliVersion: '1.0.0' } as never, 'remote', {}, deps(undefined));
     assert.equal(pinned?.ready, false);
     assert.match(pinned?.error ?? '', /CLI version in its agent image/);
     const tagged = await checkRemoteRuntimeReadiness(claude, 'remote', { PROPR_REMOTE_RUNNER_IMAGE: 'ghcr.io/integry/propr-agent:latest' }, deps(undefined));
     assert.match(tagged?.error ?? '', /must name the agent image by digest/);
-    const underscored = await checkRemoteRuntimeReadiness(claude, 'remote', { PROPR_REMOTE_RUNNER_IMAGE: `ghcr.io/acme/propr_agent@sha256:${'e'.repeat(64)}` }, deps(undefined));
+    const underscoredImage = `ghcr.io/acme/propr_agent@sha256:${'e'.repeat(64)}`;
+    const underscored = await checkRemoteRuntimeReadiness(claude, 'remote', { PROPR_REMOTE_RUNNER_IMAGE: underscoredImage },
+        deps({ image: underscoredImage, execution: 'native', probedAt }));
     assert.equal(underscored?.ready, true);
 });
 
@@ -973,4 +979,14 @@ test('the connection test probes the configured image on the runner now, records
     const fallback = await checkRemoteRuntimeReadiness(claude, 'remote', environment, base(oldRefusal, async () => { throw new Error('Runner laptop does not offer a probe channel'); }));
     assert.equal(fallback?.ready, false);
     assert.match(fallback?.error ?? '', /before emulation was enabled.*recorded 2026-12-01.*could not be probed now: Runner laptop does not offer a probe channel/);
+
+    // A probe that times out (or a lost channel) with nothing recorded for this image is unverified, never Ready.
+    const timedOut = await checkRemoteRuntimeReadiness(claude, 'remote', environment, base(undefined, async () => { throw new Error('The image probe on runner laptop timed out'); }));
+    assert.equal(timedOut?.ready, false);
+    assert.match(timedOut?.error ?? '', /^Unverified: .*could not be probed now \(The image probe on runner laptop timed out\)/);
+    // A successful probe recorded for this exact image stands when the runner cannot be probed now.
+    const recordedOk = await checkRemoteRuntimeReadiness(claude, 'remote', environment, base({ image: IMAGE, execution: 'native', probedAt: '2026-12-10T00:00:00.000Z' },
+        async () => { throw new Error('The image probe on runner laptop timed out'); }));
+    assert.equal(recordedOk?.ready, true);
+    assert.match(recordedOk?.detail ?? '', /^Remote runner laptop \(from the probe recorded 2026-12-10.*could not be probed now: The image probe on runner laptop timed out\)$/);
 });

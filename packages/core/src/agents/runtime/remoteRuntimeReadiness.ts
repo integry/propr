@@ -138,10 +138,10 @@ async function remoteRunnerImageResolution(config: AgentConfig, runnerId: string
 }
 
 /** Readiness from a probe outcome of the configured image (fresh, or the one last recorded). */
-function imageStatusReadiness(id: string, status: RemoteRunnerAgentImageStatus | undefined, note = ''): RemoteRuntimeReadiness {
+function imageStatusReadiness(id: string, status: RemoteRunnerAgentImageStatus, note = ''): RemoteRuntimeReadiness {
     const runtime = 'remote' as const;
-    if (status?.execution === 'refused') return { runtime, ready: false, error: `${status.error ?? `Runner ${id} cannot start the agent image.`}${note}` };
-    if (status?.execution === 'emulated') {
+    if (status.execution === 'refused') return { runtime, ready: false, error: `${status.error ?? `Runner ${id} cannot start the agent image.`}${note}` };
+    if (status.execution === 'emulated') {
         return { runtime, ready: true, detail: `Remote runner ${id}, agent image under emulation on its ${status.engineArchitecture ?? 'non-amd64'} engine (runs are slower)${note}` };
     }
     return { runtime, ready: true, detail: `Remote runner ${id}${note}` };
@@ -152,8 +152,10 @@ function imageStatusReadiness(id: string, status: RemoteRunnerAgentImageStatus |
  * runner's probe channel, so the check neither trusts a result recorded before an emulation fix
  * nor reports a runner that was never probed as ready; the outcome is recorded on the runner. The
  * probe channel never replaces the protocol connection a worker drives runs over. When the runner
- * cannot be probed that way (it predates probe channels), the outcome last recorded for that image
- * (enrolment, or a run) stands, and the check says so.
+ * cannot be probed now (it predates probe channels, the channel is lost, the probe times out), the
+ * outcome last recorded for that exact image (enrolment, or a run) stands, and the check says so.
+ * Without either, the image is unverified on the runner: being connected does not show the image
+ * starts there, so the check is not ready and names why the probe failed.
  */
 async function remoteRunnerImageReadiness(id: string, image: string, environment: NodeJS.ProcessEnv, deps: RemoteRuntimeReadinessDeps): Promise<RemoteRuntimeReadiness> {
     const { agentImageStatus, readRemoteRunnerAgentImageStatus, recordRemoteRunnerAgentImageStatus } = await import('./remote/remoteRunnerImage.js');
@@ -172,11 +174,16 @@ async function remoteRunnerImageReadiness(id: string, image: string, environment
     }
     // A probe of another image than the one a run would use says nothing about it.
     const recorded = await (deps.remoteRunnerImageStatus ?? readRemoteRunnerAgentImageStatus)(id).catch(() => undefined);
-    const status = recorded?.image === image ? recorded : undefined;
-    const note = status
-        ? ` (from the probe recorded ${status.probedAt}; the image could not be probed now: ${probeFailure})`
-        : ` (the agent image has not been probed on it: ${probeFailure}; its first run probes it)`;
-    return imageStatusReadiness(id, status, note);
+    if (recorded?.image === image) {
+        return imageStatusReadiness(id, recorded, ` (from the probe recorded ${recorded.probedAt}; the image could not be probed now: ${probeFailure})`);
+    }
+    return {
+        runtime: 'remote',
+        ready: false,
+        error: `Unverified: runner ${id} is connected, but the agent image ${image} has not been shown to start on it. `
+            + `It could not be probed now (${probeFailure}) and no probe of this image is recorded for the runner. `
+            + 'Update the runner (propr runner join repeats the image check) or run a task on it, then check again.',
+    };
 }
 
 /** Readiness for agents on Sprites, Fly Machines or a remote runner (`deps.runnerId`, default the kind); undefined for any other runtime (Docker keeps its image checks). */
