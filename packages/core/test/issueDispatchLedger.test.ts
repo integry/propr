@@ -1,0 +1,182 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { randomUUID } from 'node:crypto';
+import { Queue, Worker } from 'bullmq';
+import knex from 'knex';
+import { up, down } from '../src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
+import { installSqliteRetry } from '../src/db/sqliteRetry.js';
+import { deliverIssueDispatches, type IssueDispatchEnvelope } from '../src/queue/issueDispatchDelivery.js';
+import { issueDispatchLedger } from '../src/queue/issueDispatchLedger.js';
+
+function gate() {
+    let open!: () => void;
+    const wait = new Promise<void>(resolve => { open = resolve; });
+    return { open, wait };
+}
+
+async function setup(t: TestContext) {
+    const dir = await mkdtemp(join(tmpdir(), 'propr-dispatch-ledger-'));
+    const connect = () => installSqliteRetry(knex({
+        client: 'better-sqlite3', connection: { filename: join(dir, 'dispatch.sqlite') },
+        useNullAsDefault: true, pool: { min: 0, max: 1 },
+    }));
+    const database = connect();
+    const second = connect();
+    await Promise.all([database.raw('PRAGMA busy_timeout = 20'), second.raw('PRAGMA busy_timeout = 20')]);
+    t.after(async () => { await Promise.all([database.destroy(), second.destroy()]); await rm(dir, { force: true, recursive: true }); });
+    await up(database);
+    await database.schema.createTable('projections', table => { table.text('value'); });
+    let time = 0;
+    const now = () => ++time;
+    const ledger = issueDispatchLedger(database, now);
+    const restart = issueDispatchLedger(second, now);
+    const request = (requestKey: string) => ({
+        issue: 'github/123#17', jobPrefix: 'issue-owner-repo-17', requestKey,
+        parentPayload: { requestKey }, intent: { requestKey },
+    });
+    return { database, second, ledger, restart, request };
+}
+
+test('two producers on separate connections reserve once, and only the owner binds its plan', async t => {
+    const { database, ledger, restart, request } = await setup(t);
+    const [a, b] = await Promise.all([
+        ledger.reserve(request('plan'), async trx => { await trx('projections').insert({ value: 'plan' }); }),
+        restart.reserve(request('followup'), async trx => { await trx('projections').insert({ value: 'followup' }); }),
+    ]);
+    const winner = a.outcome === 'accepted' ? a : b;
+    const requestKey = a.outcome === 'accepted' ? 'plan' : 'followup';
+    assert.equal(winner.outcome, 'accepted');
+    assert.equal((a.outcome === 'accepted' ? b : a).outcome, 'busy');
+    assert.deepEqual(await database('projections').select('value'), [{ value: requestKey }]);
+    assert.deepEqual(await restart.reserve(request(requestKey)), { ...winner, outcome: 'replay' });
+});
+
+test('reservation and plan binding roll back together', async t => {
+    const { ledger, database, request } = await setup(t);
+    await assert.rejects(ledger.reserve(request('broken'), async trx => {
+        await trx('projections').insert({ value: 'partial' });
+        throw new Error('injected');
+    }), /injected/);
+    assert.deepEqual(await database('projections'), []);
+    const result = await ledger.reserve(request('replacement'));
+    assert.equal(result.outcome, 'accepted');
+    assert.equal(result.identity.generation, 1);
+});
+
+test('a Redis stall holds no writer lock and a lost acknowledgment reuses the same immutable job', async t => {
+    const { ledger, restart, second, request } = await setup(t);
+    const accepted = await ledger.reserve(request('original'));
+    assert.equal(accepted.outcome, 'accepted');
+    const entered = gate();
+    const reply = gate();
+    const ids: string[] = [];
+    const publish = ledger.publishPending(async ({ jobId }) => {
+        ids.push(jobId);
+        entered.open();
+        await reply.wait;
+        throw new Error('lost reply');
+    });
+    await entered.wait;
+    try {
+        await second('projections').insert({ value: 'unrelated write committed' });
+        assert.deepEqual(await restart.reserve(request('competing')), { outcome: 'busy' });
+    } finally { reply.open(); }
+    await assert.rejects(publish, AggregateError);
+    await restart.publishPending(async ({ jobId, payload }) => {
+        ids.push(jobId);
+        assert.deepEqual(payload, { requestKey: 'original' });
+    });
+    assert.deepEqual(ids, [accepted.jobId, accepted.jobId]);
+});
+
+test('terminal projection survives restart, retains refusal facts and fences a late publisher', async t => {
+    const { ledger, restart, database, request } = await setup(t);
+    const accepted = await ledger.reserve(request('old'));
+    assert.equal(accepted.outcome, 'accepted');
+    const entered = gate();
+    const reply = gate();
+    const oldPublisher = ledger.publishPending(async () => { entered.open(); await reply.wait; });
+    await entered.wait;
+    const { identity, jobId } = accepted;
+    const parent = await restart.admit(identity, jobId, 'matrix');
+    assert.ok(parent);
+    assert.equal(await ledger.admit(identity, jobId, 'other-matrix'), null);
+    assert.equal(await ledger.recordExecutionStart(parent), false);
+    await ledger.registerChildren(parent, [{ key: 'agent/base', payload: { expected: true } }]);
+    await ledger.registerChildren(parent, [{ key: 'agent/base', payload: { expected: false } }]);
+    await ledger.finish(parent, 'completed');
+    assert.equal(await ledger.settle(identity, async () => assert.fail('child still live')), false);
+    let childId = '';
+    await restart.publishPending(async child => { childId = child.jobId; assert.deepEqual(child.payload, { expected: true }); });
+    const child = await restart.admit(identity, childId, 'stable-run');
+    assert.ok(child);
+    assert.equal(await ledger.admit(identity, childId, 'stale-run'), null);
+    await restart.finish(child, 'refused', 'disk pressure');
+
+    await assert.rejects(ledger.settle(identity, async trx => {
+        await trx('projections').insert({ value: 'partial' });
+        throw new Error('crash during settlement');
+    }), /crash during settlement/);
+    assert.deepEqual(await restart.unsettled(), [identity]);
+    assert.deepEqual(await ledger.reserve(request('still-busy')), { outcome: 'busy' });
+    assert.equal(await restart.settle(identity, async (trx, _identity, evidence) => {
+        assert.equal(evidence.startedAt, null);
+        const childEvidence = evidence.jobs.find(job => job.kind === 'execution');
+        assert.equal(childEvidence?.reason, 'disk pressure');
+        await trx('projections').insert({ value: 'refusal' });
+    }), true);
+    assert.deepEqual(await database('projections').select('value'), [{ value: 'refusal' }]);
+    const next = await ledger.reserve(request('new'));
+    assert.equal(next.outcome, 'accepted');
+    assert.notEqual(next.jobId, jobId);
+    assert.equal(next.identity.generation, identity.generation + 1);
+    reply.open();
+    await oldPublisher;
+    assert.equal(await restart.admit(identity, jobId, 'matrix'), null);
+    assert.equal(await restart.settle(identity, async () => assert.fail('stale projection')), false);
+    assert.deepEqual(await restart.reserve(request('old')), { ...accepted, outcome: 'replay' });
+    assert.deepEqual(await restart.unsettled(), [next.identity]);
+});
+
+test('migration can run up, down and up on an empty SQLite database', async t => {
+    const { database } = await setup(t);
+    await down(database);
+    assert.equal(await database.schema.hasTable('issue_dispatch'), false);
+    await up(database);
+    assert.equal(await database.schema.hasTable('issue_dispatch_jobs'), true);
+});
+
+const redisPort = Number(process.env.PROPR_TEST_REDIS_PORT);
+test('BullMQ redelivery after a lost add reply admits only the accepted dispatch', { skip: !redisPort, timeout: 15_000 }, async t => {
+    const { ledger, restart, request } = await setup(t);
+    const connection = { host: '127.0.0.1', port: redisPort };
+    const queueName = `propr-issue-dispatch-test-${randomUUID()}`;
+    const queue = new Queue<IssueDispatchEnvelope>(queueName, { connection });
+    const admitted: string[] = [];
+    const completed = gate();
+    const worker = new Worker<IssueDispatchEnvelope>(queueName, async job => {
+        const { identity, jobId } = job.data;
+        const claim = await restart.admit(identity, jobId, 'stable-run');
+        if (!claim) return;
+        admitted.push(jobId);
+        await restart.finish(claim, 'completed');
+        completed.open();
+    }, { connection, autorun: false });
+    t.after(async () => { await worker.close(); await queue.obliterate({ force: true }); await queue.close(); });
+    const result = await ledger.reserve(request('real-redis'));
+    assert.equal(result.outcome, 'accepted');
+    await assert.rejects(deliverIssueDispatches(ledger, {
+        getJob: id => queue.getJob(id),
+        add: async (...args) => { await queue.add(...args); throw new Error('injected lost reply after Redis accepted job'); },
+    }), AggregateError);
+    await deliverIssueDispatches(restart, queue);
+    assert.equal(await queue.getWaitingCount(), 1);
+    const running = worker.run();
+    void running.catch(() => completed.open());
+    await completed.wait;
+    assert.deepEqual(admitted, [result.jobId]);
+    assert.equal(await restart.settle(result.identity, async () => {}), true);
+});
