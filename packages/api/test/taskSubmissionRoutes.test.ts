@@ -8,6 +8,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Request, Response } from 'express';
 import { closeConnection, insertTaskSubmission } from '@propr/core';
 import { up } from '../../core/src/db/migrations/20260922000000_add_task_submissions.js';
+import { up as dispatchLedgerMigration } from '../../core/src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
 import { up as identityMigration } from '../../core/src/db/migrations/20260922010000_preserve_task_submission_identity.js';
 import { createTaskSubmissionRoutes, authorizeTaskSubmissionRepository, uploadSubmissionImages, submissionIssueTitle } from '../routes/taskSubmissionRoutes.js';
 import { configureDemoMode } from '../demoMode.js';
@@ -25,6 +26,7 @@ async function fixture() {
   const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
   await up(db);
   await identityMigration(db);
+  await dispatchLedgerMigration(db);
   return db;
 }
 

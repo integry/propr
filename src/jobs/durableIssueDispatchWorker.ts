@@ -2,10 +2,12 @@ import { createHash } from 'node:crypto';
 import { DelayedError, UnrecoverableError, type Job, type Queue } from 'bullmq';
 import {
     bindProjectedDispatchTask, consumeIssueDispatch, db, deferIssueJobOnDiskPressure, deliverIssueDispatches, endIssueDiskPressureWait, getIssueQueue, reconcileIssueDispatchEffects,
-    isDurableIssueTriggerStillCurrent, isWorktreeDiskPressureError, issueDispatchLedger, repositoryStorageLifecycle, worktreeDiskPressureDetails, type DispatchOwnership, type IssueDispatchEnvelope,
+    isDurableIssueTriggerStillCurrent, isWorktreeDiskPressureError, issueDispatchLedger, logger, repositoryStorageLifecycle, worktreeDiskPressureDetails, type DispatchOwnership, type IssueDispatchEnvelope,
     type IssueJobData, type JobResult,
 } from '@propr/core';
 import type { MainJobData } from '../workerFactory.js';
+import { publishOwnedFollowup } from './durableIssueFollowupComment.js';
+import { publishOwnedLabels } from './durableIssueLabelProjection.js';
 import { handleDispatch } from './issueJobDispatcher.js';
 import { processGitHubIssueJob } from './processGitHubIssueJob.js';
 import type { IssueExecutionLifecycle } from './issueJob/types.js';
@@ -60,7 +62,7 @@ async function runMatrix(job: Job<IssueJobData>, ledger: Ledger, owner: Dispatch
             return {
                 key,
                 payload: {
-                    ...child.data,
+                    ...child.data, durableLabels: undefined, durableRouteLabels: undefined, durableFollowup: undefined,
                     correlationId: `${child.data.correlationId ?? owner.identity.dispatch_id}-${suffix}`,
                     dispatchId: owner.identity.dispatch_id,
                 },
@@ -88,7 +90,7 @@ async function runMatrix(job: Job<IssueJobData>, ledger: Ledger, owner: Dispatch
 }
 
 async function runChild(job: Job<IssueJobData>, ledger: Ledger, owner: DispatchOwnership): Promise<JobResult> {
-    const retry: { next?: { payload: IssueJobData; notBefore: number; reason: string } } = {};
+    let handedOff = false;
     const lifecycle: IssueExecutionLifecycle = {
         async bindTask(taskId) {
             if (!await bindProjectedDispatchTask(ledger, owner, taskId)) throw lostClaim();
@@ -96,13 +98,17 @@ async function runChild(job: Job<IssueJobData>, ledger: Ledger, owner: DispatchO
         async startWork() {
             if (!await ledger.recordExecutionStart(owner)) throw lostClaim();
         },
-        waitForRateLimit: (payload, retryAt) => { retry.next = { payload, notBefore: retryAt, reason: 'rate_limit' }; },
+        async waitForRateLimit(payload, retryAt) {
+            // The agent returned a rate-limit outcome and the handler has
+            // completed its external updates. Commit before processor cleanup
+            // or Redis acknowledgement can interrupt the handoff.
+            const receipt = await ledger.handoffExecution(owner, { payload, notBefore: retryAt, reason: 'rate_limit' });
+            if (receipt.outcome === 'stale') throw lostClaim();
+            handedOff = true;
+        },
     };
     const result = await processGitHubIssueJob(job, lifecycle);
-    if (result.status === 'requeued' && retry.next) {
-        if ((await ledger.handoffExecution(owner, retry.next)).outcome === 'stale') throw lostClaim();
-        return result;
-    }
+    if (handedOff) return result;
     const successful = ['complete_with_pr', 'claude_success_no_changes'].includes(result.status);
     if (!await ledger.finish(owner, successful ? 'completed' : 'failed', successful ? null : String(result.reason ?? result.status))) throw lostClaim();
     return result;
@@ -120,6 +126,7 @@ export async function processDurableIssueDispatch(
         try {
             const scoped = processorJob(job, issueData(payload, owner, job.data.kind), owner, ledger);
             return await deferIssueJobOnDiskPressure(scoped, () => repositoryStorageLifecycle.use(async () => {
+                if (!await ledger.beginEffects(owner)) throw lostClaim();
                 await endIssueDiskPressureWait(scoped);
                 const stopped = await beforeProcess?.(scoped);
                 if (stopped) {
@@ -131,6 +138,11 @@ export async function processDurableIssueDispatch(
                     if (!await ledger.finish(owner, 'failed', 'intent_not_current')) throw lostClaim();
                     return { status: 'cancelled', reason: 'intent_not_current' };
                 }
+                if (!await publishOwnedFollowup(scoped, owner.identity.dispatch_id)) {
+                    await scoped.moveToDelayed(Date.now() + 60_000, job.token);
+                    throw new DelayedError();
+                }
+                await publishOwnedLabels(scoped.data);
                 const result = await runMatrix(scoped, ledger, owner);
                 if (result.status !== 'dispatched') {
                     if (['retry_request_unreconciled', 'trigger_history_unordered'].includes(String(result.reason))) {
@@ -170,6 +182,19 @@ export async function recoverDurableIssueDispatches() {
     if (!(await ledger.unsettled()).length) return effects;
     // This typed view addresses only versioned IDs recorded by the ledger.
     const queue = await getIssueQueue() as unknown as Queue<IssueDispatchEnvelope>;
+    for (const { owner, effectsStarted } of await ledger.runningClaims()) {
+        const delivery = await queue.getJob(owner.jobId);
+        const state = await delivery?.getState();
+        if (state === 'active' || state === 'waiting' || state === 'delayed' || state === 'prioritized') continue;
+        if (!effectsStarted) {
+            await ledger.revokeBeforeEffects(owner);
+        } else {
+            // A missing job or terminal transport state is not a runner exit
+            // receipt. Do not retry; make this recoverable by investigation.
+            logger.warn({ dispatchId: owner.identity.dispatch_id, jobId: owner.jobId, queueState: state ?? 'missing' },
+                'Issue dispatch needs reconciliation: previous execution may still be active');
+        }
+    }
     await deliverIssueDispatches(ledger, queue, { includePublished: true });
     return effects;
 }

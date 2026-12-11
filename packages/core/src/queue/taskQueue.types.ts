@@ -72,6 +72,11 @@ export interface IssueJobData extends RepositoryWorkflowDeferralData, AgentCapac
     triggeringLabel?: string;
     /** Verified timeline application that authorized this durable label intent. */
     durableTriggerEventId?: string;
+    /** Mutations owned by an accepted durable parent, in desired order.
+     * The trigger (if needed) belongs last. Do not copy to children. */
+    durableLabels?: { add: string[]; remove?: string[] };
+    durableRouteLabels?: string[];
+    durableFollowup?: { body: string; commentStarted?: boolean };
     baseBranch?: string;
     baseLabel?: string | null;
     modelLabel?: string | null;

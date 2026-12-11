@@ -12,7 +12,7 @@ export type { GitHubToken };
 export interface IssueExecutionLifecycle {
   bindTask(taskId: string): Promise<void>;
   startWork(): Promise<void>;
-  waitForRateLimit(payload: IssueJobData, retryAt: number): void;
+  waitForRateLimit(payload: IssueJobData, retryAt: number): Promise<void>;
 }
 
 export interface JobContext {

@@ -1,4 +1,5 @@
 import logger from '../utils/logger.js';
+import { tryReserveDurableEpicIssue, type EpicDispatchFence } from '../services/taskPlanning/durableEpicIssueStart.js';
 import {
     getPlanIssuesByDraft,
     updatePlanIssueStatus,
@@ -280,7 +281,7 @@ async function addProcessingLabelToEpicPR(
  * the label triggers it: the remaining plan budget, or null to clear one an earlier dispatch stored.
  */
 export async function labelPlanIssueForProcessing({
-    repository, issueNumber, correlationId, draftId, epicLabel, autoMerge = true, planBudgetUsd
+    repository, issueNumber, correlationId, draftId, epicLabel, autoMerge = true, planBudgetUsd, fence
 }: {
     repository: string;
     issueNumber: number;
@@ -289,11 +290,14 @@ export async function labelPlanIssueForProcessing({
     epicLabel?: string;
     autoMerge?: boolean;
     planBudgetUsd?: number | null;
+    fence?: EpicDispatchFence;
 }): Promise<void> {
     const log = logger.withCorrelation(correlationId || `epic-queue-${draftId}-${issueNumber}`);
     const [owner, repo] = repository.split('/');
     const processingLabels = getPrimaryProcessingLabels();
     const primaryLabel = processingLabels[0] || 'AI';
+
+    if (await tryReserveDurableEpicIssue({ repository, issueNumber, draftId, epicLabel, autoMerge, primaryLabel, planBudgetUsd, fence })) return;
 
     // Build labels list: processing label, auto-merge, and epic label if present
     const labelsToAdd = [primaryLabel];

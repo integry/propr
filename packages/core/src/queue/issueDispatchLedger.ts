@@ -10,6 +10,7 @@ interface Attempt { id: string; issue: string; generation: number; request_key: 
 type Outcome = 'completed' | 'failed' | 'refused';
 interface Job {
     id: string; dispatch_id: string; execution_key: string; kind: 'parent' | 'execution'; payload: string;
+    effects_started_at: number | null;
     state: 'pending' | 'running' | Outcome; claim_token: string | null; run_key: string | null; published_at: number | null; reason: string | null;
     handoff_from: string | null; not_before: number | null; hold_until: number | null; last_finished_claim: string | null; runtime_payload: string | null; task_key: string | null;
 }
@@ -105,6 +106,31 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
             .first('not_before', 'hold_until');
         const releaseAt = Math.max(job?.not_before ?? 0, job?.hold_until ?? 0);
         return releaseAt > now() ? releaseAt : null;
+    }
+
+    /** The processor must win this CAS before touching task state, GitHub or
+     * an executor. Recovery can revoke a claim on the other side of the CAS
+     * even if the old process wakes up after losing its queue lock. */
+    async function beginEffects(owner: DispatchOwnership): Promise<boolean> {
+        return Boolean(await ownedJob(database, owner).whereNull('effects_started_at').update({ effects_started_at: now() }));
+    }
+
+    async function runningClaims(): Promise<{ owner: DispatchOwnership; effectsStarted: boolean }[]> {
+        const rows = await database<Job>(JOBS)
+            .join<DispatchIdentity>(SLOTS, `${JOBS}.dispatch_id`, `${SLOTS}.dispatch_id`)
+            .where(`${JOBS}.state`, 'running')
+            .select<{ issue: string; generation: number; dispatch_id: string; id: string; claim_token: string; effects_started_at: number | null }[]>(
+                `${SLOTS}.issue`, `${SLOTS}.generation`, `${SLOTS}.dispatch_id`, `${JOBS}.id`, `${JOBS}.claim_token`, `${JOBS}.effects_started_at`,
+            );
+        return rows.map(({ issue, generation, dispatch_id, id, claim_token, effects_started_at }) => ({
+            owner: { identity: { issue, generation, dispatch_id }, jobId: id, token: claim_token },
+            effectsStarted: effects_started_at !== null,
+        }));
+    }
+
+    async function revokeBeforeEffects(owner: DispatchOwnership): Promise<boolean> {
+        return Boolean(await ownedJob(database, owner).whereNull('effects_started_at')
+            .update({ state: 'pending', claim_token: null }));
     }
 
     type Child = { key: string; payload: unknown };
@@ -207,7 +233,7 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
     /** Call only when the processor exited or proved it never launched. A
      * timeout or missing BullMQ job does not constitute that proof. */
     async function allowRetry(owner: DispatchOwnership, notBefore: number | null = null): Promise<boolean> {
-        return Boolean(await ownedJob(database, owner).update({ state: 'pending', claim_token: null, hold_until: notBefore }));
+        return Boolean(await ownedJob(database, owner).update({ state: 'pending', claim_token: null, hold_until: notBefore, effects_started_at: null }));
     }
 
     /** Failed projections roll back the settlement marker and keep the slot
@@ -266,5 +292,5 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
         if (errors.length) throw new AggregateError(errors, 'Could not publish one or more issue dispatch jobs');
     }
 
-    return { readGeneration, reserve, admit, claimDelivery, deferredUntil, registerChildren, completeParent, saveRuntimePayload, bindTask, recordExecutionStart, finish, handoffExecution, allowRetry, settle, unsettled, readyForSettlement, publishPending };
+    return { readGeneration, reserve, admit, claimDelivery, deferredUntil, beginEffects, runningClaims, revokeBeforeEffects, registerChildren, completeParent, saveRuntimePayload, bindTask, recordExecutionStart, finish, handoffExecution, allowRetry, settle, unsettled, readyForSettlement, publishPending };
 }

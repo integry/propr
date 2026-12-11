@@ -4,6 +4,7 @@ import knex from 'knex';
 import type { Request, Response } from 'express';
 import { closeConnection, completeTodosForIssue } from '@propr/core';
 import { up } from '../../core/src/db/migrations/20260922000000_add_task_submissions.js';
+import { up as dispatchLedgerMigration } from '../../core/src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
 import { up as identityMigration } from '../../core/src/db/migrations/20260922010000_preserve_task_submission_identity.js';
 import { up as repoTodosMigration } from '../../core/src/db/migrations/20260317000000_create_repo_todos.js';
 import { up as todoIssueLinkMigration } from '../../core/src/db/migrations/20261013000000_add_todo_issue_link.js';
@@ -24,6 +25,7 @@ async function fixture() {
   const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
   await up(db);
   await identityMigration(db);
+  await dispatchLedgerMigration(db);
   await repoTodosMigration(db);
   await todoIssueLinkMigration(db);
   await submissionTodosLinkedMigration(db);

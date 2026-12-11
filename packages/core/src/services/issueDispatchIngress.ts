@@ -8,6 +8,7 @@ export type DispatchSource =
     | { kind: 'label'; timelineEvent: string }
     | { kind: 'submission'; submissionId: string }
     | { kind: 'retry'; requestId: number }
+    | { kind: 'followup'; sourceTask: string; fingerprint: string }
     | { kind: 'plan'; occurrenceId: string }
     | { kind: 'plugin'; commandIntent: string };
 
@@ -17,6 +18,7 @@ export function dispatchSourceKey(source: DispatchSource): string {
             if (!/^[1-9][0-9]*$/.test(source.timelineEvent)) throw new Error('Issue trigger needs a verified timeline event');
             return `github-label:${source.timelineEvent}`;
         case 'submission': return `submission:${source.submissionId}`;
+        case 'followup': return `followup:${source.sourceTask}:${source.fingerprint}`;
         case 'retry': return `retry:${source.requestId}`;
         case 'plan': return `plan:${source.occurrenceId}`;
         case 'plugin': return `plugin:${source.commandIntent}`;

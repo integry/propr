@@ -43,6 +43,18 @@ export function deliverIssueDispatches(
             const existing = await queue.getJob(envelope.jobId);
             if (existing) {
                 if (!matches(existing, envelope)) throw new Error(`Conflicting dispatch delivery ${envelope.jobId}`);
+                const state = await existing.getState();
+                if (state === 'completed' || state === 'failed') {
+                    // The SQLite row is pending, not an ambiguous live
+                    // claim. Revive this delivery without deleting evidence
+                    // or minting a second owner; admission still checks the
+                    // generation, existing claim and durable deadline.
+                    try {
+                        await existing.retry(state, { resetAttemptsMade: false, resetAttemptsStarted: false });
+                    } catch (error) {
+                        if (await existing.getState() === state) throw error;
+                    }
+                }
                 return;
             }
         }

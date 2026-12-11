@@ -141,7 +141,7 @@ export async function materializeSubmissionAttachments(issue: IssueJobData, root
 interface SubmissionServices {
   createIssue: (row: TaskSubmission) => Promise<{ number: number; url: string }>;
   reconcileIssue: (row: TaskSubmission) => Promise<{ number: number; url: string } | null>;
-  dispatch: (row: TaskSubmission, recovering: boolean) => Promise<void>;
+  dispatch: (row: TaskSubmission, recovering: boolean, claim: string) => Promise<void>;
 }
 
 // A separate SQLite file keeps dispatch exclusion independent of task writes.
@@ -213,7 +213,7 @@ export async function resumeTaskSubmission(database: Knex, id: string, services:
     const pending = await database('task_submissions').where({ id, dispatch_complete: false })
       .whereNot('state', 'queued').whereNull('task_id').update({ dispatch_claim: claim, state: 'issue_created', error: null });
     if (!pending) return read();
-    await services.dispatch(row, recovering);
+    await services.dispatch(row, recovering, claim);
     await database('task_submissions').where({ id, dispatch_claim: claim, state: 'issue_created' }).update({ state: 'queued', error: null });
   } catch (error) {
     await database('task_submissions').where({ id, dispatch_claim: claim, dispatch_complete: false }).whereNot('state', 'queued')

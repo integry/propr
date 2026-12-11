@@ -11,9 +11,11 @@ export interface DispatchOccurrences {
         draftId: string;
         /** Task observed when the caller prepared its reservation. */
         taskId: string | null;
+        updatedAt?: string;
+        startProcessing?: boolean;
         epic?: { executionId: string; position: number; dispatchedAt: number };
     };
-    submission?: { id: string };
+    submission?: { id: string; initialClaim?: string; retryOfTask?: string };
 }
 
 function matchedIssue(trx: Knex, table: string, occurrence: DispatchOccurrences) {
@@ -50,13 +52,29 @@ export function bindDispatchOccurrences(occurrence: DispatchOccurrences) {
                 const boundEpic = await ownedIssue(trx, owner, item).where({ dispatched_at: dispatchedAt }).whereIn('state', ['dispatched', 'blocked']).first('issue_number');
                 if (!boundEpic) throw new Error('Epic dispatch occurrence changed before reservation');
             }
-            const bound = await hasSameTask(activePlanIssue(trx, occurrence, plan), plan.taskId)
-                .whereNull('issue_dispatch_id').update({ issue_dispatch_id: identity.dispatch_id });
+            const target = hasSameTask(activePlanIssue(trx, occurrence, plan), plan.taskId).whereNull('issue_dispatch_id');
+            if (plan.updatedAt !== undefined) void target.where({ updated_at: plan.updatedAt });
+            const bound = await target.update({
+                issue_dispatch_id: identity.dispatch_id,
+                ...(plan.startProcessing ? { status: 'processing' } : {}),
+            });
             if (bound !== 1) throw new Error('Plan issue changed before dispatch reservation');
         }
         if (submission) {
-            const bound = await pendingSubmission(trx, occurrence, submission.id)
-                .whereNull('issue_dispatch_id').update({ issue_dispatch_id: identity.dispatch_id });
+            const retry = submission.retryOfTask;
+            const base = retry
+                ? matchedIssue(trx, 'task_submissions', occurrence).where({ id: submission.id, latest_task_id: retry })
+                    .whereIn('state', ['queued', 'failed']).whereNull('dispatch_claim')
+                : submission.initialClaim
+                ? matchedIssue(trx, 'task_submissions', occurrence).where({
+                    id: submission.id, state: 'issue_created', dispatch_complete: false, dispatch_claim: submission.initialClaim,
+                }).whereNull('task_id').whereNull('latest_task_id')
+                : pendingSubmission(trx, occurrence, submission.id);
+            const binding = {
+                issue_dispatch_id: identity.dispatch_id,
+                ...(submission.initialClaim || retry ? { state: 'queued', error: null, dispatch_claim: null } : {}),
+            };
+            const bound = await base.whereNull('issue_dispatch_id').update(binding);
             if (bound !== 1) throw new Error('Submission changed before dispatch reservation');
         }
     };
@@ -129,6 +147,7 @@ export function projectDispatchOccurrences(occurrence: DispatchOccurrences, now 
             const failed = finalJobs.find(job => job.state === 'failed' || job.state === 'refused');
             if (!executed && failed) {
                 const ownedTasks = evidence.jobs.flatMap(job => [job.task_key, job.run_key]).filter((task): task is string => Boolean(task));
+                if (submission.retryOfTask) ownedTasks.push(submission.retryOfTask);
                 await matchedIssue(trx, 'task_submissions', occurrence).where(target).where({ state: 'queued' })
                     .whereNull('dispatch_claim')
                     .where(q => q.whereNull('latest_task_id').orWhereIn('latest_task_id', ownedTasks)).update({

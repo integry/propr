@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { Queue, Worker } from 'bullmq';
 import knex from 'knex';
 import { up, down } from '../src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
+import { up as addEffectsGuard } from '../src/db/migrations/20261211002000_guard_issue_dispatch_effects.js';
 import { installSqliteRetry } from '../src/db/sqliteRetry.js';
 import { consumeIssueDispatch, deliverIssueDispatches, type IssueDispatchEnvelope } from '../src/queue/issueDispatchDelivery.js';
 import { issueDispatchLedger } from '../src/queue/issueDispatchLedger.js';
@@ -28,6 +29,7 @@ async function setup(t: TestContext) {
     await Promise.all([database.raw('PRAGMA busy_timeout = 20'), second.raw('PRAGMA busy_timeout = 20')]);
     t.after(async () => { await Promise.all([database.destroy(), second.destroy()]); await rm(dir, { force: true, recursive: true }); });
     await up(database);
+    await addEffectsGuard(database);
     await database.schema.createTable('projections', table => { table.text('value'); });
     let time = 0;
     const now = () => ++time;
@@ -353,4 +355,46 @@ test('cutover persists only from the transition lock and keeps a paused legacy c
         await guardIssueQueueMode(database, 'dispatchIssueV3');
         await assert.rejects(guardIssueQueueMode(database, 'processGitHubIssue'), /durable/);
         assert.equal(await queue.isPaused(), true);
+    });
+
+test('recovery and the old worker race for the same effects checkpoint', async t => {
+    const { ledger, restart, request } = await setup(t);
+    const accepted = await ledger.reserve(request('crash-before-effects'));
+    assert.equal(accepted.outcome, 'accepted');
+    const old = await ledger.admit(accepted.identity, accepted.jobId, accepted.jobId);
+    assert.ok(old);
+    assert.deepEqual(await restart.runningClaims(), [{ owner: old, effectsStarted: false }]);
+    assert.equal(await restart.revokeBeforeEffects(old), true);
+    assert.equal(await ledger.beginEffects(old), false);
+    const resumed = await restart.admit(accepted.identity, accepted.jobId, accepted.jobId);
+    assert.ok(resumed);
+    assert.equal(await restart.beginEffects(resumed), true);
+    assert.equal(await ledger.revokeBeforeEffects(resumed), false);
+    assert.deepEqual(await ledger.runningClaims(), [{ owner: resumed, effectsStarted: true }]);
+    assert.equal(await ledger.admit(accepted.identity, accepted.jobId, accepted.jobId), null);
+    assert.equal(await ledger.finish(old, 'failed'), false);
+});
+
+test('a terminal delivery can be revived with the original ID after a safe claim revocation',
+    { skip: !redisPort, timeout: 15_000 }, async t => {
+        const { ledger, restart, request } = await setup(t);
+        const connection = { host: '127.0.0.1', port: redisPort };
+        const queue = new Queue<IssueDispatchEnvelope>(`propr-dispatch-claim-recovery-${randomUUID()}`, { connection });
+        const worker = new Worker<IssueDispatchEnvelope>(queue.name, async job => {
+            await consumeIssueDispatch(ledger, job, async () => {});
+        }, { connection, autorun: false });
+        t.after(async () => { await worker.close(); await queue.obliterate({ force: true }); await queue.close(); });
+        const accepted = await ledger.reserve(request('pending-after-exit'));
+        assert.equal(accepted.outcome, 'accepted');
+        const done = new Promise<void>(resolve => worker.once('completed', () => resolve()));
+        await deliverIssueDispatches(ledger, queue);
+        void worker.run();
+        await done;
+        await worker.close();
+        const [live] = await restart.runningClaims();
+        assert.equal(live?.effectsStarted, false);
+        assert.equal(await restart.revokeBeforeEffects(live!.owner), true);
+        await deliverIssueDispatches(restart, queue, { includePublished: true });
+        assert.equal(await (await queue.getJob(accepted.jobId))?.getState(), 'waiting');
+        assert.equal(await queue.getWaitingCount(), 1);
     });

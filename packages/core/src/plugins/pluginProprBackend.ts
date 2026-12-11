@@ -38,7 +38,7 @@ export interface GitHubPluginBackendOptions {
 }
 
 type GitHubIssue = {
-  number: number; title: string; state: string; html_url: string; labels?: Array<string | { name?: string }>;
+  id?: number; number: number; title: string; state: string; html_url: string; labels?: Array<string | { name?: string }>;
   user?: { login?: string } | null; created_at: string; updated_at: string;
   /** Present when the number is a pull request: GitHub's issue routes serve pull requests too. */
   pull_request?: unknown;
@@ -144,6 +144,15 @@ export function githubPluginProprBackend(options: GitHubPluginBackendOptions): P
     },
     async createTask(repository, issueNumber, attribution) {
       const { owner, repo } = split(repository);
+      if (!custom && !options.issueQueue) {
+        const { tryReservePluginTask } = await import('./durablePluginIssueDispatch.js');
+        const durable = await tryReservePluginTask(database, {
+          repoOwner: owner, repoName: repo, number: issueNumber, requestedBy: attribution.requestedBy,
+          readIssue: () => issueOfKind(repository, issueNumber, 'issue', 'createTask'),
+          authorize: () => authorized(scope('createTask', repository)),
+        });
+        if (durable) return { repository, issueNumber, jobId: durable };
+      }
       const jobId = `issue-${owner}-${repo}-${issueNumber}`;
       live();
       await enqueue({ repoOwner: owner, repoName: repo, number: issueNumber, requestedBy: attribution.requestedBy, correlationId: generateCorrelationId() }, jobId, scope('createTask', repository), signal);

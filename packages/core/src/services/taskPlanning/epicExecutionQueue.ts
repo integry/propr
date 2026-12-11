@@ -347,6 +347,7 @@ async function dispatchPendingQueueHead(queue: EpicExecutionQueue, head: EpicQue
   const context = typeof contextConfig === 'string' ? JSON.parse(contextConfig || '{}') : contextConfig;
   try {
     await startIssue({ draftId, repository: queue.repository, issueNumber,
+      fence: { executionId: queue.executionId, position: head.position, dispatchedAt: timestamp },
       epicLabel: queue.useEpic && typeof context?.epicLabel === 'string' ? context.epicLabel : undefined, autoMerge: queue.autoMerge });
   } catch (error) {
     // Keep the claim after failure: the external outcome may be uncertain, and recovery retries after fifteen minutes.

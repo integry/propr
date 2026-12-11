@@ -138,7 +138,7 @@ export async function handleDispatch(job: Job<IssueJobData>, persistMatrix?: Per
     const retryRuns = queueRetryRunEvidence(() => issueQueue);
     return handleDispatchWithDeps(job, {
         persistMatrix,
-        findSubmission: findIssueSubmission,
+        findSubmission: job.data.durableFollowup ? async () => undefined : findIssueSubmission,
         resolveSubmissionRetry: resolveTaskSubmissionRetry,
         recordDispatchFailure: async (id, error) => { await db('task_submissions').where({ id, dispatch_complete: false }).update({ state: 'failed', error }); },
         recordDispatch: async (id, triggerEventId, fence) => { await recordIssueRetryRunReceipt(db, id, triggerEventId, fence); },
@@ -164,7 +164,7 @@ export async function handleDispatch(job: Job<IssueJobData>, persistMatrix?: Per
             const { registerNoChangeRequest, noChangeRequestId } = await import('./noChangeCompletionObligation.js');
             await registerNoChangeRequest(issue, noChangeRequestId(issue));
         },
-        retryRequests: {
+        retryRequests: job.data.durableFollowup ? undefined : {
             select: (issue, { submission }) => selectRetryRun(issue, submission
                 ? { admitted: events => admittedSubmissionTriggers(submission, events), consumedEventId: submission.retry_event_id, runs: request => retryRuns.read(request) }
                 : { runs: request => retryRuns.read(request), accepted: request => retryRuns.accepted(request) }),
@@ -476,8 +476,10 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
             throw new Error(errorMessage);
         }
 
+        const routing = issueRef.durableRouteLabels
+            ? { data: { labels: issueRef.durableRouteLabels.map(name => ({ name })) } } : currentIssueData;
         const { basesToProcess, agentModelsToProcess, reasoningLevel } = await resolveDispatchTargets(
-            { currentIssueData, repoValidation, issueNumber: issueRef.number, repository: `${issueRef.repoOwner}/${issueRef.repoName}` }, deps, correlatedLogger,
+            { currentIssueData: routing, repoValidation, issueNumber: issueRef.number, repository: `${issueRef.repoOwner}/${issueRef.repoName}` }, deps, correlatedLogger,
         );
 
         issueRef.dispatchIssueLabels = await firstDispatchLabels(job, storedData, currentIssueData, deps);

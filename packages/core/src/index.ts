@@ -158,6 +158,7 @@ export { isDurableIssueTriggerStillCurrent } from './daemon/durableIssueDetectio
 export { guardIssueQueueMode, readIssueDispatchMode } from './queue/issueDispatchCutover.js';
 export { issueDispatchLedger, type DispatchOwnership } from './queue/issueDispatchLedger.js';
 export { consumeIssueDispatch, deliverIssueDispatches, DURABLE_ISSUE_JOB, type IssueDispatchEnvelope } from './queue/issueDispatchDelivery.js';
+export { githubDispatchIdentity, reserveIssueIngress } from './services/issueDispatchIngress.js';
 export { bindProjectedDispatchTask, reserveProjectedDispatch, settleProjectedDispatch } from './services/issueDispatchProjection.js';
 export { reconcileIssueDispatchEffects } from './services/issueDispatchRecovery.js';
 export {

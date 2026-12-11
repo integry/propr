@@ -46,6 +46,7 @@ await mock.module('@propr/core', {
     updatePlanIssue: mockUpdatePlanIssue,
     reconcileDraftPlanIssueRefinement: async () => {},
     loadPrimaryProcessingLabels: mockLoadPrimaryProcessingLabels,
+    readIssueDispatchMode: async () => 'legacy',
     getAuthenticatedOctokit: mockGetAuthenticatedOctokit,
     getEpicExecutionQueue: async () => null,
     summarizeEpicQueue: () => null,

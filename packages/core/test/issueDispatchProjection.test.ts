@@ -244,3 +244,60 @@ test('the daemon’s durable intake converges when webhook and poll see the same
         auth.restore();
     }
 });
+
+test('initial submission ownership and queue state change in the same reservation', async () => {
+    await database('task_submissions').where({ id: 'submission' }).update({ state: 'issue_created', dispatch_claim: 'exact-claim' });
+    const data = { repoOwner: 'org', repoName: 'repo', number: 17 };
+    const { reserveIssueIngress } = await import('../src/services/issueDispatchIngress.js');
+    const req = { issueId: 321, observedGeneration: 0, source: { kind: 'submission' as const, submissionId: 'submission' }, data };
+    await assert.rejects(reserveIssueIngress(ledger, {
+        ...req, occurrence: { submission: { id: 'submission', initialClaim: 'stale-claim' } },
+    }), /Submission changed/);
+    assert.deepEqual(await ledger.unsettled(), []);
+    const accepted = await reserveIssueIngress(ledger, {
+        ...req, occurrence: { submission: { id: 'submission', initialClaim: 'exact-claim' } },
+    });
+    assert.equal(accepted.outcome, 'accepted');
+    assert.deepEqual(await database('task_submissions').where({ id: 'submission' }).first('state', 'dispatch_claim', 'issue_dispatch_id'),
+        { state: 'queued', dispatch_claim: null, issue_dispatch_id: accepted.identity.dispatch_id });
+    assert.deepEqual(await reserveIssueIngress(ledger, {
+        ...req, occurrence: { submission: { id: 'submission', initialClaim: 'another-attempt' } },
+    }), { ...accepted, outcome: 'replay' });
+});
+
+test('plan start rejects a prepared occurrence when it changed before the reservation', async () => {
+    const data = { repoOwner: 'org', repoName: 'repo', number: 17 };
+    const { reserveIssueIngress } = await import('../src/services/issueDispatchIngress.js');
+    const input = {
+        issueId: 123, observedGeneration: 0, source: { kind: 'plan' as const, occurrenceId: 'plan-revision' }, data,
+        occurrence: { plan: { id: 2, draftId: 'active', taskId: null, updatedAt: '2026-12-11 10:00:00', startProcessing: true } },
+    };
+    await database('plan_issues').where({ id: 2 }).update({ status: 'pending', updated_at: '2026-12-11 11:00:00' });
+    await assert.rejects(reserveIssueIngress(ledger, input), /Plan issue changed/);
+    assert.deepEqual(await ledger.unsettled(), []);
+    input.occurrence.plan.updatedAt = '2026-12-11 11:00:00';
+    const accepted = await reserveIssueIngress(ledger, input);
+    assert.equal(accepted.outcome, 'accepted');
+    assert.deepEqual(await database('plan_issues').where({ id: 2 }).first('status', 'issue_dispatch_id'),
+        { status: 'processing', issue_dispatch_id: accepted.identity.dispatch_id });
+});
+
+test('refusing a retry before it creates a task fails the exact original submission', async () => {
+    await database('task_submissions').where({ id: 'submission' }).update({
+        state: 'failed', task_id: 'prior-failed-task', latest_task_id: 'prior-failed-task',
+    });
+    const retry = await reserveProjectedDispatch(ledger, {
+        issue: 'github/123#17', jobPrefix: 'issue-org-repo-17', requestKey: 'explicit-retry', observedGeneration: 0,
+        intent: {}, parentPayload: {},
+    }, { repository, issueNumber, submission: { id: 'submission', retryOfTask: 'prior-failed-task' } });
+    assert.equal(retry.outcome, 'accepted');
+    const parent = await ledger.admit(retry.identity, retry.jobId, 'matrix');
+    assert.ok(parent);
+    assert.equal(await ledger.finish(parent, 'refused', 'bytes exhausted'), true);
+    assert.equal(await settleProjectedDispatch(ledger, retry.identity), true);
+    const submission = await database('task_submissions').where({ id: 'submission' }).first();
+    assert.equal(submission?.state, 'failed');
+    assert.equal(submission?.latest_task_id, 'prior-failed-task');
+    assert.match(submission?.error, /working-copy disk/);
+    assert.equal(submission?.issue_dispatch_id, null);
+});

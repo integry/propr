@@ -4,6 +4,7 @@ import knex from 'knex';
 import type { Request, Response } from 'express';
 import { closeConnection } from '@propr/core';
 import { up } from '../../core/src/db/migrations/20260922000000_add_task_submissions.js';
+import { up as dispatchLedgerMigration } from '../../core/src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
 import { up as identityMigration } from '../../core/src/db/migrations/20260922010000_preserve_task_submission_identity.js';
 import { up as profileMigration } from '../../core/src/db/migrations/20261013210000_extension_profiles.js';
 import { up as grantMigration } from '../../core/src/db/migrations/20261013220000_extension_grant_network.js';
@@ -29,7 +30,7 @@ function response() {
 }
 async function fixture() {
   const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
-  await up(db); await identityMigration(db);
+  await up(db); await identityMigration(db); await dispatchLedgerMigration(db);
   await db.schema.alterTable('task_submissions', t => t.text('extension_authorization'));
   await db.schema.createTable('config', c => { c.string('key').primary(); c.text('value'); });
   await db.schema.createTable('instance_members', c => { c.string('github_user_id').primary(); c.string('role'); });

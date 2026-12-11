@@ -280,6 +280,18 @@ export async function processIssueCommentCommand(payload: IssueCommentEvent, cor
     const lifecycle = lifecycleLabels(primaryLabels);
     const busy = labels.find(label => lifecycle.includes(label));
     const userId = String(payload.sender.id);
+    if (!deps.enqueue) {
+      const { tryReservePluginCommand } = await import('../plugins/durablePluginIssueDispatch.js');
+      const result = await tryReservePluginCommand({ issueId: issue.id, repoOwner: owner, repoName: repo, number: issue.number,
+        commentId: comment.id, userId, triggeringLabel, pluginCommand: run, busy: Boolean(busy) });
+      if (result !== null) {
+        if (result === 'busy' || result === 'stale') return await refuse(`/${run.command} was not started: another dispatch owns this issue.`, 'job_already_queued');
+        if (result === 'accepted') intentMayBeRecorded = true;
+        await markHandled();
+        return result === 'accepted' ? { status: 'accepted', billing: { seatConsumed } }
+          : { status: 'ignored', reason: 'duplicate_delivery' };
+      }
+    }
     const intentValue = pendingIssueCommandIntent({ commentId: comment.id, userId, seatConsumed, pluginCommand: run, token });
     for (let attempt = 0; ; attempt++) {
       // An earlier attempt for this comment recorded the command and stopped

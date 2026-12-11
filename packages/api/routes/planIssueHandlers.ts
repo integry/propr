@@ -276,6 +276,10 @@ async function implementLoadedIssue(params: {
 }): Promise<unknown> {
   const { draftId, issueNumber, userId, owner, repo, draft, contextConfig, implementationSettings, body, models, planIssue } = params;
   const maxCostUsd = parseImplementationCostCap(body.max_cost_usd, message => new ImplementationRequestError(400, message));
+  const { tryReserveDurablePlanIssue } = await import('./durablePlanIssueStart.js');
+  const durable = await tryReserveDurablePlanIssue({ owner, repo, userId, planIssue, selection: buildEffectivePlanIssue(planIssue, body),
+    maxCostUsd, planBudgetUsd: params.planBudgetUsd, models, settings: resolveImplementationSettings(implementationSettings, contextConfig) });
+  if (durable) return durable;
   const [issueForImplementation] = await persistEffectiveUltrafixSettings({ draftId, issues: [planIssue], contextConfig });
   const processingLabels = await loadPrimaryProcessingLabels();
   const implementLabel = processingLabels[0] || 'AI';
@@ -309,6 +313,10 @@ export function sendImplementIssueError(res: Response, error: unknown): void {
   if (error instanceof ContextConfigParseError) { res.status(409).json({ error: error.message }); return; }
   if (sendPlanSpendCeilingError(res, error) || sendPlanPreflightError(res, error) || sendPlanBaseBranchError(res, error)) return;
   if (error instanceof ImplementationRequestError || error instanceof EpicQueueRequestError) {
+    res.status(error.status).json({ error: error.message });
+    return;
+  }
+  if (error instanceof Error && 'status' in error && typeof error.status === 'number' && error.name === 'DurablePlanIssueError') {
     res.status(error.status).json({ error: error.message });
     return;
   }

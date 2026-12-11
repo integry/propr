@@ -5,7 +5,7 @@ import {
   safeRemoveLabel, generateCorrelationId, logger, findIssueSubmission, submissionRetryAdmissibleAt,
   reserveIssueRetryRequest, beginIssueRetryPublication, releaseIssueRetryReservation, recordIssueRetryPublication, restartIssueRetryPublication,
   retryRequestTrigger, triggerLabelEvents, redisRetryOutcomeEvidence, reconcileIssueRetryOutcomes, issueRetryPublicationOpen, queueRetryRunEvidence,
-  type IssueRetryRequest, type TriggerHistory, type TriggerLabelEvent,
+  readIssueDispatchMode, type IssueRetryRequest, type TriggerHistory, type TriggerLabelEvent,
 } from '@propr/core';
 import { enqueueIssueImplementationJob } from './planIssueHelpers.js';
 
@@ -34,6 +34,7 @@ export interface FollowupResult {
 }
 
 interface IssueData {
+  id?: number;
   state?: string;
   pull_request?: unknown;
   labels?: Array<{ name?: string } | string>;
@@ -440,6 +441,13 @@ export async function postIssueFollowup(db: Knex, deps: IssueFollowupDeps, input
   if (!trigger) return refused(409, 'No processing label is configured, so the issue cannot be retried.');
   if (labels.includes(`${trigger}-done`) || labels.includes(`${trigger}-cancelled`)) {
     return refused(409, `Issue #${issueNumber} is marked ${labels.includes(`${trigger}-done`) ? 'done' : 'cancelled'}; remove that label before retrying.`);
+  }
+
+  const mode = await readIssueDispatchMode(db);
+  if (mode === 'transition') return refused(503, 'Issue dispatch is paused for cutover');
+  if (mode === 'durable') {
+    const { reserveDurableIssueFollowup } = await import('./durableIssueFollowup.js');
+    return reserveDurableIssueFollowup(db, input, { issueId: issue.id, trigger, body });
   }
 
   // Re-applying records a trigger after the failure; an already present label
