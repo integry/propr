@@ -171,11 +171,16 @@ async function tryResolveUltrafixReviewPanel(
         requestedModels: string[] | undefined;
         llm: string | null | undefined;
         ctx: UltrafixReviewPanelContext;
+        /**
+         * When false, a single non-pool requested model is honoured as an explicit request
+         * (plain `/review <model>`) instead of being replaced by the configured panel pool.
+         */
+        singleModelFallsBackToPool: boolean;
     },
     registry: AgentRegistry,
     correlatedLogger: Logger,
 ): Promise<ReviewAssignment[] | null> {
-    const { requestedModels, llm, ctx } = input;
+    const { requestedModels, llm, ctx, singleModelFallsBackToPool } = input;
     // Explicit multi-model commands (e.g. `/review modelA modelB`) keep their exact list.
     if (requestedModels && requestedModels.length > 1) return null;
 
@@ -202,6 +207,9 @@ async function tryResolveUltrafixReviewPanel(
         const expanded = expandSyntheticPoolCandidates(requestedModels[0], syntheticAgents, registry);
         if (expanded && expanded.length > 0) {
             candidates = expanded;
+        } else if (!singleModelFallsBackToPool) {
+            // Plain `/review <model>` naming a concrete model: keep the explicit request.
+            return null;
         } else if (panelSettings.models.length > 0) {
             candidates = await resolveCandidatesFromModelList(panelSettings.models, syntheticAgents, registry, correlatedLogger);
         }
@@ -268,7 +276,12 @@ export async function resolveReviewAssignments(
     const panelContext = await resolveEffectivePanelContext(options, correlatedLogger);
     if (panelContext) {
         const panelAssignments = await tryResolveUltrafixReviewPanel(
-            { requestedModels, llm, ctx: panelContext },
+            {
+                requestedModels,
+                llm,
+                ctx: panelContext,
+                singleModelFallsBackToPool: Boolean(options?.ultrafixPanel),
+            },
             registry,
             correlatedLogger,
         );

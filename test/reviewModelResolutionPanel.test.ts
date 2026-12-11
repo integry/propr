@@ -170,3 +170,38 @@ test('plain /review falls back to single-reviewer when panelSize is 1', async ()
 
     assert.deepEqual(assignments.map(a => `${a.agentAlias}:${a.model}`), ['claude:claude-opus-5-5']);
 });
+
+test('single explicit /review <model> keeps the requested model even when pr_review_use_panel is true', async () => {
+    prReviewUsePanel = true;
+    prReviewModel = 'herc:reviewer';
+    panelSettings = {
+        panelSize: 2,
+        models: ['claude:claude-opus-5-5', 'codex:gpt-6.2-astra', 'antigravity:antigravity-gemini-4-neon'],
+        excludeAuthor: true,
+    };
+
+    const assignments = await resolveReviewAssignments(['devstral-2'], undefined, noopLogger, { reviewPanel: {} });
+
+    assert.deepEqual(assignments.map(a => `${a.agentAlias}:${a.model}`), ['claude:devstral-2']);
+});
+
+test('single explicit /review <synthetic pool> still expands into a panel when pr_review_use_panel is true', async () => {
+    prReviewUsePanel = true;
+    prReviewModel = 'claude:claude-opus-5-5';
+    panelSettings = {
+        panelSize: 2,
+        models: ['claude:claude-opus-5-5', 'codex:gpt-6.2-astra'],
+        excludeAuthor: true,
+    };
+
+    const assignments = await resolveReviewAssignments(['herc:reviewer'], undefined, noopLogger, {
+        reviewPanel: {
+            author: { agentAlias: 'claude', model: 'claude-opus-5-5', providerFamily: 'claude' },
+        },
+    });
+
+    assert.deepEqual(
+        assignments.map(a => `${a.agentAlias}:${a.model}`),
+        ['codex:gpt-6.2-astra', 'antigravity:antigravity-gemini-4-neon'],
+    );
+});
