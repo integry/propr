@@ -25,7 +25,7 @@ import {
 } from '@propr/core';
 import { setCheckRunDeps } from './jobs/ultrafixLoopContinuation.js';
 import { createUltrafixDeps } from './jobs/ultrafixBootstrap.js';
-import { processDurableIssueDispatch, recoverDurableIssueDispatches } from './jobs/durableIssueDispatchWorker.js';
+import { isVersionedIssueTask, processDurableIssueDispatch, recoverDurableIssueDispatches } from './jobs/durableIssueDispatchWorker.js';
 import { processGitHubIssueJob } from './jobs/processGitHubIssueJob.js';
 import { processPullRequestCommentJob } from './jobs/processPullRequestCommentJob.js';
 import { processTaskImportJob } from './jobs/processTaskImportJob.js';
@@ -399,7 +399,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
     if (!taskStateFinalizers) throw new Error('PR comment task state finalizers were not attached');
     const attachedTaskStateFinalizers = taskStateFinalizers;
     const taskStateRecovery = await startWorkerTaskStateRecovery({
-        stateManager, replacement: getTaskReplacementService(),
+        stateManager, replacement: getTaskReplacementService(), isVersionedIssueTask,
         recoverGoals: () => recoverNonterminalGoals(),
         reconcileCiSuspensions: async () => ({
             ...await reconcileFollowupCiSuspensions(),

@@ -193,7 +193,7 @@ async function processAdmittedIssueJob(job: Job<IssueJobData>, lifecycle?: Issue
     });
   } catch (error) {
     await handleGenericError(error as Error, job, issueRef, {
-      octokit, claudeResult: null, worktreeInfo: undefined, correlatedLogger, stateManager, taskId, AI_PROCESSING_TAG,
+      octokit, claudeResult: null, worktreeInfo: undefined, correlatedLogger, stateManager, taskId, AI_PROCESSING_TAG, dispatchManaged: !!context.lifecycle,
     });
     throw nonRetryableRepositoryWorkflowError(error);
   }
@@ -205,7 +205,7 @@ async function processAdmittedIssueJob(job: Job<IssueJobData>, lifecycle?: Issue
         job, workflow: context.repositoryWorkflow, baseBranch: issueRef.baseBranch, extraData: { repositoryWorkflowDeferred: true },
         stateManager, taskId, correlatedLogger,
         onPersistFailure: persistError => handleGenericError(persistError, job, issueRef, {
-          octokit, claudeResult: null, worktreeInfo: undefined, correlatedLogger, stateManager, taskId, AI_PROCESSING_TAG,
+          octokit, claudeResult: null, worktreeInfo: undefined, correlatedLogger, stateManager, taskId, AI_PROCESSING_TAG, dispatchManaged: !!context.lifecycle,
         }),
       });
     } else if (isAgentCapacityRefusal(error)) {
@@ -213,7 +213,7 @@ async function processAdmittedIssueJob(job: Job<IssueJobData>, lifecycle?: Issue
       await persistAgentCapacityDeferral({
         job, error, stateManager, taskId, correlatedLogger,
         onPersistFailure: persistError => handleGenericError(persistError, job, issueRef, {
-          octokit, claudeResult: null, worktreeInfo: undefined, correlatedLogger, stateManager, taskId, AI_PROCESSING_TAG,
+          octokit, claudeResult: null, worktreeInfo: undefined, correlatedLogger, stateManager, taskId, AI_PROCESSING_TAG, dispatchManaged: !!context.lifecycle,
         }),
       });
     }
@@ -232,7 +232,7 @@ async function handleIssueProcessingError(error: unknown, progress: {
   const latest = await stateManager.getTaskState(taskId);
   if (isStoppedTask(latest)) {
     if (latest.terminalReason === 'cancelled_by_user') {
-      await postCancellationNotice(issueRef, { octokit, claudeResult, worktreeInfo, correlatedLogger, stateManager, taskId, AI_PROCESSING_TAG });
+      await postCancellationNotice(issueRef, { octokit, claudeResult, worktreeInfo, correlatedLogger, stateManager, taskId, AI_PROCESSING_TAG, dispatchManaged: !!context.lifecycle });
     }
     if (['cancelled_issue_closed', 'cancelled_label_removed'].some(reason => reason === latest.terminalReason)) {
       // Another cleanup failure keeps a closure obligation for reconciliation.
@@ -249,7 +249,7 @@ async function handleIssueProcessingError(error: unknown, progress: {
     if (isStoppedTask(afterRetry)) return { status: 'cancelled', reason: afterRetry.terminalReason };
     return { status: 'requeued', reason: 'rate_limit' };
   } else {
-    await handleGenericError(error as Error, job, issueRef, { octokit, claudeResult, worktreeInfo, correlatedLogger, stateManager, taskId, AI_PROCESSING_TAG });
+    await handleGenericError(error as Error, job, issueRef, { octokit, claudeResult, worktreeInfo, correlatedLogger, stateManager, taskId, AI_PROCESSING_TAG, dispatchManaged: !!context.lifecycle });
     const isUserCancelled = isUserCancellationError(error);
     if (isUserCancelled) {
       return { status: 'cancelled', reason: 'user_request' };
@@ -388,6 +388,7 @@ async function processIssueWithAdmission(
 
       await job.updateProgress(100);
       await markTaskComplete({
+        dispatchManaged: !!context.lifecycle,
         stateManager,
         taskId,
         issueRef,

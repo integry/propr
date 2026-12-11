@@ -173,3 +173,7 @@ export async function recoverDurableIssueDispatches() {
     await deliverIssueDispatches(ledger, queue, { includePublished: true });
     return effects;
 }
+
+export async function isVersionedIssueTask(taskId: string): Promise<boolean> {
+    return Boolean(await db('issue_dispatch_jobs').where({ task_key: taskId }).first('id'));
+}

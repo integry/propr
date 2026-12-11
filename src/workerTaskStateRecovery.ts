@@ -56,6 +56,7 @@ export interface WorkerTaskStateRecoveryOptions {
     batchSize?: number;
     timeBudgetMs?: number;
     /** Additional native-goal reconciliation under the same process-wide lease. */
+    isVersionedIssueTask?: (taskId: string) => Promise<boolean>;
     recoverGoals?: () => Promise<unknown>;
     /** Follow-up CI suspensions that outlived their task, under the same lease. */
     reconcileCiSuspensions?: () => Promise<unknown>;
@@ -301,6 +302,7 @@ export async function startWorkerTaskStateRecovery(
                     batchSize,
                     timeBudgetMs: reconciliationBudgetMs,
                     signal: controller.signal,
+                    isVersionedTask: options.isVersionedIssueTask,
                     ...(options.replacement ? { replacement: options.replacement } : {}),
                 }),
                 controller.signal,

@@ -39,6 +39,7 @@ export interface GenericErrorOptions extends UsageLimitErrorOptions {
     claudeResult: ClaudeCodeResponse | null;
     worktreeInfo: WorktreeInfo | undefined;
     AI_PROCESSING_TAG: string;
+    dispatchManaged?: boolean;
 }
 
 interface PostErrorCommentOptions {
@@ -283,6 +284,12 @@ export async function postCancellationNotice(
     }
 }
 
+function completeLegacyProviderReplacement(options: GenericErrorOptions, error: Error, fromAgentExecution: boolean): Promise<void> {
+    return options.dispatchManaged ? Promise.resolve() : completeProviderReplacement({
+        taskId: options.taskId, error, fromAgentExecution, correlatedLogger: options.correlatedLogger,
+    });
+}
+
 export async function handleGenericError(
     error: Error,
     job: Job<IssueJobData>,
@@ -328,7 +335,7 @@ export async function handleGenericError(
     // Decided before the failure is reported, so the comment and Inbox reflect a pending replacement.
     // Only an error the agent's execution threw can be a provider failure; GitHub and git errors are not.
     const fromAgentExecution = isAgentExecutionFailure(error);
-    const replacementSection = isUserCancelled ? '' : await prepareProviderReplacement({ taskId, error, fromAgentExecution, correlatedLogger });
+    const replacementSection = isUserCancelled || options.dispatchManaged ? '' : await prepareProviderReplacement({ taskId, error, fromAgentExecution, correlatedLogger });
     if (octokit && !isUserCancelled) {
         await postErrorComment(issueRef, error, { octokit, errorCategory, claudeResult, worktreeInfo, AI_PROCESSING_TAG, correlatedLogger, replacementSection });
     } else if (octokit && isUserCancelled) {
@@ -356,7 +363,7 @@ export async function handleGenericError(
             correlatedLogger.info({ taskId }, 'Task marked as cancelled due to user abort');
         } else {
             await stateManager.markTaskFailed(taskId, error, { errorCategory });
-            await completeProviderReplacement({ taskId, error, fromAgentExecution, correlatedLogger });
+            await completeLegacyProviderReplacement(options, error, fromAgentExecution);
         }
     } catch (stateError) {
         correlatedLogger.warn({ error: (stateError as Error).message }, 'Failed to update task state');

@@ -42,6 +42,7 @@ export async function up(knex) {
     table.text('task_key').nullable();
     table.unique(['dispatch_id', 'execution_key']);
     table.index(['dispatch_id', 'state']);
+    table.index(['task_key']);
     table.index(['state', 'published_at']);
   });
 }

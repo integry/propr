@@ -62,6 +62,7 @@ export interface LabelCheckResult {
 }
 
 export interface TaskCompletionParams {
+  dispatchManaged?: boolean;
   stateManager: WorkerStateManager;
   taskId: string;
   issueRef: IssueJobData;

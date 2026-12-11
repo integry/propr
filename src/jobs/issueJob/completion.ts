@@ -204,7 +204,7 @@ export async function markTaskComplete(taskCompletionParams: TaskCompletionParam
   try {
     await markTaskTerminalState(taskCompletionParams);
     const { claudeResult } = taskCompletionParams;
-    if (getTaskCompletionStatus(claudeResult, postProcessingResult) === 'claude_processing_failed') {
+    if (!taskCompletionParams.dispatchManaged && getTaskCompletionStatus(claudeResult, postProcessingResult) === 'claude_processing_failed') {
       await completeProviderReplacement({
         taskId, error: claudeResult?.error ?? '', fromAgentExecution: true,
         terminationReason: claudeResult ? resolveAgentTerminationReason(claudeResult) ?? null : null, correlatedLogger,
