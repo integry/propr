@@ -63,7 +63,7 @@ interface TimelineScan {
     actor: TriggerActor | null;
     appliedLabel?: string;
     activeApplicationId?: string;
-    laterRemovals: Set<string>;
+    laterTriggerChanges: Set<string>;
     staleSinceApplied: boolean;
     staleMarkedAt?: string;
     // Currently applied stale markers whose latest timeline event is not yet seen.
@@ -75,7 +75,7 @@ function recordTrigger(scan: TimelineScan, name: string, event: TimelineEvent): 
     if (!event.actor?.login || !Number.isSafeInteger(event.actor.id)) return;
     scan.actor = { login: event.actor.login, userId: String(event.actor.id) };
     scan.appliedLabel = name;
-    if (typeof event.id === 'number' && Number.isSafeInteger(event.id) && event.id > 0 && !scan.laterRemovals.has(name)) {
+    if (typeof event.id === 'number' && Number.isSafeInteger(event.id) && event.id > 0 && !scan.laterTriggerChanges.has(name)) {
         scan.activeApplicationId = String(event.id);
     }
 }
@@ -94,7 +94,7 @@ function scanTimelineEvents(events: TimelineEvent[], targetLabels: string[], sta
         }
         if (scan.actor) continue;
         if (ev.event === 'unlabeled') {
-            if (targetLabels.includes(name)) scan.laterRemovals.add(name);
+            if (targetLabels.includes(name)) scan.laterTriggerChanges.add(name);
             continue;
         }
         if (staleMarkers.includes(name)) {
@@ -102,6 +102,10 @@ function scanTimelineEvents(events: TimelineEvent[], targetLabels: string[], sta
             scan.staleMarkedAt ??= ev.created_at;
         } else if (targetLabels.includes(name)) {
             recordTrigger(scan, name, ev);
+            // An unidentifiable recent application still supersedes an older
+            // application of this trigger. Keep the legacy actor lookup
+            // separate from the durable permission to admit this event.
+            scan.laterTriggerChanges.add(name);
         }
         if (scan.actor && scan.pendingMarkers.size === 0) return true;
     }
@@ -158,7 +162,7 @@ export async function readTriggerApplicationEvidence(opts: {
     const staleMarkers = opts.staleMarkers.map(l => l.toLowerCase());
     const scan: TimelineScan = {
         actor: null,
-        laterRemovals: new Set(),
+        laterTriggerChanges: new Set(),
         staleSinceApplied: false,
         pendingMarkers: new Set((opts.appliedMarkers ?? []).map(l => l.toLowerCase()).filter(l => staleMarkers.includes(l))),
         appliedMarkerUnseen: false,
