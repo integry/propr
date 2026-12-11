@@ -214,15 +214,15 @@ const CreationButton: React.FC<CreationButtonProps> = ({
 
   return (
     <div ref={containerRef} className="relative flex items-center">
-      <div className={`flex items-stretch overflow-hidden rounded-lg border-0 text-sm font-medium transition-colors ${shell}`}>
+      <div className={`flex h-10 items-stretch overflow-hidden rounded-lg text-sm font-semibold transition-colors touch:h-11 ${shell}`}>
         <button
           type="button"
           onClick={() => choose(primary.to)}
           disabled={disabled}
           title={title}
-          className={`flex items-center gap-2 whitespace-nowrap px-3 py-1.5 transition-colors xl:px-4 ${hover}`}
+          className={`flex items-center gap-2 whitespace-nowrap px-3 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-4 focus-visible:outline-white xl:px-4 ${hover}`}
         >
-          <primary.icon className="h-4 w-4" aria-hidden="true" />
+          <primary.icon className="h-[18px] w-[18px]" aria-hidden="true" />
           <span>{primary.label}</span>
         </button>
         {/* A hairline inset from the top and bottom edges: it separates the two
@@ -235,7 +235,7 @@ const CreationButton: React.FC<CreationButtonProps> = ({
           aria-haspopup="menu"
           aria-expanded={isMenuOpen}
           aria-label="More creation options"
-          className={`flex items-center px-2 transition-colors ${hover}`}
+          className={`flex w-9 items-center justify-center transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-4 focus-visible:outline-white touch:w-11 ${hover}`}
         >
           <ChevronDown className="h-4 w-4" aria-hidden="true" />
         </button>
@@ -245,7 +245,7 @@ const CreationButton: React.FC<CreationButtonProps> = ({
         <div
           role="menu"
           aria-label="More creation options"
-          className="absolute right-0 top-full z-50 mt-1 w-40 rounded border border-slate-200 bg-white p-1 shadow-lg"
+          className="desktop-toolbar-popover absolute right-0 top-full z-50 mt-1.5 max-h-[calc(100dvh-5rem)] w-48 overflow-y-auto rounded-lg border border-slate-200 bg-white p-1 shadow-lg"
         >
           {secondary.map(action => (
             <button
@@ -254,7 +254,7 @@ const CreationButton: React.FC<CreationButtonProps> = ({
               role="menuitem"
               disabled={disabled}
               onClick={() => choose(action.to)}
-              className="flex w-full items-center gap-2 rounded p-2 text-left text-sm text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:text-slate-400"
+              className="flex w-full items-center gap-2 rounded-md p-2 text-left text-sm text-slate-700 hover:bg-slate-50 focus-visible:bg-teal-50 focus-visible:outline-teal-700 disabled:cursor-not-allowed disabled:text-slate-400 touch:min-h-11"
             >
               <action.icon className="h-4 w-4 flex-none" aria-hidden="true" />
               {action.label}
@@ -309,19 +309,19 @@ const GlobalHeader: React.FC<GlobalHeaderProps> = ({ user, onLogout, onMenuToggl
       flex-1` and gives way, the action region is `flex-none` and never does,
       so at 768px the search field narrows instead of anything overflowing.
     */}
-    <header aria-label="Application toolbar" className="desktop-content-toolbar sticky top-0 z-40 hidden h-14 items-stretch justify-between gap-2 border-b border-slate-200 bg-slate-50 px-2 md:flex">
+    <header aria-label="Application toolbar" className="desktop-content-toolbar sticky top-0 z-40 hidden h-16 flex-none items-stretch justify-between gap-3 border-b border-slate-200 bg-slate-50 px-4 md:flex lg:px-6">
       <div className="flex min-w-0 flex-1 items-center gap-2">
         {/* The sidebar is a drawer below `lg`, so its toggle leads the row there. */}
         <button
           onClick={onMenuToggle}
-          className="flex-none p-2 text-gray-500 hover:text-gray-700 lg:hidden"
+          className="flex h-11 w-11 flex-none items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 hover:text-slate-900 lg:hidden"
           aria-label="Open menu"
         >
           <MenuIcon className="h-6 w-6" />
         </button>
-        {/* `min-w-0` lets the input shrink below its nominal width rather than
-            pushing the action buttons off the row at narrow desktop widths. */}
-        <div data-testid="header-search" className="w-44 min-w-0 flex-shrink lg:w-60 xl:w-72">
+        {/* Web search fills the available space. Desktop also needs an
+            unoccupied stretch of native title bar to drag the window. */}
+        <div data-testid="header-search" className={`min-w-0 flex-1${desktop ? ' max-w-lg' : ''}`}>
           <GlobalSearch inputRef={searchInputRef} />
         </div>
         {/*

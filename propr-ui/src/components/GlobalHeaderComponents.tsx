@@ -345,8 +345,9 @@ export const SystemHealth: React.FC<{ systemHealth: HeaderStats['systemHealth'] 
     >
       <button
         onClick={() => setIsOpen(!isOpen)}
-        className={`relative flex items-center gap-1.5 px-3 h-full text-sm transition-colors ${isOpen ? 'bg-white' : 'hover:bg-slate-50'}`}
+        className={`relative flex h-full items-center gap-1.5 rounded-lg px-3 text-sm transition-colors ${isOpen ? 'bg-white' : 'hover:bg-slate-100'}`}
         aria-label="System Status"
+        aria-expanded={isOpen}
       >
         <Activity className="w-4 h-4 text-slate-600" />
         <span className={`w-2 h-2 rounded-full ${getOverallHealthColor()}`} />
@@ -354,7 +355,7 @@ export const SystemHealth: React.FC<{ systemHealth: HeaderStats['systemHealth'] 
       </button>
 
       {isOpen && (
-        <div className="desktop-toolbar-popover absolute right-0 top-full z-[100] w-[288px] border border-t-0 border-slate-200 bg-white shadow-xl ring-1 ring-black/5">
+        <div className="desktop-toolbar-popover absolute right-0 top-full z-[100] max-h-[calc(100dvh-5rem)] w-[288px] overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-lg">
           <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200">
             <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">
               Services
