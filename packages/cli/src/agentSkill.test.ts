@@ -474,6 +474,15 @@ test("bundled skill uses MCP first and preserves the deterministic boundary", ()
   assert.match(canonicalOpenAiMetadata, /default_prompt: "Use \$propr/);
 });
 
+test("bundled skill distinguishes single-run caps and plan ceilings", () => {
+  assert.match(canonicalSkill, /`create_task\.maxCostUsd`/);
+  assert.match(canonicalSkill, /`propr issue implement <draft-id>\/<issue-number> --max-cost <usd>`/);
+  assert.match(canonicalSkill, /reaches its cap, ProPR stops it and can publish partial work/);
+  assert.match(canonicalSkill, /`maxPlanCostUsd` stops new issue starts/);
+  assert.match(canonicalSkill, /`propr plan create` creates and generates a new plan/);
+  assert.match(canonicalSkill, /`propr plan generate` for an existing draft/);
+});
+
 test("every documented CLI command is registered in the shipped CLI", async () => {
   const { cliProgram } = await import("./index.js");
   const documented = Array.from(canonicalSkill.matchAll(/(?:`|^)(?:\$ )?propr ([a-z-]+)(?: ([a-z-]+))?/gm));
