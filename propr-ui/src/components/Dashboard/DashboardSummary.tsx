@@ -68,11 +68,11 @@ function DashboardSummaryReadout({ repository, activityToken, cacheKey }: Summar
   const awaiting = loading || enabled === null;
   const status = paused ? 'Paused' : live ? 'Live' : summary && !available ? 'Saved' : awaiting ? 'Syncing' : 'Idle';
   const text = summary ?? (awaiting ? 'Gathering the latest activity…' : 'Activity overview is temporarily unavailable.');
-  const buttonClass = 'flex h-7 w-7 items-center justify-center rounded text-slate-500 transition-colors hover:bg-slate-200/60 hover:text-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-600 disabled:cursor-not-allowed disabled:opacity-40';
+  const buttonClass = 'touch-hit flex h-9 w-9 items-center justify-center rounded-md text-slate-500 sm:h-7 sm:w-7 transition-colors hover:bg-slate-200/60 hover:text-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-600 disabled:cursor-not-allowed disabled:opacity-40';
   return (
-    <section aria-label="Activity summary" data-testid="dashboard-summary" className="flex h-20 sm:h-10 min-w-0 w-full flex-none items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/80 px-3 text-xs sm:gap-4 sm:px-6">
+    <section aria-label="Activity summary" data-testid="dashboard-summary" className="flex h-20 sm:h-10 min-w-0 w-full flex-none items-center justify-between gap-2 border-b border-slate-200 bg-white px-3 text-xs leading-5 sm:gap-4 sm:text-[13px]">
       <div className="flex min-w-0 flex-1 items-center gap-2.5">
-        <span className={`inline-flex shrink-0 items-center gap-1.5 rounded-sm border px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider ${live ? 'border-teal-200/70 bg-teal-50 text-teal-700' : 'border-slate-200 bg-slate-100 text-slate-500'}`}>
+        <span className={`inline-flex shrink-0 items-center gap-1.5 text-xs font-semibold ${live ? 'text-teal-700' : 'text-slate-500'}`}>
           <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${live ? 'bg-teal-500 motion-safe:animate-pulse' : 'border border-slate-400'}`} />
           {status}
         </span>
@@ -81,7 +81,7 @@ function DashboardSummaryReadout({ repository, activityToken, cacheKey }: Summar
         </p>
       </div>
       <div className="flex shrink-0 items-center gap-1 sm:gap-3">
-        <span className="hidden sm:inline whitespace-nowrap font-mono text-[11px] text-slate-400">
+        <span className="hidden sm:inline whitespace-nowrap text-xs tabular-nums text-slate-500">
           {loading ? 'Updating…' : updatedAt !== null ? <Freshness updatedAt={updatedAt} /> : 'Awaiting data'}
         </span>
         <span aria-hidden="true" className="hidden h-3 w-px bg-slate-200 sm:block" />

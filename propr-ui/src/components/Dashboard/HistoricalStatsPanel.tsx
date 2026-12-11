@@ -69,10 +69,10 @@ const Metric: React.FC<{
       ellipsis, so the copy is short enough to fit the narrowest column the
       grid ever has rather than being cut to fit it.
     */}
-    <div className="text-[10px] font-bold uppercase tracking-wide text-gray-500" title={hint}>{label}</div>
+    <div className="text-xs font-medium text-slate-500" title={hint}>{label}</div>
     <div
       data-testid={testId}
-      className={`text-lg font-semibold tabular-nums ${value === UNAVAILABLE ? 'text-slate-300' : 'text-slate-900'}`}
+      className={`mt-0.5 text-lg font-semibold tabular-nums tracking-tight [overflow-wrap:anywhere] ${value === UNAVAILABLE ? 'text-slate-500' : 'text-slate-900'}`}
       title={value === UNAVAILABLE ? 'Not available' : undefined}
     >
       {value}
@@ -96,15 +96,15 @@ export const HistoricalStatsPanel: React.FC<DashboardSectionProps> = ({ reposito
       className="min-w-0 bg-white"
     >
       <SectionHeading id="historical-stats-heading" title="Historical stats">
-        <div className="inline-flex rounded-sm bg-slate-200/70 p-0.5" role="group" aria-label="Stats period">
+        <div className="inline-flex gap-1" role="group" aria-label="Stats period">
           {(Object.keys(PERIOD_LABELS) as DashboardStatsPeriod[]).map(option => (
             <button
               key={option}
               type="button"
               aria-pressed={period === option}
               onClick={() => setPeriod(option)}
-              className={`touch-hit rounded-sm px-2 py-0.5 text-[11px] font-semibold transition-colors ${
-                period === option ? 'bg-white text-slate-800' : 'text-slate-500 hover:text-slate-700'
+              className={`touch-hit rounded-sm border-b-2 px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-teal-600 ${
+                period === option ? 'border-teal-600 text-teal-700' : 'border-transparent text-slate-500 hover:text-slate-800'
               }`}
             >
               {PERIOD_LABELS[option]}
@@ -117,7 +117,7 @@ export const HistoricalStatsPanel: React.FC<DashboardSectionProps> = ({ reposito
       {!loading && error && !data && <SectionError message="Unable to load historical stats" onRetry={reload} />}
       {data && (
         <div className="px-3 py-3">
-          <div className="grid grid-cols-3 gap-x-4">
+          <div className="grid grid-cols-[1fr_1fr_1.2fr] gap-x-2">
             {/* A server that predates the shared aggregation reports completions only. */}
             {data.tasks === undefined ? (
               <Metric
@@ -151,7 +151,7 @@ export const HistoricalStatsPanel: React.FC<DashboardSectionProps> = ({ reposito
             ? <DailyCompletionsChart data={data.dailyTasks} unit="tasks" />
             : <DailyCompletionsChart data={data.dailyCompleted ?? []} />}
           <div className="mt-2 text-right text-xs">
-            <Link to={`/analytics?period=${period}`} className="font-medium text-gray-500 transition-colors hover:text-gray-800">
+            <Link to={`/analytics?period=${period}`} className="touch-hit rounded-sm font-medium text-teal-700 transition-colors hover:text-teal-800 hover:underline focus-visible:outline-teal-600">
               Full analytics
             </Link>
           </div>

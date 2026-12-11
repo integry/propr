@@ -90,8 +90,8 @@ export const WorkReference: React.FC<{ issueNumber?: number | null; prNumber?: n
  *
  * A ruled strip across the full width of its column, not the title of a
  * floating card: tinted background, a 1px rule beneath it, and the section's
- * own count carried inline as `HAPPENING NOW (6)` so a top-level number never
- * needs a box of its own. Zero is a count like any other: `NEEDS ATTENTION (0)`
+ * own count carried inline as `Happening now (6)` so a top-level number never
+ * needs a box of its own. Zero is a count like any other: `Needs attention (0)`
  * above an all-clear line says the section looked and found nothing, where a
  * bare title leaves it ambiguous whether it ever loaded.
  *
@@ -108,19 +108,19 @@ export const SectionHeading: React.FC<{
   count?: number | null;
   children?: React.ReactNode;
 }> = ({ id, title, count, children }) => (
-  <div className="flex min-h-10 flex-none flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-slate-200 bg-slate-50 px-3 py-1.5">
-    <h2 id={id} className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+  <div className="flex min-h-10 flex-none flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-slate-200 bg-slate-50 px-3 py-1">
+    <h2 id={id} className="min-w-0 text-sm font-semibold tracking-tight text-slate-800">
       {title}
       {count !== undefined && count !== null && (
-        <span className="tabular-nums"> ({count})</span>
+        <span className="text-xs font-medium tabular-nums tracking-normal text-slate-500"> ({count})</span>
       )}
     </h2>
-    {children && <div className="flex items-center gap-2 text-xs">{children}</div>}
+    {children && <div className="flex min-w-0 flex-wrap items-center gap-3 text-xs">{children}</div>}
   </div>
 );
 
 export const SectionLink: React.FC<{ to: string; children: React.ReactNode }> = ({ to, children }) => (
-  <Link to={to} className="touch-hit font-medium text-gray-500 transition-colors hover:text-gray-800">
+  <Link to={to} className="touch-hit rounded-sm font-medium text-teal-700 transition-colors hover:text-teal-800 hover:underline focus-visible:outline-teal-600">
     {children}
   </Link>
 );
@@ -167,7 +167,7 @@ export const SectionFooterButton: React.FC<{
     type="button"
     aria-expanded={expanded}
     onClick={onClick}
-    className="touch-hit -mx-1 rounded-sm px-1 font-medium text-slate-600 transition-colors hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
+    className="touch-hit -mx-1 rounded-sm px-1 font-medium text-teal-700 transition-colors hover:text-teal-800 hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
   >
     {children}
   </button>
@@ -197,7 +197,7 @@ export const SectionZeroState: React.FC<{
   'data-testid'?: string;
 }> = ({ icon, children, ...rest }) => (
   <p
-    className="flex h-full flex-1 flex-col items-center justify-center gap-2 px-4 py-12 text-center text-sm leading-5 text-slate-400"
+    className="flex h-full flex-1 flex-col items-center justify-center gap-2 px-4 py-6 text-center text-sm leading-5 text-slate-500 lg:py-12"
     {...rest}
   >
     {icon}
@@ -254,7 +254,7 @@ export const RowMetaLines: React.FC<{
   trailing?: React.ReactNode;
 }> = ({ status, entities, trailing }) => {
   const time = trailing && (
-    <span className="flex-none whitespace-nowrap text-gray-500 sm:order-3">{trailing}</span>
+    <span className="flex-none whitespace-nowrap tabular-nums text-slate-500 sm:order-3">{trailing}</span>
   );
   if (!status) {
     return (
@@ -299,8 +299,8 @@ const WORK_TYPE_ICONS: Record<string, LucideIcon> = {
  * The task type in front of a title: `FIX`, `REVIEW`, `IMPLEMENT`.
  *
  * It is the first thing on the title line so a column of rows can be scanned
- * by kind without reading a single title. It is not a chip: it is set in the
- * utility-header micro type the section headings use, behind a neutral icon,
+ * by kind without reading a single title. It is not a chip: it is a small,
+ * muted label behind a neutral icon,
  * so it cannot be mistaken for the repository chip or the identifier on the
  * line above.
  */
@@ -312,7 +312,7 @@ export const WorkTypeBadge: React.FC<{ type: string; compact?: boolean }> = ({ t
   return (
     <span
       data-testid="work-type-badge"
-      className={`inline-flex items-center gap-1 whitespace-nowrap text-[10px] font-bold uppercase leading-4 ${compact ? `w-20 shrink-0 font-mono ${tone}` : 'mr-2 -translate-y-px align-middle tracking-wider text-slate-600'}`}
+      className={`inline-flex items-center gap-1 whitespace-nowrap text-[10px] font-semibold uppercase leading-4 ${compact ? `w-20 shrink-0 font-mono ${tone}` : 'mr-2 -translate-y-px align-middle tracking-wide text-slate-500'}`}
     >
       {Icon && <Icon className="h-3 w-3 flex-none" strokeWidth={2.25} aria-hidden="true" />}
       {type}
@@ -327,7 +327,7 @@ export const RowTitle: React.FC<{
   /** Task type drawn as a badge in front of the title. */
   type?: string | null;
 }> = ({ children, strong = true, type }) => (
-  <span className={`mt-1 line-clamp-2 block break-words text-sm leading-5 ${strong ? 'font-medium text-slate-900' : 'text-slate-700'}`}>
+  <span className={`mt-1 line-clamp-2 break-words text-sm leading-5 ${strong ? 'font-medium text-slate-900' : 'text-slate-700'}`}>
     {type && <WorkTypeBadge type={type} />}
     {children}
   </span>
@@ -358,7 +358,7 @@ export const RowDetail: React.FC<{
   return (
     <span data-testid={testId} className="mt-0.5 flex min-w-0 items-baseline gap-x-3 text-xs leading-5 text-slate-500">
       <span className={`min-w-0 flex-1 ${line}`}>{children}</span>
-      <span className="flex shrink-0 items-baseline gap-x-3 whitespace-nowrap text-[11px] tabular-nums text-slate-400">
+      <span className="flex shrink-0 items-baseline gap-x-3 whitespace-nowrap text-[11px] tabular-nums text-slate-500">
         {trailing}
       </span>
     </span>

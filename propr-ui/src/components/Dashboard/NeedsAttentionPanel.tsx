@@ -18,7 +18,7 @@
 
 import { formatDateTime } from '../../utils/dateFormat';
 import React, { useCallback, useEffect, useState } from 'react';
-import { CircleAlert, ShieldCheck } from 'lucide-react';
+import { CircleAlert, CircleX, ShieldCheck } from 'lucide-react';
 import { getDashboardAttention, type AttentionItem, type DashboardAttentionResponse } from '../../api/dashboardApi';
 import {
   RepositoryLabel,
@@ -128,6 +128,9 @@ const AttentionRow: React.FC<{ item: AttentionItem }> = ({ item }) => {
   const href = actionHref(item);
   const work = itemTitle(item);
   const external = isExternalHref(href);
+  const failed = item.kind === 'task_failed';
+  const blocked = item.category === 'blocked';
+  const StatusIcon = failed ? CircleX : blocked ? CircleAlert : null;
   const stale = Date.now() - Date.parse(item.since) > 14 * 86_400_000;
   return (
     <li className={stale ? 'bg-slate-50/70' : undefined}>
@@ -153,15 +156,16 @@ const AttentionRow: React.FC<{ item: AttentionItem }> = ({ item }) => {
       <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1 px-3 py-2.5 text-xs lg:grid-cols-[auto_minmax(0,1fr)]">
         <span
           className={`min-w-0 truncate whitespace-nowrap font-semibold lg:col-start-1 lg:row-start-1 ${
-            item.category === 'blocked' ? 'text-amber-700' : 'text-slate-700'
+            failed ? 'text-red-700' : blocked ? 'text-amber-700' : 'text-slate-700'
           }`}
         >
+          {StatusIcon && <StatusIcon aria-hidden="true" className="mr-1 inline-block h-3.5 w-3.5 align-text-bottom" />}
           {reasonLabel(item)}
         </span>
         <time
           dateTime={item.since}
           title={formatDateTime(item.since)}
-          className="min-w-0 justify-self-end truncate whitespace-nowrap text-gray-500 lg:col-start-1 lg:row-start-3 lg:justify-self-start"
+          className="min-w-0 justify-self-end truncate whitespace-nowrap tabular-nums text-slate-500 lg:col-start-1 lg:row-start-3 lg:justify-self-start"
         >
           Waiting {elapsedLabel(item.since)}
           {stale && <span className="ml-1.5 rounded-sm bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-slate-500">Stale</span>}
@@ -177,7 +181,7 @@ const AttentionRow: React.FC<{ item: AttentionItem }> = ({ item }) => {
         <RowLink
           href={href}
           aria-label={`${actionLabel(item)} ${actionContext(item)}${external ? ' (opens GitHub)' : ''}`}
-          className="inline-flex min-h-8 w-20 flex-none items-center justify-center justify-self-end rounded-sm bg-slate-100 px-2 font-semibold text-slate-700 transition-colors hover:bg-slate-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 lg:col-start-2 lg:row-start-3"
+          className="inline-flex min-h-8 w-20 flex-none items-center justify-center justify-self-end rounded-md border border-slate-200 bg-white px-2 font-medium text-slate-700 transition-colors hover:border-teal-300 hover:bg-teal-50 hover:text-teal-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 lg:col-start-2 lg:row-start-3"
         >
           {actionLabel(item)}
         </RowLink>
@@ -210,7 +214,7 @@ const AllClear: React.FC = () => (
 );
 
 const IntakePausedNotice: React.FC<{ intake: NonNullable<DashboardAttentionResponse['agentIntake']> }> = ({ intake }) => (
-  <div className="flex items-start gap-2 border-b border-amber-100 bg-amber-50 px-3 py-3 text-sm text-amber-950">
+  <div className="flex items-start gap-2 border-b border-amber-100 bg-amber-50 px-3 py-3 text-sm text-amber-950 [overflow-wrap:anywhere]">
     <CircleAlert aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
     <div className="min-w-0">
       <p className="font-medium">GitHub intake paused</p>
