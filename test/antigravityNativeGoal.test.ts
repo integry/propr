@@ -691,6 +691,43 @@ describe('Antigravity goal stream adapter', () => {
         assert.equal(messages[1], GOAL_CONTINUE_INPUT);
     });
 
+    test('a multi-invocation remote goal output persists a readable trace', async () => {
+        const { parseExecutionDetailsRows } = await import('../packages/api/routes/liveDetailsExecutionParser.ts');
+        // A remote goal runs each step as its own agy invocation; their outputs are joined.
+        const invocation = (id: string, body: string[]) => [line({ event: 'init', conversation_id: id, init: { model: 'gemini-4-hydrogen' } }), ...body].join('');
+        const narrate = (id: string, index: number, text: string) => line({ event: 'step_update', step_update: { conversation_id: id, step_index: index, state: 'DONE', step_type: 'agent_response', text_delta: text } });
+        const checkpoint = JSON.stringify({ checkpointReady: true, message: 'feat: step 1' });
+        const raw = [
+            invocation('agy-1', [
+                line({ event: 'step_update', step_update: { conversation_id: 'agy-1', step_index: 1, state: 'DONE', step_type: 'user_input' } }),
+                line({ event: 'step_update', step_update: { conversation_id: 'agy-1', step_index: 2, state: 'DONE', step_type: 'tool', tool_name: 'run_command', tool_info: { parameters: { command: 'npm test' }, output: 'ok' } } }),
+                // Interrupted at the checkpoint boundary: the response is the step's answer.
+                line({ event: 'result', result: { conversation_id: 'agy-1', status: 'ERROR', error: 'interrupted', response: `Step 1 is complete.\n\n${checkpoint}` } }),
+            ]),
+            invocation('agy-2', [narrate('agy-2', 1, 'Step 2 is complete.'), line({ event: 'result', result: { conversation_id: 'agy-2', status: 'ERROR', error: 'interrupted', response: '' } })]),
+            invocation('agy-3', [
+                narrate('agy-3', 1, `All three steps are done.\n\n${ANTIGRAVITY_GOAL_COMPLETE_MARKER}\n`),
+                line({ event: 'result', result: { conversation_id: 'agy-3', status: 'SUCCESS', response: `All three steps are done.\n\n${ANTIGRAVITY_GOAL_COMPLETE_MARKER}` } }),
+            ]),
+        ].join('');
+
+        const log = antigravityGoalConversationLog(raw) as Array<{ type: string; message?: { content?: unknown } }>;
+        assert.deepEqual(log.map(entry => entry.type), ['assistant', 'user', 'assistant', 'assistant', 'assistant']);
+        assert.ok(!JSON.stringify(log).includes(ANTIGRAVITY_GOAL_COMPLETE_MARKER));
+
+        // Persisted as execution metrics store Claude-shaped steps, then read back for the goal page.
+        const rows = log.map((entry, index) => ({
+            event_type: entry.type, event_timestamp: `2026-12-11T10:00:0${index}Z`, content: JSON.stringify(entry.message),
+            is_error: false, tool_name: null, tool_input: null, metadata: null,
+        }));
+        const events = parseExecutionDetailsRows(rows).events as Array<{ type: string; content?: string; toolName?: string }>;
+        assert.deepEqual(events.map(event => event.type), ['tool_use', 'tool_result', 'thought', 'thought', 'thought']);
+        assert.equal(events[0].toolName, 'run_command');
+        assert.deepEqual(events.filter(event => event.type === 'thought').map(event => event.content), [
+            `Step 1 is complete.\n\n${checkpoint}`, 'Step 2 is complete.', 'All three steps are done.',
+        ]);
+    });
+
     test("a goal attempt's conversation log keeps narration from interrupted invocations", () => {
         const init = line({ event: 'init', conversation_id: 'agy', init: { model: 'gemini-3.8-flash-medium' } });
         const raw = [
