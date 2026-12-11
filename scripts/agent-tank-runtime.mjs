@@ -68,14 +68,33 @@ export function prepareAgentTankRuntime(configFile) {
   }
 }
 
+function readPastedClaudeOAuthToken(configFile) {
+  if (process.env.CLAUDE_CODE_OAUTH_TOKEN?.trim()) return undefined;
+  try {
+    const config = JSON.parse(readFileSync(configFile, 'utf8'));
+    const claude = Array.isArray(config?.agents) ? config.agents.find(entry => entry?.provider === 'claude') : undefined;
+    if (!claude || typeof claude.configPath !== 'string') return undefined;
+    const settingsPath = join(claude.configPath, 'settings.json');
+    if (!existsSync(settingsPath)) return undefined;
+    const settings = JSON.parse(readFileSync(settingsPath, 'utf8'));
+    const token = settings?.env?.CLAUDE_CODE_OAUTH_TOKEN;
+    return typeof token === 'string' && token.trim() ? token.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try {
     const configFile = process.argv[2];
+    const pastedClaudeToken = readPastedClaudeOAuthToken(configFile);
     const root = prepareAgentTankRuntime(configFile);
     if (process.argv[3] === '--run') {
       // Root only copies the allowlisted files from read-only host mounts. All
       // provider processes run unprivileged against disposable private copies.
-      const options = { stdio: 'inherit', env: { ...process.env, HOME: '/home/node', USER: 'node', LOGNAME: 'node' } };
+      const env = { ...process.env, HOME: '/home/node', USER: 'node', LOGNAME: 'node' };
+      if (pastedClaudeToken && !env.CLAUDE_CODE_OAUTH_TOKEN) env.CLAUDE_CODE_OAUTH_TOKEN = pastedClaudeToken;
+      const options = { stdio: 'inherit', env };
       if (process.getuid() === 0) {
         const own = path => {
           chownSync(path, 1000, 1000);

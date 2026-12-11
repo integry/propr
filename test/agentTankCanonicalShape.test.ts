@@ -257,6 +257,25 @@ test('windows with a used percentage are usable even when legacy usage is empty'
         false,
         'an error still disqualifies a status that carries windows',
     );
+    assert.equal(
+        isUsableAgentTankStatus({
+            name: 'claude',
+            usage: { session: null, weeklyAll: null, weeklyFable: null },
+            windows: [],
+            error: null,
+        }),
+        false,
+        'empty canonical windows with null legacy fields must not overwrite last-known usage',
+    );
+    assert.equal(
+        isUsableAgentTankStatus({
+            name: 'claude',
+            usage: { session: null, weeklyAll: null, weeklyFable: null },
+            error: null,
+        }),
+        false,
+        'legacy usage containing only null entries is not usable',
+    );
 });
 
 test('external getAllStatuses reads the 0.10 shape, maps agy to antigravity and records history', async () => {

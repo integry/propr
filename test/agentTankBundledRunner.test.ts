@@ -29,6 +29,7 @@ await mock.module('../packages/core/src/utils/logger.js', {
 let dockerRuns: string[][] = [];
 /** The stdin each run was handed, in run order. */
 let dockerStdin: Array<string | undefined> = [];
+let dockerExtraEnv: Array<Record<string, string> | undefined> = [];
 let dockerResult: ExecutionResult = {
     exitCode: 0,
     stdout: '{}',
@@ -79,9 +80,10 @@ function configEnvValue(args: string[]): string {
 
 await mock.module('../packages/core/src/claude/docker/dockerExecutor.js', {
     namedExports: {
-        executeDockerCommand: async (_command: string, args: string[], options?: { stdinData?: string }): Promise<ExecutionResult> => {
+        executeDockerCommand: async (_command: string, args: string[], options?: { stdinData?: string; extraEnvVars?: Record<string, string> }): Promise<ExecutionResult> => {
             dockerRuns.push(args);
             dockerStdin.push(options?.stdinData);
+            dockerExtraEnv.push(options?.extraEnvVars);
             if (dockerGate) await dockerGate;
             return dockerResultQueue.shift() ?? dockerResult;
         },
@@ -167,6 +169,7 @@ beforeEach(() => {
     resetClaudeOAuthRefreshState();
     dockerRuns = [];
     dockerStdin = [];
+    dockerExtraEnv = [];
     dockerGate = undefined;
     dockerResultQueue = [];
     dockerResult = { exitCode: 0, stdout: SAMPLE_OUTPUT, stderr: '', messageTimestamps: new Map() };
@@ -1036,6 +1039,87 @@ test('a Docker Claude measurement refused for an OAuth-expired login records the
     await refreshBundledStatuses({ force: true });
     assert.equal(fetchMock.mock.callCount(), 0);
     assert.equal((await readAgentAuthFailure('claude', login))?.source, 'probe');
+});
+
+test('long-lived CLAUDE_CODE_OAUTH_TOKEN skips OAuth refresh and forwards via extraEnvVars', async () => {
+    configuredAgents = [
+        agent({
+            alias: 'claude',
+            type: 'claude',
+            configPath: claudeHome,
+            envVars: { CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-long-lived-test' },
+        }),
+    ];
+    dockerResult = {
+        exitCode: 0,
+        stdout: JSON.stringify({ claude: { name: 'claude', usage: { session: { percent: 12 } }, error: null } }),
+        stderr: '',
+        messageTimestamps: new Map(),
+    };
+    const statuses = await refreshBundledStatuses({ force: true });
+    assert.equal(statuses?.claude.usage.session && (statuses.claude.usage.session as { percent: number }).percent, 12);
+    assert.equal(dockerRuns.length, 1);
+    const args = dockerRuns[0];
+    const flagIndex = args.indexOf('CLAUDE_CODE_OAUTH_TOKEN');
+    assert.ok(flagIndex > 0 && args[flagIndex - 1] === '-e', 'token name is forwarded with -e without embedding secret in argv');
+    assert.equal(args.some(arg => arg.includes('sk-ant-oat01-long-lived-test')), false);
+    assert.equal(dockerExtraEnv[0]?.CLAUDE_CODE_OAUTH_TOKEN, 'sk-ant-oat01-long-lived-test');
+});
+
+test('Claude HTTP 429 retry-after backs off non-operator probes while keeping other agents probing', async () => {
+    configuredAgents = [
+        agent({
+            alias: 'claude',
+            type: 'claude',
+            configPath: claudeHome,
+            envVars: { CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-long-lived-test' },
+        }),
+        agent({
+            alias: 'codex',
+            type: 'codex',
+            configPath: codexHome,
+        }),
+    ];
+    dockerResultQueue = [
+        {
+            exitCode: 0,
+            stdout: JSON.stringify({
+                claude: { name: 'claude', usage: {}, error: 'Claude usage API rate limited (HTTP 429, retry after 600s)' },
+                codex: { name: 'codex', usage: { weekly: { percentUsed: 5 } }, error: null },
+            }),
+            stderr: '',
+            messageTimestamps: new Map(),
+        },
+        {
+            exitCode: 0,
+            stdout: JSON.stringify({
+                codex: { name: 'codex', usage: { weekly: { percentUsed: 6 } }, error: null },
+            }),
+            stderr: '',
+            messageTimestamps: new Map(),
+        },
+        {
+            exitCode: 0,
+            stdout: JSON.stringify({
+                claude: { name: 'claude', usage: { session: { percent: 9 } }, error: null },
+                codex: { name: 'codex', usage: { weekly: { percentUsed: 7 } }, error: null },
+            }),
+            stderr: '',
+            messageTimestamps: new Map(),
+        },
+    ];
+    await refreshBundledStatuses({ force: true });
+    assert.equal(dockerRuns.length, 1);
+    const second = await refreshBundledStatuses({ force: true });
+    assert.equal(dockerRuns.length, 2);
+    const secondConfig = JSON.parse(configEnvValue(dockerRuns[1])) as { agents: Array<{ provider: string }> };
+    assert.deepEqual(secondConfig.agents.map(entry => entry.provider), ['codex']);
+    assert.equal(second?.claude, undefined);
+    const manual = await refreshBundledStatuses({ force: true, operator: true });
+    assert.equal(dockerRuns.length, 3);
+    const thirdConfig = JSON.parse(configEnvValue(dockerRuns[2])) as { agents: Array<{ provider: string }> };
+    assert.deepEqual(thirdConfig.agents.map(entry => entry.provider), ['claude', 'codex']);
+    assert.equal(manual?.claude.error, null);
 });
 
 after(async () => {
