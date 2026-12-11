@@ -13,12 +13,14 @@ import { sanitizeErrorMessage } from './errorSanitizer.js';
 import { publishOwnedFollowup } from './durableIssueFollowupComment.js';
 import { publishOwnedLabels } from './durableIssueLabelProjection.js';
 import { prepareInterruptedIssueTask } from './durableIssueDispatchRecovery.js';
+import { createIssueDispatchTerminalReceipts } from './durableIssueDispatchTerminalReceipt.js';
 import { handleDispatch } from './issueJobDispatcher.js';
 import { processGitHubIssueJob } from './processGitHubIssueJob.js';
 import type { IssueExecutionLifecycle } from './issueJob/types.js';
 
 type Ledger = ReturnType<typeof issueDispatchLedger>;
 type VersionedJob = Job<IssueDispatchEnvelope>;
+const terminalReceipts = createIssueDispatchTerminalReceipts();
 
 const malformed = () => new UnrecoverableError('Invalid persisted issue dispatch request');
 const lostClaim = () => new UnrecoverableError('Issue dispatch lost its active claim');
@@ -97,7 +99,10 @@ async function runMatrix(job: Job<IssueJobData>, ledger: Ledger, owner: Dispatch
     });
 }
 
-async function runChild(job: Job<IssueJobData>, ledger: Ledger, owner: DispatchOwnership): Promise<JobResult> {
+async function runChild(
+    job: Job<IssueJobData>, ledger: Ledger, owner: DispatchOwnership,
+    finish: (state: 'completed' | 'failed', reason: string) => Promise<boolean>,
+): Promise<JobResult> {
     let handedOff = false;
     const evidence: IssueExecutionEvidence = { taskId: '', invoked: false, activeRuntimeCalls: 0, observedRuntimeCalls: 0 };
     const uncertain = async () => {
@@ -158,7 +163,7 @@ async function runChild(job: Job<IssueJobData>, ledger: Ledger, owner: DispatchO
         }
         if (!handedOff && await stageProviderRetry()) return { status: 'failed', reason: 'provider_transient' };
         if (!handedOff && issueExecutionKnownStopped(evidence)) {
-            if (!await ledger.finish(owner, 'failed', `exception: ${sanitizeErrorMessage(reason(error))}`)) throw lostClaim();
+            if (!await finish('failed', `exception: ${sanitizeErrorMessage(reason(error))}`)) throw lostClaim();
         } else if (!handedOff) await uncertain();
         throw error;
     }
@@ -168,7 +173,7 @@ async function runChild(job: Job<IssueJobData>, ledger: Ledger, owner: DispatchO
         throw new UnrecoverableError('Issue runtime stop could not be verified; dispatch remains occupied');
     }
     const successful = ['complete_with_pr', 'partial_with_pr', 'claude_success_no_changes'].includes(result.status);
-    if (!await ledger.finish(owner, successful ? 'completed' : 'failed', String(result.reason ?? result.status))) throw lostClaim();
+    if (!await finish(successful ? 'completed' : 'failed', String(result.reason ?? result.status))) throw lostClaim();
     return result;
 }
 
@@ -180,7 +185,7 @@ export async function processDurableIssueDispatch(
     beforeProcess?: (job: Job<MainJobData>) => Promise<JobResult | null>,
     ledger = issueDispatchLedger(db),
 ): Promise<JobResult> {
-    const receipt = await consumeIssueDispatch(ledger, job, async (owner, payload) => {
+    const receipt = await consumeIssueDispatch(ledger, job, (owner, payload) => terminalReceipts.run(owner, ledger.finish, async finish => {
         let enteredExecution = false;
         try {
             const scoped = processorJob(job, issueData(payload, owner, job.data.kind), owner, ledger);
@@ -200,7 +205,7 @@ export async function processDurableIssueDispatch(
                     // Fence effects only after admission and preflight pass.
                     if (!await ledger.beginEffects(owner, await currentDispatchProcessIdentity())) throw lostClaim();
                     enteredExecution = true;
-                    return await runChild(scoped, ledger, owner);
+                    return await runChild(scoped, ledger, owner, finish);
                 }
                 if (!await isDurableIssueTriggerStillCurrent(scoped.data)) {
                     if (!await ledger.finish(owner, 'failed', 'intent_not_current')) throw lostClaim();
@@ -250,7 +255,7 @@ export async function processDurableIssueDispatch(
             else if (!enteredExecution) await ledger.finish(owner, 'failed', `exception: ${sanitizeErrorMessage(reason(error))}`);
             throw error;
         }
-    });
+    }));
     return receipt.outcome === 'processed' ? receipt.result : { status: 'skipped', reason: 'stale_dispatch_delivery' };
 }
 
@@ -287,6 +292,10 @@ export async function recoverDurableIssueDispatches() {
     for (const { owner, effectsStarted } of running) {
         if (pendingJobs.has(owner.jobId)) continue;
         try {
+            // A verified terminal callback may still own the slot if its
+            // final SQLite CAS threw. Replay only the original terminal write
+            // from this executor, even while the worker PID is still alive.
+            if (await terminalReceipts.replay(owner, ledger.finish) !== 'missing') continue;
             if (!effectsStarted) {
                 // Transport only filters pre-effect claims, where revocation
                 // is provably safe through the ledger's other side of CAS.

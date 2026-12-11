@@ -8,6 +8,7 @@ import { up as ledgerMigration } from '../src/db/migrations/20261211000000_creat
 import { up as effectsMigration } from '../src/db/migrations/20261211002000_guard_issue_dispatch_effects.js';
 import { up as retryMigration } from '../src/db/migrations/20261211004000_record_issue_dispatch_provider_retries.js';
 import { up as restartMigration } from '../src/db/migrations/20261211007000_record_issue_dispatch_restart_evidence.js';
+import { createIssueDispatchTerminalReceipts } from '../../../src/jobs/durableIssueDispatchTerminalReceipt.js';
 import { taskIntentIssueRef } from '../src/services/taskIntentIssueRef.js';
 import { issueDispatchLedger } from '../src/queue/issueDispatchLedger.js';
 import { currentDispatchProcessIdentity, issueDispatchProcessStatus, type DispatchProcessIdentity } from '../src/queue/issueDispatchProcessProof.js';
@@ -204,4 +205,69 @@ test('restart preserves only proven terminal PR, blocker and no-change dispositi
         const result = await db('issue_dispatch_jobs').where({ id: owner.jobId }).first('state', 'reason');
         assert.deepEqual(result, { state: jobState, reason: jobReason });
     });
+});
+
+test('same live executor repairs the exact verified terminal SQLite write only after its callback exits', async t => {
+    const { db, dispatch, child } = await fixture(t);
+    const owner = await child();
+    const actualWorker = await currentDispatchProcessIdentity();
+    if (actualWorker) await db('issue_dispatch_jobs').where({ id: owner.jobId }).update({ effects_owner: JSON.stringify(actualWorker) });
+    assert.equal(await dispatch.recordExecutionStart(owner, true), true);
+    assert.equal(await dispatch.recordExecutionStop(owner), true);
+    const receipts = createIssueDispatchTerminalReceipts();
+    const anotherExecutor = createIssueDispatchTerminalReceipts();
+    const finish = dispatch.finish;
+    // The real SQLite terminal CAS fails even after agent stop was persisted.
+    await db.raw("CREATE TRIGGER fail_terminal_cas BEFORE UPDATE OF state ON issue_dispatch_jobs WHEN NEW.state = 'completed' BEGIN SELECT RAISE(ABORT, 'injected terminal CAS failure'); END");
+    let entered!: () => void;
+    let exit!: () => void;
+    const caught = new Promise<void>(resolve => { entered = resolve; });
+    const stillInCallback = new Promise<void>(resolve => { exit = resolve; });
+    const old = receipts.run(owner, finish, async write => {
+        try {
+            await write('completed', 'complete_with_pr:104');
+        } catch (error) {
+            entered();
+            await stillInCallback;
+            throw error;
+        }
+    });
+    const rejected = assert.rejects(old, /injected terminal CAS failure/);
+    await caught;
+    try {
+        assert.equal(await receipts.replay(owner, finish), 'missing', 'callback is still running');
+        await db.raw('DROP TRIGGER fail_terminal_cas');
+        assert.equal(await recoverInterruptedIssueDispatch(db, owner, {
+            ...(actualWorker ? {} : { workerStatus: async () => 'alive' as const }),
+            prepareTask: async () => assert.fail('must not assume a live worker stopped'),
+        }), 'live');
+    } finally { exit(); }
+    await rejected;
+    assert.equal(await anotherExecutor.replay(owner, finish), 'missing', 'a second executor has no positive evidence');
+    assert.equal(await receipts.replay({ ...owner, jobId: 'other-job' }, finish), 'missing', 'claim token alone is insufficient');
+    assert.equal(await receipts.replay({ ...owner, identity: { ...owner.identity, generation: owner.identity.generation + 1 } }, finish), 'missing');
+    const exactJob = () => db('issue_dispatch_jobs').where({ id: owner.jobId }).first('state', 'reason');
+    assert.equal((await exactJob()).state, 'running');
+    assert.equal(await dispatch.claimDelivery(owner.identity, owner.jobId, 'execution', 'runner-child'), null,
+        'transport retry alone cannot finish the already-owned claim');
+    assert.equal(await receipts.replay(owner, finish), 'settled');
+    assert.deepEqual(await exactJob(), { state: 'completed', reason: 'complete_with_pr:104' });
+    assert.equal(await receipts.replay(owner, finish), 'missing');
+    assert.equal((await db('issue_dispatch_jobs').where({ kind: 'execution' })).length, 1, 'there was no child relaunch');
+});
+
+test('same-executor cache is bounded and retains nothing for stale CAS or provider-handoff failures', async t => {
+    const { dispatch, child } = await fixture(t);
+    const owner = await child();
+    const receipts = createIssueDispatchTerminalReceipts(1);
+    const finish = () => Promise.reject(new Error('database closed'));
+    await assert.rejects(receipts.run(owner, finish, write => write('failed', 'test')), /database closed/);
+    const successor = { ...owner, token: 'different-token' };
+    await assert.rejects(receipts.run(successor, finish, write => write('failed', 'test')), /database closed/);
+    assert.equal(await receipts.replay(owner, dispatch.finish), 'missing', 'bounded cache cannot infer a decision for an evicted receipt');
+    assert.equal(await receipts.replay(successor, dispatch.finish), 'stale');
+    assert.equal(await receipts.replay(successor, dispatch.finish), 'missing');
+    await assert.rejects(receipts.run(owner, finish, async () => { throw new Error('provider handoff failed without a terminal result'); }),
+        /provider handoff failed/);
+    assert.equal(await receipts.replay(owner, dispatch.finish), 'missing');
 });
