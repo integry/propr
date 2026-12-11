@@ -125,6 +125,9 @@ jobs:
 
       - name: Install disposable RPM test tools
         run: |
+          # The hosted image's packages.microsoft.com source can answer 403, which
+          # fails apt-get update. Every package here comes from the Ubuntu archive.
+          sudo grep -rlZ packages.microsoft.com /etc/apt/sources.list.d | sudo xargs -0r rm -f --
           sudo apt-get update
           sudo apt-get install --yes rpm gnupg cpio apt dpkg
 
@@ -311,6 +314,9 @@ jobs:
         timeout-minutes: 15
         run: |
           apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          # The hosted image's packages.microsoft.com source can answer 403, which
+          # fails apt-get update. Every package here comes from the Ubuntu archive.
+          sudo grep -rlZ packages.microsoft.com /etc/apt/sources.list.d | sudo xargs -0r rm -f --
           sudo apt-get "${apt_options[@]}" update
           sudo apt-get "${apt_options[@]}" install --yes cpio dbus-x11 desktop-file-utils fakeroot fonts-liberation gnome-keyring libglib2.0-bin libsecret-1-0 rpm tesseract-ocr unzip xdg-utils xvfb zip
 
@@ -691,6 +697,9 @@ jobs:
       - name: Install cross-format inspection tools
         if: steps.applicability.outputs.applicable == 'true'
         run: |
+          # The hosted image's packages.microsoft.com source can answer 403, which
+          # fails apt-get update. Every package here comes from the Ubuntu archive.
+          sudo grep -rlZ packages.microsoft.com /etc/apt/sources.list.d | sudo xargs -0r rm -f --
           sudo apt-get update
           sudo apt-get install --yes cpio p7zip-full rpm
 
@@ -904,6 +913,9 @@ jobs:
       - name: Install native Linux package tools
         if: matrix.platform == 'linux'
         run: |
+          # The hosted image's packages.microsoft.com source can answer 403, which
+          # fails apt-get update. Every package here comes from the Ubuntu archive.
+          sudo grep -rlZ packages.microsoft.com /etc/apt/sources.list.d | sudo xargs -0r rm -f --
           sudo apt-get update
           sudo apt-get install --yes cpio dbus-x11 fakeroot fonts-liberation gnome-keyring libsecret-1-0 rpm tesseract-ocr zip
 
@@ -1116,6 +1128,9 @@ jobs:
 
       - name: Install cross-format inspection tools
         run: |
+          # The hosted image's packages.microsoft.com source can answer 403, which
+          # fails apt-get update. Every package here comes from the Ubuntu archive.
+          sudo grep -rlZ packages.microsoft.com /etc/apt/sources.list.d | sudo xargs -0r rm -f --
           sudo apt-get update
           sudo apt-get install --yes cpio p7zip-full rpm
 
