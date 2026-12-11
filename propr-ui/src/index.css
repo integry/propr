@@ -166,6 +166,24 @@
     @apply border-b border-hairline bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-600;
   }
 
+  .ledger-control {
+    @apply rounded-lg border border-slate-300 bg-white text-ink transition-colors hover:border-slate-400 focus:border-teal-600 focus:outline-none focus:ring-1 focus:ring-teal-600 disabled:border-slate-200 disabled:bg-slate-50 disabled:text-muted;
+  }
+
+  /* The repository rows are shared with the server-rendered consent form.
+     Match the app's selection state without changing the consent page. */
+  .repository-options .propr-repo-row[data-selected='true'] {
+    @apply bg-teal-50 text-teal-800;
+  }
+
+  .repository-options .propr-repo-row:focus-visible {
+    @apply -outline-offset-2;
+  }
+
+  .repository-options .propr-repo-owner {
+    @apply text-muted;
+  }
+
   .dashboard-card {
     @apply p-4 sm:p-6;
   }
