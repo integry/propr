@@ -48,6 +48,15 @@ export const ANTIGRAVITY_GOAL_STORE_LAYOUT: GoalSessionLayout = Object.freeze({
     nested: true, exclude: ANTIGRAVITY_GOAL_STORE_EXCLUDE, outgrownAdvice: ANTIGRAVITY_GOAL_STORE_OUTGROWN_ADVICE,
 });
 
+/**
+ * The conversation database of `conversationId` inside the store. A returned
+ * store is only resumable when it holds this file, non-empty and changed by
+ * the invocation.
+ */
+export function antigravityConversationDatabase(conversationId: string): string {
+    return `antigravity-cli/conversations/${conversationId}.db`;
+}
+
 /** How the in-run wrapper carries the store; SIGINT is Antigravity's Ctrl+C, which ends the turn and saves the conversation. */
 export const ANTIGRAVITY_GOAL_STORE_CARRY: GoalSessionCarry = Object.freeze({
     ...ANTIGRAVITY_GOAL_STORE_LAYOUT, root: ANTIGRAVITY_REMOTE_GOAL_STATE_DIR, interruptSignal: 'SIGINT' as const,

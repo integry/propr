@@ -229,18 +229,27 @@ const taskStates = () => {
   const updates: Array<{ taskId: string; state: string; reason?: string }> = [];
   return {
     updates,
-    manager: { updateTaskState: async (taskId: string, state: string, options: { reason?: string } = {}) => { updates.push({ taskId, state, reason: options.reason }); return {} as never; } },
+    manager: {
+      updateTaskState: async (taskId: string, state: string, options: { reason?: string } = {}) => { updates.push({ taskId, state, reason: options.reason }); return {} as never; },
+      markTaskCancelled: async (taskId: string) => { updates.push({ taskId, state: 'cancelled' }); return { state: 'cancelled' } as never; },
+    },
   };
 };
 
 const notStarted = { ...base, modelUsed: 'antigravity-gemini-4-carbon', error: 'The goal step was stopped at its boundary before Antigravity started', goalStepNotStarted: true };
 
-function stalledStepWorker(job: GoalJobData, goal: GoalRow) {
+function stalledStepWorker(job: GoalJobData, goal: GoalRow, beforeFallbackPause: () => Promise<void> = async () => {}) {
   const states = taskStates();
-  const worker = antigravityWorker(job, goal, notStarted, {
+  // One queue for every path, so a test counts each requeue once.
+  const enqueue = (...args: unknown[]) => (worker.enqueue as (...a: unknown[]) => Promise<boolean>)(...args);
+  const worker: ReturnType<typeof antigravityWorker> = antigravityWorker(job, goal, notStarted, {
     handleStopped: (data: GoalJobData, stoppedGoal: GoalRow, latest: GoalRow | null, options = {}) =>
-      handleStoppedGoal(data, stoppedGoal, latest, { ...options, stateManager: states.manager as never }),
-    pauseStalledStep: (data: GoalJobData, stalled: GoalRow) => pauseStalledGoalStep(data, stalled, states.manager as never),
+      handleStoppedGoal(data, stoppedGoal, latest, { ...options, stateManager: states.manager as never, enqueue: enqueue as never }),
+    pauseStalledStep: async (data: GoalJobData, stalled: GoalRow, latest: GoalRow) => {
+      // The worker has read `latest`; an operator request can still land before its write.
+      await beforeFallbackPause();
+      return pauseStalledGoalStep(data, stalled, latest, { stateManager: states.manager as never, enqueue: enqueue as never });
+    },
   });
   return { ...worker, states };
 }
@@ -304,3 +313,65 @@ for (const [label, setup, settled] of [
     assert.equal(enqueue.mock.callCount(), 0, 'a pause waits for the operator');
   });
 }
+
+/**
+ * The fallback pause is decided from a read of the goal. A Cancel or model
+ * change saved between that read and the write keeps the same generation and
+ * claim, so the write must also be fenced on what was read, and the request
+ * that won must be acted on. These run the real writes against SQLite.
+ */
+test('a Cancel that lands just before the stalled-step fallback pause still ends the goal as cancelled', async () => {
+  const { job, goal } = await antigravityGoalWithCorrection('agy-stalled-cancel-race');
+  const prepared = await db('goals').where({ goal_id: goal.goal_id }).first() as GoalRow;
+  // The cancel route's write for a claimed goal: same generation and claim.
+  const cancel = async () => {
+    const changed = await db('goals').where({
+      goal_id: goal.goal_id, owner_id: goal.owner_id, run_generation: goal.run_generation, run_claim: goal.run_claim,
+    }).whereNull('result_state').update({ desired_state: 'cancelled', paused_at: null, updated_at: db.fn.now() });
+    assert.equal(changed, 1);
+  };
+  const { deps, enqueue, finalize, states } = stalledStepWorker(job, prepared, cancel);
+  assert.deepEqual(await processGoalJob({ data: job } as never, deps as never), { status: 'cancelled' });
+  const after = await db('goals').where({ goal_id: goal.goal_id }).first();
+  assert.equal(after.desired_state, 'cancelled', 'the fallback pause did not overwrite the Cancel');
+  assert.equal(after.result_state, 'cancelled', 'the cancellation is finalized');
+  assert.deepEqual(states.updates.map(update => update.state), ['cancelled'], 'the task is cancelled, not paused');
+  assert.equal(enqueue.mock.callCount(), 0);
+  assert.equal(finalize.mock.callCount(), 0);
+});
+
+test('a model change that lands just before the stalled-step fallback pause keeps its queued resume and requeues', async () => {
+  const { job, goal } = await antigravityGoalWithCorrection('agy-stalled-model-race');
+  const prepared = await db('goals').where({ goal_id: goal.goal_id }).first() as GoalRow;
+  // The model route's write for a running, claimed goal: same generation and claim.
+  const changeModel = async () => {
+    const changed = await db('goals').where({
+      goal_id: goal.goal_id, owner_id: goal.owner_id, run_generation: goal.run_generation, run_claim: goal.run_claim,
+    }).whereNull('result_state').update({
+      requested_model: 'antigravity-claude-sonnet-5-5', control_generation: db.raw('control_generation + 1'),
+      desired_state: 'paused', paused_at: db.fn.now(), pause_confirmed_at: null, resume_requested: true, updated_at: db.fn.now(),
+    });
+    assert.equal(changed, 1);
+  };
+  const { deps, enqueue, finalize } = stalledStepWorker(job, prepared, changeModel);
+  assert.deepEqual(await processGoalJob({ data: job } as never, deps as never), { status: 'paused' });
+  const after = await db('goals').where({ goal_id: goal.goal_id }).first();
+  assert.ok(after.resume_requested, 'the queued resume is kept');
+  assert.equal(after.requested_model, 'antigravity-claude-sonnet-5-5');
+  assert.ok(after.pause_confirmed_at, 'the boundary is confirmed for the resume');
+  assert.equal(Number(after.control_ack_generation), Number(prepared.control_ack_generation), 'the model change waits for the resumed step');
+  assert.equal(enqueue.mock.callCount(), 1, 'the resume with the new model is queued');
+  assert.equal(finalize.mock.callCount(), 0);
+});
+
+test('an input that lands just before the stalled-step fallback pause on a running goal requeues with it', async () => {
+  const { job, goal } = await antigravityGoalWithCorrection('agy-stalled-input-race');
+  const prepared = await db('goals').where({ goal_id: goal.goal_id }).first() as GoalRow;
+  const { deps, enqueue } = stalledStepWorker(job, prepared, async () => {
+    await db('goals').where({ goal_id: goal.goal_id, desired_state: 'running' })
+      .update({ control_generation: db.raw('control_generation + 1') });
+  });
+  assert.deepEqual(await processGoalJob({ data: job } as never, deps as never), { status: 'continuing' });
+  assert.equal((await db('goals').where({ goal_id: goal.goal_id }).first()).desired_state, 'running');
+  assert.equal(enqueue.mock.callCount(), 1);
+});

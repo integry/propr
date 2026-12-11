@@ -442,17 +442,30 @@ export interface RemoteGoalSessionStage {
     /**
      * Validates the returned state and unpacks it into the store; undefined when
      * the run returned none. Throws when the returned state is invalid.
+     * `accept` judges the parsed state before anything is written: a problem
+     * it returns leaves the saved store untouched and is reported as
+     * {@link CollectedGoalSession.rejected}.
      */
-    collect(): CollectedGoalSession | undefined;
+    collect(accept?: (returned: ReturnedGoalSession) => string | undefined): CollectedGoalSession | undefined;
     cleanup(): void;
+}
+
+/** What one remote goal step returned, before it is saved. */
+export interface ReturnedGoalSession {
+    /** Every session file the step returned, with its content. */
+    files: ReadonlyArray<{ name: string; content: Buffer }>;
+    /** The returned files that are new or differ from the copy uploaded with the step. */
+    changed: readonly string[];
 }
 
 /** What one remote goal step returned and the worker saved into the store. */
 export interface CollectedGoalSession {
-    /** Every session file the step returned, now written to the store. */
+    /** Every session file the step returned, written to the store unless {@link rejected}. */
     files: string[];
     /** The returned files that are new or differ from the copy uploaded with the step. */
     changed: string[];
+    /** Why the returned state was not saved; the store still holds the previous state. */
+    rejected?: string;
 }
 
 const digest = (content: Buffer) => createHash('sha256').update(content).digest('hex');
@@ -472,18 +485,22 @@ export function stageRemoteGoalSession(storeDir: string, stagingRoot: string = o
         }
         return {
             seedPath, outDir,
-            collect() {
+            collect(accept) {
                 const archive = readReturnedGoalSessionArchive(outDir);
                 if (!archive) return undefined;
+                // Size, name and shape checks: an invalid archive throws before anything is written.
                 const files = parseGoalSessionArchive(archive, MAX_GOAL_SESSION_RAW_BYTES, layout);
+                const changed = files.filter(file => seeded.get(file.name) !== digest(file.content)).map(file => file.name);
+                const collected = { files: files.map(file => file.name), changed };
+                // A rejected snapshot must not replace the last valid store: a manual
+                // Continue resumes that store.
+                const rejected = accept?.({ files, changed });
+                if (rejected) return { ...collected, rejected };
                 // An empty nested archive leaves the saved store as it was: the step
                 // fails for returning no state, and nothing is replaced by nothing.
                 if (!layout.nested) writeGoalSessionFiles(storeDir, files);
                 else if (files.length) replaceGoalSessionStore(storeDir, files, layout);
-                return {
-                    files: files.map(file => file.name),
-                    changed: files.filter(file => seeded.get(file.name) !== digest(file.content)).map(file => file.name),
-                };
+                return collected;
             },
             cleanup: () => fs.rmSync(staging, { recursive: true, force: true }),
         };

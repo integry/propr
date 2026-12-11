@@ -56,10 +56,12 @@ function tree(root: string): Record<string, string> {
 }
 
 const CONVERSATION = '6f0c7a52-1d2e-4c5b-9a8f-0e1d2c3b4a59';
+/** The conversation's database, as the CLI keeps it. */
+const CONVERSATION_DB = `antigravity-cli/conversations/${CONVERSATION}.db`;
 
 /** A conversation store as the CLI leaves it: conversation databases with their journal, and a nested per-conversation directory. */
 function realisticStore(root: string): void {
-    write(path.join(root, 'antigravity-cli/conversations.db'), 'conversation database v1');
+    write(path.join(root, CONVERSATION_DB), 'conversation database v1');
     write(path.join(root, 'antigravity-cli/conversations.db-wal'), 'journal v1');
     write(path.join(root, 'antigravity-cli/dbtrajectory.db'), 'trajectory v1');
     write(path.join(root, 'antigravity-cli/jetski_state.pbtxt'), 'state');
@@ -70,15 +72,15 @@ function realisticStore(root: string): void {
 
 /** A store whose archive is over the seed cap: incompressible, as screenshots and other binary artifacts are. */
 function largeStore(root: string): void {
-    write(path.join(root, 'antigravity-cli/conversations.db'), 'conversation');
+    write(path.join(root, CONVERSATION_DB), 'conversation');
     write(path.join(root, `antigravity-cli/brain/${CONVERSATION}/screenshot.png`), randomBytes(2 * 1024 * 1024));
 }
 
 const STORE_FILES = [
     'antigravity-cli/brain/6f0c7a52-1d2e-4c5b-9a8f-0e1d2c3b4a59/.system_generated/logs/transcript.jsonl',
     'antigravity-cli/brain/6f0c7a52-1d2e-4c5b-9a8f-0e1d2c3b4a59/task.md',
-    'antigravity-cli/conversations.db',
     'antigravity-cli/conversations.db-wal',
+    CONVERSATION_DB,
     'antigravity-cli/dbtrajectory.db',
     'antigravity-cli/jetski_state.pbtxt',
     'config/projects/workspace.json',
@@ -195,7 +197,7 @@ describe('Antigravity conversation store carry', () => {
                 'set -e',
                 'cd "$1/antigravity-cli"',
                 'test "$(cat brain/' + CONVERSATION + '/.system_generated/logs/transcript.jsonl)" = \'{"step":1}\'',
-                'echo " v2" >> conversations.db',
+                `echo " v2" >> conversations/${CONVERSATION}.db`,
                 'rm conversations.db-wal',
                 'echo "{\\"step\\":2}" >> brain/' + CONVERSATION + '/.system_generated/logs/transcript.jsonl',
                 'mkdir -p brain/' + CONVERSATION + '/scratch && echo notes > brain/' + CONVERSATION + '/scratch/notes.md',
@@ -208,20 +210,20 @@ describe('Antigravity conversation store carry', () => {
             assert.deepEqual(collected.changed.sort(), [
                 `antigravity-cli/brain/${CONVERSATION}/.system_generated/logs/transcript.jsonl`,
                 `antigravity-cli/brain/${CONVERSATION}/scratch/notes.md`,
-                'antigravity-cli/conversations.db',
+                CONVERSATION_DB,
             ]);
             // The journal the invocation removed is gone from the store: an older step's file never survives beside newer state.
             assert.deepEqual(tree(store), {
                 [`antigravity-cli/brain/${CONVERSATION}/.system_generated/logs/transcript.jsonl`]: '{"step":1}\n{"step":2}\n',
                 [`antigravity-cli/brain/${CONVERSATION}/scratch/notes.md`]: 'notes\n',
                 [`antigravity-cli/brain/${CONVERSATION}/task.md`]: '- [ ] subtract',
-                'antigravity-cli/conversations.db': 'conversation database v1 v2\n',
+                [CONVERSATION_DB]: 'conversation database v1 v2\n',
                 'antigravity-cli/dbtrajectory.db': 'trajectory v1',
                 'antigravity-cli/jetski_state.pbtxt': 'state',
                 'config/projects/workspace.json': '{"path":"/home/node/workspace"}',
             });
             assert.equal(fs.statSync(store).mode & 0o777, 0o700);
-            assert.equal(fs.statSync(path.join(store, 'antigravity-cli/conversations.db')).mode & 0o777, 0o600);
+            assert.equal(fs.statSync(path.join(store, CONVERSATION_DB)).mode & 0o777, 0o600);
         } finally {
             stage.cleanup();
         }
@@ -232,14 +234,14 @@ describe('Antigravity conversation store carry', () => {
         const runRoot = path.join(dir('signal-run'), '.gemini');
         try {
             const command = goalSessionCarryCommand(['/bin/sh', '-c', [
-                'trap \'echo interrupted > "$1/antigravity-cli/conversations.db"; exit 130\' INT',
-                'mkdir -p "$1/antigravity-cli" && echo started > "$1/antigravity-cli/conversations.db"',
+                `trap 'echo interrupted > "$1/${CONVERSATION_DB}"; exit 130' INT`,
+                `mkdir -p "$1/antigravity-cli/conversations" && echo started > "$1/${CONVERSATION_DB}"`,
                 'kill -TERM "$PPID"',
                 'while :; do sleep 0.05; done',
             ].join('\n'), 'propr-test', runRoot], { ...ANTIGRAVITY_GOAL_STORE_CARRY, root: runRoot });
             const result = spawnSync('python3', [...command.slice(1, 4), stage.outDir, path.join(stage.outDir, 'missing-seed.gz'), ...command.slice(6)], { encoding: 'utf8', timeout: 10_000 });
             assert.equal(result.status, 130, String(result.stderr));
-            assert.deepEqual(stage.collect(), { files: ['antigravity-cli/conversations.db'], changed: ['antigravity-cli/conversations.db'] });
+            assert.deepEqual(stage.collect(), { files: [CONVERSATION_DB], changed: [CONVERSATION_DB] });
         } finally {
             stage.cleanup();
         }
@@ -422,7 +424,7 @@ function fakeRemote(storeDir: string, scripts: Script[], runtime = 'fly-machines
             for (const text of script.finalLines ?? []) stdout.write(text);
             stdout.end();
             stderr.end();
-            returnStore(session, script.returns ?? { 'antigravity-cli/conversations.db': `after invocation ${invocations.length}` });
+            returnStore(session, script.returns ?? { [CONVERSATION_DB]: `after invocation ${invocations.length}` });
             return { stdout: '', stderr: '', exitCode: invocation.interrupted ? 130 : 0, messageTimestamps: new Map(), interrupted: invocation.interrupted,
                 computeUsage: { runtime: 'fly-machines', wallTimeMs: 1000, cpuSeconds: null, peakMemoryBytes: null, avgMemoryBytes: null, costUsd: 0.01, costSource: 'rate_table' } };
         },
@@ -493,9 +495,9 @@ describe('Antigravity goal protocol on a remote runtime', () => {
         });
         const { launch, invocations } = fakeRemote(store, [
             { lines: [init(), step(0, 'RUNNING', 'Implemented subtract.\n'), step(0, 'DONE', CHECKPOINT)], waitForInterrupt: true,
-                returns: { 'antigravity-cli/conversations.db': 'checkpointed', [`antigravity-cli/brain/${CONVERSATION}/task.md`]: '- [x] subtract' } },
+                returns: { [CONVERSATION_DB]: 'checkpointed', [`antigravity-cli/brain/${CONVERSATION}/task.md`]: '- [x] subtract' } },
             { lines: [init(), step(0, 'DONE', `Handled negatives.\n${ANTIGRAVITY_GOAL_COMPLETE_MARKER}`)], finalLines: [resultLine('SUCCESS', `Handled negatives.\n${ANTIGRAVITY_GOAL_COMPLETE_MARKER}`)],
-                returns: { 'antigravity-cli/conversations.db': 'completed' } },
+                returns: { [CONVERSATION_DB]: 'completed' } },
         ]);
         const result = await execute(state, launch);
         assert.equal(result.error, undefined);
@@ -513,7 +515,7 @@ describe('Antigravity goal protocol on a remote runtime', () => {
         assert.deepEqual(state.sessions, [CONVERSATION], 'the conversation is reported once per attempt');
         assert.deepEqual(tree(store), {
             [`antigravity-cli/brain/${CONVERSATION}/task.md`]: '- [x] subtract',
-            'antigravity-cli/conversations.db': 'completed',
+            [CONVERSATION_DB]: 'completed',
         });
         assert.equal(result.computeUsage?.wallTimeMs, 2000, 'both invocations are billed');
         assert.equal(result.computeUsage?.costUsd, 0.02);
@@ -531,14 +533,14 @@ describe('Antigravity goal protocol on a remote runtime', () => {
             assert.equal(stopped.success, false);
             assert.match(stopped.error ?? '', /stopped at a provider turn boundary/);
             assert.equal(first.invocations[0].interrupted, true);
-            assert.deepEqual(tree(store), { 'antigravity-cli/conversations.db': 'after invocation 1' });
+            assert.deepEqual(tree(store), { [CONVERSATION_DB]: 'after invocation 1' });
             if (stop === 'cancelled') continue;
 
             // Resume (or a model change, which resumes the same way) starts a new attempt in the saved conversation.
             state.snapshot.desiredState = 'running';
             const resumed = fakeRemote(store, [
                 { lines: [init(), step(0, 'DONE', ANTIGRAVITY_GOAL_COMPLETE_MARKER)], finalLines: [resultLine('SUCCESS', ANTIGRAVITY_GOAL_COMPLETE_MARKER)],
-                    returns: { 'antigravity-cli/conversations.db': 'resumed and completed' } },
+                    returns: { [CONVERSATION_DB]: 'resumed and completed' } },
             ]);
             const done = await execute(state, resumed.launch, { resumeConversationId: CONVERSATION, initialControlInputMessage: 'Use the new model.', initialControlInputId: 'input-2' });
             assert.equal(done.success, true, done.error);
@@ -552,7 +554,7 @@ describe('Antigravity goal protocol on a remote runtime', () => {
         ['none', /did not return its Antigravity conversation store/],
         ['unchanged', /recorded nothing in the Antigravity conversation store/],
         [{}, /recorded nothing in the Antigravity conversation store/],
-        [{ 'antigravity-cli/conversations.db': randomBytes(3 * 1024 * 1024).toString('base64') }, /Could not save the Antigravity conversation store/],
+        [{ [CONVERSATION_DB]: randomBytes(3 * 1024 * 1024).toString('base64') }, /Could not save the Antigravity conversation store/],
     ] as const) {
         const label = typeof returns === 'string' ? `${returns} state` : Object.keys(returns).length ? 'a store too large to save' : 'an unchanged store';
         test(`an invocation that returns ${label} fails instead of resuming older state`, async () => {
@@ -562,7 +564,7 @@ describe('Antigravity goal protocol on a remote runtime', () => {
             const state = harness();
             const { launch, invocations } = fakeRemote(store, [
                 { lines: [init(), step(0, 'DONE', 'Worked.\n')], waitForInterrupt: true, returns },
-                { lines: [init()], returns: { 'antigravity-cli/conversations.db': 'must not run' } },
+                { lines: [init()], returns: { [CONVERSATION_DB]: 'must not run' } },
             ]);
             // Queued while the invocation runs, which stops it at its boundary.
             const sending = setInterval(() => {
@@ -661,7 +663,7 @@ describe('Antigravity goal protocol on a remote runtime', () => {
                 const state = harness();
                 const { launch, invocations } = fakeRemote(store, [
                     { lines: ['Cloning into \'/workspace\'...\n', '+ .propr/setup.sh\n'], stopBeforeAgy, returns },
-                    { lines: [init()], returns: { 'antigravity-cli/conversations.db': 'must not run' } },
+                    { lines: [init()], returns: { [CONVERSATION_DB]: 'must not run' } },
                 ], runtime);
                 const pausing = setInterval(() => { if (invocations.length) state.snapshot.desiredState = 'paused'; }, 10);
                 const result = await execute(state, launch, { resumeConversationId: CONVERSATION }).finally(() => clearInterval(pausing));
@@ -745,8 +747,8 @@ describe('Antigravity goal protocol on a remote runtime', () => {
                 const [first] = state.snapshot.pendingInputs;
                 const resumed = fakeRemote(store, [
                     { lines: [init(), step(0, 'RUNNING', 'Working.\n'), ...Array.from({ length: 40 }, () => step(0, 'RUNNING', '.')), step(0, 'DONE', ANTIGRAVITY_GOAL_COMPLETE_MARKER)],
-                        finalLines: [resultLine('SUCCESS', ANTIGRAVITY_GOAL_COMPLETE_MARKER)], returns: { 'antigravity-cli/conversations.db': 'completed' } },
-                    { lines: [init()], returns: { 'antigravity-cli/conversations.db': 'must not run' } },
+                        finalLines: [resultLine('SUCCESS', ANTIGRAVITY_GOAL_COMPLETE_MARKER)], returns: { [CONVERSATION_DB]: 'completed' } },
+                    { lines: [init()], returns: { [CONVERSATION_DB]: 'must not run' } },
                 ], runtime);
                 const done = await execute(state, resumed.launch, {
                     ...conversation, ...(first && { initialControlInputId: first.id, initialControlInputMessage: first.message }),
@@ -769,7 +771,7 @@ describe('Antigravity goal protocol on a remote runtime', () => {
                 if (control === 'input') assert.equal(message.split('Also handle negative numbers.').length, 2, 'the input is in the message once');
                 if (which === 'first') assert.doesNotMatch(message, new RegExp(GOAL_CONTINUE_INPUT.slice(0, 20).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), 'a bare resume adds nothing to the command');
                 if (which === 'later' && control !== 'input') assert.equal(message, GOAL_CONTINUE_INPUT);
-                assert.deepEqual(tree(store), { ...(which === 'later' ? (() => { const files = dir('expected'); realisticStore(files); return tree(files); })() : {}), 'antigravity-cli/conversations.db': 'completed' });
+                assert.deepEqual(tree(store), { ...(which === 'later' ? (() => { const files = dir('expected'); realisticStore(files); return tree(files); })() : {}), [CONVERSATION_DB]: 'completed' });
             });
         }
     }
@@ -781,8 +783,8 @@ describe('Antigravity goal protocol on a remote runtime', () => {
         const state = harness();
         state.snapshot.pendingInputs.push({ id: 'input-1', message: 'Also handle negative numbers.', createdAt: '2026-12-11T00:00:00Z' });
         const { launch, invocations } = fakeRemote(store, [
-            { lines: [init(), step(0, 'DONE', 'Worked.\n')], finalLines: [resultLine('SUCCESS', 'Worked.')], returns: { 'antigravity-cli/conversations.db': 'updated' } },
-            { lines: [init()], returns: { 'antigravity-cli/conversations.db': 'must not run' } },
+            { lines: [init(), step(0, 'DONE', 'Worked.\n')], finalLines: [resultLine('SUCCESS', 'Worked.')], returns: { [CONVERSATION_DB]: 'updated' } },
+            { lines: [init()], returns: { [CONVERSATION_DB]: 'must not run' } },
         ], runtime);
         const run = launch.run!;
         launch.run = async (...args) => {
@@ -843,6 +845,128 @@ describe('Antigravity goal protocol on a remote runtime', () => {
         assert.equal(runSignal?.aborted, true, 'the dispatched run is stopped');
         assert.deepEqual(state.sessions, [], 'the goal never observes the stopped invocation');
     });
+
+    /** Every regular file under `root` as relative path → raw bytes (hex), to compare a store byte-for-byte. */
+    const bytes = (root: string): Record<string, string> => {
+        const files: Record<string, string> = {};
+        const walk = (relative: string) => {
+            for (const entry of fs.readdirSync(path.join(root, relative), { withFileTypes: true })) {
+                const child = relative ? `${relative}/${entry.name}` : entry.name;
+                if (entry.isDirectory()) walk(child);
+                else if (entry.isFile()) files[child] = fs.readFileSync(path.join(root, child)).toString('hex');
+            }
+        };
+        walk('');
+        return files;
+    };
+    const brainOnly = { [`antigravity-cli/brain/${CONVERSATION}/task.md`]: '- [x] subtract' };
+
+    for (const [label, returns, expected] of [
+        ['without the conversation database', 'drop-database', /without the database of conversation 6f0c7a52/],
+        ['with an empty conversation database', { ...brainOnly, [CONVERSATION_DB]: '' }, /without the database of conversation 6f0c7a52/],
+        ['with an unchanged conversation database', brainOnly, /recorded nothing in the database of Antigravity conversation 6f0c7a52/],
+    ] as const) {
+        test(`a returned snapshot ${label} keeps the previous store byte-for-byte, and a later Continue resumes it`, async () => {
+            const store = dir('rejected-snapshot-store');
+            realisticStore(store);
+            write(path.join(store, `antigravity-cli/brain/${CONVERSATION}/screenshot.png`), randomBytes(512));
+            const before = bytes(store);
+            const state = harness();
+            state.snapshot.pendingInputs.push({ id: 'input-1', message: 'Also handle negative numbers.', createdAt: '2026-12-11T00:00:00Z' });
+            const { launch, invocations } = fakeRemote(store, [
+                { lines: [init(), step(0, 'DONE', 'Worked.\n')], finalLines: [resultLine('SUCCESS', 'Worked.')], returns: returns === 'drop-database' ? brainOnly : returns },
+                { lines: [init()], returns: { [CONVERSATION_DB]: 'must not run' } },
+            ]);
+            if (returns === 'drop-database') {
+                // The returned snapshot changes a brain/ file but has no conversation database at all.
+                const run = launch.run!;
+                launch.run = async (config, spec, options, hooks) => {
+                    const ran = await run(config, spec, options, hooks);
+                    const part = fs.readdirSync(launch.stagingRoot!).map(staged => path.join(launch.stagingRoot!, staged, 'out', `${GOAL_SESSION_PART_PREFIX}0`)).find(fs.existsSync)!;
+                    const files = parseGoalSessionArchive(fs.readFileSync(part), undefined, ANTIGRAVITY_GOAL_STORE_LAYOUT)
+                        .filter(file => file.name !== CONVERSATION_DB).map(file => [file.name, file.content.toString()] as [string, string]);
+                    fs.writeFileSync(part, nestedArchive(files));
+                    return ran;
+                };
+            }
+            const result = await execute(state, launch, { resumeConversationId: CONVERSATION, initialControlInputId: 'input-1', initialControlInputMessage: 'Also handle negative numbers.' });
+            assert.equal(result.success, false);
+            assert.match(result.error ?? '', expected);
+            assert.equal(result.goalSessionUnusable, true, 'the run is marked unsaved, so nothing retries automatically');
+            assert.deepEqual(state.delivered, [], 'the correction stays pending');
+            assert.equal(invocations.length, 1);
+            assert.deepEqual(bytes(store), before, 'the previous store is untouched');
+
+            // Continue: the next attempt is seeded from the kept store and resumes the conversation.
+            let seeded: Record<string, string> | undefined;
+            const resumed = fakeRemote(store, [
+                { lines: [init(), step(0, 'DONE', ANTIGRAVITY_GOAL_COMPLETE_MARKER)], finalLines: [resultLine('SUCCESS', ANTIGRAVITY_GOAL_COMPLETE_MARKER)],
+                    returns: { [CONVERSATION_DB]: 'continued' } },
+            ]);
+            const buildRunSpec = resumed.launch.buildRunSpec;
+            resumed.launch.buildRunSpec = options => {
+                seeded = Object.fromEntries(parseGoalSessionArchive(fs.readFileSync(options.session.seedPath!), undefined, ANTIGRAVITY_GOAL_STORE_LAYOUT)
+                    .map(file => [file.name, file.content.toString('hex')]));
+                return buildRunSpec(options);
+            };
+            const continued = await execute(state, resumed.launch, { resumeConversationId: CONVERSATION, initialControlInputId: 'input-1', initialControlInputMessage: 'Also handle negative numbers.' });
+            assert.equal(continued.success, true, continued.error);
+            assert.deepEqual(seeded, before, 'Continue carries the previous store');
+            assert.deepEqual(resumed.invocations.map(({ conversationId, launch: isLaunch }) => ({ conversationId, launch: isLaunch })), [{ conversationId: CONVERSATION, launch: false }]);
+            assert.deepEqual(state.delivered, ['input-1']);
+            assert.equal(tree(store)[CONVERSATION_DB], 'continued');
+        });
+    }
+
+    test('a first invocation\'s snapshot without the conversation it reported is not saved', async () => {
+        const store = dir('rejected-first-store');
+        const state = harness();
+        const { launch } = fakeRemote(store, [
+            { lines: [init(), step(0, 'DONE', 'Worked.\n')], finalLines: [resultLine('SUCCESS', 'Worked.')], returns: brainOnly },
+        ]);
+        const result = await execute(state, launch);
+        assert.equal(result.success, false);
+        assert.match(result.error ?? '', /without the database of conversation 6f0c7a52/);
+        assert.equal(result.goalSessionUnusable, true);
+        assert.deepEqual(bytes(store), {}, 'nothing replaced the empty store');
+    });
+
+    for (const winner of ['cancellation', 'deadline'] as const) {
+        test(`a ${winner} after agy started is not marked unsaved, and the store and worktree stay at the previous state`, async () => {
+            const store = dir(`abort-after-start-${winner}-store`);
+            realisticStore(store);
+            const before = bytes(store);
+            const state = harness();
+            state.snapshot.pendingInputs.push({ id: 'input-1', message: 'Next', createdAt: '2026-12-11T00:00:00Z' });
+            const owner = new AbortController();
+            const { launch, invocations } = fakeRemote(store, []);
+            launch.run = async (_config, spec, options, hooks = {}) => {
+                invocations.push({ message: options.stdinData ?? '', launch: false, interrupted: false });
+                const stdout = new PassThrough();
+                const stderr = new PassThrough();
+                hooks.onStart?.({ spec, stdout, stderr, interrupt: () => undefined } as never);
+                stdout.write(init());
+                stdout.write(step(0, 'RUNNING', 'Working.\n'));
+                if (winner === 'cancellation') setTimeout(() => owner.abort(new Error('Execution aborted by user request')), 30);
+                // The runtime rejects with the abort reason once the run is stopped; no workspace is applied, no store returned.
+                await new Promise((_resolve, reject) => {
+                    const signal = options.signal!;
+                    if (signal.aborted) reject(signal.reason);
+                    signal.addEventListener('abort', () => { stdout.end(); stderr.end(); reject(signal.reason); }, { once: true });
+                });
+                throw new Error('unreachable');
+            };
+            const run = () => execute(state, launch, { resumeConversationId: CONVERSATION, initialControlInputId: 'input-1', initialControlInputMessage: 'Next' },
+                winner === 'deadline' ? 100 : 60_000);
+            const result = winner === 'deadline' ? await run() : await runWithExecutionAbortSignal(owner.signal, run);
+            assert.equal(result.success, false);
+            assert.match(result.error ?? '', winner === 'deadline' ? /exceeded its execution timeout/ : /aborted by user request/);
+            assert.doesNotMatch(result.error ?? '', /conversation store was not saved/);
+            assert.notEqual(result.goalSessionUnusable, true, 'the goal can be retried from the saved store');
+            assert.deepEqual(state.delivered, [], 'the input stays pending');
+            assert.deepEqual(bytes(store), before);
+        });
+    }
 
     test('a run that fails to launch reports why, and nothing resumes', async () => {
         const store = dir('failed-store');

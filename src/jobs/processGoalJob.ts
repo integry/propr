@@ -595,17 +595,17 @@ async function withAttemptHeartbeat<T>(data: GoalJobData, operation: () => Promi
     }
 }
 
-type GoalTaskStateUpdater = Pick<ReturnType<typeof getStateManager>, 'updateTaskState'>;
+type GoalTaskStateUpdater = Pick<ReturnType<typeof getStateManager>, 'updateTaskState' | 'markTaskCancelled'>;
 
 export async function handleStoppedGoal(
     data: GoalJobData,
     goal: GoalRow,
     latest: GoalRow | null,
-    options: { stepNotStarted?: boolean; stateManager?: GoalTaskStateUpdater } = {},
+    options: { stepNotStarted?: boolean; stateManager?: GoalTaskStateUpdater; enqueue?: typeof enqueueNextGoalAttempt } = {},
 ): Promise<{ status: string } | null> {
     if (!latest) return { status: 'skipped' };
     if (latest.desired_state === 'cancelled') {
-        const task = await getStateManager().markTaskCancelled(goal.current_task_id, 'user');
+        const task = await (options.stateManager ?? getStateManager()).markTaskCancelled(goal.current_task_id, 'user');
         if (task.state !== TaskStates.CANCELLED) throw new Error('Goal cancellation could not reconcile its backing task');
         const cancelled = await fencedGoalUpdate(data, {
             result_state: 'cancelled',
@@ -639,7 +639,7 @@ export async function handleStoppedGoal(
         reason: 'Goal paused at a provider turn boundary', historyMetadata: { paused: true },
     });
     if (latest.resume_requested) {
-        await enqueueNextGoalAttempt({ ...latest, pause_confirmed_at: new Date().toISOString() }, data);
+        await (options.enqueue ?? enqueueNextGoalAttempt)({ ...latest, pause_confirmed_at: new Date().toISOString() }, data);
     }
     return { status: 'paused' };
 }
@@ -726,7 +726,7 @@ async function handleGoalResult(
     const stopped = await operations.handleStopped(data, goal, latest, stopOptions);
     if (stopped) return stopped;
     if (result.goalStepNotStarted && latest && !controlRequestedSince(goal, latest)) {
-        return operations.pauseStalledStep(data, goal);
+        return operations.pauseStalledStep(data, goal, latest);
     }
     const furtherWork = await operations.scheduleFurtherWork(data, latest!, result, Boolean(declaration));
     if (furtherWork) return furtherWork;
@@ -781,18 +781,55 @@ const STALLED_STEP_REASON = 'The goal step was stopped before its agent started,
  * inputs stay pending for the resume.
  */
 export async function pauseStalledGoalStep(
-    data: GoalJobData, goal: GoalRow, stateManager: GoalTaskStateUpdater = getStateManager(),
-): Promise<{ status: string; reason: string }> {
-    logger.warn({ goalId: goal.goal_id, taskId: goal.current_task_id }, STALLED_STEP_REASON);
-    const paused = await fencedGoalUpdate(data, {
-        desired_state: 'paused', paused_at: db.fn.now(), pause_confirmed_at: db.fn.now(),
-        resume_requested: false, active_turn_id: null,
-    });
-    if (!paused) return { status: 'skipped', reason: 'goal_stalled_step_fence' };
-    await stateManager.updateTaskState(goal.current_task_id, TaskStates.PROCESSING, {
-        reason: STALLED_STEP_REASON, historyMetadata: { paused: true },
-    });
-    return { status: 'paused', reason: 'goal_step_not_started_without_control' };
+    data: GoalJobData,
+    goal: GoalRow,
+    latest: GoalRow,
+    options: { stateManager?: GoalTaskStateUpdater; enqueue?: typeof enqueueNextGoalAttempt } = {},
+): Promise<{ status: string; reason?: string }> {
+    const stateManager = options.stateManager ?? getStateManager();
+    const enqueue = options.enqueue ?? enqueueNextGoalAttempt;
+    let read = latest;
+    // Each lost race means an operator request landed after the read; a
+    // bounded retry covers a request that only moved the goal back to running.
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (controlRequestedSince(goal, read) || read.desired_state !== 'running') {
+            return await settleRequestAfterStalledStep(data, goal, read, stateManager, enqueue);
+        }
+        logger.warn({ goalId: goal.goal_id, taskId: goal.current_task_id }, STALLED_STEP_REASON);
+        // Fenced on the state that was read: a Cancel, pause, input or model
+        // change saved since keeps the same claim, and must not be overwritten.
+        const paused = await fencedGoalUpdate(data, {
+            desired_state: 'paused', paused_at: db.fn.now(), pause_confirmed_at: db.fn.now(),
+            resume_requested: false, active_turn_id: null,
+        }, { desired_state: read.desired_state, control_generation: read.control_generation });
+        if (paused) {
+            await stateManager.updateTaskState(goal.current_task_id, TaskStates.PROCESSING, {
+                reason: STALLED_STEP_REASON, historyMetadata: { paused: true },
+            });
+            return { status: 'paused', reason: 'goal_step_not_started_without_control' };
+        }
+        const current = await fencedGoal(data);
+        if (!current) return { status: 'skipped', reason: 'goal_stalled_step_fence' };
+        read = current;
+    }
+    return { status: 'skipped', reason: 'goal_stalled_step_fence' };
+}
+
+/** Acts on the operator request that won the race with the stalled-step pause. */
+// eslint-disable-next-line max-params -- injected task state and queue keep the race testable
+async function settleRequestAfterStalledStep(
+    data: GoalJobData,
+    goal: GoalRow,
+    current: GoalRow,
+    stateManager: GoalTaskStateUpdater,
+    enqueue: typeof enqueueNextGoalAttempt,
+): Promise<{ status: string; reason?: string }> {
+    // Cancel finalizes; a pause settles, and requeues for a queued resume or model change.
+    const stopped = await handleStoppedGoal(data, goal, current, { stepNotStarted: true, stateManager, enqueue });
+    if (stopped) return stopped;
+    // Still running with a new input: the next step carries it.
+    await enqueue(current, data);
+    return { status: 'continuing' };
 }
 
 async function failGoalAttempt(data: GoalJobData, goal: GoalRow, failure: string, operations: GoalResultOperations) {

@@ -2,22 +2,43 @@ import { PassThrough, type Readable } from 'node:stream';
 import type { ExecutionResult } from '../../claude/docker/dockerExecutor.js';
 import { sumComputeUsage, type AgentRunComputeUsage } from '../runtime/computeUsage.js';
 import type { AgentRunOptions } from '../runtime/dockerRuntime.js';
-import { stageRemoteGoalSession, type CollectedGoalSession, type RemoteGoalSessionStage } from '../runtime/goalSessionState.js';
+import { stageRemoteGoalSession, type CollectedGoalSession, type RemoteGoalSessionStage, type ReturnedGoalSession } from '../runtime/goalSessionState.js';
 import { getAgentRuntime, runAgent } from '../runtime/registry.js';
 import type { AgentRunConfigSelection, AgentRunHandle, AgentRunSpec } from '../runtime/types.js';
 import type { AgentConfig, AgentExecutionResult, AgentTaskOptions } from '../types.js';
 import type { AntigravityInvocation } from './antigravityGoalStream.js';
 import { AgentRunInterruptedBeforeStartError } from '../runtime/remoteRunStop.js';
-import { ANTIGRAVITY_GOAL_STORE_LAYOUT, assertAntigravityGoalResumableOnDocker, prepareAntigravityGoalStore } from './utils/antigravityGoalStore.js';
+import { ExecutionAbortedError } from '../../claude/docker/dockerExecutionOwnership.js';
+import {
+    ANTIGRAVITY_GOAL_STORE_LAYOUT, antigravityConversationDatabase, assertAntigravityGoalResumableOnDocker, prepareAntigravityGoalStore,
+} from './utils/antigravityGoalStore.js';
 
 /** How long a finished run's live output may still take to drain before the run's recorded output is used. */
 const OUTPUT_DRAIN_MS = 2_000;
 /** An unfinished stdout line kept to look for agy's first event. */
 const MAX_UNPARSED_LINE = 1024 * 1024;
 
-function isAgyEvent(line: string): boolean {
-    if (!line.trim().startsWith('{')) return false;
-    try { return typeof (JSON.parse(line) as { event?: unknown }).event === 'string'; } catch { return false; }
+/** An agy stream event on `line`, if it is one: its kind and, on `init`, the conversation it reports. */
+function agyEvent(line: string): { conversationId?: string } | undefined {
+    if (!line.trim().startsWith('{')) return undefined;
+    let parsed: { event?: unknown; conversation_id?: unknown };
+    try { parsed = JSON.parse(line) as typeof parsed; } catch { return undefined; }
+    if (typeof parsed.event !== 'string') return undefined;
+    return parsed.event === 'init' && typeof parsed.conversation_id === 'string' ? { conversationId: parsed.conversation_id } : {};
+}
+
+/**
+ * Whether a run ended because it was aborted (cancellation, the attempt's
+ * deadline, an ownership loss) rather than failing. An aborted run applied
+ * nothing to the worktree and saved no store, so both still match the
+ * previous invocation and the goal can be retried from them.
+ */
+function isAbort(error: unknown, signal: AbortSignal | undefined): boolean {
+    if (signal?.aborted) return true;
+    for (let current = error, depth = 0; current && depth < 5; current = (current as Error).cause, depth++) {
+        if (current instanceof ExecutionAbortedError || (current as Error).name === 'AbortError') return true;
+    }
+    return false;
 }
 
 /** Whether a run was stopped at a goal boundary before its command started (possibly wrapped). */
@@ -78,13 +99,26 @@ export class RemoteAntigravityInvocation implements AntigravityInvocation {
     private received = { stdout: false, stderr: false };
     /** Whether `agy` printed a stream event; the unfinished last line until then. */
     private agyStarted = false;
+    /** The conversation agy's `init` event reported, until which stdout is scanned. */
+    private reportedConversationId?: string;
     private partialLine = '';
 
     constructor(
         start: (hooks: { onStart: (handle: AgentRunHandle<ExecutionResult>) => void }) => Promise<ExecutionResult>,
         private readonly stage: RemoteGoalSessionStage,
+        private readonly options: {
+            /** The conversation this invocation resumes; a launch learns it from agy's `init` event. */
+            conversationId?: string;
+            /** Aborts the run (cancellation, the attempt's deadline). */
+            signal?: AbortSignal;
+        } = {},
     ) {
         this.done = this.settle(start);
+    }
+
+    /** The goal conversation, once known: its database must come back with the store. */
+    private get conversationId(): string | undefined {
+        return this.options.conversationId ?? this.reportedConversationId;
     }
 
     failure(): string | undefined {
@@ -93,10 +127,12 @@ export class RemoteAntigravityInvocation implements AntigravityInvocation {
 
     /**
      * The run ended but its conversation store was not saved (missing, empty,
-     * unchanged or rejected, for example as too large, or the run failed after
-     * `agy` started, before its store was collected). The saved store still
-     * holds the previous invocation's conversation, so retrying would resume
-     * that older state and fail the same way.
+     * unchanged, without a changed conversation database, or rejected, for
+     * example as too large, or the run failed after `agy` started, before its
+     * store was collected). The saved store still holds the previous
+     * invocation's conversation, so retrying would resume that older state and
+     * fail the same way. An aborted run (cancellation, the attempt's deadline)
+     * is not unsaved: it applied nothing to the worktree, so both still match.
      */
     get stateUnsaved(): boolean {
         return this.unsaved;
@@ -132,34 +168,50 @@ export class RemoteAntigravityInvocation implements AntigravityInvocation {
         source.on('error', () => undefined);
     }
 
-    /** Watches stdout for `agy`'s first stream event (a JSON line with an `event`). */
+    /** Watches stdout for `agy`'s first stream event (a JSON line with an `event`) and the conversation it reports. */
     private noteStdout(text: string): void {
-        if (this.agyStarted) return;
+        if (this.agyStarted && this.reportedConversationId) return;
         const lines = (this.partialLine + text).split('\n');
         this.partialLine = lines.pop() ?? '';
         // Only agy prints a line this long; it need not be parsed to know it ran.
-        if (this.partialLine.length > MAX_UNPARSED_LINE) this.agyStarted = true;
-        this.agyStarted ||= lines.some(isAgyEvent);
+        if (this.partialLine.length > MAX_UNPARSED_LINE) {
+            this.agyStarted = true;
+            this.partialLine = '';
+        }
+        for (const line of lines) this.noteLine(line);
+    }
+
+    private noteLine(line: string): void {
+        const event = agyEvent(line);
+        if (!event) return;
+        this.agyStarted = true;
+        this.reportedConversationId ??= event.conversationId;
     }
 
     private async settle(start: ConstructorParameters<typeof RemoteAntigravityInvocation>[0]): Promise<void> {
         let result: ExecutionResult | undefined;
+        let aborted = false;
         try {
             result = await start({ onStart: handle => this.attach(handle) });
             this.computeUsage = result.computeUsage;
         } catch (error) {
             // The runtime never started the run's command: nothing reached agy.
             if (isInterruptedBeforeStart(error)) this.unstarted = true;
-            else this.error = (error as Error).message;
+            else {
+                this.error = (error as Error).message;
+                aborted = isAbort(error, this.options.signal);
+            }
         }
         await this.drain(result);
-        this.agyStarted ||= isAgyEvent(this.partialLine);
+        this.noteLine(this.partialLine);
         // The run failed after agy started, for example because its returned
         // workspace could not be applied: the store agy changed was never
         // collected, so the saved one is older than the conversation and a
         // retry would resume it and fail the same way. A failure before agy
-        // started changed nothing and keeps its usual outcome.
-        if (this.error && this.agyStarted) {
+        // started changed nothing and keeps its usual outcome. So does an
+        // abort (cancellation, the attempt's deadline): nothing was applied to
+        // the worktree nor saved, so both still match the saved store.
+        if (this.error && this.agyStarted && !aborted) {
             this.unsaved = true;
             this.error = `The remote goal invocation failed after Antigravity started, so its conversation store was not saved: ${this.error}`;
         }
@@ -173,7 +225,9 @@ export class RemoteAntigravityInvocation implements AntigravityInvocation {
     private saveState(result: ExecutionResult | undefined): void {
         let collected: CollectedGoalSession | undefined;
         try {
-            collected = this.stage.collect();
+            // Judged before it is saved: a snapshot that cannot be resumed must
+            // not replace the last valid store, which a manual Continue resumes.
+            collected = this.stage.collect(returned => storeProblem(returned, this.conversationId));
         } catch (error) {
             this.unsaved = true;
             this.error = `Could not save the Antigravity conversation store returned by the remote goal invocation: ${(error as Error).message}`;
@@ -183,7 +237,7 @@ export class RemoteAntigravityInvocation implements AntigravityInvocation {
             this.unstarted = true;
             return;
         }
-        this.error = storeProblem(collected);
+        this.error = collected ? collected.rejected : storeProblem(collected, this.conversationId);
         this.unsaved = Boolean(this.error);
     }
 
@@ -214,11 +268,24 @@ export class RemoteAntigravityInvocation implements AntigravityInvocation {
 
 }
 
-/** Why a returned store cannot be resumed, if it cannot. */
-function storeProblem(collected: CollectedGoalSession | undefined): string | undefined {
-    if (!collected) return 'The remote goal invocation did not return its Antigravity conversation store, so the goal cannot resume the conversation';
-    if (!collected.files.length) return 'The remote goal invocation returned an empty Antigravity conversation store, so the goal cannot resume the conversation';
-    if (!collected.changed.length) return 'The remote goal invocation recorded nothing in the Antigravity conversation store, so the goal cannot resume the conversation';
+/**
+ * Why a returned store cannot be resumed, if it cannot: it is missing, empty
+ * or unchanged, or, once the conversation is known, its conversation database
+ * is missing, empty or unchanged.
+ */
+function storeProblem(returned: ReturnedGoalSession | undefined, conversationId: string | undefined): string | undefined {
+    if (!returned) return 'The remote goal invocation did not return its Antigravity conversation store, so the goal cannot resume the conversation';
+    if (!returned.files.length) return 'The remote goal invocation returned an empty Antigravity conversation store, so the goal cannot resume the conversation';
+    if (!returned.changed.length) return 'The remote goal invocation recorded nothing in the Antigravity conversation store, so the goal cannot resume the conversation';
+    if (!conversationId) return undefined;
+    const database = antigravityConversationDatabase(conversationId);
+    const returnedDatabase = returned.files.find(file => file.name === database);
+    if (!returnedDatabase?.content.length) {
+        return `The remote goal invocation returned an Antigravity conversation store without the database of conversation ${conversationId}, so the goal cannot resume the conversation`;
+    }
+    if (!returned.changed.includes(database)) {
+        return `The remote goal invocation recorded nothing in the database of Antigravity conversation ${conversationId}, so the goal cannot resume the conversation`;
+    }
     return undefined;
 }
 
@@ -273,7 +340,8 @@ export async function startRemoteAntigravityInvocation(
         ...launch.runOptions, stdinData: message, preserveOutputOnTimeout: true,
         ...(options.signal && { signal: launch.runOptions.signal ? AbortSignal.any([launch.runOptions.signal, options.signal]) : options.signal }),
     };
-    return new RemoteAntigravityInvocation(hooks => run(launch.config, spec, runOptions, hooks), stage);
+    return new RemoteAntigravityInvocation(hooks => run(launch.config, spec, runOptions, hooks), stage,
+        { conversationId: options.conversationId, signal: runOptions.signal });
 }
 
 /**
