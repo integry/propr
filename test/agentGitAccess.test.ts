@@ -20,6 +20,16 @@ const agentFs = {
     rm: (file: string, options: { force: boolean }) => fs.rm(fixturePath(file), options),
 };
 await mock.module('node:fs/promises', { defaultExport: agentFs });
+const capturedScopes: import('@propr/shared').GitHubTokenScope[] = [];
+await mock.module('../packages/core/src/auth/githubTokenScopeStore.js', { namedExports: {
+    recordGitHubTokenScope: async (scope: import('@propr/shared').GitHubTokenScope) => { capturedScopes.push(scope); },
+} });
+const previousFetch = globalThis.fetch;
+globalThis.fetch = async (url, init) => {
+    if (init?.method === 'DELETE' && String(url) === 'https://api.github.com/installation/token') return new Response(null, {status: 204});
+    assert.equal(String(url), 'https://api.github.com/installation/repositories?per_page=100&page=1');
+    return Response.json({total_count: 2, repositories: [{id: 1, full_name: 'owner/task'}, {id: 2, full_name: 'owner/related'}]});
+};
 const oldRoot = process.env.GIT_CLONES_BASE_PATH;
 process.env.GIT_CLONES_BASE_PATH = root;
 let repositories: Array<{ name: string; contextRepositories?: unknown }> = [];
@@ -32,11 +42,11 @@ await mock.module('../packages/core/src/config/configManager.js', {
     namedExports: { loadMonitoredReposStrict: async () => repositories },
 });
 await mock.module('../packages/core/src/auth/githubAuth.js', {
-    namedExports: { getAuthenticatedOctokit: async () => ({
+    namedExports: { githubInstallationAuthMode: 'app', getAuthenticatedOctokit: async () => ({
         auth: async (options: Record<string, unknown>) => {
             requests.push(options);
             if (rejectOptional && (options.permissions as Record<string, string>)?.checks) throw Object.assign(new Error('Permission not granted'), { status: 422 });
-            return { token: 'agent-scoped-token', permissions: options.permissions ? permissions ?? options.permissions : granted };
+            return { token: 'agent-scoped-token', permissions: options.permissions ? permissions ?? options.permissions : granted ?? { contents: 'write' }, repositoryIds: options.repositoryIds };
         },
         request: async (_route: string, params: { repo: string }) => {
             if (params.repo === missingRepository) throw Object.assign(new Error('Not Found'), { status: 404 });
@@ -50,6 +60,7 @@ const options = {
     issueRef: { repoOwner: 'owner', repoName: 'task', number: 1 },
 };
 beforeEach(async () => {
+    capturedScopes.length = 0;
     repositories = []; requests = []; permissions = undefined; granted = undefined; rejectOptional = false; missingRepository = undefined;
     for (const directory of [root, legacyRoot]) {
         await fs.rm(directory, { recursive: true, force: true });
@@ -57,6 +68,7 @@ beforeEach(async () => {
     }
 });
 after(async () => {
+    globalThis.fetch = previousFetch;
     await fs.rm(root, { recursive: true, force: true });
     await fs.rm(legacyRoot, { recursive: true, force: true });
     if (oldRoot === undefined) delete process.env.GIT_CLONES_BASE_PATH;
@@ -261,6 +273,7 @@ test('a grant removed after discovery retries required scope without widening re
     repositories = [{ name: 'owner/task', contextRepositories: 'none' }];
     const result = await prepareAgentGitAccess(options);
     assert.equal(result.githubToken, 'agent-scoped-token');
+    assert.deepEqual(capturedScopes.at(-1)?.droppedOptionalPermissions, ['checks']);
     assert.deepEqual(requests.slice(1), [
         { type: 'installation', refresh: true, permissions: { ...AGENT_READ_PERMISSIONS, checks: 'read' }, repositoryIds: [1] },
         { type: 'installation', refresh: true, permissions: AGENT_READ_PERMISSIONS, repositoryIds: [1] },
@@ -289,8 +302,9 @@ test('relay minting discovers grants and preserves scope through an optional-per
         });
     });
     const auth = createRelayAuth({ relayUrl: 'https://relay.example.test', relayToken: 'relay-secret' });
-    const token = await mintAgentGitHubToken({ auth } as unknown as import('../packages/core/src/auth/githubAuth.js').PaginatedOctokitInstance, false, [1, 2]);
-    assert.equal(token, 'relay-read-token');
+    const token = await mintAgentGitHubToken({ auth } as unknown as import('../packages/core/src/auth/githubAuth.js').PaginatedOctokitInstance, false, [{id: 1, fullName: 'owner/task'}, {id: 2, fullName: 'owner/related'}]);
+    assert.equal(token.token, 'relay-read-token');
+    assert.deepEqual(token.scope.droppedOptionalPermissions, ['actions']);
     assert.deepEqual(bodies, [
         {},
         { permissions: { ...AGENT_READ_PERMISSIONS, actions: 'read' }, repository_ids: [1, 2] },
@@ -325,4 +339,31 @@ test('cleanup propagates non-contention errors without retrying or deleting anot
     const open = t.mock.method(agentFs, 'open', async () => { throw Object.assign(new Error('Denied'), { code: 'EACCES' }); });
     await assert.rejects(prepareAgentGitAccess(options), { code: 'EACCES' });
     assert.equal(open.mock.callCount(), 1);
+});
+
+test('installation-wide grants enumerate every page with the freshly minted token, never the worker credential', async t => {
+    const pages: number[] = [];
+    t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+        assert.equal((init.headers as Record<string, string>).authorization, 'Bearer agent-scoped-token');
+        assert.equal(init.redirect,'error');
+        const page = Number(new URL(url).searchParams.get('page')); pages.push(page);
+        return Response.json({total_count:101,repositories:Array.from({length:page === 1 ? 100 : 1}, (_,i)=>{
+            const id = (page - 1) * 100 + i + 1; return {id, full_name: `acme/r${id}`};
+        })});
+    });
+    const result = await prepareAgentGitAccess({...options,taskId:'run-1'});
+    assert.equal(result.githubToken,'agent-scoped-token');
+    assert.deepEqual(pages,[1,2]); assert.equal(capturedScopes[0].repositories.length,101);
+    assert.deepEqual(capturedScopes[0].repositories.at(-1),{id:101,fullName:'acme/r101'});
+    assert.doesNotMatch(JSON.stringify(capturedScopes), /agent-scoped-token|worker-write-token/);
+});
+
+test('a changing grant inventory revokes the fresh token and records no scope', async t => {
+    const methods:string[]=[];
+    t.mock.method(globalThis,'fetch',async (_url:string, init:RequestInit) => {
+        methods.push(init.method ?? 'GET');
+        return init.method==='DELETE' ? new Response(null,{status:204}) : Response.json({total_count:2,repositories:[{id:1,full_name:'acme/a'}]});
+    });
+    await assert.rejects(prepareAgentGitAccess(options),/Incomplete granted repository inventory/);
+    assert.deepEqual(methods,['GET','DELETE']); assert.deepEqual(capturedScopes,[]);
 });

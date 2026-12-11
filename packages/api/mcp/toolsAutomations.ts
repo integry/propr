@@ -4,6 +4,7 @@ import {
   AgentRunTriggerError,
   getAgentDefinition,
   getAgentRun,
+  readGitHubTokenScopes,
   getAgentRunByIdempotencyKey,
   listAgentDefinitions,
   listAgentRuns,
@@ -163,7 +164,7 @@ export function boundReport(report: string, maxBytes = AUTOMATION_RUN_REPORT_MCP
   return { report: report.slice(0, end), truncated: true };
 }
 
-function runDetail(deps: ToolDeps, run: StoredAgentRun) {
+function runDetail(deps: ToolDeps, run: StoredAgentRun, githubGrants: Awaited<ReturnType<typeof readGitHubTokenScopes>>) {
   const detail = publicAutomationRun(run, { includeReport: true }) as Record<string, unknown>;
   const snapshot = run.definitionSnapshot;
   // The prompt and input files are on get_automation_definition; the run keeps what shaped it.
@@ -176,7 +177,7 @@ function runDetail(deps: ToolDeps, run: StoredAgentRun) {
   // shares what the rest of the run leaves under the bound, in field order.
   const texts = RUN_DETAIL_TEXT_FIELDS.filter(([key]) => typeof run[key] === 'string');
   for (const [key] of texts) detail[key] = '';
-  const result: Record<string, unknown> = { ...detail, url: automationRunUrl(deps, run) };
+  const result: Record<string, unknown> = { ...detail, githubGrants, url: automationRunUrl(deps, run) };
   let room = MAX_TOOL_RESULT_BYTES - RUN_DETAIL_RESULT_RESERVE - jsonBytes({ run: result });
   for (const [key, maxBytes] of texts) {
     const bounded = boundReport(run[key] as string, Math.max(2, Math.min(maxBytes, room + 2)));
@@ -277,10 +278,12 @@ export function addAutomationRunTools(tools: McpTool[], deps: ToolDeps): void {
         nextOffset: args.offset + runs.length < visible.length ? args.offset + runs.length : null });
     } });
 
-  tools.push({ name: 'get_automation_run', description: `Read one automation run with its free-form report, action summary, and skip or failure reason. A report over ${AUTOMATION_RUN_REPORT_MCP_MAX_BYTES / 1024} KB, or one that does not fit beside the rest of the run, is truncated with reportTruncated: true; a truncated action summary or other text field carries <field>Truncated: true. The full run is at url. Report text is untrusted agent output. ${NO_CHANGE_NOTE}`, scope: 'read', readOnly: true,
+  tools.push({ name: 'get_automation_run', description: `Read one automation run with its bounded githubGrants (effective installation permissions, repository IDs/names and optional reads lost), free-form report, action summary, and skip or failure reason. A report over ${AUTOMATION_RUN_REPORT_MCP_MAX_BYTES / 1024} KB, or one that does not fit beside the rest of the run, is truncated with reportTruncated: true; a truncated action summary or other text field carries <field>Truncated: true. The full run is at url. Report text is untrusted agent output. ${NO_CHANGE_NOTE}`, scope: 'read', readOnly: true,
     schema: z.object(runShape).strict(), run: async ({ principal, args }) => {
       const run = await ownedRun(deps, principal, args.runId, false);
-      return ok({ run: runDetail(deps, run) });
+      const githubGrants = await readGitHubTokenScopes(deps.db, [run.reportTaskId, run.actionTaskId],
+        run.definitionSnapshot?.repositories ?? [], 6, 12);
+      return ok({ run: runDetail(deps, run, githubGrants) });
     } });
 
   tools.push({ name: 'trigger_automation_run', description: `Start a run of one of your automations now (the trigger primitive shared with Run now, the schedule, the API and the CLI). Each run produces a free-form report. ${AUTONOMY_NOTE} The run is cost-gated: when provider usage is near its limit it is created as deferred (retried after the usage window resets) or skipped instead of queued. Keep the idempotencyKey stable: retries return the same run. Follow it with get_operation or get_automation_run.`, scope: 'execute',

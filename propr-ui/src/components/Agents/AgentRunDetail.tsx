@@ -1,3 +1,4 @@
+import { GitHubTokenScopes } from '../GitHubTokenScopes';
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Ban, Check, Copy, ExternalLink, Loader2 } from 'lucide-react';
@@ -219,6 +220,7 @@ export const AgentRunDetail: React.FC<AgentRunDetailProps> = ({ definitionId, ru
       )}
       {actionError && <SystemAlert>{actionError}</SystemAlert>}
 
+      <GitHubTokenScopes scopes={run.githubGrants} />
       <AgentRunTriggerEvent run={run} />
 
       {run.state === 'awaiting_approval' && (

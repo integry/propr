@@ -1,7 +1,7 @@
 import { fetchUsageMetrics } from './taskHistoryUsage.js';
 import { loadAgentRunsByTask, taskModelIdentity } from './taskModelIdentity.js';
 import type { Response } from 'express';
-import { redactVisualPreviewValue } from '@propr/core';
+import { readGitHubTokenScopes, redactVisualPreviewValue } from '@propr/core';
 import { loadTaskBudget } from './taskBudget.js';
 import type { FlatRequest } from '../requestTypes.js';
 import { RedisClientType } from 'redis';
@@ -40,6 +40,11 @@ export function createTaskHistoryRoutes(deps: TaskHistoryRoutesDeps) {
 
       const dbResult = await getHistoryFromDb(db, taskId, previewReader);
       if (dbResult) {
+        if (dbResult.history.some(entry => (entry.metadata as {event?: string} | undefined)?.event === 'github.token_scope')) {
+          const info = dbResult.taskInfo;
+          const visible = req.authorization?.role === 'admin' && req.authorization.permissions.includes('instance.manage_settings') ? 'all' : [`${info.repoOwner}/${info.repoName}`];
+          info.githubGrants = await readGitHubTokenScopes(db, [taskId], visible);
+        }
         const budget = await loadTaskBudget(db, redisClient, taskId, dbResult.history);
         sendSafeJson(res, redactVisualPreviewValue({ taskId, ...dbResult, ...(budget ? { budget } : {}) }));
         return;
