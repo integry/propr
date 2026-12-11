@@ -130,6 +130,8 @@ interface SetupWizardLeftPaneProps {
   onPaste: (e: React.ClipboardEvent<HTMLTextAreaElement>) => void;
   files: PlannerAttachment[];
   localFiles?: File[];
+  failedUploads?: File[];
+  dismissUpload?: (file: File) => void;
   draftId?: string;
   onRemoveFile: (attachmentId: string) => void;
   onRemoveLocalFile?: (fileIndex: number) => void;
@@ -174,6 +176,18 @@ function PlanSourceSelector({ importing, onModeChange, modeChangeDisabled, compo
   );
 }
 
+function PendingUploads({ files, disabled, retry, dismiss }: {
+  files?: File[]; disabled: boolean; retry: (file: File) => Promise<void>; dismiss?: (file: File) => void;
+}) {
+  return files?.map((file, index) => (
+    <div key={index} className="flex items-center gap-2 text-sm text-red-700">
+      <span>Not uploaded: {file.name}</span>
+      <button type="button" className="underline" disabled={disabled} onClick={() => retry(file)}>Retry upload</button>
+      <button type="button" className="underline" disabled={disabled} onClick={() => dismiss?.(file)}>Remove</button>
+    </div>
+  ));
+}
+
 function ComposerIssueSources(props: Pick<SetupWizardLeftPaneProps, 'importing' | 'prompt' | 'isNewMode' | 'selectedRepo' | 'repository' | 'localFiles' | 'files' | 'onUploadFile'> & { disabled: boolean }) {
   if (props.importing) return null;
   const names = props.isNewMode ? props.localFiles?.map(file => file.name) : props.files?.map(file => file.originalName);
@@ -204,6 +218,8 @@ export const SetupWizardLeftPane: React.FC<SetupWizardLeftPaneProps> = ({
   onPaste,
   files,
   localFiles = [],
+  failedUploads,
+  dismissUpload,
   draftId,
   onRemoveFile,
   onRemoveLocalFile,
@@ -300,6 +316,7 @@ export const SetupWizardLeftPane: React.FC<SetupWizardLeftPaneProps> = ({
                 onUploadFile={onUploadFile}
                 attachButtonPressed={attachButtonPressed}
               />
+              <PendingUploads files={failedUploads} disabled={composerDisabled} retry={onUploadFile} dismiss={dismissUpload} />
               {!hideManualFileSelector && (
                 <ManualFileSelector
                   manualFiles={manualFiles}

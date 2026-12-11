@@ -1,5 +1,6 @@
 import { estimateTokens } from '../../utils/tokenCalculation.js';
 import { AttachmentService, type Attachment } from '../attachmentService.js';
+import { isPartialTextUpload } from '../attachmentText.js';
 import { parseDraftAttachments } from './previewUtils.js';
 import { PlannerTextSourceError } from './planningErrors.js';
 import { getEffectiveTokenLimit, DEFAULT_CONTEXT_LEVEL } from '../../config/modelLimits.js';
@@ -15,10 +16,11 @@ export async function loadPlannerTextSources(attachments: Attachment[], tokenLim
   for (const attachment of attachments.filter(a => a.type === 'text')) {
     let text: string;
     try {
-      text = new TextDecoder('utf-8', { fatal: true }).decode(await AttachmentService.getAttachmentContent(attachment.storedPath));
+      text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await AttachmentService.getAttachmentContent(attachment.storedPath));
     } catch {
       throw new PlannerTextSourceError('unreadable');
     }
+    if (isPartialTextUpload(text)) throw new PlannerTextSourceError('partial');
     const name = attachment.originalName.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
     const entry = `    <text name="${name}"><![CDATA[${text.replaceAll(']]>', ']]]]><![CDATA[>')}]]></text>`;
     tokens += estimateTokens(entry);

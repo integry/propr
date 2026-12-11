@@ -176,3 +176,18 @@ test('normal planner uploads reject an oversized Markdown specification instead 
     assert.equal(existsSync(tempPath), false);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test('planner rejects malformed UTF-8 bytes before saving or publishing attachment metadata', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'propr-plan-upload-utf8-'));
+  const tempPath = join(root, 'upload');
+  try {
+    for (const options of [{ fullTextRequired: true }, { planImport: true }]) {
+      writeFileSync(tempPath, Buffer.from([0x61, 0xc3, 0x28, 0x62]));
+      await assert.rejects(AttachmentService.processUpload(uploadedFile(tempPath), DRAFT_ID, {
+        ...options, tempRoot: root, storageRoot: root, persistAttachment: async () => assert.fail('must not save corrupted text'),
+      }), /UTF-8.*reattach/);
+      assert.equal(existsSync(tempPath), false);
+      assert.deepEqual(readdirSync(join(root, DRAFT_ID)), []);
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

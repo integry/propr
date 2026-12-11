@@ -77,3 +77,23 @@ test('normal plan generation sends the uploaded Markdown to the file-writing age
     return /text attachment could not be read/i.test(message) && !message.includes('internal-path');
   });
 });
+
+test('legacy head-and-tail attachments require reattachment before preview, generation or import', async () => {
+  const { checkPlannerTextSources } = await import('../packages/core/src/services/planning/plannerTextSources.js');
+  const { buildPlanImportSource } = await import('../packages/core/src/services/taskPlanning/planImport.js');
+  const temp = path.join(root, 'legacy-upload');
+  await writeFile(temp, 'α'.repeat(100_001));
+  // Generate a genuine legacy file, including the marker and its original offsets.
+  const attachment = await AttachmentService.processUpload({
+    fieldname: 'file', originalname: 'legacy.md', encoding: '7bit', mimetype: 'text/markdown', size: 200_002,
+    destination: root, filename: 'legacy-upload', path: temp,
+  }, id, { tempRoot: root, storageRoot: root, persistAttachment: async () => {} });
+  await assert.rejects(checkPlannerTextSources(JSON.stringify([attachment]), {
+    modelForDraft: async () => 'codex:gpt-5.3-codex', prompt: 'Plan the attached requirements.',
+  }), error => /truncated.*reattach/.test(getSafePlannerFailureMessage(error)));
+  await assert.rejects(loadPlannerTextSources([attachment], 1_000_000), /truncated.*reattach/);
+  await assert.rejects(buildPlanImportSource('', [attachment]), /reattach/);
+
+  await writeFile(attachment.storedPath, 'A complete source can mention ... [TRUNCATED BY PROPR: REMOVED 75001 CHARS] ... as documentation.');
+  assert.match((await loadPlannerTextSources([attachment], 1_000_000)).section, /A complete source/);
+});
