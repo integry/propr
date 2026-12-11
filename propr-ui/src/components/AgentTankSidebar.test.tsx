@@ -99,6 +99,29 @@ afterEach(() => {
 });
 
 describe('AgentTankSidebar Claude metrics', () => {
+  it('renders independent canonical-only aliases with model quotas, staleness and explicit unavailable states', async () => {
+    const row = { name: 'weekend', accountProvider: 'codex', usage: {}, accountState: 'fresh' as const,
+      windows: [{ type: 'weekly', label: 'Weekly quota', model: 'Pro model', used_percent: null, remaining_percent: 66,
+        resets_at: '2027-01-03T08:00:00Z', resets_in_seconds: null }] };
+    mockGetAgentTankUsage.mockResolvedValue({ enabled: true, mode: 'bundled', agents: {
+      weekend: row, overnight: { ...row, name: 'overnight', accountState: 'stale',
+        windows: [{ ...row.windows[0], used_percent: 9 }] },
+      unused: { name: 'unused', usage: {}, accountProvider: 'codex', accountState: 'unknown' },
+      offline: { name: 'offline', usage: {}, accountProvider: 'codex', accountState: 'error' },
+    }, stale: ['overnight'], measuredAt: { overnight: '2026-12-10T18:35:00Z' } });
+    await renderSidebar();
+    const fresh = await screen.findByRole('button', { name: /weekend/ });
+    expect(fresh).toHaveTextContent('34%');
+    const stale = screen.getByRole('button', { name: /overnight/ });
+    expect(stale).toHaveTextContent('9%');
+    expect(stale.parentElement).toHaveAttribute('data-stale', 'true');
+    fireEvent.click(fresh);
+    expect(screen.getByText('Pro model')).toBeInTheDocument();
+    expect(screen.getByText('Weekly quota')).toBeInTheDocument();
+    expect(screen.getAllByText('Not measured').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('Unavailable').length).toBeGreaterThan(0);
+  });
+
   it('renders the Fable weekly quota alongside Session, Weekly and Sonnet', async () => {
     await renderSidebar();
 

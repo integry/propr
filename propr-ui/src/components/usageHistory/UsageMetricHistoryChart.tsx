@@ -21,7 +21,7 @@ interface UsageMetricHistoryChartProps {
   /** Where the current period began. */
   periodStart: number;
   /** The live value the sidebar row shows, so the line ends on it. */
-  currentPercent: number;
+  currentPercent?: number;
   height?: number;
 }
 

@@ -27,3 +27,11 @@ test('legacy model pools retain identities, percentages and resets without becom
   ]);
   assert.equal(accountUsageWindows({ name: 'arbitrary', usage }, captured).weekly, undefined);
 });
+
+test('two canonical model pools with the same window label do not fork or overwrite each other’s metric series', () => {
+  const base = { type: 'weekly', label: 'Weekly', model: 'Gemini', used_percent: 67, remaining_percent: null,
+    resets_in_seconds: null, resets_at: null };
+  const status = { name: 'night', usage: {}, windows: [base, { ...base, model: 'Claude' }] };
+  const rows = normalizeUsageWindows(status, 'agy', captured);
+  assert.equal(new Set(rows.map(row => row.metricKey)).size, 2);
+});

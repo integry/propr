@@ -43,6 +43,8 @@ export interface AgentStatusResponse {
     name: string;
     /** When present, name is the exact configured account alias, not a provider ID. */
     accountProvider?: string;
+    /** Internal, non-enumerable provenance, never copy or expose credentials or paths. */
+    accountScope?: string;
     accountState?: AgentTankAccountState;
     usage: Record<string, unknown>;
     metadata?: Record<string, unknown>;

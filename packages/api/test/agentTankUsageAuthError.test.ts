@@ -84,3 +84,27 @@ test('a Claude row measured now with an OAuth-expired error is kept with the exp
   assert.match(response.agents?.claude.error ?? '', /Claude login has expired/);
   assert.equal(response.agents?.codex, codex);
 });
+
+test('account-scoped rows bypass the legacy provider cache and resolve expired credentials by exact alias', async () => {
+  const quota = { type: 'weekly', label: 'Weekly', model: null, used_percent: 20, remaining_percent: 80,
+    resets_at: null, resets_in_seconds: null };
+  const captured = '2026-12-09T08:00:00Z';
+  const base = { accountProvider: 'claude', usage: {}, windows: [quota], lastUpdated: captured };
+  snapshot = {
+    team: { ...base, name: 'team', accountState: 'stale' },
+    spare: { ...base, name: 'spare', accountState: 'stale' },
+    personal: { ...base, name: 'personal', accountState: 'fresh' },
+    missing: { accountProvider: 'codex', name: 'missing', usage: {}, accountState: 'unknown' },
+  };
+  view = { agents: { claude }, measuredAt: {}, stale: [] };
+  const checked: string[] = [];
+  const response = await readAgentTankUsageResponse({ claudeLoginsExpired: async alias => {
+    checked.push(String(alias)); return alias === 'spare';
+  } });
+  assert.deepEqual(checked, ['team', 'spare']);
+  assert.deepEqual(Object.keys(response.agents ?? {}), ['team', 'spare', 'personal', 'missing']);
+  assert.deepEqual(response.stale, ['team']);
+  assert.deepEqual({ ...response.measuredAt }, { team: captured, personal: captured });
+  assert.equal((response.agents?.spare as { authError?: string }).authError, 'expired');
+  assert.equal(response.agents?.missing.accountState, 'unknown');
+});

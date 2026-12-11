@@ -19,8 +19,13 @@ function resetTime(absolute: unknown, seconds: unknown, capturedAt: Date): strin
   return Number.isFinite(reset.getTime()) ? reset.toISOString() : null;
 }
 
-function makeWindow(type: string, label: string, model: string | null, used: unknown, remaining: unknown,
-  absolute: unknown, seconds: unknown, capturedAt: Date, metricKey?: string): AgentTankUsageWindow | undefined {
+interface WindowInput {
+  type: string; label: string; model: string | null; used: unknown; remaining: unknown;
+  absolute: unknown; seconds: unknown; metricKey?: string;
+}
+
+function makeWindow(input: WindowInput, capturedAt: Date): AgentTankUsageWindow | undefined {
+  const { type, label, model, used, remaining, absolute, seconds, metricKey } = input;
   const left = percent(remaining);
   const value = percent(used) ?? (left !== undefined ? 100 - left : undefined);
   if (!type || type === 'unknown' || value === undefined) return undefined;
@@ -48,8 +53,9 @@ function legacyWindows(usage: Value, capturedAt: Date): AgentTankUsageWindow[] {
       if (!row) continue;
       const model = scope || implicitScope;
       const label = typeof row.label === 'string' && row.label ? row.label : defaultLabel;
-      const window = makeWindow(type, scope ? `${scope} ${label}` : label, model, percent(row.percentUsed) ?? row.percent,
-        row.percentLeft, row.resetsAt, row.resetsInSeconds, capturedAt, scope ? `${scope}:${key}` : key);
+      const window = makeWindow({ type, label: scope ? `${scope} ${label}` : label, model,
+        used: percent(row.percentUsed) ?? row.percent, remaining: row.percentLeft, absolute: row.resetsAt,
+        seconds: row.resetsInSeconds, metricKey: scope ? `${scope}:${key}` : key }, capturedAt);
       if (window) windows.push(window);
     }
   }
@@ -64,8 +70,8 @@ function legacyWindows(usage: Value, capturedAt: Date): AgentTankUsageWindow[] {
     const type = typeof row.cycle === 'string' ? (modelCycles[row.cycle] ?? row.cycle) : 'session';
     const model = typeof row.group === 'string' && row.group ? row.group : row.model;
     const left = percent(row.usageLeft);
-    const window = makeWindow(type, row.model, model, left !== undefined ? 100 - left : row.percentUsed,
-      left, row.resetsAt, row.resetsInSeconds, capturedAt, `model:${row.model}`);
+    const window = makeWindow({ type, label: row.model, model, used: left !== undefined ? 100 - left : row.percentUsed,
+      remaining: left, absolute: row.resetsAt, seconds: row.resetsInSeconds, metricKey: `model:${row.model}` }, capturedAt);
     if (window) windows.push(window);
   }
   return windows;
@@ -80,8 +86,8 @@ export function normalizeUsageWindows(status: AgentStatusResponse, provider: str
     w.model && (provider === 'agy' || provider === 'antigravity') ? w.label : '']);
   for (const input of status.windows ?? []) {
     if (!input || typeof input.type !== 'string' || (input.model !== null && typeof input.model !== 'string')) continue;
-    const w = makeWindow(input.type, input.label, input.model, input.used_percent, input.remaining_percent,
-      input.resets_at, input.resets_in_seconds, capturedAt, input.metricKey);
+    const w = makeWindow({ ...input, used: input.used_percent, remaining: input.remaining_percent,
+      absolute: input.resets_at, seconds: input.resets_in_seconds }, capturedAt);
     if (!w) continue;
     const id = scope(w);
     if (covered.has(id)) continue;

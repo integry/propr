@@ -1,4 +1,5 @@
 import React from 'react';
+import { agentTankWindowKey } from '@propr/shared';
 import type { AgentUsageData } from '../api/revertApi';
 import { getModelDisplayName } from '../utils/modelDisplay';
 import { stripRemainingSuffix } from '../utils/usageMetricLabels';
@@ -6,6 +7,7 @@ import { stripRemainingSuffix } from '../utils/usageMetricLabels';
 // Visible provider labels keyed by ProPR-facing provider key.
 const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   antigravity: 'Antigravity',
+  claude: 'Claude', codex: 'Codex', gemini: 'Gemini',
 };
 
 // Order providers appear in the status list. Codex must appear before Antigravity.
@@ -13,7 +15,17 @@ const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
 const PROVIDER_ORDER = ['claude', 'gemini', 'codex', 'antigravity'];
 
 export function getProviderDisplayName(name: string): string {
-  return PROVIDER_DISPLAY_NAMES[name.toLowerCase()] ?? (name.charAt(0).toUpperCase() + name.slice(1));
+  return PROVIDER_DISPLAY_NAMES[name] ?? name;
+}
+
+export function accountDisplayName(agent: AgentUsageData): string {
+  return agent.accountProvider && agent.accountProvider !== agent.name ? agent.name : getProviderDisplayName(agent.name);
+}
+
+export function accountStatusLabel(agent: AgentUsageData): string | undefined {
+  if (agent.accountState === 'unknown') return 'Not measured';
+  if (agent.accountState === 'error') return 'Unavailable';
+  return undefined;
 }
 
 export function getProviderRank(name: string): number {
@@ -106,6 +118,8 @@ export interface UsageMetric {
   group?: string;
   percent: number;
   resetsIn?: string;
+  resetsAt?: string;
+  stale?: boolean;
   // Agent Tank history series key (`session`, `weeklyAll`, `fiveHour`,
   // `model:<quota>`), so the row can look up its own usage line.
   historyKey?: string;
@@ -147,8 +161,37 @@ function groupedAntigravityQuota(
   return null;
 }
 
+function canonicalMetrics(agent: AgentUsageData): UsageMetric[] {
+  const metrics: UsageMetric[] = [];
+  if (agent.windows?.length) {
+    for (const window of agent.windows) {
+      const percent = window.used_percent ?? (window.remaining_percent === null ? null : 100 - window.remaining_percent);
+      if (typeof percent !== 'number' || !Number.isFinite(percent) || percent < 0 || percent > 100) continue;
+      const label = window.label || window.type;
+      metrics.push({
+        label, ...(window.model && window.model !== label ? { group: window.model } : {}), percent, cycle: window.type,
+        historyKey: agentTankWindowKey(agent.accountProvider ?? agent.name, window),
+        ...(agent.accountState === 'stale' ? { stale: true } : {}),
+        ...(window.resets_at ? { resetsAt: window.resets_at,
+          title: `${label} · Resets at ${new Date(window.resets_at).toLocaleString()}` } : {}),
+      });
+    }
+  }
+  return metrics;
+}
+
 // Extract all usage metrics from agent data
 export function getAllMetrics(agent: AgentUsageData): UsageMetric[] {
+  const metrics: UsageMetric[] = [];
+  if (accountStatusLabel(agent)) return metrics;
+  if (agent.windows?.length) {
+    const canonical = canonicalMetrics(agent);
+    if (canonical.length || agent.accountProvider) return canonical;
+  }
+  return legacyMetrics(agent);
+}
+
+function legacyMetrics(agent: AgentUsageData): UsageMetric[] {
   const metrics: UsageMetric[] = [];
   if (!agent.usage) return metrics;
 
@@ -191,7 +234,7 @@ export function getAllMetrics(agent: AgentUsageData): UsageMetric[] {
   }
   // Gemini / Antigravity models
   if (agent.usage.models) {
-    const isAntigravity = agent.name.toLowerCase() === 'antigravity';
+    const isAntigravity = ['antigravity', 'agy'].includes((agent.accountProvider ?? agent.name).toLowerCase());
     for (const model of agent.usage.models) {
       const history = {
         historyKey: `model:${model.model}`,

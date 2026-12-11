@@ -70,6 +70,38 @@ async function withClaudeAuthError<T extends { agents: Record<string, AgentStatu
   };
 }
 
+/** Project account-owned snapshots directly; legacy provider cache entries cannot fill an alias. */
+async function accountUsageView(
+  rows: Record<string, AgentStatusResponse>, mode: string,
+  expiredOverride?: (alias?: string) => Promise<boolean>,
+): Promise<AgentTankUsageResponse> {
+  const agents = Object.fromEntries(Object.entries(rows));
+  const measuredAt: Record<string, string> = Object.create(null);
+  const stale: string[] = [];
+  let configs: Promise<AgentConfig[]> | undefined;
+  async function expired(alias: string) {
+    if (expiredOverride) return expiredOverride(alias);
+    try {
+      configs ??= configManager.loadAgents();
+      const account = (await configs).find(agent => agent.enabled && agent.type === 'claude' && agent.alias === alias);
+      if (!account) return false;
+      const { readStoredAgentAuth } = await import('./agentCredentialStore.js');
+      return (await readStoredAgentAuth(account)).status === 'expired';
+    } catch { return false; }
+  }
+  for (const [alias, status] of Object.entries(agents)) {
+    if (mode === 'bundled' && status.accountProvider === 'claude' && status.accountState !== 'fresh' && await expired(alias)) {
+      const row: AgentTankAuthErrorRow = { name: alias, accountProvider: 'claude', accountState: 'error',
+        usage: {}, error: CLAUDE_USAGE_LOGIN_EXPIRED, authError: 'expired' };
+      agents[alias] = row;
+      continue;
+    }
+    if (status.lastUpdated) measuredAt[alias] = status.lastUpdated;
+    if (status.accountState === 'stale') stale.push(alias);
+  }
+  return { enabled: true, mode, agents, measuredAt, ...(stale.length ? { stale } : {}) };
+}
+
 /**
  * Read the usage the sidebar shows. In bundled mode a probe that was skipped,
  * is still running or failed never hides the block: the last successful
@@ -77,7 +109,7 @@ async function withClaudeAuthError<T extends { agents: Record<string, AgentStatu
  * alongside it. `error` is set only when there is nothing to show at all.
  */
 export async function readAgentTankUsageResponse(
-  options: { observe?: boolean; claudeLoginsExpired?: () => Promise<boolean> } = {},
+  options: { observe?: boolean; claudeLoginsExpired?: (alias?: string) => Promise<boolean> } = {},
 ): Promise<AgentTankUsageResponse> {
   const settings = await configManager.loadAgentTankSettings();
   if (settings.mode === 'disabled') return { enabled: false };
@@ -85,6 +117,9 @@ export async function readAgentTankUsageResponse(
   // Observe the exact normalized snapshot before returning it, for either
   // transport. A stale entry is not a new observation.
   if (agents && options.observe) await configManager.observeAgentTankUsageSnapshot(agents);
+  if (agents && Object.values(agents).some(status => status.accountProvider)) {
+    return accountUsageView(agents, settings.mode, options.claudeLoginsExpired);
+  }
   if (settings.mode !== 'bundled') {
     return agents ? { enabled: true, mode: settings.mode, agents } : { enabled: true, mode: settings.mode, error: 'unreachable' };
   }

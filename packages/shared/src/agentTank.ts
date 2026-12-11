@@ -101,7 +101,9 @@ export function agentTankWindowKey(provider: string, window: AgentTankUsageWindo
   if (window.metricKey) return window.metricKey;
   const { type, model } = window;
   if (provider === 'agy' || provider === 'antigravity') {
-    if (model) return `model:${window.label || model}`;
+    // Canonical labels can be the same ("Weekly") on unrelated model pools.
+    // A matched legacy quota retains its historical metricKey; otherwise scope wins.
+    if (model) return JSON.stringify(['model', model, type, window.label]);
   }
   if (provider === 'claude' && type === 'weekly') {
     if (!model) return 'weeklyAll';

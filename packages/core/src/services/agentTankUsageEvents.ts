@@ -38,6 +38,10 @@ export function agentTankUsageFingerprint(status: AgentStatusResponse): string {
     return JSON.stringify({
         name: status.name,
         error: status.error ?? null,
+        accountProvider: status.accountProvider,
+        accountState: status.accountState,
+        accountScope: status.accountScope,
+        windows: stableUsageProjection(status.windows),
         usage: stableUsageProjection(status.usage)
     });
 }
@@ -123,7 +127,7 @@ export async function observeAgentTankUsageSnapshot(
             // A status object that omits its own name is still about the agent
             // it is keyed by; without the fallback every such agent would share
             // one baseline.
-            if (recordUsageFingerprint({ ...status, name: status.name || agent })) changed = true;
+            if (recordUsageFingerprint(status.name ? status : { ...status, accountScope: status.accountScope, name: agent })) changed = true;
         }
         if (!changed) return;
         await publish();
