@@ -5,15 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
-export interface ScopeEvidence {
-  kind: 'agent' | 'clone-transport';
-  authMode: string;
-  permissions: Record<string, string>;
-  repositorySelection: 'installation' | 'selected';
-  repositories: { id: number; fullName: string }[];
-  droppedOptionalPermissions: string[];
-  expiresAt: string | null;
-}
+import type { GitHubTokenScope } from '@propr/shared';
+
+export type ScopeEvidence = GitHubTokenScope;
 
 type Probe = { status: 'passed' | 'failed' | 'not_applicable' | 'not_run'; detail: string };
 type ProbeName = 'readRepository' | 'outsideRepository' | 'dryRunPush' | 'revoke';
@@ -123,8 +117,8 @@ const defaults: ScopedTokenProbeDependencies = {
   // Uses the same resolver and mint function as the actual launch. The
   // runtime import also keeps diagnostics out of unrelated API startup.
   mint: async repository => {
-    const core = await import('@propr/core') as unknown as { mintEffectiveAgentToken: Mint };
-    return core.mintEffectiveAgentToken(repository);
+    const { mintEffectiveAgentToken } = await import('@propr/core');
+    return mintEffectiveAgentToken(repository);
   },
   read: (repository, token) => githubStatus('/repos/' + repository, token),
   outside: knownOutsideRepository,

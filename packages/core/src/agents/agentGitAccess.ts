@@ -182,7 +182,7 @@ async function mintForRepositories(repository: string, repositories: string[] | 
         const [owner, repo] = name.split('/');
         try {
             const { data } = await octokit.request('GET /repos/{owner}/{repo}', { owner, repo });
-            return { id: data.id, fullName: data.full_name || name };
+            return { id: data.id, fullName: data.full_name };
         } catch (cause) {
             throw new Error(`Cannot resolve contextRepositories entry "${name}" for ${repository}. Correct or remove the entry in repository settings, and ensure the App installation can access it.`, { cause });
         }

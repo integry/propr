@@ -282,7 +282,7 @@ export function addAutomationRunTools(tools: McpTool[], deps: ToolDeps): void {
     schema: z.object(runShape).strict(), run: async ({ principal, args }) => {
       const run = await ownedRun(deps, principal, args.runId, false);
       const githubGrants = await readGitHubTokenScopes(deps.db, [run.reportTaskId, run.actionTaskId],
-        run.definitionSnapshot?.repositories ?? [], 6, 12);
+        run.definitionSnapshot?.repositories ?? [], { limit: 6, maxRepositories: 12 });
       return ok({ run: runDetail(deps, run, githubGrants) });
     } });
 

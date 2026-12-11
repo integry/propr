@@ -15,7 +15,19 @@ export function addScopedTokenPreflightTool(tools: McpTool[], deps: ToolDeps): v
     async run({ principal, args }) {
       await deps.policy.repository(principal, args.repository);
       if (!deps.scopedTokenPreflight) throw new McpError('TOKEN_PREFLIGHT_UNAVAILABLE', 'Scoped token preflight is unavailable.', 503);
-      return { status: 200, data: await deps.scopedTokenPreflight(args.repository) };
+      const report = await deps.scopedTokenPreflight(args.repository);
+      if (!report.scope) return { status: 200, data: report };
+      // A repository-limited MCP delegation cannot discover other installation repository names or IDs.
+      const granted = new Set(principal.grant.repositories.map(repository => repository.toLowerCase()));
+      const visible: typeof report.scope.repositories = [];
+      for (const repo of report.scope.repositories) {
+        if (repo.fullName.toLowerCase() === args.repository.toLowerCase()) { visible.push(repo); continue; }
+        if (!granted.has(repo.fullName.toLowerCase())) continue;
+        try { await deps.policy.repository(principal, repo.fullName); visible.push(repo); }
+        catch (error) { if (!(error instanceof McpError) || error.code !== 'REPOSITORY_FORBIDDEN') throw error; }
+      }
+      return { status: 200, data: { ...report, scope: { ...report.scope, repositories: visible,
+        omittedRepositories: report.scope.repositories.length - visible.length } } };
     },
   });
 }

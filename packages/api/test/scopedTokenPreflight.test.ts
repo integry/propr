@@ -97,16 +97,22 @@ test('REST rejects malformed target before invoking the diagnostic, then emits o
   assert.ok(!JSON.stringify(responses).includes(token));
 });
 
-test('MCP tool requires runtime management, authorizes the target, and returns identical report', async () => {
+test('MCP authorizes the target and removes unrelated repository names and IDs from the diagnostic report', async () => {
   const { check, events } = fixture();
   const tools: McpTool[] = [];
-  addScopedTokenPreflightTool(tools, { scopedTokenPreflight: check, policy: {
+  addScopedTokenPreflightTool(tools, { scopedTokenPreflight: async (target: string) => {
+    const report = await check(target);
+    report.scope?.repositories.push({ id: 53, fullName: 'private/unrelated' });
+    return report;
+  }, policy: {
     repository: async (_principal: unknown, repository: string) => { events.push('authorize:' + repository); },
   } } as unknown as ToolDeps);
   assert.equal(tools[0].permission, 'instance.manage_runtime');
   assert.equal(tools[0].scope, 'execute');
-  const response = await tools[0].run({ principal: {} as never, args: { repository: repo } });
+  const response = await tools[0].run({ principal: {grant:{repositories:[repo]}} as never, args: { repository: repo } });
   assert.equal(events[0], 'authorize:' + repo);
   assert.equal(response.status, 200);
   assert.equal((response.data as { ok: boolean }).ok, true);
+  assert.doesNotMatch(JSON.stringify(response.data), /private\/unrelated/);
+  assert.equal((response.data as {scope:{omittedRepositories:number}}).scope.omittedRepositories, 1);
 });

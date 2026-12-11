@@ -288,7 +288,7 @@ export function createToolCatalog(deps: ToolDeps): McpTool[] {
     latestEvent: await db('task_history').where({ task_id: args.taskId }).orderBy('history_id', 'desc').first('state', 'reason', 'timestamp'),
     ...await taskDetail({ db, redisClient }, { repository: args.repository, taskId: args.taskId }, principal.user.id,
       (repository, items, fields) => markMergedPullRequests(db, repository, items, fields)),
-    githubGrants: await readGitHubTokenScopes(db, [args.taskId], [args.repository], 6, 12),
+    githubGrants: await readGitHubTokenScopes(db, [args.taskId], [args.repository], { limit: 6, maxRepositories: 12 }),
     lineage: await taskLineage(db, args.taskId),
   }) });
   tools.push({

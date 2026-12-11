@@ -48,9 +48,9 @@ await mock.module('../packages/core/src/auth/githubAuth.js', {
             if (rejectOptional && (options.permissions as Record<string, string>)?.checks) throw Object.assign(new Error('Permission not granted'), { status: 422 });
             return { token: 'agent-scoped-token', permissions: options.permissions ? permissions ?? options.permissions : granted ?? { contents: 'write' }, repositoryIds: options.repositoryIds };
         },
-        request: async (_route: string, params: { repo: string }) => {
+        request: async (_route: string, params: { owner: string; repo: string }) => {
             if (params.repo === missingRepository) throw Object.assign(new Error('Not Found'), { status: 404 });
-            return { data: { id: params.repo === 'task' ? 1 : 2 } };
+            return { data: { id: params.repo === 'task' ? 1 : 2, full_name: `${params.owner}/${params.repo}` } };
         },
     }) },
 });

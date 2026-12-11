@@ -130,7 +130,11 @@ their reason kinds and `maxRunsPerIssue`, the loop bound of 3 runs per issue of 
 example daily issue triage) and those of enabled plugins, marked with the plugin's id and
 name. A template creates nothing; it is a starting point for a new automation.
 `list_automation_runs` lists a definition's runs newest first without report bodies,
-and `get_automation_run` returns one run with its report. A run started by an event has
+and `get_automation_run` (legacy alias `get_agent_run`) returns one run with its report.
+Its `githubGrants` field shows effective agent and clone-transport GitHub access for the
+linked tasks: grant mode, permissions, repository IDs/names, optional reads lost and
+expiry. Hidden or truncated repository names are counted, never disclosed. Older runs
+without recorded grants return an empty list; this does not assert that they had no access. A run started by an event has
 `trigger: "event"` and `triggerEvent`: the repository, plan, execution, issue number,
 reason kind and text, and links to the plan and the issue. A report over 200 KB is
 truncated with `reportTruncated: true`; the full report is at the run's `url`.
