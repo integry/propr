@@ -1,6 +1,7 @@
 import type { Request, Response } from 'express';
 import type { Knex } from 'knex';
 import { validateTaskId } from './validation.js';
+import { readDurableFollowupRuns } from './durableFollowupRuns.js';
 
 /** A run a follow-up's issue retry started, as the page that sent it reads it. */
 export interface FollowupRun {
@@ -59,6 +60,14 @@ export async function findFollowupRuns(db: Knex, source: { task_id: string; repo
   return runs.sort((a, b) => a.taskId.localeCompare(b.taskId));
 }
 
+function validFollowupLookup(query: Request['query'], commentId: number | null, dispatchId: string | null): boolean {
+  return commentId !== null ? query.dispatchId === undefined : dispatchId !== null && query.commentId === undefined;
+}
+
+function dispatchIdOf(value: unknown): string | null {
+  return typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value) ? value : null;
+}
+
 export function createTaskFollowupRunRoutes({ db }: { db: Knex }) {
   async function getFollowupRuns(req: Request, res: Response): Promise<void> {
     try {
@@ -74,8 +83,9 @@ export function createTaskFollowupRunRoutes({ db }: { db: Knex }) {
         return;
       }
       const commentId = commentIdOf(req.query.commentId);
-      if (commentId === null) {
-        res.status(400).json({ error: 'commentId must be the positive comment ID the follow-up returned' });
+      const dispatchId = dispatchIdOf(req.query.dispatchId);
+      if (!validFollowupLookup(req.query, commentId, dispatchId)) {
+        res.status(400).json({ error: 'Provide exactly one valid commentId or dispatchId from the follow-up receipt' });
         return;
       }
       const source = await db('tasks').where({ task_id: String(taskId) }).first('task_id', 'repository', 'issue_number') as
@@ -84,7 +94,15 @@ export function createTaskFollowupRunRoutes({ db }: { db: Knex }) {
         res.status(404).json({ error: 'Task not found' });
         return;
       }
-      const runs = source.issue_number
+      if (dispatchId) {
+        const receipt = source.issue_number
+          ? await readDurableFollowupRuns(db, { ...source, issue_number: source.issue_number }, dispatchId, String(userId))
+          : null;
+        if (!receipt) { res.status(404).json({ error: 'Follow-up receipt not found' }); return; }
+        res.json({ sourceTaskId: source.task_id, ...receipt });
+        return;
+      }
+      const runs = source.issue_number && commentId !== null
         ? await findFollowupRuns(db, { ...source, issue_number: source.issue_number }, { commentId, userId: String(userId) })
         : [];
       res.json({ sourceTaskId: source.task_id, commentId, runs });

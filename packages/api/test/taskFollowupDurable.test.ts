@@ -21,6 +21,7 @@ test('durable follow-up: exact source, atomic refusal and recovery of the origin
     assert.equal(first.status, 202, JSON.stringify(first.json));
     assert.equal(first.json.posted, false);
     const parent = await database('issue_dispatch_jobs').first();
+    assert.equal(first.json.dispatchId, parent.dispatch_id, 'the response exposes the exact acceptance receipt before publication');
     const accepted = JSON.parse(parent.payload);
     assert.deepEqual(accepted.durableRouteLabels, ['AI', 'llm-claude-opus-5-5']);
     assert.equal(accepted.retryRequesterId, 'user-1');
@@ -28,7 +29,9 @@ test('durable follow-up: exact source, atomic refusal and recovery of the origin
     assert.equal((await send('different request', 'newer')).status, 409);
     state.issueLabels = ['AI-done'];
     state.issueState = 'closed';
-    assert.equal((await send('retry', 'newer')).json.jobId, first.json.jobId);
+    const replay = (await send('retry', 'newer')).json;
+    assert.equal(replay.jobId, first.json.jobId);
+    assert.equal(replay.dispatchId, first.json.dispatchId);
     assert.equal(Number((await database('issue_dispatch_attempts').count('* as n').first())?.n), 1);
     assert.deepEqual(request.mock.calls.map(c => c.arguments[0]).filter(route => !route.startsWith('GET')), []);
 });

@@ -11469,7 +11469,7 @@ paths:
               $ref: "#/components/schemas/TaskFollowupRequest"
       responses:
         "202":
-          description: The comment was posted; the outcome distinguishes queued, batched, handled, refused, failed and unknown submissions. An issue retry refuses the comment, without posting it, while it restarts an earlier retry whose start was never confirmed; `restartedRequest` reports that restart.
+          description: The outcome distinguishes queued, batched, handled, refused, failed and unknown submissions. With durable dispatch, an accepted issue retry can return a dispatchId before its comment is posted. An issue retry can instead restart an earlier retry whose start was never confirmed; restartedRequest reports that restart.
           content:
             application/json:
               schema:
@@ -11515,7 +11515,7 @@ paths:
       operationId: getTaskFollowupRuns
       summary: Read the runs an issue follow-up started
       description: |-
-        Read-only. Returns the other runs of the task's repository and issue whose job carried the follow-up's own comment for the signed-in user, so the page that sent it can open the new run. Empty while the run has not started; it never posts or queues anything.
+        Read-only. Pass exactly one identifier from the follow-up receipt. A durable dispatch ID matches the exact source task and signed-in requester. A legacy comment ID matches the task’s repository, issue, and signed-in requester. Returns no runs until the request starts them; it never posts or queues anything.
 
         When the task, session or correlation id belongs to a goal, only the goal owner can use this route (others get `404`), and only for reads: other methods answer `409` and the goal controls must be used instead.
       tags:
@@ -11532,11 +11532,19 @@ paths:
             type: string
         - name: commentId
           in: query
-          required: true
-          description: The `commentId` the follow-up's receipt returned.
+          required: false
+          description: The comment ID from the receipt. Pass this or dispatchId, not both.
           schema:
             type: string
             pattern: ^[1-9]\d{0,15}$
+        - name: dispatchId
+          in: query
+          required: false
+          description: The durable dispatch ID from the receipt. Pass this or commentId, not both.
+          schema:
+            type: string
+            format: uuid
+            pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
       responses:
         "200":
           description: The runs found, possibly none yet.
@@ -11545,7 +11553,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/TaskFollowupRuns"
         "400":
-          description: The task ID or comment ID is invalid.
+          description: The task ID or receipt selector is invalid.
           content:
             application/json:
               schema:
@@ -11557,7 +11565,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/LegacyError"
         "404":
-          description: Task not found.
+          description: Task or authorized receipt not found.
           content:
             application/json:
               schema:
@@ -19640,6 +19648,11 @@ components:
           type: boolean
         commentId:
           type: integer
+        dispatchId:
+          description: An issue retry accepted before its comment is posted; use this receipt to look up its runs.
+          type: string
+          format: uuid
+          pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
         jobId:
           type: string
         sourceTaskId:
@@ -19675,7 +19688,6 @@ components:
         - success
         - state
         - posted
-        - commentId
         - sourceTaskId
       additionalProperties: false
       description: "Result of posting a follow-up comment. `state: unknown` means inspect the job before retrying."
@@ -19686,6 +19698,17 @@ components:
           type: string
         commentId:
           type: integer
+        dispatchId:
+          description: The exact requested durable receipt, when looked up by dispatch ID.
+          type: string
+          format: uuid
+          pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
+        posted:
+          description: Whether the durable follow-up comment was confirmed on GitHub.
+          type: boolean
+        settled:
+          description: Whether the durable dispatch finished; no more runs will be created.
+          type: boolean
         runs:
           type: array
           items:
@@ -19703,10 +19726,9 @@ components:
           description: Empty until the run the follow-up requested has started.
       required:
         - sourceTaskId
-        - commentId
         - runs
       additionalProperties: false
-      description: The runs an issue follow-up started, for the signed-in user who posted it.
+      description: The runs an issue follow-up started, for the signed-in user who requested it.
     TaskHistory:
       type: object
       properties:
@@ -19866,6 +19888,11 @@ components:
           type: boolean
         commentId:
           type: integer
+        dispatchId:
+          description: An issue retry accepted before its comment is posted; use this receipt to look up its runs.
+          type: string
+          format: uuid
+          pattern: ^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$
         jobId:
           type: string
         sourceTaskId:

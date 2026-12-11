@@ -72,7 +72,7 @@ export async function reserveDurableIssueFollowup(
         status: 202,
         body: {
             success: true, posted: false, state: 'queued', sourceTaskId: task.task_id, intent: 'issue',
-            issueNumber, jobId: accepted.jobId, message: `Retry queued on issue #${issueNumber}; the accepted worker will post the follow-up.`,
+            issueNumber, dispatchId: accepted.identity.dispatch_id, jobId: accepted.jobId, message: `Retry queued on issue #${issueNumber}; the accepted worker will post the follow-up.`,
         },
     };
 }
