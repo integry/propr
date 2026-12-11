@@ -317,7 +317,8 @@ export function remoteGoalCapability(agent: Agent, runtime: string): GoalCapabil
     if (!agent.goalCapable) return unsupportedCapability(agent, 'Provider does not implement goal-session mode');
     return {
         ...supportedCapability(agent),
-        lifecycle: { launch: 'goal-prompt', resume: 'whole-session', runningInput: 'safe-boundary-resume' },
+        // A native goal (Antigravity's `/goal`) still launches and resumes natively; only its steering waits for a boundary.
+        lifecycle: { ...lifecycleFor(agent), runningInput: 'safe-boundary-resume' },
         controls: { ...controlsFor(agent), liveInput: false },
         runtime,
         steering: 'boundary',
