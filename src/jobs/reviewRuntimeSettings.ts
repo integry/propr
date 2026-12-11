@@ -1,7 +1,7 @@
 import { loadSettings } from '@propr/core';
 import {
     DEFAULT_REVIEW_CONTEXT_BUDGET_PERCENT, DEFAULT_REVIEW_REPOSITORY_ACCESS, normalizeLegacyReviewMaxContextTokens,
-    normalizeReviewContextBudgetPercent, normalizeReviewRepositoryAccess, type ReviewRepositoryAccessMode,
+    normalizeEpicSubPrCoverage, normalizeReviewContextBudgetPercent, normalizeReviewRepositoryAccess, type ReviewRepositoryAccessMode,
 } from '@propr/shared';
 import type { Logger } from 'pino';
 
@@ -15,6 +15,7 @@ export interface ReviewRuntimeSettings {
     /** Percentage of each reviewer's safe input capacity; missing/legacy 0 = 100. */
     reviewContextBudgetPercent: number;
     /** Whether reviewers get a read-only checkout of the reviewed head; missing = `off`. */
+    epicReviewSubPrCoverage: 'on' | 'off';
     reviewRepositoryAccess: ReviewRepositoryAccessMode;
 }
 
@@ -27,6 +28,7 @@ export async function loadReviewRuntimeSettings(correlatedLogger: Logger): Promi
         fastAnalysisModel: fastAnalysisModelDefault,
         configuredReviewMaxContextTokens: 0,
         reviewContextBudgetPercent: DEFAULT_REVIEW_CONTEXT_BUDGET_PERCENT,
+        epicReviewSubPrCoverage: 'on',
         reviewRepositoryAccess: DEFAULT_REVIEW_REPOSITORY_ACCESS,
     };
     try {
@@ -40,10 +42,11 @@ export async function loadReviewRuntimeSettings(correlatedLogger: Logger): Promi
                 : fastAnalysisModelDefault,
             configuredReviewMaxContextTokens: normalizeLegacyReviewMaxContextTokens(configured.pr_review_max_context_tokens),
             reviewContextBudgetPercent: normalizeReviewContextBudgetPercent(configured.pr_review_context_budget_percent),
+            epicReviewSubPrCoverage: normalizeEpicSubPrCoverage(configured.epic_review_sub_pr_coverage),
             reviewRepositoryAccess: normalizeReviewRepositoryAccess(configured.pr_review_repository_access),
         };
     } catch (error) {
         correlatedLogger.warn({ error: (error as Error).message }, 'Failed to load review settings, using defaults');
-        return defaults;
+        return { ...defaults, epicReviewSubPrCoverage: 'off' };
     }
 }

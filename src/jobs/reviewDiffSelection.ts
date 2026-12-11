@@ -46,7 +46,11 @@ export function selectDiffFiles(
         const budgetOmittedFiles = preparedDiff.files.filter(file => !shownElsewhere?.has(file.filename)).map(file => file.filename);
         const fullyCovered = shownElsewhereFiles.length > 0 && budgetOmittedFiles.length === 0
             && preparedDiff.missingPatchFiles.length === 0 && preparedDiff.ioGuardOmittedFiles.length === 0;
-        return { diff: fullyCovered ? PR_DIFF_SHOWN_ELSEWHERE_MARKER : emptyMarker, budgetOmittedFiles, includedFiles: [], shownElsewhereFiles };
+        const omitted = [...budgetOmittedFiles, ...preparedDiff.missingPatchFiles, ...preparedDiff.ioGuardOmittedFiles];
+        const credited = omitted.length > 0 && omitted.every(file => preparedDiff.subReviewFiles?.has(file));
+        const marker = credited && emptyMarker === PR_DIFF_TRUNCATION_MARKER
+            ? '[Diff omitted for budget. Passing sub-PR reviews cover every omitted file.]' : emptyMarker;
+        return { diff: fullyCovered ? PR_DIFF_SHOWN_ELSEWHERE_MARKER : marker, budgetOmittedFiles, includedFiles: [], shownElsewhereFiles };
     }
     for (const file of diffRetentionOrder(preparedDiff)) {
         if (shownElsewhere?.has(file.filename)) continue;

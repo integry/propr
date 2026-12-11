@@ -213,3 +213,20 @@ test('a PR that is not an epic PR, or a plan with policy none, is left alone', a
     assert.equal(safeAddLabel.mock.callCount(), 0);
     assert.equal(recordEpicPRFinalization.mock.callCount(), 0);
 });
+
+test('passing sub-PR coverage can complete a clean epic review for merge policy; an unreviewed omission never arms the gate', async () => {
+    const { assessOmissions } = await import('../src/jobs/epicCoverageOmissions.js');
+    const { jobReachedGoal } = await import('../src/jobs/reviewGoalRule.js');
+    const covered = new Map([['a.ts', [{ head: 'a'.repeat(40), pr: 11, task: 'review-11' }]]]);
+    const decide = (omitted: string[]) => {
+        const { isPartial } = assessOmissions({ budgetOmittedFiles: omitted, ioGuardOmittedFiles: [], missingPatchFiles: [], prDiffTruncated: true }, covered);
+        return jobReachedGoal([{ commentId: 5, analysisResult: { success: true }, isPartial }],
+            [{ score: 9, blockerCount: 0 } as never], 8);
+    };
+    assert.equal(decide(['a.ts', 'unreviewed.ts']), false);
+    assert.equal(await finalizeEpicPullRequest(loopEnd(decide(['a.ts', 'unreviewed.ts']) ? 'goal_reached' : 'cycles_exhausted'), log), 'needs_attention');
+    assert.equal(gateAutoMergeArming.mock.callCount(), 0);
+    assert.equal(decide(['a.ts']), true);
+    assert.equal(await finalizeEpicPullRequest(loopEnd('goal_reached'), log), 'merge_pending');
+    assert.equal(gateAutoMergeArming.mock.callCount(), 1);
+});

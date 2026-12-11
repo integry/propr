@@ -779,3 +779,9 @@ When a command or follow-up task finishes, ProPR posts a completion comment on t
 
 - [Observability And Control](/docs/features/observability)
 - [Agents and Models](/docs/features/agents-and-models)
+
+### Review coverage on completed epics
+
+When every plan issue has merged or been skipped, an epic review prioritizes files with no verified sub-PR coverage. For an omitted path ProPR checks the actual epic Git history and passing, complete ProPR reviews at the exact merged sub-PR heads. Direct edits, foreign changes, manual conflict resolutions, missing review evidence, and unavailable history are not credited. A high score alone is not proof. The limitations in the review name the credited sub-PRs and any remaining omissions. Only a fully covered result can clear the existing review gate; other merge requirements remain unchanged.
+
+This behavior is on by default. Change **Settings → AI models & reasoning → PR review context → Epic sub-PR review coverage**, set `epic_review_sub_pr_coverage` to `on` or `off` using the settings API or MCP `update_execution_settings`, or run `propr setting update epic_review_sub_pr_coverage off`. Disabling it restores the ordinary partial-review behavior.

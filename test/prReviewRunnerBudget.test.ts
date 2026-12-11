@@ -45,7 +45,7 @@ await mock.module('../src/jobs/reviewFindingNumberAllocator.js', {
 });
 
 const { runSingleReview } = await import('../src/jobs/prReviewRunner.js');
-const { preparePRDiff } = await import('../src/jobs/prDiffFormatting.js');
+const { preparePRDiff, preparePRDiffWithOrder } = await import('../src/jobs/prDiffFormatting.js');
 const { ReviewTokenStatsCache } = await import('../src/jobs/reviewTokenEstimator.js');
 
 const MARKER = 'UNIQUE_PROMPT_TEXT_MARKER';
@@ -169,6 +169,23 @@ describe('runSingleReview budgeting', () => {
         const result = await runSingleReview({ agentAlias: 'codex', model: 'gpt-6-astra', label: 'Astra' }, ctx as never);
         assert.equal(postedBody, `Reviewed [source](https://github.com/contributor/fork/blob/${head}/src/main.ts#L7).`);
         assert.equal(result.commentBody, postedBody);
+    });
+
+    test('a completed epic can omit reviewed paths, but not a single unreviewed path or an ordinary PR omission', async () => {
+        const files = largeDiffFiles();
+        const credited = new Map(files.map(f => [f.filename, [{ pr: 91, head: 'a'.repeat(40), task: 'sub-review' }]]));
+        const ctx = createContext({ codex: { type: 'codex' } }, new Map(), []);
+        const run = (coverage?: typeof credited) => runSingleReview({ agentAlias: 'codex', model: 'gpt-6-astra', label: 'Astra' }, {
+            ...ctx, preparedDiff: preparePRDiffWithOrder(files, 4000000, { subReviewFiles: new Set(coverage?.keys()) }), subReviewCoverage: coverage,
+        } as never);
+        const complete = await run(credited);
+        assert.equal(complete.isPartial, false);
+        assert.ok(complete.subReviewCoverage!.covered > 0);
+        assert.deepEqual(renderCalls.at(-1)?.omittedDiffFiles, []);
+        credited.delete('src/generated.ts');
+        assert.equal((await run(credited)).isPartial, true);
+        assert.deepEqual(renderCalls.at(-1)?.omittedDiffFiles, ['src/generated.ts']);
+        assert.equal((await run()).isPartial, true);
     });
 
     test('applies a retained legacy cap to a large reviewer', async () => {
