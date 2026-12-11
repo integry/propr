@@ -131,6 +131,32 @@ describe('LoginPage hosted OAuth lifecycle', () => {
     expect(screen.getByRole('button', { name: 'owner' })).toBeEnabled();
   });
 
+  it.each([
+    { when: 'before the popup closes', immediateFailures: 1 },
+    { when: 'while the cookie is propagating', immediateFailures: 2 },
+  ])('rechecks the session after a slow 401 from a probe sent $when', async ({ immediateFailures }) => {
+    let rejectOld!: (reason: Error) => void;
+    const slowProbe = new Promise<CurrentUser>((_, reject) => { rejectOld = reject; });
+    for (let i = 0; i < immediateFailures; i++) mockGetCurrentUser.mockRejectedValueOnce(new Error('Authentication required'));
+    mockGetCurrentUser.mockReturnValueOnce(slowProbe).mockResolvedValue(authenticatedUser);
+    const popup = { closed: false, close: vi.fn() };
+    vi.spyOn(window, 'open').mockReturnValue(popup as unknown as Window);
+    renderHostedLogin();
+    const button = await screen.findByRole('button', { name: 'Sign in with GitHub' });
+    vi.useFakeTimers();
+    fireEvent.click(button);
+    popup.closed = true;
+    await act(async () => { await vi.advanceTimersByTimeAsync(4_000); });
+    expect(mockGetCurrentUser).toHaveBeenCalledTimes(immediateFailures + 1);
+    await act(async () => {
+      rejectOld(new Error('Authentication required'));
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(mockGetCurrentUser).toHaveBeenCalledTimes(immediateFailures + 2);
+    expect(screen.getByTestId('location')).toHaveTextContent('/plans');
+    expect(screen.queryByText(/closed before login completed/i)).not.toBeInTheDocument();
+  });
+
   it('times out by closing the popup, clearing timers, restoring the button, and ignoring late auth', async () => {
     let resolvePendingUser: (user: CurrentUser) => void = () => {};
     const pendingUser = new Promise<CurrentUser>((resolve) => {

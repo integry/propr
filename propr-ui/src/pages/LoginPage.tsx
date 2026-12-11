@@ -25,6 +25,7 @@ const getOAuthApiUrl = (): string => import.meta.env.VITE_OAUTH_API_URL || getAp
 const HOSTED_OAUTH_COMPLETION_PATH = '/login?oauth_complete=true';
 const HOSTED_OAUTH_POLL_INTERVAL_MS = 1_000;
 const HOSTED_OAUTH_POPUP_CHECK_INTERVAL_MS = 500;
+const HOSTED_OAUTH_COOKIE_GRACE_MS = 3_000;
 const HOSTED_OAUTH_TIMEOUT_MS = 5 * 60 * 1_000;
 
 interface BuildGithubOAuthUrlOptions {
@@ -296,6 +297,9 @@ const LoginPage: React.FC = () => {
       const flow = hostedOAuthFlowRef.current;
       if (!flow || flow.id !== flowId || flow.checking) return;
       flow.checking = true;
+      // Judge the request by when it was sent, not when it settles: a slow
+      // 401 can describe the old cookie even after the popup has closed.
+      const finalProbe = flow.closedAt !== null && Date.now() - flow.closedAt >= HOSTED_OAUTH_COOKIE_GRACE_MS;
       try {
         // The popup is not authoritative. Probe from the initiating tab; once
         // its session is usable, populate the provider used by permission gates
@@ -308,8 +312,7 @@ const LoginPage: React.FC = () => {
         setIsHostedOAuthPolling(false);
         navigateAfterSignIn();
       } catch {
-        // The callback can close before the cookie is usable on the tunnel.
-        if (flow.closedAt !== null && Date.now() - flow.closedAt >= 3_000) {
+        if (finalProbe) {
           failHostedOAuthFlow(flowId, 'The GitHub sign-in window was closed before login completed. Try again.');
         }
       } finally {
