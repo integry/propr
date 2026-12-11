@@ -77,11 +77,12 @@ test("getAllDisplaySettings keeps system settings when an extra config endpoint 
     if (endpoint === "/api/config/followup-keywords") {
       throw new Error("backend unavailable");
     }
-    return {
+    const responses: Record<string, Record<string, unknown>> = {
       "/api/config/pr-label": { pr_label: "propr" },
       "/api/config/ai-primary-tag": { ai_primary_tag: "ai" },
       "/api/config/primary-processing-labels": { primary_processing_labels: ["propr", "ai"] },
-    }[endpoint] ?? {};
+    };
+    return responses[endpoint] ?? {};
   });
 
   assert.equal(displaySettings.worker_concurrency, 2);
