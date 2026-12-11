@@ -377,7 +377,9 @@ export interface AgentRunHandle<Result extends AgentRunResult = AgentRunResult> 
      * Keeps what the runtime kept of the run until {@link AgentRunHandle.release} is
      * called explicitly, cancelling any automatic removal of an unreleased run. A
      * runtime that removes unreleased runs on its own must offer this, so a caller
-     * holding the only copy of a result there can keep it. Idempotent.
+     * holding the only copy of a result there can keep it. Idempotent. A runtime
+     * whose kept run holds shared capacity (a pooled Sprite and its lease) may
+     * still give it back after a longer bound instead of keeping it indefinitely.
      */
     retain?(): void;
     /** Location of the retained sandbox result when the runtime uses a generated machine name. */

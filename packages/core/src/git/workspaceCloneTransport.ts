@@ -148,6 +148,12 @@ interface CloneRun {
     result?: 'pending' | 'retrieved' | 'applied';
     /** What the sandbox reported in its status file (`pushed`, `bundle`, `failed`), when it was readable. */
     reportedState?: string;
+    /**
+     * The run's files were read and it left no bundle: the kept run holds no returnable
+     * copy of the result, so cleanup releases it even while the result is `pending`
+     * (a pooled Sprite would otherwise stay checked out; issue #4207).
+     */
+    sandboxEmpty?: boolean;
 }
 
 /**
@@ -250,13 +256,14 @@ export class CloneWorkspaceTransport implements WorkspaceTransport {
         };
     }
 
-    private async readResultFile(handle: AgentRunHandle, name: string): Promise<Buffer | null> {
-        if (!handle.readFile) return null;
+    /** A result file from the run: null when it does not exist, undefined when it could not be read. */
+    private async readResultFile(handle: AgentRunHandle, name: string): Promise<Buffer | null | undefined> {
+        if (!handle.readFile) return undefined;
         try {
             return await handle.readFile(path.posix.join(WORKSPACE_TRANSPORT_RESULT_DIR, name));
         } catch (error) {
             logger.warn({ run: handle.spec.name, file: name, error: (error as Error).message }, 'Could not read a workspace result file from the run');
-            return null;
+            return undefined;
         }
     }
 
@@ -279,7 +286,8 @@ export class CloneWorkspaceTransport implements WorkspaceTransport {
     /** Where an unapplied result stays: the worker's local ref once retrieved, otherwise the run's result ref and the kept run. */
     private preservedLocations(run: CloneRun, handle?: AgentRunHandle, keptRemoteResult = run.reportedState !== 'bundle' && run.reportedState !== 'failed'): string[] {
         if (run.result === 'retrieved') return [`${run.localRef} in ${run.worktree}`];
-        return [...(keptRemoteResult ? [`${run.clone.resultRef} on ${run.remote}`] : []), ...(handle?.release ? [handle.recoveryLocation ?? `the kept run ${handle.spec.name}`] : [])];
+        return [...(keptRemoteResult ? [`${run.clone.resultRef} on ${run.remote}`] : []),
+            ...(handle?.release && !run.sandboxEmpty ? [handle.recoveryLocation ?? `the kept run ${handle.spec.name}`] : [])];
     }
 
     private async retrieveAndApply(run: CloneRun, handle: AgentRunHandle, result: AgentRunResult, signal?: AbortSignal): Promise<WorkspaceRunOutcome> {
@@ -314,6 +322,7 @@ export class CloneWorkspaceTransport implements WorkspaceTransport {
 
     private async fetchBundle(run: CloneRun, handle: AgentRunHandle, git: SimpleGit): Promise<boolean> {
         const bundle = await this.readResultFile(handle, WORKSPACE_RESULT_BUNDLE_FILE);
+        if (bundle === null) run.sandboxEmpty = true;
         if (!bundle) return false;
         const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'propr-run-bundle-'));
         run.bundlePath = path.join(directory, WORKSPACE_RESULT_BUNDLE_FILE);
@@ -355,7 +364,8 @@ export class CloneWorkspaceTransport implements WorkspaceTransport {
         // the worker's local ref once retrieved, otherwise the run's result ref and kept run.
         const keepSandboxResult = run.result === 'pending';
         const keepLocalResult = run.result === 'retrieved';
-        if (handle?.release && !keepSandboxResult) await attempt('release run', () => handle.release!());
+        // A kept run holds a runtime resource (a pooled Sprite and its lease): keep it only while it has a copy of the result.
+        if (handle?.release && !(keepSandboxResult && !run.sandboxEmpty)) await attempt('release run', () => handle.release!());
         const git = createHooklessGit(run.worktree);
         if (!keepLocalResult) await attempt('local ref', () => git.raw(['update-ref', '-d', run.localRef]).catch(() => undefined));
         // Unless the listing shows otherwise, an undeleted result ref may still be there.
