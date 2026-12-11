@@ -16,6 +16,11 @@ if [ "$(/usr/bin/id -u)" = 0 ]; then
         owner=$(stat -c '%u:%g' "$store")
         if [ "${owner%%:*}" != 0 ]; then user=$owner; fi
     fi
-    exec gosu "$user" env HOME=/home/node "$@"
+    runtime_dir="${GROK_AGENT_HOST_RUNTIME_DIR:-/tmp/grok-runtime}"
+    mkdir -p "$runtime_dir"
+    chown -h "$user" "$runtime_dir" 2>/dev/null || chown -h node:node "$runtime_dir" 2>/dev/null || true
+    exec gosu "$user" env HOME=/home/node GROK_AGENT_HOST_RUNTIME_DIR="$runtime_dir" "$@"
 fi
+export GROK_AGENT_HOST_RUNTIME_DIR="${GROK_AGENT_HOST_RUNTIME_DIR:-/tmp/grok-runtime}"
+mkdir -p "$GROK_AGENT_HOST_RUNTIME_DIR" 2>/dev/null || true
 exec "$@"

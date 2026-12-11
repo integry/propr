@@ -172,9 +172,9 @@ export const PI_MODELS: ModelInfo[] = [
   { id: 'pi-openrouter/mistralai/mistral-medium-3-5', name: 'Pi Mistral Medium 3.5 (OpenRouter)', shortName: 'Mistral Medium 3.5', shortAlias: 'mistral-medium35', githubLabel: 'llm-pi-mistral-medium35', contextWindow: '262K', maxTokens: 262144, openRouterId: 'mistralai/mistral-medium-3-5' },
 ];
 
-export const GROK_MODELS: ModelInfo[] = ['4.7', '4.7-build-fast', '4.6', '4.5'].map(version => {
+export const GROK_MODELS: ModelInfo[] = ['4.7', '4.7-high', '4.6', '4.5'].map(version => {
   const id = `grok-${version}`;
-  const name = `Grok ${version.replace('-build-fast', ' Build Fast')}`;
+  const name = `Grok ${version.replace('-high', ' High')}`;
   const shortAlias = version.replace(/[.-]/g, '');
   return { id, name, shortName: name, shortAlias, githubLabel: `llm-grok-${shortAlias}`,
     contextWindow: '500K', maxTokens: 500000, openRouterId: `x-ai/${id}` };

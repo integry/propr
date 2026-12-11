@@ -75,6 +75,10 @@ function requireDefinition(kind: string): PastedAgentCredentialDefinition {
 }
 
 function grokSecret(auth: JsonObject): string | undefined {
+    const cursorSession = auth['cursor::session'];
+    if (isObject(cursorSession) && typeof cursorSession.key === 'string' && cursorSession.key.trim()) {
+        return cursorSession.key;
+    }
     for (const [issuer, entry] of Object.entries(auth)) {
         if (issuer.startsWith('https://auth.x.ai::') && isObject(entry) &&
             typeof entry.user_id === 'string' && entry.user_id.trim() &&

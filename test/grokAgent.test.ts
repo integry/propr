@@ -42,6 +42,10 @@ test('Grok pasted subscriptions require an xAI account key and user ID', () => {
     const stored = applyPastedCredential('grok-auth-json', JSON.stringify(value), undefined);
     assert.deepEqual(JSON.parse(stored.toString()), value);
     assert.deepEqual(describePastedCredentials('grok', () => stored), [{ kind: 'grok-auth-json', set: true, last4: 'abcd' }]);
+    const unified = { 'cursor::session': { key: 'unified-wxyz', auth_mode: 'oidc' } };
+    const storedUnified = applyPastedCredential('grok-auth-json', JSON.stringify(unified), undefined);
+    assert.deepEqual(JSON.parse(storedUnified.toString()), unified);
+    assert.deepEqual(describePastedCredentials('grok', () => storedUnified), [{ kind: 'grok-auth-json', set: true, last4: 'wxyz' }]);
     for (const invalid of ['[]', '{}', 'bad', '{"https://auth.x.ai::account":{"key":"example"}}']) {
         assert.throws(() => applyPastedCredential('grok-auth-json', invalid, undefined));
     }
