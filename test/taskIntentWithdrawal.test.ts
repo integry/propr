@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { beforeEach, mock, test } from 'node:test';
+import { DURABLE_ISSUE_JOB } from '../packages/core/src/queue/issueDispatchDelivery.js';
 import { isBookkeepingCancellation } from '../packages/core/src/utils/workerStateManager.types.js';
 
 const states = new Map<string, any>();
@@ -66,7 +67,7 @@ const queue = {
 };
 const reconciliationWarn = mock.fn();
 await mock.module('@propr/core', { namedExports: {
-    isBookkeepingCancellation,
+    DURABLE_ISSUE_JOB, isBookkeepingCancellation,
     issueQueue: queue,
     reconcileTaskIntents: (...args: Parameters<typeof reconcileTaskIntents>) => reconcileTaskIntents(...args),
     logger: { warn: reconciliationWarn },
@@ -114,9 +115,10 @@ await mock.module('../packages/core/src/utils/retryHandler.js', {
 });
 // Completed task history rows returned to sibling-PR lookups.
 const completedTaskRows: Array<{ initial_job_data: string; metadata: string }> = [];
-await mock.module('../packages/core/src/db/connection.js', { namedExports: { db: () => {
+await mock.module('../packages/core/src/db/connection.js', { namedExports: { db: (table: string) => {
     const query: any = {
-        join: () => query, whereRaw: () => query, where: () => query, select: () => query, first: async () => undefined,
+        join: () => query, whereRaw: () => query, where: () => query, select: () => query,
+        first: async () => table === 'issue_dispatch_mode' ? { mode: 'legacy' } : undefined,
         then: (resolve: (rows: unknown) => unknown, reject: (error: unknown) => unknown) => Promise.resolve([...completedTaskRows]).then(resolve, reject),
     };
     return query;

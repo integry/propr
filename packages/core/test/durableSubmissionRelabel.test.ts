@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import knex from 'knex';
+import { closeConnection } from '../src/db/connection.js';
 import { prepareDurableSubmissionRelabel } from '../src/daemon/durableSubmissionRelabel.js';
 import type { TaskSubmission } from '../src/services/taskSubmissionService.js';
+
+// The production imports initialize the shared database as well as this test's local fixture.
+after(closeConnection);
 
 test('only a new ordered label after the exact terminal submission occurrence is eligible', async t => {
     const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });

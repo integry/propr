@@ -27,8 +27,9 @@ await mock.module('ioredis', {
     }
 });
 
+const mockAdd = mock.fn(async () => ({ id: 'test-job-id' }));
 const mockQueue = {
-    add: mock.fn(async () => ({ id: 'test-job-id' })),
+    add: mockAdd,
     close: mock.fn(async () => {}),
     on: mock.fn(),
 };
@@ -50,7 +51,7 @@ const mockWorker: MockWorker = {
 await mock.module('bullmq', {
     namedExports: {
         Queue: function Queue() {
-            return mockQueue;
+            return { ...mockQueue };
         },
         Worker: function Worker(name: string, processor: unknown, opts?: { concurrency?: number }) {
             mockWorker.processor = processor;
@@ -92,7 +93,8 @@ test('createWorker creates a worker with correct configuration', async () => {
 
     assert.ok(worker);
     assert.strictEqual(mockWorker.name, 'test-queue');
-    assert.deepEqual(await (mockWorker.processor as typeof processorFn)(), { status: 'completed' });
+    const processJob = mockWorker.processor as (job: { name: string }) => ReturnType<typeof processorFn>;
+    assert.deepEqual(await processJob({ name: 'testJob' }), { status: 'completed' });
     assert.equal(await repositoryStorageLifecycle.busy(), false, 'worker releases its claim');
     assert.strictEqual(mockWorker.opts.concurrency, 5);
 
@@ -143,7 +145,7 @@ test('shutdownQueue closes issue and indexing queues and Redis connection', asyn
 });
 
 test('queue can add jobs', async () => {
-    mockQueue.add.mock.resetCalls();
+    mockAdd.mock.resetCalls();
     const queue = await getIssueQueue();
     
     const jobData = { 
@@ -153,8 +155,8 @@ test('queue can add jobs', async () => {
     };
     const result = await queue.add('testJob', jobData);
     
-    assert.strictEqual(mockQueue.add.mock.calls.length, 1);
-    const calls = mockQueue.add.mock.calls as Array<{ arguments: unknown[] }>;
+    assert.strictEqual(mockAdd.mock.calls.length, 1);
+    const calls = mockAdd.mock.calls as Array<{ arguments: unknown[] }>;
     assert.strictEqual(calls[0].arguments[0], 'testJob');
     assert.deepStrictEqual(calls[0].arguments[1], jobData);
     assert.deepStrictEqual(result, { id: 'test-job-id' });

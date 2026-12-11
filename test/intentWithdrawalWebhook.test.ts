@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { after, beforeEach, mock, test } from 'node:test';
 import { setPersistedConfig } from './fixtures/persistedConfig.js';
+import { up as migrateConfig } from '../packages/core/src/db/migrations/20251217000000_add_system_configs.js';
+import { up as migrateIssueDispatch } from '../packages/core/src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
+const databaseDir = await mkdtemp(join(tmpdir(), 'propr-intent-withdrawal-webhook-'));
+process.env.DB_FILENAME = join(databaseDir, 'propr.sqlite');
+process.env.NODE_ENV = 'test';
 process.env.PROPR_DEMO_MODE = 'true';
 process.env.MERGED_PR_CANCELLATION_WAIT_MS = '20';
 let cancellationError: Error | undefined;
@@ -49,7 +57,13 @@ await mock.module('../packages/core/src/auth/githubAuth.js', { namedExports: {
 const { initializeWebhookHandler, processWebhookEvent } = await import('../packages/core/src/webhook/webhookHandler.js');
 const { db, closeConnection } = await import('../packages/core/src/db/connection.js');
 const { loadSettingsFromConfig, loadPrimaryProcessingLabelsFromConfig } = await import('../packages/core/src/daemon/configLoader.js');
-after(closeConnection);
+after(async () => {
+    await closeConnection();
+    await rm(databaseDir, { recursive: true, force: true });
+});
+// Keep the existing legacy-path assertions on the real dispatch mode gate.
+await migrateConfig(db);
+await migrateIssueDispatch(db);
 const processed: any[] = [];
 await initializeWebhookHandler({
     issueProcessor: async issue => { processed.push(issue); }, commentProcessor: async () => { handlers.push('comment-processor'); },

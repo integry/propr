@@ -1,6 +1,5 @@
 import { repositoryStorageLifecycle, protectStorageQueue, isWorktreeDiskPressureError, worktreeDiskPressureLogFields } from '../storage/lifecycle.js';
 import { guardIssueQueueMode, readIssueDispatchMode } from './issueDispatchCutover.js';
-import { db } from '../db/connection.js';
 import { DURABLE_ISSUE_JOB } from './issueDispatchDelivery.js';
 import { deferIssueJobOnDiskPressure, endIssueDiskPressureWait, isFinalJobFailure, ISSUE_JOB_NAME } from './issueDiskPressureDeferral.js';
 // Task queue module for processing GitHub issues and PR comments
@@ -119,7 +118,10 @@ async function ensureInitialized(): Promise<void> {
     _issueQueue = protectStorageQueue(new Queue<IssueJobData | CommentJobData | GoalJobData>(GITHUB_ISSUE_QUEUE_NAME, issueQueueOptions));
     const addIssueQueueJob = _issueQueue.add.bind(_issueQueue);
     _issueQueue.add = async (name, data, options) => {
-        await guardIssueQueueMode(db, name);
+        if (name === ISSUE_JOB_NAME || name === DURABLE_ISSUE_JOB) {
+            const { db } = await import('../db/connection.js');
+            await guardIssueQueueMode(db, name);
+        }
         return addIssueQueueJob(name, data, options);
     };
     _issueQueue.on('error', (err: Error) => {
@@ -296,6 +298,7 @@ export async function createWorker<T extends JobData = JobData, R extends JobRes
 
     const worker = new Worker<T, R>(queueName, async job => {
         if (job.name === ISSUE_JOB_NAME || job.name === DURABLE_ISSUE_JOB) {
+            const { db } = await import('../db/connection.js');
             const mode = await readIssueDispatchMode(db);
             if (mode === 'transition') {
                 await job.moveToDelayed(Date.now() + 30_000, job.token);

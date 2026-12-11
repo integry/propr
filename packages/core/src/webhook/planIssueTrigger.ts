@@ -65,12 +65,22 @@ export async function reconcileTerminalInProgressIssues(
     const reconciledIssues = [...planIssues];
 
     await Promise.all(reconciledIssues.map(async (issue, index) => {
-        if (!isInProgressStatus(issue.status) || !issue.task_id || issue.pr_number) return;
+        // A terminal task may be only the first sibling or the predecessor of
+        // a retry. The durable ledger owns the result of the whole matrix.
+        if (issue.issue_dispatch_id || !isInProgressStatus(issue.status) || !issue.task_id || issue.pr_number) return;
 
         const latestHistory = await latestTaskHistory(issue.task_id);
         if (!isTerminalNoPrTask(latestHistory)) return;
 
-        await updatePlanIssueStatus(repository, issue.issue_number, PlanIssueStatus.CLOSED);
+        const closed = await updatePlanIssueStatus(repository, issue.issue_number, PlanIssueStatus.CLOSED, {
+            // Reserve or relink can race between the history read and this write.
+            exact: rows => rows.where({
+                id: issue.id, draft_id: issue.draft_id, task_id: issue.task_id, status: issue.status,
+            }).whereNull('pr_number').whereNull('issue_dispatch_id').whereNotExists(
+                db('issue_dispatch_jobs').where({ task_key: issue.task_id }).select('id'),
+            ),
+        });
+        if (!closed) return;
         reconciledIssues[index] = { ...issue, status: PlanIssueStatus.CLOSED };
         log.warn({
             repository,

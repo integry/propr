@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
 import { spawn, spawnSync } from 'node:child_process';
-import { access, mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { setImmediate } from 'node:timers/promises';
+import { setImmediate, setTimeout as sleep } from 'node:timers/promises';
 import { Queue, Worker, DelayedError } from 'bullmq';
 import { Redis } from 'ioredis';
 import { ACQUIRE_WORKFLOW_SLOT, repositoryWorkflowSlotKeys, withRepositoryWorkflowSlot, releaseRepositoryWorkflowSlot, reconcileRepositoryWorkflowSlot, forgetRepositoryWorkflowWaiter, RepositoryWorkflowCapacityError, RepositoryWorkflowLeaseLostError } from '../packages/core/src/workflow/workflowConcurrency.js';
@@ -15,12 +16,13 @@ import { executeWithRepositoryWorkflow } from '../packages/core/src/workflow/wor
 import { executeWithNetworkPolicy, networkEgressReportFromError } from '../packages/core/src/network/egressExecution.js';
 import { resolveNetworkPolicy } from '../packages/core/src/network/networkPolicy.js';
 import { resolveWorkerConcurrency } from '../src/workerConcurrency.js';
-import { createConfiguredMainWorker, type MainJobProcessors } from '../src/workerFactory.js';
+import { DURABLE_ISSUE_JOB } from '../packages/core/src/queue/issueDispatchDelivery.js';
+import type { MainJobProcessors } from '../src/workerFactory.js';
 
 let settings: Record<string, unknown> = {};
 let settingsReads = 0;
 await mock.module('@propr/core', { namedExports: {
-    withRepositoryWorkflowSlot, releaseRepositoryWorkflowSlot, reconcileRepositoryWorkflowSlot, forgetRepositoryWorkflowWaiter, RepositoryWorkflowCapacityError, RepositoryWorkflowLeaseLostError, loadRepositoryWorkflow, WORKFLOW_MAX_BYTES, WORKFLOW_PATH,
+    DURABLE_ISSUE_JOB, withRepositoryWorkflowSlot, releaseRepositoryWorkflowSlot, reconcileRepositoryWorkflowSlot, forgetRepositoryWorkflowWaiter, RepositoryWorkflowCapacityError, RepositoryWorkflowLeaseLostError, loadRepositoryWorkflow, WORKFLOW_MAX_BYTES, WORKFLOW_PATH,
     executeWithRepositoryWorkflow, loadSettings: async () => { settingsReads++; return settings; }, RepositoryWorkflowPolicyError, withRetry,
     retryConfigs: { githubApi: { maxAttempts: 3, baseDelay: 1, maxDelay: 1, exponentialBase: 1, retryableErrors: [] } },
     TaskStates: { CANCELLED: 'cancelled', FAILED: 'failed', COMPLETED: 'completed' },
@@ -28,6 +30,7 @@ await mock.module('@propr/core', { namedExports: {
     loadInstanceNetworkPolicy: async () => ({ mode: 'open', enforced: false, allow: [], ignoreRepositoryAllow: false }),
     db: () => { throw new Error('no database in this test'); }, getStateManager: () => { throw new Error('no state manager in this test'); },
 } });
+const { createConfiguredMainWorker } = await import('../src/workerFactory.js');
 const {
     deferRepositoryWorkflowJob, withRepositoryWorkflowAdmission, runRepositoryWorkflow, repositoryWorkflowDeferralDelayMs, resolveRepositoryWorkflow, repositoryWorkflowDeferralData,
     prepareRepositoryWorkflow, clearAbsentRepositoryWorkflowCache, recordRepositoryWorkflowDeferral, isUserCancellationError, nonRetryableRepositoryWorkflowError,
@@ -451,14 +454,70 @@ test('issue runs keep the structured validation result on the task timeline afte
 
 const binary = process.env.PROPR_TEST_REDIS_SERVER || 'redis-server';
 const available = spawnSync(binary, ['--version']).status === 0;
+/** These cases need a real BullMQ backend. Use private loopback Redis rather
+ * than the app Redis (and not a Unix socket, which some CI sandboxes disallow). */
+async function startWorkflowTestRedis() {
+    const host = '127.0.0.1';
+    const probe = createServer();
+    const port = await new Promise<number>((resolve, reject) => {
+        probe.once('error', reject);
+        probe.listen(0, host, () => {
+            const address = probe.address();
+            assert.ok(address && typeof address !== 'string');
+            probe.close(error => error ? reject(error) : resolve(address.port));
+        });
+    });
+    const directory = await mkdtemp(path.join(tmpdir(), 'workflow-admission-redis-'));
+    const server = spawn(binary, ['--bind', host, '--port', String(port), '--dir', directory, '--save', '', '--appendonly', 'no'],
+        { stdio: ['ignore', 'pipe', 'pipe'] });
+    let logs = '';
+    for (const stream of [server.stdout, server.stderr]) stream.on('data', chunk => {
+        logs = (logs + String(chunk)).slice(-4000);
+    });
+    let earlyExit = false;
+    const exited = new Promise<void>(resolve => {
+        // Subscribe at spawn time: waiting for exit only in finally misses an
+        // earlier process failure and leaves Node's test runner hung.
+        server.once('close', () => { earlyExit = true; resolve(); });
+        server.once('error', error => { logs += String(error); earlyExit = true; resolve(); });
+    });
+    let redis: Redis | undefined;
+    const close = async () => {
+        redis?.disconnect();
+        server.kill('SIGTERM');
+        await exited;
+        await rm(directory, { recursive: true, force: true });
+    };
+    let lastFailure: unknown;
+    try {
+        for (let attempt = 0; attempt < 30 && !earlyExit; attempt++) {
+            redis = new Redis({ host, port, lazyConnect: true, connectTimeout: 250,
+                enableReadyCheck: false, retryStrategy: () => null, maxRetriesPerRequest: null });
+            redis.on('error', () => {});
+            try {
+                await redis.connect();
+                // Releasing the probe listener leaves a small rebinding race.
+                // Never pass a fixture (or cleanup) a Redis we did not spawn.
+                const info = await Promise.race([redis.info('server'), sleep(1000, '', { ref: false })]);
+                assert.match(info, new RegExp(`^process_id:${server.pid}\r?$`, 'm'));
+                return { redis, close };
+            } catch (error) {
+                lastFailure = error;
+                redis.disconnect();
+                await new Promise(resolve => setTimeout(resolve, 25));
+            }
+        }
+        throw new Error(`Fixture Redis did not start: ${logs}`, { cause: lastFailure });
+    } catch (error) {
+        await close();
+        throw error;
+    }
+}
+
 test('one configured main worker admits N of N+1 runnable jobs at Hosted 2/6/12', {
     skip: !available && 'redis-server is needed for the queue integration test', timeout: 30_000,
 }, async t => {
-    const directory = await mkdtemp(path.join(tmpdir(), 'hosted-concurrency-'));
-    const socket = path.join(directory, 'redis.sock');
-    const server = spawn(binary, ['--port', '0', '--unixsocket', socket, '--save', '', '--appendonly', 'no'], { stdio: 'ignore' });
-    const redis = new Redis({ path: socket, lazyConnect: true, retryStrategy: () => 25, maxRetriesPerRequest: null });
-    redis.on('error', () => {});
+    const { redis, close } = await startWorkflowTestRedis();
     const previous = { CONFIG_REPO: process.env.CONFIG_REPO, WORKER_CONCURRENCY: process.env.WORKER_CONCURRENCY };
     const waitUntil = async (condition: () => boolean) => {
         const deadline = Date.now() + 5000;
@@ -468,11 +527,6 @@ test('one configured main worker admits N of N+1 runnable jobs at Hosted 2/6/12'
         }
     };
     try {
-        for (let attempt = 0; ; attempt++) {
-            try { await access(socket); break; }
-            catch { if (attempt > 100) throw new Error('Redis socket unavailable'); await new Promise(resolve => setTimeout(resolve, 25)); }
-        }
-        await redis.connect();
         delete process.env.CONFIG_REPO;
         let scenario = 0;
         for (const ceiling of [2, 6, 12]) {
@@ -545,21 +599,14 @@ test('one configured main worker admits N of N+1 runnable jobs at Hosted 2/6/12'
         for (const [key, value] of Object.entries(previous)) {
             if (value === undefined) delete process.env[key]; else process.env[key] = value;
         }
-        redis.disconnect();
-        server.kill('SIGTERM');
-        await new Promise<void>(resolve => server.once('exit', () => resolve()));
-        await rm(directory, { recursive: true, force: true });
+        await close();
     }
 });
 
 test('saturated repository jobs release shared BullMQ processors so another repository runs', {
     skip: !available && 'redis-server is needed for the queue integration test', timeout: 15_000,
 }, async () => {
-    const directory = await mkdtemp(path.join(tmpdir(), 'workflow-queue-'));
-    const socket = path.join(directory, 'redis.sock');
-    const server = spawn(binary, ['--port', '0', '--unixsocket', socket, '--save', '', '--appendonly', 'no'], { stdio: 'ignore' });
-    const redis = new Redis({ path: socket, lazyConnect: true, retryStrategy: () => 25, maxRetriesPerRequest: null });
-    redis.on('error', () => {});
+    const { redis, close } = await startWorkflowTestRedis();
     let queue: Queue | undefined;
     let worker: Worker | undefined;
     let finishA!: () => void;
@@ -569,11 +616,6 @@ test('saturated repository jobs release shared BullMQ processors so another repo
     let timeout: ReturnType<typeof setTimeout> | undefined;
     const started: string[] = [];
     try {
-        for (let attempt = 0; ; attempt++) {
-            try { await access(socket); break; }
-            catch { if (attempt > 100) throw new Error('Redis socket unavailable'); await new Promise(resolve => setTimeout(resolve, 25)); }
-        }
-        await redis.connect();
         queue = new Queue('workflow-capacity', { connection: redis });
         await queue.addBulk([
             { name: 'issue', data: { repo: 'A', id: 'A1' } },
@@ -614,10 +656,7 @@ test('saturated repository jobs release shared BullMQ processors so another repo
         finishA();
         await worker?.close();
         await queue?.close();
-        redis.disconnect();
-        server.kill('SIGTERM');
-        await new Promise<void>(resolve => server.once('exit', () => resolve()));
-        await rm(directory, { recursive: true, force: true });
+        await close();
     }
 });
 

@@ -34,6 +34,7 @@ export enum PlanIssueStatus {
  */
 export interface PlanIssue {
     id: number;
+    issue_dispatch_id?: string | null;
     draft_id: string;
     repository: string;
     issue_number: number;
@@ -296,8 +297,7 @@ export async function findPlanIssueByRepoAndNumber(
             .first();
         return issue || null;
     } catch (error) {
-        const err = error as Error;
-        logger.error({ error: err.message, repository, issueNumber }, 'Failed to find plan issue by repo and number');
+        logger.error({ error: (error as Error).message, repository, issueNumber }, 'Failed to find plan issue by repo and number');
         if (throwOnError) throw error;
         return null;
     }
@@ -344,26 +344,26 @@ const LINKED_REVIEW_STATUSES = [PlanIssueStatus.UNDER_REVIEW, PlanIssueStatus.IN
  */
 export async function updatePlanIssueStatus(
     repository: string, issueNumber: number, status: PlanIssueStatus,
-    { stillApplies, onLinkedReview }: { stillApplies?: () => Promise<boolean>; onLinkedReview?: () => void } = {},
+    { stillApplies, onLinkedReview, exact }: { stillApplies?: () => Promise<boolean>; onLinkedReview?: () => void; exact?: PlanIssueScope } = {},
 ): Promise<boolean> {
     let persisted = false;
     try {
-        // Fetch the plan issue to get the draft_id for status sync
-        const planIssue = await db('plan_issues').where({ repository, issue_number: issueNumber })
-            .select('draft_id', 'issue_number').orderBy('id', 'desc').first();
-
+        const target: PlanIssueScope = rows => exact ? exact(rows.where({ repository, issue_number: issueNumber }))
+            : rows.where({ repository, issue_number: issueNumber });
+        const planIssue = await target(db('plan_issues')).select('draft_id', 'issue_number').orderBy('id', 'desc').first();
         if (stillApplies && !await stillApplies()) {
             logger.info({ repository, issueNumber, status }, 'Abandoned a plan issue status update that no longer applies');
             return false;
         }
         const scope: PlanIssueScope = rows => {
-            rows.where({ repository, issue_number: issueNumber });
+            const scoped = target(rows);
             // Part of the update itself, so a pull request linked after the lookup still keeps its status.
-            return onLinkedReview ? rows.where(row => row.whereNull('pr_number').orWhereNotIn('status', LINKED_REVIEW_STATUSES)) : rows;
+            return onLinkedReview ? scoped.where(row => row.whereNull('pr_number').orWhereNotIn('status', LINKED_REVIEW_STATUSES)) : scoped;
         };
         // An existing row left unchanged by that guard is reported to the caller, which alone knows whether it settles its write.
         const updated = await updatePlanIssuesWithStatusJournal(scope, { status, updated_at: db.fn.now() }, status);
         if (!updated && onLinkedReview && planIssue) { onLinkedReview(); return false; }
+        if (!updated && exact) return false;
         persisted = true;
         if (planIssue) await notifyEpicQueue(planIssue.draft_id, issueNumber, status);
 
@@ -375,8 +375,7 @@ export async function updatePlanIssueStatus(
             await publishPlanIssueActivity(repository, planIssue.draft_id, status);
         }
     } catch (error) {
-        const err = error as Error;
-        logger.error({ error: err.message, repository, issueNumber, status }, 'Failed to update plan issue status');
+        logger.error({ error: (error as Error).message, repository, issueNumber, status }, 'Failed to update plan issue status');
     }
     return persisted;
 }
@@ -428,8 +427,7 @@ export async function linkPRToPlanIssue(
 
         logger.info({ repository, issueNumber, prNumber }, 'Linked PR to plan issue');
     } catch (error) {
-        const err = error as Error;
-        logger.error({ error: err.message, repository, issueNumber, prNumber }, 'Failed to link PR to plan issue');
+        logger.error({ error: (error as Error).message, repository, issueNumber, prNumber }, 'Failed to link PR to plan issue');
     }
 }
 
