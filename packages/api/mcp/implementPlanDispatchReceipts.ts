@@ -13,7 +13,7 @@ export async function clearUnstartedReceipts(tx: Knex, policy: McpPolicy, previo
   }
 }
 
-export async function claimSelectedIssues(tx: Knex, input: { args: Args; policy: McpPolicy; operationId: string; userId: string;
+export async function claimSelectedIssues(tx: Knex, input: { args: Args; policy: McpPolicy; operationId?: string; userId: string;
   durable: boolean; queued: Set<number>; ultrafix: { run_ultrafix: boolean; ultrafix_goal: number | null; ultrafix_max_cycles: number | null } }) {
   const { args, policy, operationId, userId } = input;
   for (const number of args.issues) {
@@ -28,8 +28,9 @@ export async function claimSelectedIssues(tx: Knex, input: { args: Args; policy:
 
 /** A refused durable start does not leave a permanent MCP receipt. Cancel the batch only if none of its exact
  * children were admitted; once one is admitted, the remaining queued children are persisted recovery work. */
-export async function releaseRefusedDurableClaims(db: Knex, input: { planId: string; numbers: number[]; operationId: string; queue?: EpicExecutionQueue; policy: McpPolicy }) {
+export async function releaseRefusedDurableClaims(db: Knex, input: { planId: string; numbers: number[]; operationId?: string; queue?: EpicExecutionQueue; policy: McpPolicy }) {
   const { planId, numbers, operationId, queue, policy } = input;
+  if (!operationId) throw new Error('Missing durable plan start operation ID');
   await db.transaction(async tx => {
     if (queue) {
       const keys = queue.items.filter(i => i.dispatchedAt !== null).map(i => 'plan:' + JSON.stringify([planId, queue.executionId, i.position, i.dispatchedAt]));

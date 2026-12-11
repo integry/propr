@@ -770,6 +770,13 @@ function storedPlanStart(principal: McpPrincipal, args: Args) {
 }
 
 /** The waiting answer; prerequisites outside the grant's repositories are counted but not described. */
+async function planDispatchMode(operationId: string | undefined) {
+  const mode = await readIssueDispatchMode(db);
+  if (mode === 'transition') throw new McpError('PRECONDITION_FAILED', 'Issue dispatch is paused for cutover.', 503);
+  if (mode === 'durable' && !operationId) throw new McpError('PRECONDITION_FAILED', 'The plan start has no durable operation ID.', 409);
+  return mode;
+}
+
 function waitingImplementationResponse(args: Args, gate: Extract<Awaited<ReturnType<typeof gateWaitingPlanStart>>, { waiting: true }>, principal: McpPrincipal): OperationResult {
   const names = describeLinkedPlans(principal, gate.waitingFor);
   return { status: 202, data: { planId: args.planId, issues: args.issues, status: 'waiting', waiting: true, waitingFor: visiblePrerequisites(principal, gate.waitingFor),
@@ -790,8 +797,7 @@ export function addPlanImplementationTool(
       const gate = await gateWaitingPlanStart(args.planId, storedPlanStart(principal, args));
       if (gate.waiting) return waitingImplementationResponse(args, gate, principal);
       const startAdmitted = async () => {
-        const mode = await readIssueDispatchMode(db);
-        if (mode === 'transition') throw new McpError('PRECONDITION_FAILED', 'Issue dispatch is paused for cutover.', 503);
+        const mode = await planDispatchMode(operationId);
         const durable = mode === 'durable';
         const readback = await readBackGraphStartLinks(principal, args);
         const graphInput = await planGraphInput(db, args);

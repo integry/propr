@@ -53,12 +53,23 @@ test('durable issue ingress, worker admission and recovery on SQLite and BullMQ'
     // All state, storage admission and transport are real. Stub the GitHub
     // boundary with one open issue that does not yet have a processing label.
     const githubReads: number[] = [];
+    const githubLabels = new Set<number>();
     const github = {
         async request(route: string, input: { issue_number: number }) {
+            if (route === 'GET /app') return { data: { slug: 'fixture' } };
             if (route === 'GET /repos/{owner}/{repo}/issues/{issue_number}') {
                 githubReads.push(input.issue_number);
-                return { data: { id: input.issue_number, state: 'open', labels: [] } };
+                return { data: { id: input.issue_number, state: 'open', labels: githubLabels.has(input.issue_number) ? [{ name: 'AI' }] : [] } };
             }
+            if (route === 'POST /repos/{owner}/{repo}/issues/{issue_number}/labels') {
+                githubLabels.add(input.issue_number);
+                return { data: [{ name: 'AI' }] };
+            }
+            if (route === 'GET /repos/{owner}/{repo}/issues/{issue_number}/timeline') {
+                return { headers: {}, data: [{ id: 700, event: 'labeled', actor: { id: 12, login: 'fixture[bot]' }, label: { name: 'AI' } }] };
+            }
+            // Stop the fixture after the label receipt, before any agent can launch.
+            if (route === 'GET /repos/{owner}/{repo}') throw Object.assign(new Error('Fixture stops at matrix validation'), { status: 404 });
             throw new Error(`Unexpected GitHub request in pipeline test: ${route}`);
         },
     };
@@ -98,12 +109,12 @@ test('durable issue ingress, worker admission and recovery on SQLite and BullMQ'
             ...(submission ? { occurrence: { submission: { id: submission } } } : {}),
         });
     const reachedProcessor: number[] = [];
-    function start(preflight?: Parameters<typeof processDurableIssueDispatch>[1]) {
+    function start(preflight?: Parameters<typeof processDurableIssueDispatch>[1], stopAfterGuard = true) {
         worker = new Worker<IssueDispatchEnvelope>(queueName, job => processDurableIssueDispatch(job, async scoped => {
             const stopped = await preflight?.(scoped);
             if (stopped) return stopped;
             reachedProcessor.push((scoped.data as IssueJobData).number);
-            return { status: 'cancelled', reason: 'integration stop before GitHub or runner' };
+            return stopAfterGuard ? { status: 'cancelled', reason: 'integration stop before GitHub or runner' } : null;
         }), { connection: { host: redisHost, port: redisPort } });
     }
     const row = (id: string) => db('issue_dispatch_jobs').where({ id }).first();
@@ -163,13 +174,15 @@ test('durable issue ingress, worker admission and recovery on SQLite and BullMQ'
         assert.equal(accepted.outcome, 'accepted');
         const preflight = guardWorkerIntake(() => true, { get: async () => null }, core.preventWithdrawnJob);
         await core.deliverIssueDispatches(ledger, queue);
-        start(preflight);
+        start(preflight, false);
         await until(async () => ['completed', 'failed'].includes(await state(accepted.jobId) ?? ''), 'explicit parent passes preflight');
         await worker!.close();
         worker = undefined;
         assert.ok(githubReads.includes(45), 'the parent must still verify that the issue is open');
-        assert.equal(await state(accepted.jobId), 'completed');
-        assert.equal(reachedProcessor.filter(n => n === 45).length, 1, 'a missing projected label is not a withdrawal for the accepted parent');
+        assert.equal(await state(accepted.jobId), 'failed', 'fixture declines repository validation, not the preflight');
+        assert.ok(githubLabels.has(45), 'the accepted explicit parent is allowed to write its own trigger');
+        const record = await db('issue_dispatch_label_receipts').where({ dispatch_id: accepted.identity.dispatch_id }).first();
+        assert.equal(record?.request_key, 'github-label:700');
         assert.equal((await recoverDurableIssueDispatches()).settled, 1);
     });
 
