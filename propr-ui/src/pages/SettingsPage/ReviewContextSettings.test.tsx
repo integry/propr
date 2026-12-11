@@ -149,6 +149,12 @@ describe('review context budget settings reload', () => {
     expect(load({ pr_review_context_budget_percent: 0 }).pr_review_context_budget_percent).toBe(100);
   });
 
+  it('defaults epic review coverage to on and fails closed for invalid values', () => {
+    expect(load({}).epic_review_sub_pr_coverage).toBe('on');
+    expect(load({ epic_review_sub_pr_coverage: 'off' }).epic_review_sub_pr_coverage).toBe('off');
+    expect(load({ epic_review_sub_pr_coverage: 'unknown' }).epic_review_sub_pr_coverage).toBe('off');
+  });
+
   it('reads a missing or unknown repository access setting as off', () => {
     expect(load({}).pr_review_repository_access).toBe('off');
     expect(load({ pr_review_repository_access: 'sometimes' }).pr_review_repository_access).toBe('off');
