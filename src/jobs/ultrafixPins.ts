@@ -30,7 +30,7 @@ export async function resolveLoopPins(reviewModel: string, fixModel: string | nu
     await registry.ensureInitialized();
     const pin = async (label: string | null): Promise<UltrafixAgentPin> => {
         let target;
-        if (label && label !== 'default') target = await resolveLlmLabel(label);
+        if (label && label !== 'default') target = await resolveLlmLabel(label, { requireModelMatch: true });
         else {
             const { default_agent_alias: configured } = await getConfigStrict<{ default_agent_alias?: string }>('settings', {});
             const defaultAgent = configured ? registry.getAgentByAlias(configured) : registry.getDefaultAgent();

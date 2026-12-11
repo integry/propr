@@ -134,7 +134,7 @@ function resolveBySupportedModelId(label: string, agents: { config: AgentConfig 
     return null;
 }
 
-function resolveByAgentTypePrefix(label: string, agents: { config: AgentConfig }[]): LlmLabelResolution | null {
+function resolveByAgentTypePrefix(label: string, agents: { config: AgentConfig }[], requireModelMatch = false): LlmLabelResolution | null {
     const lowerLabel = label.toLowerCase();
     const agentTypes: AgentType[] = ['claude', 'codex', 'antigravity', 'opencode', 'vibe', 'pi'];
 
@@ -145,7 +145,7 @@ function resolveByAgentTypePrefix(label: string, agents: { config: AgentConfig }
 
         const modelPart = label.substring(agentType.length + 1);
         const agent = findAgentByType(agentType, agents);
-        const matchedModel = agent ? findMatchingModel(modelPart, agent.config) : null;
+        const matchedModel = agent ? findMatchingModel(modelPart, agent.config, requireModelMatch) : null;
         const resolvedModel = matchedModel || resolveModelAlias(`${agentType}-${modelPart}`);
 
         if (getAgentTypeFromModel(resolvedModel) === agentType) {
@@ -238,13 +238,19 @@ function resolveAgentAliasLabel(lowerLabel: string, agents: { config: AgentConfi
 function resolveAgentPrefixedLabel(
     label: string,
     lowerLabel: string,
-    agents: { config: AgentConfig }[]
+    agents: { config: AgentConfig }[],
+    requireModelMatch = false,
 ): LlmLabelResolution | null {
-    for (const agent of agents) {
+    // A longer configured alias owns its suffix (e.g. "work-pro" before "work").
+    const candidates = requireModelMatch ? [...agents].sort((a, b) => b.config.alias.length - a.config.alias.length) : agents;
+    for (const agent of candidates) {
         const aliasLower = agent.config.alias.toLowerCase();
         if (lowerLabel.startsWith(aliasLower + '-')) {
             const modelPart = label.substring(aliasLower.length + 1); // e.g., "pro" from "gemini-pro"
-            const matchedModel = findMatchingModel(modelPart, agent.config);
+            const matchedModel = findMatchingModel(modelPart, agent.config, requireModelMatch);
+            // Keep an unmatched label unresolved for the caller's supported-model check;
+            // do not try a different account or its default model.
+            if (requireModelMatch && !matchedModel) return { agentAlias: agent.config.alias, model: label };
             if (!matchedModel && agent.config.type === 'opencode') {
                 continue;
             }
@@ -296,10 +302,10 @@ export class UnknownAgentAliasError extends Error {
  * 7. Fall back to default agent with the label as the model name
  *
  * @param label - The LLM label without the "llm-" prefix (e.g., "gemini-pro", "claude-opus", "opus")
- * @param options - Explicit issue labels may require a saved agent configuration.
+ * @param options - Require configured agents for issue labels or exact model IDs/aliases for pinned roles.
  * @returns Object with agentAlias and model
  */
-async function resolveLlmLabel(label: string, options?: { requireConfiguredAgent?: boolean }): Promise<LlmLabelResolution> {
+async function resolveLlmLabel(label: string, options?: { requireConfiguredAgent?: boolean; requireModelMatch?: boolean }): Promise<LlmLabelResolution> {
     if (options?.requireConfiguredAgent
         && (await getConfigStrict<AgentConfig[]>('agents', [])).length === 0
         && (await loadSyntheticAgents()).length === 0) {
@@ -337,7 +343,7 @@ async function resolveLlmLabel(label: string, options?: { requireConfiguredAgent
 
     // Check generated "agentType-modelAlias" labels even when the configured
     // agent alias is different from the built-in type name.
-    const agentTypePrefixMatch = resolveByAgentTypePrefix(label, agents);
+    const agentTypePrefixMatch = resolveByAgentTypePrefix(label, agents, options?.requireModelMatch);
     if (agentTypePrefixMatch) {
         return agentTypePrefixMatch;
     }
@@ -347,7 +353,7 @@ async function resolveLlmLabel(label: string, options?: { requireConfiguredAgent
         return agentAliasMatch;
     }
 
-    const agentPrefixMatch = resolveAgentPrefixedLabel(label, lowerLabel, agents);
+    const agentPrefixMatch = resolveAgentPrefixedLabel(label, lowerLabel, agents, options?.requireModelMatch);
     if (agentPrefixMatch) {
         return agentPrefixMatch;
     }

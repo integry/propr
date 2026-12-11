@@ -62,3 +62,31 @@ test('synthetic reviewer selects exactly one physical member at startup; later l
     await assert.rejects(validateStrictStep({ pins }), /Pinned agent unavailable: first:model-r/);
     assert.equal(selections, 1);
 });
+
+test('strict startup only accepts positive reviewer and fixer model matches', async t => {
+    const { AgentRegistry, resolveLlmLabel } = await import('@propr/core');
+    const agents = [
+        { config: { id: 'r', alias: 'read', type: 'codex', enabled: true, defaultModel: 'model-r', supportedModels: ['model-r'] } },
+        { config: { id: 'f', alias: 'work', type: 'claude', enabled: true, defaultModel: 'model-f', supportedModels: ['model-f', 'claude-opus-5-5'] } },
+    ];
+    t.mock.method(AgentRegistry, 'getInstance', () => ({
+        ensureInitialized: async () => {}, getAllAgents: () => agents, getDefaultAgent: () => agents[0],
+        getAgentByAlias: (alias: string) => agents.find(agent => agent.config.alias === alias),
+    }));
+    agents.push({ config: { id: 'm', alias: 'work-pro', type: 'claude', enabled: true, defaultModel: 'model-p', supportedModels: ['model-p'] } });
+    const log = { debug() {} } as never;
+    for (const suffix of ['unknown', 'mod', '']) {
+        await assert.rejects(resolveLoopPins('read-' + suffix, 'work:model-f', log), /Pinned agent unavailable/);
+        await assert.rejects(resolveLoopPins('read:model-r', 'work-' + suffix, log), /Pinned agent unavailable/);
+    }
+    await assert.rejects(resolveLoopPins('codex-mod', 'work:model-f', log), /Pinned agent unavailable/);
+    await assert.rejects(resolveLoopPins('read:model-r', 'work:unknown', log), /Pinned agent unavailable/);
+    const pins = await resolveLoopPins('read-model-r', 'work-opus', log);
+    assert.equal(pins.reviewer.model, 'model-r');
+    assert.equal(pins.fixer.model, 'claude-opus-5-5');
+    assert.equal((await resolveLoopPins('read', 'work', log)).fixer.model, 'model-f');
+    assert.equal((await resolveLoopPins('read', 'work-pro-model-p', log)).fixer.agentId, 'm');
+    await assert.rejects(resolveLoopPins('read-opus', 'work:model-f', log), /Pinned agent unavailable/);
+    // Keep legacy label selection outside strict loops unchanged.
+    assert.equal((await resolveLlmLabel('read-unknown')).model, 'model-r');
+});
