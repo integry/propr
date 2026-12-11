@@ -1,6 +1,6 @@
 import { assertNativeLogAdmission, prepareProviderCapture, attachProviderCapture, type DiagnosticAgent } from '../../diagnostics/managedLogRuntime.js';
 import { antigravityRequestedCliModel } from './antigravityModelIds.js';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { promisify } from 'node:util';
 import { GOAL_CONTINUE_INPUT, NATIVE_GOAL_COMMAND_PREFIX, parseGoalCheckpointDeclaration } from '../../goals.js';
 import {
@@ -26,6 +26,7 @@ import { splitAntigravityInvocations } from './utils/antigravityInvocations.js';
 import { LiveAgentOutput } from './utils/liveAgentOutput.js';
 import { spawnWithNetworkPolicy } from '../../claude/docker/dockerNetworkPolicy.js';
 import { assertNativeGoalRuntime } from '../runtime/registry.js';
+import { GoalSessionStateError } from '../runtime/goalSessionState.js';
 import {
     startRemoteAntigravityInvocation, withRemoteInvocationOutcome, type AntigravityRemoteGoalLaunch, type RemoteAntigravityInvocation,
 } from './antigravityRemoteGoal.js';
@@ -50,6 +51,8 @@ type Declaration = ReturnType<typeof parseGoalCheckpointDeclaration>;
 export interface AntigravityGoalCompletion {
     status: 'completed' | 'failed' | 'interrupted';
     error?: string;
+    /** The last invocation was interrupted before `agy` started: it delivered no input and changed no conversation. */
+    notStarted?: boolean;
 }
 
 interface GoalMessage {
@@ -134,13 +137,28 @@ class AntigravityGoalProtocol {
         };
     }
 
-    private async waitForIdentity(segment: AntigravityGoalSegment): Promise<void> {
+    /**
+     * Waits for the invocation to report its conversation; whether it was
+     * interrupted meanwhile. A remote invocation can spend minutes on its
+     * Sprite or Machine, the clone and `.propr/setup.sh` before agy reports:
+     * a pause, cancel or queued input then ends it, before agy starts if it
+     * has not yet (see RemoteAntigravityInvocation).
+     */
+    private async waitForIdentity(segment: AntigravityGoalSegment, carried: readonly string[]): Promise<boolean> {
+        let interrupted = false;
+        let nextControlCheck = 0;
         while (!segment.conversationId && !segment.exited) {
             await segment.waitForActivity(CONTROL_POLL_MS);
             await this.control.heartbeat();
+            if (!segment.savesStateOnExit || interrupted || Date.now() < nextControlCheck) continue;
+            nextControlCheck = Date.now() + CONTROL_POLL_MS;
+            if (!segment.conversationId && !segment.exited && (await this.controlBoundary(carried)).boundary) {
+                interrupted = true;
+                segment.interrupt();
+            }
         }
         if (segment.protocolError) throw new Error(segment.protocolError);
-        if (!segment.conversationId) return;
+        if (!segment.conversationId) return interrupted;
         if (this.conversationId && segment.conversationId !== this.conversationId) {
             throw new Error(`Antigravity resumed conversation "${segment.conversationId}" instead of "${this.conversationId}"`);
         }
@@ -152,6 +170,7 @@ class AntigravityGoalProtocol {
             this.identityReported = true;
             await this.options.onSessionId?.(segment.conversationId, segment.conversationId);
         }
+        return interrupted;
     }
 
     /**
@@ -164,12 +183,12 @@ class AntigravityGoalProtocol {
         return { boundary: Boolean(stop) || snapshot.pendingInputs.some(input => !carried.includes(input.id)), stop };
     }
 
-    private async observe(segment: AntigravityGoalSegment, launch: boolean, carried: readonly string[]): Promise<SegmentObservation> {
+    private async observe(segment: AntigravityGoalSegment, launch: boolean, carried: readonly string[], alreadyInterrupted: boolean): Promise<SegmentObservation> {
         let cursor = 0;
         let declaration: Declaration = null;
         let stopRequested: StopState | null = null;
-        let interruptRequestedAt: number | null = null;
-        let interrupted = false;
+        let interruptRequestedAt: number | null = alreadyInterrupted ? Date.now() : null;
+        let interrupted = alreadyInterrupted;
         let completing = false;
         let nextControlCheck = 0;
         while (!segment.exited) {
@@ -259,7 +278,7 @@ class AntigravityGoalProtocol {
         this.rearmPending = false;
         const segment = await this.startSegment(message.text, { conversationId: this.conversationId, launch });
         this.segments.push(segment);
-        await this.waitForIdentity(segment);
+        const interruptedEarly = await this.waitForIdentity(segment, message.inputIds);
         this.turn += 1;
         const turnId = `${this.conversationId ?? 'antigravity'}:${this.turn}`;
         // The CLI reports its conversation only after accepting the prompt.
@@ -274,7 +293,7 @@ class AntigravityGoalProtocol {
         if (segment.protocolError) throw new Error(segment.protocolError);
         await this.control.setActiveTurn(turnId);
         const carried = segment.savesStateOnExit && segment.conversationId ? message.inputIds : [];
-        const observation = await this.observe(segment, launch, carried);
+        const observation = await this.observe(segment, launch, carried, interruptedEarly);
         await this.control.setActiveTurn(null);
         // The invocation has ended: without a protocol error, its store (which holds the input) was saved.
         if (carried.length && !segment.protocolError) await this.markDelivered(segment, carried, turnId);
@@ -303,6 +322,11 @@ class AntigravityGoalProtocol {
         { segment, stopRequested, interrupted, declaration, turnId }: SegmentObservation & { turnId: string },
         counters: { nudges: number; rejections: number },
     ): Promise<GoalMessage | AntigravityGoalCompletion> {
+        // A stop that landed before agy started leaves the saved conversation
+        // exact: the goal pauses, or resumes with the input, from it.
+        if (segment.notStarted) {
+            return { status: 'interrupted', notStarted: true, error: 'The goal step was stopped at its boundary before Antigravity started' };
+        }
         if (!segment.conversationId) {
             return { status: 'failed', error: segment.errorText || 'Antigravity goal invocation did not report a resumable conversation' };
         }
@@ -407,21 +431,36 @@ export async function executeAntigravityNativeGoal(
             const invocation = await startRemoteAntigravityInvocation(launch.remote, message, { ...segmentOptions, signal: cancel.signal })
                 .catch((error: Error) => { throw stopped() ?? error; });
             invocations.push(invocation);
+            // The launch is asynchronous: a stop that won meanwhile ends the run it dispatched.
+            const launchStop = stopped();
+            if (launchStop) {
+                cancel.abort(launchStop);
+                throw launchStop;
+            }
             return new AntigravityGoalStream(invocation, output, requestedCliModel);
         }
+        // Registered before the launch, as for a remote invocation: a stop
+        // while `docker run` is minted or spawned kills this invocation.
+        let child: ChildProcess | undefined;
+        current = { stop: () => { child?.kill('SIGTERM'); } };
         const dockerArgs = await launch.buildDockerArgs(segmentOptions);
         // Minting is asynchronous: cancellation or timeout may have won meanwhile.
         const mintStop = stopped();
         if (mintStop) throw mintStop;
         const args = resolveExecutionArgs('docker', dockerArgs, options.taskId, ownership?.attemptGeneration);
         assertNativeLogAdmission(launch.diagnostics);
-        const child = await spawnWithNetworkPolicy(args, (runArgs, launched) => {
+        child = await spawnWithNetworkPolicy(args, (runArgs, launched) => {
             const capture = launch.diagnostics ? prepareProviderCapture({ ...launch.diagnostics, attribution: { task: options.taskId, attempt: ownership?.attemptGeneration } }, runArgs, launched?.environment, launched?.createArgs ?? args) : null;
             const spawned = spawn('docker', runArgs, { stdio: ['pipe', 'pipe', 'pipe'], cwd: options.worktreePath });
             attachProviderCapture(spawned, capture);
             return spawned;
         }, { agentAlias: launch.agentAlias });
-        current = { stop: () => child.kill('SIGTERM') };
+        // Spawning is asynchronous too: a stop that won meanwhile kills the child.
+        const spawnStop = stopped();
+        if (spawnStop) {
+            child.kill('SIGTERM');
+            throw spawnStop;
+        }
         // Print mode reads the prompt from non-TTY stdin, avoiding argv limits.
         child.stdin?.end(message);
         void detectContainer(getDockerRunContainerName(args), options.onContainerId);
@@ -429,13 +468,17 @@ export async function executeAntigravityNativeGoal(
     };
     let run: Awaited<ReturnType<typeof runAntigravityGoalProtocol>> | undefined;
     let failure: string | undefined;
+    /** The goal's store can no longer be carried to a remote run (for example, it outgrew the seed cap). */
+    let storeUncarriable = false;
     try {
         const command = options.nativeGoalObjective.startsWith(NATIVE_GOAL_COMMAND_PREFIX)
             ? options.nativeGoalObjective
             : `${NATIVE_GOAL_COMMAND_PREFIX}${options.nativeGoalObjective}`;
         run = await runAntigravityGoalProtocol(startSegment, options, command);
     } catch (error) {
-        failure = (getExecutionAbortError(ownership?.signal) ?? error as Error).message;
+        const abort = getExecutionAbortError(ownership?.signal);
+        storeUncarriable = !abort && error instanceof GoalSessionStateError;
+        failure = (abort ?? error as Error).message;
     } finally {
         // An abort kills the running invocation, which the protocol sees as a
         // CLI failure; report the abort itself instead.
@@ -449,6 +492,8 @@ export async function executeAntigravityNativeGoal(
         await output.close();
     }
     const response = goalAttemptResult(run, { failure, raw: output.raw, model: launch.model, executionTimeMs: Date.now() - start });
+    // Every retry would fail the same way, so the worker fails the goal; its input stays pending.
+    if (storeUncarriable && !response.success) response.goalSessionUnusable = true;
     return withRemoteInvocationOutcome(response, invocations);
 }
 
@@ -489,5 +534,6 @@ function goalAttemptResult(
         tokenUsage: sumAntigravitySegmentUsage(segments),
         exitCode: success ? 0 : 1,
         error: success ? undefined : failure || run?.error || 'Antigravity native goal did not complete',
+        ...(!failure && run?.notStarted && { goalStepNotStarted: true }),
     };
 }

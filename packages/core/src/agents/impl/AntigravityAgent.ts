@@ -7,7 +7,7 @@ import { type ModelReasoningLevel } from '@propr/shared';
 import { Agent, AgentConfig, AgentTaskOptions, AgentExecutionResult, AnalysisResult, AnalyzeOptions, type TokenUsage } from '../types.js';
 import { runAgent } from '../runtime/registry.js';
 import { goalSessionCarryCommand, type RemoteGoalSessionStage } from '../runtime/goalSessionState.js';
-import { ANTIGRAVITY_GOAL_STORE_CARRY } from './utils/antigravityGoalStore.js';
+import { ANTIGRAVITY_GOAL_STORE_CARRY, AntigravityGoalStoreError } from './utils/antigravityGoalStore.js';
 import { remoteAntigravityGoalLaunch } from './antigravityRemoteGoal.js';
 import { renderDockerRunArgs } from '../runtime/dockerRunArgs.js';
 import type { AgentRunSpec } from '../runtime/types.js';
@@ -157,6 +157,8 @@ export class AntigravityAgent implements Agent {
             return {
                 success: false, error: (error as Error).message, executionTimeMs: Date.now() - startTime,
                 logs: (error as Error).message, modifiedFiles: [], commitMessage: null, modelUsed: model || 'unknown',
+                // The conversation is out of the selected runtime's reach: a retry fails the same way.
+                ...(error instanceof AntigravityGoalStoreError && { goalSessionUnusable: true }),
             };
         }
     }

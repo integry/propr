@@ -106,6 +106,12 @@ export interface AntigravityGoalSegment {
      * the input it carries is delivered only if that state was saved.
      */
     readonly savesStateOnExit?: boolean;
+    /**
+     * Set once a remote invocation has ended without `agy` starting: it was
+     * interrupted while its run was prepared, and its conversation state is
+     * unchanged, so the goal resumes from the saved state.
+     */
+    readonly notStarted?: boolean;
     readonly errorText?: string;
     readonly protocolError?: string;
     readonly tokenUsage: TokenUsage;
@@ -132,6 +138,8 @@ export interface AntigravityInvocation {
      * back, once it has ended. The conversation cannot be resumed after either.
      */
     failure?(): string | undefined;
+    /** Whether it was interrupted before `agy` started, once it has ended. */
+    notStarted?(): boolean;
 }
 
 const isInvocation = (source: ChildProcess | AntigravityInvocation): source is AntigravityInvocation => 'done' in source;
@@ -181,6 +189,10 @@ export class AntigravityGoalStream implements AntigravityGoalSegment {
 
     get savesStateOnExit(): boolean {
         return isInvocation(this.child);
+    }
+
+    get notStarted(): boolean {
+        return this.exited && isInvocation(this.child) && Boolean(this.child.notStarted?.());
     }
 
     /** The invocation's own failure, known once it has ended. */

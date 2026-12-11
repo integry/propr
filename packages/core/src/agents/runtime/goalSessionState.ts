@@ -78,7 +78,16 @@ export interface GoalSessionLayout {
     nested?: boolean;
     /** Relative paths (files or whole directories) that are never carried. */
     exclude?: readonly string[];
+    /**
+     * What the operator can do once the store compresses past the seed cap.
+     * The default suits a provider whose Docker goals resume from the same
+     * store (Pi); a provider whose Docker goals keep their session elsewhere
+     * must not point at Docker.
+     */
+    outgrownAdvice?: string;
 }
+
+const DEFAULT_OUTGROWN_ADVICE = 'Continue this goal on the Docker runtime, or start a new goal.';
 
 const isExcluded = (relative: string, exclude: readonly string[] = []) =>
     exclude.some(entry => relative === entry || relative.startsWith(`${entry}/`));
@@ -124,7 +133,7 @@ export function packGoalSessionState(dir: string, limits: { maxSeedBytes?: numbe
     const archive = gzipSync(JSON.stringify({ version: archiveVersion(layout), files }), { level: 9 });
     if (archive.length > maxSeed) {
         throw new GoalSessionStateError(`The goal's saved session compresses to ${mib(archive.length)}, over the ${mib(maxSeed)} a remote goal step can carry. `
-            + 'Continue this goal on the Docker runtime, or start a new goal.');
+            + (layout.outgrownAdvice ?? DEFAULT_OUTGROWN_ADVICE));
     }
     return archive;
 }

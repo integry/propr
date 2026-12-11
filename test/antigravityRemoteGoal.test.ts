@@ -11,10 +11,12 @@ import { closeConnection } from '../packages/core/src/db/connection.js';
 import { runWithExecutionAbortSignal } from '../packages/core/src/claude/docker/dockerExecutionOwnership.ts';
 import { AntigravityAgent } from '../packages/core/src/agents/impl/AntigravityAgent.ts';
 import { executeAntigravityNativeGoal } from '../packages/core/src/agents/impl/antigravityNativeGoal.ts';
+import { remoteAntigravityGoalLaunch } from '../packages/core/src/agents/impl/antigravityRemoteGoal.ts';
+import { AgentRunInterruptedBeforeStartError } from '../packages/core/src/agents/runtime/remoteRunStop.ts';
 import { ANTIGRAVITY_GOAL_COMPLETE_MARKER } from '../packages/core/src/agents/impl/antigravityGoalStream.ts';
 import {
     ANTIGRAVITY_GOAL_STORE_CARRY, ANTIGRAVITY_GOAL_STORE_LAYOUT, ANTIGRAVITY_REMOTE_GOAL_STATE_DIR, ANTIGRAVITY_REMOTE_RUNTIME_HOME,
-    prepareAntigravityGoalStore, removeAntigravityGoalStore,
+    AntigravityGoalStoreError, assertAntigravityGoalResumableOnDocker, prepareAntigravityGoalStore, removeAntigravityGoalStore,
 } from '../packages/core/src/agents/impl/utils/antigravityGoalStore.ts';
 import {
     GOAL_SESSION_CARRY_SCRIPT, GOAL_SESSION_PART_PREFIX, GoalSessionStateError, REMOTE_GOAL_SESSION_DIR, REMOTE_GOAL_SESSION_SEED,
@@ -63,6 +65,12 @@ function realisticStore(root: string): void {
     write(path.join(root, `antigravity-cli/brain/${CONVERSATION}/task.md`), '- [ ] subtract');
     write(path.join(root, `antigravity-cli/brain/${CONVERSATION}/.system_generated/logs/transcript.jsonl`), '{"step":1}\n');
     write(path.join(root, 'config/projects/workspace.json'), '{"path":"/home/node/workspace"}');
+}
+
+/** A store whose archive is over the seed cap: incompressible, as screenshots and other binary artifacts are. */
+function largeStore(root: string): void {
+    write(path.join(root, 'antigravity-cli/conversations.db'), 'conversation');
+    write(path.join(root, `antigravity-cli/brain/${CONVERSATION}/screenshot.png`), randomBytes(2 * 1024 * 1024));
 }
 
 const STORE_FILES = [
@@ -268,13 +276,16 @@ describe('Antigravity conversation store carry', () => {
         assert.throws(() => parseGoalSessionArchive(nestedArchive([['dir/file.jsonl', 'x']], 1)), GoalSessionStateError);
     });
 
-    test('a store over the carry limit fails with the message to continue on Docker', () => {
+    test('a store over the carry limit says the conversation outgrew remote steps, without pointing at Docker', () => {
         const store = dir('large-store');
-        write(path.join(store, 'antigravity-cli/conversations.db'), 'conversation');
-        // Incompressible, as screenshots and other binary artifacts are.
-        write(path.join(store, `antigravity-cli/brain/${CONVERSATION}/screenshot.png`), randomBytes(2 * 1024 * 1024));
-        assert.throws(() => stageRemoteGoalSession(store, dir('large-staging'), ANTIGRAVITY_GOAL_STORE_LAYOUT),
-            /compresses to .* over the 1\.5 MiB a remote goal step can carry\. Continue this goal on the Docker runtime, or start a new goal\./);
+        largeStore(store);
+        assert.throws(() => stageRemoteGoalSession(store, dir('large-staging'), ANTIGRAVITY_GOAL_STORE_LAYOUT), (error: Error) => {
+            assert.ok(error instanceof GoalSessionStateError);
+            assert.match(error.message, /compresses to .* over the 1\.5 MiB a remote goal step can carry\./);
+            assert.match(error.message, /conversation has outgrown what remote goal steps can carry, so this goal can't continue on a remote runtime/);
+            assert.doesNotMatch(error.message, /Docker/, 'Docker has no copy of a remote goal\'s conversation');
+            return true;
+        });
     });
 
     test('resuming needs the goal\'s saved store on this worker', async () => {
@@ -282,12 +293,52 @@ describe('Antigravity conversation store carry', () => {
         const first = prepareAntigravityGoalStore('goal-1', undefined, root);
         assert.equal(fs.statSync(first).mode & 0o777, 0o700);
         assert.throws(() => prepareAntigravityGoalStore('goal-1', CONVERSATION, root),
-            /is missing from the goal's conversation store on this worker .* continue this goal on the Docker runtime/);
+            (error: Error) => error instanceof AntigravityGoalStoreError
+                && /is missing from the goal's conversation store on this worker .* continue this goal on the Docker runtime/.test(error.message));
         realisticStore(first);
         assert.equal(prepareAntigravityGoalStore('goal-1', CONVERSATION, root), first);
         assert.throws(() => prepareAntigravityGoalStore('../goal', undefined, root), /Invalid goal ID/);
         await removeAntigravityGoalStore('goal-1', root);
         assert.equal(fs.existsSync(first), false);
+    });
+
+    test('a conversation that exists only in a remote goal\'s store is refused on Docker', () => {
+        const root = dir('docker-stores');
+        // A Docker goal (or one whose remote invocations never saved anything) has no store to lose.
+        assert.doesNotThrow(() => assertAntigravityGoalResumableOnDocker('goal-docker', CONVERSATION, root));
+        prepareAntigravityGoalStore('goal-docker', undefined, root);
+        assert.doesNotThrow(() => assertAntigravityGoalResumableOnDocker('goal-docker', CONVERSATION, root));
+
+        realisticStore(path.join(root, 'goal-docker'));
+        assert.throws(() => assertAntigravityGoalResumableOnDocker('goal-docker', CONVERSATION, root), (error: Error) => {
+            assert.ok(error instanceof AntigravityGoalStoreError);
+            assert.match(error.message, new RegExp(`conversation ${CONVERSATION} exists only in the goal's conversation store on this worker`));
+            assert.match(error.message, /cannot be resumed on the Docker runtime/);
+            assert.match(error.message, /continue this goal on the runtime it started on, or start a new goal/);
+            return true;
+        });
+        // Starting a new conversation needs nothing from the store.
+        assert.doesNotThrow(() => assertAntigravityGoalResumableOnDocker('goal-docker', undefined, root));
+    });
+
+    test('switching a remote-started goal to Docker is refused before anything runs', () => {
+        const root = dir('switch-stores');
+        const previous = process.env.ANTIGRAVITY_GOAL_SESSIONS_PATH;
+        process.env.ANTIGRAVITY_GOAL_SESSIONS_PATH = root;
+        try {
+            realisticStore(prepareAntigravityGoalStore('goal-switch', undefined, root));
+            const docker = { id: 'agy', type: 'antigravity', alias: 'antigravity', enabled: true, runtime: 'docker' } as AgentConfig;
+            const launch = (resumeConversationId?: string) => remoteAntigravityGoalLaunch(docker,
+                { goalId: 'goal-switch', resumeConversationId, worktreePath: '/tmp/worktree', taskId: 'task-1' },
+                () => assert.fail('no run spec is built'), { agentAlias: 'antigravity', timeout: 1000 });
+            assert.throws(() => launch(CONVERSATION), AntigravityGoalStoreError);
+            assert.equal(launch(), undefined, 'a new conversation still launches on Docker');
+            assert.equal(remoteAntigravityGoalLaunch(docker, { goalId: 'goal-docker-only', resumeConversationId: CONVERSATION, worktreePath: '/tmp/worktree' },
+                () => assert.fail('no run spec is built'), { agentAlias: 'antigravity', timeout: 1000 }), undefined, 'a Docker goal resumes on Docker');
+        } finally {
+            if (previous === undefined) delete process.env.ANTIGRAVITY_GOAL_SESSIONS_PATH;
+            else process.env.ANTIGRAVITY_GOAL_SESSIONS_PATH = previous;
+        }
     });
 });
 
@@ -319,13 +370,19 @@ interface Script {
     waitForInterrupt?: boolean;
     finalLines?: string[];
     returns?: 'none' | 'unchanged' | Record<string, string>;
+    /**
+     * Stopped while its Sprite or Machine is prepared (`rejected`: the runtime
+     * never starts the command) or during the clone or setup (`returned`: the
+     * run ends interrupted, having printed only `lines`, never an agy event).
+     */
+    stopBeforeAgy?: 'rejected' | 'returned';
 }
 
-function fakeRemote(storeDir: string, scripts: Script[]): { launch: AntigravityRemoteGoalLaunch; invocations: Invocation[] } {
+function fakeRemote(storeDir: string, scripts: Script[], runtime = 'fly-machines'): { launch: AntigravityRemoteGoalLaunch; invocations: Invocation[] } {
     const invocations: Invocation[] = [];
     const sessions = new Map<AgentRunSpec, RemoteGoalSessionStage>();
     const launch: AntigravityRemoteGoalLaunch = {
-        config: { runtime: 'fly-machines', type: 'antigravity' } as never, storeDir, stagingRoot: dir('protocol-staging'),
+        config: { runtime, type: 'antigravity' } as never, storeDir, stagingRoot: dir('protocol-staging'),
         runOptions: { taskId: 'task-1' },
         buildRunSpec: ({ conversationId, launch: isLaunch, session }) => {
             const spec = { name: `agy-${invocations.length}` } as AgentRunSpec;
@@ -348,6 +405,14 @@ function fakeRemote(storeDir: string, scripts: Script[]): { launch: AntigravityR
             for (const text of script.lines) {
                 await new Promise(resolve => setTimeout(resolve, 5));
                 stdout.write(text);
+            }
+            if (script.stopBeforeAgy) {
+                await interrupt;
+                stdout.end();
+                stderr.end();
+                if (script.stopBeforeAgy === 'rejected') throw new AgentRunInterruptedBeforeStartError(spec.name);
+                if (script.returns) returnStore(session, script.returns);
+                return { stdout: '', stderr: '', exitCode: 130, messageTimestamps: new Map(), interrupted: true };
             }
             if (script.waitForInterrupt) {
                 await interrupt;
@@ -414,7 +479,7 @@ function goalOptions(state: Harness, overrides: Partial<AgentTaskOptions> = {}):
 }
 
 const execute = (state: Harness, launch: AntigravityRemoteGoalLaunch, overrides: Partial<AgentTaskOptions> = {}, timeoutMs = 60_000) => executeAntigravityNativeGoal(goalOptions(state, overrides), {
-    agentAlias: 'antigravity', runtime: 'fly-machines', remote: launch, model: 'unknown', timeoutMs,
+    agentAlias: 'antigravity', runtime: (launch.config as { runtime: string }).runtime, remote: launch, model: 'unknown', timeoutMs,
     buildDockerArgs: () => { throw new Error('a remote goal never builds a Docker launch'); },
 });
 
@@ -576,6 +641,113 @@ describe('Antigravity goal protocol on a remote runtime', () => {
             assert.deepEqual(fs.readdirSync(launch.stagingRoot!), [], 'the staged store is cleaned up');
         });
     }
+
+    for (const runtime of ['sprites', 'fly-machines']) {
+        for (const [stopBeforeAgy, returns, where] of [
+            ['rejected', undefined, 'while its run is prepared'],
+            ['returned', 'none', 'during the clone or setup, returning no store'],
+            ['returned', 'unchanged', 'during the clone or setup, returning the store unchanged'],
+        ] as const) {
+            test(`${runtime}: a pause ${where} pauses the goal from its saved store instead of failing`, async () => {
+                const store = dir(`not-started-${runtime}-store`);
+                realisticStore(store);
+                const before = tree(store);
+                const state = harness();
+                const { launch, invocations } = fakeRemote(store, [
+                    { lines: ['Cloning into \'/workspace\'...\n', '+ .propr/setup.sh\n'], stopBeforeAgy, returns },
+                    { lines: [init()], returns: { 'antigravity-cli/conversations.db': 'must not run' } },
+                ], runtime);
+                const pausing = setInterval(() => { if (invocations.length) state.snapshot.desiredState = 'paused'; }, 10);
+                const result = await execute(state, launch, { resumeConversationId: CONVERSATION }).finally(() => clearInterval(pausing));
+                assert.equal(result.success, false);
+                assert.equal(result.goalStepNotStarted, true, 'the worker pauses the goal at its boundary');
+                assert.notEqual(result.goalSessionUnusable, true, 'the saved store is still exact');
+                assert.match(result.error ?? '', /stopped at its boundary before Antigravity started/);
+                assert.equal(invocations.length, 1);
+                assert.equal(invocations[0].interrupted, true);
+                assert.deepEqual(tree(store), before, 'the saved store is left as it was');
+                assert.deepEqual(fs.readdirSync(launch.stagingRoot!), [], 'the staged store is cleaned up');
+            });
+        }
+
+        test(`${runtime}: an input that stops an invocation before agy starts stays pending for the resumed conversation`, async () => {
+            const store = dir(`not-started-input-${runtime}-store`);
+            realisticStore(store);
+            const before = tree(store);
+            const state = harness();
+            const { launch, invocations } = fakeRemote(store, [{ lines: [], stopBeforeAgy: 'returned', returns: 'none' }], runtime);
+            const sending = setInterval(() => {
+                if (invocations.length && !state.snapshot.pendingInputs.length) {
+                    state.snapshot.pendingInputs.push({ id: 'input-1', message: 'Also handle negative numbers.', createdAt: '2026-12-11T00:00:00Z' });
+                }
+            }, 10);
+            const result = await execute(state, launch, { resumeConversationId: CONVERSATION }).finally(() => clearInterval(sending));
+            assert.equal(result.goalStepNotStarted, true, 'the worker queues the next attempt with the input');
+            assert.notEqual(result.goalSessionUnusable, true);
+            assert.equal(result.conversationId, CONVERSATION, 'the next attempt resumes the same conversation');
+            assert.deepEqual(state.delivered, []);
+            assert.deepEqual(state.snapshot.pendingInputs.map(input => input.id), ['input-1']);
+            assert.deepEqual(tree(store), before);
+        });
+
+        test(`${runtime}: an interrupted invocation in which agy ran still fails when its store did not come back`, async () => {
+            const store = dir(`ran-${runtime}-store`);
+            realisticStore(store);
+            const before = tree(store);
+            const state = harness();
+            const { launch } = fakeRemote(store, [{ lines: [init()], stopBeforeAgy: 'returned', returns: 'none' }], runtime);
+            const pausing = setInterval(() => { state.snapshot.desiredState = 'paused'; }, 10);
+            const result = await execute(state, launch, { resumeConversationId: CONVERSATION }).finally(() => clearInterval(pausing));
+            assert.equal(result.success, false);
+            assert.notEqual(result.goalStepNotStarted, true);
+            assert.equal(result.goalSessionUnusable, true);
+            assert.match(result.error ?? '', /did not return its Antigravity conversation store/);
+            assert.deepEqual(tree(store), before);
+        });
+    }
+
+    test('a store that outgrew the seed cap fails the goal without retrying or pointing at Docker, and the input stays pending', async () => {
+        const store = dir('outgrown-store');
+        largeStore(store);
+        const before = tree(store);
+        const state = harness();
+        state.snapshot.pendingInputs.push({ id: 'input-1', message: 'Next', createdAt: '2026-12-11T00:00:00Z' });
+        const { launch, invocations } = fakeRemote(store, []);
+        const result = await execute(state, launch, { resumeConversationId: CONVERSATION, initialControlInputMessage: 'Next', initialControlInputId: 'input-1' });
+        assert.equal(result.success, false);
+        assert.match(result.error ?? '', /outgrown what remote goal steps can carry, so this goal can't continue on a remote runtime/);
+        assert.doesNotMatch(result.error ?? '', /Docker/);
+        assert.equal(result.goalSessionUnusable, true, 'the worker fails the goal instead of queuing the same failure');
+        assert.equal(invocations.length, 0, 'nothing is dispatched');
+        assert.deepEqual(state.delivered, []);
+        assert.deepEqual(tree(store), before);
+    });
+
+    test('a cancellation that lands while the run is dispatched stops it before the goal observes it', async () => {
+        const store = dir('dispatch-race-store');
+        const state = harness();
+        const { launch } = fakeRemote(store, []);
+        const owner = new AbortController();
+        let runSignal: AbortSignal | undefined;
+        launch.run = async (_config, _spec, options, hooks = {}) => {
+            // Dispatched: the cancellation wins before startSegment resumes.
+            owner.abort(new Error('Execution aborted by user request'));
+            runSignal = options.signal;
+            const stdout = new PassThrough();
+            const stderr = new PassThrough();
+            hooks.onStart?.({ stdout, stderr, interrupt: () => undefined } as never);
+            await new Promise(resolve => setTimeout(resolve, 5));
+            stdout.write(init());
+            stdout.end();
+            stderr.end();
+            return { stdout: '', stderr: '', exitCode: 143, messageTimestamps: new Map() };
+        };
+        const result = await runWithExecutionAbortSignal(owner.signal, () => execute(state, launch));
+        assert.equal(result.success, false);
+        assert.match(result.error ?? '', /aborted by user request/);
+        assert.equal(runSignal?.aborted, true, 'the dispatched run is stopped');
+        assert.deepEqual(state.sessions, [], 'the goal never observes the stopped invocation');
+    });
 
     test('a run that fails to launch reports why, and nothing resumes', async () => {
         const store = dir('failed-store');

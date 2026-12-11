@@ -37,7 +37,16 @@ export const ANTIGRAVITY_GOAL_STORE_EXCLUDE: readonly string[] = Object.freeze([
     'tmp',
 ]);
 
-export const ANTIGRAVITY_GOAL_STORE_LAYOUT: GoalSessionLayout = Object.freeze({ nested: true, exclude: ANTIGRAVITY_GOAL_STORE_EXCLUDE });
+/**
+ * A remote goal's conversation exists only in its store on the worker: Docker
+ * has no copy, so a store that outgrew the seed cap cannot go on anywhere.
+ */
+export const ANTIGRAVITY_GOAL_STORE_OUTGROWN_ADVICE = 'The Antigravity conversation has outgrown what remote goal steps can carry, '
+    + 'so this goal can\'t continue on a remote runtime. Start a new goal to continue the work.';
+
+export const ANTIGRAVITY_GOAL_STORE_LAYOUT: GoalSessionLayout = Object.freeze({
+    nested: true, exclude: ANTIGRAVITY_GOAL_STORE_EXCLUDE, outgrownAdvice: ANTIGRAVITY_GOAL_STORE_OUTGROWN_ADVICE,
+});
 
 /** How the in-run wrapper carries the store; SIGINT is Antigravity's Ctrl+C, which ends the turn and saves the conversation. */
 export const ANTIGRAVITY_GOAL_STORE_CARRY: GoalSessionCarry = Object.freeze({
@@ -55,6 +64,18 @@ export function antigravityGoalStoresRoot(environment: NodeJS.ProcessEnv = proce
 export function antigravityGoalStoreDir(goalId: string, root: string = antigravityGoalStoresRoot()): string {
     if (!SAFE_IDENTIFIER.test(goalId)) throw new Error(`Invalid goal ID for an Antigravity goal store: ${JSON.stringify(goalId)}`);
     return path.join(root, goalId);
+}
+
+/**
+ * The goal's conversation cannot be resumed on the selected runtime: it lives
+ * only where that runtime cannot reach. Retrying fails the same way, so the
+ * goal fails and its input stays pending until the runtime is switched back.
+ */
+export class AntigravityGoalStoreError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = 'AntigravityGoalStoreError';
+    }
 }
 
 function ensureOwnerOnlyDir(dir: string): void {
@@ -83,10 +104,25 @@ export function prepareAntigravityGoalStore(goalId: string, resumeConversationId
     ensureOwnerOnlyDir(root);
     ensureOwnerOnlyDir(dir);
     if (resumeConversationId && !hasEntries(dir)) {
-        throw new Error(`Antigravity conversation ${resumeConversationId} is missing from the goal's conversation store on this worker (${dir}), so it cannot be resumed on a remote runtime. `
+        throw new AntigravityGoalStoreError(`Antigravity conversation ${resumeConversationId} is missing from the goal's conversation store on this worker (${dir}), so it cannot be resumed on a remote runtime. `
             + 'A goal started on Docker keeps its conversation there: continue this goal on the Docker runtime, or start a new goal.');
     }
     return dir;
+}
+
+/**
+ * Refuses to resume, on Docker, a conversation a remote runtime started. A
+ * goal started on Sprites or Fly Machines keeps its conversation only in its
+ * store on the worker; Docker resumes from the agent's configuration, which
+ * has no copy, so `--conversation` would fail or start over.
+ */
+export function assertAntigravityGoalResumableOnDocker(goalId: string | undefined, resumeConversationId?: string, root: string = antigravityGoalStoresRoot()): void {
+    // A goal ID that cannot name a store never had one.
+    if (!goalId || !resumeConversationId || !SAFE_IDENTIFIER.test(goalId)) return;
+    const dir = antigravityGoalStoreDir(goalId, root);
+    if (!hasEntries(dir)) return;
+    throw new AntigravityGoalStoreError(`Antigravity conversation ${resumeConversationId} exists only in the goal's conversation store on this worker (${dir}), so it cannot be resumed on the Docker runtime. `
+        + 'A goal started on Sprites or Fly Machines keeps its conversation there: continue this goal on the runtime it started on, or start a new goal.');
 }
 
 /** Removes a goal's saved Antigravity conversation store; used when the goal is deleted. */
