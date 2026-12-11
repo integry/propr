@@ -73,6 +73,12 @@ export interface AgentRunWorkspace {
     mode?: WorkspaceTransportMode | 'none';
     /** Set by the clone transport: what the run clones and where it returns the result. */
     clone?: AgentRunWorkspaceClone;
+    /**
+     * Clone mode only: a worktree with uncommitted changes (earlier goal steps'
+     * work) is cloned from a commit carrying them instead of being refused. The
+     * result is applied over them as usual. Ignored when the agent owns git.
+     */
+    carryUncommitted?: boolean;
 }
 
 export interface AgentRunWorkspaceClone {

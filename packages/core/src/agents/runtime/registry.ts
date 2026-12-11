@@ -235,9 +235,13 @@ export async function runAgent(
     config: AgentRunConfigSelection | null | undefined,
     spec: AgentRunSpec,
     options: AgentRunOptions,
+    hooks?: {
+        /** Receives the run's handle once it is started: its live output, and `interrupt()` where the runtime offers it. */
+        onStart?: (handle: AgentRunHandle<ExecutionResult>) => void;
+    },
 ): Promise<ExecutionResult> {
     return witnessIssueRuntime(options.taskId, spec.workspace.readOnly ? undefined : options.worktreePath || spec.workspace.hostPath,
-        (observe, starting) => runProviderAgent(config, spec, options, { observe, starting }));
+        (observe, starting) => runProviderAgent(config, spec, options, { observe, starting }, hooks));
 }
 
 type RunWitness = { observe: StopEvidence; starting: () => void };
@@ -247,6 +251,7 @@ async function runProviderAgent(
     spec: AgentRunSpec,
     options: AgentRunOptions,
     witness: RunWitness,
+    hooks?: { onStart?: (handle: AgentRunHandle<ExecutionResult>) => void },
 ): Promise<ExecutionResult> {
     const runtime = getAgentRuntime(config);
     // e.g. a CLI version the runtime does not provide: refused, never run on another version.
@@ -268,12 +273,16 @@ async function runProviderAgent(
         ? stageAgentRunCredentials(resolved, { launchEnvironment: options.extraEnvVars })
         : undefined;
     const stops = remoteRunStops(runtime, options);
+    const onStart = (handle: AgentRunHandle<ExecutionResult>) => {
+        stops.watch(handle);
+        hooks?.onStart?.(handle);
+    };
     try {
         const runSpec = staged?.spec ?? resolved;
         const runOptions = staged && Object.keys(staged.secretEnv).length > 0
             ? { ...stops.options, extraEnvVars: { ...options.extraEnvVars, ...staged.secretEnv } }
             : stops.options;
-        return await runProviderTransport({ runtime, spec: runSpec, options: runOptions, mode, watch: stops.watch, witness });
+        return await runProviderTransport({ runtime, spec: runSpec, options: runOptions, mode, watch: onStart, witness });
     } finally {
         await stops.close();
         await staged?.complete();
@@ -282,7 +291,7 @@ async function runProviderAgent(
 
 async function runProviderTransport({ runtime, spec, options, mode, watch, witness }: {
     runtime: ProviderAgentRuntime; spec: AgentRunSpec; options: AgentRunOptions;
-    mode: Parameters<typeof createWorkspaceTransport>[0]; watch: (handle: AgentRunHandle) => void; witness: RunWitness;
+    mode: Parameters<typeof createWorkspaceTransport>[0]; watch: (handle: AgentRunHandle<ExecutionResult>) => void; witness: RunWitness;
 }): Promise<ExecutionResult> {
     const startedAt = Date.now();
     // Workspace-free probes are ready to launch. Scratch runs still need
@@ -365,11 +374,17 @@ function finalizeRunResult(kind: string, startedAt: number, result: ExecutionRes
  * next boundary, and the provider session travels with each step (see
  * goalSessionState.ts).
  *
- * Claude Code, Codex and Antigravity goal sessions still keep stdin open for
- * live steering and launch Docker directly from rendered argv, so they stay
- * Docker-only until their boundary-mode steps exist.
+ * - Pi: each step is one whole-session run (`--session-id`, then `--session`).
+ * - Antigravity CLI: each invocation of the native `/goal` conversation is one
+ *   run; a boundary interrupts it and the next run resumes the same
+ *   conversation (`--conversation`), its conversation store carried along
+ *   (see antigravityGoalStore.ts).
+ *
+ * Claude Code and Codex goal sessions still keep stdin open for live steering
+ * and launch Docker directly from rendered argv, so they stay Docker-only
+ * until their boundary-mode steps exist.
  */
-export const REMOTE_GOAL_AGENT_TYPES: readonly AgentType[] = Object.freeze(['pi']);
+export const REMOTE_GOAL_AGENT_TYPES: readonly AgentType[] = Object.freeze(['pi', 'antigravity']);
 const REMOTE_GOAL_RUNTIMES: readonly string[] = Object.freeze([SPRITES_AGENT_RUNTIME, FLY_MACHINES_AGENT_RUNTIME]);
 const GOAL_AGENT_LABELS: Readonly<Record<string, string>> = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity CLI', pi: 'Pi' };
 /** The agent types with a goal-session execution path (OpenCode and Mistral Vibe have none). */
@@ -383,10 +398,12 @@ export function isRemoteGoalRuntime(kind: string): boolean {
 
 /**
  * Whether a goal for this agent runs as boundary steps on Sprites or Fly
- * Machines. Each such step is assigned its provider session before it starts
- * (Pi `--session-id`) and reports it only after the run returns, so a running
- * step can be interrupted and resumed before any session ID is saved. False
- * when the runtime cannot be resolved: the goal then keeps Docker's rules.
+ * Machines. A Pi step is assigned its provider session before it starts
+ * (`--session-id`) and reports it only after the run returns, so a running
+ * step can be interrupted and resumed before any session ID is saved. An
+ * Antigravity goal steers its own boundaries (it has native goal control), so
+ * the goal routes never stop its steps. False when the runtime cannot be
+ * resolved: the goal then keeps Docker's rules.
  */
 export function runsRemoteGoalSteps(
     config: (Pick<AgentConfig, 'runtime'> & Partial<Pick<AgentConfig, 'type'>>) | null | undefined,

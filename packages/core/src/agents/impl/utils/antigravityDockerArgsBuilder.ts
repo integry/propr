@@ -13,6 +13,8 @@ import {
     REPOSITORY_SCOUT_CONTAINER_ROOT,
 } from './repositoryScoutMcpServer.js';
 import { buildAntigravityTranscriptArgs } from './antigravityTranscriptPaths.js';
+import { REMOTE_GOAL_SESSION_DIR, REMOTE_GOAL_SESSION_SEED, type RemoteGoalSessionStage } from '../../runtime/goalSessionState.js';
+import { ANTIGRAVITY_REMOTE_RUNTIME_HOME } from './antigravityGoalStore.js';
 
 const ANTIGRAVITY_CONTAINER_SOURCE_CONFIG_PATH = '/home/node/.gemini-source';
 /** Set to `none` when the run deliberately has no GitHub token. */
@@ -40,6 +42,12 @@ export interface AntigravityDockerArgsParams {
     shellCommand: string;
     /** Task runs only: run MCP servers, the exclusive switch and native skills. */
     toolPolicy?: AgentToolPolicy;
+    /**
+     * A goal invocation on a runtime without bind mounts (Sprites, Fly
+     * Machines): it runs with disposable state, like a task, and its
+     * conversation store travels with it (see antigravityGoalStore.ts).
+     */
+    remoteGoalSession?: RemoteGoalSessionStage;
 }
 
 function addAgentEnvironment(
@@ -89,7 +97,8 @@ export function buildAntigravityRunSpec(params: AntigravityDockerArgsParams): Ag
         agentAlias, shellCommand, toolPolicy,
     } = params;
     assertAntigravityLaunchMode(repositoryInspection, readOnlyWorkspace, executionMode, toolPolicy);
-    const configMountTarget = executionMode === 'goal'
+    const persistentState = antigravityPersistentState(executionMode, params.remoteGoalSession);
+    const configMountTarget = persistentState
         ? '/home/node/.gemini'
         : ANTIGRAVITY_CONTAINER_SOURCE_CONFIG_PATH;
     const workerOwnedGit = !agentOwnsGit(params);
@@ -116,7 +125,7 @@ export function buildAntigravityRunSpec(params: AntigravityDockerArgsParams): Ag
     if (!repositoryInspection) {
         builder.dockerOptions(params.gitMountArgs ?? buildAgentGitMountArgs(worktreePath, !workerOwnedGit, readOnlyWorkspace), 'git');
     }
-    builder.credentialBind(configPath, configMountTarget, false, { provider: 'antigravity', store: 'config', perRun: executionMode === 'task' });
+    builder.credentialBind(configPath, configMountTarget, false, { provider: 'antigravity', store: 'config', perRun: !persistentState });
     if (!repositoryInspection) builder.env('GH_TOKEN', githubToken).env('GITHUB_TOKEN', githubToken);
     // Runs given no GitHub token on purpose (repository inspection, analysis on a
     // runtime without the worker's checkout) say so, so the entrypoint does not
@@ -124,7 +133,8 @@ export function buildAntigravityRunSpec(params: AntigravityDockerArgsParams): Ag
     if (repositoryInspection || !githubToken) builder.env(ANTIGRAVITY_GITHUB_ACCESS_ENV, 'none');
     builder.env('ANTIGRAVITY_CLI', '1').env('ANTIGRAVITY_CLI_TRUST_WORKSPACE', 'true');
     if (readOnlyWorkspace) builder.env('PROPR_REPO_SETUP', '0');
-    if (executionMode === 'task') builder.env('PROPR_EPHEMERAL_STATE', '1');
+    if (!persistentState) builder.env('PROPR_EPHEMERAL_STATE', '1');
+    addRemoteGoalSession(builder, params.remoteGoalSession);
     builder.env('PROPR_ANTIGRAVITY_SOURCE_CONFIG', configMountTarget);
     if (repositoryInspection) addRepositoryInspectionEnvironment(builder);
     builder.dockerOptions(buildAntigravityTranscriptArgs(transcriptPath), 'logs');
@@ -132,7 +142,31 @@ export function buildAntigravityRunSpec(params: AntigravityDockerArgsParams): Ag
     // After operator variables, so their envVars cannot change them.
     if (toolPolicy) addToolPolicyEnvironment(builder, toolPolicy);
     builder.dockerOptions(buildAgentGitCredentialArgs(), 'credential');
-    return builder.command('/bin/bash', '-lc', shellCommand, 'propr-antigravity').build();
+    return withCarriedGoalWork(builder.command('/bin/bash', '-lc', shellCommand, 'propr-antigravity').build(), params.remoteGoalSession);
+}
+
+/** A remote goal invocation's clone also carries the uncommitted work of the goal's earlier invocations. */
+function withCarriedGoalWork(spec: AgentRunSpec, remoteGoalSession: RemoteGoalSessionStage | undefined): AgentRunSpec {
+    if (remoteGoalSession) spec.workspace.carryUncommitted = true;
+    return spec;
+}
+
+/**
+ * Whether the run uses the agent's configuration as the CLI's own state: only
+ * a Docker goal, whose conversation persists there. Every other run, a remote
+ * goal invocation included, gets a disposable copy.
+ */
+function antigravityPersistentState(executionMode: 'task' | 'goal', remoteGoalSession: RemoteGoalSessionStage | undefined): boolean {
+    if (remoteGoalSession && executionMode !== 'goal') throw new Error('A carried Antigravity conversation store needs a goal invocation');
+    return executionMode === 'goal' && !remoteGoalSession;
+}
+
+/** The disposable home the carried store unpacks into, the returned archive's directory, and the uploaded store. */
+function addRemoteGoalSession(builder: AgentRunSpecBuilder, session: RemoteGoalSessionStage | undefined): void {
+    if (!session) return;
+    builder.env('PROPR_ANTIGRAVITY_RUNTIME_HOME', ANTIGRAVITY_REMOTE_RUNTIME_HOME);
+    builder.bind(session.outDir, REMOTE_GOAL_SESSION_DIR, false, 'runtime-home');
+    if (session.seedPath) builder.bind(session.seedPath, REMOTE_GOAL_SESSION_SEED, true, 'prompt');
 }
 
 export function buildAntigravityDockerArgs(params: AntigravityDockerArgsParams): string[] {
