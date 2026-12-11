@@ -60,14 +60,15 @@ const HANDOFF = { repository: 'acme/widgets', pull_request: 7, task_id: 'task-7'
 
 interface IntegrationFixture {
     instruction: string;
-    pull(): { head: { sha: string }; base: { ref: string; sha: string }; mergeable?: boolean | null };
+    continuation?: { continuation_pr: number | null; base_branch: string; branch_name: string };
+    pull(number?: number): { head: { sha: string; ref?: string }; base: { ref: string; sha: string }; mergeable?: boolean | null };
     compare(pair: string): { status: string; behind_by: number };
 }
 async function runFollowUp(followupHandoff: typeof HANDOFF | null, integration?: IntegrationFixture): Promise<string> {
     let body = '';
     const octokit = {
         async request(route: string, parameters: Record<string, unknown>) {
-            if (integration && route.includes('/pulls/')) return { data: integration.pull() };
+            if (integration && route.includes('/pulls/')) return { data: integration.pull(Number(parameters.pull_number)) };
             if (integration && route.includes('/compare/')) return { data: integration.compare(String(parameters.basehead)) };
             if (route.startsWith('PATCH ')) {
                 body = String(parameters.body);
@@ -90,7 +91,11 @@ async function runFollowUp(followupHandoff: typeof HANDOFF | null, integration?:
         stateManager: { async getTaskState() { return null; }, async updateTaskState() { return undefined; } },
         context: {
             pullRequestNumber: 7, repoOwner: 'acme', repoName: 'widgets',
-            publication: { status: '', baseRef: 'main', headSha: integration?.pull().head.sha, push: async () => ({ commitHash: nextCommit?.commitHash }) },
+            publication: {
+                status: '', baseRef: 'main', headSha: integration?.pull().head.sha,
+                continuation: integration?.continuation,
+                push: async () => ({ commitHash: nextCommit?.commitHash }),
+            },
             correlatedLogger: { info() {}, warn() {}, error() {}, debug() {} },
         },
         unprocessedReviewComments: [], llm: null, redisClient: {}, prProcessingLockKey: 'lock', prProcessingLockToken: 'token',
@@ -174,9 +179,57 @@ test('retargeting, explicit conflicts or a GitHub outage never produce a success
     }
 });
 
+for (const instruction of ['resolve conflicts and merge main', 'merge the latest main into this branch', 'rebase this branch on top of main']) {
+    test(`completion must verify "${instruction}" before reporting success with or without a commit`, async () => {
+        const head = 'd'.repeat(40);
+        for (const commit of [true, false]) {
+            nextCommit = commit ? { commitHash: head, filesChanged: [] } : null;
+            await assert.rejects(runFollowUp(null, {
+                instruction,
+                pull: () => ({ base: { sha: 'a'.repeat(40), ref: 'main' }, head: { sha: head }, mergeable: false }),
+                compare: () => assert.fail('known conflict'),
+            }), /GitHub still reports merge conflicts/);
+            assert.ok(!events.includes('publish'));
+        }
+    });
+}
+
+test('fork completion proves the published continuation, not the source PR or its base', async () => {
+    const reads: number[] = [];
+    const head = 'd'.repeat(40), base = 'a'.repeat(40);
+    nextCommit = { commitHash: head, filesChanged: [] };
+    const continuation = { continuation_pr: 38, base_branch: 'release/1.2', branch_name: 'propr/continuation-pr-7' };
+    const fixture: IntegrationFixture = {
+        instruction: 'Please rebase this branch on top of `release/1.2`.', continuation,
+        pull(number) {
+            if (number) reads.push(number);
+            return number === 38
+                ? { base: { sha: base, ref: 'release/1.2' }, head: { sha: head, ref: 'propr/continuation-pr-7' }, mergeable: true }
+                : { base: { sha: 'b'.repeat(40), ref: 'main' }, head: { sha: 'e'.repeat(40) }, mergeable: false };
+        },
+        compare(pair) {
+            assert.equal(pair, `${base}...${head}`);
+            return { status: 'ahead', behind_by: 0 };
+        },
+    };
+    await assert.rejects(runFollowUp(null, { ...fixture, continuation: { ...continuation, continuation_pr: null } }), /not published/);
+    await assert.rejects(runFollowUp(null, { ...fixture, instruction: 'Merge main' }), /source base differs/);
+    assert.deepEqual(reads, []);
+    await assert.rejects(runFollowUp(null, { ...fixture, continuation: { ...continuation, branch_name: 'moved' } }), /differs/);
+    assert.deepEqual(reads, [38]);
+    assert.ok(!events.includes('publish'));
+    reads.length = 0;
+    assert.match(await runFollowUp(null, fixture), /Follow-up done/);
+    assert.deepEqual(reads, [38, 38]);
+});
+
 test('discussion, quoted examples and opposite-direction merges do not impose an ancestry requirement', async () => {
     const { requestsBaseIntegration } = await import('../src/jobs/followupBaseIntegration.js');
-    for (const body of ['Do not merge main.', '> Merge main', '```text\nMerge main\n```', 'Merge this PR into main', 'Please explain how to rebase this PR onto main', 'Merge mainstream', 'Fix conflicts in the calendar', 'Resolve conflicts with package imports', 'Update the merge conflict documentation', 'merge release/1x2']) {
+    for (const body of [
+        '`merge main`', "Don't merge the latest main", 'Please do not resolve conflicts and merge main',
+        '> rebase this branch on top of main', 'Merge main.css', 'Resolve conflicts and merge this PR into main',
+        'Do not merge main.', '> Merge main', '```text\nMerge main\n```', 'Merge this PR into main', 'Please explain how to rebase this PR onto main', 'Merge mainstream', 'Fix conflicts in the calendar', 'Resolve conflicts with package imports', 'Update the merge conflict documentation', 'merge release/1x2',
+    ]) {
         assert.equal(requestsBaseIntegration([{ body }], 'release/1.2'), false, body);
         assert.equal(requestsBaseIntegration([{ body }], 'main'), false, body);
     }

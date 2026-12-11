@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { up as addContinuations } from '../packages/core/src/db/migrations/20260914000000_add_pr_continuations.js';
 import { up } from '../packages/core/src/db/migrations/20261017000000_add_pr_followup_handoffs.js';
 import { up as addHandoffAgentRuntime } from '../packages/core/src/db/migrations/20261208000000_add_pr_followup_handoff_agent_runtime.js';
 
@@ -21,6 +22,7 @@ import { up as addHandoffAgentRuntime } from '../packages/core/src/db/migrations
 
 const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
 await up(database);
+await addContinuations(database);
 await addHandoffAgentRuntime(database);
 const root = await mkdtemp(path.join(tmpdir(), 'followup-handoff-no-change-success-'));
 
@@ -198,6 +200,7 @@ const branchOf = (wt: string) => git(wt, 'branch', '--show-current');
 
 beforeEach(async () => {
     await database(PR_FOLLOWUP_HANDOFFS_TABLE).delete();
+    await database('pr_continuations').delete();
 });
 
 test('F44: a recorded successful no-change run is completed by recovery, never executed again', async () => {
@@ -301,7 +304,7 @@ test('F44: the persisted analysis is cleaned exactly as the no-change completion
 for (const phase of ['agent_exited', 'pushed'] as const) {
     test(`recovery will not publish a merge success without evidence (${phase})`, async () => {
         const h = await createHarness();
-        const exited = await exitAgent(h, true, 'Merge main and resolve the conflicts');
+        const exited = await exitAgent(h, true, phase === 'pushed' ? 'Resolve conflicts and merge main' : 'Rebase this branch on top of main');
         if (phase === 'pushed') assert.ok(await advanceFollowupHandoff({ database }, exited, { phase, commit_hash: exited.head_sha }));
         await recoverInterruptedFollowupHandoffs(h.deps as never);
         const held = await loadFollowupHandoff({ database }, KEY);
@@ -310,5 +313,56 @@ for (const phase of ['agent_exited', 'pushed'] as const) {
         assert.deepEqual(h.octokit.mutations, []);
         assert.deepEqual(h.stateManager.transitions, []);
         assert.deepEqual(h.restored, []);
+    });
+
+    test(`recovery cannot substitute the source when the continuation reservation is missing (${phase})`, async () => {
+        const h = await createHarness();
+        const exited = await exitAgent(h, true, 'Merge the latest release/1.2 into this branch');
+        if (phase === 'pushed') assert.ok(await advanceFollowupHandoff({ database }, exited, { phase, commit_hash: exited.head_sha }));
+        await database(PR_FOLLOWUP_HANDOFFS_TABLE).where(KEY).update({ head_ref: 'source-fork' });
+        const summary = await recoverInterruptedFollowupHandoffs(h.deps as never);
+        assert.equal(summary.errors, 0);
+        const held = await loadFollowupHandoff({ database }, KEY);
+        assert.equal(held?.status_reason, 'base_integration_unverified');
+        assert.equal(held?.status, HANDOFF_AWAITING_OPERATOR);
+        assert.deepEqual(h.octokit.mutations, []);
+        assert.deepEqual(h.stateManager.transitions, []);
+    });
+
+    test(`recovery checks the continuation but completes the original discussion (${phase})`, async () => {
+        const h = await createHarness();
+        const exited = await exitAgent(h, true, 'Merge the latest release/1.2 into this branch');
+        if (phase === 'pushed') assert.ok(await advanceFollowupHandoff({ database }, exited, { phase, commit_hash: exited.head_sha }));
+        await database(PR_FOLLOWUP_HANDOFFS_TABLE).where(KEY).update({ head_ref: 'source-fork' });
+        await database('pr_continuations').insert({
+            repository: KEY.repository, source_pr: 7, source_sha: 'f'.repeat(40), branch_name: BRANCH,
+            base_branch: 'release/1.2', source_title: 'widget', source_body: '', source_author: 'alice', continuation_pr: 38,
+        });
+        const reads: number[] = [];
+        const request = h.octokit.request;
+        const base = 'a'.repeat(40);
+        Object.assign(h.octokit, {
+            async request(route: string, params?: Record<string, unknown>) {
+                if (route.includes('/pulls/')) {
+                    reads.push(Number(params?.pull_number));
+                    return { data: { head: { ref: BRANCH, sha: exited.head_sha }, base: { ref: 'release/1.2', sha: base }, mergeable: true } };
+                }
+                if (route.includes('/compare/')) {
+                    assert.equal(params?.basehead, `${base}...${exited.head_sha}`);
+                    return { data: { status: 'ahead', behind_by: 0 } };
+                }
+                return request(route, params);
+            },
+            async paginate(_route: string, params: Record<string, unknown>) {
+                assert.equal(params.issue_number, 7);
+                return [...h.octokit.comments];
+            },
+        });
+        const summary = await recoverInterruptedFollowupHandoffs(h.deps as never);
+        assert.equal(summary.errors, 0);
+        assert.deepEqual(reads, [38, 38]);
+        assert.deepEqual(h.octokit.mutations, ['PATCH']);
+        assert.deepEqual(h.stateManager.transitions, ['completed']);
+        assert.equal(await loadFollowupHandoff({ database }, KEY), undefined);
     });
 }

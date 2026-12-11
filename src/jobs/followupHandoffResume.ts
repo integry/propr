@@ -4,7 +4,7 @@ import {
     type FollowupHandoffRecord,
 } from './followupHandoffStore.js';
 
-import { previousHandoffDelivery, recoveredBaseIntegrationVerified } from './followupHandoffDeliveryProof.js';
+import { previousHandoffDelivery, recoveredBaseIntegrationVerified, recoveryRefsMatch } from './followupHandoffDeliveryProof.js';
 import { isNonFastForwardPushError } from './followupHandoffGitOps.js';
 import { handoffCommentMarker } from './followupHandoffMarker.js';
 import { pendingRetryHold } from './followupHandoffTaskState.js';
@@ -135,16 +135,7 @@ async function cancellationHold(params: ResumeFollowupHandoffParams, record: Fol
  * handoff for an operator.
  */
 async function validatePublicationBinding(params: ResumeFollowupHandoffParams, record: FollowupHandoffRecord): Promise<ResumeOutcome | null> {
-    if (record.head_ref || record.base_ref) {
-        const { owner, repo } = splitHandoffRepository(record.repository);
-        const { data } = await params.octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
-            owner, repo, pull_number: record.pull_request,
-        });
-        const pr = data as { head?: { ref?: string }; base?: { ref?: string } };
-        if ((record.head_ref && pr.head?.ref !== record.head_ref) || (record.base_ref && pr.base?.ref !== record.base_ref)) {
-            return holdForOperator(params, record, 'pr_binding_mismatch');
-        }
-    }
+    if (!await recoveryRefsMatch(params, record)) return holdForOperator(params, record, 'pr_binding_mismatch');
     const remoteHead = await params.git.remoteBranchHead(record.worktree_path, record.branch_name);
     if (remoteHead && remoteHead !== record.head_sha && !(await params.git.isAncestorOfHead(record.worktree_path, remoteHead))) {
         return holdForOperator(params, record, 'head_advanced_externally');
