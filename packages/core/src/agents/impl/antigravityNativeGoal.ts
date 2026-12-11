@@ -15,14 +15,6 @@ import type {
     GoalCheckpointOutcome,
     GoalExecutionControl,
 } from '../types.js';
-import {
-    aggregateDeltaMessages,
-    filterAntigravityAnalysisEvents,
-    normalizeAntigravityModelId,
-    parseAntigravityJsonl,
-    type AntigravityOutputEvent,
-} from './utils/antigravityOutputParser.js';
-import { splitAntigravityInvocations } from './utils/antigravityInvocations.js';
 import { LiveAgentOutput } from './utils/liveAgentOutput.js';
 import { spawnWithNetworkPolicy } from '../../claude/docker/dockerNetworkPolicy.js';
 import { assertNativeGoalRuntime } from '../runtime/registry.js';
@@ -36,8 +28,10 @@ import {
     sumAntigravitySegmentUsage,
     type AntigravityGoalSegment,
 } from './antigravityGoalStream.js';
+import { antigravityGoalAttemptResult, type AntigravityGoalRun } from './antigravityGoalResult.js';
 
 export { sumAntigravitySegmentUsage };
+export { antigravityGoalConversationLog } from './antigravityGoalResult.js';
 
 const execFileAsync = promisify(execFile);
 const CONTROL_POLL_MS = 400;
@@ -360,7 +354,7 @@ export async function runAntigravityGoalProtocol(
     startSegment: StartAntigravitySegment,
     options: AgentTaskOptions,
     command: string,
-): Promise<AntigravityGoalCompletion & { conversationId?: string; segments: AntigravityGoalSegment[]; lastResponse?: string }> {
+): Promise<AntigravityGoalRun> {
     const protocol = new AntigravityGoalProtocol(startSegment, options, command);
     const completion = await protocol.run();
     return { ...completion, conversationId: protocol.conversationId, segments: protocol.segments, lastResponse: protocol.lastResponse };
@@ -441,19 +435,19 @@ export async function executeAntigravityNativeGoal(
         }
         // Registered before the launch, as for a remote invocation: a stop
         // while `docker run` is minted or spawned kills this invocation.
-        let child: ChildProcess | undefined;
-        current = { stop: () => { child?.kill('SIGTERM'); } };
+        const spawned: { child?: ChildProcess } = {};
+        current = { stop: () => { spawned.child?.kill('SIGTERM'); } };
         const dockerArgs = await launch.buildDockerArgs(segmentOptions);
         // Minting is asynchronous: cancellation or timeout may have won meanwhile.
         const mintStop = stopped();
         if (mintStop) throw mintStop;
         const args = resolveExecutionArgs('docker', dockerArgs, options.taskId, ownership?.attemptGeneration);
         assertNativeLogAdmission(launch.diagnostics);
-        child = await spawnWithNetworkPolicy(args, (runArgs, launched) => {
+        const child = spawned.child = await spawnWithNetworkPolicy(args, (runArgs, launched) => {
             const capture = launch.diagnostics ? prepareProviderCapture({ ...launch.diagnostics, attribution: { task: options.taskId, attempt: ownership?.attemptGeneration } }, runArgs, launched?.environment, launched?.createArgs ?? args) : null;
-            const spawned = spawn('docker', runArgs, { stdio: ['pipe', 'pipe', 'pipe'], cwd: options.worktreePath });
-            attachProviderCapture(spawned, capture);
-            return spawned;
+            const dockerChild = spawn('docker', runArgs, { stdio: ['pipe', 'pipe', 'pipe'], cwd: options.worktreePath });
+            attachProviderCapture(dockerChild, capture);
+            return dockerChild;
         }, { agentAlias: launch.agentAlias });
         // Spawning is asynchronous too: a stop that won meanwhile kills the child.
         const spawnStop = stopped();
@@ -466,7 +460,7 @@ export async function executeAntigravityNativeGoal(
         void detectContainer(getDockerRunContainerName(args), options.onContainerId);
         return new AntigravityGoalStream(child, output, requestedCliModel);
     };
-    let run: Awaited<ReturnType<typeof runAntigravityGoalProtocol>> | undefined;
+    let run: AntigravityGoalRun | undefined;
     let failure: string | undefined;
     /** The goal's store can no longer be carried to a remote run (for example, it outgrew the seed cap). */
     let storeUncarriable = false;
@@ -491,49 +485,8 @@ export async function executeAntigravityNativeGoal(
         await control.setActiveTurn(null).catch(() => undefined);
         await output.close();
     }
-    const response = goalAttemptResult(run, { failure, raw: output.raw, model: launch.model, executionTimeMs: Date.now() - start });
+    const response = antigravityGoalAttemptResult(run, { failure, raw: output.raw, model: launch.model, executionTimeMs: Date.now() - start });
     // Every retry would fail the same way, so the worker fails the goal; its input stays pending.
     if (storeUncarriable && !response.success) response.goalSessionUnusable = true;
     return withRemoteInvocationOutcome(response, invocations);
-}
-
-/**
- * Analysis events of a goal attempt's recorded stream. Each invocation is
- * filtered on its own: an interrupted invocation's narration must not be
- * superseded by a later invocation's terminal response.
- */
-export function antigravityGoalConversationLog(raw: string): AntigravityOutputEvent[] {
-    return splitAntigravityInvocations(raw).flatMap(invocation =>
-        filterAntigravityAnalysisEvents(aggregateDeltaMessages(parseAntigravityJsonl(invocation).conversationLog)))
-        // An empty ERROR result is an interrupt at a control boundary, not a failure.
-        .filter(event => !('event' in event && event.event === 'result' && !event.result.response));
-}
-
-function goalAttemptResult(
-    run: Awaited<ReturnType<typeof runAntigravityGoalProtocol>> | undefined,
-    { failure, raw, model: requestedModel, executionTimeMs }: { failure?: string; raw: string; model: string; executionTimeMs: number },
-): AgentExecutionResult {
-    const segments = run?.segments ?? [];
-    const reportedModel = segments.map(segment => segment.model).filter(Boolean).pop();
-    const model = reportedModel ? normalizeAntigravityModelId(reportedModel) : requestedModel;
-    const conversationLog = antigravityGoalConversationLog(raw);
-    const success = !failure && run?.status === 'completed';
-    return {
-        success,
-        executionTimeMs,
-        logs: raw,
-        rawOutput: raw,
-        summary: run?.lastResponse,
-        conversationLog,
-        modifiedFiles: [],
-        commitMessage: null,
-        sessionId: run?.conversationId,
-        conversationId: run?.conversationId,
-        modelUsed: model,
-        providerModel: reportedModel ?? requestedModel,
-        tokenUsage: sumAntigravitySegmentUsage(segments),
-        exitCode: success ? 0 : 1,
-        error: success ? undefined : failure || run?.error || 'Antigravity native goal did not complete',
-        ...(!failure && run?.notStarted && { goalStepNotStarted: true }),
-    };
 }
