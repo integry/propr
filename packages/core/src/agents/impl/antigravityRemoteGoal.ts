@@ -93,7 +93,8 @@ export class RemoteAntigravityInvocation implements AntigravityInvocation {
 
     /**
      * The run ended but its conversation store was not saved (missing, empty,
-     * unchanged or rejected, for example as too large). The saved store still
+     * unchanged or rejected, for example as too large, or the run failed after
+     * `agy` started, before its store was collected). The saved store still
      * holds the previous invocation's conversation, so retrying would resume
      * that older state and fail the same way.
      */
@@ -153,6 +154,15 @@ export class RemoteAntigravityInvocation implements AntigravityInvocation {
         }
         await this.drain(result);
         this.agyStarted ||= isAgyEvent(this.partialLine);
+        // The run failed after agy started, for example because its returned
+        // workspace could not be applied: the store agy changed was never
+        // collected, so the saved one is older than the conversation and a
+        // retry would resume it and fail the same way. A failure before agy
+        // started changed nothing and keeps its usual outcome.
+        if (this.error && this.agyStarted) {
+            this.unsaved = true;
+            this.error = `The remote goal invocation failed after Antigravity started, so its conversation store was not saved: ${this.error}`;
+        }
         try {
             if (!this.error && !this.unstarted) this.saveState(result);
         } finally {

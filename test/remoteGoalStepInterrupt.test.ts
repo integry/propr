@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { after, before, mock, test } from 'node:test';
 import type { GoalJobData } from '../packages/core/src/goalExports.ts';
-import { acknowledgeWholeSessionInput, executePreparedGoal, prepareGoalAttemptInputs, processGoalJob, scheduleFurtherWork } from '../src/jobs/processGoalJob.ts';
+import {
+  acknowledgeWholeSessionInput, executePreparedGoal, handleStoppedGoal, pauseStalledGoalStep, prepareGoalAttemptInputs, processGoalJob, scheduleFurtherWork,
+} from '../src/jobs/processGoalJob.ts';
 import { fencedGoal } from '../src/jobs/goalAttemptState.ts';
 import type { GoalRow } from '../src/jobs/goalAttemptState.ts';
 
@@ -169,7 +171,7 @@ async function antigravityGoalWithCorrection(id: string) {
   return { job, goal };
 }
 
-function antigravityWorker(job: GoalJobData, goal: GoalRow, result: Record<string, unknown>) {
+function antigravityWorker(job: GoalJobData, goal: GoalRow, result: Record<string, unknown>, overrides: Record<string, unknown> = {}) {
   const enqueue = mock.fn(async () => true);
   const finalize = mock.fn(async () => true);
   const markFailed = mock.fn(async () => ({ state: 'failed' }));
@@ -188,6 +190,7 @@ function antigravityWorker(job: GoalJobData, goal: GoalRow, result: Record<strin
       publishCheckpoint: async () => assert.fail('no checkpoint'), rejectCheckpoint: async () => assert.fail('no checkpoint'),
       publishVisualPreviews: async () => {}, finalizeGoal: finalize, markTaskReconciled: async () => {},
       stateManager: () => ({ markTaskCompleted: async () => assert.fail('not completed'), markTaskFailed: markFailed }),
+      ...overrides,
     },
   };
   return { deps, enqueue, finalize, markFailed };
@@ -216,3 +219,88 @@ test('without the unusable-session signal the same failure would queue the same 
   assert.deepEqual(await processGoalJob({ data: job } as never, deps as never), { status: 'continuing' });
   assert.equal(enqueue.mock.callCount(), 1);
 });
+
+/**
+ * A step stopped before Antigravity started never reaches the point where a
+ * started step settles controls. A requeued step must have a new control
+ * request to act on; otherwise every attempt stops the same way and loops.
+ */
+const taskStates = () => {
+  const updates: Array<{ taskId: string; state: string; reason?: string }> = [];
+  return {
+    updates,
+    manager: { updateTaskState: async (taskId: string, state: string, options: { reason?: string } = {}) => { updates.push({ taskId, state, reason: options.reason }); return {} as never; } },
+  };
+};
+
+const notStarted = { ...base, modelUsed: 'antigravity-gemini-4-carbon', error: 'The goal step was stopped at its boundary before Antigravity started', goalStepNotStarted: true };
+
+function stalledStepWorker(job: GoalJobData, goal: GoalRow) {
+  const states = taskStates();
+  const worker = antigravityWorker(job, goal, notStarted, {
+    handleStopped: (data: GoalJobData, stoppedGoal: GoalRow, latest: GoalRow | null, options = {}) =>
+      handleStoppedGoal(data, stoppedGoal, latest, { ...options, stateManager: states.manager as never }),
+    pauseStalledStep: (data: GoalJobData, stalled: GoalRow) => pauseStalledGoalStep(data, stalled, states.manager as never),
+  });
+  return { ...worker, states };
+}
+
+for (const step of ['first', 'later'] as const) {
+  test(`a ${step} step that never started with no new control request pauses the goal instead of requeueing it`, async () => {
+    const { job, goal } = await antigravityGoalWithCorrection(`agy-stalled-${step}`);
+    if (step === 'first') await db('goals').where({ goal_id: goal.goal_id }).update({ session_id: null, conversation_id: null });
+    // The previous step already acted on the request that stopped it: nothing new since this attempt was prepared.
+    const prepared = await db('goals').where({ goal_id: goal.goal_id }).first() as GoalRow;
+    const { deps, enqueue, finalize, states } = stalledStepWorker(job, prepared);
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const outcome = await processGoalJob({ data: job } as never, deps as never);
+      if (attempt === 1) assert.deepEqual(outcome, { status: 'paused', reason: 'goal_step_not_started_without_control' });
+      else assert.deepEqual(outcome, { status: 'paused' }, 'the paused goal stays paused');
+    }
+    assert.equal(enqueue.mock.callCount(), 0, 'no attempt is requeued');
+    assert.equal(finalize.mock.callCount(), 0);
+    const paused = await db('goals').where({ goal_id: goal.goal_id }).first();
+    assert.equal(paused.desired_state, 'paused');
+    assert.ok(paused.pause_confirmed_at, 'the pause is confirmed, so Resume is available');
+    assert.ok(!paused.resume_requested, 'the goal waits for the operator');
+    assert.match(states.updates[0].reason ?? '', /stopped before its agent started, but no pause, input or model change was requested/);
+    const correction = await db('goal_inputs').where({ input_id: `correction-agy-stalled-${step}` }).first();
+    assert.equal(correction.state, 'pending', 'the input stays pending for the resume');
+  });
+
+  test(`a ${step} step that never started for a new input requeues once with the input`, async () => {
+    const { job, goal } = await antigravityGoalWithCorrection(`agy-new-input-${step}`);
+    if (step === 'first') await db('goals').where({ goal_id: goal.goal_id }).update({ session_id: null, conversation_id: null });
+    const prepared = await db('goals').where({ goal_id: goal.goal_id }).first() as GoalRow;
+    // The input arrived after the attempt was prepared, and stopped it before agy started.
+    await db('goals').where({ goal_id: goal.goal_id }).update({ control_generation: db.raw('control_generation + 1') });
+    const { deps, enqueue } = stalledStepWorker(job, prepared);
+    assert.deepEqual(await processGoalJob({ data: job } as never, deps as never), { status: 'continuing' });
+    assert.equal(enqueue.mock.callCount(), 1);
+    assert.equal((await db('goals').where({ goal_id: goal.goal_id }).first()).desired_state, 'running');
+  });
+}
+
+for (const [label, setup, settled] of [
+  ['an early pause is acknowledged, since the goal did pause', { pending: false, resumeRequested: false }, true],
+  ['an early pause with a queued input leaves the input\'s request pending until the goal resumes with it', { pending: true, resumeRequested: false }, false],
+] as const) {
+  test(`a step that never started: ${label}`, async () => {
+    const id = `agy-early-${setup.pending ? 'input' : 'pause'}`;
+    const { job, goal } = await antigravityGoalWithCorrection(id);
+    if (!setup.pending) await db('goal_inputs').where({ goal_id: id }).delete();
+    await db('goals').where({ goal_id: id }).update({
+      session_id: null, conversation_id: null, desired_state: 'paused', resume_requested: setup.resumeRequested,
+      control_generation: 1, control_ack_generation: 0,
+    });
+    const paused = await db('goals').where({ goal_id: id }).first() as GoalRow;
+    const { deps, enqueue } = stalledStepWorker(job, paused);
+    const outcome = await processGoalJob({ data: job } as never, deps as never);
+    assert.deepEqual(outcome, { status: 'paused' });
+    const after = await db('goals').where({ goal_id: id }).first();
+    assert.ok(after.pause_confirmed_at);
+    assert.equal(Number(after.control_ack_generation), settled ? 1 : 0);
+    if (setup.pending) assert.equal((await db('goal_inputs').where({ goal_id: id }).first()).state, 'pending');
+    assert.equal(enqueue.mock.callCount(), 0, 'a pause waits for the operator');
+  });
+}

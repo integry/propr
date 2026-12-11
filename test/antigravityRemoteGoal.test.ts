@@ -14,6 +14,7 @@ import { executeAntigravityNativeGoal } from '../packages/core/src/agents/impl/a
 import { remoteAntigravityGoalLaunch } from '../packages/core/src/agents/impl/antigravityRemoteGoal.ts';
 import { AgentRunInterruptedBeforeStartError } from '../packages/core/src/agents/runtime/remoteRunStop.ts';
 import { ANTIGRAVITY_GOAL_COMPLETE_MARKER } from '../packages/core/src/agents/impl/antigravityGoalStream.ts';
+import { GOAL_CONTINUE_INPUT } from '../packages/core/src/goals.ts';
 import {
     ANTIGRAVITY_GOAL_STORE_CARRY, ANTIGRAVITY_GOAL_STORE_LAYOUT, ANTIGRAVITY_REMOTE_GOAL_STATE_DIR, ANTIGRAVITY_REMOTE_RUNTIME_HOME,
     AntigravityGoalStoreError, assertAntigravityGoalResumableOnDocker, prepareAntigravityGoalStore, removeAntigravityGoalStore,
@@ -559,12 +560,17 @@ describe('Antigravity goal protocol on a remote runtime', () => {
             realisticStore(store);
             const before = tree(store);
             const state = harness();
-            state.snapshot.pendingInputs.push({ id: 'input-1', message: 'Next', createdAt: '2026-12-11T00:00:00Z' });
             const { launch, invocations } = fakeRemote(store, [
                 { lines: [init(), step(0, 'DONE', 'Worked.\n')], waitForInterrupt: true, returns },
                 { lines: [init()], returns: { 'antigravity-cli/conversations.db': 'must not run' } },
             ]);
-            const result = await execute(state, launch, { resumeConversationId: CONVERSATION });
+            // Queued while the invocation runs, which stops it at its boundary.
+            const sending = setInterval(() => {
+                if (invocations.length && !state.snapshot.pendingInputs.length) {
+                    state.snapshot.pendingInputs.push({ id: 'input-1', message: 'Next', createdAt: '2026-12-11T00:00:00Z' });
+                }
+            }, 10);
+            const result = await execute(state, launch, { resumeConversationId: CONVERSATION }).finally(() => clearInterval(sending));
             assert.equal(result.success, false);
             assert.match(result.error ?? '', expected);
             assert.equal(result.goalSessionUnusable, true, 'the worker fails the goal instead of queuing another attempt');
@@ -704,6 +710,95 @@ describe('Antigravity goal protocol on a remote runtime', () => {
             assert.match(result.error ?? '', /did not return its Antigravity conversation store/);
             assert.deepEqual(tree(store), before);
         });
+
+    for (const which of ['first', 'later'] as const) {
+        for (const control of ['pause', 'input', 'model change'] as const) {
+            test(`${runtime}: an early ${control} on a ${which} step, then the resume, runs the step to completion and delivers each input once`, async () => {
+                const store = dir(`early-${control.replace(' ', '-')}-${which}-${runtime}-store`);
+                if (which === 'later') realisticStore(store);
+                const conversation = which === 'later' ? { resumeConversationId: CONVERSATION } : {};
+                const state = harness();
+                // A first step launches with the delivery context the goal was created with.
+                if (which === 'first') state.snapshot.pendingInputs.push({ id: 'context', message: 'ProPR delivery context', createdAt: '2026-12-11T00:00:00Z' });
+                const carried = which === 'first' ? { initialControlInputId: 'context', initialControlInputMessage: 'ProPR delivery context' } : {};
+
+                // 1. The control lands while the Sprite or Machine is prepared, before agy prints anything.
+                const early = fakeRemote(store, [{ lines: ['Cloning into \'/workspace\'...\n'], stopBeforeAgy: 'rejected' }], runtime);
+                const requesting = setInterval(() => {
+                    if (!early.invocations.length) return;
+                    if (control === 'input') {
+                        if (!state.snapshot.pendingInputs.some(input => input.id === 'input-1')) {
+                            state.snapshot.pendingInputs.push({ id: 'input-1', message: 'Also handle negative numbers.', createdAt: '2026-12-11T00:00:01Z' });
+                        }
+                    } else {
+                        state.snapshot.desiredState = 'paused';
+                        if (control === 'model change') state.snapshot.requestedModel = 'antigravity-claude-sonnet-5-5';
+                    }
+                }, 10);
+                const stopped = await execute(state, early.launch, { ...conversation, ...carried }).finally(() => clearInterval(requesting));
+                assert.equal(stopped.goalStepNotStarted, true, stopped.error);
+                assert.deepEqual(state.delivered, [], 'nothing reached agy');
+
+                // 2. The resume: the worker queues a resume input for a goal with no conversation yet, and hands the attempt its first pending input.
+                state.snapshot.desiredState = 'running';
+                if (control === 'pause' && which === 'first') state.snapshot.pendingInputs.push({ id: 'resume', message: GOAL_CONTINUE_INPUT, createdAt: '2026-12-11T00:00:02Z' });
+                const [first] = state.snapshot.pendingInputs;
+                const resumed = fakeRemote(store, [
+                    { lines: [init(), step(0, 'RUNNING', 'Working.\n'), ...Array.from({ length: 40 }, () => step(0, 'RUNNING', '.')), step(0, 'DONE', ANTIGRAVITY_GOAL_COMPLETE_MARKER)],
+                        finalLines: [resultLine('SUCCESS', ANTIGRAVITY_GOAL_COMPLETE_MARKER)], returns: { 'antigravity-cli/conversations.db': 'completed' } },
+                    { lines: [init()], returns: { 'antigravity-cli/conversations.db': 'must not run' } },
+                ], runtime);
+                const done = await execute(state, resumed.launch, {
+                    ...conversation, ...(first && { initialControlInputId: first.id, initialControlInputMessage: first.message }),
+                });
+                assert.equal(done.success, true, done.error);
+                assert.notEqual(done.goalStepNotStarted, true, 'the resumed step is not stopped again');
+                assert.equal(resumed.invocations.length, 1, 'one invocation runs the step');
+                assert.equal(resumed.invocations[0].interrupted, false, 'input it carries does not stop it');
+                assert.equal(resumed.invocations[0].launch, which === 'first');
+                assert.equal(resumed.invocations[0].conversationId, which === 'later' ? CONVERSATION : undefined);
+                const expected = {
+                    first: { pause: ['context', 'resume'], input: ['context', 'input-1'], 'model change': ['context'] },
+                    later: { pause: [], input: ['input-1'], 'model change': [] },
+                }[which][control];
+                assert.deepEqual(state.delivered, expected, 'each input is delivered once');
+                assert.deepEqual(state.snapshot.pendingInputs, [], 'no request the step acted on is left pending');
+                const message = resumed.invocations[0].message;
+                if (which === 'first') assert.match(message, /^\/goal Add subtract/);
+                if (which === 'first') assert.match(message, /ProPR delivery context/);
+                if (control === 'input') assert.equal(message.split('Also handle negative numbers.').length, 2, 'the input is in the message once');
+                if (which === 'first') assert.doesNotMatch(message, new RegExp(GOAL_CONTINUE_INPUT.slice(0, 20).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), 'a bare resume adds nothing to the command');
+                if (which === 'later' && control !== 'input') assert.equal(message, GOAL_CONTINUE_INPUT);
+                assert.deepEqual(tree(store), { ...(which === 'later' ? (() => { const files = dir('expected'); realisticStore(files); return tree(files); })() : {}), 'antigravity-cli/conversations.db': 'completed' });
+            });
+        }
+    }
+
+    test(`${runtime}: a run whose returned workspace cannot be applied after agy started fails without retrying or acknowledging its correction`, async () => {
+        const store = dir(`apply-failed-${runtime}-store`);
+        realisticStore(store);
+        const before = tree(store);
+        const state = harness();
+        state.snapshot.pendingInputs.push({ id: 'input-1', message: 'Also handle negative numbers.', createdAt: '2026-12-11T00:00:00Z' });
+        const { launch, invocations } = fakeRemote(store, [
+            { lines: [init(), step(0, 'DONE', 'Worked.\n')], finalLines: [resultLine('SUCCESS', 'Worked.')], returns: { 'antigravity-cli/conversations.db': 'updated' } },
+            { lines: [init()], returns: { 'antigravity-cli/conversations.db': 'must not run' } },
+        ], runtime);
+        const run = launch.run!;
+        launch.run = async (...args) => {
+            await run(...args);
+            // The run succeeded and returned its store, but applying its workspace to the worker failed.
+            throw new Error('The worker checkout moved from its base commit while the run was out; its changes were not applied');
+        };
+        const result = await execute(state, launch, { resumeConversationId: CONVERSATION, initialControlInputId: 'input-1', initialControlInputMessage: 'Also handle negative numbers.' });
+        assert.equal(result.success, false);
+        assert.equal(result.goalSessionUnusable, true, 'the worker fails the goal instead of queuing the same correction again');
+        assert.match(result.error ?? '', /failed after Antigravity started, so its conversation store was not saved: .*checkout moved/);
+        assert.deepEqual(state.delivered, [], 'the correction is not acknowledged');
+        assert.deepEqual(state.snapshot.pendingInputs.map(input => input.id), ['input-1'], 'Continue replays it');
+        assert.equal(invocations.length, 1, 'nothing retries');
+        assert.deepEqual(tree(store), before, 'the last valid snapshot is kept for Continue');
+    });
     }
 
     test('a store that outgrew the seed cap fails the goal without retrying or pointing at Docker, and the input stays pending', async () => {

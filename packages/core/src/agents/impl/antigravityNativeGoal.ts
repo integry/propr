@@ -13,6 +13,7 @@ import type {
     AgentExecutionResult,
     AgentTaskOptions,
     GoalCheckpointOutcome,
+    GoalControlSnapshot,
     GoalExecutionControl,
 } from '../types.js';
 import { LiveAgentOutput } from './utils/liveAgentOutput.js';
@@ -108,27 +109,41 @@ class AntigravityGoalProtocol {
         return desiredState === 'running' ? null : desiredState;
     }
 
+    /**
+     * The inputs this attempt starts with: the worker's chosen input first,
+     * then every other input still pending, in order. An earlier step that
+     * never started leaves its input pending beside the one a resume queues
+     * (for example the delivery context and the resume itself); carrying only
+     * the first would make the other look newly queued and stop every launch
+     * before `agy` starts.
+     */
+    private initialInputs(pendingInputs: GoalControlSnapshot['pendingInputs']): Array<{ id: string; message: string }> {
+        const { initialControlInputId: inputId, initialControlInputMessage: input } = this.options;
+        const first = input && inputId ? [{ id: inputId, message: input }] : [];
+        return [...first, ...pendingInputs.filter(pending => pending.id !== inputId)];
+    }
+
     /** The first message of this attempt: the goal itself, or what resumes it. */
-    private initialMessage(): GoalMessage {
-        const { initialControlInputId: inputId, initialControlInputMessage: input, initialGoalFeedback } = this.options;
+    private initialMessage(pendingInputs: GoalControlSnapshot['pendingInputs']): GoalMessage {
+        const inputs = this.initialInputs(pendingInputs);
+        const inputIds = inputs.map(input => input.id);
+        // A bare resume ("continue", or the objective of a goal that never
+        // started) adds nothing to the command or to the default continuation.
+        const objective = this.options.nativeGoalObjective;
+        const inputTexts = inputs.map(input => input.message)
+            .filter(text => text && text !== GOAL_CONTINUE_INPUT && text !== objective && text !== this.command);
         if (!this.conversationId) {
             // The delivery context rides with the command so the goal's first
             // turn already works under ProPR's delivery policy.
-            return {
-                text: input ? `${this.command}\n\n${input}` : this.command,
-                inputIds: input && inputId ? [inputId] : [],
-            };
+            return { text: [this.command, ...inputTexts].join('\n\n'), inputIds };
         }
-        const texts = [initialGoalFeedback, input].filter((text): text is string => Boolean(text));
+        const texts = [this.options.initialGoalFeedback, ...inputTexts].filter((text): text is string => Boolean(text));
         if (this.rearmPending) {
             // The native goal may have ended with the earlier run; the command
             // arms it again before the continuation instructions.
-            return { text: [this.command, ...texts].join('\n\n'), inputIds: input && inputId ? [inputId] : [] };
+            return { text: [this.command, ...texts].join('\n\n'), inputIds };
         }
-        return {
-            text: texts.length ? texts.join('\n\n') : GOAL_CONTINUE_INPUT,
-            inputIds: input && inputId ? [inputId] : [],
-        };
+        return { text: texts.length ? texts.join('\n\n') : GOAL_CONTINUE_INPUT, inputIds };
     }
 
     /**
@@ -296,8 +311,9 @@ class AntigravityGoalProtocol {
     }
 
     async run(): Promise<AntigravityGoalCompletion> {
-        if (await this.requestedStop()) return { status: 'interrupted', error: 'Goal stopped at a provider turn boundary' };
-        let message: GoalMessage | AntigravityGoalCompletion = this.initialMessage();
+        const { desiredState, pendingInputs } = await this.control.load();
+        if (desiredState !== 'running') return { status: 'interrupted', error: 'Goal stopped at a provider turn boundary' };
+        let message: GoalMessage | AntigravityGoalCompletion = this.initialMessage(pendingInputs);
         const counters = { nudges: 0, rejections: 0 };
         while (!('status' in message)) {
             const observation = await this.runSegment(message);

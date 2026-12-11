@@ -595,10 +595,13 @@ async function withAttemptHeartbeat<T>(data: GoalJobData, operation: () => Promi
     }
 }
 
-async function handleStoppedGoal(
+type GoalTaskStateUpdater = Pick<ReturnType<typeof getStateManager>, 'updateTaskState'>;
+
+export async function handleStoppedGoal(
     data: GoalJobData,
     goal: GoalRow,
     latest: GoalRow | null,
+    options: { stepNotStarted?: boolean; stateManager?: GoalTaskStateUpdater } = {},
 ): Promise<{ status: string } | null> {
     if (!latest) return { status: 'skipped' };
     if (latest.desired_state === 'cancelled') {
@@ -623,8 +626,16 @@ async function handleStoppedGoal(
         return { status: 'cancelled' };
     }
     if (latest.desired_state !== 'paused') return null;
-    await fencedGoalUpdate(data, { pause_confirmed_at: db.fn.now(), active_turn_id: null });
-    await getStateManager().updateTaskState(goal.current_task_id, TaskStates.PROCESSING, {
+    // A step stopped before its agent started never reaches the point where a
+    // started step acknowledges controls. The pause itself was acted on: settle
+    // it, unless an input or model change still waits for the resumed step,
+    // which acknowledges it when it starts with it.
+    const settlesPause = options.stepNotStarted && !latest.resume_requested && !await firstPendingGoalInput(latest);
+    await fencedGoalUpdate(data, {
+        pause_confirmed_at: db.fn.now(), active_turn_id: null,
+        ...(settlesPause ? { control_ack_generation: latest.control_generation } : {}),
+    });
+    await (options.stateManager ?? getStateManager()).updateTaskState(goal.current_task_id, TaskStates.PROCESSING, {
         reason: 'Goal paused at a provider turn boundary', historyMetadata: { paused: true },
     });
     if (latest.resume_requested) {
@@ -704,15 +715,19 @@ async function handleGoalResult(
             });
         }
     }
-    const boundaryStop = await operations.handleStopped(data, goal, boundary);
+    const stopOptions = { stepNotStarted: Boolean(result.goalStepNotStarted) };
+    const boundaryStop = await operations.handleStopped(data, goal, boundary, stopOptions);
     if (boundaryStop) return boundaryStop;
     let artifacts = await operations.saveProviderResult(data, { ...goal, branch_name: worktree.branchName }, result);
     if (goal.launch_strategy !== 'direct' && artifacts.finalPr) {
         await operations.publishVisualPreviews(goal, artifacts.finalPr, worktree.worktreePath);
     }
     const latest = await operations.fencedGoal(data);
-    const stopped = await operations.handleStopped(data, goal, latest);
+    const stopped = await operations.handleStopped(data, goal, latest, stopOptions);
     if (stopped) return stopped;
+    if (result.goalStepNotStarted && latest && !controlRequestedSince(goal, latest)) {
+        return operations.pauseStalledStep(data, goal);
+    }
     const furtherWork = await operations.scheduleFurtherWork(data, latest!, result, Boolean(declaration));
     if (furtherWork) return furtherWork;
     if (goal.launch_strategy === 'direct') {
@@ -750,6 +765,36 @@ async function handleGoalResult(
     return failGoalTask(data, goal, failure, operations);
 }
 
+/** Whether a pause, input or model change was requested after the attempt was prepared. */
+function controlRequestedSince(prepared: GoalRow, latest: GoalRow): boolean {
+    return Number(latest.control_generation || 0) > Number(prepared.control_generation || 0);
+}
+
+const STALLED_STEP_REASON = 'The goal step was stopped before its agent started, but no pause, input or model change was requested since the previous step. '
+    + 'The goal was paused instead of starting the same step again; resume it to retry.';
+
+/**
+ * A step stopped before its agent started is requeued only for the control
+ * request that stopped it. Without a new one, the stop came from a request
+ * the previous step already acted on, and every requeued step would stop the
+ * same way: pause the goal for the operator instead of looping. Pending
+ * inputs stay pending for the resume.
+ */
+export async function pauseStalledGoalStep(
+    data: GoalJobData, goal: GoalRow, stateManager: GoalTaskStateUpdater = getStateManager(),
+): Promise<{ status: string; reason: string }> {
+    logger.warn({ goalId: goal.goal_id, taskId: goal.current_task_id }, STALLED_STEP_REASON);
+    const paused = await fencedGoalUpdate(data, {
+        desired_state: 'paused', paused_at: db.fn.now(), pause_confirmed_at: db.fn.now(),
+        resume_requested: false, active_turn_id: null,
+    });
+    if (!paused) return { status: 'skipped', reason: 'goal_stalled_step_fence' };
+    await stateManager.updateTaskState(goal.current_task_id, TaskStates.PROCESSING, {
+        reason: STALLED_STEP_REASON, historyMetadata: { paused: true },
+    });
+    return { status: 'paused', reason: 'goal_step_not_started_without_control' };
+}
+
 async function failGoalAttempt(data: GoalJobData, goal: GoalRow, failure: string, operations: GoalResultOperations) {
     const failed = await operations.finalizeGoal(data, 'failed', failure);
     if (!failed) return { status: 'skipped', reason: 'goal_finalize_fence' };
@@ -769,6 +814,7 @@ interface GoalResultOperations {
     acknowledgeInput: typeof acknowledgeWholeSessionInput;
     recordMetrics: typeof recordGoalMetrics;
     handleStopped: typeof handleStoppedGoal;
+    pauseStalledStep: typeof pauseStalledGoalStep;
     saveProviderResult: typeof saveProviderResult;
     scheduleFurtherWork: typeof scheduleFurtherWork;
     publishCheckpoint: typeof publishDirectGoalCheckpoint;
@@ -787,6 +833,7 @@ const defaultGoalResultOperations: GoalResultOperations = {
     acknowledgeInput: acknowledgeWholeSessionInput,
     recordMetrics: recordGoalMetrics,
     handleStopped: handleStoppedGoal,
+    pauseStalledStep: pauseStalledGoalStep,
     saveProviderResult,
     scheduleFurtherWork,
     publishCheckpoint: publishDirectGoalCheckpoint,
