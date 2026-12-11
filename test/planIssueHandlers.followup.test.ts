@@ -35,6 +35,7 @@ await mock.module('@propr/core', {
     ensurePlanBaseBranch: mockEnsurePlanBaseBranch,
     planBaseBranchFromConfig: mockPlanBaseBranchFromConfig,
     readRepositoryDefaultBranch: async () => 'main',
+    readVerifiedRepositoryDefaultBranch: async () => 'main',
     PlanIssueStatus: {
       PENDING: 'pending',
       UNDER_REVIEW: 'under_review',

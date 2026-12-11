@@ -9,7 +9,8 @@ import { up as createDispatchLedger } from '../packages/core/src/db/migrations/2
 import { up as addEffectsGuard } from '../packages/core/src/db/migrations/20261211002000_guard_issue_dispatch_effects.js';
 import { up as addProviderRetries } from '../packages/core/src/db/migrations/20261211004000_record_issue_dispatch_provider_retries.js';
 
-await mock.module('@propr/core', { namedExports: { isDefaultRetryableError, issueDispatchLedger, db: null } });
+const kickIssueDispatchPublication = mock.fn();
+await mock.module('@propr/core', { namedExports: { isDefaultRetryableError, issueDispatchLedger, kickIssueDispatchPublication, db: null } });
 
 const { createTaskReplacementService, PENDING_REPLACEMENT_RECOVERY_MS, REPLACEMENT_JOB_NAME } = await import('../src/taskReplacement/service.js');
 const { createTaskReplacementStore, recordLineageCostCap, recordReplayableIssueTask } = await import('../src/taskReplacement/store.js');

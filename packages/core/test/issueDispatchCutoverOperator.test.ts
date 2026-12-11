@@ -128,13 +128,15 @@ test('local evidence blocks an empty queue with a stopped parent and no authorit
     assert.equal((await activateIssueDispatchCutover(db, empty, proof)).state, 'activated');
 });
 
-const redisPort = Number(process.env.PROPR_TEST_REDIS_PORT);
+const redisPort = Number(process.env.PROPR_TEST_REDIS_PORT
+    ?? (process.env.PROPR_REQUIRE_REDIS_INTEGRATION === '1' ? process.env.REDIS_PORT ?? 6379 : undefined));
+const redisHost = process.env.REDIS_HOST ?? '127.0.0.1';
 test('operator CLI describes, activates and rolls back only an isolated paused SQLite/BullMQ deployment',
     { skip: !redisPort, timeout: 30_000 }, async t => {
         const { db, filename } = await setup(t);
-        const queue = new Queue('test-dispatch-cutover-' + randomUUID(), { connection: { host: '127.0.0.1', port: redisPort } });
+        const queue = new Queue('test-dispatch-cutover-' + randomUUID(), { connection: { host: redisHost, port: redisPort } });
         t.after(async () => { await queue.obliterate({ force: true }); await queue.close(); });
-        const env = { ...process.env, DB_FILENAME: filename, REDIS_HOST: '127.0.0.1', REDIS_PORT: String(redisPort), GITHUB_ISSUE_QUEUE_NAME: queue.name };
+        const env = { ...process.env, DB_FILENAME: filename, REDIS_HOST: redisHost, REDIS_PORT: String(redisPort), GITHUB_ISSUE_QUEUE_NAME: queue.name };
         const cli = async (...args: string[]) => JSON.parse((await promisify(execFile)(process.execPath, ['--import', 'tsx',
             new URL('../../../scripts/issue-dispatch-cutover.ts', import.meta.url).pathname, ...args], { env })).stdout);
         const flags = ['--all-instances-stopped', '--all-executions-reconciled'];
