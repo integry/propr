@@ -32,12 +32,21 @@ function matches(stored: Job<IssueDispatchEnvelope>, expected: IssueDispatchEnve
 /** BullMQ idempotency is keyed by its job ID. A lost reply leaves the SQLite
  * delivery pending; the next sweep can re-add the same ID. Refuse to acknowledge
  * a different job if Redis reports that the ID already belongs to one. */
-export function deliverIssueDispatches(ledger: Ledger, queue: DeliveryQueue): Promise<void> {
-    return ledger.publishPending(async envelope => {
+export function deliverIssueDispatches(
+    ledger: Ledger, queue: DeliveryQueue, options: { includePublished?: boolean } = {},
+): Promise<void> {
+    return ledger.publishPending(async ({ previouslyPublished, ...envelope }) => {
+        if (previouslyPublished) {
+            const existing = await queue.getJob(envelope.jobId);
+            if (existing) {
+                if (!matches(existing, envelope)) throw new Error(`Conflicting dispatch delivery ${envelope.jobId}`);
+                return;
+            }
+        }
         await queue.add(DURABLE_ISSUE_JOB, envelope, { ...OPTIONS, jobId: envelope.jobId });
         const stored = await queue.getJob(envelope.jobId);
         if (!stored || !matches(stored, envelope)) throw new Error(`Could not confirm dispatch delivery ${envelope.jobId}`);
-    });
+    }, options);
 }
 
 /** A consumer launches only the SQLite-owned request, even if a queue delivery

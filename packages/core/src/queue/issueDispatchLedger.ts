@@ -86,16 +86,34 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
         return claimed ? { owner: { identity, jobId, token }, payload: JSON.parse(claimed.payload) as unknown } : null;
     }
 
-    async function registerChildren(owner: DispatchOwnership, children: readonly { key: string; payload: unknown }[]): Promise<boolean> {
+    type Child = { key: string; payload: unknown };
+    async function writeChildren(trx: Knex.Transaction, owner: DispatchOwnership, children: readonly Child[]) {
+        for (const { key, payload } of children) {
+            await trx<Job>(JOBS).insert({
+                id: `${owner.jobId}-${randomUUID()}`, dispatch_id: owner.identity.dispatch_id,
+                execution_key: `child:${key}`, kind: 'execution', payload: encode(payload), state: 'pending',
+            }).onConflict(['dispatch_id', 'execution_key']).ignore();
+        }
+    }
+
+    async function registerChildren(owner: DispatchOwnership, children: readonly Child[]): Promise<boolean> {
         return database.transaction(async trx => {
             const parent = await ownedJob(trx, owner).where({ kind: 'parent' }).update({ claim_token: owner.token });
             if (!parent) return false;
-            for (const { key, payload } of children) {
-                await trx<Job>(JOBS).insert({
-                    id: `${owner.jobId}-${randomUUID()}`, dispatch_id: owner.identity.dispatch_id,
-                    execution_key: `child:${key}`, kind: 'execution', payload: encode(payload), state: 'pending',
-                }).onConflict(['dispatch_id', 'execution_key']).ignore();
-            }
+            await writeChildren(trx, owner, children);
+            return true;
+        });
+    }
+
+    /** Publish the full matrix decision and end the parent in one transaction.
+     * A restart sees either both or neither, never orphaned live children
+     * behind a permanently claimed parent that already made its decision. */
+    async function completeParent(owner: DispatchOwnership, children: readonly Child[]): Promise<boolean> {
+        return database.transaction(async trx => {
+            const parent = await ownedJob(trx, owner).where({ kind: 'parent' })
+                .update({ state: 'completed', claim_token: null });
+            if (!parent) return false;
+            await writeChildren(trx, owner, children);
             return true;
         });
     }
@@ -137,15 +155,24 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
         return database<DispatchIdentity>(SLOTS).whereNotNull('dispatch_id').select('issue', 'generation', 'dispatch_id');
     }
 
-    async function publishPending(deliver: (item: { identity: DispatchIdentity; jobId: string; kind: Job['kind']; payload: unknown }) => Promise<void>): Promise<void> {
-        const pending = await database<Job>(JOBS).where({ state: 'pending', published_at: null })
+    async function publishPending(
+        deliver: (item: { identity: DispatchIdentity; jobId: string; kind: Job['kind']; payload: unknown; previouslyPublished: boolean }) => Promise<void>,
+        { includePublished = false } = {},
+    ): Promise<void> {
+        const query = database<Job>(JOBS).where({ state: 'pending' })
             .whereIn('dispatch_id', database(SLOTS).whereNotNull('dispatch_id').select('dispatch_id'));
+        if (!includePublished) void query.whereNull('published_at');
+        const pending = await query;
         const errors: unknown[] = [];
         for (const job of pending) {
             const owner = await database<DispatchIdentity>(SLOTS).where({ dispatch_id: job.dispatch_id }).first();
-            if (!owner || !await exactJob(database, owner, job.id).where({ state: 'pending', published_at: null }).first('id')) continue;
+            if (!owner) continue;
+            const candidate = exactJob(database, owner, job.id).where({ state: 'pending' });
+            if (!includePublished) void candidate.whereNull('published_at');
+            const current = await candidate.first('published_at');
+            if (!current) continue;
             try {
-                await deliver({ identity: owner, jobId: job.id, kind: job.kind, payload: JSON.parse(job.payload) });
+                await deliver({ identity: owner, jobId: job.id, kind: job.kind, payload: JSON.parse(job.payload), previouslyPublished: current.published_at !== null });
                 // A late ACK cannot change execution state or a successor.
                 await exactJob(database, owner, job.id).whereNull('published_at').update({ published_at: now() });
             } catch (error) {
@@ -155,5 +182,5 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
         if (errors.length) throw new AggregateError(errors, 'Could not publish one or more issue dispatch jobs');
     }
 
-    return { reserve, admit, claimDelivery, registerChildren, recordExecutionStart, finish, allowRetry, settle, unsettled, publishPending };
+    return { reserve, admit, claimDelivery, registerChildren, completeParent, recordExecutionStart, finish, allowRetry, settle, unsettled, publishPending };
 }
