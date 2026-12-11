@@ -206,3 +206,56 @@ test('cutover inventory finds a delayed legacy child even when its fixed-ID pare
             uncorrelated: ['unknown-legacy-job'],
         });
     });
+
+test('matrix registration and parent completion commit together, before Redis is involved', async t => {
+    const { ledger, restart, request } = await setup(t);
+    const accepted = await ledger.reserve(request('matrix'));
+    assert.equal(accepted.outcome, 'accepted');
+    const parent = await ledger.admit(accepted.identity, accepted.jobId, 'matrix');
+    assert.ok(parent);
+    const cyclic: { self?: unknown } = {};
+    cyclic.self = cyclic;
+    await assert.rejects(ledger.completeParent(parent, [
+        { key: 'valid', payload: { version: 1 } }, { key: 'invalid', payload: cyclic },
+    ]), TypeError);
+    await restart.publishPending(async () => assert.fail('partial child registration survived'));
+    assert.equal(await restart.settle(accepted.identity, async () => assert.fail('parent not complete')), false);
+
+    assert.equal(await restart.completeParent(parent, [{ key: 'valid', payload: { version: 2 } }]), true);
+    assert.equal(await ledger.completeParent(parent, [{ key: 'late', payload: {} }]), false);
+    const delivered: string[] = [];
+    await restart.publishPending(async item => {
+        delivered.push(item.jobId);
+        assert.equal(item.kind, 'execution');
+        assert.deepEqual(item.payload, { version: 2 });
+    });
+    assert.equal(delivered.length, 1);
+    const child = await restart.admit(accepted.identity, delivered[0]!, 'worker');
+    assert.ok(child);
+    assert.equal(await restart.finish(child, 'completed'), true);
+    assert.equal(await ledger.settle(accepted.identity, async () => {}), true);
+});
+
+test('queue loss after ACK redrives pending work but does not replay a claimed execution',
+    { skip: !redisPort, timeout: 15_000 }, async t => {
+        const { ledger, restart, request } = await setup(t);
+        const queue = new Queue<IssueDispatchEnvelope>(`propr-issue-redis-loss-${randomUUID()}`, {
+            connection: { host: '127.0.0.1', port: redisPort },
+        });
+        t.after(async () => { await queue.obliterate({ force: true }); await queue.close(); });
+        const first = await ledger.reserve(request('waiting'));
+        const second = await ledger.reserve({ ...request('claimed'), issue: 'github/123#18' });
+        assert.equal(first.outcome, 'accepted');
+        assert.equal(second.outcome, 'accepted');
+        await deliverIssueDispatches(ledger, queue);
+        const claimed = await ledger.admit(second.identity, second.jobId, 'existing-run');
+        assert.ok(claimed);
+        await queue.obliterate({ force: true });
+        await deliverIssueDispatches(restart, queue, { includePublished: true });
+        const restored = await queue.getJob(first.jobId);
+        assert.deepEqual(restored?.data.payload, { requestKey: 'waiting' });
+        assert.equal(await queue.getJob(second.jobId), undefined);
+        assert.equal(await restart.admit(second.identity, second.jobId, 'existing-run'), null);
+        await deliverIssueDispatches(restart, queue, { includePublished: true });
+        assert.equal(await queue.getWaitingCount(), 1);
+    });
