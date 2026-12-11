@@ -219,19 +219,6 @@ async function processPullRequestComments(
         triggerComments: triggerComments.length
     }, `Found ${allComments.length} comments, ${triggerComments.length} potential triggers`);
 
-    if (allComments.length > 0 && triggerComments.length === 0) {
-        correlatedLogger.debug({
-            repository: repoFullName,
-            pullRequestNumber: pr.number,
-            commentBodies: commentsByTime.map(c => ({
-                id: c.id,
-                author: c.user.login,
-                type: c.pull_request_review_id ? 'review' : 'issue',
-                bodyPreview: c.body ? c.body.substring(0, 100) + (c.body.length > 100 ? '...' : '') : 'null'
-            }))
-        }, 'Comment details (no trigger keywords found)');
-    }
-
     const { unprocessedComments, selectedLlm, userId } = await collectUnprocessedComments(
         commentsByTime, pr, { owner, repo, correlationId, botUsername }, config
     );
