@@ -119,6 +119,15 @@ export const SectionHeading: React.FC<{
   </div>
 );
 
+/** Native pressed buttons keep range changes in place, unlike navigation tabs. */
+export const PeriodButton: React.FC<React.ButtonHTMLAttributes<HTMLButtonElement>> = props => (
+  <button
+    type="button"
+    className="touch-hit min-w-8 rounded-sm border-b-2 border-transparent px-2 py-1 text-xs font-medium text-slate-500 transition-colors hover:text-slate-800 focus-visible:outline-teal-600 aria-pressed:border-teal-600 aria-pressed:text-teal-700"
+    {...props}
+  />
+);
+
 export const SectionLink: React.FC<{ to: string; children: React.ReactNode }> = ({ to, children }) => (
   <Link to={to} className="touch-hit rounded-sm font-medium text-teal-700 transition-colors hover:text-teal-800 hover:underline focus-visible:outline-teal-600">
     {children}

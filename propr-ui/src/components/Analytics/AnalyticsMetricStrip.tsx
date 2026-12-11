@@ -36,18 +36,18 @@ export const UNAVAILABLE = '—';
 const MetricList: React.FC<{ metrics: AnalyticsMetric[]; testId: string }> = ({ metrics, testId }) => (
   <dl className="grid flex-none grid-cols-2 border-b border-slate-200 lg:grid-cols-4" data-testid={testId}>
     {metrics.map((metric, index) => (
-      <div key={metric.testId} className={`min-w-0 border-slate-200 px-4 py-3 sm:px-6 ${CELL_RULES[index] ?? ''}`}>
-        <dt className="text-[10px] font-bold uppercase tracking-wider text-slate-500" title={metric.hint}>
+      <div key={metric.testId} className={`min-w-0 border-slate-200 px-3 py-3 sm:px-5 ${CELL_RULES[index] ?? ''}`}>
+        <dt className="text-xs font-medium text-muted" title={metric.hint}>
           {metric.label}
         </dt>
         <dd
           data-testid={metric.testId}
-          className={`mt-1 text-2xl font-semibold tabular-nums ${metric.value === UNAVAILABLE ? 'text-slate-300' : 'text-slate-900'}`}
+          className={`mt-1 text-xl font-semibold tabular-nums tracking-tight [overflow-wrap:anywhere] sm:text-2xl ${metric.value === UNAVAILABLE ? 'text-slate-500' : 'text-ink'}`}
         >
           {metric.value === null ? <SkeletonBlock pulse className="h-8 w-20" /> : metric.value}
         </dd>
         {metric.detail && metric.value !== null && metric.value !== UNAVAILABLE && (
-          <dd className="mt-0.5 truncate text-xs text-slate-500" data-testid={`${metric.testId}-detail`}>{metric.detail}</dd>
+          <dd className="mt-0.5 text-xs leading-4 text-muted [overflow-wrap:anywhere]" data-testid={`${metric.testId}-detail`}>{metric.detail}</dd>
         )}
       </div>
     ))}

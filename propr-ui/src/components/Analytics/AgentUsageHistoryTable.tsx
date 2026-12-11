@@ -5,17 +5,19 @@
  */
 
 import React from 'react';
+import { HorizontalScrollTable } from './HorizontalScrollTable';
+import { PINNED_COLUMN } from './pinnedColumn';
 import UsageSeriesSwatch from './UsageSeriesSwatch';
 import type { PlottedSeries } from './usageHistoryView';
 
 const percent = (value: number | null) => (value === null ? '—' : `${Math.round(value * 10) / 10}%`);
 
 const AgentUsageHistoryTable: React.FC<{ series: PlottedSeries[] }> = ({ series }) => (
-  <div className="overflow-x-auto">
+  <HorizontalScrollTable testId="usage-table-scroller">
     <table className="w-full min-w-[420px] text-left text-xs" data-testid="agent-usage-history-table">
       <thead className="border-b border-slate-200 text-slate-500">
         <tr>
-          <th scope="col" className="py-1.5 pr-3 font-medium">Metric</th>
+          <th scope="col" className={`${PINNED_COLUMN} py-2 pr-3 font-medium`}>Metric</th>
           <th scope="col" className="py-1.5 pr-3 text-right font-medium">Latest</th>
           <th scope="col" className="py-1.5 pr-3 text-right font-medium">Lowest</th>
           <th scope="col" className="py-1.5 pr-3 text-right font-medium">Highest</th>
@@ -25,7 +27,7 @@ const AgentUsageHistoryTable: React.FC<{ series: PlottedSeries[] }> = ({ series 
       <tbody className="divide-y divide-slate-100 text-slate-700">
         {series.map(entry => (
           <tr key={entry.id}>
-            <th scope="row" className="py-1.5 pr-3 font-normal">
+            <th scope="row" className={`${PINNED_COLUMN} min-w-[8rem] max-w-[10rem] py-2 pr-3 font-normal [overflow-wrap:anywhere] sm:max-w-none`}>
               <span className="inline-flex items-center gap-2">
                 <UsageSeriesSwatch color={entry.color} dash={entry.dash} />
                 {entry.displayLabel}
@@ -39,7 +41,7 @@ const AgentUsageHistoryTable: React.FC<{ series: PlottedSeries[] }> = ({ series 
         ))}
       </tbody>
     </table>
-  </div>
+  </HorizontalScrollTable>
 );
 
 export default AgentUsageHistoryTable;

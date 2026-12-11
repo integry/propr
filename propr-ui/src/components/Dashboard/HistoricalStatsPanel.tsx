@@ -32,6 +32,7 @@ import {
 } from '../../api/dashboardApi';
 import { DailyCompletionsChart } from './DailyCompletionsChart';
 import {
+  PeriodButton,
   SectionError,
   SectionHeading,
   SectionSkeleton,
@@ -98,17 +99,13 @@ export const HistoricalStatsPanel: React.FC<DashboardSectionProps> = ({ reposito
       <SectionHeading id="historical-stats-heading" title="Historical stats">
         <div className="inline-flex gap-1" role="group" aria-label="Stats period">
           {(Object.keys(PERIOD_LABELS) as DashboardStatsPeriod[]).map(option => (
-            <button
+            <PeriodButton
               key={option}
-              type="button"
               aria-pressed={period === option}
               onClick={() => setPeriod(option)}
-              className={`touch-hit rounded-sm border-b-2 px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-teal-600 ${
-                period === option ? 'border-teal-600 text-teal-700' : 'border-transparent text-slate-500 hover:text-slate-800'
-              }`}
             >
               {PERIOD_LABELS[option]}
-            </button>
+            </PeriodButton>
           ))}
         </div>
       </SectionHeading>
