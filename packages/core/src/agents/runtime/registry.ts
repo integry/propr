@@ -343,12 +343,19 @@ function finalizeRunResult(kind: string, startedAt: number, result: ExecutionRes
  *   run; a boundary interrupts it and the next run resumes the same
  *   conversation (`--conversation`), its conversation store carried along
  *   (see antigravityGoalStore.ts).
+ * - Claude Code: each step is one `claude -p` run of the native `/goal`
+ *   session with its input written once; a checkpoint, question, correction,
+ *   pause, cancel or model change interrupts it and the next step resumes the
+ *   session (`--resume`), its transcript carried along (see claudeRemoteGoal.ts).
+ * - Codex: each step is one run of an in-run App Server client that resumes
+ *   the goal's thread and native goal and ends the step at the next boundary,
+ *   the thread's rollout and goals database carried along (see
+ *   codexRemoteGoal.ts).
  *
- * Claude Code and Codex goal sessions still keep stdin open for live steering
- * and launch Docker directly from rendered argv, so they stay Docker-only
- * until their boundary-mode steps exist.
+ * On Docker, Claude Code and Codex goals keep one live session with stdin open,
+ * so corrections reach the running turn.
  */
-export const REMOTE_GOAL_AGENT_TYPES: readonly AgentType[] = Object.freeze(['pi', 'antigravity']);
+export const REMOTE_GOAL_AGENT_TYPES: readonly AgentType[] = Object.freeze(['claude', 'codex', 'antigravity', 'pi']);
 const REMOTE_GOAL_RUNTIMES: readonly string[] = Object.freeze([SPRITES_AGENT_RUNTIME, FLY_MACHINES_AGENT_RUNTIME]);
 const GOAL_AGENT_LABELS: Readonly<Record<string, string>> = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity CLI', pi: 'Pi' };
 /** The agent types with a goal-session execution path (OpenCode and Mistral Vibe have none). */
@@ -364,9 +371,9 @@ export function isRemoteGoalRuntime(kind: string): boolean {
  * Whether a goal for this agent runs as boundary steps on Sprites or Fly
  * Machines. A Pi step is assigned its provider session before it starts
  * (`--session-id`) and reports it only after the run returns, so a running
- * step can be interrupted and resumed before any session ID is saved. An
- * Antigravity goal steers its own boundaries (it has native goal control), so
- * the goal routes never stop its steps. False when the runtime cannot be
+ * step can be interrupted and resumed before any session ID is saved. Claude
+ * Code, Codex and Antigravity goals steer their own boundaries (they have
+ * native goal control), so the goal routes never stop their steps. False when the runtime cannot be
  * resolved: the goal then keeps Docker's rules.
  */
 export function runsRemoteGoalSteps(
@@ -392,7 +399,7 @@ function remoteGoalRuntimeRefusal(kind: string, agentType: string | undefined): 
         const runtime = runtimeLabel(kind);
         const supported = REMOTE_GOAL_AGENT_TYPES.map(type => GOAL_AGENT_LABELS[type]).join(', ');
         if (!agentType) return `Goals on ${runtime} run only for ${supported}; the agent type was not given`;
-        return `${GOAL_AGENT_LABELS[agentType] ?? agentType} goals are not available on ${runtime}: its goal session is steered live over stdin, which ${runtime} runs cannot provide. `
+        return `${GOAL_AGENT_LABELS[agentType] ?? agentType} goals are not available on ${runtime}. `
             + `Run its goals on Docker; on ${runtime} goals run for ${supported}.`;
     }
     const { capabilities } = getAgentRuntime({ runtime: kind });

@@ -245,7 +245,7 @@ export interface GoalBlockerReport {
     source: string;
     summary: string;
     questions?: Array<{ id: string; header: string | null; question: string; options: string[]; confidential: boolean }>;
-    responseActions: Array<'send_input' | 'pause' | 'cancel'>;
+    responseActions: Array<'send_input' | 'resume' | 'pause' | 'cancel'>;
     turnId?: string;
 }
 
@@ -266,6 +266,12 @@ export interface GoalExecutionControl {
     reportBlocker?(report: GoalBlockerReport): Promise<number | null>;
     /** Close an open provider blocker on authoritative evidence that it no longer waits. */
     resolveBlocker?(requestKey: string, resolution: string): Promise<void>;
+    /**
+     * A goal step on Sprites or Fly Machines ended on an operator question: pause
+     * the running goal until the operator answers (or resumes or cancels it).
+     * False when the goal is no longer running or the attempt was fenced.
+     */
+    awaitOperator?(): Promise<boolean>;
 }
 
 export interface TokenUsage {

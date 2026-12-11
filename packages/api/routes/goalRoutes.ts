@@ -26,6 +26,7 @@ import {
   logger,
   parsePublishedVisualPreviews,
   removeAntigravityGoalStore,
+  removeCodexGoalStore,
   removePiGoalSessions,
   runsRemoteGoalSteps,
   type GoalCapability,
@@ -1096,7 +1097,7 @@ export function createGoalRoutes(deps: GoalRoutesDeps) {
       }
     }
     // A Pi goal keeps its conversation in its own session store, and an
-    // Antigravity goal on Sprites or Fly Machines in its conversation store;
+    // Antigravity or Codex goal on Sprites or Fly Machines in its own store;
     // nothing can resume either once the goal is gone. The stores go first so
     // a failed removal (e.g. EACCES/EPERM on a store another user owns) keeps
     // the goal, and deleting it again retries the removal. A draft never ran,
@@ -1105,6 +1106,7 @@ export function createGoalRoutes(deps: GoalRoutesDeps) {
       try {
         await removePiGoalSessions(row.goal_id);
         await removeAntigravityGoalStore(row.goal_id);
+        await removeCodexGoalStore(row.goal_id);
       } catch (error) {
         logger.warn({ goalId: row.goal_id, error: (error as Error).message }, 'Could not remove Pi sessions of goal being deleted');
         return void res.status(409).json({

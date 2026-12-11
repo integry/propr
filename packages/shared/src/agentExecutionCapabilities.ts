@@ -39,7 +39,7 @@ export const GOAL_RUNTIME_REQUIREMENT = 'Goals run on Docker, Sprites and Fly Ma
 
 /** The note shown for goals on a runtime that steers them at boundaries. */
 export function goalBoundarySteeringNote(runtime: string): string {
-  return `Goals on ${runtimeLabel(runtime)} run in steps. Pause, input and model changes stop the running step at once; the goal then pauses, or resumes the same session with your message. Corrections don't reach the running step live. Cancel stops it at once.`;
+  return `Goals on ${runtimeLabel(runtime)} run in steps. Pause, input and model changes stop the running step at once; the goal then pauses, or resumes the same session with your message. Corrections apply at the next boundary, not live. A question from the agent ends its step, and your answer resumes it. Cancel stops it at once.`;
 }
 
 /** The note for a goal agent whose runtime runs goals, but not for its agent type. */

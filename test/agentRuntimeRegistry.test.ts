@@ -470,15 +470,19 @@ test('native goals resolve the runtime selection and refuse runtimes without a g
     recordingRuntime('goal-remote', true);
     // The refusal names only the runtimes that run goals for the selected agent.
     assert.throws(() => assertNativeGoalRuntime({ runtime: 'goal-remote' }, {}), { message: 'Native goal sessions support only the "docker" agent runtime; "goal-remote" is selected' });
-    assert.throws(() => assertNativeGoalRuntime({ runtime: 'goal-remote', type: 'claude' }, {}), { message: 'Claude Code goal sessions support only the "docker" agent runtime; "goal-remote" is selected' });
-    assert.throws(() => assertNativeGoalRuntime({ runtime: 'goal-remote', type: 'codex' }, {}), { message: 'Codex goal sessions support only the "docker" agent runtime; "goal-remote" is selected' });
+    assert.throws(() => assertNativeGoalRuntime({ runtime: 'goal-remote', type: 'claude' }, {}), { message: 'Claude Code goal sessions support only the "docker", "sprites" and "fly-machines" agent runtimes; "goal-remote" is selected' });
+    assert.throws(() => assertNativeGoalRuntime({ runtime: 'goal-remote', type: 'codex' }, {}), { message: 'Codex goal sessions support only the "docker", "sprites" and "fly-machines" agent runtimes; "goal-remote" is selected' });
+    assert.throws(() => assertNativeGoalRuntime({ runtime: 'goal-remote', type: 'opencode' }, {}), { message: 'opencode goal sessions support only the "docker" agent runtime; "goal-remote" is selected' });
     assert.throws(() => assertNativeGoalRuntime({ runtime: 'goal-remote', type: 'antigravity' }, {}), { message: 'Antigravity CLI goal sessions support only the "docker", "sprites" and "fly-machines" agent runtimes; "goal-remote" is selected' });
     assert.throws(() => assertNativeGoalRuntime({ runtime: 'goal-remote', type: 'pi' }, {}), { message: 'Pi goal sessions support only the "docker", "sprites" and "fly-machines" agent runtimes; "goal-remote" is selected' });
     assert.throws(() => assertNativeGoalRuntime(undefined, { [AGENT_RUNTIME_ENV]: 'goal-remote' }), /"goal-remote" is selected/);
-    // Sprites and Fly Machines run Pi and Antigravity goals as boundary steps; live-steered goal sessions stay on Docker.
-    assert.throws(() => assertNativeGoalRuntime(undefined, { [AGENT_RUNTIME_ENV]: 'sprites' }), /Goals on Sprites run only for Pi, Antigravity CLI/);
-    assert.throws(() => assertNativeGoalRuntime({ runtime: 'sprites', type: 'claude' }, {}), /Claude Code goals are not available on Sprites/);
-    assert.throws(() => assertNativeGoalRuntime({ runtime: 'fly-machines', type: 'codex' }, {}), /Codex goals are not available on Fly Machines/);
+    // Sprites and Fly Machines run every goal agent's goals as boundary steps.
+    assert.throws(() => assertNativeGoalRuntime(undefined, { [AGENT_RUNTIME_ENV]: 'sprites' }), /Goals on Sprites run only for Claude Code, Codex, Antigravity CLI, Pi/);
+    assert.throws(() => assertNativeGoalRuntime({ runtime: 'sprites', type: 'opencode' }, {}), /opencode goals are not available on Sprites/);
+    for (const type of ['claude', 'codex'] as const) {
+        assert.doesNotThrow(() => assertNativeGoalRuntime({ runtime: 'sprites', type }, {}));
+        assert.doesNotThrow(() => assertNativeGoalRuntime({ runtime: 'fly-machines', type }, {}));
+    }
     assert.doesNotThrow(() => assertNativeGoalRuntime({ runtime: 'sprites', type: 'pi' }, {}));
     assert.doesNotThrow(() => assertNativeGoalRuntime({ runtime: 'fly-machines', type: 'pi' }, {}));
     assert.doesNotThrow(() => assertNativeGoalRuntime({ runtime: 'sprites', type: 'antigravity' }, {}));

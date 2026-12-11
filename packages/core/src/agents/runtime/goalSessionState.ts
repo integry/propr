@@ -79,6 +79,13 @@ export interface GoalSessionLayout {
     /** Relative paths (files or whole directories) that are never carried. */
     exclude?: readonly string[];
     /**
+     * When set, only these relative paths (files, or whole directories) are
+     * carried: a provider whose state directory also holds other sessions or
+     * caches carries just the goal's own session files. Anything else is never
+     * read into an archive nor accepted from one.
+     */
+    include?: readonly string[];
+    /**
      * What the operator can do once the store compresses past the seed cap.
      * The default suits a provider whose Docker goals resume from the same
      * store (Pi); a provider whose Docker goals keep their session elsewhere
@@ -92,6 +99,10 @@ const DEFAULT_OUTGROWN_ADVICE = 'Continue this goal on the Docker runtime, or st
 const isExcluded = (relative: string, exclude: readonly string[] = []) =>
     exclude.some(entry => relative === entry || relative.startsWith(`${entry}/`));
 
+/** Whether `relative` is, lies in, or (a directory) leads to an included path. */
+const isIncluded = (relative: string, include: readonly string[] | undefined, directory = false) => !include
+    || include.some(entry => relative === entry || relative.startsWith(`${entry}/`) || (directory && entry.startsWith(`${relative}/`)));
+
 /** Whether `relative` is a path a nested goal session archive may carry: no `..`, no absolute path, safe segments only. */
 export function isNestedGoalSessionPath(relative: string, layout: GoalSessionLayout = {}): boolean {
     if (relative.length > MAX_NESTED_PATH_LENGTH) return false;
@@ -102,7 +113,8 @@ export function isNestedGoalSessionPath(relative: string, layout: GoalSessionLay
 }
 
 function isCarriedPath(relative: string, layout: GoalSessionLayout): boolean {
-    return layout.nested ? isNestedGoalSessionPath(relative, layout) : isGoalSessionFileName(relative);
+    const safe = layout.nested ? isNestedGoalSessionPath(relative, layout) : isGoalSessionFileName(relative);
+    return safe && isIncluded(relative, layout.include);
 }
 
 export class GoalSessionStateError extends Error {}
@@ -161,7 +173,8 @@ function listStoreFiles(dir: string, layout: GoalSessionLayout): string[] | unde
         for (const entry of entries) {
             const child = relative ? `${relative}/${entry.name}` : entry.name;
             if (entry.isFile() && isCarriedPath(child, layout)) files.push(child);
-            else if (layout.nested && entry.isDirectory() && depth < MAX_NESTED_PATH_DEPTH - 1 && isNestedGoalSessionPath(child, layout)) {
+            else if (layout.nested && entry.isDirectory() && depth < MAX_NESTED_PATH_DEPTH - 1 && isNestedGoalSessionPath(child, layout)
+                && isIncluded(child, layout.include, true)) {
                 walk(child, list(child) ?? [], depth + 1);
             }
         }
@@ -308,6 +321,7 @@ if command and command[0].startswith('--carry='):
 root = options.get('root') or state
 nested = bool(options.get('nested'))
 exclude = list(options.get('exclude') or [])
+include = options.get('include')
 interrupt = getattr(signal, options['interrupt']) if options.get('interrupt') in ('SIGINT', 'SIGTERM') else None
 NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$')
 SEGMENT = re.compile(r'^[A-Za-z0-9._-]{1,200}$')
@@ -318,7 +332,13 @@ RAW = ${MAX_GOAL_SESSION_RAW_BYTES}
 DEPTH = ${MAX_NESTED_PATH_DEPTH}
 def excluded(rel):
     return any(rel == entry or rel.startswith(entry + '/') for entry in exclude)
-def session_file(rel):
+def included(rel, directory=False):
+    if include is None:
+        return True
+    return any(rel == entry or rel.startswith(entry + '/') or (directory and entry.startswith(rel + '/')) for entry in include)
+def session_file(rel, directory=False):
+    if not included(rel, directory):
+        return False
     if not nested:
         return bool(NAME.match(rel)) and not rel.startswith(PART)
     parts = rel.split('/')
@@ -344,8 +364,7 @@ def unpack():
     except FileNotFoundError:
         return
     archive = json.loads(gzip.decompress(data))
-    if nested:
-        os.makedirs(root, 0o700, exist_ok=True)
+    os.makedirs(root, 0o700, exist_ok=True)
     for name, content in archive['files']:
         if not session_file(name):
             raise ValueError('invalid goal session file name')
@@ -371,11 +390,10 @@ def listed(rel, depth):
         return found
     for entry in entries:
         child = rel + '/' + entry.name if rel else entry.name
-        if not session_file(child):
-            continue
         if entry.is_file(follow_symlinks=False):
-            found.append(child)
-        elif nested and entry.is_dir(follow_symlinks=False) and depth < DEPTH - 1:
+            if session_file(child):
+                found.append(child)
+        elif nested and entry.is_dir(follow_symlinks=False) and depth < DEPTH - 1 and session_file(child, True):
             found.extend(listed(child, depth + 1))
     return found
 def pack():
@@ -428,7 +446,8 @@ export interface GoalSessionCarry extends GoalSessionLayout {
 export function goalSessionCarryCommand(command: readonly string[], carry?: GoalSessionCarry): string[] {
     const options = carry && JSON.stringify({
         ...(carry.root && { root: carry.root }), ...(carry.nested && { nested: true }),
-        ...(carry.exclude?.length && { exclude: carry.exclude }), ...(carry.interruptSignal && { interrupt: carry.interruptSignal }),
+        ...(carry.exclude?.length && { exclude: carry.exclude }), ...(carry.include && { include: carry.include }),
+        ...(carry.interruptSignal && { interrupt: carry.interruptSignal }),
     });
     return ['/usr/bin/python3', '-I', '-c', GOAL_SESSION_CARRY_SCRIPT, REMOTE_GOAL_SESSION_DIR, REMOTE_GOAL_SESSION_SEED, ...(options ? [`--carry=${options}`] : []), ...command];
 }
@@ -498,7 +517,7 @@ export function stageRemoteGoalSession(storeDir: string, stagingRoot: string = o
                 if (rejected) return { ...collected, rejected };
                 // An empty nested archive leaves the saved store as it was: the step
                 // fails for returning no state, and nothing is replaced by nothing.
-                if (!layout.nested) writeGoalSessionFiles(storeDir, files);
+                if (!layout.nested) writeGoalSessionFiles(storeDir, files, layout);
                 else if (files.length) replaceGoalSessionStore(storeDir, files, layout);
                 return collected;
             },

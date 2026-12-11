@@ -152,7 +152,8 @@ function attemptIdentity(job: GoalJobData) {
 
 /** The provider session of this attempt has ended: nothing it raised can still be waiting. */
 export async function closeAttemptBlockers(job: GoalJobData): Promise<void> {
-    if (await closeGoalBlockers(db, job.goalId, { claim: job.claimId }, 'attempt_ended') > 0) {
+    // A question a remote goal step ended on still waits for the operator's answer.
+    if (await closeGoalBlockers(db, job.goalId, { claim: job.claimId, keepBoundaryQuestions: true }, 'attempt_ended') > 0) {
         void getEventPublisher().publishGoalUpdate({ goalId: job.goalId });
         await dismissClosedGoalBlockerNotificationsSafely(db, job.goalId);
     }
@@ -287,6 +288,12 @@ export function createGoalExecutionControl(job: GoalJobData): GoalExecutionContr
                 }
             }
             return recorded.blocker.inputBoundary;
+        },
+        async awaitOperator() {
+            // Only a running goal pauses here; a pause, cancel or other stop that won keeps its own state.
+            return fencedGoalUpdate(job, {
+                desired_state: 'paused', paused_at: db.fn.now(), pause_confirmed_at: null, resume_requested: false,
+            }, { desired_state: 'running' });
         },
         async resolveBlocker(requestKey, resolution) {
             if (await resolveGoalBlocker(db, attemptIdentity(job), requestKey, resolution)) {

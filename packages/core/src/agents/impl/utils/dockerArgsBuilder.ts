@@ -23,7 +23,11 @@ import {
     REPOSITORY_SCOUT_CONTAINER_ROOT,
     REPOSITORY_SCOUT_MCP_TOOLS,
 } from './repositoryScoutMcpServer.js';
-import { buildOperatorQuestionMcpConfig, type OperatorQuestionLaunch } from './operatorQuestionMcpServer.js';
+import { buildBoundaryOperatorQuestionMcpConfig, buildOperatorQuestionMcpConfig, type OperatorQuestionLaunch } from './operatorQuestionMcpServer.js';
+import {
+    REMOTE_GOAL_SESSION_DIR, REMOTE_GOAL_SESSION_SEED, goalSessionCarryCommand, type RemoteGoalSessionStage,
+} from '../../runtime/goalSessionState.js';
+import { claudeGoalSessionCarry } from './claudeGoalSessionCarry.js';
 
 const GITHUB_CREDENTIAL_ENV_NAMES = new Set(['GH_TOKEN', 'GITHUB_TOKEN', 'GITHUB_ACCESS_TOKEN']);
 const GITHUB_CREDENTIAL_ENV_PATTERN = /^(?:GH|GITHUB)_.*(?:TOKEN|KEY|SECRET|PASSWORD|PAT|PRIVATE_KEY)$/;
@@ -89,10 +93,24 @@ export interface DockerArgsParams {
      * runs are one-shot and never receive it, whatever the caller passes.
      */
     operatorQuestions?: OperatorQuestionLaunch;
+    /**
+     * A goal step on a runtime without bind mounts (Sprites, Fly Machines): it
+     * runs with a per-run credential copy, like a task, and the goal's session
+     * transcript travels with it (see claudeGoalSessionCarry.ts).
+     */
+    remoteGoalSession?: RemoteGoalSessionStage;
+    /** Inject `ask_operator` in boundary mode: a question ends the remote goal step. */
+    boundaryOperatorQuestions?: boolean;
 }
 
-function operatorQuestionArgs(executionMode: 'task' | 'goal', launch: OperatorQuestionLaunch | undefined): string[] {
-    if (executionMode !== 'goal' || !launch) return [];
+function operatorQuestionArgs(
+    executionMode: 'task' | 'goal',
+    launch: OperatorQuestionLaunch | undefined,
+    boundary = false,
+): string[] {
+    if (executionMode !== 'goal') return [];
+    if (boundary) return ['--mcp-config', buildBoundaryOperatorQuestionMcpConfig()];
+    if (!launch) return [];
     return ['--mcp-config', buildOperatorQuestionMcpConfig(launch)];
 }
 
@@ -140,6 +158,7 @@ function buildBaseRunSpec(options: {
     /** Docker network to join; the default bridge unless the tool policy needs a Compose service. */
     network?: string;
     mcpGrant?: AgentRunMcpGrant;
+    remoteGoalSession?: RemoteGoalSessionStage;
 }): AgentRunSpecBuilder {
     const {
         config, maxTurns, worktreePath, workspaceMountTarget, configPath, containerName,
@@ -147,6 +166,10 @@ function buildBaseRunSpec(options: {
         workerOwnedGit, executionMode, resumeSessionId, sessionId, network = agentContainerNetwork(),
     } = options;
     const goal = executionMode === 'goal';
+    if (options.remoteGoalSession && !goal) throw new Error('A carried Claude goal session needs a goal run');
+    // Only a Docker goal uses the agent's configuration as Claude's own state;
+    // a remote goal step gets a per-run copy and carries its transcript.
+    const persistentState = goal && !options.remoteGoalSession;
     const builder = new AgentRunSpecBuilder({
         agentType: config.type, image: config.dockerImage, alias: config.alias, name: containerName, stdin: true,
         user: '0:0', network: agentRunNetwork(network), security: { capAdd: ['CHOWN'] },
@@ -158,8 +181,9 @@ function buildBaseRunSpec(options: {
     }
     builder
         .bind('/tmp/claude-logs', '/tmp/claude-logs', false, 'logs')
-        .credentialBind(configPath, '/home/node/.claude', false, { provider: 'claude', store: 'config', perRun: !goal });
+        .credentialBind(configPath, '/home/node/.claude', false, { provider: 'claude', store: 'config', perRun: !persistentState });
     addClaudeConfigSeed(builder);
+    addRemoteGoalSessionMounts(builder, options.remoteGoalSession);
     if (!repositoryInspection) builder.env('GH_TOKEN', githubToken);
     if (readOnlyWorkspace) builder.env('PROPR_REPO_SETUP', '0');
     addEnvironmentVariables(builder, options.environmentSources, true);
@@ -179,6 +203,13 @@ function buildBaseRunSpec(options: {
         ...(reasoningLevel ? ['--effort', reasoningLevel] : []),
         '--dangerously-skip-permissions'
     );
+}
+
+/** The returned-state directory and, once the session exists, the uploaded session of a remote goal step. */
+export function addRemoteGoalSessionMounts(builder: AgentRunSpecBuilder, session: RemoteGoalSessionStage | undefined): void {
+    if (!session) return;
+    builder.bind(session.outDir, REMOTE_GOAL_SESSION_DIR, false, 'runtime-home');
+    if (session.seedPath) builder.bind(session.seedPath, REMOTE_GOAL_SESSION_SEED, true, 'prompt');
 }
 
 /**
@@ -219,9 +250,11 @@ export function buildClaudeRunSpec(
     const {
         worktreePath, githubToken, modelName, issueNumber, systemPrompt, tools, environment,
         taskId, executionType, reasoningLevel, readOnlyWorkspace = false, repositoryInspection = false,
-        executionMode = 'task', resumeSessionId, sessionId, toolPolicy,
+        executionMode = 'task', resumeSessionId, sessionId, toolPolicy, remoteGoalSession,
     } = params;
     const configPath = resolveConfigPath(config.configPath);
+    const goalSessionId = resumeSessionId ?? sessionId;
+    if (remoteGoalSession && !goalSessionId) throw new Error('A remote Claude goal step needs its session ID');
     if (repositoryInspection && !readOnlyWorkspace) {
         throw new Error('Repository inspection requires a read-only workspace');
     }
@@ -254,6 +287,7 @@ export function buildClaudeRunSpec(
         sessionId,
         network: agentContainerNetwork(toolPolicy),
         mcpGrant: agentRunMcpGrant(toolPolicy),
+        remoteGoalSession,
     });
     const cliArgs = builder.spec.args;
 
@@ -300,7 +334,7 @@ export function buildClaudeRunSpec(
     }
 
     cliArgs.push(...policyArgs.cliArgs);
-    cliArgs.push(...operatorQuestionArgs(executionMode, params.operatorQuestions));
+    cliArgs.push(...operatorQuestionArgs(executionMode, params.operatorQuestions, params.boundaryOperatorQuestions));
 
     logger.info({
         issueNumber,
@@ -310,7 +344,14 @@ export function buildClaudeRunSpec(
         agentAlias: config.alias
     }, 'Docker args built for Claude agent');
 
-    return applyAgentRunLaunchWrapper(builder.build(), config.type);
+    const spec = builder.build();
+    if (remoteGoalSession) {
+        // The wrapper unpacks the transcript before Claude starts and packs it after Claude exits.
+        spec.args = goalSessionCarryCommand(spec.args, claudeGoalSessionCarry(goalSessionId!));
+        // The clone also carries the uncommitted work of the goal's earlier steps.
+        spec.workspace.carryUncommitted = true;
+    }
+    return applyAgentRunLaunchWrapper(spec, config.type);
 }
 
 /** The `docker run` argv for {@link buildClaudeRunSpec}. */
