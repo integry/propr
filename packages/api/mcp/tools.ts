@@ -36,6 +36,8 @@ import { callWorkflow, type WorkflowHandler } from './adapter.js';
 import { addTaskSubmissionTools, trackTaskSubmission } from './toolsTaskSubmissions.js';
 import { addPlanningTools } from './toolsPlanning.js';
 import { planEpicDispatch, type EpicDispatch } from './epicDispatchPolicy.js';
+import type { checkScopedAgentToken } from '../services/scopedTokenPreflight.js';
+import { requirePlanScopedToken, addScopedTokenPreflightTool } from './scopedTokenPreflight.js';
 import { implementPlanPreflight } from './implementPlanPreflight.js';
 import { implementPlanSpendCeiling, maxPlanCostUsdSchema } from './implementPlanSpendCeiling.js';
 import { implementPlanBaseBranch } from './implementPlanBaseBranch.js';
@@ -119,7 +121,7 @@ export interface McpTool {
   authorize?: (context: Pick<ToolContext, 'principal' | 'args'>) => Promise<void>;
   run:  (context: ToolContext) => Promise<OperationResult>;
 }
-export interface ToolDeps { db: Knex; taskQueue: Queue; redisClient: RedisClientType; runtimeBuildQueue: Queue; policy: McpPolicy; /** Follow-up handoff recovery entry points; the real worker module unless a test injects stubs. */ followupHandoffs?: FollowupHandoffRouteDeps; taskSubmissionServices?: Parameters<typeof createTaskSubmissionRoutes>[0]['services']; goalServices?: Omit<Parameters<typeof createGoalRoutes>[0], 'db' | 'taskQueue' | 'redisClient'>; visualPreviews?: VisualPreviewToolServices; repoImprovements?: RepoImprovementsToolServices; automationRuns?: AutomationRunToolServices; /** @deprecated Use automationRuns. */ agentRuns?: AutomationRunToolServices; /** Readiness evaluator; core's evaluatePullRequestReadiness unless a test injects one. */ pullRequestReadiness?: ReadinessEvaluator ; /** Test hook for get_agent_run_admission; the core snapshot otherwise. */ agentRunAdmissionSnapshot?: () => Promise<AgentRunAdmissionSnapshot>; /** Test hook for the admission report's runtime section; the core capability report otherwise. */ agentRuntimeCapabilityReport?: () => Promise<AgentRuntimeCapabilityReport> }
+export interface ToolDeps { db: Knex; taskQueue: Queue; redisClient: RedisClientType; runtimeBuildQueue: Queue; policy: McpPolicy; scopedTokenPreflight?: typeof checkScopedAgentToken; /** Follow-up handoff recovery entry points; the real worker module unless a test injects stubs. */ followupHandoffs?: FollowupHandoffRouteDeps; taskSubmissionServices?: Parameters<typeof createTaskSubmissionRoutes>[0]['services']; goalServices?: Omit<Parameters<typeof createGoalRoutes>[0], 'db' | 'taskQueue' | 'redisClient'>; visualPreviews?: VisualPreviewToolServices; repoImprovements?: RepoImprovementsToolServices; automationRuns?: AutomationRunToolServices; /** @deprecated Use automationRuns. */ agentRuns?: AutomationRunToolServices; /** Readiness evaluator; core's evaluatePullRequestReadiness unless a test injects one. */ pullRequestReadiness?: ReadinessEvaluator ; /** Test hook for get_agent_run_admission; the core snapshot otherwise. */ agentRunAdmissionSnapshot?: () => Promise<AgentRunAdmissionSnapshot>; /** Test hook for the admission report's runtime section; the core capability report otherwise. */ agentRuntimeCapabilityReport?: () => Promise<AgentRuntimeCapabilityReport> }
 export const ok = (data: unknown): OperationResult => ({ status: 200, data });
 
 export { markMergedPullRequests, markMergedListPullRequests };
@@ -212,6 +214,7 @@ export function createToolCatalog(deps: ToolDeps): McpTool[] {
   addNotificationTools(tools, deps, notifications);
   addActivityTools(tools, deps);
   addAdmissionTools(tools, deps);
+  addScopedTokenPreflightTool(tools, deps);
   addWorkOverviewTools(tools, deps, listScope);
   addStatsTools(tools, deps, listScope);
   addDocsTools(tools, deps);
@@ -799,6 +802,7 @@ export function addPlanImplementationTool(
         await implementPlanSpendCeiling(args);
         // Refuses before any claim, queue row or dispatch.
         const preflight = await implementPlanPreflight(args, dispatch, { dependencyCycle: readback.cycle });
+        await requirePlanScopedToken(args.repository, deps.scopedTokenPreflight);
         // The plan's base branch exists before any claim or dispatch: a missing one is created from the default branch head.
         const baseBranch = await implementPlanBaseBranch(db, args);
         // A chain and a graph dispatch only their head now; the queue starts the rest.
