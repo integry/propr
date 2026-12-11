@@ -34,6 +34,7 @@ import { creationActions } from './creationActions';
 import BottomSheet from './MobileBottomSheet';
 import MobileMenuSearchButton from './MobileMenuSearchButton';
 import MobileProfileRow from './MobileProfileRow';
+import { SignedOutLink } from './SignedOutLink';
 
 interface MobileBottomNavigationProps {
   user: CurrentUser | null;
@@ -341,6 +342,7 @@ const MobileBottomNavigation: React.FC<MobileBottomNavigationProps> = ({
           onClose={closeMore}
         >
           {user && <MobileProfileRow user={user} onLogout={onLogout} />}
+          <SignedOutLink user={user} isDemoMode={isDemoMode} onClick={closeForNavigation} />
 
           <nav aria-label="More navigation">
             <WorkspaceSection items={groups.workspace} onNavigate={closeForNavigation} />

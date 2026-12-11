@@ -38,7 +38,8 @@ interface HostedOAuthFlow {
   pollIntervalId: number;
   popupCheckIntervalId: number;
   timeoutId: number;
-  closeCheckStarted: boolean;
+  closedAt: number | null;
+  checking: boolean;
 }
 
 interface DemoEntryWindow {
@@ -251,6 +252,8 @@ const LoginPage: React.FC = () => {
       try {
         await getCurrentUser();
         if (cancelled) return;
+        await refreshCurrentUser();
+        if (cancelled) return;
         // The server still has (or could refresh) a valid session, so send
         // the user back to where they came from.
         navigateAfterSignIn();
@@ -264,7 +267,7 @@ const LoginPage: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [desktop, isDemoMode, isDemoModeLoading, isOAuthCompletion, location.key, loggedOut, navigateAfterSignIn, urlErrorCode]);
+  }, [desktop, isDemoMode, isDemoModeLoading, isOAuthCompletion, location.key, loggedOut, navigateAfterSignIn, refreshCurrentUser, urlErrorCode]);
 
   useEffect(() => () => {
     stopHostedOAuthFlow(true);
@@ -289,47 +292,40 @@ const LoginPage: React.FC = () => {
     nextHostedOAuthFlowIdRef.current = flowId;
     setIsHostedOAuthPolling(true);
 
-    const completeHostedOAuthFlow = () => {
-      if (hostedOAuthFlowRef.current?.id !== flowId) return;
-      stopHostedOAuthFlow(true);
-      setIsHostedOAuthPolling(false);
-      navigate(returnPathWithActiveFlow, { replace: true });
-    };
-
     const pollForSession = async () => {
-      if (hostedOAuthFlowRef.current?.id !== flowId) return;
-      try {
-        await getCurrentUser();
-        completeHostedOAuthFlow();
-      } catch {
-        // Keep polling until the popup succeeds, closes, times out, or unmounts.
-      }
-    };
-
-    const checkClosedPopupOnce = async () => {
       const flow = hostedOAuthFlowRef.current;
-      if (!flow || flow.id !== flowId || flow.closeCheckStarted) return;
-      flow.closeCheckStarted = true;
-      window.clearInterval(flow.pollIntervalId);
-      window.clearInterval(flow.popupCheckIntervalId);
-
+      if (!flow || flow.id !== flowId || flow.checking) return;
+      flow.checking = true;
       try {
+        // The popup is not authoritative. Probe from the initiating tab; once
+        // its session is usable, populate the provider used by permission gates
+        // before navigating. A successful standalone probe cannot do that.
         await getCurrentUser();
-        completeHostedOAuthFlow();
+        if (hostedOAuthFlowRef.current !== flow) return;
+        await refreshCurrentUser();
+        if (hostedOAuthFlowRef.current !== flow) return;
+        stopHostedOAuthFlow(true);
+        setIsHostedOAuthPolling(false);
+        navigateAfterSignIn();
       } catch {
-        failHostedOAuthFlow(flowId, 'The GitHub sign-in window was closed before login completed. Try again.');
+        // The callback can close before the cookie is usable on the tunnel.
+        if (flow.closedAt !== null && Date.now() - flow.closedAt >= 3_000) {
+          failHostedOAuthFlow(flowId, 'The GitHub sign-in window was closed before login completed. Try again.');
+        }
+      } finally {
+        flow.checking = false;
       }
     };
 
     const pollIntervalId = window.setInterval(pollForSession, HOSTED_OAUTH_POLL_INTERVAL_MS);
     const popupCheckIntervalId = window.setInterval(() => {
+      const flow = hostedOAuthFlowRef.current;
+      if (!flow || flow.id !== flowId || flow.closedAt !== null) return;
       try {
-        if (popup.closed) {
-          void checkClosedPopupOnce();
-        }
-      } catch {
-        void checkClosedPopupOnce();
-      }
+        if (!popup.closed) return;
+      } catch { /* Treat an unreadable popup handle like a closed one. */ }
+      flow.closedAt = Date.now();
+      void pollForSession();
     }, HOSTED_OAUTH_POPUP_CHECK_INTERVAL_MS);
     const timeoutId = window.setTimeout(() => {
       failHostedOAuthFlow(flowId, 'GitHub sign-in timed out. Try again and finish the popup sign-in.', true);
@@ -341,10 +337,11 @@ const LoginPage: React.FC = () => {
       pollIntervalId,
       popupCheckIntervalId,
       timeoutId,
-      closeCheckStarted: false,
+      closedAt: null,
+      checking: false,
     };
     void pollForSession();
-  }, [failHostedOAuthFlow, navigate, returnPathWithActiveFlow, stopHostedOAuthFlow]);
+  }, [failHostedOAuthFlow, navigateAfterSignIn, refreshCurrentUser, stopHostedOAuthFlow]);
 
   const handleLogin = useCallback(() => {
     if (desktop) {
