@@ -14,11 +14,13 @@ interface Job {
 }
 
 type Accepted = { outcome: 'accepted' | 'replay'; identity: DispatchIdentity; jobId: string };
-type Reservation = Accepted | { outcome: 'busy' };
+type Reservation = Accepted | { outcome: 'busy' | 'stale' };
 interface Request {
     /** Canonical provider / repository identity and issue number. */
     issue: string;
     jobPrefix: string;
+    /** Capture before preparing this intent; a later generation must not inherit stale work. */
+    observedGeneration: number;
     /** Stable for the ingress event, different for an independent re-trigger. */
     requestKey: string;
     intent: unknown;
@@ -34,6 +36,11 @@ const identityOf = (a: Attempt): DispatchIdentity => ({ issue: a.issue, generati
 /** SQLite-only transitions. Queue, GitHub and runner I/O never belong in the
  * supplied bind/project callbacks, which are projections on this transaction. */
 export function issueDispatchLedger(database: Knex, now = Date.now) {
+    async function readGeneration(issue: string): Promise<number> {
+        const slot = await database<DispatchIdentity>(SLOTS).where({ issue }).first('generation');
+        return slot?.generation ?? 0;
+    }
+
     // First statement is a write, not a read followed by a lock upgrade.
     // It serializes claims across separate SQLite connections.
     async function reserve(input: Request, bind?: Bind): Promise<Reservation> {
@@ -48,6 +55,7 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
             const slot = await trx<DispatchIdentity>(SLOTS).where({ issue: input.issue }).first();
             if (!slot) throw new Error('Issue dispatch slot missing');
             if (slot.dispatch_id) return { outcome: 'busy' };
+            if (slot.generation !== input.observedGeneration) return { outcome: 'stale' };
             const id = randomUUID();
             const generation = slot.generation + 1;
             const jobId = `${input.jobPrefix}-${id}`;
@@ -55,7 +63,9 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
             await trx<Attempt>(ATTEMPTS).insert({ id, issue: input.issue, generation, request_key: input.requestKey, intent: encode(input.intent) });
             await trx<Job>(JOBS).insert({ id: jobId, dispatch_id: id, execution_key: 'parent', kind: 'parent', payload: encode(input.parentPayload), state: 'pending' });
             await bind?.(trx, identity);
-            await trx<DispatchIdentity>(SLOTS).where({ issue: input.issue }).update(identity);
+            const advanced = await trx<DispatchIdentity>(SLOTS)
+                .where({ issue: input.issue, generation: input.observedGeneration }).whereNull('dispatch_id').update(identity);
+            if (advanced !== 1) throw new Error('Issue dispatch generation changed inside reservation');
             return { outcome: 'accepted', identity, jobId };
         });
     }
@@ -182,5 +192,5 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
         if (errors.length) throw new AggregateError(errors, 'Could not publish one or more issue dispatch jobs');
     }
 
-    return { reserve, admit, claimDelivery, registerChildren, completeParent, recordExecutionStart, finish, allowRetry, settle, unsettled, publishPending };
+    return { readGeneration, reserve, admit, claimDelivery, registerChildren, completeParent, recordExecutionStart, finish, allowRetry, settle, unsettled, publishPending };
 }
