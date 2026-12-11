@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { after, before, mock, test } from 'node:test';
 import type { GoalJobData } from '../packages/core/src/goalExports.ts';
-import { acknowledgeWholeSessionInput, executePreparedGoal, prepareGoalAttemptInputs, processGoalJob } from '../src/jobs/processGoalJob.ts';
+import { acknowledgeWholeSessionInput, executePreparedGoal, prepareGoalAttemptInputs, processGoalJob, scheduleFurtherWork } from '../src/jobs/processGoalJob.ts';
+import { fencedGoal } from '../src/jobs/goalAttemptState.ts';
 import type { GoalRow } from '../src/jobs/goalAttemptState.ts';
 
 /**
@@ -143,4 +144,75 @@ test('an input sent during a remote first step goes into the session that step w
   assert.equal(calls.length, 1);
   assert.equal(calls[0].resumeSessionId, 'assigned-session');
   assert.equal(calls[0].prompt, 'Add STRINGS_VERSION.', 'the step carries the input, not the objective again');
+});
+
+/**
+ * A remote Antigravity invocation whose conversation store could not be saved
+ * (for example because it is too large) fails the same way on every retry: the
+ * correction it carried stays pending, so an automatic continuation would send
+ * the same correction into the same failure again.
+ */
+async function antigravityGoalWithCorrection(id: string) {
+  const job: GoalJobData = { goalId: id, taskId: `task-${id}`, repoOwner: 'acme', repoName: 'repo', generation: 4, claimId: `claim-${id}` };
+  await db('goal_inputs').where({ goal_id: id }).delete();
+  await db('goals').where({ goal_id: id }).delete();
+  await db('goals').insert({
+    goal_id: id, owner_id: 'owner-1', owner_login: 'alice', repository: 'acme/repo', objective: 'Ship it',
+    launch_strategy: 'direct', initial_prompt: '/goal Ship it', agent_id: 'antigravity-agent', agent_alias: 'antigravity',
+    agent_type: 'antigravity', requested_model: 'antigravity-gemini-4-carbon', desired_state: 'running', current_task_id: job.taskId,
+    run_generation: job.generation, run_claim: job.claimId, claimed_at: db.fn.now(),
+    session_id: 'conversation-1', conversation_id: 'conversation-1', worktree_path: '/tmp/goal-agy',
+  });
+  await db('goal_inputs').insert({ input_id: `correction-${id}`, goal_id: id, owner_id: 'owner-1', kind: 'input',
+    idempotency_key: `correction-${id}`, operation: 'goal.input', payload_hash: 'hash', message: 'Also handle negative numbers.' });
+  const goal = await db('goals').where({ goal_id: id }).first() as GoalRow;
+  return { job, goal };
+}
+
+function antigravityWorker(job: GoalJobData, goal: GoalRow, result: Record<string, unknown>) {
+  const enqueue = mock.fn(async () => true);
+  const finalize = mock.fn(async () => true);
+  const markFailed = mock.fn(async () => ({ state: 'failed' }));
+  const deps = {
+    claim: async () => goal,
+    withHeartbeat: async (_job: GoalJobData, operation: () => Promise<unknown>) => operation(),
+    prepare: async () => ({ ready: true, value: { goal, agent: {}, githubToken: 't', worktree: { worktreePath: '/tmp/goal-agy', branchName: 'goal/agy' }, pendingInput: null } }),
+    execute: async () => result,
+    result: {
+      loadGoal: async (goalId: string) => await db('goals').where({ goal_id: goalId }).first() ?? null,
+      fencedGoal, acknowledgeInput: acknowledgeWholeSessionInput, recordMetrics: async () => {},
+      handleStopped: async () => null, saveProviderResult: async () => ({}),
+      // The production retry decision, with only the queue replaced.
+      scheduleFurtherWork: (data: GoalJobData, latest: GoalRow, attempt: never, checkpoint?: boolean) =>
+        scheduleFurtherWork(data, latest, attempt, checkpoint, enqueue as never),
+      publishCheckpoint: async () => assert.fail('no checkpoint'), rejectCheckpoint: async () => assert.fail('no checkpoint'),
+      publishVisualPreviews: async () => {}, finalizeGoal: finalize, markTaskReconciled: async () => {},
+      stateManager: () => ({ markTaskCompleted: async () => assert.fail('not completed'), markTaskFailed: markFailed }),
+    },
+  };
+  return { deps, enqueue, finalize, markFailed };
+}
+
+const unsavedStore = 'Could not save the Antigravity conversation store returned by the remote goal invocation: goal session archive is too large';
+
+test('a remote Antigravity step whose store could not be saved fails without queuing a retry, and its correction stays pending', async () => {
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const { job, goal } = await antigravityGoalWithCorrection('agy-unsaved-store');
+    const { deps, enqueue, finalize, markFailed } = antigravityWorker(job, goal,
+      { ...base, modelUsed: 'antigravity-gemini-4-carbon', error: unsavedStore, exitCode: 1, goalSessionUnusable: true });
+    assert.deepEqual(await processGoalJob({ data: job } as never, deps as never), { status: 'failed', goalId: goal.goal_id });
+    assert.equal(enqueue.mock.callCount(), 0, `attempt ${attempt} schedules no automatic retry`);
+    assert.deepEqual(finalize.mock.calls[0].arguments.slice(1), ['failed', unsavedStore], 'the goal fails, so Continue is available');
+    assert.equal(markFailed.mock.callCount(), 1);
+    const correction = await db('goal_inputs').where({ input_id: 'correction-agy-unsaved-store' }).first();
+    assert.equal(correction.state, 'pending', 'the correction is not acknowledged, so Continue replays it');
+  }
+});
+
+test('without the unusable-session signal the same failure would queue the same correction again', async () => {
+  // Guards the regression above: the pending correction alone drives an automatic continuation.
+  const { job, goal } = await antigravityGoalWithCorrection('agy-unsaved-store-control');
+  const { deps, enqueue } = antigravityWorker(job, goal, { ...base, error: unsavedStore, exitCode: 1 });
+  assert.deepEqual(await processGoalJob({ data: job } as never, deps as never), { status: 'continuing' });
+  assert.equal(enqueue.mock.callCount(), 1);
 });

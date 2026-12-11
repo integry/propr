@@ -486,8 +486,10 @@ describe('Antigravity goal protocol on a remote runtime', () => {
         ['none', /did not return its Antigravity conversation store/],
         ['unchanged', /recorded nothing in the Antigravity conversation store/],
         [{}, /recorded nothing in the Antigravity conversation store/],
+        [{ 'antigravity-cli/conversations.db': randomBytes(3 * 1024 * 1024).toString('base64') }, /Could not save the Antigravity conversation store/],
     ] as const) {
-        test(`an invocation that returns ${typeof returns === 'string' ? `${returns} state` : 'an unchanged store'} fails instead of resuming older state`, async () => {
+        const label = typeof returns === 'string' ? `${returns} state` : Object.keys(returns).length ? 'a store too large to save' : 'an unchanged store';
+        test(`an invocation that returns ${label} fails instead of resuming older state`, async () => {
             const store = dir('missing-store');
             realisticStore(store);
             const before = tree(store);
@@ -500,6 +502,8 @@ describe('Antigravity goal protocol on a remote runtime', () => {
             const result = await execute(state, launch, { resumeConversationId: CONVERSATION });
             assert.equal(result.success, false);
             assert.match(result.error ?? '', expected);
+            assert.equal(result.goalSessionUnusable, true, 'the worker fails the goal instead of queuing another attempt');
+            assert.deepEqual(state.delivered, [], 'the pending input is not acknowledged');
             assert.equal(invocations.length, 1, 'no invocation resumes the older store');
             assert.deepEqual(tree(store), before, 'the saved store is left as it was');
         });
@@ -526,6 +530,7 @@ describe('Antigravity goal protocol on a remote runtime', () => {
         const result = await execute(state, launch, { resumeConversationId: CONVERSATION, initialControlInputMessage: 'Also handle negative numbers.', initialControlInputId: 'input-1' });
         assert.equal(result.success, false);
         assert.match(result.error ?? '', /did not return its Antigravity conversation store/);
+        assert.equal(result.goalSessionUnusable, true);
         assert.deepEqual(deliveredAtInit, [], 'initialization does not acknowledge the input');
         assert.deepEqual(state.delivered, [], 'the input is never acknowledged');
         assert.deepEqual(state.snapshot.pendingInputs.map(input => input.id), ['input-1'], 'Continue replays the input into the older conversation');
@@ -580,6 +585,7 @@ describe('Antigravity goal protocol on a remote runtime', () => {
         const result = await execute(state, launch);
         assert.equal(result.success, false);
         assert.match(result.error ?? '', /cannot reach the ProPR MCP endpoint/);
+        assert.notEqual(result.goalSessionUnusable, true, 'a launch failure did not replace or lose saved state');
         assert.equal(invocations.length, 1);
         assert.deepEqual(fs.readdirSync(launch.stagingRoot!), [], 'the staged store is cleaned up');
     });

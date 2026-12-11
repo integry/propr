@@ -26,8 +26,9 @@ import { splitAntigravityInvocations } from './utils/antigravityInvocations.js';
 import { LiveAgentOutput } from './utils/liveAgentOutput.js';
 import { spawnWithNetworkPolicy } from '../../claude/docker/dockerNetworkPolicy.js';
 import { assertNativeGoalRuntime } from '../runtime/registry.js';
-import { sumComputeUsage } from '../runtime/computeUsage.js';
-import { startRemoteAntigravityInvocation, type AntigravityRemoteGoalLaunch, type RemoteAntigravityInvocation } from './antigravityRemoteGoal.js';
+import {
+    startRemoteAntigravityInvocation, withRemoteInvocationOutcome, type AntigravityRemoteGoalLaunch, type RemoteAntigravityInvocation,
+} from './antigravityRemoteGoal.js';
 import {
     ANTIGRAVITY_GOAL_COMPLETE_MARKER,
     AntigravityGoalStream,
@@ -448,9 +449,7 @@ export async function executeAntigravityNativeGoal(
         await output.close();
     }
     const response = goalAttemptResult(run, { failure, raw: output.raw, model: launch.model, executionTimeMs: Date.now() - start });
-    const computeUsage = sumComputeUsage(invocations.flatMap(invocation => invocation.computeUsage ? [invocation.computeUsage] : []));
-    if (computeUsage) response.computeUsage = computeUsage;
-    return response;
+    return withRemoteInvocationOutcome(response, invocations);
 }
 
 /**

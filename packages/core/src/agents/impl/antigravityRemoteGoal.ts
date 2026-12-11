@@ -1,11 +1,11 @@
 import { PassThrough, type Readable } from 'node:stream';
 import type { ExecutionResult } from '../../claude/docker/dockerExecutor.js';
-import type { AgentRunComputeUsage } from '../runtime/computeUsage.js';
+import { sumComputeUsage, type AgentRunComputeUsage } from '../runtime/computeUsage.js';
 import type { AgentRunOptions } from '../runtime/dockerRuntime.js';
 import { stageRemoteGoalSession, type RemoteGoalSessionStage } from '../runtime/goalSessionState.js';
 import { getAgentRuntime, runAgent } from '../runtime/registry.js';
 import type { AgentRunConfigSelection, AgentRunHandle, AgentRunSpec } from '../runtime/types.js';
-import type { AgentConfig, AgentTaskOptions } from '../types.js';
+import type { AgentConfig, AgentExecutionResult, AgentTaskOptions } from '../types.js';
 import type { AntigravityInvocation } from './antigravityGoalStream.js';
 import { ANTIGRAVITY_GOAL_STORE_LAYOUT, prepareAntigravityGoalStore } from './utils/antigravityGoalStore.js';
 
@@ -51,6 +51,7 @@ export class RemoteAntigravityInvocation implements AntigravityInvocation {
     private handle?: AgentRunHandle<ExecutionResult>;
     private interruptRequested = false;
     private error?: string;
+    private unsaved = false;
     private received = { stdout: false, stderr: false };
 
     constructor(
@@ -62,6 +63,16 @@ export class RemoteAntigravityInvocation implements AntigravityInvocation {
 
     failure(): string | undefined {
         return this.error;
+    }
+
+    /**
+     * The run ended but its conversation store was not saved (missing, empty,
+     * unchanged or rejected, for example as too large). The saved store still
+     * holds the previous invocation's conversation, so retrying would resume
+     * that older state and fail the same way.
+     */
+    get stateUnsaved(): boolean {
+        return this.unsaved;
     }
 
     interrupt(): void {
@@ -94,7 +105,10 @@ export class RemoteAntigravityInvocation implements AntigravityInvocation {
         }
         await this.drain(result);
         try {
-            this.error ??= this.collectState();
+            if (!this.error) {
+                this.error = this.collectState();
+                this.unsaved = Boolean(this.error);
+            }
         } finally {
             this.stage.cleanup();
         }
@@ -183,4 +197,18 @@ export async function startRemoteAntigravityInvocation(
         ...(options.signal && { signal: launch.runOptions.signal ? AbortSignal.any([launch.runOptions.signal, options.signal]) : options.signal }),
     };
     return new RemoteAntigravityInvocation(hooks => run(launch.config, spec, runOptions, hooks), stage);
+}
+
+/**
+ * Adds what an attempt's remote invocations report to its result: the compute
+ * they were billed for and, if one ended without its store being saved, that
+ * the goal's session is unusable. Retrying would resume the older store and fail
+ * the same way, so the worker fails the goal instead of queuing another attempt;
+ * the input stays pending and the older store is kept for a manual Continue.
+ */
+export function withRemoteInvocationOutcome(response: AgentExecutionResult, invocations: readonly RemoteAntigravityInvocation[]): AgentExecutionResult {
+    const computeUsage = sumComputeUsage(invocations.flatMap(invocation => invocation.computeUsage ? [invocation.computeUsage] : []));
+    if (computeUsage) response.computeUsage = computeUsage;
+    if (!response.success && invocations.some(invocation => invocation.stateUnsaved)) response.goalSessionUnusable = true;
+    return response;
 }
