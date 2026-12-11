@@ -307,3 +307,33 @@ test('per-runtime records saved before runners kept their own migrate to the bui
     assert.deepEqual(remotePackages.describeAgentRuntimePackageRuntimes(state, { runtimes: ['fly-machines', 'sprites'], docker: false }).map(row => row.runtime), ['fly-machines', 'sprites']);
     assert.equal(remotePackages.normalizeRemoteRuntimePackageRecords({ 'Not An Id': { packages: [], status: 'ready' } }), undefined);
 });
+
+test('a named Sprites or Fly Machines runner keeps the record of its kind until it has its own, not the applied list', async () => {
+    const { saveConfig } = await import('../packages/core/src/config/configStore.js');
+    // Saved before runners kept their own records: the Docker build applied `postfix`, Sprites refused it and kept `jq`;
+    // Fly Machines accepted a newer list than the one applied.
+    await saveConfig(profile.AGENT_RUNTIME_PACKAGES_CONFIG_KEY, {
+        installationId: 'legacy-install', packages: ['postfix'], activePackages: ['postfix'], status: 'ready', images: {}, updatedAt: new Date().toISOString(),
+        remote: {
+            sprites: { packages: ['jq'], status: 'failed', requested: ['postfix'], base: 'Ubuntu', updatedAt: new Date(0).toISOString() },
+            'fly-machines': { packages: ['jq', 'postgresql-client'], status: 'ready', base: 'Debian', updatedAt: new Date(0).toISOString() },
+        },
+    });
+    assert.deepEqual(await remotePackages.loadAcceptedRemoteAgentRuntimePackages('sprites-eu', undefined, 'sprites'), ['jq']);
+    assert.deepEqual(await remotePackages.loadAcceptedRemoteAgentRuntimePackages('fly-eu', undefined, 'fly-machines'), ['jq', 'postgresql-client']);
+    // A remote runner never had a per-kind record: it falls back to the applied list.
+    assert.deepEqual(await remotePackages.loadAcceptedRemoteAgentRuntimePackages('laptop', undefined, 'remote'), ['postfix']);
+
+    const state = await packages.loadAgentRuntimePackageState();
+    const usage = { runtimes: ['sprites', 'fly-machines'], docker: false, runners: [{ id: 'sprites-eu', kind: 'sprites' }, { id: 'fly-eu', kind: 'fly-machines' }] };
+    assert.deepEqual(remotePackages.describeAgentRuntimePackageRuntimes(state, usage).map(row => [row.runtime, row.activePackages]), [
+        ['sprites-eu', ['jq']], ['fly-eu', ['jq', 'postgresql-client']],
+    ]);
+
+    // Applying the list the Sprite base refuses again keeps the runner's previous list, not the applied one.
+    const records = await remotePackages.acceptRemoteAgentRuntimePackages(['postfix'], [{ id: 'sprites-eu', kind: 'sprites' }], state);
+    assert.equal(records['sprites-eu']?.status, 'failed');
+    assert.deepEqual(records['sprites-eu']?.packages, ['jq']);
+    // Its own record then wins over the one of its kind.
+    assert.deepEqual(remotePackages.runnerPackageRecord({ ...records, 'sprites-eu': { ...records['sprites-eu']!, packages: ['ripgrep'] } }, 'sprites-eu', 'sprites')?.packages, ['ripgrep']);
+});

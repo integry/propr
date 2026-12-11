@@ -570,6 +570,8 @@ test('past the grace window the run fails with a transport error, and its slot i
 test('a cold image pull that outlasts the initial lease does not lose a connected run: the lease is renewed while the runner prepares it', async t => {
     const graceMs = 200;
     const h = await harness(t, { graceMs });
+    // The probe (cached for this worker) ran while the image was present; it was removed since, so the start pulls it.
+    await h.runtime.probeAgentImage(IMAGE);
     h.simulator.images.delete(IMAGE);
     const pull = h.simulator.pullImage.bind(h.simulator);
     h.simulator.pullImage = async (image, onProgress) => {
@@ -622,6 +624,8 @@ test('a lost reply to a successful start is reconciled on reconnect: the same ru
 
 test('a reconnect while the runner still pulls the image arms the execution timeout only once the command started', async t => {
     const h = await harness(t);
+    // The probe (cached for this worker) ran while the image was present; it was removed since, so the start pulls it.
+    await h.runtime.probeAgentImage(IMAGE);
     h.simulator.images.delete(IMAGE);
     let pulling = false;
     let finishPull!: () => void;
@@ -801,6 +805,33 @@ test('a runner where the image does not start is refused with a message that say
     assert.equal(h.sent.filter(message => message.type === 'request' && message.request.op === 'start').length, 0, 'never started');
     assert.equal(h.imageStatuses.at(-1)?.execution, 'refused');
     assert.match(h.imageStatuses.at(-1)?.error ?? '', /amd64/);
+    await handle.release!();
+});
+
+test('a runner without the image is probed before its first run: refused when the image does not start, never started', async t => {
+    const h = await harness(t);
+    h.simulator.images.delete(IMAGE);
+    h.simulator.engine = { ...h.simulator.engine, engineArchitecture: 'arm64', operatingSystem: 'Ubuntu 24.04 LTS' };
+    h.simulator.runError = 'exec /usr/bin/true: exec format error';
+    const handle = h.runtime.start(cloneSpec(), { taskId: 'task-1' });
+    await assert.rejects(handle.wait(), /Runner laptop refused the run: The agent image .* is linux\/amd64 only and did not start on this runner's arm64 Docker engine.*(binfmt|Rosetta)/);
+    assert.deepEqual(h.simulator.pulls, [IMAGE], 'the probe pulled the missing image by digest');
+    assert.equal(h.sent.filter(message => message.type === 'request' && message.request.op === 'start').length, 0, 'never started');
+    assert.equal(h.simulator.containers.size, 0);
+    assert.equal(h.imageStatuses.at(-1)?.execution, 'refused');
+    await handle.release!();
+});
+
+test('a runner without the image that runs it under emulation is recorded and marked emulated on its first run', async t => {
+    const h = await harness(t);
+    h.simulator.images.delete(IMAGE);
+    h.simulator.engine = { ...h.simulator.engine, engineArchitecture: 'arm64', operatingSystem: 'Docker Desktop' };
+    h.simulator.program = (container, docker) => docker.exit(container.name, 0);
+    const handle = h.runtime.start(cloneSpec(), { taskId: 'task-1' });
+    assert.equal((await handle.wait()).exitCode, 0);
+    assert.deepEqual(h.simulator.runs, [{ image: IMAGE, argv: ['true'] }]);
+    assert.equal(h.imageStatuses.at(-1)?.execution, 'emulated');
+    assert.ok(h.timeline.some(entry => entry.event === 'agent.runner.emulation'), 'the first run is marked on its timeline');
     await handle.release!();
 });
 

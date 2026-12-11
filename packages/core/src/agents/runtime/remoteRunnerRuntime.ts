@@ -13,9 +13,9 @@
  *   configured and preferred, otherwise a forward on the runner connection to
  *   the internal API (`runner-forward`).
  * - Agent image: pulled by digest from the registry the instance names
- *   (`PROPR_REMOTE_RUNNER_IMAGE`), always for linux/amd64. A runner that
- *   holds the image is probed once (the image started with a trivial
- *   command); the outcome, emulated included, is kept on the runner record.
+ *   (`PROPR_REMOTE_RUNNER_IMAGE`), always for linux/amd64. A runner is probed
+ *   once per image (pulled first when missing, then started with a trivial
+ *   command) before its first run; the outcome, emulated included, is kept on the runner record.
  * - Runtime packages: a derived image the runner builds from the agent image
  *   with the list accepted for this runner, keyed by base digest and package
  *   list digest (see `remote/remoteRunnerImage.ts`). CLI versions other than

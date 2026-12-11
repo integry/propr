@@ -9,12 +9,12 @@
  *   with the runner's accepted package list, from the same generated
  *   Dockerfile the Docker worker builds, keyed by base digest and package
  *   list digest, and reuses it for later runs.
- * - The run probe (enrolment, connection test, a run on a runner that has the
- *   image) starts the image with a trivial command; its outcome is kept on the
+ * - The run probe (enrolment, and every run, pulling the image first when the
+ *   runner lacks it) starts the image with a trivial command; its outcome is kept on the
  *   runner record, so Settings shows an emulated runner as such.
  */
 import {
-    REMOTE_RUNNER_IMAGE_SETTING, isDigestImageReference, type RemoteRunnerAgentImageStatus, type RunnerImageProbe,
+    REMOTE_RUNNER_IMAGE_SETTING, isDigestImageReference, type RemoteRunnerAgentImageStatus, type RunnerImageProbe, type RunnerRequestMap,
 } from '@propr/shared';
 import type { AgentConfig } from '../../types.js';
 import { agentRuntimePackagesDigest } from '../agentRuntimePackageProfile.js';
@@ -133,11 +133,20 @@ export interface RemoteRunImageContext {
     probe?: (image: string) => Promise<RemoteRunnerAgentImageStatus | undefined>;
 }
 
+type RunnerCapabilities = RunnerRequestMap['capabilities']['result'];
+
+/** The emulation note of a run: from the runner's view of the image (when it held it), or the probe's outcome. */
+function emulatedRunMessage(runnerId: string, capabilities: RunnerCapabilities | undefined, probed: RemoteRunnerAgentImageStatus | undefined) {
+    if (capabilities?.agentImage?.execution !== 'emulated' && probed?.execution !== 'emulated') return undefined;
+    const architecture = capabilities?.agentImage?.architecture ?? null;
+    const engine = capabilities?.docker.engineArchitecture ?? probed?.engineArchitecture ?? 'unknown';
+    return { architecture, message: `Runner ${runnerId} executes the agent image under emulation (image ${architecture ?? 'amd64'}, host ${engine}); the run is slower than on a native runner, and its timeout is not extended.` };
+}
+
 /**
  * The image checks of one run, once connected: the runner's view of the agent image (the engine's
- * architecture against the image platform marks an emulated run), the run probe when the runner holds
- * the image (a refusal refuses the run before anything is created; a missing image is pulled by the
- * start), and the derived image when runtime packages are accepted. Returns the image to create from.
+ * architecture against the image platform, or the probe's outcome, marks an emulated run), the run probe
+ * (which pulls a missing image first; a refusal refuses the run before anything is created), and the derived image when runtime packages are accepted. Returns the image to create from.
  */
 export async function prepareRemoteRunImage(input: {
     connection: Pick<RemoteRunnerConnection, 'request'>;
@@ -151,19 +160,20 @@ export async function prepareRemoteRunImage(input: {
 }): Promise<string> {
     const { connection, runnerId, baseImage, signal, step, probe, loadPackages } = input;
     const capabilities = await startupStep(signal, () => connection.request<'capabilities'>({ op: 'capabilities', image: baseImage }, { timeoutMs: 60_000 })).catch(() => undefined);
-    if (probe && capabilities?.agentImage && capabilities.agentImage.architecture !== null) {
+    // The probe pulls the image by digest when the runner lacks it, so a runner without it is probed too:
+    // otherwise its first run would fail at the start with a raw engine error instead of the refusal.
+    let probed: RemoteRunnerAgentImageStatus | undefined;
+    if (probe) {
         step('probe', 'started');
-        const status = await startupStep(signal, () => probe(baseImage));
-        if (status?.execution === 'refused') {
-            step('probe', 'failed', status.error);
-            throw new Error(`Runner ${runnerId} refused the run: ${status.error ?? 'the agent image did not start'}`);
+        probed = await startupStep(signal, () => probe(baseImage));
+        if (probed?.execution === 'refused') {
+            step('probe', 'failed', probed.error);
+            throw new Error(`Runner ${runnerId} refused the run: ${probed.error ?? 'the agent image did not start'}`);
         }
-        step('probe', 'completed', status?.execution);
+        step('probe', 'completed', probed?.execution);
     }
-    if (capabilities?.agentImage?.execution === 'emulated') {
-        input.onEmulated(`Runner ${runnerId} executes the agent image under emulation (image ${capabilities.agentImage.architecture ?? 'amd64'}, host ${capabilities.docker.engineArchitecture}); the run is slower than on a native runner, and its timeout is not extended.`,
-            capabilities.agentImage.architecture);
-    }
+    const emulation = emulatedRunMessage(runnerId, capabilities, probed);
+    if (emulation) input.onEmulated(emulation.message, emulation.architecture);
     const packages = loadPackages ? await startupStep(signal, () => loadPackages()) : [];
     if (packages.length === 0) return baseImage;
     step('runtime-image', 'started', `${packages.length} package(s)`);

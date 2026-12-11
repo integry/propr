@@ -21,7 +21,9 @@ import type { AgentRuntimePackageState } from './agentRuntimePackages.js';
  * state). A runner not in use when a list is applied loses its record (`remoteRecordsForAppliedProfile`).
  *
  * Records written before runners existed are keyed by runtime kind (`sprites`, `fly-machines`): those
- * keys are the built-in runner ids, so they migrate in place to the built-in runners' records.
+ * keys are the built-in runner ids, so they migrate in place to the built-in runners' records. A named
+ * runner of those kinds (e.g. a second Sprites account) used that record too, so until it has a record
+ * of its own it keeps the one keyed by its kind (`runnerPackageRecord`), then the applied list.
  */
 export type RemoteAgentRuntime = typeof SPRITES_AGENT_RUNTIME | typeof FLY_MACHINES_AGENT_RUNTIME | typeof REMOTE_RUNNER_KIND;
 const REMOTE_RUNNER_KIND = 'remote';
@@ -52,7 +54,17 @@ export function runnerPackageLabel(id: string, kind: string = agentRunnerKind(id
     if (id === kind) return AGENT_RUNTIME_LABELS[id] ?? id;
     return `${id} (${AGENT_RUNTIME_LABELS[kind] ?? kind})`;
 }
-const runtimeLabel = (runtime: string) => runnerPackageLabel(runtime);
+
+/** The runtime kinds whose records predate runners: a named runner of such a kind inherits the record keyed by its kind. */
+const LEGACY_RECORD_KINDS: readonly string[] = [SPRITES_AGENT_RUNTIME, FLY_MACHINES_AGENT_RUNTIME];
+
+/**
+ * The record runner `id` (of `kind`) installs from: its own, or, for a named runner of a kind whose records
+ * were once kept per kind, the record keyed by its kind (what the runner used before it had its own).
+ */
+export function runnerPackageRecord<T>(records: Partial<Record<string, T | undefined>> | undefined, id: string, kind: string = agentRunnerKind(id)): T | undefined {
+    return records?.[id] ?? (id !== kind && LEGACY_RECORD_KINDS.includes(kind) ? records?.[kind] : undefined);
+}
 
 export interface RemoteRuntimePackageRecord {
     /** The accepted list this runner installs. */
@@ -112,22 +124,22 @@ export async function remoteRuntimePackageBase(kind: string): Promise<AgentRunti
  * the old desired-list read: a failed read or an invalid stored list throws, so a run never starts
  * without packages it was configured to have; an absent setting means none.
  */
-export async function loadAcceptedRemoteAgentRuntimePackages(runnerId: string, client?: Knex): Promise<string[]> {
+export async function loadAcceptedRemoteAgentRuntimePackages(runnerId: string, client?: Knex, kind: string = agentRunnerKind(runnerId)): Promise<string[]> {
     const store = await import('../../config/configStore.js');
     const raw = client ? await store.getConfigWithClient<unknown>(AGENT_RUNTIME_PACKAGES_CONFIG_KEY, null, client, true)
         : await store.getConfigStrict<unknown>(AGENT_RUNTIME_PACKAGES_CONFIG_KEY, null);
     if (!raw || typeof raw !== 'object') return [];
     const state = raw as { remote?: Record<string, { packages?: unknown } | undefined>; activePackages?: unknown };
-    const packages = state.remote?.[runnerId]?.packages ?? state.activePackages;
+    const packages = runnerPackageRecord(state.remote, runnerId, kind)?.packages ?? state.activePackages;
     if (packages === undefined || packages === null) return [];
     const validation = validateAgentRuntimePackages(packages);
-    if (!validation.valid) throw new Error(`Accepted ${runtimeLabel(runnerId)} runtime packages are invalid: ${validation.errors.join('; ')}`);
+    if (!validation.valid) throw new Error(`Accepted ${runnerPackageLabel(runnerId, kind)} runtime packages are invalid: ${validation.errors.join('; ')}`);
     return validation.packages;
 }
 
 /** The package source a runner reads: its accepted list, re-checked against its own base before a new install. */
 export function remoteRuntimePackageSource(runnerId: string, kind: string = agentRunnerKind(runnerId)): AgentRuntimePackageLoader {
-    return indexCheckedAgentRuntimePackages(() => loadAcceptedRemoteAgentRuntimePackages(runnerId),
+    return indexCheckedAgentRuntimePackages(() => loadAcceptedRemoteAgentRuntimePackages(runnerId, undefined, kind),
         async (packages, signal) => assertAgentRuntimePackagesInIndex(packages, signal, await remoteRuntimePackageBase(kind), runnerPackageLabel(runnerId, kind)));
 }
 
@@ -156,7 +168,7 @@ export async function acceptRemoteAgentRuntimePackages(packages: readonly string
         }
         const { errors } = findUnavailableAgentRuntimePackages(index, packages);
         if (errors.length === 0) { records[id] = accepted; continue; }
-        const kept = previous.remote?.[id]?.packages ?? previous.activePackages;
+        const kept = runnerPackageRecord(previous.remote, id, kind)?.packages ?? previous.activePackages;
         records[id] = { packages: [...kept], status: 'failed', kind, requested: [...packages], base: base.label,
             error: `${label} (${base.label}): ${errors.join('; ')}`, ...(buildId && { buildId }), updatedAt };
         logger.warn({ runner: id, kind, base: base.label, errors }, 'Agent runtime packages not accepted for a remote runner; it keeps its previous list');
@@ -208,7 +220,7 @@ function runnerPackageSource(kind: string, base: string | undefined): string {
 
 function remoteRuntimeState({ id, kind }: RemoteRuntimePackageRunner, state: DescribedState, emulated: boolean): AgentRuntimePackageRuntimeState {
     const building = state.status === 'pending' || state.status === 'building';
-    const record = state.remote?.[id];
+    const record = runnerPackageRecord(state.remote, id, kind);
     // A record from an older build does not describe the change still pending.
     const current = record && (!building || record.buildId === state.buildId) ? record : undefined;
     const activePackages = [...(record?.packages ?? state.activePackages)];
