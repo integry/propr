@@ -33,11 +33,33 @@ function createAgent(overrides: Partial<AgentConfig>): AgentConfig {
         dockerImage: 'propr/agent:latest',
         configPath: '/tmp/agent',
         supportedModels: [],
+        // Migration fixtures below simulate an earlier catalog, before these defaults were offered.
+        offeredCatalogModels: [],
         ...overrides
     };
 }
 
 describe('agent config migration', () => {
+    test('baselines saved selections without enabling unchecked catalog models', () => {
+        for (const type of ['claude', 'codex', 'antigravity', 'vibe'] as const) {
+            const catalog = AGENT_DEFAULTS[type].defaultModels;
+            const agent = createAgent({ type, supportedModels: [catalog[1]], offeredCatalogModels: undefined });
+            migrateAgentConfig(agent);
+            assert.deepEqual(agent.supportedModels, [catalog[1]]);
+            assert.deepEqual(agent.offeredCatalogModels, catalog);
+            assert.equal(migrateAgentConfig(agent), false);
+
+            // Simulate the release of a genuinely new catalog member.
+            agent.offeredCatalogModels = catalog.filter(id => id !== catalog[0]);
+            migrateAgentConfig(agent);
+            assert.deepEqual(agent.supportedModels, [catalog[0], catalog[1]]);
+            agent.supportedModels = [];
+            migrateAgentConfig(agent);
+            assert.deepEqual(agent.supportedModels, []);
+            assert.equal(agent.defaultModel, undefined);
+            assert.equal(migrateAgentConfig(agent), false);
+        }
+    });
     test('uses the mounted Codex host mapping instead of the backend HOME for the portable default', () => {
         const environment = {
             HOME: '/root',
