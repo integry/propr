@@ -8,6 +8,7 @@ import {
 import type { Redis } from 'ioredis';
 import { hasUltrafixResumeCandidate } from '../jobs/ultrafixResumeClaim.js';
 import { createPollingGate } from './prCommentGate.js';
+import { verifyReceiptAuthor } from './receiptAuthor.js';
 
 type Octokit = {
     paginate: <T>(endpoint: string, options: Record<string, unknown>) => Promise<T[]>;
@@ -187,17 +188,8 @@ async function processPullRequestComments(
 
     const allComments = [...issueComments, ...reviewComments];
     if (!allComments.length) return;
-    let botUsername: string;
-    try {
-        botUsername = await config.resolveReceiptAuthor();
-        if (!botUsername) throw new Error('Empty authenticated GitHub App identity');
-    } catch (error) {
-        // Never reinterpret previously completed requests as new because identity
-        // discovery failed. Do not mark anything consumed: the next poll retries.
-        correlatedLogger.warn({ repository: repoFullName, pullRequestNumber: pr.number, error: (error as Error).message },
-            'Deferring PR comment intake until the authenticated receipt author can be verified');
-        return;
-    }
+    const botUsername = await verifyReceiptAuthor(config.resolveReceiptAuthor, correlatedLogger, repoFullName, pr.number);
+    if (!botUsername) return;
     const commentsByTime = allComments.sort((a, b) =>
         new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
     );
