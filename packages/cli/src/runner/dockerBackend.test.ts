@@ -110,8 +110,11 @@ function signalProxyingClient(t: { after(fn: () => void): void }) {
   writeFileSync(client, [
     "#!/usr/bin/env node",
     "const { appendFileSync } = require(\"node:fs\");",
+    "const { join } = require(\"node:path\");",
+    // The record file sits next to this script; its path is derived here, never spliced into the source.
+    "const proxied = join(__dirname, \"proxied\");",
     "for (const signal of [\"SIGTERM\", \"SIGINT\", \"SIGHUP\", \"SIGQUIT\"]) {",
-    `  process.on(signal, () => { appendFileSync(${JSON.stringify(proxied)}, signal + "\\n"); process.exit(0); });`,
+    "  process.on(signal, () => { appendFileSync(proxied, signal + \"\\n\"); process.exit(0); });",
     "}",
     "setInterval(() => undefined, 1000);",
     "process.stdout.write(\"attached\\n\");",
