@@ -2043,3 +2043,16 @@ from launching an already requested issue again. Following an uncertain
 partial publication/implementation, an operator must reconcile the receipt,
 GitHub markers, issue labels and queue state before explicitly recovering it.
 No deployment, auto-merge activation or production migration was performed.
+
+### Scoped GitHub token preflight
+
+With execute scope and instance runtime-management permission, call
+`check_scoped_agent_token` with an enabled `repository`. The backend mints the same
+GitHub agent grant as a launch, verifies repository read access and dry-run push
+denial, and revokes the diagnostic credential. A separately known private
+repository outside the grant is checked when available; the result says
+`not_applicable` if there is no real negative control. The report contains the
+scope and statuses, never the token, and creates no task, branch, or push.
+`implement_plan` runs this preflight before dispatch; a failure refuses the
+start with `PLAN_AGENT_TOKEN_PREFLIGHT_FAILED` and cannot be bypassed with
+`acknowledgePreflight`. The CLI equivalent is `propr check --repo owner/name --json`.

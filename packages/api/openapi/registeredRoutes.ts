@@ -1,3 +1,4 @@
+import { createScopedTokenPreflightRoute } from '../routes/scopedTokenPreflightRoutes.js';
 import { createStorageRouteEntries } from '../instanceStorageRouteRegistry.js';
 import { createPluginRouteEntries } from '../pluginRouteRegistry.js';
 import { createIdleShutdownRouteEntries } from '../idleShutdownRouteRegistry.js';
@@ -51,6 +52,7 @@ export function listRegistryRouteEntries(): RouteEntry[] {
     ...createIdleShutdownRouteEntries(placeholderDeps()),
     ...createProprUpdateRouteEntries(placeholderDeps()),
     ...createInstanceSpritesRouteEntries(placeholderDeps()),
+    createScopedTokenPreflightRoute(placeholderHandler),
     ...createManagementRouteEntries(placeholderDeps()),
   ];
 }
