@@ -69,13 +69,15 @@ If Connect sign-in works but GitHub access keeps asking for a new browser sign-i
 
 If the shared ProPR GitHub App is installed on an organization, signing in again cannot add the classic OAuth `read:org` scope to its user token. Sign in with the GitHub account authorized for the installation. For private organization membership, the shared App needs **Organization permissions → Members: Read-only**. The App maintainer requests that permission, then an organization owner reviews and accepts the update in GitHub's installed App settings. You do not need to make your membership public.
 
-If the shared App update is not yet available or approved, use an instance-owned GitHub **OAuth App** for browser sign-in:
+While you wait for the Connect update or permission approval, you can use an instance-owned GitHub **OAuth App** for browser sign-in. This flow requests `user:email`, `read:org`, and `repo`. The [`repo` scope](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps) can include write access to private repositories, even if the stack uses the relay for repository operations.
 
 1. Register the exact active tunnel callback on the OAuth App, for example `https://t-<id>.propr.dev/api/auth/github/callback`. Use the tunnel host, not `app.propr.dev`.
 2. In the stack's `.env`, set `PROPR_WEB_AUTH_MODE=github`, `GH_OAUTH_CLIENT_ID`, `GH_OAUTH_CLIENT_SECRET`, and `GH_OAUTH_CALLBACK_URL` (the same registered URL). Keep the secret on the instance. Leave your relay token and `GH_AUTH_MODE=relay` in place: browser sign-in and repository access are separate.
 3. Run `propr start --restart` and sign in again. Your organization's OAuth App access policy may require owner approval for this separate OAuth App too.
 
-To switch back after the shared permission is approved, restore `PROPR_WEB_AUTH_MODE=connect`, remove the local OAuth App credentials from the stack environment, and restart. See [GitHub authentication](./github-auth.md) for mode selection and callback settings.
+**Switch back to Connect** only after both the updated Connect frontend and Worker are deployed and an organization owner has approved the shared GitHub App's new Members permission. Restore `PROPR_WEB_AUTH_MODE=connect`, remove `GH_OAUTH_CLIENT_ID` and `GH_OAUTH_CLIENT_SECRET` from the stack's `.env`, keep the callback URL, and run `propr start --restart`. Verify that you can sign in through Connect.
+
+Removing the local credentials does **not** revoke the temporary OAuth App's GitHub grant. Once the app is no longer needed, each user who authorized it can [revoke that app](https://docs.github.com/en/apps/oauth-apps/using-oauth-apps/reviewing-your-authorized-oauth-apps) under **GitHub Settings → Applications → Authorized OAuth Apps**. Leave the shared GitHub App installed. See [GitHub authentication](./github-auth.md) for mode selection and callback settings.
 
 ## Worker Not Processing Issues
 
