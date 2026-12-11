@@ -4,18 +4,17 @@ import {
     type FollowupHandoffRecord,
 } from './followupHandoffStore.js';
 
+import { previousHandoffDelivery, recoveredBaseIntegrationVerified } from './followupHandoffDeliveryProof.js';
 import { isNonFastForwardPushError } from './followupHandoffGitOps.js';
 import { handoffCommentMarker } from './followupHandoffMarker.js';
 import { pendingRetryHold } from './followupHandoffTaskState.js';
 import {
-    deliveredOutcome, failedOutcomes, interruptedWithoutChangesBody, normalDelivery, recoveredCompletionBody, recoveredNoChangeCompletionBody,
+    deliveredOutcome, failedOutcomes, interruptedWithoutChangesBody, recoveredCompletionBody, recoveredNoChangeCompletionBody,
     recoveredTaskReasons, recoveredTaskRecaps, recoveryCommitMessage, worktreeWasLost, WORKTREE_LOST_REASON,
     type OwedCommentDelivery, type RecoveredTaskOutcome,
 } from './followupHandoffMessages.js';
 
-import {
-    splitHandoffRepository, type HandoffTaskStates, type IssueComment, type ResumeFollowupHandoffParams, type ResumeOutcome,
-} from './followupHandoffResumeTypes.js';
+import { splitHandoffRepository, type HandoffTaskStates, type IssueComment, type ResumeFollowupHandoffParams, type ResumeOutcome } from './followupHandoffResumeTypes.js';
 
 export { createFollowupHandoffGitOps, type FollowupHandoffGitOps, type WorktreeAttachment } from './followupHandoffGitOps.js';
 export {
@@ -173,7 +172,7 @@ async function publishOwedComment(
     params: ResumeFollowupHandoffParams,
     record: FollowupHandoffRecord,
     body: string,
-    { supersedeFailure = false }: { supersedeFailure?: boolean } = {},
+    { supersedeFailure = false, verifyIntegration = false }: { supersedeFailure?: boolean; verifyIntegration?: boolean } = {},
 ): Promise<OwedCommentDelivery | { done: ResumeOutcome }> {
     if (record.completion_comment_url) return { url: record.completion_comment_url, delivery: 'recovery' };
     const { owner, repo } = splitHandoffRepository(record.repository);
@@ -181,10 +180,10 @@ async function publishOwedComment(
     const comments = await params.octokit.paginate('GET /repos/{owner}/{repo}/issues/{issue_number}/comments', {
         owner, repo, issue_number: record.pull_request, per_page: 100,
     }) as IssueComment[];
-    const existing = comments.find(comment => comment.body?.includes(marker));
-    const existingDelivery = existing && normalDelivery(existing.body);
-    if (existing && !(supersedeFailure && existingDelivery === 'normal_failure')) {
-        return { url: existing.html_url ?? null, delivery: existingDelivery ?? 'recovery' };
+    const { existing, receipt } = previousHandoffDelivery(comments, marker, supersedeFailure);
+    if (receipt) return receipt;
+    if (verifyIntegration && !await recoveredBaseIntegrationVerified(params, record)) {
+        return { done: await holdForOperator(params, record, 'base_integration_unverified') };
     }
     const patchTarget = existing?.id ?? record.starting_comment_id;
     if (patchTarget) {
@@ -448,7 +447,7 @@ async function finishWithoutChanges(params: ResumeFollowupHandoffParams, record:
  * unchanged, and a repeated pass finds its own marked comment.
  */
 async function finishCompletedWithoutChanges(params: ResumeFollowupHandoffParams, record: FollowupHandoffRecord): Promise<ResumeOutcome> {
-    const delivered = await publishOwedComment(params, record, recoveredNoChangeCompletionBody(record));
+    const delivered = await publishOwedComment(params, record, recoveredNoChangeCompletionBody(record), { verifyIntegration: true });
     if ('done' in delivered) return delivered.done;
     if (delivered.delivery === 'normal_failure') return finishDeliveredFailure(params, record, delivered.url);
     const published = await advanceFollowupHandoff(params.store, record, { phase: 'comment_published', completion_comment_url: delivered.url });
@@ -552,7 +551,7 @@ async function pushCommittedWork(params: ResumeFollowupHandoffParams, record: Fo
 
 /** Publishes the owed completion comment; cancellation and lease ownership are re-checked before each comment mutation. */
 async function publishPushedCompletion(params: ResumeFollowupHandoffParams, record: FollowupHandoffRecord): Promise<ResumeStep> {
-    const published = await publishOwedComment(params, record, recoveredCompletionBody(record), { supersedeFailure: true });
+    const published = await publishOwedComment(params, record, recoveredCompletionBody(record), { supersedeFailure: true, verifyIntegration: true });
     if ('done' in published) return published;
     const advanced = await advanceFollowupHandoff(params.store, record, { phase: 'comment_published', completion_comment_url: published.url });
     return advanced ? { record: advanced } : { done: { outcome: 'superseded' } };
