@@ -70,6 +70,8 @@ export interface IssueJobData extends RepositoryWorkflowDeferralData, AgentCapac
     modelName?: string;
     correlationId?: string;
     triggeringLabel?: string;
+    /** Verified timeline application that authorized this durable label intent. */
+    durableTriggerEventId?: string;
     baseBranch?: string;
     baseLabel?: string | null;
     modelLabel?: string | null;

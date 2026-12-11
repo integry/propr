@@ -204,3 +204,43 @@ test('webhook and polling intake use the same receipt for an applied GitHub trig
     assert.equal(newTrigger.outcome, 'accepted');
     assert.equal(newTrigger.identity.generation, observedGeneration + 1);
 });
+
+test('the daemon’s durable intake converges when webhook and poll see the same GitHub label', async () => {
+    const { issueNumber } = scope;
+    let timelineEvent = 900;
+    const auth = await mock.module('../src/auth/githubAuth.js', { namedExports: {
+        getAuthenticatedOctokit: async () => ({
+            request: async (route: string) => route.endsWith('/timeline')
+                ? { headers: {}, data: [{ id: timelineEvent, event: 'labeled', actor: { id: 21, login: 'author' }, label: { name: 'AI' } }] }
+                : { data: { state: 'open', labels: [{ name: 'AI' }] } },
+        }),
+    } });
+    const authorization = await mock.module('../src/daemon/issueTriggerAuthorization.js', { namedExports: {
+        isAuthorizedIssueTriggerActor: (login: string) => login === 'author',
+    } });
+    try {
+        const { admitDurableDetectedIssue, isDurableIssueTriggerStillCurrent } = await import('../src/daemon/durableIssueDetection.js');
+        const issue = {
+            id: 123, number: issueNumber, title: 'Test', url: '', repoOwner: 'unrelated', repoName: 'test',
+            labels: ['AI'], createdAt: '', updatedAt: '', triggeredBy: 'author', triggeredById: '21',
+        };
+        const target = { trigger: 'AI', triggers: ['AI'] };
+        const redis = { get: async () => null };
+        const first = await admitDurableDetectedIssue(database, redis, { ...issue, source: 'webhook' }, target);
+        assert.equal(first.status, 'accepted');
+        const second = await admitDurableDetectedIssue(database, redis, { ...issue, source: 'polling' }, target);
+        assert.deepEqual(second, { status: 'ignored', reason: 'dispatch_replay' });
+        const [slot] = await ledger.unsettled();
+        assert.ok(slot);
+        const job = await database('issue_dispatch_jobs').where({ dispatch_id: slot.dispatch_id }).first('payload', 'id');
+        assert.ok(job);
+        const stored = JSON.parse(job.payload);
+        assert.equal(stored.durableTriggerEventId, '900');
+        assert.equal(await isDurableIssueTriggerStillCurrent(stored), true);
+        timelineEvent = 901;
+        assert.equal(await isDurableIssueTriggerStillCurrent(stored), false);
+    } finally {
+        authorization.restore();
+        auth.restore();
+    }
+});

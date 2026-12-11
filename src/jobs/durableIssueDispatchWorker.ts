@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { DelayedError, UnrecoverableError, type Job, type Queue } from 'bullmq';
 import {
     bindProjectedDispatchTask, consumeIssueDispatch, db, deferIssueJobOnDiskPressure, deliverIssueDispatches, endIssueDiskPressureWait, getIssueQueue, reconcileIssueDispatchEffects,
-    isWorktreeDiskPressureError, issueDispatchLedger, repositoryStorageLifecycle, worktreeDiskPressureDetails, type DispatchOwnership, type IssueDispatchEnvelope,
+    isDurableIssueTriggerStillCurrent, isWorktreeDiskPressureError, issueDispatchLedger, repositoryStorageLifecycle, worktreeDiskPressureDetails, type DispatchOwnership, type IssueDispatchEnvelope,
     type IssueJobData, type JobResult,
 } from '@propr/core';
 import type { MainJobData } from '../workerFactory.js';
@@ -127,6 +127,10 @@ export async function processDurableIssueDispatch(
                     return stopped;
                 }
                 if (job.data.kind === 'execution') return await runChild(scoped, ledger, owner);
+                if (!await isDurableIssueTriggerStillCurrent(scoped.data)) {
+                    if (!await ledger.finish(owner, 'failed', 'intent_not_current')) throw lostClaim();
+                    return { status: 'cancelled', reason: 'intent_not_current' };
+                }
                 const result = await runMatrix(scoped, ledger, owner);
                 if (result.status !== 'dispatched') {
                     if (['retry_request_unreconciled', 'trigger_history_unordered'].includes(String(result.reason))) {

@@ -4,10 +4,12 @@ import type { PaginatedOctokitInstance } from '../auth/githubAuth.js';
 import logger, { generateCorrelationId } from '../utils/logger.js';
 import { handleError } from '../utils/errorHandler.js';
 import { withRetry, retryConfigs } from '../utils/retryHandler.js';
+import { admitDurableDetectedIssue, authorizeTrigger, queuedSeatConsumed } from './durableIssueDetection.js';
+import { db } from '../db/connection.js';
+import { readIssueDispatchMode } from '../queue/issueDispatchCutover.js';
 import { getIssueQueue, type IssueJobData } from '../queue/taskQueue.js';
 import { getPrimaryProcessingLabels, loadPrimaryProcessingLabelsFromConfig } from './configLoader.js';
 import { getGithubUserWhitelist } from '../utils/userWhitelist.js';
-import { isAuthorizedIssueTriggerActor } from './issueTriggerAuthorization.js';
 import type { DetectedIssue } from '../webhook/webhookHandler.js';
 import { restoreIssueTrigger, settleWithdrawalCleanups } from '../services/taskIntent.js';
 import type { CleanupVerdict } from '../services/withdrawalCleanup.js';
@@ -15,7 +17,7 @@ import { hasStaleTriggerLabels, readTriggerApplicationEvidence, staleTriggerMark
 import { skipAgentIntake, type AgentIntakeBlocker } from '../intake/agentIntakeReadiness.js';
 import type { DeliveryDisposition } from '../intake/routingWebSocketProtocol.js';
 import { isEpicTrackingIssue } from '../services/taskPlanning/epicTrackingIssue.js';
-import { claimPendingIssueCommand, issueCommandJobFields, carryClaimedIssueCommand, type ClaimedIssueCommand } from '../plugins/issueCommandIntent.js';
+import { claimPendingIssueCommand, issueCommandJobFields, carryClaimedIssueCommand } from '../plugins/issueCommandIntent.js';
 
 export type { DetectedIssue };
 
@@ -93,22 +95,6 @@ async function resolveLabelApplierCached(opts: {
     }
 }
 
-const BOT_LOGIN_PATTERN = /\[bot\]$/i;
-
-function issueSeatConsumed(issue: DetectedIssue): boolean {
-    const actor = issue.triggeredBy?.trim();
-    return Boolean(actor && !BOT_LOGIN_PATTERN.test(actor));
-}
-
-/**
- * The seat the queued work consumes. A recovered plugin command is the command
- * author's request, classified as its own intake would have (its label was
- * applied by ProPR's bot); ordinary work is the label applier's.
- */
-function queuedSeatConsumed(issue: DetectedIssue, command: ClaimedIssueCommand | null, carried: boolean): boolean {
-    return carried && command?.intent.seatConsumed !== undefined ? command.intent.seatConsumed : issueSeatConsumed(issue);
-}
-
 function excludeLabelsFor(triggers: string[]): string[] {
     return triggers.flatMap(label => [`${label}-processing`, `${label}-done`, `${label}-cancelled`]);
 }
@@ -177,18 +163,6 @@ async function settleIssueWithdrawalCleanup(issue: DetectedIssue, redisClient: R
 /** Deletes the issue's dedupe window only while it still holds this delivery's correlation ID. */
 const RELEASE_OWNED_DEDUPE_SCRIPT = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
 
-// Trust the configured GitHub App bot as well as actors on the user whitelist.
-function authorizeTrigger(issue: DetectedIssue, repository: string, log: Logger): boolean {
-    if (isAuthorizedIssueTriggerActor(issue.triggeredBy)) return true;
-    log.warn(
-        { issueNumber: issue.number, repository, triggeredBy: issue.triggeredBy ?? null, source: issue.source },
-        issue.triggeredBy
-            ? 'Trigger actor not in whitelist, skipping'
-            : 'No triggeredBy on issue — skipping (fail closed). Check that all DetectedIssue producers populate triggeredBy.',
-    );
-    return false;
-}
-
 export async function processDetectedIssue(
     issue: DetectedIssue, correlationId: string, redisClient: Redis,
     readBlocker?: () => Promise<AgentIntakeBlocker | null>,
@@ -202,11 +176,9 @@ export async function processDetectedIssue(
         primaryProcessingLabels = getPrimaryProcessingLabels();
     }
 
-    const allExcludeLabels = excludeLabelsFor(primaryProcessingLabels);
-
     // Check for processing labels BEFORE acquiring dedup lock
     // This ensures invalid events don't block subsequent valid events
-    let triggeringLabel = admissionTrigger(issue.labels, primaryProcessingLabels, issue.renewedTrigger);
+    const triggeringLabel = admissionTrigger(issue.labels, primaryProcessingLabels, issue.renewedTrigger);
 
     if (!triggeringLabel) {
         correlatedLogger.info({
@@ -234,6 +206,22 @@ export async function processDetectedIssue(
         return skipAgentIntake(redisClient, { repository: repoFullName, number: issue.number, kind: 'issue' }, blocker);
     }
 
+    const mode = await readIssueDispatchMode(db);
+    if (mode === 'transition') throw new Error('Issue dispatch is paused for cutover');
+    if (mode === 'durable') {
+        return admitDurableDetectedIssue(db, redisClient, issue, { trigger: triggeringLabel, triggers: primaryProcessingLabels });
+    }
+
+    return processLegacyDetectedIssue(issue, correlationId, redisClient, { primaryProcessingLabels, triggeringLabel });
+}
+
+async function processLegacyDetectedIssue(
+    issue: DetectedIssue, correlationId: string, redisClient: Redis,
+    { primaryProcessingLabels, triggeringLabel }: { primaryProcessingLabels: string[]; triggeringLabel: string },
+): Promise<DeliveryDisposition> {
+    const correlatedLogger = logger.withCorrelation(correlationId);
+    const repoFullName = `${issue.repoOwner}/${issue.repoName}`;
+    const allExcludeLabels = excludeLabelsFor(primaryProcessingLabels);
     // Only a trigger reapplication is renewed intent. Unrelated label events
     // fall through to the exclude check, which keeps cancelled issues idle.
     if (issue.triggerReapplied && hasStaleTriggerLabels(issue.labels, triggeringLabel, primaryProcessingLabels)) {
@@ -399,7 +387,6 @@ export async function fetchIssuesForRepo(
 
     const primaryProcessingLabels = getPrimaryProcessingLabels();
     const allExcludeLabels = excludeLabelsFor(primaryProcessingLabels);
-
     const fetchWithRetry = (): Promise<GitHubIssue[]> => withRetry(
         async () => {
             const allIssues: GitHubIssue[] = [];

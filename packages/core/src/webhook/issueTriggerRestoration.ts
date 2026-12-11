@@ -1,4 +1,6 @@
 import type { IssuesLabeledEvent } from '@octokit/webhooks-types';
+import { db } from '../db/connection.js';
+import { readIssueDispatchMode } from '../queue/issueDispatchCutover.js';
 import { restoreIssueTrigger } from '../services/taskIntent.js';
 import { isAuthorizedIssueTriggerActor } from '../daemon/issueTriggerAuthorization.js';
 import { hasStaleTriggerLabels, readCurrentIssueLabels, readCurrentTriggerEvidence, type TriggerEvidence } from '../daemon/triggerApplicationEvidence.js';
@@ -39,6 +41,15 @@ export async function resolveIssueTriggerLabels(
         const current = await readCurrentIssueLabels({ owner, repo, issueNumber: payload.issue.number });
         if (!current.open) return { status: 'ignored', reason: 'intent_not_current' };
         return { labels: current.labels, triggerReapplied: false };
+    }
+    const mode = await readIssueDispatchMode(db);
+    if (mode === 'transition') throw new Error('Issue dispatch is paused for cutover');
+    if (mode === 'durable') {
+        // The detector will reserve the exact timeline event, and only the
+        // admitted processor may change its GitHub labels.
+        const current = await readCurrentIssueLabels({ owner, repo, issueNumber: payload.issue.number });
+        if (!current.open || !current.labels.includes(labelName)) return { status: 'ignored', reason: 'intent_not_current' };
+        return { labels: current.labels, triggerReapplied: true, renewedTrigger: labelName };
     }
     const current = await readCurrentTriggerEvidence({ owner, repo, issueNumber: payload.issue.number }, labelName, triggers);
     // The applied trigger is the one this request stands on: admission records

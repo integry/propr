@@ -154,6 +154,7 @@ export {
     shutdownQueue
 } from './queue/taskQueue.js';
 export { repositoryStorageLifecycle } from './storage/lifecycle.js';
+export { isDurableIssueTriggerStillCurrent } from './daemon/durableIssueDetection.js';
 export { issueDispatchLedger, type DispatchOwnership } from './queue/issueDispatchLedger.js';
 export { consumeIssueDispatch, deliverIssueDispatches, DURABLE_ISSUE_JOB, type IssueDispatchEnvelope } from './queue/issueDispatchDelivery.js';
 export { bindProjectedDispatchTask, reserveProjectedDispatch, settleProjectedDispatch } from './services/issueDispatchProjection.js';
