@@ -144,6 +144,32 @@ describe('SyntheticRoutingService', () => {
     assert.equal((await db('synthetic_routing_cursors')).length, 1);
   });
 
+  test('preflight defers a missing required window, but not a measured cap refusal or eligible fallback', async () => {
+    const db = await database();
+    const pool = config({ usageA: { sessionMaxPercent: 80, weeklyMaxPercent: 80 } });
+    const large = direct('large', 'claude-opus-4-6');
+    const small = direct('small', 'gpt-5-mini');
+    let weeklyPercent: number | undefined = 30;
+    let sessionPercent: number | undefined;
+    const provider: SyntheticUsageSnapshotProvider = {
+      getSnapshot: async alias => ({ directAgentAlias: alias, capturedAt: new Date(), sessionPercent, weeklyPercent }),
+    };
+    const route = () => service(db, pool, [large, small], provider).begin({ requestedAgentAlias: 'pool' });
+    await route().assertSubscriptionUsageAvailable();
+    assert.equal((await route().select()).physicalAgentAlias, 'small');
+    pool.models[0].members[1].enabled = false;
+    await assert.rejects(route().assertSubscriptionUsageAvailable(), { name: 'SubscriptionUsageWaitError' });
+    weeklyPercent = 80;
+    await route().assertSubscriptionUsageAvailable();
+    await assert.rejects(route().select(), /weekly usage cap reached/);
+    sessionPercent = 12;
+    weeklyPercent = undefined;
+    await assert.rejects(route().assertSubscriptionUsageAvailable(), { name: 'SubscriptionUsageWaitError' });
+    weeklyPercent = 60;
+    await route().assertSubscriptionUsageAvailable();
+    assert.equal((await route().select()).physicalAgentAlias, 'large');
+  });
+
   test('a valid uncapped fallback proceeds; wrong-account data never authorizes or masquerades as a transient wait', async () => {
     const db = await database();
     const large = direct('large', 'claude-opus-4-6');

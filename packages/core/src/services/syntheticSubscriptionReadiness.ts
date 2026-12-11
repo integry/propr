@@ -1,5 +1,5 @@
-import type { SyntheticModelMember } from '@propr/shared';
-import { SubscriptionUsageWaitError, type SubscriptionTelemetryState, type SyntheticMemberDiagnostic, type SyntheticUsageSnapshotProvider } from './syntheticRoutingTypes.js';
+import type { SyntheticModelMember, SyntheticUsageLimits } from '@propr/shared';
+import { SubscriptionUsageWaitError, type SubscriptionTelemetryState, type SyntheticMemberDiagnostic, type SyntheticUsageSnapshot, type SyntheticUsageSnapshotProvider } from './syntheticRoutingTypes.js';
 
 type UsageAdmission = { headroom: number } | { refusal: string; state?: SubscriptionTelemetryState };
 
@@ -7,7 +7,7 @@ export async function inspectSubscriptionLimits(member: SyntheticModelMember, pr
   const limits = member.usageLimits;
   if (!limits || (limits.sessionMaxPercent === undefined && limits.weeklyMaxPercent === undefined)) return { headroom: 1 };
 
-  const reading = provider.getReading ? await provider.getReading(member.directAgentAlias) : null;
+  const reading = provider.getReading ? await provider.getReading(member.directAgentAlias, limits) : null;
   const snapshot = reading ? reading.snapshot : await provider.getSnapshot(member.directAgentAlias);
   if (!snapshot) {
     const state = reading?.state ?? 'unknown';
@@ -15,16 +15,26 @@ export async function inspectSubscriptionLimits(member: SyntheticModelMember, pr
   }
   if (snapshot.directAgentAlias !== member.directAgentAlias) return { refusal: 'usage data belongs to another account', state: 'wrong_account' };
 
+  return assessSubscriptionWindows(limits, snapshot);
+}
+
+export function assessSubscriptionWindows(limits: SyntheticUsageLimits, snapshot: SyntheticUsageSnapshot): UsageAdmission {
   const headrooms: number[] = [];
+  let missing: string | undefined;
   for (const [window, max, percent] of [
     ['session', limits.sessionMaxPercent, snapshot.sessionPercent],
     ['weekly', limits.weeklyMaxPercent, snapshot.weeklyPercent],
   ] as const) {
     if (max === undefined) continue;
-    if (percent === undefined) return { refusal: window + ' usage is unavailable' };
+    if (percent === undefined) {
+      missing ??= window;
+      continue;
+    }
     if (percent >= max) return { refusal: window + ' usage cap reached' };
     headrooms.push((max - percent) / max);
   }
+  // One measured refusal is decisive even if another window is missing.
+  if (missing) return { refusal: missing + ' usage is unavailable', state: 'unknown' };
   return { headroom: Math.min(...headrooms) };
 }
 

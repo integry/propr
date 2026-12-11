@@ -11,17 +11,20 @@ const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }
 await up(db);
 await (await import('../packages/core/src/db/migrations/20261017230000_create_agent_tank_usage_history.js')).up(db);
 await (await import('../packages/core/src/db/migrations/20261211021000_scope_account_usage_history.js')).up(db);
-const agents = ['alpha', 'beta'].map(alias => ({ id: alias, alias, type: 'codex', enabled: true, configPath: alias, supportedModels: [], dockerImage: 'agent' } satisfies AgentConfig));
+const agents: AgentConfig[] = ['alpha', 'beta'].map(alias => ({ id: alias, alias, type: 'codex', enabled: true, configPath: alias, supportedModels: [], dockerImage: 'agent' } satisfies AgentConfig));
 const settings = { mode: 'external' as 'external' | 'bundled' | 'disabled', enabled: true, url: '' };
 await mock.module('../packages/core/src/config/configManager.js', { namedExports: { loadAgentTankSettings: async () => ({ ...settings }), loadAgents: async () => agents } });
 await mock.module('../packages/core/src/db/connection.js', { namedExports: { db } });
 await mock.module('../packages/core/src/utils/eventPublisher.js', { namedExports: { getEventPublisher: () => ({ publishUsageUpdate: async () => true }) } });
 const clock = () => new Date().toISOString();
 let wrongAccount = true;
+let exactAgy: 'supported' | 'missing' | 'wrong' = 'supported';
+let includeSession = false;
 const hits: string[] = [];
 const server = createServer((req, res) => {
   hits.push(req.method + ' ' + req.url);
   res.setHeader('content-type', 'application/json');
+  if (req.url === '/refresh/antigravity' && exactAgy === 'missing') { res.statusCode = 404; res.end('{}'); return; }
   if (req.method === 'POST') { res.end('{}'); return; }
   if (req.url === '/status/alpha') {
     // The raw provider key differs from the canonical account ID. The latter is authoritative.
@@ -30,6 +33,17 @@ const server = createServer((req, res) => {
   }
   if (req.url === '/status/beta') {
     res.end(JSON.stringify({ name: wrongAccount ? 'alpha' : 'beta', lastUpdated: clock(), usage: { fiveHour: { percentUsed: 70, resetsInSeconds: 100 } } })); return;
+  }
+  if (req.url === '/status/antigravity' || req.url === '/status/agy') {
+    const id = req.url === '/status/agy' || exactAgy === 'wrong' ? 'agy' : 'antigravity';
+    res.end(JSON.stringify({ id, provider: 'antigravity', raw: { name: 'antigravity' }, last_updated: clock(),
+      windows: [{ type: 'session', model: null, used_percent: id === 'agy' ? 3 : 95 }] })); return;
+  }
+  if (req.url === '/status/partial') {
+    res.end(JSON.stringify({ id: 'partial', provider: 'codex', last_updated: clock(), windows: [
+      { type: 'weekly', model: null, used_percent: 30 }, { type: 'session', model: 'one-model', used_percent: 1 },
+      ...(includeSession ? [{ type: 'five_hour', model: null, used_percent: 7 }] : []),
+    ] })); return;
   }
   res.statusCode = 404; res.end('{}');
 });
@@ -84,4 +98,67 @@ test('configured external accounts use exact endpoint and ID, share fresh data, 
   assert.equal((await readAccountUsageForAlias('alpha', { refresh: false }))?.state, 'unknown');
   settings.mode = 'disabled';
   assert.equal(await readAccountUsageForAlias('alpha'), undefined);
+});
+
+test('exact Antigravity IDs win; a legacy agy fallback is isolated from a newly configured sibling', async () => {
+  const { AliasSpecificAgentTankSnapshotProvider } = await import('../packages/core/src/services/syntheticUsageSnapshotProvider.js');
+  const { inspectSubscriptionLimits } = await import('../packages/core/src/services/syntheticSubscriptionReadiness.js');
+  settings.mode = 'external';
+  const reader = new AliasSpecificAgentTankSnapshotProvider();
+  const agent: AgentConfig = { ...agents[0], type: 'antigravity', alias: 'antigravity', id: 'main' };
+  const member = (directAgentAlias: string) => ({ id: 'member', directAgentAlias, model: 'gemini', priority: 1, enabled: true,
+    usageLimits: { sessionMaxPercent: 80 } });
+  agents.push(agent);
+  exactAgy = 'missing';
+  hits.length = 0;
+  assert.equal((await reader.getSnapshot('antigravity'))?.sessionPercent, 3);
+  assert.deepEqual(hits, ['POST /refresh/antigravity', 'POST /refresh/agy', 'GET /status/agy']);
+  agents.push({ ...agent, id: 'other', alias: 'agy', enabled: false });
+  assert.equal((await readAccountUsageForAlias('antigravity', { refresh: false }))?.state, 'unknown');
+  hits.length = 0;
+  assert.equal((await reader.getSnapshot('antigravity')), null, 'even a disabled sibling owns its id');
+  assert.deepEqual(hits, ['POST /refresh/antigravity']);
+  agents.at(-1)!.enabled = true;
+  exactAgy = 'supported';
+  agent.id = 'main-2';
+  hits.length = 0;
+  assert.deepEqual(await inspectSubscriptionLimits(member('antigravity'), reader), { refusal: 'session usage cap reached' });
+  assert.deepEqual(hits, ['POST /refresh/antigravity', 'GET /status/antigravity']);
+  assert.ok('headroom' in await inspectSubscriptionLimits(member('agy'), reader));
+  assert.equal((await reader.getSnapshot('agy'))?.sessionPercent, 3);
+  assert.equal((await reader.getSnapshot('antigravity'))?.sessionPercent, 95);
+  exactAgy = 'wrong';
+  agent.id = 'main-3';
+  assert.equal(await reader.getSnapshot('antigravity'), null, 'a successful response with a sibling ID cannot authorize a run');
+});
+
+test('missing account window gets coalesced retries before the full TTL without invalidating weekly-only readers', async () => {
+  const { AliasSpecificAgentTankSnapshotProvider } = await import('../packages/core/src/services/syntheticUsageSnapshotProvider.js');
+  const { inspectSubscriptionLimits } = await import('../packages/core/src/services/syntheticSubscriptionReadiness.js');
+  settings.mode = 'external';
+  agents.push({ ...agents[0], id: 'partial', alias: 'partial', type: 'codex' });
+  hits.length = 0;
+  const reader = new AliasSpecificAgentTankSnapshotProvider();
+  const session = { id: 'm', directAgentAlias: 'partial', model: 'gpt', priority: 1, enabled: true, usageLimits: { sessionMaxPercent: 80 } };
+  const weekly = { ...session, usageLimits: { weeklyMaxPercent: 80 } };
+  const wait = { refusal: 'session usage is unavailable', state: 'unknown' };
+  assert.deepEqual(await inspectSubscriptionLimits(session, reader), wait);
+  assert.ok('headroom' in await inspectSubscriptionLimits(weekly, reader));
+  assert.deepEqual(await inspectSubscriptionLimits(session, reader), wait);
+  assert.equal(hits.length, 2, 'a partial reading is throttled, not continuously polled');
+  const partial = (await readAccountUsageForAlias('partial', { refresh: false }))!;
+  const advance = () => db('account_usage_snapshots').where({ scope: partial.account.scope }).update({ touched_at: Date.now() - 16_000 });
+  await advance();
+  assert.ok('headroom' in await inspectSubscriptionLimits(weekly, reader));
+  assert.equal(hits.length, 2, 'weekly readers do not need a refresh');
+  assert.deepEqual(await inspectSubscriptionLimits(session, reader), wait);
+  assert.equal(hits.length, 4);
+  assert.deepEqual(await inspectSubscriptionLimits(session, reader), wait);
+  assert.equal(hits.length, 4, 'second partial result has its own cooldown');
+  await advance();
+  includeSession = true;
+  const admitted = await Promise.all([reader, new AliasSpecificAgentTankSnapshotProvider()].map(p => inspectSubscriptionLimits(session, p)));
+  assert.ok(admitted.every(result => 'headroom' in result));
+  assert.equal(hits.length, 6, 'concurrent readers only start one recovery probe');
+  assert.equal((await reader.getSnapshot('partial'))?.sessionPercent, 7);
 });

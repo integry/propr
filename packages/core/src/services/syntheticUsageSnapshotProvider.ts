@@ -1,3 +1,6 @@
+import type { SyntheticUsageLimits } from '@propr/shared';
+import type { UsageSample } from './accountUsageLedger.js';
+import { assessSubscriptionWindows } from './syntheticSubscriptionReadiness.js';
 import { accountUsageWindows } from './agentTankAccountUsage.js';
 import { loadAgentTankSettings } from '../config/configManager.js';
 import logger from '../utils/logger.js';
@@ -29,10 +32,10 @@ export class AliasSpecificAgentTankSnapshotProvider implements SyntheticUsageSna
     return (await this.getReading(directAgentAlias)).snapshot;
   }
 
-  async getReading(directAgentAlias: string): Promise<SyntheticUsageReading> {
+  async getReading(directAgentAlias: string, limits?: SyntheticUsageLimits): Promise<SyntheticUsageReading> {
     try {
       if (!(await this.loadSettings()).enabled) return { state: 'disabled', ...NOT_FRESH };
-      return this.fetchStatus ? await this.legacyReading(directAgentAlias, this.fetchStatus) : await this.accountReading(directAgentAlias);
+      return this.fetchStatus ? await this.legacyReading(directAgentAlias, this.fetchStatus) : await this.accountReading(directAgentAlias, limits);
     } catch {
       logger.warn({ directAgentAlias }, 'Account-specific subscription usage unavailable');
       return { state: 'error', ...NOT_FRESH };
@@ -44,9 +47,14 @@ export class AliasSpecificAgentTankSnapshotProvider implements SyntheticUsageSna
     return Number.isFinite(age) && age >= -5_000 && age <= this.freshnessMs;
   }
 
-  private async accountReading(alias: string): Promise<SyntheticUsageReading> {
+  private async accountReading(alias: string, limits?: SyntheticUsageLimits): Promise<SyntheticUsageReading> {
     const { readAccountUsageForAlias } = await import('./accountUsageSources.js');
+    const project = (sample: UsageSample) => this.project(alias, { name: alias, usage: {}, windows: sample.windows }, new Date(sample.measuredAt));
     const usage = await readAccountUsageForAlias(alias, { refresh: this.refresh, freshMs: this.freshnessMs,
+      retryPartial: limits ? sample => {
+        const assessment = assessSubscriptionWindows(limits, project(sample));
+        return 'state' in assessment && assessment.state === 'unknown';
+      } : undefined,
       // Queue admission returns promptly while the coalesced probe continues.
       ...(this.refresh ? { waitMs: 2_000 } : {}) });
     if (!usage) return { state: 'unknown', ...NOT_FRESH };
@@ -54,7 +62,7 @@ export class AliasSpecificAgentTankSnapshotProvider implements SyntheticUsageSna
     if (usage.state !== 'fresh' || !usage.sample) return { state: usage.state === 'fresh' ? 'unknown' : usage.state, ...NOT_FRESH };
     const capturedAt = new Date(usage.sample.measuredAt);
     if (!this.isFresh(capturedAt)) return { state: 'stale', ...NOT_FRESH };
-    return this.project(alias, { name: alias, usage: {}, windows: usage.sample.windows }, capturedAt);
+    return { state: 'fresh', snapshot: project(usage.sample) };
   }
 
   private async legacyReading(alias: string, fetch: (alias: string) => Promise<AgentStatusResponse>): Promise<SyntheticUsageReading> {
@@ -64,14 +72,14 @@ export class AliasSpecificAgentTankSnapshotProvider implements SyntheticUsageSna
     if (status.isRefreshing || !status.lastUpdated) return { state: 'unknown', ...NOT_FRESH };
     const capturedAt = new Date(status.lastUpdated);
     if (!this.isFresh(capturedAt)) return { state: 'stale', ...NOT_FRESH };
-    return this.project(alias, status, capturedAt);
+    return { state: 'fresh', snapshot: this.project(alias, status, capturedAt) };
   }
 
-  private project(alias: string, status: AgentStatusResponse, capturedAt: Date): SyntheticUsageReading {
+  private project(alias: string, status: AgentStatusResponse, capturedAt: Date): SyntheticUsageSnapshot {
     const { session, weekly } = accountUsageWindows(status, capturedAt);
-    return { state: 'fresh', snapshot: {
+    return {
       directAgentAlias: alias, capturedAt, sessionPercent: session?.percent, weeklyPercent: weekly?.percent,
       sessionResetsAt: session?.resetsAt,
-    } };
+    };
   }
 }

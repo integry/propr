@@ -10,8 +10,11 @@ import { normalizeUsageWindows } from './agentTankAccountUsage.js';
 import { isCanonicalAgentTankProvider, parseAgentTankStatus, toAgentTankAgent, toProprAgent, type AgentStatusResponse } from './agentTankTypes.js';
 
 type Settings = Awaited<ReturnType<typeof loadAgentTankSettings>>;
-interface Source { account: UsageAccount; agent: AgentConfig; settings: Settings; credentialRoot?: string }
-interface ReadOptions { refresh?: boolean; freshMs?: number; waitMs?: number; force?: boolean; afterCall?: boolean; operator?: boolean }
+interface Source { account: UsageAccount; agent: AgentConfig; settings: Settings; credentialRoot?: string; legacyAgy: boolean }
+interface ReadOptions {
+  refresh?: boolean; freshMs?: number; waitMs?: number; force?: boolean; afterCall?: boolean; operator?: boolean;
+  retryPartial?: (sample: UsageSample) => boolean;
+}
 const SUPPORTED = new Set(['claude', 'agy', 'codex']);
 const HTTP_BUDGET = 25_000;
 const ledger = async () => new AccountUsageLedger((await import('../db/connection.js')).db);
@@ -19,6 +22,8 @@ const ledger = async () => new AccountUsageLedger((await import('../db/connectio
 async function resolveSources(settings: Settings): Promise<Source[]> {
   if (settings.mode === 'disabled') return [];
   const agents = await loadAgents();
+  // Even a disabled sibling owns its ID. Never borrow its quota.
+  const agyClaimed = agents.some(agent => agent.alias === 'agy');
   return agents.filter(agent => agent.enabled && (settings.mode === 'external' || SUPPORTED.has(toAgentTankAgent(agent.type)))).map(agent => {
     const provider = toAgentTankAgent(agent.type);
     // Replacing an alias or changing its credential store/transport must invalidate its old observations.
@@ -27,9 +32,13 @@ async function resolveSources(settings: Settings): Promise<Source[]> {
       try { credentialRoot = path.resolve(agent.type === 'codex' ? resolveCodexConfigPath(agent.configPath) : resolveConfigPath(agent.configPath)); }
       catch { /* Missing host mapping: do not infer a different provider's credentials. */ }
     }
+    const antigravityAlias = settings.mode === 'external' && agent.alias === 'antigravity';
+    const legacyAgy = antigravityAlias && provider === 'agy' && !agyClaimed;
+    // Invalidate pre-fix observations and fence in-flight fallbacks when a sibling is configured.
     const account = usageAccount(agent.alias, provider, [agent.id, agent.configPath, credentialRoot ?? '', agent.runtime ?? process.env.PROPR_AGENT_RUNTIME ?? 'docker',
-      settings.mode, settings.mode === 'external' ? settings.url : '']);
-    return { account, agent, settings, credentialRoot };
+      settings.mode, settings.mode === 'external' ? settings.url : '',
+      ...(antigravityAlias ? [legacyAgy ? 'exact-or-legacy-agy' : 'exact-only'] : [])]);
+    return { account, agent, settings, credentialRoot, legacyAgy };
   });
 }
 
@@ -38,24 +47,25 @@ export async function configuredUsageHistoryScopes(settings: Settings): Promise<
 }
 
 async function externalMeasurement(source: Source) {
-  const alias = source.account.alias;
-  // Only the built-in antigravity alias is translated. Custom aliases are never mapped to a sibling account.
-  const key = alias === 'antigravity' ? 'agy' : alias;
+  const { alias, provider } = source.account;
   const url = source.settings.url.replace(/\/$/, '');
   const signal = AbortSignal.timeout(HTTP_BUDGET);
-  const refreshed = await fetch(`${url}/refresh/${encodeURIComponent(key)}`, { method: 'POST', signal });
-  if (!refreshed.ok) return;
-  const response = await fetch(`${url}/status/${encodeURIComponent(key)}`, { signal });
-  if (!response.ok) return;
-  const data = await response.json();
-  // Missing identity is not evidence that the daemon answered for the requested account.
-  const status = parseAgentTankStatus(data);
-  if (!status) return;
-  const id = isCanonicalAgentTankProvider(data) ? data.id : status.name;
-  if (id !== key && id !== alias) return;
-  if (isCanonicalAgentTankProvider(data) && typeof data.provider === 'string'
-      && toAgentTankAgent(data.provider) !== source.account.provider) return;
-  return { ...status, name: alias };
+  // Only an absent endpoint permits a legacy retry, never a transport error,
+  // failed authentication or an answer for a different account.
+  async function probe(key: string) {
+    const refreshed = await fetch(`${url}/refresh/${encodeURIComponent(key)}`, { method: 'POST', signal });
+    if (!refreshed.ok) return refreshed.status === 404 ? null : undefined;
+    const response = await fetch(`${url}/status/${encodeURIComponent(key)}`, { signal });
+    if (!response.ok) return response.status === 404 ? null : undefined;
+    const data = await response.json();
+    const status = parseAgentTankStatus(data);
+    if (!status || status.name !== key) return;
+    if (isCanonicalAgentTankProvider(data) && typeof data.provider === 'string'
+        && toAgentTankAgent(data.provider) !== provider) return;
+    return { ...status, name: alias };
+  }
+  const exact = await probe(alias);
+  return exact === null && source.legacyAgy ? probe('agy') : exact;
 }
 
 async function measure(source: Source, options: ReadOptions): Promise<UsageSample | undefined> {
@@ -74,9 +84,11 @@ async function readFromStore(source: Source, options: ReadOptions): Promise<Acco
   const start = performance.now();
   const store = await ledger();
   const cached = await store.read(source.account, options.freshMs);
-  if (options.refresh === false || (!options.force && cached.state === 'fresh')) return cached;
+  if (options.refresh === false) return cached;
+  const retryPartial = !options.force && cached.state === 'fresh' && !!cached.sample && !!options.retryPartial?.(cached.sample);
+  if (!options.force && cached.state === 'fresh' && !retryPartial) return cached;
   return store.refresh(source.account, () => measure(source, options), {
-    force: options.force, afterCall: options.afterCall, freshMs: options.freshMs, waitMs: options.waitMs === undefined ? undefined : Math.max(0, options.waitMs - (performance.now() - start)),
+    retryPartial, force: options.force, afterCall: options.afterCall, freshMs: options.freshMs, waitMs: options.waitMs === undefined ? undefined : Math.max(0, options.waitMs - (performance.now() - start)),
     onSettled: async () => {
       try {
         const sample = await store.read(source.account);

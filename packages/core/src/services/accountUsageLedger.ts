@@ -15,6 +15,7 @@ const TABLE = 'account_usage_snapshots';
 export type UsageAccount = { alias: string; provider: string; scope: string };
 export type UsageSample = { measuredAt: number; windows: AgentTankUsageWindow[] };
 export type AccountUsage = { account: UsageAccount; state: 'fresh' | 'stale' | 'unknown' | 'error'; sample?: UsageSample };
+interface RefreshPolicy { force?: boolean; retryPartial?: boolean; freshMs?: number }
 interface Row {
   windows_json: string | null; measured_at: number | null; outcome: 'success' | 'error' | null;
   success_started_at: number | null; success_owner: string | null;
@@ -48,12 +49,18 @@ export class AccountUsageLedger {
   }
 
   /** Win in one conditional SQL update; independent processes cannot both own the same measurement. */
-  private async claim(account: UsageAccount, owner: string, force: boolean, freshMs: number) {
+  private async claim(account: UsageAccount, owner: string, policy: RefreshPolicy) {
     const now = this.now();
     await this.db(TABLE).insert({ scope: account.scope, touched_at: now }).onConflict('scope').ignore();
     const claim = this.db(TABLE).where({ scope: account.scope }).andWhere('lease_until', '<=', now).andWhere('retry_after', '<=', now);
     claim.andWhereRaw('(SELECT COUNT(*) FROM ?? WHERE lease_until > ?) < ?', [TABLE, now, MAX_ACTIVE_PROBES]);
-    if (!force) claim.andWhere(q => q.whereNull('measured_at').orWhere('measured_at', '<', now - freshMs).orWhere('measured_at', '>', now).orWhere('outcome', 'error'));
+    if (!policy.force) claim.andWhere(q => {
+      q.whereNull('measured_at').orWhere('measured_at', '<', now - (policy.freshMs ?? ACCOUNT_USAGE_FRESH_MS))
+        .orWhere('measured_at', '>', now).orWhere('outcome', 'error');
+      // Keep other windows usable. Throttle partial retries by probe completion,
+      // not the upstream measurement timestamp, even across competing workers.
+      if (policy.retryPartial) q.orWhere('touched_at', '<=', now - FAILURE_BACKOFF_MS);
+    });
     return Number(await claim.update({ lease_owner: owner, lease_until: now + LEASE_MS, touched_at: now })) === 1;
   }
 
@@ -82,14 +89,14 @@ export class AccountUsageLedger {
   }
 
   /** A caller can stop waiting without releasing a live probe. Dead owners expire; their late replies cannot publish. */
-  async refresh(account: UsageAccount, measure: () => Promise<UsageSample | undefined>, options: {
-    force?: boolean; afterCall?: boolean; freshMs?: number; waitMs?: number; onSettled?: () => Promise<void>
+  async refresh(account: UsageAccount, measure: () => Promise<UsageSample | undefined>, options: RefreshPolicy & {
+    afterCall?: boolean; waitMs?: number; onSettled?: () => Promise<void>
   } = {}): Promise<AccountUsage> {
     const freshMs = options.freshMs ?? ACCOUNT_USAGE_FRESH_MS;
     const requested = this.now(), deadline = performance.now() + Math.max(0, options.waitMs ?? 2500);
     const unavailable: AccountUsage = { account, state: 'unknown' };
     let owner = randomUUID();
-    const won = await this.claim(account, owner, !!options.force, freshMs);
+    const won = await this.claim(account, owner, options);
     const timing = { started: requested, deadline, afterCall: options.afterCall, onSettled: options.onSettled };
     if (won) await this.startProbe(account, owner, measure, timing);
     else await this.waitForOwner(account, deadline);
@@ -102,7 +109,7 @@ export class AccountUsageLedger {
       return this.read(account, freshMs);
     if (won || performance.now() >= deadline || !row || row.lease_owner || row.retry_after > this.now()) return unavailable;
     owner = randomUUID();
-    if (!await this.claim(account, owner, true, freshMs)) return unavailable;
+    if (!await this.claim(account, owner, { force: true })) return unavailable;
     await this.startProbe(account, owner, measure, { ...timing, started: this.now() });
     const completed = await this.row(account);
     return completed?.success_owner === owner && completed.outcome === 'success' ? this.read(account, freshMs) : unavailable;

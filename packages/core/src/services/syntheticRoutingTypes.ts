@@ -1,5 +1,5 @@
 import type { Knex } from 'knex';
-import type { SyntheticAgentConfig } from '@propr/shared';
+import type { SyntheticAgentConfig, SyntheticUsageLimits } from '@propr/shared';
 import type { Agent } from '../agents/types.js';
 
 export interface SyntheticUsageSnapshot {
@@ -16,7 +16,7 @@ export type SyntheticUsageReading = { state: SubscriptionTelemetryState; snapsho
 
 export interface SyntheticUsageSnapshotProvider {
   getSnapshot(directAgentAlias: string): Promise<SyntheticUsageSnapshot | null>;
-  getReading?(directAgentAlias: string): Promise<SyntheticUsageReading>;
+  getReading?(directAgentAlias: string, limits?: SyntheticUsageLimits): Promise<SyntheticUsageReading>;
 }
 
 export interface SyntheticMemberDiagnostic {
