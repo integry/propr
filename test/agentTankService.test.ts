@@ -54,6 +54,28 @@ await mock.module('../packages/core/src/services/agentTankBundledRunner.js', {
     },
 });
 
+type UsageResult = Awaited<ReturnType<typeof import('../packages/core/src/services/accountUsageSources.js').readAccountUsageForAlias>>;
+let ledgerRows: Record<string, UsageResult> = {};
+let ledgerRead: Array<{ alias: string; refresh?: boolean; waitMs?: number }> = [];
+await mock.module('../packages/core/src/services/accountUsageSources.js', {
+    namedExports: {
+        readAccountUsageForDisplay: async () => undefined,
+        readAccountUsageForAlias: async (alias: string, options: { refresh?: boolean; waitMs?: number }) => {
+            ledgerRead.push({ alias, ...options });
+            return ledgerRows[alias];
+        },
+    },
+});
+
+function measure(alias: string, session: number, weekly: number, measuredAt = Date.now(), resetsAt?: number): UsageResult {
+    const window = (type: string, used_percent: number, reset?: number) => ({
+        type, label: type, model: null, used_percent, remaining_percent: null, resets_at: reset ? new Date(reset).toISOString() : null,
+        resets_in_seconds: null,
+    });
+    return { account: { alias, provider: 'claude', scope: 'test-account' }, state: 'fresh',
+        sample: { measuredAt, windows: [window('session', session, resetsAt), window('weekly', weekly)] } };
+}
+
 const {
     getAllStatuses,
     getStatus,
@@ -80,6 +102,8 @@ beforeEach(() => {
     onRefreshBundledStatuses = undefined;
     bundledSnapshot = undefined;
     bundledSnapshotsByAlias = {};
+    ledgerRows = {};
+    ledgerRead = [];
     fetchCalls = [];
     globalThis.fetch = (async (input: string | URL | Request) => {
         fetchCalls.push(input.toString());
@@ -192,70 +216,27 @@ test('bundled mode answers an alias-specific read only for the inspected account
     assert.deepEqual(fetchCalls, []);
 });
 
-test('alias-specific capacity is withheld when the snapshot belongs to another account of the same provider', async () => {
+test('alias-specific capacity is withheld when a row belongs to another account', async () => {
     mode = 'bundled';
-    const status: AgentStatusResponse = {
-        name: 'claude',
-        usage: { session: { percent: 5 }, weekly: { percent: 11 } },
-        lastUpdated: new Date().toISOString(),
-    };
-    bundledSnapshot = { claude: status };
-    bundledSnapshotsByAlias = { 'claude-secondary': status };
+    ledgerRows.claude = measure('claude-secondary', 5, 11);
+    const reading = await new AliasSpecificAgentTankSnapshotProvider().getReading('claude');
+    assert.equal(reading.state, 'wrong_account');
+    assert.equal(reading.snapshot, null);
+});
 
+test('alias-specific capacity uses the canonical sample for the exact custom alias', async () => {
+    mode = 'bundled';
+    const measuredAt = Date.now() - 60_000;
+    const resetAt = measuredAt + 600_000;
+    ledgerRows['claude-secondary'] = measure('claude-secondary', 7, 13, measuredAt, resetAt);
     const provider = new AliasSpecificAgentTankSnapshotProvider();
-
-    // Without provenance the name check alone would pass here, because the
-    // bundled id is pinned to the provider key.
-    assert.equal(await provider.getSnapshot('claude'), null);
-});
-
-test('alias-specific capacity is reported for the account that was actually inspected', async () => {
-    mode = 'bundled';
-    bundledSnapshotsByAlias = {
-        claude: {
-            name: 'claude',
-            usage: { session: { percent: 5 }, weekly: { percent: 11 } },
-            lastUpdated: new Date().toISOString(),
-        },
-    };
-
-    const snapshot = await new AliasSpecificAgentTankSnapshotProvider().getSnapshot('claude');
-
-    assert.equal(snapshot?.directAgentAlias, 'claude');
-    assert.equal(snapshot?.sessionPercent, 5);
-    assert.equal(snapshot?.weeklyPercent, 11);
-});
-
-test('alias-specific capacity carries when the session window resets', async () => {
-    mode = 'bundled';
-    const lastUpdated = new Date(Date.now() - 60_000);
-    bundledSnapshotsByAlias = {
-        claude: { name: 'claude', usage: { session: { percent: 95, resetsInSeconds: 600 } }, lastUpdated: lastUpdated.toISOString() },
-    };
-
-    const snapshot = await new AliasSpecificAgentTankSnapshotProvider().getSnapshot('claude');
-
-    assert.equal(snapshot?.sessionResetsAt?.getTime(), lastUpdated.getTime() + 600_000);
-});
-
-test('alias-specific capacity is reported for a custom alias that was actually inspected', async () => {
-    mode = 'bundled';
-    // A custom alias is the case the provider-keyed snapshot name cannot satisfy
-    // on its own: Agent Tank labels this snapshot `claude`, but it was produced
-    // by `claude-secondary`'s credentials and must route capacity for it.
-    bundledSnapshotsByAlias = {
-        'claude-secondary': {
-            name: 'claude',
-            usage: { session: { percent: 7 }, weekly: { percent: 13 } },
-            lastUpdated: new Date().toISOString(),
-        },
-    };
-
-    const snapshot = await new AliasSpecificAgentTankSnapshotProvider().getSnapshot('claude-secondary');
-
+    const snapshot = await provider.getSnapshot('claude-secondary');
     assert.equal(snapshot?.directAgentAlias, 'claude-secondary');
+    assert.equal(snapshot?.capturedAt.getTime(), measuredAt);
     assert.equal(snapshot?.sessionPercent, 7);
     assert.equal(snapshot?.weeklyPercent, 13);
+    assert.equal(snapshot?.sessionResetsAt?.getTime(), resetAt);
+    assert.equal(await provider.getSnapshot('claude'), null);
 });
 
 test('an alias-specific read in external mode still asks the daemon by name', async () => {
@@ -272,24 +253,17 @@ test('external per-call probes never fall back from an unconfigured account alia
     assert.deepEqual(fetchCalls, []);
 });
 
-test('bundled mode warms a cold alias-specific cache on demand for synthetic routing', async () => {
+test('synthetic admission requests a bounded cold-cache refresh, but cached-only consumers do not refresh', async () => {
     mode = 'bundled';
-    const refreshed: AgentStatusResponse = {
-        name: 'claude',
-        usage: { session: { percent: 12 }, weekly: { percent: 34 } },
-        lastUpdated: new Date().toISOString(),
-    };
-    onRefreshBundledStatuses = () => {
-        bundledSnapshot = { claude: refreshed };
-        bundledSnapshotsByAlias = { claude: refreshed };
-    };
-
-    const snapshot = await new AliasSpecificAgentTankSnapshotProvider().getSnapshot('claude');
-
-    assert.deepEqual(refreshCalls, [{ phase: 'pre-call' }]);
-    assert.equal(snapshot?.directAgentAlias, 'claude');
-    assert.equal(snapshot?.sessionPercent, 12);
-    assert.equal(snapshot?.weeklyPercent, 34);
+    const provider = new AliasSpecificAgentTankSnapshotProvider();
+    assert.equal((await provider.getReading('claude')).state, 'unknown');
+    assert.equal(ledgerRead.at(-1)?.refresh, true);
+    assert.equal(ledgerRead.at(-1)?.waitMs, 2_000);
+    ledgerRows.claude = measure('claude', 12, 34);
+    const cachedOnly = new AliasSpecificAgentTankSnapshotProvider(undefined, 60 * 60_000, undefined, { refresh: false });
+    assert.equal((await cachedOnly.getSnapshot('claude'))?.weeklyPercent, 34);
+    assert.equal(ledgerRead.at(-1)?.refresh, false);
+    assert.equal(ledgerRead.at(-1)?.waitMs, undefined);
     assert.deepEqual(fetchCalls, []);
 });
 

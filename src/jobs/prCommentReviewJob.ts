@@ -16,6 +16,7 @@ import { prepareRelatedReviewContext } from './reviewContextScout.js';
 import { loadReviewRuntimeSettings } from './reviewRuntimeSettings.js';
 import { reviewRepositoryAccessContext } from './reviewRepositoryWorkspace.js';
 import { getNextAuthenticatedReviewRecordNumbers } from './reviewCommentFormatter.js';
+import { checkQueuedSubscriptionUsage } from './subscriptionUsageDeferral.js';
 import { routeReviewAssignments, runReviewRoutingOutcomes, type ReviewResult, type RunReviewsContext } from './prReviewRunner.js';
 import { recordReviewMetrics } from './reviewResultMetrics.js';
 import { buildReviewCompletionCommentBody, countReviewOutcomes } from './reviewCompletionComment.js';
@@ -249,11 +250,10 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     const registry = AgentRegistry.getInstance();
     await registry.ensureInitialized();
     // A reviewer whose direct agent is at its ceiling defers the whole job here, before the starting comment.
+    await checkQueuedSubscriptionUsage(job, assignments.map(assignment => ({ agentAlias: assignment.agentAlias, model: assignment.model })));
     const routingOutcomes = await routeReviewAssignments(registry, assignments, pullRequestNumber, correlatedLogger);
     await admitAgentCapacity(job);
-    const routedAssignments = routingOutcomes.flatMap(outcome =>
-        outcome.status === 'routed' ? [outcome.assignment] : []
-    );
+    const routedAssignments = routingOutcomes.flatMap(outcome => outcome.status === 'routed' ? [outcome.assignment] : []);
 
     if (routedAssignments.length === 1) {
         const { model, agentAlias } = routedAssignments[0];

@@ -357,7 +357,7 @@ The threshold is the instance setting `agent_run_usage_pause_percent` (50–100,
 
 Every deferral and skip reason is a full sentence in the run history, for example "Weekly subscription usage for claude is at 93% (pause threshold 90%), so this run was skipped; …".
 
-For a synthetic pool, a run is held back only when every enabled member is over the threshold. The gate only reads the snapshot Agent Tank already has and never starts a refresh. It is a brake, not an accounting system. Each run also stays subject to the ordinary [per-run spend cap](./execution-safety.md#spend-caps), and v1 never escalates an automation run to another model.
+For a synthetic pool, a run is held back only when every enabled member is over the threshold. The gate reads the same account-scoped measurements as capped pool routing, but accepts a cached sample up to an hour old and never starts a refresh. Unlike a pool's explicit cap, the unattended gate fails open when usage remains unknown; its log distinguishes missing, stale, and failed telemetry. These thresholds do not reserve quota or guarantee a spend budget under concurrent runs. Each run also stays subject to the ordinary [per-run spend cap](./execution-safety.md#spend-caps), and v1 never escalates an automation run to another model.
 
 Scheduled runs can also be paused by [token-outlier alerts](../operations/metrics.md#token-outlier-alerts): with `token_outlier_pause_alerts` set (off by default), a `schedule` run of an agent whose repository raised that many alerts within `token_outlier_pause_window_hours` is **skipped** with the reason. Other triggers are not paused.
 
