@@ -487,11 +487,7 @@ export {
     saveAgentTankSettings
 } from './configManagerAgents.js';
 
-export {
-    SYNTHETIC_AGENTS_CONFIG_KEY,
-    loadSyntheticAgents,
-    saveSyntheticAgents
-} from './configManagerSyntheticAgents.js';
+export { SYNTHETIC_AGENTS_CONFIG_KEY, loadSyntheticAgents, saveSyntheticAgents } from './configManagerSyntheticAgents.js';
 
 // --- Auto Resolve Merge Conflicts ---
 
@@ -513,11 +509,7 @@ export async function saveAutoResolveMergeConflicts(enabled: boolean): Promise<b
     logger.info({ auto_resolve_merge_conflicts: enabled }, 'Successfully saved auto-resolve merge conflicts setting');
     return true;
 }
-export {
-    loadAgentNetworkOverrides,
-    loadInstanceNetworkPolicy,
-    saveAgentNetworkSetting,
-} from './configManagerAgentNetwork.js';
+export { loadAgentNetworkOverrides, loadInstanceNetworkPolicy, saveAgentNetworkSetting } from './configManagerAgentNetwork.js';
 
 export {
     FOLLOWUP_REQUIRES_ASSIGNMENT_CONFIG_KEY,
