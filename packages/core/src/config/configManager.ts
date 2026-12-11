@@ -396,10 +396,7 @@ export async function hasValidTriggerLabel(labels: Array<{ name: string } | stri
 }
 
 export {
-    loadPrReviewModel,
-    savePrReviewModel,
-    loadPrReviewUsePanel,
-    savePrReviewUsePanel,
+    loadPrReviewModel, savePrReviewModel, loadPrReviewUsePanel, savePrReviewUsePanel,
     loadUltrafixEscalationSettings, type UltrafixEscalationSettings,
     loadUltrafixReviewPanelSize, saveUltrafixReviewPanelSize, loadUltrafixReviewModels, saveUltrafixReviewModels,
     loadUltrafixReviewExcludeAuthor, saveUltrafixReviewExcludeAuthor, loadUltrafixReviewPanelSettings,
@@ -411,9 +408,7 @@ export {
     loadDefaultMaxPlanCostUsd, saveDefaultMaxPlanCostUsd,
     loadPlanUnattendedMaxIssues, savePlanUnattendedMaxIssues,
     DEFAULT_PLAN_UNATTENDED_MAX_ISSUES, MAX_PLAN_UNATTENDED_MAX_ISSUES,
-    loadUltrafixCiWaitTimeoutMs,
-    saveUltrafixCiWaitTimeoutMs,
-    DEFAULT_ULTRAFIX_CI_WAIT_TIMEOUT_MS
+    loadUltrafixCiWaitTimeoutMs, saveUltrafixCiWaitTimeoutMs, DEFAULT_ULTRAFIX_CI_WAIT_TIMEOUT_MS
 } from './configManagerUltrafix.js';
 
 export {
