@@ -1,0 +1,65 @@
+/* Fit the available list pane, not the device: opening a task can reduce
+   the list to a third of a desktop window without changing the route. */
+.task-filters { container: task-filters / inline-size; }
+.task-status-options {
+  display: flex;
+  gap: clamp(.875rem, 2.25cqi, 1.75rem);
+  font-size: .875rem;
+}
+.task-status-options > label { margin-bottom: -1px; }
+.task-query-tools .task-search { max-width: 32rem; }
+.task-query-tools .task-repo-filter { flex: 0 1 14rem; }
+.task-query-tools .task-assignee-filter { flex: 0 1 11rem; }
+.task-assignee-filter-icon { display: none; }
+
+.task-filters .task-repo-filter > button,
+.task-filters .task-assignee-filter > button,
+.task-filters .task-search > input {
+  min-height: 2.5rem;
+}
+/* The assignee picker and repository menu must still fit a short window. */
+.task-assignee-filter > [role="dialog"] { max-height: min(30rem, 55dvh); overflow-y: auto; }
+.task-repo-filter > .absolute > .overflow-y-auto { max-height: min(16rem, 42dvh); }
+
+@container task-filters (max-width: 39rem) {
+  .task-list-caption { display: none; }
+  .task-query-tools { flex-wrap: wrap; gap: .5rem; }
+  .task-query-tools .task-search { flex-basis: 100%; max-width: none; }
+  .task-query-tools .task-repo-filter,
+  .task-query-tools .task-assignee-filter { flex: 1; }
+  /* Here the repository picker starts at the pane's left edge. */
+  .task-query-tools .task-repo-filter > .absolute { left: 0; right: auto; min-width: min(20rem, 100cqi); }
+  .task-repo-filter > button > [data-repo-count] { display: none; }
+}
+@container task-filters (max-width: 32rem) {
+  .task-status-options {
+    display: grid;
+    grid-template-columns: 1fr max-content 1fr;
+    column-gap: .5rem;
+    font-size: .8125rem;
+  }
+}
+@media (max-height: 640px) {
+  .task-list-caption { display: none; }
+}
+
+.task-mobile-scope select { width: min(8.75rem, 41cqi); }
+.task-mobile-scope .task-repo-filter { flex: 1; }
+.task-mobile-scope .task-repo-filter > .absolute { min-width: min(20rem, 100cqi); }
+@media (max-width: 639px) {
+  .task-filters .task-assignee-filter { width: 2.75rem; }
+  .task-filters .task-assignee-filter > button { justify-content: center; }
+  .task-filters .task-assignee-filter > button[data-filtered] { background: #f0fdfa; border-color: #5eead4; }
+  .task-assignee-filter-icon { display: block; }
+  .task-assignee-filter-label, .task-assignee-filter-chevron { display: none; }
+  .task-filters .task-repo-filter > button,
+  .task-filters .task-assignee-filter > button,
+  .task-filters .task-search > input { min-height: 2.75rem; }
+  .task-filters .task-repo-filter > button { gap: .25rem; padding-inline: .5rem; }
+  .task-filters .task-repo-filter input, .task-filters .task-assignee-filter input[type="search"] { font-size: 1rem; }
+  .task-filters .task-assignee-filter label { min-height: 2.75rem; }
+}
+@media (max-width: 360px) {
+  .task-mobile-scope .task-repo-filter > button > :first-child { display: none; }
+  .task-mobile-scope select { padding-inline: .25rem; font-size: .8125rem; }
+}

@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 import { Filters } from './Filters';
 
@@ -17,6 +17,41 @@ const props = {
 };
 
 describe('Filters', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('presents the lifecycle as one desktop radio group, keeping the query separate', () => {
+    const setFilter = vi.fn();
+    render(<MemoryRouter><Filters {...props} repoFilter="all" availableRepos={[]} setFilter={setFilter} searchQuery="sync" /></MemoryRouter>);
+    const status = screen.getByRole('radiogroup', { name: 'Task status' });
+    expect(within(status).getAllByRole('radio').map(input => input.parentElement!.textContent))
+      .toEqual(['All tasks', 'Needs attention', 'Active', 'Completed', 'Failed', 'Waiting']);
+    expect(within(status).getByRole('radio', { name: 'All tasks' })).toBeChecked();
+    expect(screen.queryByRole('combobox', { name: 'Task status' })).toBeNull();
+    fireEvent.click(within(status).getByText('Needs attention'));
+    expect(setFilter).toHaveBeenCalledWith('attention');
+    expect(screen.getByRole('textbox', { name: 'Search tasks' })).toHaveValue('sync');
+  });
+
+  it.each([
+    ['active', 'active'], ['implementing', 'active'], ['waiting', 'waiting'],
+    ['pending', 'waiting'], ['completed', 'completed'], ['all', 'all'],
+  ])('binds %s to %s in the desktop strip and phone picker', (filter, expected) => {
+    const setFilter = vi.fn();
+    const renderWidth = (width: number) => {
+      vi.stubGlobal('innerWidth', width);
+      return render(<MemoryRouter><Filters {...props} filter={filter} repoFilter="all" availableRepos={[]} setFilter={setFilter} /></MemoryRouter>);
+    };
+    const desktop = renderWidth(1280);
+    expect(screen.getByRole('radio', { checked: true })).toHaveAttribute('value', expected);
+    desktop.unmount();
+    renderWidth(390);
+    expect(screen.queryByRole('radiogroup', { name: 'Task status' })).toBeNull();
+    const picker = screen.getByRole('combobox', { name: 'Task status' });
+    expect(picker).toHaveValue(expected);
+    fireEvent.change(picker, { target: { value: 'failed' } });
+    expect(setFilter).toHaveBeenCalledWith('failed');
+  });
+
   it('shows the selected repository in the stacked owner-over-name format', () => {
     render(<MemoryRouter><Filters {...props} repoFilter="integry/propr" /></MemoryRouter>);
     const trigger = screen.getByRole('button', { name: /propr/ });

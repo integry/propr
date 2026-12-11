@@ -41,7 +41,7 @@ const createRepoOptions = (repositories: Array<{ repository: string }>): RepoOpt
   const allOption: RepoOption = {
     name: 'all',
     enabled: true,
-    displayName: 'All Repos',
+    displayName: 'All repositories',
   };
 
   const repoOptions: RepoOption[] = [...repositories]
@@ -406,9 +406,9 @@ const TaskList: React.FC<TaskListProps> = ({ limit, showViewAll = false, hideFil
   // below, so React keeps the same nodes (and the focused search field, with
   // its phone keyboard) across each debounced reload.
   const pageHeader = (
-    <div className="flex-shrink-0 bg-slate-50 border-b border-gray-200 px-4 sm:px-6 py-2 sm:py-4">
+    <header className="relative z-20 flex-none bg-canvas px-4 py-2 max-sm:border-b max-sm:border-hairline sm:px-6 sm:py-4">
       <Filters {...filterProps} />
-    </div>
+    </header>
   );
 
   // A scope that has not completed successfully is loading even during the
@@ -475,10 +475,10 @@ const TaskList: React.FC<TaskListProps> = ({ limit, showViewAll = false, hideFil
         padding is the list's run-out: scrolled to the end, the last row stops
         2rem above the footer's border instead of sitting on it.
       */}
-      <div {...scrollRestoration} className="min-h-0 flex-1 overflow-y-auto pb-8" data-testid="task-list-scroll">
-        {currentError && <div className="px-4 pt-4 sm:px-6"><DashboardErrorState error={currentError} /></div>}
+      <div {...scrollRestoration} className="min-h-0 flex-1 overflow-y-auto pb-8 sm:bg-canvas sm:px-6" data-testid="task-list-scroll">
+        {currentError && <div className="mb-3 max-sm:px-4"><DashboardErrorState error={currentError} /></div>}
         {visibleTasks.length === 0 ? (
-          <div className="text-center py-20 mx-4 sm:mx-6 bg-gray-50 rounded-lg border border-dashed border-gray-300">
+          <div className="rounded-xl border border-dashed border-slate-300 bg-white px-6 py-16 text-center max-sm:m-4">
             <p className="text-gray-500">No tasks found — try clearing filters, or start one by creating a plan or adding your ProPR trigger label to a GitHub issue.</p>
           </div>
         ) : (
@@ -487,7 +487,7 @@ const TaskList: React.FC<TaskListProps> = ({ limit, showViewAll = false, hideFil
       </div>
 
       {/* Anchored Footer, pinned to the bottom like the other sections, however few tasks there are */}
-      <div className="flex-shrink-0 bg-slate-50 border-t border-gray-200" data-testid="task-list-footer">
+      <div className="flex-none border-t border-hairline bg-white" data-testid="task-list-footer">
         <Pagination
           hideFilters={false}
           pinned

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useId } from 'react';
 import { Link } from 'react-router-dom';
 import { RepositorySelector, type RepoOption } from '../RepositorySelector';
 import { useDecoratedRepoOptions } from '../../hooks/useDecoratedRepoOptions';
@@ -6,7 +6,7 @@ import { useIsMobile } from '../../hooks/useIsMobile';
 import { ListSearchInput } from '../ListSearchInput';
 import { TASK_SEARCH_MAX_LENGTH } from './searchLimits';
 import { AssigneeFilter } from './AssigneeFilter';
-import './task-queue.css';
+import './task-filters.css';
 import { PageHeading } from '../ui/PageHeading';
 
 interface FiltersProps {
@@ -40,28 +40,73 @@ const normalizeFilterValue = (filter: string): string => {
   }
 };
 
-const RepoFilter: React.FC<Pick<FiltersProps, 'repoFilter' | 'setRepoFilter' | 'availableRepos' | 'reposLoading'>> = ({
-  repoFilter,
-  setRepoFilter,
-  availableRepos,
-  reposLoading
-}) => {
-  const repos = useDecoratedRepoOptions(availableRepos);
+const STATUSES = [
+  ['all', 'All tasks'],
+  ['attention', 'Needs attention'],
+  ['active', 'Active'],
+  ['completed', 'Completed'],
+  ['failed', 'Failed'],
+  ['waiting', 'Waiting'],
+] as const;
+
+/**
+ * These look like tabs but filter the same list, not six different panels.
+ * A native radio group gives them one tab stop and arrow-key navigation.
+ * A phone uses a native picker instead of squeezing or scrolling the labels.
+ */
+const StatusFilter: React.FC<Pick<FiltersProps, 'filter' | 'setFilter'> & { compact: boolean }> = ({ filter, setFilter, compact }) => {
+  const name = useId();
+  const selected = normalizeFilterValue(filter);
+  if (compact) {
+    return (
+      <select
+        aria-label="Task status"
+        data-testid="task-status-filter"
+        value={selected}
+        onChange={event => setFilter(event.target.value)}
+        className={`ledger-control min-h-11 min-w-0 px-2 text-sm ${selected === 'all' ? '' : 'border-teal-300 bg-teal-50 text-teal-800'}`}
+      >
+        {STATUSES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+      </select>
+    );
+  }
   return (
-  <RepositorySelector
-    repos={repos}
-    selectedRepo={repoFilter}
-    onRepoChange={setRepoFilter}
-    isLoading={reposLoading}
-    variant="default"
-    labelLayout="stacked"
-    hideCountOnMobile
-    className="task-repo-filter flex-1 min-w-0 sm:flex-initial sm:w-[320px]"
-  />
+    <div role="radiogroup" aria-label="Task status" data-testid="task-status-filter" className="task-status-options border-b border-hairline">
+      {STATUSES.map(([value, label]) => (
+        <label key={value} className="group relative cursor-pointer">
+          <input
+            type="radio"
+            name={name}
+            value={value}
+            checked={selected === value}
+            onChange={() => setFilter(value)}
+            className="peer absolute inset-0 h-full w-full cursor-pointer opacity-0"
+          />
+          <span className="flex min-h-10 items-center justify-center whitespace-nowrap border-b-2 border-transparent font-medium text-muted transition-colors group-hover:text-ink peer-checked:border-teal-600 peer-checked:text-teal-700 peer-focus-visible:rounded-sm peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-offset-[-2px] peer-focus-visible:outline-teal-600">
+            {label}
+          </span>
+        </label>
+      ))}
+    </div>
   );
 };
 
-const SELECT_CLASSES = 'py-2 border border-gray-300 rounded-md text-sm bg-white text-gray-700 focus:outline-none focus:ring-2 focus:ring-teal-500 focus:border-teal-500';
+const RepoFilter: React.FC<Pick<FiltersProps, 'repoFilter' | 'setRepoFilter' | 'availableRepos' | 'reposLoading'> & { compact: boolean }> = ({
+  repoFilter, setRepoFilter, availableRepos, reposLoading, compact,
+}) => {
+  const repos = useDecoratedRepoOptions(availableRepos);
+  return (
+    <RepositorySelector
+      repos={compact ? repos.map(repo => repo.name === 'all' ? { ...repo, displayName: 'All Repos' } : repo) : repos}
+      selectedRepo={repoFilter}
+      onRepoChange={setRepoFilter}
+      isLoading={reposLoading}
+      labelLayout="stacked"
+      hideCountOnMobile
+      className="task-repo-filter min-w-0"
+    />
+  );
+};
 
 export const Filters: React.FC<FiltersProps> = ({
   hideFilters,
@@ -81,97 +126,70 @@ export const Filters: React.FC<FiltersProps> = ({
 }) => {
   const isMobile = useIsMobile();
 
-  // Don't render anything if filters are hidden and no View All link
-  if (hideFilters && !showViewAll) {
-    return null;
-  }
+  const viewAll = showViewAll && (
+    <Link to="/tasks" className="ml-auto text-sm font-medium text-teal-700 hover:underline">
+      View All Tasks
+    </Link>
+  );
+  if (hideFilters) return viewAll ? <div className="flex">{viewAll}</div> : null;
 
-  // The dropdown exposes lifecycle labels ("Active", "Waiting") while URLs and
-  // callers may carry the worker-facing aliases, so collapse them onto the
-  // option values to keep the select bound instead of falling back to "all".
-  const selectedFilter = normalizeFilterValue(filter);
-
-  const showRepoFilter = reposLoading || availableRepos.length > 1;
-  const assigneeProps = { assigneeFilter, setAssigneeFilter, people: assigneePeople, canFilterToMe };
-
-  // A phone fits the title and both dropdowns on one line. The repository
-  // picker carries no count badge (see createRepoOptions in TaskList.tsx) and
-  // takes whatever the title and status filter leave. The assignee
-  // filter joins them inline only where there is room; a phone puts it on
-  // the search row instead.
-  const header = (
-    <div className={hideFilters ? undefined : 'task-filters'}>
-      <div className="task-filter-layout flex items-center justify-between gap-2 sm:gap-4">
-        {!hideFilters && <PageHeading className="flex-shrink-0">Tasks</PageHeading>}
-        <div className="task-filter-controls flex items-center gap-2 sm:gap-4 flex-1 min-w-0 justify-end">
-          {!hideFilters && (
-            <>
-              {/* Search wraps above the labelled filters in a narrow desktop pane. */}
-              {!isMobile && (
-                <ListSearchInput
-                  value={searchQuery}
-                  onChange={setSearchQuery}
-                  onClear={() => setSearchQuery('')}
-                  label="Search tasks"
-                  maxLength={TASK_SEARCH_MAX_LENGTH}
-                  className="task-search hidden sm:block min-w-[13rem] flex-1 max-w-xs"
-                />
-              )}
-              <div className="task-filter-selectors flex items-center gap-2 min-w-0 max-sm:flex-1">
-                <div data-testid="task-status-filter" className="flex-none">
-                  <select
-                    value={selectedFilter}
-                    onChange={(e) => setFilter(e.target.value)}
-                    aria-label="Task status"
-                    className={`w-[120px] sm:w-auto px-2 sm:px-3 ${SELECT_CLASSES}`}
-                  >
-                    <option value="all">All Tasks</option>
-                    <option value="attention">Needs attention</option>
-                    <option value="active">Active</option>
-                    <option value="completed">Completed</option>
-                    <option value="failed">Failed</option>
-                    <option value="waiting">Waiting</option>
-                  </select>
-                </div>
-
-                {/* Repository filter - only show if multiple repos (more than just "All Repos") */}
-                {showRepoFilter && (
-                  <RepoFilter repoFilter={repoFilter} setRepoFilter={setRepoFilter} availableRepos={availableRepos} reposLoading={reposLoading} />
-                )}
-
-                {/* Keep the selected assignee visible even beside an open task. */}
-                {!isMobile && <AssigneeFilter {...assigneeProps} className="min-w-0 max-w-[10rem] flex-initial" />}
-              </div>
-            </>
-          )}
-          {showViewAll && (
-            <Link to="/tasks" className="text-primary-600 hover:text-primary-700 transition-colors text-sm font-medium">
-              View All Tasks
-            </Link>
-          )}
-        </div>
-      </div>
-    </div>
+  const status = <StatusFilter filter={filter} setFilter={setFilter} compact={isMobile} />;
+  const search = (
+    <ListSearchInput
+      value={searchQuery}
+      onChange={setSearchQuery}
+      onClear={() => setSearchQuery('')}
+      label="Search tasks"
+      maxLength={TASK_SEARCH_MAX_LENGTH}
+      className="task-search min-w-0 flex-1"
+      touch={isMobile}
+    />
+  );
+  const repository = (reposLoading || availableRepos.length > 1) && (
+    <RepoFilter repoFilter={repoFilter} setRepoFilter={setRepoFilter} availableRepos={availableRepos} reposLoading={reposLoading} compact={isMobile} />
+  );
+  const assignee = (
+    <AssigneeFilter
+      assigneeFilter={assigneeFilter}
+      setAssigneeFilter={setAssigneeFilter}
+      people={assigneePeople}
+      canFilterToMe={canFilterToMe}
+      className="min-w-0"
+      touch={isMobile}
+    />
   );
 
-  // A phone has no room for search beside the filters, so it takes its own
-  // row under them, shared with the assignee filter rather than adding a
-  // fourth control to the line above.
-  if (hideFilters || !isMobile) return header;
+  if (isMobile) {
+    return (
+      <div className="task-filters space-y-2">
+        <div className="task-mobile-scope flex items-center gap-2">
+          <PageHeading className="mr-auto flex-none">Tasks</PageHeading>
+          {status}
+          {repository}
+        </div>
+        <div className="flex items-center gap-2">
+          {search}
+          {assignee}
+        </div>
+        {viewAll}
+      </div>
+    );
+  }
+
   return (
-    <div className="flex flex-col gap-2">
-      {header}
-      <div className="flex min-w-0 items-center gap-2 sm:hidden">
-        <ListSearchInput
-          value={searchQuery}
-          onChange={setSearchQuery}
-          onClear={() => setSearchQuery('')}
-          label="Search tasks"
-          maxLength={TASK_SEARCH_MAX_LENGTH}
-          className="min-w-0 flex-1"
-          touch
-        />
-        <AssigneeFilter {...assigneeProps} className="w-[9.5rem] flex-none" touch />
+    <div className="task-filters">
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <div>
+          <PageHeading>Tasks</PageHeading>
+          <p className="task-list-caption mt-1 text-sm text-muted">Track runs, reviews, and pull requests.</p>
+        </div>
+        {viewAll}
+      </div>
+      {status}
+      <div className="task-query-tools mt-3 flex min-w-0 items-center gap-3">
+        {search}
+        {repository}
+        {assignee}
       </div>
     </div>
   );
