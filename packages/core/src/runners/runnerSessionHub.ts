@@ -7,8 +7,6 @@ import {
     DEFAULT_RUNNER_KEEPALIVE_COUNT_MAX,
     DEFAULT_RUNNER_KEEPALIVE_INTERVAL_MS,
     RUNNER_SESSION_CLOSE,
-    RUNNER_SESSION_FORWARD_HOST,
-    RUNNER_SESSION_FORWARD_PORT,
     type InstanceSideChannel,
 } from '@propr/shared';
 import logger from '../utils/logger.js';
@@ -23,15 +21,16 @@ import {
 import type { RunnerSessionHolderRecord } from '@propr/shared';
 import { spkiPemFromSshBlob } from './runnerSshKeys.js';
 import { createInstanceStreamChannel } from './runnerStreamChannel.js';
+import { acceptRunnerForward, openRunnerForward, settlesWithin } from './runnerSessionForwards.js';
 import {
-    RunnerNotConnectedError, cancelPendingFence, createMemoryRunnerFenceQueue, createMemoryRunnerFenceSchedule, sweepDueRunnerFences,
+    RunnerNotConnectedError, RunnerProbeUnsupportedError, cancelPendingFence, createMemoryRunnerFenceQueue, createMemoryRunnerFenceSchedule, sweepDueRunnerFences,
     sweepLostRunnerSessions, type RunnerFenceQueue, type RunnerFenceSchedule, type RunnerSweepContext,
 } from './runnerSessionFences.js';
 import type { RunnerSessionHubOptions, RunnerSessionTransport, RunnerHubSession as Session } from './runnerSessionHubOptions.js';
 
 export type { RunnerSessionHubOptions, RunnerSessionTransport } from './runnerSessionHubOptions.js';
 export {
-    RunnerNotConnectedError, createMemoryRunnerFenceQueue, createMemoryRunnerFenceSchedule, type RunnerFenceClaim, type RunnerFenceQueue,
+    RunnerNotConnectedError, RunnerProbeUnsupportedError, createMemoryRunnerFenceQueue, createMemoryRunnerFenceSchedule, type RunnerFenceClaim, type RunnerFenceQueue,
     type RunnerFenceSchedule, type RunnerFenceScope,
 } from './runnerSessionFences.js';
 
@@ -197,14 +196,8 @@ export class RunnerSessionHub {
             });
 
             client.on('request', (accept, reject, name, info) => {
-                const forward = info as { bindAddr?: string; bindPort?: number } | undefined;
-                if (session && name === 'tcpip-forward' && forward?.bindAddr === RUNNER_SESSION_FORWARD_HOST
-                    && forward.bindPort === RUNNER_SESSION_FORWARD_PORT) {
-                    accept?.();
-                    session.markForwardReady();
-                    return;
-                }
-                reject?.();
+                if (acceptRunnerForward(session, name, info)) accept?.();
+                else reject?.();
             });
             // Nothing but the remote forward is offered: no shell, exec, or forwards into the instance.
             client.on('session', (_accept, reject) => reject());
@@ -246,6 +239,7 @@ export class RunnerSessionHub {
             transport,
             forwardReady,
             markForwardReady,
+            probeForward: false,
             fenceCleared,
             markFenceCleared,
             replaced: false,
@@ -433,17 +427,16 @@ export class RunnerSessionHub {
     /** Fences the holders of runners that stayed disconnected past the lease window. */
     sweepFences(): Promise<string[]> { return sweepDueRunnerFences(this.sweepContext); }
 
-    /** Opens a protocol connection to a runner whose session this process holds, as a byte stream. */
-    async openStream(runnerId: string): Promise<ServerChannel> {
+    /**
+     * Opens a protocol connection to a runner whose session this process holds, as a byte stream; with
+     * `kind` `probe`, a probe channel instead (see `RUNNER_SESSION_PROBE_PORT`), which leaves the protocol
+     * connection in place. Throws {@link RunnerProbeUnsupportedError} for a runner that offers none.
+     */
+    async openStream(runnerId: string, kind: 'channel' | 'probe' = 'channel'): Promise<ServerChannel> {
         const session = this.sessions.get(runnerId);
         if (!session) throw new RunnerNotConnectedError(runnerId);
-        let timer: NodeJS.Timeout | undefined;
-        const ready = await Promise.race([
-            // A channel opens only once the session's runner has no fence pending or being carried out.
-            Promise.all([session.forwardReady, session.fenceCleared]).then(() => true),
-            new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), FORWARD_READY_TIMEOUT_MS); timer.unref(); }),
-        ]);
-        clearTimeout(timer);
+        // A channel opens only once the session's runner has no fence pending or being carried out.
+        const ready = await settlesWithin(Promise.all([session.forwardReady, session.fenceCleared]), FORWARD_READY_TIMEOUT_MS);
         if (!ready) throw new RunnerNotConnectedError(runnerId, 'has not offered its protocol channel');
         if (session.ended) throw new RunnerNotConnectedError(runnerId);
         // A revocation committed through any API process refuses new channels at once, even before its notice arrives.
@@ -452,12 +445,16 @@ export class RunnerSessionHub {
             throw new RunnerNotConnectedError(runnerId, 'is revoked');
         }
         if (session.ended) throw new RunnerNotConnectedError(runnerId);
-        return new Promise((resolve, reject) => {
-            session.client.forwardOut(RUNNER_SESSION_FORWARD_HOST, RUNNER_SESSION_FORWARD_PORT, 'propr-instance', 0, (error, channel) => {
-                if (error) reject(new RunnerNotConnectedError(runnerId, `refused a protocol channel: ${error.message}`));
-                else resolve(channel);
-            });
-        });
+        if (kind === 'probe' && !session.probeForward) throw new RunnerProbeUnsupportedError(runnerId);
+        return openRunnerForward(session, kind);
+    }
+
+    /** Whether the runner's session (held by this process) offers a probe channel; waits for its forwards to be asked for first. */
+    async offersProbeChannel(runnerId: string): Promise<boolean> {
+        const session = this.sessions.get(runnerId);
+        if (!session) return false;
+        await settlesWithin(session.forwardReady, FORWARD_READY_TIMEOUT_MS);
+        return session.probeForward;
     }
 
     /** Opens a protocol connection to a runner whose session this process holds. */

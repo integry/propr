@@ -15,6 +15,13 @@
  * A worker in another process than the API reaches the session through the
  * API's internal channel endpoint, signed with the shared system secret; the
  * API splices that WebSocket's bytes to a new channel on the runner's session.
+ *
+ * A runner also asks for a second remote forward,
+ * {@link RUNNER_SESSION_FORWARD_HOST}:{@link RUNNER_SESSION_PROBE_PORT}: a
+ * channel on it answers only `probe-image` requests (no `hello`), and never
+ * replaces the protocol connection a worker drives runs over. The connection
+ * test probes a runner through it ({@link runnerInternalProbePath} from another
+ * process). A runner that does not offer it predates probe channels.
  */
 
 /** Path of the WebSocket a runner connects to (under `/api` so proxies that route only `/api/*` carry it). */
@@ -29,6 +36,23 @@ export const RUNNER_INTERNAL_CHANNEL_PATH_PREFIX = '/api/internal/runners/';
 /** Internal channel path for a runner id. */
 export function runnerInternalChannelPath(runnerId: string): string {
     return `${RUNNER_INTERNAL_CHANNEL_PATH_PREFIX}${encodeURIComponent(runnerId)}/channel`;
+}
+
+/** Internal path of a probe channel (see {@link RUNNER_SESSION_PROBE_PORT}) for a runner id. */
+export function runnerInternalProbePath(runnerId: string): string {
+    return `${RUNNER_INTERNAL_CHANNEL_PATH_PREFIX}${encodeURIComponent(runnerId)}/probe`;
+}
+
+/** The runner id and channel kind of an internal channel or probe path, or null when the path is neither. */
+export function parseRunnerInternalPath(path: string): { runnerId: string; kind: 'channel' | 'probe' } | null {
+    if (!path.startsWith(RUNNER_INTERNAL_CHANNEL_PATH_PREFIX)) return null;
+    const match = /^([^/]+)\/(channel|probe)$/.exec(path.slice(RUNNER_INTERNAL_CHANNEL_PATH_PREFIX.length));
+    if (!match) return null;
+    try {
+        return { runnerId: decodeURIComponent(match[1]), kind: match[2] as 'channel' | 'probe' };
+    } catch {
+        return null;
+    }
 }
 
 /** The runner id in an internal channel path, or null when the path is not one. */
@@ -58,6 +82,8 @@ export function runnerChannelSignaturePayload(runnerId: string, timestamp: numbe
 /** The virtual address of the runner's remote forward; never bound to a socket on either side. */
 export const RUNNER_SESSION_FORWARD_HOST = 'propr-runner';
 export const RUNNER_SESSION_FORWARD_PORT = 1;
+/** The virtual port of the runner's probe forward: channels answering `probe-image` only, beside the protocol connection. */
+export const RUNNER_SESSION_PROBE_PORT = 2;
 
 /** How often each side of a session sends a keepalive when the session is otherwise quiet. */
 export const DEFAULT_RUNNER_KEEPALIVE_INTERVAL_MS = 15_000;

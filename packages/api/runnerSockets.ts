@@ -5,9 +5,9 @@ import WebSocket, { WebSocketServer, createWebSocketStream } from 'ws';
 import {
   RUNNER_CONNECT_PATH,
   RUNNER_SESSION_SUBPROTOCOL,
-  parseRunnerInternalChannelPath,
+  parseRunnerInternalPath,
 } from '@propr/shared';
-import { RunnerNotConnectedError, verifyRunnerChannelRequest, type RunnerSessionHub } from '@propr/core';
+import { RUNNER_PROBE_UNSUPPORTED_STATUS, RunnerNotConnectedError, verifyRunnerChannelRequest, type RunnerSessionHub } from '@propr/core';
 
 /**
  * The runner WebSocket endpoints, separate from the dashboard's Socket.IO
@@ -20,6 +20,9 @@ import { RunnerNotConnectedError, verifyRunnerChannelRequest, type RunnerSession
  *     protocol connection to a runner whose session this process holds. The
  *     request is signed with `SYSTEM_TASK_SECRET`; the socket is spliced to a
  *     new channel on the runner's session.
+ *   - `/api/internal/runners/:id/probe`: the same, spliced to a probe channel
+ *     (answers `probe-image` only, beside the protocol connection, which it
+ *     never replaces). Refused with HTTP 501 when the runner offers none.
  *
  * Upgrades are handled on the HTTP server directly, never through the Express
  * pipeline, so runner sessions and their keepalives are not idle-shutdown
@@ -36,7 +39,8 @@ export interface RunnerSocketOptions {
 
 function refuseUpgrade(socket: Duplex, status: number, message: string): void {
   const body = JSON.stringify({ error: message });
-  socket.end(`HTTP/1.1 ${status} ${status === 401 ? 'Unauthorized' : status === 409 ? 'Conflict' : 'Bad Request'}\r\n`
+  const text = { 401: 'Unauthorized', 409: 'Conflict', 501: 'Not Implemented' }[status] ?? 'Bad Request';
+  socket.end(`HTTP/1.1 ${status} ${text}\r\n`
     + 'Content-Type: application/json\r\nConnection: close\r\n'
     + `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
 }
@@ -69,11 +73,11 @@ export function attachRunnerSockets(server: HttpServer, options: RunnerSocketOpt
     });
   };
 
-  const spliceChannel = async (socket: WebSocket, runnerId: string) => {
+  const spliceChannel = async (socket: WebSocket, runnerId: string, kind: 'channel' | 'probe') => {
     const stream = createWebSocketStream(socket);
     stream.on('error', () => undefined);
     try {
-      const channel = await options.hub.openStream(runnerId);
+      const channel = await options.hub.openStream(runnerId, kind);
       channel.on('error', () => undefined);
       pipeline(stream, channel, () => undefined);
       pipeline(channel, stream, () => undefined);
@@ -88,8 +92,9 @@ export function attachRunnerSockets(server: HttpServer, options: RunnerSocketOpt
       wss.handleUpgrade(request, socket, head, acceptRunner);
       return;
     }
-    const runnerId = parseRunnerInternalChannelPath(path);
-    if (runnerId === null) return;
+    const internal = parseRunnerInternalPath(path);
+    if (internal === null) return;
+    const { runnerId, kind } = internal;
     if (!verifyRunnerChannelRequest(runnerId, request.headers, environment, now())) {
       refuseUpgrade(socket, 401, 'Runner channel requests must be signed with the system secret');
       return;
@@ -98,7 +103,15 @@ export function attachRunnerSockets(server: HttpServer, options: RunnerSocketOpt
       refuseUpgrade(socket, 409, `This API process holds no session of runner ${runnerId}`);
       return;
     }
-    wss.handleUpgrade(request, socket, head, ws => void spliceChannel(ws, runnerId));
+    if (kind === 'probe') {
+      void options.hub.offersProbeChannel(runnerId).then((offered) => {
+        if (socket.destroyed) return;
+        if (!offered) refuseUpgrade(socket, RUNNER_PROBE_UNSUPPORTED_STATUS, `Runner ${runnerId} does not offer a probe channel`);
+        else wss.handleUpgrade(request, socket, head, ws => void spliceChannel(ws, runnerId, kind));
+      });
+      return;
+    }
+    wss.handleUpgrade(request, socket, head, ws => void spliceChannel(ws, runnerId, kind));
   };
 
   server.on('upgrade', onUpgrade);

@@ -12,7 +12,11 @@
  *   is refused with how to enable emulation there.
  * - Runtime packages: a derived image per base digest and package list digest
  *   (the instance's generated Dockerfile), reused by later runs; images no run
- *   used for the retention period are pruned.
+ *   used for the retention period are pruned. Pruning is coordinated with
+ *   preparation and startup: a preparation waits out a removal of its tag in
+ *   flight (and then builds it again), an image a preparation returned is held
+ *   for {@link RUNNER_PREPARED_IMAGE_HOLD_MS}, and one a run is being created
+ *   from is never removed, so an image a preparation returned stays usable.
  */
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { platform } from "node:os";
@@ -20,17 +24,20 @@ import { join } from "node:path";
 import {
   DEFAULT_RUNNER_RUNTIME_IMAGE_RETENTION_MS,
   RUNNER_IMAGE_PROBE_COMMAND,
-  RUNNER_RUNTIME_IMAGE_REPOSITORY,
   RUNNER_RUNTIME_IMAGE_LABELS,
   agentImageProbeRefusal,
   agentImagePullRefusal,
   isDigestImageReference,
+  isRunnerRuntimeImage,
   runnerImageExecution,
   runnerRuntimeImageTag,
   type RunnerImageProbe,
   type RunnerRequestMap,
 } from "@propr/shared";
 import type { RunnerExecutionBackend } from "./backend.js";
+
+/** How long an image a preparation returned (built or reused) is kept from pruning, for the run that asked for it to start. */
+export const RUNNER_PREPARED_IMAGE_HOLD_MS = 60 * 60_000;
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -85,6 +92,12 @@ type BuildResult = RunnerRequestMap["build-runtime-image"]["result"];
 /** Derived runtime package images on this runner: built once per base and package list, reused, pruned when unused. */
 export class RunnerRuntimeImages {
   private readonly building = new Map<string, Promise<BuildResult>>();
+  /** Removals in flight, by tag: a preparation of that tag waits for it to settle, then builds the image again. */
+  private readonly removing = new Map<string, Promise<void>>();
+  /** Images a preparation returned, with until when they are kept from pruning. */
+  private readonly held = new Map<string, number>();
+  /** Images runs are being created from right now, with how many. */
+  private readonly starting = new Map<string, number>();
   private readonly usagePath: string;
   private pruning?: Promise<string[]>;
 
@@ -114,10 +127,52 @@ export class RunnerRuntimeImages {
 
   /** Records that a run used `image` now, when it is a derived image of this runner. */
   touch(image: string): void {
-    if (!image.startsWith(`${RUNNER_RUNTIME_IMAGE_REPOSITORY}:`)) return;
+    if (!isRunnerRuntimeImage(image)) return;
     const usage = this.readUsage();
     usage[image] = this.now();
     this.writeUsage(usage);
+  }
+
+  /** Whether pruning must leave `image` alone: being built, returned by a preparation not long ago, or a run is being created from it. */
+  private protectedFromPrune(image: string): boolean {
+    if (this.building.has(image) || (this.starting.get(image) ?? 0) > 0) return true;
+    const until = this.held.get(image);
+    if (until === undefined) return false;
+    if (until > this.now()) return true;
+    this.held.delete(image);
+    return false;
+  }
+
+  private hold(image: string): void {
+    this.held.set(image, this.now() + RUNNER_PREPARED_IMAGE_HOLD_MS);
+  }
+
+  /**
+   * Marks `image` as one a run is being created from, once any removal of it
+   * in flight has settled: pruning leaves it alone until `release` is called
+   * (once the container exists, the engine itself refuses to remove its image).
+   * Resolves with whether the image is present.
+   */
+  async beginStart(image: string): Promise<{ present: boolean; release: () => void }> {
+    const derived = isRunnerRuntimeImage(image);
+    if (derived) {
+      this.starting.set(image, (this.starting.get(image) ?? 0) + 1);
+      await this.removing.get(image);
+    }
+    let released = false;
+    const release = () => {
+      if (!derived || released) return;
+      released = true;
+      const count = (this.starting.get(image) ?? 1) - 1;
+      if (count > 0) this.starting.set(image, count);
+      else this.starting.delete(image);
+    };
+    try {
+      return { present: await this.options.backend.imageArchitecture(image) !== null, release };
+    } catch (error) {
+      release();
+      throw error;
+    }
   }
 
   /** Builds the derived image of a request, or reuses it when this base and package list already have one. */
@@ -134,8 +189,12 @@ export class RunnerRuntimeImages {
 
   private async buildTag(tag: string, request: BuildRequest, onProgress: (line: string) => void): Promise<BuildResult> {
     const { backend } = this.options;
+    // A removal of this tag that started before this preparation finishes first: the image is then
+    // built again rather than reused while it is being deleted.
+    await this.removing.get(tag);
     if (await backend.imageArchitecture(tag) !== null) {
       this.touch(tag);
+      this.hold(tag);
       return { image: tag, reused: true };
     }
     await ensureAgentImage(backend, request.baseImage, onProgress);
@@ -146,13 +205,18 @@ export class RunnerRuntimeImages {
       [RUNNER_RUNTIME_IMAGE_LABELS.packagesDigest]: request.packagesDigest,
     }, onProgress);
     this.touch(tag);
+    this.hold(tag);
     return { image: tag, reused: false };
   }
 
   /**
    * Removes derived images no run used within the retention period (an image
-   * never recorded counts from its creation), except those `inUse` and those
-   * being built. Returns the removed references.
+   * never recorded counts from its creation), except those `inUse`, those
+   * being built, those a preparation returned within
+   * {@link RUNNER_PREPARED_IMAGE_HOLD_MS} and those a run is being created
+   * from. Each image is checked again right before its removal starts, which
+   * is recorded at once so a preparation of it waits for it. Returns the
+   * removed references.
    */
   prune(inUse: ReadonlySet<string> = new Set()): Promise<string[]> {
     return this.pruning ??= this.pruneOnce(inUse).finally(() => { this.pruning = undefined; });
@@ -161,18 +225,24 @@ export class RunnerRuntimeImages {
   private async pruneOnce(inUse: ReadonlySet<string>): Promise<string[]> {
     const { backend } = this.options;
     const images = await backend.listImages({ [RUNNER_RUNTIME_IMAGE_LABELS.marker]: "true" });
-    const usage = this.readUsage();
-    const cutoff = this.now() - this.retentionMs;
     const removed: string[] = [];
     for (const image of images) {
-      if (inUse.has(image.reference) || this.building.has(image.reference)) continue;
-      const lastUsed = usage[image.reference] ?? image.createdAt;
-      if (lastUsed > cutoff) continue;
+      // Decided and recorded without an await in between, against the usage as it is now (a
+      // preparation since this prune started touched it): a preparation either got its tag in
+      // first, and the image is kept, or it finds the removal recorded and waits for it.
+      if (inUse.has(image.reference) || this.protectedFromPrune(image.reference)) continue;
+      const lastUsed = this.readUsage()[image.reference] ?? image.createdAt;
+      if (lastUsed > this.now() - this.retentionMs) continue;
+      const removal = backend.removeImage(image.reference);
+      const settled = removal.then(() => undefined, () => undefined);
+      this.removing.set(image.reference, settled);
       try {
-        await backend.removeImage(image.reference);
+        await removal;
         removed.push(image.reference);
       } catch (error) {
         this.options.log?.(`could not remove runtime package image ${image.reference}: ${errorText(error)}`);
+      } finally {
+        if (this.removing.get(image.reference) === settled) this.removing.delete(image.reference);
       }
     }
     const listed = new Set(images.map(image => image.reference));

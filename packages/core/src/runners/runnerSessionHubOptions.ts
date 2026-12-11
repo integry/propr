@@ -58,6 +58,8 @@ export interface RunnerHubSession {
     transport: RunnerSessionTransport;
     forwardReady: Promise<void>;
     markForwardReady: () => void;
+    /** Whether the runner offered its probe forward (asked for before its protocol forward, so known once that is ready). */
+    probeForward: boolean;
     /** Settles once the fence owed to an earlier disconnect is cancelled (or carried out); no channel opens before. */
     fenceCleared: Promise<void>;
     markFenceCleared: () => void;

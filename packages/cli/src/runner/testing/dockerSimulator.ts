@@ -113,6 +113,8 @@ export class DockerSimulator implements RunnerExecutionBackend {
   readonly imageMeta = new Map<string, { labels: Record<string, string>; createdAt: number }>();
   readonly builds: SimulatedBuild[] = [];
   readonly removedImages: string[] = [];
+  /** Awaited before a `removeImage` takes effect (a slow engine still deleting the image). */
+  beforeImageRemove?: (reference: string) => Promise<void>;
   /** When set, `buildImage` fails with this error. */
   buildError?: string;
   private readonly attachments = new Map<string, Set<Attachment>>();
@@ -157,6 +159,7 @@ export class DockerSimulator implements RunnerExecutionBackend {
   }
 
   async removeImage(reference: string): Promise<void> {
+    await this.beforeImageRemove?.(reference);
     if ([...this.containers.values()].some(container => container.image === reference)) return;
     if (this.images.delete(reference)) this.removedImages.push(reference);
     this.imageMeta.delete(reference);

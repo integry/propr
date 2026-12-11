@@ -894,15 +894,50 @@ test('the connection test reports a runner refused by the image probe, and an em
     assert.match(refused?.error ?? '', /linux\/amd64 only/);
     const emulated = await checkRemoteRuntimeReadiness(claude, 'remote', {}, deps({ image: IMAGE, execution: 'emulated', engineArchitecture: 'arm64', probedAt }));
     assert.deepEqual(emulated, { runtime: 'remote', ready: true, detail: 'Remote runner laptop, agent image under emulation on its arm64 engine (runs are slower)' });
-    // A probe of another image than the one now configured says nothing about it.
+    // A probe of another image than the one now configured says nothing about it (and this runner cannot be probed now).
+    const unprobeable = { probeRemoteRunnerImage: async () => { throw new Error('Runner laptop does not offer a probe channel'); }, recordRemoteRunnerImageStatus: async () => undefined };
     const stale = await checkRemoteRuntimeReadiness(claude, 'remote', { PROPR_REMOTE_RUNNER_IMAGE: `ghcr.io/integry/propr-agent@sha256:${'e'.repeat(64)}` },
-        deps({ image: IMAGE, execution: 'refused', probedAt, error: 'old' }));
+        { ...deps({ image: IMAGE, execution: 'refused', probedAt, error: 'old' }), ...unprobeable });
     assert.equal(stale?.ready, true);
+    assert.match(stale?.detail ?? '', /has not been probed on it: Runner laptop does not offer a probe channel/);
     const pinned = await checkRemoteRuntimeReadiness({ type: 'claude', cliVersionType: 'specific', cliVersion: '1.0.0' } as never, 'remote', {}, deps(undefined));
     assert.equal(pinned?.ready, false);
     assert.match(pinned?.error ?? '', /CLI version in its agent image/);
     const tagged = await checkRemoteRuntimeReadiness(claude, 'remote', { PROPR_REMOTE_RUNNER_IMAGE: 'ghcr.io/integry/propr-agent:latest' }, deps(undefined));
     assert.match(tagged?.error ?? '', /must name the agent image by digest/);
-    const underscored = await checkRemoteRuntimeReadiness(claude, 'remote', { PROPR_REMOTE_RUNNER_IMAGE: `ghcr.io/acme/propr_agent@sha256:${'e'.repeat(64)}` }, deps(undefined));
+    const underscored = await checkRemoteRuntimeReadiness(claude, 'remote', { PROPR_REMOTE_RUNNER_IMAGE: `ghcr.io/acme/propr_agent@sha256:${'e'.repeat(64)}` }, { ...deps(undefined), ...unprobeable });
     assert.equal(underscored?.ready, true);
+});
+
+test('the connection test probes the configured image on the runner now, records the outcome, and falls back to the recorded one only when it cannot', async () => {
+    const { checkRemoteRuntimeReadiness } = await import('../packages/core/src/agents/runtime/remoteRuntimeReadiness.ts');
+    const claude = { type: 'claude' } as never;
+    const environment = { PROPR_REMOTE_RUNNER_IMAGE: IMAGE };
+    const recorded: Array<{ runnerId: string; status: RemoteRunnerAgentImageStatus }> = [];
+    const probed: Array<[string, string]> = [];
+    const base = (stored: RemoteRunnerAgentImageStatus | undefined, answer: () => Promise<{ ok: true; probe: never } | { ok: false; error: string }>) => ({
+        remoteRunnerConnected: async () => true, runnerId: 'laptop', remoteRunnerImageStatus: async () => stored,
+        probeRemoteRunnerImage: async (runnerId: string, image: string) => { probed.push([runnerId, image]); return answer(); },
+        recordRemoteRunnerImageStatus: async (runnerId: string, status: RemoteRunnerAgentImageStatus) => { recorded.push({ runnerId, status }); },
+    });
+    const oldRefusal: RemoteRunnerAgentImageStatus = { image: IMAGE, execution: 'refused', probedAt: '2026-12-01T00:00:00.000Z', error: 'linux/amd64 only (before emulation was enabled)' };
+
+    // A refusal recorded before emulation was enabled does not outlive the fix: the fresh probe decides.
+    const fixed = await checkRemoteRuntimeReadiness(claude, 'remote', environment, base(oldRefusal, async () => ({
+        ok: true, probe: { image: IMAGE, architecture: 'amd64', engineArchitecture: 'arm64', execution: 'emulated' } as never,
+    })));
+    assert.deepEqual(fixed, { runtime: 'remote', ready: true, detail: 'Remote runner laptop, agent image under emulation on its arm64 engine (runs are slower)' });
+    assert.deepEqual(probed, [['laptop', IMAGE]]);
+    assert.equal(recorded.at(-1)?.status.execution, 'emulated', 'the fresh outcome replaces the recorded refusal');
+
+    // A runner never probed for this image is not reported ready when the image does not start on it.
+    const never = await checkRemoteRuntimeReadiness(claude, 'remote', environment, base(undefined, async () => ({ ok: false, error: `The agent image ${IMAGE} is linux/amd64 only and did not start` })));
+    assert.equal(never?.ready, false);
+    assert.match(never?.error ?? '', /linux\/amd64 only and did not start/);
+    assert.equal(recorded.at(-1)?.status.execution, 'refused');
+
+    // When the runner cannot be probed now (it predates probe channels), the recorded outcome stands and the check says so.
+    const fallback = await checkRemoteRuntimeReadiness(claude, 'remote', environment, base(oldRefusal, async () => { throw new Error('Runner laptop does not offer a probe channel'); }));
+    assert.equal(fallback?.ready, false);
+    assert.match(fallback?.error ?? '', /before emulation was enabled.*recorded 2026-12-01.*could not be probed now: Runner laptop does not offer a probe channel/);
 });

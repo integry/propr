@@ -126,6 +126,7 @@ export async function runDialOutRunner(options: DialOutRunnerOptions): Promise<v
         },
       );
     },
+    onProbeChannel: (stream) => runner.serveProbe(createOwnedStreamRunnerChannel(stream)),
     log,
     onStatus: status => writeStatus(options.statusPath, config, status),
     ...options.dialOut,

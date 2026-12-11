@@ -106,6 +106,11 @@ export function runnerRuntimeImageTag(baseImage: string, packagesDigest: string)
     return `${RUNNER_RUNTIME_IMAGE_REPOSITORY}:${digest.slice(0, 16)}-${packagesDigest.slice(0, 16)}`;
 }
 
+/** Whether `image` is a derived runtime package image (built on the runner, never pulled from a registry). */
+export function isRunnerRuntimeImage(image: string): boolean {
+    return image.startsWith(`${RUNNER_RUNTIME_IMAGE_REPOSITORY}:`);
+}
+
 /** How to let an engine run linux/amd64 images, for the host the runner reports. */
 export function agentImageEmulationAdvice(os: string, engineOperatingSystem?: string): string {
     const desktop = os === 'darwin' || /docker desktop/i.test(engineOperatingSystem ?? '');

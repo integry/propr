@@ -82,6 +82,12 @@ export interface RemoteRunnerRuntimeOptions {
     recordImageStatus?: (runnerId: string, status: RemoteRunnerAgentImageStatus) => Promise<void>;
 }
 
+/**
+ * How long the connection test waits for a probe (which pulls a missing image first). A pull that
+ * takes longer goes on on the runner, so checking again once it is done probes at once.
+ */
+export const REMOTE_RUNNER_CHECK_PROBE_TIMEOUT_MS = 2 * 60_000;
+
 /** How long a probe outcome is reused: an accepted runner for an hour, a refused one for a minute (so enabling emulation takes effect). */
 const PROBE_TTL_MS = { accepted: 60 * 60_000, refused: 60_000 };
 
@@ -108,6 +114,15 @@ export async function remoteRunnerConnected(runnerId: string, environment: NodeJ
     const { getProcessRunnerSessionHub } = await import('../../runners/runnerSessionHub.js');
     if (getProcessRunnerSessionHub()?.hasSession(runnerId)) return true;
     return !!await (await sessionDirectory(environment)).lookup(runnerId);
+}
+
+/**
+ * Probes `image` on a connected runner through its probe channel (see `probeRunnerAgentImage`):
+ * beside the protocol connection a worker drives its runs over, which it never replaces.
+ */
+export async function probeRemoteRunnerAgentImage(runnerId: string, image: string, environment: NodeJS.ProcessEnv = process.env, probeTimeoutMs = REMOTE_RUNNER_CHECK_PROBE_TIMEOUT_MS) {
+    const { probeRunnerAgentImage } = await import('../../runners/runnerChannelClient.js');
+    return probeRunnerAgentImage(runnerId, image, { directory: await sessionDirectory(environment), environment, probeTimeoutMs });
 }
 
 function settingNumber(value: string | undefined): number | undefined {

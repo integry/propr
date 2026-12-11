@@ -1,5 +1,5 @@
 import type { AgentConfig } from '../types.js';
-import { isDigestImageReference, type RemoteRunnerAgentImageStatus } from '@propr/shared';
+import { isDigestImageReference, type RemoteRunnerAgentImageStatus, type RunnerImageProbe } from '@propr/shared';
 import { redactSecrets } from '../../utils/secretRedaction.js';
 import { MachinesClient, MachinesHttpError, type MachinesApi } from './fly/api.js';
 import { flyCliVersionRefusal } from './fly/flyCliVersions.js';
@@ -37,6 +37,14 @@ export interface RemoteRuntimeReadinessDeps {
     runnerId?: string;
     /** The last agent image probe kept on the runner record; defaults to the runners table. */
     remoteRunnerImageStatus?: (runnerId: string) => Promise<RemoteRunnerAgentImageStatus | undefined>;
+    /**
+     * Probes the agent image on the connected runner through its probe channel (beside the worker's
+     * protocol connection, never replacing it): the runner's answer, or throws when it cannot be asked
+     * (a runner predating probe channels, a lost channel). Defaults to the runner's session.
+     */
+    probeRemoteRunnerImage?: (runnerId: string, image: string) => Promise<{ ok: true; probe: RunnerImageProbe } | { ok: false; error: string }>;
+    /** Keeps a fresh probe's outcome on the runner record; defaults to the runners table (best effort). */
+    recordRemoteRunnerImageStatus?: (runnerId: string, status: RemoteRunnerAgentImageStatus) => Promise<void>;
 }
 
 function statusOf(error: unknown): number | undefined {
@@ -126,19 +134,53 @@ async function remoteRunnerConfigRefusal(config: AgentConfig, environment: NodeJ
     }
 }
 
-/** A connected runner: the run probe's outcome (enrolment, or a run on it) refuses one whose engine cannot start the amd64 image. */
-async function remoteRunnerImageReadiness(id: string, environment: NodeJS.ProcessEnv, deps: RemoteRuntimeReadinessDeps): Promise<RemoteRuntimeReadiness> {
+/** Readiness from a probe outcome of the configured image (fresh, or the one last recorded). */
+function imageStatusReadiness(id: string, status: RemoteRunnerAgentImageStatus | undefined, note = ''): RemoteRuntimeReadiness {
     const runtime = 'remote' as const;
-    const { readRemoteRunnerAgentImageStatus, REMOTE_RUNNER_IMAGE_SETTING } = await import('./remote/remoteRunnerImage.js');
-    const configuredImage = environment[REMOTE_RUNNER_IMAGE_SETTING]?.trim();
-    const status = await (deps.remoteRunnerImageStatus ?? readRemoteRunnerAgentImageStatus)(id).catch(() => undefined);
-    // A probe of another image than the one configured now says nothing about it.
-    const current = status && (!configuredImage || status.image === configuredImage) ? status : undefined;
-    if (current?.execution === 'refused') return { runtime, ready: false, error: current.error ?? `Runner ${id} cannot start the agent image.` };
-    if (current?.execution === 'emulated') {
-        return { runtime, ready: true, detail: `Remote runner ${id}, agent image under emulation on its ${current.engineArchitecture ?? 'non-amd64'} engine (runs are slower)` };
+    if (status?.execution === 'refused') return { runtime, ready: false, error: `${status.error ?? `Runner ${id} cannot start the agent image.`}${note}` };
+    if (status?.execution === 'emulated') {
+        return { runtime, ready: true, detail: `Remote runner ${id}, agent image under emulation on its ${status.engineArchitecture ?? 'non-amd64'} engine (runs are slower)${note}` };
     }
-    return { runtime, ready: true, detail: `Remote runner ${id}` };
+    return { runtime, ready: true, detail: `Remote runner ${id}${note}` };
+}
+
+/**
+ * A connected runner: the configured agent image (by digest) is probed on it now, through the
+ * runner's probe channel, so the check neither trusts a result recorded before an emulation fix
+ * nor reports a runner that was never probed as ready; the outcome is recorded on the runner. The
+ * probe channel never replaces the protocol connection a worker drives runs over. Without a
+ * configured image, or when the runner cannot be probed that way (it predates probe channels),
+ * the outcome last recorded (enrolment, or a run) stands, and the check says so.
+ */
+async function remoteRunnerImageReadiness(id: string, environment: NodeJS.ProcessEnv, deps: RemoteRuntimeReadinessDeps): Promise<RemoteRuntimeReadiness> {
+    const {
+        agentImageStatus, readRemoteRunnerAgentImageStatus, recordRemoteRunnerAgentImageStatus, REMOTE_RUNNER_IMAGE_SETTING,
+    } = await import('./remote/remoteRunnerImage.js');
+    const configuredImage = environment[REMOTE_RUNNER_IMAGE_SETTING]?.trim();
+    const recorded = async () => {
+        const status = await (deps.remoteRunnerImageStatus ?? readRemoteRunnerAgentImageStatus)(id).catch(() => undefined);
+        // A probe of another image than the one configured now says nothing about it.
+        return status && (!configuredImage || status.image === configuredImage) ? status : undefined;
+    };
+    if (!configuredImage) return imageStatusReadiness(id, await recorded());
+    let probeFailure: string;
+    try {
+        const probe = deps.probeRemoteRunnerImage ?? (async (runnerId: string, image: string) => {
+            const { probeRemoteRunnerAgentImage } = await import('./remoteRunnerRuntime.js');
+            return probeRemoteRunnerAgentImage(runnerId, image, environment);
+        });
+        const outcome = await probe(id, configuredImage);
+        const status = agentImageStatus(configuredImage, outcome.ok ? { probe: outcome.probe } : { error: outcome.error });
+        await (deps.recordRemoteRunnerImageStatus ?? recordRemoteRunnerAgentImageStatus)(id, status).catch(() => undefined);
+        return imageStatusReadiness(id, status);
+    } catch (error) {
+        probeFailure = redactSecrets((error as Error).message).slice(0, 300);
+    }
+    const status = await recorded();
+    const note = status
+        ? ` (from the probe recorded ${status.probedAt}; the image could not be probed now: ${probeFailure})`
+        : ` (the agent image has not been probed on it: ${probeFailure}; its first run probes it)`;
+    return imageStatusReadiness(id, status, note);
 }
 
 /** Readiness for agents on Sprites, Fly Machines or a remote runner (`deps.runnerId`, default the kind); undefined for any other runtime (Docker keeps its image checks). */

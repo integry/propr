@@ -11,6 +11,15 @@ export class RunnerNotConnectedError extends Error {
     }
 }
 
+/** The runner is connected but offers no probe channel (it predates them): a probe would need its protocol connection. */
+export class RunnerProbeUnsupportedError extends Error {
+    readonly code = 'RUNNER_PROBE_UNSUPPORTED';
+    constructor(readonly runnerId: string) {
+        super(`Runner ${runnerId} does not offer a probe channel; update propr on the runner to probe it from the connection test`);
+        this.name = 'RunnerProbeUnsupportedError';
+    }
+}
+
 /** Deadlines kept per runner (the watch over live sessions). */
 export interface RunnerFenceSchedule {
     schedule(runnerId: string, dueAt: number): Promise<void>;

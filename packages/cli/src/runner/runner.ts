@@ -34,6 +34,7 @@ import {
   renderDockerResourceArgs,
   renderDockerRunArgs,
   isDigestImageReference,
+  isRunnerRuntimeImage,
   runnerImageExecution,
   type InstanceToRunnerMessage,
   type RunnerCapabilities,
@@ -541,6 +542,8 @@ export class ProprRunner {
   private pruneTimer?: NodeJS.Timeout;
   /** Derived runtime package images this runner builds and prunes. */
   readonly runtimeImages: RunnerRuntimeImages;
+  /** Agent image probes in flight, by image. */
+  private readonly probing = new Map<string, Promise<RunnerRequestMap["probe-image"]["result"]>>();
   private stopped = false;
   /**
    * Containers this runner created and dropped, whose removal has not succeeded yet: the lease
@@ -812,6 +815,35 @@ export class ProprRunner {
     });
   }
 
+  /**
+   * Serves a probe channel: answers `probe-image` requests (shared with a probe of the same image
+   * in flight) and refuses any other operation. It sends no `hello` and never replaces the
+   * protocol connection, so the instance can probe the runner while a worker drives its runs.
+   */
+  serveProbe(channel: RunnerSideChannel): void {
+    channel.onMessage((message) => {
+      if (message.type !== "request") return;
+      const { id, request } = message;
+      const answer = request.op === "probe-image"
+        ? this.probeImage(request.image)
+        : Promise.reject(new Error(`A probe channel answers probe-image only, not ${(request as { op?: unknown }).op}`));
+      answer.then(
+        (result) => { if (!channel.closed) channel.send({ type: "response", id, ok: true, result }); },
+        (error: unknown) => { if (!channel.closed) channel.send({ type: "response", id, ok: false, error: errorMessage(error) }); },
+      );
+    });
+  }
+
+  /** The run probe of `image`; concurrent probes of one image (a run's and the connection test's) share one. */
+  private probeImage(image: string): Promise<RunnerRequestMap["probe-image"]["result"]> {
+    const pending = this.probing.get(image);
+    if (pending) return pending;
+    const probe = probeAgentImage(this.backend, image, { onProgress: line => this.log(`pull ${image}: ${line}`) })
+      .finally(() => this.probing.delete(image));
+    this.probing.set(image, probe);
+    return probe;
+  }
+
   /** Stops the lease clock and detaches from every run, leaving containers and spools for a successor. */
   async shutdown(): Promise<void> {
     this.stopped = true;
@@ -892,7 +924,7 @@ export class ProprRunner {
     switch (request.op) {
       case "capabilities": return this.capabilities(request.image);
       case "prepare-image": return this.prepareImage(request.image);
-      case "probe-image": return probeAgentImage(this.backend, request.image, { onProgress: line => this.log(`pull ${request.image}: ${line}`) });
+      case "probe-image": return this.probeImage(request.image);
       case "build-runtime-image": return this.runtimeImages.build(request, line => this.log(`build ${request.packagesDigest}: ${line}`));
       case "start": return this.startRun(request);
       case "renew-lease": return Promise.resolve(this.renewLease(request.runId, request.leaseMs));
@@ -1020,9 +1052,17 @@ export class ProprRunner {
     const proceed = () => {
       if (!this.live(run)) throw new RunCancelledError(`Run ${runId} was removed while it was starting`);
     };
+    // Pruning leaves the run's image alone until its container exists (the engine then refuses to remove it).
+    let releaseImage = () => {};
     try {
-      if (await this.backend.imageArchitecture(spec.profile.image) === null) {
+      const image = await this.runtimeImages.beginStart(spec.profile.image);
+      releaseImage = image.release;
+      if (!image.present) {
         proceed();
+        // A derived runtime package image exists only on this runner: it is never pulled from a registry.
+        if (isRunnerRuntimeImage(spec.profile.image)) {
+          throw new Error(`Runtime package image ${spec.profile.image} is not present on the runner; the next run's preparation builds it again`);
+        }
         // `pull: 'never'` runs only an image already present: a missing one fails the start, unpulled.
         if (spec.pull === "never") throw new Error(`Image ${spec.profile.image} is not present on the runner and the run's pull policy is never`);
         this.emit(run, { kind: "startup", step: "pull", status: "started", detail: spec.profile.image });
@@ -1047,6 +1087,7 @@ export class ProprRunner {
         this.addOrphan(container);
       } finally {
         rmSync(envFile, { force: true });
+        releaseImage();
       }
       proceed();
       this.emit(run, { kind: "lifecycle", state: "created" });
@@ -1071,6 +1112,7 @@ export class ProprRunner {
       this.orphans.delete(container);
       this.saveOrphans();
     } catch (error) {
+      releaseImage();
       run.attachment?.detach();
       const cancelled = !this.live(run);
       if (!cancelled) {
