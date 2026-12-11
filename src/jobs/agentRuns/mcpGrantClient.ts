@@ -189,9 +189,9 @@ export async function requestAgentRunMcpGrant(runId: string, phase: AgentRunPhas
         throw new AgentRunMcpGrantError('ProPR MCP grant response is malformed', null, 'INVALID_RESPONSE');
     }
     const scopes = Array.isArray(payload.scopes) ? payload.scopes.filter((scope): scope is string => typeof scope === 'string') : [];
-    if (plan.transport === 'reachable-url') return { grantId, phase, url: plan.url, token, expiresAt, network: null, transport: 'reachable-url', scopes };
-    // The URL is the loopback end of the runtime's per-run SSH reverse forward.
-    if (plan.transport === 'ssh-reverse-forward') return { grantId, phase, url: plan.url, token, expiresAt, network: null, transport: 'ssh-reverse-forward', scopes };
+    // A reachable URL, or the loopback end of the runtime's per-run SSH reverse
+    // forward or of the forward on the remote runner's connection.
+    if (plan.transport !== 'private-network') return { grantId, phase, url: plan.url, token, expiresAt, network: null, transport: plan.transport, scopes };
     // An explicit worker-side URL wins: it describes the network the worker launches containers on.
     const mcpUrl = environment.PROPR_AGENT_MCP_URL || (typeof url === 'string' && url ? url : agentContainerMcpUrl(environment));
     // A custom endpoint does not authorize joining any Compose network.

@@ -79,6 +79,7 @@ export const AgentRunAdmissionRuntime = component('AgentRunAdmissionRuntime', z.
     restrictedNetwork: z.boolean().describe('Outbound traffic can be confined to the run\'s host/port allowlist.'),
     mcpPrivateNetwork: z.boolean().describe('Runs can join the private network that reaches ProPR MCP.'),
     mcpReachableUrl: z.boolean().describe('Runs can reach ProPR MCP at a reachable URL with a per-run token (the fallback without private networking).'),
+    mcpRunnerForward: z.boolean().optional().describe('Runs on a remote runner reach ProPR MCP over a forward on the runner connection to the internal API.'),
     reattach: z.boolean(),
   }),
   network: z.object({
@@ -91,7 +92,7 @@ export const AgentRunAdmissionRuntime = component('AgentRunAdmissionRuntime', z.
     unavailable: z.string().optional(),
   }),
   mcp: z.object({
-    transport: z.enum(['private-network', 'reachable-url', 'ssh-reverse-forward', 'unavailable']).describe('How runs granted ProPR MCP reach it on this runtime.'),
+    transport: z.enum(['private-network', 'reachable-url', 'ssh-reverse-forward', 'runner-forward', 'unavailable']).describe('How runs granted ProPR MCP reach it on this runtime.'),
     reason: z.string(),
   }),
 }), 'What the default agent runtime can enforce. Admission refuses a run whose spec needs a capability its runtime lacks.');
@@ -147,6 +148,7 @@ const ExecutionRuntimeCapability = z.object({
   mcpPrivateNetwork: z.boolean(),
   mcpReachableUrl: z.boolean(),
   mcpReverseForward: z.boolean(),
+  mcpRunnerForward: z.boolean().optional().describe('ProPR MCP reaches the run over a forward on a remote runner connection.'),
   mcpUnavailable: z.string().optional().describe('Configuration guidance when agent runs cannot reach ProPR MCP.'),
   reattach: z.boolean(),
   workspaceTransports: z.array(z.enum(['bind', 'clone', 'none'])),
