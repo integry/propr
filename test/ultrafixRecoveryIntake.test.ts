@@ -373,7 +373,7 @@ describe('Ultrafix recovery through the real intake entry points', () => {
 
         await pollForPullRequestComments({ paginate } as never, `${OWNER}/${REPO}`, 'cid-cycle', {
             redisClient: redis as never,
-            PR_FOLLOWUP_TRIGGER_KEYWORDS: [],
+            resolveReceiptAuthor: async () => 'verified[bot]', PR_FOLLOWUP_TRIGGER_KEYWORDS: [],
             MODEL_LABEL_PATTERN: '',
         });
 
@@ -431,7 +431,7 @@ describe('Ultrafix recovery through the real intake entry points', () => {
         try {
             await pollForPullRequestComments({ paginate } as never, `${OWNER}/${REPO}`, 'cid-order', {
                 redisClient: redis as never,
-                PR_FOLLOWUP_TRIGGER_KEYWORDS: [],
+                resolveReceiptAuthor: async () => 'verified[bot]', PR_FOLLOWUP_TRIGGER_KEYWORDS: [],
                 MODEL_LABEL_PATTERN: '',
             });
         } finally {

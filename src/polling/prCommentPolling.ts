@@ -33,7 +33,8 @@ interface PRComment {
 
 interface PollingConfig {
     redisClient: Redis;
-    GITHUB_BOT_USERNAME?: string;
+    /** Must return the authenticated installation identity, not a display fallback. */
+    resolveReceiptAuthor: () => Promise<string>;
     PR_FOLLOWUP_TRIGGER_KEYWORDS: string[];
     MODEL_LABEL_PATTERN: string;
     readIntakeBlocker?: () => Promise<AgentIntakeBlocker | null>;
@@ -97,9 +98,12 @@ export async function pollForPullRequestComments(
             return;
         }
 
+        // One lookup per cycle, and only if a PR has history to reconcile.
+        let receiptAuthor: Promise<string> | undefined;
+        const cycleConfig = { ...config, resolveReceiptAuthor: () => receiptAuthor ??= config.resolveReceiptAuthor() };
         const repoContext = { owner, repo, repoFullName, correlationId };
         for (const pr of prs) {
-            await processPullRequestComments(octokit, pr, repoContext, config);
+            await processPullRequestComments(octokit, pr, repoContext, cycleConfig);
         }
         // After the comment pass: a resume can wait on queue scans, GitHub and
         // the label-transition lease, which must not delay comment pickup.
@@ -156,7 +160,7 @@ async function processPullRequestComments(
     config: PollingConfig
 ): Promise<void> {
     const { owner, repo, repoFullName, correlationId } = repoContext;
-    const { GITHUB_BOT_USERNAME, PR_FOLLOWUP_TRIGGER_KEYWORDS } = config;
+    const { PR_FOLLOWUP_TRIGGER_KEYWORDS } = config;
 
     const correlatedLogger = logger.withCorrelation(correlationId);
 
@@ -182,7 +186,18 @@ async function processPullRequestComments(
     ]);
 
     const allComments = [...issueComments, ...reviewComments];
-    const botUsername = GITHUB_BOT_USERNAME || 'propr-dev[bot]';
+    if (!allComments.length) return;
+    let botUsername: string;
+    try {
+        botUsername = await config.resolveReceiptAuthor();
+        if (!botUsername) throw new Error('Empty authenticated GitHub App identity');
+    } catch (error) {
+        // Never reinterpret previously completed requests as new because identity
+        // discovery failed. Do not mark anything consumed: the next poll retries.
+        correlatedLogger.warn({ repository: repoFullName, pullRequestNumber: pr.number, error: (error as Error).message },
+            'Deferring PR comment intake until the authenticated receipt author can be verified');
+        return;
+    }
     const commentsByTime = allComments.sort((a, b) =>
         new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
     );
@@ -315,13 +330,14 @@ async function collectUnprocessedComments(
             continue;
         }
 
-        const commentIndex = commentsByTime.indexOf(comment);
-        const subsequentComments = commentsByTime.slice(commentIndex + 1);
-        const alreadyProcessed = subsequentComments.some(laterComment => {
-            const isBotComment = laterComment.user.login === botUsername;
-            if (!isBotComment) return false;
-            return laterComment.body?.includes(`${String(comment.id)}✓`);
-        });
+        // A receipt on the issue conversation is durable across restarts and
+        // cache expiry. GitHub timestamps have second precision; an inline
+        // request and its acknowledgement may sort in either order on a tie.
+        const checkmark = new RegExp(`(?<!\\d)${comment.id}✓`);
+        const alreadyProcessed = commentsByTime.some(receipt =>
+            !receipt.pull_request_review_id && receipt !== comment && receipt.created_at >= comment.created_at
+            && receipt.user.login.toLowerCase() === botUsername.toLowerCase() && checkmark.test(receipt.body ?? '')
+        );
 
         if (alreadyProcessed) {
             correlatedLogger.debug({

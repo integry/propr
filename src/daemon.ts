@@ -38,6 +38,7 @@ import {
     getRepos,
     monitoredRepositoryFilter,
     getBotUsername,
+    detectVerifiedBotUsername,
     getUserWhitelist,
     getFollowupKeywords,
     getPrimaryProcessingLabels,
@@ -144,7 +145,7 @@ async function pollForIssues(): Promise<DetectedIssue[]> {
             if (ENABLE_PR_COMMENT_POLLING) {
                 await pollForPullRequestComments(octokit, repoFullName, correlationId, {
                     redisClient,
-                    GITHUB_BOT_USERNAME: getBotUsername(),
+                    resolveReceiptAuthor: detectVerifiedBotUsername,
                     PR_FOLLOWUP_TRIGGER_KEYWORDS: getFollowupKeywords(),
                     MODEL_LABEL_PATTERN,
                     readIntakeBlocker: readBlocker,

@@ -294,6 +294,7 @@ function refusedKey(commentId: number): string {
 const pullRequest = { repoOwner: OWNER, repoName: REPO, pullRequestNumber: PR };
 
 beforeEach(() => {
+    useRealAuthorFilter = false;
     gateEnabled = false;
     ignoreKeywords = [];
     github.assignees.clear();
@@ -664,16 +665,34 @@ describe('pollForPullRequestComments with the assignment gate', () => {
         },
     });
 
-    async function poll(redisClient: MockRedis, prComments = comments, repository = `${OWNER}/${REPO}`): Promise<number[]> {
+    async function poll(redisClient: MockRedis, prComments = comments, repository = `${OWNER}/${REPO}`, resolveReceiptAuthor = async () => BOT_LOGIN): Promise<number[]> {
         await pollForPullRequestComments(pollingOctokit(prComments), repository, 'poll', {
             redisClient: redisClient as never,
-            GITHUB_BOT_USERNAME: BOT_LOGIN,
+            resolveReceiptAuthor,
             PR_FOLLOWUP_TRIGGER_KEYWORDS: [],
             MODEL_LABEL_PATTERN: '^llm-(.+)$',
         });
         const jobs = mockQueueAdd.mock.calls.map(call => (call.arguments as unknown[])[1] as { comments: Array<{ id: number }> });
         return jobs.flatMap(job => job.comments.map(comment => comment.id));
     }
+
+    test('after Redis expiry, unresolved App identity defers history; recovery consumes only its own exact receipt', async () => {
+        useRealAuthorFilter = true;
+        const original = comments[0];
+        const bot = { id: 501, login: 'custom-self-hosted[bot]', type: 'Bot' as const };
+        const history = [
+            original,
+            { id: 20, body: '_Processing comment ID: 1✓_\n<!-- propr:work-evidence phase=completed trigger-comment-ids=1 -->', user: bot, created_at: original.created_at },
+            { ...comments[1], id: 21, user: { ...bot, login: 'some-other[bot]' }, body: '2✓' },
+            { ...comments[2], id: 22, user: bot, body: '13✓' },
+            comments[1], comments[2],
+        ];
+        const redis = createMockRedis();
+        const repository = `${OWNER}/${REPO}`;
+        assert.deepEqual(await poll(redis, history, repository, async () => { throw new Error('GitHub unavailable'); }), []);
+        assert.equal(redis._store.size, 0);
+        assert.deepEqual(await poll(redis, history, repository, async () => bot.login), [2, 3]);
+    });
 
     test('polling leaves a goal resource placeholder inert on an opted-in PR', async () => {
         assert.deepEqual(await poll(createMockRedis(), [{ id: 1, body: '<!-- propr-parent-execution-pending -->', user: ALICE, created_at: '2026-10-09T10:00:00Z' }]), []);

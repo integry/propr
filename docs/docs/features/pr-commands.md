@@ -11,6 +11,8 @@ Most PR refinement needs only a plain comment. If you want ProPR to make a norma
 
 Slash commands are for specific actions: AI review, applying AI review feedback, model routing, branch updates, and automated correction loops. This page is the full reference for every command.
 
+Pull request comment polling checks prior receipts against the authenticated GitHub App, including custom self-hosted Apps. If GitHub cannot verify that identity, ProPR defers comment intake until the next successful poll; it does not guess the bot name or replay old requests. A new comment has its own request ID.
+
 ## Works On Any Pull Request
 
 You can run `/review`, `/fix`, and the others on any eligible pull request — including ones opened by a teammate, another agent, or yourself outside ProPR — as long as you are an allowed author. A slash command from an allowed author is processed directly and does not require the PR to carry a processing label; the exception is `/merge`, which only runs on PRs that carry one.
