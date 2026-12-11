@@ -7,6 +7,7 @@ import type { AgentRunComputeUsage } from '../agents/runtime/computeUsage.js';
 import type { CommandMeta, UltrafixCommandMeta } from '../webhook/slashCommandParser.js';
 import type { ReasoningLevel } from '@propr/shared';
 import type { ResolvedRepositoryWorkflow } from '../workflow/repositoryWorkflow.js';
+import type { DurablePlanPreparation } from '../services/taskPlanning/durablePlanPreparation.js';
 import type { PluginCommandRun } from '../plugins/pluginCommands.js';
 
 /** Retained only while the same job waits for repository capacity; cleared on admission. */
@@ -76,6 +77,8 @@ export interface IssueJobData extends RepositoryWorkflowDeferralData, AgentCapac
      * The trigger (if needed) belongs last. Do not copy to children. */
     durableLabels?: { add: string[]; remove?: string[] };
     durableRouteLabels?: string[];
+    /** Frozen, worker-owned preparation; never perform it from intake. */
+    durablePlanPreparation?: DurablePlanPreparation;
     durableFollowup?: { body: string; commentStarted?: boolean };
     baseBranch?: string;
     baseLabel?: string | null;

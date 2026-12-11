@@ -323,6 +323,8 @@ async function recordStartedImplementationSettings(draftId: string, overrides: I
   }
 }
 
+const planStartContext = (req: FlatRequest): PlanStartContext => (req as FlatRequest & { planStart?: PlanStartContext }).planStart ?? {};
+
 export function createImplementIssueHandler(deps: PlanIssueDeps, { enqueueEpics = true }: { enqueueEpics?: boolean } = {}) {
   return async function implementIssue(req: FlatRequest, res: Response): Promise<void> {
     const draftId = req.params.id;
@@ -341,13 +343,14 @@ export function createImplementIssueHandler(deps: PlanIssueDeps, { enqueueEpics 
       const { useEpic, autoMerge } = resolveImplementationSettings(target.implementationSettings, target.contextConfig);
       // A finalization policy belongs to an epic: refused before anything starts on a plan without one.
       if (epicOnCompleteRequiresEpic(target.implementationSettings.epicOnComplete, useEpic)) throw new ImplementationRequestError(400, EPIC_ON_COMPLETE_REQUIRES_EPIC);
-      // The plan's base branch must exist before anything is dispatched; a missing one is created from the default branch.
-      const baseBranch = await preparePlanStartBaseBranch({ owner: target.owner, repo: target.repo, contextConfig: target.contextConfig, correlationId: `implement-${draftId}-${issueNumber}` });
+      const internal = planStartContext(req);
+      // In durable mode this is a read-only routing snapshot; only the accepted parent may create the ref.
+      const baseBranch = await preparePlanStartBaseBranch({ owner: target.owner, repo: target.repo, contextConfig: target.contextConfig,
+        correlationId: `implement-${draftId}-${issueNumber}`, readOnly: expectedMode === 'durable', frozenBranch: internal.baseBranch });
       // The plan spend ceiling: stored when given, then checked once before anything is dispatched.
       const ceiling = await applyRequestPlanSpendCeiling(draftId, target.body.maxPlanCostUsd);
-      const internal = (req as FlatRequest & { planStart?: PlanStartContext }).planStart;
       const implement = (queue?: PlanStartContext['queue']) => implementLoadedIssue({ ...target, draftId, issueNumber, baseBranch,
-        start: { expectedMode, ...internal, queue: queue ?? internal?.queue }, planBudgetUsd: ceiling?.remainingUsd ?? null });
+        start: { expectedMode, ...internal, ...(queue && { queue }) }, planBudgetUsd: ceiling?.remainingUsd ?? null });
       const selectedHead = target.models?.[0] ?? buildEffectivePlanIssue(target.planIssue, target.body);
       // epicExecution: sequential (default) or graph; maxParallel: a graph's in-flight limit.
       const scheduling = parseEpicScheduling(target.body as Record<string, unknown>, Boolean(useEpic), target.models?.length ?? 0);

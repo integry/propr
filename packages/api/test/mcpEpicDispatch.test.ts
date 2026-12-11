@@ -1960,3 +1960,32 @@ test('durable MCP loser releases only its own receipts; cannot configure the win
     assert.equal(row.status, 'pending'); assert.equal(row.model_name, null); assert.equal(row.ultrafix_goal, null);
   }
 });
+
+test('durable headless graph creates neither base nor epic resources before its first issue is admitted', async t => {
+  await database('issue_dispatch_mode').where({ id: 1 }).update({ mode: 'durable' });
+  t.after(async () => {
+    await database('issue_dispatch_mode').where({ id: 1 }).update({ mode: 'legacy' });
+    await database('issue_dispatch_jobs').delete(); await database('issue_dispatch').delete(); await database('issue_dispatch_attempts').delete();
+    closedOutside.clear();
+  });
+  closedOutside.clear();
+  await recordLinkSyncWithoutEpic();
+  blockedByLinks = new Map([[10, [outsideIssue(7)]]]);
+  const result = await run({ issues: [10], epicExecution: 'graph' });
+  assert.equal(result.status, 202);
+  assert.equal(await storedEpicLabel(), undefined);
+  assert.equal(await database('issue_dispatch_attempts').first(), undefined);
+  assert.equal(labelCalls.length, 0);
+  assert.equal(epicLookups, 0);
+  assert.equal((await core.getEpicExecutionQueue(planId))?.ready, true);
+  closedOutside.add('acme/infra#7');
+  await core.reconcileEpicExecutionQueues({ githubRequest: sweepRequest });
+  const job = await database('issue_dispatch_jobs').where({ kind: 'parent' }).first();
+  assert.ok(job, 'the first ready child reserves without a stored epic selector');
+  const payload = JSON.parse(job.payload);
+  const label = payload.durablePlanPreparation.epic.label;
+  assert.ok(payload.durableRouteLabels.includes(label));
+  assert.equal(payload.durablePlanPreparation.baseBranch, 'main');
+  assert.equal(await storedEpicLabel(), undefined, 'only a fenced worker will publish the epic branch');
+  assert.equal(labelCalls.length, 0);
+});

@@ -140,7 +140,7 @@ function matrixResult(evidence: DispatchSettlement, queued: boolean) {
     // A terminal request with no successful implementation, PR, or reported
     // blocker must not release the slot while leaving the plan "processing".
     const retryable = !hasPr && !mergeNoChange && !blockedRun && !allFailed;
-    return { successful, blockedRun, allFailed, mergeNoChange, prNumber, retryable };
+    return { successful, blockedRun, allFailed, mergeNoChange, hasPr, prNumber, retryable };
 }
 
 const linkedReview = (status: string) => ['under_review', 'in_refinement', 'refinement_processing'].includes(status);
@@ -210,7 +210,9 @@ async function settlePlan(trx: Knex.Transaction, identity: DispatchIdentity, occ
     const target = () => matchedIssue(trx, 'plan_issues', occurrence).where({
         id: plan.id, draft_id: plan.draftId, issue_dispatch_id: identity.dispatch_id,
     });
-    const row = await target().first<{ status: string; task_id: string | null; pr_number: number | null }>('status', 'task_id', 'pr_number');
+    const row = await target().first<{ status: string; task_id: string | null; pr_number: number | null; updated_at: string | null }>(
+        'status', 'task_id', 'pr_number', 'updated_at',
+    );
     if (!row) return;
     const runKeys = new Set(evidence.jobs.filter(job => job.kind === 'execution').flatMap(job => [job.task_key, job.run_key]).filter(Boolean));
     const stillOwned = row.task_id === plan.taskId || runKeys.has(row.task_id);
@@ -226,6 +228,13 @@ async function settlePlan(trx: Knex.Transaction, identity: DispatchIdentity, occ
     }
     const next = await projectedPlanOutcome(trx, occurrence, row, { matrix, refusal });
     if (!next) {
+        const attributedTask = evidence.jobs.some(job => job.kind === 'execution' && job.task_key === row.task_id);
+        if (row.status === 'processing' && row.task_id && row.updated_at && attributedTask && (matrix.blockedRun || matrix.hasPr)) {
+            await trx('issue_dispatch_parked_plans').insert({
+                dispatch_id: identity.dispatch_id, plan_issue_id: plan.id, draft_id: plan.draftId, task_id: row.task_id,
+                revision: row.updated_at, reason: matrix.blockedRun ? 'agent_blocked' : 'pr_link_unverified',
+            });
+        }
         await release();
         return;
     }

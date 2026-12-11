@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Knex } from 'knex';
 import { readIssueDispatchMode } from './issueDispatchCutover.js';
+import type { DispatchProcessIdentity } from './issueDispatchProcessProof.js';
 
 const SLOTS = 'issue_dispatch';
 const ATTEMPTS = 'issue_dispatch_attempts';
@@ -13,6 +14,7 @@ type Outcome = 'completed' | 'failed' | 'refused';
 interface Job {
     id: string; dispatch_id: string; execution_key: string; kind: 'parent' | 'execution'; payload: string;
     effects_started_at: number | null; provider_retry_error: string | null;
+    effects_owner: string | null; runtime_started_at: number | null; runtime_stopped_at: number | null; restart_attestation: string | null;
     state: 'pending' | 'running' | Outcome; claim_token: string | null; run_key: string | null; published_at: number | null; reason: string | null;
     handoff_from: string | null; not_before: number | null; hold_until: number | null; last_finished_claim: string | null; runtime_payload: string | null; task_key: string | null;
 }
@@ -122,8 +124,12 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
     /** The processor must win this CAS before touching task state, GitHub or
      * an executor. Recovery can revoke a claim on the other side of the CAS
      * even if the old process wakes up after losing its queue lock. */
-    async function beginEffects(owner: DispatchOwnership): Promise<boolean> {
-        return Boolean(await ownedJob(database, owner).whereNull('effects_started_at').update({ effects_started_at: now() }));
+    async function beginEffects(owner: DispatchOwnership, processIdentity?: DispatchProcessIdentity | null): Promise<boolean> {
+        return Boolean(await ownedJob(database, owner).whereNull('effects_started_at').update({
+            effects_started_at: now(),
+            ...(processIdentity === undefined ? {} : { effects_owner: processIdentity ? encode(processIdentity) : null,
+                runtime_started_at: null, runtime_stopped_at: null, restart_attestation: null }),
+        }));
     }
 
     async function runningClaims(): Promise<{ owner: DispatchOwnership; effectsStarted: boolean }[]> {
@@ -213,10 +219,26 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
     }
 
     /** At the entry to actual execution, not while dispatching a matrix. */
-    async function recordExecutionStart(owner: DispatchOwnership): Promise<boolean> {
+    async function recordExecutionStart(owner: DispatchOwnership, checkpoint?: true): Promise<boolean> {
+        if (checkpoint) return database.transaction(async trx => {
+            const startedAt = now();
+            const updated = await ownedJob(trx, owner).where({ kind: 'execution' }).whereNotNull('effects_started_at')
+                .whereNotNull('task_key').whereNull('runtime_started_at').update({ runtime_started_at: startedAt });
+            if (!updated) return false;
+            await trx<Attempt>(ATTEMPTS).where({ id: owner.identity.dispatch_id })
+                .update({ started_at: trx.raw('coalesce(started_at, ?)', [startedAt]) });
+            return true;
+        });
         const child = ownedJob(database, owner).where({ kind: 'execution' }).select('dispatch_id');
         return Boolean(await database<Attempt>(ATTEMPTS).whereIn('id', child)
             .update({ started_at: database.raw('coalesce(started_at, ?)', [now()]) }));
+    }
+
+    /** Persist only after the actual runtime wrapper returned verified stop
+     * evidence. This takes away no claim and is never a retry by itself. */
+    async function recordExecutionStop(owner: DispatchOwnership): Promise<boolean> {
+        return Boolean(await ownedJob(database, owner).where({ kind: 'execution' }).whereNotNull('runtime_started_at')
+            .whereNull('runtime_stopped_at').update({ runtime_stopped_at: now() }));
     }
 
     async function finish(owner: DispatchOwnership, state: Outcome, reason: string | null = null): Promise<boolean> {
@@ -315,12 +337,14 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
     }
 
     async function publishPending(
-        deliver: (item: { identity: DispatchIdentity; jobId: string; kind: Job['kind']; payload: unknown; notBefore: number | null; holdUntil: number | null; previouslyPublished: boolean }) => Promise<void>,
-        { includePublished = false } = {},
+        deliver: (item: { identity: DispatchIdentity; jobId: string; kind: Job['kind']; payload: unknown; notBefore: number | null; holdUntil: number | null; previouslyPublished: boolean },
+            stillPending: () => Promise<boolean>) => Promise<void>,
+        { includePublished = false, dispatchId }: { includePublished?: boolean; dispatchId?: string } = {},
     ): Promise<void> {
         const query = database<Job>(JOBS).where({ state: 'pending' })
             .whereIn('dispatch_id', database(SLOTS).whereNotNull('dispatch_id').select('dispatch_id'));
         if (!includePublished) void query.whereNull('published_at');
+        if (dispatchId !== undefined) void query.where({ dispatch_id: dispatchId });
         const pending = await query;
         const errors: unknown[] = [];
         for (const job of pending) {
@@ -331,7 +355,10 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
             const current = await candidate.first('published_at', 'hold_until');
             if (!current) continue;
             try {
-                await deliver({ identity: owner, jobId: job.id, kind: job.kind, payload: JSON.parse(job.payload), notBefore: job.not_before, holdUntil: current.hold_until, previouslyPublished: current.published_at !== null });
+                await deliver({
+                    identity: owner, jobId: job.id, kind: job.kind, payload: JSON.parse(job.payload), notBefore: job.not_before,
+                    holdUntil: current.hold_until, previouslyPublished: current.published_at !== null,
+                }, async () => Boolean(await exactJob(database, owner, job.id).where({ state: 'pending' }).first('id')));
                 // A late ACK cannot change execution state or a successor.
                 await exactJob(database, owner, job.id).whereNull('published_at').update({ published_at: now() });
             } catch (error) {
@@ -341,5 +368,5 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
         if (errors.length) throw new AggregateError(errors, 'Could not publish one or more issue dispatch jobs');
     }
 
-    return { readGeneration, reserve, admit, claimDelivery, deferredUntil, beginEffects, runningClaims, markUnresolved, revokeBeforeEffects, recordProjectedLabel, registerChildren, completeParent, saveRuntimePayload, bindTask, recordExecutionStart, finish, recordProviderRetry, pendingProviderRetries, handoffExecution, allowRetry, settle, unsettled, readyForSettlement, publishPending };
+    return { readGeneration, reserve, admit, claimDelivery, deferredUntil, beginEffects, runningClaims, markUnresolved, revokeBeforeEffects, recordProjectedLabel, registerChildren, completeParent, saveRuntimePayload, bindTask, recordExecutionStart, recordExecutionStop, finish, recordProviderRetry, pendingProviderRetries, handoffExecution, allowRetry, settle, unsettled, readyForSettlement, publishPending };
 }

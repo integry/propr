@@ -10,6 +10,7 @@ import { findIssueSubmission } from '../services/taskSubmissionService.js';
 import { generateCorrelationId } from '../utils/logger.js';
 import type { DetectedIssue } from '../webhook/webhookHandler.js';
 import { isAuthorizedIssueTriggerActor } from './issueTriggerAuthorization.js';
+import { ManualPlanOccurrenceChanged, prepareDurableManualPlan } from './durableManualPlanStart.js';
 import { prepareDurableSubmissionRelabel } from './durableSubmissionRelabel.js';
 import { readCurrentIssueLabels, readTriggerApplicationEvidence } from './triggerApplicationEvidence.js';
 
@@ -89,13 +90,21 @@ export async function admitDurableDetectedIssue(
     }) : undefined;
     if (retry === null) return noWork('submission_relabel_not_fresh');
 
-    const admitted = await reserveIssueIngress(ledger, {
-        issueId: issue.id, observedGeneration, ...retry,
-        source: { kind: 'label', timelineEvent: evidence.activeApplicationId },
-        data: { ...data, userId: actor.userId, durableTriggerEventId: evidence.activeApplicationId, durableRouteLabels: current.labels },
-    });
-    if (admitted.outcome !== 'accepted') return noWork(`dispatch_${admitted.outcome}`);
-    return { status: 'accepted', billing: { seatConsumed: !BOT_LOGIN_PATTERN.test(actor.login) } };
+    const plan = !submission && !BOT_LOGIN_PATTERN.test(actor.login)
+        ? await prepareDurableManualPlan(database, { repository: `${repoOwner}/${repoName}`.toLowerCase(), issueNumber: number, labels: current.labels }) : undefined;
+    if (plan === null) return noWork('plan_occurrence_ambiguous_or_not_ready');
+    try {
+        const admitted = await reserveIssueIngress(ledger, {
+            issueId: issue.id, observedGeneration, ...retry, ...plan,
+            source: { kind: 'label', timelineEvent: evidence.activeApplicationId },
+            data: { ...data, userId: actor.userId, durableTriggerEventId: evidence.activeApplicationId, durableRouteLabels: current.labels },
+        });
+        if (admitted.outcome !== 'accepted') return noWork(`dispatch_${admitted.outcome}`);
+        return { status: 'accepted', billing: { seatConsumed: !BOT_LOGIN_PATTERN.test(actor.login) } };
+    } catch (error) {
+        if (error instanceof ManualPlanOccurrenceChanged) return noWork('plan_occurrence_changed');
+        throw error;
+    }
 }
 
 /** The transport may wait behind a restart; the trigger can be withdrawn

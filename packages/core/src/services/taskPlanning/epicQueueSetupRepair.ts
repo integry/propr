@@ -87,9 +87,7 @@ async function acceptedDurableHead(queue: EpicExecutionQueue): Promise<boolean> 
     // The transaction's receipt, not mutable GitHub labels, proves this head was admitted.
     // Successor configuration is saved on the queue or resolved at the child's reservation.
     const head = queue.items[0];
-    const draft = await db('task_drafts').where({ draft_id: queue.draftId }).first('context_config');
-    const config = typeof draft?.context_config === 'string' ? JSON.parse(draft.context_config) : draft?.context_config;
-    if (!head || (queue.useEpic && !config?.epicLabel)) return false;
+    if (!head) return false;
     if (head.dispatchedAt === null) return queue.mode === 'graph' && queue.items.some(item => item.externalBlockers.length > 0);
     const key = 'plan:' + JSON.stringify([queue.draftId, queue.executionId, head.position, head.dispatchedAt]);
     return Boolean(await db('issue_dispatch_attempts').where({ request_key: key }).first('id'));

@@ -30,7 +30,7 @@ import {
     invalidateConfigReadCache,
     setGitHubRateBudgetStorage,
     WRITE_GITHUB_RATE_WINDOW,
-    runMigrations,
+    runMigrations, installIssueDispatchPublication,
     readAgentIntakeBlocker, readAgentIntakeSkipBlocker, agentIntakeSkipBlocker,
     logger,
     loadAllConfigs,
@@ -230,7 +230,7 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
         await resumeDeferredContinuation({ owner, repo, pr: prNumber }, redisClient, log as unknown as Logger);
     });
     // The sweeps that queue work, create runs or act on GitHub: an idle drain pauses them before its last check.
-    const producers = createDaemonWorkProducers(logger);
+    const producers = createDaemonWorkProducers(logger, ['issue dispatch publication', installIssueDispatchPublication]);
     // Retry obligations and deferred reviews are swept here too, so a daemon
     // without the API server and with polling off does not wait for a webhook.
     const canAdmitWork = async () => !await readAgentIntakeBlocker(redisClient);

@@ -45,7 +45,10 @@ retention is allowed. No application services, migrations or sweepers are run.
    local executor and external runner (including disconnected remotes) against
    its task, provider execution ID and definitive exit/stop result. Check
    active GitHub label/issue occurrences, queued-but-unbound submissions, and
-   any unlinked processing plan. A missing job, PID from another boot, elapsed
+   any unlinked processing plan or owed legacy follow-up retry. An owed retry can
+   exist without a Redis job after a comment/trigger publication was interrupted.
+   Reconcile it using the legacy follow-up and trigger recovery paths before
+   switching protocols. A missing job, PID from another boot, elapsed
    lease, HTTP timeout, stale task state, or an unreachable runner is not an
    exit result. Do not continue if a still-running remote cannot be ruled out.
 3. Globally pause the **same BullMQ issue queue** with your deployment's BullMQ
@@ -82,6 +85,10 @@ A refused attempt is not drained until its pending report is settled. A saved
 retry, delayed job, orphan attempt, occupied slot or running claim blocks the
 switch even if Redis says it is empty. Reconcile any active trigger occurrences
 before reenabling a legacy detector, which cannot use the versioned receipts.
+A deliberately parked plan with an unchanged durable receipt and terminal task
+history appears under `legacyWork.parkedPlans`. It does not block rollback, but
+rollback neither clears its blocker nor restarts it. Resolve its active trigger
+with the other parked work before reopening intake.
 Use the compatible current binary in legacy mode; do not casually replace it
 with a binary that does not understand the additive schema.
 
@@ -98,14 +105,43 @@ missing required table yields a nonzero exit; no force-release option exists.
 
 ## Investigating a held claim
 
-Status shows the exact dispatch/job, task/run key, state, reason and
-`effects_started_at`. A null checkpoint allows a still-owned pre-effects
-claim to be revoked by a compare-and-set. A non-null checkpoint means external
-effects **may** have started, not that they finished. Preserve SQLite, task
-history, provider and GitHub evidence. Correlate executor and actual outcome
-before deciding how the business operation ended, including already-created
-PRs or posted comments. If the worker recorded a stop-backed provider retry
-or terminal outcome, let that same durable workflow reconcile it. If the
-evidence does not establish a safe next action, **leave the dispatch held**.
-The operator command intentionally cannot rearm/settle an ambiguous run; it
-does not invent a terminal outcome, and cannot declare it safe to downgrade.
+Status shows the exact dispatch/job, task/run key, state, reason, process identity
+where available, and whether the runtime start/stop checkpoints were saved.
+A null effects checkpoint permits claim-token revocation before effects. Once
+effects may have started, a restart can proceed only on positive evidence.
+The automatic sweeper can prove a previous Linux worker exited only inside
+the same boot and PID namespace. A replacement Docker container normally
+has a different PID namespace, even on the same host, so that case needs
+operator evidence. A different host, old schema row, unreachable
+provider or lost exit result remains held. A child also needs an exact
+no-launch or stop receipt for its runtime. The sweeper can finalize a proven
+child and retain its existing task outcome and worktree; it does not rerun
+that child. A proven interrupted parent can replay idempotent label/matrix
+work. If it had begun a follow-up POST, it reads back the uniquely marked
+comment and cannot resend it merely because the comment is absent.
+
+When automatic evidence cannot be obtained, keep the same exclusive
+maintenance fence described above. With the queue paused, positively confirm
+the exact old worker **cannot run again**, each corresponding runtime/provider
+is terminal, and external side effects (task publication, branch/PR and
+follow-up comment) have been reconciled. Preserve durable and provider evidence
+in the operational incident record. Then use the exact dispatch ID, job ID
+and heldClaims claim fingerprint from status, plus a non-secret audit reference:
+
+```sh
+./node_modules/.bin/tsx scripts/issue-dispatch-cutover.ts attest <dispatch> <job> <claim> <audit-reference> --all-instances-stopped --all-executions-reconciled
+```
+
+This is not a force-release. It stores a permanent receipt for that exact
+claim, refuses an observably live worker, and leaves the queue paused and the
+claim owned. After starting only compatible binaries and resuming the queue,
+let the usual recovery sweep reconcile the attested claim. If a parent still
+cannot read back an ambiguous follow-up, or an exact task cannot safely be
+reconciled, it remains held. Do not invent an exit result or clear it manually.
+
+If an interrupted **parent** began an irreversible follow-up request and you
+choose not to continue it, use the same verified stop/reconciliation procedure
+and replace `attest` with `retire-parent` for the held claim. The sweeper will
+record a terminal failure for that exact parent and use the normal occurrence
+settlement path. It will not resend the request, start a child or clear any
+receipts. Choose this instead of `attest` when you do not want parent replay.

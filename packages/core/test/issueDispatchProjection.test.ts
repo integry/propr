@@ -3,11 +3,13 @@ import test, { after, beforeEach, mock } from 'node:test';
 import knex from 'knex';
 import { up as createPullRequestState } from '../src/db/migrations/20260829010000_add_notification_pull_request_state.js';
 import { up as createReviewScores } from '../src/db/migrations/20261006000000_create_review_scores.js';
+import { up as queueEpicMode } from '../src/db/migrations/20261003020000_add_epic_queue_use_epic.js';
 import { up as createQueues } from '../src/db/migrations/20261003000000_add_epic_execution_queues.js';
 import { up as queueIssueStates } from '../src/db/migrations/20261112130000_add_epic_queue_issue_states.js';
 import { up as createEvents } from '../src/db/migrations/20261112160000_create_repository_events.js';
 import { up as blockedEvents } from '../src/db/migrations/20261113000000_add_epic_queue_blocked_events.js';
 import { up as createLedger } from '../src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
+import { up as createParkedPlans } from '../src/db/migrations/20261211008000_remember_parked_dispatch_plans.js';
 import { up as createPlanRefreshes } from '../src/db/migrations/20261211006000_refresh_settled_dispatch_plans.js';
 import { up as createProjectedLabelReceipts } from '../src/db/migrations/20261211003000_remember_projected_issue_labels.js';
 import { up as linkOccurrences } from '../src/db/migrations/20261211001000_link_issue_dispatch_occurrences.js';
@@ -23,7 +25,7 @@ const { setEpicQueueBlockedEventDelivery } = await import('../src/services/taskP
 const previous = setEpicQueueBlockedEventDelivery(async () => {});
 after(async () => { setEpicQueueBlockedEventDelivery(previous); await database.destroy(); });
 
-await database.schema.createTable('task_drafts', table => { table.text('draft_id').primary(); table.text('status').defaultTo('executed'); });
+await database.schema.createTable('task_drafts', table => { table.text('draft_id').primary(); table.text('status').defaultTo('executed'); table.text('context_config'); });
 await database.schema.createTable('plan_issues', table => {
     table.increments('id'); table.text('draft_id'); table.text('repository'); table.integer('issue_number');
     table.text('status'); table.text('task_id'); table.timestamp('updated_at'); table.integer('pr_number'); table.text('model_name');
@@ -33,7 +35,7 @@ await database.schema.createTable('task_submissions', table => {
     table.text('state'); table.boolean('dispatch_complete'); table.text('task_id'); table.text('latest_task_id');
     table.text('dispatch_claim'); table.text('error');
 });
-for (const migration of [createPullRequestState, createReviewScores, createQueues, queueIssueStates, createEvents, blockedEvents, createLedger, linkOccurrences, createProjectedLabelReceipts, createPlanRefreshes]) await migration(database);
+for (const migration of [createPullRequestState, createReviewScores, createQueues, queueEpicMode, queueIssueStates, createEvents, blockedEvents, createLedger, linkOccurrences, createProjectedLabelReceipts, createPlanRefreshes, createParkedPlans]) await migration(database);
 
 const repository = 'org/repo';
 const issueNumber = 17;
@@ -46,7 +48,7 @@ const ledger = issueDispatchLedger(database, () => 1000);
 
 beforeEach(async () => {
     await database('issue_dispatch_mode').where({ id: 1 }).update({ mode: 'durable' });
-    for (const table of ['notification_pull_request_state', 'issue_dispatch_plan_refreshes', 'issue_dispatch_refusal_reports', 'issue_dispatch_label_receipts', 'issue_dispatch_jobs', 'issue_dispatch', 'issue_dispatch_attempts', 'epic_queue_blocked_events',
+    for (const table of ['issue_dispatch_parked_plans', 'notification_pull_request_state', 'issue_dispatch_plan_refreshes', 'issue_dispatch_refusal_reports', 'issue_dispatch_label_receipts', 'issue_dispatch_jobs', 'issue_dispatch', 'issue_dispatch_attempts', 'epic_queue_blocked_events',
         'epic_execution_queue_issues', 'epic_execution_queues', 'plan_issues', 'task_submissions', 'task_drafts', 'repository_events']) {
         await database(table).delete();
     }
@@ -215,6 +217,9 @@ test('webhook and polling intake use the same receipt for an applied GitHub trig
 test('the daemon’s durable intake converges when webhook and poll see the same GitHub label', async () => {
     const { issueNumber } = scope;
     let timelineEvent = 900;
+    await database('plan_issues').where({ id: 1 }).update({ status: 'closed' });
+    await database('plan_issues').where({ id: 2 }).update({ status: 'pending', updated_at: '2026-12-11 12:00:00' });
+    await database('epic_execution_queues').delete();
     const auth = await mock.module('../src/auth/githubAuth.js', { namedExports: {
         getAuthenticatedOctokit: async () => ({
             request: async (route: string) => route.endsWith('/timeline')
@@ -234,7 +239,7 @@ test('the daemon’s durable intake converges when webhook and poll see the same
     try {
         const { admitDurableDetectedIssue, isDurableIssueTriggerStillCurrent } = await import('../src/daemon/durableIssueDetection.js');
         const issue = {
-            id: 123, number: issueNumber, title: 'Test', url: '', repoOwner: 'unrelated', repoName: 'test',
+            id: 123, number: issueNumber, title: 'Test', url: '', repoOwner: 'Org', repoName: 'Repo',
             labels: ['AI'], createdAt: '', updatedAt: '', triggeredBy: 'author', triggeredById: '21',
         };
         const target = { trigger: 'AI', triggers: ['AI'] };
@@ -245,6 +250,10 @@ test('the daemon’s durable intake converges when webhook and poll see the same
         assert.deepEqual(second, { status: 'ignored', reason: 'dispatch_replay' });
         const [slot] = await ledger.unsettled();
         assert.ok(slot);
+        assert.deepEqual(await database('plan_issues').orderBy('id').select('status', 'issue_dispatch_id'), [
+            { status: 'closed', issue_dispatch_id: null }, { status: 'processing', issue_dispatch_id: slot.dispatch_id },
+        ]);
+        assert.equal((await database('task_submissions').first()).issue_dispatch_id, null);
         const job = await database('issue_dispatch_jobs').where({ dispatch_id: slot.dispatch_id }).first('payload', 'id');
         assert.ok(job);
         const stored = JSON.parse(job.payload);
@@ -252,6 +261,21 @@ test('the daemon’s durable intake converges when webhook and poll see the same
         assert.equal(await isDurableIssueTriggerStillCurrent(stored), true);
         timelineEvent = 901;
         assert.equal(await isDurableIssueTriggerStillCurrent(stored), false);
+        const parent = await ledger.admit(slot, job.id, 'parent');
+        assert.ok(parent);
+        await ledger.completeParent(parent, [{ key: 'agent/base', payload: {} }]);
+        const childRow = await database('issue_dispatch_jobs').where({ dispatch_id: slot.dispatch_id, kind: 'execution' }).first('id');
+        const child = await ledger.admit(slot, childRow.id, 'worker');
+        assert.ok(child);
+        const { bindProjectedDispatchTask } = await import('../src/services/issueDispatchProjection.js');
+        assert.equal(await bindProjectedDispatchTask(ledger, child, 'manual-plan-task'), true);
+        await ledger.finish(child, 'completed', 'complete_with_pr:88');
+        assert.equal(await settleProjectedDispatch(ledger, slot), true);
+        assert.deepEqual(await database('plan_issues').orderBy('id').select('status', 'task_id', 'pr_number'), [
+            { status: 'closed', task_id: 'historical', pr_number: null },
+            { status: 'under_review', task_id: 'manual-plan-task', pr_number: 88 },
+        ]);
+
     } finally {
         noRelabel.restore();
         noSubmission.restore();
@@ -540,4 +564,42 @@ test('the immutable merge marker remains authoritative after journal pruning and
     assert.equal(await settleProjectedDispatch(ledger, identity), true);
     assert.deepEqual(await database('plan_issues').where({ id: 2 }).first('status', 'pr_number'),
         { status: 'merged', pr_number: 81 });
+});
+
+test('manual label plans fail closed on ambiguity or an unverified epic base', async () => {
+    const { prepareDurableManualPlan } = await import('../src/daemon/durableManualPlanStart.js');
+    const withoutBase = { repository, issueNumber, labels: ['AI'] };
+    assert.equal(await prepareDurableManualPlan(database, withoutBase), null, 'two active plans are ambiguous');
+    await database('plan_issues').where({ id: 1 }).update({ status: 'closed' });
+    assert.equal(await prepareDurableManualPlan(database, withoutBase), null, 'an epic cannot be routed to the default branch');
+    await database('task_drafts').where({ draft_id: 'active' }).update({ context_config: JSON.stringify({ epicLabel: 'base-17-epic' }) });
+    const good = { ...withoutBase, labels: ['AI', 'base-17-epic'] };
+    const plan = await prepareDurableManualPlan(database, good);
+    assert.deepEqual(plan?.occurrence?.plan.epic, scope.plan.epic);
+    await database('epic_execution_queue_issues').where({ draft_id: 'active' }).update({ dispatched_at: 21 });
+    const { reserveIssueIngress } = await import('../src/services/issueDispatchIngress.js');
+    await assert.rejects(reserveIssueIngress(ledger, {
+        issueId: 456, observedGeneration: 0, source: { kind: 'label', timelineEvent: '12345' },
+        data: { repoOwner: 'org', repoName: 'repo', number: issueNumber }, ...plan!,
+    }), /Manual plan occurrence changed/);
+    assert.deepEqual(await ledger.unsettled(), []);
+    assert.deepEqual(await database('plan_issues').pluck('issue_dispatch_id'), [null, null]);
+});
+
+test('completed blocked matrix journals its exact parked plan while releasing the slot', async () => {
+    const { identity, a, b } = await matrix();
+    const { bindProjectedDispatchTask } = await import('../src/services/issueDispatchProjection.js');
+    await bindProjectedDispatchTask(ledger, a, 'failed-sibling');
+    await bindProjectedDispatchTask(ledger, b, 'blocked-sibling');
+    await ledger.finish(a, 'failed', 'claude_processing_failed');
+    await ledger.finish(b, 'failed', 'blocked');
+    assert.equal(await settleProjectedDispatch(ledger, identity), true);
+    assert.deepEqual(await ledger.unsettled(), []);
+    const plan = await database('plan_issues').where({ id: 2 }).first();
+    assert.equal(plan.status, 'processing');
+    assert.equal(plan.issue_dispatch_id, null);
+    assert.deepEqual(await database('issue_dispatch_parked_plans').first(), {
+        dispatch_id: identity.dispatch_id, plan_issue_id: 2, draft_id: 'active', task_id: 'failed-sibling',
+        revision: String(plan.updated_at), reason: 'agent_blocked',
+    });
 });

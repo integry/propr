@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { randomUUID } from 'node:crypto';
-import { Queue, Worker } from 'bullmq';
+import { Queue, UnrecoverableError, Worker } from 'bullmq';
 import knex from 'knex';
 import { up, down } from '../src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
 import { up as addEffectsGuard } from '../src/db/migrations/20261211002000_guard_issue_dispatch_effects.js';
@@ -14,6 +14,7 @@ import { addCutoverLegacyFixture } from './fixtures/issueDispatchCutover.js';
 import { installSqliteRetry } from '../src/db/sqliteRetry.js';
 import { consumeIssueDispatch, deliverIssueDispatches, type IssueDispatchEnvelope } from '../src/queue/issueDispatchDelivery.js';
 import { issueDispatchLedger } from '../src/queue/issueDispatchLedger.js';
+import { createIssueDispatchPublisher, scheduleIssueDispatchPublicationSweep } from '../src/queue/issueDispatchPublication.js';
 
 function gate() {
     let open!: () => void;
@@ -162,10 +163,12 @@ test('migration can run up, down and up on an empty SQLite database', async t =>
     assert.equal(await database.schema.hasTable('issue_dispatch_jobs'), true);
 });
 
-const redisPort = Number(process.env.PROPR_TEST_REDIS_PORT);
+const redisPort = Number(process.env.PROPR_TEST_REDIS_PORT
+    ?? (process.env.PROPR_REQUIRE_REDIS_INTEGRATION === '1' ? process.env.REDIS_PORT ?? 6379 : undefined));
+const redisHost = process.env.REDIS_HOST ?? '127.0.0.1';
 test('BullMQ redelivery after a lost add reply admits only the accepted dispatch', { skip: !redisPort, timeout: 15_000 }, async t => {
     const { ledger, restart, request } = await setup(t);
-    const connection = { host: '127.0.0.1', port: redisPort };
+    const connection = { host: redisHost, port: redisPort };
     const queueName = `propr-issue-dispatch-test-${randomUUID()}`;
     const queue = new Queue<IssueDispatchEnvelope>(queueName, { connection });
     const admitted: string[] = [];
@@ -201,7 +204,7 @@ test('cutover inventory finds a delayed legacy child even when its fixed-ID pare
     { skip: !redisPort, timeout: 15_000 }, async t => {
         const { inspectIssueDispatchCutover } = await import('../src/queue/issueDispatchCutover.js');
         const queue = new Queue(`propr-issue-cutover-test-${randomUUID()}`, {
-            connection: { host: '127.0.0.1', port: redisPort },
+            connection: { host: redisHost, port: redisPort },
         });
         t.after(async () => { await queue.obliterate({ force: true }); await queue.close(); });
         const quiesced = { producersStopped: true, executionsReconciled: true };
@@ -253,7 +256,7 @@ test('queue loss after ACK redrives pending work but does not replay a claimed e
     { skip: !redisPort, timeout: 15_000 }, async t => {
         const { ledger, restart, request } = await setup(t);
         const queue = new Queue<IssueDispatchEnvelope>(`propr-issue-redis-loss-${randomUUID()}`, {
-            connection: { host: '127.0.0.1', port: redisPort },
+            connection: { host: redisHost, port: redisPort },
         });
         t.after(async () => { await queue.obliterate({ force: true }); await queue.close(); });
         const first = await ledger.reserve(request('waiting'));
@@ -301,7 +304,7 @@ test('a delayed handoff survives restart without replacing the old job or shorte
     { skip: !redisPort, timeout: 15_000 }, async t => {
         const { ledger, restart, request } = await setup(t);
         const queue = new Queue<IssueDispatchEnvelope>(`propr-issue-handoff-${randomUUID()}`, {
-            connection: { host: '127.0.0.1', port: redisPort },
+            connection: { host: redisHost, port: redisPort },
         });
         t.after(async () => { await queue.obliterate({ force: true }); await queue.close(); });
         const accepted = await ledger.reserve(request('handoff'));
@@ -340,7 +343,7 @@ test('cutover persists only from the transition lock and keeps a paused legacy c
         const { activateIssueDispatchCutover, guardIssueQueueMode, lockIssueDispatchForCutover, readIssueDispatchMode } =
             await import('../src/queue/issueDispatchCutover.js');
         const queue = new Queue(`propr-issue-activate-${randomUUID()}`, {
-            connection: { host: '127.0.0.1', port: redisPort },
+            connection: { host: redisHost, port: redisPort },
         });
         t.after(async () => { await queue.obliterate({ force: true }); await queue.close(); });
         const proof = { producersStopped: true, executionsReconciled: true };
@@ -389,7 +392,7 @@ test('recovery and the old worker race for the same effects checkpoint', async t
 test('a terminal delivery can be revived with the original ID after a safe claim revocation',
     { skip: !redisPort, timeout: 15_000 }, async t => {
         const { ledger, restart, request } = await setup(t);
-        const connection = { host: '127.0.0.1', port: redisPort };
+        const connection = { host: redisHost, port: redisPort };
         const queue = new Queue<IssueDispatchEnvelope>(`propr-dispatch-claim-recovery-${randomUUID()}`, { connection });
         const worker = new Worker<IssueDispatchEnvelope>(queue.name, async job => {
             await consumeIssueDispatch(ledger, job, async () => {});
@@ -408,6 +411,37 @@ test('a terminal delivery can be revived with the original ID after a safe claim
         await deliverIssueDispatches(restart, queue, { includePublished: true });
         assert.equal(await (await queue.getJob(accepted.jobId))?.getState(), 'waiting');
         assert.equal(await queue.getWaitingCount(), 1);
+    });
+
+test('initial publication redrives a job that failed before SQLite admission and before the add read-back',
+    { skip: !redisPort, timeout: 15_000 }, async t => {
+        const { ledger, database, request } = await setup(t);
+        const connection = { host: redisHost, port: redisPort };
+        const queue = new Queue<IssueDispatchEnvelope>(`publication-terminal-readback-${randomUUID()}`, { connection });
+        const worker = new Worker<IssueDispatchEnvelope>(queue.name, async () => {
+            throw new UnrecoverableError('Injected failure before persisting a claim');
+        }, { connection, autorun: false });
+        t.after(async () => { await worker.close(); await queue.obliterate({ force: true }); await queue.close(); });
+        const failed = new Promise<void>(resolve => worker.once('failed', () => resolve()));
+        const accepted = await ledger.reserve(request('terminal-readback'));
+        assert.equal(accepted.outcome, 'accepted');
+        await deliverIssueDispatches(ledger, {
+            getJob: id => queue.getJob(id),
+            add: async (...args) => {
+                const added = await queue.add(...args);
+                void worker.run();
+                await failed;
+                await worker.close();
+                assert.equal(await added.getState(), 'failed');
+                return added;
+            },
+        });
+        const row = await database('issue_dispatch_jobs').where({ id: accepted.jobId }).first();
+        assert.equal(row.state, 'pending');
+        assert.ok(row.published_at);
+        const revived = await queue.getJob(accepted.jobId);
+        assert.equal(await revived?.getState(), 'waiting');
+        assert.equal(revived?.attemptsMade, 1, 'read-back must not reset attempt counters');
     });
 
 test('the app label projected by an explicit dispatch is a receipt, not a second request', async t => {
@@ -449,4 +483,104 @@ test('a provider retry keeps the original slot across restart and accepts exactl
     assert.deepEqual(await ledger.handoffExecution(child, next), { outcome: 'replay', jobId: next.successorId });
     assert.deepEqual(await ledger.pendingProviderRetries(), []);
     assert.deepEqual(await ledger.reserve(request('independent-request', 1)), { outcome: 'busy' });
+});
+
+test('outbox kicks do not need Redis to acknowledge admission; independent sweep retries the same parent', async t => {
+    const { ledger, restart, request, database } = await setup(t);
+    const entered = gate();
+    const reconnect = gate();
+    const warned = gate();
+    const deliveries = new Map<string, { name: string; id: string; data: IssueDispatchEnvelope; getState(): Promise<string> }>();
+    let connected = false;
+    const publisher = createIssueDispatchPublisher(async () => ({
+        add: async (name: string, data: IssueDispatchEnvelope) => {
+            entered.open();
+            if (!connected) { await reconnect.wait; throw new Error('injected loss of transport'); }
+            const job = { name, id: data.jobId, data, getState: async () => 'waiting' };
+            deliveries.set(job.id, job);
+            return job;
+        },
+        getJob: async (id: string) => deliveries.get(id),
+    }) as never, () => warned.open());
+    const accepted = await ledger.reserve(request('detached'));
+    assert.equal(accepted.outcome, 'accepted');
+    publisher.kick(ledger, accepted.identity.dispatch_id);
+    await entered.wait;
+    // Unrelated persistent work can proceed even while the transport has no reply.
+    assert.deepEqual(await restart.reserve(request('competing')), { outcome: 'busy' });
+    assert.equal((await database('issue_dispatch_jobs').where({ id: accepted.jobId }).first()).published_at, null);
+    reconnect.open();
+    await warned.wait;
+    assert.equal((await database('issue_dispatch_jobs').where({ id: accepted.jobId }).first()).published_at, null);
+    connected = true;
+    await publisher.sweep(restart);
+    assert.deepEqual([...deliveries.keys()], [accepted.jobId]);
+    assert.deepEqual(deliveries.get(accepted.jobId)?.data.identity, accepted.identity);
+    assert.ok((await database('issue_dispatch_jobs').where({ id: accepted.jobId }).first()).published_at);
+});
+
+test('a late kick from a superseded dispatch cannot publish that dispatch or the next generation', async t => {
+    const { ledger, restart, request, database } = await setup(t);
+    const first = await ledger.reserve(request('first'));
+    assert.equal(first.outcome, 'accepted');
+    const parent = await ledger.admit(first.identity, first.jobId, 'matrix');
+    assert.ok(parent);
+    assert.ok(await ledger.completeParent(parent, [{ key: 'agent/base', payload: { generation: 1 } }]));
+    const childJob = await database('issue_dispatch_jobs').where({ dispatch_id: first.identity.dispatch_id, kind: 'execution' }).first('id');
+    const child = await ledger.admit(first.identity, childJob.id, 'execution');
+    assert.ok(child);
+    assert.ok(await ledger.finish(child, 'completed'));
+    assert.ok(await ledger.settle(first.identity, async () => {}));
+    const next = await ledger.reserve(request('next', first.identity.generation));
+    assert.equal(next.outcome, 'accepted');
+    const lateJobs: string[] = [];
+    await restart.publishPending(async job => { lateJobs.push(job.jobId); }, { dispatchId: first.identity.dispatch_id });
+    assert.deepEqual(lateJobs, []);
+    assert.deepEqual(await ledger.handoffExecution(child, { payload: { generation: 1 }, notBefore: 0, reason: 'stale' }), { outcome: 'stale' });
+    await restart.publishPending(async job => { lateJobs.push(job.jobId); }, { dispatchId: next.identity.dispatch_id });
+    assert.deepEqual(lateJobs, [next.jobId]);
+});
+
+test('the separate publication timer delivers the committed parent, matrix and successor on real BullMQ', { skip: !redisPort, timeout: 15_000 }, async t => {
+    const { ledger, database, request } = await setup(t);
+    const connection = { host: redisHost, port: redisPort };
+    const queue = new Queue<IssueDispatchEnvelope>(`publication-timer-${randomUUID()}`, { connection });
+    const errors: unknown[] = [];
+    const publisher = createIssueDispatchPublisher(async () => queue, error => { errors.push(error); });
+    const timer = scheduleIssueDispatchPublicationSweep(publisher, database, 20);
+    t.after(async () => { clearInterval(timer); await queue.obliterate({ force: true }); await queue.close(); });
+    async function delivered(jobId: string) {
+        for (let attempt = 0; attempt < 75; attempt++) {
+            const job = await queue.getJob(jobId);
+            if (job) return job;
+            await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        throw new Error(`Timed out waiting for ${jobId}`);
+    }
+    const accepted = await ledger.reserve(request('undelivered'));
+    assert.equal(accepted.outcome, 'accepted');
+    for (const mode of ['legacy', 'transition']) {
+        await database('issue_dispatch_mode').where({ id: 1 }).update({ mode });
+        await new Promise(resolve => setTimeout(resolve, 65));
+        assert.equal(await queue.getJob(accepted.jobId), undefined, `the ${mode} timer must not enqueue durable work`);
+    }
+    await database('issue_dispatch_mode').where({ id: 1 }).update({ mode: 'durable' });
+    assert.equal((await delivered(accepted.jobId)).data.kind, 'parent');
+    const parent = await ledger.admit(accepted.identity, accepted.jobId, 'matrix');
+    assert.ok(parent);
+    assert.ok(await ledger.completeParent(parent, [{ key: 'agent/base', payload: { generation: 1 } }]));
+    const childJob = await database('issue_dispatch_jobs').where({ dispatch_id: accepted.identity.dispatch_id, kind: 'execution' }).first('id');
+    assert.deepEqual((await delivered(childJob.id)).data.payload, { generation: 1 });
+    const child = await ledger.admit(accepted.identity, childJob.id, 'execution');
+    assert.ok(child);
+    const notBefore = Date.now() + 60_000;
+    const handoff = await ledger.handoffExecution(child, { payload: { generation: 2 }, notBefore, reason: 'rate_limit' });
+    assert.equal(handoff.outcome, 'accepted');
+    const successor = await delivered(handoff.jobId);
+    assert.equal(await successor.getState(), 'delayed');
+    assert.equal(successor.data.notBefore, notBefore);
+    assert.deepEqual(successor.data.payload, { generation: 2 });
+    clearInterval(timer);
+    await publisher.sweep(ledger);
+    assert.deepEqual(errors, [], 'publication must not need any other reconciler');
 });

@@ -711,8 +711,9 @@ async function reportCycleBeforeDispatchRefusal(args: Args, cycle: readonly numb
  * dispatches no head: the epic branch is established here instead (the queue's dispatches target it), and a failed
  * setup withdraws the execution, which never dispatched, so the start can be requested again.
  */
-async function configureQueuedIssues({ args, dispatch, executionId }: { args: Args; dispatch: EpicDispatch; executionId?: string },
+async function configureQueuedIssues({ args, dispatch, executionId, durable }: { args: Args; dispatch: EpicDispatch; executionId?: string; durable: boolean },
   configure: (number: number) => Promise<void>): Promise<void> {
+  if (durable) return;
   const headless = !dispatch.dispatchNow.length;
   try {
     if (headless) await establishPlanEpic(args.planId, args.repository, dispatch.queued[0]);
@@ -809,8 +810,8 @@ export function addPlanImplementationTool(
         await implementPlanSpendCeiling(args);
         // Refuses before any claim, queue row or dispatch.
         const preflight = await implementPlanPreflight(args, dispatch, { dependencyCycle: readback.cycle });
-        // The plan's base branch exists before any claim or dispatch: a missing one is created from the default branch head.
-        const baseBranch = await implementPlanBaseBranch(db, args);
+        // Legacy creates the branch before starting; durable mode only freezes the selection.
+        const baseBranch = await implementPlanBaseBranch(db, args, durable);
         // A chain and a graph dispatch only their head now; the queue starts the rest.
         const queuedMode = dispatch.mode === 'sequential' || dispatch.mode === 'graph';
         const queued = new Set(dispatch.queued);
@@ -873,7 +874,7 @@ export function addPlanImplementationTool(
             await prepareIssue(number);
             // Once entered, a failed workflow may still have started external work.
             attempted.add(number);
-            results.push((await callWorkflow(planner.implementIssue, principal, { planStart: { expectedMode: mode, operationId, ...(durable && { queue: claimed.queue, ultrafix: requestedUltrafix }) }, params: { id: args.planId, issueNumber: String(number) }, body: { repository: args.repository, models: args.models, useEpic: args.useEpic, autoMerge: args.autoMerge } })).data);
+            results.push((await callWorkflow(planner.implementIssue, principal, { planStart: { expectedMode: mode, operationId, ...(durable && { baseBranch, queue: claimed.queue, ultrafix: requestedUltrafix }) }, params: { id: args.planId, issueNumber: String(number) }, body: { repository: args.repository, models: args.models, useEpic: args.useEpic, autoMerge: args.autoMerge } })).data);
           }
         } catch (error) {
           if (durable) {
@@ -900,8 +901,7 @@ export function addPlanImplementationTool(
           throw error;
         }
         if (queuedMode) {
-          await configureQueuedIssues({ args, dispatch, executionId }, async number => {
-            if (durable) return; // the worker publishes only after this scheduled issue wins its own reservation
+          await configureQueuedIssues({ args, dispatch, executionId, durable }, async number => {
             await prepareIssue(number);
             await callWorkflow(planner.updateIssue, principal, { params: { id: args.planId, issueNumber: String(number) },
               body: { agent_alias: args.models[0].agent_alias, model_name: args.models[0].model_name, syncEpicLabels: true } });

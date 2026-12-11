@@ -60,6 +60,15 @@ beforeEach(() => {
 
 const start = (contextConfig: unknown) => preparePlanStartBaseBranch({ owner: 'acme', repo: 'shop', contextConfig });
 
+test('durable intake freezes the target without creating its missing ref', async () => {
+  const request = { owner: 'acme', repo: 'shop', readOnly: true };
+  assert.equal(await preparePlanStartBaseBranch({ ...request, contextConfig: { baseBranch: 'uncreated' } }), 'uncreated');
+  defaultBranch = 'develop';
+  assert.equal(await preparePlanStartBaseBranch({ ...request, contextConfig: {} }), 'develop');
+  assert.equal(created.length, 0);
+  assert.equal(refs.has('uncreated'), false);
+});
+
 test('a missing plan base branch is created from the default branch head once; a second plan reuses it', async () => {
   const config = JSON.stringify({ baseBranch: 'release-x' });
   assert.equal(await start(config), 'release-x');

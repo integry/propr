@@ -9,7 +9,12 @@ import { join } from 'node:path';
 import knex from 'knex';
 import { Queue } from 'bullmq';
 import { up } from '../src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
+import { up as parkedPlans } from '../src/db/migrations/20261211008000_remember_parked_dispatch_plans.js';
 import { up as occurrences } from '../src/db/migrations/20261211001000_link_issue_dispatch_occurrences.js';
+import { up as retry } from '../src/db/migrations/20261211004000_record_issue_dispatch_provider_retries.js';
+import { issueDispatchLedger } from '../src/queue/issueDispatchLedger.js';
+import { recoverInterruptedIssueDispatch } from '../src/queue/issueDispatchRestart.js';
+import { up as restart } from '../src/db/migrations/20261211007000_record_issue_dispatch_restart_evidence.js';
 import { up as effects } from '../src/db/migrations/20261211002000_guard_issue_dispatch_effects.js';
 import { activateIssueDispatchCutover, inspectDurableDispatchWork, lockIssueDispatchForCutover, prepareIssueDispatchCutover, readIssueDispatchMode,
     rollbackIssueDispatch, type ReadQueue } from '../src/queue/issueDispatchCutover.js';
@@ -24,7 +29,7 @@ async function setup(t: TestContext) {
     const db = knex({ client: 'better-sqlite3', connection: { filename }, useNullAsDefault: true });
     t.after(async () => { await db.destroy(); await rm(dir, { recursive: true, force: true }); });
     await addCutoverLegacyFixture(db, false);
-    await up(db); await occurrences(db); await effects(db);
+    await up(db); await occurrences(db); await effects(db); await retry(db); await restart(db); await parkedPlans(db);
     return { db, filename };
 }
 
@@ -144,4 +149,72 @@ test('operator CLI describes, activates and rolls back only an isolated paused S
         await queue.clean(0, 100, 'delayed'); // fixture only
         assert.equal((await cli('rollback', ...flags)).state, 'legacy_restored');
         assert.equal(await queue.isPaused(), true);
+        assert.equal((await cli('activate', ...flags)).state, 'activated');
+        const ledger = issueDispatchLedger(db);
+        const accepted = await ledger.reserve({ issue: 'example#12', jobPrefix: 'issue-12', requestKey: 'example',
+            observedGeneration: 0, parentPayload: {}, intent: {} });
+        assert.equal(accepted.outcome, 'accepted');
+        const held = await ledger.admit(accepted.identity, accepted.jobId, 'runner-parent');
+        assert.ok(held);
+        await ledger.beginEffects(held, null);
+        const [claim] = (await cli('status')).heldClaims;
+        assert.equal(claim.jobId, held.jobId);
+        assert.notEqual(claim.claim, held.token, 'status never discloses the live fencing token');
+        await queue.resume();
+        await assert.rejects(cli('retire-parent', claim.dispatchId, claim.jobId, claim.claim, 'incident-3', ...flags), /Pause the issue queue/);
+        await queue.pause();
+        assert.equal((await cli('retire-parent', claim.dispatchId, claim.jobId, claim.claim, 'incident-3', ...flags)).state, 'attested');
+        assert.equal((await cli('status')).heldClaims[0].attestedResolution, 'retire_parent');
+        assert.equal(await recoverInterruptedIssueDispatch(db, held, { prepareTask: async () => assert.fail('parent has no task') }), 'settled');
+        assert.equal(await queue.isPaused(), true, 'operator attestation never resumes application intake');
     });
+
+test('rollback preserves an exact drained parked plan but refuses a changed occurrence or live runner', async t => {
+    const { db } = await setup(t);
+    await lockIssueDispatchForCutover(db);
+    assert.equal((await activateIssueDispatchCutover(db, empty, proof)).state, 'activated');
+    const plan = { id: 7, draft_id: 'active', repository: 'org/repo', issue_number: 3, status: 'processing',
+        task_id: 'durable-blocked-task', updated_at: '2026-12-11 12:00:00' };
+    await db('plan_issues').insert(plan);
+    await db('issue_dispatch_attempts').insert({ id: 'dispatch', issue: 'example#3', generation: 1, request_key: 'req', intent: '{}', settled_at: 1 });
+    await db('tasks').insert({ task_id: plan.task_id, task_type: 'issue', repository: plan.repository, issue_number: plan.issue_number });
+    await db('issue_dispatch_parked_plans').insert({ dispatch_id: 'dispatch', plan_issue_id: plan.id, draft_id: plan.draft_id,
+        task_id: plan.task_id, revision: plan.updated_at, reason: 'agent_blocked' });
+    assert.equal((await rollbackIssueDispatch(db, empty, proof, 'durable')).state, 'legacy_work', 'latest task unknown');
+    await db('task_history').insert({ task_id: plan.task_id, state: 'processing' });
+    assert.equal((await rollbackIssueDispatch(db, empty, proof, 'durable')).state, 'legacy_work', 'latest task still live');
+    await db('task_history').insert({ task_id: plan.task_id, state: 'completed' });
+    await db('plan_issues').where({ id: plan.id }).update({ updated_at: '2026-12-11 12:02:00' });
+    assert.equal((await rollbackIssueDispatch(db, empty, proof, 'durable')).state, 'legacy_work', 'plan occurrence changed');
+    await db('plan_issues').where({ id: plan.id }).update({ updated_at: plan.updated_at });
+    await db('plan_issues').insert({ ...plan, id: 8, draft_id: 'history' });
+    assert.equal((await rollbackIssueDispatch(db, empty, proof, 'durable')).state, 'legacy_work', 'another plan is never exempt');
+    await db('plan_issues').where({ id: 8 }).update({ status: 'closed' });
+    assert.equal((await rollbackIssueDispatch(db, empty, proof, 'durable')).state, 'legacy_restored');
+    assert.deepEqual(await db('plan_issues').where({ id: plan.id }).first(), { ...plan, issue_dispatch_id: null });
+    assert.equal((await db('issue_dispatch_parked_plans').first()).reason, 'agent_blocked');
+});
+
+test('owed legacy retries block both cutover checks even if no queue job was ever published', async t => {
+    const { db } = await setup(t);
+    const owed = {
+        id: 21, repo_owner: 'owner', repo_name: 'repo', issue_number: 14, owed_issue: 'owner/repo#14',
+        requester_id: 'requester-not-in-inventory', requested_at: 20, published_at: 21,
+        publication: 'possible', comment_id: 77, recorded_at: 22,
+    };
+    await db('issue_retry_request_states').insert(owed);
+    const blocked = await prepareIssueDispatchCutover(db, empty, proof);
+    assert.equal(blocked.state, 'legacy_work');
+    assert.deepEqual(blocked.work.owedRetries, [{
+        id: 21, repo_owner: 'owner', repo_name: 'repo', issue_number: 14, publication: 'possible', comment_id: 77, published_at: 21,
+    }]);
+    assert.equal(await readIssueDispatchMode(db), 'legacy', 'legacy owner can finish reconciliation');
+    // Simulate conflicting evidence appearing after the gate was locked.
+    await lockIssueDispatchForCutover(db);
+    assert.equal((await activateIssueDispatchCutover(db, empty, proof)).state, 'legacy_work');
+    assert.equal((await rollbackIssueDispatch(db, empty, proof, 'transition')).state, 'legacy_work');
+    // The existing legacy protocol keeps the original durable record and updates its disposition.
+    await db('issue_retry_request_states').where({ id: 21 }).update({ owed_issue: null, consumed_at: 23 });
+    assert.equal((await activateIssueDispatchCutover(db, empty, proof)).state, 'activated');
+    assert.ok(await db('issue_retry_request_states').where({ id: 21 }).first());
+});

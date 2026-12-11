@@ -12,6 +12,7 @@ import { up as linkOccurrences } from '../packages/core/src/db/migrations/202612
 import { up as guardEffects } from '../packages/core/src/db/migrations/20261211002000_guard_issue_dispatch_effects.js';
 import { up as addLabels } from '../packages/core/src/db/migrations/20261211003000_remember_projected_issue_labels.js';
 import { up as createDraftRefresh } from '../packages/core/src/db/migrations/20261211006000_refresh_settled_dispatch_plans.js';
+import { up as restartEvidence } from '../packages/core/src/db/migrations/20261211007000_record_issue_dispatch_restart_evidence.js';
 import { up as addProviderRetries } from '../packages/core/src/db/migrations/20261211004000_record_issue_dispatch_provider_retries.js';
 
 const redisPort = Number(process.env.PROPR_TEST_REDIS_PORT
@@ -99,7 +100,7 @@ test('durable issue ingress, worker admission and recovery on SQLite and BullMQ'
         table.text('state'); table.boolean('dispatch_complete'); table.text('task_id'); table.text('latest_task_id');
         table.text('dispatch_claim'); table.text('error');
     });
-    for (const migrate of [createDispatch, linkOccurrences, guardEffects, addLabels, addProviderRetries, createDraftRefresh]) await migrate(db);
+    for (const migrate of [createDispatch, linkOccurrences, guardEffects, addLabels, addProviderRetries, createDraftRefresh, restartEvidence]) await migrate(db);
     await db('issue_dispatch_mode').where({ id: 1 }).update({ mode: 'durable' });
     const ledger = core.issueDispatchLedger(db);
     const reserve = (n: number, event: number, extra: Partial<IssueJobData> = {}, submission?: string) =>
@@ -165,7 +166,9 @@ test('durable issue ingress, worker admission and recovery on SQLite and BullMQ'
         assert.equal((await row(accepted.jobId)).state, 'running');
     });
 
-    await t.test('worker preflight does not cancel an explicit parent before it can apply its own trigger', async () => {
+    await t.test('worker preflight does not cancel an explicit parent before it can apply its own trigger', async sub => {
+        // Install kicks but no timer: only the accepted SQLite reservation can publish this parent.
+        sub.after(core.installIssueDispatchPublication());
         const accepted = await core.reserveIssueIngress(ledger, {
             issueId: 45, observedGeneration: 0, source: { kind: 'plugin', commandIntent: 'explicit-test:45' },
             data: { repoOwner: 'Owner', repoName: 'Repo', number: 45, triggeringLabel: 'AI',
@@ -173,7 +176,6 @@ test('durable issue ingress, worker admission and recovery on SQLite and BullMQ'
         });
         assert.equal(accepted.outcome, 'accepted');
         const preflight = guardWorkerIntake(() => true, { get: async () => null }, core.preventWithdrawnJob);
-        await core.deliverIssueDispatches(ledger, queue);
         start(preflight, false);
         await until(async () => ['completed', 'failed'].includes(await state(accepted.jobId) ?? ''), 'explicit parent passes preflight');
         await worker!.close();
@@ -184,6 +186,35 @@ test('durable issue ingress, worker admission and recovery on SQLite and BullMQ'
         const record = await db('issue_dispatch_label_receipts').where({ dispatch_id: accepted.identity.dispatch_id }).first();
         assert.equal(record?.request_key, 'github-label:700');
         assert.equal((await recoverDurableIssueDispatches()).settled, 1);
+    });
+
+    await t.test('transient child preflight failure retries without marking effects or quarantining the slot', async () => {
+        const accepted = await reserve(46, 106);
+        assert.equal(accepted.outcome, 'accepted');
+        const matrix = await ledger.claimDelivery(accepted.identity, accepted.jobId, 'parent', accepted.jobId);
+        assert.ok(matrix);
+        assert.equal(await ledger.completeParent(matrix.owner, [{ key: 'agent/model/main', payload: {
+            repoOwner: 'Owner', repoName: 'Repo', number: 46, isChildJob: true,
+        } }]), true);
+        const child = await db('issue_dispatch_jobs').where({
+            dispatch_id: accepted.identity.dispatch_id, kind: 'execution',
+        }).first('id');
+        assert.ok(child);
+        await core.deliverIssueDispatches(ledger, queue);
+        let calls = 0;
+        start(async scoped => {
+            if (++calls === 1) throw new Error('Temporary intake-store read failed');
+            assert.equal(scoped.id, child.id);
+            assert.equal((await row(child.id)).effects_started_at, null, 'neither preflight call is an execution effect');
+            return { status: 'cancelled', reason: 'integration stop before effects' };
+        });
+        await until(async () => (await state(child.id)) === 'completed', 'child resumes after a transient preflight error');
+        await worker!.close();
+        worker = undefined;
+        assert.equal(calls, 2);
+        assert.equal((await row(child.id)).state, 'failed');
+        assert.equal((await row(child.id)).effects_started_at, null);
+        assert.equal((await recoverDurableIssueDispatches()).settled, 1, 'slot releases without manual recovery');
     });
 
     await t.test('a disk wait survives loss of its Redis job with the same deadline, request and attempt budget', async () => {

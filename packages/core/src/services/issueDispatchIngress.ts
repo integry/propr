@@ -1,4 +1,5 @@
 import type { Knex } from 'knex';
+import { kickIssueDispatchPublication } from '../queue/issueDispatchPublication.js';
 import type { IssueJobData } from '../queue/taskQueue.types.js';
 import type { issueDispatchLedger } from '../queue/issueDispatchLedger.js';
 import { reserveProjectedDispatch, type DispatchOccurrences } from './issueDispatchProjection.js';
@@ -44,7 +45,7 @@ export async function reserveIssueIngress(
     if (![data.repoOwner, data.repoName].every(v => /^[A-Za-z0-9_.-]+$/.test(v))
         || !Number.isSafeInteger(data.number) || data.number < 1) throw new Error('Invalid issue dispatch target');
     const repository = `${data.repoOwner}/${data.repoName}`;
-    return reserveProjectedDispatch(ledger, {
+    const receipt = await reserveProjectedDispatch(ledger, {
         issue: githubDispatchIdentity(issueId),
         observedGeneration,
         requireDurable: true,
@@ -53,4 +54,6 @@ export async function reserveIssueIngress(
         parentPayload: { ...data, isChildJob: false },
         intent: source,
     }, { ...occurrence, repository, issueNumber: data.number }, validate);
+    if (receipt.outcome === 'accepted' || receipt.outcome === 'replay') kickIssueDispatchPublication(ledger, receipt.identity.dispatch_id);
+    return receipt;
 }

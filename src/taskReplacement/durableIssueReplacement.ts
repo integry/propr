@@ -1,5 +1,5 @@
 import type { Knex } from 'knex';
-import { db, issueDispatchLedger, type IssueJobData } from '@propr/core';
+import { db, issueDispatchLedger, kickIssueDispatchPublication, type IssueJobData } from '@propr/core';
 import { createTaskReplacementStore } from './store.js';
 import type { TaskReplacementService } from './service.js';
 
@@ -22,14 +22,18 @@ export async function enqueueDurableIssueReplacement(data: IssueJobData, jobId: 
     const delivered = await database('issue_dispatch_jobs').where({
         id: jobId, handoff_from: source.id, dispatch_id: source.dispatch_id,
     }).first('id');
-    if (delivered) return true;
     const ledger = issueDispatchLedger(database);
+    if (delivered) {
+        kickIssueDispatchPublication(ledger, source.dispatch_id);
+        return true;
+    }
     const pending = (await ledger.pendingProviderRetries()).find(entry => entry.owner.jobId === source.id);
     if (!pending) throw new Error('Replacement no longer owns its predecessor');
     const receipt = await ledger.handoffExecution(pending.owner, {
         payload: { ...data, dispatchId: source.dispatch_id }, successorId: jobId, notBefore: 0, reason: 'provider_transient',
     });
     if (receipt.outcome === 'stale') throw new Error('Issue replacement handoff lost ownership');
+    kickIssueDispatchPublication(ledger, source.dispatch_id);
     return true;
 }
 

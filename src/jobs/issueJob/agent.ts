@@ -182,6 +182,7 @@ export async function executeAgentAndRecordMetrics(executionParams: ExecutionPar
     });
   } finally {
     clearInterval(fileChangesInterval);
+    await context.lifecycle?.finishRuntime();
   }
 
   // One id for this execution, so recording it here and again in the job's

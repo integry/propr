@@ -99,20 +99,35 @@ export async function inspectDurableDispatchWork(database: Knex) {
 /** Local evidence complements (never replaces) fencing every provider/runner.
  * An absent Redis parent cannot clear an unbound initial submission or an
  * orphan task whose latest persisted state is still live or unknown. */
-export async function inspectLegacyDispatchWork(database: Knex) {
+export async function inspectLegacyDispatchWork(database: Knex, distinguishParked = false) {
     const submissions = await database('task_submissions').whereNull('issue_dispatch_id').whereNotNull('issue_number')
         .where(q => q.whereNotNull('dispatch_claim').orWhere(inner => inner.whereIn('state', ['issue_created', 'queued'])
             .whereNull('task_id').whereNull('latest_task_id')))
         .select('id', 'repository', 'issue_number', 'state');
-    const plans = await database('plan_issues').whereNull('issue_dispatch_id').where({ status: 'processing' })
-        .select('id', 'repository', 'issue_number', 'status');
+    const planRows = database('plan_issues').whereNull('issue_dispatch_id').where({ status: 'processing' });
+    // Scope the exception to the exact, unchanged row projected by a settled
+    // durable attempt. Unknown or active legacy work remains blocking.
+    const parked = database('issue_dispatch_parked_plans as parked').join('issue_dispatch_attempts as attempt', 'parked.dispatch_id', 'attempt.id')
+        .whereNotNull('attempt.settled_at').whereRaw('parked.plan_issue_id = plan_issues.id and parked.draft_id = plan_issues.draft_id')
+        .whereRaw('parked.task_id = plan_issues.task_id and parked.revision = plan_issues.updated_at')
+        .whereExists(database('task_history as latest').whereRaw('latest.task_id = parked.task_id')
+            .whereRaw('latest.history_id = (select max(h.history_id) from task_history as h where h.task_id = parked.task_id)')
+            .whereIn('latest.state', ['completed', 'failed', 'cancelled']).select('latest.history_id')).select('parked.plan_issue_id');
+    const columns = ['id', 'repository', 'issue_number', 'status'];
+    const parkedPlans = distinguishParked ? await planRows.clone().whereExists(parked).select(columns) : [];
+    const plans = await (distinguishParked ? planRows.whereNotExists(parked) : planRows).select(columns);
     const tasks = await database('tasks').where('tasks.task_type', 'issue').leftJoin('task_history as h', function () {
         this.on('h.task_id', '=', 'tasks.task_id').andOn('h.history_id', '=', database.raw(
             '(SELECT MAX(last.history_id) FROM task_history AS last WHERE last.task_id = tasks.task_id)',
         ));
     }).where(q => q.whereNull('h.state').orWhereNotIn('h.state', ['completed', 'failed', 'cancelled']))
         .select('tasks.task_id', 'tasks.repository', 'tasks.issue_number', 'h.state');
-    return { submissions, plans, tasks };
+    // A legacy follow-up can have posted a comment and published its
+    // trigger even when no BullMQ job ever arrived. The legacy selector still
+    // owes that requester a decision, not a generic durable relabel run.
+    const owedRetries = await database('issue_retry_request_states').whereNotNull('owed_issue')
+        .select('id', 'repo_owner', 'repo_name', 'issue_number', 'publication', 'comment_id', 'published_at');
+    return { submissions, plans, tasks, parkedPlans, owedRetries };
 }
 type LedgerBlock = { state: 'durable_work'; work: Awaited<ReturnType<typeof inspectDurableDispatchWork>> }
     | { state: 'legacy_work'; work: Awaited<ReturnType<typeof inspectLegacyDispatchWork>> };
@@ -131,8 +146,8 @@ async function switchEmptyLedger(
         if (work.slots.length || work.attempts.length || work.jobs.length || work.reports.length) {
             return { state: 'durable_work', work };
         }
-        const legacy = await inspectLegacyDispatchWork(trx);
-        if (legacy.submissions.length || legacy.plans.length || legacy.tasks.length) return { state: 'legacy_work', work: legacy };
+        const legacy = await inspectLegacyDispatchWork(trx, expected === 'durable' && next === 'legacy');
+        if (legacy.submissions.length || legacy.plans.length || legacy.tasks.length || legacy.owedRetries.length) return { state: 'legacy_work', work: legacy };
         await trx(MODE_TABLE).where({ id: 1, mode: expected }).update({ mode: next, changed_at: now() });
         return 'changed';
     });

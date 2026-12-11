@@ -32,30 +32,36 @@ function matches(stored: Job<IssueDispatchEnvelope>, expected: IssueDispatchEnve
         && JSON.stringify(data.payload) === JSON.stringify(expected.payload);
 }
 
-async function revivePendingDelivery(job: Job<IssueDispatchEnvelope>): Promise<void> {
+const liveTransportStates = new Set(['active', 'waiting', 'paused', 'delayed', 'prioritized', 'waiting-children']);
+
+async function confirmLiveDelivery(job: Job<IssueDispatchEnvelope>, stillPending: () => Promise<boolean>): Promise<void> {
     const state = await job.getState();
-    if (state !== 'completed' && state !== 'failed') return;
-    // SQLite is pending, not an ambiguous live claim. Keep the delivery ID
-    // and its attempt counters. The worker still checks the durable deadline.
-    try {
-        await job.retry(state, { resetAttemptsMade: false, resetAttemptsStarted: false });
-    } catch (error) {
-        if (await job.getState() === state) throw error;
+    if (liveTransportStates.has(state) || !await stillPending()) return;
+    if (state === 'completed' || state === 'failed') {
+        // Only a pending SQLite claim should revive a retained delivery.
+        // Preserve the ID, attempt counters, and the durable delay.
+        try {
+            await job.retry(state, { resetAttemptsMade: false, resetAttemptsStarted: false });
+        } catch (error) {
+            if (await job.getState() === state && await stillPending()) throw error;
+        }
+        if (liveTransportStates.has(await job.getState()) || !await stillPending()) return;
     }
+    throw new Error(`No live transport for pending dispatch delivery ${job.id}`);
 }
 
 /** BullMQ idempotency is keyed by its job ID. A lost reply leaves the SQLite
  * delivery pending; the next sweep can re-add the same ID. Refuse to acknowledge
  * a different job if Redis reports that the ID already belongs to one. */
 export function deliverIssueDispatches(
-    ledger: Ledger, queue: DeliveryQueue, options: { includePublished?: boolean; now?: () => number } = {},
+    ledger: Ledger, queue: DeliveryQueue, options: { includePublished?: boolean; dispatchId?: string; now?: () => number } = {},
 ): Promise<void> {
-    return ledger.publishPending(async ({ previouslyPublished, holdUntil, ...envelope }) => {
+    return ledger.publishPending(async ({ previouslyPublished, holdUntil, ...envelope }, stillPending) => {
         if (previouslyPublished) {
             const existing = await queue.getJob(envelope.jobId);
             if (existing) {
                 if (!matches(existing, envelope)) throw new Error(`Conflicting dispatch delivery ${envelope.jobId}`);
-                await revivePendingDelivery(existing);
+                await confirmLiveDelivery(existing, stillPending);
                 return;
             }
         }
@@ -63,6 +69,7 @@ export function deliverIssueDispatches(
         await queue.add(DURABLE_ISSUE_JOB, envelope, { ...OPTIONS, jobId: envelope.jobId, delay });
         const stored = await queue.getJob(envelope.jobId);
         if (!stored || !matches(stored, envelope)) throw new Error(`Could not confirm dispatch delivery ${envelope.jobId}`);
+        await confirmLiveDelivery(stored, stillPending);
     }, options);
 }
 

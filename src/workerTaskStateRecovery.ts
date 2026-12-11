@@ -195,6 +195,7 @@ async function resolveDependencies(options: WorkerTaskStateRecoveryOptions): Pro
 
 export async function startWorkerTaskStateRecovery(
     options: WorkerTaskStateRecoveryOptions = {},
+    startIndependentMaintenance?: () => () => void,
 ): Promise<WorkerTaskStateRecovery> {
     const intervalMs = options.intervalMs ?? boundedInteger(
         process.env.TASK_STATE_RECONCILIATION_INTERVAL_MS,
@@ -376,6 +377,8 @@ export async function startWorkerTaskStateRecovery(
         });
         return activeRun;
     };
+    // Share teardown, not the lease, timer or failure ordering.
+    const stopIndependentMaintenance = startIndependentMaintenance?.();
     const timer = setInterval(() => { void runOnce(); }, intervalMs);
     timer.unref();
     void runOnce();
@@ -385,6 +388,7 @@ export async function startWorkerTaskStateRecovery(
         async close(): Promise<void> {
             if (closed) return;
             closed = true;
+            stopIndependentMaintenance?.();
             clearInterval(timer);
             activeAbortController?.abort(new RecoveryClosedError());
             await activeRun;

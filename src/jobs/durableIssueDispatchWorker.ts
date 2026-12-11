@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { DelayedError, UnrecoverableError, type Job, type Queue } from 'bullmq';
 import {
-    bindProjectedDispatchTask, consumeIssueDispatch, DURABLE_ISSUE_JOB, db, deferIssueJobOnDiskPressure, deliverIssueDispatches, endIssueDiskPressureWait, getIssueQueue, reconcileIssueDispatchEffects,
-    isDurableIssueTriggerStillCurrent, isWorktreeDiskPressureError, issueDispatchLedger, issueExecutionKnownStopped, logger, withIssueExecutionEvidence, repositoryStorageLifecycle, worktreeDiskPressureDetails, type DispatchOwnership, type IssueDispatchEnvelope,
+    bindProjectedDispatchTask, consumeIssueDispatch, currentDispatchProcessIdentity, DURABLE_ISSUE_JOB, db, deferIssueJobOnDiskPressure, deliverIssueDispatches, endIssueDiskPressureWait, getIssueQueue, reconcileIssueDispatchEffects, recoverInterruptedIssueDispatch,
+    isDurableIssueTriggerStillCurrent, isWorktreeDiskPressureError, issueDispatchLedger, kickIssueDispatchPublication, issueExecutionKnownStopped, publishDurablePlanPreparation, logger, withIssueExecutionEvidence, repositoryStorageLifecycle, worktreeDiskPressureDetails, type DispatchOwnership, type IssueDispatchEnvelope,
     type IssueExecutionEvidence, type IssueJobData, type JobResult,
 } from '@propr/core';
 import type { MainJobData } from '../workerFactory.js';
@@ -12,6 +12,7 @@ import { isTransientProviderError } from '../taskReplacement/policy.js';
 import { sanitizeErrorMessage } from './errorSanitizer.js';
 import { publishOwnedFollowup } from './durableIssueFollowupComment.js';
 import { publishOwnedLabels } from './durableIssueLabelProjection.js';
+import { prepareInterruptedIssueTask } from './durableIssueDispatchRecovery.js';
 import { handleDispatch } from './issueJobDispatcher.js';
 import { processGitHubIssueJob } from './processGitHubIssueJob.js';
 import type { IssueExecutionLifecycle } from './issueJob/types.js';
@@ -67,7 +68,7 @@ async function runMatrix(job: Job<IssueJobData>, ledger: Ledger, owner: Dispatch
             return {
                 key,
                 payload: {
-                    ...child.data, durableLabels: undefined, durableRouteLabels: undefined, durableFollowup: undefined,
+                    ...child.data, durableLabels: undefined, durableRouteLabels: undefined, durableFollowup: undefined, durablePlanPreparation: undefined,
                     correlationId: `${child.data.correlationId ?? owner.identity.dispatch_id}-${suffix}`,
                     dispatchId: owner.identity.dispatch_id,
                 },
@@ -92,6 +93,7 @@ async function runMatrix(job: Job<IssueJobData>, ledger: Ledger, owner: Dispatch
                 if (modified !== 1) throw new Error('The retry request is no longer available for this dispatch');
             }
         })) throw lostClaim();
+        kickIssueDispatchPublication(ledger, owner.identity.dispatch_id);
     });
 }
 
@@ -116,7 +118,10 @@ async function runChild(job: Job<IssueJobData>, ledger: Ledger, owner: DispatchO
             evidence.taskId = taskId;
         },
         async startWork() {
-            if (!await ledger.recordExecutionStart(owner)) throw lostClaim();
+            if (!await ledger.recordExecutionStart(owner, true)) throw lostClaim();
+        },
+        async finishRuntime() {
+            if (evidence.invoked && issueExecutionKnownStopped(evidence) && !await ledger.recordExecutionStop(owner)) throw lostClaim();
         },
         candidateProviderRetry(error, terminationReason) {
             if (isTransientProviderError(error, terminationReason)) providerRetry = sanitizeErrorMessage(reason(error)).slice(0, 500);
@@ -129,6 +134,7 @@ async function runChild(job: Job<IssueJobData>, ledger: Ledger, owner: DispatchO
             const receipt = await ledger.handoffExecution(owner, { payload, notBefore: retryAt, reason: 'rate_limit' });
             if (receipt.outcome === 'stale') throw lostClaim();
             handedOff = true;
+            kickIssueDispatchPublication(ledger, owner.identity.dispatch_id);
         },
     };
     const persistentDelay = job.moveToDelayed.bind(job);
@@ -175,11 +181,11 @@ export async function processDurableIssueDispatch(
     ledger = issueDispatchLedger(db),
 ): Promise<JobResult> {
     const receipt = await consumeIssueDispatch(ledger, job, async (owner, payload) => {
+        let enteredExecution = false;
         try {
             const scoped = processorJob(job, issueData(payload, owner, job.data.kind), owner, ledger);
             return await deferIssueJobOnDiskPressure(scoped, () => repositoryStorageLifecycle.use(async () => {
                 const child = job.data.kind === 'execution';
-                if (child && !await ledger.beginEffects(owner)) throw lostClaim();
                 await endIssueDiskPressureWait(scoped);
                 // Admission guard sees the durable parent as a readiness-only
                 // job; disk admission keeps the usual issue-job interface.
@@ -189,14 +195,21 @@ export async function processDurableIssueDispatch(
                     if (!await ledger.finish(owner, 'failed', `preflight: ${String(stopped.reason ?? stopped.status)}`)) throw lostClaim();
                     return stopped;
                 }
-                if (child) return await runChild(scoped, ledger, owner);
+                if (child) {
+                    // Guard failures do not imply an agent might have started.
+                    // Fence effects only after admission and preflight pass.
+                    if (!await ledger.beginEffects(owner, await currentDispatchProcessIdentity())) throw lostClaim();
+                    enteredExecution = true;
+                    return await runChild(scoped, ledger, owner);
+                }
                 if (!await isDurableIssueTriggerStillCurrent(scoped.data)) {
                     if (!await ledger.finish(owner, 'failed', 'intent_not_current')) throw lostClaim();
                     return { status: 'cancelled', reason: 'intent_not_current' };
                 }
                 // A crash in any of the preceding read-only checks can be
                 // redriven. After this CAS, external requests may have landed.
-                if (!await ledger.beginEffects(owner)) throw lostClaim();
+                if (!await ledger.beginEffects(owner, await currentDispatchProcessIdentity())) throw lostClaim();
+                await publishDurablePlanPreparation(scoped.data, owner);
                 if (!await publishOwnedFollowup(scoped, owner.identity.dispatch_id)) {
                     await scoped.moveToDelayed(Date.now() + 60_000, job.token);
                     throw new DelayedError();
@@ -225,7 +238,7 @@ export async function processDurableIssueDispatch(
         } catch (error) {
             if (delayed(error)) throw error;
             const diskRefusal = isWorktreeDiskPressureError(error);
-            if ((job.data.kind === 'parent' || diskRefusal) && !(error instanceof UnrecoverableError)
+            if ((!enteredExecution || diskRefusal) && !(error instanceof UnrecoverableError)
                 && job.attemptsMade + 1 < (job.opts.attempts ?? 1)) {
                 if (!await ledger.allowRetry(owner)) throw lostClaim();
                 throw error;
@@ -234,11 +247,24 @@ export async function processDurableIssueDispatch(
             // An execution throwing is not sufficient proof that a remote
             // runtime or a replacement stopped. Preserve its claim for the
             // provider-aware reconciliation path rather than blindly replay.
-            else if (job.data.kind === 'parent') await ledger.finish(owner, 'failed', `exception: ${sanitizeErrorMessage(reason(error))}`);
+            else if (!enteredExecution) await ledger.finish(owner, 'failed', `exception: ${sanitizeErrorMessage(reason(error))}`);
             throw error;
         }
     });
     return receipt.outcome === 'processed' ? receipt.result : { status: 'skipped', reason: 'stale_dispatch_delivery' };
+}
+
+async function readRestartDeliveryState(queue: Queue<IssueDispatchEnvelope>, jobId: string) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+        return await Promise.race([
+            (async () => (await queue.getJob(jobId))?.getState())(),
+            new Promise<never>((_, reject) => {
+                timer = setTimeout(() => reject(new Error('Issue transport state lookup timed out')), 1500);
+                timer.unref();
+            }),
+        ]);
+    } finally { clearTimeout(timer); }
 }
 
 export async function recoverDurableIssueDispatches() {
@@ -257,20 +283,30 @@ export async function recoverDurableIssueDispatches() {
     }
     const pendingJobs = new Set(retryObligations.map(item => item.owner.jobId));
     const queue = await getIssueQueue() as unknown as Queue<IssueDispatchEnvelope>;
-    for (const { owner, effectsStarted } of await ledger.runningClaims()) {
+    const running = (await ledger.runningClaims()).sort((a, b) => Number(b.effectsStarted) - Number(a.effectsStarted));
+    for (const { owner, effectsStarted } of running) {
         if (pendingJobs.has(owner.jobId)) continue;
-        const delivery = await queue.getJob(owner.jobId);
-        const state = await delivery?.getState();
-        if (state === 'active' || state === 'waiting' || state === 'delayed' || state === 'prioritized') continue;
-        if (!effectsStarted) {
-            await ledger.revokeBeforeEffects(owner);
-        } else {
-            // A missing job or terminal transport state is not a runner exit
-            // receipt. Do not retry; make this recoverable by investigation.
-            if (await ledger.markUnresolved(owner, 'worker_completion_unconfirmed')) {
-                logger.warn({ dispatchId: owner.identity.dispatch_id, jobId: owner.jobId, queueState: state ?? 'missing' },
-                    'Issue dispatch needs reconciliation: previous execution may still be active');
+        try {
+            if (!effectsStarted) {
+                // Transport only filters pre-effect claims, where revocation
+                // is provably safe through the ledger's other side of CAS.
+                const state = await readRestartDeliveryState(queue, owner.jobId);
+                if (!state || !['active', 'waiting', 'paused', 'delayed', 'prioritized', 'waiting-children'].includes(state)) {
+                    await ledger.revokeBeforeEffects(owner);
+                }
+                continue;
             }
+            // Once effects started, a Redis state cannot prove or refute the
+            // stop of the exact old worker. Don't let a stalled read hide
+            // positive evidence for another claim.
+            const recovery = await recoverInterruptedIssueDispatch(db, owner, { prepareTask: prepareInterruptedIssueTask });
+            if (recovery === 'held' && await ledger.markUnresolved(owner, 'worker_completion_unconfirmed')) {
+                logger.debug({ dispatchId: owner.identity.dispatch_id, jobId: owner.jobId },
+                    'Issue dispatch retains an effects-started claim until exact worker/task/runner stop is proven');
+            }
+        } catch (error) {
+            logger.warn({ dispatchId: owner.identity.dispatch_id, jobId: owner.jobId, error: sanitizeErrorMessage(reason(error)) },
+                'Issue dispatch recovery could not finish; claim retained for another pass');
         }
     }
     await deliverIssueDispatches(ledger, queue, { includePublished: true });

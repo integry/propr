@@ -157,6 +157,9 @@ export { repositoryStorageLifecycle } from './storage/lifecycle.js';
 export { isDurableIssueTriggerStillCurrent } from './daemon/durableIssueDetection.js';
 export { guardIssueQueueMode, readIssueDispatchMode } from './queue/issueDispatchCutover.js';
 export { issueDispatchLedger, type DispatchOwnership } from './queue/issueDispatchLedger.js';
+export { currentDispatchProcessIdentity } from './queue/issueDispatchProcessProof.js';
+export { recoverInterruptedIssueDispatch, INTERRUPTED_ISSUE_TASK, type RecoveredIssueTaskEvidence } from './queue/issueDispatchRestart.js';
+export { installIssueDispatchPublication, kickIssueDispatchPublication } from './queue/issueDispatchPublication.js';
 export { consumeIssueDispatch, deliverIssueDispatches, DURABLE_ISSUE_JOB, type IssueDispatchEnvelope } from './queue/issueDispatchDelivery.js';
 export { githubDispatchIdentity, reserveIssueIngress } from './services/issueDispatchIngress.js';
 export { bindProjectedDispatchTask, reserveProjectedDispatch, settleProjectedDispatch } from './services/issueDispatchProjection.js';
@@ -935,3 +938,4 @@ export { readTriggerApplicationEvidence } from './daemon/triggerApplicationEvide
 export { issueExecutionKnownStopped, observeIssueAgentInvocation, withIssueExecutionEvidence, type IssueExecutionEvidence } from './agents/runtime/issueExecutionEvidence.js';
 
 export { durablePlanSelectors } from './services/taskPlanning/durablePlanSelectors.js';
+export { prepareDurablePlan, publishDurablePlanPreparation, type DurablePlanPreparation } from './services/taskPlanning/durablePlanPreparation.js';

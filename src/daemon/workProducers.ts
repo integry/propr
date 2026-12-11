@@ -8,7 +8,7 @@
  */
 
 /** Starts one producer and returns its stop: clear its timer, then wait for a run in progress. */
-export type StartWorkProducer = () => () => Promise<void>;
+export type StartWorkProducer = () => () => void | Promise<void>;
 
 export interface DaemonWorkProducers {
     /** Register and start (unless paused: then it starts on resume). */
@@ -24,21 +24,23 @@ export interface DaemonWorkProducers {
 interface Entry {
     name: string;
     start: StartWorkProducer;
-    stop: (() => Promise<void>) | null;
+    stop: ReturnType<StartWorkProducer> | null;
     /** The stop in progress (or done) since the last pause. */
     stopping: Promise<void>;
 }
 
-export function createDaemonWorkProducers(log: { error(details: object, message: string): void }): DaemonWorkProducers {
+export function createDaemonWorkProducers(log: { error(details: object, message: string): void },
+    initial?: [name: string, start: StartWorkProducer],
+): DaemonWorkProducers {
     const entries: Entry[] = [];
     let state: 'running' | 'paused' | 'closed' = 'running';
     const stopEntry = (entry: Entry): Promise<void> => {
         const stop = entry.stop;
         entry.stop = null;
-        if (stop) entry.stopping = Promise.all([entry.stopping, stop().catch(() => undefined)]).then(() => undefined);
+        if (stop) entry.stopping = Promise.all([entry.stopping, Promise.resolve().then(stop).catch(() => undefined)]).then(() => undefined);
         return entry.stopping;
     };
-    return {
+    const producers: DaemonWorkProducers = {
         add(name, start) {
             entries.push({ name, start, stop: state === 'running' ? start() : null, stopping: Promise.resolve() });
         },
@@ -67,4 +69,6 @@ export function createDaemonWorkProducers(log: { error(details: object, message:
             await Promise.all(entries.map(stopEntry));
         },
     };
+    if (initial) producers.add(...initial);
+    return producers;
 }

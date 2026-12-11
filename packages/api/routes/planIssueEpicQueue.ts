@@ -191,6 +191,12 @@ export async function enqueueEpicImplementation(params: {
     await core.cancelUnstartedEpicExecutionQueue(queue).catch(() => false);
     throw error;
   }
+  // Every durable child owns its own GitHub setup. The immutable head
+  // reservation also provides the deterministic epic ref before GitHub has it.
+  if (await core.readIssueDispatchMode(core.db) === 'durable') {
+    await readyEpicExecutionQueue(draftId, queue.executionId);
+    return result;
+  }
   // The head establishes the epic branch. Configure successors without starting them,
   // preserving each issue's selected model and effective ultrafix settings.
   const draft = await db('task_drafts').where({ draft_id: draftId }).first('context_config');
@@ -204,8 +210,8 @@ export async function enqueueEpicImplementation(params: {
 
 /**
  * A graph epic none of whose issues can start yet because each ready one waits for an open issue outside the plan.
- * Its execution is created without dispatching anything: the epic branch is established now (every later dispatch
- * targets it), every issue is configured as a queued one, and the recovery sweep starts each issue once its outside
+ * Its execution is created without dispatching anything. Legacy setup establishes the branch here; durable setup waits for
+ * an owned child. The recovery sweep starts each issue once its outside
  * blockers close. Setup that fails withdraws the execution, which never dispatched.
  */
 async function startExternallyWaitingGraph(params: {
@@ -219,10 +225,14 @@ async function startExternallyWaitingGraph(params: {
     advanceOn: 'merged', autoMerge, headSelection: params.headSelection, ready: false,
     mode: 'graph', maxParallel: params.scheduling?.maxParallel ?? null, dependsOn: params.dependsOn, externalBlockers: params.externalBlockers });
   try {
-    const epicLabel = await establishPlanEpic(draftId, repository, pending[0].issue_number);
-    // The requested issue keeps the model the request selected, as a dispatched head would.
-    const issues = pending.map((issue, index) => index === 0 && params.headSelection ? { ...issue, ...params.headSelection } : issue);
-    await configureQueuedSuccessors({ draftId, executionId: queue.executionId, repository, issues, epicLabel, autoMerge, contextConfig: params.contextConfig });
+    const mode = await core.readIssueDispatchMode(core.db);
+    if (mode === 'transition') throw new EpicQueueRequestError('Issue dispatch is paused for cutover');
+    if (mode === 'legacy') {
+      const epicLabel = await establishPlanEpic(draftId, repository, pending[0].issue_number);
+      // The requested issue keeps the model the request selected, as a dispatched head would.
+      const issues = pending.map((issue, index) => index === 0 && params.headSelection ? { ...issue, ...params.headSelection } : issue);
+      await configureQueuedSuccessors({ draftId, executionId: queue.executionId, repository, issues, epicLabel, autoMerge, contextConfig: params.contextConfig });
+    }
   } catch (error) {
     await core.withdrawUnstartedEpicExecutionQueue(draftId, queue.executionId);
     throw error;

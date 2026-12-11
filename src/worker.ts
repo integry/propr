@@ -25,7 +25,8 @@ import {
 } from '@propr/core';
 import { setCheckRunDeps } from './jobs/ultrafixLoopContinuation.js';
 import { createUltrafixDeps } from './jobs/ultrafixBootstrap.js';
-import { isVersionedIssueTask, processDurableIssueDispatch, recoverDurableIssueDispatches } from './jobs/durableIssueDispatchWorker.js';
+import { isVersionedIssueTask, processDurableIssueDispatch } from './jobs/durableIssueDispatchWorker.js';
+import { startDurableIssueDispatchMaintenance } from './jobs/durableIssueDispatchRecoveryLoop.js';
 import { processGitHubIssueJob } from './jobs/processGitHubIssueJob.js';
 import { processPullRequestCommentJob } from './jobs/processPullRequestCommentJob.js';
 import { processTaskImportJob } from './jobs/processTaskImportJob.js';
@@ -405,10 +406,9 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
             ...await reconcileFollowupCiSuspensions(),
             closedPullRequests: await cancelClosedPullRequestValidation(),
             epicQueues: await reconcileEpicExecutionQueues(),
-            issueDispatches: await recoverDurableIssueDispatches(),
         }),
         recoverFollowupHandoffs: () => recoverFollowupHandoffsAndClosedHolds(),
-    });
+    }, startDurableIssueDispatchMaintenance);
 
     // Plans set to generate when their prerequisites land are generated in this process when a landing is
     // recorded here; the epic-queue reconciliation above sweeps for the ones it missed.

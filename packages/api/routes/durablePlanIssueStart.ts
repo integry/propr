@@ -2,7 +2,6 @@ import * as core from '@propr/core';
 import type { PlanIssue } from '@propr/core';
 import { getLlmLabel } from './planIssueHelpers.js';
 import { resolveIssueForImplementation } from './planIssueRouteUtils.js';
-import { establishPlanEpic } from './planIssueEpicQueue.js';
 
 type Selection = { model_name: string | null; agent_alias: string | null };
 export type PlanStartContext = {
@@ -10,6 +9,8 @@ export type PlanStartContext = {
     queue?: core.EpicExecutionQueue;
     operationId?: string;
     expectedMode?: 'legacy' | 'durable';
+    /** Frozen by the authenticated MCP caller, not a request body field. */
+    baseBranch?: string;
     ultrafix?: Pick<PlanIssue, 'run_ultrafix' | 'ultrafix_goal' | 'ultrafix_max_cycles'>;
 };
 const fail = (status: number, message: string): never => { throw Object.assign(new Error(message), { status, name: 'DurablePlanIssueError' }); };
@@ -37,6 +38,17 @@ export async function tryReserveDurablePlanIssue(params: PlanStartParams) {
     return reserveDurablePlanIssue(params);
 }
 
+async function planPreparation(params: PlanStartParams) {
+    const queue = params.start?.queue;
+    if (!params.settings.useEpic || !queue) return core.prepareDurablePlan(params.baseBranch);
+    const draftId = params.planIssue.draft_id;
+    const draft = await core.db('task_drafts').where({ draft_id: draftId }).first('name', 'context_config');
+    const config = core.parseContextConfigRecord(draft?.context_config);
+    return core.prepareDurablePlan(params.baseBranch, {
+        draftId, firstIssueNumber: queue.issues[0], existingLabel: config.epicLabel, planName: draft?.name || 'Unnamed Plan',
+    });
+}
+
 async function reserveDurablePlanIssue(params: PlanStartParams) {
     const { owner, repo, userId, planIssue, selection, start, models } = params;
     const queue = start?.queue;
@@ -53,7 +65,8 @@ async function reserveDurablePlanIssue(params: PlanStartParams) {
     const [triggeringLabel = 'AI'] = await core.loadPrimaryProcessingLabels();
     const { first, labels } = await selectedModels(selection, models);
     const autoMerge = Boolean(params.settings.autoMerge);
-    const epicLabel = params.settings.useEpic && queue ? await establishPlanEpic(planIssue.draft_id, repository, queue.issues[0]) : null;
+    const durablePlanPreparation = await planPreparation(params);
+    const epicLabel = durablePlanPreparation.epic?.label ?? null;
     const current = known.data.labels.map(label => typeof label === 'string' ? label : label.name).filter((name): name is string => !!name);
     const routing = core.durablePlanSelectors({ current, models: labels, triggeringLabel, autoMerge, epicLabel,
         fallbackBranch: params.baseBranch, preserveIssueBases: !queue });
@@ -63,7 +76,7 @@ async function reserveDurablePlanIssue(params: PlanStartParams) {
         issueId, observedGeneration,
         source: { kind: 'plan', occurrenceId: JSON.stringify(epic ? [planIssue.draft_id, epic.executionId, epic.position, epic.dispatchedAt]
             : start?.operationId ? ['mcp', planIssue.draft_id, start.operationId, number] : [planIssue.draft_id, planIssue.id, planIssue.updated_at, observedGeneration]) },
-        data: { repoOwner: owner, repoName: repo, number, userId, triggeringLabel, ...routing,
+        data: { repoOwner: owner, repoName: repo, number, userId, triggeringLabel, ...routing, durablePlanPreparation,
             durablePlanBudgetUsd: params.planBudgetUsd, durableCostCapOverrideUsd: cap == null ? null : Number(cap) },
         occurrence: { plan: {
             id: planIssue.id, draftId: planIssue.draft_id, taskId: planIssue.task_id, epic,
