@@ -241,7 +241,7 @@ export async function runAgent(
     },
 ): Promise<ExecutionResult> {
     return witnessIssueRuntime(options.taskId, spec.workspace.readOnly ? undefined : options.worktreePath || spec.workspace.hostPath,
-        (observe, starting) => runProviderAgent(config, spec, options, { observe, starting }, hooks));
+        (observe, starting) => runProviderAgent(config, spec, options, { witness: { observe, starting }, onStart: hooks?.onStart }));
 }
 
 type RunWitness = { observe: StopEvidence; starting: () => void };
@@ -250,8 +250,7 @@ async function runProviderAgent(
     config: AgentRunConfigSelection | null | undefined,
     spec: AgentRunSpec,
     options: AgentRunOptions,
-    witness: RunWitness,
-    hooks?: { onStart?: (handle: AgentRunHandle<ExecutionResult>) => void },
+    { witness, onStart: onRunStart }: { witness: RunWitness; onStart?: (handle: AgentRunHandle<ExecutionResult>) => void },
 ): Promise<ExecutionResult> {
     const runtime = getAgentRuntime(config);
     // e.g. a CLI version the runtime does not provide: refused, never run on another version.
@@ -275,7 +274,7 @@ async function runProviderAgent(
     const stops = remoteRunStops(runtime, options);
     const onStart = (handle: AgentRunHandle<ExecutionResult>) => {
         stops.watch(handle);
-        hooks?.onStart?.(handle);
+        onRunStart?.(handle);
     };
     try {
         const runSpec = staged?.spec ?? resolved;
