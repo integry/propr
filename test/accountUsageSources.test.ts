@@ -9,6 +9,8 @@ import { comparableUsageBefore } from '../packages/core/src/services/accountUsag
 
 const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
 await up(db);
+await (await import('../packages/core/src/db/migrations/20261017230000_create_agent_tank_usage_history.js')).up(db);
+await (await import('../packages/core/src/db/migrations/20261211021000_scope_account_usage_history.js')).up(db);
 const agents = ['alpha', 'beta'].map(alias => ({ id: alias, alias, type: 'codex', enabled: true, configPath: alias, supportedModels: [], dockerImage: 'agent' } satisfies AgentConfig));
 const settings = { mode: 'external' as 'external' | 'bundled' | 'disabled', enabled: true, url: '' };
 await mock.module('../packages/core/src/config/configManager.js', { namedExports: { loadAgentTankSettings: async () => ({ ...settings }), loadAgents: async () => agents } });
@@ -52,6 +54,14 @@ test('configured external accounts use exact endpoint and ID, share fresh data, 
   const status = accountUsageStatus(a!);
   assert.equal(JSON.stringify(status).includes(a!.account.scope), false);
   assert.equal(status.name, 'alpha'); assert.equal(status.accountProvider, 'codex');
+  // No UI/history read has occurred. The worker's successful probe alone records the exact capture.
+  let captured: { percent_used: number; account_scope: string } | undefined;
+  for (let i = 0; i < 100 && !captured; i++) {
+    captured = await db('agent_tank_usage_history').where({ agent: 'alpha' }).first();
+    if (!captured) await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.equal(captured?.percent_used, 5);
+  assert.equal(captured?.account_scope, a!.account.scope);
   const original = accountDeltaStatus(a!);
   assert.deepEqual(comparableUsageBefore(original, original), original.usage);
   wrongAccount = false;
