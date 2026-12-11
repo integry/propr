@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { DelayedError, UnrecoverableError, type Job } from 'bullmq';
+import { DelayedError, UnrecoverableError, type Job, type Queue } from 'bullmq';
 import {
     bindProjectedDispatchTask, consumeIssueDispatch, db, deferIssueJobOnDiskPressure, deliverIssueDispatches, endIssueDiskPressureWait, getIssueQueue, reconcileIssueDispatchEffects,
     isWorktreeDiskPressureError, issueDispatchLedger, repositoryStorageLifecycle, worktreeDiskPressureDetails, type DispatchOwnership, type IssueDispatchEnvelope,
@@ -164,10 +164,8 @@ export async function recoverDurableIssueDispatches() {
     const effects = await reconcileIssueDispatchEffects();
     const ledger = issueDispatchLedger(db);
     if (!(await ledger.unsettled()).length) return effects;
-    const queue = await getIssueQueue();
-    await deliverIssueDispatches(ledger, {
-        add: async (name, data, opts) => await queue.add(name, data, opts) as Job<IssueDispatchEnvelope>,
-        getJob: async id => await queue.getJob(id) as Job<IssueDispatchEnvelope> | undefined,
-    }, { includePublished: true });
+    // This typed view addresses only versioned IDs recorded by the ledger.
+    const queue = await getIssueQueue() as unknown as Queue<IssueDispatchEnvelope>;
+    await deliverIssueDispatches(ledger, queue, { includePublished: true });
     return effects;
 }
