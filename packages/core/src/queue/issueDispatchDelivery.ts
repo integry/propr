@@ -1,5 +1,5 @@
 import type { Job, JobsOptions, Queue } from 'bullmq';
-import type { DispatchIdentity, issueDispatchLedger } from './issueDispatchLedger.js';
+import type { DispatchIdentity, DispatchOwnership, issueDispatchLedger } from './issueDispatchLedger.js';
 
 export const DURABLE_ISSUE_JOB = 'dispatchIssueV3';
 const RETAIN_SECONDS = 7 * 24 * 60 * 60;
@@ -38,4 +38,28 @@ export function deliverIssueDispatches(ledger: Ledger, queue: DeliveryQueue): Pr
         const stored = await queue.getJob(envelope.jobId);
         if (!stored || !matches(stored, envelope)) throw new Error(`Could not confirm dispatch delivery ${envelope.jobId}`);
     });
+}
+
+/** A consumer launches only the SQLite-owned request, even if a queue delivery
+ * was stale or carries different request data. The processor owns its terminal
+ * and deferral policy; an ambiguous interruption deliberately leaves its claim
+ * in place for reconciliation instead of launching a duplicate. */
+export async function consumeIssueDispatch<T>(
+    ledger: Ledger,
+    job: Pick<Job<IssueDispatchEnvelope>, 'name' | 'id' | 'data'>,
+    execute: (claim: DispatchOwnership, payload: unknown) => Promise<T>,
+): Promise<{ outcome: 'stale' } | { outcome: 'processed'; result: T }> {
+    const identity = job.data?.identity;
+    const generation = identity?.generation;
+    if (job.name !== DURABLE_ISSUE_JOB || !job.id || job.id !== job.data?.jobId
+        || !['parent', 'execution'].includes(job.data.kind)
+        || typeof identity?.issue !== 'string' || !identity.issue
+        || typeof identity.dispatch_id !== 'string' || !identity.dispatch_id
+        || !Number.isSafeInteger(generation) || generation < 1) return { outcome: 'stale' };
+    // This identity is deterministic across BullMQ retries.
+    const claimed = await ledger.claimDelivery({
+        issue: identity.issue, generation, dispatch_id: identity.dispatch_id,
+    }, job.id, job.data.kind, job.id);
+    if (!claimed) return { outcome: 'stale' };
+    return { outcome: 'processed', result: await execute(claimed.owner, claimed.payload) };
 }

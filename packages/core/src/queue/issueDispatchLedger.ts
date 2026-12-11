@@ -24,9 +24,10 @@ interface Request {
     intent: unknown;
     parentPayload: unknown;
 }
-interface Ownership { identity: DispatchIdentity; jobId: string; token: string }
+export interface DispatchOwnership { identity: DispatchIdentity; jobId: string; token: string }
 type Bind = (trx: Knex.Transaction, identity: DispatchIdentity) => Promise<void>;
-type Project = (trx: Knex.Transaction, identity: DispatchIdentity, evidence: { intent: unknown; startedAt: number | null; jobs: readonly Job[] }) => Promise<void>;
+export interface DispatchSettlement { intent: unknown; startedAt: number | null; jobs: readonly Job[] }
+export type DispatchProjection = (trx: Knex.Transaction, identity: DispatchIdentity, evidence: DispatchSettlement) => Promise<void>;
 const encode = (value: unknown) => JSON.stringify(value ?? null);
 const identityOf = (a: Attempt): DispatchIdentity => ({ issue: a.issue, generation: a.generation, dispatch_id: a.id });
 
@@ -61,12 +62,12 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
 
     const slotMatches = (db: Knex, identity: DispatchIdentity) => db<DispatchIdentity>(SLOTS).where(identity).select('dispatch_id');
     const exactJob = (db: Knex, identity: DispatchIdentity, jobId: string) => db<Job>(JOBS).where({ id: jobId }).whereIn('dispatch_id', slotMatches(db, identity));
-    const ownedJob = (db: Knex, owner: Ownership) => exactJob(db, owner.identity, owner.jobId).where({ state: 'running', claim_token: owner.token });
+    const ownedJob = (db: Knex, owner: DispatchOwnership) => exactJob(db, owner.identity, owner.jobId).where({ state: 'running', claim_token: owner.token });
 
     /** Admission is a single fenced write, including before a publish ACK. A
      * second delivery, or an expired lease without proof of termination, cannot
      * replace a live claim. runKey is the durable identity used by the executor. */
-    async function admit(identity: DispatchIdentity, jobId: string, runKey: string): Promise<Ownership | null> {
+    async function admit(identity: DispatchIdentity, jobId: string, runKey: string): Promise<DispatchOwnership | null> {
         const token = randomUUID();
         const claimed = await exactJob(database, identity, jobId).where({ state: 'pending' })
             .where(q => q.whereNull('run_key').orWhere({ run_key: runKey }))
@@ -74,7 +75,18 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
         return claimed ? { identity, jobId, token } : null;
     }
 
-    async function registerChildren(owner: Ownership, children: readonly { key: string; payload: unknown }[]): Promise<boolean> {
+    /** Workers execute the stored payload, never the copy carried by Redis.
+     * Returning from the same UPDATE closes the claim-to-payload read window. */
+    async function claimDelivery(identity: DispatchIdentity, jobId: string, kind: Job['kind'], runKey: string) {
+        const token = randomUUID();
+        const [claimed] = await exactJob(database, identity, jobId).where({ state: 'pending', kind })
+            .where(q => q.whereNull('run_key').orWhere({ run_key: runKey }))
+            .update({ state: 'running', claim_token: token, run_key: runKey, published_at: database.raw('coalesce(published_at, ?)', [now()]) })
+            .returning('payload');
+        return claimed ? { owner: { identity, jobId, token }, payload: JSON.parse(claimed.payload) as unknown } : null;
+    }
+
+    async function registerChildren(owner: DispatchOwnership, children: readonly { key: string; payload: unknown }[]): Promise<boolean> {
         return database.transaction(async trx => {
             const parent = await ownedJob(trx, owner).where({ kind: 'parent' }).update({ claim_token: owner.token });
             if (!parent) return false;
@@ -89,25 +101,25 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
     }
 
     /** At the entry to actual execution, not while dispatching a matrix. */
-    async function recordExecutionStart(owner: Ownership): Promise<boolean> {
+    async function recordExecutionStart(owner: DispatchOwnership): Promise<boolean> {
         const child = ownedJob(database, owner).where({ kind: 'execution' }).select('dispatch_id');
         return Boolean(await database<Attempt>(ATTEMPTS).whereIn('id', child)
             .update({ started_at: database.raw('coalesce(started_at, ?)', [now()]) }));
     }
 
-    async function finish(owner: Ownership, state: Outcome, reason: string | null = null): Promise<boolean> {
+    async function finish(owner: DispatchOwnership, state: Outcome, reason: string | null = null): Promise<boolean> {
         return Boolean(await ownedJob(database, owner).update({ state, reason, claim_token: null }));
     }
 
     /** Call only when the processor exited or proved it never launched. A
      * timeout or missing BullMQ job does not constitute that proof. */
-    async function allowRetry(owner: Ownership): Promise<boolean> {
+    async function allowRetry(owner: DispatchOwnership): Promise<boolean> {
         return Boolean(await ownedJob(database, owner).update({ state: 'pending', claim_token: null }));
     }
 
     /** Failed projections roll back the settlement marker and keep the slot
      * busy. Repeating settlement after restart replays only the transaction. */
-    async function settle(identity: DispatchIdentity, project: Project): Promise<boolean> {
+    async function settle(identity: DispatchIdentity, project: DispatchProjection): Promise<boolean> {
         return database.transaction(async trx => {
             if (!await trx<DispatchIdentity>(SLOTS).where(identity).update({ generation: identity.generation })) return false;
             const jobs = await trx<Job>(JOBS).where({ dispatch_id: identity.dispatch_id });
@@ -143,5 +155,5 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
         if (errors.length) throw new AggregateError(errors, 'Could not publish one or more issue dispatch jobs');
     }
 
-    return { reserve, admit, registerChildren, recordExecutionStart, finish, allowRetry, settle, unsettled, publishPending };
+    return { reserve, admit, claimDelivery, registerChildren, recordExecutionStart, finish, allowRetry, settle, unsettled, publishPending };
 }
