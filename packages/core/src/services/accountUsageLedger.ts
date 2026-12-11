@@ -59,13 +59,13 @@ export class AccountUsageLedger {
 
   /** Abandon only our own unused claim when SQLite contention consumed the remaining budget. */
   private async startProbe(account: UsageAccount, owner: string, measure: () => Promise<UsageSample | undefined>,
-    timing: { started: number; deadline: number; afterCall?: boolean }, onSettled?: () => Promise<void>): Promise<void> {
+    timing: { started: number; deadline: number; afterCall?: boolean; onSettled?: () => Promise<void> }): Promise<void> {
     if (timing.afterCall && performance.now() >= timing.deadline) {
       await this.db(TABLE).where({ scope: account.scope, lease_owner: owner }).update({ lease_owner: null, lease_until: 0 });
       return;
     }
     const collected = this.collect(account, owner, timing.started, measure).catch(() => false);
-    void collected.then(changed => changed && onSettled ? onSettled() : undefined).catch(() => undefined);
+    void collected.then(changed => changed && timing.onSettled ? timing.onSettled() : undefined).catch(() => undefined);
     const remaining = timing.deadline - performance.now();
     if (remaining <= 0) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -90,8 +90,8 @@ export class AccountUsageLedger {
     const unavailable: AccountUsage = { account, state: 'unknown' };
     let owner = randomUUID();
     const won = await this.claim(account, owner, !!options.force, freshMs);
-    const timing = { started: requested, deadline, afterCall: options.afterCall };
-    if (won) await this.startProbe(account, owner, measure, timing, options.onSettled);
+    const timing = { started: requested, deadline, afterCall: options.afterCall, onSettled: options.onSettled };
+    if (won) await this.startProbe(account, owner, measure, timing);
     else await this.waitForOwner(account, deadline);
     if (!options.afterCall) return this.read(account, freshMs);
 
@@ -103,7 +103,7 @@ export class AccountUsageLedger {
     if (won || performance.now() >= deadline || !row || row.lease_owner || row.retry_after > this.now()) return unavailable;
     owner = randomUUID();
     if (!await this.claim(account, owner, true, freshMs)) return unavailable;
-    await this.startProbe(account, owner, measure, { ...timing, started: this.now() }, options.onSettled);
+    await this.startProbe(account, owner, measure, { ...timing, started: this.now() });
     const completed = await this.row(account);
     return completed?.success_owner === owner && completed.outcome === 'success' ? this.read(account, freshMs) : unavailable;
   }

@@ -77,7 +77,15 @@ async function readFromStore(source: Source, options: ReadOptions): Promise<Acco
   if (options.refresh === false || (!options.force && cached.state === 'fresh')) return cached;
   return store.refresh(source.account, () => measure(source, options), {
     force: options.force, afterCall: options.afterCall, freshMs: options.freshMs, waitMs: options.waitMs === undefined ? undefined : Math.max(0, options.waitMs - (performance.now() - start)),
-    onSettled: async () => { await getEventPublisher().publishUsageUpdate(); },
+    onSettled: async () => {
+      try {
+        const sample = await store.read(source.account);
+        if (sample.state === 'fresh') {
+          const { recordAgentTankUsageHistory } = await import('./agentTankUsageHistory.js');
+          await recordAgentTankUsageHistory({ [source.account.alias]: accountUsageStatus(sample) });
+        }
+      } finally { await getEventPublisher().publishUsageUpdate(); }
+    },
   });
 }
 
@@ -110,10 +118,19 @@ export function accountUsageStatus(result: AccountUsage, credentialRoot?: string
 export async function readAccountUsageForDisplay(settings: Settings, refresh: boolean): Promise<Record<string, AgentStatusResponse> | undefined> {
   const sources = await resolveSources(settings);
   if (!sources.length) return;
-  const entries = await Promise.all(sources.map(async source => {
-    const result = await readSource(source, { force: refresh, operator: refresh, freshMs: ACCOUNT_USAGE_FRESH_MS, waitMs: refresh ? 2500 : 0 });
-    return [source.account.alias, accountUsageStatus(result, source.credentialRoot)] as const;
-  }));
+  const entries: [string, AgentStatusResponse][] = [];
+  const budget = settings.mode === 'bundled' ? Number(process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS) || 120_000 : HTTP_BUDGET;
+  const deadline = performance.now() + Math.max(0, budget);
+  let next = 0;
+  async function visit() {
+    while (next < sources.length) {
+      const source = sources[next++], remaining = deadline - performance.now();
+      const result = await readSource(source, { refresh: !refresh || remaining > 0, force: refresh, operator: refresh,
+        freshMs: ACCOUNT_USAGE_FRESH_MS, waitMs: refresh ? Math.max(0, remaining) : 0 });
+      entries.push([source.account.alias, accountUsageStatus(result, source.credentialRoot)]);
+    }
+  }
+  await Promise.all([visit(), visit()]);
   return Object.fromEntries(entries);
 }
 
