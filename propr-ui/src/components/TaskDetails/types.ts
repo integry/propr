@@ -107,6 +107,7 @@ export interface HistoryItemMetadata {
   tokenUsage?: TokenUsage;
   /** What the run's sandbox consumed, reported by its agent runtime when the run finished. */
   computeUsage?: ComputeUsage;
+  ultrafixPins?: import('@propr/shared').UltrafixPins;
   commandMode?: 'default' | 'review' | 'fix' | 'switch' | 'use' | 'ultrafix';
   consumedReviewCommentIds?: number[];
   /** Legacy entries store `true`; current entries store the 1-based cycle number. */
@@ -153,6 +154,7 @@ export interface TaskInfo {
   modelName?: string;
   model?: string;
   llmProvider?: string;
+  ultrafixPins?: import('@propr/shared').UltrafixPins;
   commandMode?: 'default' | 'review' | 'fix' | 'switch' | 'use' | 'ultrafix';
   /** Set by the API for an automation run's report or action task, which has no issue or pull request. */
   taskKind?: 'automation-report' | 'automation-action';

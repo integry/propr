@@ -1,3 +1,5 @@
+import { loadUltrafix, parseStatusJson as parseJson } from './pullRequestStatusUltrafix.js';
+export { ultrafixStatusKeys } from './pullRequestStatusUltrafix.js';
 import { GitHubRateLimitError } from '../../auth/githubRateLimit.js';
 import { withoutProprReviewCheckRunListing, withoutProprReviewStatuses } from '../../webhook/proprReviewCheck.js';
 import type { Knex } from 'knex';
@@ -15,7 +17,7 @@ import { loadEpicStatusFacts } from './pullRequestStatusEpicFacts.js';
 import {
     computePullRequestStatus, TERMINAL_TASK_STATES,
     type PullRequestStatus, type PullRequestStatusChecks, type PullRequestStatusFacts,
-    type PullRequestStatusTask, type PullRequestStatusUltrafix,
+    type PullRequestStatusTask,
 } from './pullRequestStatus.js';
 
 /** The slice of Octokit the status reads use, so MCP can pass the caller's own credential. */
@@ -61,16 +63,7 @@ const PULL_REQUEST_CREATING_TASK_TYPES = ['issue', 'implementation'];
 /** Newest task records read for the latest outcome; active tasks are read regardless. */
 const TASK_LIMIT = 20;
 
-function parseJson(value: unknown): Record<string, unknown> {
-    if (value && typeof value === 'object') return value as Record<string, unknown>;
-    if (typeof value !== 'string') return {};
-    try {
-        const parsed: unknown = JSON.parse(value);
-        return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : {};
-    } catch {
-        return {};
-    }
-}
+
 
 function taskMode(type: string, jobData: Record<string, unknown>): PullRequestStatusTask['mode'] {
     if (type !== 'pr-comment') return null;
@@ -176,33 +169,6 @@ export async function isProprCreatedPullRequest(
     db: Knex, repository: string, pull: { number: number; head: PullRequestStatusPull['head'] },
 ): Promise<boolean> {
     return await isProprPullRequest(db, { repository, prNumber: pull.number, epicHeadRef: epicHeadRef(repository, pull.head) });
-}
-
-/** Ultrafix keeps its loop state, and any CI wait, under these Redis keys. */
-export function ultrafixStatusKeys(owner: string, repo: string, prNumber: number): { state: string; ciWait: string } {
-    return { state: `ultrafix:state:${owner}:${repo}:${prNumber}`, ciWait: `ultrafix:ci-wait:${owner}:${repo}:${prNumber}` };
-}
-
-async function loadUltrafix(redis: Pick<Redis, 'get'> | null | undefined, owner: string, repo: string, prNumber: number): Promise<PullRequestStatusUltrafix | null> {
-    if (!redis) return null;
-    const keys = ultrafixStatusKeys(owner, repo, prNumber);
-    const [rawState, rawWait] = await Promise.all([redis.get(keys.state), redis.get(keys.ciWait)]);
-    const state = parseJson(rawState);
-    if (!rawState || typeof state.goal !== 'number') return null;
-    const number = (value: unknown, fallback: number): number => typeof value === 'number' && Number.isFinite(value) ? value : fallback;
-    const text = (value: unknown): string | null => typeof value === 'string' ? value : null;
-    return {
-        active: state.active === true,
-        cycleCount: number(state.cycleCount, 0),
-        maxCycles: number(state.maxCycles, 0),
-        goal: state.goal,
-        completionStatus: state.completionStatus === 'succeeded' || state.completionStatus === 'failed' ? state.completionStatus : null,
-        completionReason: text(state.completionReason),
-        finalScore: typeof state.finalScore === 'number' ? state.finalScore : null,
-        finalCycle: typeof state.finalCycle === 'number' && Number.isFinite(state.finalCycle) ? state.finalCycle : null,
-        completedAt: text(state.completedAt),
-        waitingForCi: state.active === true && Boolean(rawWait),
-    };
 }
 
 const CHECK_PAGE = 100;

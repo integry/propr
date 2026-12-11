@@ -70,6 +70,10 @@ export const SETTINGS_CATALOG: SettingEntry[] = [
     description: 'Maximum automatic merge-conflict resolution attempts per pull request in a rolling 24-hour window (1-50, default 3). Explicit /merge comments are unaffected.',
   },
   {
+    ...execution('automation.ultrafix_independent', 'Pin independent reviewer and fixer models for Ultrafix', 'Instance setting (CLI or MCP)', ['ultrafix_independent', 'review', 'fix', 'pin', 'strict']),
+    description: 'Resolve independent physical reviewer and fixer models at loop start; stop rather than substituting a model.',
+  },
+  {
     ...execution('automation.followup_requires_assignment', 'Follow-ups only from assigned users', 'Settings → Workflow & PR rules → Repository defaults', ['followup_requires_assignment', 'assignment', 'assignee', 'follow-up']),
     description: 'When on, only users assigned to a task may start follow-up work on it by commenting. Has no effect on a task nobody is assigned to.',
   },

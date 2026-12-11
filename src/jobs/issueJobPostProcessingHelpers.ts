@@ -1,3 +1,4 @@
+import { optionalUltrafixRoles, ultrafixRoleOptions, ultrafixRoleArgs, type UltrafixRoles } from '@propr/shared';
 import type { Logger } from 'pino';
 import {
     getEpicExecutionQueue,
@@ -68,7 +69,7 @@ async function resolveEffectiveUltrafixSettings(planIssue: {
     run_ultrafix: number | boolean | null;
     ultrafix_goal: number | null;
     ultrafix_max_cycles: number | null;
-}): Promise<{ runUltrafix: boolean; goal: number | null; maxCycles: number | null; validation: UltrafixValidationMode | null }> {
+}): Promise<UltrafixRoles & { runUltrafix: boolean; goal: number | null; maxCycles: number | null; validation: UltrafixValidationMode | null }> {
     const issueRunUltrafix = planIssue.run_ultrafix === true || planIssue.run_ultrafix === 1
         ? true
         : planIssue.run_ultrafix === false || planIssue.run_ultrafix === 0
@@ -85,6 +86,7 @@ async function resolveEffectiveUltrafixSettings(planIssue: {
 
     if (issueRunUltrafix !== null) {
         return {
+            ...ultrafixRoleOptions(contextConfig),
             runUltrafix: issueRunUltrafix,
             goal: issueRunUltrafix ? sanitizeUltrafixGoal(planIssue.ultrafix_goal) : null,
             maxCycles: issueRunUltrafix ? sanitizeUltrafixMaxCycles(planIssue.ultrafix_max_cycles) : null,
@@ -96,6 +98,7 @@ async function resolveEffectiveUltrafixSettings(planIssue: {
 
     return {
         validation,
+        ...ultrafixRoleOptions(contextConfig),
         runUltrafix: plannerRunUltrafix,
         goal: plannerRunUltrafix ? sanitizeUltrafixGoal((contextConfig?.ultrafixGoal as number | null | undefined) ?? null) : null,
         maxCycles: plannerRunUltrafix ? sanitizeUltrafixMaxCycles((contextConfig?.ultrafixMaxCycles as number | null | undefined) ?? null) : null,
@@ -171,13 +174,14 @@ async function resolveSubmissionUltrafixSettings(
 const DEFAULT_SYSTEM_ULTRAFIX_REASON = 'Triggered automatically by the requested execution settings.';
 
 export function buildSystemUltrafixComment(goal: number | null, maxCycles: number | null,
-    validation: UltrafixValidationMode | null = null, reason: string = DEFAULT_SYSTEM_ULTRAFIX_REASON): string {
+    validation: UltrafixValidationMode | null = null, details: string | { reason?: string; roles?: UltrafixRoles } = DEFAULT_SYSTEM_ULTRAFIX_REASON): string {
+    const { reason = DEFAULT_SYSTEM_ULTRAFIX_REASON, roles = {} } = typeof details === 'string' ? { reason: details } : details;
     const parts = ['/ultrafix'];
     if (goal != null) parts.push(`goal=${goal}`);
     if (maxCycles != null) parts.push(`max=${maxCycles}`);
     // The plan's setting becomes a command key, so the loop starts with it and an explicit command still wins.
     if (validation != null) parts.push(`validate=${validation}`);
-    return `${parts.join(' ')}\n${reason}`;
+    return `${parts.join(' ')}${ultrafixRoleArgs(roles)}\n${reason}`;
 }
 
 function createCommentConfig(): CommentEventConfig {
@@ -196,6 +200,7 @@ export async function triggerSystemUltrafix(options: {
     maxCycles: number | null;
     /** The plan's validation mode; null: the instance value. */
     validation?: UltrafixValidationMode | null;
+    roles?: UltrafixRoles;
     correlatedLogger: Logger;
     /** The line under the command saying why it was posted. */
     reason?: string;
@@ -211,7 +216,7 @@ export async function triggerSystemUltrafix(options: {
     const sanitizedGoal = sanitizeUltrafixGoal(goal);
     const sanitizedMaxCycles = sanitizeUltrafixMaxCycles(maxCycles);
     const validation = isUltrafixValidationMode(options.validation) ? options.validation : null;
-    const body = buildSystemUltrafixComment(sanitizedGoal, sanitizedMaxCycles, validation, reason);
+    const body = buildSystemUltrafixComment(sanitizedGoal, sanitizedMaxCycles, validation, { reason, roles: options.roles });
     const octokit = await getAuthenticatedOctokit();
     const response = await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
         owner,
@@ -371,6 +376,7 @@ export async function handleCreatedPlanIssuePR(options: {
                 goal: ultrafixTrigger.goal,
                 maxCycles: ultrafixTrigger.maxCycles,
                 validation: ultrafixTrigger.validation,
+                ...optionalUltrafixRoles(ultrafixTrigger),
                 correlatedLogger,
             });
         } catch (error) {

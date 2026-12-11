@@ -7,6 +7,7 @@ interface SettingFields extends Partial<Record<TokenOutlierSettingName, unknown>
   auto_resolve_merge_conflicts?: unknown;
   auto_resolve_merge_conflicts_max_attempts?: unknown;
   dashboard_summary_enabled?: unknown;
+  ultrafix_independent?: unknown;
   followup_requires_assignment?: unknown;
   review_status_check_enabled?: unknown;
   plan_dependency_links_readback?: unknown;
@@ -44,6 +45,7 @@ export type SettingSaveName =
   | 'auto_resolve_merge_conflicts'
   | 'auto_resolve_merge_conflicts_max_attempts'
   | 'dashboard_summary_enabled'
+  | 'ultrafix_independent'
   | 'followup_requires_assignment'
   | 'review_status_check_enabled'
   | 'plan_dependency_links_readback'
@@ -136,7 +138,7 @@ export async function extractSettingSaves(fields: SettingFields): Promise<Settin
     saves.push({ name: 'auto_followup_score_threshold' });
   }
 
-  for (const name of ['auto_resolve_merge_conflicts', 'dashboard_summary_enabled', 'followup_requires_assignment', 'review_status_check_enabled',
+  for (const name of ['auto_resolve_merge_conflicts', 'dashboard_summary_enabled', 'ultrafix_independent', 'followup_requires_assignment', 'review_status_check_enabled',
     'plan_dependency_links_readback', 'epic_tracking_issue_enabled'] as const) {
     const value = fields[name];
     if (value === undefined) continue;

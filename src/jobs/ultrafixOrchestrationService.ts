@@ -21,7 +21,7 @@ import { commitStartedLoopState } from './ultrafixDeferredContinuationStore.js';
 import { recordStallReview, reviewStallStop, type UltrafixStallFields } from './ultrafixStall.js';
 import { initialUltrafixAction, nextActionAfterValidation, recordValidationStep, type UltrafixInitialAction, type UltrafixValidationCandidateComment as PendingReviewComment,
     type UltrafixValidationFields, type UltrafixValidationResult } from './ultrafixValidationStep.js';
-import { getActionCounts, ultrafixStepCycle, type UltrafixOutcome, type UltrafixValidationMode } from '@propr/shared';
+import { type StoredUltrafixRoles, getActionCounts, ultrafixStepCycle, type UltrafixOutcome, type UltrafixValidationMode } from '@propr/shared';
 export { getActionCounts } from '@propr/shared';
 import { ultrafixEndedEvent, ultrafixOutcomeFromCompletion, ultrafixStartedEvent, writeUltrafixJournalEvent as journal } from './ultrafixJournal.js';
 export {
@@ -51,7 +51,7 @@ export type UltrafixAction = 'review' | 'fix' | 'validate';
 // Its stop-notice fields (`lastScore`, `diskPressureWait`) live in `ultrafixDiskPressureWait.ts`,
 // its score history and stall count in `ultrafixStall.ts`.
 // Its validation mode and last validation result live in `ultrafixValidationStep.ts`.
-export interface UltrafixLoopState extends UltrafixLoopWaitFields, UltrafixStallFields, UltrafixValidationFields {
+export interface UltrafixLoopState extends StoredUltrafixRoles, UltrafixLoopWaitFields, UltrafixStallFields, UltrafixValidationFields {
     /** Repository owner */
     owner: string;
     /** Repository name */
@@ -165,7 +165,7 @@ export interface ReviewDecisionInput {
     stallLimit?: number;
 }
 
-export interface StartLoopOptions {
+export interface StartLoopOptions extends StoredUltrafixRoles {
     owner: string;
     repo: string;
     pr: number;
@@ -228,7 +228,7 @@ export function createDefaultState(options: StartLoopOptions): UltrafixLoopState
         maxCycles: options.maxCycles ?? DEFAULT_MAX_CYCLES,
         pauseSeconds: options.pauseSeconds ?? DEFAULT_PAUSE_SECONDS,
         reviewModel: options.reviewModel ?? '', ...(options.validation && options.validation !== 'off' ? { validationMode: options.validation } : {}),
-        cycleCount: 0,
+        ...(options.fixModel && { fixModel: options.fixModel }), ...(options.pins && { pins: options.pins }), cycleCount: 0,
         reviewCount: 0,
         fixCount: 0,
         lastAction: null,

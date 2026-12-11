@@ -3,10 +3,14 @@ import type { Logger } from 'pino';
 import { resolveDefaultAgentAndModel } from './prCommentAgentUtils.js';
 import type { ReviewAssignment } from './prReviewRunner.js';
 
-export async function resolveReviewAssignments(
-    requestedModels: string[] | undefined,
-    llm: string | null | undefined,
-    correlatedLogger: Logger
+export function resolveReviewAssignments(requestedModels: string[] | undefined, llm: string | null | undefined, log: Logger, meta?: import('@propr/core').CommentJobData['ultrafixMeta']): Promise<ReviewAssignment[]> {
+    const pin = meta?.pins?.reviewer;
+    return pin ? Promise.resolve([{ agentAlias: pin.agentAlias, model: pin.model, label: pin.model, pin }])
+        : resolveUnpinnedReviewAssignments(requestedModels, llm, log);
+}
+
+async function resolveUnpinnedReviewAssignments(
+    requestedModels: string[] | undefined, llm: string | null | undefined, correlatedLogger: Logger,
 ): Promise<ReviewAssignment[]> {
     const registry = AgentRegistry.getInstance();
     await registry.ensureInitialized();

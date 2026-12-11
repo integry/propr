@@ -85,7 +85,14 @@ the review/fix loop on the resulting pull request as soon as it opens, bounded b
 `ultrafixMaxCycles` (1-10, default 3); both bounds apply only when `runUltrafix`
 is true. An omitted `ultrafixGoal` is resolved from the instance setting when
 the call is made, so it always matches what the Settings page shows; the same
-holds for `implement_plan`, `run_ultrafix` (`goal`) and `start_ultrafix`. `run_ultrafix` (`validation`),
+holds for all Ultrafix starts. To select roles, pass `reviewModel`, `fixModel` and
+`independent: true` to `implement_plan`, `run_ultrafix` or `start_ultrafix`; e.g.
+`/ultrafix model=codex:gpt-5.3-codex fixModel=claude:claude-sonnet-4-6 independent=true`.
+Strict starts resolve both roles into distinct physical models before taking over a loop.
+Later steps keep those pins across retries and escalation; a missing or disabled pin
+stops the loop instead of substituting an agent. The instance default
+`ultrafix_independent` is off; explicitly pass `independent=false` to override it.
+Goal resolution also applies to `implement_plan`, `run_ultrafix` (`goal`) and `start_ultrafix`. `run_ultrafix` (`validation`),
 `start_ultrafix` (`ultrafixValidation`) and `implement_plan` (`ultrafixValidation`, stored as the plan's
 setting) accept `off`, `static` or `on_stall` to choose when the loop validates findings before a fix;
 omitted, the plan's setting and then the instance `ultrafix_validation` apply. `autoMerge` (merge scope) merges

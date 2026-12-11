@@ -77,6 +77,7 @@ function getSettingDescription(key: SettingKey): string {
     auto_resolve_merge_conflicts: "Automatically resolve merge conflicts",
     auto_resolve_merge_conflicts_max_attempts: "Maximum automatic merge-conflict resolution attempts per PR in 24h (1-50, default 3)",
     dashboard_summary_enabled: "Experimental: enable AI-generated dashboard activity summaries (off by default)",
+    ultrafix_independent: "Pin independent reviewer and fixer models for Ultrafix by default",
     followup_requires_assignment: "Only users assigned to a task may start follow-ups on it (no effect on unassigned tasks)",
     review_status_check_enabled: "Publish each review result as a `ProPR review` check run or commit status on the reviewed commit (on by default)",
     epic_tracking_issue_enabled: "Starting an epic plan creates a GitHub tracking issue whose sub-issues are the plan's issues; closed when the plan lands (off by default)",

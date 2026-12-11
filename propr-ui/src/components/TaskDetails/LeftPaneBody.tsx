@@ -1,3 +1,4 @@
+import { getModelDisplayName } from '../../utils/modelDisplay';
 import React, { useMemo } from 'react';
 import type { RunRevealHistory } from './RunTimeline';
 import TaskStatusTable from './TaskStatusTable';
@@ -89,6 +90,10 @@ const RunNotes: React.FC<RunNotesProps> = ({ history, taskInfo, currentStatus, p
             Ultrafix Loop
           </div>
           <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-[11px]">
+            {ultrafixMeta.ultrafixPins && (['reviewer', 'fixer'] as const).map(role => {
+              const pin = ultrafixMeta.ultrafixPins![role];
+              return <span key={role} className="col-span-2">{role === 'reviewer' ? 'Pinned reviewer' : 'Pinned fixer'}: <strong>{getModelDisplayName(pin.model)}</strong> ({pin.agentAlias})</span>;
+            })}
             {ultrafixMeta.ultrafixCycleCount != null && (
               <span>Cycle: <span className="font-semibold">{ultrafixMeta.ultrafixCycleCount}</span>{ultrafixMeta.ultrafixMaxCycles != null && ` / ${ultrafixMeta.ultrafixMaxCycles}`}</span>
             )}

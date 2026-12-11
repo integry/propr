@@ -720,3 +720,5 @@ export {
   isAutoResolveMergeConflictsMaxAttempts,
 } from './mergeConflictSettings.js';
 export * from './proprChannel.js';
+
+export * from './ultrafixRoles.js';

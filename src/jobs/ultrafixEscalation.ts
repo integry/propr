@@ -73,6 +73,7 @@ export async function resolveUltrafixFixExecution(input: {
     const original = { model: input.model, effort: input.effort };
     const state = await loadState(input.redis, input.owner, input.repo, input.pr);
     if (!state?.active || state.workEpoch !== input.workEpoch) return original;
+    if (state.pins) return { ...original, model: state.fixModel };
     const settings = await loadUltrafixEscalationSettings();
     if (!settings.enabled) return original;
     if (!state.escalation) {
@@ -99,7 +100,7 @@ export async function recordUltrafixEscalationReview(
     // Reload after findings were recorded, preserving their lifecycle updates.
     const current = await loadState(redis, state.owner, state.repo, state.pr);
     if (!current || current.workEpoch !== state.workEpoch) return null;
-    if (!(await loadUltrafixEscalationSettings()).enabled) return current;
+    if (current.pins || !(await loadUltrafixEscalationSettings()).enabled) return current;
     if (!current.escalation) {
         current.escalationBestScore = Math.max(current.escalationBestScore ?? score, score);
         return await persist(redis, current) ? current : null;

@@ -1,0 +1,64 @@
+import { after, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { assertIndependentModels, resolveLoopPins, requirePhysicalPin, requirePinnedReviewRoute, validateStrictStep } from '../src/jobs/ultrafixPins.js';
+import { buildUpdatedExecutionConfig } from '../packages/api/routes/plannerExecutionSettings.js';
+import { resolveImplementationPrUltrafixTrigger } from '../src/jobs/implementationPrUltrafix.js';
+import { resolveEpicPRUltrafixSettings } from '../packages/core/src/services/epicPRUltrafix.js';
+import { ultrafixCommandLine } from '../packages/api/mcp/ultrafix.js';
+import { buildUltrafixHistoryMeta } from '../src/jobs/ultrafixContinuationMeta.js';
+import { ultrafixPinLabels } from '@propr/shared';
+after(async () => { await (await import('@propr/core')).closeConnection(); });
+const reviewer = { agentId: 'persistent', agentAlias: 'review', provider: 'codex', model: 'model-r' };
+const fixer = { agentId: 'other', agentAlias: 'fix', provider: 'claude', model: 'model-f' };
+test('physical pin requires the same enabled configured agent, model, and provider, not an alias or pool replacement', async () => {
+    const config = { id: reviewer.agentId, alias: reviewer.agentAlias, type: reviewer.provider, enabled: true, supportedModels: [reviewer.model] };
+    const agent = { config };
+    const check = (found: unknown) => requirePhysicalPin(reviewer, { getAgentByAlias: () => found } as never);
+    assert.equal(check(agent), agent);
+    for (const changed of [null, { config: { ...config, id: 'replacement' } }, { config: { ...config, enabled: false } },
+        { config: { ...config, type: 'other' } }, { config: { ...config, supportedModels: [] } }, { config, syntheticConfig: {} }]) {
+        assert.throws(() => check(changed), /Pinned agent unavailable/);
+    }
+    await assert.rejects(validateStrictStep({}), /missing loop pins/);
+    assert.throws(() => requirePinnedReviewRoute(reviewer, [{ status: 'routed', assignment: { physicalAgentAlias: 'replacement', physicalModel: reviewer.model } }]), /Pinned agent unavailable/);
+    requirePinnedReviewRoute(reviewer, [{ status: 'routed', assignment: { physicalAgentAlias: reviewer.agentAlias, physicalModel: reviewer.model } }]);
+});
+test('independence compares physical model, not account, provider, or route spelling', () => {
+    assertIndependentModels(reviewer, fixer);
+    assert.throws(() => assertIndependentModels(reviewer, { ...fixer, model: reviewer.model }), /different/);
+    assert.throws(() => assertIndependentModels({ ...reviewer, model: 'opencode-provider/model-1.6' }, { ...fixer, model: 'model-1-6' }), /different/);
+});
+test('plan settings reach both issue and epic commands, and pins are visible in history and status', () => {
+    const roles = { reviewModel: 'review:model-r', fixModel: 'fix:model-f', independent: true };
+    const stored = buildUpdatedExecutionConfig({}, { runUltrafix: true, ...roles });
+    assert.throws(() => buildUpdatedExecutionConfig({}, { fixModel: 'fix /merge' }), /Invalid/);
+    for (const settings of [resolveEpicPRUltrafixSettings(JSON.stringify(stored)), resolveImplementationPrUltrafixTrigger([], { ...stored, runUltrafix: true, goal: 8, maxCycles: 3 })!]) {
+        assert.match(ultrafixCommandLine(8, 3, undefined, settings), / model=review:model-r fixModel=fix:model-f independent=true$/);
+    }
+    const pins = { reviewer, fixer };
+    assert.deepEqual(buildUltrafixHistoryMeta({ mode: 'ultrafix', instructions: '', pins }, null).ultrafixPins, pins);
+    assert.deepEqual(ultrafixPinLabels(pins), { reviewer: 'review:model-r', fixer: 'fix:model-f' });
+    assert.equal(ultrafixPinLabels({ fixer }), undefined);
+});
+
+test('synthetic reviewer selects exactly one physical member at startup; later loss never selects its spare', async t => {
+    const { AgentRegistry } = await import('@propr/core');
+    const config = (id: string, type: string, model: string) => ({ id, alias: id, type, enabled: true, supportedModels: [model], defaultModel: model });
+    const first = { config: config('first', 'codex', 'model-r') };
+    const pool = { config: config('pool', 'codex', 'tier-one'), syntheticConfig: {} };
+    const work = { config: config('work', 'claude', 'model-f') };
+    const agents = [first, pool, work];
+    let selections = 0;
+    const registry = {
+        ensureInitialized: async () => {}, getAllAgents: () => agents, getAgentByAlias: (alias: string) => agents.find(agent => agent.config.alias === alias),
+        beginRoutingSession: () => ({ select: async () => { selections++; return { physicalAgentAlias: 'first', physicalModel: 'model-r' }; } }),
+    };
+    t.mock.method(AgentRegistry, 'getInstance', () => registry);
+    const pins = await resolveLoopPins('pool:tier-one', 'work:model-f', { debug() {} } as never);
+    assert.equal(pins.reviewer.agentId, 'first');
+    assert.equal(pins.fixer.agentId, 'work');
+    await validateStrictStep({ pins });
+    first.config.enabled = false;
+    await assert.rejects(validateStrictStep({ pins }), /Pinned agent unavailable: first:model-r/);
+    assert.equal(selections, 1);
+});

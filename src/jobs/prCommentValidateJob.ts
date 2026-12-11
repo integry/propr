@@ -128,10 +128,10 @@ async function runValidationAgent(params: ExecuteValidationParams, octokit: Octo
     state.localRepoPath = prepared.localRepoPath;
     state.worktreeInfo = prepared.worktreeInfo;
     const prompt = buildValidationPrompt({ pullRequestNumber, repoOwner, repoName, headSha, selection, ...scope });
-    const agentCapacity = await checkJobAgentCapacity(job, async () => [await resolvePRCommentAgent(params.llm, correlatedLogger)]);
+    const agentCapacity = await checkJobAgentCapacity(job, async () => [job.data.ultrafixMeta?.pins?.fixer ?? await resolvePRCommentAgent(params.llm, correlatedLogger)]);
     await admitAgentCapacity(job);
     const { claudeResult } = await runWithJobAgentCapacity(agentCapacity, () => resolveAndExecuteAgent({
-        llm: params.llm, worktreePath: prepared.worktreeInfo.worktreePath, branchName: prepared.worktreeInfo.branchName, prompt,
+        llm: params.llm, pinnedAgent: job.data.ultrafixMeta?.pins?.fixer, worktreePath: prepared.worktreeInfo.worktreePath, branchName: prepared.worktreeInfo.branchName, prompt,
         pullRequestNumber, repoOwner, repoName, stateManager, correlatedLogger, githubToken: githubToken.token, taskId, redisClient,
         reasoningLevel: job.data.reasoningLevel, repositoryWorkflow: params.state.repositoryWorkflow,
     }));
@@ -175,6 +175,7 @@ async function runOrSettleValidation(
         return { claudeResult };
     } catch (error) {
         // An Ultrafix loop does not stop on a failed validation: it fixes every selected finding instead.
+        if ((error as Error).name === 'UnavailableUltrafixPin' || (params.job.data.ultrafixMeta?.pins && (error as Error).name === 'UsageLimitError')) throw error;
         const settled = ultrafix && await settleFailedUltrafixValidation({
             ...ultrafix, error,
             updateStartingComment: async body => {
@@ -200,7 +201,7 @@ export async function executeValidationProcessing(params: ExecuteValidationParam
     }
     const prData = validation.prData!;
     state.unprocessedComments = validation.unprocessedComments!;
-    params.llm = validation.llm;
+    params.llm = job.data.ultrafixMeta?.fixModel ?? validation.llm;
     state.authorsText = buildCombinedComment(state.unprocessedComments).commentAuthors.map(formatGitHubActor).join(', ');
     // Like a review: no repository workflow run, but its spend cap and network block apply.
     state.repositoryWorkflow = await prepareReviewRepositoryWorkflow(octokit, prData, context);

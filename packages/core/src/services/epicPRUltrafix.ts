@@ -1,12 +1,12 @@
 import type { Redis } from 'ioredis';
-import { epicPRUltrafixCommandKey, parseEpicPRUltrafixMarker } from '@propr/shared';
+import { ultrafixRoleOptions, type UltrafixRoles, epicPRUltrafixCommandKey, parseEpicPRUltrafixMarker } from '@propr/shared';
 
 /**
  * Starts Ultrafix on a completed epic's pull request. The trigger itself (posting the system
  * `/ultrafix` command and starting the loop) lives in the application, which registers it at
  * startup, so core never imports application code.
  */
-export interface EpicPRUltrafixRequest {
+export interface EpicPRUltrafixRequest extends UltrafixRoles {
     owner: string;
     repo: string;
     prNumber: number;
@@ -92,11 +92,12 @@ function parseContext(contextConfig: unknown): Record<string, unknown> {
  * The plan's Ultrafix bounds for its epic PR. They apply whether or not the plan asked for
  * Ultrafix on its issue PRs; an unset or invalid value falls back to the instance default (null).
  */
-export function resolveEpicPRUltrafixSettings(contextConfig: unknown): { goal: number | null; maxCycles: number | null } {
+export function resolveEpicPRUltrafixSettings(contextConfig: unknown): UltrafixRoles & { goal: number | null; maxCycles: number | null } {
     const context = parseContext(contextConfig);
     const goal = context.ultrafixGoal;
     const maxCycles = context.ultrafixMaxCycles;
     return {
+        ...ultrafixRoleOptions(context),
         goal: Number.isInteger(goal) && (goal as number) >= ULTRAFIX_GOAL_MIN && (goal as number) <= ULTRAFIX_GOAL_MAX
             ? goal as number : null,
         maxCycles: Number.isInteger(maxCycles) && (maxCycles as number) >= 1 ? maxCycles as number : null,

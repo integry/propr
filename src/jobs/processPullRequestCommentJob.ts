@@ -308,7 +308,7 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
 
     const { prData, unprocessedComments: validUnprocessed, llm: resolvedLlm } = validation;
     state.unprocessedComments = validUnprocessed!;
-    llm = resolvedLlm;
+    llm = job.data.ultrafixMeta?.fixModel ?? resolvedLlm;
     const octokit = state.octokit, baseBranch = state.repositoryWorkflowBaseBranch = prData!.data.base.ref;
     const policy = await resolveAttemptRepositoryWorkflow(job.data, baseBranch, () => prepareRepositoryWorkflow({ octokit, repoOwner, repoName, baseBranch, correlationId }));
     const taskUrl = `${getWebUiUrl()}/tasks/${encodeURIComponent(taskId)}`;
@@ -352,7 +352,7 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
 
         // The direct agent is known once the (possibly escalated) model is: a saturated
         // agent defers here, before the starting comment, worktree and handoff exist.
-        const agentCapacity = await checkJobAgentCapacity(job, async () => [await (await import('./prCommentAgentUtils.js')).resolvePRCommentAgent(llm, correlatedLogger)]);
+        const agentCapacity = await checkJobAgentCapacity(job, async () => [job.data.ultrafixMeta?.pins?.fixer ?? await (await import('./prCommentAgentUtils.js')).resolvePRCommentAgent(llm, correlatedLogger)]);
         await admitAgentCapacity(job);
 
         await markSelectedUltrafixFindings(
@@ -447,7 +447,7 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
         // An allowed `needsWrite` plugin command's single-use write grant is consumed by this run only.
         const commandExtensionBase = await pluginCommandRunExtensionBase(job.data.pluginCommand, undefined, taskId);
         const { claudeResult, agentType } = await runWithJobAgentCapacity(agentCapacity, () => resolveAndExecuteAgent({
-            llm, worktreePath, branchName, prompt,
+            llm, worktreePath, branchName, prompt, pinnedAgent: job.data.ultrafixMeta?.pins?.fixer,
             pullRequestNumber, repoOwner, repoName, stateManager, correlatedLogger, githubToken: githubToken.token, taskId, redisClient,
             reasoningLevel: job.data.reasoningLevel, repositoryWorkflow, applyRepositoryWorkflow: true, expectedRuntime: agentRuntime,
             // Bind the launched container's immutable identity to the handoff, so
@@ -513,7 +513,27 @@ function followUpJobStatus(result: { partial: boolean; blocked?: boolean }): { s
 export const processPullRequestCommentJob = (job: Job<CommentJobData>): Promise<JobResult> =>
     deferRepositoryWorkflowJob(job, () => withRunCostCap(pullRequestRunCostCapTarget(job), () => processAdmittedPRCommentJob(job)));
 
-/** Read-only review mode: deferral checks, then analysis without commits or pushes. */
+/** Rehydrate the authoritative role pair even for a delayed or retried step. */
+async function strictLoopInactive(job: Job<CommentJobData>, redis: typeof redisClient): Promise<boolean> {
+    const meta = job.data.ultrafixMeta;
+    if (!meta?.independent) return false;
+    const { repoOwner: owner, repoName: repo, pullRequestNumber: pr } = job.data;
+    const owned = await (await import('./ultrafixOrchestrationService.js')).loadOwnedState(redis, { owner, repo, pr }, meta.workEpoch ?? 0);
+    if (!owned?.active) return true;
+    meta.pins = owned.pins; // The durable loop, not a delayed job payload, owns the role identities.
+    await (await import('./ultrafixPins.js')).validateStrictStep(meta);
+    return false;
+}
+
+async function runLockedCommentCommand(params: ExecuteProcessingParams & { context: Awaited<ReturnType<typeof initializePRJobContext>> }, executionSignal: AbortSignal): Promise<JobResult> {
+    if (params.job.data.commandMode === 'review') return runReviewCommandMode(params, executionSignal);
+    if (params.job.data.commandMode === 'validate') {
+        const { executeValidationProcessing } = await import('./prCommentValidateJob.js');
+        return runWithExecutionAbortSignal(executionSignal, () => executeValidationProcessing({ ...params, redisClient, validatePRAndComments }), hashTaskAttemptToken(params.lockToken));
+    }
+    return runWithExecutionAbortSignal(executionSignal, () => executeProcessing(params), hashTaskAttemptToken(params.lockToken));
+}
+
 async function runReviewCommandMode(
     params: ExecuteProcessingParams & { context: Awaited<ReturnType<typeof initializePRJobContext>> },
     executionSignal: AbortSignal,
@@ -659,19 +679,12 @@ async function processLockedPRCommentJob(
                 await stateManager.updateTaskState(taskId, TaskStates.COMPLETED, { reason: stopped, historyMetadata: stoppedReviewRecap(stopped) });
                 return { status: 'skipped', reason: 'review_moved_to_continuation', pullRequestNumber };
             }
-            // Branch early for review mode — read-only analysis, no commits or pushes
-            if (job.data.commandMode === 'review') {
-                return await runReviewCommandMode({ job, context, llm, taskId, stateManager, state, lockKey, lockToken }, executionSignal);
+            const inactive = await strictLoopInactive(job, redisClient);
+            if (inactive) {
+                await stateManager.updateTaskState(taskId, TaskStates.COMPLETED, { reason: 'Strict Ultrafix loop is no longer active' });
+                return { status: 'skipped', reason: 'strict_ultrafix_no_longer_active', pullRequestNumber };
             }
-            // Validation is read-only as well: it has no commit or push step.
-            // Loaded on demand so its import graph stays out of every other comment run.
-            if (job.data.commandMode === 'validate') {
-                const { executeValidationProcessing } = await import('./prCommentValidateJob.js');
-                return await runWithExecutionAbortSignal(executionSignal, () => executeValidationProcessing({
-                    job, context, llm, taskId, stateManager, state, lockKey, lockToken, redisClient, validatePRAndComments,
-                }), hashTaskAttemptToken(lockToken));
-            }
-            return await runWithExecutionAbortSignal(executionSignal, () => executeProcessing({ job, context, llm, taskId, stateManager, state, lockKey, lockToken }), hashTaskAttemptToken(lockToken));
+            return await runLockedCommentCommand({ job, context, llm, taskId, stateManager, state, lockKey, lockToken }, executionSignal);
         } catch (error) {
             executionFailed = true;
             // A recovery adopted this handoff: the successor now owns the starting
@@ -679,6 +692,12 @@ async function processLockedPRCommentJob(
             // neither failure publication nor settlement may run for this writer.
             if (state.followupHandoffOwnershipLost) return stopAfterHandoffOwnershipLoss(error as Error, correlatedLogger);
             const failJob = (failure: Error) => handleJobError(failure, job, { pullRequestNumber, repoOwner, repoName, authorsText: state.authorsText, unprocessedComments: state.unprocessedComments, octokit: state.octokit, startingWorkComment: state.startingWorkComment, claudeResult: state.claudeResult, correlationId, correlatedLogger, stateManager, taskId, retryComments: context.commentsToProcess, publicationStatus: state.publication?.status, followupHandoff: state.followupHandoff, checkpointUsageLimitRetry: stage => checkpointExecutionHandoffUsageLimitRetry(state, stage, correlatedLogger) });
+            if ((error as Error).name === 'UnavailableUltrafixPin') {
+                const reason = (error as Error).message;
+                await (await import('./ultrafixPinFailure.js')).finishUnavailablePin(job, redisClient, correlatedLogger, reason);
+                await failJob(error as Error);
+                return { status: 'failed', reason, pullRequestNumber };
+            }
             if (error instanceof RepositoryWorkflowCapacityError) {
                 capacityRefused = true;
                 // The delayed job keeps the claimed comments, command context and policy; store them before releasing

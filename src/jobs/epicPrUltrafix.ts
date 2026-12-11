@@ -1,3 +1,4 @@
+import { optionalUltrafixRoles } from '@propr/shared';
 import type { Logger } from 'pino';
 import type { Redis } from 'ioredis';
 // Core is loaded lazily: this module is wired in through `createUltrafixDeps`, which every
@@ -204,7 +205,7 @@ export async function startEpicPRUltrafix(
         // recovery dispatch from the posted comment), which only runs while finalization holds the plan's authority.
         await redis.set(epicPRUltrafixCommandKey(owner, repo, prNumber, draftId), String(Date.now()));
         // The post is awaited too, so authority is rechecked again before the loop is started from it.
-        const posted = await trigger({ owner, repo, prNumber, goal, maxCycles, correlatedLogger: log,
+        const posted = await trigger({ ...optionalUltrafixRoles(request), owner, repo, prNumber, goal, maxCycles, correlatedLogger: log,
             reason: EPIC_PR_ULTRAFIX_REASON, marker, canDispatch: request.canStart });
         // Lost meanwhile: the posted command (found by its marker) is dispatched on recovery.
         if (!posted.dispatched) return await defer(posted.commentId);
