@@ -11,6 +11,8 @@ import { DOCKER_RUNTIME_CAPABILITIES, DockerRuntime, type AgentRunOptions } from
 import { FlyMachinesRuntime } from './flyMachinesRuntime.js';
 import { SpritesRuntime } from './spritesRuntime.js';
 import { REMOTE_AGENT_RUNTIME, RemoteRunnerRuntime, remoteRunnerRuntimeFor } from './remoteRunnerRuntime.js';
+import { remoteRuntimePackageSource } from './agentRuntimeRemotePackages.js';
+import { detectSpritePackageBase } from './agentRuntimePackageBases.js';
 import { AgentRuntimeCapabilityError, runtimeAppliesAnyExtension, type AgentRuntimeCapability, type ExtensionRuntime } from './extensionCapabilities.js';
 import type { AgentExecutionAdmission, AgentRunConfigSelection, AgentRunSpec, AgentRuntime, AgentRuntimeCapabilities, AgentRuntimeCapacity, WorkspaceTransportMode } from './types.js';
 import { remoteRunStops } from './remoteRunStop.js';
@@ -37,9 +39,11 @@ type RuntimePackagesRuntime = { kind: string; capabilities: Pick<AgentRuntimeCap
 
 const registrations = new Map<string, { factory: AgentRuntimeFactory; capabilities?: RegisteredCapabilities }>([
     [DEFAULT_AGENT_RUNTIME, { factory: runner => new DockerRuntime(runtime => effectiveAdmissionRunnerRef(runner, runtime)), capabilities: DOCKER_RUNTIME_CAPABILITIES }],
-    [FLY_MACHINES_AGENT_RUNTIME, { factory: runner => new FlyMachinesRuntime(undefined, agentRunnerEnvironment(runner), undefined,
+    // Each runner installs its own accepted runtime package list (records by runner id; a built-in runner's id is its kind).
+    [FLY_MACHINES_AGENT_RUNTIME, { factory: runner => new FlyMachinesRuntime(undefined, agentRunnerEnvironment(runner), remoteRuntimePackageSource(runner.id, FLY_MACHINES_AGENT_RUNTIME),
         { runner: { id: runner.id, operatorLimit: () => currentOperatorLimit(runner) } }), capabilities: FlyMachinesRuntime.capabilities }],
-    [SPRITES_AGENT_RUNTIME, { factory: runner => new SpritesRuntime(undefined, agentRunnerEnvironment(runner)), capabilities: SpritesRuntime.capabilities }],
+    [SPRITES_AGENT_RUNTIME, { factory: runner => new SpritesRuntime(undefined, agentRunnerEnvironment(runner), undefined,
+        Object.assign(remoteRuntimePackageSource(runner.id, SPRITES_AGENT_RUNTIME), { detectBase: detectSpritePackageBase })), capabilities: SpritesRuntime.capabilities }],
     // An enrolled `propr runner`: the definition's id names it, unless its settings name another.
     [REMOTE_AGENT_RUNTIME, { factory: runner => remoteRunnerRuntimeFor(runner, agentRunnerEnvironment(runner)), capabilities: RemoteRunnerRuntime.capabilities }],
 ]);

@@ -53,11 +53,31 @@ export interface BackendContainer {
   error?: string;
 }
 
+/** A local image carrying given labels. */
+export interface BackendImage {
+  /** `repository:tag`. */
+  reference: string;
+  /** Epoch milliseconds the image was created. */
+  createdAt: number;
+  labels: Record<string, string>;
+}
+
 export interface RunnerExecutionBackend {
   info(): Promise<BackendEngineInfo>;
   /** Architecture of a local image (`amd64`), or null when it is not present. */
   imageArchitecture(image: string): Promise<string | null>;
+  /** Pulls the image for the agent image platform (`--platform linux/amd64`). */
   pullImage(image: string, onProgress: (line: string) => void): Promise<void>;
+  /** The USER a local image is configured with (empty when none), or null when it is not present. */
+  imageUser(image: string): Promise<string | null>;
+  /** Starts a local image once with `argv` (no network, removed afterwards) for the agent image platform; rejects when it does not run. */
+  runOnce(image: string, argv: readonly string[]): Promise<void>;
+  /** Builds `tag` from a Dockerfile on stdin for the agent image platform; returns the build log. */
+  buildImage(tag: string, dockerfile: string, labels: Record<string, string>, onProgress: (line: string) => void): Promise<string>;
+  /** Local images carrying every given label. */
+  listImages(labels: Record<string, string>): Promise<BackendImage[]>;
+  /** Removes a local image; a missing one (or one a container still uses) is not an error. */
+  removeImage(reference: string): Promise<void>;
   /** Creates a container from `docker create` arguments (everything after `create`). */
   create(args: string[]): Promise<void>;
   /** Extracts a tar archive at the container's root before it starts (no host bind mount involved). */

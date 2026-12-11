@@ -1,4 +1,5 @@
 import type { AgentConfig } from '../types.js';
+import { isDigestImageReference, type RemoteRunnerAgentImageStatus } from '@propr/shared';
 import { redactSecrets } from '../../utils/secretRedaction.js';
 import { MachinesClient, MachinesHttpError, type MachinesApi } from './fly/api.js';
 import { flyCliVersionRefusal } from './fly/flyCliVersions.js';
@@ -34,6 +35,8 @@ export interface RemoteRuntimeReadinessDeps {
     remoteRunnerConnected?: (runnerId: string) => Promise<boolean>;
     /** The runner whose readiness is checked, for the `remote` kind; defaults to the runtime kind. */
     runnerId?: string;
+    /** The last agent image probe kept on the runner record; defaults to the runners table. */
+    remoteRunnerImageStatus?: (runnerId: string) => Promise<RemoteRunnerAgentImageStatus | undefined>;
 }
 
 function statusOf(error: unknown): number | undefined {
@@ -103,10 +106,38 @@ async function remoteRunnerReadiness(config: AgentConfig, runnerId: string, envi
     if (!isRemoteAgentType(config.type)) return { runtime, ready: false, error: `Remote runners do not run ${config.type} agents.` };
     const { remoteRunnerConnected, REMOTE_RUNNER_ID_SETTING } = await import('./remoteRunnerRuntime.js');
     const id = environment[REMOTE_RUNNER_ID_SETTING]?.trim() || runnerId;
+    const configError = await remoteRunnerConfigRefusal(config, environment);
+    if (configError) return { runtime, ready: false, error: configError };
     let connected: boolean;
     try { connected = await (deps.remoteRunnerConnected ?? (value => remoteRunnerConnected(value, environment)))(id); }
     catch (error) { return { runtime, ready: false, error: `Could not look up runner ${id}: ${redactSecrets((error as Error).message).slice(0, 300)}` }; }
     if (!connected) return { runtime, ready: false, error: `Runner ${id} is not connected. Start it with propr runner run (or install it as a service), then check again.` };
+    return remoteRunnerImageReadiness(id, environment, deps);
+}
+
+/** Why an agent's configuration cannot run on a remote runner (a pinned CLI version, an agent image not named by digest), or undefined. */
+async function remoteRunnerConfigRefusal(config: AgentConfig, environment: NodeJS.ProcessEnv): Promise<string | undefined> {
+    const { remoteRunnerCliVersionRefusal, REMOTE_RUNNER_IMAGE_SETTING } = await import('./remote/remoteRunnerImage.js');
+    const cliRefusal = remoteRunnerCliVersionRefusal(config);
+    if (cliRefusal) return `${cliRefusal}.`;
+    const configuredImage = environment[REMOTE_RUNNER_IMAGE_SETTING]?.trim();
+    if (configuredImage && !isDigestImageReference(configuredImage)) {
+        return `${REMOTE_RUNNER_IMAGE_SETTING} must name the agent image by digest (registry/name@sha256:<64 hex>), not ${configuredImage}.`;
+    }
+}
+
+/** A connected runner: the run probe's outcome (enrolment, or a run on it) refuses one whose engine cannot start the amd64 image. */
+async function remoteRunnerImageReadiness(id: string, environment: NodeJS.ProcessEnv, deps: RemoteRuntimeReadinessDeps): Promise<RemoteRuntimeReadiness> {
+    const runtime = 'remote' as const;
+    const { readRemoteRunnerAgentImageStatus, REMOTE_RUNNER_IMAGE_SETTING } = await import('./remote/remoteRunnerImage.js');
+    const configuredImage = environment[REMOTE_RUNNER_IMAGE_SETTING]?.trim();
+    const status = await (deps.remoteRunnerImageStatus ?? readRemoteRunnerAgentImageStatus)(id).catch(() => undefined);
+    // A probe of another image than the one configured now says nothing about it.
+    const current = status && (!configuredImage || status.image === configuredImage) ? status : undefined;
+    if (current?.execution === 'refused') return { runtime, ready: false, error: current.error ?? `Runner ${id} cannot start the agent image.` };
+    if (current?.execution === 'emulated') {
+        return { runtime, ready: true, detail: `Remote runner ${id}, agent image under emulation on its ${current.engineArchitecture ?? 'non-amd64'} engine (runs are slower)` };
+    }
     return { runtime, ready: true, detail: `Remote runner ${id}` };
 }
 

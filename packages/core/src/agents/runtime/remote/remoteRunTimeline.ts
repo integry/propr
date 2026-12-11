@@ -36,6 +36,7 @@ export const recordRemoteRunTimeline: RemoteRunTimelineRecorder = async (taskId,
 const STEP_LABELS: Record<string, string> = {
     connect: 'connecting to the runner', slot: 'runner slot', pull: 'pulling the agent image', create: 'creating the container',
     upload: 'uploading the run files', start: 'starting the container', clone: 'cloning the repository', reattach: 'reattaching to the container',
+    probe: 'checking that the agent image starts', 'runtime-image': 'preparing the runtime package image',
 };
 
 /** One readable line for a startup step, e.g. "Runner laptop: pulling the agent image (started)". */

@@ -157,6 +157,20 @@ describe('runner enrolment', () => {
         await service.createRunner(admin, { name: 'Waiting', id: 'waiting' });
         await refusedWith(service.authenticateConnection(connectionAttempt('waiting', runnerKeys())), 'RUNNER_CONNECTION_REFUSED');
     });
+
+    test('enrolment names the agent image the runner probes, and the probe outcome is kept on the runner record', async () => {
+        const image = `ghcr.io/integry/propr-agent@sha256:${'a'.repeat(64)}`;
+        const named = new RemoteRunnerService({ database, environment: { ...environment, PROPR_REMOTE_RUNNER_IMAGE: image }, now: () => clock });
+        const { enrolment } = await named.createRunner(admin, { name: 'Mac', id: 'mac' });
+        assert.equal((await named.enrol({ token: enrolment.token, publicKey: runnerKeys().publicKey })).agentImage, image);
+        // A tag is never handed to a runner: it pulls by digest only.
+        const tagged = new RemoteRunnerService({ database, environment: { ...environment, PROPR_REMOTE_RUNNER_IMAGE: 'ghcr.io/integry/propr-agent:latest' }, now: () => clock });
+        const other = await tagged.createRunner(admin, { name: 'Other', id: 'other' });
+        assert.equal((await tagged.enrol({ token: other.enrolment.token, publicKey: runnerKeys().publicKey })).agentImage, undefined);
+
+        await named.recordAgentImageStatus('mac', { image, execution: 'emulated', engineArchitecture: 'arm64', probedAt: '2026-12-07T12:00:00.000Z' });
+        assert.deepEqual((await named.getRunner('mac'))?.reportedCapacity?.agentImage, { image, execution: 'emulated', engineArchitecture: 'arm64', probedAt: '2026-12-07T12:00:00.000Z' });
+    });
 });
 
 describe('runner revocation', () => {

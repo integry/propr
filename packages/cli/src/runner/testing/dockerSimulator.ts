@@ -13,6 +13,7 @@ import type {
   BackendAttachment,
   BackendContainer,
   BackendEngineInfo,
+  BackendImage,
   BackendOutputHandlers,
   BackendProcess,
   RunnerExecutionBackend,
@@ -49,8 +50,15 @@ interface Attachment {
 
 const VALUE_FLAGS = new Set([
   "--name", "--label", "--env-file", "-e", "--user", "--network", "-w", "--entrypoint", "--memory", "--memory-swap", "--cpus",
-  "--pids-limit", "--security-opt", "--cap-add", "--tmpfs", "-v", "--mount",
+  "--pids-limit", "--security-opt", "--cap-add", "--tmpfs", "-v", "--mount", "--platform",
 ]);
+
+/** A derived image the simulator built. */
+export interface SimulatedBuild {
+  tag: string;
+  dockerfile: string;
+  labels: Record<string, string>;
+}
 
 export class DockerSimulator implements RunnerExecutionBackend {
   readonly containers = new Map<string, SimulatedContainer>();
@@ -93,6 +101,20 @@ export class DockerSimulator implements RunnerExecutionBackend {
   failRemovals = 0;
   /** When set, `start` fails with this engine error and the container stays `created`. */
   startError?: string;
+  /** When set, `pullImage` fails with this registry error. */
+  pullError?: string;
+  /** When set, starting an image (`runOnce`) fails with this error: an engine without emulation for its platform. */
+  runError?: string;
+  /** Images `runOnce` started, with their argv. */
+  readonly runs: Array<{ image: string; argv: string[] }> = [];
+  /** USER of local images (default `node`). */
+  readonly imageUsers = new Map<string, string>();
+  /** Labels and creation times of local images. */
+  readonly imageMeta = new Map<string, { labels: Record<string, string>; createdAt: number }>();
+  readonly builds: SimulatedBuild[] = [];
+  readonly removedImages: string[] = [];
+  /** When set, `buildImage` fails with this error. */
+  buildError?: string;
   private readonly attachments = new Map<string, Set<Attachment>>();
   private readonly execs = new Set<{ kill(): void }>();
 
@@ -102,9 +124,42 @@ export class DockerSimulator implements RunnerExecutionBackend {
 
   async pullImage(image: string, onProgress: (line: string) => void): Promise<void> {
     this.pulls.push(image);
+    if (this.pullError) throw new Error(`docker pull failed: ${this.pullError}`);
     onProgress(`${image}: Pulling fs layer`);
     onProgress(`Digest: ${image.split("@")[1] ?? "sha256:simulated"}`);
     this.images.set(image, this.pulledArchitecture);
+  }
+
+  async imageUser(image: string): Promise<string | null> {
+    if (!this.images.has(image)) return null;
+    return this.imageUsers.get(image) ?? "node";
+  }
+
+  async runOnce(image: string, argv: readonly string[]): Promise<void> {
+    if (!this.images.has(image)) throw new Error(`docker run failed: No such image: ${image}`);
+    this.runs.push({ image, argv: [...argv] });
+    if (this.runError) throw new Error(`docker run failed: ${this.runError}`);
+  }
+
+  async buildImage(tag: string, dockerfile: string, labels: Record<string, string>, onProgress: (line: string) => void): Promise<string> {
+    this.builds.push({ tag, dockerfile, labels: { ...labels } });
+    onProgress(`building ${tag}`);
+    if (this.buildError) throw new Error(`docker build failed: ${this.buildError}`);
+    const base = /^FROM (\S+)/.exec(dockerfile)?.[1];
+    this.images.set(tag, (base && this.images.get(base)) || this.pulledArchitecture);
+    this.imageMeta.set(tag, { labels: { ...labels }, createdAt: Date.now() });
+    return `built ${tag}`;
+  }
+
+  async listImages(labels: Record<string, string>): Promise<BackendImage[]> {
+    return [...this.imageMeta].filter(([reference, meta]) => this.images.has(reference) && Object.entries(labels).every(([key, value]) => meta.labels[key] === value))
+      .map(([reference, meta]) => ({ reference, createdAt: meta.createdAt, labels: { ...meta.labels } }));
+  }
+
+  async removeImage(reference: string): Promise<void> {
+    if ([...this.containers.values()].some(container => container.image === reference)) return;
+    if (this.images.delete(reference)) this.removedImages.push(reference);
+    this.imageMeta.delete(reference);
   }
 
   async create(args: string[]): Promise<void> {

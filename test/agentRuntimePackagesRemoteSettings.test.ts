@@ -256,3 +256,54 @@ for (const [label, requestA] of [['an applied list', ['jq']], ['a cleared list',
         assert.deepEqual(await remotePackages.loadAcceptedRemoteAgentRuntimePackages('sprites'), ['jq', 'libssl3t64']);
     });
 }
+
+test('each runner keeps its own accepted list and status: remote runners check the agent image index, Sprites their own', async () => {
+    const usage = {
+        runtimes: ['remote', 'sprites'], docker: false,
+        runners: [{ id: 'laptop', kind: 'remote' }, { id: 'mac-mini', kind: 'remote' }, { id: 'sprites', kind: 'sprites' }],
+    };
+    await packages.buildAgentRuntimePackageProfile(await packages.requestAgentRuntimePackageBuild(['jq'], [BASE_IMAGE]), { usage: async () => usage });
+    // `postfix` is in the agent image's Debian index only: the remote runners accept it, Sprites refuse it and keep `jq`.
+    const state = await packages.buildAgentRuntimePackageProfile(await packages.requestAgentRuntimePackageBuild(['postfix'], [BASE_IMAGE]), { usage: async () => usage });
+    assert.equal(state.status, 'failed');
+    assert.equal(state.appliedBy, 'Installed when Sprites are provisioned and in a derived image on each remote runner; no Docker image is built');
+    assert.deepEqual(state.remote?.laptop, { ...state.remote?.laptop, packages: ['postfix'], status: 'ready', kind: 'remote', base: bases.AGENT_IMAGE_PACKAGE_BASE.label });
+    assert.deepEqual(state.remote?.['mac-mini']?.packages, ['postfix']);
+    assert.equal(state.remote?.sprites?.status, 'failed');
+    assert.deepEqual(await remotePackages.loadAcceptedRemoteAgentRuntimePackages('laptop'), ['postfix']);
+    assert.deepEqual(await remotePackages.loadAcceptedRemoteAgentRuntimePackages('mac-mini'), ['postfix']);
+    assert.deepEqual(await remotePackages.loadAcceptedRemoteAgentRuntimePackages('sprites'), ['jq']);
+
+    const view = remotePackages.describeAgentRuntimePackageRuntimes(await packages.loadAgentRuntimePackageState(), usage, { emulated: new Set(['mac-mini']) });
+    assert.deepEqual(view.map(row => [row.runtime, row.label, row.status, row.activePackages, row.emulated ?? false]), [
+        ['laptop', 'laptop (Remote runner)', 'ready', ['postfix'], false],
+        ['mac-mini', 'mac-mini (Remote runner)', 'ready', ['postfix'], true],
+        ['sprites', 'Sprites', 'failed', ['jq'], false],
+    ]);
+    assert.match(view[0].source, /derived image on the runner/);
+
+    // The Settings name check validates a remote runner's names against the agent image's package index.
+    assert.equal(await remotePackages.remoteRuntimePackageBase('remote'), bases.AGENT_IMAGE_PACKAGE_BASE);
+    assert.equal(await remotePackages.remoteRuntimePackageBase('fly-machines'), bases.AGENT_IMAGE_PACKAGE_BASE);
+});
+
+test('per-runtime records saved before runners kept their own migrate to the built-in runner ids', async () => {
+    const { saveConfig } = await import('../packages/core/src/config/configStore.js');
+    await saveConfig(profile.AGENT_RUNTIME_PACKAGES_CONFIG_KEY, {
+        installationId: 'legacy-install', packages: ['jq'], activePackages: ['jq'], status: 'ready', images: {}, updatedAt: new Date().toISOString(),
+        remote: {
+            sprites: { packages: ['jq'], status: 'ready', base: 'Ubuntu', updatedAt: new Date(0).toISOString() },
+            'fly-machines': { packages: ['jq', 'postfix'], status: 'ready', base: 'Debian', updatedAt: new Date(0).toISOString() },
+        },
+    });
+    const state = await packages.loadAgentRuntimePackageState();
+    assert.equal(state.remote?.sprites?.kind, 'sprites');
+    assert.equal(state.remote?.['fly-machines']?.kind, 'fly-machines');
+    assert.deepEqual(await remotePackages.loadAcceptedRemoteAgentRuntimePackages('fly-machines'), ['jq', 'postfix']);
+    assert.deepEqual(await remotePackages.loadAcceptedRemoteAgentRuntimePackages('sprites'), ['jq']);
+    // A remote runner without a record of its own falls back to the applied list, as any runner does.
+    assert.deepEqual(await remotePackages.loadAcceptedRemoteAgentRuntimePackages('laptop'), ['jq']);
+    // Usage without runner ids (older callers) still names the built-in runners.
+    assert.deepEqual(remotePackages.describeAgentRuntimePackageRuntimes(state, { runtimes: ['fly-machines', 'sprites'], docker: false }).map(row => row.runtime), ['fly-machines', 'sprites']);
+    assert.equal(remotePackages.normalizeRemoteRuntimePackageRecords({ 'Not An Id': { packages: [], status: 'ready' } }), undefined);
+});

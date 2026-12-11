@@ -2,8 +2,11 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { Knex } from 'knex';
 import {
     AGENT_RUNNER_ID_PATTERN,
+    REMOTE_RUNNER_IMAGE_SETTING,
     RUNNER_ENROLMENT_TOKEN_PREFIX,
+    isDigestImageReference,
     type RemoteRunner,
+    type RemoteRunnerAgentImageStatus,
     type RemoteRunnerCapacity,
     type RemoteRunnerEnrolmentResult,
     type RemoteRunnerEnrolmentToken,
@@ -347,7 +350,9 @@ export class RemoteRunnerService {
             await writeInstanceAudit(trx, { actor: runnerParty(row), target: runnerParty(row), action: 'runner_enrolled' });
         });
         logger.info({ runnerId, publicKeyFingerprint: publicKey.fingerprint }, 'Runner enrolled');
-        return { runnerId, hostKey: hostKey.publicKey, hostKeyFingerprint: hostKey.fingerprint };
+        // The runner probes the agent image it is told before it connects (see `propr runner join`).
+        const agentImage = this.environment[REMOTE_RUNNER_IMAGE_SETTING]?.trim();
+        return { runnerId, hostKey: hostKey.publicKey, hostKeyFingerprint: hostKey.fingerprint, ...(agentImage && isDigestImageReference(agentImage) ? { agentImage } : {}) };
     }
 
     /**
@@ -402,6 +407,21 @@ export class RemoteRunnerService {
             const now = this.nowIso();
             await trx('runners').where({ id: runnerId }).update({ last_seen_at: now, connected_at: null, disconnected_at: now });
             await writeInstanceAudit(trx, { actor: runnerParty(row), target: runnerParty(row), action: 'runner_disconnected' });
+        });
+    }
+
+    /**
+     * Record the outcome of a run probe of the agent image on a runner (kept
+     * with what it reports about itself): Settings and the connection test show
+     * an emulated runner as such, and a refused one with why.
+     */
+    async recordAgentImageStatus(runnerId: string, status: RemoteRunnerAgentImageStatus): Promise<void> {
+        await this.database.transaction(async trx => {
+            const row = await this.row(trx, runnerId);
+            if (!row) return;
+            const current = parseJson<unknown>(row.reported_capacity, null);
+            const capacity = current && typeof current === 'object' && !Array.isArray(current) ? current as RemoteRunnerCapacity : {};
+            await trx('runners').where({ id: runnerId }).update({ reported_capacity: JSON.stringify({ ...capacity, agentImage: status }) });
         });
     }
 

@@ -99,8 +99,11 @@ export interface RemoteAgentRuntimeOptions {
     published?: PublishedAgentRuntime;
 }
 
-/** The runtime kinds the enabled agents (or the default, without any) select, and whether any of them is Docker-based. */
-export interface AgentRuntimeUsage { runtimes: string[]; docker: boolean }
+/**
+ * The runtime kinds the enabled agents (or the default, without any) select, whether any of them is
+ * Docker-based, and the runners themselves (each keeps its own runtime package list).
+ */
+export interface AgentRuntimeUsage { runtimes: string[]; docker: boolean; runners?: Array<{ id: string; kind: string }> }
 
 /** The runtime one agent's runs select, with the worker's published default when this process (the API) sets none. */
 export async function effectiveAgentRuntimeName(
@@ -142,8 +145,9 @@ export async function agentRuntimeUsage(
     const effective = await runtimeEnvironment(environment, published);
     const enabled = agents.filter(config => config.enabled !== false);
     // Every listed runner: placement can put a run on any of them.
-    const runtimes = [...new Set((enabled.length > 0 ? enabled : [null]).flatMap(config => selectedAgentRuntimeNames(config, effective).map(agentRunnerKind)))].sort();
-    return { runtimes, docker: dockerAgentRuntimeInUse(agents, effective) };
+    const ids = [...new Set((enabled.length > 0 ? enabled : [null]).flatMap(config => selectedAgentRuntimeNames(config, effective)))].sort();
+    const runtimes = [...new Set(ids.map(agentRunnerKind))].sort();
+    return { runtimes, docker: dockerAgentRuntimeInUse(agents, effective), runners: ids.map(id => ({ id, kind: agentRunnerKind(id) })) };
 }
 
 /**
@@ -156,6 +160,7 @@ export function describeRemoteAgentRuntimePackageInstall(usage: AgentRuntimeUsag
     const ways = [
         ...(usage.runtimes.includes(SPRITES_AGENT_RUNTIME) ? ['when Sprites are provisioned'] : []),
         ...(usage.runtimes.includes(FLY_MACHINES_AGENT_RUNTIME) ? ['in a derived Fly Machine image'] : []),
+        ...(usage.runtimes.includes('remote') ? ['in a derived image on each remote runner'] : []),
     ];
     return `Installed ${ways.join(' and ')}; no Docker image is built`;
 }
@@ -180,7 +185,7 @@ export async function remoteAgentRuntimeConfigured(
     configs?: ReadonlyArray<Pick<AgentConfig, 'runtime' | 'enabled'>>, environment: NodeJS.ProcessEnv = process.env,
     { published = readPublishedWorkerAgentRuntime }: RemoteAgentRuntimeOptions = {},
 ): Promise<boolean> {
-    const remote = (name: string) => name === SPRITES_AGENT_RUNTIME || name === FLY_MACHINES_AGENT_RUNTIME;
+    const remote = (name: string) => name === SPRITES_AGENT_RUNTIME || name === FLY_MACHINES_AGENT_RUNTIME || name === 'remote';
     const agents = (await agentSelections(configs).catch(() => [])).filter(config => config.enabled !== false);
     const publishedRuntime = await published().catch(() => undefined);
     const listsRemote = (config: Pick<AgentConfig, 'runtime'> | null) => selectedAgentRuntimeNames(config, environment).some(id => remote(agentRunnerKind(id)));

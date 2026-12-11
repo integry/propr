@@ -12,6 +12,14 @@
  * - ProPR MCP and URL extension servers: a public MCP URL when one is
  *   configured and preferred, otherwise a forward on the runner connection to
  *   the internal API (`runner-forward`).
+ * - Agent image: pulled by digest from the registry the instance names
+ *   (`PROPR_REMOTE_RUNNER_IMAGE`), always for linux/amd64. A runner that
+ *   holds the image is probed once (the image started with a trivial
+ *   command); the outcome, emulated included, is kept on the runner record.
+ * - Runtime packages: a derived image the runner builds from the agent image
+ *   with the list accepted for this runner, keyed by base digest and package
+ *   list digest (see `remote/remoteRunnerImage.ts`). CLI versions other than
+ *   the image's own are refused.
  * - Restricted networking: unsupported, so placement filters restricted runs
  *   away from remote runners.
  * - Admission: dispatch boundary; an execution is removed only once the runner
@@ -20,7 +28,7 @@
  *   window, so the runner's grace (`propr runner run --grace-seconds`) must not exceed
  *   this runtime's (`PROPR_REMOTE_RUNNER_GRACE_MS`, both 3 minutes by default).
  */
-import type { AgentRunnerDefinition, InstanceSideChannel } from '@propr/shared';
+import type { AgentRunnerDefinition, InstanceSideChannel, RemoteRunnerAgentImageStatus } from '@propr/shared';
 import { DEFAULT_RUNNER_GRACE_MS } from '@propr/shared';
 import type { ExecutionResult } from '../../claude/docker/dockerExecutor.js';
 import { assertNativeLogAdmission } from '../../diagnostics/managedLogRuntime.js';
@@ -33,7 +41,10 @@ import { isRemoteAgentType } from './remoteRunMounts.js';
 import { unsupportedRemoteRunnerMount } from './remote/remoteRunLaunch.js';
 import { startRemoteRun, type RemoteExecutionRecord } from './remote/remoteRunExecution.js';
 import { recordRemoteRunTimeline, type RemoteRunTimelineRecorder } from './remote/remoteRunTimeline.js';
-import { RemoteRunnerConnection } from './remote/runnerConnection.js';
+import { RemoteRunnerConnection, RemoteRunnerTransportError } from './remote/runnerConnection.js';
+import {
+    agentImageStatus, recordRemoteRunnerAgentImageStatus, remoteRunnerAgentImage, remoteRunnerCliVersionRefusal, REMOTE_RUNNER_IMAGE_TIMEOUT_MS,
+} from './remote/remoteRunnerImage.js';
 import { isRunnerMcpForwardUrl, runnerMcpForwardTarget, type RunnerMcpForwardTarget } from './remote/runnerMcpForwardConfig.js';
 import type {
     AgentRunConfigSelection, AgentRunConfigSpec, AgentRunHandle, AgentRunLiveness, AgentRunSpec, AgentRuntime, AgentRuntimeAdmission, AgentRuntimeCapabilities, AgentRuntimeCapacity,
@@ -63,7 +74,16 @@ export interface RemoteRunnerRuntimeOptions {
     leaseMarginMs?: number;
     reconnectDelayMs?: number;
     maxReconnectDelayMs?: number;
+    /** The runner definition this runtime serves (its runtime package record); defaults to {@link runnerId}. */
+    definitionId?: string;
+    /** The runtime packages accepted for this runner; defaults to its record in the package state. */
+    loadPackages?: () => Promise<readonly string[]>;
+    /** Keeps a probe outcome on the runner record; defaults to the runners table (best effort). */
+    recordImageStatus?: (runnerId: string, status: RemoteRunnerAgentImageStatus) => Promise<void>;
 }
+
+/** How long a probe outcome is reused: an accepted runner for an hour, a refused one for a minute (so enabling emulation takes effect). */
+const PROBE_TTL_MS = { accepted: 60 * 60_000, refused: 60_000 };
 
 let directory: Promise<import('../../runners/runnerSessionDirectory.js').RunnerSessionDirectory> | undefined;
 
@@ -101,7 +121,7 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
     // Catalog stdio servers run from the agent image's own executables: the runner runs the instance's agent image.
     static readonly capabilities: AgentRuntimeCapabilities = {
         extensions: Object.freeze({ skills: true, remoteMcp: true, packageMcp: true, catalogMcp: true }),
-        supportsRuntimePackages: false, supportsBindMounts: false, supportsRestrictedNetwork: false, supportsMcpPrivateNetwork: false,
+        supportsRuntimePackages: true, supportsBindMounts: false, supportsRestrictedNetwork: false, supportsMcpPrivateNetwork: false,
         supportsMcpReachableUrl: true, supportsMcpRunnerForward: true, reattach: false, workspaceTransports: ['clone'] as const,
     };
     readonly capabilities: AgentRuntimeCapabilities;
@@ -116,6 +136,11 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
     private readonly records = new Map<string, RemoteExecutionRecord>();
     private lastCapacity?: { at: number; capacity: AgentRuntimeCapacity };
     private closing = false;
+    private readonly definitionId: string;
+    private readonly loadPackages: () => Promise<readonly string[]>;
+    private readonly recordImageStatus: (runnerId: string, status: RemoteRunnerAgentImageStatus) => Promise<void>;
+    /** Probe outcomes by image, with when they were taken. */
+    private readonly probes = new Map<string, { at: number; status: Promise<RemoteRunnerAgentImageStatus> }>();
 
     /** Admitted at dispatch: the run id is attached before the start request, and the slot is freed only once the runner confirms removal or the lease lapsed. */
     readonly admission: AgentRuntimeAdmission = {
@@ -136,6 +161,13 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
         this.graceMs = options.graceMs ?? settingNumber(this.environment[REMOTE_RUNNER_GRACE_SETTING]) ?? DEFAULT_RUNNER_GRACE_MS;
         this.timeline = options.timeline ?? recordRemoteRunTimeline;
         this.leaseMarginMs = options.leaseMarginMs ?? 30_000;
+        this.definitionId = options.definitionId ?? this.runnerId;
+        const definitionId = this.definitionId;
+        this.loadPackages = options.loadPackages ?? (async () => {
+            const { loadAcceptedRemoteAgentRuntimePackages } = await import('./agentRuntimeRemotePackages.js');
+            return loadAcceptedRemoteAgentRuntimePackages(definitionId);
+        });
+        this.recordImageStatus = options.recordImageStatus ?? recordRemoteRunnerAgentImageStatus;
         const catalogMcp = !['0', 'false', 'off', 'no'].includes(this.environment[REMOTE_RUNNER_CATALOG_MCP_SETTING]?.trim().toLowerCase() ?? '');
         this.capabilities = catalogMcp ? RemoteRunnerRuntime.capabilities
             : { ...RemoteRunnerRuntime.capabilities, extensions: Object.freeze({ skills: true, remoteMcp: true, packageMcp: true, catalogMcp: false }) };
@@ -148,8 +180,46 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
         });
     }
 
-    unsupportedAgentConfig(_config: AgentRunConfigSelection | null, spec: AgentRunConfigSpec): string | undefined {
-        return isRemoteAgentType(spec.profile.agentType) ? undefined : 'Remote runners run Claude Code, Codex, Antigravity, OpenCode, Mistral Vibe and Pi';
+    unsupportedAgentConfig(config: AgentRunConfigSelection | null, spec: AgentRunConfigSpec): string | undefined {
+        if (!isRemoteAgentType(spec.profile.agentType)) return 'Remote runners run Claude Code, Codex, Antigravity, OpenCode, Mistral Vibe and Pi';
+        return remoteRunnerCliVersionRefusal(config);
+    }
+
+    /** The agent image by digest this runner pulls for a run whose spec names `specImage`; throws the refusal. */
+    agentImage(specImage?: string): string {
+        return remoteRunnerAgentImage(this.runnerId, this.environment, specImage);
+    }
+
+    /**
+     * The run probe: the runner starts `image` with a trivial command (pulling it by digest first when
+     * missing). Accepted natively or under emulation, or refused with how to enable emulation; the
+     * outcome is kept on the runner record and reused for a while. `force` probes again.
+     */
+    probeAgentImage(image: string, { force = false }: { force?: boolean } = {}): Promise<RemoteRunnerAgentImageStatus> {
+        const cached = this.probes.get(image);
+        if (cached && !force) {
+            const age = Date.now() - cached.at;
+            const fresh = cached.status.then(status => age < (status.execution === 'refused' ? PROBE_TTL_MS.refused : PROBE_TTL_MS.accepted));
+            return fresh.then(ok => ok ? cached.status : this.probeAgentImage(image, { force: true }));
+        }
+        const status = (async () => {
+            let outcome: RemoteRunnerAgentImageStatus;
+            try {
+                const probe = await this.connection.request<'probe-image'>({ op: 'probe-image', image }, { timeoutMs: REMOTE_RUNNER_IMAGE_TIMEOUT_MS });
+                outcome = agentImageStatus(image, { probe });
+            } catch (error) {
+                // A dropped connection says nothing about the image: not kept, so the next run probes again.
+                if (error instanceof RemoteRunnerTransportError) { this.probes.delete(image); throw error; }
+                outcome = agentImageStatus(image, { error: (error as Error).message });
+            }
+            await this.recordImageStatus(this.runnerId, outcome)
+                .catch(error => logger.debug({ runner: this.runnerId, error: (error as Error).message }, 'Could not record the agent image probe on the runner'));
+            if (outcome.execution === 'emulated') logger.info({ runner: this.runnerId, image, engine: outcome.engineArchitecture }, 'Remote runner runs the agent image under emulation');
+            if (outcome.execution === 'refused') logger.warn({ runner: this.runnerId, image, error: outcome.error }, 'Remote runner cannot start the agent image');
+            return outcome;
+        })();
+        this.probes.set(image, { at: Date.now(), status });
+        return status;
     }
 
     /**
@@ -207,6 +277,7 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
         return startRemoteRun({
             kind: this.kind, runnerId: this.runnerId, connection: this.connection, leaseMs: this.graceMs, graceMs: this.graceMs,
             timeline: this.timeline, records: this.records, ...(forwardTarget ? { forwardTarget } : {}),
+            agentImage: image => this.agentImage(image), loadPackages: this.loadPackages, probe: image => this.probeAgentImage(image),
             ...(extension ? { extension: { skillFiles: extension.skillFiles, secrets: extension.secrets, packageInstall: extension.packageInstall, beforeLaunch: () => extension.beforeLaunch() } } : {}),
         }, spec, options);
     }
@@ -249,5 +320,5 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
 
 /** The runtime of a `remote` runner definition: the enrolled runner its id names, unless its settings name another. */
 export function remoteRunnerRuntimeFor(runner: Pick<AgentRunnerDefinition, 'id' | 'settings'>, environment: NodeJS.ProcessEnv): RemoteRunnerRuntime {
-    return new RemoteRunnerRuntime({ runnerId: String(runner.settings?.[REMOTE_RUNNER_ID_SETTING] ?? runner.id), environment });
+    return new RemoteRunnerRuntime({ runnerId: String(runner.settings?.[REMOTE_RUNNER_ID_SETTING] ?? runner.id), definitionId: runner.id, environment });
 }

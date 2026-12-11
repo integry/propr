@@ -29,6 +29,7 @@ import type { AgentRunHandle, AgentRunSpec } from '../types.js';
 import { collectRemoteRunResults, prepareRemoteRun, type RemoteRunExtension } from './remoteRunLaunch.js';
 import { describeStartupStep, type RemoteRunTimelineEvent, type RemoteRunTimelineRecorder } from './remoteRunTimeline.js';
 import { RemoteRunnerTransportError, type RemoteRunnerConnection, type RunnerRunListener } from './runnerConnection.js';
+import { prepareRemoteRunImage, type RemoteRunImageContext } from './remoteRunnerImage.js';
 import { RemoteRunStart } from './remoteRunStart.js';
 import { RemoteRunStop } from './remoteRunStop.js';
 import { RunnerForwardRelay } from './runnerForwardRelay.js';
@@ -47,7 +48,7 @@ export interface RemoteExecutionRecord {
     settled: boolean;
 }
 
-export interface RemoteRunContext {
+export interface RemoteRunContext extends RemoteRunImageContext {
     kind: string;
     runnerId: string;
     connection: RemoteRunnerConnection;
@@ -253,17 +254,19 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
         },
     };
 
-    const connect = async () => {
+    /** Connects, checks the agent image on the runner, and returns the image the run is created from. */
+    const connect = async (): Promise<string> => {
+        // The agent image by digest from the registry the instance names: refused before anything reaches the runner.
+        const baseImage = context.agentImage ? context.agentImage(spec.profile.image) : spec.profile.image;
         step('connect', 'started');
         await startupStep(external, () => connection.ensure()).catch(error => { step('connect', 'failed', (error as Error).message); throw error; });
         step('connect', 'completed');
-        // An agent image the runner executes under emulation is slower: shown with the run, timeouts unchanged.
-        const capabilities = await startupStep(external, () => connection.request<'capabilities'>({ op: 'capabilities', image: spec.profile.image }, { timeoutMs: 60_000 })).catch(() => undefined);
-        if (capabilities?.agentImage?.execution !== 'emulated') return;
-        emulation = `Runner ${runnerId} executes the agent image under emulation (image ${capabilities.agentImage.architecture ?? 'unknown'}, host ${capabilities.docker.engineArchitecture}); the run is slower than on a native runner, and its timeout is not extended.`;
-        diagnostics.push(emulation);
-        announce(emulation);
-        timeline(emulation, { event: 'agent.runner.emulation', runner: runnerId, run: spec.name, image: spec.profile.image, architecture: capabilities.agentImage.architecture });
+        // An emulated run is slower: shown with the run, timeouts unchanged.
+        return prepareRemoteRunImage({ ...context, baseImage, signal: external, step, onEmulated: (message, architecture) => {
+            diagnostics.push(emulation = message);
+            announce(message);
+            timeline(message, { event: 'agent.runner.emulation', runner: runnerId, run: spec.name, image: baseImage, architecture });
+        } });
     };
 
     const startPipeline = (prepared: ReturnType<typeof prepareRemoteRun>) => startRunPipeline(runOptions, {
@@ -363,7 +366,7 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
         const refusal = await startupStep(external, () => admitCostExecution(kind, [], runOptions));
         if (refusal) return refuseCostExecution(refusal, preserve);
         const prepared = prepareRemoteRun(spec, options, context.extension);
-        await connect();
+        prepared.spec.profile.image = await connect();
         const admission = options.executionAdmission;
         if (admission) {
             // Admission: the run id is recorded on the holder before the runner can create anything.

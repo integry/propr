@@ -10,6 +10,13 @@
 export const REMOTE_RUNNER_STATES = ['pending', 'active', 'revoked'] as const;
 export type RemoteRunnerState = typeof REMOTE_RUNNER_STATES[number];
 
+/**
+ * Setting (worker and API environment, or a `remote` runner's settings) naming
+ * the agent image remote runners pull, by digest from its registry, e.g.
+ * `ghcr.io/acme/propr-agent@sha256:<64 hex>`.
+ */
+export const REMOTE_RUNNER_IMAGE_SETTING = 'PROPR_REMOTE_RUNNER_IMAGE';
+
 /** Prefix of every enrolment token, so a leaked token is recognisable. */
 export const RUNNER_ENROLMENT_TOKEN_PREFIX = 'prre_';
 
@@ -27,8 +34,20 @@ export const REMOTE_RUNNER_LABEL_PATTERN = /^[a-z0-9][a-z0-9._:/-]{0,62}$/i;
 export const REMOTE_RUNNER_MAX_LABELS = 32;
 export const REMOTE_RUNNER_NAME_MAX_LENGTH = 80;
 
+/** The outcome of the last run probe of the agent image on a runner. */
+export interface RemoteRunnerAgentImageStatus {
+    image: string;
+    /** `refused` when the image did not start (or could not be pulled); `error` says why. */
+    execution: 'native' | 'emulated' | 'refused';
+    engineArchitecture?: string;
+    error?: string;
+    probedAt: string;
+}
+
 /** What a runner last reported about its capacity; free-form beyond these fields. */
 export interface RemoteRunnerCapacity {
+    /** The last agent image probe (enrolment, connection test or the first run). */
+    agentImage?: RemoteRunnerAgentImageStatus;
     [key: string]: unknown;
 }
 
@@ -73,4 +92,6 @@ export interface RemoteRunnerEnrolmentResult {
     hostKey: string;
     /** SHA-256 fingerprint of the host key (`SHA256:<base64>`). */
     hostKeyFingerprint: string;
+    /** The agent image by digest the runner pulls and probes, when the instance names one (`PROPR_REMOTE_RUNNER_IMAGE`). */
+    agentImage?: string;
 }
