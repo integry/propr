@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { checkScopedAgentToken, type ScopedTokenProbeDependencies } from '../services/scopedTokenPreflight.js';
+import { checkScopedAgentToken, knownOutsideRepository, type ScopedTokenProbeDependencies } from '../services/scopedTokenPreflight.js';
 import { requirePlanScopedToken, addScopedTokenPreflightTool } from '../mcp/scopedTokenPreflight.js';
 import type { McpTool, ToolDeps } from '../mcp/tools.js';
 import { createScopedTokenPreflightHandler } from '../routes/scopedTokenPreflightRoutes.js';
@@ -63,6 +63,86 @@ test('missing private negative control is not fabricated and accepted or inconcl
     assert.equal(report.probes.dryRunPush.status, 'failed');
     assert.equal(events.at(-1), 'revoke');
     assert.ok(!events.includes('read:' + excluded));
+  }
+});
+
+const publicPage = (page: number, total: number) => ({
+  data: {
+    total_count: total,
+    repositories: Array.from({ length: 100 }, (_, i) => {
+      const id = (page - 1) * 100 + i + 1;
+      return { id, private: id === 21, full_name: id === 21 ? repo : 'example/public-' + id };
+    }),
+  },
+  headers: {},
+});
+
+test('preflight finds a private control past page three without probing public or included repositories', async () => {
+  const pages: number[] = [];
+  const { check, events } = fixture({
+    outside: scope => knownOutsideRepository(scope, async (page, signal) => {
+      assert.equal(signal.aborted, false);
+      pages.push(page);
+      if (page < 4) return publicPage(page, 301);
+      return { data: { total_count: 301, repositories: [{ id: 301, private: true, full_name: excluded }] }, headers: {} };
+    }),
+  });
+  const result = await check(repo);
+  assert.deepEqual(pages, [1, 2, 3, 4]);
+  assert.equal(result.ok, true);
+  assert.equal(result.probes.outsideRepository.status, 'passed');
+  assert.deepEqual(events.filter(event => event.startsWith('read:')), ['read:' + repo, 'read:' + excluded]);
+  assert.equal(events.at(-1), 'revoke');
+});
+
+test('a complete inventory ending on an exact page boundary needs no extra request', async () => {
+  const pages: number[] = [];
+  const { check } = fixture({
+    outside: scope => knownOutsideRepository(scope, async page => {
+      pages.push(page);
+      return publicPage(page, 300);
+    }),
+  });
+  const result = await check(repo);
+  assert.equal(result.ok, true);
+  assert.equal(result.probes.outsideRepository.status, 'not_applicable');
+  assert.deepEqual(pages, [1, 2, 3]);
+});
+
+test('incomplete inventory blocks MCP admission and revokes the grant without exposing upstream errors', async () => {
+  type Reader = NonNullable<Parameters<typeof knownOutsideRepository>[1]>;
+  const cases: Array<[string, Reader, number]> = [
+    ['page budget', async page => publicPage(page, 1001), 10],
+    ['short page', async page => {
+      const response = publicPage(page, 100);
+      response.data.repositories.pop();
+      return response;
+    }, 1],
+    ['next link contradicts count', async page => ({
+      ...publicPage(page, 100), headers: { link: '<https://api.github.com/installation/repositories?page=2>; rel="next"' },
+    }), 1],
+    ['overlap', async () => publicPage(1, 200), 2],
+    ['changing count', async page => publicPage(page, page === 1 ? 201 : 200), 2],
+    ['request timeout', async () => { throw new DOMException(token, 'TimeoutError'); }, 1],
+  ];
+  for (const [name, read, expectedPages] of cases) {
+    const pages: number[] = [];
+    const { check, events } = fixture({
+      outside: scope => knownOutsideRepository(scope, async (page, signal) => {
+        pages.push(page);
+        return read(page, signal);
+      }),
+    });
+    const report = await check(repo);
+    assert.equal(pages.length, expectedPages, name);
+    assert.equal(report.ok, false, name);
+    assert.equal(report.probes.outsideRepository.status, 'failed', name);
+    assert.match(report.probes.outsideRepository.detail, /inconclusive/i, name);
+    assert.ok(!JSON.stringify(report).includes(token), name);
+    assert.equal(events.at(-1), 'revoke', name);
+    await assert.rejects(requirePlanScopedToken(repo, async () => report), {
+      code: 'PLAN_AGENT_TOKEN_PREFLIGHT_FAILED', message: /inconclusive/i,
+    }, name);
   }
 });
 

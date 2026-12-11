@@ -91,22 +91,51 @@ async function githubStatus(endpoint: string, token: string, method = 'GET'): Pr
   return response.status;
 }
 
-async function knownOutsideRepository(scope: ScopeEvidence): Promise<string | null> {
-  if (scope.repositorySelection === 'installation') return null;
-  const included = new Set(scope.repositories.map(({ id }) => id));
+type InstallationPage = {
+  data: { total_count: number; repositories: Array<{ id: number; private: boolean; full_name: string }> };
+  headers: { link?: string };
+};
+type ReadInstallationPage = (page: number, signal: AbortSignal) => Promise<InstallationPage>;
+
+async function installationReader(): Promise<ReadInstallationPage> {
   const { getAuthenticatedOctokit } = await import('@propr/core');
   const worker = await getAuthenticatedOctokit();
-  // Public repositories are readable without a grant. Only a known private
-  // repository from the installation can be a meaningful negative control.
-  for (let page = 1; page <= 3; page += 1) {
-    const { data } = await worker.request('GET /installation/repositories', {
-      per_page: 100, page, request: { signal: AbortSignal.timeout(5_000) },
-    });
-    const outside = data.repositories.find(repo => repo.private && !included.has(repo.id) && isScopedTokenRepository(repo.full_name));
-    if (outside) return outside.full_name;
-    if (data.repositories.length < 100) break;
+  return (page, signal) => worker.request('GET /installation/repositories', {
+    per_page: 100, page, request: { signal },
+  });
+}
+
+// Only a complete inventory can establish that no negative control exists.
+// Preserve the original 15s request budget even on very large installations.
+export async function knownOutsideRepository(scope: ScopeEvidence, readPage?: ReadInstallationPage): Promise<string | null> {
+  if (scope.repositorySelection === 'installation') return null;
+  const included = new Set(scope.repositories.map(({ id }) => id));
+  const read = readPage ?? await installationReader();
+  const deadline = AbortSignal.timeout(15_000);
+  const seen = new Set<number>();
+  let total: number | undefined;
+  for (let page = 1; page <= 10; page += 1) {
+    const signal = AbortSignal.any([deadline, AbortSignal.timeout(5_000)]);
+    const { data, headers } = await read(page, signal);
+    signal.throwIfAborted();
+    total ??= data.total_count;
+    if (!Number.isSafeInteger(total) || total < 0 || data.total_count !== total) break;
+    for (const repo of data.repositories) {
+      if (!Number.isSafeInteger(repo.id) || typeof repo.private !== 'boolean' || seen.has(repo.id)) {
+        throw new Error('Invalid or overlapping installation repository inventory.');
+      }
+      seen.add(repo.id);
+      // Public repositories are readable without a grant.
+      if (repo.private && !included.has(repo.id)) {
+        if (!isScopedTokenRepository(repo.full_name)) throw new Error('Invalid private repository name.');
+        return repo.full_name;
+      }
+    }
+    const hasNext = /rel="next"/i.test(headers.link ?? '');
+    if (seen.size === total && !hasNext) return null;
+    if (seen.size >= total || data.repositories.length < 100) break;
   }
-  return null;
+  throw new Error('Incomplete installation repository inventory.');
 }
 
 const defaults: ScopedTokenProbeDependencies = {
@@ -172,7 +201,7 @@ export async function checkScopedAgentToken(repository: string, deps = defaults)
         const status = await deps.read(outside, token);
         return status === 404 ? pass('An independently known out-of-scope private repository returned 404.')
           : fail('The out-of-scope read did not return 404 (HTTP ' + status + ').');
-      }, 'The out-of-scope repository check failed.').then(probe => { result.probes.outsideRepository = probe; }),
+      }, 'The out-of-scope check is inconclusive: the installation inventory or private read could not be verified.').then(probe => { result.probes.outsideRepository = probe; }),
       runProbe(async () => {
         const outcome = await deps.testPush(repository, token);
         if (outcome === 'denied') return pass('GitHub rejected the dry-run push for lack of write permission.');
