@@ -33,8 +33,8 @@ async function setup(t: TestContext) {
     const now = () => ++time;
     const ledger = issueDispatchLedger(database, now);
     const restart = issueDispatchLedger(second, now);
-    const request = (requestKey: string) => ({
-        issue: 'github/123#17', jobPrefix: 'issue-owner-repo-17', requestKey,
+    const request = (requestKey: string, observedGeneration = 0) => ({
+        issue: 'github/123#17', jobPrefix: 'issue-owner-repo-17', requestKey, observedGeneration,
         parentPayload: { requestKey }, intent: { requestKey },
     });
     return { database, second, ledger, restart, request };
@@ -129,7 +129,7 @@ test('terminal projection survives restart, retains refusal facts and fences a l
         await trx('projections').insert({ value: 'refusal' });
     }), true);
     assert.deepEqual(await database('projections').select('value'), [{ value: 'refusal' }]);
-    const next = await ledger.reserve(request('new'));
+    const next = await ledger.reserve(request('new', await ledger.readGeneration(identity.issue)));
     assert.equal(next.outcome, 'accepted');
     assert.notEqual(next.jobId, jobId);
     assert.equal(next.identity.generation, identity.generation + 1);
@@ -259,3 +259,27 @@ test('queue loss after ACK redrives pending work but does not replay a claimed e
         await deliverIssueDispatches(restart, queue, { includePublished: true });
         assert.equal(await queue.getWaitingCount(), 1);
     });
+
+test('a producer paused before a completed generation cannot create a successor with stale intent', async t => {
+    const { ledger, restart, database, request } = await setup(t);
+    const issue = request('old').issue;
+    const observed = await restart.readGeneration(issue);
+    const prepared = request('stale-producer', observed);
+    const accepted = await ledger.reserve(request('trigger-event-1', observed));
+    assert.equal(accepted.outcome, 'accepted');
+    const parent = await ledger.admit(accepted.identity, accepted.jobId, 'matrix');
+    assert.ok(parent);
+    await ledger.finish(parent, 'refused', 'disk pressure');
+    assert.equal(await ledger.settle(accepted.identity, async () => {}), true);
+
+    assert.deepEqual(await restart.reserve(prepared, async trx => {
+        await trx('projections').insert({ value: 'stale side effect' });
+    }), { outcome: 'stale' });
+    assert.deepEqual(await database('projections'), []);
+    const currentGeneration = await restart.readGeneration(issue);
+    assert.deepEqual(await restart.reserve(request('trigger-event-1', currentGeneration)), { ...accepted, outcome: 'replay' });
+    const fresh = await restart.reserve(request('trigger-event-2', currentGeneration));
+    assert.equal(fresh.outcome, 'accepted');
+    assert.equal(fresh.identity.generation, currentGeneration + 1);
+    assert.notEqual(fresh.jobId, accepted.jobId);
+});

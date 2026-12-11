@@ -62,7 +62,7 @@ beforeEach(async () => {
 
 async function startDispatch() {
     const accepted = await reserveProjectedDispatch(ledger, {
-        issue: 'github/123#17', jobPrefix: 'issue-org-repo-17', requestKey: 'trigger-1', intent: scope,
+        issue: 'github/123#17', jobPrefix: 'issue-org-repo-17', requestKey: 'trigger-1', observedGeneration: 0, intent: scope,
         parentPayload: { target: 'frozen' },
     }, scope);
     assert.equal(accepted.outcome, 'accepted');
