@@ -11,9 +11,10 @@ const mockGetIssueQueue = mock.fn(async () => ({
     getJobs: mockQueueGetJobs,
     getJob: mockQueueGetJob,
 }));
-const mockOctokitRequest = mock.fn(async () => ({
+const defaultOctokitRequest = async (_route: string, _args?: Record<string, unknown>): Promise<{ data: unknown }> => ({
     data: { labels: [{ name: 'ultrafix' }] },
-}));
+});
+const mockOctokitRequest = mock.fn(defaultOctokitRequest);
 const mockGetCurrentPRHead = mock.fn(async () => 'red-head-sha');
 const mockGetCheckRunsStatus = mock.fn(async () => ({
     count: 1,
@@ -54,6 +55,8 @@ await mock.module('@propr/core', {
         DEFAULT_ULTRAFIX_CI_WAIT_TIMEOUT_MS: 2 * 60 * 60 * 1000,
         loadUltrafixCiWaitTimeoutMs: async () => 2 * 60 * 60 * 1000,
         loadUltrafixStallLimit: async () => stallLimit,
+        loadReviewStatusCheckEnabled: async () => true,
+        getModelName: (model: string) => model,
         resolveAgentModelReasoningLevel: () => undefined,
         resolveRuntimeModelReasoningLevel: () => null,
         resolveLlmLabel: async (model: string) => ({ agentAlias: model.split(':')[0], model: model.split(':')[1] }),
@@ -103,6 +106,7 @@ const {
     resumeDeferredContinuation,
     setCheckRunDeps,
 } = await import('../src/jobs/ultrafixLoopContinuation.js');
+const { publishReviewOutcomeStatus } = await import('../src/jobs/proprReviewVerdict.js');
 const { acquireResumeClaim } = await import('../src/jobs/ultrafixResumeClaim.js');
 const { getUltrafixStepJobId } = await import('../src/jobs/ultrafixLoopContinuationHelpers.js');
 const {
@@ -214,6 +218,65 @@ describe('Ultrafix continuation entry point', () => {
         assert.equal(afterReview.outcome, 'cycles_exhausted');
         assert.equal(afterReview.score, 5);
         assert.equal(mockQueueAdd.mock.callCount(), 1);
+    });
+
+    test('a clean final review publishes success on the newly reviewed head', async context => {
+        const redis = createUltrafixRedis();
+        const identity = { owner: 'acme', repo: 'web', pr: 88 };
+        const head = 'a'.repeat(40);
+        const meta = { mode: 'ultrafix' as const, goal: 9, maxCycles: 1, instructions: '' };
+        const started = createDefaultState({ ...identity, ...meta, reviewModel: 'pinned-reviewer' });
+        await saveState(redis as never, { ...started, lastAction: 'review', reviewCount: 1 });
+        mockGetCurrentPRHead.mock.mockImplementationOnce(async () => head);
+        mockGetCheckRunsStatus.mock.mockImplementationOnce(async () => ({ count: 1, allPassing: true, anyPending: false, anyFailed: false }));
+        const params = {
+            owner: identity.owner, repo: identity.repo, pullRequestNumber: identity.pr,
+            redisClient: redis as never, correlatedLogger: logger as never, correlationId: 'final-clean', ultrafixMeta: meta,
+        };
+        const afterFix = await continueUltrafixLoop({ ...params, completedAction: 'fix', publishedFixCommit: head });
+        assert.equal(afterFix.nextAction, 'review');
+
+        const checkRequests = context.mock.fn(async (route: string, _args?: Record<string, unknown>) => ({
+            data: route.startsWith('POST') ? { id: 8801 } : { check_runs: [], labels: [{ name: 'ultrafix' }] },
+        }));
+        mockOctokitRequest.mock.mockImplementation(checkRequests);
+        try {
+            const response = [
+                '## Overall Evaluation', 'The published fix is correct.',
+                '## Actionable Findings', 'No actionable findings.',
+                '## Suggestions and Follow-ups', 'No suggestions.',
+                '## Score', 'Score: 9/10',
+            ].join('\n');
+            const receipt = await publishReviewOutcomeStatus({
+                ...identity, pullRequestNumber: identity.pr, redis: redis as never,
+                results: [{ analysisResult: { success: true, response }, commentId: 881 }],
+                context: {
+                    repository: 'acme/web', pullRequestNumber: identity.pr, taskId: 'final-review',
+                    headSha: head, ultrafix: { ultrafixGoal: meta.goal, ultrafixCycle: 1 },
+                },
+            }, { github: { request: checkRequests } });
+            assert.equal(receipt, 'check_run');
+            mockGetPendingReviewState.mock.mockImplementationOnce(async () => ({
+                latestScore: 9,
+                reviewStatus: 'valid_clean',
+                hasPendingReview: false,
+                unprocessedComments: [],
+                isPartial: false,
+            }));
+            const afterReview = await continueUltrafixLoop({
+                ...params, completedAction: 'review', currentReviewCommentIds: [881], currentReviewResultCount: 1,
+            });
+
+            assert.equal(afterReview.outcome, 'goal_reached');
+            assert.equal(mockQueueAdd.mock.callCount(), 1);
+            const writes = checkRequests.mock.calls.map(call => call.arguments).filter(([route]) => route.includes('/check-runs') && /^(POST|PATCH) /.test(route));
+            assert.deepEqual(writes.map(([, body]) => [body?.head_sha, body?.check_run_id, body?.status, body?.conclusion]), [
+                [head, undefined, 'in_progress', undefined],
+                [undefined, 8801, 'completed', 'success'],
+            ]);
+        } finally {
+            mockOctokitRequest.mock.mockImplementation(defaultOctokitRequest);
+        }
     });
 
     test('a completed fix defers the concrete review action while CI is red', async () => {
