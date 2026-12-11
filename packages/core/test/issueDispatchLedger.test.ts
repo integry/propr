@@ -8,7 +8,7 @@ import { Queue, Worker } from 'bullmq';
 import knex from 'knex';
 import { up, down } from '../src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
 import { installSqliteRetry } from '../src/db/sqliteRetry.js';
-import { deliverIssueDispatches, type IssueDispatchEnvelope } from '../src/queue/issueDispatchDelivery.js';
+import { consumeIssueDispatch, deliverIssueDispatches, type IssueDispatchEnvelope } from '../src/queue/issueDispatchDelivery.js';
 import { issueDispatchLedger } from '../src/queue/issueDispatchLedger.js';
 
 function gate() {
@@ -158,12 +158,12 @@ test('BullMQ redelivery after a lost add reply admits only the accepted dispatch
     const admitted: string[] = [];
     const completed = gate();
     const worker = new Worker<IssueDispatchEnvelope>(queueName, async job => {
-        const { identity, jobId } = job.data;
-        const claim = await restart.admit(identity, jobId, 'stable-run');
-        if (!claim) return;
-        admitted.push(jobId);
-        await restart.finish(claim, 'completed');
-        completed.open();
+        await consumeIssueDispatch(restart, job, async (claim, payload) => {
+            assert.deepEqual(payload, { requestKey: 'real-redis' });
+            admitted.push(claim.jobId);
+            await restart.finish(claim, 'completed');
+            completed.open();
+        });
     }, { connection, autorun: false });
     t.after(async () => { await worker.close(); await queue.obliterate({ force: true }); await queue.close(); });
     const result = await ledger.reserve(request('real-redis'));
@@ -174,9 +174,35 @@ test('BullMQ redelivery after a lost add reply admits only the accepted dispatch
     }), AggregateError);
     await deliverIssueDispatches(restart, queue);
     assert.equal(await queue.getWaitingCount(), 1);
+    const queued = await queue.getJob(result.jobId);
+    assert.ok(queued);
+    await queued.updateData({ ...queued.data, payload: { requestKey: 'foreign-payload' } });
     const running = worker.run();
     void running.catch(() => completed.open());
     await completed.wait;
     assert.deepEqual(admitted, [result.jobId]);
     assert.equal(await restart.settle(result.identity, async () => {}), true);
 });
+
+test('cutover inventory finds a delayed legacy child even when its fixed-ID parent no longer exists',
+    { skip: !redisPort, timeout: 15_000 }, async t => {
+        const { inspectIssueDispatchCutover } = await import('../src/queue/issueDispatchCutover.js');
+        const queue = new Queue(`propr-issue-cutover-test-${randomUUID()}`, {
+            connection: { host: '127.0.0.1', port: redisPort },
+        });
+        t.after(async () => { await queue.obliterate({ force: true }); await queue.close(); });
+        const quiesced = { producersStopped: true, executionsReconciled: true };
+        assert.equal((await inspectIssueDispatchCutover(queue, quiesced)).state, 'not_quiesced');
+        await queue.pause();
+        await queue.add('processGitHubIssue', { repoOwner: 'Org', repoName: 'Repo', number: 17, isChildJob: true }, {
+            jobId: 'legacy-child-only', delay: 600_000,
+        });
+        await queue.add('processGitHubIssue', {}, { jobId: 'unknown-legacy-job', priority: 1 });
+        await queue.add('processPullRequestComment', {}, { jobId: 'unrelated' });
+        assert.equal((await inspectIssueDispatchCutover(queue, { ...quiesced, executionsReconciled: false })).state, 'not_quiesced');
+        assert.deepEqual(await inspectIssueDispatchCutover(queue, quiesced), {
+            state: 'blocked',
+            live: [{ jobId: 'legacy-child-only', repository: 'org/repo', issueNumber: 17, execution: true }],
+            uncorrelated: ['unknown-legacy-job'],
+        });
+    });
