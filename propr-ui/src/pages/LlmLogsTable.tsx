@@ -176,7 +176,7 @@ export const LlmLogTable: React.FC<{
   onToggle: (logId: number) => void;
 }> = ({ logs, expandedRows, onToggle }) => (
   <table data-testid="llm-log-table" className="block w-full lg:table lg:table-fixed">
-    <thead className="hidden bg-gray-50 lg:table-header-group">
+    <thead className="hidden bg-slate-50 lg:table-header-group">
       <tr className="border-b border-gray-200">
         {LLM_LOG_COLUMNS.map(column => (
           <th
@@ -195,7 +195,7 @@ export const LlmLogTable: React.FC<{
         ))}
       </tr>
     </thead>
-    <tbody className="block divide-y divide-gray-200 bg-white lg:table-row-group">
+    <tbody className="block divide-y divide-slate-200 bg-white lg:table-row-group">
       {logs.map(log => (
         <React.Fragment key={log.logId}>
           <LlmLogRow log={log} expanded={expandedRows.has(log.logId)} onToggle={onToggle} />

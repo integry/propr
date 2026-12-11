@@ -50,8 +50,8 @@ const TEXT_FILTERS = [
   { key: 'user', label: 'User', placeholder: 'user id' },
 ] as const;
 
-const selectClass = 'rounded-md border border-gray-300 bg-white px-2 py-1.5 text-sm text-gray-700 focus:border-teal-500 focus:outline-none focus:ring-2 focus:ring-teal-500 sm:px-3 sm:py-2';
-const inputClass = 'w-full rounded-md border border-gray-300 bg-white px-2 py-1.5 text-sm text-gray-700 placeholder:text-gray-400 focus:border-teal-500 focus:outline-none focus:ring-2 focus:ring-teal-500';
+const selectClass = 'min-h-10 max-w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700';
+const inputClass = 'min-h-10 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-700 placeholder:text-slate-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700';
 
 type LogsState =
   | { kind: 'loading' }
@@ -219,9 +219,9 @@ const McpLogsPage: React.FC = () => {
   return (
     <div className="flex h-full flex-col">
       <div className="flex-shrink-0 border-b border-gray-200 bg-slate-50 px-4 py-2 sm:px-6 sm:py-4">
-        <div className="flex flex-wrap items-center justify-between gap-2 sm:gap-4">
+        <div className="flex min-w-0 flex-col gap-2.5 md:flex-row md:flex-wrap md:items-center md:justify-between md:gap-4">
           <PageHeading className="flex-shrink-0">MCP Log</PageHeading>
-          <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+          <div role="group" aria-label="MCP log scope" className="flex min-w-0 flex-wrap items-center gap-2">
             <Filter size={16} className="hidden text-gray-500 sm:block" aria-hidden="true" />
             <select
               aria-label="Time window"
@@ -249,7 +249,7 @@ const McpLogsPage: React.FC = () => {
               onClick={() => setShowTextFilters(current => !current)}
               aria-expanded={showTextFilters}
               aria-controls="mcp-log-filters"
-              className="rounded-md border border-gray-300 bg-white px-2 py-1.5 text-sm font-medium text-gray-700 sm:hidden"
+              className="min-h-10 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm font-medium text-slate-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-700 sm:hidden"
             >
               Filters
             </button>
@@ -302,7 +302,7 @@ const McpLogsPage: React.FC = () => {
         </form>
       </div>
 
-      <div className="flex-1 overflow-auto">
+      <div className="min-w-0 flex-1 overflow-auto bg-slate-50">
         <McpLogsStats stats={stats} error={statsError} loading={statsLoading} />
         {state.refreshError && (
           <div role="alert" className="mx-4 mt-4 border-l-2 border-red-500 bg-red-50 p-3 text-sm text-red-700 sm:mx-6">

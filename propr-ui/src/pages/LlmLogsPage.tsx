@@ -12,6 +12,7 @@ import { useCurrentUser, userHasPermission } from '../contexts/AuthContext';
 import { useAgentTankSuggestion } from '../hooks/useAgentTankSuggestion';
 
 const DEFAULT_PAGE_SIZE = 20;
+const selectClass = 'min-h-10 w-full min-w-0 max-w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 md:w-auto';
 
 type LlmLogsScopeState =
   | { kind: 'loading' }
@@ -177,16 +178,17 @@ const LlmLogsPage: React.FC = () => {
     <div className="flex flex-col h-full">
       {/* Anchored Header - compact on mobile */}
       <div className="flex-shrink-0 bg-slate-50 border-b border-gray-200 px-4 sm:px-6 py-2 sm:py-4">
-        <div className="flex items-center justify-between gap-2 sm:gap-4">
+        <div className="flex min-w-0 flex-col gap-2.5 md:flex-row md:flex-wrap md:items-center md:justify-between md:gap-4">
           <PageHeading className="flex-shrink-0">LLM Log</PageHeading>
-          <div className="flex items-center gap-2 sm:gap-4">
-            <Filter size={16} className="text-gray-500 hidden sm:block" />
+          <div role="group" aria-label="LLM log filters" className="grid min-w-0 grid-cols-2 gap-2 md:flex md:flex-wrap md:items-center">
+            <Filter size={16} aria-hidden="true" className="hidden text-slate-500 md:block" />
 
             {/* Status Filter */}
             <select
+              aria-label="Call status"
               value={statusFilter}
               onChange={(e) => handleStatusFilterChange(e.target.value)}
-              className="px-2 sm:px-3 py-1.5 sm:py-2 border border-gray-300 rounded-md text-sm bg-white text-gray-700 focus:outline-none focus:ring-2 focus:ring-teal-500 focus:border-teal-500"
+              className={selectClass}
             >
               <option value="all">All Status</option>
               <option value="success">Success</option>
@@ -195,9 +197,10 @@ const LlmLogsPage: React.FC = () => {
 
             {/* Work Type Filter */}
             <select
+              aria-label="Work type"
               value={workTypeFilter}
               onChange={(e) => handleWorkTypeFilterChange(e.target.value)}
-              className="px-2 sm:px-3 py-1.5 sm:py-2 border border-gray-300 rounded-md text-sm bg-white text-gray-700 focus:outline-none focus:ring-2 focus:ring-teal-500 focus:border-teal-500"
+              className={selectClass}
             >
               <option value="all">All Work</option>
               <option value="task">Tasks</option>
@@ -205,12 +208,13 @@ const LlmLogsPage: React.FC = () => {
               <option value="repository">Repository</option>
             </select>
 
-            {/* Type Filter - hidden on mobile */}
+            {/* Execution type filter */}
             {availableTypes.length > 0 && (
               <select
+                aria-label="Execution type"
                 value={typeFilter}
                 onChange={(e) => handleTypeFilterChange(e.target.value)}
-                className="hidden sm:block px-2 sm:px-3 py-1.5 sm:py-2 border border-gray-300 rounded-md text-sm bg-white text-gray-700 focus:outline-none focus:ring-2 focus:ring-teal-500 focus:border-teal-500"
+                className={selectClass}
               >
                 <option value="all">All Types</option>
                 {availableTypes.map(type => (
@@ -219,12 +223,13 @@ const LlmLogsPage: React.FC = () => {
               </select>
             )}
 
-            {/* Model Filter - hidden on mobile */}
+            {/* Model filter */}
             {availableModels.length > 0 && (
               <select
+                aria-label="Model"
                 value={modelFilter}
                 onChange={(e) => handleModelFilterChange(e.target.value)}
-                className="hidden sm:block px-2 sm:px-3 py-1.5 sm:py-2 border border-gray-300 rounded-md text-sm bg-white text-gray-700 focus:outline-none focus:ring-2 focus:ring-teal-500 focus:border-teal-500"
+                className={selectClass}
               >
                 <option value="all">All Models</option>
                 {availableModels.map(model => (
@@ -237,7 +242,7 @@ const LlmLogsPage: React.FC = () => {
       </div>
 
       {/* Scrollable Content Area */}
-      <div className="flex-1 overflow-auto">
+      <div className="min-w-0 flex-1 overflow-auto bg-slate-50">
         {currentError && <div className="mx-4 mt-4 border-l-2 border-red-500 bg-red-50 p-3 text-sm text-red-700 sm:mx-6">Couldn’t refresh logs: {currentError}</div>}
         {/* Agent Tank Suggestion Banner */}
         {canManageAgents && showAgentTankSuggestion && (
@@ -270,7 +275,7 @@ const LlmLogsPage: React.FC = () => {
         )}
 
         {visibleLogs.length === 0 ? (
-          <div className="text-center py-20 mx-6 my-6 bg-gray-50 rounded-lg border border-dashed border-gray-300">
+          <div className="mx-4 my-4 rounded-xl border border-slate-200 bg-white px-5 py-10 text-center sm:mx-6 sm:my-6">
             <div className="mb-4">
               <Cpu className="w-16 h-16 mx-auto text-gray-400" />
             </div>
