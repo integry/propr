@@ -54,6 +54,11 @@ async function scheduledModelLabels(selections: Array<{ agent_alias: string | nu
     }));
 }
 
+function queuedSelections(settings: Settings, head: Model | null, plan: PlanIssue) {
+    return settings.models?.length ? Promise.resolve(settings.models)
+        : Promise.resolve(head ?? resolvePlanIssueDefaultSelection(plan)).then(selection => [selection]);
+}
+
 export async function tryReserveDurableEpicIssue({
     repository, issueNumber, draftId, epicLabel, autoMerge, primaryLabel, planBudgetUsd, fence,
 }: {
@@ -84,7 +89,7 @@ export async function tryReserveDurableEpicIssue({
     const config = parseContextConfigRecord(draft.context_config);
     const fallbackBranch = epicLabel?.slice(5) || planBaseBranchFromConfig(config)
         || await readVerifiedRepositoryDefaultBranch(octokit, { owner: repoOwner, repo: repoName });
-    const selections = settings.models?.length ? settings.models : [head ?? await resolvePlanIssueDefaultSelection(plan)];
+    const selections = await queuedSelections(settings, head, plan);
     const models = await scheduledModelLabels(selections);
     const current = response.data.labels.map(label => typeof label === 'string' ? label : label.name)
         .filter((name): name is string => !!name);
