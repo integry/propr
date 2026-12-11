@@ -153,14 +153,17 @@ class AntigravityGoalProtocol {
         }
     }
 
-    /** Whether a pause, cancel, or queued input calls for a boundary, and which stop. */
-    private async controlBoundary(): Promise<{ boundary: boolean; stop: StopState | null }> {
+    /**
+     * Whether a pause, cancel, or queued input calls for a boundary, and which
+     * stop. Input the running invocation already carries is not queued input.
+     */
+    private async controlBoundary(carried: readonly string[]): Promise<{ boundary: boolean; stop: StopState | null }> {
         const snapshot = await this.control.load();
         const stop = snapshot.desiredState === 'running' ? null : snapshot.desiredState;
-        return { boundary: Boolean(stop) || snapshot.pendingInputs.length > 0, stop };
+        return { boundary: Boolean(stop) || snapshot.pendingInputs.some(input => !carried.includes(input.id)), stop };
     }
 
-    private async observe(segment: AntigravityGoalSegment, launch: boolean): Promise<SegmentObservation> {
+    private async observe(segment: AntigravityGoalSegment, launch: boolean, carried: readonly string[]): Promise<SegmentObservation> {
         let cursor = 0;
         let declaration: Declaration = null;
         let stopRequested: StopState | null = null;
@@ -182,7 +185,7 @@ class AntigravityGoalProtocol {
                 nextControlCheck = Date.now() + CONTROL_POLL_MS;
                 await this.control.heartbeat();
                 if (!boundary && !segment.result) {
-                    const controls = await this.controlBoundary();
+                    const controls = await this.controlBoundary(carried);
                     stopRequested = controls.stop;
                     boundary = controls.boundary;
                 }
@@ -242,6 +245,13 @@ class AntigravityGoalProtocol {
         };
     }
 
+    private async markDelivered(segment: AntigravityGoalSegment, inputIds: readonly string[], turnId: string): Promise<void> {
+        for (const inputId of inputIds) {
+            if (segment.protocolError) throw new Error(segment.protocolError);
+            await this.control.markInputDelivered(inputId, turnId);
+        }
+    }
+
     private async runSegment(message: GoalMessage): Promise<SegmentObservation & { turnId: string }> {
         // Only a launch keeps slash commands enabled, so a re-arm runs as one.
         const launch = !this.conversationId || this.rearmPending;
@@ -255,15 +265,18 @@ class AntigravityGoalProtocol {
         if (segment.conversationId) {
             if (segment.protocolError) throw new Error(segment.protocolError);
             if (launch && this.options.continueTerminalGoal) await this.options.onGoalRearmed?.();
-            for (const inputId of message.inputIds) {
-                if (segment.protocolError) throw new Error(segment.protocolError);
-                await this.control.markInputDelivered(inputId, turnId);
-            }
+            // A remote invocation's conversation store is saved only once it
+            // has ended: until then, Continue would resume a conversation that
+            // never received this input, so it stays pending.
+            if (!segment.savesStateOnExit) await this.markDelivered(segment, message.inputIds, turnId);
         }
         if (segment.protocolError) throw new Error(segment.protocolError);
         await this.control.setActiveTurn(turnId);
-        const observation = await this.observe(segment, launch);
+        const carried = segment.savesStateOnExit && segment.conversationId ? message.inputIds : [];
+        const observation = await this.observe(segment, launch, carried);
         await this.control.setActiveTurn(null);
+        // The invocation has ended: without a protocol error, its store (which holds the input) was saved.
+        if (carried.length && !segment.protocolError) await this.markDelivered(segment, carried, turnId);
         if (segment.result?.response) this.lastResponse = segment.result.response;
         return { ...observation, turnId };
     }
@@ -376,22 +389,29 @@ export async function executeAntigravityNativeGoal(
     const stopCurrent = (): void => { current?.stop(); };
     ownership?.signal.addEventListener('abort', stopCurrent, { once: true });
     const deadline = setTimeout(() => { expired = true; stopCurrent(); }, launch.timeoutMs);
+    /** The cancellation or timeout that has won, if either has. */
+    const stopped = (): Error | null => getExecutionAbortError(ownership?.signal)
+        ?? (expired ? new Error('Antigravity native goal attempt exceeded its execution timeout') : null);
     const startSegment: StartAntigravitySegment = async (message, segmentOptions) => {
-        if (ownership?.signal.aborted) throw getExecutionAbortError(ownership.signal)!;
-        if (expired) throw new Error('Antigravity native goal attempt exceeded its execution timeout');
+        const stop = stopped();
+        if (stop) throw stop;
         assertNativeGoalRuntime({ runtime: launch.runtime, type: 'antigravity' });
         const requestedCliModel = launch.requestedCliModel ?? (launch.model !== 'unknown' ? antigravityRequestedCliModel(launch.model, options.reasoningLevel) : undefined);
         if (launch.remote) {
+            // Registered before the run spec is prepared: an abort or the
+            // deadline while it is prepared must stop this invocation, not the
+            // previous one, and the run is then never dispatched.
             const cancel = new AbortController();
-            const invocation = await startRemoteAntigravityInvocation(launch.remote, message, { ...segmentOptions, signal: cancel.signal });
             current = { stop: () => cancel.abort(new Error('Antigravity native goal invocation stopped')) };
+            const invocation = await startRemoteAntigravityInvocation(launch.remote, message, { ...segmentOptions, signal: cancel.signal })
+                .catch((error: Error) => { throw stopped() ?? error; });
             invocations.push(invocation);
             return new AntigravityGoalStream(invocation, output, requestedCliModel);
         }
         const dockerArgs = await launch.buildDockerArgs(segmentOptions);
         // Minting is asynchronous: cancellation or timeout may have won meanwhile.
-        if (ownership?.signal.aborted) throw getExecutionAbortError(ownership.signal)!;
-        if (expired) throw new Error('Antigravity native goal attempt exceeded its execution timeout');
+        const mintStop = stopped();
+        if (mintStop) throw mintStop;
         const args = resolveExecutionArgs('docker', dockerArgs, options.taskId, ownership?.attemptGeneration);
         assertNativeLogAdmission(launch.diagnostics);
         const child = await spawnWithNetworkPolicy(args, (runArgs, launched) => {
@@ -418,8 +438,7 @@ export async function executeAntigravityNativeGoal(
     } finally {
         // An abort kills the running invocation, which the protocol sees as a
         // CLI failure; report the abort itself instead.
-        failure ??= getExecutionAbortError(ownership?.signal)?.message
-            ?? (expired ? 'Antigravity native goal attempt exceeded its execution timeout' : undefined);
+        failure ??= stopped()?.message;
         clearTimeout(deadline);
         ownership?.signal.removeEventListener('abort', stopCurrent);
         stopCurrent();

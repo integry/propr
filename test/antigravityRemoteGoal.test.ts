@@ -8,6 +8,7 @@ import { PassThrough } from 'node:stream';
 import { gzipSync } from 'node:zlib';
 import { after, describe, test } from 'node:test';
 import { closeConnection } from '../packages/core/src/db/connection.js';
+import { runWithExecutionAbortSignal } from '../packages/core/src/claude/docker/dockerExecutionOwnership.ts';
 import { AntigravityAgent } from '../packages/core/src/agents/impl/AntigravityAgent.ts';
 import { executeAntigravityNativeGoal } from '../packages/core/src/agents/impl/antigravityNativeGoal.ts';
 import { ANTIGRAVITY_GOAL_COMPLETE_MARKER } from '../packages/core/src/agents/impl/antigravityGoalStream.ts';
@@ -412,8 +413,8 @@ function goalOptions(state: Harness, overrides: Partial<AgentTaskOptions> = {}):
     };
 }
 
-const execute = (state: Harness, launch: AntigravityRemoteGoalLaunch, overrides: Partial<AgentTaskOptions> = {}) => executeAntigravityNativeGoal(goalOptions(state, overrides), {
-    agentAlias: 'antigravity', runtime: 'fly-machines', remote: launch, model: 'unknown', timeoutMs: 60_000,
+const execute = (state: Harness, launch: AntigravityRemoteGoalLaunch, overrides: Partial<AgentTaskOptions> = {}, timeoutMs = 60_000) => executeAntigravityNativeGoal(goalOptions(state, overrides), {
+    agentAlias: 'antigravity', runtime: 'fly-machines', remote: launch, model: 'unknown', timeoutMs,
     buildDockerArgs: () => { throw new Error('a remote goal never builds a Docker launch'); },
 });
 
@@ -501,6 +502,73 @@ describe('Antigravity goal protocol on a remote runtime', () => {
             assert.match(result.error ?? '', expected);
             assert.equal(invocations.length, 1, 'no invocation resumes the older store');
             assert.deepEqual(tree(store), before, 'the saved store is left as it was');
+        });
+    }
+
+    test('an input stays pending when its invocation started the conversation but its store did not come back', async () => {
+        const store = dir('undelivered-store');
+        realisticStore(store);
+        const before = tree(store);
+        const state = harness();
+        state.snapshot.pendingInputs.push({ id: 'input-1', message: 'Also handle negative numbers.', createdAt: '2026-12-11T00:00:00Z' });
+        let deliveredAtInit: string[] | undefined;
+        const { launch } = fakeRemote(store, [
+            { lines: [init(), step(0, 'DONE', 'Worked.\n')], finalLines: [resultLine('SUCCESS', 'Worked.')], returns: 'none' },
+        ]);
+        const run = launch.run!;
+        launch.run = async (...args) => {
+            const ran = await run(...args);
+            // The conversation was initialized and its steps streamed; the returned store is collected only after this.
+            await new Promise(resolve => setTimeout(resolve, 50));
+            deliveredAtInit = [...state.delivered];
+            return ran;
+        };
+        const result = await execute(state, launch, { resumeConversationId: CONVERSATION, initialControlInputMessage: 'Also handle negative numbers.', initialControlInputId: 'input-1' });
+        assert.equal(result.success, false);
+        assert.match(result.error ?? '', /did not return its Antigravity conversation store/);
+        assert.deepEqual(deliveredAtInit, [], 'initialization does not acknowledge the input');
+        assert.deepEqual(state.delivered, [], 'the input is never acknowledged');
+        assert.deepEqual(state.snapshot.pendingInputs.map(input => input.id), ['input-1'], 'Continue replays the input into the older conversation');
+        assert.deepEqual(tree(store), before);
+    });
+
+    test('input an invocation carries does not interrupt it, and is acknowledged once its store is saved', async () => {
+        const store = dir('carried-store');
+        const state = harness();
+        state.snapshot.pendingInputs.push({ id: 'input-1', message: 'Use tabs.', createdAt: '2026-12-11T00:00:00Z' });
+        const { launch, invocations } = fakeRemote(store, [
+            { lines: [init(), step(0, 'RUNNING', 'Working.\n'), ...Array.from({ length: 100 }, () => step(0, 'RUNNING', '.')), step(0, 'DONE', ANTIGRAVITY_GOAL_COMPLETE_MARKER)],
+                finalLines: [resultLine('SUCCESS', ANTIGRAVITY_GOAL_COMPLETE_MARKER)] },
+        ]);
+        const result = await execute(state, launch, { initialControlInputMessage: 'Use tabs.', initialControlInputId: 'input-1' });
+        assert.equal(result.success, true, result.error);
+        assert.equal(invocations[0].interrupted, false);
+        assert.deepEqual(state.delivered, ['input-1']);
+        assert.deepEqual(state.snapshot.pendingInputs, []);
+    });
+
+    for (const winner of ['deadline', 'cancellation'] as const) {
+        test(`the runtime is never called when the ${winner} wins the race with run-spec preparation`, async () => {
+            const store = dir(`race-${winner}-store`);
+            const state = harness();
+            const { launch, invocations } = fakeRemote(store, []);
+            const owner = new AbortController();
+            const buildRunSpec = launch.buildRunSpec;
+            launch.buildRunSpec = async options => {
+                if (winner === 'cancellation') owner.abort(new Error('Execution aborted by user request'));
+                await new Promise(resolve => setTimeout(resolve, 60));
+                return buildRunSpec(options);
+            };
+            let dispatched = 0;
+            launch.run = async () => { dispatched += 1; throw new Error('the runtime must not be called'); };
+            const result = winner === 'deadline'
+                ? await execute(state, launch, {}, 15)
+                : await runWithExecutionAbortSignal(owner.signal, () => execute(state, launch));
+            assert.equal(result.success, false);
+            assert.match(result.error ?? '', winner === 'deadline' ? /exceeded its execution timeout/ : /aborted by user request/);
+            assert.equal(invocations.length, 1, 'the run spec was being prepared');
+            assert.equal(dispatched, 0, 'the run was never dispatched');
+            assert.deepEqual(fs.readdirSync(launch.stagingRoot!), [], 'the staged store is cleaned up');
         });
     }
 

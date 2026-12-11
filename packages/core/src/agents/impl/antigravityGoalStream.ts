@@ -100,6 +100,12 @@ export interface AntigravityGoalSegment {
     readonly stepCompleted: boolean;
     readonly result?: AntigravitySegmentResult;
     readonly exited: boolean;
+    /**
+     * Set when the conversation state the invocation records is saved only
+     * once it has ended (a remote run returns its conversation store then):
+     * the input it carries is delivered only if that state was saved.
+     */
+    readonly savesStateOnExit?: boolean;
     readonly errorText?: string;
     readonly protocolError?: string;
     readonly tokenUsage: TokenUsage;
@@ -171,6 +177,10 @@ export class AntigravityGoalStream implements AntigravityGoalSegment {
             });
         });
         if (!isInvocation(child)) child.stdin?.on('error', () => undefined);
+    }
+
+    get savesStateOnExit(): boolean {
+        return isInvocation(this.child);
     }
 
     /** The invocation's own failure, known once it has ended. */

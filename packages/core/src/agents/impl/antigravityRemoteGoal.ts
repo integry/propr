@@ -156,7 +156,10 @@ export function remoteAntigravityGoalLaunch(
     };
 }
 
-/** Starts one invocation: stages the store, builds its spec and dispatches the run with the prompt on stdin. */
+/**
+ * Starts one invocation: stages the store, builds its spec and dispatches the
+ * run with the prompt on stdin. A stopped `signal` never dispatches the run.
+ */
 export async function startRemoteAntigravityInvocation(
     launch: AntigravityRemoteGoalLaunch,
     message: string,
@@ -165,7 +168,11 @@ export async function startRemoteAntigravityInvocation(
     const stage = stageRemoteGoalSession(launch.storeDir, launch.stagingRoot, ANTIGRAVITY_GOAL_STORE_LAYOUT);
     let spec: AgentRunSpec;
     try {
+        options.signal?.throwIfAborted();
         spec = await launch.buildRunSpec({ conversationId: options.conversationId, launch: options.launch, session: stage });
+        // Preparing the spec is asynchronous: a stop may have won meanwhile, and the run must not start.
+        options.signal?.throwIfAborted();
+        launch.runOptions.signal?.throwIfAborted();
     } catch (error) {
         stage.cleanup();
         throw error;
