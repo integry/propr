@@ -767,6 +767,15 @@ test('the runner pulls the agent image by digest from the registry the instance 
     assert.deepEqual(containerOf(h.simulator).createArgs.slice(0, 2), ['--platform', 'linux/amd64']);
     await handle.release!();
 
+    // `_` in a repository path component and uppercase in a tag are valid in Docker references.
+    const underscored = `ghcr.io/acme/propr_agent:V1_2@sha256:${'d'.repeat(64)}`;
+    const valid = await harness(t, { environment: { PROPR_REMOTE_RUNNER_IMAGE: underscored } });
+    valid.simulator.program = (container, docker) => docker.exit(container.name, 0);
+    const validHandle = valid.runtime.start(cloneSpec(), { taskId: 'task-1' });
+    assert.equal((await validHandle.wait()).exitCode, 0);
+    assert.deepEqual(valid.simulator.pulls, [underscored]);
+    await validHandle.release!();
+
     const local = await harness(t);
     const refused = local.runtime.start(cloneSpec({ profile: { agentType: 'claude', image: 'propr-agent:latest' } }), { taskId: 'task-1' });
     await assert.rejects(refused.wait(), /pulls the agent image by digest from a registry.*set PROPR_REMOTE_RUNNER_IMAGE/);
@@ -894,4 +903,6 @@ test('the connection test reports a runner refused by the image probe, and an em
     assert.match(pinned?.error ?? '', /CLI version in its agent image/);
     const tagged = await checkRemoteRuntimeReadiness(claude, 'remote', { PROPR_REMOTE_RUNNER_IMAGE: 'ghcr.io/integry/propr-agent:latest' }, deps(undefined));
     assert.match(tagged?.error ?? '', /must name the agent image by digest/);
+    const underscored = await checkRemoteRuntimeReadiness(claude, 'remote', { PROPR_REMOTE_RUNNER_IMAGE: `ghcr.io/acme/propr_agent@sha256:${'e'.repeat(64)}` }, deps(undefined));
+    assert.equal(underscored?.ready, true);
 });

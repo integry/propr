@@ -72,7 +72,15 @@ export const RUNNER_RUNTIME_IMAGE_REPOSITORY = 'propr/runner-runtime';
 /** How long a runner keeps a derived image no run used. */
 export const DEFAULT_RUNNER_RUNTIME_IMAGE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
-const DIGEST_REFERENCE = /^[a-z0-9][a-z0-9._/:-]*@sha256:[a-f0-9]{64}$/;
+// Docker's reference grammar (distribution/reference): an optional registry host (`host[:port]/`),
+// lowercase path components joined by `.`, `_`, `__` or dashes, an optional tag, then the digest.
+const REFERENCE_DOMAIN_COMPONENT = '(?:[a-zA-Z0-9]|[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9])';
+const REFERENCE_DOMAIN = `${REFERENCE_DOMAIN_COMPONENT}(?:\\.${REFERENCE_DOMAIN_COMPONENT})*(?::[0-9]+)?`;
+const REFERENCE_PATH_COMPONENT = '[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*';
+const REFERENCE_TAG = '[\\w][\\w.-]{0,127}';
+const DIGEST_REFERENCE = new RegExp(
+    `^(?:${REFERENCE_DOMAIN}/)?${REFERENCE_PATH_COMPONENT}(?:/${REFERENCE_PATH_COMPONENT})*(?::${REFERENCE_TAG})?@sha256:[a-f0-9]{64}$`,
+);
 const PACKAGES_DIGEST = /^[a-f0-9]{16,64}$/;
 
 /** Whether `image` names an image by digest (`name@sha256:<64 hex>`, a tag before the digest allowed). */
