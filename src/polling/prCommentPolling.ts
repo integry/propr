@@ -300,12 +300,7 @@ async function collectUnprocessedComments(
         }
 
         if (alreadyQueued) {
-            correlatedLogger.debug({
-                pullRequestNumber: pr.number,
-                commentId: comment.id,
-                commentAuthor,
-                commentType
-            }, 'PR comment already queued/processed, skipping');
+            correlatedLogger.debug({ pullRequestNumber: pr.number, commentId: comment.id, commentAuthor, commentType }, 'PR comment already queued/processed, skipping');
             continue;
         }
 
@@ -319,12 +314,7 @@ async function collectUnprocessedComments(
         );
 
         if (alreadyProcessed) {
-            correlatedLogger.debug({
-                pullRequestNumber: pr.number,
-                commentId: comment.id,
-                commentAuthor,
-                commentType
-            }, 'PR comment already processed by bot, skipping');
+            correlatedLogger.debug({ pullRequestNumber: pr.number, commentId: comment.id, commentAuthor, commentType }, 'PR comment already processed by bot, skipping');
             continue;
         }
 
