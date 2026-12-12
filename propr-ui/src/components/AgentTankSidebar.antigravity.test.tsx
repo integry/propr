@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getAgentTankUsage } from '../api/revertApi';
 import type { AgentTankUsageResponse } from '../api/revertApi';
 import AgentTankSidebar from './AgentTankSidebar';
+import { formatUsagePercent, getPrimaryMetric } from './agentTankMetrics';
+import { formatDateTime } from '../utils/dateFormat';
 
 vi.mock('../api/revertApi', () => ({
   getAgentTankUsage: vi.fn(),
@@ -64,6 +66,44 @@ const antigravityResponse = () => ({
 describe('AgentTankSidebar Antigravity rows', () => {
   beforeEach(() => {
     mockGetAgentTankUsage.mockResolvedValue(antigravityResponse());
+  });
+
+  it('keeps canonical history identity, reset time and precision behind compact quota readouts', async () => {
+    const resets = '2027-01-03T08:00:00Z';
+    const label = 'Claude and GPT · Weekly Limit Remaining';
+    const window = {
+      type: 'weekly', label, model: 'Claude and GPT', used_percent: null, remaining_percent: 89.02,
+      resets_at: resets, resets_in_seconds: null, metricKey: 'model:original-series',
+    };
+    const agent = {
+      name: 'work', accountProvider: 'antigravity', usage: null,
+      windows: [window, { ...window, label: 'Custom weekly quota', used_percent: 12, metricKey: 'custom' }],
+    };
+    mockGetAgentTankUsage.mockResolvedValue({ enabled: true, agents: { work: agent } });
+    await renderSidebar();
+
+    expect(screen.getByText('Weekly')).toHaveAttribute('title', `${label} · Resets at ${formatDateTime(resets)}`);
+    expect(screen.getByRole('button', { name: `${label} 10.98%` })).toHaveTextContent('Weekly10.98%');
+    expect(screen.getByText('Custom weekly quota')).toBeInTheDocument();
+    expect(getPrimaryMetric(agent)).toMatchObject({
+      label, historyKey: 'model:original-series', percent: 100 - 89.02, resetsAt: resets,
+    });
+  });
+
+  it('uses the same bounded precision in the collapsed provider and mobile summary', async () => {
+    const response = antigravityResponse();
+    response.agents.antigravity.usage.models[0].percentUsed = 100 - 99.67;
+    mockGetAgentTankUsage.mockResolvedValue(response);
+    const { rerender } = render(<AgentTankSidebar layout="rows" />);
+    expect(await screen.findByText('0.33%')).toBeInTheDocument();
+    rerender(<AgentTankSidebar layout="summary" />);
+    const summary = await screen.findByTestId('usage-summary');
+    expect(summary).toHaveTextContent('Antigravity 0.33%');
+    expect(summary).toHaveAttribute('title', 'Antigravity 0.33%');
+  });
+
+  it('does not imply an empty or exhausted quota when rounding very small fractions', () => {
+    expect([0, 0.001, 12.2, 99.999, 100].map(formatUsagePercent)).toEqual(['0%', '<0.01%', '12.2%', '>99.99%', '100%']);
   });
 
   it('groups the quota windows under their pool so every row reads in full', async () => {

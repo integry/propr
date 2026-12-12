@@ -198,3 +198,46 @@ test('tapping a weekly metric in the mobile usage sheet charts two weeks', async
   await page.screenshot({ path: `${PREVIEWS}/sidebar-usage-overlay-mobile.png` });
   await context.close();
 });
+
+test('canonical quotas fit the sidebar and a narrow mobile usage sheet without clipping', async ({ page }) => {
+  const quota = (type: string, label: string, model: string | null, remaining_percent: number) => ({
+    type, label, model, remaining_percent, used_percent: null, resets_at: null, resets_in_seconds: null,
+  });
+  const agents = {
+    claude: { name: 'claude', usage: null, windows: [
+      quota('weekly', 'Current week (all models)', null, 27), quota('weekly', 'Current week (Fable)', 'Fable', 47),
+    ] },
+    codex: { name: 'codex', usage: null, windows: [
+      quota('five_hour', '5h limit', null, 57), quota('weekly', 'Weekly limit', null, 93),
+    ] },
+    antigravity: { name: 'antigravity', usage: null, windows: [
+      quota('weekly', 'Gemini · Weekly Limit Remaining', 'Gemini', 1.39),
+      quota('five_hour', 'Gemini · Five Hour Limit Remaining', 'Gemini', 99.67),
+      quota('weekly', 'Claude and GPT · Weekly Limit Remaining', 'Claude and GPT', 89.02),
+      quota('five_hour', 'Claude and GPT · Five Hour Limit Remaining', 'Claude and GPT', 100),
+    ] },
+  };
+  await fixture(page, { width: 1440, height: 1120 });
+  await stubHistory(page);
+  await page.route('**/api/config/agent-tank/usage', route => route.fulfill({ json: { enabled: true, agents } }));
+  await page.addInitScript(names => localStorage.setItem('agent-tank-expanded-agents', JSON.stringify(names)), Object.keys(agents));
+  await page.goto('/analytics');
+
+  const desktop = page.locator('aside .desktop-sidebar-usage');
+  const mobile = page.getByRole('dialog', { name: 'API & quota usage' });
+  for (const panel of [desktop, mobile]) {
+    if (panel === mobile) {
+      await page.setViewportSize({ width: 320, height: 720 });
+      await page.getByRole('button', { name: 'More', exact: true }).click();
+      await page.getByRole('button', { name: /API & quota usage/ }).click();
+    }
+    await expect(panel.getByText('Weekly', { exact: true })).toHaveCount(5);
+    await expect(panel.getByText('5h', { exact: true })).toHaveCount(3);
+    await expect(panel.getByText('10.98%', { exact: true })).toBeVisible();
+    await expect(panel.getByText('0.33%', { exact: true })).toBeVisible();
+    const clipped = await panel.evaluate(root => [root, ...root.querySelectorAll('[aria-haspopup="dialog"] span')]
+      .filter(el => el.clientWidth && el.scrollWidth > el.clientWidth + 1)
+      .map(el => el.textContent));
+    expect(clipped).toEqual([]);
+  }
+});

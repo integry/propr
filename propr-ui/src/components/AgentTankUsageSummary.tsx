@@ -1,5 +1,5 @@
 import React from 'react';
-import { getTextColor } from './agentTankMetrics';
+import { formatUsagePercent, getTextColor } from './agentTankMetrics';
 import { LOGIN_EXPIRED_LABEL } from './AgentTankRowStatus';
 import type { SummaryItem } from './agentTankSummaryItems';
 
@@ -15,7 +15,7 @@ export const UsageSummaryItems: React.FC<{ items: SummaryItem[]; waitingText?: s
             {item.name}{' '}
             {item.stateLabel ? <span className="text-slate-500">{item.stateLabel}</span> : item.authError || item.percent === undefined
               ? <span className="text-red-500">{LOGIN_EXPIRED_LABEL}</span>
-              : <span className={getTextColor(item.percent)}>{item.percent}%</span>}
+              : <span className={getTextColor(item.percent)}>{formatUsagePercent(item.percent)}</span>}
           </span>
         </React.Fragment>
       ))}

@@ -1,6 +1,6 @@
 import React from 'react';
 import type { AgentUsageData } from '../api/revertApi';
-import { accountStatusLabel, getStatusColor, getTextColor, type UsageMetric } from './agentTankMetrics';
+import { accountStatusLabel, formatUsagePercent, getStatusColor, getTextColor, type UsageMetric } from './agentTankMetrics';
 
 // A row whose provider rejected the account's login: no usage can be measured until it logs in again.
 export const LOGIN_EXPIRED_LABEL = 'Login expired';
@@ -12,15 +12,15 @@ export const UsageGauge: React.FC<{ percent: number; fullWidth?: boolean }> = ({
   <div className="flex flex-none items-center gap-1">
     <div
       aria-hidden="true"
-      className={`h-1.5 overflow-hidden rounded-full bg-slate-200 ${fullWidth ? 'absolute inset-x-0 bottom-0' : 'w-14 flex-none'}`}
+      className={`h-1.5 overflow-hidden rounded-full bg-slate-200 ${fullWidth ? 'absolute inset-x-0 bottom-0' : 'w-12 flex-none'}`}
     >
       <div
         className={`h-full ${getStatusColor(percent)}`}
         style={{ width: `${Math.min(100, Math.max(0, percent))}%` }}
       />
     </div>
-    <span className={`w-8 text-right text-[11px] font-medium leading-none tabular-nums ${getTextColor(percent)}`}>
-      {percent}%
+    <span className={`min-w-11 flex-none whitespace-nowrap text-right text-[11px] font-medium leading-none tabular-nums ${getTextColor(percent)}`}>
+      {formatUsagePercent(percent)}
     </span>
   </div>
 );

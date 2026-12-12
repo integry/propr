@@ -107,6 +107,16 @@ export function getTextColor(percent: number): string {
   return 'text-slate-600';
 }
 
+// Only round the readout: the bar, warning thresholds and history use the
+// measured value. Subtracting a remaining quota from 100 can otherwise expose
+// binary floating-point tails (e.g. 10.980000000000004%).
+export function formatUsagePercent(percent: number): string {
+  const rounded = Math.round(percent * 100) / 100;
+  if (rounded === 0 && percent > 0) return '<0.01%';
+  if (rounded === 100 && percent < 100) return '>99.99%';
+  return `${rounded}%`;
+}
+
 export interface UsageMetric {
   label: string;
   // Optional rich display (e.g. bold thinking-level badge). Falls back to `label`.
@@ -161,6 +171,22 @@ function groupedAntigravityQuota(
   return null;
 }
 
+// Canonical windows carry verbose provider labels, even when the pool is
+// already a heading. Shorten recognized cycles only; custom quotas with the
+// same cycle can have different meanings. Keep the original label for history,
+// accessibility and the reset tooltip.
+function windowDisplayLabel(label: string, group?: string): string | undefined {
+  let name = stripRemainingSuffix(label);
+  if (group && name.toLowerCase().startsWith(group.toLowerCase())) {
+    name = name.slice(group.length).replace(/^\s*·?\s*/, '');
+  }
+  if (/^current session$/i.test(name)) return 'Session';
+  if (/^(5h|five hour)( limit)?$/i.test(name)) return '5h';
+  if (/^(weekly( limit)?|current week)$/i.test(name)
+    || name.toLowerCase() === `current week (${group ?? 'all models'})`.toLowerCase()) return 'Weekly';
+  return undefined;
+}
+
 function canonicalMetrics(agent: AgentUsageData): UsageMetric[] {
   const metrics: UsageMetric[] = [];
   if (agent.windows?.length) {
@@ -168,9 +194,12 @@ function canonicalMetrics(agent: AgentUsageData): UsageMetric[] {
       const percent = window.used_percent ?? (window.remaining_percent === null ? null : 100 - window.remaining_percent);
       if (typeof percent !== 'number' || !Number.isFinite(percent) || percent < 0 || percent > 100) continue;
       const label = window.label || window.type;
+      const group = window.model && window.model !== label
+        ? window.model
+        : parseAntigravityQuotaWindow(stripRemainingSuffix(label))?.group;
       const resetTime = formatDateTime(window.resets_at);
       metrics.push({
-        label, ...(window.model && window.model !== label ? { group: window.model } : {}), percent, cycle: window.type,
+        label, group, displayLabel: windowDisplayLabel(label, group), percent, cycle: window.type,
         historyKey: agentTankWindowKey(agent.accountProvider ?? agent.name, window),
         ...(agent.accountState === 'stale' || agent.accountState === 'error' ? { stale: true } : {}),
         ...(window.resets_at && resetTime ? { resetsAt: window.resets_at, title: `${label} · Resets at ${resetTime}` } : {}),

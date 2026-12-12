@@ -64,9 +64,9 @@ function defaultExpansion(agents: AgentUsageData[], expandAll: boolean): Set<str
 }
 
 const MetricRow: React.FC<{ metric: UsageMetric }> = ({ metric }) => (
-  <div className="flex h-5 min-w-0 items-center gap-2 touch:h-11">
+  <div className="flex min-h-5 min-w-0 items-center gap-1.5 touch:min-h-11">
     <span
-      className="min-w-0 flex-1 truncate text-[11px] text-slate-600"
+      className="min-w-0 flex-1 text-[11px] leading-snug text-slate-600 [overflow-wrap:anywhere]"
       title={getMetricTooltip(metric)}
     >
       {metric.displayLabel ?? metric.label}
@@ -189,8 +189,8 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, c
                   <MetricRow metric={child.metric} />
                 </UsageMetricHistoryTrigger>
               ) : (
-                <div className="flex h-5 min-w-0 items-center">
-                  <span className="min-w-0 truncate text-[11px] font-medium text-slate-700" title={child.group}>
+                <div className="flex min-h-5 min-w-0 items-center">
+                  <span className="min-w-0 text-[11px] font-medium text-slate-700 [overflow-wrap:anywhere]" title={child.group}>
                     {child.group}
                   </span>
                 </div>
