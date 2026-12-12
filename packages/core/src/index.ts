@@ -442,7 +442,7 @@ export {
 export { AgentRunStoppedError, DockerRuntime, DOCKER_RUNTIME_CAPABILITIES, type AgentRunOptions } from './agents/runtime/dockerRuntime.js';
 export {
     AGENT_RUNTIME_ENV, DEFAULT_AGENT_RUNTIME, assertAgentRuntimeSupports, assertNativeGoalRuntime, closeAgentRuntimes, getAgentRuntime, registerAgentRuntime,
-    registeredAgentRuntimes, resolveAgentRuntimeKind, runAgent, withAgentRunNetworkRequirement, type AgentRuntimeFactory, type ProviderAgentRuntime,
+    registeredAgentRuntimes, resolveAgentRuntimeKind, runAgent, runsRemoteGoalSteps, withAgentRunNetworkRequirement, type AgentRuntimeFactory, type ProviderAgentRuntime,
     AgentRuntimeCapabilityError, restrictedNetworkRefusal, runtimePackagesRefusal, runtimeSupportsMcpReachableUrl, type AgentRuntimeCapability,
 } from './agents/runtime/registry.js';
 export { OPEN_AGENT_RUN_NETWORK_POLICY, agentRunEgressRules, agentRunNetworkPolicy, withAgentRunNetworkPolicy } from './agents/runtime/agentRunNetworkPolicy.js';
@@ -517,6 +517,7 @@ export {
     getUserWhitelist,
     getBotUsername,
     detectBotUsername,
+    detectVerifiedBotUsername,
     loadReposFromConfig,
     loadSettingsFromConfig,
     loadAiPrimaryTagFromConfig,

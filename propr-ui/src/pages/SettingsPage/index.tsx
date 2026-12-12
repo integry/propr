@@ -118,6 +118,7 @@ const AdminSettingsPage: React.FC = () => {
             pr_review_context_model: settings.pr_review_context_model,
             pr_review_max_context_tokens: settings.pr_review_max_context_tokens,
             pr_review_context_budget_percent: settings.pr_review_context_budget_percent,
+            epic_review_sub_pr_coverage: settings.epic_review_sub_pr_coverage,
             pr_review_repository_access: settings.pr_review_repository_access
           }}
           summarizationSettings={summarizationSettings}

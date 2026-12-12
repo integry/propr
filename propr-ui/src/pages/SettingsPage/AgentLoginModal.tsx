@@ -321,7 +321,7 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
               </p>
             </div>
           </div>
-          <span className={`ml-3 rounded-full border px-2.5 py-1 text-xs font-medium ${status.classes}`}>
+          <span className={`ml-3 shrink-0 whitespace-nowrap rounded-full border px-2.5 py-1 text-xs font-medium ${status.classes}`}>
             {status.label}
           </span>
         </div>

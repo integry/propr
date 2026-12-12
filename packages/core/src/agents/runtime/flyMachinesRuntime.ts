@@ -9,7 +9,6 @@ import type { ExecutionResult } from '../../claude/docker/dockerExecutor.js';
 import { startLiveOutputStreaming } from '../../claude/docker/dockerLiveOutputStreaming.js';
 import { assertNativeLogAdmission } from '../../diagnostics/managedLogRuntime.js';
 import { extensionLaunchForRun } from '../../extensions/extensionLaunchContext.js';
-import { ExtensionStreamRedactor } from '../../extensions/extensionOutput.js';
 import { extensionLaunchRefusal } from './extensionCapabilities.js';
 import { MAX_PROVIDER_OUTPUT_BYTES } from '../impl/utils/boundedProviderOutput.js';
 import { LazyOutputStreams, type AgentRunOptions } from './dockerRuntime.js';
@@ -22,6 +21,7 @@ import { applyOutputDiagnostics, OUTPUT_READ_LIMIT, scanFile, WorkspaceFiles } f
 import { prepareLaunch, unsupportedFlyAgentType, unsupportedFlyMount } from './fly/launch.js';
 import { flyCliVersionRefusal } from './fly/flyCliVersions.js';
 import { RUN } from './fly/wrapper.js';
+import { flyLogDisplay } from './fly/logDisplay.js';
 import { probe, waitForExit } from './fly/exitPoll.js';
 import { FlyRunCredentials } from './fly/credentialRecovery.js';
 import { flyRecoveryTarget, inspectFlyTaskLiveness, ownFlyMachine, startOrphanedFlyAgentMachineSweeps, sweepOrphanedFlyAgentMachines } from './fly/orphans.js';
@@ -30,6 +30,7 @@ import type { AgentRuntimePackageLoader } from './agentRuntimePackageIndex.js';
 import { remoteRuntimePackageSource } from './agentRuntimeRemotePackages.js';
 import { startRunPipeline } from './runPipeline.js';
 import { startupStep } from './startupStep.js';
+import { rejectInterruptedBeforeStart } from './remoteRunStop.js';
 import type { AgentRunConfigSelection, AgentRunHandle, AgentRunLiveness, AgentRunSpec, AgentRuntime } from './types.js';
 import type { RemoteLoginProcess, RemoteLoginRequest } from './remoteLogin.js';
 import { isRemoteAgentType } from './remoteRunMounts.js';
@@ -172,6 +173,8 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
                 return destroyed ??= retryCleanup(machine, 'destroy', () => slot.destroy(machine));
         };
         let mayHaveStarted = false;
+        // Set by interrupt (a goal boundary): a started agent is signalled and its results come back.
+        let interrupted = false;
         let disown = () => {};
         const requestStop = (signal: NodeJS.Signals = 'SIGTERM', grace = 10_000) => {
             if (exited || stopping || settled) return false;
@@ -224,20 +227,8 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
             if (started.refusal) return started.refusal;
             const { pipeline } = started;
             const live = startLiveOutputStreaming({ ...runOptions, streamExtraOutput: undefined, onOverflow: () => {} }, () => '', () => '');
-            const scrub = new ExtensionStreamRedactor(prepared.secrets);
-            const display = (message: string) => {
-                const match = /^propr-(stdout|stderr) (.*)$/.exec(message);
-                if (!match) return;
-                let line: unknown;
-                try { line = JSON.parse(match[2]); } catch { return; }
-                if (typeof line !== 'string') return;
-                const clean = scrub.push(line) + scrub.finish() + '\n';
-                const stream = match[1] as 'stdout' | 'stderr';
-                // Capture Claude's session and message receipt times before the authoritative files are fetched.
-                if (stream === 'stdout' && spec.profile.agentType === 'claude') pipeline.observeSession(clean);
-                output.write(stream, clean);
-                live?.[stream](clean);
-            };
+            const display = flyLogDisplay(prepared.secrets, (stream, text) => { output.write(stream, text); live?.[stream](text); },
+                spec.profile.agentType === 'claude' ? text => pipeline.observeSession(text) : undefined);
             const missing: string[] = [];
             const truncated: string[] = [];
             // stdout is append-only. Commit each validated chunk independently so
@@ -406,10 +397,11 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
                 else if (pipeline.watchdog.trip) settleWatchdogStop(pipeline.watchdog.trip, result, preserve, { resolve, reject });
                 else if (timedOut) settleTimeoutStop(timeout, result, preserve, { resolve, reject });
                 else if (external.aborted) reject(external.reason);
-                else resolve(result);
+                else resolve(interrupted ? { ...result, interrupted: true } : result);
             });
         };
-        const result = execute().finally(async () => {
+        // An interrupt before the agent could start ends the run before it does anything.
+        const result = rejectInterruptedBeforeStart(spec.name, execute, () => interrupted && !mayHaveStarted && !external.aborted).finally(async () => {
             settled = true;
             disown();
             // Kept while credentials are pending: recovery collects them from the Machine later.
@@ -443,6 +435,12 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
             spec, get stdout() { return output.get('stdout'); }, get stderr() { return output.get('stderr'); },
             wait: () => result,
             stop: async (signal, grace) => { requestStop(signal, grace); await result.catch(() => {}); await destroy(); },
+            interrupt: () => {
+                // A stop already under way (timeout, watchdog, release) keeps its own outcome.
+                if (exited || settled || stopping) return;
+                interrupted = true;
+                requestStop('SIGTERM');
+            },
             isAlive: async () => !settled && !exited,
             inspect: async () => ({ name: spec.name, id, liveness: settled || exited ? 'stopped' : 'running' }),
             get recoveryLocation() {
