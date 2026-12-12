@@ -605,7 +605,7 @@ test('completed blocked matrix journals its exact parked plan while releasing th
     });
 });
 
-test('a marker overrides a refusal retry proof; unverifiable marker authorship never permits another POST', async t => {
+test('only the verified bot’s trailing refusal marker settles a retry proof; uncertain copies never permit another POST', async t => {
     const { identity, parent } = await startDispatch();
     assert.equal(await ledger.finish(parent, 'refused', 'Available: 32 MiB; reserve: 2 GiB'), true);
     const { reconcileIssueDispatchEffects } = await import('../src/services/issueDispatchRecovery.js');
@@ -617,7 +617,8 @@ test('a marker overrides a refusal retry proof; unverifiable marker authorship n
     const [held] = await inspectHeldRefusals(database);
     assert.equal(await attestRefusalNotSent(database, { ...held, reference: 'incident-4' }), true);
     let posts = 0;
-    const comment = { user: { login: 'other' }, body: 'disk refusal\r\n<!-- propr-dispatch-refusal:' + identity.dispatch_id + ' -->\r\n' };
+    const body = `disk refusal\r\n<!-- propr-dispatch-refusal:${identity.dispatch_id} -->\r\n`;
+    const comment = { user: { login: 'other' }, body };
     t.mock.module('../src/auth/githubAuth.js', { namedExports: { getAuthenticatedOctokit: async () => ({
         paginate: async () => [comment], request: async () => { posts++; },
     }) } });
@@ -625,6 +626,10 @@ test('a marker overrides a refusal retry proof; unverifiable marker authorship n
     assert.equal((await reconcileIssueDispatchEffects({ database })).reports.errors, 1);
     assert.equal((await inspectHeldRefusals(database))[0].claim, held.claim);
     comment.user.login = 'App[bot]';
+    comment.body = `Previous message:\n${body}\n<!-- propr-dispatch-followup:other -->`;
+    assert.equal((await reconcileIssueDispatchEffects({ database })).reports.errors, 1);
+    assert.equal((await inspectHeldRefusals(database))[0].claim, held.claim);
+    comment.body = body;
     assert.equal((await reconcileIssueDispatchEffects({ database })).reports.delivered, 1);
     assert.deepEqual(await inspectHeldRefusals(database), []);
     assert.equal(posts, 0);

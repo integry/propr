@@ -22,7 +22,9 @@ function githubReportTransport(): IssueDispatchReportTransport {
                 ...splitRepository(repository), issue_number: issueNumber, per_page: 100,
             });
             const marked = comments.filter(comment => comment.body?.includes(marker));
-            if (marked.some(comment => comment.user?.login?.toLowerCase() === bot && comment.body?.split(/\r?\n/).includes(marker))) return true;
+            // A later follow-up can quote a refusal before its own final marker.
+            if (marked.some(comment => comment.user?.login?.toLowerCase() === bot
+                && comment.body?.trimEnd().split(/\r\n?|\n/).at(-1) === marker)) return true;
             // A changed bot identity or edited comment is not positive proof
             // of delivery, but neither can we safely authorize a second POST.
             if (marked.length) throw new Error('Unverified issue dispatch refusal marker');
