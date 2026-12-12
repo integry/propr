@@ -37,7 +37,7 @@ import {
     reloadConfigs,
     getRepos,
     monitoredRepositoryFilter,
-    getBotUsername,
+    getBotUsername, detectVerifiedBotUsername,
     getUserWhitelist,
     getFollowupKeywords,
     getPrimaryProcessingLabels,
@@ -59,8 +59,7 @@ import { scheduleAutoMergeSweep, sweepAutoMergeCandidates } from './daemon/autoM
 import { scheduleMergeConflictSweep } from './daemon/mergeConflictSweep.js';
 import { createDaemonWorkProducers } from './daemon/workProducers.js';
 import { createUltrafixDeps } from './jobs/ultrafixBootstrap.js';
-import { processDetectedIssue, fetchIssuesForRepo } from './daemon/issueDetection.js';
-import type { DetectedIssue } from './daemon/issueDetection.js';
+import { processDetectedIssue, fetchIssuesForRepo, type DetectedIssue } from './daemon/issueDetection.js';
 import { setCheckRunDeps, resumeDeferredContinuation } from './jobs/ultrafixLoopContinuation.js';
 import { parseArgs } from './daemon/cliArgs.js';
 import { startRoutingStatusPublisher } from './daemon/routingStatusPublisher.js';
@@ -144,7 +143,7 @@ async function pollForIssues(): Promise<DetectedIssue[]> {
             if (ENABLE_PR_COMMENT_POLLING) {
                 await pollForPullRequestComments(octokit, repoFullName, correlationId, {
                     redisClient,
-                    GITHUB_BOT_USERNAME: getBotUsername(),
+                    resolveReceiptAuthor: detectVerifiedBotUsername,
                     PR_FOLLOWUP_TRIGGER_KEYWORDS: getFollowupKeywords(),
                     MODEL_LABEL_PATTERN,
                     readIntakeBlocker: readBlocker,

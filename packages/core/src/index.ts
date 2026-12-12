@@ -517,6 +517,7 @@ export {
     getUserWhitelist,
     getBotUsername,
     detectBotUsername,
+    detectVerifiedBotUsername,
     loadReposFromConfig,
     loadSettingsFromConfig,
     loadAiPrimaryTagFromConfig,

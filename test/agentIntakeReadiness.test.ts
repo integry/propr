@@ -147,7 +147,7 @@ test('PR webhooks and polling skip follow-ups before claiming comments or writin
     github.request.mock.resetCalls();
     await publishAgentIntakeReadiness(redis, 'worker:test', 'runtime_unavailable');
     const config = {
-        redisClient: redis, readIntakeBlocker: () => readAgentIntakeBlocker(redis),
+        redisClient: redis, resolveReceiptAuthor: async () => 'verified[bot]', readIntakeBlocker: () => readAgentIntakeBlocker(redis),
         PR_FOLLOWUP_TRIGGER_KEYWORDS: ['!propr'], MODEL_LABEL_PATTERN: '^llm-(.+)$',
     };
     await initializeWebhookHandler({
@@ -203,7 +203,7 @@ test('a PR comment delivered before the first readiness evaluation is processed 
     enqueue.mock.resetCalls();
     await publishAgentIntakeReadiness(redis, 'worker:test', 'worker_starting');
     const config = {
-        redisClient: redis, readIntakeBlocker: () => readAgentIntakeSkipBlocker(redis),
+        redisClient: redis, resolveReceiptAuthor: async () => 'verified[bot]', readIntakeBlocker: () => readAgentIntakeSkipBlocker(redis),
         PR_FOLLOWUP_TRIGGER_KEYWORDS: ['!propr'], MODEL_LABEL_PATTERN: '^llm-(.+)$',
     };
     const comment = { id: 502, body: '!propr please review the updates', user: issue.user, created_at: issue.updated_at };
