@@ -9,12 +9,14 @@ import type { Agent, AgentExecutionResult, AgentTaskOptions, AnalysisResult, Ana
 import logger from '../utils/logger.js';
 import { estimateTokens } from '../utils/tokenCalculation.js';
 import { SyntheticPoolExhaustedError, addKnownCost, analysisAttemptCost, isCapacityWaitFailure, isNonRetryableSyntheticFailure, withAnalysisSpend, type BeginSyntheticRoutingOptions, type SyntheticMemberDiagnostic, type SyntheticPhysicalSelection, type SyntheticRoutingServiceOptions, type SyntheticUsageSnapshotProvider } from './syntheticRoutingTypes.js';
-import { AliasSpecificAgentTankSnapshotProvider, inspectSyntheticUsage } from './syntheticUsageSnapshotProvider.js';
+import { AliasSpecificAgentTankSnapshotProvider } from './syntheticUsageSnapshotProvider.js';
+import { inspectSyntheticUsage } from './syntheticUsageHeadroom.js';
 import { AgentCapacityError, agentAliasHasCapacity } from '../agents/agentCapacity.js';
 import { chooseMemberWithCapacity, type CapacityCandidate } from './syntheticCapacitySelection.js';
 
 export * from './syntheticRoutingTypes.js';
-export { AliasSpecificAgentTankSnapshotProvider, inspectSyntheticUsage } from './syntheticUsageSnapshotProvider.js';
+export { AliasSpecificAgentTankSnapshotProvider } from './syntheticUsageSnapshotProvider.js';
+export { inspectSyntheticUsage } from './syntheticUsageHeadroom.js';
 
 const DEFAULT_OUTPUT_RESERVE_TOKENS = 16_000;
 
