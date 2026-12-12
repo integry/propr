@@ -25,7 +25,7 @@ import {
 } from '@propr/core';
 import { setCheckRunDeps } from './jobs/ultrafixLoopContinuation.js';
 import { createUltrafixDeps } from './jobs/ultrafixBootstrap.js';
-import { isVersionedIssueTask, processDurableIssueDispatch } from './jobs/durableIssueDispatchWorker.js';
+import { drainIssueDispatchTerminalReceipts, isVersionedIssueTask, processDurableIssueDispatch } from './jobs/durableIssueDispatchWorker.js';
 import { startDurableIssueDispatchMaintenance } from './jobs/durableIssueDispatchRecoveryLoop.js';
 import { processGitHubIssueJob } from './jobs/processGitHubIssueJob.js';
 import { processPullRequestCommentJob } from './jobs/processPullRequestCommentJob.js';
@@ -384,8 +384,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
         concurrency: workerConcurrency,
         workerFactory: createWorker,
         processors: {
-            processGitHubIssueJob, processDurableIssueDispatch,
-            processPullRequestCommentJob,
+            processGitHubIssueJob, processDurableIssueDispatch, processPullRequestCommentJob,
             processTaskImportJob,
             processSystemTaskJob,
             processMergeConflictJob,
@@ -430,6 +429,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
         await taskStateRecovery.close();
         // Proxies close only after running jobs (and their containers) have drained.
         await worker.close().finally(() => egressProxySweeper.close());
+        await drainIssueDispatchTerminalReceipts();
         await closeAgentRuntimes();
         await attachedTaskStateFinalizers.close();
         await closeStateManager();

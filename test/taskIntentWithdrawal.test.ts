@@ -237,6 +237,30 @@ test('fresh pre-start checks ignore saved issue snapshots and never dispatch wit
     }
 });
 
+test('worker preflight must still own its claim before cancelling or cleaning up a withdrawal', async () => {
+    const job = addJob('withdrawn-child', { ...target, isChildJob: true }, 'active');
+    const fence = mock.fn(async (taskId: string) => {
+        assert.equal(taskId, job.id);
+        throw new Error('lost claim');
+    });
+    assert.equal(await preventWithdrawnJob(job, fence), null);
+    assert.equal(fence.mock.callCount(), 0, 'reading an active intent must not begin effects');
+    tracker = { state: 'open', labels: [] };
+    await assert.rejects(preventWithdrawnJob(job, fence), /lost claim/);
+    assert.equal(states.size, 0, 'no task creation or cancellation after revocation');
+    assert.equal(redisValues.size, 0);
+    assert.equal(redisSets.size, 0);
+    assert.ok(requests.every(({ endpoint }) => endpoint.startsWith('GET ')));
+
+    states.set(job.id, { state: 'cancelled', terminalReason: 'cancelled_label_removed' });
+    requests.length = 0;
+    await assert.rejects(preventWithdrawnJob(job, fence), /lost claim/);
+    assert.equal(fence.mock.callCount(), 2);
+    assert.deepEqual(requests, [], 'an existing cancellation cannot trigger cleanup after revocation');
+    assert.equal(redisValues.size, 0);
+    assert.equal(redisSets.size, 0);
+});
+
 test('removing only model labels preserves intent; the configured trigger is the authority', () => {
     assert.equal(withdrawnIntentReason(target, { state: 'open', labels: ['AI'] }, ['AI']), null);
     assert.equal(withdrawnIntentReason(target, { state: 'open', labels: ['AI-done'] }, ['AI']), null);

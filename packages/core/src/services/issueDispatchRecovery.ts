@@ -77,9 +77,9 @@ export async function refreshSettledDispatchPlans(database: Knex, now = Date.now
     return refreshed;
 }
 
-/** Run under the worker's existing task recovery lease. Missing Redis jobs
- * or stale heartbeats are not used to infer process exit. This sweep applies
- * only facts already committed to SQLite. */
+/** Every worker runs this independently of the legacy task recovery lease.
+ * SQLite transactions and compare-and-set guards fence concurrent sweeps.
+ * Neither a missing Redis job nor a stale heartbeat proves process exit. */
 export async function reconcileIssueDispatchEffects({
     database = db, transport = githubReportTransport(), now = Date.now, limit = 50,
 }: { database?: Knex; transport?: IssueDispatchReportTransport; now?: () => number; limit?: number } = {}) {

@@ -14,9 +14,11 @@ import type {
 
 export type MainJobData = IssueDispatchEnvelope | IssueJobData | CommentJobData | GoalJobData | TaskImportJobData | SystemTaskJobData | MergeConflictJobData | AgentRunJobData;
 export type MainWorker = Worker<MainJobData, JobResult>;
+export type BeforeWithdrawal = (taskId: string) => Promise<void>;
+export type MainJobPreflight = (job: Job<MainJobData>, beforeWithdrawal?: BeforeWithdrawal) => Promise<JobResult | null>;
 
 export interface MainJobProcessors {
-    processDurableIssueDispatch?: (job: Job<IssueDispatchEnvelope>, beforeProcess?: (job: Job<MainJobData>) => Promise<JobResult | null>) => Promise<JobResult>;
+    processDurableIssueDispatch?: (job: Job<IssueDispatchEnvelope>, beforeProcess?: MainJobPreflight) => Promise<JobResult>;
     processGitHubIssueJob: (job: Job<IssueJobData>) => Promise<JobResult>;
     processPullRequestCommentJob: (job: Job<CommentJobData>) => Promise<JobResult>;
     processTaskImportJob: (job: Job<TaskImportJobData>) => Promise<JobResult>;
@@ -33,7 +35,7 @@ export type MainWorkerFactory = (
     options: { concurrency: number; autorun: boolean },
 ) => Promise<MainWorker>;
 
-export function createMainJobProcessor(processors: MainJobProcessors, beforeProcess?: (job: Job<MainJobData>) => Promise<JobResult | null>) {
+export function createMainJobProcessor(processors: MainJobProcessors, beforeProcess?: MainJobPreflight) {
     return async (job: Job<MainJobData>): Promise<JobResult> => {
         if (job.name === DURABLE_ISSUE_JOB) {
             if (!processors.processDurableIssueDispatch) throw new Error('Versioned issue dispatch handler is unavailable');
@@ -69,7 +71,7 @@ export async function createConfiguredMainWorker(options: {
     concurrency: number;
     workerFactory: MainWorkerFactory;
     processors: MainJobProcessors;
-    beforeProcess?: (job: Job<MainJobData>) => Promise<JobResult | null>;
+    beforeProcess?: MainJobPreflight;
     beforeRun?: (worker: MainWorker) => void;
 }): Promise<MainWorker> {
     const worker = await options.workerFactory(

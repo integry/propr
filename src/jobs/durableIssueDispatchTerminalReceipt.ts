@@ -43,5 +43,14 @@ export function createIssueDispatchTerminalReceipts(capacity = 256) {
         receipts.delete(owner.token);
         return updated ? 'settled' : 'stale';
     }
-    return { run, replay };
+    // Once the worker has drained, retry any terminal decisions whose
+    // callbacks exited after the last sweep. This is not a blanket receipt
+    // for that PID: unknown runtimes or callbacks still running have no entry.
+    async function drain(finish: Finish, failed: (owner: DispatchOwnership, error: unknown) => void): Promise<void> {
+        for (const { owner } of [...receipts.values()]) {
+            try { await replay(owner, finish); }
+            catch (error) { failed(owner, error); }
+        }
+    }
+    return { run, replay, drain };
 }

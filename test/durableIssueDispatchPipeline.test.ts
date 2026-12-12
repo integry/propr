@@ -81,7 +81,7 @@ test('durable issue ingress, worker admission and recovery on SQLite and BullMQ'
     } });
     t.after(() => auth.restore());
     const core = await import('@propr/core');
-    const { processDurableIssueDispatch, recoverDurableIssueDispatches } = await import('../src/jobs/durableIssueDispatchWorker.js');
+    const { processDurableIssueDispatch, recoverDurableIssueDispatches, drainIssueDispatchTerminalReceipts } = await import('../src/jobs/durableIssueDispatchWorker.js');
     const { guardWorkerIntake } = await import('../src/workerIntakeReadiness.js');
     const { db } = core;
     const queue = await core.getIssueQueue() as unknown as Queue<IssueDispatchEnvelope>;
@@ -111,8 +111,8 @@ test('durable issue ingress, worker admission and recovery on SQLite and BullMQ'
         });
     const reachedProcessor: number[] = [];
     function start(preflight?: Parameters<typeof processDurableIssueDispatch>[1], stopAfterGuard = true) {
-        worker = new Worker<IssueDispatchEnvelope>(queueName, job => processDurableIssueDispatch(job, async scoped => {
-            const stopped = await preflight?.(scoped);
+        worker = new Worker<IssueDispatchEnvelope>(queueName, job => processDurableIssueDispatch(job, async (scoped, beforeWithdrawal) => {
+            const stopped = await preflight?.(scoped, beforeWithdrawal);
             if (stopped) return stopped;
             reachedProcessor.push((scoped.data as IssueJobData).number);
             return stopAfterGuard ? { status: 'cancelled', reason: 'integration stop before GitHub or runner' } : null;
@@ -215,6 +215,51 @@ test('durable issue ingress, worker admission and recovery on SQLite and BullMQ'
         assert.equal((await row(child.id)).state, 'failed');
         assert.equal((await row(child.id)).effects_started_at, null);
         assert.equal((await recoverDurableIssueDispatches()).settled, 1, 'slot releases without manual recovery');
+    });
+
+    await t.test('a withdrawn child fences its first mutation; shutdown persists its exact result without replaying cancellation', async () => {
+        const accepted = await reserve(47, 107);
+        assert.equal(accepted.outcome, 'accepted');
+        const parent = await ledger.claimDelivery(accepted.identity, accepted.jobId, 'parent', accepted.jobId);
+        assert.ok(parent);
+        assert.ok(await ledger.completeParent(parent.owner, [{ key: 'agent/model/main', payload: {
+            repoOwner: 'Owner', repoName: 'Repo', number: 47, isChildJob: true,
+        } }]));
+        await core.deliverIssueDispatches(ledger, queue);
+        const child = await db('issue_dispatch_jobs').where({ dispatch_id: accepted.identity.dispatch_id, kind: 'execution' }).first('id');
+        const job = await queue.getJob(child.id);
+        assert.ok(job);
+        let revoke = true;
+        const mutations: string[] = [];
+        const guard = guardWorkerIntake(() => true, { get: async () => null }, async (_, beforeWithdrawal) => {
+            const claim = (await ledger.runningClaims()).find(({ owner }) => owner.jobId === child.id);
+            assert.ok(claim && !claim.effectsStarted);
+            if (revoke) assert.ok(await ledger.revokeBeforeEffects(claim.owner));
+            assert.ok(beforeWithdrawal);
+            await beforeWithdrawal('withdrawn-task');
+            assert.equal(await ledger.revokeBeforeEffects(claim.owner), false, 'a withdrawal is no longer a read-only check');
+            assert.equal((await row(child.id)).task_key, 'withdrawn-task');
+            mutations.push('cancel');
+            return 'cancelled_issue_closed';
+        });
+        await assert.rejects(processDurableIssueDispatch(job, guard), /lost its active claim/);
+        assert.deepEqual(mutations, []);
+        assert.equal((await row(child.id)).state, 'pending');
+        revoke = false;
+        await db.raw("CREATE TRIGGER fail_cancel BEFORE UPDATE OF state ON issue_dispatch_jobs WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'terminal failure'); END");
+        try {
+            await assert.rejects(processDurableIssueDispatch(job, guard), /terminal failure/);
+            assert.equal((await row(child.id)).state, 'running', 'do not replay a cancellation after the final write failed');
+            assert.equal((await row(child.id)).runtime_started_at, null, 'cancellation did not launch an agent');
+            await drainIssueDispatchTerminalReceipts();
+            assert.equal((await row(child.id)).state, 'running', 'a failed drain must not invent a successful write');
+        } finally { await db.raw('DROP TRIGGER fail_cancel'); }
+        await drainIssueDispatchTerminalReceipts();
+        assert.equal((await row(child.id)).reason, 'preflight: cancelled_issue_closed');
+        assert.equal((await row(child.id)).state, 'failed');
+        assert.deepEqual(mutations, ['cancel']);
+        await job.remove();
+        assert.equal((await recoverDurableIssueDispatches()).settled, 1);
     });
 
     await t.test('a disk wait survives loss of its Redis job with the same deadline, request and attempt budget', async () => {

@@ -5,7 +5,7 @@ import {
     isDurableIssueTriggerStillCurrent, isWorktreeDiskPressureError, issueDispatchLedger, kickIssueDispatchPublication, issueExecutionKnownStopped, publishDurablePlanPreparation, logger, withIssueExecutionEvidence, repositoryStorageLifecycle, worktreeDiskPressureDetails, type DispatchOwnership, type IssueDispatchEnvelope,
     type IssueExecutionEvidence, type IssueJobData, type JobResult,
 } from '@propr/core';
-import type { MainJobData } from '../workerFactory.js';
+import type { MainJobPreflight } from '../workerFactory.js';
 import { getTaskReplacementService } from '../taskReplacement/index.js';
 import { settleDurableProviderRetry } from '../taskReplacement/durableIssueReplacement.js';
 import { isTransientProviderError } from '../taskReplacement/policy.js';
@@ -177,16 +177,35 @@ async function runChild(
     return result;
 }
 
+/** Readiness and GitHub lookup can be redriven until the first mutation.
+ * A withdrawn child can create a task or clean up labels in the guard itself.
+ * Fence that path before either write, not just before launching an agent. */
+async function guardChild(
+    job: Job<IssueJobData>, ledger: Ledger, owner: DispatchOwnership, beforeProcess?: MainJobPreflight,
+): Promise<JobResult | null> {
+    let fenced = false;
+    const begin = async () => {
+        if (!await ledger.beginEffects(owner, await currentDispatchProcessIdentity())) throw lostClaim();
+        fenced = true;
+    };
+    const stopped = await beforeProcess?.(job, async taskId => {
+        await begin();
+        if (!await ledger.bindTask(owner, taskId)) throw lostClaim();
+    });
+    if (!stopped && !fenced) await begin();
+    return stopped ?? null;
+}
+
 /** The production worker can execute this transport. It never uses the copy
  * of an issue request in Redis for launch. Admission/cutover policy lives on
  * the producer side; an unknown or duplicate delivery has no side effects. */
 export async function processDurableIssueDispatch(
     job: VersionedJob,
-    beforeProcess?: (job: Job<MainJobData>) => Promise<JobResult | null>,
+    beforeProcess?: MainJobPreflight,
     ledger = issueDispatchLedger(db),
 ): Promise<JobResult> {
     const receipt = await consumeIssueDispatch(ledger, job, (owner, payload) => terminalReceipts.run(owner, ledger.finish, async finish => {
-        let enteredExecution = false;
+        let canRetryAdmission = true;
         try {
             const scoped = processorJob(job, issueData(payload, owner, job.data.kind), owner, ledger);
             return await deferIssueJobOnDiskPressure(scoped, () => repositoryStorageLifecycle.use(async () => {
@@ -194,17 +213,15 @@ export async function processDurableIssueDispatch(
                 await endIssueDiskPressureWait(scoped);
                 // Admission guard sees the durable parent as a readiness-only
                 // job; disk admission keeps the usual issue-job interface.
-                const guardJob = child ? scoped : Object.assign(Object.create(scoped) as Job<IssueJobData>, { name: DURABLE_ISSUE_JOB });
-                const stopped = await beforeProcess?.(guardJob);
+                const stopped = child ? await guardChild(scoped, ledger, owner, beforeProcess)
+                    : await beforeProcess?.(Object.assign(Object.create(scoped) as Job<IssueJobData>, { name: DURABLE_ISSUE_JOB }));
                 if (stopped) {
-                    if (!await ledger.finish(owner, 'failed', `preflight: ${String(stopped.reason ?? stopped.status)}`)) throw lostClaim();
+                    canRetryAdmission = false;
+                    if (!await finish('failed', `preflight: ${String(stopped.reason ?? stopped.status)}`)) throw lostClaim();
                     return stopped;
                 }
                 if (child) {
-                    // Guard failures do not imply an agent might have started.
-                    // Fence effects only after admission and preflight pass.
-                    if (!await ledger.beginEffects(owner, await currentDispatchProcessIdentity())) throw lostClaim();
-                    enteredExecution = true;
+                    canRetryAdmission = false;
                     return await runChild(scoped, ledger, owner, finish);
                 }
                 if (!await isDurableIssueTriggerStillCurrent(scoped.data)) {
@@ -243,7 +260,7 @@ export async function processDurableIssueDispatch(
         } catch (error) {
             if (delayed(error)) throw error;
             const diskRefusal = isWorktreeDiskPressureError(error);
-            if ((!enteredExecution || diskRefusal) && !(error instanceof UnrecoverableError)
+            if ((canRetryAdmission || diskRefusal) && !(error instanceof UnrecoverableError)
                 && job.attemptsMade + 1 < (job.opts.attempts ?? 1)) {
                 if (!await ledger.allowRetry(owner)) throw lostClaim();
                 throw error;
@@ -252,7 +269,7 @@ export async function processDurableIssueDispatch(
             // An execution throwing is not sufficient proof that a remote
             // runtime or a replacement stopped. Preserve its claim for the
             // provider-aware reconciliation path rather than blindly replay.
-            else if (!enteredExecution) await ledger.finish(owner, 'failed', `exception: ${sanitizeErrorMessage(reason(error))}`);
+            else if (canRetryAdmission) await finish('failed', `exception: ${sanitizeErrorMessage(reason(error))}`);
             throw error;
         }
     }));
@@ -272,7 +289,18 @@ async function readRestartDeliveryState(queue: Queue<IssueDispatchEnvelope>, job
     } finally { clearTimeout(timer); }
 }
 
+/** Retry verified, executor-local terminal writes without waiting for any
+ * Redis, GitHub or task reconciliation calls. A failed CAS leaves the
+ * ordinary positive-proof rules in place after a worker replacement. */
+export async function drainIssueDispatchTerminalReceipts() {
+    await terminalReceipts.drain(issueDispatchLedger(db).finish, (owner, error) => {
+        logger.warn({ dispatchId: owner.identity.dispatch_id, jobId: owner.jobId, error: sanitizeErrorMessage(reason(error)) },
+            'Could not persist a verified issue result; retaining its dispatch claim');
+    });
+}
+
 export async function recoverDurableIssueDispatches() {
+    await drainIssueDispatchTerminalReceipts();
     const effects = await reconcileIssueDispatchEffects();
     const ledger = issueDispatchLedger(db);
     if (!(await ledger.unsettled()).length) return effects;
@@ -292,10 +320,6 @@ export async function recoverDurableIssueDispatches() {
     for (const { owner, effectsStarted } of running) {
         if (pendingJobs.has(owner.jobId)) continue;
         try {
-            // A verified terminal callback may still own the slot if its
-            // final SQLite CAS threw. Replay only the original terminal write
-            // from this executor, even while the worker PID is still alive.
-            if (await terminalReceipts.replay(owner, ledger.finish) !== 'missing') continue;
             if (!effectsStarted) {
                 // Transport only filters pre-effect claims, where revocation
                 // is provably safe through the ledger's other side of CAS.

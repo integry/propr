@@ -7,13 +7,15 @@ import {
 } from '@propr/core';
 import { readStoredAgentAuth } from '../packages/api/services/agentCredentialStore.js';
 import { probeDockerApi } from './workerDockerReadiness.js';
+import type { BeforeWithdrawal } from './workerFactory.js';
 
 type IntakeJob = Pick<Job, 'id' | 'name' | 'data' | 'token' | 'moveToDelayed'>;
 
 export function guardWorkerIntake(
-    isReady: () => boolean, redis: Pick<Redis, 'get'>, preventWithdrawnJob: (job: IntakeJob) => Promise<string | null>,
-): (job: IntakeJob) => Promise<JobResult | null> {
-    return async job => {
+    isReady: () => boolean, redis: Pick<Redis, 'get'>,
+    preventWithdrawnJob: (job: IntakeJob, beforeWithdrawal?: BeforeWithdrawal) => Promise<string | null>,
+): (job: IntakeJob, beforeWithdrawal?: BeforeWithdrawal) => Promise<JobResult | null> {
+    return async (job, beforeWithdrawal) => {
         const requiresReadiness = [DURABLE_ISSUE_JOB, 'processGitHubIssue', 'processPullRequestComment', 'processMergeConflict'].includes(job.name);
         const delay = async (): Promise<never> => {
             await job.moveToDelayed(Date.now() + 30_000, job.token);
@@ -24,7 +26,7 @@ export function guardWorkerIntake(
         // Durable parents have not projected explicit trigger labels yet.
         // They do their own read-only source check; the old withdrawal gate
         // might mark a real task cancelled for that intentionally absent label.
-        const reason = job.name === DURABLE_ISSUE_JOB ? null : await preventWithdrawnJob(job);
+        const reason = job.name === DURABLE_ISSUE_JOB ? null : await preventWithdrawnJob(job, beforeWithdrawal);
         if (reason) return { status: 'cancelled', reason };
 
         // A webhook may have set the abort signal while we held the BullMQ

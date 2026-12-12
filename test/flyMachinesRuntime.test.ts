@@ -109,6 +109,7 @@ test('only capture files feed the result, the Fly credential stays off the guest
     for (const file of api.launch!.config.files) assert.ok(!Buffer.from(file.raw_value, 'base64').includes(token));
     assert.deepEqual(await run.readFile!(RESULT + '/result.bundle'), Buffer.from([0, 255, 42]));
     await Promise.all([run.release!(), run.release!()]);
+    assert.equal((await run.inspect()).liveness, 'stopped', 'dispatch stop evidence survives transport release');
     assert.equal(await run.readFile!(RESULT + '/status'), null);
     assert.equal(api.destroyed, 1);
 });

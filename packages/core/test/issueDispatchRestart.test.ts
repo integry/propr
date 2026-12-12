@@ -235,6 +235,7 @@ test('same live executor repairs the exact verified terminal SQLite write only a
     const rejected = assert.rejects(old, /injected terminal CAS failure/);
     await caught;
     try {
+        await receipts.drain(async () => assert.fail('shutdown cannot certify a callback still running'), () => assert.fail('unexpected drain'));
         assert.equal(await receipts.replay(owner, finish), 'missing', 'callback is still running');
         await db.raw('DROP TRIGGER fail_terminal_cas');
         assert.equal(await recoverInterruptedIssueDispatch(db, owner, {

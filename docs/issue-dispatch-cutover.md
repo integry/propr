@@ -109,11 +109,13 @@ Status shows the exact dispatch/job, task/run key, state, reason, process identi
 where available, and whether the runtime start/stop checkpoints were saved.
 A null effects checkpoint permits claim-token revocation before effects. Once
 effects may have started, a restart can proceed only on positive evidence.
-If a verified terminal child returns but its final SQLite write fails, that
-same executor can replay the exact terminal write from a bounded in-memory
-receipt. It does not rerun the child or change provider retry obligations.
-These receipts are not durable and cannot be seen by another worker. After
-a process restart the ordinary worker and runtime stop-evidence rules apply.
+If a verified terminal child or completed withdrawal cannot persist its final
+SQLite write, the same executor retries that exact write from a bounded
+in-memory receipt. It does not rerun the child or the withdrawal. A graceful
+shutdown drains active jobs and retries these receipts before exit. Allow
+enough stop time for this to finish. A shutdown signal is not proof of exit:
+unverified runtime stops and failed writes stay held. Another worker cannot
+use these receipts, so after a restart the usual stop-evidence rules apply.
 
 The automatic sweeper can prove a previous Linux worker exited only inside
 the same boot and PID namespace. A replacement Docker container normally
