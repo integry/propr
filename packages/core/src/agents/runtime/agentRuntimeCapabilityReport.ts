@@ -66,6 +66,7 @@ async function defaultLoadPolicy(): Promise<InstanceNetworkPolicy> {
 export async function readAgentRuntimeCapabilityReport(options: AgentRuntimeCapabilityReportOptions = {}): Promise<AgentRuntimeCapabilityReport> {
     const environment = options.environment ?? process.env;
     const runtime = getAgentRuntime(null, environment);
+    await runtime.refreshNetworkCapability?.();
     const { capabilities } = runtime;
     let policy: InstanceNetworkPolicy | null = null;
     let unavailable: string | undefined;

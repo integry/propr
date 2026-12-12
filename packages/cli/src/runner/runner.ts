@@ -14,6 +14,8 @@
  *   admission, so a restarted runner finds its own and reaps those whose
  *   lease lapsed while it was down.
  */
+import { openRunEgress } from "./egress.js";
+import { EGRESS_BRIDGE_PRELUDE } from "@propr/shared/dist/egressBridge.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { arch, hostname, platform } from "node:os";
@@ -71,6 +73,8 @@ const IDENTITY_FILE = "identity.json";
 const OWNER_FILE = "owner.lock";
 
 export interface ProprRunnerOptions {
+  /** Successful socket probe at enrolment. Absent on older runners. */
+  restrictedNetwork?: boolean;
   runnerId: string;
   /** Hash of the instance this runner serves; labels its containers. */
   instanceHash?: string;
@@ -129,6 +133,7 @@ interface ActiveRun extends PersistedRun {
   sampler?: NodeJS.Timeout;
   cpu: { seconds: number; atMs: number } | null;
   forwards: Map<string, ForwardRelay>;
+  egress?: Awaited<ReturnType<typeof openRunEgress>>;
   /** Set while the runner itself stops, reaps or removes the run (cleared again when removal fails). */
   ending: boolean;
   /**
@@ -441,7 +446,7 @@ export function uploadShadowingMount(spec: RunnerRunSpec, path: string): string 
 }
 
 /** Why the runner cannot execute a spec as given, or undefined. */
-export function unsupportedRunnerSpec(spec: RunnerRunSpec): string | undefined {
+export function unsupportedRunnerSpec(spec: RunnerRunSpec, restrictedNetwork = false): string | undefined {
   const mode = spec.workspace.mode;
   if (mode !== "clone" && mode !== "none") {
     return `runner runs use the clone workspace transport (or none), not ${mode ?? "an unset"} workspace mode`;
@@ -457,7 +462,9 @@ export function unsupportedRunnerSpec(spec: RunnerRunSpec): string | undefined {
   if (multiline) {
     return `variable ${multiline} has a multi-line value; a runner passes variables only through an env file, which holds one line per variable (upload the value as a file instead)`;
   }
-  if (spec.network.restriction || spec.network.policy?.mode === "restricted") {
+  const policy = spec.network.policy;
+  if (policy !== undefined && policy?.mode !== "restricted" && policy?.mode !== "open") return "invalid network policy";
+  if (spec.network.restriction || (policy?.mode === "restricted" && (!restrictedNetwork || !spec.workspace.clone || mode !== "clone"))) {
     return "the runner cannot confine a run's network to an allowlist; restricted-network runs are refused";
   }
   if (spec.network.mode === "named" || !["bridge", "none"].includes(spec.network.name)) {
@@ -486,7 +493,15 @@ function callerLabels(labels: Record<string, string> | undefined): Record<string
  * moved into an env file so no credential appears in a process list on the
  * runner host. There is no argv fallback for variables.
  */
-export function runnerCreateArgs(spec: RunnerRunSpec, container: string, labels: Record<string, string>, envFile: string): string[] {
+export function runnerCreateArgs(spec: RunnerRunSpec, container: string, labels: Record<string, string>, envFile: string, socketMount?: string): string[] {
+  if (spec.network.policy?.mode === "restricted") {
+    const clone = spec.workspace.clone;
+    if (!socketMount || !clone) throw new Error("Missing restricted network proxy");
+    spec = {
+      ...spec, network: { mode: "none", name: "none" },
+      workspace: { ...spec.workspace, clone: { ...clone, script: `${EGRESS_BRIDGE_PRELUDE}\n${clone.script}` } },
+    };
+  }
   const renderable = {
     ...spec,
     name: container,
@@ -510,7 +525,7 @@ export function runnerCreateArgs(spec: RunnerRunSpec, container: string, labels:
     options.splice(rmAt, 1);
   }
   // The agent image exists for linux/amd64 only: an arm64 engine runs it under emulation, never another manifest.
-  return ["--platform", RUNNER_AGENT_IMAGE_PLATFORM, ...options, "--env-file", envFile, ...rendered.slice(imageAt)];
+  return ["--platform", RUNNER_AGENT_IMAGE_PLATFORM, ...options, ...(socketMount ? ["-v", socketMount] : []), "--env-file", envFile, ...rendered.slice(imageAt)];
 }
 
 /** Env-file content for a spec's variables in their effective order; refuses a name or value an env file cannot carry. */
@@ -806,6 +821,7 @@ export class ProprRunner {
       });
       channel.send({
         type: "hello",
+        restrictedNetwork: this.options.restrictedNetwork === true,
         protocolVersion: RUNNER_PROTOCOL_VERSION,
         runnerId: this.options.runnerId,
         ...(this.options.instanceHash ? { instanceHash: this.options.instanceHash } : {}),
@@ -849,6 +865,7 @@ export class ProprRunner {
     this.stopped = true;
     if (this.leaseTimer) clearInterval(this.leaseTimer);
     if (this.pruneTimer) clearInterval(this.pruneTimer);
+    const closing: Promise<void>[] = [];
     this.channel?.close("runner shutting down");
     for (const run of this.runs.values()) {
       run.ending = true;
@@ -856,8 +873,10 @@ export class ProprRunner {
       for (const forward of run.forwards.values()) forward.close();
       run.attachment?.detach();
       run.spool.close();
+      if (run.egress) closing.push(this.closeEgress(run));
     }
     this.runs.clear();
+    await Promise.all(closing);
     this.releaseOwnership();
   }
 
@@ -954,7 +973,7 @@ export class ProprRunner {
       },
       runningCount: this.runningCount,
       workspaceTransports: ["clone", "none"],
-      restrictedNetwork: false,
+      restrictedNetwork: this.options.restrictedNetwork === true,
     };
     if (image) {
       // The agent image is pulled, run and built for linux/amd64 only: before it is present that platform decides.
@@ -1002,7 +1021,7 @@ export class ProprRunner {
       || this.reapObligations.has(name) || this.readers.has(name) || this.unconfirmed.has(name)) {
       throw new Error(`Run ${runId} is still being cleaned up on this runner; retry the start later`);
     }
-    const unsupported = unsupportedRunnerSpec(spec);
+    const unsupported = unsupportedRunnerSpec(spec, this.options.restrictedNetwork);
     if (unsupported) throw new Error(`Run ${runId} refused: ${unsupported}`);
     const files = request.files.map(file => ({ file, path: validateUploadPath(file) }));
     for (const { path } of files) {
@@ -1076,10 +1095,14 @@ export class ProprRunner {
       proceed();
       this.runtimeImages.touch(spec.profile.image);
       this.emit(run, { kind: "startup", step: "create", status: "started" });
+      if (spec.network.policy?.mode === "restricted") {
+        run.egress = await openRunEgress(spec.network.policy);
+        proceed();
+      }
       const envFile = join(dir, "env");
       writeFileSync(envFile, runnerEnvFileContent(spec), { mode: 0o600 });
       try {
-        const created = this.backend.create(runnerCreateArgs(spec, container, labels, envFile));
+        const created = this.backend.create(runnerCreateArgs(spec, container, labels, envFile, run.egress?.mount));
         await created.catch(() => { createFailed = true; });
         await created;
         run.containerOwned = true;
@@ -1114,6 +1137,7 @@ export class ProprRunner {
     } catch (error) {
       releaseImage();
       run.attachment?.detach();
+      if (run.egress) await this.closeEgress(run);
       const cancelled = !this.live(run);
       if (!cancelled) {
         this.emit(run, { kind: "startup", step: "start", status: "failed", detail: errorMessage(error) });
@@ -1249,11 +1273,20 @@ export class ProprRunner {
     this.watch(run);
   }
 
+  private async closeEgress(run: ActiveRun): Promise<void> {
+    try { await run.egress?.close(); }
+    catch (error) { this.log(`Run ${run.runId}: egress cleanup failed: ${errorMessage(error)}`); }
+  }
+
   private recordExit(run: ActiveRun, exitCode: number | null, reason?: string): void {
     if (run.state === "exited") return;
     this.stopSampler(run);
     for (const forward of run.forwards.values()) forward.close();
     run.forwards.clear();
+    if (run.egress) {
+      if (this.active(run)) this.emit(run, { kind: "network.egress", stats: run.egress.stats() });
+      void this.closeEgress(run);
+    }
     run.state = "exited";
     run.exitCode = exitCode;
     if (this.active(run)) {
@@ -1415,6 +1448,7 @@ export class ProprRunner {
       }
     }
     run.attachment?.detach();
+    if (run.egress) await this.closeEgress(run);
     this.recordExit(run, run.exitCode, "removed");
     // A run whose lapsed lease committed the runner to reaping it (a reap whose own removal failed)
     // is reaped by this removal: its report is durable before the obligation and the run's state go.
@@ -1524,6 +1558,7 @@ export class ProprRunner {
       if (!run.doomed) this.log(`Run ${run.runId}: lease lapsed; stopping and removing it`);
       run.doomed ??= { leaseExpiredAt: run.leaseExpiresAt };
       run.ending = true;
+      if (run.egress) await this.closeEgress(run);
       run.attachment?.detach();
       if (!run.containerOwned) {
         // Its start has not created a container yet, so nothing under the name is this run's to stop
@@ -1784,6 +1819,7 @@ export class ProprRunner {
   private discard(run: ActiveRun): void {
     if (run.discarded) return;
     run.discarded = true;
+    void this.closeEgress(run);
     this.stopSampler(run);
     for (const forward of run.forwards.values()) forward.close();
     run.forwards.clear();

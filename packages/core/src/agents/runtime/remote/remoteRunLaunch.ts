@@ -24,6 +24,8 @@ import { CLAUDE_BACKUPS_CONTAINER_PATH, CLAUDE_JSON_SEED_CONTAINER_PATH as SEED 
 import { EXTENSION_SKILLS_ROOT, type ExtensionSkillFile } from '../../../extensions/extensionLaunchContext.js';
 import { PACKAGE_SERVER_INSTALLER, packageServerInstallSpec, type RemotePackageInstall } from '../../../extensions/remotePackageServers.js';
 import { WORKSPACE_TRANSPORT_TOKEN_ENV } from '../../../git/workspaceTransportScript.js';
+import { applyRestrictedEgressEnvironment } from '../../../network/egressExecution.js';
+import { assertAgentRunNetworkRepresentationsAgree, isValidRestrictedAgentRunNetworkPolicy, withAgentRunNetworkPolicy } from '../agentRunNetworkPolicy.js';
 import logger from '../../../utils/logger.js';
 import {
     CredentialBroker, MAX_RETURNED_CREDENTIAL_BYTES, readRegularFileInside, type CredentialBundle, type CredentialStoreBundle, type CredentialStoreRequest, type ReturnedCredentialFile,
@@ -104,8 +106,9 @@ function validate(spec: AgentRunSpec, options: AgentRunOptions) {
     if (options.extraMounts?.length) throw new Error('A remote runner cannot provide extra host mounts');
     const clone = spec.workspace.mode === 'clone' ? spec.workspace.clone : undefined;
     if (!clone || spec.workspace.readOnly) throw new Error(`Remote runner runs use the writable clone workspace transport; ${spec.name} is not prepared for it`);
-    if (spec.network.restriction || spec.network.policy?.mode === 'restricted') {
-        throw new Error('A remote runner cannot confine a run to a restricted network policy');
+    assertAgentRunNetworkRepresentationsAgree(spec);
+    if (spec.network.policy?.mode === 'restricted' && !isValidRestrictedAgentRunNetworkPolicy(spec.network.policy)) {
+        throw new Error('Invalid restricted network policy for the remote runner');
     }
     if (spec.network.mode === 'named' || spec.mcpGrant?.network || spec.mcpGrant?.transport === 'private-network') {
         throw new Error('A remote runner cannot join a private network; ProPR MCP reaches the run over the runner forward or a public URL');
@@ -218,7 +221,10 @@ function assertPassable(env: Map<string, string>, files: readonly RunnerUploadFi
 }
 
 function renderRunnerSpec(spec: AgentRunSpec, clone: { script: string; resultDir: string }, env: Map<string, string>, mounts: RunnerRunSpec['mounts']): RunnerRunSpec {
-    const network = spec.network.mode === 'none' ? 'none' : 'bridge';
+    const policy = withAgentRunNetworkPolicy(spec).network.policy;
+    const restricted = policy?.mode === 'restricted';
+    const network = restricted || spec.network.mode === 'none' ? 'none' : 'bridge';
+    if (restricted) applyRestrictedEgressEnvironment(env, spec.profile.agentType);
     return {
         profile: { image: spec.profile.image },
         name: spec.name,
@@ -233,7 +239,9 @@ function renderRunnerSpec(spec: AgentRunSpec, clone: { script: string; resultDir
         mounts,
         envFiles: [],
         ...(spec.resources ? { resources: { ...spec.resources } } : {}),
-        network: { mode: network, name: network },
+        network: { mode: network, name: network, ...(restricted ? {
+            policy: { mode: 'restricted', allow: policy.allow, privateAddressAllow: policy.privateAddressAllow },
+        } : {}) },
         security: { ...spec.security, securityOpts: [...spec.security.securityOpts], capAdd: [...spec.security.capAdd], capDrop: [...spec.security.capDrop] },
         labels: { ...spec.labels },
         // Its variables are resolved into the run's own above (later ones win, as in Docker's flag order).

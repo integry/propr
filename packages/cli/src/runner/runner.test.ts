@@ -354,8 +354,27 @@ test("past the spool cap the stream carries an explicit truncation marker", asyn
   assert.ok(!resumed.output("run-1").includes("\n0:"));
 });
 
+test("a failed probe refuses restricted starts and a failed start releases its socket", async t => {
+  const spec = cloneSpec({ network: { name: "bridge", policy: { mode: "restricted", allow: [], privateAddressAllow: [] } } });
+  const request = { op: "start" as const, runId: "restricted", spec, files: [] };
+  const failed = await harness(t, { restrictedNetwork: false });
+  await assert.rejects(failed.instance.request<"start">(request), /restricted-network runs are refused/);
+  assert.equal(failed.simulator.containers.size, 0);
+
+  const passed = await harness(t, { restrictedNetwork: true });
+  let directory = "";
+  passed.simulator.afterCreate = async name => {
+    directory = passed.simulator.containers.get(name)!.binds[0].split(":")[0];
+    assert.ok(existsSync(join(directory, "proxy.sock")));
+  };
+  passed.simulator.startError = "failed launch";
+  await assert.rejects(passed.instance.request<"start">(request), /failed launch/);
+  assert.ok(directory);
+  assert.equal(existsSync(directory), false);
+});
+
 test("when a lease lapses the runner stops and removes the run on its own and reports it", async (t) => {
-  const h = await harness(t);
+  const h = await harness(t, { restrictedNetwork: true });
   h.simulator.program = () => undefined;
   // The renewed run's first lease is short, but each renewal grants far more
   // than the renewal interval, so a slow, loaded host that delays a renewal
@@ -366,11 +385,16 @@ test("when a lease lapses the runner stops and removes the run on its own and re
   const renew = setInterval(() => { void h.instance.request<"renew-lease">({ op: "renew-lease", runId: "renewed", leaseMs: 2000 }); }, 40);
   t.after(() => clearInterval(renew));
   await h.instance.request<"renew-lease">({ op: "renew-lease", runId: "renewed", leaseMs: 2000 });
-  await h.instance.request<"start">({ op: "start", runId: "abandoned", spec: cloneSpec(), files: [], leaseMs: 150 });
+  await h.instance.request<"start">({ op: "start", runId: "abandoned", spec: cloneSpec({
+    network: { name: "bridge", policy: { mode: "restricted", allow: [], privateAddressAllow: [] } },
+  }), files: [], leaseMs: 150 });
+  const dir = h.simulator.containers.get(containerOf("abandoned"))!.binds[0].split(":")[0];
+  assert.ok(existsSync(join(dir, "proxy.sock")));
 
   await h.instance.waitFor(() => h.instance.reaped.some(report => report.runId === "abandoned"), 3000, "reap report");
   assert.equal(h.simulator.containers.has(containerOf("abandoned")), false);
   assert.equal(existsSync(join(h.stateDir, "runs", "abandoned")), false);
+  await eventually(() => !existsSync(dir), 2000, "expired proxy removed");
   const report = h.instance.reaped.find(entry => entry.runId === "abandoned")!;
   assert.equal(report.reason, "lease-expired");
   assert.equal(report.whileDown, false);

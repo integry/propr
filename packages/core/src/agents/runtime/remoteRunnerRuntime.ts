@@ -20,8 +20,7 @@
  *   with the list accepted for this runner, keyed by base digest and package
  *   list digest (see `remote/remoteRunnerImage.ts`). CLI versions other than
  *   the image's own are refused.
- * - Restricted networking: unsupported, so placement filters restricted runs
- *   away from remote runners.
+ * - Restricted networking: available only after the runner reports a successful enrolment probe.
  * - Admission: dispatch boundary; an execution is removed only once the runner
  *   confirms it, or once its lease lapsed (the runner then removes it itself).
  *   While the connection is lost the runner keeps its runs for its own grace
@@ -139,7 +138,22 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
         supportsRuntimePackages: true, supportsBindMounts: false, supportsRestrictedNetwork: false, supportsMcpPrivateNetwork: false,
         supportsMcpReachableUrl: true, supportsMcpRunnerForward: true, reattach: false, workspaceTransports: ['clone'] as const,
     };
-    readonly capabilities: AgentRuntimeCapabilities;
+    private readonly baseCapabilities: AgentRuntimeCapabilities;
+    get capabilities(): AgentRuntimeCapabilities {
+        if (!this.connection.connected || this.connection.hello?.restrictedNetwork !== true) return this.baseCapabilities;
+        return {
+            ...this.baseCapabilities, supportsRestrictedNetwork: true,
+            restrictedNetworkEnforcement: {
+                method: 'egress-proxy-socket',
+                description: 'Docker runs with --network none and a read-only socket to the runner’s per-run allowlist proxy.',
+            },
+        };
+    }
+
+    async refreshNetworkCapability(): Promise<void> {
+        // The current handshake owns this result. A missing or unreachable runner is unsupported.
+        await this.connection.ensure().catch(() => undefined);
+    }
     readonly unsupportedMount = unsupportedRemoteRunnerMount;
     readonly connection: RemoteRunnerConnection;
     readonly runnerId: string;
@@ -184,7 +198,7 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
         });
         this.recordImageStatus = options.recordImageStatus ?? recordRemoteRunnerAgentImageStatus;
         const catalogMcp = !['0', 'false', 'off', 'no'].includes(this.environment[REMOTE_RUNNER_CATALOG_MCP_SETTING]?.trim().toLowerCase() ?? '');
-        this.capabilities = catalogMcp ? RemoteRunnerRuntime.capabilities
+        this.baseCapabilities = catalogMcp ? RemoteRunnerRuntime.capabilities
             : { ...RemoteRunnerRuntime.capabilities, extensions: Object.freeze({ skills: true, remoteMcp: true, packageMcp: true, catalogMcp: false }) };
         const environment = this.environment;
         this.connection = new RemoteRunnerConnection({
