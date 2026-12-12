@@ -26,7 +26,8 @@ test('390px the header keeps its filters on one line and card lines never cut a 
   await expect(current.getByTestId('task-card-summary')).toHaveText('Ultrafix cycle 3 (linting)');
   await expect(current.getByTestId('task-card-summary')).toBeVisible();
   await expect(current.getByTitle('Review score: 6/10')).toHaveText('6/10');
-  await expect(current.getByTitle('Run time')).toHaveText('1m 00s');
+  // The first run's timer is live. Assert the exact duration on a closed run.
+  await expect(cards.nth(1).getByTitle('Run time')).toHaveText('8m 00s');
   const summary = await current.getByTestId('task-card-summary').boundingBox();
   const metadata = await current.getByTestId('task-card-meta').boundingBox();
   expect(metadata!.y).toBeGreaterThanOrEqual(summary!.y + summary!.height);

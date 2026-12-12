@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { capture, fixture, historicalRun, prAssignee, tasks } from './task-list-desktop.fixture';
+import { capture, fixture, historicalRun, ledgerGeometry, prAssignee, tasks } from './task-list-desktop.fixture';
 
 for (const platform of [undefined, 'macos', 'linux'] as const) {
   for (const width of [1280, 1920]) {
@@ -41,54 +41,26 @@ for (const platform of [undefined, 'macos', 'linux'] as const) {
       await expect(detailLine.getByTestId('work-type-badge')).toHaveText('Implement');
       await expect(detailLine).toContainText('Typecheck failed during test execution');
       expect(await singleTitle.locator('span').evaluate(node => Math.round(node.clientHeight))).toBe(20);
-      // The reference and history share one gutter, independent of the number of digits or runs.
-      const geometry = await table.evaluate(element => [...element.querySelectorAll('[data-testid="task-row"] .task-identity')].map(cell => {
-        const gutter = cell.querySelector('.task-reference')!.getBoundingClientRect();
-        const title = cell.querySelector('.task-title')!.getBoundingClientRect();
-        const result = cell.querySelector('.task-result')!.getBoundingClientRect();
-        return [Math.round(gutter.width), Math.round(title.left - gutter.right), Math.round(result.left - title.left)];
-      }));
-      for (const shape of geometry) expect(shape).toEqual([86, 12, 0]);
-      const rowHeights = await table.evaluate(element => [...element.querySelectorAll('[data-testid="task-row"] > [role="row"]')].map(row => Math.round(row.getBoundingClientRect().height)));
-      expect(new Set(rowHeights).size).toBe(1);
+      // A shared gutter keeps both lines aligned, even for an unbroken path or many runs.
+      const layout = await ledgerGeometry(table);
+      expect(layout.fits).toBe(true);
+      expect(layout.pageFits).toBe(true);
+      expect(new Set(layout.rows.map(row => row.height)).size).toBe(1);
+      for (const row of layout.rows) {
+        expect(row.gutter).toEqual({ width: 86, gap: 12, indent: 0 });
+        expect(row.height).toBeLessThanOrEqual(84);
+        expect(row.metadata).toEqual(layout.metadata);
+        expect(row.verticalOffset).toBeLessThanOrEqual(1);
+      }
+      const track = (ratio: number, min: number, max: number) => Math.round(Math.min(max, Math.max(min, layout.available * ratio)));
+      expect(layout.metadata.slice(0, 3)).toEqual([track(.12, 112, 160), track(.09, 110, 128), track(.13, 116, 192)]);
+      expect(await table.getByRole('link', { name: /^Stop work when/ }).evaluate(node => node.parentElement!.clientWidth)).toBeGreaterThan(200);
       // The repository shows without its owner and fits whole; the tooltip keeps the full slug.
       const repo = singleRun.getByTestId('task-repository');
       await expect(repo).toHaveText('desktop-workspaces');
       await expect(repo.getByTestId('repository-chip')).toHaveAttribute('title', 'integry/desktop-workspaces');
       expect(await repo.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
 
-      const layout = await table.evaluate(element => ({
-        fits: element.getBoundingClientRect().right <= window.innerWidth,
-        pageFits: document.documentElement.scrollWidth <= window.innerWidth,
-        heights: [...element.querySelectorAll('[data-testid="task-row"] > [role="row"]')].map(row => row.getBoundingClientRect().height),
-      }));
-      expect(layout.fits).toBe(true);
-      expect(layout.pageFits).toBe(true);
-      for (const height of layout.heights) expect(height).toBeLessThanOrEqual(84);
-      expect(await table.getByRole('link', { name: /^Stop work when/ }).evaluate(node => node.parentElement!.clientWidth)).toBeGreaterThan(200);
-      // No unbroken title can distort the header's responsive metadata tracks.
-      const columnWidths = await table.evaluate(element => {
-        const widths = (cells: Element[]) => cells.slice(1, 4).map(cell => Math.round(cell.getBoundingClientRect().width));
-        const longRow = [...element.querySelectorAll('[data-testid="task-row"]')].find(row => row.textContent!.includes('a-very-long-unbroken'))!;
-        return {
-          header: widths([...element.querySelectorAll('[role="columnheader"]')]),
-          longRow: widths([...longRow.querySelector('[role="row"]')!.children]),
-        };
-      });
-      expect(columnWidths.longRow).toEqual(columnWidths.header);
-      // Metadata is centered beside the two-line title block.
-      const offsets = await table.evaluate(element => [...element.querySelectorAll('[data-testid="task-row"] > [role="row"]')].flatMap(row => {
-        const [title, ...metadata] = [...row.children];
-        const identity = title.getBoundingClientRect();
-        return metadata.map(cell => {
-          const box = cell.getBoundingClientRect();
-          return Math.abs((box.top + box.bottom - identity.top - identity.bottom) / 2);
-        });
-      }));
-      for (const offset of offsets) expect(offset).toBeLessThanOrEqual(1);
-      const available = await table.evaluate(element => element.parentElement!.clientWidth);
-      const track = (ratio: number, min: number, max: number) => Math.round(Math.min(max, Math.max(min, available * ratio)));
-      expect(columnWidths.header).toEqual([track(.12, 112, 160), track(.09, 110, 128), track(.13, 116, 192)]);
       // 16px of table padding and the outer keyline precede the identity.
       const inset = await table.evaluate(element => {
         const chip = element.querySelector('[data-testid="task-row"] [title^="Pull request"]')!.getBoundingClientRect();

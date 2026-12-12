@@ -219,6 +219,11 @@ describe('task ledger outcome', () => {
     expect(runOutcomeOf(row.task)).toBe(marker);
   });
 
+  it('describes a merged PR without claiming a run changed the code', () => {
+    const row = buildTaskRow(group([{ title: 'Merge PR #1: Publish docs', prState: 'merged' }]));
+    expect(ledgerSummary(row)).toBe('Pull request merged');
+  });
+
   it('preserves explicit blocker counts but does not infer a number from the request', () => {
     const review = { title: 'Review PR #1: Import', reviewOutcome: 'findings' } as const;
     const summary = (subtitle: string) => ledgerSummary(buildTaskRow(group([{ ...review, subtitle }])));

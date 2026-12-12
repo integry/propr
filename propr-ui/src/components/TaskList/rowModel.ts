@@ -320,6 +320,7 @@ export function ledgerSummary({ task, type, detail, outcome }: TaskRowView): str
       return recap?.[1] ?? 'Findings reported';
     }
     if (!detail && isReviewRun(type)) return 'Review finished';
+    if (!detail && status === 'merged') return 'Pull request merged';
   }
   return detail ?? outcome ?? runOutcome(task);
 }

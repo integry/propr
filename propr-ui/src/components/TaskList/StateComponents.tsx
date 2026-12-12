@@ -83,7 +83,7 @@ export const TaskTableContent: React.FC<TaskTableContentProps> = ({
   return (
     <div className="task-ledger">
       {/* Card View (phones and narrow panes) */}
-      <div className="task-queue task-ledger-cards pt-1">
+      <div className="task-queue task-ledger-cards bg-white pt-1 sm:rounded-lg sm:border sm:border-slate-200">
         {/*
           The cards have no header row to scroll under, so a card leaving the top would be sliced
           against the toolbar's border. This fade, pinned to the top of the scroll area, lets it go
