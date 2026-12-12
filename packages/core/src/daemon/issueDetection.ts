@@ -182,14 +182,14 @@ async function processLegacyDetectedIssue(
     const allExcludeLabels = excludeLabelsFor(primaryProcessingLabels);
     // Only a trigger reapplication is renewed intent. Unrelated label events
     // fall through to the exclude check, which keeps cancelled issues idle.
-    const waiting = issue.source === 'polling' && issue.labels.includes(`${triggeringLabel}-waiting`);
+    const waiting = waitingForRetry(issue, triggeringLabel);
     if (issue.triggerReapplied && (waiting || hasStaleTriggerLabels(issue.labels, triggeringLabel, primaryProcessingLabels))) {
         const labels = await restoreIssueTrigger({ repoOwner: issue.repoOwner, repoName: issue.repoName, number: issue.number, kind: 'issue', triggeringLabel }, { restoreWaiting: waiting });
         if (!labels) return { status: 'ignored', reason: 'intent_not_current' };
         issue = { ...issue, labels };
     }
 
-    if (allExcludeLabels.some(excludeLabel => issue.labels.includes(excludeLabel)) || waitingForRetry(issue, primaryProcessingLabels)) {
+    if (allExcludeLabels.some(excludeLabel => issue.labels.includes(excludeLabel)) || waitingForRetry(issue, triggeringLabel)) {
         correlatedLogger.debug({ issueNumber: issue.number, repository: repoFullName }, 'Issue has exclude labels, skipping');
         return { status: 'ignored', reason: 'issue_has_terminal_label' };
     }
@@ -444,7 +444,7 @@ export async function fetchIssuesForRepo(
                     }
                     correlatedLogger.warn(
                         { issueNumber: issue.number, repository: repoFullName },
-                        'Could not determine label applier — processing without stable user ownership because no whitelist is configured.'
+                        'Could not determine label applier — reporting the issue without stable user ownership; ordinary polling waits for timeline evidence.'
                     );
                 }
                 const triggeredBy = labelApplier?.login ?? issue.user?.login;
@@ -461,7 +461,7 @@ export async function fetchIssuesForRepo(
                     ...(triggeredBy ? { triggeredBy } : {}),
                     ...(labelApplier ? { triggeredById: labelApplier.userId } : {}),
                     source: 'polling' as const,
-                    ...(!durable && evidence?.activeApplicationId ? { legacyPollEventId: evidence.activeApplicationId } : {}),
+                    ...(!durable ? { legacyPollEventId: evidence?.activeApplicationId ?? null } : {}),
                     // The stale-marker gate above already required newer trigger evidence.
                     ...(stale ? { triggerReapplied: true } : {}),
                     ...(renewedTrigger ? { renewedTrigger } : {})

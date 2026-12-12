@@ -3,8 +3,10 @@ import type { DetectedIssue } from '../webhook/webhookHandler.js';
 import type { getIssueQueue, IssueJobData } from '../queue/taskQueue.js';
 import { provesTriggerReapplied, type TriggerEvidence } from './triggerApplicationEvidence.js';
 
-export function waitingForRetry(issue: DetectedIssue, triggers: string[]): boolean {
-    return issue.source === 'polling' && triggers.some(trigger => issue.labels.includes(`${trigger}-waiting`));
+/** Another trigger's stale marker must not veto an explicitly renewed
+ * request. Its live job, if any, still blocks admission across triggers. */
+export function waitingForRetry(issue: DetectedIssue, trigger: string): boolean {
+    return issue.source === 'polling' && issue.labels.includes(`${trigger}-waiting`);
 }
 
 /** Polls are observations, not new requests. A delayed handoff or a child
@@ -23,7 +25,7 @@ export async function hasLiveIssueJob(queue: Awaited<ReturnType<typeof getIssueQ
     });
 }
 
-type PollRequest = Pick<IssueJobData, 'repoOwner' | 'repoName' | 'number' | 'legacyPollEventId'>;
+type PollRequest = Pick<DetectedIssue, 'repoOwner' | 'repoName' | 'number' | 'legacyPollEventId'>;
 
 /** A timeline event is unique within an issue. Keep different events
  * independent so a late observation cannot overwrite a newer receipt. */
@@ -33,7 +35,13 @@ const legacyPollKey = (issue: PollRequest) =>
 // A prior dispatch may have failed before GitHub recorded a marker.
 // Never consume a plugin claim or suppress its reconciliation here.
 export async function pollReceipt(store: Pick<Redis, 'get'>, issue: DetectedIssue, carriesCommand: boolean): Promise<Pick<IssueJobData, 'legacyPollEventId'> | null> {
-    if (carriesCommand || issue.source !== 'polling' || !issue.legacyPollEventId) return {};
+    if (carriesCommand || issue.source !== 'polling') return {};
+    // Discovery still reports unowned issues for recovery. A newly polled
+    // ordinary request must wait until the event itself is visible.
+    if (issue.legacyPollEventId === null) return null;
+    // Previously constructed deliveries (including retry reconciliation)
+    // never went through the legacy discovery scan.
+    if (issue.legacyPollEventId === undefined) return {};
     return await store.get(legacyPollKey(issue)) ? null : { legacyPollEventId: issue.legacyPollEventId };
 }
 
@@ -78,7 +86,7 @@ export async function pollingTriggerEvidence(labels: string[], triggers: string[
     const markers = triggers.flatMap(trigger => [`${trigger}-processing`, `${trigger}-waiting`, `${trigger}-cancelled`]);
     const stale = markers.some(marker => labels.includes(marker));
     const evidence = await read(present, markers);
-    if (!evidence || evidence.staleSinceApplied || evidence.orderingUnverified || evidence.appliedMarkerUnseen) {
+    if (!evidence || evidence.staleSinceApplied || evidence.orderingUnverified || evidence.appliedMarkerUnseen || (stale && !evidence.activeApplicationId)) {
         return { stale: true, evidence };
     }
     const renewedTrigger = stale || present.length > 1 ? appliedPresent(evidence) : undefined;

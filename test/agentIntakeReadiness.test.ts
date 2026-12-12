@@ -25,7 +25,7 @@ const issue = {
 const github = {
     request: mock.fn(async (route: string) => {
         if (route.endsWith('/timeline')) {
-            return { headers: {}, data: [{ event: 'labeled', label, actor: issue.user, created_at: issue.updated_at }] };
+            return { headers: {}, data: [{ id: 123, event: 'labeled', label, actor: issue.user, created_at: issue.updated_at }] };
         }
         if (route.startsWith('GET ')) return { data: issue };
         throw new Error(`Unexpected GitHub write ${route}`);

@@ -21,7 +21,7 @@ const timeline: any[] = [];
 // Every timeline change bumps the polled issue's updated_at, as on GitHub.
 let timelineRevision = 0;
 function recordLabeled(...names: string[]) {
-    timeline.push(...names.map(name => ({ event: 'labeled', label: { name }, actor: { id: 1, login: 'propr-dev[bot]' } })));
+    timeline.push(...names.map((name, i) => ({ id: timeline.length + i + 1, event: 'labeled', label: { name }, actor: { id: 1, login: 'propr-dev[bot]' } })));
     timelineRevision++;
 }
 const redis = {
@@ -887,6 +887,32 @@ test('polling waits for the delayed child, even if publishing the waiting marker
     assert.deepEqual(jobs, [child]);
     child.data = { ...child.data, repoName: 'different' };
     assert.equal((await pollRestoredIssues())[0]?.status, 'accepted', 'different repository is independent');
+});
+
+test('a new ordinary poll waits for a verified application even without a whitelist', async () => {
+    tracker = { state: 'open', labels: ['AI'] };
+    timeline.length = 0;
+    timelineRevision++;
+    assert.equal((await pollRestoredIssues())[0]?.status, 'ignored');
+    assert.equal(jobs.length, 0, 'a lagging timeline cannot start an unreceipted parent');
+    redisValues.clear();
+    recordLabeled('AI');
+    timeline.at(-1).id = 721;
+    assert.equal((await pollRestoredIssues())[0]?.status, 'accepted');
+    assert.equal(jobs[0].data.legacyPollEventId, '721');
+});
+
+test('a newer trigger can supersede another waiting marker, but never its live retry', async () => {
+    tracker = { state: 'open', labels: ['AI', 'build-waiting'] };
+    recordLabeled('build-waiting', 'AI');
+    const child = addJob('retry', { ...target, triggeringLabel: 'build', isChildJob: true, isRetryFromRateLimit: true }, 'delayed');
+    assert.deepEqual(await pollRestoredIssues(), [{ status: 'ignored', reason: 'job_already_queued' }]);
+    assert.deepEqual(tracker.labels, ['AI', 'build-waiting']);
+    await child.remove();
+    redisValues.clear();
+    assert.equal((await pollRestoredIssues())[0]?.status, 'accepted');
+    assert.equal(jobs[0].data.triggeringLabel, 'AI');
+    assert.deepEqual(tracker.labels, ['AI', 'build-waiting'], 'the new trigger does not own the other trigger’s label');
 });
 
 test('a stale waiting marker is restorable only after an explicit renewal and after the retry is gone', async () => {
