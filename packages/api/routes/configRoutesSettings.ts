@@ -295,10 +295,14 @@ async function saveNormalizedSettingsWithRollback({
     usage_tips_enabled,
     model_reasoning_level,
     pr_review_model,
+    pr_review_use_panel,
     ultrafix_escalation_enabled,
     ultrafix_escalation_models,
     ultrafix_escalation_patience,
     ultrafix_escalation_max_reasoning_levels,
+    ultrafix_review_panel_size,
+    ultrafix_review_models,
+    ultrafix_review_exclude_author,
     ultrafix_rating_goal,
     ultrafix_max_cycles,
     ultrafix_pause_seconds,
@@ -334,10 +338,14 @@ async function saveNormalizedSettingsWithRollback({
     usage_tips_enabled,
     model_reasoning_level,
     pr_review_model,
+    pr_review_use_panel,
     ultrafix_escalation_enabled,
     ultrafix_escalation_models,
     ultrafix_escalation_patience,
     ultrafix_escalation_max_reasoning_levels,
+    ultrafix_review_panel_size,
+    ultrafix_review_models,
+    ultrafix_review_exclude_author,
     ultrafix_rating_goal,
     ultrafix_max_cycles,
     ultrafix_pause_seconds,
@@ -360,47 +368,27 @@ async function saveNormalizedSettingsWithRollback({
     ...tokenOutlierFields
   });
 
-  if (extracted.error) {
-    return { status: 400, body: { error: extracted.error } };
-  }
+  if (extracted.error) return { status: 400, body: { error: extracted.error } };
 
   try {
     await persistSettingsAtomically({
-      configStore,
-      otherSettings,
-      normalizedSpecializedSettings: extracted.normalized,
-      specializedNames: extracted.saves.map(({ name }) => name),
-      database,
-      lock
+      configStore, otherSettings, normalizedSpecializedSettings: extracted.normalized,
+      specializedNames: extracted.saves.map(({ name }) => name), database, lock
     });
   } catch (error) {
-    if (error instanceof ConfigRouteError) {
-      return { status: error.status, body: error.body };
-    }
-    if (lock?.hasLockBeenLost()) {
-      throw error;
-    }
+    if (error instanceof ConfigRouteError) return { status: error.status, body: error.body };
+    if (lock?.hasLockBeenLost()) throw error;
     console.error('Settings save failed before commit:', error);
-    return {
-      status: 500,
-      body: { error: 'Failed to save settings. No settings were committed. Please retry or check system logs.' }
-    };
+    return { status: 500, body: { error: 'Failed to save settings. No settings were committed. Please retry or check system logs.' } };
   }
 
   try {
     await applyCommittedSettingsUpdate({ configStore, publishConfigUpdate });
   } catch (error) {
-    if (error instanceof ConfigRouteError) {
-      return { status: error.status, body: error.body };
-    }
-    if (lock?.hasLockBeenLost()) {
-      throw error;
-    }
+    if (error instanceof ConfigRouteError) return { status: error.status, body: error.body };
+    if (lock?.hasLockBeenLost()) throw error;
     console.error('Settings save failed after commit:', error);
-    return {
-      status: 500,
-      body: { error: 'Settings were saved, but post-commit processing failed. Persisted settings may require a follow-up check.', committed: true }
-    };
+    return { status: 500, body: { error: 'Settings were saved, but post-commit processing failed. Persisted settings may require a follow-up check.', committed: true } };
   }
 
   let warnings: string[] = [];

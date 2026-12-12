@@ -1,4 +1,4 @@
-import { AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MAX, AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MIN, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MAX, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MIN, MAX_RUN_COST_CAP_USD, MIN_GOAL_QUESTION_MAX_WAIT_MS, TOKEN_OUTLIER_SETTING_NAMES, describeTokenOutlierSettingRange, parseTokenOutlierSetting, isUltrafixValidationMode, ultrafixValidationModeError, DEFAULT_ULTRAFIX_VALIDATION_MODE, type TokenOutlierSettingName, type UltrafixValidationMode } from '@propr/shared';
+import { AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MAX, AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MIN, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MAX, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MIN, MAX_RUN_COST_CAP_USD, MIN_GOAL_QUESTION_MAX_WAIT_MS, TOKEN_OUTLIER_SETTING_NAMES, ULTRAFIX_REVIEW_PANEL_SIZE_MAX, ULTRAFIX_REVIEW_PANEL_SIZE_MIN, describeTokenOutlierSettingRange, parseTokenOutlierSetting, isUltrafixValidationMode, ultrafixReviewPanelSizeError, ultrafixValidationModeError, DEFAULT_ULTRAFIX_VALIDATION_MODE, type TokenOutlierSettingName, type UltrafixValidationMode } from '@propr/shared';
 import { AGENT_RUN_USAGE_PAUSE_PERCENT_MAX, AGENT_RUN_USAGE_PAUSE_PERCENT_MIN, MAX_PLAN_UNATTENDED_MAX_ISSUES, validateAgentNetworkSetting, validateModelReasoningLevel, validatePrReviewModelValue } from '@propr/core';
 
 interface SettingFields extends Partial<Record<TokenOutlierSettingName, unknown>> {
@@ -13,10 +13,14 @@ interface SettingFields extends Partial<Record<TokenOutlierSettingName, unknown>
   epic_tracking_issue_enabled?: unknown;
   model_reasoning_level?: unknown;
   pr_review_model?: unknown;
+  pr_review_use_panel?: unknown;
   ultrafix_escalation_enabled?: unknown;
   ultrafix_escalation_models?: unknown;
   ultrafix_escalation_patience?: unknown;
   ultrafix_escalation_max_reasoning_levels?: unknown;
+  ultrafix_review_panel_size?: unknown;
+  ultrafix_review_models?: unknown;
+  ultrafix_review_exclude_author?: unknown;
   ultrafix_rating_goal?: unknown;
   ultrafix_max_cycles?: unknown;
   ultrafix_pause_seconds?: unknown;
@@ -50,10 +54,14 @@ export type SettingSaveName =
   | 'epic_tracking_issue_enabled'
   | 'model_reasoning_level'
   | 'pr_review_model'
+  | 'pr_review_use_panel'
   | 'ultrafix_escalation_enabled'
   | 'ultrafix_escalation_models'
   | 'ultrafix_escalation_patience'
   | 'ultrafix_escalation_max_reasoning_levels'
+  | 'ultrafix_review_panel_size'
+  | 'ultrafix_review_models'
+  | 'ultrafix_review_exclude_author'
   | 'ultrafix_rating_goal'
   | 'ultrafix_max_cycles'
   | 'ultrafix_pause_seconds'
@@ -322,7 +330,37 @@ async function extractEscalationSettingSaves(fields: SettingFields, result: Sett
     normalized.ultrafix_escalation_models = [...new Set(models.map(m => m.trim()))];
     saves.push({ name: 'ultrafix_escalation_models' });
   }
+  return extractReviewPanelSettingSaves(fields, { saves, normalized });
+}
 
+async function extractReviewPanelSettingSaves(fields: SettingFields, result: SettingSavesResult): Promise<SettingSavesResult> {
+  const { saves, normalized } = result;
+  if (fields.pr_review_use_panel !== undefined) {
+    if (typeof fields.pr_review_use_panel !== 'boolean') return { error: 'pr_review_use_panel must be a boolean', saves: [], normalized };
+    normalized.pr_review_use_panel = fields.pr_review_use_panel;
+    saves.push({ name: 'pr_review_use_panel' });
+  }
+  if (fields.ultrafix_review_panel_size !== undefined) {
+    const size = validateStrictInt(fields.ultrafix_review_panel_size, ULTRAFIX_REVIEW_PANEL_SIZE_MIN, ULTRAFIX_REVIEW_PANEL_SIZE_MAX);
+    if (size === null) return { error: ultrafixReviewPanelSizeError('ultrafix_review_panel_size', fields.ultrafix_review_panel_size), saves: [], normalized };
+    normalized.ultrafix_review_panel_size = size;
+    saves.push({ name: 'ultrafix_review_panel_size' });
+  }
+  if (fields.ultrafix_review_exclude_author !== undefined) {
+    if (typeof fields.ultrafix_review_exclude_author !== 'boolean') return { error: 'ultrafix_review_exclude_author must be a boolean', saves: [], normalized };
+    normalized.ultrafix_review_exclude_author = fields.ultrafix_review_exclude_author;
+    saves.push({ name: 'ultrafix_review_exclude_author' });
+  }
+  if (fields.ultrafix_review_models !== undefined) {
+    const models = fields.ultrafix_review_models;
+    if (!Array.isArray(models) || models.some(m => typeof m !== 'string' || !m.trim())) return { error: 'ultrafix_review_models must be an ordered array of nonempty model names', saves: [], normalized };
+    for (const model of models) {
+      const validated = await validatePrReviewModel(model);
+      if (validated.error) return { error: validated.error.replaceAll('pr_review_model', 'ultrafix_review_models'), saves: [], normalized };
+    }
+    normalized.ultrafix_review_models = [...new Set(models.map(m => m.trim()))];
+    saves.push({ name: 'ultrafix_review_models' });
+  }
   return { saves, normalized };
 }
 

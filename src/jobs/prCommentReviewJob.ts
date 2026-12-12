@@ -232,7 +232,10 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
         historyMetadata: { commandMode: 'review' }
     });
 
-    const assignments = await resolveReviewAssignments(job.data.requestedModels, llm, correlatedLogger);
+    const reviewOptions = job.data.ultrafixMeta
+        ? { ultrafixPanel: { panelSizeOverride: job.data.ultrafixMeta.reviewPanelSize, repoOwner, repoName, pullRequestNumber } }
+        : { reviewPanel: { repoOwner, repoName, pullRequestNumber } };
+    const assignments = await resolveReviewAssignments(job.data.requestedModels, llm, correlatedLogger, reviewOptions);
     correlatedLogger.info({ pullRequestNumber, assignmentCount: assignments.length, models: assignments.map(a => a.model) }, 'Resolved review assignments');
 
     const {
@@ -443,13 +446,9 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     const { posted: successCount, failed: failCount } = countReviewOutcomes(reviewResults);
 
     const ultrafixHistoryMeta = await resolveUltrafixHistoryMeta(job, { repoOwner, repoName, pullRequestNumber }, redisClient);
-    const scoreContext: ReviewScoreContext = { repository: `${repoOwner}/${repoName}`, pullRequestNumber, taskId,
-        headSha: prData!.data.head.sha, hasCurrentCheckFailure, changedFilePaths, ultrafix: ultrafixHistoryMeta,
-        epic: epicProgress };
+    const scoreContext: ReviewScoreContext = { repository: `${repoOwner}/${repoName}`, pullRequestNumber, taskId, headSha: prData!.data.head.sha, hasCurrentCheckFailure, changedFilePaths, ultrafix: ultrafixHistoryMeta, epic: epicProgress };
     await persistReviewScores(reviewResults, scoreContext, correlatedLogger);
-    // The `ProPR review` status on the reviewed head; best effort, never fails the review.
-    await publishReviewOutcomeStatus({ owner: repoOwner, repo: repoName, pullRequestNumber, results: reviewResults, context: scoreContext,
-        redis: redisClient }, { logger: correlatedLogger });
+    await publishReviewOutcomeStatus({ owner: repoOwner, repo: repoName, pullRequestNumber, results: reviewResults, context: scoreContext, redis: redisClient }, { logger: correlatedLogger });
 
     await stateManager.updateTaskState(taskId, TaskStates.COMPLETED, {
         reason: 'Review processing completed successfully',

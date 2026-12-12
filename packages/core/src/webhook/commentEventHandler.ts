@@ -41,7 +41,7 @@ export interface UltrafixDeps {
     /** Instance `ultrafix_validation`; absent: the default mode. */
     loadUltrafixValidation?: () => Promise<UltrafixValidationMode>;
     loadPrReviewModel: () => Promise<string>;
-    startLoop: (redis: Redis, options: { owner: string; repo: string; pr: number; goal?: number; maxCycles?: number; pauseSeconds?: number; reviewModel?: string; validation?: UltrafixValidationMode; workEpoch?: number; sourceCommentId?: number; sourceCommentType?: 'issue' | 'review'; instructions?: string; userId?: string }, hasPendingReviews: boolean, pendingReviewComments?: readonly UltrafixPendingReviewComment[]) => Promise<{ state: unknown; initialAction: UltrafixInitialAction }>;
+    startLoop: (redis: Redis, options: { owner: string; repo: string; pr: number; goal?: number; maxCycles?: number; pauseSeconds?: number; reviewModel?: string; reviewPanelSize?: number; validation?: UltrafixValidationMode; workEpoch?: number; sourceCommentId?: number; sourceCommentType?: 'issue' | 'review'; instructions?: string; userId?: string }, hasPendingReviews: boolean, pendingReviewComments?: readonly UltrafixPendingReviewComment[]) => Promise<{ state: unknown; initialAction: UltrafixInitialAction }>;
     clearStateIfCurrent: (redis: Redis, identity: { owner: string; repo: string; pr: number }, workEpoch: number) => Promise<boolean>;
     hasAutomaticWork: (redis: Redis, owner: string, repo: string, pr: number) => Promise<boolean>;
     reserveAutomaticWork: (redis: Redis, owner: string, repo: string, pr: number) => Promise<number>;
@@ -621,6 +621,7 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
                 maxCycles: effectiveMaxCycles,
                 pauseSeconds: effectivePauseSeconds,
                 reviewModel: effectiveReviewModel,
+                ...(commandMeta.reviewPanelSize !== undefined ? { reviewPanelSize: commandMeta.reviewPanelSize } : {}),
                 validation: effectiveValidation,
                 workEpoch,
                 sourceCommentId: comment.id,
