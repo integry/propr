@@ -134,6 +134,17 @@ function commandReceiptKey(context: RepoContext, eventType: CommentEventType, co
     return `pr-command-processed:${context.owner.toLowerCase()}:${context.repo.toLowerCase()}:${context.prNumber}:${eventType}:${comment.id}:${getCommentRevisionIdentity(comment, eventType)}`;
 }
 
+// A poll can use a different spelling of the repository than its webhook.
+// Share the NX claim before either transport can dispatch or issue a write grant.
+// Keep the original issue-create key for in-flight API/legacy deliveries, but
+// never let an inline comment or an edit take that original comment's slot.
+function commandClaimKey(context: RepoContext, eventType: CommentEventType, comment: Pick<PRComment, 'id' | 'body' | 'updated_at'>, action?: string): string {
+    if (eventType === 'issue_comment' && action !== 'edited') {
+        return `pr-comment-processed:${context.owner.toLowerCase()}:${context.repo.toLowerCase()}:${context.prNumber}:${comment.id}`;
+    }
+    return `${commandReceiptKey(context, eventType, comment)}:claim`;
+}
+
 const COMMENT_PROCESSED_TTL_SECONDS = 86400;
 /**
  * A `/scope` claim only guards an attempt in progress: the handler confirms a
@@ -834,7 +845,7 @@ async function processSlashCommandComment(opts: SlashCommentOptions): Promise<De
     // delivers the real issue_comment.created webhook for the same comment.
     // Claiming first also keeps a redelivery of a handled command from paying
     // for the assignment gate's GitHub read again.
-    const slashCommentTrackingKey = `pr-comment-processed:${owner}:${repo}:${prNumber}:${comment.id}`;
+    const slashCommentTrackingKey = commandClaimKey(gateCheck.repoContext, eventType, comment, payload.action);
     const isScope = parsedCommand.command === 'scope';
     const claimed = await claimCommentForProcessing(redisClient, slashCommentTrackingKey, isScope ? SCOPE_ATTEMPT_CLAIM_TTL_SECONDS : COMMENT_PROCESSED_TTL_SECONDS);
     if (!claimed) {
@@ -884,7 +895,7 @@ function pluginCommandCommentJobId(
     context: { owner: string; repo: string; prNumber: number }, comment: Pick<PRComment, 'id' | 'body' | 'updated_at'>, eventType: CommentEventType, commentRevisionIdentity?: string,
 ): string {
     const slug = (commentRevisionIdentity ?? getCommentRevisionIdentity(comment, eventType)).replace(/[^a-zA-Z0-9_-]/g, '-');
-    return `pr-plugin-command-${context.owner}-${context.repo}-${context.prNumber}-${comment.id}-${slug}`;
+    return `pr-plugin-command-${context.owner.toLowerCase()}-${context.repo.toLowerCase()}-${context.prNumber}-${comment.id}-${slug}`;
 }
 
 /**
@@ -921,7 +932,7 @@ async function processPluginCommandComment(opts: PluginCommandCommentOptions): P
     const { comment, commentAuthor, eventType, payload, config, correlationId, correlatedLogger, configuredBotUsernames, gateCheck } = opts;
     const { redisClient } = config;
     const { owner, repo, prNumber } = gateCheck.repoContext;
-    const trackingKey = `pr-comment-processed:${owner}:${repo}:${prNumber}:${comment.id}`;
+    const trackingKey = commandClaimKey(gateCheck.repoContext, eventType, comment, payload.action);
     if (!await claimCommentForProcessing(redisClient, trackingKey)) {
         correlatedLogger.debug({ repository: `${owner}/${repo}`, pullRequestNumber: prNumber, commentId: comment.id }, 'Plugin command comment already processed, skipping redelivery');
         return { status: 'ignored', reason: 'duplicate_delivery' };
@@ -1028,12 +1039,13 @@ export async function dispatchPostedFollowup(
     config: CommentEventConfig,
 ): Promise<CommentDispatchOutcome> {
     const { owner, repo, prNumber, comment, userId, branchName } = input;
-    const claimed = await claimCommentForProcessing(config.redisClient, `pr-comment-processed:${owner}:${repo}:${prNumber}:${comment.id}`);
+    const parsedCommand = parseSlashCommand(comment.body);
+    const claimKey = parsedCommand ? commandClaimKey(input, 'issue_comment', comment) : `pr-comment-processed:${owner}:${repo}:${prNumber}:${comment.id}`;
+    const claimed = await claimCommentForProcessing(config.redisClient, claimKey);
     if (!claimed) return { state: 'unknown', message: 'This comment is already claimed. Inspect it before retrying.' };
     // The PR identity is in eventContext; issue-comment handlers only read the sender.
     const payload = { sender: { id: userId } } as unknown as IssueCommentEvent;
     const eventContext: CommentContext = { owner, repo, prNumber, eventType: 'issue_comment' };
-    const parsedCommand = parseSlashCommand(comment.body);
     if (parsedCommand) {
         const result = await handleSlashCommand({ parsedCommand, comment, commentAuthor: comment.user.login,
             eventContext, payload, config, correlationId, correlatedLogger: logger.withCorrelation(correlationId) });
@@ -1396,6 +1408,14 @@ function isManualCommand(commandMeta: CommandMeta | undefined): boolean {
     return commandMeta !== undefined && MANUAL_COMMAND_MODES.has(commandMeta.mode);
 }
 
+// Refresh the exact claim, using the original command before instruction stripping.
+function queuedCommentTrackingKey(context: CommentContext, options: EnqueueCommentOptions, comment: Pick<PRComment, 'id' | 'body' | 'updated_at'>): string {
+    if (options.commandMeta || options.pluginCommand) {
+        return commandClaimKey(context, context.eventType, options.payload.comment ?? comment, options.payload.action);
+    }
+    return `pr-comment-processed:${context.owner}:${context.repo}:${context.prNumber}:${comment.id}`;
+}
+
 async function enqueueNewCommentJob(comment: { id: number; created_at: string; updated_at: string; body: string; path?: string; line?: number | null; diff_hunk?: string; pull_request_review_id?: number }, commentAuthor: string, eventContext: CommentContext, options: EnqueueCommentOptions): Promise<CommentDispatchOutcome> {
     const { eventType, prNumber, owner, repo } = eventContext;
     const { payload, redisClient, PR_FOLLOWUP_TRIGGER_KEYWORDS, correlationId, MODEL_LABEL_PATTERN = '^llm-(.+)$', commandMeta, prefetchedPRData, ultrafixMeta, commentRevisionIdentity, pluginCommand } = options;
@@ -1428,9 +1448,9 @@ async function enqueueNewCommentJob(comment: { id: number; created_at: string; u
     const jobId = options.jobId ?? (pluginCommand
         ? pluginCommandCommentJobId({ owner, repo, prNumber }, comment, eventType, commentRevisionIdentity)
         : manualCommand
-        ? `pr-comments-batch-${owner}-${repo}-${prNumber}-${comment.id}-${commentRevisionSlug}`
+        ? `pr-comments-batch-${owner.toLowerCase()}-${repo.toLowerCase()}-${prNumber}-${comment.id}-${commentRevisionSlug}`
         : `pr-comments-batch-${owner}-${repo}-${prNumber}-${Date.now()}`);
-    const commentTrackingKey = `pr-comment-processed:${owner}:${repo}:${prNumber}:${comment.id}`;
+    const commentTrackingKey = queuedCommentTrackingKey(eventContext, options, comment);
 
     try {
         const queue = await getIssueQueue();

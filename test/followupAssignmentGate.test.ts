@@ -3,7 +3,7 @@ import { after, before, beforeEach, describe, mock, test } from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createWebhookIssueCommentCreatedEvent } from './testHelpers.js';
+import { createWebhookIssueCommentCreatedEvent, createWebhookPRReviewCommentCreatedEvent } from './testHelpers.js';
 import { parentExecutionMarker, parentScopeFromCommentJob, parentScopeFromIssueBody } from '../packages/core/src/agents/agentRunNesting.js';
 
 const root = await mkdtemp(path.join(tmpdir(), 'followup-gate-'));
@@ -688,6 +688,65 @@ describe('pollForPullRequestComments with the assignment gate', () => {
         const jobs = mockQueueAdd.mock.calls.map(call => (call.arguments as unknown[])[1] as { comments: Array<{ id: number }> });
         return jobs.flatMap(job => job.comments.map(comment => comment.id));
     }
+
+    for (const repoSpelling of [`${OWNER}/${REPO}`, `${OWNER}/${REPO}`.toUpperCase()]) {
+        test(`one /review when a poll of ${repoSpelling} races its webhook`, async () => {
+            const redis = createMockRedis();
+            const event = prCommentEvent('/review', ALICE);
+            event.comment.updated_at = event.comment.created_at;
+            // Deliver both copies before either can write the completed receipt.
+            let release!: () => void;
+            const bothRead = new Promise<void>(resolve => { release = resolve; });
+            let reads = 0;
+            redis.get.mock.mockImplementation(async (key: string) => {
+                const value = redis._store.get(key) ?? null;
+                if (key.startsWith('pr-command-processed:')) {
+                    if (++reads === 2) release();
+                    await bothRead;
+                }
+                return value;
+            });
+            await Promise.all([
+                processCommentEvent(event, 'issue_comment', 'command-parity', createConfig(redis)),
+                poll(redis, [{ ...event.comment, user: ALICE }], repoSpelling),
+            ]);
+            assert.equal(mockQueueAdd.mock.callCount(), 1);
+            const options = (mockQueueAdd.mock.calls[0].arguments as unknown[])[2] as { jobId: string };
+            assert.ok(options.jobId.startsWith(`pr-comments-batch-${OWNER}-${REPO}-${PR}-`));
+        });
+    }
+
+    test('an inline command, conversation command and distinct edits own separate claims and queue IDs', async () => {
+        const redis = createMockRedis();
+        const event = prCommentEvent('/review', ALICE);
+        event.comment.updated_at = event.comment.created_at;
+        const inline = createWebhookPRReviewCommentCreatedEvent({
+            comment: { id: event.comment.id, body: event.comment.body, user: ALICE }, pullRequest: { number: PR },
+        });
+        inline.comment.updated_at = event.comment.updated_at;
+        await processCommentEvent(inline, 'pull_request_review_comment', 'inline', createConfig(redis));
+        await processCommentEvent(event, 'issue_comment', 'issue', createConfig(redis));
+        for (const body of ['/review first', '/review second', '/review second']) {
+            // GitHub timestamps have second precision. The body disambiguates edits.
+            const edited = { ...event, action: 'edited' as const, comment: { ...event.comment, body, updated_at: '2026-12-01T10:01:00Z' } };
+            await processCommentEvent(edited, 'issue_comment', 'edited', createConfig(redis));
+        }
+        const ids = mockQueueAdd.mock.calls.map(call => ((call.arguments as unknown[])[2] as { jobId: string }).jobId);
+        assert.equal(ids.length, 4);
+        assert.equal(new Set(ids).size, 4);
+    });
+
+    test('a poll keeps the configured repository spelling in the job, not the dedup ID', async () => {
+        const event = prCommentEvent('/review', ALICE);
+        event.comment.updated_at = event.comment.created_at;
+        const owner = OWNER.toUpperCase();
+        const repo = REPO.toUpperCase();
+        await poll(createMockRedis(), [{ ...event.comment, user: ALICE }], `${owner}/${repo}`);
+        const [, data, options] = mockQueueAdd.mock.calls[0].arguments as unknown as [string, { repoOwner: string; repoName: string }, { jobId: string }];
+        assert.equal(data.repoOwner, owner);
+        assert.equal(data.repoName, repo);
+        assert.ok(options.jobId.startsWith(`pr-comments-batch-${OWNER}-${REPO}-${PR}-`));
+    });
 
     for (const [command, body, expectedMode] of [
         ['review', '/review', 'review'], ['fix', '/fix tidy', 'fix'], ['validate', '/validate F1', 'validate'],
