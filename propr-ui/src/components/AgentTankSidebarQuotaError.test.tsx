@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getAgentTankUsage } from '../api/revertApi';
 import type { AgentTankUsageResponse } from '../api/revertApi';
-import AgentTankSidebar from './AgentTankSidebar';
+import AgentTankSidebar, { EXPANDED_AGENTS_STORAGE_KEY } from './AgentTankSidebar';
 
 vi.mock('../api/revertApi', () => ({
   getAgentTankUsage: vi.fn(),
@@ -55,6 +55,37 @@ describe('AgentTankSidebar when a provider quota fetch fails', () => {
   afterEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
+  });
+
+  it('shows the scoped account reason rather than the generic unavailable label', async () => {
+    mockGetAgentTankUsage.mockResolvedValue({
+      enabled: true, mode: 'bundled',
+      agents: { archer: { name: 'archer', accountProvider: 'claude', accountState: 'error', usage: {},
+        error: 'Usage API rate limited; retrying in 600s.' } },
+    });
+    localStorage.setItem(EXPANDED_AGENTS_STORAGE_KEY, '[]');
+    await renderSidebar();
+    const row = providerRow('archer');
+    expect(within(row).getByText('Rate limited')).toHaveAttribute('title', 'Usage API rate limited; retrying in 10m.');
+    fireEvent.click(row);
+    expect(screen.getByTestId('usage-row-error')).toHaveTextContent('retrying in 10m');
+  });
+
+  it('keeps stale account percentages with their own humanized reason even for a provider-named alias', async () => {
+    const measured = new Date(Date.now() - 12 * 60_000).toISOString();
+    mockGetAgentTankUsage.mockResolvedValue({
+      enabled: true, mode: 'bundled', measuredAt: { claude: measured }, stale: ['claude'],
+      agents: { claude: { name: 'claude', accountProvider: 'claude', accountState: 'error', usage: {},
+        error: 'Claude usage API rate limited; retrying in 600s.',
+        windows: [{ type: 'session', label: 'Session', used_percent: 28, remaining_percent: 72,
+          model: null, resets_at: null, resets_in_seconds: null }] } },
+    });
+    localStorage.setItem(EXPANDED_AGENTS_STORAGE_KEY, '[]');
+    await renderSidebar();
+    const row = providerRow('Claude');
+    expect(within(row).getByText('28%')).toBeInTheDocument();
+    expect(row.parentElement).toHaveAttribute('data-stale', 'true');
+    expect(row.parentElement?.title).toMatch(/rate limited; retrying in 10m/);
   });
 
   it('shows a clear status label and expandable reason instead of bare Error when quota fetch fails', async () => {

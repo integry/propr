@@ -1,5 +1,5 @@
 import type { AgentUsageData } from '../api/revertApi';
-import { getPrimaryMetric, getProviderDisplayName } from './agentTankMetrics';
+import { accountStatusLabel, getPrimaryMetric, getProviderDisplayName } from './agentTankMetrics';
 
 // How a provider row explains a failing quota fetch: badge, hover text, and
 // whether the backend's shared stale detail names this provider.
@@ -48,10 +48,13 @@ export function staleQuotaFailure(provider: string, staleTitle: string | undefin
   return named ? staleTitle : undefined;
 }
 
-/**
- * The humanized quota error a provider row shows, or undefined. A row whose
- * login expired shows that instead, so it has no quota error.
- */
+/** Keep unknown/empty states, but do not hide an actionable reason behind "Unavailable". */
+export function quotaStateLabel(agent: AgentUsageData): string | undefined {
+  const state = accountStatusLabel(agent);
+  if (state && agent.accountState === 'error' && agent.error) return quotaErrorBadge(agent.error);
+  return state;
+}
+
 /**
  * The account's own error, unless the account kept its last-known windows:
  * those stay on display greyed as stale, with the error on hover instead.
@@ -61,7 +64,7 @@ export function currentQuotaError(agent: AgentUsageData): string | undefined {
 }
 
 export function rowQuotaErrorDetail(agent: AgentUsageData, staleTitle: string | undefined): string | undefined {
-  if (agent.authError === 'expired') return undefined;
+  if (agent.authError === 'expired' || (agent.accountState && getPrimaryMetric(agent)?.stale)) return undefined;
   const raw = currentQuotaError(agent) || staleQuotaFailure(agent.name, staleTitle);
   return raw ? humanizeQuotaError(raw) : undefined;
 }

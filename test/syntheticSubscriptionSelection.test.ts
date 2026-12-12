@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import knex from 'knex';
 import type { AgentConfig } from '../packages/core/src/agents/types.js';
-import { up } from '../packages/core/src/db/migrations/20261211020000_account_usage_snapshots.js';
+import { up } from './helpers/accountUsageSnapshots.js';
 
 const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
 await up(db);

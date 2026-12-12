@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import knex from 'knex';
-import { up } from '../packages/core/src/db/migrations/20261211020000_account_usage_snapshots.js';
+import { up } from './helpers/accountUsageSnapshots.js';
 import type { AgentConfig } from '../packages/core/src/agents/types.js';
 import { comparableUsageBefore } from '../packages/core/src/services/accountUsageDelta.js';
 

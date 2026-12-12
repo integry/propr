@@ -5,6 +5,8 @@
  * Anthropic's usage endpoint answers HTTP 429.
  */
 import { randomBytes } from 'node:crypto';
+import { usageAccount } from './accountUsageLedger.js';
+import { classifyUsageFailure } from './accountUsageFailure.js';
 import logger from '../utils/logger.js';
 import { executeDockerCommand } from '../claude/docker/dockerExecutor.js';
 import { MAX_RETURNED_CREDENTIAL_BYTES, readRegularFileInside } from '../agents/credentials/broker.js';
@@ -20,12 +22,12 @@ import { backendSharesHostFilesystem, mountField } from './agentTankBundledMount
 import { CLAUDE_CREDENTIALS_UNUSABLE_ISSUE, PROBEABLE_CLAUDE_STATUSES } from './agentTankBundledRemote.js';
 import type { BundledCredentialSource } from './agentTankBundledSources.js';
 
-/** Cooldown deadline after Anthropic's usage endpoint returns HTTP 429, so background probes stop hammering it. */
-let claudeRateLimitedUntil: number | undefined;
-
-const DEFAULT_CLAUDE_RATE_LIMIT_COOLDOWN_MS = 15 * 60_000;
-const MIN_CLAUDE_RATE_LIMIT_COOLDOWN_MS = 60_000;
-const MAX_CLAUDE_RATE_LIMIT_COOLDOWN_MS = 60 * 60_000;
+// Aggregate probes run outside the SQL ledger. Never use a provider-wide cooldown:
+// each configured account has its own credential store and Retry-After.
+const cooldowns = new Map<string, { started: number; until: number }>();
+function cooldownKey({ entry, agent, hostPath }: BundledCredentialSource): string {
+    return usageAccount(entry.alias, entry.provider, [agent.id, agent.configPath, hostPath, agent.runtime ?? 'docker']).scope;
+}
 
 function readPastedClaudeOAuthToken(hostPath: string): string | undefined {
     if (!backendSharesHostFilesystem()) return undefined;
@@ -45,25 +47,18 @@ function resolveClaudeOAuthToken(source: BundledCredentialSource): string | unde
     return source.agent.envVars?.CLAUDE_CODE_OAUTH_TOKEN?.trim() || readPastedClaudeOAuthToken(source.hostPath);
 }
 
-/** Starts (or clears) the Claude cooldown from a run's measured statuses. */
-export function recordClaudeRateLimitCooldown(agents: Record<string, AgentStatusResponse>): void {
-    const claude = agents.claude;
-    if (!claude) return;
-    if (isUsableAgentTankStatus(claude)) {
-        claudeRateLimitedUntil = undefined;
+export function recordClaudeRateLimitCooldown(source: BundledCredentialSource | undefined, status: AgentStatusResponse | undefined): void {
+    if (!source || !status) return;
+    const key = cooldownKey(source);
+    if (isUsableAgentTankStatus(status)) {
+        cooldowns.delete(key);
         return;
     }
-    const error = claude.error ?? '';
-    if (!/429|rate.?limit/i.test(error)) return;
-    const match = error.match(/retry\s+after\s+(\d+)\s*s/i);
-    if (!match) return;
-    const parsedSeconds = Number.parseInt(match[1], 10);
-    const cooldownMs = Number.isFinite(parsedSeconds)
-        ? Math.min(MAX_CLAUDE_RATE_LIMIT_COOLDOWN_MS, Math.max(MIN_CLAUDE_RATE_LIMIT_COOLDOWN_MS, parsedSeconds * 1000))
-        : DEFAULT_CLAUDE_RATE_LIMIT_COOLDOWN_MS;
-    claudeRateLimitedUntil = Date.now() + cooldownMs;
-    logger.warn({ cooldownSeconds: Math.round(cooldownMs / 1000) },
-        'Claude usage API returned rate limit; backing off bundled Claude probes');
+    const delay = classifyUsageFailure(status.error ?? '')?.retryAfterMs;
+    if (!delay) return;
+    const now = Date.now();
+    for (const [scope, cooldown] of cooldowns) if (cooldown.until <= now) cooldowns.delete(scope);
+    cooldowns.set(key, { started: now, until: Math.max(cooldowns.get(key)?.until ?? 0, now + delay) });
 }
 
 /**
@@ -72,18 +67,25 @@ export function recordClaudeRateLimitCooldown(agents: Record<string, AgentStatus
  */
 function claudeRateLimitBackoff(
     source: BundledCredentialSource,
-    operator: boolean | undefined,
+    options: { operator?: boolean; lastSuccessAt?: number },
 ): AgentStatusResponse | undefined {
-    if (operator || !claudeRateLimitedUntil || Date.now() >= claudeRateLimitedUntil) return undefined;
-    const remainingSec = Math.max(1, Math.ceil((claudeRateLimitedUntil - Date.now()) / 1000));
-    logger.debug({ agentAlias: source.entry.alias, remainingSec },
-        'Skipping Claude in bundled Agent Tank during Anthropic rate-limit cooldown');
+    if (options.operator) return undefined;
+    const key = cooldownKey(source);
+    const cooldown = cooldowns.get(key);
+    if (!cooldown) return undefined;
+    const remainingSec = Math.ceil((cooldown.until - Date.now()) / 1000);
+    // A newer successful measurement in shared storage can also clear this
+    // process's deadline, e.g. after a manual refresh on another worker.
+    if (remainingSec <= 0 || (options.lastSuccessAt ?? 0) > cooldown.started) {
+        cooldowns.delete(key);
+        return undefined;
+    }
     const message = `Claude usage API is rate-limited; retrying in ${remainingSec}s.`;
     return { name: source.entry.provider, usage: {}, error: message, windows: [] };
 }
 
 export function resetClaudeRateLimitCooldown(): void {
-    claudeRateLimitedUntil = undefined;
+    cooldowns.clear();
 }
 
 /**
@@ -192,13 +194,13 @@ export interface AdmittedProbeSources {
 export async function admitBundledProbeSources(
     sources: BundledCredentialSource[],
     image: string,
-    options: { operator?: boolean; refreshTimeoutMs: number },
+    options: { operator?: boolean; lastSuccessAt?: number; refreshTimeoutMs: number },
 ): Promise<AdmittedProbeSources> {
     const admitted: AdmittedProbeSources = { probeable: [], unmeasured: {}, backedOffStatuses: {}, backedOffAliases: {} };
     for (const source of sources) {
         const provider = source.entry.provider;
         if (provider === 'claude') {
-            const backedOff = claudeRateLimitBackoff(source, options.operator);
+            const backedOff = claudeRateLimitBackoff(source, options);
             if (backedOff) {
                 admitted.unmeasured[provider] = backedOff.error ?? '';
                 admitted.backedOffStatuses[provider] = backedOff;

@@ -95,7 +95,7 @@ await mock.module('../packages/core/src/claude/docker/dockerExecutor.js', {
 const credentialRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-tank-test-'));
 process.env.DB_FILENAME = path.join(credentialRoot, 'usage.sqlite');
 const { db } = await import('../packages/core/src/db/connection.js');
-const { up } = await import('../packages/core/src/db/migrations/20261211020000_account_usage_snapshots.js');
+const { up } = await import('./helpers/accountUsageSnapshots.js');
 await up(db);
 const claudeHome = path.join(credentialRoot, 'claude');
 const codexHome = path.join(credentialRoot, 'codex');
@@ -1079,6 +1079,67 @@ test('long-lived CLAUDE_CODE_OAUTH_TOKEN skips OAuth refresh and forwards via ex
     assert.ok(flagIndex > 0 && args[flagIndex - 1] === '-e', 'token name is forwarded with -e without embedding secret in argv');
     assert.equal(args.some(arg => arg.includes('sk-ant-oat01-long-lived-test')), false);
     assert.equal(dockerExtraEnv[0]?.CLAUDE_CODE_OAUTH_TOKEN, 'sk-ant-oat01-long-lived-test');
+});
+
+function quotaFailure(error: string) {
+    return { ...dockerResult, stdout: JSON.stringify({ claude: { name: 'claude', usage: {}, error } }) };
+}
+
+test('two Claude accounts never spend or clear each other’s Retry-After', async () => {
+    const { probeBundledUsageAccount } = await import('../packages/core/src/services/agentTankBundledRunner.js');
+    const one = agent({ alias: 'one', configPath: claudeHome, envVars: { CLAUDE_CODE_OAUTH_TOKEN: 'test-one' } });
+    const two = agent({ alias: 'two', configPath: secondaryClaudeHome, envVars: { CLAUDE_CODE_OAUTH_TOKEN: 'test-two' } });
+    dockerResultQueue = [quotaFailure('HTTP 429, retry after 600s'), quotaOutput(42), quotaOutput(28), quotaOutput(31)];
+    assert.match((await probeBundledUsageAccount(one))!.error!, /429/);
+    assert.ok((await probeBundledUsageAccount(two))!.usage.session, 'sibling is probed normally');
+    assert.ok((await probeBundledUsageAccount(two, true))!.usage.session);
+    assert.match((await probeBundledUsageAccount(one))!.error!, /retrying in/);
+    assert.equal(dockerRuns.length, 3, 'neither sibling success clears the first cooldown');
+    assert.ok((await probeBundledUsageAccount({ ...one, configPath: secondaryClaudeHome }))!.usage.session,
+        'a replacement credential store does not inherit the previous deadline');
+    assert.equal(dockerRuns.length, 4);
+    dockerResult = quotaOutput(71);
+    assert.ok((await probeBundledUsageAccount(one, true))!.usage.session);
+    assert.ok((await probeBundledUsageAccount(one))!.usage.session, 'a successful operator retry clears this cooldown');
+    assert.equal(dockerRuns.length, 6);
+});
+
+test('a direct 429 also defers a same-account ledger read until the operator retries', async () => {
+    const { readAccountUsageForAlias } = await import('../packages/core/src/services/accountUsageSources.js');
+    const { probeBundledUsageAccount } = await import('../packages/core/src/services/agentTankBundledRunner.js');
+    const one = agent({ alias: 'one', configPath: claudeHome, envVars: { CLAUDE_CODE_OAUTH_TOKEN: 'test-one' } });
+    configuredAgents = [one];
+    dockerResultQueue = [quotaFailure('HTTP 429, retry after 600s'), quotaOutput(42)];
+    await probeBundledUsageAccount(one);
+    const blocked = await readAccountUsageForAlias('one', { force: true });
+    assert.equal(blocked?.failure, 'rate_limit');
+    assert.ok((blocked?.retryAt ?? 0) > Date.now() + 500_000);
+    assert.equal(dockerRuns.length, 1);
+    assert.equal((await readAccountUsageForAlias('one', { force: true, operator: true }))?.state, 'fresh');
+    assert.equal(dockerRuns.length, 2);
+});
+
+test('scoped Claude status preserves a safe failure reason, last measurement and provider deadline', async () => {
+    const { readAccountUsageForAlias, accountUsageStatus } = await import('../packages/core/src/services/accountUsageSources.js');
+    const envVars = { CLAUDE_CODE_OAUTH_TOKEN: 'test-only' };
+    configuredAgents = [agent({ alias: 'one', configPath: claudeHome, envVars }),
+        agent({ alias: 'two', configPath: secondaryClaudeHome, envVars })];
+    dockerResultQueue = [quotaOutput(42), quotaFailure('HTTP 429, retry after 600s, private-raw-detail'),
+        quotaOutput(8), quotaOutput(66)];
+    assert.equal((await readAccountUsageForAlias('one'))?.state, 'fresh');
+    const limited = (await readAccountUsageForAlias('one', { force: true }))!;
+    assert.equal(limited.state, 'error');
+    assert.equal(limited.sample?.windows[0].used_percent, 42);
+    assert.match(accountUsageStatus(limited).error!, /rate limited; retrying in \d+s/);
+    assert.equal(JSON.stringify(await db('account_usage_snapshots')).includes('private-raw-detail'), false);
+    clearBundledAgentTankCache();
+    assert.equal((await readAccountUsageForAlias('two'))?.sample?.windows[0].used_percent, 8);
+    assert.equal((await readAccountUsageForAlias('one', { force: true }))?.failure, 'rate_limit');
+    assert.equal(dockerRuns.length, 3, 'ledger retains the deadline even after process-local cache reset');
+    const operator = await readAccountUsageForAlias('one', { force: true, operator: true });
+    assert.equal(operator?.sample?.windows[0].used_percent, 66);
+    assert.equal(operator?.failure, undefined);
+    assert.equal(dockerRuns.length, 4);
 });
 
 test('Claude HTTP 429 retry-after backs off non-operator probes while keeping other agents probing', async () => {

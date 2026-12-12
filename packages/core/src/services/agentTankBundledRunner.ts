@@ -185,7 +185,7 @@ export function getBundledAgentTankProbeIssue(): string | undefined {
 
 async function runDockerProbe(
     dockerSources: BundledCredentialSource[],
-    options: { operator?: boolean } = {},
+    options: { operator?: boolean; lastSuccessAt?: number } = {},
 ): Promise<MeasuredRun | undefined> {
     let sources = dockerSources;
     // An account left out below keeps its last measurement on display, stale
@@ -202,7 +202,7 @@ async function runDockerProbe(
         const image = await resolveAgentImage();
 
         const admitted = await admitBundledProbeSources(sources, image, {
-            operator: options.operator,
+            ...options,
             refreshTimeoutMs: Math.min(bundledProbeTimeoutMs(), HOST_REFRESH_TIMEOUT_MS),
         });
         Object.assign(unmeasured, admitted.unmeasured);
@@ -247,7 +247,7 @@ async function runDockerProbe(
 
             if (result.exitCode === 0) {
                 const agents = parseBundledAgentTankOutput(result.stdout || '');
-                recordClaudeRateLimitCooldown(agents);
+                recordClaudeRateLimitCooldown(claude, agents.claude);
                 await noteClaudeProbeMeasured(auth.login, agents.claude, Date.now());
                 return {
                     agents: { ...backedOffStatuses, ...agents },
@@ -286,12 +286,14 @@ async function runDockerProbe(
 
 /** Probe only the explicitly selected account: provider-keyed Agent Tank never sees two
  * credential stores for the same provider in one run. The caller owns cross-process fencing. */
-export async function probeBundledUsageAccount(agent: import('../agents/types.js').AgentConfig, operator = false): Promise<AgentStatusResponse | undefined> {
+export async function probeBundledUsageAccount(
+    agent: import('../agents/types.js').AgentConfig, operator = false, lastSuccessAt?: number,
+): Promise<AgentStatusResponse | undefined> {
     const sources = await collectBundledAgents([agent]), source = sources[0];
     if (!source || source.entry.alias !== agent.alias) return;
     const provider = source.entry.provider;
     if (bundledDockerAvailable()) {
-        const run = await runDockerProbe(sources, { operator });
+        const run = await runDockerProbe(sources, { operator, lastSuccessAt });
         if (run?.aliases[provider] !== agent.alias) return;
         return run.agents[provider];
     }

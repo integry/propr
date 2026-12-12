@@ -1,7 +1,7 @@
 import React from 'react';
 import type { AgentUsageData } from '../api/revertApi';
-import { accountStatusLabel, getStatusColor, getTextColor, type UsageMetric } from './agentTankMetrics';
-import { currentQuotaError, humanizeQuotaError, quotaErrorBadge } from './agentTankQuotaError';
+import { getStatusColor, getTextColor, type UsageMetric } from './agentTankMetrics';
+import { currentQuotaError, humanizeQuotaError, quotaErrorBadge, quotaStateLabel } from './agentTankQuotaError';
 
 // A row whose provider rejected the account's login: no usage can be measured until it logs in again.
 export const LOGIN_EXPIRED_LABEL = 'Login expired';
@@ -26,8 +26,8 @@ export const AgentRowStatus: React.FC<{
       </span>
     );
   }
-  const stateLabel = accountStatusLabel(agent);
-  if (stateLabel) return <span className="flex-none text-[10px] text-slate-500" title={agent.error ?? undefined}>{stateLabel}</span>;
+  const stateLabel = quotaStateLabel(agent);
+  if (stateLabel) return <span className="flex-none text-[10px] text-slate-500" title={quotaErrorDetail ?? agent.error ?? undefined}>{stateLabel}</span>;
   const error = currentQuotaError(agent);
   const errorText = quotaErrorDetail ?? (error ? humanizeQuotaError(error) : undefined);
   if (errorText) {
