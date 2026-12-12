@@ -924,3 +924,6 @@ export {
     skipAgentIntake, readAgentIntakeSkips, clearAgentIntakeIssueSkips,
     type AgentIntakeBlocker, type AgentIntakeReadiness,
 } from './intake/agentIntakeReadiness.js';
+
+export { checkPlannerTextSources } from './services/planning/plannerTextSources.js';
+export { PlannerTextSourceError } from './services/planning/planningErrors.js';
