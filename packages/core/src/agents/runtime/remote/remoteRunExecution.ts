@@ -289,8 +289,7 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
         if (!context.forwardTarget || exited || transportError) return;
         forward = new RunnerForwardRelay({ connection, runId, target: context.forwardTarget });
         await forward.start();
-        const message = `ProPR MCP transport: runner-forward (loopback listener in the run, relayed over runner ${runnerId}'s connection to the internal API)`;
-        announce(message, true);
+        announce(`ProPR MCP transport: runner-forward (loopback listener in the run, relayed over runner ${runnerId}'s connection to the internal API)`, true);
     };
 
     /** Starts the run on the runner and waits for it to exit (or fail). */

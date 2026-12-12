@@ -229,7 +229,13 @@ function assertPassable(env: Map<string, string>, files: readonly RunnerUploadFi
     }
 }
 
-function renderRunnerSpec(spec: AgentRunSpec, clone: { script: string; resultDir: string }, env: Map<string, string>, mounts: RunnerRunSpec['mounts'], serviceEnforcesAllowlist: boolean): RunnerRunSpec {
+function renderRunnerSpec(spec: AgentRunSpec, inputs: {
+    clone: { script: string; resultDir: string };
+    env: Map<string, string>;
+    mounts: RunnerRunSpec['mounts'];
+    serviceEnforcesAllowlist: boolean;
+}): RunnerRunSpec {
+    const { clone, env, mounts, serviceEnforcesAllowlist } = inputs;
     const policy = withAgentRunNetworkPolicy(spec).network.policy;
     const restricted = policy?.mode === 'restricted';
     // A runner's allowlist proxy is reached over its socket alone; a service enforcing the allowlist keeps the job's own network.
@@ -285,7 +291,10 @@ export function prepareRemoteRun(spec: AgentRunSpec, options: AgentRunOptions, e
     const secrets = redactableSecrets([transportToken, ...(extension?.secrets ?? []), ...Object.values(bundle.secretEnv), ...storeSecrets, ...credentialNames.map(name => env.get(name))]);
     assertPassable(env, files);
 
-    const runnerSpec = renderRunnerSpec(spec, { script: `${preamble}\n${clone.script}`, resultDir: clone.resultDir }, env, mounts, serviceEnforcesAllowlist);
+    const runnerSpec = renderRunnerSpec(spec, {
+        clone: { script: `${preamble}\n${clone.script}`, resultDir: clone.resultDir },
+        env, mounts, serviceEnforcesAllowlist,
+    });
     const stdin = spec.stdin ? Buffer.from(options.stdinData ?? '').toString('base64') : undefined;
     const collectPaths = [
         ...returning.flatMap(store => store.outputs.map(relative => path.posix.join(storePath(store), relative))),
