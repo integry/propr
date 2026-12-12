@@ -1,3 +1,4 @@
+import type { OmittedCoverage } from './epicCoverageOmissions.js';
 /**
  * Review comment formatter helpers.
  *
@@ -194,6 +195,7 @@ export function buildReviewComment(
         taskId?: string;
         /** Every file absent from the review diff, whatever the reason. */
         omittedDiffFiles?: string[];
+        subReviewCoverage?: OmittedCoverage;
         /** Subset GitHub returned without patch content. */
         missingPatchFiles?: string[];
         /** Subset that did not fit the reviewer's context budget. */
@@ -254,6 +256,7 @@ export function buildReviewComment(
     if (taskUrl) {
         comment += `\n[View Task](${taskUrl})`;
     }
+    comment += coverageLimitations(options.subReviewCoverage);
     if (omittedDiffFiles.length > 0) {
         comment += formatOmittedDiffFilesForComment(omittedDiffFiles, omissionReasons);
     }
@@ -293,9 +296,10 @@ function classifyOmittedDiffFiles(
     omittedDiffFiles: string[],
     options: { missingPatchFiles?: string[]; budgetOmittedFiles?: string[]; ioGuardOmittedFiles?: string[] },
 ): OmittedDiffFileReasons {
-    const missingPatchFiles = options.missingPatchFiles ?? [];
-    const budgetOmittedFiles = options.budgetOmittedFiles ?? [];
-    const ioGuardOmittedFiles = options.ioGuardOmittedFiles ?? [];
+    const remaining = new Set(omittedDiffFiles);
+    const missingPatchFiles = (options.missingPatchFiles ?? []).filter(file => remaining.has(file));
+    const budgetOmittedFiles = (options.budgetOmittedFiles ?? []).filter(file => remaining.has(file));
+    const ioGuardOmittedFiles = (options.ioGuardOmittedFiles ?? []).filter(file => remaining.has(file));
     const classified = new Set([...missingPatchFiles, ...budgetOmittedFiles, ...ioGuardOmittedFiles]);
     return {
         missingPatchFiles,
@@ -303,6 +307,14 @@ function classifyOmittedDiffFiles(
         ioGuardOmittedFiles,
         unclassifiedFiles: omittedDiffFiles.filter(filename => !classified.has(filename)),
     };
+}
+
+function coverageLimitations(coverage?: OmittedCoverage): string {
+    if (!coverage?.covered) return '';
+    const { covered, reviews, uncovered } = coverage;
+    const refs = reviews.map(r => `#${r.pr} (\`${r.head.slice(0, 12)}\`, ${plural(r.files, 'file', 'files')})`).join(', ');
+    return `\n\n**Review limitations: sub-PR review coverage.** ${plural(covered, 'omitted file has', 'omitted files have')} passing reviews of the exact merged heads: ${refs}. ` +
+        (uncovered.length ? 'The remaining omitted files are listed below.' : 'No omitted files remain uncovered.');
 }
 
 function plural(count: number, singular: string, pluralForm: string): string {
