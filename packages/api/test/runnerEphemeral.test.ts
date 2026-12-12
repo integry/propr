@@ -76,7 +76,7 @@ test('lease expiry kills the direct process and ends the session without a remov
     assert.equal((await instance.request<'capabilities'>({ op: 'capabilities' })).restrictedNetwork, true);
     await instance.request<'start'>({ op: 'start', runId: 'lost', spec: {
         ...direct, network: { ...direct.network, policy: { mode: 'restricted' } }, args: ['-c', 'echo $$; exec sleep 60'],
-    }, files: [], leaseMs: 1500 });
+    }, files: [] });
     await instance.waitFor(() => !!instance.output('lost'));
     const pid = Number(instance.output('lost'));
     assert.ok(pid > 0);
@@ -87,6 +87,8 @@ test('lease expiry kills the direct process and ends the session without a remov
     await instance.waitFor(() => instance.forwards.some(frame => frame.action === 'data'));
     assert.equal(instance.forwards.find(frame => frame.action === 'data')?.dataBase64, Buffer.from('GET /api/mcp').toString('base64'));
     socket.end();
+    // Let the forward finish starting before testing expiry on a short lease.
+    await instance.request<'renew-lease'>({ op: 'renew-lease', runId: 'lost', leaseMs: 100 });
     await running;
     assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
     assert.equal(instance.reaped[0].runId, 'lost');
