@@ -22,7 +22,7 @@ import { commitStartedLoopState } from './ultrafixDeferredContinuationStore.js';
 import { recordStallReview, reviewStallStop, type UltrafixStallFields } from './ultrafixStall.js';
 import { initialUltrafixAction, nextActionAfterValidation, recordValidationStep, type UltrafixInitialAction, type UltrafixValidationCandidateComment as PendingReviewComment,
     type UltrafixValidationFields, type UltrafixValidationResult } from './ultrafixValidationStep.js';
-import { getActionCounts, ultrafixStepCycle, type UltrafixOutcome, type UltrafixValidationMode } from '@propr/shared';
+import { type StoredUltrafixRoles, getActionCounts, ultrafixStepCycle, type UltrafixOutcome, type UltrafixValidationMode } from '@propr/shared';
 export { getActionCounts } from '@propr/shared';
 import { ultrafixEndedEvent, ultrafixOutcomeFromCompletion, ultrafixStartedEvent, writeUltrafixJournalEvent as journal } from './ultrafixJournal.js';
 export {
@@ -52,7 +52,7 @@ export type UltrafixAction = 'review' | 'fix' | 'validate';
 // Its stop-notice fields (`lastScore`, `diskPressureWait`) live in `ultrafixDiskPressureWait.ts`,
 // its score history and stall count in `ultrafixStall.ts`.
 // Its validation mode and last validation result live in `ultrafixValidationStep.ts`.
-export interface UltrafixLoopState extends UltrafixLoopWaitFields, UltrafixStallFields, UltrafixValidationFields {
+export interface UltrafixLoopState extends StoredUltrafixRoles, UltrafixLoopWaitFields, UltrafixStallFields, UltrafixValidationFields {
     /** Repository owner */
     owner: string;
     /** Repository name */
@@ -65,8 +65,8 @@ export interface UltrafixLoopState extends UltrafixLoopWaitFields, UltrafixStall
     maxCycles: number;
     /** Seconds to pause between actions */
     pauseSeconds: number;
-    /** Model to use for reviews (empty string = default) */
-    reviewModel: string;
+    /** Model to use for reviews (empty string = default), plus optional `/ultrafix reviewers=<N>` override */
+    reviewModel: string; reviewPanelSize?: number;
     /** Current cycle number (starts at 0, incremented after each fix) */
     cycleCount: number;
     /** Number of completed review steps in this loop */
@@ -168,14 +168,14 @@ export interface ReviewDecisionInput {
     stallLimit?: number;
 }
 
-export interface StartLoopOptions {
+export interface StartLoopOptions extends StoredUltrafixRoles {
     owner: string;
     repo: string;
     pr: number;
     goal?: number;
     maxCycles?: number;
     pauseSeconds?: number;
-    reviewModel?: string;
+    reviewModel?: string; reviewPanelSize?: number;
     /** Validation before fixes; absent: `off`. */
     validation?: UltrafixValidationMode;
     workEpoch?: number;
@@ -230,10 +230,10 @@ export function createDefaultState(options: StartLoopOptions): UltrafixLoopState
         goal: options.goal ?? DEFAULT_GOAL,
         maxCycles: options.maxCycles ?? DEFAULT_MAX_CYCLES,
         pauseSeconds: options.pauseSeconds ?? DEFAULT_PAUSE_SECONDS,
-        reviewModel: options.reviewModel ?? '', ...(options.validation && options.validation !== 'off' ? { validationMode: options.validation } : {}),
-        cycleCount: 0,
-        reviewCount: 0,
-        fixCount: 0,
+        reviewModel: options.reviewModel ?? '', ...(options.reviewPanelSize !== undefined && { reviewPanelSize: options.reviewPanelSize }),
+        ...(options.validation && options.validation !== 'off' ? { validationMode: options.validation } : {}),
+        ...(options.fixModel && { fixModel: options.fixModel }), ...(options.pins && { pins: options.pins }),
+        cycleCount: 0, reviewCount: 0, fixCount: 0,
         lastAction: null,
         lastActionTimestamp: null,
         active: true,

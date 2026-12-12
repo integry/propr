@@ -49,7 +49,16 @@ await mock.module('../packages/core/src/services/agentTankBundledRunner.js', { n
 } });
 await mock.module('../packages/core/src/utils/tokenCalculation.js', { namedExports: { estimateTokens: () => 1 } });
 await mock.module('../packages/core/src/agents/agentCapacity.js', { namedExports: { AgentCapacityError: Error, agentAliasHasCapacity: async () => true } });
-const { SyntheticRoutingService } = await import('../packages/core/src/services/syntheticRoutingService.js');
+const { SyntheticRoutingService, inspectSyntheticUsage, AliasSpecificAgentTankSnapshotProvider } =
+  await import('../packages/core/src/services/syntheticRoutingService.js');
+await mock.module('@propr/core', { namedExports: { inspectSyntheticUsage, AliasSpecificAgentTankSnapshotProvider } });
+const { eligiblePanelCandidates } = await import('../src/jobs/reviewPanelSelection.js');
+
+function selectPanel() {
+  return eligiblePanelCandidates([{
+    agentAlias: 'fallback', model: 'gpt-5-mini', providerFamily: 'openai', usageLimits: { sessionMaxPercent: 80 },
+  }]);
+}
 
 function route(aliases: string[], failPrimary?: () => Promise<void>) {
   const members = aliases.map(alias => ({
@@ -122,6 +131,25 @@ test('mid-call failover waits beyond the queue preflight deadline for the same s
   await queued;
   assert.equal(result.response, 'fallback');
   assert.equal(starts, 1, 'preflight and execution share a single refresh');
+});
+
+test('a cold review panel shares the execution probe beyond the brief preflight wait', { timeout: 12_000 }, async () => {
+  let starts = 0;
+  probe = async () => { starts++; await delay(3_000); return 12; };
+  const [panel, selection] = await withPublication(() => Promise.all([selectPanel(), route(['fallback']).select()]));
+  assert.equal(selection.physicalAgentAlias, 'fallback');
+  assert.deepEqual(panel.map(member => member.agentAlias), ['fallback']);
+  assert.deepEqual(await selectPanel(), panel, 'cold and cached admissions agree');
+  assert.equal(starts, 1);
+});
+
+test('a panel refuses a genuinely timed-out probe until its late measurement is available', { timeout: 5000 }, async () => {
+  let starts = 0;
+  probe = async () => { starts++; await delay(1_000); return 12; };
+  process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS = '150';
+  await withPublication(() => assert.rejects(selectPanel(), /No eligible reviewers/));
+  assert.deepEqual((await selectPanel()).map(member => member.agentAlias), ['fallback']);
+  assert.equal(starts, 1);
 });
 
 test('a configured probe timeout fails closed, without cancelling the late capped measurement', { timeout: 5000 }, async () => {

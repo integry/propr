@@ -513,6 +513,17 @@ test('the MCP pull request surface lists, correlates, comments, routes models an
       assert.equal(bounded.scanTruncated, false);
     });
 
+    await t.test('both Ultrafix start tools post the requested role pins as a real command; unsafe model text cannot be posted', async () => {
+      const roles = { reviewModel: 'review:r', fixModel: 'work:f', independent: true };
+      for (const name of ['run_ultrafix', 'start_ultrafix']) {
+        await mutate(name, { repository: 'acme/repo', pullRequest: 42, expectedHead: 'a'.repeat(40), ...roles });
+        assert.match(comments.at(-1)!.body, /model=review:r fixModel=work:f independent=true/);
+        const count = comments.length;
+        await assert.rejects(mutate(name, { repository: 'acme/repo', pullRequest: 42, expectedHead: 'a'.repeat(40), ...roles, reviewModel: 'foo\n/merge' }));
+        assert.equal(comments.length, count);
+      }
+    });
+
     await t.test('every new tool declares its scope, strict schema and write posture', async () => {
       assert.equal(tool('list_pull_requests').readOnly, true);
       assert.equal(tool('list_pull_requests').scope, 'read');
