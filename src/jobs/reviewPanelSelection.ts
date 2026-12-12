@@ -1,5 +1,5 @@
-import type { SyntheticAgentConfig } from '@propr/shared';
-import type { AgentRegistry } from '@propr/core';
+import type { SyntheticAgentConfig, SyntheticUsageLimits } from '@propr/shared';
+import { AliasSpecificAgentTankSnapshotProvider, inspectSyntheticUsage, type AgentRegistry } from '@propr/core';
 import type { Logger } from 'pino';
 import type { ReviewAssignment } from './prReviewRunner.js';
 
@@ -11,6 +11,7 @@ export interface ReviewAuthorIdentity {
 
 export interface ReviewPanelCandidate extends ReviewAssignment {
     providerFamily: string;
+    usageLimits?: SyntheticUsageLimits;
 }
 
 export interface SelectReviewPanelInput {
@@ -113,10 +114,11 @@ export function expandSyntheticPoolCandidates(
     const candidates: ReviewPanelCandidate[] = [];
     for (const member of enabledMembers) {
         const directAgent = registry.getAgentByAlias(member.directAgentAlias);
-        if (directAgent && !directAgent.config.enabled) continue;
-        const agentType = directAgent?.config.type;
+        if (!directAgent?.config.enabled) continue;
+        const agentType = directAgent.config.type;
         candidates.push({
             agentAlias: member.directAgentAlias,
+            ...(member.usageLimits && { usageLimits: member.usageLimits }),
             model: member.model,
             label: `${member.directAgentAlias}:${member.model}`,
             providerFamily: inferProviderFamily(member.model, member.directAgentAlias, agentType),
@@ -124,6 +126,24 @@ export function expandSyntheticPoolCandidates(
     }
 
     return candidates;
+}
+
+/** Expanded members are routed as physical agents, so apply their pool limits before filling panel slots. */
+export async function eligiblePanelCandidates(candidates: ReviewPanelCandidate[]): Promise<ReviewPanelCandidate[]> {
+    if (!candidates.some(candidate => candidate.usageLimits)) return candidates;
+    const provider = new AliasSpecificAgentTankSnapshotProvider();
+    const eligible = await Promise.all(candidates.map(async candidate => {
+        if (!candidate.usageLimits) return true;
+        const usage = await inspectSyntheticUsage({
+            directAgentAlias: candidate.agentAlias,
+            usageLimits: candidate.usageLimits,
+        }, provider);
+        return 'headroom' in usage;
+    }));
+    const available = candidates.filter((_, index) => eligible[index]);
+    // Never silently fall through to a direct default and bypass the same member's cap.
+    if (!available.length) throw new Error('No eligible reviewers: usage caps reached or fresh usage unavailable');
+    return available;
 }
 
 function candidateKey(c: Pick<ReviewAssignment, 'agentAlias' | 'model'>): string {

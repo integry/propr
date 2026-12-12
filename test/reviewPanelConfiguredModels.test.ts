@@ -70,6 +70,31 @@ test('an empty reviewer list falls back to expanding the requested Synthetic poo
     assert.deepEqual(assignments.map(a => a.model), ['claude-opus-5-5', 'gpt-6.2-astra']);
 });
 
+test('unregistered direct agents cannot consume panel slots when their pool members are still enabled', async t => {
+    configuredModels = ['herc:reviewer'];
+    const lookup = registry.getAgentByAlias;
+    t.mock.method(registry, 'getAgentByAlias', (alias: string) => alias === 'claude' ? undefined : lookup(alias));
+    const assignments = await resolveReviewAssignments(undefined, null, logger as any, { ultrafixPanel: panel });
+    assert.deepEqual(assignments.map(a => a.agentAlias), ['codex', 'antigravity']);
+});
+
+test('panel expansion respects member usage caps and unavailable snapshots before assigning slots', async t => {
+    configuredModels = ['herc:reviewer'];
+    const members = SYNTHETIC_AGENTS[0].models[0].members;
+    t.after(() => { for (const member of members) delete member.usageLimits; });
+    members[0].usageLimits = { sessionMaxPercent: 50 };
+    members[1].usageLimits = { weeklyMaxPercent: 80 };
+    t.mock.method(actualCore.AliasSpecificAgentTankSnapshotProvider.prototype, 'getSnapshot',
+        async (alias: string) => alias === 'antigravity' ? null
+            : { directAgentAlias: alias, capturedAt: new Date(), sessionPercent: 95, weeklyPercent: 79 });
+    const assignments = await resolveReviewAssignments(undefined, null, logger as any, { ultrafixPanel: panel });
+    assert.deepEqual(assignments.map(a => a.agentAlias), ['codex', 'antigravity']);
+    members[1].usageLimits = { weeklyMaxPercent: 79 };
+    members[2].usageLimits = { sessionMaxPercent: 75 };
+    await assert.rejects(resolveReviewAssignments(['claude:claude-opus-5-5'], null, logger as any, { ultrafixPanel: panel }),
+        /no eligible reviewers/i, 'a completely capped panel must not fall through to a direct model');
+});
+
 after(async () => {
     await actualCore.closeConnection();
 });
