@@ -229,6 +229,53 @@ test('every continuation restates all scope accepted so far, recording only the 
     assert.equal(outcome.applied.size, 3);
 });
 
+test('an update arriving during the second continuation still gets its own safe turn', async () => {
+    const { redis, deps } = fixture();
+    const prompts: string[] = [];
+    const timeline: Array<[string, string]> = [];
+    const comments = ['Add logging.', 'Rotate the logs.', 'Keep seven days.'];
+    const outcome = await runIssueUpdateTurns({
+        read: () => readIssueUpdates(redis, target, since),
+        canContinue: async () => true,
+        execute: async (prompt, continuation) => {
+            const turn = prompts.length;
+            assert.equal(continuation, turn > 0);
+            prompts.push(prompt);
+            if (turn < comments.length) {
+                const event = comment(sender, comments[turn]);
+                event.comment.id += turn;
+                event.comment.created_at = new Date(since + (turn + 2) * 60_000).toISOString();
+                await processIssueUpdate(event, `during-${turn}`, deps);
+                assert.equal(prompts.length, turn + 1, 'turns must not overlap');
+            }
+            return { success: true };
+        },
+        record: async (updates, status) => { for (const update of updates) timeline.push([update.text, status]); },
+    });
+    assert.equal(prompts.length, 4);
+    assert.deepEqual(promptHistory(prompts[3]).map(entry => [entry.issueComment, entry.status]), [
+        ['Add logging.', 'applied_earlier'], ['Rotate the logs.', 'applied_earlier'], ['Keep seven days.', 'new'],
+    ]);
+    assert.deepEqual(timeline, comments.map(text => [text, 'applied']));
+    assert.equal(outcome.applied.size, 3);
+});
+
+test('a failed continuation leaves updates received during it available for redirection', async () => {
+    const first = identifyIssueUpdate(comment())!;
+    const second = { ...first, id: 'later', commentId: 34, time: first.time + 1000, text: 'Keep seven days.' };
+    let turns = 0;
+    const timeline: Array<[string, string]> = [];
+    const outcome = await runIssueUpdateTurns({
+        read: async () => [first, second].slice(0, turns),
+        canContinue: async () => true,
+        execute: async () => ({ success: ++turns === 1 }),
+        record: async (updates, status) => { for (const update of updates) timeline.push([update.id, status]); },
+    });
+    assert.equal(turns, 2);
+    assert.deepEqual(timeline, [[first.id, 'agent_failed'], [second.id, 'no_boundary']]);
+    assert.equal(outcome.applied.size, 0);
+});
+
 test('text from a rejected edit never appears as an addition in an accepted body diff', async () => {
     const original = 'Intro\nUse PostgreSQL\nOutro';
     // A rejected edit inserted an instruction; an authorized edit then changed the lines around it.

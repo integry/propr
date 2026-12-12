@@ -227,15 +227,18 @@ export async function runIssueUpdateTurns<Result extends { success: boolean }>(o
     inContext = options.ordinaryContext?.(first) ?? inContext;
     let result = await run(first.filter(update => !inContext(update)), false, first.filter(inContext));
     initial.outcome = result.success ? 'applied' : 'agent_failed';
-    // Normal providers do not all expose a live steer channel. Run the new
-    // instructions against the same worktree at the next safe turn boundary.
-    for (let pass = 0; result.success && pass < 2; pass++) {
-        const pending = await readPending();
-        if (!pending.length || !await options.canContinue()) break;
+    // Each successful turn is another safe boundary, even if it was itself a
+    // continuation. Only unseen updates can start a turn. Once this read is
+    // empty, later arrivals belong to the retained PR drain.
+    let pending = await readPending();
+    while (pending.length && await options.canContinue()) {
+        if (!result.success) {
+            await options.record(pending, 'no_boundary', true);
+            break;
+        }
         result = await run(pending, true);
+        pending = await readPending();
     }
-    const remaining = await readPending();
-    if (remaining.length && await options.canContinue()) await options.record(remaining, 'no_boundary', true);
     return { result, applied, contextSettled };
 }
 
