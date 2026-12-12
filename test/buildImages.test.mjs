@@ -162,6 +162,25 @@ describe('build-images publication reconciliation', () => {
     assert.equal(tags.some(tag => tag.endsWith(':1.2.3') || tag.endsWith(':latest')), false);
   });
 
+  test('dev companions carry the channel and source revision without changing release images', () => {
+    for (const channel of ['dev', 'stable']) {
+      const root = createFixture();
+      const result = runBuild(root,
+        ['--sha-only', '--only', 'agent,ui,docs', '--platform', 'linux/amd64'], { PROPR_BUILD_CHANNEL: channel });
+      assert.equal(result.status, 0, result.stderr);
+      const commands = readDockerLog(root);
+      assert.equal(commands.length, 3);
+      for (const [index, name] of ['ui', 'docs', 'agent'].entries()) {
+        const build = commands[index];
+        assert.equal(build[0], 'build');
+        assert.equal(build.includes('dev.propr.channel=dev'), channel === 'dev');
+        assert.ok(build.includes(`org.opencontainers.image.revision=${FULL_SHA}`));
+        assert.deepEqual(build.flatMap((arg, i) => arg === '-t' ? [build[i + 1]] : []),
+          [`registry.example/propr/${name}:${FULL_SHA}`]);
+      }
+    }
+  });
+
   test('SHA-only preview preparation cannot be combined with publication', () => {
     const root = createFixture();
     const result = runBuild(root, ['--sha-only', '--push', '--only', 'app']);
