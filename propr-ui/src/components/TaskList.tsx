@@ -6,6 +6,7 @@ import { useSocket } from '../contexts/useSocket';
 import type { RepoOption } from './RepositorySelector';
 import type { Task, TaskGroup, TaskListProps } from './TaskList/types';
 import { Filters } from './TaskList/Filters';
+import { useTaskColumns } from './TaskList/useTaskColumns';
 import { Pagination } from './TaskList/Pagination';
 import {
   DashboardLoadingState,
@@ -384,8 +385,11 @@ const TaskList: React.FC<TaskListProps> = ({ limit, showViewAll = false, hideFil
   // Back to this list (from a task's page, or from the next page) returns to where it was scrolled.
   const scrollRestoration = useListScrollRestoration(scopeState.kind === 'ready' && !hideFilters);
 
+  const columnSettings = useTaskColumns();
+
   // Shared filter props
   const filterProps = {
+    columnSettings,
     hideFilters,
     showViewAll,
     filter,
@@ -482,7 +486,7 @@ const TaskList: React.FC<TaskListProps> = ({ limit, showViewAll = false, hideFil
             <p className="text-gray-500">No tasks found — try clearing filters, or start one by creating a plan or adding your ProPR trigger label to a GitHub issue.</p>
           </div>
         ) : (
-          <TaskTableContent {...tableContentProps} />
+          <TaskTableContent {...tableContentProps} columns={columnSettings.columns} />
         )}
       </div>
 

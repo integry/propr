@@ -12,6 +12,13 @@
 .task-query-tools .task-assignee-filter { flex: 0 1 11rem; }
 .task-assignee-filter-icon { display: none; }
 
+/* Match the ledger's table breakpoint. Card metadata never depends on which
+   columns fit a table, including when a task opens beside the list. */
+.task-column-picker { display: none; }
+@container task-filters (min-width: 56rem) {
+  .task-column-picker { display: block; }
+}
+
 .task-filters .task-repo-filter > button,
 .task-filters .task-assignee-filter > button,
 .task-filters .task-search > input {

@@ -6,10 +6,13 @@ import { useIsMobile } from '../../hooks/useIsMobile';
 import { ListSearchInput } from '../ListSearchInput';
 import { TASK_SEARCH_MAX_LENGTH } from './searchLimits';
 import { AssigneeFilter } from './AssigneeFilter';
+import { ColumnPicker } from './ColumnPicker';
+import type { TaskColumnSettings } from './useTaskColumns';
 import './task-filters.css';
 import { PageHeading } from '../ui/PageHeading';
 
 interface FiltersProps {
+  columnSettings?: TaskColumnSettings;
   hideFilters?: boolean;
   showViewAll?: boolean;
   filter: string;
@@ -111,6 +114,7 @@ const RepoFilter: React.FC<Pick<FiltersProps, 'repoFilter' | 'setRepoFilter' | '
 export const Filters: React.FC<FiltersProps> = ({
   hideFilters,
   showViewAll,
+  columnSettings,
   filter,
   setFilter,
   repoFilter,
@@ -190,6 +194,7 @@ export const Filters: React.FC<FiltersProps> = ({
         {search}
         {repository}
         {assignee}
+        {columnSettings && <ColumnPicker {...columnSettings} />}
       </div>
     </div>
   );
