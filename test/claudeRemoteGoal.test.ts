@@ -554,6 +554,51 @@ describe('Claude goal protocol on a remote runtime', () => {
         assert.deepEqual(state.delivered, ['continued']);
     });
 
+    test('a correction before Claude saves a checkpoint acknowledgement retries it once in the same attempt', async () => {
+        const state = harness();
+        const held: Array<string | null> = [];
+        state.control.holdCheckpointFeedback = async feedback => { held.push(feedback); };
+        const { launch, steps } = fakeRemote(dir('protocol-retry-ack'), [
+            { lines: [init(), assistant(CHECKPOINT)], waitForInterrupt: true, appends: [RECEIVED, goalSet(), assistant(CHECKPOINT), goalEvaluated(false)] },
+            { lines: [init()], waitForInterrupt: true, appends: [assistant('interrupted'), goalEvaluated(false)] },
+            { lines: [init()], waitForInterrupt: true, appends: [RECEIVED, goalEvaluated(false)] },
+            { lines: [init(), result('done')], appends: [RECEIVED, goalEvaluated(true)] },
+        ]);
+        // Only the second interrupted step saves the user message in the transcript.
+        state.control.setActiveTurn = async turn => {
+            if (turn && steps.length === 2) state.snapshot.pendingInputs.push({ id: 'one', message: 'Handle negatives.', sequence: 1 });
+            if (turn && steps.length === 3) state.snapshot.pendingInputs.push({ id: 'two', message: 'Test zero.', sequence: 2 });
+        };
+        const response = await executeClaudeRemoteGoal(goalOptions(state), launch);
+        assert.equal(response.success, true, response.error);
+        assert.deepEqual(steps.map(step => step.interrupted), [true, true, true, false]);
+        const ack = 'ProPR accepted and published your checkpoint as commit abc1234. Continue working toward the goal.';
+        assert.deepEqual(messages(steps[1]), [ack]);
+        assert.deepEqual(messages(steps[2]), [ack + '\n\nHandle negatives.']);
+        assert.deepEqual(messages(steps[3]), ['Test zero.']);
+        assert.deepEqual(state.delivered, ['one', 'two']);
+        assert.deepEqual(held, [ack, null]);
+    });
+
+    test('a boundary before Claude re-arms a continued goal preserves its held acknowledgement', async () => {
+        const store = dir('protocol-rearm-ack');
+        fs.writeFileSync(path.join(store, TRANSCRIPT), [goalSet(), goalEvaluated(true), ''].join('\n'));
+        const state = harness();
+        const { launch, steps } = fakeRemote(store, [
+            { lines: [init()], waitForInterrupt: true, appends: [assistant('stopped before /goal')] },
+            { lines: [init(), result('done')], appends: [goalSet(), RECEIVED, goalEvaluated(true)] },
+        ]);
+        state.control.setActiveTurn = async turn => {
+            if (turn && steps.length === 1) state.snapshot.controlGeneration++;
+        };
+        const response = await executeClaudeRemoteGoal(goalOptions(state, {
+            resumeSessionId: SESSION, continueTerminalGoal: true, initialGoalFeedback: 'Acknowledged checkpoint.',
+        }), launch);
+        assert.equal(response.success, true, response.error);
+        assert.equal(steps[0].interrupted, true);
+        assert.deepEqual(messages(steps[1]), [COMMAND, 'Acknowledged checkpoint.']);
+    });
+
     test('a correction stays pending when the saved transcript does not hold it, and the next step sends it again', async () => {
         const store = dir('protocol-unreceived');
         fs.writeFileSync(path.join(store, TRANSCRIPT), `${goalSet()}\n`);

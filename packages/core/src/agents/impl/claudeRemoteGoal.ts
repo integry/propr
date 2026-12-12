@@ -583,13 +583,15 @@ class ClaudeRemoteGoalProtocol {
                 return { status: 'interrupted', error: 'Goal stopped before Claude re-armed the native goal' };
             }
             if (current.requestedModel !== this.model) return modelChangedCompletion();
-            if (interrupted && controlBoundary) return this.nextMessage(undefined, true);
+            if (interrupted && controlBoundary) return this.nextMessage(message.feedback, true);
             const error = output.lastResult?.isError && output.lastResult.text;
             return { status: 'failed', error: error || 'Claude did not re-arm the continued native goal' };
         }
         // Settled only once the saved transcript holds them; otherwise they stay
         // pending, so the next step (or a Continue) sends them again.
-        if ((message.inputIds.length || message.feedback) && await this.inputsReceived(message, priorTranscript, state)) {
+        const delivered = (message.inputIds.length > 0 || !!message.feedback)
+            && await this.inputsReceived(message, priorTranscript, state);
+        if (delivered) {
             for (const id of message.inputIds) await this.control.markInputDelivered(id, turnId);
             if (message.feedback) await this.control.holdCheckpointFeedback?.(null);
         }
@@ -597,13 +599,16 @@ class ClaudeRemoteGoalProtocol {
         // Kept with the goal until a saved transcript holds it: a stop before Claude
         // takes in the next step's message would otherwise lose the acknowledgement.
         if (feedback) await this.control.holdCheckpointFeedback?.(feedback);
+        // A correction can restart the step without starting a new attempt.
+        // Match the durable hold: retry unconfirmed feedback ahead of the new input.
+        const nextFeedback = feedback ?? (delivered ? undefined : message.feedback);
         const latest = await this.control.load();
         const stop = stopRequested ?? latest.desiredState;
         const stopState = stop === 'running' ? null : stop;
         if (state.status === 'complete' && stopState !== 'cancelled') {
             this.recordGoal('complete', state);
             await this.settleUndeliveredInputs();
-            if (feedback || message.feedback) await this.control.holdCheckpointFeedback?.(null);
+            if (nextFeedback) await this.control.holdCheckpointFeedback?.(null);
             return { status: 'completed' };
         }
         if (state.status === 'failed') {
@@ -643,7 +648,7 @@ class ClaudeRemoteGoalProtocol {
         if (counters.nudges > MAX_UNEXPLAINED_TURN_ENDS) {
             return { status: 'failed', error: 'Claude repeatedly ended its turn while the native goal remained unmet' };
         }
-        return this.nextMessage(feedback, goalMissing);
+        return this.nextMessage(nextFeedback, goalMissing);
     }
 }
 

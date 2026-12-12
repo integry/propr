@@ -451,6 +451,30 @@ describe('Codex goal protocol on a remote runtime', () => {
         assert.equal(state.held, null, 'delivered acknowledgements are released');
     });
 
+    test('a correction before Codex delivers a checkpoint acknowledgement retries it once in the same attempt', async () => {
+        const state = harness();
+        const { launch, steps } = fakeRemote(dir('protocol-retry-ack'), [
+            { lines: [threadLine(), marker('propr/step/armed'), agentMessage(CHECKPOINT), stepEnd('checkpoint', 'paused')] },
+            { lines: [threadLine(), marker('propr/step/armed')], waitForInterrupt: true, afterInterrupt: [stepEnd('stopped', 'paused')] },
+            { lines: [threadLine(), marker('propr/step/delivered', { turnId: 'turn-3' })], waitForInterrupt: true, afterInterrupt: [stepEnd('stopped', 'paused')] },
+            { lines: [threadLine(), marker('propr/step/delivered', { turnId: 'turn-4' }), stepEnd('goal', 'complete')] },
+        ]);
+        // The first interrupted step has no delivery marker; the second has one.
+        state.control.setActiveTurn = async turn => {
+            if (turn && steps.length === 2) state.snapshot.pendingInputs.push({ id: 'one', message: 'Handle negatives.', sequence: 1 });
+            if (turn && steps.length === 3) state.snapshot.pendingInputs.push({ id: 'two', message: 'Test zero.', sequence: 2 });
+        };
+        const response = await executeCodexRemoteGoal(goalOptions(state), launch);
+        assert.equal(response.success, true, response.error);
+        assert.deepEqual(steps.map(step => step.interrupted), [false, true, true, false]);
+        const ack = 'ProPR accepted and published your checkpoint as commit abc1234. Continue working toward the goal.';
+        assert.deepEqual(steps[1].plan.messages, [ack]);
+        assert.deepEqual(steps[2].plan.messages, [ack, 'Handle negatives.']);
+        assert.deepEqual(steps[3].plan.messages, ['Test zero.']);
+        assert.deepEqual(state.delivered, ['one', 'two']);
+        assert.equal(state.held, null);
+    });
+
     test('the step end the live stream missed is read from the run\'s recorded output', async () => {
         const state = harness();
         const { launch, steps } = fakeRemote(dir('protocol-recorded-end'), [

@@ -633,7 +633,8 @@ class CodexRemoteGoalProtocol {
             await this.options.onGoalRearmed?.();
         }
         // The message reached the native turn and the saved thread holds it.
-        if (!this.rearmPending && output.delivered !== undefined) {
+        const delivered = !this.rearmPending && output.delivered !== undefined;
+        if (delivered) {
             for (const id of message.inputIds) await this.control.markInputDelivered(id, output.delivered || turnId);
             if (message.feedback) await this.control.holdCheckpointFeedback?.(null);
         }
@@ -643,6 +644,9 @@ class CodexRemoteGoalProtocol {
         // Kept with the goal until a step delivers it: a stop before Codex takes in
         // the next step's message would otherwise lose the acknowledgement.
         if (feedback) await this.control.holdCheckpointFeedback?.(feedback);
+        // A correction can restart the step without starting a new attempt.
+        // Match the durable hold: retry unconfirmed feedback ahead of the new input.
+        const nextFeedback = feedback ?? (delivered ? undefined : message.feedback);
         const current = await this.control.load();
         const stop = observedStop ?? (current.desiredState === 'running' ? null : current.desiredState);
         const goalStatus = end?.goal?.status;
@@ -656,7 +660,7 @@ class CodexRemoteGoalProtocol {
             for (const input of current.pendingInputs.filter(pending => !message.inputIds.includes(pending.id))) {
                 await this.control.markInputUndeliverable(input.id, 'Codex native goal completed before this input could be delivered');
             }
-            if (feedback || message.feedback) await this.control.holdCheckpointFeedback?.(null);
+            if (nextFeedback) await this.control.holdCheckpointFeedback?.(null);
             return { status: 'completed' };
         }
         if (stop) return { status: 'interrupted', error: 'Goal stopped at a provider turn boundary' };
@@ -683,7 +687,7 @@ class CodexRemoteGoalProtocol {
         if (counters.nudges > MAX_UNEXPLAINED_TURN_ENDS) {
             return { status: 'failed', error: 'Codex repeatedly ended its goal step without progress' };
         }
-        return this.nextMessage(feedback);
+        return this.nextMessage(nextFeedback);
     }
 }
 
