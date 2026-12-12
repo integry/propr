@@ -1,13 +1,19 @@
 import React from 'react';
 import type { AgentUsageData } from '../api/revertApi';
-import { accountStatusLabel, getStatusColor, getTextColor, type UsageMetric } from './agentTankMetrics';
+import { getStatusColor, getTextColor, type UsageMetric } from './agentTankMetrics';
+import { currentQuotaError, humanizeQuotaError, quotaErrorBadge, quotaStateLabel } from './agentTankQuotaError';
 
 // A row whose provider rejected the account's login: no usage can be measured until it logs in again.
 export const LOGIN_EXPIRED_LABEL = 'Login expired';
 
-// Right-hand cell of a provider row: login expired, error, or the collapsed row's primary bar.
-export const AgentRowStatus: React.FC<{ agent: AgentUsageData; primaryMetric?: UsageMetric | null; expanded: boolean }> = ({
-  agent, primaryMetric, expanded,
+// Right-hand cell of a provider row: login expired, quota error, or the collapsed row's primary bar.
+export const AgentRowStatus: React.FC<{
+  agent: AgentUsageData;
+  primaryMetric?: UsageMetric | null;
+  expanded: boolean;
+  quotaErrorDetail?: string;
+}> = ({
+  agent, primaryMetric, expanded, quotaErrorDetail,
 }) => {
   if (agent.authError === 'expired') {
     return (
@@ -20,10 +26,16 @@ export const AgentRowStatus: React.FC<{ agent: AgentUsageData; primaryMetric?: U
       </span>
     );
   }
-  const stateLabel = accountStatusLabel(agent);
-  if (stateLabel) return <span className="flex-none text-[10px] text-slate-500" title={agent.error ?? undefined}>{stateLabel}</span>;
-  if (agent.error && !primaryMetric?.stale) {
-    return <span className="flex-none text-[10px] leading-none text-red-500">Error</span>;
+  const stateLabel = quotaStateLabel(agent);
+  if (stateLabel) return <span className="flex-none text-[10px] text-slate-500" title={quotaErrorDetail ?? agent.error ?? undefined}>{stateLabel}</span>;
+  const error = currentQuotaError(agent);
+  const errorText = quotaErrorDetail ?? (error ? humanizeQuotaError(error) : undefined);
+  if (errorText) {
+    return (
+      <span className="flex-none text-[10px] leading-none text-red-500" title={errorText}>
+        {quotaErrorBadge(errorText)}
+      </span>
+    );
   }
   if (!primaryMetric || expanded) return null;
   return (

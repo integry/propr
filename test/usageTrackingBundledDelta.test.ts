@@ -26,7 +26,7 @@ await mock.module('../packages/core/src/utils/logger.js', {
 import type { AgentStatusResponse } from '../packages/core/src/services/agentTankTypes.js';
 
 const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
-await (await import('../packages/core/src/db/migrations/20261211020000_account_usage_snapshots.js')).up(db);
+await (await import('./helpers/accountUsageSnapshots.js')).up(db);
 after(() => db.destroy());
 await mock.module('../packages/core/src/db/connection.js', { namedExports: { db } });
 await mock.module('../packages/core/src/utils/eventPublisher.js', { namedExports: { getEventPublisher: () => ({ publishUsageUpdate: async () => true }) } });

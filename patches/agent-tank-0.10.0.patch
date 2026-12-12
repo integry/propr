@@ -112,7 +112,7 @@ index 0000000..5be2e0e
 +
 +module.exports = { readRecentFableAllowance };
 diff --git a/src/agents/claude.js b/src/agents/claude.js
-index 0390da1..e8ce8fa 100644
+index 0390da1..293c351 100644
 --- a/src/agents/claude.js
 +++ b/src/agents/claude.js
 @@ -4,11 +4,12 @@ const { BaseAgent } = require('./base.js');
@@ -137,21 +137,60 @@ index 0390da1..e8ce8fa 100644
      this.useApi = options.useApi || false;
      this._apiResponse = null; // Stores the API response when using direct API
      // PTY default: 600s (10 minutes), API mode: 60s (1 minute)
-@@ -176,6 +178,7 @@ class ClaudeAgent extends BaseAgent {
+@@ -77,7 +79,7 @@ class ClaudeAgent extends BaseAgent {
+       }, (res) => {
+         let data = '';
+         res.on('data', (chunk) => { data += chunk; });
+-        res.on('end', () => resolve({ statusCode: res.statusCode, body: data }));
++        res.on('end', () => resolve({ statusCode: res.statusCode, body: data, retryAfter: res.headers['retry-after'] }));
+       });
+       req.on('error', (err) => resolve({ statusCode: 0, body: err.message }));
+       req.on('timeout', () => { req.destroy(); resolve({ statusCode: 0, body: 'timeout' }); });
+@@ -118,6 +120,14 @@ class ClaudeAgent extends BaseAgent {
+       return null;
+     }
+ 
++    if (result.statusCode === 429) {
++      const retrySec = Number.parseInt(String(result.retryAfter || ''), 10);
++      const detail = Number.isFinite(retrySec) && retrySec > 0 ? ` (HTTP 429, retry after ${retrySec}s)` : ' (HTTP 429)';
++      this._lastApiRateLimitError = `Claude usage API rate limited${detail}`;
++      logger.agent(this.name, this._lastApiRateLimitError);
++      return null;
++    }
++
+     if (result.statusCode === 0) {
+       logger.agent(this.name, 'API request error:', result.body);
+     } else {
+@@ -176,6 +186,8 @@ class ClaudeAgent extends BaseAgent {
     * Falls back to PTY if API fails
     */
    async runCommand() {
 +    this._cachedPtyFable = null;
++    this._lastApiRateLimitError = null;
      if (this.useApi) {
        logger.agent(this.name, 'Attempting direct API fetch...');
        const apiResponse = await this._runWithApi();
-@@ -189,7 +192,12 @@ class ClaudeAgent extends BaseAgent {
+@@ -183,13 +195,26 @@ class ClaudeAgent extends BaseAgent {
+         this._apiResponse = apiResponse;
+         return API_RESPONSE_SENTINEL;
+       }
++      if (this._lastApiRateLimitError) {
++        const message = this._lastApiRateLimitError;
++        this._lastApiRateLimitError = null;
++        throw new Error(message);
++      }
+       logger.agent(this.name, 'API fetch failed, falling back to PTY');
+       // Reset minRefreshInterval to PTY default for fallback
+       this.minRefreshInterval = 600;
      }
  
      // Fall back to PTY command execution
 -    return super.runCommand();
 +    const output = await super.runCommand();
 +    const parsed = parsePtyOutput(this.stripAnsi(output));
++    if (!parsed.session && !parsed.weekly && !parsed.weeklyAll && !parsed.weeklyFable) {
++      throw new Error('Claude returned no usage data');
++    }
 +    if (parsed.session && parsed.weeklyAll && !parsed.weeklyFable) {
 +      this._cachedPtyFable = readRecentFableAllowance(this.configPath);
 +    }
@@ -159,7 +198,7 @@ index 0390da1..e8ce8fa 100644
    }
  
    getTimeout() { return 30000; }
-@@ -202,11 +210,36 @@ class ClaudeAgent extends BaseAgent {
+@@ -202,11 +227,36 @@ class ClaudeAgent extends BaseAgent {
  
    isReadyForCommands(output) {
      const clean = this.stripAnsi(output);
@@ -196,7 +235,7 @@ index 0390da1..e8ce8fa 100644
      const patterns = ['Do you trust', 'trust the files', 'trust this folder', 'Trust this workspace', 'allow access'];
      if (!patterns.some(p => output.toLowerCase().includes(p.toLowerCase()))) return false;
      logger.agent(this.name, 'Detected trust prompt, auto-accepting...');
-@@ -355,7 +388,10 @@ class ClaudeAgent extends BaseAgent {
+@@ -355,7 +405,10 @@ class ClaudeAgent extends BaseAgent {
      }
  
      // Delegate to PTY output parser module

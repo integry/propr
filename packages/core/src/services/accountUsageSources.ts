@@ -6,6 +6,7 @@ import { bindAccountUsageIdentity } from './accountUsageIdentity.js';
 import type { AgentConfig } from '../agents/types.js';
 import { getEventPublisher } from '../utils/eventPublisher.js';
 import { AccountUsageLedger, ACCOUNT_USAGE_FRESH_MS, usageAccount, type AccountUsage, type UsageAccount, type UsageSample } from './accountUsageLedger.js';
+import { classifyUsageFailure, describeUsageFailure, type UsageFailure } from './accountUsageFailure.js';
 import { windowMetricKey } from './accountUsageDelta.js';
 import { normalizeUsageWindows } from './agentTankAccountUsage.js';
 import { isCanonicalAgentTankProvider, parseAgentTankStatus, toAgentTankAgent, toProprAgent, type AgentStatusResponse } from './agentTankTypes.js';
@@ -72,11 +73,12 @@ async function externalMeasurement(source: Source) {
   return exact === null && source.legacyAgy ? probe('agy') : exact;
 }
 
-async function measure(source: Source, options: ReadOptions): Promise<UsageSample | undefined> {
+async function measure(source: Source, options: ReadOptions, lastSuccessAt?: number): Promise<UsageSample | UsageFailure | undefined> {
   const { agent, account, settings } = source;
   const status = settings.mode === 'bundled'
-    ? await (await import('./agentTankBundledRunner.js')).probeBundledUsageAccount(agent, options.operator)
+    ? await (await import('./agentTankBundledRunner.js')).probeBundledUsageAccount(agent, options.operator, lastSuccessAt)
     : await externalMeasurement(source);
+  if (status?.error && settings.mode === 'bundled' && account.provider === 'claude') return classifyUsageFailure(status.error);
   if (!status || status.error || status.isRefreshing || !status.lastUpdated) return;
   const captured = new Date(status.lastUpdated);
   if (!Number.isFinite(captured.getTime())) return;
@@ -91,8 +93,9 @@ async function readFromStore(source: Source, options: ReadOptions): Promise<Acco
   if (options.refresh === false) return cached;
   const retryPartial = !options.force && cached.state === 'fresh' && !!cached.sample && !!options.retryPartial?.(cached.sample);
   if (!options.force && cached.state === 'fresh' && !retryPartial) return cached;
-  return store.refresh(source.account, () => measure(source, options), {
-    retryPartial, force: options.force, afterCall: options.afterCall, freshMs: options.freshMs, waitMs: options.waitMs === undefined ? undefined : Math.max(0, options.waitMs - (performance.now() - start)),
+  const lastSuccessAt = cached.state === 'error' ? undefined : cached.sample?.measuredAt;
+  return store.refresh(source.account, () => measure(source, options, lastSuccessAt), {
+    retryPartial, operator: options.operator, force: options.force, afterCall: options.afterCall, freshMs: options.freshMs, waitMs: options.waitMs === undefined ? undefined : Math.max(0, options.waitMs - (performance.now() - start)),
     onSettled: async () => {
       try {
         const sample = await store.read(source.account);
@@ -129,7 +132,7 @@ export function accountUsageStatus(result: AccountUsage, credentialRoot?: string
   const status: AgentStatusResponse = { name: result.account.alias, accountProvider: toProprAgent(result.account.provider),
     accountState: result.state, usage: {}, windows: result.sample?.windows ?? [],
     ...(result.sample && { lastUpdated: new Date(result.sample.measuredAt).toISOString() }),
-    ...(result.state === 'error' && { error: 'The latest usage probe did not return a valid measurement for this account.' }) };
+    ...(result.state === 'error' && { error: describeUsageFailure(result.failure, result.retryAt) }) };
   return bindAccountUsageIdentity(status, result.account.scope, credentialRoot);
 }
 

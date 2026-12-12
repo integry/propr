@@ -48,6 +48,24 @@ test('provider writes stay private while only authentication is copied from read
   }
 }));
 
+test('a mounted token is required after preflight and does not copy an unrelated login', () => fixture(root => {
+  const file = join(root, 'config.json');
+  const source = join(root, 'claude');
+  mkdirSync(source);
+  writeFileSync(join(source, '.credentials.json'), 'stale-file-login');
+  writeFileSync(file, JSON.stringify({ agents: [{ provider: 'claude', configPath: source }] }));
+  const run = () => spawnSync(process.execPath, ['scripts/agent-tank-runtime.mjs', file], {
+    encoding: 'utf8', env: { PROPR_AGENT_TANK_REQUIRE_PASTED_TOKEN: '1' },
+  });
+  assert.equal(run().status, 1, 'a disappeared token must not fall through to file OAuth');
+  writeFileSync(join(source, 'settings.json'), JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: 'test-token' } }));
+  const result = run();
+  assert.equal(result.status, 0);
+  const config = readFileSync(file, 'utf8');
+  assert.doesNotMatch(config + result.stdout + result.stderr, /test-token|stale-file-login/);
+  assert.deepEqual(readdirSync(JSON.parse(config).agents[0].configPath), []);
+}));
+
 test('missing credentials stay missing instead of falling back to another host account', () => fixture(root => {
   const file = join(root, 'config.json');
   writeFileSync(file, JSON.stringify({ agents: [{ provider: 'codex', id: 'custom', configPath: join(root, 'missing') }] }));

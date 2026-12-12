@@ -29,6 +29,7 @@ await mock.module('../packages/core/src/utils/logger.js', {
 let dockerRuns: string[][] = [];
 /** The stdin each run was handed, in run order. */
 let dockerStdin: Array<string | undefined> = [];
+let dockerExtraEnv: Array<Record<string, string> | undefined> = [];
 let dockerResult: ExecutionResult = {
     exitCode: 0,
     stdout: '{}',
@@ -79,9 +80,10 @@ function configEnvValue(args: string[]): string {
 
 await mock.module('../packages/core/src/claude/docker/dockerExecutor.js', {
     namedExports: {
-        executeDockerCommand: async (_command: string, args: string[], options?: { stdinData?: string }): Promise<ExecutionResult> => {
+        executeDockerCommand: async (_command: string, args: string[], options?: { stdinData?: string; extraEnvVars?: Record<string, string> }): Promise<ExecutionResult> => {
             dockerRuns.push(args);
             dockerStdin.push(options?.stdinData);
+            dockerExtraEnv.push(options?.extraEnvVars);
             if (dockerGate) await dockerGate;
             return dockerResultQueue.shift() ?? dockerResult;
         },
@@ -93,7 +95,7 @@ await mock.module('../packages/core/src/claude/docker/dockerExecutor.js', {
 const credentialRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-tank-test-'));
 process.env.DB_FILENAME = path.join(credentialRoot, 'usage.sqlite');
 const { db } = await import('../packages/core/src/db/connection.js');
-const { up } = await import('../packages/core/src/db/migrations/20261211020000_account_usage_snapshots.js');
+const { up } = await import('./helpers/accountUsageSnapshots.js');
 await up(db);
 const claudeHome = path.join(credentialRoot, 'claude');
 const codexHome = path.join(credentialRoot, 'codex');
@@ -172,6 +174,7 @@ beforeEach(async () => {
     resetClaudeOAuthRefreshState();
     dockerRuns = [];
     dockerStdin = [];
+    dockerExtraEnv = [];
     dockerGate = undefined;
     dockerResultQueue = [];
     dockerResult = { exitCode: 0, stdout: SAMPLE_OUTPUT, stderr: '', messageTimestamps: new Map() };
@@ -808,6 +811,16 @@ test('host-only Claude is probed read-only once the host refresh has persisted n
     assert.equal(dockerRuns[0][dockerRuns[0].indexOf('--entrypoint') + 1], 'node');
 });
 
+test('a daemon-side pasted token admits Claude without sending a secret or staging an unrelated file login', async () => {
+    configureHostOnlyClaude();
+    dockerResultQueue = [hostRefreshResult('pasted')];
+    const statuses = await refreshBundledStatuses();
+    assert.ok(statuses?.claude);
+    assert.ok(dockerRuns[1].includes('PROPR_AGENT_TANK_REQUIRE_PASTED_TOKEN=1'));
+    assert.equal(dockerExtraEnv[1]?.CLAUDE_CODE_OAUTH_TOKEN, undefined);
+    assert.ok(bindMounts(dockerRuns[1]).includes(mountSpec(HOST_ONLY_CLAUDE, '/home/node/.claude')));
+});
+
 test('a failed host refresh hands its cooldown to the next one', async () => {
     configureHostOnlyClaude();
     dockerResultQueue = [hostRefreshResult('failed')];
@@ -1041,6 +1054,148 @@ test('a Docker Claude measurement refused for an OAuth-expired login records the
     await refreshBundledStatuses({ force: true });
     assert.equal(fetchMock.mock.callCount(), 0);
     assert.equal((await readAgentAuthFailure('claude', login))?.source, 'probe');
+});
+
+test('long-lived CLAUDE_CODE_OAUTH_TOKEN skips OAuth refresh and forwards via extraEnvVars', async () => {
+    configuredAgents = [
+        agent({
+            alias: 'claude',
+            type: 'claude',
+            configPath: claudeHome,
+            envVars: { CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-long-lived-test' },
+        }),
+    ];
+    dockerResult = {
+        exitCode: 0,
+        stdout: JSON.stringify({ claude: { name: 'claude', usage: { session: { percent: 12 } }, error: null } }),
+        stderr: '',
+        messageTimestamps: new Map(),
+    };
+    const statuses = await refreshBundledStatuses({ force: true });
+    assert.equal(statuses?.claude.usage.session && (statuses.claude.usage.session as { percent: number }).percent, 12);
+    assert.equal(dockerRuns.length, 1);
+    const args = dockerRuns[0];
+    const flagIndex = args.indexOf('CLAUDE_CODE_OAUTH_TOKEN');
+    assert.ok(flagIndex > 0 && args[flagIndex - 1] === '-e', 'token name is forwarded with -e without embedding secret in argv');
+    assert.equal(args.some(arg => arg.includes('sk-ant-oat01-long-lived-test')), false);
+    assert.equal(dockerExtraEnv[0]?.CLAUDE_CODE_OAUTH_TOKEN, 'sk-ant-oat01-long-lived-test');
+});
+
+function quotaFailure(error: string) {
+    return { ...dockerResult, stdout: JSON.stringify({ claude: { name: 'claude', usage: {}, error } }) };
+}
+
+test('two Claude accounts never spend or clear each other’s Retry-After', async () => {
+    const { probeBundledUsageAccount } = await import('../packages/core/src/services/agentTankBundledRunner.js');
+    const one = agent({ alias: 'one', configPath: claudeHome, envVars: { CLAUDE_CODE_OAUTH_TOKEN: 'test-one' } });
+    const two = agent({ alias: 'two', configPath: secondaryClaudeHome, envVars: { CLAUDE_CODE_OAUTH_TOKEN: 'test-two' } });
+    dockerResultQueue = [quotaFailure('HTTP 429, retry after 600s'), quotaOutput(42), quotaOutput(28), quotaOutput(31)];
+    assert.match((await probeBundledUsageAccount(one))!.error!, /429/);
+    assert.ok((await probeBundledUsageAccount(two))!.usage.session, 'sibling is probed normally');
+    assert.ok((await probeBundledUsageAccount(two, true))!.usage.session);
+    assert.match((await probeBundledUsageAccount(one))!.error!, /retrying in/);
+    assert.equal(dockerRuns.length, 3, 'neither sibling success clears the first cooldown');
+    assert.ok((await probeBundledUsageAccount({ ...one, configPath: secondaryClaudeHome }))!.usage.session,
+        'a replacement credential store does not inherit the previous deadline');
+    assert.equal(dockerRuns.length, 4);
+    dockerResult = quotaOutput(71);
+    assert.ok((await probeBundledUsageAccount(one, true))!.usage.session);
+    assert.ok((await probeBundledUsageAccount(one))!.usage.session, 'a successful operator retry clears this cooldown');
+    assert.equal(dockerRuns.length, 6);
+});
+
+test('a direct 429 also defers a same-account ledger read until the operator retries', async () => {
+    const { readAccountUsageForAlias } = await import('../packages/core/src/services/accountUsageSources.js');
+    const { probeBundledUsageAccount } = await import('../packages/core/src/services/agentTankBundledRunner.js');
+    const one = agent({ alias: 'one', configPath: claudeHome, envVars: { CLAUDE_CODE_OAUTH_TOKEN: 'test-one' } });
+    configuredAgents = [one];
+    dockerResultQueue = [quotaFailure('HTTP 429, retry after 600s'), quotaOutput(42)];
+    await probeBundledUsageAccount(one);
+    const blocked = await readAccountUsageForAlias('one', { force: true });
+    assert.equal(blocked?.failure, 'rate_limit');
+    assert.ok((blocked?.retryAt ?? 0) > Date.now() + 500_000);
+    assert.equal(dockerRuns.length, 1);
+    assert.equal((await readAccountUsageForAlias('one', { force: true, operator: true }))?.state, 'fresh');
+    assert.equal(dockerRuns.length, 2);
+});
+
+test('scoped Claude status preserves a safe failure reason, last measurement and provider deadline', async () => {
+    const { readAccountUsageForAlias, accountUsageStatus } = await import('../packages/core/src/services/accountUsageSources.js');
+    const envVars = { CLAUDE_CODE_OAUTH_TOKEN: 'test-only' };
+    configuredAgents = [agent({ alias: 'one', configPath: claudeHome, envVars }),
+        agent({ alias: 'two', configPath: secondaryClaudeHome, envVars })];
+    dockerResultQueue = [quotaOutput(42), quotaFailure('HTTP 429, retry after 600s, private-raw-detail'),
+        quotaOutput(8), quotaOutput(66)];
+    assert.equal((await readAccountUsageForAlias('one'))?.state, 'fresh');
+    const limited = (await readAccountUsageForAlias('one', { force: true }))!;
+    assert.equal(limited.state, 'error');
+    assert.equal(limited.sample?.windows[0].used_percent, 42);
+    assert.match(accountUsageStatus(limited).error!, /rate limited; retrying in \d+s/);
+    assert.equal(JSON.stringify(await db('account_usage_snapshots')).includes('private-raw-detail'), false);
+    clearBundledAgentTankCache();
+    assert.equal((await readAccountUsageForAlias('two'))?.sample?.windows[0].used_percent, 8);
+    assert.equal((await readAccountUsageForAlias('one', { force: true }))?.failure, 'rate_limit');
+    assert.equal(dockerRuns.length, 3, 'ledger retains the deadline even after process-local cache reset');
+    const operator = await readAccountUsageForAlias('one', { force: true, operator: true });
+    assert.equal(operator?.sample?.windows[0].used_percent, 66);
+    assert.equal(operator?.failure, undefined);
+    assert.equal(dockerRuns.length, 4);
+});
+
+test('Claude HTTP 429 retry-after backs off non-operator probes while keeping other agents probing', async () => {
+    configuredAgents = [
+        agent({
+            alias: 'claude',
+            type: 'claude',
+            configPath: claudeHome,
+            envVars: { CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-long-lived-test' },
+        }),
+        agent({
+            alias: 'codex',
+            type: 'codex',
+            configPath: codexHome,
+        }),
+    ];
+    dockerResultQueue = [
+        {
+            exitCode: 0,
+            stdout: JSON.stringify({
+                claude: { name: 'claude', usage: {}, error: 'Claude usage API rate limited (HTTP 429, retry after 600s)' },
+                codex: { name: 'codex', usage: { weekly: { percentUsed: 5 } }, error: null },
+            }),
+            stderr: '',
+            messageTimestamps: new Map(),
+        },
+        {
+            exitCode: 0,
+            stdout: JSON.stringify({
+                codex: { name: 'codex', usage: { weekly: { percentUsed: 6 } }, error: null },
+            }),
+            stderr: '',
+            messageTimestamps: new Map(),
+        },
+        {
+            exitCode: 0,
+            stdout: JSON.stringify({
+                claude: { name: 'claude', usage: { session: { percent: 9 } }, error: null },
+                codex: { name: 'codex', usage: { weekly: { percentUsed: 7 } }, error: null },
+            }),
+            stderr: '',
+            messageTimestamps: new Map(),
+        },
+    ];
+    await refreshBundledStatuses({ force: true });
+    assert.equal(dockerRuns.length, 1);
+    const second = await refreshBundledStatuses({ force: true });
+    assert.equal(dockerRuns.length, 2);
+    const secondConfig = JSON.parse(configEnvValue(dockerRuns[1])) as { agents: Array<{ provider: string }> };
+    assert.deepEqual(secondConfig.agents.map(entry => entry.provider), ['codex']);
+    assert.match(second?.claude?.error ?? '', /rate-limited/i);
+    const manual = await refreshBundledStatuses({ force: true, operator: true });
+    assert.equal(dockerRuns.length, 3);
+    const thirdConfig = JSON.parse(configEnvValue(dockerRuns[2])) as { agents: Array<{ provider: string }> };
+    assert.deepEqual(thirdConfig.agents.map(entry => entry.provider), ['claude', 'codex']);
+    assert.equal(manual?.claude.error, null);
 });
 
 after(async () => {
