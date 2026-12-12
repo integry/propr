@@ -2,6 +2,7 @@ import logger from '../../../utils/logger.js';
 import type { AgentRunLiveness } from '../types.js';
 import { MachinesClient, type MachinesApi } from './api.js';
 import { flyConfig } from './config.js';
+import { credentialStoreLabel } from './credentialDiagnostics.js';
 import { helper } from './launch.js';
 import { POLL_FAILURE_TOLERANCE } from './startInstalls.js';
 import { RUN } from './wrapper.js';
@@ -140,7 +141,7 @@ async function recoverCredentials(api: MachinesApi, id: string, workspaceRetaine
     }
     if (credentialFailures.has(id)) return false;
     credentialFailures.add(id);
-    const guestPaths = record?.stores.map(store => store.guestPath).join(', ') ?? 'its credential store';
+    const guestPaths = record?.stores.map(store => credentialStoreLabel(store.guestPath)).join(', ') ?? 'its credential store';
     const failure: FlyCredentialRecoveryFailure = { app: context.app, machine: id, provider: label.provider, taskId: label.taskId,
         location: `Fly app ${context.app}, Machine ${id}, ${guestPaths}`, reason: collected.reason,
         canonicalRoot: record?.stores[0]?.canonicalRoot, files: record?.stores[0]?.outputs };
