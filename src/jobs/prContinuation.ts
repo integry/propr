@@ -1,6 +1,6 @@
 import { db, getAuthenticatedOctokit } from '@propr/core';
 import { truncateAtWord } from '@propr/shared';
-import type { PullRequestGitTarget, PullRequestHead } from './prGitTarget.js';
+import { continuationBranchName, type PullRequestGitTarget, type PullRequestHead } from './prGitTarget.js';
 import { describeContinuationPullRequest } from './pullRequestTemplate.js';
 
 export interface ContinuationRecord {
@@ -81,7 +81,7 @@ export async function reserveContinuation(ref: PullRequestReference, source: Con
     const repository = repositoryKey(ref);
     await db('pr_continuations').insert({
         repository, source_pr: ref.pullRequestNumber, source_sha: source.head.sha,
-        base_branch: source.base.ref, branch_name: `propr/continuation-pr-${ref.pullRequestNumber}`,
+        base_branch: source.base.ref, branch_name: continuationBranchName(ref.pullRequestNumber),
         source_title: source.title, source_body: source.body || '', source_author: source.user.login,
     }).onConflict(['repository', 'source_pr']).ignore();
     return (await findPRContinuation(ref))!;
