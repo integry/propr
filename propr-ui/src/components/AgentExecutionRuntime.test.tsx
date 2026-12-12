@@ -46,7 +46,7 @@ describe('runtime capability notes', () => {
     const sprites = { ...fly, runtime: 'sprites', goals: true, goalAgentTypes: ['pi'] as const, goalSteering: 'boundary' as const };
     vi.mocked(useAgentExecutionCapabilities).mockReturnValue(summary(sprites));
     render(<ActiveRuntimeNotes feature="goals" />);
-    expect(screen.getByRole('note')).toHaveTextContent(/Goals on Sprites run in steps\. Pause, input and model changes stop the running step at once; the goal then pauses, or resumes the same session with your message\. Corrections don't reach the running step live\. Cancel stops it at once\. Supported agents: Pi\./);
+    expect(screen.getByRole('note')).toHaveTextContent(/Goals on Sprites run in steps\. Pause, input and model changes stop the running step at once; the goal then pauses, or resumes the same session with your message\. Corrections apply at the next boundary, not live\. A question from the agent ends its step, and your answer resumes it\. Cancel stops it at once\. Supported agents: Pi\./);
   });
 
   it('only shows agent MCP guidance for active runtimes that cannot reach MCP', () => {

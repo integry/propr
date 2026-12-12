@@ -70,13 +70,20 @@ test('goals run on Docker with live steering, and on Sprites and Fly Machines fo
     assert.equal(summary.goalSteering, 'boundary');
     assert.deepEqual(summary.goalAgentTypes, ['pi', 'antigravity']);
     assert.equal(goalRuntimeRefusal(runtime), undefined);
-    assert.equal(goalRuntimeRefusal(runtime, 'pi'), undefined);
-    assert.equal(goalRuntimeRefusal(runtime, 'antigravity'), undefined);
-    assert.doesNotThrow(() => assertNativeGoalRuntime({ runtime, type: 'antigravity' }, {}));
-    for (const type of ['claude', 'codex']) {
-      assert.match(goalRuntimeRefusal(runtime, type) ?? '', /goals are not available on (Sprites|Fly Machines): its goal session is steered live over stdin/);
-      assert.throws(() => assertNativeGoalRuntime({ runtime, type: type as AgentType }, {}), /steered live over stdin/);
+    for (const type of ['antigravity', 'pi']) {
+      assert.equal(goalRuntimeRefusal(runtime, type), undefined);
+      assert.doesNotThrow(() => assertNativeGoalRuntime({ runtime, type: type as AgentType }, {}));
     }
+    // Claude Code and Codex boundary steps stay refused until verified on a real Sprite and Fly Machine.
+    for (const type of ['claude', 'codex']) {
+      assert.match(goalRuntimeRefusal(runtime, type) ?? '', /goals are not available on (Sprites|Fly Machines) yet: its boundary-mode goal steps have not been verified/);
+      assert.throws(() => assertNativeGoalRuntime({ runtime, type: type as AgentType }, {}), /have not been verified on a real/);
+    }
+    // A verification run (the spike, the live runtime suite) opts in explicitly.
+    const verifying = { PROPR_REMOTE_GOAL_VERIFY_AGENTS: 'claude,codex' };
+    assert.deepEqual(describeAgentExecutionRuntime(runtime, verifying).goalAgentTypes, ['claude', 'codex', 'pi', 'antigravity']);
+    for (const type of ['claude', 'codex']) assert.doesNotThrow(() => assertNativeGoalRuntime({ runtime, type: type as AgentType }, verifying));
+    assert.throws(() => assertNativeGoalRuntime({ runtime, type: 'codex' }, { PROPR_REMOTE_GOAL_VERIFY_AGENTS: 'claude' }), /Codex goals are not available/);
     // OpenCode and Mistral Vibe have no goal-session path anywhere.
     assert.ok(goalRuntimeRefusal(runtime, 'opencode'));
     assert.ok(goalRuntimeRefusal(runtime, 'vibe'));

@@ -26,6 +26,7 @@ import {
   logger,
   parsePublishedVisualPreviews,
   removeAntigravityGoalStore,
+  removeCodexGoalStore,
   removePiGoalSessions,
   runsRemoteGoalSteps,
   type GoalCapability,
@@ -954,6 +955,25 @@ export function createGoalRoutes(deps: GoalRoutesDeps) {
     return true;
   }
 
+  /** Input saved for a goal that paused after the request read it: the input resumes it, as on any paused goal. */
+  async function resumeQuestionPausedGoal(row: GoalRow): Promise<void> {
+    const current = await deps.db<GoalRow>('goals').where({ goal_id: row.goal_id, owner_id: row.owner_id }).first();
+    if (!current || current.result_state || current.desired_state !== 'paused'
+      || current.run_generation !== row.run_generation || current.run_claim !== row.run_claim) return;
+    const requested = await deps.db('goals').where({
+      goal_id: current.goal_id, owner_id: current.owner_id,
+      run_generation: current.run_generation, run_claim: current.run_claim, desired_state: 'paused',
+    }).whereNull('result_state').update({
+      resume_requested: true,
+      control_generation: deps.db.raw('control_generation + 1'),
+      updated_at: deps.db.fn.now(),
+    });
+    if (requested !== 1) return;
+    // Not yet confirmed: the attempt confirms the pause and enqueues the requested resume.
+    const latest = await deps.db<GoalRow>('goals').where({ goal_id: row.goal_id }).first();
+    if (latest?.pause_confirmed_at) await beginPausedContinuation(latest);
+  }
+
   const resume = async (req: Request, res: Response) => {
     const row = await findOwnedGoal(deps.db, req, res);
     if (!row) return;
@@ -1096,7 +1116,7 @@ export function createGoalRoutes(deps: GoalRoutesDeps) {
       }
     }
     // A Pi goal keeps its conversation in its own session store, and an
-    // Antigravity goal on Sprites or Fly Machines in its conversation store;
+    // Antigravity or Codex goal on Sprites or Fly Machines in its own store;
     // nothing can resume either once the goal is gone. The stores go first so
     // a failed removal (e.g. EACCES/EPERM on a store another user owns) keeps
     // the goal, and deleting it again retries the removal. A draft never ran,
@@ -1105,6 +1125,7 @@ export function createGoalRoutes(deps: GoalRoutesDeps) {
       try {
         await removePiGoalSessions(row.goal_id);
         await removeAntigravityGoalStore(row.goal_id);
+        await removeCodexGoalStore(row.goal_id);
       } catch (error) {
         logger.warn({ goalId: row.goal_id, error: (error as Error).message }, 'Could not remove Pi sessions of goal being deleted');
         return void res.status(409).json({
@@ -1259,12 +1280,16 @@ export function createGoalRoutes(deps: GoalRoutesDeps) {
       const latest = await deps.db<GoalRow>('goals').where({ goal_id: row.goal_id }).first();
       if (latest?.pause_confirmed_at) await beginPausedContinuation(latest);
     } else if (hasNativeGoalControl(row.agent_type)) {
-      if (inputDisposition === 'inserted') await deps.db('goals').where({
+      const signalled = inputDisposition === 'inserted' && await deps.db('goals').where({
         goal_id: row.goal_id, owner_id: row.owner_id,
         run_generation: row.run_generation, run_claim: row.run_claim, desired_state: 'running',
       }).whereNull('result_state').update({
         control_generation: deps.db.raw('control_generation + 1'), updated_at: deps.db.fn.now(),
-      });
+      }) === 1;
+      // A remote step's question paused the goal after this request read it as
+      // running. The worker's pause checks for this input atomically, so it
+      // paused only if the input was not yet saved: request the resume here.
+      if (inputDisposition === 'inserted' && !signalled) await resumeQuestionPausedGoal(row);
     } else if (!row.session_id && !await canStopClaimedStep(row)) {
       // Accept input even before the provider identity is emitted. The first
       // invocation must still receive the immutable initial goal prompt; once

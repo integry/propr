@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Knex } from 'knex';
 import {
     boundGoalBlockerText,
+    GOAL_BOUNDARY_QUESTION_SOURCE_SUFFIX,
     GOAL_BLOCKER_SUMMARY_LIMIT,
     normalizeGoalBlockerQuestions,
 } from '@propr/shared';
@@ -134,12 +135,18 @@ export async function resolveGoalBlocker(
 export async function closeGoalBlockers(
     database: Knex | Knex.Transaction,
     goalId: string,
-    scope: { claim?: string | null; exceptClaim?: string | null },
+    scope: {
+        claim?: string | null;
+        exceptClaim?: string | null;
+        /** Leave questions a remote goal step ended on open: they wait for the operator beyond the attempt. */
+        keepBoundaryQuestions?: boolean;
+    },
     resolution: GoalBlockerResolution,
 ): Promise<number> {
     const query = database('goal_blockers').where({ goal_id: goalId, status: 'open' });
     if (scope.claim) query.where('run_claim', scope.claim);
     if (scope.exceptClaim) query.whereNot('run_claim', scope.exceptClaim);
+    if (scope.keepBoundaryQuestions) query.whereNot('source', 'like', `%${GOAL_BOUNDARY_QUESTION_SOURCE_SUFFIX}`);
     const resolved: GoalBlockerResolution[] = ['provider_resolved', 'answered', 'question_timed_out', 'turn_ended'];
     return await query.update({
         status: resolved.includes(resolution) ? 'resolved' : 'superseded',

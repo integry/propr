@@ -26,7 +26,7 @@ import type { ExecutionType } from '../../utils/llmMetrics.types.js';
 import { resolveAgentTerminationReason } from '../termination.js';
 import { buildCodexRunSpec, type CodexDockerArgsParams } from './utils/codexDockerArgsBuilder.js';
 import { assertToolPolicySupported, codexToolPolicyArgs } from '../agentToolPolicy.js';
-import { executeCodexAppServerGoal } from './codexAppServer.js';
+import { runCodexGoalAttempt } from './codexGoalAttempt.js';
 import { codexAutoApplyConflict } from './utils/codexExtensionConflict.js';
 import { failedExecutionResult, usageLimitExecutionResult, recordUnreturnedFailedExecution, persistFailedExecutionLog } from './utils/failedAgentExecution.js';
 
@@ -154,7 +154,7 @@ export class CodexAgent implements Agent {
             protectGitMetadata: options.environment?.PROPR_GOAL_LAUNCH_STRATEGY === 'direct',
         });
         const worktreeGitContent = verifyWorktreeStructure(options.worktreePath, options.issueRef.number);
-        const result = await executeCodexAppServerGoal(this.config, options, this.timeoutMs);
+        const result = await runCodexGoalAttempt(this.config, options, this.timeoutMs);
         if (result.success) {
             verifyWorktreePostExecution(options.worktreePath, options.issueRef.number, worktreeGitContent);
         }

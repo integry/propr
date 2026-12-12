@@ -12,7 +12,7 @@ The worker selects the agent’s configured runtime, then the instance default (
 | Workspace | Host worktree or clone | Clone with scoped token | Clone with scoped token |
 | Isolation and lifetime | Container per run on the operator’s daemon | One run per leased Sprite, restored to a clean checkpoint before reuse | Fresh Machine per run, destroyed after result retrieval |
 | Restricted network | Worker allowlist proxy | Sprite DNS allowlist | Restricted runs refused |
-| Goals | Claude Code, Codex, Antigravity, Pi; Claude Code and Codex corrections reach the session live | Pi and Antigravity, in boundary steps: each step is one run; pause, cancel, corrections and model changes end the running step and resume from the session or conversation store it returned | Pi and Antigravity, in boundary steps, as on Sprites |
+| Goals | Claude Code, Codex, Antigravity, Pi; Claude Code and Codex corrections reach the session live | Antigravity and Pi, in boundary steps: each step is one run; checkpoints, pause, cancel, corrections and model changes end the running step, which resumes from the session it returned. Claude Code and Codex boundary steps exist but stay refused until verified on real runs | Antigravity and Pi, in boundary steps, as on Sprites; Claude Code and Codex refused, as on Sprites |
 | Extension Library | Skill bundles, URL, package and operator catalog stdio MCP servers | Skill bundles, URL and package MCP servers | Skill bundles, URL and package MCP servers |
 | Capacity | Host CPU, RAM and worker concurrency | Redis-backed pool, default two Sprites | Available Machine slots in the agent app’s organization |
 
@@ -342,6 +342,12 @@ claude -p - --no-session-persistence [--model <id>] --max-turns N --output-forma
 
 `--max-turns` comes from `CLAUDE_MAX_TURNS`. The worker captures Claude's stream JSON output, session ID, conversation log, and token usage when available.
 
+#### Remote goal steps
+
+On Docker a goal is one `claude -p --input-format stream-json` session with stdin kept open for steering. Claude Code goals are refused on Sprites and Fly Machines until the boundary mode below has been verified on a real Sprite and Fly Machine (`REMOTE_GOAL_AGENT_TYPES`); a verification run opts in with `PROPR_REMOTE_GOAL_VERIFY_AGENTS=claude,codex`, which is not for production. In that mode each goal step is one run of the same command, `--session-id <id>` for the goal's first step and `--resume <id>` afterwards, whose stream-json input (the delivery context and `/goal <objective>`, or the acknowledgement, operator message or nudge) is written once and then closed. The step's configuration is a per-run credential copy, like a task's. A Claude session resumes from its transcript alone, `~/.claude/projects/<cwd key>/<session id>.jsonl`, where the cwd key of `/home/node/workspace` is `-home-node-workspace` on every runtime. The transcript holds the conversation and the native goal's `goal_status` records ProPR reads the verdict from. The worker keeps it in the agent configuration's project directory, where Docker goals keep theirs, and the [goal session carry](#goal-sessions) uploads and returns only that file: the wrapper's `include` list names it, so the step can't upload or return other sessions, and the worker refuses an archive that names anything else. The wrapper unpacks it into `/home/node/.claude/projects/-home-node-workspace` and turns the first stop signal into `SIGINT`, so Claude ends its turn with the transcript written. ProPR interrupts the step when Claude declares a checkpoint, calls `ask_operator`, or a correction, pause, cancel or model change arrives. A step that returns no transcript, an empty one or one it recorded nothing in fails the goal. A transcript that compresses past 1.5 MiB can continue on Docker.
+
+In remote steps `ask_operator` runs in boundary mode (`PROPR_OPERATOR_BOUNDARY=1`): it has no exchange directory and only waits. The worker reads the question from Claude's `tool_use`, records it as a goal blocker with a `@boundary` source, which outlives the attempt, and pauses the goal. The next goal input resumes the session with it as the answer, and the next attempt's claim closes the blocker.
+
 ### Codex
 
 Codex uses `Dockerfile.agent`, `scripts/codex-entrypoint.sh`, and the `propr/agent` image. The host credential directory is configured with the agent config path, commonly from `HOST_CODEX_DIR`, and is mounted at `/home/node/.codex`.
@@ -361,6 +367,26 @@ The entrypoint checks for `/home/node/.codex/config.toml`, prepares `sessions` a
 ```bash
 codex exec --ephemeral --json --dangerously-bypass-approvals-and-sandbox --config features.multi_agent=false --skip-git-repo-check --cd /home/node/workspace -
 ```
+
+#### Remote goal steps
+
+On Docker a Codex goal is one live `codex app-server` session driven over stdin. Codex goals are refused on Sprites and Fly Machines until the boundary mode below has been verified on real runs, as for Claude Code. In that mode each goal step is one run of a small Python client in front of `codex app-server`, as the agent user under the [goal session carry](#goal-sessions). The step's plan arrives on stdin: the thread to resume, the objective, the model and the message to steer. The client then:
+
+- initializes App Server and starts the thread, or resumes it with `thread/resume`;
+- sets the native goal paused on a new thread, then active;
+- steers the step's message into the native turn with `turn/steer`;
+- echoes App Server's notifications and server requests to stdout, with `propr/step/thread`, `propr/step/armed`, `propr/step/delivered` and `propr/step/end` markers.
+
+App Server continues the goal turn after turn. The client ends the step with the goal paused, interrupting a running turn where needed, and shuts App Server down cleanly when:
+
+- a turn's agent message declares a checkpoint (after that turn completes);
+- Codex sends `item/tool/requestUserInput`;
+- the step gets a stop signal;
+- the native goal stops being active.
+
+It declines every other server request, so it never approves anything.
+
+A thread resumes from its rollout, `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-<time>-<thread id>.jsonl`. Its native goal lives in `$CODEX_HOME/goals_1.sqlite`, with its WAL and shared-memory files; without them a resumed thread has no goal. The carry includes exactly `sessions` and those three files: never `auth.json`, `config.toml`, logs, skills or the other state databases. The worker keeps them per goal under `/tmp/git-processor/codex-goal-sessions/<goal-id>` (`CODEX_GOAL_SESSIONS_PATH` overrides the root) and replaces the store as a whole with each returned archive. A step fails the goal when it returns no rollout of its thread, one it recorded nothing in, or no goals database. Docker keeps its threads in the agent's configuration, so a Codex goal continues on the kind of runtime it started on.
 
 Codex 0.169 and later ignore an untrusted workspace's `.codex/config.toml` and project MCP servers. Codex 0.168 and earlier saved trust for `/home/node/workspace` in the mounted `config.toml` on any `--dangerously-bypass-approvals-and-sandbox` run. To keep that behaviour, the entrypoint adds `--trust` to `codex exec` when the installed CLI offers the flag. `--trust` saves the same entry and still respects a workspace the operator has marked `untrusted`. Repository inspection and runs with an exclusive extension MCP catalog pass `--ignore-user-config` and stay untrusted. Goal runs through `codex app-server` need no flag: starting the goal's thread saves the same entry before the repository configuration is read, and a workspace marked `untrusted` stays untrusted.
 

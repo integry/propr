@@ -186,7 +186,7 @@ const { CodexAgent } = await import('../packages/core/src/agents/impl/CodexAgent
 registerAgentRuntime('goal-remote', () => new DockerRuntime());
 
 for (const [selection, select, expectedByProvider] of [
-    // Claude Code and Codex still run goals only on Docker, so their refusal must not offer Sprites or Fly Machines.
+    // Claude Code and Codex run goals only on Docker until their remote steps are verified, so their refusal must not offer Sprites or Fly Machines.
     ['a registered non-Docker runtime', { runtime: 'goal-remote' }, {
         claude: /Claude Code goal sessions support only the "docker" agent runtime; "goal-remote" is selected$/,
         antigravity: /Antigravity CLI goal sessions support only the "docker", "sprites" and "fly-machines" agent runtimes; "goal-remote" is selected$/,

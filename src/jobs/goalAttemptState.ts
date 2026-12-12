@@ -152,7 +152,8 @@ function attemptIdentity(job: GoalJobData) {
 
 /** The provider session of this attempt has ended: nothing it raised can still be waiting. */
 export async function closeAttemptBlockers(job: GoalJobData): Promise<void> {
-    if (await closeGoalBlockers(db, job.goalId, { claim: job.claimId }, 'attempt_ended') > 0) {
+    // A question a remote goal step ended on still waits for the operator's answer.
+    if (await closeGoalBlockers(db, job.goalId, { claim: job.claimId, keepBoundaryQuestions: true }, 'attempt_ended') > 0) {
         void getEventPublisher().publishGoalUpdate({ goalId: job.goalId });
         await dismissClosedGoalBlockerNotificationsSafely(db, job.goalId);
     }
@@ -287,6 +288,26 @@ export function createGoalExecutionControl(job: GoalJobData): GoalExecutionContr
                 }
             }
             return recorded.blocker.inputBoundary;
+        },
+        async awaitOperator(inputBoundary) {
+            // One conditional write: only a running goal with no answer queued
+            // after the question pauses. A pause, cancel or other stop that won
+            // keeps its own state, and an answer that won keeps the goal running.
+            const answerQueued = (query: Knex.QueryBuilder) => query.select(db.raw('1')).from('goal_inputs')
+                .where({ goal_id: job.goalId, state: 'pending' }).where('sequence', '>', inputBoundary);
+            const paused = await attemptWhere(db('goals'), job).where({ desired_state: 'running' })
+                .whereNotExists(answerQueued)
+                .update({
+                    desired_state: 'paused', paused_at: db.fn.now(), pause_confirmed_at: null, resume_requested: false,
+                    updated_at: db.fn.now(),
+                }) === 1;
+            if (paused) {
+                void getEventPublisher().publishGoalUpdate({ goalId: job.goalId });
+                return 'paused';
+            }
+            const running = await attemptWhere(db('goals'), job).where({ desired_state: 'running' }).first('goal_id');
+            if (!running) return 'stopped';
+            return await answerQueued(db.queryBuilder()).first() ? 'answered' : 'stopped';
         },
         async resolveBlocker(requestKey, resolution) {
             if (await resolveGoalBlocker(db, attemptIdentity(job), requestKey, resolution)) {

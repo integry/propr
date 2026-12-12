@@ -443,6 +443,20 @@ describe('shared goal attention projection', () => {
       'a pause that is still pending is not yet waiting on anyone');
   });
 
+  test('a goal paused on a remote step\'s question shows that question, not a bare pause, until the answer resumes it', () => {
+    const paused = { ...runningGoal, desired_state: 'paused', pause_confirmed_at: '2026-10-03 09:00:00' };
+    const boundary = row({ source: 'codex_app_server:item/tool/requestUserInput@boundary', response_actions: JSON.stringify(['send_input', 'resume', 'cancel']) });
+    const attention = projectGoalAttention(paused, [boundary]);
+    assert.equal(attention.reason, 'provider_question');
+    assert.deepEqual(attention.blockers.map(blocker => blocker.category), ['question']);
+    assert.equal(attention.blockers[0].summary, 'Which database?');
+    assert.deepEqual(attention.blockers[0].responseActions, ['send_input', 'resume', 'cancel']);
+    assert.equal(projectGoalAttention({ ...paused, resume_requested: true }, [boundary]).waitingForOperator, false,
+      'an answer queued the resume');
+    assert.equal(projectGoalAttention({ ...paused, run_claim: 'claim-3' }, [boundary]).blockers[0].category, 'paused',
+      'a question of an older attempt is never shown');
+  });
+
   test('several answerable questions are offered no direct answer until only one remains', () => {
     const second = row({ blocker_id: 'blocker-2', summary: 'Which region?', first_observed_at: '2026-10-03 10:01:00',
       questions: JSON.stringify([{ id: 'region', header: null, question: 'Which region?', options: [], confidential: false }]) });
@@ -514,7 +528,12 @@ describe('persisted blocker lifecycle', () => {
       const statuses = Object.fromEntries((await db('goal_blockers').select('run_claim', 'category', 'status'))
         .filter(item => item.category === 'approval').map(item => [item.run_claim, item.status]));
       assert.deepEqual(statuses, { 'claim-2': 'superseded', 'claim-3': 'open' });
-      assert.equal(await closeGoalBlockers(db, attempt.goalId, { claim: 'claim-3' }, 'attempt_ended'), 1);
+      // A question a remote step ended on outlives its attempt; the next claim supersedes it.
+      const boundaryQuestion = { ...codexServerRequestBlocker(fixtures.multiQuestionInput)!.report, source: 'codex_app_server:item/tool/requestUserInput@boundary' };
+      await recordGoalBlocker(db, next, owner, boundaryQuestion);
+      assert.equal(await closeGoalBlockers(db, attempt.goalId, { claim: 'claim-3', keepBoundaryQuestions: true }, 'attempt_ended'), 1);
+      assert.equal((await db('goal_blockers').where({ request_key: boundaryQuestion.requestKey }).first()).status, 'open');
+      assert.equal(await closeGoalBlockers(db, attempt.goalId, { exceptClaim: 'claim-4' }, 'superseded_by_attempt'), 1);
       assert.equal(await db('goal_blockers').where({ status: 'open' }).count({ count: '*' }).first().then(r => Number(r?.count)), 0);
 
       // Every opening and closing is journaled once, so a goal wait can return on it;
@@ -529,7 +548,9 @@ describe('persisted blocker lifecycle', () => {
         'approval:claim-2 -->open',
         'approval:claim-3 -->open',
         'approval:claim-2 open->superseded',
+        'question:claim-3 -->open',
         'approval:claim-3 open->superseded',
+        'question:claim-3 open->superseded',
       ]);
     } finally {
       await db.destroy();

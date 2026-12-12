@@ -524,6 +524,35 @@ for (const provider of ['opencode', 'codex', 'claude']) {
   });
 }
 
+test('a remote step stopped for a model change while the goal runs queues the next attempt instead of failing the goal', async () => {
+  const { job, goal } = await continuedGoal('model-change-scheduling', { continue_requested: false });
+  let enqueued = 0;
+  const result = { success: false, error: 'The goal model changed: the next attempt resumes the session with it', goalModelChanged: true };
+  assert.deepEqual(await scheduleFurtherWork(job, goal, result as never, false, async () => { enqueued++; return true; }), { status: 'continuing' });
+  assert.equal(enqueued, 1);
+});
+
+test('a permanently failed remote step cannot requeue its own undelivered inputs, but newer input still resumes it', async () => {
+  const { job, goal } = await continuedGoal('failed-remote-input', { agent_type: 'claude', continue_requested: false });
+  const add = (inputId: string) => db('goal_inputs').insert({
+    input_id: inputId, goal_id: goal.goal_id, owner_id: goal.owner_id, kind: 'input',
+    idempotency_key: inputId, operation: 'goal.input', payload_hash: 'hash', message: 'Please continue',
+  });
+  await add('first');
+  await add('second');
+  let enqueued = 0;
+  const enqueue = async () => { enqueued++; return true; };
+  const failed = { success: false, error: 'Invalid account', goalAttemptedInputIds: ['first', 'second'] };
+  assert.equal(await scheduleFurtherWork(job, goal, failed as never, false, enqueue), null);
+  assert.equal(enqueued, 0);
+  assert.deepEqual(await db('goal_inputs').where({ goal_id: goal.goal_id, state: 'pending' }).orderBy('sequence').pluck('input_id'), ['first', 'second']);
+  const transient = { ...failed, error: 'socket hang up' };
+  assert.deepEqual(await scheduleFurtherWork(job, goal, transient as never, false, enqueue), { status: 'continuing' });
+  await add('new');
+  assert.deepEqual(await scheduleFurtherWork(job, goal, failed as never, false, enqueue), { status: 'continuing' });
+  assert.equal(enqueued, 2);
+});
+
 test('pending restoration scheduling preserves successful turns, recoverable interruptions, and queued user input', async () => {
   const { job, goal } = await continuedGoal('notice-scheduling', { worktree_path: '/missing/scheduling', continue_requested: false });
   const { ops } = operations(openDraft, async () => goal.worktree_path);
