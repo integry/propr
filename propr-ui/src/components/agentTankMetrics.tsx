@@ -1,5 +1,5 @@
 import React from 'react';
-import { agentTankWindowKey } from '@propr/shared';
+import { agentTankWindowKey, type AgentTankUsageWindow } from '@propr/shared';
 import type { AgentUsageData } from '../api/revertApi';
 import { formatDateTime } from '../utils/dateFormat';
 import { getModelDisplayName } from '../utils/modelDisplay';
@@ -188,20 +188,32 @@ function windowDisplayLabel(label: string, group?: string): string | undefined {
   return undefined;
 }
 
+function windowPresentation(provider: string, window: AgentTankUsageWindow, label: string) {
+  const group = window.model && window.model !== label
+    ? window.model
+    : parseAntigravityQuotaWindow(stripRemainingSuffix(label))?.group;
+  const displayLabel = windowDisplayLabel(label, group);
+  // Claude's Fable allowance is a peer of Weekly, not a pool of windows.
+  // Keep the full label and series identity for resets, history and accessibility.
+  if (provider === 'claude' && window.type === 'weekly'
+    && window.model?.toLowerCase() === 'fable' && displayLabel === 'Weekly') {
+    return { group: undefined, displayLabel: 'Fable' };
+  }
+  return { group, displayLabel };
+}
+
 function canonicalMetrics(agent: AgentUsageData): UsageMetric[] {
   const metrics: UsageMetric[] = [];
   if (agent.windows?.length) {
+    const provider = agent.accountProvider ?? agent.name;
     for (const window of agent.windows) {
       const percent = window.used_percent ?? (window.remaining_percent === null ? null : 100 - window.remaining_percent);
       if (typeof percent !== 'number' || !Number.isFinite(percent) || percent < 0 || percent > 100) continue;
       const label = window.label || window.type;
-      const group = window.model && window.model !== label
-        ? window.model
-        : parseAntigravityQuotaWindow(stripRemainingSuffix(label))?.group;
       const resetTime = formatDateTime(window.resets_at);
       metrics.push({
-        label, group, displayLabel: windowDisplayLabel(label, group), percent, cycle: window.type,
-        historyKey: agentTankWindowKey(agent.accountProvider ?? agent.name, window),
+        label, ...windowPresentation(provider, window, label),
+        percent, cycle: window.type, historyKey: agentTankWindowKey(provider, window),
         ...(agent.accountState === 'stale' || agent.accountState === 'error' ? { stale: true } : {}),
         ...(window.resets_at && resetTime ? { resetsAt: window.resets_at, title: `${stripRemainingSuffix(label)} · Resets at ${resetTime}` } : {}),
       });

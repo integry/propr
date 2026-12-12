@@ -231,7 +231,13 @@ test('canonical quotas fit the sidebar and a narrow mobile usage sheet without c
       await page.getByRole('button', { name: 'More', exact: true }).click();
       await page.getByRole('button', { name: /API & quota usage/ }).click();
     }
-    await expect(panel.getByText('Weekly', { exact: true })).toHaveCount(5);
+    const weekly = panel.getByText('Weekly', { exact: true });
+    await expect(weekly).toHaveCount(4);
+    const fable = panel.getByRole('button', { name: 'Current week (Fable) 53% used' });
+    await expect(fable).toHaveText('Fable53%');
+    const fableLabel = fable.getByText('Fable', { exact: true });
+    await expect(fableLabel).toBeVisible();
+    expect((await fableLabel.boundingBox())?.x).toBe((await weekly.first().boundingBox())?.x);
     await expect(panel.getByText('5h', { exact: true })).toHaveCount(3);
     await expect(panel.getByText('10.98%', { exact: true })).toBeVisible();
     await expect(panel.getByText('0.33%', { exact: true })).toBeVisible();

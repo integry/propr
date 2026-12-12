@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getAgentTankUsage, refreshAgentTank } from '../api/revertApi';
 import type { AgentTankUsageResponse } from '../api/revertApi';
 import AgentTankSidebar from './AgentTankSidebar';
+import { getAllMetrics } from './agentTankMetrics';
 
 // Per-provider metric rows. Expansion, refresh and probe-state behaviour live in
 // AgentTankSidebar.test.tsx.
@@ -81,6 +82,27 @@ describe('AgentTankSidebar Claude metrics', () => {
     const claudeMetrics = screen.getAllByText(/^(Session|Weekly|Sonnet|Fable)$/).map(node => node.textContent);
     expect(claudeMetrics.slice(0, 4)).toEqual(['Session', 'Weekly', 'Sonnet', 'Fable']);
     expect(fable.parentElement).toHaveTextContent('41%');
+  });
+
+  it('shows the canonical Fable allowance on one row for a named Claude account', async () => {
+    const weekly = {
+      type: 'weekly', label: 'Current week (all models)', model: null, used_percent: 78,
+      remaining_percent: null, resets_at: null, resets_in_seconds: null,
+    };
+    const fable = { ...weekly, label: 'Current week (Fable)', model: 'Fable', used_percent: 58 };
+    const agent = { name: 'work', accountProvider: 'claude', usage: null, windows: [weekly, fable] };
+    mockGetAgentTankUsage.mockResolvedValue({ enabled: true, agents: { work: agent } });
+    await renderSidebar();
+
+    expect(screen.getAllByText('Weekly')).toHaveLength(1);
+    expect(screen.getByText('Fable')).toHaveAttribute('title', fable.label);
+    expect(screen.getByRole('button', { name: 'Current week (Fable) 58% used' })).toHaveTextContent('Fable58%');
+    expect(getAllMetrics(agent)[1]).toMatchObject({
+      label: fable.label, cycle: 'weekly', historyKey: 'weeklyFable', percent: 58, group: undefined,
+    });
+    // The same model string is not a request to collapse a different pool or quota.
+    expect(getAllMetrics({ ...agent, accountProvider: 'antigravity' })[1].group).toBe('Fable');
+    expect(getAllMetrics({ ...agent, windows: [{ ...fable, label: 'Custom quota' }] })[0].group).toBe('Fable');
   });
 
   it('omits the Fable row when Agent Tank reports no Fable quota', async () => {
