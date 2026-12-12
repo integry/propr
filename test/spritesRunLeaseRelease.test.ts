@@ -67,7 +67,7 @@ function fixture(t: TestContext) {
         assert.deepEqual(await leases(), [], 'no lease is left renewing');
         assert.deepEqual(await phases(), {});
     }
-    return { provider, runtime, spec, phases, until, assertReleased };
+    return { provider, runtime, spec, redis, phases, leases, until, assertReleased };
 }
 
 test('a completed and released run returns its Sprite to idle', { timeout: 5000 }, async t => {
@@ -127,4 +127,76 @@ test('a run whose workspace return failed is given back after the retained bound
     await new Promise(resolve => setTimeout(resolve, 80));
     assert.ok(Object.values(await phases()).includes('inUse'), 'kept past the unreleased bound while retained');
     await assertReleased();
+});
+
+for (const retained of [false, true]) {
+    test(`stalled result reads discard the Sprite at the ${retained ? 'retained' : 'unreleased'} bound`, { timeout: 5000 }, async t => {
+        const { provider, runtime, spec, phases, leases } = fixture(t);
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const run = runtime.start(spec);
+        await run.wait();
+        const sprite = provider.created[0];
+        const files = sprite.filesystem();
+        const status = Promise.withResolvers<Buffer>();
+        const bundle = Promise.withResolvers<Buffer>();
+        sprite.filesystem = () => ({ ...files, readFile: file => file.endsWith('/status') ? status.promise : bundle.promise });
+        const first = run.readFile!('/tmp/propr-workspace-result/status');
+        const second = run.readFile!('/tmp/propr-workspace-result/result.bundle');
+        if (retained) run.retain!();
+        // An explicit release must still drain reads, but cannot disable their deadline.
+        const releasing = retained ? run.release!() : undefined;
+        t.mock.timers.tick((retained ? runtime.retention.retainedMs : runtime.retention.unreleasedMs) - 1);
+        assert.equal((await phases())[sprite.name], 'inUse');
+        t.mock.timers.tick(1);
+        assert.deepEqual(await Promise.all([first, second]), [null, null]);
+        await Promise.all([releasing, run.release!()]);
+        assert.deepEqual(provider.deleted, [sprite.name]);
+        assert.deepEqual(await phases(), {});
+        assert.deepEqual(await leases(), []);
+        assert.equal(await run.readFile!('/tmp/propr-workspace-result/status'), null);
+        status.resolve(Buffer.from('late result'));
+        bundle.reject(new Error('late SDK failure'));
+        await run.release!();
+        assert.deepEqual(provider.deleted, [sprite.name]);
+    });
+}
+
+test('explicit release drains a timely result read before recycling the Sprite', { timeout: 5000 }, async t => {
+    const { provider, runtime, spec, assertReleased } = fixture(t);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const run = runtime.start(spec);
+    await run.wait();
+    const sprite = provider.created[0];
+    const files = sprite.filesystem();
+    const beforeRelease = [...sprite.events];
+    const result = Promise.withResolvers<Buffer>();
+    sprite.filesystem = () => ({ ...files, readFile: () => result.promise });
+    const read = run.readFile!('/tmp/propr-workspace-result/result.bundle');
+    const releasing = run.release!();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(sprite.events, beforeRelease);
+    result.resolve(Buffer.from('bundle'));
+    assert.equal((await read)?.toString(), 'bundle');
+    await releasing;
+    await assertReleased();
+});
+
+test('an overdue read cannot discard a Sprite now owned by another worker', { timeout: 5000 }, async t => {
+    const { provider, runtime, spec, redis, leases } = fixture(t);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const run = runtime.start(spec);
+    await run.wait();
+    const sprite = provider.created[0];
+    const files = sprite.filesystem();
+    const pending = Promise.withResolvers<Buffer>();
+    sprite.filesystem = () => ({ ...files, readFile: () => pending.promise });
+    const read = run.readFile!('/tmp/propr-workspace-result/result.bundle');
+    const [lease] = await leases();
+    await redis.set(lease, 'next-worker');
+    t.mock.timers.tick(runtime.retention.unreleasedMs);
+    assert.equal(await read, null);
+    await assert.rejects(run.release!(), /lease expired/);
+    pending.resolve(Buffer.from('late result'));
+    assert.deepEqual(provider.deleted, []);
+    assert.equal(await redis.get(lease), 'next-worker');
 });

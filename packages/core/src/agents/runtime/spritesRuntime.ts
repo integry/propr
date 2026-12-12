@@ -203,6 +203,7 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
         let slot: Slot | undefined;
         let released: Promise<void> | undefined;
         const reads = new Set<Promise<Buffer | null>>();
+        const readDeadline = new AbortController();
         let commit: (() => Promise<void>) | undefined;
         let settled = false;
         const result = (async () => {
@@ -298,10 +299,16 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
         let retained = false;
         let releaseTimer: NodeJS.Timeout | undefined;
         const release = () => released ??= (async () => {
-            clearTimeout(releaseTimer);
             await result.catch(() => {});
             if (!slot) return;
+            // Keep the deadline armed even for an explicit release racing an outstanding read.
             await Promise.allSettled(reads);
+            clearTimeout(releaseTimer);
+            if (readDeadline.signal.aborted) {
+                // The SDK read itself cannot be cancelled. Never restore or reuse this Sprite.
+                slot.lease?.throwIfAborted();
+                return (await pool).discard(slot.sprite);
+            }
             await (await pool).release(slot, commit);
         })();
         // A finished run's Sprite stays checked out only for a bounded time: a caller that keeps
@@ -311,7 +318,9 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
             clearTimeout(releaseTimer);
             const after = retained ? this.retention.retainedMs : this.retention.unreleasedMs;
             releaseTimer = setTimeout(() => {
-                logger.warn({ run: spec.name, sprite: slot?.sprite.name, afterMs: after }, 'Releasing a finished run\'s Sprite that was never released');
+                if (reads.size) readDeadline.abort();
+                logger.warn({ run: spec.name, sprite: slot?.sprite.name, afterMs: after }, readDeadline.signal.aborted
+                    ? 'Discarding Sprite with overdue result reads' : 'Releasing a finished run\'s Sprite that was never released');
                 void release().catch(() => {
                     logger.warn({ run: spec.name }, 'Could not release a finished run\'s Sprite');
                 });
@@ -334,16 +343,21 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
                 ...(diagnostics.length ? { diagnostics: [...diagnostics] } : {}) }),
             isAlive: async () => !settled,
             readFile: async file => {
-                if (spec.workspace.mode !== 'clone' || !slot || slot.lease?.aborted || released || !settled) return null;
+                // Only admit reads once a successful run has armed its retention deadline.
+                if (spec.workspace.mode !== 'clone' || !slot || slot.lease?.aborted || released || !releaseTimer) return null;
                 const name = ['status', 'result.bundle'].find(n => file === WORKSPACE_TRANSPORT_RESULT_DIR + '/' + n);
                 if (!name) return null;
-                const read = slot.sprite.filesystem().readFile('/opt/propr/result/' + name, null);
+                const { sprite } = slot;
+                const read = startupStep(readDeadline.signal, () => sprite.filesystem().readFile('/opt/propr/result/' + name, null));
                 reads.add(read);
                 try {
                     const content = await read;
-                    return slot.lease?.aborted ? null : content;
+                    return readDeadline.signal.aborted || slot.lease?.aborted ? null : content;
                 }
-                catch (error) { if ((error as { code?: string }).code === 'ENOENT') return null; throw error; }
+                catch (error) {
+                    if (readDeadline.signal.aborted || (error as { code?: string }).code === 'ENOENT') return null;
+                    throw error;
+                }
                 finally { reads.delete(read); }
             }, release,
             retain: () => {
