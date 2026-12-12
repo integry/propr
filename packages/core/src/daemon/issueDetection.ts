@@ -45,6 +45,14 @@ function admissionTrigger(labels: string[], triggers: string[], renewed?: string
     return triggers.find(label => labels.includes(label));
 }
 
+// Event-intake recovery snapshots the body so late-update authorization can
+// diff against it; ordinary polling carries no snapshot.
+function detectedIssueSource(issue: GitHubIssue, eventIntake?: boolean): Pick<DetectedIssue, 'source' | 'issueBodySnapshot'> {
+    return eventIntake
+        ? { source: 'webhook-recovery', issueBodySnapshot: { body: issue.body ?? null } }
+        : { source: 'polling' };
+}
+
 // A closure whose `-cancelled` marker failed to publish still withdraws intent:
 // reopening alone must not admit the issue. Settlement failures fail closed.
 async function settleIssueWithdrawalCleanup(issue: DetectedIssue, redisClient: Redis, log: Logger): Promise<CleanupVerdict> {
@@ -378,9 +386,7 @@ export async function fetchIssuesForRepo(
                     labels,
                     createdAt: issue.created_at,
                     updatedAt: issue.updated_at,
-                    ...(recovery?.eventIntake
-                        ? { source: 'webhook-recovery' as const, issueBodySnapshot: { body: issue.body ?? null } }
-                        : { source: 'polling' as const }),
+                    ...detectedIssueSource(issue, recovery?.eventIntake),
                     ...(triggeredBy ? { triggeredBy } : {}),
                     ...(labelApplier ? { triggeredById: labelApplier.userId } : {}),
                     ...(!durable ? { legacyPollEventId: evidence?.activeApplicationId ?? null } : {}),
