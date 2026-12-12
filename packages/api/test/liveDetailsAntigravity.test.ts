@@ -356,3 +356,25 @@ test('execution detail fallback filters Antigravity transcript tool rows', async
     { type: 'thought', content: 'I will inspect the repo.', timestamp: '2026-06-09T10:37:04Z' }
   ]);
 });
+
+test('execution detail rows persisted as raw agy stream envelopes render as text', async () => {
+  const { parseExecutionDetailsRows } = await import('../routes/liveDetailsExecutionParser.js');
+  // Antigravity goal attempts used to persist their trace as raw stream-json envelopes.
+  const envelope = (value: Record<string, unknown>, timestamp: string) => {
+    const raw = JSON.stringify(value);
+    return { event_type: 'unknown', event_timestamp: timestamp, content: raw, is_error: false, tool_name: null, tool_input: null, metadata: raw };
+  };
+  const rows = [
+    envelope({ event: 'init', conversation_id: 'agy', init: { model: 'gemini' } }, '2026-12-11T10:00:00Z'),
+    envelope({ event: 'result', result: { conversation_id: 'agy', status: 'ERROR', response: 'Step 1 is complete.', error: 'interrupted' } }, '2026-12-11T10:00:01Z'),
+    envelope({ event: 'step_update', step_update: { conversation_id: 'agy', step_index: 2, state: 'DONE', step_type: 'agent_response', text_delta: 'Step 2 is complete.' } }, '2026-12-11T10:00:02Z'),
+    envelope({ event: 'step_update', step_update: { conversation_id: 'agy', step_index: 3, state: 'DONE', step_type: 'user_input' } }, '2026-12-11T10:00:03Z'),
+  ];
+
+  const parsed = parseExecutionDetailsRows(rows);
+
+  assert.deepEqual(parsed.events, [
+    { type: 'thought', content: 'Step 1 is complete.', timestamp: '2026-12-11T10:00:01Z' },
+    { type: 'thought', content: 'Step 2 is complete.', timestamp: '2026-12-11T10:00:02Z' },
+  ]);
+});

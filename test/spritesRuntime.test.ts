@@ -1,3 +1,4 @@
+import { mintedCloneToken } from './fixtures/mintedCloneToken.js';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -656,7 +657,7 @@ for (const failure of ['read', 'verification'] as const) {
         const revoked: string[] = [];
         const transport = new CloneWorkspaceTransport({
             remoteUrl: () => remote, createRunId: () => 'test', workerToken: async () => undefined,
-            mintToken: async () => 'repo-token', revokeToken: async value => { revoked.push(value); },
+            recordScope: async () => {}, mintToken: async () => mintedCloneToken('repo-token'), revokeToken: async value => { revoked.push(value); },
         });
         const spec = builder.build();
         spec.workspace = { ...spec.workspace, hostPath: worktree };

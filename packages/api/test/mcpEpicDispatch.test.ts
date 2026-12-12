@@ -1989,3 +1989,24 @@ test('durable headless graph creates neither base nor epic resources before its 
   assert.equal(await storedEpicLabel(), undefined, 'only a fenced worker will publish the epic branch');
   assert.equal(labelCalls.length, 0);
 });
+
+test('implement_plan cannot bypass a failed agent token preflight or dispatch any issue', async () => {
+  const calls: string[] = [];
+  const checkedTools: McpTool[] = [];
+  addPlanningTools(checkedTools, {
+    ...deps,
+    scopedTokenPreflight: async repo => {
+      calls.push(repo);
+      const probe = { status: 'not_run' as const, detail: 'Not run.' };
+      return { repository: repo, ok: false, error: 'Could not mint the agent token.', scope: null,
+        probes: { readRepository: probe, outsideRepository: probe, dryRunPush: probe, revoke: probe } };
+    },
+  }, planner);
+  const tool = checkedTools.find(candidate => candidate.name === 'implement_plan')!;
+  await assert.rejects(tool.run({ principal, args: args({ acknowledgePreflight: true }), operationId: 'operation' }),
+    { code: 'PLAN_AGENT_TOKEN_PREFLIGHT_FAILED', message: /Plan was not started/ });
+  assert.deepEqual(calls, [repository]);
+  assert.deepEqual(dispatches, []);
+  assert.deepEqual(labelCalls, []);
+  assert.equal((await database('mcp_records').where({ kind: 'issue_execution' })).length, 0);
+});

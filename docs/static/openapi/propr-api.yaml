@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 383
-    documented: 143
+    total: 384
+    documented: 144
     undocumented: 240
 servers:
   - url: "{origin}"
@@ -394,6 +394,41 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_runtime
+      x-legacy-error: true
+  /api/admin/github/scoped-token-preflight:
+    post:
+      operationId: checkScopedAgentToken
+      summary: Preflight a repository’s scoped GitHub agent token
+      description: |-
+        Requires runtime-management permission. Uses the same token mint as an agent launch and revokes the diagnostic token. Runs no task and writes no Git ref.
+
+        Requires the `instance.manage_runtime` instance permission.
+      tags:
+        - System
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ScopedTokenPreflightRequest"
+      responses:
+        "200":
+          description: Secret-free scope and probe results; read ok to distinguish pass and failure.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScopedTokenPreflightReport"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
         default:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: member
@@ -19472,6 +19507,157 @@ components:
         - timeoutSeconds
       additionalProperties: false
       description: Outcome of a bounded wait for repository change events.
+    ScopedTokenPreflightReport:
+      type: object
+      properties:
+        repository:
+          type: string
+        ok:
+          type: boolean
+        error:
+          type: string
+        scope:
+          anyOf:
+            - type: object
+              properties:
+                kind:
+                  type: string
+                  enum:
+                    - agent
+                    - clone-transport
+                authMode:
+                  type: string
+                permissions:
+                  type: object
+                  propertyNames:
+                    type: string
+                  additionalProperties:
+                    type: string
+                repositorySelection:
+                  type: string
+                  enum:
+                    - installation
+                    - selected
+                repositories:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      id:
+                        type: integer
+                      fullName:
+                        type: string
+                    required:
+                      - id
+                      - fullName
+                    additionalProperties: false
+                droppedOptionalPermissions:
+                  type: array
+                  items:
+                    type: string
+                expiresAt:
+                  type:
+                    - string
+                    - "null"
+              required:
+                - kind
+                - authMode
+                - permissions
+                - repositorySelection
+                - repositories
+                - droppedOptionalPermissions
+                - expiresAt
+              additionalProperties: false
+            - type: "null"
+        probes:
+          type: object
+          properties:
+            readRepository:
+              type: object
+              properties:
+                status:
+                  type: string
+                  enum:
+                    - passed
+                    - failed
+                    - not_applicable
+                    - not_run
+                detail:
+                  type: string
+              required:
+                - status
+                - detail
+              additionalProperties: false
+            outsideRepository:
+              type: object
+              properties:
+                status:
+                  type: string
+                  enum:
+                    - passed
+                    - failed
+                    - not_applicable
+                    - not_run
+                detail:
+                  type: string
+              required:
+                - status
+                - detail
+              additionalProperties: false
+            dryRunPush:
+              type: object
+              properties:
+                status:
+                  type: string
+                  enum:
+                    - passed
+                    - failed
+                    - not_applicable
+                    - not_run
+                detail:
+                  type: string
+              required:
+                - status
+                - detail
+              additionalProperties: false
+            revoke:
+              type: object
+              properties:
+                status:
+                  type: string
+                  enum:
+                    - passed
+                    - failed
+                    - not_applicable
+                    - not_run
+                detail:
+                  type: string
+              required:
+                - status
+                - detail
+              additionalProperties: false
+          required:
+            - readRepository
+            - outsideRepository
+            - dryRunPush
+            - revoke
+          additionalProperties: false
+      required:
+        - repository
+        - ok
+        - scope
+        - probes
+      additionalProperties: false
+    ScopedTokenPreflightRequest:
+      type: object
+      properties:
+        repository:
+          type: string
+          minLength: 3
+          maxLength: 255
+      required:
+        - repository
+      additionalProperties: false
     SpriteCapacity:
       type: object
       properties:

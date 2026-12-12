@@ -255,6 +255,7 @@ export interface SystemSettings {
   /** Review context budget: 10-100% of each reviewer's safe input capacity. */
   pr_review_context_budget_percent?: number;
   /** Read-only checkout of the reviewed head for reviewers: off (default), partial or always. */
+  epic_review_sub_pr_coverage?: string;
   pr_review_repository_access?: string;
   ultrafix_rating_goal?: number;
   ultrafix_max_cycles?: number;
