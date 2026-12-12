@@ -86,6 +86,13 @@ interface AgentRowProps {
   staleTitle?: string;
 }
 
+function providerHeaderClass(expandable: boolean, fullTrack: boolean): string {
+  const base = 'relative flex min-w-0 items-center gap-1';
+  if (!expandable) return base;
+  const interaction = 'cursor-pointer rounded touch:min-h-11 hover:bg-slate-900/5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-slate-400';
+  return `${base} ${interaction}${fullTrack ? ' pb-3' : ''}`;
+}
+
 function usageTreeRows(metrics: UsageMetric[]) {
   // Grouped metrics get a sub-header row each time their pool changes; their
   // rows are indented one step under it.
@@ -122,7 +129,7 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, c
       title={stale}
     >
       <div
-        className={`relative flex min-w-0 items-center gap-1 ${fullTrack ? 'pb-3' : ''} ${expandable ? 'cursor-pointer rounded touch:min-h-11 hover:bg-slate-900/5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-slate-400' : ''}`}
+        className={providerHeaderClass(expandable, fullTrack)}
         onClick={expandable ? onToggle : undefined}
         role={expandable ? 'button' : undefined}
         tabIndex={expandable ? 0 : undefined}
