@@ -308,7 +308,7 @@ test('clone mode falls back to a bundle read through the runtime file API when t
     assert.equal(grepToken(f.resultDir), '');
 });
 
-test('a pushed result whose worker fetch fails keeps the result ref and the kept run, and still revokes the token', async () => {
+test('a pushed result whose worker fetch fails keeps the result ref, releases the run that holds no bundle, and still revokes the token', async () => {
     const f = fixture();
     const runtime = localRuntime(f);
     const prepared = await f.transport.prepare(runSpec(f));
@@ -321,13 +321,14 @@ test('a pushed result whose worker fetch fails keeps the result ref and the kept
     const away = `${f.remote}.away`;
     fs.renameSync(f.remote, away);
     await assert.rejects(prepared.complete(handle, result),
-        /returned no workspace result.*kept for recovery at refs\/propr\/runs\/run-1\/result on .* and the kept run/);
+        /returned no workspace result.*kept for recovery at refs\/propr\/runs\/run-1\/result on [^ ]+$/);
     fs.renameSync(away, f.remote);
     await prepared.cleanup(handle);
 
     assert.equal(git(f.worktree, 'status', '--porcelain'), '', 'nothing was applied');
     assert.deepEqual(f.revoked, [TOKEN], 'credentials are revoked even though the result is kept');
-    assert.equal(runtime.released, 0, 'the kept run is not released while it may hold the only bundle');
+    // Its runtime resource (a pooled Sprite and its lease) is given back: it holds no copy of the result (issue #4207).
+    assert.equal(runtime.released, 1, 'the run left no bundle, so it is released');
     assert.equal(runtime.retained, 0, 'a pushed result\'s recoverable copy is the result ref; the run is not retained indefinitely');
     assert.equal(remoteRunRefs(f), `${snapshot}\trefs/propr/runs/run-1/result`, 'only the base ref is deleted');
     // The kept ref really recovers the run's work.
