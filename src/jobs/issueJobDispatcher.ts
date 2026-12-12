@@ -215,11 +215,7 @@ async function resolveDispatchTargets(
     for (const label of llmLabels) {
         const llmPart = label.substring('llm-'.length);
         const resolution = await deps.resolveLlmLabel(llmPart, { requireConfiguredAgent: true });
-        agentModelsToProcess.push({
-            agentAlias: resolution.agentAlias,
-            model: resolution.model,
-            label
-        });
+        agentModelsToProcess.push({ agentAlias: resolution.agentAlias, model: resolution.model, label });
         correlatedLogger.debug({
             label,
             resolvedAgent: resolution.agentAlias,
@@ -234,11 +230,7 @@ async function resolveDispatchTargets(
     for (const label of customLabelMatches) {
         const resolution = await deps.resolveCustomLabel(label);
         if (!resolution) continue;
-        agentModelsToProcess.push({
-            agentAlias: resolution.agentAlias,
-            model: resolution.model,
-            label
-        });
+        agentModelsToProcess.push({ agentAlias: resolution.agentAlias, model: resolution.model, label });
         correlatedLogger.debug({
             label,
             resolvedAgent: resolution.agentAlias,
