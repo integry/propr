@@ -45,7 +45,11 @@ export interface RejectedGoalCheckpointRequest {
 }
 
 export type GoalCheckpointPublication =
-    | { commitSha: string | null; pullRequest: PullRequestInfo; rejected?: false }
+    | {
+        commitSha: string | null; pullRequest: PullRequestInfo; rejected?: false;
+        /** Nothing new to commit, but an earlier agent checkpoint with the same message already published this commit. */
+        alreadyPublishedSha?: string;
+    }
     | { commitSha: null; rejected: true; error: string };
 
 interface PublishableGoal {
@@ -161,6 +165,19 @@ async function createDraftPr(
         }
     }
     throw lastError;
+}
+
+/**
+ * The commit an earlier agent checkpoint of this goal published under the
+ * same message: an agent that never received that acknowledgement declares
+ * the checkpoint again, and finds nothing new to commit.
+ */
+async function alreadyPublishedCheckpoint(goalId: string, commitMessage: string | undefined, recordId: string): Promise<string | undefined> {
+    if (!commitMessage) return undefined;
+    const earlier = await db('goal_checkpoints').where({ goal_id: goalId, kind: 'agent', state: 'completed', commit_message: commitMessage })
+        .whereNot({ checkpoint_id: recordId }).whereNotNull('commit_sha')
+        .orderBy('completed_at', 'desc').first('commit_sha') as { commit_sha?: string | null } | undefined;
+    return earlier?.commit_sha ?? undefined;
 }
 
 function withFinalPrArtifact(goal: PublishableGoal, pull: PullRequestInfo): GoalArtifact[] {
@@ -309,7 +326,10 @@ async function publishLocked(
             pr_url: pull.url,
             completed_at: db.fn.now(),
         });
-        return { commitSha: commit?.commitHash ?? null, pullRequest: pull };
+        const alreadyPublishedSha = !commit && request.kind === 'agent'
+            ? await alreadyPublishedCheckpoint(goal.goal_id, request.commitMessage, recordId)
+            : undefined;
+        return { commitSha: commit?.commitHash ?? null, pullRequest: pull, ...(alreadyPublishedSha && { alreadyPublishedSha }) };
     } catch (error) {
         const message = (error as Error).message;
         await db('goal_checkpoints').where({ checkpoint_id: recordId }).update({

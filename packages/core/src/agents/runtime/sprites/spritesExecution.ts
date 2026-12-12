@@ -4,6 +4,7 @@ import type { ExecutionResult } from '../../../claude/docker/dockerExecutor.js';
 import { settleCostCapStop } from '../../../claude/docker/dockerCostCap.js';
 import { settleTimeoutStop, settleWatchdogStop } from '../../../claude/docker/dockerExecutionSettlement.js';
 import { getExecutionOwnershipContext } from '../../../claude/docker/dockerExecutionOwnership.js';
+import logger from '../../../utils/logger.js';
 import type { LazyOutputStreams } from '../dockerRuntime.js';
 import { startRunPipeline, type RunPipeline } from '../runPipeline.js';
 import { startupStep } from './spritesProvisioning.js';
@@ -28,7 +29,12 @@ async function drainOutput(command: SpriteCommand) {
     });
 }
 
-function waitForConnection(command: SpriteCommand, signal: AbortSignal, write: RunPipeline['write'], onSpawn: () => void) {
+/** Reattach attempts after an exec connection drops, inside the session's `maxRunAfterDisconnect` window. */
+const REATTACH_ATTEMPTS = 3;
+const REATTACH_DELAY_MS = 3000;
+
+// eslint-disable-next-line max-params -- the connection, its stop signal, its output sink, and its spawn and error hooks
+function waitForConnection(command: SpriteCommand, signal: AbortSignal, write: RunPipeline['write'], onSpawn: () => void, onError?: (error: Error) => void) {
     let force: ReturnType<typeof setTimeout> | undefined;
     let abort: () => void;
     const stdout = (data: Buffer) => write('stdout', data);
@@ -43,7 +49,7 @@ function waitForConnection(command: SpriteCommand, signal: AbortSignal, write: R
             force.unref();
         };
         command.once('spawn', spawned);
-        command.on('error', () => resolve(-1));
+        command.on('error', (error: Error) => { onError?.(error); resolve(-1); });
         command.once('exit', resolve);
         if (signal.aborted) abort();
         else signal.addEventListener('abort', abort, { once: true });
@@ -58,6 +64,43 @@ function waitForConnection(command: SpriteCommand, signal: AbortSignal, write: R
         command.stderr.off('data', stderr);
         command.close();
     });
+}
+
+/**
+ * Reattaches to a disconnected run's session by its workdir to observe its
+ * exit, a few times: a failed reattach fails the run, and a goal step loses
+ * its work and its session with it. Each attempt and its outcome is logged.
+ */
+// eslint-disable-next-line max-params -- the Sprite, the run's workdir, its stop signal, its pipeline and spawn hook
+async function reattach(sprite: Sprite, cwd: string, signal: AbortSignal, pipeline: RunPipeline, onSpawn: () => void): Promise<number> {
+    for (let attempt = 1; attempt <= REATTACH_ATTEMPTS && !signal.aborted; attempt++) {
+        if (attempt > 1) await new Promise(resolve => setTimeout(resolve, REATTACH_DELAY_MS * (attempt - 1)));
+        if (signal.aborted) break;
+        let reason: string;
+        try {
+            const sessions = await startupStep(signal, () => sprite.listSessions());
+            const matching = sessions.filter(session => session.workdir === cwd && !session.tty);
+            if (matching.length === 1) {
+                // @fly/sprites 0.2.5 attaches by session ID and emits unnumbered output
+                // frames. Drain this connection only to observe exit.
+                let error: string | undefined;
+                const attached = sprite.spawn('', [], { sessionId: matching[0].id });
+                const code = await waitForConnection(attached, signal, pipeline.watchdog.recordActivity, onSpawn, failure => { error = failure.message; });
+                if (code >= 0) {
+                    logger.info({ sprite: sprite.name, cwd, attempt, exitCode: code }, 'Reattached to the Sprite execution session');
+                    return code;
+                }
+                reason = `the reattached connection dropped too${error ? `: ${error}` : ''}`;
+            } else {
+                reason = `${matching.length} matching sessions (of ${sessions.length})`;
+            }
+        } catch (error) {
+            if (signal.aborted) break;
+            reason = `listing sessions failed: ${(error as Error).message}`;
+        }
+        logger.warn({ sprite: sprite.name, cwd, attempt, attempts: REATTACH_ATTEMPTS, reason }, 'Sprite execution reattach failed');
+    }
+    return -1;
 }
 
 interface SpriteExecution {
@@ -100,18 +143,14 @@ export async function execute(sprite: Sprite, launch: SpriteLaunch, { output, si
         const cwd = path.posix.dirname(inputPath);
         const command = sprite.spawn('sudo', ['-n', 'unshare', '--mount', '--propagation', 'private', 'setpriv', '--no-new-privs', '/usr/bin/python3', '-I', spriteLauncher, 'launch', inputPath],
             { cwd, detachable: true, maxRunAfterDisconnect: '60s' });
-        exitCode = await waitForConnection(command, cancellation, pipeline.write, onSpawn);
+        let disconnect: string | undefined;
+        exitCode = await waitForConnection(command, cancellation, pipeline.write, onSpawn, error => { disconnect = error.message; });
         if (exitCode < 0 && !cancellation.aborted) {
             outputIncomplete = 'Sprite execution disconnected. Provider output and workflow reports may be incomplete.';
-            const sessions = await startupStep(cancellation, () => sprite.listSessions());
-            const matching = sessions.filter(session => session.workdir === cwd && !session.tty);
-            if (matching.length === 1 && !cancellation.aborted) {
-                // @fly/sprites 0.2.5 attaches by session ID and emits unnumbered output
-                // frames. Drain this connection only to observe exit.
-                const attached = sprite.spawn('', [], { sessionId: matching[0].id });
-                exitCode = await waitForConnection(attached, cancellation, pipeline.watchdog.recordActivity, onSpawn);
-            }
-            if (exitCode < 0 && !cancellation.aborted) throw new Error('Sprite execution disconnected before exit');
+            logger.warn({ sprite: sprite.name, cwd, reason: disconnect ?? 'the connection closed without an exit' },
+                'Sprite execution disconnected before exit; reattaching to its session');
+            exitCode = await reattach(sprite, cwd, cancellation, pipeline, onSpawn);
+            if (exitCode < 0 && !cancellation.aborted) throw new Error(`Sprite execution disconnected before exit${disconnect ? ` (${disconnect})` : ''}`);
         }
     } catch (error) {
         if (!cancellation.aborted) throw error;

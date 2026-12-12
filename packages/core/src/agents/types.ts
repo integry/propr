@@ -222,6 +222,12 @@ export interface GoalCheckpointRejection {
 export interface GoalCheckpointOutcome {
     accepted: boolean;
     commitSha?: string | null;
+    /**
+     * Nothing new to commit, but an earlier checkpoint of the goal with the
+     * same message already published this commit: the agent declared it again
+     * because it never received that acknowledgement.
+     */
+    alreadyPublishedSha?: string;
     error?: string;
 }
 
@@ -245,7 +251,7 @@ export interface GoalBlockerReport {
     source: string;
     summary: string;
     questions?: Array<{ id: string; header: string | null; question: string; options: string[]; confidential: boolean }>;
-    responseActions: Array<'send_input' | 'pause' | 'cancel'>;
+    responseActions: Array<'send_input' | 'resume' | 'pause' | 'cancel'>;
     turnId?: string;
 }
 
@@ -257,6 +263,13 @@ export interface GoalExecutionControl {
     markInputUndeliverable(inputId: string, reason: string): Promise<void>;
     publishCheckpoint(request: GoalCheckpointRequest, turnId: string): Promise<GoalCheckpointOutcome>;
     rejectCheckpoint(request: GoalCheckpointRejection, turnId: string): Promise<void>;
+    /**
+     * Keeps ProPR's acknowledgement of a checkpoint a remote goal step declared
+     * with the goal until the provider's saved session proves it arrived
+     * (`null` then). The next attempt leads its first message with a held one,
+     * so a step stopped before the provider took in its message does not lose it.
+     */
+    holdCheckpointFeedback?(feedback: string | null): Promise<void>;
     appendOutput(records: string[]): Promise<void>;
     /**
      * Persist an open provider blocker for this attempt. Repeated reports update the same blocker.
@@ -266,6 +279,16 @@ export interface GoalExecutionControl {
     reportBlocker?(report: GoalBlockerReport): Promise<number | null>;
     /** Close an open provider blocker on authoritative evidence that it no longer waits. */
     resolveBlocker?(requestKey: string, resolution: string): Promise<void>;
+    /**
+     * A goal step on Sprites or Fly Machines ended on an operator question: pause
+     * the running goal until the operator answers (or resumes or cancels it).
+     * The check for an answer (a pending input after `inputBoundary`) and the
+     * pause are one atomic write, so an answer queued meanwhile is never left
+     * behind a pause: `answered` means the goal kept running and the next step
+     * delivers the answer; `stopped` means the goal is no longer running or the
+     * attempt was fenced.
+     */
+    awaitOperator?(inputBoundary: number): Promise<'paused' | 'answered' | 'stopped'>;
 }
 
 export interface TokenUsage {
@@ -416,6 +439,17 @@ export interface AgentExecutionResult {
     goalSessionUnusable?: boolean;
     /** A goal step stopped at its boundary before its agent started: it delivered no input and changed no session. */
     goalStepNotStarted?: boolean;
+    /**
+     * A goal step on Sprites or Fly Machines stopped at its boundary because the
+     * goal's requested model changed while it kept running: the session was saved,
+     * and the next attempt resumes it with the requested model.
+     */
+    goalModelChanged?: boolean;
+    /**
+     * Inputs carried by the failed remote goal step, not delivery receipts.
+     * Their pending state alone must not retry a permanent failure.
+     */
+    goalAttemptedInputIds?: string[];
     commitMessage?: string | null;
     /** Set when the small summary-selection call decided the published summary. */
     summarySelection?: 'selected' | 'none';
