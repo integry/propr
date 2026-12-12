@@ -413,13 +413,13 @@ describe('native goal provider contract', () => {
     assert.match(capability.reason || '', /noninteractive native \/goal/);
   });
 
-  test('goals on Sprites and Fly Machines run every goal agent at boundaries without a Docker probe', async () => {
+  test('goals on Sprites and Fly Machines run Pi and Antigravity at boundaries without a Docker probe and refuse unverified agents', async () => {
     let probes = 0;
     const capabilityProbe = new GoalCapabilityProbe(100, Date.now, async () => { probes += 1; throw new Error('no Docker daemon'); });
     for (const runtime of ['sprites', 'fly-machines']) {
       const agents = (['pi', 'antigravity', 'claude', 'codex'] as const).map(type => ({ config: { ...baseConfig(type), id: `${type}-${runtime}`, runtime }, goalCapable: true }) as Agent);
-      const [pi, antigravity, claude, codex] = await capabilityProbe.getAll(agents);
-      for (const boundary of [pi, antigravity, claude, codex]) {
+      const [pi, antigravity, ...unverified] = await capabilityProbe.getAll(agents);
+      for (const boundary of [pi, antigravity]) {
         assert.equal(boundary.goalCapable, true);
         assert.equal(boundary.steering, 'boundary');
         assert.equal(boundary.runtime, runtime);
@@ -429,11 +429,10 @@ describe('native goal provider contract', () => {
       assert.equal(pi.lifecycle?.launch, 'goal-prompt');
       // Antigravity still launches its native /goal and resumes the same conversation.
       assert.deepEqual(antigravity.lifecycle, { launch: 'native-goal', resume: 'native-goal', runningInput: 'safe-boundary-resume' });
-      // Claude Code and Codex keep their native goal lifecycle; only steering waits for a boundary.
-      for (const native of [claude, codex]) {
-        assert.equal(native.lifecycle?.launch, 'native-goal');
-        assert.equal(native.lifecycle?.resume, 'native-goal');
-        assert.equal(native.controls.liveInput, false);
+      // Claude Code and Codex boundary steps stay refused until verified on a real Sprite and Fly Machine.
+      for (const capability of unverified) {
+        assert.equal(capability.goalCapable, false);
+        assert.match(capability.reason || '', /goals are not available on (Sprites|Fly Machines) yet: its boundary-mode goal steps have not been verified/);
       }
     }
     assert.equal(probes, 0, 'remote runtimes never start a local Docker probe');

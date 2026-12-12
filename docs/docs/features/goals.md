@@ -15,8 +15,8 @@ Goals retain an objective, provider session, goal branch, and delivery history a
 
 | Agent | Goal support |
 | --- | --- |
-| Claude Code | Native goal execution. On Docker, corrections reach the running session live; on Sprites and Fly Machines they apply at the next step boundary. |
-| Codex | Native goal execution. On Docker, corrections reach the running session live; on Sprites and Fly Machines they apply at the next step boundary. |
+| Claude Code | Native goal execution. Corrections reach the running session live. |
+| Codex | Native goal execution. Corrections reach the running session live. |
 | Antigravity CLI | Native goal execution with resumable sessions. ProPR resumes the same session after checkpoints; corrections and pause apply at the next safe boundary. |
 | Pi coding agent | Whole-session goals. ProPR resumes the goal's saved Pi session after checkpoints; corrections, pause and model changes apply at the next safe boundary. |
 | OpenCode, Mistral Vibe | Not supported. Use tasks or plans with these agents. |
@@ -30,13 +30,15 @@ Goals run on the Docker, Sprites and Fly Machines runtimes. The goal uses the ru
 | Runtime | Agents | How a running goal takes corrections |
 | --- | --- | --- |
 | Docker | Claude Code, Codex, Antigravity CLI, Pi | Claude Code and Codex corrections reach the running session live. Antigravity and Pi apply them at the next boundary. |
-| Sprites, Fly Machines | Claude Code, Codex, Antigravity CLI, Pi | In steps. Each step is one ordinary run on the runtime, admitted and charged to the goal's agent, so a goal holds a Sprite or Machine only while a step runs. When a step ends, ProPR validates, commits and pushes its checkpoint from the returned workspace and starts the next step. Pause, input and model changes stop the running step at once; the goal then pauses, or resumes the same session with your message. Corrections apply at the next boundary, not live. A question from the agent ends its step; your answer resumes the session in a new step. Cancel stops it at once. An Antigravity step ends at its next finished step instead, as on Docker. |
+| Sprites, Fly Machines | Pi, Antigravity CLI | In steps. Each step is one ordinary run on the runtime, admitted and charged to the goal's agent, so a goal holds a Sprite or Machine only while a step runs. When a step ends, ProPR validates, commits and pushes its checkpoint from the returned workspace and starts the next step. Pause, input and model changes stop the running step at once; the goal then pauses, or resumes the same session with your message. Corrections apply at the next boundary, not live. Cancel stops it at once. An Antigravity step ends at its next finished step instead, as on Docker. |
 
 On Sprites and Fly Machines the goal's provider session is kept on the worker and carried into each step and back, because nothing survives on the runtime between steps. The saved session can be up to 1.5 MiB compressed; a goal whose session grows past that fails with a message, and can continue on Docker. This includes the goal's first step: ProPR assigns the step's session ID before it starts, so a pause, correction or model change during the first step stops it too, and the next step resumes that session with the correction. A stop that lands before Pi does anything (while the Sprite or Machine is being prepared, during the clone or `.propr/setup.sh`, or before Pi writes its session) ends the step as not started: the goal pauses, or resumes with your message, from its previous saved session, or from the objective on a first step, and the message stays pending until a step delivers it. If Pi did run but the stopped step returns no usable session, the goal fails with that reason instead of resuming the older saved session or starting over from the objective, and the correction stays undelivered. Restricted network mode follows the runtime, as for tasks: Sprites enforce it with their DNS allowlist, and Fly Machines refuse restricted runs.
 
 An Antigravity goal on Sprites or Fly Machines runs each invocation of its conversation as one such run. Checkpoints, input, pause, cancel and model changes keep their Antigravity semantics (see [Antigravity goals](#antigravity-goals)): ProPR ends the invocation at the next finished step, the run returns its workspace and conversation store, and the next run resumes the same conversation. A checkpoint is committed from the returned workspace before the conversation resumes. Work that isn't checkpointed yet travels into the next run's clone, so the agent continues from where it stopped. If an invocation returns no conversation store, or one it recorded nothing in, the goal fails instead of resuming older state.
 
-A Claude Code or Codex goal on Sprites or Fly Machines runs in boundary mode, because those runtimes have no interactive stdin to steer a live session through. Docker goals are unchanged and keep live steering.
+Claude Code and Codex goals are refused on Sprites and Fly Machines for now, with that reason shown at goal creation. Their boundary mode, described below, is built but not yet enabled: it stays off for each CLI until it has been verified on a real Sprite and a real Fly Machine (that the session survives a stop, resumes from the carried files and stays under the size cap after a long goal). Run their goals on Docker until then.
+
+In boundary mode a Claude Code or Codex goal on Sprites or Fly Machines runs in steps, because those runtimes have no interactive stdin to steer a live session through. Docker goals are unchanged and keep live steering.
 
 - **A step.** Each step is one run of the goal's native session: `claude -p --resume <session>` with the step's messages written once, or an in-run client that resumes the Codex App Server thread and its native goal. The agent works until the step's boundary.
 - **Boundaries.** A step ends when the agent declares a checkpoint (Codex at the end of that turn), finishes, asks you a question, or ProPR stops it for a correction, pause, cancel or model change. ProPR commits the checkpoint from the returned workspace, reads the goal's verdict from the returned session, and resumes the same session in the next step with the acknowledgement, your message, or a nudge to continue. Work that isn't checkpointed yet travels into the next step's clone.
@@ -117,8 +119,8 @@ Silence, slow work, rate limits, infrastructure failures, the agent's narration 
 
 | Provider | Questions | Approvals |
 | --- | --- | --- |
-| Codex | Supported. On Sprites and Fly Machines a question ends the step and the goal pauses for your answer | Reported on Docker; pause or cancel to hand off. Declined in remote steps |
-| Claude | Supported through the `ask_operator` tool. On Sprites and Fly Machines a question ends the step and the goal pauses for your answer | Not available (headless, permissions bypassed) |
+| Codex | Supported. In boundary mode a question ends the step and the goal pauses for your answer | Reported on Docker; pause or cancel to hand off. Declined in remote steps |
+| Claude | Supported through the `ask_operator` tool. In boundary mode a question ends the step and the goal pauses for your answer | Not available (headless, permissions bypassed) |
 | Antigravity | Not available (print mode, permissions bypassed) | Not available |
 | Pi | Not available (print mode, no permission prompts) | Not available |
 
@@ -134,7 +136,7 @@ Claude goal sessions are started with one extra tool, `ask_operator`. It takes a
 - **No answer.** After the `goal_question_max_wait_ms` instance setting (default 24 hours), Claude is told nobody answered, so it can continue with a stated assumption or stop. A question also stops waiting shortly before the attempt's agent timeout (5 minutes, or a tenth of a shorter timeout), so Claude gets that result before the attempt ends; with less than a minute left, a new question gets the no-answer result straight away and is not shown. Change it with `update_execution_settings` or `propr setting update goal_question_max_wait_ms <ms>`.
 - **Attempt end.** If the attempt ends or is replaced, the question is closed and the tool call fails.
 
-On Sprites and Fly Machines the tool runs in boundary mode: asking ends the goal step instead of waiting inside it. ProPR reads the question from Claude's tool call, pauses the goal with the question open under **Needs you**, and delivers your next input as the answer when the session resumes in a new step. The maximum wait does not apply there, because no step is running while the goal waits.
+In boundary mode on Sprites and Fly Machines (not yet enabled, see [Where goals run](#where-goals-run)) the tool asks differently: asking ends the goal step instead of waiting inside it. ProPR reads the question from Claude's tool call, pauses the goal with the question open under **Needs you**, and delivers your next input as the answer when the session resumes in a new step. The maximum wait does not apply there, because no step is running while the goal waits.
 
 On Docker the tool runs inside the agent container and passes questions and answers through the log directory ProPR already mounts there. It works in restricted network mode, does not need to reach the ProPR API, and puts no new credentials in the container. Ordinary task runs (issue implementations, PR follow-ups, `/fix`, reviews, merge-conflict resolution, automations) never get the tool. They run once without stopping, and a task that cannot proceed reports a blocked outcome instead.
 

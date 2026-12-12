@@ -22,6 +22,8 @@ import type { AgentConfig, AgentTaskOptions, GoalBlockerReport, GoalControlSnaps
 import type { AgentRunMount, AgentRunSpec } from '../packages/core/src/agents/runtime/types.ts';
 
 after(closeConnection);
+// These boundary steps are not yet verified on a real runtime, so their goals stay refused unless a verification run opts in.
+process.env.PROPR_REMOTE_GOAL_VERIFY_AGENTS = 'claude,codex';
 
 const roots: string[] = [];
 after(() => { for (const root of roots) fs.rmSync(root, { recursive: true, force: true }); });

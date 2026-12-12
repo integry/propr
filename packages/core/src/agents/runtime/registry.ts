@@ -343,19 +343,37 @@ function finalizeRunResult(kind: string, startedAt: number, result: ExecutionRes
  *   run; a boundary interrupts it and the next run resumes the same
  *   conversation (`--conversation`), its conversation store carried along
  *   (see antigravityGoalStore.ts).
- * - Claude Code: each step is one `claude -p` run of the native `/goal`
- *   session with its input written once; a checkpoint, question, correction,
- *   pause, cancel or model change interrupts it and the next step resumes the
- *   session (`--resume`), its transcript carried along (see claudeRemoteGoal.ts).
- * - Codex: each step is one run of an in-run App Server client that resumes
- *   the goal's thread and native goal and ends the step at the next boundary,
- *   the thread's rollout and goals database carried along (see
- *   codexRemoteGoal.ts).
+ *
+ * Claude Code and Codex have boundary steps too (claudeRemoteGoal.ts,
+ * codexRemoteGoal.ts), but they stay out of this list, and keep their
+ * refusal, until the spike on a real Sprite and a real Fly Machine and the
+ * live runtime suite pass for that CLI: that their sessions survive SIGINT,
+ * resume from the carried files, and fit the carry cap after a long goal
+ * (see {@link REMOTE_GOAL_UNVERIFIED_AGENT_TYPES}).
  *
  * On Docker, Claude Code and Codex goals keep one live session with stdin open,
  * so corrections reach the running turn.
  */
-export const REMOTE_GOAL_AGENT_TYPES: readonly AgentType[] = Object.freeze(['claude', 'codex', 'antigravity', 'pi']);
+export const REMOTE_GOAL_AGENT_TYPES: readonly AgentType[] = Object.freeze(['pi', 'antigravity']);
+/**
+ * Goal agents whose boundary steps exist but have not yet been verified on a
+ * real Sprite and Fly Machine. Move one into {@link REMOTE_GOAL_AGENT_TYPES}
+ * only once its spike and live runtime suite have passed.
+ */
+const REMOTE_GOAL_UNVERIFIED_AGENT_TYPES: readonly AgentType[] = Object.freeze(['claude', 'codex']);
+/**
+ * Comma-separated agent types from {@link REMOTE_GOAL_UNVERIFIED_AGENT_TYPES}
+ * whose remote goals a verification run (the spike, the live runtime suite)
+ * opts into. Not for production: unset, they stay refused.
+ */
+export const REMOTE_GOAL_VERIFICATION_ENV = 'PROPR_REMOTE_GOAL_VERIFY_AGENTS';
+
+/** The agent types whose goals run on Sprites and Fly Machines, with any verification opt-in. */
+function remoteGoalAgentTypes(environment: NodeJS.ProcessEnv): readonly AgentType[] {
+    const opted = (environment[REMOTE_GOAL_VERIFICATION_ENV] ?? '').split(',').map(type => type.trim());
+    const verifying = REMOTE_GOAL_UNVERIFIED_AGENT_TYPES.filter(type => opted.includes(type));
+    return verifying.length ? [...verifying, ...REMOTE_GOAL_AGENT_TYPES] : REMOTE_GOAL_AGENT_TYPES;
+}
 const REMOTE_GOAL_RUNTIMES: readonly string[] = Object.freeze([SPRITES_AGENT_RUNTIME, FLY_MACHINES_AGENT_RUNTIME]);
 const GOAL_AGENT_LABELS: Readonly<Record<string, string>> = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity CLI', pi: 'Pi' };
 /** The agent types with a goal-session execution path (OpenCode and Mistral Vibe have none). */
@@ -371,16 +389,16 @@ export function isRemoteGoalRuntime(kind: string): boolean {
  * Whether a goal for this agent runs as boundary steps on Sprites or Fly
  * Machines. A Pi step is assigned its provider session before it starts
  * (`--session-id`) and reports it only after the run returns, so a running
- * step can be interrupted and resumed before any session ID is saved. Claude
- * Code, Codex and Antigravity goals steer their own boundaries (they have
- * native goal control), so the goal routes never stop their steps. False when the runtime cannot be
+ * step can be interrupted and resumed before any session ID is saved. An
+ * Antigravity goal steers its own boundaries (it has native goal control), so
+ * the goal routes never stop its steps. False when the runtime cannot be
  * resolved: the goal then keeps Docker's rules.
  */
 export function runsRemoteGoalSteps(
     config: (Pick<AgentConfig, 'runtime'> & Partial<Pick<AgentConfig, 'type'>>) | null | undefined,
     environment: NodeJS.ProcessEnv = process.env,
 ): boolean {
-    if (!config?.type || !(REMOTE_GOAL_AGENT_TYPES as readonly string[]).includes(config.type)) return false;
+    if (!config?.type || !(remoteGoalAgentTypes(environment) as readonly string[]).includes(config.type)) return false;
     try {
         return isRemoteGoalRuntime(resolveAgentRuntimeKind(config, environment));
     } catch {
@@ -390,15 +408,20 @@ export function runsRemoteGoalSteps(
 
 /** The agent types whose goals `kind` runs; empty when it runs none. */
 export function goalRuntimeAgentTypes(kind: string, environment: NodeJS.ProcessEnv = process.env): readonly AgentType[] {
-    if (isRemoteGoalRuntime(kind)) return nativeGoalRuntimeRefusal(kind, environment, REMOTE_GOAL_AGENT_TYPES[0]) ? [] : REMOTE_GOAL_AGENT_TYPES;
+    if (isRemoteGoalRuntime(kind)) return nativeGoalRuntimeRefusal(kind, environment, REMOTE_GOAL_AGENT_TYPES[0]) ? [] : remoteGoalAgentTypes(environment);
     return nativeGoalRuntimeRefusal(kind, environment) ? [] : GOAL_AGENT_TYPES;
 }
 
-function remoteGoalRuntimeRefusal(kind: string, agentType: string | undefined): string | undefined {
-    if (!agentType || !(REMOTE_GOAL_AGENT_TYPES as readonly string[]).includes(agentType)) {
+function remoteGoalRuntimeRefusal(kind: string, agentType: string | undefined, environment: NodeJS.ProcessEnv): string | undefined {
+    const agentTypes = remoteGoalAgentTypes(environment);
+    if (!agentType || !(agentTypes as readonly string[]).includes(agentType)) {
         const runtime = runtimeLabel(kind);
-        const supported = REMOTE_GOAL_AGENT_TYPES.map(type => GOAL_AGENT_LABELS[type]).join(', ');
+        const supported = agentTypes.map(type => GOAL_AGENT_LABELS[type]).join(', ');
         if (!agentType) return `Goals on ${runtime} run only for ${supported}; the agent type was not given`;
+        if ((REMOTE_GOAL_UNVERIFIED_AGENT_TYPES as readonly string[]).includes(agentType)) {
+            return `${GOAL_AGENT_LABELS[agentType]} goals are not available on ${runtime} yet: its boundary-mode goal steps have not been verified on a real ${runtime} run. `
+                + `Run its goals on Docker; on ${runtime} goals run for ${supported}.`;
+        }
         return `${GOAL_AGENT_LABELS[agentType] ?? agentType} goals are not available on ${runtime}. `
             + `Run its goals on Docker; on ${runtime} goals run for ${supported}.`;
     }
@@ -413,8 +436,8 @@ function remoteGoalRuntimeRefusal(kind: string, agentType: string | undefined): 
  * run goals for `agentType`: Docker for every goal-capable agent, plus Sprites
  * and Fly Machines for {@link REMOTE_GOAL_AGENT_TYPES}.
  */
-function unsupportedGoalRuntimeRefusal(kind: string, agentType: string | undefined): string {
-    if (agentType && (REMOTE_GOAL_AGENT_TYPES as readonly string[]).includes(agentType)) {
+function unsupportedGoalRuntimeRefusal(kind: string, agentType: string | undefined, environment: NodeJS.ProcessEnv): string {
+    if (agentType && (remoteGoalAgentTypes(environment) as readonly string[]).includes(agentType)) {
         return `${GOAL_AGENT_LABELS[agentType] ?? agentType} goal sessions support only the "${DEFAULT_AGENT_RUNTIME}", "${SPRITES_AGENT_RUNTIME}" and "${FLY_MACHINES_AGENT_RUNTIME}" agent runtimes; "${kind}" is selected`;
     }
     const subject = agentType ? `${GOAL_AGENT_LABELS[agentType] ?? agentType} goal sessions` : 'Native goal sessions';
@@ -435,8 +458,8 @@ export function nativeGoalRuntimeRefusal(
     environment: NodeJS.ProcessEnv = process.env,
     agentType?: string,
 ): string | undefined {
-    if (isRemoteGoalRuntime(kind) && registrations.has(kind)) return remoteGoalRuntimeRefusal(kind, agentType);
-    if (kind !== DEFAULT_AGENT_RUNTIME) return unsupportedGoalRuntimeRefusal(kind, agentType);
+    if (isRemoteGoalRuntime(kind) && registrations.has(kind)) return remoteGoalRuntimeRefusal(kind, agentType, environment);
+    if (kind !== DEFAULT_AGENT_RUNTIME) return unsupportedGoalRuntimeRefusal(kind, agentType, environment);
     const { capabilities } = getAgentRuntime({ runtime: kind });
     if (!capabilities.supportsBindMounts || !runtimeWorkspaceTransports(capabilities).includes('bind')) {
         return 'Native goal sessions need a runtime that can bind-mount the workspace';
