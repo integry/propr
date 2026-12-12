@@ -338,7 +338,8 @@ export async function processIssueCommentCommand(payload: IssueCommentEvent, cor
     }
     const data: IssueJobData = {
       repoOwner: owner, repoName: repo, number: issue.number, userId, triggeringLabel,
-      correlationId: generateCorrelationId(), pluginCommand: run, pluginCommandIntent: token,
+      // This command came from an issue_comment delivery, not a polling-only API call.
+      pollingOnly: false, correlationId: generateCorrelationId(), pluginCommand: run, pluginCommandIntent: token,
     };
     const stored = await (deps.enqueue ?? defaultEnqueue)(data, jobId);
     if (!stored) throw new Error(`The issue job ${jobId} was not found after queueing it`);

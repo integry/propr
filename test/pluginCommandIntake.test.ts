@@ -545,6 +545,7 @@ describe('plugin prompt command on an issue', () => {
         const [{ data, jobId }] = f.enqueued;
         assert.strictEqual(jobId, 'issue-testowner-testrepo-7');
         assert.strictEqual(data.triggeringLabel, 'AI');
+        assert.strictEqual(data.pollingOnly, false, 'a command delivered by webhook retains event intake');
         const run = data.pluginCommand as QueuedJob['pluginCommand'] & object;
         assert.deepStrictEqual(run.extensions, EXPECTED_EXTENSIONS);
         assert.match(run.instruction, /"cover the CLI"/);

@@ -25,6 +25,7 @@ await mock.module('../packages/core/src/services/taskIntent.js', { namedExports:
     restoreIssueTrigger: noOp, settleWithdrawalCleanups: async () => ({ idle: false }), cancelWithdrawnIntent: noOp,
 } });
 const core = await import('@propr/core');
+const { enqueueIssueImplementationJob } = await import('../packages/api/routes/planIssueHelpers.js');
 const { handleDispatchWithDeps } = await import('../src/jobs/issueJobDispatcher.js');
 const { scanIssueRepository } = await import('../src/daemon/skippedIssueRecovery.js');
 await setPersistedConfig(core.db, 'primary_processing_labels', ['AI']);
@@ -63,13 +64,29 @@ const issue = {
 };
 const trigger = Date.parse(issue.updated_at);
 
-// The normal polling loop can also carry a list of issues skipped while
-// intake was paused. Only the dedicated recovery scan has an event stream.
-for (const intake of ['polling', 'polling with skips', 'webhook recovery', 'webhook'] as const) {
-    const events = intake.startsWith('webhook');
-    const behavior = events ? 'freezes the triggering body and gates new comments on authorized intake'
+// A known trigger keeps its intake policy even on a worker with different settings.
+// The API bypasses detection, so only then must dispatch use the configured mode.
+for (const [intake, mode, events] of [
+    ['polling', 'direct_webhook', false],
+    ['polling with skips', 'routing_websocket', false],
+    ['webhook recovery', 'polling', true],
+    ['webhook', 'polling', true],
+    ['webhook command', 'polling', true],
+    ['API', ' PoLLiNg ', false],
+    ['API', 'direct_webhook', true],
+    ['API', 'routing_websocket', true],
+    ['API', undefined, true],
+] as const) {
+    const behavior = events ? 'freezes the boundary body and gates new comments on authorized intake'
         : 'reads the edited body and allowed comments at execution, not at discovery or dispatch';
-    test(`${intake}: ${behavior}`, async () => {
+    test(`${intake} on ${mode ?? 'default'}: ${behavior}`, async t => {
+        const originalMode = process.env.GITHUB_EVENT_INTAKE_MODE;
+        t.after(() => {
+            if (originalMode === undefined) delete process.env.GITHUB_EVENT_INTAKE_MODE;
+            else process.env.GITHUB_EVENT_INTAKE_MODE = originalMode;
+        });
+        if (mode === undefined) delete process.env.GITHUB_EVENT_INTAKE_MODE;
+        else process.env.GITHUB_EVENT_INTAKE_MODE = mode;
         await redis.flushall();
         read.mock.resetCalls();
         retain.mock.resetCalls();
@@ -77,7 +94,14 @@ for (const intake of ['polling', 'polling with skips', 'webhook recovery', 'webh
             paginate: async () => [issue],
             request: async () => ({ data: [{ event: 'labeled', label, actor: user, created_at: issue.updated_at }], headers: {} }),
         };
-        if (intake === 'webhook') {
+        if (intake === 'API') {
+            await enqueueIssueImplementationJob({ owner: 'example', repo: 'widgets', issueNumber: issue.number,
+                userId: String(user.id), triggeringLabel: label.name });
+        } else if (intake === 'webhook command') {
+            // Commands are explicitly event-bound but do not have a trigger snapshot.
+            await queue.add('processGitHubIssue', { repoOwner: 'example', repoName: 'widgets', number: issue.number,
+                userId: String(user.id), triggeringLabel: label.name, pollingOnly: false, correlationId: 'command' });
+        } else if (intake === 'webhook') {
             await core.processDetectedIssue({
                 id: issue.id, number: issue.number, title: issue.title, url: issue.html_url, labels: [label.name],
                 repoOwner: 'example', repoName: 'widgets', triggeredBy: user.login, source: 'webhook',
@@ -92,14 +116,29 @@ for (const intake of ['polling', 'polling with skips', 'webhook recovery', 'webh
         const parent = queued.shift();
         assert.ok(parent);
         const dispatch = { id: 'dispatch', name: 'processGitHubIssue', data: parent, timestamp: trigger + 5000, updateData: noOp };
-        await handleDispatchWithDeps(dispatch as never, {
-            findSubmission: noOp, getAuthenticatedOctokit: async () => ({ request: async () => ({ data: { ...issue, body: 'Dispatch scope' } }) }),
+        let saved: IssueJobData | undefined;
+        let dispatchBody = 'Dispatch scope';
+        const deps = {
+            saveDispatchData: async (_job: unknown, data: IssueJobData) => { saved = structuredClone(data); },
+            findSubmission: noOp, getAuthenticatedOctokit: async () => ({ request: async () => ({ data: { ...issue, body: dispatchBody } }) }),
             withRetry: (fn: () => unknown) => fn(), retryConfigs: { githubApi: {} },
             validateRepositoryInfo: async () => ({ isValid: true }), getAllCustomLabels: async () => [],
             resolveDefaultAgentForDispatcher: async () => ({ agentAlias: 'agent', modelToUse: 'model' }), issueQueue: queue,
-        } as never);
+        };
+        await handleDispatchWithDeps(dispatch as never, deps as never);
         const child = queued.shift();
         assert.ok(child);
+        assert.ok(saved);
+        // Retry the same dispatch on a worker configured for the other mode.
+        // Neither the updated body nor the new mode may change its boundary.
+        process.env.GITHUB_EVENT_INTAKE_MODE = events ? 'polling' : 'direct_webhook';
+        dispatchBody = 'Changed between attempts';
+        await handleDispatchWithDeps({ ...dispatch, data: saved } as never, deps as never);
+        const retried = queued.shift();
+        assert.ok(retried);
+        assert.equal(retried.pollingOnly, !events);
+        assert.deepEqual(retried.issueBodySnapshot, child.issueBodySnapshot);
+        assert.equal(retried.issueUpdatesSince, child.issueUpdatesSince);
         const comments = [
             { id: 1, user, body: 'Before', created_at: issue.created_at },
             { id: 2, user, body: 'While queued', created_at: '2026-01-01T10:11:00Z' },
@@ -114,11 +153,13 @@ for (const intake of ['polling', 'polling with skips', 'webhook recovery', 'webh
         } as never);
         assert.equal(calls.length, 1);
         const { currentIssueData, issueComments } = calls.shift()!;
+        const boundAtDispatch = intake === 'API' || intake === 'webhook command';
+        const boundaryBody = boundAtDispatch ? 'Dispatch scope' : issue.body;
         assert.deepEqual({ body: currentIssueData.data.body, html: currentIssueData.data.body_html, comments: issueComments.map(c => c.body) },
-            events ? { body: 'Initial scope', html: undefined, comments: ['Before'] }
+            events ? { body: boundaryBody, html: undefined, comments: ['Before'] }
                 : { body: 'Live scope', html: '<p>Live scope</p>', comments: ['Before', 'While queued'] });
-        assert.equal(child.issueUpdatesSince, events ? trigger : undefined);
-        assert.deepEqual(child.issueBodySnapshot, events ? { body: 'Initial scope' } : undefined);
+        assert.equal(child.issueUpdatesSince, events ? (boundAtDispatch ? dispatch.timestamp : trigger) : undefined);
+        assert.deepEqual(child.issueBodySnapshot, events ? { body: boundaryBody } : undefined);
         assert.equal(read.mock.callCount(), events ? 2 : 0);
         assert.equal(retain.mock.callCount(), events ? 1 : 0);
     });
