@@ -16,12 +16,12 @@ import logger from '../utils/logger.js';
 import { getEventPublisher } from '../utils/eventPublisher.js';
 import { executeDockerCommand } from '../claude/docker/dockerExecutor.js';
 import {
-    buildClaudeRefreshScript,
-    ensureFreshClaudeCredentials,
-    settleClaudeHostRefresh,
-    type ClaudeOAuthRefreshStatus,
-} from './agentTankClaudeOAuthRefresh.js';
-import { noteClaudeProbeMeasured, noteClaudeProbeRefresh, stageClaudeProbeLogin } from './agentTankClaudeLoginOutcome.js';
+    admitBundledProbeSources,
+    recordClaudeRateLimitCooldown,
+    resetClaudeRateLimitCooldown,
+    stageClaudeProbeAuth,
+} from './agentTankClaudeProbeGate.js';
+import { noteClaudeProbeMeasured } from './agentTankClaudeLoginOutcome.js';
 import { parseAgentTankStatusMap, toProprAgent, type AgentStatusResponse } from './agentTankTypes.js';
 import { buildBundledUsageView, describesConfiguredAccount, noteUnmeasured, outstandingProbeIssue, recordLastKnown, resetLastKnown, type BundledUsageView } from './agentTankBundledLastKnown.js';
 
@@ -32,16 +32,14 @@ import {
 } from './agentTankBundledSnapshot.js';
 import { bundledDockerAvailable } from './agentTankBundledTransport.js';
 import { collectBundledAgents, configuredBundledAccounts, resolveAgentImage, type BundledCredentialSource } from './agentTankBundledSources.js';
-import { backendSharesHostFilesystem, buildCredentialMountArgs, missingBindSources, mountField } from './agentTankBundledMounts.js';
+import { buildCredentialMountArgs, missingBindSources } from './agentTankBundledMounts.js';
 
 export { missingBindSources };
 import { buildBundledAgentTankConfig, type BundledAgentTankEntry } from './agentTankBundledConfig.js';
 
 export { buildBundledAgentTankConfig, type BundledAgentTankEntry };
 import {
-    CLAUDE_CREDENTIALS_UNUSABLE_ISSUE,
     evaluateBundledAvailability,
-    PROBEABLE_CLAUDE_STATUSES,
     remoteSnapshotMaxAgeMs, resetRemoteBundledProbes,
     runRemoteBundledProbes,
     type BundledAgentTankAvailability,
@@ -196,87 +194,32 @@ export function getBundledAgentTankProbeIssue(): string | undefined {
 }
 
 
-/**
- * Refresh expired Claude credentials where the rotated token can be persisted:
- * in this process when it can read and replace the file, otherwise in a
- * container that mounts the daemon-visible directory. That container runs only
- * the refresh, never a provider CLI, so it alone gets a writable mount.
- *
- * Only a backend that shares the daemon's filesystem may judge the credentials
- * locally. Inside the backend container a host path that also exists here can
- * still name a different directory (explicit absolute paths are not mapped),
- * so a local `fresh` would say nothing about the store the probe mounts. There
- * the daemon-mounted refresh is the only evidence that admits Claude.
- */
-async function refreshClaudeCredentials(
-    source: BundledCredentialSource,
-    image: string,
-): Promise<ClaudeOAuthRefreshStatus> {
-    if (backendSharesHostFilesystem()) {
-        const local = await ensureFreshClaudeCredentials(source.hostPath);
-        if (local !== 'unwritable' && local !== 'inaccessible') return local;
-    }
-
-    try {
-        const result = await executeDockerCommand('docker', [
-            'run', '--rm', '--user', '0:0', '--entrypoint', 'node',
-            '--name', `propr-agent-tank-refresh-${randomBytes(6).toString('hex')}`,
-            '-e', 'PROPR_AGENT_TYPE=agent-tank',
-            '--mount', [
-                'type=bind',
-                mountField('source', source.hostPath),
-                mountField('target', source.entry.configPath),
-            ].join(','),
-            image,
-            '-e', buildClaudeRefreshScript(source.hostPath, source.entry.configPath),
-        ], {
-            timeout: Math.min(timeoutMs(), HOST_REFRESH_TIMEOUT_MS), costCapExempt: true,
-            networkPolicyExempt: 'Claude credential refresh runs only ProPR code and calls the provider token endpoint',
-        });
-        // 125: the daemon never started the container, so no token was spent.
-        if (result.exitCode === 125) {
-            logger.warn({ stderr: (result.stderr || '').slice(0, 500) },
-                'Claude credential refresh container could not start');
-            return 'failed';
-        }
-        return settleClaudeHostRefresh(source.hostPath, result.exitCode === 0 ? result.stdout || '' : '');
-    } catch (error) {
-        logger.warn({ error: (error as Error).message }, 'Claude credential refresh container threw');
-        return settleClaudeHostRefresh(source.hostPath, '');
-    }
-}
-
-async function runDockerProbe(dockerSources: BundledCredentialSource[]): Promise<MeasuredRun | undefined> {
+async function runDockerProbe(
+    dockerSources: BundledCredentialSource[],
+    options: { operator?: boolean } = {},
+): Promise<MeasuredRun | undefined> {
     let sources = dockerSources;
     // An account left out below keeps its last measurement on display, stale
     // with its reason (see `recordLastKnown`).
     const unmeasured: Record<string, string> = {};
-    const unmeasuredRun = (): MeasuredRun => ({ agents: {}, aliases: {}, unmeasured });
+    const backedOffStatuses: Record<string, AgentStatusResponse> = {};
+    const backedOffAliases: Record<string, string> = {};
+    const unmeasuredRun = (): MeasuredRun => ({
+        agents: backedOffStatuses,
+        aliases: backedOffAliases,
+        unmeasured,
+    });
     try {
         const image = await resolveAgentImage();
 
-        // Pre-refresh expired Claude OAuth tokens in the host store before mounting
-        // read-only into the disposable container, so single-use refresh tokens
-        // are persisted instead of discarded on container exit.
-        const probeable: BundledCredentialSource[] = [];
-        for (const source of sources) {
-            if (source.entry.provider === 'claude') {
-                const status = await refreshClaudeCredentials(source, image);
-                await noteClaudeProbeRefresh(source.agent.id, source.hostPath, status);
-                // Anything else is either still expired or unknown. Agent Tank
-                // would then retry the refresh inside the container: traffic the
-                // cooldown must stop, and a rotated token that dies with the
-                // container if it works.
-                if (!PROBEABLE_CLAUDE_STATUSES.has(status)) {
-                    logger.debug({ agentAlias: source.entry.alias, status },
-                        'Skipping Claude in bundled Agent Tank: credentials are not known to be usable');
-                    unmeasured[source.entry.provider] = CLAUDE_CREDENTIALS_UNUSABLE_ISSUE;
-                    continue;
-                }
-            }
-            probeable.push(source);
-        }
-        sources = probeable;
+        const admitted = await admitBundledProbeSources(sources, image, {
+            operator: options.operator,
+            refreshTimeoutMs: Math.min(timeoutMs(), HOST_REFRESH_TIMEOUT_MS),
+        });
+        Object.assign(unmeasured, admitted.unmeasured);
+        Object.assign(backedOffStatuses, admitted.backedOffStatuses);
+        Object.assign(backedOffAliases, admitted.backedOffAliases);
+        sources = admitted.probeable;
         if (sources.length === 0) return unmeasuredRun();
 
         // The daemon reports missing bind sources one run at a time and each
@@ -287,7 +230,7 @@ async function runDockerProbe(dockerSources: BundledCredentialSource[]): Promise
             const aliases = Object.fromEntries(entries.map(entry => [entry.provider, entry.alias]));
             // The Claude login the container is about to read from its mount.
             const claude = sources.find(source => source.entry.provider === 'claude');
-            const claudeLogin = claude && stageClaudeProbeLogin(claude.agent.id, claude.hostPath);
+            const auth = stageClaudeProbeAuth(claude, admitted.claudeAuth);
 
             const result = await executeDockerCommand('docker', [
                 'run', '--rm', '--user', '0:0', '--entrypoint', '/bin/sh',
@@ -297,6 +240,7 @@ async function runDockerProbe(dockerSources: BundledCredentialSource[]): Promise
                 '--name', `propr-agent-tank-${randomBytes(6).toString('hex')}`,
                 '-e', 'PROPR_AGENT_TYPE=agent-tank',
                 '-e', `${CONFIG_ENV_VAR}=${buildBundledAgentTankConfig(entries)}`,
+                ...auth.args,
                 ...buildCredentialMountArgs(sources),
                 image,
                 // `sh -c <script> <$0> <$1>`: the config path is passed as an
@@ -307,14 +251,20 @@ async function runDockerProbe(dockerSources: BundledCredentialSource[]): Promise
                 // run, but spends nothing: a run stopped at its cap still reads usage.
             ], {
                 timeout: timeoutMs(), costCapExempt: true,
+                ...(auth.token ? { extraEnvVars: { CLAUDE_CODE_OAUTH_TOKEN: auth.token } } : {}),
                 // Read-only credential mounts and ProPR's own probe, never repository or agent code.
                 networkPolicyExempt: 'Agent Tank usage probe runs only ProPR code and reads provider usage APIs',
             });
 
             if (result.exitCode === 0) {
                 const agents = parseBundledAgentTankOutput(result.stdout || '');
-                await noteClaudeProbeMeasured(claudeLogin, agents.claude, Date.now());
-                return { agents, aliases, unmeasured };
+                recordClaudeRateLimitCooldown(agents);
+                await noteClaudeProbeMeasured(auth.login, agents.claude, Date.now());
+                return {
+                    agents: { ...backedOffStatuses, ...agents },
+                    aliases: { ...backedOffAliases, ...aliases },
+                    unmeasured,
+                };
             }
 
             const stderr = result.stderr || '';
@@ -359,7 +309,7 @@ async function runBundledAgentTank(options: { operator?: boolean } = {}): Promis
         logger.debug('Bundled Agent Tank skipped: no enabled agent has a usable credential directory');
         return { agents: {}, aliases: {} };
     }
-    if (bundledDockerAvailable()) return runDockerProbe(sources);
+    if (bundledDockerAvailable()) return runDockerProbe(sources, options);
 
     const run = await runRemoteBundledProbes(sources, options);
     if (run.issue) lastProbeIssue = run.issue;
@@ -612,6 +562,7 @@ export function clearBundledAgentTankCache(): void {
     lastProbeIssue = undefined;
     lastRefreshDeferred = false;
     lastBackgroundStartAt = undefined;
+    resetClaudeRateLimitCooldown();
     resetRemoteBundledProbes();
     resetLastKnown();
 }

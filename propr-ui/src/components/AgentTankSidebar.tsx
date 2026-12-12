@@ -20,6 +20,7 @@ import { describeFreshness, useMinuteClock, type UsageFreshness } from './agentT
 import { UsageLoadingPlaceholder } from './AgentTankUsagePlaceholder';
 import { useRememberUsageShown } from './agentTankUsageShown';
 import { AgentRowStatus } from './AgentTankRowStatus';
+import { rowQuotaErrorDetail } from './agentTankQuotaError';
 import { usageSummary, usageSummaryTitle } from './agentTankSummaryItems';
 import { UsageSummaryItems } from './AgentTankUsageSummary';
 
@@ -100,6 +101,18 @@ const MetricRow: React.FC<MetricRowProps> = ({ metric, compact = false }) => (
   </div>
 );
 
+const RowChevron: React.FC<{ expanded: boolean }> = ({ expanded }) => {
+  const Icon = expanded ? ChevronDown : ChevronRight;
+  return <Icon className={`${SIDEBAR_ICON_STROKE_CLASS} w-3 h-3 text-gray-400`} strokeWidth={SIDEBAR_ICON_STROKE_WIDTH} />;
+};
+
+// Why an expanded row's quota could not be fetched.
+const RowQuotaError: React.FC<{ expanded: boolean; detail?: string }> = ({ expanded, detail }) => expanded && detail ? (
+  <p className="mt-1 pl-[22px] text-[10px] leading-snug text-red-600/90" data-testid="usage-row-error">
+    {detail}
+  </p>
+) : null;
+
 interface AgentRowProps {
   agent: AgentUsageData;
   expanded: boolean;
@@ -115,12 +128,10 @@ interface AgentRowProps {
 export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, collapsible = true, staleTitle: stale }) => {
   const metrics = getAllMetrics(agent);
   const primaryMetric = getPrimaryMetric(agent);
-  // Every provider with usage data is the same kind of node — an accordion
-  // parent whose children are its metric rows — so every one of them gets a
-  // chevron, even with a single child. A provider must never look like a
-  // parent yet lack the parent's affordance. Only error-only rows (which
-  // render a status instead of data) are inert.
-  const expandable = collapsible && metrics.length > 0;
+  const quotaErrorDetail = rowQuotaErrorDetail(agent, stale);
+  // Every provider with usage data or a quota error is an accordion parent so
+  // clicking a failing provider reveals why its quota could not be fetched.
+  const expandable = collapsible && (metrics.length > 0 || Boolean(quotaErrorDetail));
   // Grouped metrics get a sub-header row each time their pool changes; their
   // rows are indented one step under it.
   const children: Array<{ group?: string; metric?: UsageMetric }> = [];
@@ -134,12 +145,13 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, c
   if (!primaryMetric && !agent.error) return null;
 
   const displayName = getProviderDisplayName(agent.name);
+  const rowTitle = quotaErrorDetail ?? stale;
 
   return (
     <div
-      className={`min-w-0 py-1 ${stale ? 'opacity-50 grayscale' : ''}`}
+      className={`min-w-0 py-1 ${stale && !quotaErrorDetail ? 'opacity-50 grayscale' : ''}`}
       data-stale={stale ? 'true' : undefined}
-      title={stale}
+      title={rowTitle}
     >
       <div
         className={`flex min-w-0 items-center gap-1 ${expandable ? 'cursor-pointer rounded hover:bg-slate-900/5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-slate-400' : ''}`}
@@ -156,13 +168,9 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, c
       >
         <div className="flex min-w-0 flex-1 items-center gap-1.5 text-gray-600">
           {/* Fixed-size chevron slot keeps provider icons and labels on the same
-              vertical axis; error-only rows leave the slot empty. */}
+              vertical axis. */}
           <span className="flex h-3.5 w-3.5 flex-none items-center justify-center">
-            {expandable && (
-              expanded
-                ? <ChevronDown className={`${SIDEBAR_ICON_STROKE_CLASS} w-3 h-3 text-gray-400`} strokeWidth={SIDEBAR_ICON_STROKE_WIDTH} />
-                : <ChevronRight className={`${SIDEBAR_ICON_STROKE_CLASS} w-3 h-3 text-gray-400`} strokeWidth={SIDEBAR_ICON_STROKE_WIDTH} />
-            )}
+            {expandable && <RowChevron expanded={expanded} />}
           </span>
           <ProviderLogo provider={agent.name} className="w-3.5 h-3.5 flex-none" />
           <span className="min-w-0 truncate text-xs leading-none" title={displayName}>{displayName}</span>
@@ -170,8 +178,10 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, c
         {/* leading-none keeps the right-hand text boxes shorter than the 14px icon
             slot on the left, so the row height stays an even 14px and the chevron,
             provider icon, and label center on whole pixels. */}
-        <AgentRowStatus agent={agent} primaryMetric={primaryMetric} expanded={expanded} />
+        <AgentRowStatus agent={agent} primaryMetric={primaryMetric} expanded={expanded} quotaErrorDetail={quotaErrorDetail} />
       </div>
+
+      <RowQuotaError expanded={expanded} detail={quotaErrorDetail} />
 
       {/* Expanded details. The threading rail is drawn as one segment per
           child, each anchored to its own relative row: full-height (top-0
@@ -184,7 +194,7 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, c
           text is padded to 33px so it lands on the 40px axis of the parent
           label (chevron 14 + gap 6 + icon 14 + gap 6), matching standard
           tree-view text-under-text alignment. */}
-      {expanded && metrics.length > 0 && (
+      {expanded && metrics.length > 0 && !quotaErrorDetail && (
         <div className="ml-[7px] mt-0.5 min-w-0">
           {children.map((child, idx) => (
             <div key={idx} className={`relative min-w-0 ${child.metric?.group ? 'pl-[41px]' : 'pl-[33px]'}`}>

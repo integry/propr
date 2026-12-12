@@ -257,7 +257,7 @@ describe('AgentTankSidebar expansion persistence', () => {
     }
     // Each provider shows its primary percentage (or its error), never a single summary line.
     expect(within(block).getAllByText(/^\d+%$/)).toHaveLength(2);
-    expect(within(block).getByText('Error')).toBeInTheDocument();
+    expect(within(block).getByText('Quota unavailable')).toBeInTheDocument();
     expect(screen.queryByTestId('usage-summary')).not.toBeInTheDocument();
     // No metric children and no toggles: the rows stay collapsed.
     expect(screen.queryByText('Session')).not.toBeInTheDocument();
@@ -422,6 +422,7 @@ describe('AgentTankSidebar when the latest probe measured nothing', () => {
     await act(async () => { await Promise.resolve(); });
     expect(container).toBeEmptyDOMElement();
   });
+
 });
 
 describe('AgentTankSidebar first read', () => {
