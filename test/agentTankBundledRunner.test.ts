@@ -95,6 +95,8 @@ process.env.DB_FILENAME = path.join(credentialRoot, 'usage.sqlite');
 const { db } = await import('../packages/core/src/db/connection.js');
 const { up } = await import('../packages/core/src/db/migrations/20261211020000_account_usage_snapshots.js');
 await up(db);
+await (await import('../packages/core/src/db/migrations/20261017230000_create_agent_tank_usage_history.js')).up(db);
+await (await import('../packages/core/src/db/migrations/20261211021000_scope_account_usage_history.js')).up(db);
 const claudeHome = path.join(credentialRoot, 'claude');
 const codexHome = path.join(credentialRoot, 'codex');
 // A second Claude account, for the case where two aliases share one provider.
@@ -257,6 +259,41 @@ test('Grok mounts the configured subscription store for bundled usage', async ()
     configuredAgents = [agent({ alias: 'work', type: 'grok', configPath: secondaryClaudeHome })];
     await refreshBundledStatuses();
     assert.ok(dockerRuns[0].includes(mountSpec(secondaryClaudeHome, '/home/node/.grok')));
+});
+
+test('mixed bundled usage probes Grok independently and keeps both quota windows scoped to its login', async t => {
+    const { getAllStatuses } = await import('../packages/core/src/services/agentTankService.js');
+    const { readAgentTankUsageHistory } = await import('../packages/core/src/services/agentTankHistoryService.js');
+    const { setCredentialRecoveryIssueStore } = await import('../packages/core/src/services/credentialRecoveryIssues.js');
+    setCredentialRecoveryIssueStore(null);
+    t.after(() => setCredentialRecoveryIssueStore(undefined));
+    const grokHome = fs.mkdtempSync(path.join(credentialRoot, 'grok-'));
+    const grok = agent({ alias: 'grok-work', type: 'grok', configPath: grokHome });
+    configuredAgents = [agent({ alias: 'codex-work', type: 'codex', configPath: codexHome }), grok];
+    const lastUpdated = new Date().toISOString();
+    dockerResult.stdout = JSON.stringify({
+        codex: { name: 'codex', lastUpdated, usage: { weekly: { percentUsed: 7 } } },
+        grok: { name: 'grok', lastUpdated, usage: { weekly: { percentUsed: 11 }, monthly: { percentUsed: 55 } } },
+    });
+
+    const displayed = await getAllStatuses({ refresh: true });
+    assert.deepEqual(Object.keys(displayed ?? {}).sort(), ['codex-work', 'grok-work']);
+    assert.equal(displayed?.['codex-work'].windows?.[0].used_percent, 7);
+    const status = displayed?.['grok-work'];
+    assert.equal(status?.accountProvider, 'grok');
+    assert.equal(status?.accountState, 'fresh');
+    assert.deepEqual(status?.windows?.map(w => [w.type, w.used_percent]), [['weekly', 11], ['monthly', 55]]);
+    assert.deepEqual(dockerRuns.map(bindMounts).sort(), [
+        [mountSpec(codexHome, '/home/node/.codex')], [mountSpec(grokHome, '/home/node/.grok')],
+    ]);
+    const query = { agents: [grok.alias], since: 0, until: Date.now() };
+    const history = await readAgentTankUsageHistory(query);
+    assert.deepEqual(history.agents.map(row => row.agent), ['grok-work']);
+    assert.deepEqual(history.agents[0].series.map(s => [s.key, s.points[0].percent]), [['monthly', 55], ['weekly', 11]]);
+
+    grok.configPath = path.join(credentialRoot, 'replacement');
+    assert.deepEqual((await readAgentTankUsageHistory(query)).agents, [], 'changing stores invalidates the old history');
+    assert.equal(dockerRuns.length, 2, 'history never probes a new login');
 });
 
 test('unsupported providers are left out rather than failing the whole run', async () => {

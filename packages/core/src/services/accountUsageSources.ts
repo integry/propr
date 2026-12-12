@@ -8,7 +8,7 @@ import { getEventPublisher } from '../utils/eventPublisher.js';
 import { AccountUsageLedger, ACCOUNT_USAGE_FRESH_MS, usageAccount, type AccountUsage, type UsageAccount, type UsageSample } from './accountUsageLedger.js';
 import { windowMetricKey } from './accountUsageDelta.js';
 import { normalizeUsageWindows } from './agentTankAccountUsage.js';
-import { isCanonicalAgentTankProvider, parseAgentTankStatus, toAgentTankAgent, toProprAgent, type AgentStatusResponse } from './agentTankTypes.js';
+import { isCanonicalAgentTankProvider, parseAgentTankStatus, supportsAgentTankUsage, toAgentTankAgent, toProprAgent, type AgentStatusResponse } from './agentTankTypes.js';
 
 type Settings = Awaited<ReturnType<typeof loadAgentTankSettings>>;
 interface Source { account: UsageAccount; agent: AgentConfig; settings: Settings; credentialRoot?: string; legacyAgy: boolean }
@@ -16,7 +16,6 @@ interface ReadOptions {
   refresh?: boolean; freshMs?: number; waitMs?: number; force?: boolean; afterCall?: boolean; operator?: boolean;
   retryPartial?: (sample: UsageSample) => boolean;
 }
-const SUPPORTED = new Set(['claude', 'agy', 'codex']);
 const HTTP_BUDGET = 25_000;
 const probeBudget = (settings: Settings) => settings.mode === 'bundled' ? bundledProbeTimeoutMs() : HTTP_BUDGET;
 const ledger = async () => new AccountUsageLedger((await import('../db/connection.js')).db);
@@ -28,7 +27,7 @@ async function resolveSources(settings: Settings): Promise<Source[]> {
   const agyClaimed = agents.some(agent => agent.alias === 'agy');
   // Only probe providers with a subscription endpoint. External daemons can
   // still report their own display-only rows through the aggregate /status.
-  return agents.filter(agent => agent.enabled && SUPPORTED.has(toAgentTankAgent(agent.type))).map(agent => {
+  return agents.filter(agent => agent.enabled && supportsAgentTankUsage(toAgentTankAgent(agent.type))).map(agent => {
     const provider = toAgentTankAgent(agent.type);
     // Replacing an alias or changing its credential store/transport must invalidate its old observations.
     let credentialRoot: string | undefined;

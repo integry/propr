@@ -8,17 +8,10 @@ import logger from '../utils/logger.js';
 import { loadAgents, resolveConfigPath, resolveCodexConfigPath } from '../config/configManager.js';
 import { CONTAINER_CONFIG_PATHS } from '../agents/types.js';
 import type { AgentConfig } from '../agents/types.js';
-import { toAgentTankAgent } from './agentTankTypes.js';
+import { supportsAgentTankUsage, toAgentTankAgent } from './agentTankTypes.js';
 import { credentialSourceIsUsable } from './agentTankBundledMounts.js';
 import type { BundledAgentTankEntry } from './agentTankBundledConfig.js';
 import type { ConfiguredAccounts } from './agentTankBundledLastKnown.js';
-
-/**
- * Agent Tank only knows these providers (`SUPPORTED_PROVIDERS` upstream).
- * OpenCode and Vibe have no usage endpoint to read, so including them would
- * make the whole run exit non-zero on an "Unsupported agent provider" error.
- */
-const BUNDLED_SUPPORTED_TANK_AGENTS = new Set(['claude', 'codex', 'grok', 'agy']);
 
 /** A generated config entry together with the bind source that feeds it. */
 export interface BundledCredentialSource {
@@ -83,7 +76,7 @@ export async function collectBundledAgents(configured?: AgentConfig[]): Promise<
 
     for (const agent of agents) {
         const provider = toAgentTankAgent(agent.type);
-        if (!BUNDLED_SUPPORTED_TANK_AGENTS.has(provider)) continue;
+        if (!supportsAgentTankUsage(provider)) continue;
         // Agent Tank tracks a provider, not a ProPR alias. If two aliases share a
         // provider we can only report one; the first enabled one wins, matching
         // how the sidebar already groups by provider. Which alias won is recorded
@@ -127,7 +120,7 @@ export async function configuredBundledAccounts(): Promise<ConfiguredAccounts> {
     for (const agent of agents) {
         if (!agent.enabled) continue;
         const provider = toAgentTankAgent(agent.type);
-        if (BUNDLED_SUPPORTED_TANK_AGENTS.has(provider)) (enabled[provider] ??= []).push(agent.alias);
+        if (supportsAgentTankUsage(provider)) (enabled[provider] ??= []).push(agent.alias);
     }
     const selected = Object.fromEntries((await collectBundledAgents(agents))
         .map(source => [source.entry.provider, source.entry.alias]));

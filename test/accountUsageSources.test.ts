@@ -49,6 +49,11 @@ const server = createServer((req, res) => {
     res.end(JSON.stringify({ id, provider: 'antigravity', raw: { name: 'antigravity' }, last_updated: clock(),
       windows: [{ type: 'session', model: null, used_percent: id === 'agy' ? 3 : 95 }] })); return;
   }
+  if (req.url === '/status/grok-work' || req.url === '/status/grok-other') {
+    res.end(JSON.stringify({ id: 'grok-work', provider: 'grok', last_updated: clock(), windows: [
+      { type: 'weekly', model: null, used_percent: 8 }, { type: 'monthly', model: null, used_percent: 62 },
+    ] })); return;
+  }
   if (req.url === '/status/partial') {
     res.end(JSON.stringify({ id: 'partial', provider: 'codex', last_updated: clock(), windows: [
       { type: 'weekly', model: null, used_percent: 30 }, { type: 'session', model: 'one-model', used_percent: 1 },
@@ -62,6 +67,16 @@ settings.url = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
 after(async () => { await db.destroy(); await new Promise<void>(r => server.close(() => r())); });
 const { readAccountUsageForAlias, accountUsageStatus, accountDeltaStatus, configuredUsageHistoryScopes, readAccountUsageForDisplay } =
   await import('../packages/core/src/services/accountUsageSources.js');
+
+async function recordedUsage(alias: string) {
+  let captured: { percent_used: number; account_scope: string } | undefined;
+  for (let i = 0; i < 100 && !captured; i++) {
+    captured = await db('agent_tank_usage_history').where({ agent: alias }).first();
+    if (!captured) await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.ok(captured, 'the worker recorded the measured account in history');
+  return captured;
+}
 
 test('configured external accounts use exact endpoint and ID, share fresh data, reject wrong account, and recover independently', async () => {
   const unknown = await readAccountUsageForAlias('alpha', { refresh: false });
@@ -79,12 +94,7 @@ test('configured external accounts use exact endpoint and ID, share fresh data, 
   assert.equal(JSON.stringify(status).includes(a!.account.scope), false);
   assert.equal(status.name, 'alpha'); assert.equal(status.accountProvider, 'codex');
   // No UI/history read has occurred. The worker's successful probe alone records the exact capture.
-  let captured: { percent_used: number; account_scope: string } | undefined;
-  for (let i = 0; i < 100 && !captured; i++) {
-    captured = await db('agent_tank_usage_history').where({ agent: 'alpha' }).first();
-    if (!captured) await new Promise(resolve => setTimeout(resolve, 5));
-  }
-  assert.ok(captured, 'the worker recorded the measured account in history');
+  const captured = await recordedUsage('alpha');
   assert.equal(captured.percent_used, 5);
   assert.equal(captured.account_scope, a!.account.scope);
   const { AliasSpecificAgentTankSnapshotProvider } = await import('../packages/core/src/services/syntheticUsageSnapshotProvider.js');
@@ -141,6 +151,22 @@ test('exact Antigravity IDs win; a legacy agy fallback is isolated from a newly 
   exactAgy = 'wrong';
   agent.id = 'main-3';
   assert.equal(await reader.getSnapshot('antigravity'), null, 'a successful response with a sibling ID cannot authorize a run');
+});
+
+test('external Grok usage requires the exact account ID and never falls back to another login', async t => {
+  settings.mode = 'external';
+  const work: AgentConfig = { ...agents[0], type: 'grok', alias: 'grok-work', id: 'work' };
+  const oldAgents = agents.splice(0, agents.length, work, { ...work, alias: 'grok-other', id: 'other' });
+  t.after(() => { agents.splice(0, agents.length, ...oldAgents); });
+  hits.length = 0;
+  const reading = await readAccountUsageForAlias('grok-work');
+  assert.equal(reading?.state, 'fresh');
+  assert.deepEqual(reading?.sample?.windows.map(w => [w.type, w.used_percent]), [['weekly', 8], ['monthly', 62]]);
+  assert.equal((await recordedUsage('grok-work')).account_scope, reading?.account.scope);
+  const sibling = await readAccountUsageForAlias('grok-other');
+  assert.equal(sibling?.state, 'error');
+  assert.equal(sibling?.sample, undefined);
+  assert.deepEqual(hits, ['POST /refresh/grok-work', 'GET /status/grok-work', 'POST /refresh/grok-other', 'GET /status/grok-other']);
 });
 
 test('missing account window gets coalesced retries before the full TTL without invalidating weekly-only readers', async () => {
