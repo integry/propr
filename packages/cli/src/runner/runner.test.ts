@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
+import { request as httpRequest } from "node:http";
 import { connect } from "node:net";
 import { PassThrough } from "node:stream";
 import { arch, hostname, platform, tmpdir } from "node:os";
@@ -354,8 +355,96 @@ test("past the spool cap the stream carries an explicit truncation marker", asyn
   assert.ok(!resumed.output("run-1").includes("\n0:"));
 });
 
+test("a failed probe refuses restricted starts and a failed start releases its socket", async t => {
+  const spec = cloneSpec({ network: { name: "bridge", policy: { mode: "restricted", allow: [], privateAddressAllow: [] } } });
+  const request = { op: "start" as const, runId: "restricted", spec, files: [] };
+  const failed = await harness(t, { restrictedNetwork: false });
+  await assert.rejects(failed.instance.request<"start">(request), /restricted-network runs are refused/);
+  assert.equal(failed.simulator.containers.size, 0);
+
+  const passed = await harness(t, { restrictedNetwork: true });
+  let directory = "";
+  passed.simulator.afterCreate = async name => {
+    directory = passed.simulator.containers.get(name)!.binds[0].split(":")[0];
+    assert.ok(existsSync(join(directory, "proxy.sock")));
+  };
+  passed.simulator.startError = "failed launch";
+  await assert.rejects(passed.instance.request<"start">(request), /failed launch/);
+  assert.ok(directory);
+  assert.equal(existsSync(directory), false);
+});
+
+const RESTRICTED = { name: "bridge", policy: { mode: "restricted" as const, allow: [], privateAddressAllow: [] } };
+
+/** The status the run's proxy answers through its socket for a plain HTTP request to `host`. */
+function proxyStatus(socketPath: string, host: string): Promise<number | undefined> {
+  return new Promise((resolve, reject) => {
+    httpRequest({ socketPath, path: `http://${host}/`, headers: { host } }, response => { response.resume(); resolve(response.statusCode); })
+      .on("error", reject).end();
+  });
+}
+
+test("a restarted runner serves an adopted restricted run's proxy again in the directory its container mounts", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "propr-runner-"));
+  const simulator = new DockerSimulator();
+  simulator.program = () => undefined;
+  const first = await harness(t, { stateDir, backend: simulator, restrictedNetwork: true });
+  await first.instance.request<"start">({ op: "start", runId: "confined", spec: cloneSpec({ network: RESTRICTED }), files: [], leaseMs: 60_000 });
+  const directory = simulator.containers.get(containerOf("confined"))!.binds[0].split(":")[0];
+  const socket = join(directory, "proxy.sock");
+  assert.equal(await proxyStatus(socket, "denied-before.invalid"), 403);
+  await first.runner.shutdown();
+  assert.ok(existsSync(directory), "the container's bind source outlives the runner process");
+  assert.equal(simulator.containers.get(containerOf("confined"))?.state, "running");
+
+  const restarted = new ProprRunner({ ...first.options, stateDir, backend: simulator });
+  t.after(async () => { await restarted.shutdown(); rmSync(join(directory, ".."), { recursive: true, force: true }); });
+  await restarted.start();
+  assert.deepEqual(restarted.activeRunIds, ["confined"]);
+  assert.equal(await proxyStatus(socket, "denied-after.invalid"), 403, "the adopted run reaches its proxy at the same path");
+
+  const pair = createInProcessRunnerChannelPair();
+  const instance = new TestInstance(pair.instance);
+  await restarted.connect(pair.runner);
+  simulator.exit(containerOf("confined"), 0);
+  await instance.waitFor(() => instance.runEvents("confined").some(event => event.kind === "lifecycle" && event.state === "exited"));
+  const egress = instance.runEvents("confined").filter(event => event.kind === "network.egress").at(-1);
+  assert.ok(egress?.kind === "network.egress");
+  // Denials from before and after the restart are both reported.
+  assert.deepEqual(egress.stats.deniedHosts.map(entry => entry.host).sort(), ["denied-after.invalid", "denied-before.invalid"]);
+  await eventually(() => !existsSync(directory), 2000, "proxy directory removed with the exited run");
+  await restarted.shutdown();
+});
+
+test("a restarted runner that cannot restore a restricted run's proxy ends the run with that reason", async (t) => {
+  const stateDir = mkdtempSync(join(tmpdir(), "propr-runner-"));
+  const simulator = new DockerSimulator();
+  simulator.program = () => undefined;
+  const first = await harness(t, { stateDir, backend: simulator, restrictedNetwork: true });
+  await first.instance.request<"start">({ op: "start", runId: "stranded", spec: cloneSpec({ network: RESTRICTED }), files: [], leaseMs: 60_000 });
+  const directory = simulator.containers.get(containerOf("stranded"))!.binds[0].split(":")[0];
+  await first.runner.shutdown();
+  // The temporary directory was cleaned while the runner was down: a new one would not be visible in the container.
+  rmSync(join(directory, ".."), { recursive: true, force: true });
+
+  const restarted = new ProprRunner({ ...first.options, stateDir, backend: simulator });
+  t.after(() => restarted.shutdown());
+  await restarted.start();
+  assert.equal(simulator.containers.get(containerOf("stranded"))?.state, "exited", "a container left without any network is stopped");
+  assert.equal(existsSync(directory), false);
+
+  const pair = createInProcessRunnerChannelPair();
+  const instance = new TestInstance(pair.instance);
+  await restarted.connect(pair.runner);
+  await instance.waitFor(() => instance.runEvents("stranded").some(event => event.kind === "lifecycle" && event.state === "exited"));
+  const events = instance.runEvents("stranded");
+  assert.ok(events.some(event => event.kind === "lifecycle" && event.state === "exited" && event.reason === "egress-proxy-lost"));
+  assert.ok(events.some(event => event.kind === "startup" && event.step === "reattach" && event.status === "failed" && /restricted-network proxy could not be restored/.test(event.detail ?? "")));
+  await restarted.shutdown();
+});
+
 test("when a lease lapses the runner stops and removes the run on its own and reports it", async (t) => {
-  const h = await harness(t);
+  const h = await harness(t, { restrictedNetwork: true });
   h.simulator.program = () => undefined;
   // The renewed run's first lease is short, but each renewal grants far more
   // than the renewal interval, so a slow, loaded host that delays a renewal
@@ -366,11 +455,16 @@ test("when a lease lapses the runner stops and removes the run on its own and re
   const renew = setInterval(() => { void h.instance.request<"renew-lease">({ op: "renew-lease", runId: "renewed", leaseMs: 2000 }); }, 40);
   t.after(() => clearInterval(renew));
   await h.instance.request<"renew-lease">({ op: "renew-lease", runId: "renewed", leaseMs: 2000 });
-  await h.instance.request<"start">({ op: "start", runId: "abandoned", spec: cloneSpec(), files: [], leaseMs: 150 });
+  await h.instance.request<"start">({ op: "start", runId: "abandoned", spec: cloneSpec({
+    network: { name: "bridge", policy: { mode: "restricted", allow: [], privateAddressAllow: [] } },
+  }), files: [], leaseMs: 150 });
+  const dir = h.simulator.containers.get(containerOf("abandoned"))!.binds[0].split(":")[0];
+  assert.ok(existsSync(join(dir, "proxy.sock")));
 
   await h.instance.waitFor(() => h.instance.reaped.some(report => report.runId === "abandoned"), 3000, "reap report");
   assert.equal(h.simulator.containers.has(containerOf("abandoned")), false);
   assert.equal(existsSync(join(h.stateDir, "runs", "abandoned")), false);
+  await eventually(() => !existsSync(dir), 2000, "expired proxy removed");
   const report = h.instance.reaped.find(entry => entry.runId === "abandoned")!;
   assert.equal(report.reason, "lease-expired");
   assert.equal(report.whileDown, false);

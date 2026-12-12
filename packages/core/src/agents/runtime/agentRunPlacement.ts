@@ -125,6 +125,7 @@ async function refusalOf(
     // e.g. a CLI version the runtime does not provide: refused, never run on another version.
     const configRefusal = runtime.unsupportedAgentConfig?.(config, spec);
     if (configRefusal) return { error: new AgentRuntimeCapabilityError(`Agent runtime "${runtime.kind}" cannot run ${spec.name}: ${configRefusal}`, runtime.kind, 'agent_config') };
+    if (spec.network.restriction || spec.network.policy?.mode === 'restricted') await runtime.refreshNetworkCapability?.();
     const extensionRefusal = await extensionRefusalOf(runner, runtime, request, deps);
     if (extensionRefusal) return extensionRefusal;
     try { await deps.assertRuntimePackages(runtime, spec); } catch (error) { return { error: error as Error }; }

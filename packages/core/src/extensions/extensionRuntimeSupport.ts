@@ -93,6 +93,7 @@ async function executionRefusalOf(
   if (transportRefusal) return transportRefusal;
   const { assertMcpGrantSupported, restrictedNetworkRefusal } = await import('../agents/runtime/registry.js');
   if (networkMode === 'restricted') {
+    await runtime.refreshNetworkCapability?.();
     const refusal = restrictedNetworkRefusal(runtime);
     if (refusal) return refusal;
   }

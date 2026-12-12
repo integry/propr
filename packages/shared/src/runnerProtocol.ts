@@ -172,8 +172,7 @@ export interface RunnerCapabilities {
     };
     /** Workspace transports the runner accepts (never host bind mounts). */
     workspaceTransports: Array<'clone' | 'none'>;
-    /** A runner does not confine egress: restricted-network runs are refused. */
-    restrictedNetwork: false;
+    restrictedNetwork: boolean;
 }
 
 /**
@@ -185,10 +184,17 @@ export interface RunnerRunSpec extends DockerRenderableRunSpec {
     network: {
         mode?: 'bridge' | 'named' | 'none';
         name: string;
-        /** Set when the run must be confined to an allowlist (refused by a runner). */
+        /** Set when the run must be confined to an allowlist. */
         restriction?: unknown;
-        policy?: { mode: string };
+        policy?: { mode: 'open' } | RunnerEgressPolicy;
     };
+}
+
+export interface RunnerEgressRule { host: string; wildcard: boolean; ports: number[] }
+export interface RunnerEgressPolicy {
+    mode: 'restricted';
+    allow: RunnerEgressRule[];
+    privateAddressAllow: RunnerEgressRule[];
 }
 
 export type RunnerUploadPurpose = 'credential' | 'prompt' | 'skill' | 'package-lock' | 'other';
@@ -206,6 +212,7 @@ export interface RunnerUploadFile {
 export type RunnerLifecycleState = 'created' | 'started' | 'exited' | 'removed';
 
 export type RunnerRunEvent =
+    | { kind: 'network.egress'; stats: import('./egressStats.js').EgressProxyStats }
     | {
         kind: 'output';
         stream: RunnerStream;
@@ -349,6 +356,7 @@ export interface RunnerForwardMessage {
 export type RunnerToInstanceMessage =
     | {
         type: 'hello';
+        restrictedNetwork?: boolean;
         protocolVersion: number;
         runnerId: string;
         instanceHash?: string;

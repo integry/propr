@@ -7,6 +7,7 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
+import { probeRestrictedNetwork } from "../runner/egress.js";
 import { join, resolve } from "node:path";
 import type { Command } from "commander";
 import {
@@ -88,6 +89,7 @@ export async function runDialOutRunner(options: DialOutRunnerOptions): Promise<v
   try {
     runner = new ProprRunner({
       runnerId: config.runnerId,
+      restrictedNetwork: config.restrictedNetwork === true,
       instanceHash: config.instanceHash,
       stateDir: options.stateDir,
       backend: options.backend,
@@ -251,7 +253,14 @@ export async function joinInstance(input: {
   log: (line: string) => void;
   /** Runs the enrolment probe of the agent image the instance names (skipped when absent). */
   probe?: (image: string) => Promise<RunnerImageProbe>;
+  probeNetwork?: (image: string) => Promise<boolean>;
 }): Promise<{ config: RunnerJoinConfig; key: RunnerKey; enrolled: boolean; probe?: RunnerImageProbe }> {
+  async function checkNetwork(config: RunnerJoinConfig) {
+    if (!input.probeNetwork) return;
+    config.restrictedNetwork = !!config.agentImage && await input.probeNetwork(config.agentImage).catch(() => false);
+    writeRunnerConfig(input.configDir, config);
+    input.log(config.restrictedNetwork ? "Restricted network enforced through the egress proxy." : "Restricted network unavailable. Restricted runs will be refused.");
+  }
   const existing = readRunnerConfig(input.configDir);
   const instanceUrl = input.instanceUrl ? normalizeInstanceUrl(input.instanceUrl) : undefined;
   if (existing) {
@@ -261,6 +270,7 @@ export async function joinInstance(input: {
     const { key } = loadJoinedRunner(input.configDir);
     if (input.token) input.log(`Already joined ${existing.instanceUrl} as runner ${existing.runnerId}; the token is not needed and was not used.`);
     const probe = existing.agentImage && input.probe ? await probeJoinedAgentImage(existing.agentImage, input.probe, input.log) : undefined;
+    await checkNetwork(existing);
     return { config: existing, key, enrolled: false, ...(probe ? { probe } : {}) };
   }
   if (!instanceUrl) throw new Error(`The instance URL is required to join: pass it as an argument or set ${RUNNER_JOIN_URL_ENV}`);
@@ -282,6 +292,7 @@ export async function joinInstance(input: {
   input.log(`Enrolled as runner ${config.runnerId}; pinned instance host key ${config.hostKeyFingerprint}`);
   // The identity is kept even when the probe refuses the runner: joining again after enabling emulation re-runs it.
   const probe = result.agentImage && input.probe ? await probeJoinedAgentImage(result.agentImage, input.probe, input.log) : undefined;
+  await checkNetwork(config);
   return { config, key, enrolled: true, ...(probe ? { probe } : {}) };
 }
 
@@ -303,6 +314,7 @@ export interface RunnerStatusReport {
   publicKeyFingerprint?: string;
   hostKeyFingerprint?: string;
   enrolledAt?: string;
+  restrictedNetwork?: boolean;
   process: { running: boolean; pid?: number };
   connection?: DialOutStatus;
 }
@@ -324,6 +336,7 @@ export function readRunnerStatus(configDir: string): RunnerStatusReport {
     publicKeyFingerprint: config.publicKeyFingerprint,
     hostKeyFingerprint: config.hostKeyFingerprint,
     enrolledAt: config.enrolledAt,
+    restrictedNetwork: config.restrictedNetwork === true,
     process: { running, ...(live?.pid ? { pid: live.pid } : {}) },
     ...(live ? { connection: { state: live.state, since: live.since, failures: live.failures, ...(live.nextAttemptAt ? { nextAttemptAt: live.nextAttemptAt } : {}), ...(live.lastError ? { lastError: live.lastError } : {}) } } : {}),
   };
@@ -337,6 +350,7 @@ function describeStatus(report: RunnerStatusReport): string[] {
     `Runner key:   ${report.publicKeyFingerprint}`,
     `Instance key: ${report.hostKeyFingerprint} (pinned)`,
     `Enrolled:     ${report.enrolledAt}`,
+    `Restricted network: ${report.restrictedNetwork ? "egress-proxy-socket" : "unsupported"}`,
   ];
   if (!report.process.running) {
     lines.push(`Process:      not running${report.connection?.state === "refused" ? ` (refused: ${report.connection.lastError ?? "by the instance"})` : ""}`);
@@ -437,6 +451,7 @@ ${RUNNER_JOIN_TOKEN_ENV} instead of passing arguments.
       const { config, key } = await joinInstance({
         configDir, ...(instanceUrl ? { instanceUrl } : {}), ...(token ? { token } : {}),
         ...(dependencies.fetchImpl ? { fetchImpl: dependencies.fetchImpl } : {}), log,
+        probeNetwork: image => probeRestrictedNetwork(dependencies.createBackend?.() ?? dependencies.defaultBackend(), image),
         probe: image => probeAgentImage(dependencies.createBackend?.() ?? dependencies.defaultBackend(), image,
           { onProgress: line => log(`pull ${image}: ${line}`) }),
       });
