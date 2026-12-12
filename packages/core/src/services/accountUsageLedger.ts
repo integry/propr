@@ -48,12 +48,8 @@ export class AccountUsageLedger {
     return this.db(TABLE).where({ scope: account.scope }).first<Row>();
   }
 
-  /** Win in one conditional SQL update; independent processes cannot both own the same measurement. */
-  private async claim(account: UsageAccount, owner: string, policy: RefreshPolicy) {
-    const now = this.now();
-    await this.db(TABLE).insert({ scope: account.scope, touched_at: now }).onConflict('scope').ignore();
+  private eligible(account: UsageAccount, policy: RefreshPolicy, now: number) {
     const claim = this.db(TABLE).where({ scope: account.scope }).andWhere('lease_until', '<=', now).andWhere('retry_after', '<=', now);
-    claim.andWhereRaw('(SELECT COUNT(*) FROM ?? WHERE lease_until > ?) < ?', [TABLE, now, MAX_ACTIVE_PROBES]);
     if (!policy.force) claim.andWhere(q => {
       q.whereNull('measured_at').orWhere('measured_at', '<', now - (policy.freshMs ?? ACCOUNT_USAGE_FRESH_MS))
         .orWhere('measured_at', '>', now).orWhere('outcome', 'error');
@@ -61,7 +57,34 @@ export class AccountUsageLedger {
       // not the upstream measurement timestamp, even across competing workers.
       if (policy.retryPartial) q.orWhere('touched_at', '<=', now - FAILURE_BACKOFF_MS);
     });
-    return Number(await claim.update({ lease_owner: owner, lease_until: now + LEASE_MS, touched_at: now })) === 1;
+    return claim;
+  }
+
+  /** Poll read-only while other accounts occupy the slots. The UPDATE still arbitrates every race. */
+  private async waitForSlot(account: UsageAccount, policy: RefreshPolicy, deadline: number) {
+    while (performance.now() < deadline) {
+      const now = this.now();
+      const eligible = await this.eligible(account, policy, now)
+        .first(this.db.raw('(SELECT COUNT(*) FROM ?? WHERE lease_until > ?) AS active', [TABLE, now]));
+      // Join this account's owner, or return a fresh/backed-off reading, as before.
+      if (!eligible) return false;
+      if (Number(eligible.active) < MAX_ACTIVE_PROBES) return performance.now() < deadline;
+      await new Promise(resolve => setTimeout(resolve, Math.min(75, deadline - performance.now())));
+    }
+    return false;
+  }
+
+  /** Win in one conditional SQL update; independent processes cannot both own the same measurement. */
+  private async claim(account: UsageAccount, owner: string, policy: RefreshPolicy, deadline: number) {
+    await this.db(TABLE).insert({ scope: account.scope, touched_at: this.now() }).onConflict('scope').ignore();
+    do {
+      const now = this.now();
+      const won = await this.eligible(account, policy, now)
+        .andWhereRaw('(SELECT COUNT(*) FROM ?? WHERE lease_until > ?) < ?', [TABLE, now, MAX_ACTIVE_PROBES])
+        .update({ lease_owner: owner, lease_until: now + LEASE_MS, touched_at: now });
+      if (Number(won) === 1) return true;
+    } while (await this.waitForSlot(account, policy, deadline));
+    return false;
   }
 
   /** Abandon only our own unused claim when SQLite contention consumed the remaining budget. */
@@ -96,7 +119,7 @@ export class AccountUsageLedger {
     const requested = this.now(), deadline = performance.now() + Math.max(0, options.waitMs ?? 2500);
     const unavailable: AccountUsage = { account, state: 'unknown' };
     let owner = randomUUID();
-    const won = await this.claim(account, owner, options);
+    const won = await this.claim(account, owner, options, deadline);
     const timing = { started: requested, deadline, afterCall: options.afterCall, onSettled: options.onSettled };
     if (won) await this.startProbe(account, owner, measure, timing);
     else await this.waitForOwner(account, deadline);
@@ -111,7 +134,7 @@ export class AccountUsageLedger {
     // lease expiry and backoff atomically instead of relying on an owner ID.
     if (won || performance.now() >= deadline || !row) return unavailable;
     owner = randomUUID();
-    if (!await this.claim(account, owner, { force: true })) return unavailable;
+    if (!await this.claim(account, owner, { force: true }, deadline)) return unavailable;
     await this.startProbe(account, owner, measure, { ...timing, started: this.now() });
     const completed = await this.row(account);
     return completed?.success_owner === owner && completed.outcome === 'success' ? this.read(account, freshMs) : unavailable;

@@ -28,7 +28,7 @@ afterEach(() => {
   else process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS = previousTimeout;
 });
 await mock.module('../packages/core/src/config/configManager.js', { namedExports: {
-  loadAgents: async () => accounts, loadSyntheticAgents: async () => [],
+  loadAgents: async () => accounts, loadSyntheticAgents: async () => [], getConfig: async () => undefined,
   loadAgentTankSettings: async () => ({ mode, enabled: true, url: 'https://tank.invalid' }),
 } });
 await mock.module('../packages/core/src/db/connection.js', { namedExports: { db } });
@@ -70,6 +70,42 @@ function route(aliases: string[], failPrimary?: () => Promise<void>) {
     }),
   }).begin({ requestedAgentAlias: 'pool' });
 }
+
+test('a failed refresh preserves a recent cost brake but cannot authorize capped routing', async () => {
+  await mock.module('../packages/core/src/services/agents/agentRunTrigger.js', { namedExports: {
+    loadConfiguredDefaultAgentAlias: async () => null,
+  } });
+  const { evaluateProviderCapacity } = await import('../packages/core/src/services/agents/agentRunCostGate.js');
+  const { readAccountUsageForAlias } = await import('../packages/core/src/services/accountUsageSources.js');
+  const capacity = () => evaluateProviderCapacity('fallback', 90, { loadAgents: async () => accounts });
+  let probes = 0;
+  probe = async () => { probes++; return 95; };
+  await withPublication(() => readAccountUsageForAlias('fallback'));
+  await db('account_usage_snapshots').update({ measured_at: Date.now() - 2 * 60_000 });
+  probe = async () => { probes++; throw new Error('probe failed'); };
+  const failed = await withPublication(() => readAccountUsageForAlias('fallback', { force: true, afterCall: true }));
+  assert.equal(failed?.sample, undefined);
+  assert.deepEqual(await capacity(), { status: 'near_limit', provider: 'codex', sessionPercent: 95, telemetryState: 'error' });
+  await assert.rejects(route(['fallback']).select(), /fresh alias-specific usage data unavailable .*error/);
+  await db('account_usage_snapshots').update({ measured_at: Date.now() - 61 * 60_000 });
+  assert.deepEqual(await capacity(), { status: 'unknown', provider: 'codex', telemetryState: 'error' });
+  assert.equal(probes, 2, 'cache-only checks and failed-probe backoff must not start a new probe');
+});
+
+test('execution waits for a global probe slot and concurrent selectors share the winning probe', { timeout: 5000 }, async () => {
+  const now = Date.now();
+  await db('account_usage_snapshots').insert(['a', 'b'].map(scope => ({
+    scope, touched_at: now, lease_owner: scope, lease_until: now + 30_000,
+  })));
+  let starts = 0;
+  probe = async () => { starts++; return 20; };
+  const release = delay(250).then(() => db('account_usage_snapshots').where({ scope: 'a' }).update({ lease_owner: null, lease_until: 0 }));
+  try {
+    const selections = await withPublication(() => Promise.all([route(['fallback']).select(), route(['fallback']).select()]));
+    assert.deepEqual(selections.map(selection => selection.physicalAgentAlias), ['fallback', 'fallback']);
+    assert.equal(starts, 1);
+  } finally { await release; }
+});
 
 test('mid-call failover waits beyond the queue preflight deadline for the same slow account probe', { timeout: 12_000 }, async () => {
   const fallback = () => route(['fallback']);

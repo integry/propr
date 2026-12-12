@@ -98,10 +98,10 @@ Both full and minimal deployments coordinate refreshes using short, renewable SQ
 |---|---|
 | Sidebar and history | A failed probe is explicitly marked. The last measurement may remain visible for up to a day; a missed measurement is not a new data point or zero usage. |
 | Capped synthetic routing | Needs a fresh account-wide window for its configured cap (five minutes). Missing, stale or failed telemetry is not a quota reading. An uncapped entry does not start a probe. |
-| Unattended agent cost gate | Reads existing observations only. As before, unknown usage does not block a run. |
+| Unattended agent cost gate | Uses a cached measurement up to an hour old, even if a subsequent refresh failed. It never starts a probe. Unknown usage does not block a run. |
 | Per-task usage deltas | Requires two comparable measurements for the same configured account, approximately bracketing the call; a changed account or elapsed quota window is not subtracted. |
 
-The queue preflight waits up to two seconds for usage before it can defer a job. The probe keeps running. During execution, including failover, the router can wait for the same probe up to the transport timeout (`AGENT_TANK_BUNDLED_TIMEOUT_MS`, default 120 seconds, or 25 seconds for an external daemon). Timing out never makes stale data eligible.
+The queue preflight waits up to two seconds for usage before it can defer a job. A probe that has already started keeps running. During execution, including failover, the router can wait for a free probe slot and the measurement within a single transport timeout (`AGENT_TANK_BUNDLED_TIMEOUT_MS`, default 120 seconds, or 25 seconds for an external daemon). Timing out never makes stale data eligible.
 
 A subscription cap is an admission threshold, not a reservation of future spend. Concurrent admitted calls may consume quota before the next measurement. Runner capacity is tracked separately: an available runner does not imply available provider quota, and refreshes do not reserve runner slots for tasks.
 

@@ -53,7 +53,7 @@ test('independent API/worker connections share a cold refresh, handle partial fa
   now += 16_000;
   const failed = await api.refresh(account, async () => undefined);
   assert.equal(failed.state, 'error');
-  assert.equal(failed.sample?.measuredAt, previous, 'history may display but gates may not accept a failed telemetry read');
+  assert.equal(failed.sample?.measuredAt, previous, 'a failed refresh preserves the capture time for cache-only consumers');
   now += 16_000;
   assert.equal((await worker.refresh(account, async () => sample(now, 7))).sample?.windows[0].used_percent, 7);
   assert.equal((await worker.read(account)).state, 'fresh');
@@ -79,6 +79,25 @@ test('lease takeover fences a prior late measurement and global budget bounds co
   await delay(20);
   assert.equal((await other.read(account)).sample?.windows[0].used_percent, 22);
   assert.equal((await other.refresh(extraAccount, async () => sample(now, 66))).state, 'fresh');
+});
+
+test('a saturated global budget respects the caller deadline without leaving a queued probe', { timeout: 3000 }, async t => {
+  const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+  t.after(() => db.destroy());
+  await up(db);
+  const now = Date.now();
+  await db('account_usage_snapshots').insert(['a', 'b'].map(scope => ({
+    scope, touched_at: now, lease_owner: scope, lease_until: now + 30_000,
+  })));
+  const ledger = new AccountUsageLedger(db);
+  let probes = 0;
+  const measure = async () => { probes++; return sample(Date.now()); };
+  assert.equal((await ledger.refresh(account, measure, { waitMs: 125 })).state, 'unknown');
+  await db('account_usage_snapshots').where({ scope: 'a' }).del();
+  await delay(100);
+  assert.equal(probes, 0, 'a timed-out slot waiter must not start a new measurement');
+  assert.equal((await ledger.refresh(account, measure)).state, 'fresh');
+  assert.equal(probes, 1);
 });
 
 test('a post-call reader may take over a joined lease that expires during its wait', async t => {

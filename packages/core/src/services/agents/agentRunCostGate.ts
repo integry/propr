@@ -127,6 +127,7 @@ async function evaluateDirectAgent(
   return {
     status: nearLimit ? 'near_limit' : 'ok',
     provider: agent.type,
+    ...(telemetryState === 'error' ? { telemetryState } : {}),
     ...(sessionPercent !== undefined ? { sessionPercent } : {}),
     ...(weeklyPercent !== undefined ? { weeklyPercent } : {}),
     ...(sessionResetsAt ? { resetsInMs: Math.max(0, sessionResetsAt.getTime() - now) } : {}),

@@ -351,7 +351,7 @@ The threshold is the instance setting `agent_run_usage_pause_percent` (50–100,
 | Still limited after 6 deferrals | **Skipped**, with the reason |
 | Weekly usage at or above the threshold | **Skipped**: a weekly window does not recover within hours |
 | Usage below the threshold | Queued |
-| Agent Tank disabled, unreachable, or no usage snapshot from the last hour | Queued: the gate **fails open**, so a monitoring outage never silently stops automation |
+| Agent Tank disabled or no usage snapshot from the last hour | Queued: the gate **fails open**. A failed refresh does not invalidate a measurement from the last hour. |
 | `manual` (Run now) | Always queued; the UI warns first when usage is high |
 | `auto` acting step held back | The run waits in **Awaiting approval** with the reason, so you can approve it later |
 

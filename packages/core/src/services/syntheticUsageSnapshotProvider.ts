@@ -59,10 +59,14 @@ export class AliasSpecificAgentTankSnapshotProvider implements SyntheticUsageSna
     });
     if (!usage) return { state: 'unknown', ...NOT_FRESH };
     if (usage.account.alias !== alias) return { state: 'wrong_account', ...NOT_FRESH };
-    if (usage.state !== 'fresh' || !usage.sample) return { state: usage.state === 'fresh' ? 'unknown' : usage.state, ...NOT_FRESH };
-    const capturedAt = new Date(usage.sample.measuredAt);
-    if (!this.isFresh(capturedAt)) return { state: 'stale', ...NOT_FRESH };
-    return { state: 'fresh', snapshot: project(usage.sample) };
+    // A failed refresh does not erase the unattended gate's last measurement.
+    // Only the cache-only reader may use it, and only within its original TTL.
+    const retained = !this.refresh && usage.state === 'error';
+    if (!usage.sample || (usage.state !== 'fresh' && !retained)) {
+      return { state: usage.state === 'fresh' ? 'unknown' : usage.state, ...NOT_FRESH };
+    }
+    if (!this.isFresh(new Date(usage.sample.measuredAt))) return { state: retained ? 'error' : 'stale', ...NOT_FRESH };
+    return { state: usage.state, snapshot: project(usage.sample) };
   }
 
   private async legacyReading(alias: string, fetch: (alias: string) => Promise<AgentStatusResponse>): Promise<SyntheticUsageReading> {
