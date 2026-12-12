@@ -27,6 +27,7 @@ type FirstPageLoad = 'initial' | 'refresh' | 'background';
 
 export interface InboxNotificationsState {
   notifications: Notification[];
+  unreadCount: number | null;
   initialLoading: boolean;
   refreshing: boolean;
   loadingMore: boolean;
@@ -427,6 +428,7 @@ export function useInboxNotifications(): InboxNotificationsState {
 
   return {
     notifications,
+    unreadCount,
     initialLoading,
     refreshing,
     loadingMore,

@@ -526,3 +526,19 @@ test('an older review shows the diff it reviewed but no /fix once a newer run of
   await expect(verdict.getByRole('link', { name: /Inspect in Tasks/ })).toHaveAttribute('href', '/tasks/task-2511');
   await capture(page, 'inbox-verdict-superseded-review-desktop.png');
 });
+
+test('the phone Inbox shows the unread count and keeps Clear all confirmation inside the viewport', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  await stubInbox(page);
+  await page.goto('/inbox');
+  await expect(page.getByText('2 unread', { exact: true })).toBeVisible();
+  const clear = page.getByRole('button', { name: 'Clear all' });
+  await clear.click();
+  const dialog = page.getByRole('dialog', { name: 'Clear all notifications?' });
+  await expect(dialog).toBeInViewport({ ratio: 1 });
+  await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(clear).toBeFocused();
+  await expect(page.getByRole('article')).toHaveCount(3);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
+});
