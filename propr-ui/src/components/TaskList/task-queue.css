@@ -27,7 +27,7 @@
 .task-queue-grid {
   display: grid;
   grid-template-columns: var(--task-grid);
-  column-gap: clamp(.5rem, calc(2cqi - .75rem), 1rem);
+  column-gap: clamp(.4375rem, calc(2cqi - .8125rem), 1rem);
   align-items: center;
   padding-inline: 1rem;
 }
@@ -36,7 +36,7 @@
    share a gutter so a long task ID or a busy run never indents the title. */
 .task-identity {
   grid-template-columns: 5.375rem minmax(0, 1fr);
-  column-gap: .75rem;
+  column-gap: clamp(.5rem, .8cqi, .75rem);
 }
 .task-identity .task-reference { height: 2.625rem; min-width: 0; }
 .task-reference > span[title]:first-child,
@@ -59,6 +59,12 @@
 .task-ledger-table .task-repo-name > span {
   font-family: inherit;
   font-size: .8125rem;
+}
+/* Let a laptop show a full short slug and four-digit issue number
+   without widening their tracks at the expense of the task title. */
+@container task-ledger (max-width: 68rem) {
+  .task-ledger-table .task-repo-name > span,
+  .task-ledger-table .task-reference > span[title]:first-child { font-size: .75rem; }
 }
 .task-queue-row > [role="cell"] { min-width: 0; }
 .task-queue-row > [role="cell"]:not(:first-child) {

@@ -54,11 +54,11 @@ const columnWidth: Record<TaskColumn, string> = {
   'Task / PR': 'minmax(0, 1fr)',
   Repo: 'clamp(7rem, 12cqi, 10rem)',
   Status: 'clamp(6.875rem, 9cqi, 8rem)',
-  Agent: 'clamp(7.25rem, 13cqi, 12rem)',
+  Agent: 'clamp(7.25rem, 12cqi, 12rem)',
   Assignees: '4.875rem',
-  Duration: '4.5rem',
+  Duration: 'clamp(4rem, 6cqi, 4.5rem)',
   Updated: '5.25rem',
-  Score: '3.25rem',
+  Score: 'clamp(3rem, 4.5cqi, 3.25rem)',
 };
 const numericColumns: readonly TaskColumn[] = ['Duration', 'Updated', 'Score'];
 

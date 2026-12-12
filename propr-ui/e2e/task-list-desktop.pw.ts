@@ -47,14 +47,14 @@ for (const platform of [undefined, 'macos', 'linux'] as const) {
       expect(layout.pageFits).toBe(true);
       expect(new Set(layout.rows.map(row => row.height)).size).toBe(1);
       for (const row of layout.rows) {
-        expect(row.gutter).toEqual({ width: 86, gap: 12, indent: 0 });
+        expect(row.gutter).toEqual({ width: 86, gap: width === 1280 ? 8 : 12, indent: 0 });
         expect(row.height).toBeLessThanOrEqual(84);
         expect(row.metadata).toEqual(layout.metadata);
         expect(row.verticalOffset).toBeLessThanOrEqual(1);
       }
       const track = (ratio: number, min: number, max: number) => Math.round(Math.min(max, Math.max(min, layout.available * ratio)));
-      expect(layout.metadata.slice(0, 3)).toEqual([track(.12, 112, 160), track(.09, 110, 128), track(.13, 116, 192)]);
-      expect(await table.getByRole('link', { name: /^Stop work when/ }).evaluate(node => node.parentElement!.clientWidth)).toBeGreaterThan(200);
+      expect(layout.metadata.slice(0, 3)).toEqual([track(.12, 112, 160), track(.09, 110, 128), track(.12, 116, 192)]);
+      expect(await table.getByRole('link', { name: /^Stop work when/ }).evaluate(node => node.clientWidth)).toBeGreaterThanOrEqual(270);
       // The repository shows without its owner and fits whole; the tooltip keeps the full slug.
       const repo = singleRun.getByTestId('task-repository');
       await expect(repo).toHaveText('desktop-workspaces');
