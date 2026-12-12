@@ -25,6 +25,7 @@ const github = {
     paginate: async () => [issue()],
     async request(route: string, input: { page: number; name: string }) {
         if (route === 'GET /repos/{owner}/{repo}/issues/{issue_number}') return { data: issue() };
+        if (route.endsWith('/permission')) return { data: { permission: 'write' } };
         if (route.endsWith('/timeline')) {
             if (pages === 1) return { data: events, headers: {} };
             return { data: input.page === 1 ? events : [], headers: { link: '<https://api.github.com/x?page=' + pages + '>; rel="last"' } };
@@ -220,4 +221,39 @@ test('legacy done exclusion remains in force, and cutover never accepts a trigge
     await assert.rejects(deliver(), /paused for cutover/);
     assert.deepEqual(await attempts(), []);
     assert.deepEqual(removed, []);
+});
+
+test('an accepted renewal keeps authorized updates while its stale labels await the worker, not before or after', async () => {
+    const target = { repoOwner: 'acme', repoName: 'widgets', number };
+    const update = (id: number, actor = alice, item = issue()) => core.processWebhookEvent({
+        repository: { full_name: 'acme/widgets', name: 'widgets', owner: { login: 'acme' } },
+        issue: item, action: 'created', sender: { ...actor, type: 'User' },
+        comment: { user: { ...actor, type: 'User' }, id, body: 'Include examples.', created_at: '2026-11-01T00:01:00Z' },
+    }, 'issue_comment', 'update');
+    assert.equal((await update(1)).status, 'ignored');
+    assert.equal((await deliver()).status, 'accepted');
+    paused = true;
+    assert.equal((await update(2)).status, 'accepted');
+    assert.equal((await update(3, { login: 'unlisted', id: 32 })).status, 'ignored');
+    assert.equal((await update(4, alice, { ...issue(), id: 2000 + number })).status, 'ignored');
+    labels.push('AI-cancelled');
+    assert.equal((await update(5)).status, 'ignored');
+    labels.pop();
+    const [attempt] = await attempts();
+    const job = await db('issue_dispatch_jobs').where({ dispatch_id: attempt.id }).first();
+    const slot = (await ledger.unsettled()).find(item => item.dispatch_id === attempt.id);
+    assert.ok(slot);
+    const parent = await ledger.admit(slot, job.id, 'worker');
+    assert.ok(parent);
+    assert.equal(await ledger.completeParent(parent, [{ key: 'agent/base', payload: {} }]), true);
+    // A delayed delivery can still carry the stale labels after matrix handoff.
+    assert.equal((await update(6)).status, 'accepted');
+    const childJob = await db('issue_dispatch_jobs').where({ dispatch_id: attempt.id, kind: 'execution' }).first();
+    const child = await ledger.admit(slot, childJob.id, 'child');
+    assert.ok(child);
+    await ledger.finish(child, 'completed');
+    assert.equal((await update(7)).status, 'ignored');
+    assert.deepEqual((await core.readIssueUpdates(redis, target, 0)).map(item => item.commentId), [2, 6]);
+    assert.deepEqual(removed, []);
+    assert.ok(!(await core.readAgentIntakeSkips(redis, 'issue')).some(entry => entry.skip.number === number));
 });

@@ -6,6 +6,7 @@ import { getBotUsername } from '../daemon/configLoader.js';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { githubWritePermission } from '../plugins/pluginCommands.js';
 import { checkCommentIgnore, filterCommentByAuthor } from '../utils/commentFilters.js';
+import { activeIssueForUpdates } from './issueUpdateActivity.js';
 import type { DeliveryDisposition } from '../intake/routingWebSocketProtocol.js';
 
 export type IssueUpdateTarget = { repoOwner: string; repoName: string; number: number };
@@ -356,9 +357,7 @@ export async function processIssueUpdate(payload: IssueEvent, correlationId: str
     const actorType = sender?.type ?? '';
     if (!isHumanActor(update, actorType)) return null;
     const pr = Number(await deps.redis.get(`${key(target)}:pr`));
-    const labels = (issue.labels ?? []).map(label => label.name);
-    const active = async () => (await (deps.triggers ?? loadPrimaryProcessingLabels)()).some(label =>
-        labels.includes(label) && !labels.includes(`${label}-done`) && !labels.includes(`${label}-cancelled`));
+    const active = async () => activeIssueForUpdates(payload, await (deps.triggers ?? loadPrimaryProcessingLabels)(), update.time);
     if (!pr && !await active()) return null;
     const rejected = await rejectUnauthorizedUpdate(update, target, { actorType, correlationId }, deps);
     if (rejected) return rejected;
