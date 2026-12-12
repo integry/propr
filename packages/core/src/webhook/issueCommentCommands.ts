@@ -4,6 +4,7 @@ import type { Redis } from 'ioredis';
 import logger, { generateCorrelationId } from '../utils/logger.js';
 import { filterCommentByAuthor, checkCommentIgnore } from '../utils/commentFilters.js';
 import { commentSeatConsumed } from './followupAssignmentGate.js';
+import type { AgentIntakeBlocker } from '../intake/agentIntakeReadiness.js';
 import type { DeliveryDisposition } from '../intake/routingWebSocketProtocol.js';
 import type { IssueJobData } from '../queue/taskQueue.types.js';
 import { authorizeCommentPluginCommand, discardCommentPluginCommandWriteGrant, resolveCommentPluginCommand, type PluginCommandDelivery, type PluginCommandRun } from '../plugins/pluginCommands.js';
@@ -51,6 +52,8 @@ import {
  * process stopped is recovered without any new event.
  */
 export interface IssueCommandDependencies {
+  /** Match only while paused: commands must not run or become ordinary issue updates. */
+  blocker?: AgentIntakeBlocker;
   /** Whether the issue is an epic tracking issue, which no command acts on (default: the plan lookup). */
   isTrackingIssue?: (repository: string, issueNumber: number) => Promise<boolean>;
   redis: Pick<Redis, 'get' | 'set' | 'eval'>;
@@ -168,6 +171,7 @@ export async function processIssueCommentCommand(payload: IssueCommentEvent, cor
   const author = comment.user.login;
   const matched = await resolveCommentPluginCommand({ body: comment.body, repository, target: 'issue', author, number: issue.number });
   if (matched.status === 'none') return IGNORED;
+  if (deps.blocker) return { status: 'ignored', reason: deps.blocker };
   // An epic's tracking issue is never work: no command on it starts anything. An undecidable lookup throws (retried), it is not ignored.
   if (await (deps.isTrackingIssue ?? isEpicTrackingIssue)(repository, issue.number)) return { status: 'ignored', reason: 'epic_tracking_issue' };
 

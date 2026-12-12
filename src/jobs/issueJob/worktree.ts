@@ -2,7 +2,7 @@
  * Worktree operations for GitHub issue job.
  */
 
-import { db, materializeSubmissionAttachments, createWorktreeForIssue, pushBranch, TaskStates, updateFileChangesFromWorktree, loadRepositoryVisualPreviewSettings, refineWorkflowPreviews, readIssueUpdates, drainIssueUpdatesToPullRequest, directIssueUpdateToPullRequest, retainIssueUpdateDrain, releaseIssueUpdateDrain, isAuthorizedIssueUpdateComment, type IssueUpdate } from '@propr/core';
+import { db, materializeSubmissionAttachments, createWorktreeForIssue, pushBranch, TaskStates, updateFileChangesFromWorktree, loadRepositoryVisualPreviewSettings, refineWorkflowPreviews, readAgentIntakeSkipBlocker, readIssueUpdates, drainIssueUpdatesToPullRequest, directIssueUpdateToPullRequest, retainIssueUpdateDrain, releaseIssueUpdateDrain, isAuthorizedIssueUpdateComment, type IssueUpdate } from '@propr/core';
 import { recordPushedBranch } from '../../taskReplacement/store.js';
 import { simpleGit } from 'simple-git';
 import type { ExecuteWorktreeParams, ExecuteWorktreeResult, ExecutionParams, JobContext } from './types.js';
@@ -47,6 +47,7 @@ async function routeRemainingIssueUpdates(issueRef: IssueRef, opened: { pr: numb
   // redirect sweep, and does not stop the rest of this drain.
   for (const update of unhandled) {
     try {
+      if (await readAgentIntakeSkipBlocker(redisClient)) return;
       await directIssueUpdateToPullRequest(redisClient, issueRef, { pr, update });
     } catch (error) {
       correlatedLogger.warn({ error: (error as Error).message, issueUpdateId: update.id }, 'Could not redirect an issue update to the opened pull request; retrying later');

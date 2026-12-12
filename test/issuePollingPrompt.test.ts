@@ -39,8 +39,10 @@ after(async () => {
 const calls: ExecutionParams[] = [];
 const read = mock.fn(async () => []);
 const retain = mock.fn(noOp);
+const direct = mock.fn(noOp);
+const postProcess = mock.fn(async () => ({}));
 await mock.module('@propr/core', { namedExports: {
-    ...core, readIssueUpdates: read, retainIssueUpdateDrain: retain, releaseIssueUpdateDrain: noOp,
+    ...core, readIssueUpdates: read, retainIssueUpdateDrain: retain, releaseIssueUpdateDrain: noOp, directIssueUpdateToPullRequest: direct,
     materializeSubmissionAttachments: noOp, pushBranch: noOp, updateFileChangesFromWorktree: noOp,
     createWorktreeForIssue: async () => ({ worktreePath: '/worktrees/fix', branchName: 'fix' }),
     loadRepositoryVisualPreviewSettings: async () => ({ enabled: false, types: [] }),
@@ -52,7 +54,7 @@ await mock.module('../src/jobs/repeatedNoticeComment.js', { namedExports: { publ
 await mock.module('../src/jobs/issueJob/agent.js', { namedExports: {
     executeAgentAndRecordMetrics: async (params: ExecutionParams) => { calls.push(params); return { success: true }; },
 } });
-await mock.module('../src/jobs/issueJobPostProcessing.js', { namedExports: { performPostProcessing: async () => ({}) } });
+await mock.module('../src/jobs/issueJobPostProcessing.js', { namedExports: { performPostProcessing: postProcess } });
 const { executeWorktreeOperations } = await import('../src/jobs/issueJob/worktree.js');
 
 const user = { id: 11, login: 'maintainer', type: 'User' };
@@ -162,5 +164,36 @@ for (const [intake, mode, events] of [
         assert.deepEqual(child.issueBodySnapshot, events ? { body: boundaryBody } : undefined);
         assert.equal(read.mock.callCount(), events ? 2 : 0);
         assert.equal(retain.mock.callCount(), events ? 1 : 0);
+    });
+}
+
+for (const state of ['runtime_unavailable', 'ready'] as const) {
+    test(`a worker opening a PR during ${state} retains late updates and only routes them when ready`, async () => {
+        await redis.flushall();
+        direct.mock.resetCalls();
+        const { processIssueUpdate, ISSUE_UPDATE_REDIRECTS_KEY } = await import('../packages/core/src/webhook/issueUpdates.js');
+        const issueRef = { repoOwner: 'example', repoName: 'widgets', number: issue.number, issueUpdatesSince: trigger };
+        await core.publishAgentIntakeReadiness(redis, 'test', 'ready');
+        postProcess.mock.mockImplementationOnce(async () => {
+            // Intake changes after the last agent checkpoint but before the worker publishes the PR pointer.
+            await core.publishAgentIntakeReadiness(redis, 'test', state);
+            const payload = {
+                repository: { owner: { login: issueRef.repoOwner }, name: issueRef.repoName },
+                issue: { ...issue, state: 'open' }, sender: user, action: 'created',
+                comment: { id: 45, user, body: 'After the checkpoint', created_at: '2026-01-01T10:11:00Z' },
+            };
+            await processIssueUpdate(payload as never, 'after-checkpoint', {
+                redis, triggers: async () => ['AI'], ignored: async () => [], authorAllowed: () => true, mayWrite: async () => true,
+            });
+            return { postProcessingResult: { pr: { number: 65 } } };
+        });
+        await executeWorktreeOperations({
+            job: { updateProgress: noOp, timestamp: trigger },
+            context: { issueRef, taskId: 'task-42', correlatedLogger: core.logger, stateManager: { getTaskState: noOp } },
+            octokit: { request: async () => ({ data: [], headers: {} }) },
+            currentIssueData: { data: issue }, repoValidation: { isValid: true }, githubToken: { token: 'test' },
+        } as never);
+        assert.equal(await redis.hlen(ISSUE_UPDATE_REDIRECTS_KEY), 1);
+        assert.equal(direct.mock.callCount(), state === 'ready' ? 1 : 0);
     });
 }

@@ -1,5 +1,5 @@
 import type { Redis } from 'ioredis';
-import { logger, settleIssueUpdateRedirects } from '@propr/core';
+import { logger, readAgentIntakeSkipBlocker, settleIssueUpdateRedirects } from '@propr/core';
 
 export const ISSUE_UPDATE_REDIRECT_INTERVAL_MS = 2 * 60_000;
 
@@ -19,6 +19,7 @@ export function scheduleIssueUpdateRedirectSweep(
         running = (async () => {
             try {
                 const settled = await settle(redisClient, {
+                    canRoute: async () => !await readAgentIntakeSkipBlocker(redisClient),
                     onError: (field, error) => logger.warn({ field, error: error.message }, 'Could not redirect an issue update; retrying next pass'),
                 });
                 if (settled) logger.info({ settled }, 'Redirected retained issue updates to their pull requests');

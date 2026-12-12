@@ -253,6 +253,8 @@ export async function recordIssueUpdatePullRequest(redis: UpdateStore, target: I
 }
 
 interface IntakeDeps {
+    /** Paused intake must record late context without posting any GitHub notices. */
+    deferRedirect?: boolean;
     redis: UpdateStore;
     triggers?: () => Promise<string[]>;
     ignored?: () => Promise<string[]>;
@@ -360,16 +362,14 @@ export async function processIssueUpdate(payload: IssueEvent, correlationId: str
     if (!pr && !await active()) return null;
     const rejected = await rejectUnauthorizedUpdate(update, target, { actorType, correlationId }, deps);
     if (rejected) return rejected;
-    const route = async (number: number) => {
-        const result = await directIssueUpdateToPullRequest(deps.redis, target, { pr: number, update, route: deps.routeToPullRequest });
-        if (!result) await deps.redis.eval(CLEAR_PR, 1, `${key(target)}:pr`, String(number));
-        return result;
-    };
     for (let attempt = 0; attempt < 3; attempt++) {
         const opened = Number(await deps.redis.eval(RECORD, 2, key(target), `${key(target)}:pr`, update.time, JSON.stringify(update), WEEK));
         if (!opened) return { status: 'accepted', billing: { seatConsumed: false } };
-        const routed = await route(opened);
+        const routed = await directIssueUpdateToPullRequest(deps.redis, target, {
+            pr: opened, update, route: deps.routeToPullRequest, defer: deps.deferRedirect,
+        });
         if (routed) return routed;
+        await deps.redis.eval(CLEAR_PR, 1, `${key(target)}:pr`, String(opened));
         // The PR is closed: only an unfinished execution can still use the update.
         if (!await active()) return null;
     }
@@ -391,13 +391,15 @@ const obligationField = (target: IssueUpdateTarget, update: IssueUpdate, pr: num
  * than a version retained since, which must not be replaced.
  */
 export async function directIssueUpdateToPullRequest(redis: UpdateStore, target: IssueUpdateTarget,
-    notice: { pr: number; update: IssueUpdate; route?: IntakeDeps['routeToPullRequest']; owedAt?: number; retained?: string }): Promise<DeliveryDisposition | null> {
+    notice: { pr: number; update: IssueUpdate; route?: IntakeDeps['routeToPullRequest']; owedAt?: number; retained?: string; defer?: boolean }): Promise<DeliveryDisposition | null> {
     const { pr, update, route = routeToPullRequest } = notice;
     const claim = `${key(target)}:notice:${update.id}`;
     const field = obligationField(target, update, pr);
     // Retain the obligation before routing; only a settled outcome releases it.
     const version = notice.retained ?? JSON.stringify({ target, pr, update, owedAt: notice.owedAt ?? Date.now() } satisfies RedirectObligation);
     if (notice.retained === undefined) await redis.hset(ISSUE_UPDATE_REDIRECTS_KEY, field, version);
+    // The sweep will claim the retained notice after intake resumes.
+    if (notice.defer) return { status: 'accepted', billing: { seatConsumed: false } };
     // The claim is a bounded lease owned by this attempt, distinct from the
     // longer-lived sent marker; a lapsed lease makes the obligation retryable.
     const token = randomUUID();
@@ -554,7 +556,8 @@ async function settleDrain(redis: UpdateStore, field: string, raw: string,
  * @returns the number of redirections settled in this pass.
  */
 export async function settleIssueUpdateRedirects(redis: UpdateStore,
-    options: { route?: IntakeDeps['routeToPullRequest']; findPullRequest?: typeof findOpenPullRequest; now?: () => number; onError?: (field: string, error: Error) => void } = {}): Promise<number> {
+    options: { route?: IntakeDeps['routeToPullRequest']; canRoute?: () => Promise<boolean>; findPullRequest?: typeof findOpenPullRequest;
+        now?: () => number; onError?: (field: string, error: Error) => void } = {}): Promise<number> {
     const { route, findPullRequest = findOpenPullRequest, now = Date.now, onError } = options;
     // An update this old is beyond the update store's own retention.
     const expired = (owedAt: number) => now() - owedAt > WEEK * 1000;
@@ -565,9 +568,8 @@ export async function settleIssueUpdateRedirects(redis: UpdateStore,
             onError?.(field, error as Error);
         }
     }
-    const owed = await redis.hgetall(ISSUE_UPDATE_REDIRECTS_KEY);
     let settled = 0;
-    for (const [field, raw] of Object.entries(owed ?? {})) {
+    for (const [field, raw] of Object.entries(await redis.hgetall(ISSUE_UPDATE_REDIRECTS_KEY) ?? {})) {
         let obligation: RedirectObligation;
         try {
             obligation = JSON.parse(raw) as RedirectObligation;
@@ -581,6 +583,8 @@ export async function settleIssueUpdateRedirects(redis: UpdateStore,
             continue;
         }
         try {
+            // Keep discovering opened PRs during a pause, but leave the notices owed.
+            if (options.canRoute && !await options.canRoute()) break;
             // Retry the version read here without writing it: one retained
             // since the snapshot may be newer and must not be replaced.
             const result = await directIssueUpdateToPullRequest(redis, obligation.target,

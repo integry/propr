@@ -61,7 +61,7 @@ await mock.module('@propr/core', {
         renderVisualPreviewSection: () => '',
         renderVisualPreviewUploadFailureSection: () => '',
         db: noOp,
-        readIssueUpdates: async () => [], retainIssueUpdateDrain: noOp, releaseIssueUpdateDrain: noOp,
+        readAgentIntakeSkipBlocker: async () => null, readIssueUpdates: async () => [], retainIssueUpdateDrain: noOp, releaseIssueUpdateDrain: noOp,
         drainIssueUpdatesToPullRequest: async () => [], directIssueUpdateToPullRequest: noOp,
         isAuthorizedIssueUpdateComment: async () => false, resolveIssueUpdateOrder: noOp,
         AI_COMMIT_AUTHOR: { name: 'ProPR AI', email: 'ai@propr.dev' },

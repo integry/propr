@@ -10,7 +10,7 @@ let branchName = 'propr/42-fix';
 await mock.module('../src/jobs/issueJob/config.js', { namedExports: { redisClient: {} } });
 await mock.module('@propr/core', { namedExports: {
     db: noOp,
-    readIssueUpdates: async () => [], retainIssueUpdateDrain: noOp, releaseIssueUpdateDrain: noOp,
+    readAgentIntakeSkipBlocker: async () => null, readIssueUpdates: async () => [], retainIssueUpdateDrain: noOp, releaseIssueUpdateDrain: noOp,
     drainIssueUpdatesToPullRequest: async () => [], directIssueUpdateToPullRequest: noOp,
     isAuthorizedIssueUpdateComment: async () => false, resolveIssueUpdateOrder: noOp,
     materializeSubmissionAttachments: noOp,
