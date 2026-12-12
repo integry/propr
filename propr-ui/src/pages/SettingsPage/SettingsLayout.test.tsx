@@ -12,8 +12,8 @@ describe('Settings layout primitives', () => {
     );
 
     const heading = screen.getByRole('heading', { name: 'Planning models' });
-    expect(heading).toHaveClass('text-[11px]', 'font-bold', 'uppercase', 'tracking-widest', 'text-slate-500');
-    expect(heading.parentElement).toHaveClass('border-b', 'border-slate-200');
+    expect(heading).toHaveClass('text-xs', 'font-semibold', 'uppercase', 'tracking-wide', 'text-slate-600');
+    expect(heading.parentElement).toHaveClass('border-b', 'border-hairline');
     expect(container.querySelector('section')).not.toHaveClass('rounded-lg', 'border', 'shadow-sm');
     expect(screen.getByRole('region', { name: 'Planning models' })).toBeInTheDocument();
   });
@@ -28,7 +28,7 @@ describe('Settings layout primitives', () => {
     const control = screen.getByLabelText('Plan generation model');
     const row = control.closest('div')?.parentElement;
     expect(row).toHaveClass('max-w-2xl');
-    expect(control).toHaveClass('w-full');
+    expect(control).toHaveClass('ledger-control', 'w-full', 'min-w-0');
     // Label precedes the control, helper text follows it.
     expect(row?.firstElementChild?.tagName).toBe('LABEL');
     expect(row?.lastElementChild).toHaveTextContent('Used for plans.');

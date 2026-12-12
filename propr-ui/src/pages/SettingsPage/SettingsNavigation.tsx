@@ -169,7 +169,7 @@ const SettingsRailTab: React.FC<SettingsRailTabProps> = ({ category, selected, f
       title={category.description}
       onClick={onSelect}
       onKeyDown={onKeyDown}
-      className={`flex w-full items-center gap-3 px-1 py-3 text-left text-sm font-medium text-slate-800 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 md:gap-2 md:rounded md:px-2.5 md:py-1.5 md:text-[13px] ${
+      className={`flex w-full items-center gap-3 px-1 py-3 text-left text-sm font-medium text-slate-800 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 md:gap-2 md:rounded-lg md:px-2.5 md:py-2 md:text-[13px] ${
         selected
           ? 'md:bg-teal-50 md:font-semibold md:text-teal-700'
           : 'md:text-slate-600 md:hover:bg-slate-50 md:hover:text-slate-900'
@@ -283,6 +283,7 @@ const SettingsNavigation: React.FC<SettingsNavigationProps> = ({
   const isDesktop = useDesktopLayout();
   const tabRefs = useRef<Partial<Record<SettingsCategoryId, HTMLButtonElement | null>>>({});
   const scrollRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
   const visibleCategories = useMemo(() => visibleSettingsCategories(sections), [sections]);
   const activeCategoryDetails = openableCategory(visibleCategories, controlledActiveCategory ?? localActiveCategory);
   const activeCategory = activeCategoryDetails.id;
@@ -304,6 +305,8 @@ const SettingsNavigation: React.FC<SettingsNavigationProps> = ({
   const handleQueryChange = (nextQuery: string): void => {
     if (nextQuery.trim() && !normalizedQuery) setMobileCategoryOpen(false);
     setQuery(nextQuery);
+    // Both clear buttons disappear on activation; keep focus in the search field.
+    if (!nextQuery) searchRef.current?.focus();
   };
 
   const selectCategory = (category: SettingsCategoryId): void => {
@@ -345,7 +348,7 @@ const SettingsNavigation: React.FC<SettingsNavigationProps> = ({
 
   return (
     <>
-      <div className={`flex-shrink-0 pb-4 pt-6 ${phoneShowsCategory ? 'hidden md:block' : ''}`} data-settings-header>
+      <div className={`flex-shrink-0 border-b border-hairline py-3 sm:py-4 ${phoneShowsCategory ? 'hidden md:block' : ''}`} data-settings-header>
         <div className={SETTINGS_CONTAINER}>{header}</div>
       </div>
 
@@ -365,13 +368,13 @@ const SettingsNavigation: React.FC<SettingsNavigationProps> = ({
       </p>
 
       <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto bg-white" data-settings-scroll>
-        <div className={`${SETTINGS_CONTAINER} flex flex-col md:flex-row md:items-start md:gap-10`}>
+        <div className={`${SETTINGS_CONTAINER} flex flex-col pt-2 md:flex-row md:items-start md:gap-6 md:pt-4 lg:gap-10`}>
           <nav
             aria-label="Settings"
             data-settings-rail
-            className={`${phoneShowsCategory ? 'hidden' : 'flex'} flex-shrink-0 flex-col gap-3 bg-white pb-3 pt-2 md:sticky md:top-0 md:z-10 md:flex md:w-56 md:pb-8`}
+            className={`${phoneShowsCategory ? 'hidden' : 'flex'} flex-shrink-0 flex-col gap-3 bg-white pb-3 pt-2 md:sticky md:top-0 md:z-10 md:flex md:w-48 md:pb-8 lg:w-56`}
           >
-            <SettingsSearchField query={query} onQueryChange={handleQueryChange} />
+            <SettingsSearchField inputRef={searchRef} query={query} onQueryChange={handleQueryChange} />
 
             <div
               className={`${normalizedQuery ? 'hidden md:flex' : 'flex'} flex-col divide-y divide-slate-100 border-y border-slate-100 md:gap-1 md:divide-y-0 md:border-y-0`}
@@ -402,13 +405,11 @@ const SettingsNavigation: React.FC<SettingsNavigationProps> = ({
             data-settings-pane
           >
             {normalizedQuery && (
-              <div className="mb-4 flex items-center justify-between gap-3">
-                <div>
-                  <h3 className="text-sm font-semibold text-slate-900">Search results</h3>
-                  <p className="mt-0.5 text-[12px] text-slate-500">
-                    {searchResultCount} {searchResultCount === 1 ? 'section' : 'sections'} matching “{normalizedQuery}”
-                  </p>
-                </div>
+              <div className="mb-4 [overflow-wrap:anywhere]">
+                <h3 className="text-sm font-semibold text-ink">Search results</h3>
+                <p className="mt-0.5 text-[13px] text-muted">
+                  {searchResultCount} {searchResultCount === 1 ? 'section' : 'sections'} matching “{normalizedQuery}”
+                </p>
               </div>
             )}
 
@@ -431,8 +432,8 @@ const SettingsNavigation: React.FC<SettingsNavigationProps> = ({
                 <p className="mt-1 text-[12px] text-slate-500">Try a different keyword or clear the search.</p>
                 <button
                   type="button"
-                  onClick={() => setQuery('')}
-                  className="mt-4 rounded border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                  onClick={() => handleQueryChange('')}
+                  className="ledger-control mt-4 px-3 py-1.5 text-sm font-medium hover:bg-slate-50 touch:min-h-11"
                 >
                   Clear search
                 </button>

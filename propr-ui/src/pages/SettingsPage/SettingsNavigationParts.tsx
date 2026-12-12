@@ -2,7 +2,11 @@ import React from 'react';
 import { ChevronLeft, Search, X } from 'lucide-react';
 
 /** The settings search box, with a clear button once something is typed. */
-export const SettingsSearchField: React.FC<{ query: string; onQueryChange(query: string): void }> = ({ query, onQueryChange }) => (
+export const SettingsSearchField: React.FC<{
+  inputRef: React.Ref<HTMLInputElement>;
+  query: string;
+  onQueryChange(query: string): void;
+}> = ({ inputRef, query, onQueryChange }) => (
   <div className="relative">
     <label htmlFor="settings-search" className="sr-only">Search settings</label>
     <Search
@@ -10,12 +14,13 @@ export const SettingsSearchField: React.FC<{ query: string; onQueryChange(query:
       className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
     />
     <input
+      ref={inputRef}
       id="settings-search"
       type="search"
       value={query}
       onChange={event => onQueryChange(event.target.value)}
       placeholder="Search settings..."
-      className="h-10 w-full rounded-lg border border-slate-300 bg-white pl-9 pr-9 text-sm text-slate-900 placeholder:text-slate-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700"
+      className="ledger-control h-10 w-full pl-9 pr-9 text-sm placeholder:text-muted touch:h-11 [&::-webkit-search-cancel-button]:hidden"
     />
     {query && (
       <button
