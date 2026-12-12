@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { Command } from "commander";
 import { createRunnerCommand } from "./runnerCommands.js";
-import { readRunnerStatus } from "./runnerDialOutCommands.js";
+import { joinInstance, readRunnerStatus } from "./runnerDialOutCommands.js";
 import { readRunnerConfig, runnerKeyPath, runnerStatusPath, writePrivateFile } from "../runner/joinConfig.js";
 import { runnerServiceDefinition, RUNNER_REFUSED_EXIT_CODE } from "../runner/serviceInstall.js";
 import { createOwnedStreamRunnerChannel, createStreamRunnerChannel } from "../runner/stdioChannel.js";
@@ -67,6 +67,21 @@ test("`propr runner join` takes the instance URL and token from the environment 
   writePrivateFile(runnerStatusPath(configDir), JSON.stringify({ pid: process.pid, state: "connected", since: Date.now(), failures: 0 }));
   assert.equal(readRunnerStatus(configDir).process.running, true);
   assert.equal(readRunnerStatus(configDir).connection?.state, "connected");
+});
+
+test("join records the socket probe per runner and a failed recheck clears support", async t => {
+  const configDir = mkdtempSync(join(tmpdir(), "propr-network-join-"));
+  t.after(() => rmSync(configDir, { recursive: true, force: true }));
+  const agentImage = `registry.example.com/agent@sha256:${"a".repeat(64)}`;
+  const log = () => {};
+  await joinInstance({
+    configDir, instanceUrl: "https://propr.example.com", token: "one-time", log,
+    fetchImpl: async () => Response.json({ runnerId: "build-box", hostKey, agentImage }),
+    probeNetwork: async image => image === agentImage,
+  });
+  assert.equal(readRunnerStatus(configDir).restrictedNetwork, true);
+  await joinInstance({ configDir, log, probeNetwork: async () => { throw new Error("socket unavailable"); } });
+  assert.equal(readRunnerStatus(configDir).restrictedNetwork, false);
 });
 
 test("`propr runner join` without a URL or token says which variables to set", async (t) => {

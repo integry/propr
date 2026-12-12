@@ -204,10 +204,10 @@ export class DockerRunnerBackend implements RunnerExecutionBackend {
     }
   }
 
-  async runOnce(image: string, argv: readonly string[]): Promise<void> {
+  async runOnce(image: string, argv: readonly string[], socketMount?: string): Promise<void> {
     const [entrypoint, ...rest] = argv;
     if (!entrypoint) throw new Error("A probe needs a command");
-    const args = ["run", "--rm", "--pull", "never", "--platform", RUNNER_AGENT_IMAGE_PLATFORM, "--network", "none", "--entrypoint", entrypoint, image, ...rest];
+    const args = ["run", "--rm", "--pull", "never", "--platform", RUNNER_AGENT_IMAGE_PLATFORM, "--network", "none", ...(socketMount ? ["-v", socketMount] : []), "--entrypoint", entrypoint, image, ...rest];
     const result = await this.docker(args, { timeoutMs: 120_000 });
     if (result.code !== 0) throw failure(args, result);
   }

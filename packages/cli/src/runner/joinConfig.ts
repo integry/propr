@@ -30,6 +30,7 @@ export interface RunnerJoinConfig {
   enrolledAt: string;
   /** The agent image by digest the instance named at enrolment; `join` probes it. */
   agentImage?: string;
+  restrictedNetwork?: boolean;
 }
 
 /** The runner config directory: `PROPR_RUNNER_HOME`, else `~/.propr/runner`. */

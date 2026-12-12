@@ -475,6 +475,8 @@ export interface AgentRuntimeCapacity {
 export interface AgentRuntime<Options = unknown, Result extends AgentRunResult = AgentRunResult> {
     readonly kind: string;
     readonly capabilities: AgentRuntimeCapabilities;
+    /** Fetch a connected runner's enforcement declaration before checking restricted placement. */
+    refreshNetworkCapability?(): Promise<void>;
     /** How this runtime's executions take part in admission. Absent: refused while admission is enabled. */
     readonly admission?: AgentRuntimeAdmission;
     /** The runner's inferred limit and its source. Absent: the runner infers no limit (only the operator's applies). */

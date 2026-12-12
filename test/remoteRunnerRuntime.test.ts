@@ -30,6 +30,7 @@ import { WORKSPACE_TRANSPORT_ENVIRONMENT, WORKSPACE_TRANSPORT_RESULT_DIR as RESU
 import { runWithActiveRunCostCap } from '../packages/core/src/budget/runCostGuardContext.ts';
 import { launchContext } from '../packages/core/src/extensions/extensionLaunchContext.ts';
 import type { AgentRunSpec } from '../packages/core/src/agents/runtime/types.ts';
+import { executeWithNetworkPolicy } from '../packages/core/src/network/egressExecution.ts';
 import { closeConnection } from '../packages/core/src/db/connection.ts';
 after(closeConnection);
 
@@ -419,14 +420,14 @@ test('credentials are uploaded per run and refreshed files are written back thro
     await handle.release!();
 });
 
-test('ProPR MCP reaches the internal API through the forward on the runner connection', async t => {
+test('ProPR MCP in a restricted run reaches the internal API through the forward on the runner connection', async t => {
     const api = http.createServer((request, response) => { response.end(`mcp ${request.method} ${request.url}`); });
     await new Promise<void>(resolve => api.listen(0, '127.0.0.1', resolve));
     t.after(() => api.close());
     const port = (api.address() as net.AddressInfo).port;
     const environment = { PROPR_INTERNAL_API_URL: `http://127.0.0.1:${port}` };
-    const h = await harness(t, { environment });
-    const plan = planAgentRunMcpTransport(h.runtime, { ...process.env, ...environment, API_PUBLIC_URL: '', PROPR_AGENT_MCP_URL: '' });
+    const h = await harness(t, { environment, runner: { restrictedNetwork: true } });
+    const plan = planAgentRunMcpTransport(h.runtime, { ...process.env, ...environment, API_PUBLIC_URL: 'https://propr.example.com', PROPR_AGENT_MCP_URL: '' }, 'restricted');
     assert.equal(plan.transport, 'runner-forward');
     assert.equal(plan.transport === 'runner-forward' && plan.url, `http://127.0.0.1:${RUNNER_MCP_FORWARD_PORT}/api/mcp`);
     const grant = agentRunMcpGrant({ mcpServers: [{ name: 'propr', url: (plan as { url: string }).url, bearerTokenEnv: 'PROPR_MCP_TOKEN' } as never] });
@@ -450,9 +451,10 @@ test('ProPR MCP reaches the internal API through the forward on the runner conne
             docker.exit(container.name, 0);
         })();
     };
-    const handle = h.runtime.start(cloneSpec({ mcpGrant: grant }), { taskId: 'task-1' });
+    const handle = h.runtime.start(cloneSpec({ mcpGrant: grant, network: { mode: 'bridge', name: 'bridge', policy: { mode: 'restricted', allow: [], privateAddressAllow: [] } } }), { taskId: 'task-1' });
     const result = await handle.wait();
     assert.equal(result.exitCode, 0);
+    assert.match(containerOf(h.simulator).env.NO_PROXY, /127\.0\.0\.1/);
     assert.equal(reply, 'mcp GET /api/mcp');
     assert.ok(result.stderr.includes('') && (await handle.inspect()).diagnostics?.some(line => line.includes('runner-forward')));
     await handle.release!();
@@ -498,8 +500,9 @@ test('skill bundles and package MCP servers (plugin-managed ones too) are upload
     assert.ok(failed.calls.includes(`rm -rf ${REMOTE_RUN_STAGE}`), 'the staging directory is removed on failure');
 });
 
-test('a restricted-network run is not placed on a remote runner', async () => {
-    const runtime = new RemoteRunnerRuntime({ runnerId: 'laptop', channel: async () => { throw new Error('unused'); } });
+for (const supported of [false, true]) test(`restricted placement uses the runner probe result (${supported})`, async t => {
+    const { runtime, runner } = await harness(t, { runner: { restrictedNetwork: supported } });
+    assert.equal((await runner.capabilities()).restrictedNetwork, supported);
     const restricted = cloneSpec({ network: { mode: 'bridge', name: 'bridge', policy: { mode: 'restricted', allow: [], privateAddressAllow: [], source: 'instance' } } });
     assert.throws(() => assertAgentRuntimeSupports(runtime, restricted), /cannot enforce the restricted network policy/);
     const job = new RemoteRunnerRuntime({ runnerId: 'job', serviceEnforcesAllowlist: true });
@@ -516,9 +519,45 @@ test('a restricted-network run is not placed on a remote runner', async () => {
         extensionSupportKey: async () => '',
         requireAdmission: false,
     });
-    assert.deepEqual(placement.candidates.map(candidate => candidate.runner.id), ['docker']);
-    assert.match(placement.refusals[0].reason, /restricted network/);
-    await runtime.close();
+    assert.deepEqual(placement.candidates.map(candidate => candidate.runner.id), supported ? ['laptop', 'docker'] : ['docker']);
+    if (supported) assert.equal(runtime.capabilities.restrictedNetworkEnforcement?.method, 'egress-proxy-socket');
+    else assert.match(placement.refusals[0].reason, /restricted network/);
+});
+
+test('restricted remote run enforces its socket allowlist, reports denials and cleans up', async t => {
+    const h = await harness(t, { runner: { restrictedNetwork: true } });
+    const origin = http.createServer((_request, response) => response.end('allowed'));
+    await new Promise<void>(resolve => origin.listen(0, '127.0.0.1', resolve));
+    t.after(() => origin.close());
+    const port = (origin.address() as net.AddressInfo).port;
+    const allow = [`127.0.0.1:${port}`];
+    const restriction = { mode: 'restricted' as const, source: 'instance' as const, allow, instanceAllow: allow };
+    h.simulator.program = () => {};
+    const { report } = await executeWithNetworkPolicy(restriction, async () => {
+        const handle = h.runtime.start(cloneSpec({ network: { name: 'bridge', mode: 'bridge', restriction } }), { taskId: 'task-1' });
+        await eventually(() => containerOf(h.simulator)?.state === 'running', 5000, 'restricted start');
+        const container = containerOf(h.simulator);
+        assert.equal(container.createArgs[container.createArgs.indexOf('--network') + 1], 'none');
+        assert.equal(container.env.HTTPS_PROXY, 'http://127.0.0.1:3128');
+        assert.match(container.command[1], /propr-egress\/proxy.sock/);
+        const dir = container.binds.find(bind => bind.endsWith(':/run/propr-egress:ro'))!.split(':')[0];
+        const get = (host: string) => new Promise<[number | undefined, string]>((resolve, reject) => {
+            http.get({ socketPath: path.join(dir, 'proxy.sock'), path: `http://${host}:${port}/` }, res => {
+                let body = '';
+                res.on('data', chunk => body += chunk);
+                res.on('end', () => resolve([res.statusCode, body]));
+            }).on('error', reject);
+        });
+        assert.deepEqual(await get('127.0.0.1'), [200, 'allowed']);
+        assert.equal((await get('denied.example'))[0], 403);
+        h.simulator.exit(container.name, 0);
+        await handle.wait();
+        await handle.release!();
+        await eventually(() => !fs.existsSync(dir), 2000, 'socket directory removed');
+    });
+    assert.equal(report.restrictedContainers, 1);
+    assert.equal(report.allowedConnections, 1);
+    assert.deepEqual(report.deniedHosts, [{ host: `denied.example:${port}`, count: 1 }]);
 });
 
 test('a disconnect inside the grace window keeps the run going, shows the runner disconnected, and replays the missed output in order on reattach', async t => {

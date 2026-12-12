@@ -158,6 +158,8 @@ export async function buildStandalonePackage(preview) {
   // 5. Rewrite private workspace imports to their vendored relative paths.
   const vendoredImports = new Map([
     ["@propr/shared", join(vendorRoot, "shared", "index.js")],
+    ["@propr/shared/dist/egressBridge.js", join(vendorRoot, "shared", "egressBridge.js")],
+    ["@propr/shared/dist/runnerEgress.js", join(vendorRoot, "shared", "runnerEgress.js")],
     ["@propr/local-setup", join(vendorRoot, "local-setup", "index.js")],
   ]);
   const rewriteVendoredImports = (dir) => {

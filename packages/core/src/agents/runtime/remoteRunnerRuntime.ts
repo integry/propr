@@ -20,8 +20,7 @@
  *   with the list accepted for this runner, keyed by base digest and package
  *   list digest (see `remote/remoteRunnerImage.ts`). CLI versions other than
  *   the image's own are refused.
- * - Restricted networking: unsupported, so placement filters restricted runs
- *   away from remote runners.
+ * - Restricted networking: available only after the runner reports a successful enrolment probe.
  * - Admission: dispatch boundary; an execution is removed only once the runner
  *   confirms it, or once its lease lapsed (the runner then removes it itself).
  *   While the connection is lost the runner keeps its runs for its own grace
@@ -142,7 +141,22 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
         supportsRuntimePackages: true, supportsBindMounts: false, supportsRestrictedNetwork: false, supportsMcpPrivateNetwork: false,
         supportsMcpReachableUrl: true, supportsMcpRunnerForward: true, reattach: false, workspaceTransports: ['clone'] as const,
     };
-    readonly capabilities: AgentRuntimeCapabilities;
+    private readonly baseCapabilities: AgentRuntimeCapabilities;
+    get capabilities(): AgentRuntimeCapabilities {
+        if (!this.connection.connected || this.connection.hello?.restrictedNetwork !== true) return this.baseCapabilities;
+        return {
+            ...this.baseCapabilities, supportsRestrictedNetwork: true,
+            restrictedNetworkEnforcement: {
+                method: 'egress-proxy-socket',
+                description: 'Docker runs with --network none and a read-only socket to the runner’s per-run allowlist proxy.',
+            },
+        };
+    }
+
+    async refreshNetworkCapability(): Promise<void> {
+        // The current handshake owns this result. A missing or unreachable runner is unsupported.
+        await this.connection.ensure().catch(() => undefined);
+    }
     readonly unsupportedMount = unsupportedRemoteRunnerMount;
     readonly connection: RemoteRunnerConnection;
     readonly runnerId: string;
@@ -192,9 +206,9 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
         });
         this.recordImageStatus = options.recordImageStatus ?? recordRemoteRunnerAgentImageStatus;
         const catalogMcp = !['0', 'false', 'off', 'no'].includes(this.environment[REMOTE_RUNNER_CATALOG_MCP_SETTING]?.trim().toLowerCase() ?? '');
-        this.capabilities = catalogMcp ? RemoteRunnerRuntime.capabilities
+        this.baseCapabilities = catalogMcp ? RemoteRunnerRuntime.capabilities
             : { ...RemoteRunnerRuntime.capabilities, extensions: Object.freeze({ skills: true, remoteMcp: true, packageMcp: true, catalogMcp: false }) };
-        if (options.serviceEnforcesAllowlist) this.capabilities = { ...this.capabilities, supportsRestrictedNetwork: true };
+        if (options.serviceEnforcesAllowlist) this.baseCapabilities = { ...this.baseCapabilities, supportsRestrictedNetwork: true };
         const environment = this.environment;
         this.connection = new RemoteRunnerConnection({
             runnerId: this.runnerId,
@@ -315,7 +329,7 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
         return startRemoteRun({
             kind: this.kind, runnerId: this.runnerId, connection: this.connection, leaseMs: this.graceMs, graceMs: this.graceMs,
             timeline: this.timeline, records: this.records, ...(forwardTarget ? { forwardTarget } : {}),
-            authorizeRunnerStart: this.authorizeRunnerStart, serviceEnforcesAllowlist: this.capabilities.supportsRestrictedNetwork,
+            authorizeRunnerStart: this.authorizeRunnerStart, serviceEnforcesAllowlist: this.baseCapabilities.supportsRestrictedNetwork,
             agentImage: image => this.agentImage(image), loadPackages: this.loadPackages, probe: image => this.probeAgentImage(image),
             ...(extension ? { extension: { skillFiles: extension.skillFiles, secrets: extension.secrets, packageInstall: extension.packageInstall, beforeLaunch: () => extension.beforeLaunch() } } : {}),
         }, spec, options);

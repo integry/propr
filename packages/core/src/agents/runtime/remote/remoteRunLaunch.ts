@@ -24,6 +24,8 @@ import { CLAUDE_BACKUPS_CONTAINER_PATH, CLAUDE_JSON_SEED_CONTAINER_PATH as SEED 
 import { EXTENSION_SKILLS_ROOT, type ExtensionSkillFile } from '../../../extensions/extensionLaunchContext.js';
 import { PACKAGE_SERVER_INSTALLER, packageServerInstallSpec, type RemotePackageInstall } from '../../../extensions/remotePackageServers.js';
 import { WORKSPACE_TRANSPORT_TOKEN_ENV } from '../../../git/workspaceTransportScript.js';
+import { applyRestrictedEgressEnvironment } from '../../../network/egressExecution.js';
+import { assertAgentRunNetworkRepresentationsAgree, isValidRestrictedAgentRunNetworkPolicy, withAgentRunNetworkPolicy } from '../agentRunNetworkPolicy.js';
 import logger from '../../../utils/logger.js';
 import {
     CredentialBroker, MAX_RETURNED_CREDENTIAL_BYTES, readRegularFileInside, type CredentialBundle, type CredentialStoreBundle, type CredentialStoreRequest, type ReturnedCredentialFile,
@@ -109,12 +111,13 @@ function resolveEnvironment(spec: AgentRunSpec, options: AgentRunOptions): Map<s
     return env;
 }
 
-function validate(spec: AgentRunSpec, options: AgentRunOptions, serviceEnforcesAllowlist: boolean) {
+function validate(spec: AgentRunSpec, options: AgentRunOptions) {
     if (options.extraMounts?.length) throw new Error('A remote runner cannot provide extra host mounts');
     const clone = spec.workspace.mode === 'clone' ? spec.workspace.clone : undefined;
     if (!clone || spec.workspace.readOnly) throw new Error(`Remote runner runs use the writable clone workspace transport; ${spec.name} is not prepared for it`);
-    if (!serviceEnforcesAllowlist && (spec.network.restriction || spec.network.policy?.mode === 'restricted')) {
-        throw new Error('A remote runner cannot confine a run to a restricted network policy');
+    assertAgentRunNetworkRepresentationsAgree(spec);
+    if (spec.network.policy?.mode === 'restricted' && !isValidRestrictedAgentRunNetworkPolicy(spec.network.policy)) {
+        throw new Error('Invalid restricted network policy for the remote runner');
     }
     if (spec.network.mode === 'named' || spec.mcpGrant?.network || spec.mcpGrant?.transport === 'private-network') {
         throw new Error('A remote runner cannot join a private network; ProPR MCP reaches the run over the runner forward or a public URL');
@@ -226,8 +229,13 @@ function assertPassable(env: Map<string, string>, files: readonly RunnerUploadFi
     }
 }
 
-function renderRunnerSpec(spec: AgentRunSpec, clone: { script: string; resultDir: string }, env: Map<string, string>, mounts: RunnerRunSpec['mounts']): RunnerRunSpec {
-    const network = spec.network.mode === 'none' ? 'none' : 'bridge';
+function renderRunnerSpec(spec: AgentRunSpec, clone: { script: string; resultDir: string }, env: Map<string, string>, mounts: RunnerRunSpec['mounts'], serviceEnforcesAllowlist: boolean): RunnerRunSpec {
+    const policy = withAgentRunNetworkPolicy(spec).network.policy;
+    const restricted = policy?.mode === 'restricted';
+    // A runner's allowlist proxy is reached over its socket alone; a service enforcing the allowlist keeps the job's own network.
+    const proxied = restricted && !serviceEnforcesAllowlist;
+    const network = proxied || spec.network.mode === 'none' ? 'none' : 'bridge';
+    if (proxied) applyRestrictedEgressEnvironment(env, spec.profile.agentType);
     return {
         profile: { image: spec.profile.image },
         name: spec.name,
@@ -242,8 +250,9 @@ function renderRunnerSpec(spec: AgentRunSpec, clone: { script: string; resultDir
         mounts,
         envFiles: [],
         ...(spec.resources ? { resources: { ...spec.resources } } : {}),
-        network: { mode: network, name: network, ...(spec.network.restriction || spec.network.policy?.mode === 'restricted'
-            ? { policy: { mode: 'restricted' } } : {}) },
+        network: { mode: network, name: network, ...(restricted ? {
+            policy: { mode: 'restricted', allow: policy.allow, privateAddressAllow: policy.privateAddressAllow },
+        } : {}) },
         security: { ...spec.security, securityOpts: [...spec.security.securityOpts], capAdd: [...spec.security.capAdd], capDrop: [...spec.security.capDrop] },
         labels: { ...spec.labels },
         // Its variables are resolved into the run's own above (later ones win, as in Docker's flag order).
@@ -253,7 +262,7 @@ function renderRunnerSpec(spec: AgentRunSpec, clone: { script: string; resultDir
 
 /** Prepares `spec` for the runner: the rendered spec, its uploads and what to collect after the run. */
 export function prepareRemoteRun(spec: AgentRunSpec, options: AgentRunOptions, extension?: RemoteRunExtension, serviceEnforcesAllowlist = false): PreparedRemoteRun {
-    const clone = validate(spec, options, serviceEnforcesAllowlist);
+    const clone = validate(spec, options);
     const provider = spec.profile.agentType;
     const uploads = runUploads();
     const { files } = uploads;
@@ -276,7 +285,7 @@ export function prepareRemoteRun(spec: AgentRunSpec, options: AgentRunOptions, e
     const secrets = redactableSecrets([transportToken, ...(extension?.secrets ?? []), ...Object.values(bundle.secretEnv), ...storeSecrets, ...credentialNames.map(name => env.get(name))]);
     assertPassable(env, files);
 
-    const runnerSpec = renderRunnerSpec(spec, { script: `${preamble}\n${clone.script}`, resultDir: clone.resultDir }, env, mounts);
+    const runnerSpec = renderRunnerSpec(spec, { script: `${preamble}\n${clone.script}`, resultDir: clone.resultDir }, env, mounts, serviceEnforcesAllowlist);
     const stdin = spec.stdin ? Buffer.from(options.stdinData ?? '').toString('base64') : undefined;
     const collectPaths = [
         ...returning.flatMap(store => store.outputs.map(relative => path.posix.join(storePath(store), relative))),

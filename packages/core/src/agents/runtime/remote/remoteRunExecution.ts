@@ -19,6 +19,8 @@ import { admitCostExecution, refuseCostExecution, settleCostCapStop } from '../.
 import { settleTimeoutStop, settleWatchdogStop } from '../../../claude/docker/dockerExecutionSettlement.js';
 import { getExecutionOwnershipContext } from '../../../claude/docker/dockerExecutionOwnership.js';
 import { WORKSPACE_RESULT_BUNDLE_FILE, WORKSPACE_RESULT_STATUS_FILE } from '../../../git/workspaceTransportScript.js';
+import { executeWithAgentRunNetworkRestriction } from '../../../network/agentRunNetworkRestriction.js';
+import { remoteEgressReporter } from '../../../network/egressExecution.js';
 import logger from '../../../utils/logger.js';
 import { LiveOutputLog } from '../../impl/utils/liveOutputLog.js';
 import { ComputeUsageAccumulator } from '../computeUsageSampler.js';
@@ -189,22 +191,22 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
         failures.push(message);
         pipeline!.write('stderr', Buffer.from(`\n${message}\n`));
     };
-    const onEvent = (event: RunnerRunEvent) => {
-        switch (event.kind) {
-            case 'output': return onOutput(event);
-            case 'sample': return onSample(event);
-            case 'startup': return onStartup(event);
-            case 'lifecycle': return onLifecycle(event);
-            case 'truncated': return onTruncated(event);
-        }
-    };
     const onReaped = (report: RunnerReapedRun) => {
         record.removed = true;
         fail(new RemoteRunnerTransportError(`Runner ${runnerId} removed run ${runId} after its lease lapsed at ${new Date(report.leaseExpiredAt).toISOString()}`));
     };
-    const listener: RunnerRunListener = {
+    const runListener = (reportEgress: ReturnType<typeof remoteEgressReporter>): RunnerRunListener => ({
         received: 0,
-        onEvent,
+        onEvent(event) {
+            switch (event.kind) {
+                case 'network.egress': return reportEgress(event.stats);
+                case 'output': return onOutput(event);
+                case 'sample': return onSample(event);
+                case 'startup': return onStartup(event);
+                case 'lifecycle': return onLifecycle(event);
+                case 'truncated': return onTruncated(event);
+            }
+        },
         onReaped,
         onDisconnected(since, reason) {
             // The runner keeps its runs for its grace window after losing the connection, past their lease.
@@ -248,7 +250,7 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
                 void forward.start().catch(error => logger.warn({ runner: runnerId, run: runId, err: (error as Error).message }, 'Could not reopen the runner forward after a reconnect'));
             }
         },
-    };
+    });
 
     let ephemeral = false;
     /** A disposable job already runs inside its image. Other runners prepare it here. */
@@ -377,7 +379,7 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
         const started = startPipeline(prepared);
         if (started.refusal) return started.refusal;
         const activePipeline = pipeline = started.pipeline;
-        connection.register(runId, listener);
+        connection.register(runId, runListener(remoteEgressReporter()));
         const onAbort = () => { requestStop(); };
         try {
             await launch(prepared, onAbort);
@@ -395,7 +397,7 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
         return settleResult(buildResult(activePipeline), activePipeline);
     };
 
-    const result = execute().finally(() => {
+    const result = executeWithAgentRunNetworkRestriction(spec.network.restriction, spec.name, execute).finally(() => {
         record.settled = true;
         clearTimeout(timeoutTimer);
         clearTimeout(graceTimer);

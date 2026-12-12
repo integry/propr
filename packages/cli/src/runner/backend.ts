@@ -71,7 +71,7 @@ export interface RunnerExecutionBackend {
   /** The USER a local image is configured with (empty when none), or null when it is not present. */
   imageUser(image: string): Promise<string | null>;
   /** Starts a local image once with `argv` (no network, removed afterwards) for the agent image platform; rejects when it does not run. */
-  runOnce(image: string, argv: readonly string[]): Promise<void>;
+  runOnce(image: string, argv: readonly string[], socketMount?: string): Promise<void>;
   /** Builds `tag` from a Dockerfile on stdin for the agent image platform; returns the build log. */
   buildImage(tag: string, dockerfile: string, labels: Record<string, string>, onProgress: (line: string) => void): Promise<string>;
   /** Local images carrying every given label. */
