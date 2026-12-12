@@ -297,3 +297,15 @@ test.each(['disabled', 'bundled'] as const)('a queued %s save preserves the URL 
   await act(async () => result.current.change({ ...result.current.settings, mode: 'external', enabled: true }));
   expect(apiMocks.updateAgentTankSettings).toHaveBeenLastCalledWith({ mode: 'external', url: 'http://replacement:3456' });
 });
+
+test('the backend reason for an unavailable bundled mode is kept until the selection changes', async () => {
+  const detail = 'Bundled Agent Tank runs its usage probe on Sprites for these agents: set PROPR_SPRITES_TOKEN on the ProPR app so it can start one.';
+  apiMocks.getAgentTankStatus.mockResolvedValue({ available: false, mode: 'bundled', reason: 'bundled_unsupported', detail });
+  const { result } = renderHook(() => useAgentTankSettings(vi.fn()));
+  await act(async () => result.current.adopt({ mode: 'bundled', enabled: true, url: '' }));
+  await waitFor(() => expect(result.current.available).toBe(false));
+  expect(result.current.unavailableReason).toBe(detail);
+
+  await act(async () => result.current.change({ mode: 'disabled', enabled: false, url: '' }));
+  expect(result.current.unavailableReason).toBeNull();
+});

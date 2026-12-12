@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { AGENT_TYPES } from '@propr/shared';
-import { buildAgentExecutionCapabilities, describeAgentExecutionRuntime } from '../packages/core/src/agents/runtime/agentExecutionCapabilities.ts';
+import { buildAgentExecutionCapabilities, describeAgentExecutionRuntime, goalRuntimeRefusal } from '../packages/core/src/agents/runtime/agentExecutionCapabilities.ts';
 import { AgentRunSpecBuilder, agentRunNetwork } from '../packages/core/src/agents/runtime/agentRunSpec.ts';
 import { EXTENSION_CLASSES, extensionClassRefusal } from '../packages/core/src/agents/runtime/extensionCapabilities.ts';
 import { assertNativeGoalRuntime, getAgentRuntime, restrictedNetworkRefusal, runtimePackagesRefusal, runtimeSupportsMcpReachableUrl } from '../packages/core/src/agents/runtime/registry.ts';
@@ -40,8 +40,11 @@ for (const runtime of ['docker', 'sprites', 'fly-machines']) {
     const supportsScratch = summary.workspaceTransports.includes('none');
     const supportsBind = summary.bindMounts && summary.workspaceTransports.includes('bind');
     assert.equal(summary.playgroundWithoutRepository, supportsScratch || supportsBind);
-    if (summary.goals) assert.doesNotThrow(() => assertNativeGoalRuntime({ runtime }, {}));
-    else assert.throws(() => assertNativeGoalRuntime({ runtime }, {}), /support only/);
+    assert.equal(summary.goals, (summary.goalAgentTypes ?? []).length > 0);
+    for (const type of ['claude', 'codex', 'antigravity', 'pi'] as const) {
+      if (summary.goalAgentTypes?.includes(type)) assert.doesNotThrow(() => assertNativeGoalRuntime({ runtime, type }, {}));
+      else assert.throws(() => assertNativeGoalRuntime({ runtime, type }, {}), /not available on|support only/);
+    }
     for (const extensionClass of EXTENSION_CLASSES) {
       assert.equal(summary.extensions[extensionClass], !extensionClassRefusal(provider, extensionClass));
     }
@@ -55,6 +58,31 @@ for (const runtime of ['docker', 'sprites', 'fly-machines']) {
     }
   });
 }
+
+test('goals run on Docker with live steering, and on Sprites and Fly Machines for Pi and Antigravity at boundaries', () => {
+  const docker = describeAgentExecutionRuntime('docker', {});
+  assert.equal(docker.goals, true);
+  assert.equal(docker.goalSteering, 'live');
+  assert.deepEqual(docker.goalAgentTypes, ['claude', 'codex', 'antigravity', 'pi']);
+  for (const runtime of ['sprites', 'fly-machines']) {
+    const summary = describeAgentExecutionRuntime(runtime, {});
+    assert.equal(summary.goals, true);
+    assert.equal(summary.goalSteering, 'boundary');
+    assert.deepEqual(summary.goalAgentTypes, ['pi', 'antigravity']);
+    assert.equal(goalRuntimeRefusal(runtime), undefined);
+    assert.equal(goalRuntimeRefusal(runtime, 'pi'), undefined);
+    assert.equal(goalRuntimeRefusal(runtime, 'antigravity'), undefined);
+    assert.doesNotThrow(() => assertNativeGoalRuntime({ runtime, type: 'antigravity' }, {}));
+    for (const type of ['claude', 'codex']) {
+      assert.match(goalRuntimeRefusal(runtime, type) ?? '', /goals are not available on (Sprites|Fly Machines): its goal session is steered live over stdin/);
+      assert.throws(() => assertNativeGoalRuntime({ runtime, type: type as AgentType }, {}), /steered live over stdin/);
+    }
+    // OpenCode and Mistral Vibe have no goal-session path anywhere.
+    assert.ok(goalRuntimeRefusal(runtime, 'opencode'));
+    assert.ok(goalRuntimeRefusal(runtime, 'vibe'));
+  }
+  assert.equal(goalRuntimeRefusal('docker', 'claude'), undefined);
+});
 
 test('the instance workspace transport override also applies to goal availability', () => {
   const environment = { PROPR_WORKSPACE_TRANSPORT: 'clone' };

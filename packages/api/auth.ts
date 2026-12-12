@@ -132,7 +132,7 @@ export function createGitHubOAuthStrategy(config: GitHubOAuthStrategyConfig): Gi
             id: profile.id,
             login: profile.username || '',
             username: profile.username || '',
-            displayName: profile.displayName,
+            displayName: profile.displayName || profile.username || '',
             email: profile.emails?.[0]?.value || null,
             avatarUrl: profile.photos?.[0]?.value || null,
             accessToken,

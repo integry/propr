@@ -266,14 +266,17 @@ async function expectClickable(page: Page, name: string) {
 }
 
 for (const viewport of [{ width: 1280, height: 720 }, { width: 1024, height: 768 }]) {
-  test(`${viewport.width}x${viewport.height} every sidebar item is visible and clickable above Usage`, async ({ page }) => {
+  test(`${viewport.width}x${viewport.height} every sidebar item is reachable and clickable above Usage`, async ({ page }) => {
     await openAdminDashboard(page, viewport);
+    // Usage steps down to one row per provider, never to a single line; whatever
+    // navigation still does not fit scrolls above it rather than being covered.
+    await expect(page.getByTestId('usage-rows')).toBeVisible();
+    await expect(page.getByTestId('usage-summary')).toHaveCount(0);
     for (const name of ['Dashboard', 'Repositories', 'Coding agents', 'Analytics', 'Settings', 'Plugins', 'Access']) {
+      await page.locator('aside nav').getByRole('link', { name, exact: true }).scrollIntoViewIfNeeded();
       await expectClickable(page, name);
     }
-    // Usage folded to one line to make the room, rather than covering the last items.
-    await expect(page.getByTestId('usage-line')).toBeVisible();
-    const usageTop = await page.getByTestId('usage-line').evaluate(element => element.getBoundingClientRect().top);
+    const usageTop = await page.getByTestId('usage-rows').evaluate(element => element.getBoundingClientRect().top);
     const accessBottom = await page.locator('aside nav').getByRole('link', { name: 'Access', exact: true })
       .evaluate(element => element.getBoundingClientRect().bottom);
     expect(accessBottom).toBeLessThanOrEqual(usageTop);
@@ -297,7 +300,7 @@ test('1280x720 an opened Logs group scrolls the sidebar with a visible fade, and
 
 test('1920x1080 has room for the full Usage panel', async ({ page }) => {
   await openAdminDashboard(page, { width: 1920, height: 1080 });
-  await expect(page.getByTestId('usage-line')).toHaveCount(0);
+  await expect(page.getByTestId('usage-rows')).toHaveCount(0);
   await expect(page.locator('aside').getByText('Claude', { exact: true })).toBeVisible();
   await expectClickable(page, 'Access');
 });
@@ -307,7 +310,7 @@ const foldedPerFrame = (page: Page, frames: number) => page.evaluate(async count
   const states: boolean[] = [];
   for (let frame = 0; frame < count; frame += 1) {
     await new Promise(resolve => requestAnimationFrame(resolve));
-    states.push(document.querySelector('[data-testid="usage-line"]') !== null);
+    states.push(document.querySelector('[data-testid="usage-rows"]') !== null);
   }
   return states;
 }, frames);
@@ -317,7 +320,7 @@ test('growing the window through the fold threshold settles into one layout at e
   // 30s budget on a loaded CI host, as in the other resize sweeps.
   test.setTimeout(90_000);
   await openAdminDashboard(page, { width: 1280, height: 720 });
-  await expect(page.getByTestId('usage-line')).toBeVisible();
+  await expect(page.getByTestId('usage-rows')).toBeVisible();
   // Folding tightens the account and footer gaps too, so expanding must budget
   // for them; otherwise a band of heights flips between the layouts every frame.
   let expanded = false;

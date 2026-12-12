@@ -22,7 +22,7 @@ import { GOAL_TASK_GUARD_MOUNTS } from './openapi/directRoutes.js';
 import { createRepositoryMediaRoutes } from './routes/repositoryMediaRoutes.js';
 import { createPreviewMediaRoutes } from './routes/previewMediaRoutes.js';
 import { createMcpSetupHandler } from './routes/mcpSetupRoutes.js';
-import { ROUTING_STATUS_REDIS_KEY } from '@propr/shared';
+import { proprBuildInfo, ROUTING_STATUS_REDIS_KEY } from '@propr/shared';
 /* eslint-disable max-lines -- route registration and coordinated shutdown share startup state */
 import express, { Request, Response } from 'express';
 import { mountMcp, mcpResponseHeaders, isMcpEndpointPath } from './mcp/server.js';
@@ -117,7 +117,8 @@ import {
   AGENT_RUNTIME_BUILD_QUEUE_NAME,
   notificationService,
   queueSubmissionIntakeEvidence,
-  runMigrations
+  runMigrations,
+  FlyMachinesRuntime
 } from '@propr/core';
 import { initializeUltrafix } from './services/ultrafixInit.js';
 import type { WebhookEventType, DetectedIssue, CommentPayload, CommentEventConfig, CommentEventType, DeliveryDisposition } from '@propr/core';
@@ -149,6 +150,14 @@ import {
 } from './routeRegistry.js';
 import { createAgentRunInternalRoutes } from './routes/agentRunInternalRoutes.js';
 import { createIdleShutdownRouteEntries } from './idleShutdownRouteRegistry.js';
+import { createProprUpdateRouteEntries } from './proprUpdateRouteRegistry.js';
+import { createProprUpdateRoutes } from './routes/proprUpdateRoutes.js';
+import { createReleaseChecker } from './services/proprUpdate/releaseChecker.js';
+import { createDevChannelChecker } from './services/proprUpdate/devChannel.js';
+import { createUpdateStore } from './services/proprUpdate/updateStore.js';
+import { readUpdateRunningWork } from './services/proprUpdate/runningWork.js';
+import { createFlySelfUpdate, notifyFlyUpdateOutcome, reconcileFlyUpdateAtBoot } from './services/proprUpdate/flySelfUpdate.js';
+import { notifyAdministratorsOfFlyUpdate } from './services/proprUpdate/flyUpdateNotice.js';
 import { createInstanceSpritesRouteEntries } from './instanceSpritesRouteRegistry.js';
 import { createInstanceSpritesRoutes } from './routes/instanceSpritesRoutes.js';
 import { createIdleActivityMiddleware, createWakeHandler, startApiIdleShutdown } from './idleShutdownIntegration.js';
@@ -530,6 +539,28 @@ export function setupRoutes(): void {
   app.get('/api/instance/mcp/setup', createMcpSetupHandler(db));
   const adminMcpRoutes = createAdminMcpRoutes({ database: db, redisClient });
   const idleShutdownRoutes = createIdleShutdownRoutes({ redisClient });
+  // Release check (#4118): cached, in the background, never on the startup path.
+  const releaseChecker = createReleaseChecker();
+  // The development channel (#4119): the latest nightly build of main, and how it relates to the running build in git history.
+  const devChannel = createDevChannelChecker({ latestRelease: () => releaseChecker.status().latest });
+  const updateStore = createUpdateStore();
+  if (!demoMode) {
+    try {
+      reconcileFlyUpdateAtBoot(updateStore);
+      // An update rolled back by itself (or a rollback nobody watched that failed) is told to administrators once.
+      void notifyFlyUpdateOutcome(updateStore, notifyAdministratorsOfFlyUpdate(db))
+        .catch(error => console.warn('[update] Could not notify administrators of the last Fly update:', (error as Error).message));
+    } catch (error) {
+      console.warn('[update] Could not read the last Fly update record:', (error as Error).message);
+    }
+    releaseChecker.status();
+  }
+  const proprUpdateRoutes = createProprUpdateRoutes({
+    releases: releaseChecker,
+    devChannel,
+    fly: createFlySelfUpdate({ store: updateStore, releases: releaseChecker, devChannel }),
+    runningWork: () => readUpdateRunningWork(redisClient),
+  });
   const instanceSpritesRoutes = createInstanceSpritesRoutes({ redis: redisClient });
   const visualPreviewAuthRoutes = createVisualPreviewAuthRoutes({
     managedStorage: createManagedPreviewStorageClient(() => redisClient.get(ROUTING_STATUS_REDIS_KEY)),
@@ -600,6 +631,7 @@ export function setupRoutes(): void {
     ...createPluginRouteEntries(createPluginRoutes(), createPluginActivityRoutes(), createPluginWebhookAdminRoutes()),
     ...createMemberCatalogRouteEntries({ instanceCatalogRoutes }),
     ...createIdleShutdownRouteEntries(idleShutdownRoutes),
+    ...createProprUpdateRouteEntries(proprUpdateRoutes),
     ...createInstanceSpritesRouteEntries(instanceSpritesRoutes),
     ...createManagementRouteEntries({
       adminRoutes,
@@ -711,7 +743,16 @@ function setupWebhookRoute(): void {
   console.log('[webhook] Webhook endpoint enabled at POST /webhook');
 }
 
-app.get('/health', (_req: Request, res: Response) => { res.json({ status: 'ok', connect_mcp: getConnectMcpState() }); });
+// `version` is what updates compare (`dev-<sha>` on a development build, #4119); `build` says what it was built from.
+const healthBuild = proprBuildInfo();
+app.get('/health', (_req: Request, res: Response) => {
+  res.json({
+    status: 'ok',
+    version: healthBuild.version,
+    build: { channel: healthBuild.channel, packageVersion: healthBuild.packageVersion, sha: healthBuild.sha, builtAt: healthBuild.builtAt, label: healthBuild.label },
+    connect_mcp: getConnectMcpState(),
+  });
+});
 
 // Create HTTP server to wrap Express app (required for Socket.IO)
 const httpServer: HttpServer = createServer(app);
@@ -761,6 +802,18 @@ function registerFlySetupSessionRoute(flySetupSession?: FlySetupSession): void {
   if (!demoMode && flySetupSession) {
     app.get(FLY_SETUP_SESSION_PATH, createFlySetupSessionHandler(flySetupSession));
   }
+}
+
+/**
+ * Login and usage-probe Machines a previous control plane left running hold Fly
+ * Machine slots until their backstop ends: destroy them. In the background: the
+ * sweep never throws, and must not hold up startup on the Fly API.
+ */
+function reclaimLeftoverFlyLoginMachines(): void {
+  if (!process.env.PROPR_FLY_APP?.trim()) return;
+  void new FlyMachinesRuntime().reclaimLeftoverLogins().then(reclaimed => {
+    if (reclaimed > 0) console.log(`Destroyed ${reclaimed} Fly login or usage-probe Machine(s) left by an earlier process`);
+  }, () => {});
 }
 
 async function start(options: StartApiServerOptions = {}): Promise<StartedApiServer> {
@@ -824,6 +877,7 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
         // best-effort orphan sweep must not make the rest of the API unavailable.
         console.warn('Could not sweep orphaned agent login containers:', (error as Error).message);
       }
+      reclaimLeftoverFlyLoginMachines();
     } else {
       console.log('Demo mode: skipped startup config initialization; API config reads use the curated database directly');
     }

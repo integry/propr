@@ -54,6 +54,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it as completed when the plan lands. Labels and comments on it start no
   task. (#4073)
 
+### Changed
+
+- **Bundled agent versions (December 10 update).** Antigravity CLI 1.5.28,
+  OpenCode 2.5.1 and Pi 1.9.0, with ProPR's own `@earendil-works/pi-ai` moved
+  to 1.9.0 to match Pi. Before an OpenCode Zen run, the run wrapper now lists
+  the models once so OpenCode fetches the current models.dev catalog into its
+  fresh database. (#4165)
+- **Model catalog (December 10 update).** Pi's Devstral 2 preset, retired by
+  Mistral, is replaced by Mistral Medium 3.5 through OpenRouter, and OpenCode
+  Flint 40B Free by Flint 1.1 Free. Saved selections, aliases and labels of
+  the retired models run on their replacements, and Pi agents move to Mistral
+  Medium 3.5 on startup. (#4165)
+- **Bundled agent versions.** Claude Code 2.1.332, Codex 0.175.0, Antigravity
+  CLI 1.5.27, OpenCode 2.5.0, Mistral Vibe 3.2.2 and Pi 1.8.0. Codex 0.175.0
+  exits on `-c` keys outside its legacy list, so the repository scout now turns
+  off the image viewer with `features.view_image=false` instead of
+  `tools.view_image=false`. Vibe runs set `VIBE_CLI_OIDC_ENABLED=0` so stored
+  API keys keep working now that Vibe signs in with OIDC by default. (#4158)
+- **Model catalog.** Claude Sonnet 4.5, retired on 2026-11-30, and OpenCode
+  Beam Free and LongCat 2.5 Free are no longer offered for new selections.
+  Saved selections, aliases and labels run on Claude Sonnet 5.5 and Big
+  Pickle. Claude Opus 4.5 runs on Claude Opus 5.5 from its retirement on
+  2027-01-22. (#4158)
+
+### Fixed
+
+- **Antigravity no longer defaults to the discontinued Gemini 3.8 Flash.**
+  agy rejects `gemini-3.8-flash-*`, so every Antigravity run without an
+  explicit model failed. Gemini 3.8 Flash is gone from the catalog and new
+  Antigravity agents default to Gemini 4 Hydrogen. On startup, agents that
+  list or default to Gemini 3.6, 3.7 or 3.8 Flash move to Hydrogen, and
+  saved selections, the `flash38` alias and `llm-antigravity-flash38` labels
+  run on Hydrogen at the saved effort. Old reports still show Gemini 3.8
+  Flash. (#4151)
+
 ## [0.9.4] - 2026-12-01
 
 ### Added

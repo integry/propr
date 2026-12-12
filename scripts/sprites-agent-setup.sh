@@ -39,6 +39,35 @@ pin_npm_cli() {
     installed_version "$bin_dir/$bin_name" | grep -qF "$version" || die "$bin_name is not at the pinned version $version"
 }
 
+# Installs Agent Tank <version> under $npm_prefix and applies <patch> (when
+# given), like Dockerfile.agent's agent-tank-cli stage. Its node-pty
+# dependency is native: npm's install-script allowlist covers agent-tank
+# only, so node-pty is built explicitly when it does not load.
+pin_agent_tank() {
+    local version="$1" patch="${2:-}" package_dir="$npm_prefix/lib/node_modules/agent-tank" marker pty npm_dir
+    marker="$package_dir/.propr-installed"
+    if [ "$(cat "$marker" 2>/dev/null)" != "$version $( [ -n "$patch" ] && sha256sum "$patch" | cut -d' ' -f1 )" ]; then
+        log "installing agent-tank@$version"
+        rm -rf "$package_dir"
+        npm install --global --no-fund --no-audit --allow-scripts=agent-tank --prefix "$npm_prefix" "agent-tank@$version" >&2
+        if [ -n "$patch" ]; then (cd "$package_dir" && git apply "$patch") || die "could not apply the Agent Tank patch"; fi
+        pty="$(find "$package_dir" -path '*/node_modules/node-pty' -type d -print -quit)"
+        if [ -n "$pty" ] && ! (cd "$pty" && node -e 'require(".")' >/dev/null 2>&1); then
+            log "building node-pty for Agent Tank"
+            if ! command -v make >/dev/null 2>&1 || ! command -v g++ >/dev/null 2>&1; then
+                DEBIAN_FRONTEND=noninteractive apt-get update -qq >&2
+                DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends build-essential >&2
+            fi
+            npm_dir="$(dirname "$(readlink -f "$(command -v npm)")")/.."
+            (cd "$pty" && node "$npm_dir/node_modules/node-gyp/bin/node-gyp.js" rebuild >&2) || die "could not build node-pty for Agent Tank"
+        fi
+        echo "$version $( [ -n "$patch" ] && sha256sum "$patch" | cut -d' ' -f1 )" > "$marker"
+    fi
+    ln -sf "$npm_prefix/bin/agent-tank" "$bin_dir/agent-tank"
+    ln -sf "$bin_dir/agent-tank" /usr/local/bin/agent-tank
+    installed_version "$bin_dir/agent-tank" | grep -qF "$version" || die "agent-tank is not at the pinned version $version"
+}
+
 # Verify the same CLI contract as Dockerfile.agent with an isolated Pi home.
 verify_pi_cli() (
     local cli="$1" version="$2" work flag
@@ -295,6 +324,7 @@ source_dir="${1:?usage: sprites-agent-setup.sh <directory with the entrypoint sc
 : "${VIBE_CLI_VERSION:?VIBE_CLI_VERSION is required}"
 : "${VIBE_PYTHON_VERSION:?VIBE_PYTHON_VERSION is required}"
 : "${UV_VERSION:?UV_VERSION is required}"
+: "${AGENT_TANK_CLI_VERSION:?AGENT_TANK_CLI_VERSION is required}"
 : "${FFMPEG_STATIC_VERSION:?FFMPEG_STATIC_VERSION is required}"
 : "${FFMPEG_STATIC_RELEASE:?FFMPEG_STATIC_RELEASE is required}"
 : "${FFMPEG_STATIC_ARCHIVE:?FFMPEG_STATIC_ARCHIVE is required}"
@@ -354,6 +384,10 @@ case "$OPENCODE_CLI_VERSION" in 1.*) opencode_package=opencode-ai ;; *) opencode
 pin_npm_cli "$opencode_package" "$OPENCODE_CLI_VERSION" opencode
 pin_uv "$UV_VERSION"
 pin_vibe "$VIBE_CLI_VERSION" "$VIBE_PYTHON_VERSION"
+# The bundled usage probe (agent-tank --once --json) runs on a login Sprite.
+agent_tank_patch=""
+if [ -f "$source_dir/agent-tank.patch" ]; then agent_tank_patch="$source_dir/agent-tank.patch"; fi
+pin_agent_tank "$AGENT_TANK_CLI_VERSION" "$agent_tank_patch"
 
 if [ "$(installed_version "$bin_dir/agy")" != "$ANTIGRAVITY_CLI_VERSION" ]; then
     log "installing Antigravity CLI $ANTIGRAVITY_CLI_VERSION"

@@ -34,6 +34,12 @@ const bundledRunnerSource = readFileSync(
     'packages/core/src/services/agentTankBundledRunner.ts',
     'utf8',
 );
+// The config builder lives in its own module so the Docker and remote bundled
+// probes share it.
+const bundledConfigSource = readFileSync(
+    'packages/core/src/services/agentTankBundledConfig.ts',
+    'utf8',
+);
 const dockerfile = readFileSync('Dockerfile.agent', 'utf8');
 const integrationScript = readFileSync('scripts/integration-test-images.sh', 'utf8');
 const smokeScript = readFileSync('scripts/smoke-test-images.sh', 'utf8');
@@ -320,7 +326,7 @@ test('the authenticated run reproduces the production bundled command exactly', 
     // The script generates the config itself (it has no ProPR runtime to call),
     // so an upstream schema change has to surface here rather than in a release
     // run that hands Agent Tank a config it no longer understands.
-    const builder = bundledRunnerSource.match(
+    const builder = bundledConfigSource.match(
         /export function buildBundledAgentTankConfig[\s\S]*?\n}/,
     )?.[0];
     assert.ok(builder, 'buildBundledAgentTankConfig is no longer a standalone function');

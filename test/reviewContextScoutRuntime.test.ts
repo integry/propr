@@ -352,6 +352,11 @@ test('non-Claude scout configs deny native tools and expose only repository MCP 
     assert.ok(codexArgs.includes('--ignore-user-config'));
     assert.ok(codexArgs.includes('--ignore-rules'));
     assert.ok(codexArgs.includes('features.shell_tool=false'));
+    // Codex 0.175.0 exits on `-c` keys outside its frozen legacy list; under
+    // `tools` it only accepts experimental_request_user_input, update_plan and
+    // web_search, so the image viewer is switched off through `features`.
+    assert.ok(codexArgs.includes('features.view_image=false'));
+    assert.ok(!codexArgs.some(arg => arg.startsWith('tools.')));
     assert.ok(codexArgs.includes('approval_policy="never"'));
     assert.ok(codexArgs.some(arg => arg.includes(`PROPR_SCOUT_REPOSITORY_ROOT=${JSON.stringify(REPOSITORY_SCOUT_CONTAINER_ROOT)}`)));
 

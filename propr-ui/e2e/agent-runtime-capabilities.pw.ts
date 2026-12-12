@@ -239,7 +239,7 @@ test('Fly Machines shows the workspace requirement in New Goal and effective res
   } }));
   await page.goto('/goals?new=1');
   const goal = page.getByRole('dialog', { name: 'New goal' });
-  await expect(goal.getByText(/Goals need Docker with a bind-mounted workspace/)).toBeVisible();
+  await expect(goal.getByText(/Goals run on Docker, Sprites and Fly Machines/)).toBeVisible();
   await expect(goal.getByRole('button', { name: 'Start goal' })).toBeDisabled();
   await capture(page, 'fly-new-goal', goal);
   await page.goto('/tasks/new');

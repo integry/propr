@@ -113,6 +113,11 @@ export const useCurrentUserBootstrap = ({
         }
       })
       .catch(error => {
+        if (error instanceof Error && error.name === 'CurrentUserResponseSchemaError') {
+          // A malformed profile is not the same as a missing session: surface
+          // it so it is not silently mistaken for an unauthenticated user.
+          console.error('Authenticated current-user response failed validation:', error);
+        }
         const currentScope = currentConfigurationKeyRef.current === configurationKey
           && scopeGenerationRef.current.generation === scopeGeneration;
         if (currentScope) {

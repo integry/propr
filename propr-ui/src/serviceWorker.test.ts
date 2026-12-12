@@ -13,6 +13,9 @@ interface WorkerHarness {
   badgeCounts: number[];
   networkRequests: string[];
   setOffline(offline: boolean): void;
+  setHanging(hanging: boolean): void;
+  /** Every page load is answered with this (a status and body) instead of the server's own answer. */
+  setNavigationAnswer(answer: { status: number; body: string; contentType?: string } | null): void;
   setWindows(windows: Array<Record<string, unknown>>): void;
 }
 
@@ -42,6 +45,8 @@ function createHarness(): WorkerHarness {
   const networkRequests: string[] = [];
   let windows: Array<Record<string, unknown>> = [];
   let offline = false;
+  let hanging = false;
+  let navigationAnswer: { status: number; body: string; contentType?: string } | null = null;
   const cacheKey = (request: RequestInfo) => typeof request === 'string' ? request : request.url;
   const cacheEntries = new Map<string, Response>();
   const cache = {
@@ -82,6 +87,13 @@ function createHarness(): WorkerHarness {
     networkRequests.push(request instanceof Request ? request.url : String(request));
     const url = request instanceof Request ? request.url : String(request);
     if (offline) throw new Error('offline');
+    if (hanging) return new Promise<Response>(() => undefined);
+    if (navigationAnswer && typeof request === 'object' && 'mode' in request && request.mode === 'navigate') {
+      return new Response(navigationAnswer.body, {
+        status: navigationAnswer.status,
+        headers: navigationAnswer.contentType ? { 'Content-Type': navigationAnswer.contentType } : {},
+      });
+    }
     const pathname = new URL(url, 'https://app.example.com').pathname;
     if (pathname === '/' || pathname === '/index.html') {
       return response(`<!doctype html>
@@ -114,6 +126,9 @@ function createHarness(): WorkerHarness {
     Response,
     URL,
     Set,
+    // Resolved at call time, so fake timers apply.
+    setTimeout: (handler: () => void, ms: number) => setTimeout(handler, ms),
+    clearTimeout: (timer: ReturnType<typeof setTimeout>) => clearTimeout(timer),
   });
 
   return {
@@ -123,6 +138,8 @@ function createHarness(): WorkerHarness {
     badgeCounts,
     networkRequests,
     setOffline(value) { offline = value; },
+    setHanging(value) { hanging = value; },
+    setNavigationAnswer(value) { navigationAnswer = value; },
     setWindows(nextWindows) { windows = nextWindows; },
   };
 }
@@ -215,6 +232,52 @@ describe('PWA service worker', () => {
     expect(result.status).toBe(200);
     expect(await result.text()).toContain('/assets/app-abc.js');
     expect(harness.networkRequests).not.toContain('https://app.example.com/index.html');
+  });
+
+  test('falls back to the cached shell when a page load is never answered', async () => {
+    const harness = createHarness();
+    const install = waitableEvent({});
+    harness.listeners.get('install')?.(install.event);
+    await install.completion();
+    vi.useFakeTimers();
+    try {
+      harness.setHanging(true);
+      const pending = dispatchFetch(harness, {
+        method: 'GET', mode: 'navigate', url: 'https://app.example.com/settings',
+      }) as Promise<Response>;
+      await vi.advanceTimersByTimeAsync(8_000);
+      const result = await pending;
+      expect(result.status).toBe(200);
+      expect(await result.text()).toContain('/assets/app-abc.js');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('serves the cached shell for a page load answered with an empty 5xx (G5)', async () => {
+    const harness = createHarness();
+    const install = waitableEvent({});
+    harness.listeners.get('install')?.(install.event);
+    await install.completion();
+    harness.setNavigationAnswer({ status: 503, body: '' });
+    const result = await dispatchFetch(harness, {
+      method: 'GET', mode: 'navigate', url: 'https://app.example.com/settings?tab=about',
+    }) as Response;
+    expect(result.status).toBe(200);
+    expect(await result.text()).toContain('/assets/app-abc.js');
+  });
+
+  test('passes on a 5xx page that has a body (the rollback guard\'s page)', async () => {
+    const harness = createHarness();
+    const install = waitableEvent({});
+    harness.listeners.get('install')?.(install.event);
+    await install.completion();
+    harness.setNavigationAnswer({ status: 503, body: '<!doctype html><h1>Roll back now</h1>', contentType: 'text/html' });
+    const result = await dispatchFetch(harness, {
+      method: 'GET', mode: 'navigate', url: 'https://app.example.com/settings',
+    }) as Response;
+    expect(result.status).toBe(503);
+    expect(await result.text()).toContain('Roll back now');
   });
 
   test.each([

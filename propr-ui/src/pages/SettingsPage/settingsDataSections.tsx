@@ -5,6 +5,7 @@ import { VisualPreviewUploadSettings } from './VisualPreviewAuthSection';
 import MaintenanceSection from './MaintenanceSection';
 import IdleShutdownSection from './IdleShutdownSection';
 import InstanceSpritesSection from './InstanceSpritesSection';
+import AboutUpdatesSection from './AboutUpdatesSection';
 import type { SettingsNavigationSection } from './SettingsNavigation';
 import type { CurrentUser } from '../../api/proprTypes';
 import { canManageAgentRuntime, canManageHeldFollowups, canManageInstanceStorage } from './settingsPermissions';
@@ -79,5 +80,16 @@ export function agentRuntimeSections(user: CurrentUser | null): SettingsNavigati
     category: 'maintenance',
     searchText: 'agent runtime sprites task pool size worker concurrency parallel remove delete cleanup uninstall remove propr delete fly app free plan sprite slots limit leftover orphan',
     content: <InstanceSpritesSection />
+  }];
+}
+
+/** The running and latest ProPR version, and the Fly one-click update (#4118); administrators who manage settings. */
+export function aboutSections(user: CurrentUser | null): SettingsNavigationSection[] {
+  if (!canManageInstanceStorage(user)) return [];
+  return [{
+    id: 'about-updates',
+    category: 'about',
+    searchText: 'about version update upgrade release latest release notes fly machine image rollback deploy token PROPR_UPDATE_CHECK air gapped',
+    content: <AboutUpdatesSection canUpdate={canManageAgentRuntime(user)} />
   }];
 }

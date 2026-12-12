@@ -319,4 +319,4 @@ describe('the reraises field', () => {
 });
 
 // Update only with a deliberate change to the review prompt; a declines-only change must leave it as is.
-const PRE_DECLINES_PROMPT_SHA256 = '74446170f16d6597b49f67a4d05e2c00a9d93aff2ca6041c78441e6997cbe518';
+const PRE_DECLINES_PROMPT_SHA256 = '85f61d28d1373cebcb0f992882a2320d5513348670f99a21428f6dae3179ad32';

@@ -89,7 +89,7 @@ export function useSettingsState() {
   }, []);
   const {
     settings: agentTankSettings,
-    available: agentTankAvailable,
+    available: agentTankAvailable, unavailableReason: agentTankUnavailableReason,
     checkingStatus: agentTankCheckingStatus,
     adopt: adoptAgentTankSettings,
     change: handleAgentTankChange,
@@ -433,7 +433,7 @@ export function useSettingsState() {
   return {
     loading, saveStatus, globalError, settings, prLabel, agents, catalogAgents,
     summarizationSettings, isReindexing, agentTankSettings,
-    agentTankAvailable, agentTankCheckingStatus,
+    agentTankAvailable, agentTankUnavailableReason, agentTankCheckingStatus,
     setSettings, setPrLabel,
     triggerSettingsSave, handleModelSelectionChange, handleEscalationModelsChange, handleAgentRunSettingChange, handleReviewContextEnabledChange,
     handleReviewContextBudgetPercentCommit, handleRemoveLegacyReviewCap,

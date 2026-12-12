@@ -37,6 +37,13 @@ export const TRANSIENT_DOWNLOAD_PATTERNS = [
   // (`ConnectTimeoutError: Connect Timeout Error (attempted address: nodejs.org:443, ...)`)
   // without the `UND_ERR_CONNECT_TIMEOUT` code.
   /\bConnectTimeoutError\b|\bConnect Timeout Error\b/,
+  // `npm ci` builds several native modules in parallel, and each node-gyp downloads and extracts
+  // the same Node headers tarball into ~/.cache/node-gyp/<version>. One build can read
+  // include/node/common.gypi while another is still rewriting it, and gyp then rejects the
+  // empty or truncated file as `SyntaxError` at `line 0`. The finished cache is intact, so a
+  // second install succeeds. Require the Node headers common.gypi path so a real syntax error
+  // in a package's own binding.gyp is not retried.
+  /node-gyp[\\/][^\s"']+[\\/]include[\\/]node[\\/]common\.gypi", line \d+[\s\S]{0,400}?SyntaxError\b/,
 ];
 
 export const isTransientDownloadFailure = output =>

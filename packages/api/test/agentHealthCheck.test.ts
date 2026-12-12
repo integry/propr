@@ -22,7 +22,8 @@ test('probes use configured lightweight models for each provider and respect cus
     ['claude', ['claude-opus-5-5', 'claude-sonnet-5-5'], 'claude-sonnet-5-5'],
     ['antigravity', ['antigravity-gemini-4-argon', 'antigravity-gemini-4-hydrogen', 'antigravity-gemini-3.8-flash'], 'antigravity-gemini-4-hydrogen'],
     ['antigravity', ['antigravity-gemini-4-argon', 'antigravity-gemini-3.8-flash'], 'antigravity-gemini-4-hydrogen'],
-    ['antigravity', ['antigravity-claude-opus-5.5', 'antigravity-gemini-3.8-flash'], 'antigravity-gemini-3.8-flash'],
+    ['antigravity', ['antigravity-claude-opus-5.5', 'antigravity-gemini-3.8-flash'], 'antigravity-gemini-4-hydrogen'],
+    ['antigravity', ['antigravity-claude-opus-5.5', 'antigravity-gpt-oss-120b'], 'antigravity-claude-opus-5.5'],
     ['opencode', ['opencode-big-pickle', 'opencode-deepseek-v4.1-flash-free'], 'opencode-deepseek-v4.1-flash-free'],
     ['vibe', ['zai-glm-5-3', 'mistral-medium-3.5'], 'mistral-medium-3.5'],
   ] as const) {
@@ -186,7 +187,7 @@ test('distinguishes authentication, quota, HTTP 429, and unrelated failures for 
 test('Pi checks the default model provider without running a prompt', async () => {
   const pi: AgentConfig = {
     id: 'pi', type: 'pi', alias: 'pi', enabled: true, configPath: '~/.pi/agent', dockerImage: 'propr/agent:test',
-    supportedModels: ['pi-openrouter/mistralai/devstral-2512', 'pi-anthropic/claude-sonnet-5-5'], defaultModel: 'pi-openrouter/mistralai/devstral-2512',
+    supportedModels: ['pi-openrouter/mistralai/mistral-medium-3-5', 'pi-anthropic/claude-sonnet-5-5'], defaultModel: 'pi-openrouter/mistralai/mistral-medium-3-5',
   };
   const outcomes = [
     { status: 'ready', provider: 'openrouter', authType: 'api_key' },
@@ -227,7 +228,7 @@ test('Pi checks the default model provider without running a prompt', async () =
 
 test('Pi rechecks readiness when the default provider changes during the credential probe', async () => {
   const anthropic = 'pi-anthropic/claude-sonnet-5-5';
-  const openrouter = 'pi-openrouter/mistralai/devstral-2512';
+  const openrouter = 'pi-openrouter/mistralai/mistral-medium-3-5';
   let pi: AgentConfig = { ...config, id: 'pi', type: 'pi', supportedModels: [anthropic, openrouter], defaultModel: anthropic };
   const checkedModels: string[] = [];
   let finish!: () => void;
@@ -323,7 +324,7 @@ test('remote Pi readiness reports credentials by provider and only an explicit r
 
 test('an unreadable login is not ready with its actionable reason, without a provider call', async () => {
   const reason = "agy stores its login in the OS keyring on desktops, which ProPR containers can't read. Sign in once with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy`, or use ProPR's managed login.";
-  const antigravity: AgentConfig = { ...config, id: 'agy', type: 'antigravity', alias: 'antigravity', configPath: '~/.gemini', supportedModels: ['antigravity-gemini-3.8-flash'], defaultModel: 'antigravity-gemini-3.8-flash' };
+  const antigravity: AgentConfig = { ...config, id: 'agy', type: 'antigravity', alias: 'antigravity', configPath: '~/.gemini', supportedModels: ['antigravity-gemini-4-hydrogen'], defaultModel: 'antigravity-gemini-4-hydrogen' };
   let analyses = 0;
   let problem: string | undefined = reason;
   const check = createAgentHealthCheck({
@@ -333,7 +334,7 @@ test('an unreadable login is not ready with its actionable reason, without a pro
       analyze: async () => { analyses++; return { success: true, response: 'OK' }; },
     }),
   });
-  assert.deepEqual(await check('agy'), { agentId: 'agy', model: 'antigravity-gemini-3.8-flash', status: 'error', errorCode: 'auth_required', error: reason });
+  assert.deepEqual(await check('agy'), { agentId: 'agy', model: 'antigravity-gemini-4-hydrogen', status: 'error', errorCode: 'auth_required', error: reason });
   assert.equal(analyses, 0);
   problem = undefined;
   assert.equal((await check('agy', true))?.status, 'ready');
@@ -347,7 +348,7 @@ test('an API-key Antigravity agent without an OAuth file token reaches the provi
   const previousConfigPath = process.env.ANTIGRAVITY_CONFIG_PATH;
   delete process.env.ANTIGRAVITY_CONFIG_PATH;
   try {
-    const base: AgentConfig = { ...config, id: 'agy', type: 'antigravity', alias: 'antigravity', configPath: gemini, supportedModels: ['antigravity-gemini-3.8-flash'], defaultModel: 'antigravity-gemini-3.8-flash' };
+    const base: AgentConfig = { ...config, id: 'agy', type: 'antigravity', alias: 'antigravity', configPath: gemini, supportedModels: ['antigravity-gemini-4-hydrogen'], defaultModel: 'antigravity-gemini-4-hydrogen' };
     let analyses = 0;
     const checkWith = (agentConfig: AgentConfig) => createAgentHealthCheck({
       loadAgents: async () => [agentConfig],

@@ -1,5 +1,5 @@
 import { enableConfigReadCache, invalidateConfigReadCache, setGitHubRateBudgetStorage, WRITE_GITHUB_RATE_WINDOW } from '@propr/core';
-import { SpritesRuntime, getAgentRuntime, closeAgentRuntimes, preventWithdrawnJob } from '@propr/core';
+import { FlyMachinesRuntime, SpritesRuntime, getAgentRuntime, closeAgentRuntimes, preventWithdrawnJob } from '@propr/core';
 import { prepareWorktreeHost } from './gitDirectoryTrust.js';
 import { waitForDockerApiAtStartup } from './workerDockerReadiness.js';
 import { enforceInstanceNetworkPolicyOutsideRuns } from './jobs/networkEgressSafetyNet.js';
@@ -159,10 +159,12 @@ export interface StartedWorker {
     close(): Promise<void>;
 }
 
-function initializeSpritesRuntime(): void {
-    if (!process.env.PROPR_SPRITES_TOKEN && !process.env.SPRITES_TOKEN) return;
-    const runtime = getAgentRuntime({ runtime: 'sprites' });
-    if (runtime instanceof SpritesRuntime) void runtime.initialize();
+// Sprites warms up; Fly ends agent Machines an earlier worker left with nobody to collect them (launches sweep again).
+function initializeRemoteAgentRuntimes(): void {
+    const sprites = process.env.PROPR_SPRITES_TOKEN || process.env.SPRITES_TOKEN ? getAgentRuntime({ runtime: 'sprites' }) : undefined;
+    if (sprites instanceof SpritesRuntime) void sprites.initialize();
+    const fly = process.env.PROPR_FLY_APP ? getAgentRuntime({ runtime: 'fly-machines' }) : undefined;
+    if (fly instanceof FlyMachinesRuntime) void fly.initialize().catch(() => {});
 }
 
 async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> {
@@ -181,7 +183,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
     await runMigrations().then(async () => (await import('./extensionLibraryStartup.js')).migrateExtensionLibrary());
     // A malformed or mismatched per-agent admission policy must not leave an agent uncapped.
     await (await import('@propr/core')).validateAgentRunAdmissionPolicy();
-    initializeSpritesRuntime();
+    initializeRemoteAgentRuntimes();
 
     await bootstrapEnvironmentSettings();
     await loadSettingsFromConfig();

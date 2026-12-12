@@ -222,7 +222,7 @@ test('authenticated image verifier accepts the pinned version and canonical init
   const result = runAntigravityVerification();
 
   assert.equal(result.status, 0, `stdout:\n${result.stdout}\nstderr:\n${result.stderr}`);
-  assert.match(result.stdout, /Antigravity CLI version 1\.5\.15/);
+  assert.match(result.stdout, /Antigravity CLI version 1\.5\.28/);
   for (const id of ['gemini-4-hydrogen-high', 'gemini-4-hydrogen-medium', 'gemini-4-hydrogen-low']) {
     assert.match(result.stdout, new RegExp(`${id} returned exact sentinel with SUCCESS and reported ${id}`));
   }

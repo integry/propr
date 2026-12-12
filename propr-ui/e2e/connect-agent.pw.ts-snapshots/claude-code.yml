@@ -7,5 +7,5 @@
   - paragraph: Open Claude Code, run /mcp, then select propr to sign in.
   - paragraph:
     - text: Syntax checked against
-    - link "Claude Code 2.1.330":
+    - link "Claude Code 2.1.332":
       - /url: https://code.claude.com/docs/en/mcp

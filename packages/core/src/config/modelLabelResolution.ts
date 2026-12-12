@@ -4,7 +4,7 @@ import { loadSyntheticAgents } from './configManagerSyntheticAgents.js';
 import { getConfigStrict } from './configStore.js';
 import type { AgentConfig } from '../agents/types.js';
 import { toProprOpenCodeModelId } from '../agents/impl/openCodeModelIds.js';
-import { OPENCODE_RETIRED_MODEL_ALIASES, currentOpenCodeModel, shortHash } from '@propr/shared';
+import { OPENCODE_RETIRED_MODEL_ALIASES, PI_RETIRED_MODEL_ALIASES, claudeRetainedModelForLabel, currentClaudeModel, currentOpenCodeModel, currentPiModel, shortHash } from '@propr/shared';
 import { ALL_MODELS, MODEL_INFO_MAP, type AgentType } from './modelDefinitions.js';
 import {
     MODEL_ALIASES,
@@ -93,6 +93,16 @@ function resolveByGithubLabel(fullLabel: string, agents: { config: AgentConfig }
         const agent = findAgentByType('opencode', agents);
         return { agentAlias: agent?.config.alias || 'opencode', model: openCodeRoute };
     }
+    const piRoute = PI_RETIRED_MODEL_ALIASES[fullLabel.replace(/^llm-/, '')];
+    if (piRoute) {
+        const agent = findAgentByType('pi', agents);
+        return { agentAlias: agent?.config.alias || 'pi', model: piRoute };
+    }
+    const retainedClaude = claudeRetainedModelForLabel(fullLabel);
+    if (retainedClaude) {
+        const agent = findAgentByType('claude', agents);
+        return { agentAlias: agent?.config.alias || 'claude', model: currentClaudeModel(retainedClaude) };
+    }
     for (const modelInfo of ALL_MODELS) {
         if (modelInfo.githubLabel.toLowerCase() === fullLabel) {
             const agentType = getAgentTypeFromModel(modelInfo.id);
@@ -176,7 +186,7 @@ function resolveExplicitAgentModelLabel(label: string, agents: { config: AgentCo
 
     const candidateModels = agent.config.type === 'opencode'
         ? [resolvedModel, toProprOpenCodeModelId(resolvedModel), currentOpenCodeModel(toProprOpenCodeModelId(resolvedModel))]
-        : [resolvedModel];
+        : agent.config.type === 'pi' ? [resolvedModel, currentPiModel(resolvedModel)] : [resolvedModel];
     const supportedModel = agent.config.supportedModels.find(m =>
         candidateModels.some(candidate => m.toLowerCase() === candidate.toLowerCase())
     );

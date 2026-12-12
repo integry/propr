@@ -1,5 +1,6 @@
 import type { Server } from 'socket.io';
-import { agentTankUsageFingerprint, loadAgentTankSettings, getAgentTankStatuses, type AgentStatusResponse } from '@propr/core';
+import { agentTankUsageFingerprint, loadAgentTankSettings, type AgentStatusResponse } from '@propr/core';
+import { readAgentTankUsageResponse } from './agentTankUsageResponse.js';
 import { ACTIVITY_UPDATE, USAGE_UPDATE } from '@propr/shared';
 import { healthFingerprint } from './systemHealthWatcher.js';
 import { ACTIVITY_ROOM } from './activitySocketRooms.js';
@@ -7,13 +8,19 @@ import { ACTIVITY_ROOM } from './activitySocketRooms.js';
 interface UsageSnapshot {
   enabled?: boolean;
   agents?: Record<string, AgentStatusResponse>;
+  measuredAt?: Record<string, string>;
+  stale?: string[];
   error?: string;
+  detail?: string;
 }
 
 function usageFingerprint(snapshot: UsageSnapshot): string {
   return JSON.stringify({
     enabled: snapshot.enabled,
     error: snapshot.error ?? null,
+    // A row turning stale (or fresh again) and a new probe issue change what is shown.
+    stale: [...(snapshot.stale ?? [])].sort(),
+    detail: snapshot.detail ?? null,
     // Keep membership in the fingerprint, but share the per-agent projection
     // with the other usage observers so countdowns cannot become invalidations.
     agents: Object.entries(snapshot.agents ?? {}).sort(([a], [b]) => a.localeCompare(b))
@@ -33,8 +40,9 @@ export class ShellActivityBroadcaster {
       const settings = await loadAgentTankSettings();
       if (settings.mode === 'disabled') return { enabled: false };
       try {
-        const agents = await getAgentTankStatuses();
-        return agents ? { enabled: true, agents } : { enabled: true, error: 'unreachable' };
+        // The same projection the usage route answers, so a pushed snapshot
+        // keeps the last known rows exactly like a fetched one.
+        return await readAgentTankUsageResponse();
       } catch {
         return { enabled: true, error: 'unreachable' };
       }

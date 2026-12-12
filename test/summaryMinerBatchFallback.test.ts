@@ -102,7 +102,7 @@ describe('summary miner batch fallback', () => {
     const { AgentRegistry } = await import('../packages/core/src/agents/AgentRegistry.js');
     const { processBatches } = await import('../packages/core/src/services/relevance/summaryMinerHelpers.js');
     const { aggregateDirectories } = await import('../packages/core/src/services/relevance/summaryMinerDirectories.js');
-    const base = 'antigravity-gemini-3.8-flash';
+    const base = 'antigravity-gemini-4-carbon';
     const route = `${base}-high`;
     const direct = createAgent('agy-budget', base, async () => ({ success: false, response: '', modelUsed: base, executionTimeMs: 1, error: 'test provider' }));
     direct.config.type = 'antigravity';

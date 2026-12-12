@@ -35,7 +35,7 @@ after(async () => {
     await closeConnection();
 });
 
-const MODEL = 'pi-openrouter/mistralai/devstral-2512';
+const MODEL = 'pi-openrouter/mistralai/mistral-medium-3-5';
 const TOKEN = 'tok-propr-mcp-secret';
 const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-pi-analysis-'));
 after(() => {

@@ -32,6 +32,7 @@
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { FLY_UPDATE_TOKEN_ENV } from "@propr/shared";
 import { FlyctlBackend, type FlyctlMachine } from "./flyctlBackend.js";
 import { selectFlyIntakeMode } from "./flyIntake.js";
 import { flyAuthorizationHeader, FlyMachinesApi, type FlyMachine } from "./flyMachinesApi.js";
@@ -69,6 +70,11 @@ export interface FlyDeployTarget {
   deploy(plan: FlyDeployPlan, volume: { id?: string }, log?: (line: string) => void): Promise<string>;
   /** An app-scoped token for the Machine to stop itself with when idle; rejects when the target cannot create one. */
   createMachineStopToken(app: string): Promise<string>;
+  /**
+   * An app-scoped token for one-click updates from Settings (#4118), stored
+   * as the PROPR_FLY_UPDATE_TOKEN secret. Only flyctl can create one.
+   */
+  createUpdateToken?(app: string): Promise<string>;
 }
 
 export interface FlyVolumeRef {
@@ -209,6 +215,16 @@ export async function runFlyDeploy(
     } else {
       toSet[FLY_MACHINE_STOP_TOKEN_SECRET] = await target.createMachineStopToken(plan.app);
       log(`Created an app-scoped deploy token for the Machine to stop itself when idle (secret ${FLY_MACHINE_STOP_TOKEN_SECRET}).`);
+    }
+  }
+  if (existing.has(FLY_UPDATE_TOKEN_ENV)) {
+    secretsKept.push(FLY_UPDATE_TOKEN_ENV);
+  } else if (target.createUpdateToken && !toSet[FLY_UPDATE_TOKEN_ENV]) {
+    try {
+      toSet[FLY_UPDATE_TOKEN_ENV] = await target.createUpdateToken(plan.app);
+      log(`Created an app-scoped deploy token for one-click updates from Settings (secret ${FLY_UPDATE_TOKEN_ENV}).`);
+    } catch {
+      log(`Note: no update token was created; Settings asks for one (\`fly tokens create deploy -a ${plan.app}\`) the first time you update from the UI.`);
     }
   }
   for (const [name, value] of Object.entries(input.generatedSecrets)) {
@@ -369,6 +385,9 @@ export function createFlyctlTarget(
     },
     async createMachineStopToken(app) {
       return backend.createDeployToken(app, "propr idle stop");
+    },
+    async createUpdateToken(app) {
+      return backend.createDeployToken(app, "propr update");
     },
   };
 }
