@@ -2472,6 +2472,48 @@ export interface RepositoryEventWait {
   timeoutSeconds: number;
 }
 
+export interface ScopedTokenPreflightReport {
+  repository: string;
+  ok: boolean;
+  error?: string;
+  scope: {
+    kind: "agent" | "clone-transport";
+    authMode: string;
+    permissions: {
+      [key: string]: string;
+    };
+    repositorySelection: "installation" | "selected";
+    repositories: {
+      id: number;
+      fullName: string;
+    }[];
+    droppedOptionalPermissions: string[];
+    expiresAt: string | null;
+  } | null;
+  probes: {
+    readRepository: {
+      status: "passed" | "failed" | "not_applicable" | "not_run";
+      detail: string;
+    };
+    outsideRepository: {
+      status: "passed" | "failed" | "not_applicable" | "not_run";
+      detail: string;
+    };
+    dryRunPush: {
+      status: "passed" | "failed" | "not_applicable" | "not_run";
+      detail: string;
+    };
+    revoke: {
+      status: "passed" | "failed" | "not_applicable" | "not_run";
+      detail: string;
+    };
+  };
+}
+
+export interface ScopedTokenPreflightRequest {
+  repository: string;
+}
+
 /** Sprites available for tasks and the job concurrency per worker. One additional Sprite is reserved for interactive login. */
 export interface SpriteCapacity {
   poolSize: number;

@@ -130,7 +130,11 @@ their reason kinds and `maxRunsPerIssue`, the loop bound of 3 runs per issue of 
 example daily issue triage) and those of enabled plugins, marked with the plugin's id and
 name. A template creates nothing; it is a starting point for a new automation.
 `list_automation_runs` lists a definition's runs newest first without report bodies,
-and `get_automation_run` returns one run with its report. A run started by an event has
+and `get_automation_run` (legacy alias `get_agent_run`) returns one run with its report.
+Its `githubGrants` field shows effective agent and clone-transport GitHub access for the
+linked tasks: grant mode, permissions, repository IDs/names, optional reads lost and
+expiry. Hidden or truncated repository names are counted, never disclosed. Older runs
+without recorded grants return an empty list; this does not assert that they had no access. A run started by an event has
 `trigger: "event"` and `triggerEvent`: the repository, plan, execution, issue number,
 reason kind and text, and links to the plan and the issue. A report over 200 KB is
 truncated with `reportTruncated: true`; the full report is at the run's `url`.
@@ -2043,3 +2047,16 @@ from launching an already requested issue again. Following an uncertain
 partial publication/implementation, an operator must reconcile the receipt,
 GitHub markers, issue labels and queue state before explicitly recovering it.
 No deployment, auto-merge activation or production migration was performed.
+
+### Scoped GitHub token preflight
+
+With execute scope and instance runtime-management permission, call
+`check_scoped_agent_token` with an enabled `repository`. The backend mints the same
+GitHub agent grant as a launch, verifies repository read access and dry-run push
+denial, and revokes the diagnostic credential. A separately known private
+repository outside the grant is checked when available; the result says
+`not_applicable` if there is no real negative control. The report contains the
+scope and statuses, never the token, and creates no task, branch, or push.
+`implement_plan` runs this preflight before dispatch; a failure refuses the
+start with `PLAN_AGENT_TOKEN_PREFLIGHT_FAILED` and cannot be bypassed with
+`acknowledgePreflight`. The CLI equivalent is `propr check --repo owner/name --json`.

@@ -1,3 +1,4 @@
+import { mintedCloneToken } from './fixtures/mintedCloneToken.js';
 import assert from 'node:assert/strict';
 import { after, mock, test } from 'node:test';
 import { Writable } from 'node:stream';
@@ -650,7 +651,7 @@ test('a failed bundle retrieval keeps the docker run past its removal timer, so 
     git(worktree, 'remote', 'add', 'origin', 'https://github.com/acme/widgets.git');
     const revoked: string[] = [];
     const transport = new CloneWorkspaceTransport({
-        mintToken: async () => 'ghs_retain', revokeToken: async token => { revoked.push(token); },
+        recordScope: async () => {}, mintToken: async () => mintedCloneToken('ghs_retain'), revokeToken: async token => { revoked.push(token); },
         workerToken: async () => undefined, remoteUrl: () => remote, createRunId: () => 'run-1',
     });
     const run = new AgentRunSpecBuilder({
