@@ -69,7 +69,7 @@ await mock.module('@propr/core', {
     },
 });
 
-const { resolveReviewAssignments } = await import('../src/jobs/reviewModelResolution.js');
+const { resolveReviewAssignments, buildReviewPanelOptions } = await import('../src/jobs/reviewModelResolution.js');
 const { db } = actualCore;
 
 after(async () => {
@@ -204,4 +204,44 @@ test('single explicit /review <synthetic pool> still expands into a panel when p
         assignments.map(a => `${a.agentAlias}:${a.model}`),
         ['codex:gpt-6.2-astra', 'antigravity:antigravity-gemini-4-neon'],
     );
+});
+
+test('plain /review excludes the author from the actual PR head trailer only when a panel is enabled', async () => {
+    prReviewModel = 'herc:reviewer';
+    panelSettings = { panelSize: 2, models: [], excludeAuthor: true };
+    const reads: string[] = [];
+    const octokit = {
+        request: async (_route: string, params: { commit_sha: string }) => {
+            reads.push(params.commit_sha);
+            return { data: { message: 'feat: invoice sync\n\nProPR-Agent: claude/claude-opus-5-5' } };
+        },
+    } as unknown as Parameters<typeof buildReviewPanelOptions>[0]['octokit'];
+    const options = buildReviewPanelOptions({
+        octokit, repoOwner: 'acme', repoName: 'shop', pullRequestNumber: 7, headSha: 'head-7',
+    });
+
+    prReviewUsePanel = false;
+    await resolveReviewAssignments(undefined, undefined, noopLogger, options);
+    assert.deepEqual(reads, []);
+
+    prReviewUsePanel = true;
+    const assignments = await resolveReviewAssignments(undefined, undefined, noopLogger, options);
+    assert.deepEqual(reads, ['head-7']);
+    assert.deepEqual(assignments.map(a => a.model), ['gpt-6.2-astra', 'antigravity-gemini-4-neon']);
+});
+
+test('Ultrafix review metadata selects its own configured pool and preserves the per-loop override', async () => {
+    prReviewUsePanel = false;
+    panelSettings = {
+        panelSize: 1,
+        models: ['codex:gpt-6.2-astra', 'antigravity:antigravity-gemini-4-neon'],
+        excludeAuthor: false,
+    };
+    const options = buildReviewPanelOptions({
+        octokit: {} as Parameters<typeof buildReviewPanelOptions>[0]['octokit'],
+        repoOwner: 'acme', repoName: 'shop', pullRequestNumber: 7, headSha: 'head-7',
+        ultrafixMeta: { reviewPanelSize: 2 },
+    });
+    const assignments = await resolveReviewAssignments(['herc:reviewer'], undefined, noopLogger, options);
+    assert.deepEqual(assignments.map(a => a.model), ['gpt-6.2-astra', 'antigravity-gemini-4-neon']);
 });
