@@ -162,6 +162,21 @@ test('observable MCP surface keeps receipts, errors, overview, docs and previews
     },
   } as never;
   const catalog = createToolCatalog(deps);
+  const operatorSkill = await readFile(new URL('../../cli/skill/propr/SKILL.md', import.meta.url), 'utf8');
+  // Inline snake_case identifiers are tool names, except for these public setting
+  // keys, option values, and verdict codes, which have their own contracts.
+  const nonTools = new Set([
+    'generate_and_start', 'ultrafix_validation', 'on_stall', 'ultrafix_stall_limit',
+    'findings_disputed', 'not_testable', 'not_reproduced', 'out_of_scope', 'review_failed', 'ultrafix_failed',
+    'outcome_uncertain', 'idempotency_conflict',
+  ]);
+  const documentedTools = new Set(Array.from(operatorSkill.matchAll(/`([a-z]+(?:_[a-z]+)+)`/g), match => match[1])
+    .filter(name => !nonTools.has(name)));
+  const registeredNames = new Set(catalog.map(tool => tool.name));
+  assert.ok(documentedTools.has('record_scope_decision') && documentedTools.has('wait_repository_events'));
+  assert.deepEqual([...documentedTools].filter(name => !registeredNames.has(name)), [],
+    'operator skill lists only MCP tools registered by the product');
+
   const named = (name: string) => {
     const found = catalog.find(candidate => candidate.name === name);
     assert.ok(found, `${name} is registered`);
