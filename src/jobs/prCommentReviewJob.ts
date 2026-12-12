@@ -35,7 +35,7 @@ import {
 import type { Redis } from 'ioredis';
 import { buildWorkEvidenceMarker, filterRealComments } from '../shared/workEvidenceMarker.js';
 import { buildReviewNotificationRecap, buildReviewNotificationSummary } from './notificationRecap.js';
-import { resolveReviewAssignments } from './reviewModelResolution.js';
+import { buildUltrafixReviewPanelContext, resolveReviewAssignments } from './reviewModelResolution.js';
 import { collectFollowupRequestEvidence, formatAuthorizedFollowupRequests } from './reviewFollowupRequests.js';
 import { collectLoggedDeclinedFindings } from './reviewDeclinedFindings.js';
 import { collectLoggedAddressedFindings } from './reviewAddressedFindings.js';
@@ -232,7 +232,10 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
         historyMetadata: { commandMode: 'review' }
     });
 
-    const assignments = await resolveReviewAssignments(job.data.requestedModels, llm, correlatedLogger);
+    const assignments = await resolveReviewAssignments(job.data.requestedModels, llm, correlatedLogger, job.data.ultrafixMeta ? {
+        ultrafixPanel: buildUltrafixReviewPanelContext({ octokit: state.octokit, repoOwner, repoName, pullRequestNumber,
+            headSha: prData!.data.head.sha, panelSizeOverride: job.data.ultrafixMeta.reviewPanelSize, correlationId }),
+    } : undefined);
     correlatedLogger.info({ pullRequestNumber, assignmentCount: assignments.length, models: assignments.map(a => a.model) }, 'Resolved review assignments');
 
     const {
@@ -440,13 +443,9 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     const { posted: successCount, failed: failCount } = countReviewOutcomes(reviewResults);
 
     const ultrafixHistoryMeta = await resolveUltrafixHistoryMeta(job, { repoOwner, repoName, pullRequestNumber }, redisClient);
-    const scoreContext: ReviewScoreContext = { repository: `${repoOwner}/${repoName}`, pullRequestNumber, taskId,
-        headSha: prData!.data.head.sha, hasCurrentCheckFailure, changedFilePaths, ultrafix: ultrafixHistoryMeta,
-        epic: epicProgress };
+    const scoreContext: ReviewScoreContext = { repository: `${repoOwner}/${repoName}`, pullRequestNumber, taskId, headSha: prData!.data.head.sha, hasCurrentCheckFailure, changedFilePaths, ultrafix: ultrafixHistoryMeta, epic: epicProgress };
     await persistReviewScores(reviewResults, scoreContext, correlatedLogger);
-    // The `ProPR review` status on the reviewed head; best effort, never fails the review.
-    await publishReviewOutcomeStatus({ owner: repoOwner, repo: repoName, pullRequestNumber, results: reviewResults, context: scoreContext,
-        redis: redisClient }, { logger: correlatedLogger });
+    await publishReviewOutcomeStatus({ owner: repoOwner, repo: repoName, pullRequestNumber, results: reviewResults, context: scoreContext, redis: redisClient }, { logger: correlatedLogger });
 
     await stateManager.updateTaskState(taskId, TaskStates.COMPLETED, {
         reason: 'Review processing completed successfully',

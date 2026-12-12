@@ -149,6 +149,7 @@ await mock.module('../src/jobs/reviewRuntimeSettings.js', { namedExports: {
 } });
 await mock.module('../src/jobs/reviewModelResolution.js', { namedExports: {
     resolveReviewAssignments: async () => [{ agentAlias: 'codex', model: 'gpt-6-astra', label: 'Astra' }],
+    buildUltrafixReviewPanelContext: () => undefined,
 } });
 await mock.module('../src/jobs/ultrafixOrchestrationService.js', { namedExports: {
     ...realOrchestration,

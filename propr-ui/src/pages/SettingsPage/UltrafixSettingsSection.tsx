@@ -9,6 +9,9 @@ interface UltrafixSettings {
   ultrafix_escalation_models: string[];
   ultrafix_escalation_patience: number;
   ultrafix_escalation_max_reasoning_levels: number;
+  ultrafix_review_panel_size: number;
+  ultrafix_review_models: string[];
+  ultrafix_review_exclude_author: boolean;
   ultrafix_rating_goal: number;
   ultrafix_max_cycles: number;
   ultrafix_pause_seconds: number;
@@ -21,6 +24,7 @@ interface UltrafixSettingsSectionProps {
   onSettingChange: (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => void;
   modelAgents: ModelSelectionAgent[];
   onEscalationModelsChange: (models: string[]) => void;
+  onReviewPanelModelsChange: (models: string[]) => void;
   onBlur?: () => void;
   className?: string;
 }
@@ -31,10 +35,12 @@ const UltrafixSettingsSection: React.FC<UltrafixSettingsSectionProps> = ({
   onBlur,
   modelAgents,
   onEscalationModelsChange,
+  onReviewPanelModelsChange,
   className
 }) => {
   const modelOptions = buildAllModelOptions(modelAgents);
   const models = settings.ultrafix_escalation_models;
+  const reviewPanelModels = settings.ultrafix_review_models;
   return (
     <SettingsSection
       title="Ultrafix"
@@ -146,6 +152,94 @@ const UltrafixSettingsSection: React.FC<UltrafixSettingsSectionProps> = ({
           <option value="off">Off</option>
         </select>
       </SettingsField>
+
+      <SettingsField
+        label="Reviewers per cycle"
+        htmlFor="ultrafix_review_panel_size"
+        helperText="Number of independent reviewers selected per Ultrafix review cycle. When set to 2 or more, ProPR picks distinct models from the reviewer pool and posts each review on the PR."
+      >
+        <select
+          id="ultrafix_review_panel_size"
+          name="ultrafix_review_panel_size"
+          value={settings.ultrafix_review_panel_size}
+          onChange={onSettingChange}
+          onBlur={onBlur}
+          className={SETTINGS_CONTROL}
+        >
+          {[1, 2, 3, 4, 5].map(n => (
+            <option key={n} value={n}>
+              {n === 1 ? '1 reviewer (default)' : `${n} reviewers`}
+            </option>
+          ))}
+        </select>
+      </SettingsField>
+
+      {settings.ultrafix_review_panel_size >= 2 && (
+        <>
+          <SettingsCheckboxField
+            id="ultrafix_review_exclude_author"
+            name="ultrafix_review_exclude_author"
+            label="Exclude PR author's provider"
+            helperText="Prefer pool members from different provider families than the agent that authored the PR. Falls back to remaining pool members if fewer distinct models are available."
+            checked={settings.ultrafix_review_exclude_author}
+            onChange={onSettingChange}
+            onBlur={onBlur}
+          />
+          <SettingsField
+            label="Reviewer pool models (optional)"
+            htmlFor={reviewPanelModels.length ? 'ultrafix_review_model_0' : 'ultrafix_review_model_add'}
+            helperText="Ordered pool of models to select reviewers from. Leave empty to automatically expand a Synthetic pool configured as the Default PR review model."
+          >
+            <div className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-2">
+              {reviewPanelModels.map((model, index) => (
+                <div key={index} className="contents">
+                  <span className="text-sm text-gray-500">{index + 1}.</span>
+                  <select
+                    id={`ultrafix_review_model_${index}`}
+                    aria-label={`Reviewer pool model ${index + 1}`}
+                    value={model}
+                    className={`${SETTINGS_CONTROL} min-w-0`}
+                    onChange={event => onReviewPanelModelsChange(reviewPanelModels.map((value, i) => i === index ? event.target.value : value))}
+                  >
+                    {!modelOptions.some(option => option.value === model) && (
+                      <option value={model}>{formatModelName(model)} (unavailable)</option>
+                    )}
+                    {modelOptions.map(option => (
+                      <option key={option.value} value={option.value}>
+                        {option.label}{option.enabled ? '' : ' (disabled)'}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    aria-label={`Remove reviewer pool model ${index + 1}`}
+                    onClick={() => onReviewPanelModelsChange(reviewPanelModels.filter((_, i) => i !== index))}
+                    className="text-sm text-gray-600 hover:text-gray-900"
+                  >
+                    Remove
+                  </button>
+                </div>
+              ))}
+              <select
+                id="ultrafix_review_model_add"
+                aria-label="Add reviewer pool model"
+                value=""
+                className={`${SETTINGS_CONTROL} col-start-2 min-w-0`}
+                onChange={event => {
+                  if (event.target.value) onReviewPanelModelsChange([...reviewPanelModels, event.target.value]);
+                }}
+              >
+                <option value="">Add reviewer model…</option>
+                {modelOptions.map(option => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}{option.enabled ? '' : ' (disabled)'}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </SettingsField>
+        </>
+      )}
 
       <SettingsCheckboxField
         id="ultrafix_escalation_enabled" name="ultrafix_escalation_enabled"
