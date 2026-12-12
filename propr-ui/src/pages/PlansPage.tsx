@@ -10,6 +10,7 @@ import { useDecoratedRepoOptions } from '../hooks/useDecoratedRepoOptions';
 import { ListPageHeader } from '../components/ListPageHeader';
 import { ListSkeleton } from '../components/ui/Skeleton';
 import { EmptyState, PlansTable, PaginationControls } from './PlansPageComponents';
+import { useDemoMode } from '../contexts/DemoModeContext';
 import { useSocket } from '../contexts/useSocket';
 import type { ActivityUpdatePayload, DraftUpdatePayload } from '@propr/shared';
 import { useLiveRefreshScheduler } from '../hooks/useLiveRefreshScheduler';
@@ -19,6 +20,8 @@ const DEFAULT_PAGE_SIZE = 50;
 
 const PlansPage: React.FC = () => {
   useDocumentTitle('Plans');
+  const { isDemoMode, isLoading: loadingMode } = useDemoMode();
+  const readOnly = isDemoMode || loadingMode;
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useListSearchParams();
   const { onDraftUpdate, onActivityUpdate, subscribeToActivity, unsubscribeFromActivity, isConnected } = useSocket();
@@ -277,6 +280,7 @@ const PlansPage: React.FC = () => {
   const handleDelete = async (id: string, e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    if (readOnly) return;
     if (!confirm('Are you sure you want to delete this plan?')) return;
 
     setDrafts(drafts.filter(d => d.draft_id !== id));
@@ -293,6 +297,7 @@ const PlansPage: React.FC = () => {
   const handleAbort = async (id: string, e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    if (readOnly) return;
     setAbortingId(id);
     try {
       await abortGeneration(id);
@@ -373,6 +378,7 @@ const PlansPage: React.FC = () => {
       <PlansTable
         drafts={visibleDrafts}
         repositories={allRepositoryNames}
+        readOnly={readOnly}
         abortingId={abortingId}
         onDelete={handleDelete}
         onAbort={handleAbort}

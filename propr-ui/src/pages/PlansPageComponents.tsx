@@ -88,6 +88,7 @@ const planColumns = 'md:grid-cols-[minmax(0,18%)_minmax(0,1fr)_6rem_8.25rem] md:
 
 interface PlansListItemProps {
   draft: DraftListItem;
+  readOnly?: boolean;
   abortingId: string | null;
   onDelete: (id: string, e: React.MouseEvent) => void;
   onAbort: (id: string, e: React.MouseEvent) => void;
@@ -97,6 +98,7 @@ interface PlansListItemProps {
 
 export const PlansListItem: React.FC<PlansListItemProps> = ({
   draft,
+  readOnly = false,
   abortingId,
   onDelete,
   onAbort,
@@ -106,9 +108,9 @@ export const PlansListItem: React.FC<PlansListItemProps> = ({
   const repoName = getRepositoryShortName(draft.repository, showRepositoryOwner);
   const title = toSingleLinePlainText(getDraftDisplayName(draft, draft.initial_prompt)) || 'Untitled Plan';
 
-  const action = effectiveStatus === 'merged' ? 'View'
+  const action = readOnly || effectiveStatus === 'merged' ? 'View'
     : (effectiveStatus === 'executed' || effectiveStatus === 'pr_created') ? 'Manage' : 'Resume';
-  const generating = draft.status === 'generating';
+  const canStop = !readOnly && draft.status === 'generating';
   const href = `/studio/${draft.draft_id}`;
 
   return (
@@ -137,16 +139,18 @@ export const PlansListItem: React.FC<PlansListItemProps> = ({
         {formatRelativeTime(draft.updated_at)}
       </span>
       <div className="flex min-w-0 flex-wrap items-center justify-end gap-1">
-        <button
-          type="button"
-          onClick={(e) => onDelete(draft.draft_id, e)}
-          className="inline-flex h-10 w-10 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-red-50 hover:text-red-700 focus-visible:outline-teal-600 md:h-8 md:w-8"
-          title="Delete"
-          aria-label={`Delete ${title}`}
-        >
-          <Trash2 size={16} aria-hidden="true" />
-        </button>
-        {generating && (
+        {!readOnly && (
+          <button
+            type="button"
+            onClick={(e) => onDelete(draft.draft_id, e)}
+            className="inline-flex h-10 w-10 items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-red-50 hover:text-red-700 focus-visible:outline-teal-600 md:h-8 md:w-8"
+            title="Delete"
+            aria-label={`Delete ${title}`}
+          >
+            <Trash2 size={16} aria-hidden="true" />
+          </button>
+        )}
+        {canStop && (
           <button
             type="button"
             onClick={(e) => onAbort(draft.draft_id, e)}
@@ -158,11 +162,11 @@ export const PlansListItem: React.FC<PlansListItemProps> = ({
         )}
         <Link
           to={href}
-          className={`inline-flex h-10 min-w-10 items-center justify-center rounded-md border border-slate-200 bg-white px-2 text-xs font-medium text-slate-700 transition-colors hover:border-teal-300 hover:text-teal-700 focus-visible:outline-teal-600 md:h-8 md:min-w-8 ${generating ? 'md:px-1' : 'gap-1 md:w-[5.5rem]'}`}
+          className={`inline-flex h-10 min-w-10 items-center justify-center rounded-md border border-slate-200 bg-white px-2 text-xs font-medium text-slate-700 transition-colors hover:border-teal-300 hover:text-teal-700 focus-visible:outline-teal-600 md:h-8 md:min-w-8 ${canStop ? 'md:px-1' : 'gap-1 md:w-[5.5rem]'}`}
           title={action}
           aria-label={`${action} ${title}`}
         >
-          {!generating && <span>{action}</span>}
+          {!canStop && <span>{action}</span>}
           <ChevronRight size={14} className="shrink-0" aria-hidden="true" />
         </Link>
       </div>
@@ -230,6 +234,7 @@ interface PlansListProps {
    * current page keeps one short name meaning the same repository on every page.
    */
   repositories?: string[];
+  readOnly?: boolean;
   abortingId: string | null;
   onDelete: (id: string, e: React.MouseEvent) => void;
   onAbort: (id: string, e: React.MouseEvent) => void;
@@ -238,6 +243,7 @@ interface PlansListProps {
 export const PlansList: React.FC<PlansListProps> = ({
   drafts,
   repositories = [],
+  readOnly = false,
   abortingId,
   onDelete,
   onAbort
@@ -255,6 +261,7 @@ export const PlansList: React.FC<PlansListProps> = ({
         <PlansListItem
           key={draft.draft_id}
           draft={draft}
+          readOnly={readOnly}
           abortingId={abortingId}
           onDelete={onDelete}
           onAbort={onAbort}

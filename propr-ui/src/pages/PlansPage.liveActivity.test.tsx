@@ -1,9 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor, act } from '@testing-library/react';
+import { render, screen, waitFor, act, fireEvent } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import PlansPage from './PlansPage';
+import { DemoModeContext } from '../contexts/DemoModeContext';
 import type { DraftListItem, PaginatedDraftsResponse } from '../api/proprApi';
-import { getDrafts, getDraftRepositories } from '../api/proprApi';
+import { abortGeneration, deleteDraft, getDrafts, getDraftRepositories } from '../api/proprApi';
 import type { ActivityUpdatePayload, DraftUpdatePayload } from '@propr/shared';
 
 /**
@@ -83,6 +84,35 @@ describe('PlansPage plan activity', () => {
     activityListeners.clear();
     socketState.isConnected = true;
     mockGetDraftRepositories.mockResolvedValue({ repositories: [{ repo: REPOSITORY, count: 1 }], total: 1 });
+  });
+
+  it('keeps a generating plan viewable without Delete or Stop during mode detection and in demo mode', async () => {
+    mockGetDrafts.mockResolvedValue({
+      ...refining,
+      drafts: [{ ...refining.drafts[0], status: 'generating' }],
+    });
+    const app = (isDemoMode: boolean, isLoading: boolean) => (
+      <DemoModeContext.Provider value={{ isDemoMode, isLoading }}>
+        <MemoryRouter initialEntries={['/plans']}>
+          <PlansPage />
+        </MemoryRouter>
+      </DemoModeContext.Provider>
+    );
+    const view = render(app(false, true));
+    expect(await screen.findByRole('link', { name: 'View Acceptance plan' })).toHaveAttribute('href', '/studio/abe415d2');
+    expect(screen.queryByRole('button', { name: /Delete|Stop/ })).not.toBeInTheDocument();
+
+    view.rerender(app(true, false));
+    expect(screen.getByRole('link', { name: 'View Acceptance plan' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: /Delete|Stop/ })).not.toBeInTheDocument();
+    expect(deleteDraft).not.toHaveBeenCalled();
+    expect(abortGeneration).not.toHaveBeenCalled();
+
+    view.rerender(app(false, false));
+    expect(screen.getByRole('button', { name: 'Delete Acceptance plan' })).toBeEnabled();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Stop' })); });
+    expect(abortGeneration).toHaveBeenCalledWith('abe415d2');
+    expect(deleteDraft).not.toHaveBeenCalled();
   });
 
   it('moves a visible plan from running to in review while its status stays pr_created, without a reload', async () => {
