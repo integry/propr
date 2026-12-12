@@ -941,3 +941,6 @@ export { issueExecutionKnownStopped, observeIssueAgentInvocation, withIssueExecu
 
 export { durablePlanSelectors } from './services/taskPlanning/durablePlanSelectors.js';
 export { prepareDurablePlan, publishDurablePlanPreparation, type DurablePlanPreparation } from './services/taskPlanning/durablePlanPreparation.js';
+
+export { checkPlannerTextSources } from './services/planning/plannerTextSources.js';
+export { PlannerTextSourceError } from './services/planning/planningErrors.js';

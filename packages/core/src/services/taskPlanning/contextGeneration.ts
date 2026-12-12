@@ -89,7 +89,7 @@ export async function generateContextWithRetry(params: ContextGenerationParams):
     });
     const additionalContext = additionalContextResult.context;
 
-    fullContext = buildFullContext({ userRequest: draft.initial_prompt, repomixContext: contextResult.context, granularity: config.granularity, fileSummaries: filteredSummaries, smartSummaries, images: base64Images.length > 0 ? base64Images : undefined, additionalContext });
+    fullContext = buildFullContext({ userRequest: draft.initial_prompt, textSourceSection: params.textSourceSection, repomixContext: contextResult.context, granularity: config.granularity, fileSummaries: filteredSummaries, smartSummaries, images: base64Images.length > 0 ? base64Images : undefined, additionalContext });
 
     if (rawInputCharLimit !== null && fullContext.length > rawInputCharLimit) {
       const reductionRatio = Math.max(0.35, (rawInputCharLimit / fullContext.length) * 0.85);

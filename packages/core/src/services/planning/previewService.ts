@@ -10,6 +10,7 @@ import logger from '../../utils/logger.js';
 
 import { PlanningFailedError } from './planningErrors.js';
 import { updateTrace } from './traceService.js';
+import { loadPlannerTextSources } from './plannerTextSources.js';
 import { buildFullContext, buildSmartSelection, getModelDisplayInfo } from './contextBuilders.js';
 import { regenerateContext } from './contextRegeneration.js';
 import { estimateUsagePercent } from '../../utils/llmEstimation.js';
@@ -22,7 +23,6 @@ import {
   loadImagesFromAttachments,
   extractContextFromCache,
   getCacheInvalidationReason,
-  calculateAttachmentTokens,
   calculateAdditionalContextBudget
 } from './previewUtils.js';
 import type {
@@ -348,10 +348,11 @@ export async function generateContextPreview(options: GenerateContextPreviewOpti
   inFlightPreviews.set(inFlightKey, requestPromise);
 
   // Clean up the in-flight entry when done (success or failure)
-  requestPromise.finally(() => {
+  const clearInFlight = () => {
     inFlightPreviews.delete(inFlightKey);
     correlatedLogger.debug({ draftId, inFlightKey }, 'Removed in-flight context preview entry');
-  });
+  };
+  void requestPromise.then(clearInFlight, clearInFlight);
 
   return requestPromise;
 }
@@ -390,7 +391,8 @@ async function generateContextPreviewInternal(options: GenerateContextPreviewOpt
 
 
   const { base64Images, imageTokens } = await loadImagesFromAttachments(attachments, correlatedLogger);
-  const attachmentTokens = calculateAttachmentTokens(attachments, imageTokens);
+  const { section: textSourceSection, tokens: textTokens } = await loadPlannerTextSources(attachments, targetTokenLimit, generationModel, prompt);
+  const attachmentTokens = imageTokens + textTokens;
 
   const { contextData, warnings: contextWarnings } = await getContextData({
     canUseCache: !!canUseCache, cache, draftId, baseBranch, worktreePath, prompt, manualFiles, draft, contextModel,
@@ -454,7 +456,7 @@ async function generateContextPreviewInternal(options: GenerateContextPreviewOpt
   }
 
   const fullContext = buildFullContext({
-    userRequest: prompt, repomixContext, granularity, smartSummaries,
+    userRequest: prompt, repomixContext, granularity, smartSummaries, textSourceSection,
     images: base64Images.length > 0 ? base64Images : undefined,
     additionalContext
   });
