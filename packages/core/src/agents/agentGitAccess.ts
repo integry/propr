@@ -114,6 +114,14 @@ async function visibleClonePaths(root: string, repositories?: string[]): Promise
     return paths;
 }
 
+async function revokeFailedAgentToken(token: string, writable: boolean, repositoryRestricted: boolean): Promise<void> {
+    // Octokit refreshes and coalesces unrestricted writes under the worker's
+    // installation cache key. Neither a refresh nor a relay response proves
+    // exclusive ownership of that token. Leave it to expire instead.
+    if (writable && !repositoryRestricted) return;
+    await revokeScopedGitHubToken(token).catch(() => undefined);
+}
+
 /** The same scoped mint path is used by all adapters and the live boundary test. */
 export async function mintAgentGitHubToken(octokit: PaginatedOctokitInstance, writable = false, selected?: ScopeRepository[]): Promise<MintedGitHubToken> {
     // The unscoped worker token reports the installation's actual grants in both
@@ -148,7 +156,7 @@ export async function mintAgentGitHubToken(octokit: PaginatedOctokitInstance, wr
         const scope = await scopeFromGrant(auth, 'agent', selected, optionalRequested.filter(key => auth.permissions?.[key] !== 'read'));
         return { token: auth.token, scope };
     } catch (error) {
-        await revokeScopedGitHubToken(auth.token).catch(() => undefined);
+        await revokeFailedAgentToken(auth.token, writable, Boolean(repositoryIds?.length));
         throw error;
     }
 }
@@ -232,7 +240,7 @@ export async function prepareAgentGitAccess(options: AgentTaskOptions, readOnlyW
         ];
         return { ...options, githubToken: token, gitMountArgs };
     } catch (error) {
-        await revokeScopedGitHubToken(token).catch(() => undefined);
+        await revokeFailedAgentToken(token, writable, minted.scope.repositorySelection === 'selected');
         throw error;
     }
 }

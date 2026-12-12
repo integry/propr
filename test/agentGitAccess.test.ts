@@ -41,18 +41,19 @@ let permissions: Record<string, string> | undefined;
 await mock.module('../packages/core/src/config/configManager.js', {
     namedExports: { loadMonitoredReposStrict: async () => repositories },
 });
+const octokit = {
+    auth: async (options: Record<string, unknown>) => {
+        requests.push(options);
+        if (rejectOptional && (options.permissions as Record<string, string>)?.checks) throw Object.assign(new Error('Permission not granted'), { status: 422 });
+        return { token: 'agent-scoped-token', permissions: options.permissions ? permissions ?? options.permissions : granted ?? { contents: 'write' }, repositoryIds: options.repositoryIds };
+    },
+    request: async (_route: string, params: { owner: string; repo: string }) => {
+        if (params.repo === missingRepository) throw Object.assign(new Error('Not Found'), { status: 404 });
+        return { data: { id: params.repo === 'task' ? 1 : 2, full_name: `${params.owner}/${params.repo}` } };
+    },
+};
 await mock.module('../packages/core/src/auth/githubAuth.js', {
-    namedExports: { githubInstallationAuthMode: 'app', getAuthenticatedOctokit: async () => ({
-        auth: async (options: Record<string, unknown>) => {
-            requests.push(options);
-            if (rejectOptional && (options.permissions as Record<string, string>)?.checks) throw Object.assign(new Error('Permission not granted'), { status: 422 });
-            return { token: 'agent-scoped-token', permissions: options.permissions ? permissions ?? options.permissions : granted ?? { contents: 'write' }, repositoryIds: options.repositoryIds };
-        },
-        request: async (_route: string, params: { owner: string; repo: string }) => {
-            if (params.repo === missingRepository) throw Object.assign(new Error('Not Found'), { status: 404 });
-            return { data: { id: params.repo === 'task' ? 1 : 2, full_name: `${params.owner}/${params.repo}` } };
-        },
-    }) },
+    namedExports: { githubInstallationAuthMode: 'app', getAuthenticatedOctokit: async () => octokit },
 });
 const { prepareAgentGitAccess, prepareAnalysisGitAccess, resolveContextRepositories, resolveEffectiveContextRepositories, AGENT_READ_PERMISSIONS } = await import('../packages/core/src/agents/agentGitAccess.js');
 const options = {
@@ -163,6 +164,57 @@ test('only explicit orchestrated goals retain full permissions and writable git'
     assert.ok(result.gitMountArgs!.includes('/tmp/git-processor:/tmp/git-processor:rw'));
     const unknownStrategy = await prepareAgentGitAccess({ ...options, executionMode: 'goal' });
     assert.ok(unknownStrategy.gitMountArgs!.includes('/tmp/git-processor:/tmp/git-processor:ro'));
+});
+
+const orchestrated = { ...options, executionMode: 'goal' as const, environment: { PROPR_GOAL_LAUNCH_STRATEGY: 'orchestrate' } };
+for (const stage of ['inventory', 'cleanup'] as const) {
+    test(`failed writable ${stage} leaves the cached App credential usable and revokes only restricted tokens`, async t => {
+        // Model auth-app's key: refresh replaces the entry rather than creating a separate key.
+        const cache = new Map<string, string>();
+        let sequence = 0;
+        t.mock.method(octokit, 'auth', async (request: Record<string, unknown>) => {
+            const key = JSON.stringify([request.repositoryIds, request.permissions]);
+            if (request.refresh || !cache.has(key)) cache.set(key, 'synthetic-' + ++sequence);
+            return { token: cache.get(key)!, permissions: { contents: 'write' } };
+        });
+        const revoked: string[] = [];
+        t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+            if (init.method === 'DELETE') {
+                revoked.push(new Headers(init.headers).get('authorization')!);
+                return new Response(null, { status: 204 });
+            }
+            if (stage === 'inventory') return new Response(null, { status: 503 });
+            return Response.json({ total_count: 1, repositories: [{ id: 1, full_name: 'owner/task' }] });
+        });
+        await fs.mkdir(path.join(root, 'owner', 'task', '.git'), { recursive: true });
+        t.mock.method(agentFs, 'readFile', async () => { throw Object.assign(new Error('Denied'), { code: 'EACCES' }); });
+        const worker = async () => (await octokit.auth({ type: 'installation' })).token;
+        assert.equal(await worker(), 'synthetic-1');
+        await assert.rejects(prepareAgentGitAccess(orchestrated), stage === 'inventory' ? /inventory \(HTTP 503\)/ : /Denied/);
+        assert.equal(await worker(), 'synthetic-2');
+        assert.deepEqual(revoked, []);
+
+        repositories = [{ name: 'owner/task', contextRepositories: 'none' }];
+        await assert.rejects(prepareAgentGitAccess(orchestrated), stage === 'inventory' ? /Cannot mint agent token/ : /Denied/);
+        assert.deepEqual(revoked, ['Bearer synthetic-3']);
+        assert.equal(await worker(), 'synthetic-2');
+    });
+}
+
+test('a relay returning the same installation credential on refresh is safe on writable launch failure', async t => {
+    const { createRelayAuth } = await import('../packages/core/src/auth/relayAuth.js');
+    const auth = createRelayAuth({ relayUrl: 'https://relay.example.test', relayToken: 'relay-secret' });
+    t.mock.method(octokit, 'auth', auth);
+    const methods: string[] = [];
+    t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+        methods.push(init.method ?? 'GET');
+        if (init.method === 'POST') return Response.json({ token: 'relay-shared', permissions: { contents: 'write' } });
+        return new Response(null, { status: 503 });
+    });
+    assert.equal((await auth()).token, 'relay-shared');
+    await assert.rejects(prepareAgentGitAccess(orchestrated), /inventory \(HTTP 503\)/);
+    assert.equal((await auth()).token, 'relay-shared');
+    assert.deepEqual(methods, ['POST', 'POST', 'GET']);
 });
 
 test('listed context uses repository IDs and exposes only allowed clones, preserving filesystem case', async () => {

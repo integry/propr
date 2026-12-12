@@ -11,7 +11,12 @@ export function createScopedTokenPreflightHandler(check = checkScopedAgentToken)
       res.status(400).json({ code: 'INVALID_REPOSITORY', message: 'Use a GitHub repository in owner/name form.' });
       return;
     }
-    res.json(await check(repository));
+    try {
+      res.json(await check(repository));
+    } catch {
+      // An unexpected provider error may contain credentials. Never forward it.
+      res.status(500).json({ error: 'Could not complete the scoped GitHub token preflight.' });
+    }
   };
 }
 

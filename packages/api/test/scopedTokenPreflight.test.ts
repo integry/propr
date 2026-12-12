@@ -177,6 +177,18 @@ test('REST rejects malformed target before invoking the diagnostic, then emits o
   assert.ok(!JSON.stringify(responses).includes(token));
 });
 
+test('REST returns a generic error if the diagnostic unexpectedly rejects', async () => {
+  const handler = createScopedTokenPreflightHandler(async () => { throw new Error(token); });
+  const responses: unknown[] = [];
+  const res = {
+    setHeader: () => undefined,
+    status: (code: number) => { responses.push(code); return res; },
+    json: (body: unknown) => responses.push(body),
+  } as unknown as Response;
+  await handler({ body: { repository: repo } } as Request, res);
+  assert.deepEqual(responses, [500, { error: 'Could not complete the scoped GitHub token preflight.' }]);
+});
+
 test('MCP authorizes the target and removes unrelated repository names and IDs from the diagnostic report', async () => {
   const { check, events } = fixture();
   const tools: McpTool[] = [];
