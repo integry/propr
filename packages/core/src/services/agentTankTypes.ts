@@ -26,6 +26,15 @@ export function toAgentTankAgent(agent: string): string {
     return AGENT_TANK_AGENT_ALIASES[agent] || agent;
 }
 
+// Account-scoped reads and bundled probes must agree: a configured account
+// map replaces the bundled aggregate, so dropping a provider here hides it.
+const USAGE_PROVIDERS = new Set(['claude', 'codex', 'agy', 'opencode']);
+
+/** Agent Tank provider keys with a subscription usage endpoint. */
+export function supportsAgentTankUsage(provider: string): boolean {
+    return USAGE_PROVIDERS.has(provider);
+}
+
 /** Translate Agent Tank provider keys back to ProPR agent aliases. */
 export function toProprAgent(agent: string): string {
     return PROPR_AGENT_ALIASES[agent] || agent;

@@ -3,22 +3,16 @@
  * live, and which image the Docker probe runs in.
  */
 
-import { isManagedAgentConfigPath } from '@propr/shared';
-import { inferOpenCodeDataPath } from '../config/agentConfigPaths.js';
+import { resolveAgentTankCredentialPath } from '../config/agentConfigPaths.js';
 import { readManagedAgentPin } from '../agents/managedAgentPin.js';
 import logger from '../utils/logger.js';
-import { loadAgents, resolveConfigPath, resolveCodexConfigPath } from '../config/configManager.js';
+import { loadAgents } from '../config/configManager.js';
 import { CONTAINER_CONFIG_PATHS } from '../agents/types.js';
 import type { AgentConfig } from '../agents/types.js';
-import { toAgentTankAgent } from './agentTankTypes.js';
+import { supportsAgentTankUsage, toAgentTankAgent } from './agentTankTypes.js';
 import { credentialSourceIsUsable } from './agentTankBundledMounts.js';
 import type { BundledAgentTankEntry } from './agentTankBundledConfig.js';
 import type { ConfiguredAccounts } from './agentTankBundledLastKnown.js';
-
-/**
- * Providers supported by the bundled Agent Tank image.
- */
-const BUNDLED_SUPPORTED_TANK_AGENTS = new Set(['claude', 'codex', 'agy', 'opencode']);
 
 const OPENCODE_CONTAINER_DATA_PATH = '/home/node/.local/share/opencode';
 
@@ -35,29 +29,9 @@ export interface BundledCredentialSource {
     entry: BundledAgentTankEntry;
 }
 
-/**
- * Resolve the host path that holds this agent's credentials.
- *
- * Codex has its own resolver because its portable `~/.codex` default has to be
- * mapped through the launcher's host mapping rather than expanded against the
- * backend container's HOME. Reusing the agent runtime's own resolvers is what
- * guarantees bundled Agent Tank inspects exactly the credentials the agent
- * itself would use - not a lookalike directory.
- */
 function hostCredentialPath(agent: AgentConfig): string | undefined {
     try {
-        if (agent.type === 'codex') {
-            return resolveCodexConfigPath(agent.configPath);
-        }
-        if (agent.type === 'opencode') {
-            const configuredHostDataPath = process.env.HOST_OPENCODE_DATA_DIR?.trim();
-            if (configuredHostDataPath && !isManagedAgentConfigPath(agent.configPath)) {
-                return configuredHostDataPath;
-            }
-            const resolvedConfig = resolveConfigPath(agent.configPath);
-            return inferOpenCodeDataPath(resolvedConfig) ?? undefined;
-        }
-        return resolveConfigPath(agent.configPath);
+        return resolveAgentTankCredentialPath(agent.type, agent.configPath);
     } catch (error) {
         logger.debug({ agentAlias: agent.alias, error: (error as Error).message },
             'Skipping agent for bundled Agent Tank: credential path is unavailable');
@@ -94,7 +68,7 @@ export async function collectBundledAgents(configured?: AgentConfig[]): Promise<
 
     for (const agent of agents) {
         const provider = toAgentTankAgent(agent.type);
-        if (!BUNDLED_SUPPORTED_TANK_AGENTS.has(provider)) continue;
+        if (!supportsAgentTankUsage(provider)) continue;
         // Agent Tank tracks a provider, not a ProPR alias. If two aliases share a
         // provider we can only report one; the first enabled one wins, matching
         // how the sidebar already groups by provider. Which alias won is recorded
@@ -140,7 +114,7 @@ export async function configuredBundledAccounts(): Promise<ConfiguredAccounts> {
     for (const agent of agents) {
         if (!agent.enabled) continue;
         const provider = toAgentTankAgent(agent.type);
-        if (BUNDLED_SUPPORTED_TANK_AGENTS.has(provider)) (enabled[provider] ??= []).push(agent.alias);
+        if (supportsAgentTankUsage(provider)) (enabled[provider] ??= []).push(agent.alias);
     }
     const selected = Object.fromEntries((await collectBundledAgents(agents))
         .map(source => [source.entry.provider, source.entry.alias]));

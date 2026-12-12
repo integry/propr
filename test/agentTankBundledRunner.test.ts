@@ -96,6 +96,8 @@ process.env.DB_FILENAME = path.join(credentialRoot, 'usage.sqlite');
 const { db } = await import('../packages/core/src/db/connection.js');
 const { up } = await import('../packages/core/src/db/migrations/20261211020000_account_usage_snapshots.js');
 await up(db);
+await (await import('../packages/core/src/db/migrations/20261017230000_create_agent_tank_usage_history.js')).up(db);
+await (await import('../packages/core/src/db/migrations/20261211021000_scope_account_usage_history.js')).up(db);
 const claudeHome = path.join(credentialRoot, 'claude');
 const codexHome = path.join(credentialRoot, 'codex');
 // A second Claude account, for the case where two aliases share one provider.
@@ -349,6 +351,87 @@ test('opencode uses HOST_OPENCODE_DATA_DIR when configured for an unmanaged agen
         else process.env.HOST_OPENCODE_DATA_DIR = previous;
         fs.rmSync(root, { recursive: true, force: true });
     }
+});
+
+test('OpenCode usage refuses ambiguous config-only or invalid host stores', () => {
+    const { resolveAgentTankCredentialPath } = realConfigPaths;
+    assert.equal(resolveAgentTankCredentialPath('opencode', '/custom/config', {}), undefined);
+    for (const invalid of ['/', 'relative/data', '/tmp/../']) {
+        assert.throws(() => resolveAgentTankCredentialPath('opencode', '/home/user/.config/opencode',
+            { HOST_OPENCODE_DATA_DIR: invalid }), /HOST_OPENCODE_DATA_DIR/);
+    }
+});
+
+test('mixed OpenCode usage keeps all three cycles scoped to each mounted data store', async t => {
+    const { getAllStatuses } = await import('../packages/core/src/services/agentTankService.js');
+    const { readAgentTankUsageHistory } = await import('../packages/core/src/services/agentTankHistoryService.js');
+    const { readAccountUsageForAlias } = await import('../packages/core/src/services/accountUsageSources.js');
+    const { localUsageCredentialRoot } = await import('../packages/core/src/services/accountUsageIdentity.js');
+    const { setCredentialRecoveryIssueStore } = await import('../packages/core/src/services/credentialRecoveryIssues.js');
+    const hostData = path.join(credentialRoot, 'host-data');
+    const managedRoot = path.join(credentialRoot, 'managed-accounts');
+    const managedData = path.join(managedRoot, 'work/.local/share/opencode');
+    for (const dir of [hostData, managedData]) fs.mkdirSync(dir, { recursive: true });
+    const previousRoot = process.env.PROPR_MANAGED_CREDENTIALS_DIR;
+    const previousData = process.env.HOST_OPENCODE_DATA_DIR;
+    process.env.PROPR_MANAGED_CREDENTIALS_DIR = managedRoot;
+    process.env.HOST_OPENCODE_DATA_DIR = hostData;
+    setCredentialRecoveryIssueStore(null);
+    t.after(() => {
+        if (previousRoot === undefined) delete process.env.PROPR_MANAGED_CREDENTIALS_DIR;
+        else process.env.PROPR_MANAGED_CREDENTIALS_DIR = previousRoot;
+        if (previousData === undefined) delete process.env.HOST_OPENCODE_DATA_DIR;
+        else process.env.HOST_OPENCODE_DATA_DIR = previousData;
+        setCredentialRecoveryIssueStore(undefined);
+    });
+    configuredAgents = [
+        agent({ alias: 'codex', type: 'codex', configPath: codexHome }),
+        agent({ alias: 'personal', type: 'opencode', configPath: '~/.config/opencode' }),
+        agent({ alias: 'work', type: 'opencode', configPath: getManagedAgentConfigPath('work', 'opencode') }),
+    ];
+    const lastUpdated = new Date().toISOString();
+    dockerResult.stdout = JSON.stringify({
+        codex: { name: 'codex', lastUpdated, usage: { weekly: { percentUsed: 7 } } },
+        opencode: { name: 'opencode', lastUpdated, usage: {
+            fiveHour: { percentUsed: 3 }, weekly: { percentUsed: 11 }, monthly: { percentUsed: 55 },
+        } },
+    });
+
+    const refreshed = await getAllStatuses({ refresh: true });
+    const cached = await getAllStatuses();
+    for (const statuses of [refreshed, cached]) {
+        assert.ok(statuses);
+        assert.deepEqual(Object.keys(statuses).sort(), ['codex', 'personal', 'work']);
+        assert.equal(statuses.codex.windows?.[0].used_percent, 7);
+        assert.notEqual(statuses.personal.accountScope, statuses.work.accountScope);
+        for (const [alias, data] of [['personal', hostData], ['work', managedData]]) {
+            const status = statuses[alias];
+            assert.equal(status.accountProvider, 'opencode');
+            assert.equal(status.accountState, 'fresh');
+            assert.equal(localUsageCredentialRoot(status), data);
+            assert.equal(JSON.stringify(status).includes(data), false);
+            assert.deepEqual(status.windows?.map(w => [w.type, w.used_percent]), [['five_hour', 3], ['weekly', 11], ['monthly', 55]]);
+        }
+    }
+    assert.deepEqual(dockerRuns.map(bindMounts).sort(), [
+        [mountSpec(codexHome, '/home/node/.codex')],
+        [mountSpec(hostData, '/home/node/.local/share/opencode')],
+        [mountSpec(managedData, '/home/node/.local/share/opencode')],
+    ]);
+    const query = { agents: ['personal', 'work'], since: 0, until: Date.now() };
+    const history = await readAgentTankUsageHistory(query);
+    assert.deepEqual(history.agents.map(row => row.agent), ['personal', 'work']);
+    for (const row of history.agents) {
+        assert.deepEqual(row.series.map(s => [s.key, s.points.map(p => p.percent)]), [
+            ['fiveHour', [3]], ['monthly', [55]], ['weekly', [11]],
+        ]);
+    }
+
+    process.env.HOST_OPENCODE_DATA_DIR = path.join(credentialRoot, 'replacement');
+    assert.equal((await readAccountUsageForAlias('personal', { refresh: false }))?.state, 'unknown');
+    assert.equal((await readAccountUsageForAlias('work', { refresh: false }))?.state, 'fresh');
+    assert.deepEqual((await readAgentTankUsageHistory(query)).agents.map(row => row.agent), ['work']);
+    assert.equal(dockerRuns.length, 3, 'cache and history reads never probe a replacement login');
 });
 
 test('the generated config uses the upstream provider/configPath schema', () => {
