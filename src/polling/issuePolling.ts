@@ -211,6 +211,7 @@ async function enqueueIssueForModel(
     // This legacy poller does not resolve the label-applier's stable GitHub ID.
     // Leave userId absent so user-scoped queue views exclude the unowned job.
     const issueJob: IssueJobData = {
+        pollingOnly: true,
         repoOwner: issue.repoOwner,
         repoName: issue.repoName,
         number: issue.number,

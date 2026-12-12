@@ -46,11 +46,7 @@ export interface DetectedIssue {
     labels: string[];
     createdAt: string;
     updatedAt: string;
-    /**
-     * Body and comment count observed with the trigger; later changes enter
-     * through authorized intake. The count places comments sharing the
-     * trigger's one-second timestamp before or after it.
-     */
+    /** Body observed with an event trigger or its recovery; later edits require authorized intake. */
     issueBodySnapshot?: { body: string | null };
     // GitHub login of the actor that triggered processing. For webhooks: the
     // sender (label applier). For polling with a whitelist: the label applier
@@ -62,8 +58,8 @@ export interface DetectedIssue {
     // Stable GitHub ID for the verified trigger actor. Jobs omit ownership when
     // this cannot be established, so user-scoped queue views fail closed.
     triggeredById?: string;
-    // How this issue was detected: 'webhook' (label event) or 'polling'.
-    source?: 'webhook' | 'polling';
+    // Recovery scans resolve the actor by timeline like polling, but still receive late updates.
+    source?: 'webhook' | 'webhook-recovery' | 'polling';
     // Set only when the producer saw the trigger applied after any stale
     // `-cancelled`/`<trigger>-processing` marker. Without it, the issue stays excluded.
     triggerReapplied?: boolean;

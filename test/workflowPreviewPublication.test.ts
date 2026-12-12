@@ -28,6 +28,7 @@ const noOp = async () => undefined;
 const log = { debug() {}, info() {}, warn() {}, error() {} };
 const unreachableCoreExport = (name: string) => () => { throw new Error(`${name} is not used by these preview tests`); };
 
+await mock.module('../src/jobs/issueJob/config.js', { namedExports: { redisClient: {} } });
 await mock.module('@propr/core', {
     namedExports: {
         ...pushSalvageExports,
@@ -60,6 +61,9 @@ await mock.module('@propr/core', {
         renderVisualPreviewSection: () => '',
         renderVisualPreviewUploadFailureSection: () => '',
         db: noOp,
+        readIssueUpdates: async () => [], retainIssueUpdateDrain: noOp, releaseIssueUpdateDrain: noOp,
+        drainIssueUpdatesToPullRequest: async () => [], directIssueUpdateToPullRequest: noOp,
+        isAuthorizedIssueUpdateComment: async () => false, resolveIssueUpdateOrder: noOp,
         AI_COMMIT_AUTHOR: { name: 'ProPR AI', email: 'ai@propr.dev' },
         TaskStates: { CANCELLED: 'cancelled', COMPLETED: 'completed' },
         VISUAL_PREVIEW_SLOT: '<!-- slot -->',

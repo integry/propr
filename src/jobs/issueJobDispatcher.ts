@@ -451,6 +451,7 @@ async function handleDispatchFailure(
 
 /** Children keep the trigger-time body and update boundary across dispatch retries. */
 function issueUpdateFields(issueRef: IssueJobData, timestamp: number, issue: CurrentIssueData): Pick<IssueJobData, 'issueUpdatesSince' | 'issueBodySnapshot'> {
+    if (issueRef.pollingOnly) return {};
     return { issueUpdatesSince: issueRef.issueUpdatesSince ?? timestamp, issueBodySnapshot: issueRef.issueBodySnapshot ?? { body: issue.data.body ?? null } };
 }
 

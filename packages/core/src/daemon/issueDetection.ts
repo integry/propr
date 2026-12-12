@@ -129,7 +129,8 @@ function authorizeTrigger(issue: DetectedIssue, repository: string, log: Logger)
 }
 
 /** The trigger-time body and the boundary after which issue updates go through authorized intake. */
-function issueUpdateJobFields(issue: DetectedIssue, timestamp: number): { issueBodySnapshot?: DetectedIssue['issueBodySnapshot']; issueUpdatesSince: number } {
+function issueUpdateJobFields(issue: DetectedIssue, timestamp: number): Pick<IssueJobData, 'pollingOnly' | 'issueBodySnapshot' | 'issueUpdatesSince'> {
+    if (issue.source === 'polling') return { pollingOnly: true };
     return { ...(issue.issueBodySnapshot ? { issueBodySnapshot: issue.issueBodySnapshot } : {}), issueUpdatesSince: Date.parse(issue.updatedAt) || timestamp };
 }
 
@@ -308,7 +309,7 @@ export async function processDetectedIssue(
 
 export async function fetchIssuesForRepo(
     octokit: PaginatedOctokitInstance, repoFullName: string, correlationId: string,
-    recovery?: { issueNumbers: ReadonlySet<number>; includeOtherIssues?: boolean; onNoLongerEligible: (numbers: number[]) => Promise<void> },
+    recovery?: { issueNumbers: ReadonlySet<number>; includeOtherIssues?: boolean; eventIntake?: boolean; onNoLongerEligible: (numbers: number[]) => Promise<void> },
 ): Promise<DetectedIssue[]> {
     const correlatedLogger: Logger = logger.withCorrelation(correlationId);
     const [owner, repo] = repoFullName.split('/');
@@ -435,10 +436,11 @@ export async function fetchIssuesForRepo(
                     labels,
                     createdAt: issue.created_at,
                     updatedAt: issue.updated_at,
-                    issueBodySnapshot: { body: issue.body ?? null },
+                    ...(recovery?.eventIntake
+                        ? { source: 'webhook-recovery' as const, issueBodySnapshot: { body: issue.body ?? null } }
+                        : { source: 'polling' as const }),
                     ...(triggeredBy ? { triggeredBy } : {}),
                     ...(labelApplier ? { triggeredById: labelApplier.userId } : {}),
-                    source: 'polling' as const,
                     // The stale-marker gate above already required newer trigger evidence.
                     ...(stale ? { triggerReapplied: true } : {}),
                     ...(renewedTrigger ? { renewedTrigger } : {})
