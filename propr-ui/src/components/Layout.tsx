@@ -186,26 +186,26 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
       {/* Mobile Overlay */}
       {isSidebarOpen && (
         <div
-          className="fixed inset-0 bg-gray-600 bg-opacity-75 z-20 lg:hidden"
+          className="fixed inset-0 bg-slate-900/40 backdrop-blur-sm z-[45] lg:hidden"
           onClick={() => setIsSidebarOpen(false)}
         />
       )}
 
       {/* Sidebar - Responsive */}
       {!hideSidebar && <aside className={`
-        fixed lg:static inset-y-0 left-0 z-30
-        desktop-sidebar flex flex-col w-60 bg-white border-r border-gray-200 shadow-sm
-        transform transition-transform duration-200 ease-in-out
-        ${isSidebarOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'}
+        fixed lg:static inset-y-0 left-0 z-50 lg:z-30
+        desktop-sidebar flex flex-none flex-col w-60 bg-white border-r border-slate-200 max-lg:pb-[env(safe-area-inset-bottom)]
+        transform transition-transform duration-200 ease-in-out motion-reduce:transition-none
+        ${isSidebarOpen ? 'translate-x-0' : 'invisible -translate-x-full lg:visible lg:translate-x-0'}
       `}>
         {desktop && <div className="desktop-sidebar-drag-region" aria-hidden="true" />}
-        {!desktop && <div className="desktop-sidebar-header flex flex-none items-center justify-between px-4 py-4 sm:py-6 h-12 sm:h-16">
+        {!desktop && <div className="desktop-sidebar-header flex flex-none items-center justify-between px-4 h-16">
           <Link to="/" className="flex items-center" aria-label="ProPR dashboard">
             <img src={publicAssetUrl('/media/logo-and-name.png')} alt="ProPR" className="h-8 w-auto" />
           </Link>
           <button
             onClick={() => setIsSidebarOpen(false)}
-            className="lg:hidden text-gray-500 hover:text-gray-700 p-1"
+            className="-mr-2 flex h-11 w-11 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-900 lg:hidden"
             aria-label="Close menu"
           >
             <CloseIcon className={`${SIDEBAR_ICON_STROKE_CLASS} w-6 h-6`} />
@@ -218,24 +218,20 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
           {/* Usage and account information stay at the bottom, with metadata
               last. mt-auto absorbs the space below navigation. When the window
               is too short for every item, Usage steps down to one row per provider. */}
-          <div ref={usageFit.bottomRef} className="mt-auto flex flex-none flex-col">
+          <div ref={usageFit.bottomRef} className="mt-auto flex max-h-[60%] flex-none flex-col overflow-y-auto scrollbar-thin">
           {(isDemoMode || canManageAgents) && (
             <div ref={usageFit.usageRef} className="flex-none">
               <AgentTankSidebar
                 allowManualRefresh={!isDemoMode}
                 scrollable={Boolean(desktop)}
                 layout={usageFit.usageLayout}
-                className="desktop-sidebar-usage"
+                className="desktop-sidebar-usage border-t border-slate-200"
               />
             </div>
           )}
           {user && (
-            // The interactive account block is its own group, detached from
-            // the usage widget by an mt-4 whitespace spacer —
-            // zone separation is whitespace, never a line. pr-2.5 (10px) + the
-            // 6px glyph inset inside the 28px logout button puts the logout
-            // icon's right edge on the sidebar's shared 16px rail, aligned with
-            // the nav badges and the Usage refresh icon.
+            // The avatar and logout icon share the navigation's 16px rail.
+            // Expand the logout hit area toward the edge on touch layouts.
             <div className={`desktop-sidebar-profile ${accountGap} flex flex-none items-center justify-between gap-2 py-2 pl-3 pr-2.5`}>
               <a
                 href={`https://github.com/${user.username}`}
@@ -258,7 +254,7 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
               <button
                 type="button"
                 onClick={logout}
-                className="flex h-7 w-7 flex-none items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-red-50 hover:text-red-600"
+                className="flex h-7 w-7 flex-none items-center justify-center rounded-md text-slate-500 transition-colors hover:bg-red-50 hover:text-red-600 touch:-mr-2 touch:h-11 touch:w-11"
                 aria-label="Logout"
                 title="Logout"
               >
@@ -284,7 +280,7 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
               </a>{' '}
               v{__APP_VERSION__}
             </div>
-            <div className="text-[10px] text-slate-400">© {new Date().getFullYear()} Rinalds Uzkalns</div>
+            <div className="text-[10px] text-slate-500">© {new Date().getFullYear()} Rinalds Uzkalns</div>
           </footer>}
           </div>
         </div>

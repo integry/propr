@@ -31,7 +31,7 @@ interface TriageVerdictCardProps {
   paneControls?: React.ReactNode;
 }
 
-const SECTION_HEADING = 'text-[11px] font-bold uppercase tracking-wider text-slate-500';
+const SECTION_HEADING = 'text-sm font-semibold tracking-tight text-ink';
 
 const pluralize = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;
 
@@ -242,8 +242,8 @@ const TriageVerdictCard: React.FC<TriageVerdictCardProps> = ({
 
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="triage-verdict-card">
-      <header className="flex-none border-b border-slate-200 px-5 py-3">
-        <div className="flex min-w-0 items-center gap-2 text-xs leading-5 text-slate-500">
+      <header className="flex-none border-b border-hairline px-5 py-4">
+        <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs leading-5 text-muted">
           <span className="min-w-0 truncate font-medium text-slate-700" title={notificationRepository(notification)}>
             {notificationRepository(notification)}
           </span>
@@ -254,12 +254,11 @@ const TriageVerdictCard: React.FC<TriageVerdictCardProps> = ({
               <ExternalLink className="h-3 w-3" aria-hidden="true" />
             </a>
           ) : <span className="flex-none"><ReferenceChip title={reference.title}>{reference.label}</ReferenceChip></span>)}
-          <span className="flex-none text-slate-300" aria-hidden="true">·</span>
-          <span className="inline-flex min-w-0 items-center gap-1.5" data-testid="triage-status">
+          <span className={`inline-flex min-w-0 items-center gap-1.5 font-medium ${status.textClassName}`} data-testid="triage-status">
             <span className={`h-2 w-2 flex-none rounded-full ${status.className}`} aria-hidden="true" />
-            <span className="truncate">{notificationKindLabel(notification)} · {status.label}</span>
+            <span className="break-words">{notificationKindLabel(notification)} · {status.label}</span>
           </span>
-          <time className="flex-none" dateTime={notification.occurredAt} title={formatDateTime(notification.occurredAt)}>
+          <time className="flex-none tabular-nums" dateTime={notification.occurredAt} title={formatDateTime(notification.occurredAt)}>
             {formatRelativeTime(notification.occurredAt)}
           </time>
           {/* Done removes the item for good, so it neither looks like nor sits beside Close, which only hides the pane. */}
@@ -268,7 +267,7 @@ const TriageVerdictCard: React.FC<TriageVerdictCardProps> = ({
               <button
                 type="button"
                 onClick={() => onDismiss(notification.id)}
-                className="inline-flex h-7 items-center gap-1 rounded-md border border-slate-300 px-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
+                className="inline-flex h-8 items-center gap-1 rounded-md border border-hairline px-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
                 title="Dismiss from the Inbox (x)"
               >
                 <Check className="h-3.5 w-3.5" aria-hidden="true" />
@@ -280,10 +279,10 @@ const TriageVerdictCard: React.FC<TriageVerdictCardProps> = ({
             )}
           </div>
         </div>
-        <h2 className="mt-1 break-words text-base font-semibold leading-6 text-slate-950">{notification.title}</h2>
+        <h2 className="mt-2 text-lg font-semibold leading-6 tracking-tight text-ink [overflow-wrap:anywhere]">{notification.title}</h2>
       </header>
 
-      <div className="min-h-0 flex-1 space-y-6 overflow-y-auto px-5 py-4">
+      <div className="min-h-0 flex-1 space-y-6 overflow-y-auto px-5 py-5">
         <TriageSummary notification={notification} summary={details?.summary ?? null} />
         {/* The notification carries one preview; the run's history has them all. */}
         <TaskVisualPreviews
@@ -293,7 +292,7 @@ const TriageVerdictCard: React.FC<TriageVerdictCardProps> = ({
         {diff && <VisualDiff diff={diff} />}
       </div>
 
-      <footer className="flex flex-none flex-wrap items-center gap-3 border-t border-slate-200 px-5 py-3">
+      <footer className="flex flex-none flex-wrap items-center gap-3 border-t border-hairline bg-slate-50 px-5 py-3">
         {taskId && (
           <Link
             to={taskPath(taskId)}
@@ -309,7 +308,7 @@ const TriageVerdictCard: React.FC<TriageVerdictCardProps> = ({
           readRuns={readRuns}
           mutationsEnabled={mutationsEnabled}
           onCommandSent={() => onCommandSent(notification.id)}
-          className="ml-auto"
+          className="ml-auto flex-wrap"
         />
       </footer>
     </div>

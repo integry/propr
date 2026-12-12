@@ -98,14 +98,14 @@ const BottomSheet: React.FC<BottomSheetProps> = ({ id, title, titleIcon, closeLa
         aria-modal="true"
         aria-labelledby={`${id}-title`}
         tabIndex={-1}
-        className="absolute inset-x-0 bottom-0 z-50 max-h-[min(90vh,44rem,100%)] overflow-y-auto scroll-pt-16 rounded-t-2xl bg-white pb-[calc(1.25rem+env(safe-area-inset-bottom))] shadow-2xl animate-sheet-up motion-reduce:animate-none [@container(max-height:6.75rem)]:scroll-pt-0 [@container(max-height:6.75rem)]:pb-0"
+        className="absolute inset-x-0 bottom-0 z-50 max-h-[min(90vh,44rem,100%)] overflow-y-auto overscroll-contain scroll-pt-16 rounded-t-2xl bg-white pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] pb-[calc(1.25rem+env(safe-area-inset-bottom))] shadow-2xl animate-sheet-up motion-reduce:animate-none [@container(max-height:6.75rem)]:scroll-pt-0 [@container(max-height:6.75rem)]:pb-0"
       >
         <div className="sticky top-0 z-10 flex items-center gap-1 border-b border-slate-200 bg-white px-4 py-3 [@container(max-height:6.75rem)]:static">
           {onBack && (
             <button
               type="button"
               onClick={onBack}
-              className="-ml-2 rounded-md p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500"
+              className="-my-1 -ml-2 flex h-11 w-11 flex-none items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500"
               aria-label={backLabel}
             >
               <ChevronLeft className="h-5 w-5" aria-hidden="true" />

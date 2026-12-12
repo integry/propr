@@ -160,6 +160,9 @@ describe('Inbox page', () => {
     renderInbox();
 
     await screen.findByRole('heading', { level: 3, name: 'Improve Inbox notifications' });
+    // Count includes the collapsed System item, not just visible articles.
+    expect(screen.getByText('3 unread')).toBeVisible();
+    expect(screen.queryByText('Esc', { selector: 'kbd' })).not.toBeInTheDocument();
     expect(screen.getAllByRole('heading', { level: 2 }).map(heading => heading.textContent)).toEqual(['System1']);
     expect(screen.getAllByRole('article').map(article => article.getAttribute('aria-label'))).toEqual([
       'Improve Inbox notifications',

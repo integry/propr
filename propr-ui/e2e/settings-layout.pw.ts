@@ -416,3 +416,19 @@ test('agent watchdog thresholds save as overrides of the environment defaults', 
     await section.screenshot({ animations: 'disabled', path: path.join(directory, 'agent-watchdog-settings.png') });
   }
 });
+
+test('keeps long settings searches inside the phone pane and returns focus on clear', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 740 });
+  await installSettingsFixture(page);
+  await page.goto('/settings');
+  await expect(page.getByRole('heading', { name: 'Settings', level: 1, exact: true })).toBeVisible();
+  const search = page.getByRole('searchbox', { name: 'Search settings' });
+  await search.fill('x'.repeat(120));
+  await expect(page.getByRole('heading', { name: 'No settings found' })).toBeVisible();
+  expect(await page.locator('[data-settings-scroll]').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  await capture(page, 'settings-search-phone');
+  await page.getByRole('button', { name: 'Clear settings search' }).click();
+  await expect(search).toHaveValue('');
+  await expect(search).toBeFocused();
+  await expect(page.getByRole('tab', { name: 'Workflow & PR rules' })).toBeVisible();
+});

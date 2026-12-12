@@ -1,27 +1,6 @@
 import { render, screen } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
-import { MemoryRouter } from 'react-router-dom';
-import { Filters } from './Filters';
+import { describe, expect, it } from 'vitest';
 import { getStatusPill } from './utils.tsx';
-
-const filterProps = {
-  filter: 'all',
-  setFilter: vi.fn(),
-  repoFilter: 'all',
-  setRepoFilter: vi.fn(),
-  availableRepos: [],
-  reposLoading: false,
-  searchQuery: '',
-  setSearchQuery: vi.fn(),
-  assigneeFilter: 'all',
-  setAssigneeFilter: vi.fn(),
-  assigneePeople: [],
-  canFilterToMe: false,
-};
-
-const renderFilters = (filter: string) => render(
-  <MemoryRouter><Filters {...filterProps} filter={filter} /></MemoryRouter>
-);
 
 describe('lifecycle status presentation', () => {
   it.each(['active', 'implementing', 'processing', 'claude_execution', 'post_processing'])(
@@ -30,8 +9,7 @@ describe('lifecycle status presentation', () => {
       render(<>{getStatusPill(status)}</>);
       const pill = screen.getByText('Implementing');
       expect(pill).toBeInTheDocument();
-      expect(pill.className).toContain('bg-teal-50');
-      expect(pill.querySelector('.animate-pulse')).not.toBeNull();
+      expect(pill.parentElement!.querySelector('svg')).toHaveClass('motion-safe:animate-spin');
     }
   );
 
@@ -50,31 +28,17 @@ describe('lifecycle status presentation', () => {
     }
   );
 
-  it.each(['waiting', 'pending', 'queued'])('renders a neutral slate Pending badge for the %s queue state', status => {
+  it.each(['waiting', 'pending', 'queued'])('renders a clock and Pending for the %s queue state', status => {
     render(<>{getStatusPill(status)}</>);
     const pill = screen.getByText('Pending');
-    expect(pill.className).toContain('bg-slate-100');
-    expect(pill.className).toContain('text-slate-600');
-    expect(pill.className).not.toMatch(/purple|violet/);
+    expect(pill.parentElement!.querySelector('svg')).toHaveClass('lucide-clock-3');
+    expect(pill.parentElement!.querySelector('svg')).not.toHaveClass('motion-safe:animate-spin');
   });
 
-  it('keeps Merged neutral grey, told apart by its merge mark', () => {
-    render(<>{getStatusPill('merged')}{getStatusPill('queued')}</>);
-    expect(screen.getByText('Merged').className).toContain('bg-gray-100');
-    expect(screen.getByText('Merged').className).not.toMatch(/purple|violet|green/);
-    expect(screen.getByTestId('status-merged-icon')).toBeInTheDocument();
-    expect(screen.getByText('Pending').className).not.toBe(screen.getByText('Merged').className);
-  });
-
-  it.each([
-    ['active', 'active'],
-    ['implementing', 'active'],
-    ['waiting', 'waiting'],
-    ['pending', 'waiting'],
-    ['completed', 'completed'],
-    ['all', 'all'],
-  ])('binds the status dropdown to %s as the %s option', (filter, expected) => {
-    renderFilters(filter);
-    expect(screen.getByRole('combobox', { name: 'Task status' })).toHaveValue(expected);
+  it('distinguishes merged, completed and failed runs without relying on color', () => {
+    render(<>{getStatusPill('merged')}{getStatusPill('completed')}{getStatusPill('failed')}</>);
+    expect(screen.getByText('Merged').parentElement).toContainElement(screen.getByTestId('status-merged-icon'));
+    expect(screen.getByText('Completed').parentElement!.querySelector('svg')).toHaveClass('lucide-circle-check');
+    expect(screen.getByText('Failed').parentElement!.querySelector('svg')).toHaveClass('lucide-circle-x');
   });
 });

@@ -1,4 +1,4 @@
-import React, { useCallback } from 'react';
+import React, { useCallback, useId } from 'react';
 import { Layers } from 'lucide-react';
 import { DEFAULT_MODEL_MAX_TOKENS, getContextTokenBudget } from '../../hooks/contextRefreshUtils';
 import { formatTokenAmount } from './tokenFormat';
@@ -67,6 +67,7 @@ const LEVEL_CONFIGS: Record<LevelType, ContextLevelConfig> = {
 };
 
 export const ContextLevelSlider: React.FC<ContextLevelSliderProps> = ({ value, onChange, hideCostLabels, modelMaxTokens, compact }) => {
+  const rangeId = useId();
   // Get the current level type and config
   const levelType = getLevelType(value);
   const config = LEVEL_CONFIGS[levelType];
@@ -92,13 +93,13 @@ export const ContextLevelSlider: React.FC<ContextLevelSliderProps> = ({ value, o
     return (
       <div className="space-y-2">
         <div className="flex items-center justify-between gap-3">
-          <label htmlFor="context-scope-range" className="text-xs text-slate-500">Scope</label>
+          <label htmlFor={rangeId} className="text-xs text-slate-500">Scope</label>
           <span className="text-xs font-medium tabular-nums text-slate-800" data-testid="context-scope-descriptor">
             {value}% <span className="font-normal text-slate-500">({config.label})</span>
           </span>
         </div>
         <input
-          id="context-scope-range"
+          id={rangeId}
           type="range"
           min={10}
           max={100}
@@ -122,7 +123,7 @@ export const ContextLevelSlider: React.FC<ContextLevelSliderProps> = ({ value, o
       <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-2">
           <Layers className="w-3.5 h-3.5 sm:w-4 sm:h-4 flex-shrink-0 text-gray-500" />
-          <label className="text-xs sm:text-sm font-medium text-gray-700">
+          <label htmlFor={rangeId} className="text-xs font-medium text-slate-700 sm:text-sm">
             Context Scope
           </label>
           <span className="text-xs font-medium tabular-nums px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
@@ -142,34 +143,39 @@ export const ContextLevelSlider: React.FC<ContextLevelSliderProps> = ({ value, o
       {/* Slider with Gradient Track */}
       <div className="space-y-1">
         <input
+          id={rangeId}
           type="range"
           min={10}
           max={100}
           step={10}
           value={value}
           onChange={handleSliderChange}
+          aria-valuetext={`${value}% (${config.label})`}
           className="context-slider w-full h-2 rounded-lg cursor-pointer"
         />
         {/* Enlarged text can make the three shortcuts wider than the pane; they wrap rather than run off its edge. */}
         <div className="flex flex-wrap justify-between gap-x-3 text-xs">
           <button
             type="button"
+            aria-pressed={levelType === 'focused'}
             onClick={() => handleLabelClick(20)}
-            className={`transition-colors text-left ${levelType === 'focused' ? 'text-sky-400 font-medium' : 'text-gray-400 hover:text-gray-600'}`}
+            className={`transition-colors text-left ${levelType === 'focused' ? 'text-teal-800 font-semibold' : 'text-slate-600 hover:text-teal-800'}`}
           >
             Focused
           </button>
           <button
             type="button"
+            aria-pressed={levelType === 'expanded'}
             onClick={() => handleLabelClick(50)}
-            className={`transition-colors text-center ${levelType === 'expanded' ? 'text-blue-500 font-medium' : 'text-gray-400 hover:text-gray-600'}`}
+            className={`transition-colors text-center ${levelType === 'expanded' ? 'text-teal-800 font-semibold' : 'text-slate-600 hover:text-teal-800'}`}
           >
             Expanded
           </button>
           <button
             type="button"
+            aria-pressed={levelType === 'fullscan'}
             onClick={() => handleLabelClick(90)}
-            className={`transition-colors text-right ${levelType === 'fullscan' ? 'text-indigo-600 font-medium' : 'text-gray-400 hover:text-gray-600'}`}
+            className={`transition-colors text-right ${levelType === 'fullscan' ? 'text-teal-800 font-semibold' : 'text-slate-600 hover:text-teal-800'}`}
           >
             Full Scan
           </button>

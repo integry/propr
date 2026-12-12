@@ -38,15 +38,15 @@ export const SettingsSection: React.FC<SettingsSectionProps> = ({
   const headingId = useId();
   return (
     <section aria-labelledby={headingId} className={className}>
-      <div className={`mb-4 flex items-center justify-between gap-3 ${SETTINGS_SECTION_DIVIDER}`}>
-        <h4 id={headingId} className={`flex items-center gap-2 ${SETTINGS_SECTION_TITLE}`}>
+      <div className={`mb-4 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 ${SETTINGS_SECTION_DIVIDER}`}>
+        <h4 id={headingId} className={`flex min-w-0 items-center gap-2 [overflow-wrap:anywhere] ${SETTINGS_SECTION_TITLE}`}>
           {icon}
           {title}
         </h4>
         {status}
       </div>
       {description && (
-        <p className="mb-5 max-w-2xl text-[12px] leading-5 text-slate-500">{description}</p>
+        <p className="mb-5 max-w-2xl text-[13px] leading-5 text-muted [overflow-wrap:anywhere]">{description}</p>
       )}
       {children}
     </section>
@@ -114,7 +114,7 @@ export const SettingsCheckboxField: React.FC<SettingsCheckboxFieldProps> = ({
     />
     <div className="min-w-0">
       <label className={`${SETTINGS_LABEL} cursor-pointer`} htmlFor={id}>{label}</label>
-      {helperText && <p className="mt-1 text-[12px] leading-5 text-slate-500">{helperText}</p>}
+      {helperText && <p className={SETTINGS_HELPER}>{helperText}</p>}
       {children}
     </div>
   </div>
@@ -143,7 +143,7 @@ interface SettingsStatusProps {
 export const SettingsStatus: React.FC<SettingsStatusProps> = ({ tone, children, role, className }) => (
   <span
     role={role}
-    className={`inline-flex items-center gap-2 whitespace-nowrap text-[12px] ${
+    className={`inline-flex min-w-0 items-center gap-2 text-xs leading-5 [overflow-wrap:anywhere] ${
       tone === 'error' ? 'text-red-600' : 'text-slate-500'
     } ${className || ''}`}
   >

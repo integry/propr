@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Loader2 } from 'lucide-react';
+import { useVisualViewportFrame } from '../../hooks/useVisualViewportFrame';
 import { inertOutside } from '../../utils/modalBackground';
 
 interface AgentConfirmDialogProps {
@@ -17,8 +18,8 @@ interface AgentConfirmDialogProps {
 }
 
 const TONE_CLASSES = {
-  primary: 'bg-teal-600 hover:bg-teal-700 focus-visible:ring-teal-500',
-  danger: 'bg-red-600 hover:bg-red-700 focus-visible:ring-red-500',
+  primary: 'bg-teal-600 hover:bg-teal-700 focus-visible:ring-teal-600',
+  danger: 'bg-red-600 hover:bg-red-700 focus-visible:ring-red-600',
 } as const;
 
 /**
@@ -30,6 +31,8 @@ export const AgentConfirmDialog: React.FC<AgentConfirmDialogProps> = ({
   title, children, confirmLabel, cancelLabel = 'Cancel', tone = 'primary', busy = false, onConfirm, onCancel,
 }) => {
   const titleId = useId();
+  const layerRef = useRef<HTMLDivElement>(null);
+  useVisualViewportFrame(layerRef);
   const dialogRef = useRef<HTMLDivElement>(null);
   const cancelRef = useRef(onCancel);
   const busyRef = useRef(busy);
@@ -69,18 +72,18 @@ export const AgentConfirmDialog: React.FC<AgentConfirmDialogProps> = ({
   }, []);
 
   return createPortal(
-    <div className="app-modal-layer fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
-      <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1} className="max-h-full w-full max-w-md overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-2xl outline-none">
+    <div ref={layerRef} className="app-modal-layer fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-3 sm:p-4 data-[visual-viewport=clipped]:p-1">
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1} className="max-h-full w-full min-w-0 max-w-md overflow-y-auto overscroll-contain rounded-xl border border-hairline bg-white shadow-xl outline-none [overflow-wrap:anywhere]">
         <div className="px-5 py-4">
-          <h2 id={titleId} className="text-base font-semibold text-slate-900">{title}</h2>
+          <h2 id={titleId} className="text-base font-semibold tracking-tight text-ink">{title}</h2>
           <div className="mt-2 text-sm text-slate-600">{children}</div>
         </div>
-        <div className="flex justify-end gap-2 border-t border-slate-200 bg-slate-50 px-5 py-3">
+        <div className="flex flex-wrap justify-end gap-2 border-t border-hairline bg-slate-50 px-5 py-3">
           <button
             type="button"
             onClick={onCancel}
             disabled={busy}
-            className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-700 hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
+            className="ledger-control max-w-full px-3 py-1.5 text-sm font-medium hover:bg-slate-50 touch:min-h-11"
           >
             {cancelLabel}
           </button>
@@ -88,9 +91,9 @@ export const AgentConfirmDialog: React.FC<AgentConfirmDialogProps> = ({
             type="button"
             onClick={onConfirm}
             disabled={busy}
-            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium text-white focus:outline-none focus-visible:ring-2 disabled:opacity-60 ${TONE_CLASSES[tone]}`}
+            className={`inline-flex max-w-full items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 disabled:opacity-60 touch:min-h-11 ${TONE_CLASSES[tone]}`}
           >
-            {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+            {busy && <Loader2 className="h-3.5 w-3.5 flex-none animate-spin" aria-hidden="true" />}
             {confirmLabel}
           </button>
         </div>

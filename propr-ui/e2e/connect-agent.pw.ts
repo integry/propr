@@ -84,6 +84,20 @@ test('public setup shows app activity and supports copying a snippet', async ({ 
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(`codex mcp add propr --url ${resource}`);
 });
 
+test('a long connected app name and its activity fit a phone', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 720 });
+  const name = `long-alias-${'w'.repeat(48)}`;
+  await installFixture(page, () => ({
+    ...publicSetup, apps: [{ id: 'grant-1', name, lastUsedAt: '2026-11-28T15:15:00Z' }],
+  }));
+  await page.goto('/connect-agent');
+  const app = page.getByRole('listitem').filter({ hasText: name });
+  await expect(app).toContainText('Last used');
+  expect(await page.getByRole('main').evaluate(main => main.scrollWidth <= main.clientWidth + 1)).toBe(true);
+  await expect(app.getByText(name)).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Manage access' })).toBeVisible();
+});
+
 test('disabled setup stays visible for administrators', async ({ page }) => {
   await installFixture(page, () => ({ ...publicSetup, enabled: false, connectedAppsUrl: null }), true);
   await page.goto('/connect-agent');

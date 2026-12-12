@@ -108,7 +108,7 @@ describe('Layout Logs navigation group', () => {
 
     const header = logsHeader();
     expect(header).toHaveAttribute('aria-expanded', 'true');
-    expect(header.className).toContain('bg-slate-50');
+    expect(header.className).toContain('bg-teal-600/10');
   });
 
   it('keeps the group marked active while collapsed inside it', () => {
@@ -117,7 +117,7 @@ describe('Layout Logs navigation group', () => {
     fireEvent.click(logsHeader());
 
     expect(logsHeader()).toHaveAttribute('aria-expanded', 'false');
-    expect(logsHeader().className).toContain('bg-slate-50');
+    expect(logsHeader().className).toContain('bg-teal-600/10');
   });
 
   it('remembers the expanded state for the session', () => {
@@ -134,8 +134,8 @@ describe('Layout Logs navigation group', () => {
   it('keeps the LLM Log route active exactly as before', () => {
     renderLayout('/llm-logs');
 
-    expect(screen.getByRole('link', { name: 'LLM Log' }).className).toContain('bg-slate-50');
-    expect(screen.getByRole('link', { name: 'MCP Log' }).className).not.toContain('bg-slate-50');
+    expect(screen.getByRole('link', { name: 'LLM Log' }).className).toContain('bg-teal-600/10');
+    expect(screen.getByRole('link', { name: 'MCP Log' }).className).not.toContain('bg-teal-600/10');
   });
 
   it('hides MCP Log from a user without the instance settings permission', () => {

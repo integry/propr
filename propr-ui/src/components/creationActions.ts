@@ -1,8 +1,8 @@
-import { ScrollText, Target, Workflow, Zap } from 'lucide-react';
+import { Plus, ScrollText, Target, Workflow } from 'lucide-react';
 import { matchPath } from 'react-router-dom';
 
 export const creationActions = [
-  { id: 'task', label: 'New task', to: '/tasks/new', icon: Zap },
+  { id: 'task', label: 'New task', to: '/tasks/new', icon: Plus },
   { id: 'plan', label: 'New plan', to: '/studio/new', icon: ScrollText },
   { id: 'goal', label: 'New goal', to: '/goals?new=1', icon: Target },
   { id: 'automation', label: 'New automation', to: '/automations/new', icon: Workflow },

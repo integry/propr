@@ -21,7 +21,7 @@ import { useSearchParams } from 'react-router-dom';
 import { getAgentTankHistory, type AgentTankHistoryResponse } from '../../api/revertApi';
 import { useLiveResource } from '../../hooks/useLiveResource';
 import { getProviderDisplayName } from '../agentTankMetrics';
-import { SectionHeading } from '../Dashboard/sectionPrimitives';
+import { PeriodButton, SectionHeading } from '../Dashboard/sectionPrimitives';
 import { SkeletonBlock } from '../ui/Skeleton';
 import { SystemAlert } from '../ui/SystemAlert';
 import { flattenUsageHistory, readableSeriesLabel, usageMetricLabel, usageSeriesStyle } from '../usageHistory/usageHistoryModel';
@@ -81,26 +81,22 @@ function useUsageHistoryRead(range: UsageRange): ReadState {
 }
 
 /** A legend chip shows its whole label: it may wrap inside a narrow pane, never truncate. */
-const chipClass = (on: boolean) => `inline-flex min-h-7 max-w-full items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-left text-xs transition-colors ${
-  on ? 'border-slate-300 bg-white text-slate-700' : 'border-slate-200 bg-slate-50 text-slate-400 line-through decoration-slate-300'
+const chipClass = (on: boolean) => `inline-flex min-h-8 max-w-full items-center gap-1.5 rounded-md border px-2.5 py-0.5 text-left text-xs transition-colors ${
+  on ? 'border-hairline bg-white text-slate-700 hover:border-teal-300' : 'border-slate-200 bg-slate-50 text-muted line-through decoration-slate-300'
 }`;
 
 const RangeSelector: React.FC<{ value: UsageRange; onChange: (range: UsageRange) => void }> = ({ value, onChange }) => (
-  <div className="inline-flex rounded-sm bg-slate-200/70 p-0.5" role="group" aria-label="Usage history range">
+  <div className="inline-flex gap-1" role="group" aria-label="Usage history range">
     {USAGE_RANGES.map(option => (
-      <button
+      <PeriodButton
         key={option}
-        type="button"
         aria-pressed={value === option}
         aria-label={`Quota usage, ${USAGE_RANGE_LABELS[option].toLowerCase()}`}
         title={USAGE_RANGE_LABELS[option]}
         onClick={() => onChange(option)}
-        className={`touch-hit rounded-sm px-2 py-0.5 text-xs font-semibold transition-colors touch:min-w-8 ${
-          value === option ? 'bg-white text-slate-800' : 'text-slate-500 hover:text-slate-700'
-        }`}
       >
         {option}
-      </button>
+      </PeriodButton>
     ))}
   </div>
 );
@@ -162,12 +158,12 @@ const AgentUsageHistory: React.FC = () => {
   return (
     <section aria-labelledby="analytics-usage-heading" className="min-w-0 border-b border-slate-200" data-testid="analytics-usage-history">
       <SectionHeading id="analytics-usage-heading" title={`Quota usage · ${USAGE_RANGE_LABELS[view.range]}`}>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             aria-pressed={showTable}
             onClick={() => setShowTable(value => !value)}
-            className="touch-hit rounded-sm px-2 py-0.5 text-xs font-semibold text-slate-500 hover:text-slate-700"
+            className="touch-hit rounded-md border border-hairline bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:border-teal-300 hover:text-teal-700"
           >
             {showTable ? 'Chart' : 'Table'}
           </button>
@@ -182,7 +178,7 @@ const AgentUsageHistory: React.FC = () => {
             {agents.map(agent => {
               const agentOn = !view.hiddenAgents.has(agent);
               return (
-                <div key={agent} className="flex flex-wrap items-center gap-1.5">
+                <div key={agent} className="flex min-w-0 flex-wrap items-center gap-1.5">
                   {agents.length > 1 && (
                     <button
                       type="button"

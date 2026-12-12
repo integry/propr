@@ -9,19 +9,19 @@ function PluginCard({ view }: { view: PluginView }) {
   const manifest = view.manifest;
   const name = manifest?.name ?? view.id;
   return (
-    <li data-testid="plugin-card">
+    <li data-testid="plugin-card" className="min-w-0">
       <Link to={pluginPath(view.id)} aria-label={`${name}: open`}
-        className="flex h-full gap-3 rounded-lg border border-slate-200 bg-white p-4 hover:border-teal-600 hover:bg-teal-50/30 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-600">
-        <PluginIcon category={manifest?.category} />
-        <span className="min-w-0 flex-1 space-y-1">
-          <span className="flex flex-wrap items-center gap-2">
-            <span className="font-semibold text-slate-900">{name}</span>
-            <PluginStateBadge view={view} />
+        className="ledger-panel block h-full p-4 transition-colors [overflow-wrap:anywhere] hover:border-teal-600 hover:bg-teal-50/30 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700">
+        <span className="flex flex-wrap items-center gap-3">
+          <PluginIcon category={manifest?.category} />
+          <span className="min-w-0 flex-1 basis-28">
+            <span className="block font-semibold text-ink">{name}</span>
+            {manifest && <span className="block text-xs text-muted">{CATEGORY_LABELS[manifest.category]}</span>}
           </span>
-          <span className="block text-sm text-slate-600 [overflow-wrap:anywhere]">
-            {manifest?.description ?? 'No longer in this ProPR version. It can only be disabled or uninstalled.'}
-          </span>
-          {manifest && <span className="block text-xs text-slate-500">{CATEGORY_LABELS[manifest.category]}</span>}
+          <PluginStateBadge view={view} />
+        </span>
+        <span className="mt-3 block text-sm leading-5 text-slate-600">
+          {manifest?.description ?? 'No longer in this ProPR version. It can only be disabled or uninstalled.'}
         </span>
       </Link>
     </li>
@@ -52,7 +52,7 @@ export function PluginCatalog({ plugins }: { plugins: PluginView[] }) {
       </div>
       {plugins.length === 0 && <p className="text-sm text-slate-500">No plugins are available in this ProPR version.</p>}
       {plugins.length > 0 && shown.length === 0 && <p role="status" className="text-sm text-slate-500">No plugin matches this search.</p>}
-      <ul aria-label="Plugins" className="grid gap-3 sm:grid-cols-2">
+      <ul aria-label="Plugins" className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,23rem),1fr))] gap-4">
         {shown.map(view => <PluginCard key={view.id} view={view} />)}
       </ul>
     </div>

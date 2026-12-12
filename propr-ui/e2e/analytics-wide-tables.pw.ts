@@ -30,7 +30,7 @@ async function stub(page: Page) {
     }
     return route.fulfill({ json: {
       tasks: { completed: 3_900, planned: 0, pr_iterations_avg: 1.4, merged_prs: 3_000, total_followups: 10 },
-      usage: { total_tokens: 9_000_000_000, input_tokens: 8_000_000_000, output_tokens: 1_000_000_000, total_cost_usd: 4_811.2, models: {} },
+      usage: { total_tokens: 9_000_000_000, input_tokens: 8_000_000_000, output_tokens: 1_000_000_000, total_cost_usd: 4_811.2, failed_cost_usd: 1_231.45, models: {} },
       model_usage: [
         { model: 'claude-fable-5', runs: 12_034, tasks: 900, tokens: 4_200_000_000, cost_usd: 2_255.86 },
         { model: 'claude-fable-5-1', runs: 9_120, tasks: 700, tokens: 3_100_000_000, cost_usd: 1_904.31 },
@@ -54,7 +54,7 @@ const clippedCells = (page: Page, testId: string) => page.getByTestId(testId).ev
   });
 });
 
-for (const width of [1440, 1280, 1024, 390, 320]) {
+for (const width of [1440, 1280, 1024, 390, 360, 320]) {
   test(`at ${width}px no model or repository figure is clipped, and model names stay apart`, async ({ page }) => {
     await fixture(page, { width, height: 900 });
     await stub(page);
@@ -70,6 +70,10 @@ for (const width of [1440, 1280, 1024, 390, 320]) {
     expect(names.map(name => name.text)).toEqual(['Claude Fable 5', 'Claude Fable 5.1', 'Antigravity Claude Opus 5.5', 'Synthetic']);
     expect(names.filter(name => name.clipped)).toEqual([]);
     await expect(page.getByTestId('repository-performance-table')).toContainText('4,393');
+    const qualification = page.getByTestId('metric-spend-detail');
+    await expect(qualification).toHaveText('$1,231.45 on failed attempts');
+    expect(await qualification.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
   });
 }
 
@@ -102,4 +106,19 @@ test('on a phone the efficacy matrix scrolls sideways with its model column pinn
     .filter(cell => cell.scrollWidth > cell.clientWidth + 1)
     .map(cell => cell.textContent));
   expect(spilled).toEqual([]);
+});
+
+test('on a phone the model stays beside its cost as the narrow table scrolls', async ({ page }) => {
+  await fixture(page, { width: 320, height: 900 });
+  await stub(page);
+  await page.goto('/analytics');
+  const scroller = page.getByTestId('model-breakdown-scroller');
+  const name = scroller.getByTestId('model-name').first();
+  await expect(name).toHaveText('Claude Fable 5');
+  const left = (await name.boundingBox())!.x;
+  await scroller.evaluate(node => { node.scrollLeft = node.scrollWidth; });
+  await expect(scroller).toHaveAttribute('data-scrolled', 'true');
+  await expect(scroller).toHaveAttribute('data-overflows-right', 'false');
+  expect((await name.boundingBox())!.x).toBeCloseTo(left, 0);
+  expect((await scroller.getByTestId('model-cost').first().boundingBox())!.x).toBeGreaterThan(left);
 });

@@ -85,7 +85,7 @@ const MobileSearchOverlay: React.FC<MobileSearchOverlayProps> = ({ request, onCl
       className="mobile-search-overlay fixed inset-0 z-50 md:hidden"
     >
       <div aria-hidden="true" onMouseDown={dismissFromBackdrop} className="absolute inset-0 bg-black/40" />
-      <div className="relative flex items-center gap-2 border-b border-slate-200 bg-slate-50 px-2 py-2">
+      <div className="relative flex items-center gap-2 border-b border-slate-200 bg-slate-50 pb-2 pl-[max(0.5rem,env(safe-area-inset-left))] pr-[max(0.5rem,env(safe-area-inset-right))] pt-[max(0.5rem,env(safe-area-inset-top))]">
         <div className="min-w-0 flex-1">
           {/* With results shown, the palette's own backdrop covers ours; a press
               there must close the whole sheet, not just the palette. */}

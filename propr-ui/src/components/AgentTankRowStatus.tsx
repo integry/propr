@@ -1,24 +1,45 @@
 import React from 'react';
 import type { AgentUsageData } from '../api/revertApi';
-import { getStatusColor, getTextColor, type UsageMetric } from './agentTankMetrics';
+import { formatUsagePercent, getStatusColor, getTextColor, type UsageMetric } from './agentTankMetrics';
 import { currentQuotaError, humanizeQuotaError, quotaErrorBadge, quotaStateLabel } from './agentTankQuotaError';
 
 // A row whose provider rejected the account's login: no usage can be measured until it logs in again.
 export const LOGIN_EXPIRED_LABEL = 'Login expired';
+
+// The roomy provider panel places the track below the label. Folded rows
+// and individual quotas share a shorter inline track. Only the track clips:
+// rounding the fill itself erases the difference between small percentages.
+export const UsageGauge: React.FC<{ percent: number; fullWidth?: boolean }> = ({ percent, fullWidth }) => (
+  <div className="flex flex-none items-center gap-1">
+    <div
+      aria-hidden="true"
+      className={`h-1.5 overflow-hidden rounded-full bg-slate-200 ${fullWidth ? 'absolute inset-x-0 bottom-0' : 'w-12 flex-none'}`}
+    >
+      <div
+        className={`h-full ${getStatusColor(percent)}`}
+        style={{ width: `${Math.min(100, Math.max(0, percent))}%` }}
+      />
+    </div>
+    <span className={`min-w-11 flex-none whitespace-nowrap text-right text-[11px] font-medium leading-none tabular-nums ${getTextColor(percent)}`}>
+      {formatUsagePercent(percent)}
+    </span>
+  </div>
+);
 
 // Right-hand cell of a provider row: login expired, quota error, or the collapsed row's primary bar.
 export const AgentRowStatus: React.FC<{
   agent: AgentUsageData;
   primaryMetric?: UsageMetric | null;
   expanded: boolean;
+  fullWidth?: boolean;
   quotaErrorDetail?: string;
 }> = ({
-  agent, primaryMetric, expanded, quotaErrorDetail,
+  agent, primaryMetric, expanded, fullWidth, quotaErrorDetail,
 }) => {
   if (agent.authError === 'expired') {
     return (
       <span
-        className="flex-none text-[10px] leading-none text-red-500"
+        className="flex-none text-[11px] font-medium leading-none text-red-700"
         title={agent.error ?? undefined}
         data-testid="usage-login-expired"
       >
@@ -38,19 +59,5 @@ export const AgentRowStatus: React.FC<{
     );
   }
   if (!primaryMetric || expanded) return null;
-  return (
-    <div className="flex flex-none items-center gap-1">
-      {/* Same w-14 track and rectangular fill as MetricRow so a given
-          percentage paints the same pixels in every row. */}
-      <div className="h-1.5 w-14 flex-none overflow-hidden rounded-full bg-gray-200">
-        <div
-          className={`h-full ${getStatusColor(primaryMetric.percent)}`}
-          style={{ width: `${Math.min(100, primaryMetric.percent)}%` }}
-        />
-      </div>
-      <span className={`text-[10px] font-medium leading-none w-7 text-right ${getTextColor(primaryMetric.percent)}`}>
-        {primaryMetric.percent}%
-      </span>
-    </div>
-  );
+  return <UsageGauge percent={primaryMetric.percent} fullWidth={fullWidth} />;
 };
