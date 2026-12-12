@@ -18,7 +18,7 @@ let pages: number;
 let number = 0;
 const removed: string[] = [];
 const issue = () => ({
-    id: 1000 + number, number, title: 'Renew me', state: 'open', html_url: 'https://github.com/acme/widgets/issues/' + number,
+    id: 1000 + number, number, title: 'Renew me', body: 'Original request', state: 'open', html_url: 'https://github.com/acme/widgets/issues/' + number,
     labels: labels.map(name => ({ name })), created_at: '2026-01-01T00:00:00Z', updated_at: '2026-11-01T00:00:00Z',
 });
 const github = {
@@ -96,6 +96,9 @@ test('a human re-trigger after done, cancellation or processing gets one owned d
     assert.ok(claimed);
     const data = claimed.payload as IssueJobData;
     assert.equal(data.durableTriggerEventId, '4');
+    // Polling saw the same label after the webhook. The first reservation owns the boundary.
+    assert.deepEqual(data.issueBodySnapshot, { body: issue().body });
+    assert.equal(data.issueUpdatesSince, Date.parse(issue().updated_at));
     assert.deepEqual(data.durableRouteLabels, ['AI', 'llm-codex', 'third-party-done', 'base-main']);
     assert.equal(await core.isDurableIssueTriggerStillCurrent(data), true);
     assert.equal(await ledger.beginEffects(claimed.owner), true);
@@ -118,6 +121,12 @@ test('polling alone can renew a done issue and selects the applied trigger rathe
     assert.equal(polled?.renewedTrigger, 'build');
     assert.equal((await core.processDetectedIssue(polled, 'poll', redis)).status, 'accepted');
     assert.equal((await deliver('build')).reason, 'dispatch_replay');
+    const [attempt] = await attempts();
+    const job = await db('issue_dispatch_jobs').where({ dispatch_id: attempt.id }).first();
+    const data = JSON.parse(job.payload);
+    assert.equal(data.pollingOnly, true);
+    assert.equal(data.issueBodySnapshot, undefined);
+    assert.equal(data.issueUpdatesSince, undefined);
     assert.deepEqual(removed, []);
 });
 
@@ -169,8 +178,15 @@ test('a paused webhook records a done-issue re-trigger for recheck, not an unrel
     assert.deepEqual(await attempts(), []);
     assert.deepEqual(removed, []);
     paused = false;
-    const [polled] = await poll();
-    assert.equal((await core.processDetectedIssue(polled, 'resume', redis)).status, 'accepted');
+    const [recovered] = await core.fetchIssuesForRepo(github as never, 'acme/widgets', 'resume', {
+        issueNumbers: new Set([number]), eventIntake: true, onNoLongerEligible: async () => {},
+    });
+    assert.equal((await core.processDetectedIssue(recovered, 'resume', redis)).status, 'accepted');
+    const [attempt] = await attempts();
+    const job = await db('issue_dispatch_jobs').where({ dispatch_id: attempt.id }).first();
+    const data = JSON.parse(job.payload);
+    assert.deepEqual(data.issueBodySnapshot, { body: issue().body });
+    assert.equal(data.issueUpdatesSince, Date.parse(issue().updated_at));
 });
 
 test('a different receipt cannot replace an occupied slot; the old parent is fenced from the new trigger', async () => {

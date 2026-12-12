@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import RedisMock from 'ioredis-mock';
 import type { IssueJobData } from '@propr/core';
 import type { ExecutionParams } from '../src/jobs/issueJob/types.js';
+import { up as createIssueDispatchLedger } from '../packages/core/src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
 import { setPersistedConfig } from './fixtures/persistedConfig.js';
 
 process.env.PROPR_DEMO_MODE = 'true';
@@ -28,6 +29,7 @@ const core = await import('@propr/core');
 const { enqueueIssueImplementationJob } = await import('../packages/api/routes/planIssueHelpers.js');
 const { handleDispatchWithDeps } = await import('../src/jobs/issueJobDispatcher.js');
 const { scanIssueRepository } = await import('../src/daemon/skippedIssueRecovery.js');
+await createIssueDispatchLedger(core.db);
 await setPersistedConfig(core.db, 'primary_processing_labels', ['AI']);
 await core.loadPrimaryProcessingLabelsFromConfig();
 after(async () => {

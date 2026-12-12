@@ -37,6 +37,7 @@ test('slash commands bind the current live target/labels and replay the same com
     const data = JSON.parse((await db('issue_dispatch_jobs').first()).payload);
     assert.deepEqual(data.durableRouteLabels, ['Build', 'base-main']);
     assert.equal(data.pluginCommand.instruction, 'accepted');
+    assert.equal(data.pollingOnly, false, 'a command delivered by webhook must retain event intake');
     assert.equal(data.userId, '1');
 });
 test('SDK dedupes the same delivery, call and issue across retries while keeping two calls or deliveries distinct', async t => {

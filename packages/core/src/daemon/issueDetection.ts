@@ -4,7 +4,7 @@ import type { PaginatedOctokitInstance } from '../auth/githubAuth.js';
 import logger, { generateCorrelationId } from '../utils/logger.js';
 import { handleError } from '../utils/errorHandler.js';
 import { withRetry, retryConfigs } from '../utils/retryHandler.js';
-import { admitDurableDetectedIssue, authorizeTrigger, queuedSeatConsumed } from './durableIssueDetection.js';
+import { admitDurableDetectedIssue, authorizeTrigger, issueUpdateJobFields, queuedSeatConsumed } from './durableIssueDetection.js';
 import { db } from '../db/connection.js';
 import { readIssueDispatchMode } from '../queue/issueDispatchCutover.js';
 import { getIssueQueue, type IssueJobData } from '../queue/taskQueue.js';
@@ -99,12 +99,6 @@ async function settleIssueWithdrawalCleanup(issue: DetectedIssue, redisClient: R
 
 /** Deletes the issue's dedupe window only while it still holds this delivery's correlation ID. */
 const RELEASE_OWNED_DEDUPE_SCRIPT = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
-
-/** The trigger-time body and the boundary after which issue updates go through authorized intake. */
-function issueUpdateJobFields(issue: DetectedIssue, timestamp: number): Pick<IssueJobData, 'pollingOnly' | 'issueBodySnapshot' | 'issueUpdatesSince'> {
-    if (issue.source === 'polling') return { pollingOnly: true };
-    return { ...(issue.issueBodySnapshot ? { issueBodySnapshot: issue.issueBodySnapshot } : {}), issueUpdatesSince: Date.parse(issue.updatedAt) || timestamp };
-}
 
 export async function processDetectedIssue(
     issue: DetectedIssue, correlationId: string, redisClient: Redis,

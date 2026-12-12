@@ -27,7 +27,8 @@ export async function tryReservePluginCommand({
         || primaryLabels.some(label => ['processing', 'done', 'cancelled'].some(suffix => current.labels.includes(`${label}-${suffix}`)));
     const receipt = await reserveIssueIngress(ledger, {
         issueId, observedGeneration, source: { kind: 'plugin', commandIntent: `comment:${commentId}` },
-        data: { ...target, userId, triggeringLabel, pluginCommand, durableRouteLabels: current.labels, durableLabels: { add: [triggeringLabel] } },
+        // A comment command was delivered by event intake, even if a polling worker later runs its matrix.
+        data: { ...target, userId, triggeringLabel, pluginCommand, pollingOnly: false, durableRouteLabels: current.labels, durableLabels: { add: [triggeringLabel] } },
         validate: async () => { if (ineligible) throw new IneligibleCommand(); },
     }).catch((error: unknown) => {
         if (error instanceof IneligibleCommand) return { outcome: 'busy' as const };
