@@ -1,4 +1,5 @@
 import { after, afterEach, beforeEach, mock, test } from 'node:test';
+import { EventEmitter, once } from 'node:events';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import knex from 'knex';
@@ -31,7 +32,16 @@ await mock.module('../packages/core/src/config/configManager.js', { namedExports
   loadAgentTankSettings: async () => ({ mode, enabled: true, url: 'https://tank.invalid' }),
 } });
 await mock.module('../packages/core/src/db/connection.js', { namedExports: { db } });
-await mock.module('../packages/core/src/utils/eventPublisher.js', { namedExports: { getEventPublisher: () => ({ publishUsageUpdate: async () => true }) } });
+const updates = new EventEmitter();
+await mock.module('../packages/core/src/utils/eventPublisher.js', { namedExports: {
+  getEventPublisher: () => ({ publishUsageUpdate: async () => updates.emit('published') }),
+} });
+
+// The caller may return before the history write. Drain it before changing or closing SQLite.
+async function withPublication<T>(read: () => Promise<T>): Promise<T> {
+  const [, result] = await Promise.all([once(updates, 'published'), read()]);
+  return result;
+}
 await mock.module('../packages/core/src/services/agentTankBundledRunner.js', { namedExports: {
   probeBundledUsageAccount: async ({ alias }: AgentConfig) => ({
     name: alias, usage: { fiveHour: { percentUsed: await probe() } }, lastUpdated: new Date().toISOString(),
@@ -64,7 +74,7 @@ function route(aliases: string[], failPrimary?: () => Promise<void>) {
 test('mid-call failover waits beyond the queue preflight deadline for the same slow account probe', { timeout: 12_000 }, async () => {
   const fallback = () => route(['fallback']);
   // Start with a usable fallback, then let its measurement expire during the primary call.
-  await fallback().assertSubscriptionUsageAvailable();
+  await withPublication(() => fallback().assertSubscriptionUsageAvailable());
   let starts = 0;
   let queued!: Promise<void>;
   const session = route(['primary', 'fallback'], async () => {
@@ -72,7 +82,7 @@ test('mid-call failover waits beyond the queue preflight deadline for the same s
     probe = async () => { starts++; await delay(3_000); return 12; };
     queued = assert.rejects(fallback().assertSubscriptionUsageAvailable(), { name: 'SubscriptionUsageWaitError' });
   });
-  const result = await session.analyze('hello');
+  const result = await withPublication(() => session.analyze('hello'));
   await queued;
   assert.equal(result.response, 'fallback');
   assert.equal(starts, 1, 'preflight and execution share a single refresh');
@@ -84,7 +94,7 @@ test('a configured probe timeout fails closed, without cancelling the late cappe
   process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS = '150';
   await assert.rejects(route(['fallback']).select(), /fresh alias-specific usage data unavailable .*unknown/);
   process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS = '8000';
-  await assert.rejects(route(['fallback']).select(), /session usage cap reached/);
+  await withPublication(() => assert.rejects(route(['fallback']).select(), /session usage cap reached/));
   assert.equal(starts, 1, 'a timed-out caller leaves the active lease alone');
 });
 
@@ -98,6 +108,7 @@ test('cold selection uses the external HTTP deadline, not the bundled timeout or
     await delay(3_000);
     return Response.json({ name: 'fallback', lastUpdated: new Date().toISOString(), usage: { fiveHour: { percentUsed: 20 } } });
   });
-  assert.equal((await route(['fallback']).select()).physicalAgentAlias, 'fallback');
+  const selection = await withPublication(() => route(['fallback']).select());
+  assert.equal(selection.physicalAgentAlias, 'fallback');
   assert.deepEqual(calls, ['POST https://tank.invalid/refresh/fallback', 'GET https://tank.invalid/status/fallback']);
 });
