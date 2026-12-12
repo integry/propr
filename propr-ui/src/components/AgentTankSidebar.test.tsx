@@ -257,7 +257,7 @@ describe('AgentTankSidebar expansion persistence', () => {
     }
     // Each provider shows its primary percentage (or its error), never a single summary line.
     expect(within(block).getAllByText(/^\d+%$/)).toHaveLength(2);
-    expect(within(block).getByText('Error')).toBeInTheDocument();
+    expect(within(block).getByText('Quota unavailable')).toBeInTheDocument();
     expect(screen.queryByTestId('usage-summary')).not.toBeInTheDocument();
     // No metric children and no toggles: the rows stay collapsed.
     expect(screen.queryByText('Session')).not.toBeInTheDocument();
@@ -421,6 +421,51 @@ describe('AgentTankSidebar when the latest probe measured nothing', () => {
     await waitFor(() => expect(mockGetAgentTankUsage).toHaveBeenCalled());
     await act(async () => { await Promise.resolve(); });
     expect(container).toBeEmptyDOMElement();
+  });
+
+  it('shows a clear status label and expandable reason instead of bare Error when quota fetch fails', async () => {
+    mockGetAgentTankUsage.mockResolvedValue({
+      enabled: true,
+      mode: 'bundled',
+      agents: {
+        claude: {
+          name: 'claude',
+          usage: {},
+          error: 'Claude usage API rate limited (HTTP 429, retry after 1286s)',
+        },
+        codex: usageResponse().agents!.codex,
+      },
+    });
+
+    await renderSidebar();
+
+    const claude = providerRow('Claude');
+    expect(within(claude).getByText('Rate limited')).toBeInTheDocument();
+    expect(claude.parentElement).toHaveAttribute('title', 'Claude usage API rate limited (HTTP 429, retry after 22m)');
+
+    fireEvent.click(claude);
+    expect(screen.getByTestId('usage-row-error')).toHaveTextContent(
+      'Claude usage API rate limited (HTTP 429, retry after 22m)',
+    );
+  });
+
+  it('shows the failure reason instead of stale percentages when a provider quota probe fails', async () => {
+    const measuredAt = new Date(Date.now() - 20 * 60_000).toISOString();
+    mockGetAgentTankUsage.mockResolvedValue({
+      ...usageResponse(),
+      mode: 'bundled',
+      measuredAt: { claude: measuredAt, codex: new Date().toISOString() },
+      stale: ['claude'],
+      detail: 'Agent Tank could not read claude usage: Claude usage API rate limited (HTTP 429, retry after 900s)',
+    });
+
+    await renderSidebar();
+
+    const claude = providerRow('Claude');
+    expect(within(claude).getByText('Rate limited')).toBeInTheDocument();
+    expect(within(claude).queryByText('17%')).not.toBeInTheDocument();
+    fireEvent.click(claude);
+    expect(screen.getByTestId('usage-row-error')).toHaveTextContent(/rate limited.*retry after 15m/i);
   });
 });
 

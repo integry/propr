@@ -5,9 +5,41 @@ import { getStatusColor, getTextColor, type UsageMetric } from './agentTankMetri
 // A row whose provider rejected the account's login: no usage can be measured until it logs in again.
 export const LOGIN_EXPIRED_LABEL = 'Login expired';
 
-// Right-hand cell of a provider row: login expired, error, or the collapsed row's primary bar.
-export const AgentRowStatus: React.FC<{ agent: AgentUsageData; primaryMetric?: UsageMetric | null; expanded: boolean }> = ({
-  agent, primaryMetric, expanded,
+function formatRetryDuration(seconds: number): string {
+  if (seconds < 60) return `${seconds}s`;
+  const mins = Math.ceil(seconds / 60);
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
+}
+
+export function humanizeQuotaError(raw: string): string {
+  return raw.replace(/(retry(?:ing)?\s+(?:after|in)\s+)(\d+)\s*s\b/gi, (_m, prefix: string, secs: string) => {
+    const n = Number.parseInt(secs, 10);
+    return Number.isFinite(n) && n > 0 ? `${prefix}${formatRetryDuration(n)}` : `${prefix}${secs}s`;
+  });
+}
+
+export function quotaErrorBadge(raw: string): string {
+  if (/429|rate.?limit/i.test(raw)) return 'Rate limited';
+  if (/401|403|auth|credential|login|sign.?in|token/i.test(raw)) return 'Auth error';
+  if (/timeout|timed out/i.test(raw)) return 'Timed out';
+  return 'Quota unavailable';
+}
+
+export function isCapacityOrRunningWait(text: string): boolean {
+  return /capacity|still (starting|running)/i.test(text);
+}
+
+// Right-hand cell of a provider row: login expired, quota error, or the collapsed row's primary bar.
+export const AgentRowStatus: React.FC<{
+  agent: AgentUsageData;
+  primaryMetric?: UsageMetric | null;
+  expanded: boolean;
+  quotaErrorDetail?: string;
+}> = ({
+  agent, primaryMetric, expanded, quotaErrorDetail,
 }) => {
   if (agent.authError === 'expired') {
     return (
@@ -20,8 +52,13 @@ export const AgentRowStatus: React.FC<{ agent: AgentUsageData; primaryMetric?: U
       </span>
     );
   }
-  if (agent.error) {
-    return <span className="flex-none text-[10px] leading-none text-red-500">Error</span>;
+  const errorText = quotaErrorDetail ?? (agent.error ? humanizeQuotaError(agent.error) : undefined);
+  if (errorText) {
+    return (
+      <span className="flex-none text-[10px] leading-none text-red-500" title={errorText}>
+        {quotaErrorBadge(errorText)}
+      </span>
+    );
   }
   if (!primaryMetric || expanded) return null;
   return (
