@@ -406,3 +406,52 @@ test('with no per-agent policy no job is checked, deferred or modified', async (
         if (saved !== undefined) process.env.PROPR_AGENT_RUN_ALIAS_LIMITS = saved;
     }
 });
+
+test('subscription telemetry delay releases the job and recovers without joining physical capacity waiters', integration(), async () => {
+    const { checkQueuedSubscriptionUsage } = await import('../src/jobs/subscriptionUsageDeferral.js');
+    const name = 'subscription-telemetry-' + run;
+    queues.push(name);
+    const queue = new Queue(name, { connection: redis! });
+    const workerConnection = redis!.duplicate();
+    let ready = false;
+    let launches = 0;
+    const { tasks, stateManager } = timeline();
+    const worker = new Worker(name, job => deferCapacityJob(job, async () => {
+        try {
+            await checkQueuedSubscriptionUsage(job, [{ agentAlias: 'usage-pool' }], {
+                loadConfigs: async () => [{ alias: 'usage-pool', enabled: true, models: [{ enabled: true,
+                    members: [{ enabled: true, usageLimits: { sessionMaxPercent: 80 } }] }] }] as never,
+                getRegistry: async () => ({ beginRoutingSession: () => ({
+                    assertSubscriptionUsageAvailable: async () => {
+                        if (!ready) throw Object.assign(new Error('Waiting for fresh subscription usage'), { name: 'SubscriptionUsageWaitError' });
+                    },
+                }) }) as never,
+            });
+            await admitAgentCapacity(job);
+            launches += 1;
+        } catch (error) {
+            assert.ok(isAgentCapacityRefusal(error));
+            await persistAgentCapacityDeferral({ job, error, stateManager: stateManager as never, taskId: job.id!, correlatedLogger: log });
+            throw error;
+        }
+    }), { connection: workerConnection });
+    try {
+        const job = await queue.add('job', {}, { jobId: 'subscription-sample-wait', attempts: 1 });
+        await until(async () => await job.getState() === 'delayed');
+        const delayed = (await queue.getJob(job.id!))!;
+        assert.equal(delayed.attemptsMade, 0);
+        assert.equal(delayed.data.subscriptionUsageDeferrals, 1);
+        assert.equal(delayed.data.agentCapacityAliases, undefined);
+        assert.equal(launches, 0);
+        assert.match(tasks.get(job.id!)!.history.at(-1)!.reason!, /subscription usage/);
+        ready = true;
+        await delayed.promote();
+        await until(async () => await job.getState() === 'completed');
+        assert.equal((await queue.getJob(job.id!))!.data.subscriptionUsageDeferrals, undefined);
+        assert.equal(launches, 1);
+    } finally {
+        await worker.close();
+        workerConnection.disconnect();
+        await queue.close();
+    }
+});

@@ -3,7 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { UsageUpdatePayload } from '@propr/shared';
 import { getAgentTankUsage, refreshAgentTank } from '../api/revertApi';
 import type { AgentTankUsageResponse } from '../api/revertApi';
+import { formatDateTime } from '../utils/dateFormat';
 import AgentTankSidebar, { EXPANDED_AGENTS_STORAGE_KEY } from './AgentTankSidebar';
+import { getPrimaryMetric } from './agentTankMetrics';
 import { USAGE_SHOWN_STORAGE_KEY } from './agentTankUsageShown';
 
 vi.mock('../api/revertApi', () => ({
@@ -96,6 +98,57 @@ beforeEach(() => {
 afterEach(() => {
   vi.clearAllMocks();
   window.localStorage.clear();
+});
+
+describe('AgentTankSidebar Claude metrics', () => {
+  it('renders independent canonical-only aliases with model quotas, staleness and explicit unavailable states', async () => {
+    const row = { name: 'weekend', accountProvider: 'codex', usage: {}, accountState: 'fresh' as const,
+      windows: [{ type: 'weekly', label: 'Weekly quota', model: 'Pro model', used_percent: null, remaining_percent: 66,
+        resets_at: '2027-01-03T08:00:00Z', resets_in_seconds: null }] };
+    mockGetAgentTankUsage.mockResolvedValue({ enabled: true, mode: 'bundled', agents: {
+      weekend: row, overnight: { ...row, name: 'overnight', accountState: 'stale',
+        windows: [{ ...row.windows[0], used_percent: 9 }] },
+      unused: { name: 'unused', usage: {}, accountProvider: 'codex', accountState: 'unknown' },
+      offline: { name: 'offline', usage: {}, accountProvider: 'codex', accountState: 'error' },
+    }, stale: ['overnight'], measuredAt: { overnight: '2026-12-10T18:35:00Z' } });
+    await renderSidebar();
+    const fresh = await screen.findByRole('button', { name: /weekend/ });
+    expect(fresh).toHaveTextContent('34%');
+    const stale = screen.getByRole('button', { name: /overnight/ });
+    expect(stale).toHaveTextContent('9%');
+    expect(stale.parentElement).toHaveAttribute('data-stale', 'true');
+    fireEvent.click(fresh);
+    expect(screen.getByText('Pro model')).toBeInTheDocument();
+    expect(screen.getByText('Weekly quota')).toHaveAttribute('title', `Weekly quota · Resets at ${formatDateTime(row.windows[0].resets_at)}`);
+    expect(screen.getAllByText('Not measured').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('Unavailable').length).toBeGreaterThan(0);
+  });
+
+  it('renders the Fable weekly quota alongside Session, Weekly and Sonnet', async () => {
+    await renderSidebar();
+
+    fireEvent.click(providerRow('Claude'));
+
+    const fable = screen.getByText('Fable');
+    expect(fable).toBeInTheDocument();
+    expect(fable).toHaveAttribute('title', 'Resets in 3d 4h');
+    // Fable follows Sonnet, directly after Claude's other weekly model quotas.
+    const claudeMetrics = screen.getAllByText(/^(Session|Weekly|Sonnet|Fable)$/).map(node => node.textContent);
+    expect(claudeMetrics.slice(0, 4)).toEqual(['Session', 'Weekly', 'Sonnet', 'Fable']);
+    expect(fable.parentElement).toHaveTextContent('41%');
+  });
+
+  it('omits the Fable row when Agent Tank reports no Fable quota', async () => {
+    const withoutFable = usageResponse();
+    delete withoutFable.agents!.claude.usage!.weeklyFable;
+    mockGetAgentTankUsage.mockResolvedValue(withoutFable);
+
+    await renderSidebar();
+    fireEvent.click(providerRow('Claude'));
+
+    expect(screen.getByText('Sonnet')).toBeInTheDocument();
+    expect(screen.queryByText('Fable')).not.toBeInTheDocument();
+  });
 });
 
 describe('AgentTankSidebar expansion persistence', () => {
@@ -314,6 +367,30 @@ describe('AgentTankSidebar usage refresh', () => {
 describe('AgentTankSidebar when the latest probe measured nothing', () => {
   const capacityIssue = 'The usage probe waits for free fly-machines capacity so it never delays an agent run. '
     + 'No Fly Machine is free for the login: 1 of 2 Machines (PROPR_FLY_MACHINES_MAX) exist.';
+
+  it('keeps a failed account’s windows greyed in the bar, expanded metrics and compact summary', async () => {
+    const measured = new Date(Date.now() - 12 * 60_000).toISOString();
+    const team = { name: 'team', accountProvider: 'claude', accountState: 'error' as const, error: 'Probe failed.',
+      usage: {}, lastUpdated: measured, windows: [{ type: 'session', label: 'Session', model: null,
+        used_percent: 42, remaining_percent: 58, resets_at: null, resets_in_seconds: null }] };
+    mockGetAgentTankUsage.mockResolvedValue({ enabled: true, agents: { team }, stale: ['team'], measuredAt: { team: measured } });
+    window.localStorage.setItem(EXPANDED_AGENTS_STORAGE_KEY, '[]');
+    const { rerender } = render(<AgentTankSidebar />);
+    const row = await screen.findByRole('button', { name: /team/ });
+    expect(row).toHaveTextContent('42%');
+    expect(row.parentElement).toHaveAttribute('data-stale', 'true');
+    expect(row.parentElement).toHaveAttribute('title', 'Last measured 12m ago. Probe failed.');
+    expect(screen.getByTestId('usage-stale-note')).toHaveTextContent('as of 12m ago');
+    expect(getPrimaryMetric(team)?.stale).toBe(true);
+    fireEvent.click(row);
+    expect(screen.getByText('Session').parentElement).toHaveTextContent('42%');
+    expect(screen.queryByText('Error')).not.toBeInTheDocument();
+    rerender(<AgentTankSidebar layout="summary" />);
+    const summary = await screen.findByTestId('usage-summary');
+    expect(summary).toHaveTextContent('team 42%');
+    expect(summary).toHaveAttribute('title', 'team 42% · as of 12m ago: Probe failed.');
+    expect(within(summary).getByText('42%').parentElement).toHaveAttribute('data-stale', 'true');
+  });
 
   it('shows the last known rows greyed, as of when they were measured, with the issue on hover', async () => {
     const measuredAt = new Date(Date.now() - 12 * 60_000).toISOString();

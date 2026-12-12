@@ -8,6 +8,7 @@ import { up as epicQueueFinalization } from '../src/db/migrations/20261003010000
 import { up as epicQueueUseEpic } from '../src/db/migrations/20261003020000_add_epic_queue_use_epic.js';
 import { up as epicQueueParallel } from '../src/db/migrations/20261003030000_add_epic_queue_parallel.js';
 import { up as epicQueueRecovery } from '../src/db/migrations/20261003040000_add_epic_queue_recovery_intent.js';
+import { up as issueDispatchLedger } from '../src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
 
 /**
  * Dispatch can create the epic PR and label its children while saving `context_config.epicLabel` fails.
@@ -35,7 +36,10 @@ await mock.module('../src/config/planIssueManager.js', { namedExports: {
   },
 } });
 // The real start stores (or, without a spend ceiling, clears) the plan budget in Redis.
-await mock.module('../src/budget/runCostCapStore.js', { namedExports: { storeIssuePlanBudget: async () => {} } });
+await mock.module('../src/budget/runCostCapStore.js', { namedExports: {
+  storeIssuePlanBudget: async () => {},
+  readIssueCostCapOverride: async () => undefined,
+} });
 await mock.module('../src/daemon/configLoader.js', { namedExports: { getPrimaryProcessingLabels: () => ['AI'] } });
 await mock.module('../src/agents/AgentRegistry.js', { namedExports: { AgentRegistry: { getInstance: () => ({
   ensureInitialized: async () => {}, getAgentByAlias: () => undefined, getAllAgents: () => [],
@@ -87,6 +91,8 @@ await epicQueueParallel(database);
 await epicQueueRecovery(database);
 await epicQueueIssueStates(database);
 await blockedEvents(database);
+// Setup repair reads the dispatch mode; this suite covers the legacy (pre-cutover) path.
+await issueDispatchLedger(database);
 after(async () => database.destroy());
 beforeEach(async () => {
   await database.raw('DROP TRIGGER IF EXISTS reject_context_write');

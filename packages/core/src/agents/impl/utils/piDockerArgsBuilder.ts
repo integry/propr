@@ -12,10 +12,11 @@ import { renderDockerRunArgs } from '../../runtime/dockerRunArgs.js';
 import { PI_CONTAINER_SOURCE_DIR } from '../../runtime/remoteRunMounts.js';
 import type { AgentRunSpec } from '../../runtime/types.js';
 import { openCodeEnvVarRejection } from '../openCodeEnvForwarding.js';
-import { toPiCliModel } from '../piModelIds.js';
+import { supportedPiThinkingLevel, toPiCliModel } from '../piModelIds.js';
 import { createContainerExecutionId } from './containerExecutionId.js';
 import { buildPiRepositoryScoutArgs, buildPiRepositoryScoutConfig, REPOSITORY_SCOUT_CONTAINER_ROOT } from './repositoryScoutMcpServer.js';
-import { PI_CONTAINER_GOAL_SESSION_DIR, PI_GOAL_SESSION_DIR_ENV, piGoalSessionCliArgs, type PiGoalSession } from './piGoalSession.js';
+import { PI_GOAL_SESSION_DIR_ENV, piGoalSessionCliArgs, piGoalSessionRunDir, type PiGoalSession } from './piGoalSession.js';
+import { REMOTE_GOAL_SESSION_DIR, REMOTE_GOAL_SESSION_SEED, goalSessionCarryCommand } from '../../runtime/goalSessionState.js';
 
 /** Root-only traversal protects the write-back mount from Pi and repository hooks. */
 export { PI_CONTAINER_SOURCE_DIR } from '../../runtime/remoteRunMounts.js';
@@ -99,9 +100,11 @@ export function buildPiCliArgs(params: { modelName: string; thinkingLevel?: PiTh
     if (params.goalSession && params.mode !== 'execute') throw new Error('A Pi goal session requires execute mode');
     // One source of truth for the thinking level: `--thinking` only. The
     // caller's level already ranks the model id's suffix against ProPR's
-    // levels; the suffix alone applies when no level was resolved.
+    // levels; the suffix alone applies when no level was resolved. A level the
+    // model rejects (GPT-6.3 Astra: `off`, `minimal`) is raised to its lowest.
     const { model, thinking } = toPiCliModel(params.modelName);
-    const effectiveThinking = params.thinkingLevel ?? thinking;
+    const requestedThinking = params.thinkingLevel ?? thinking;
+    const effectiveThinking = requestedThinking && supportedPiThinkingLevel(params.modelName, requestedThinking);
     const args = ['pi', '-p', '--mode', 'json', '--model', model];
     if (effectiveThinking) args.push('--thinking', effectiveThinking);
     if (params.mode === 'analysis') {
@@ -178,7 +181,8 @@ function checkPiConfigMountOverlap(params: { configPath?: string; taskReadablePa
 function piRunWorkspace(params: PiDockerArgsParams, analysis: boolean, workspaceFree: boolean) {
     const { worktreePath, configPath, repositoryInspection, goalSession } = params;
     const gitMountArgs = repositoryInspection ? [] : params.gitMountArgs ?? buildAgentGitMountArgs(worktreePath, false, analysis);
-    if (!workspaceFree) checkPiConfigMountOverlap({ configPath, taskReadablePaths: [worktreePath, ...(goalSession ? [goalSession.hostDir] : [])], gitMountArgs });
+    const sessionPaths = !goalSession ? [] : goalSession.remote ? [goalSession.remote.outDir, ...(goalSession.remote.seedPath ? [goalSession.remote.seedPath] : [])] : [goalSession.hostDir];
+    if (!workspaceFree) checkPiConfigMountOverlap({ configPath, taskReadablePaths: [worktreePath, ...sessionPaths], gitMountArgs });
     const workspace: AgentRunSpec['workspace'] = {
         hostPath: worktreePath,
         containerPath: repositoryInspection ? REPOSITORY_SCOUT_CONTAINER_ROOT : AGENT_WORKSPACE_PATH,
@@ -213,7 +217,9 @@ export function buildPiRunSpec(params: PiDockerArgsParams, githubToken: string, 
     if (analysis) builder.env('PROPR_REPO_SETUP', '0');
     for (const name of [...Object.keys(secretEnv), ...Object.keys(configEnv)]) builder.env(name);
     builder.dockerOptions(buildAgentGitCredentialArgs(), 'credential');
-    builder.command(...buildPiCliArgs({ modelName, thinkingLevel, mode, repositoryInspection, toolPolicyArgs, goalSession }));
+    const cliArgs = buildPiCliArgs({ modelName, thinkingLevel, mode, repositoryInspection, toolPolicyArgs, goalSession });
+    // A remote goal step unpacks the saved session before Pi starts and packs it after Pi exits.
+    builder.command(...(goalSession?.remote ? goalSessionCarryCommand(cliArgs) : cliArgs));
     const spec = builder.build();
     if (analysis) spec.resources = resolveAgentContainerResources();
     else applyAgentRunLaunchWrapper(spec, 'pi');
@@ -224,9 +230,17 @@ function addPiEnvironment(builder: AgentRunSpecBuilder, configPath: string | und
     if (configPath && fs.existsSync(configPath)) {
         // Docker binds the canonical store directly for Pi's root-only, per-entry write-back.
         // Remote runtimes materialize the same declaration through the credential broker.
-        builder.credentialBind(configPath, PI_CONTAINER_SOURCE_DIR, readOnly, { provider: 'pi', store: 'config', perRun: !goalSession });
+        // A Docker goal keeps the direct mount; remote runtimes always stage a per-run copy.
+        builder.credentialBind(configPath, PI_CONTAINER_SOURCE_DIR, readOnly, { provider: 'pi', store: 'config', perRun: !goalSession || !!goalSession.remote });
     }
-    if (goalSession) builder.bind(goalSession.hostDir, PI_CONTAINER_GOAL_SESSION_DIR, false, 'data').env(PI_GOAL_SESSION_DIR_ENV, PI_CONTAINER_GOAL_SESSION_DIR);
+    if (goalSession?.remote) {
+        // The runtime creates the session directory for the run and returns its archive parts; the seed travels as a read-only run file.
+        builder.bind(goalSession.remote.outDir, REMOTE_GOAL_SESSION_DIR, false, 'runtime-home');
+        if (goalSession.remote.seedPath) builder.bind(goalSession.remote.seedPath, REMOTE_GOAL_SESSION_SEED, true, 'prompt');
+    } else if (goalSession) {
+        builder.bind(goalSession.hostDir, piGoalSessionRunDir(goalSession), false, 'data');
+    }
+    if (goalSession) builder.env(PI_GOAL_SESSION_DIR_ENV, piGoalSessionRunDir(goalSession));
     builder.env('PROPR_AGENT_TYPE', 'pi')
         .env('PROPR_PI_SOURCE_DIR', PI_CONTAINER_SOURCE_DIR)
         .env('PROPR_PI_RUNTIME_HOME', PI_CONTAINER_RUNTIME_HOME);

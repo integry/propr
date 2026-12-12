@@ -67,6 +67,13 @@ describe('AgentLoginModal', () => {
     });
   });
 
+  it('keeps the status badge on one line when the subtitle is long', async () => {
+    render(<AgentLoginModal agent={agent} onClose={vi.fn()} />);
+
+    const badge = await screen.findByText('Waiting for login');
+    expect(badge).toHaveClass('shrink-0', 'whitespace-nowrap');
+  });
+
   it('cancels an active login when the dialog is closed', async () => {
     const onClose = vi.fn();
     render(<AgentLoginModal agent={agent} onClose={onClose} />);

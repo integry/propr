@@ -65,6 +65,20 @@ After correcting `.env`, restart the stack (`propr start --restart`) so the API 
 
 If Connect sign-in works but GitHub access keeps asking for a new browser sign-in every few hours, the stored grant may not be renewable. Check the API log for `[connect-grant-renewal]` entries. `renewal_unavailable` means the grant was issued before Connect supported renewal: sign in through the instance browser once more to get a renewable grant. `renewal_revoked` or `renewal_expired` means the GitHub authorization behind Connect was removed or its refresh window ended. See [Connect browser sign-in renewal](./github-auth.md#connect-browser-sign-in-renewal).
 
+### Connect keeps asking you to grant organization access
+
+If the shared ProPR GitHub App is installed on an organization, signing in again cannot add the classic OAuth `read:org` scope to its user token. Sign in with the GitHub account authorized for the installation. For private organization membership, the shared App needs **Organization permissions → Members: Read-only**. The App maintainer requests that permission, then an organization owner reviews and accepts the update in GitHub's installed App settings. You do not need to make your membership public.
+
+While you wait for the Connect update or permission approval, you can use an instance-owned GitHub **OAuth App** for browser sign-in. This flow requests `user:email`, `read:org`, and `repo`. The [`repo` scope](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps) can include write access to private repositories, even if the stack uses the relay for repository operations.
+
+1. Register the exact active tunnel callback on the OAuth App, for example `https://t-<id>.propr.dev/api/auth/github/callback`. Use the tunnel host, not `app.propr.dev`.
+2. In the stack's `.env`, set `PROPR_WEB_AUTH_MODE=github`, `GH_OAUTH_CLIENT_ID`, `GH_OAUTH_CLIENT_SECRET`, and `GH_OAUTH_CALLBACK_URL` (the same registered URL). Keep the secret on the instance. Leave your relay token and `GH_AUTH_MODE=relay` in place: browser sign-in and repository access are separate.
+3. Run `propr start --restart` and sign in again. Your organization's OAuth App access policy may require owner approval for this separate OAuth App too.
+
+**Switch back to Connect** only after both the updated Connect frontend and Worker are deployed and an organization owner has approved the shared GitHub App's new Members permission. Restore `PROPR_WEB_AUTH_MODE=connect`, remove `GH_OAUTH_CLIENT_ID` and `GH_OAUTH_CLIENT_SECRET` from the stack's `.env`, keep the callback URL, and run `propr start --restart`. Verify that you can sign in through Connect.
+
+Removing the local credentials does **not** revoke the temporary OAuth App's GitHub grant. Once the app is no longer needed, each user who authorized it can [revoke that app](https://docs.github.com/en/apps/oauth-apps/using-oauth-apps/reviewing-your-authorized-oauth-apps) under **GitHub Settings → Applications → Authorized OAuth Apps**. Leave the shared GitHub App installed. See [GitHub authentication](./github-auth.md) for mode selection and callback settings.
+
 ## Worker Not Processing Issues
 
 **Symptom:** you add a processing label to an issue and no task ever appears.
@@ -99,7 +113,7 @@ Where to look:
 - **Agent session logs** under `/tmp/claude-logs`, surfaced per task in the task detail view.
 - **The LLM Log page** (or `propr log list --failed`) for per-call status when the failure is a model call.
 
-Then check credentials, branch settings, and agent configuration — the usual culprits for repeated failures. Transient git and GitHub failures retry automatically with exponential backoff, so a one-off network error often needs no action at all.
+Then check credentials, branch settings, and agent configuration — the usual culprits for repeated failures. Some transient git and GitHub failures retry automatically with exponential backoff.
 
 Recovery runs through the PR conversation:
 
@@ -108,6 +122,14 @@ Recovery runs through the PR conversation:
 - `/review` then `/fix`, or `/ultrafix` for an automated review-fix loop (remove the `ultrafix` PR label to stop it).
 - Re-run with a smaller scope — see [Work Splitting](../features/work-splitting.md).
 - Undo a bad commit with `propr task revert owner/repo <pr> <sha> [comment-id]`, which runs a signed system task (authorized via `SYSTEM_TASK_SECRET`) that resets the branch and force-pushes.
+
+### Pull request creation failed after the branch was pushed
+
+If the task shows `Opening the pull request failed`, find the pushed branch, commit SHA, and intended base branch in the task details or worker logs. A timeout or HTTP 5xx from GitHub can leave the result of the creation request unclear.
+
+1. Check GitHub for a pull request with the same head and base branches.
+2. If none exists, verify that the remote branch still points to the task's commit and has changes against the intended base.
+3. Open a pull request from that branch and reference the original issue. The commit is already on GitHub, so the agent does not need to run again. The original task can still show **Failed** in ProPR.
 
 ## A Task Was Re-Run Automatically, Or Was Not
 

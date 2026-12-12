@@ -18,6 +18,7 @@ import {
   findUnproductiveStreakNotification,
   getAgentDefinition,
   getAgentRun,
+  readGitHubTokenScopes,
   listAgentDefinitions,
   listAgentRuns,
   loadUsagePauseThreshold,
@@ -663,7 +664,11 @@ export function createAutomationDefinitionRoutes(deps: AutomationDefinitionRoute
 
   const getRun = handler('Failed to load automation run', async (req, res) => {
     const run = await requireRun(req, requireOwner(req));
-    res.json({ run: publicAutomationRun(run, { includeReport: true }) });
+    // Do not expose the rest of an installation's private inventory to an automation owner.
+    const visible = req.authorization?.role === 'admin' && req.authorization.permissions.includes('instance.manage_settings')
+      ? 'all' : run.definitionSnapshot?.repositories ?? [];
+    const githubGrants = await readGitHubTokenScopes(database, [run.reportTaskId, run.actionTaskId], visible);
+    res.json({ run: { ...publicAutomationRun(run, { includeReport: true }), githubGrants } });
   });
 
   /**

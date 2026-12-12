@@ -74,7 +74,8 @@ export async function recordSubmissionIntakeFailure(database: Knex, id: string, 
 
 /** A submission whose intake may have ended unrecorded: queued, undispatched, task-less and unclaimed. */
 export const awaitingIntake = (row: TaskSubmission): boolean =>
-  row.state === 'queued' && !row.dispatch_complete && !row.task_id && !row.latest_task_id && !row.dispatch_claim && Boolean(row.issue_number);
+  row.state === 'queued' && !row.dispatch_complete && !row.task_id && !row.latest_task_id && !row.dispatch_claim
+  && !row.issue_dispatch_id && Boolean(row.issue_number);
 
 export type IntakeSettlement = 'recorded' | 'unchanged' | 'busy';
 

@@ -62,6 +62,7 @@ export interface AutomationDefinitionRecord {
 }
 
 export interface AutomationRunRecord {
+  githubGrants?: { entries: import('@propr/shared').RecordedGitHubTokenScope[]; hasMore: boolean };
   id: string;
   definitionId: string;
   ownerId: string;

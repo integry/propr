@@ -61,7 +61,7 @@ export function plannerAbortSignalKeyForTask(taskId: string): string {
         : buildPlannerAbortSignalKey(taskId);
 }
 
-function createAbortRedis(): AbortRedisClient {
+export function createAbortRedis(): AbortRedisClient {
     return new Redis({
         host: process.env.REDIS_HOST || 'redis',
         port: parseInt(process.env.REDIS_PORT || '6379', 10),
@@ -86,7 +86,7 @@ async function settlesWithin(operation: Promise<unknown>, timeoutMs: number): Pr
     }
 }
 
-async function closeAbortRedis(
+export async function closeAbortRedis(
     redis: AbortRedisClient,
     timeoutMs = DEFAULT_ABORT_REDIS_TIMEOUT_MS,
 ): Promise<void> {
@@ -94,26 +94,55 @@ async function closeAbortRedis(
     try { redis.disconnect(); } catch { /* best-effort fallback */ }
 }
 
-async function readAbortSignal(
-    redis: AbortRedisClient,
+/**
+ * `worker:abort` reasons that stop a goal step at its boundary rather than
+ * cancel it: the goal pauses, or resumes the same session with new input or a
+ * new model. The task stays live, so a runtime that can return the step's
+ * results (remote runs: workspace and session state) ends the step gracefully.
+ */
+export const GOAL_BOUNDARY_STOP_REASONS: readonly string[] = Object.freeze(['goal_control_boundary', 'goal_paused']);
+
+/** What a task's stop request asks of a running execution. */
+export type TaskStopRequest = 'abort' | 'boundary';
+
+function workerAbortKind(marker: string): TaskStopRequest {
+    try {
+        const reason = (JSON.parse(marker) as { reason?: unknown } | null)?.reason;
+        return typeof reason === 'string' && GOAL_BOUNDARY_STOP_REASONS.includes(reason) ? 'boundary' : 'abort';
+    } catch {
+        return 'abort';
+    }
+}
+
+/** The task's pending stop request, or null. A durable cancellation always aborts. */
+export async function readTaskStopRequest(
+    redis: Pick<AbortRedisClient, 'get'>,
     taskId: string,
     plannerAbortKey: string,
-): Promise<boolean> {
+): Promise<TaskStopRequest | null> {
     const [workerAbort, plannerAbort, taskState] = await Promise.all([
         redis.get(`worker:abort:${taskId}`),
         redis.get(plannerAbortKey),
         redis.get(`worker:state:${taskId}`)
     ]);
-    if (workerAbort !== null || plannerAbort !== null) return true;
     // Cancellation is durable and shared by every concurrent reviewer. One
     // execution consuming the abort marker must not let its siblings continue.
     if (taskState) {
         try {
             const state = JSON.parse(taskState);
-            return state.state === 'cancelled' && !isBookkeepingCancellation(state);
+            if (state.state === 'cancelled' && !isBookkeepingCancellation(state)) return 'abort';
         } catch { /* legacy/corrupt state */ }
     }
-    return false;
+    if (plannerAbort !== null) return 'abort';
+    return workerAbort !== null ? workerAbortKind(workerAbort) : null;
+}
+
+async function readAbortSignal(
+    redis: AbortRedisClient,
+    taskId: string,
+    plannerAbortKey: string,
+): Promise<boolean> {
+    return await readTaskStopRequest(redis, taskId, plannerAbortKey) !== null;
 }
 
 export async function checkAbortSignal(
@@ -147,7 +176,7 @@ export async function clearWorkerAbortSignal(
     }
 }
 
-async function clearWorkerAbortSignalWithClient(taskId: string, redis: AbortRedisClient): Promise<void> {
+export async function clearWorkerAbortSignalWithClient(taskId: string, redis: AbortRedisClient): Promise<void> {
     try {
         await redis.del(`worker:abort:${taskId}`);
         logger.debug({ taskId }, 'Cleared worker abort signal from Redis');

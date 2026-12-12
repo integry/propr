@@ -18,7 +18,7 @@ import {
 import type { AnalysisResult } from '@propr/core';
 import { fetchLinkedIssueContext, buildCommentHistory } from './prCommentJobHelpers.js';
 import { fetchAllComments, fetchPRFiles, fetchPRFileContents, formatFileContents } from './prCommentJobUtils.js';
-import { assemblePRDiff, preparePRDiff } from './prDiffFormatting.js';
+import { assemblePRDiff, preparePRDiffWithOrder } from './prDiffFormatting.js';
 import { loadChangesSinceLastReview, type SinceReviewGitHub } from './reviewSinceLastReview.js';
 import { filesChangedSinceReview } from './reviewSinceLastReviewText.js';
 import type { PullRequestHead } from './prGitTarget.js';
@@ -171,8 +171,8 @@ export async function fetchReviewContext(
     // own token budget when its prompt is assembled. Files changed since the
     // previous review are kept ahead of the other files of their tier.
     const recentFiles = filesChangedSinceReview(changesSinceReview);
-    const prepareDiff = (priorityFiles?: ReadonlySet<string>) => {
-        const prepared = preparePRDiff(prFiles, ioGuard.maxChars, priorityFiles, recentFiles);
+    const prepareDiff = (priorityFiles?: ReadonlySet<string>, subReviewFiles?: ReadonlySet<string>) => {
+        const prepared = preparePRDiffWithOrder(prFiles, ioGuard.maxChars, { priorityFiles, recentFiles, subReviewFiles });
         return { preparedDiff: prepared, prDiff: assemblePRDiff(prepared, new Set(prepared.files.map(file => file.filename))).diff };
     };
     const { preparedDiff, prDiff } = prepareDiff();

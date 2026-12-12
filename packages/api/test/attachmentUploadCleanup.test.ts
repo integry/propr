@@ -163,3 +163,31 @@ test('plan import preserves text attachments and rejects files that would be tru
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('normal planner uploads reject an oversized Markdown specification instead of storing a truncated requirement', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'propr-plan-upload-size-'));
+  const tempPath = join(root, 'upload');
+  try {
+    writeFileSync(tempPath, 'x'.repeat(100_001));
+    await assert.rejects(AttachmentService.processUpload(
+      { ...uploadedFile(tempPath), originalname: 'requirements.md', mimetype: 'text/markdown' }, DRAFT_ID,
+      { tempRoot: root, storageRoot: root, fullTextRequired: true, persistAttachment: async () => assert.fail('must not save a partial upload') },
+    ), /not supported for plan generation/);
+    assert.equal(existsSync(tempPath), false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('planner rejects malformed UTF-8 bytes before saving or publishing attachment metadata', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'propr-plan-upload-utf8-'));
+  const tempPath = join(root, 'upload');
+  try {
+    for (const options of [{ fullTextRequired: true }, { planImport: true }]) {
+      writeFileSync(tempPath, Buffer.from([0x61, 0xc3, 0x28, 0x62]));
+      await assert.rejects(AttachmentService.processUpload(uploadedFile(tempPath), DRAFT_ID, {
+        ...options, tempRoot: root, storageRoot: root, persistAttachment: async () => assert.fail('must not save corrupted text'),
+      }), /UTF-8.*reattach/);
+      assert.equal(existsSync(tempPath), false);
+      assert.deepEqual(readdirSync(join(root, DRAFT_ID)), []);
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

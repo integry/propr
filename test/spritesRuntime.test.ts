@@ -1,3 +1,4 @@
+import { mintedCloneToken } from './fixtures/mintedCloneToken.js';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -50,6 +51,7 @@ test('a lease lasts through result retrieval and release wipes the separate tmp 
     await concurrent.wait();
     assert.equal(client.created.length, 2);
     await Promise.all([run.release!(), run.release!()]);
+    assert.equal((await run.inspect()).liveness, 'stopped', 'dispatch stop evidence survives transport release');
     assert.deepEqual(sprite.files, sprite.baseline);
     assert.deepEqual(sprite.events.slice(-4), ['launch', 'restart', 'wipe', 'restore']);
     const next = runtime.start(builder.build());
@@ -655,7 +657,7 @@ for (const failure of ['read', 'verification'] as const) {
         const revoked: string[] = [];
         const transport = new CloneWorkspaceTransport({
             remoteUrl: () => remote, createRunId: () => 'test', workerToken: async () => undefined,
-            mintToken: async () => 'repo-token', revokeToken: async value => { revoked.push(value); },
+            recordScope: async () => {}, mintToken: async () => mintedCloneToken('repo-token'), revokeToken: async value => { revoked.push(value); },
         });
         const spec = builder.build();
         spec.workspace = { ...spec.workspace, hostPath: worktree };
@@ -1216,4 +1218,27 @@ test('a result read completing after the local lease deadline returns no data', 
     pending.resolve(Buffer.from('old result'));
     assert.equal(await read, null);
     await assert.rejects(run.release!(), /lease expired/);
+});
+
+test('a goal-boundary interrupt signals the spawned agent and returns its results; before spawn it never starts the agent', async () => {
+    const { AgentRunInterruptedBeforeStartError } = await import('../packages/core/src/agents/runtime/remoteRunStop.ts');
+    const { runtime, client, builder } = fixture();
+    client.setup = sprite => { sprite.hold = true; };
+    const running = runtime.start(builder.build());
+    while (!client.created[0]) await new Promise(resolve => setImmediate(resolve));
+    const sprite = client.created[0];
+    await sprite.launched.promise;
+    await new Promise(resolve => setImmediate(resolve));
+    running.interrupt!();
+    const result = await running.wait();
+    assert.equal(result.exitCode, 143);
+    assert.equal(result.interrupted, true);
+    await running.release!();
+
+    const launches = sprite.launches.length;
+    const early = runtime.start(builder.build());
+    early.interrupt!();
+    await assert.rejects(early.wait(), (error: Error) => error instanceof AgentRunInterruptedBeforeStartError);
+    await early.release!();
+    assert.equal(sprite.launches.length, launches, 'the interrupted run never launched the agent');
 });

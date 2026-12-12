@@ -30,7 +30,9 @@ export { estimateTokens, countTokens, getUsageStats, getDetailedUsageStats, getC
 export type { DetailedUsageStats, CachePricingMultipliers } from './utils/tokenCalculation.js';
 export { buildAnalysisSafetySuffix } from './agents/impl/utils/analysisPromptSafety.js';
 export { sanitizeAgentReport } from './agents/agentReportSanitizer.js';
-export { resolveEffectiveContextRepositories } from './agents/agentGitAccess.js';
+export type { GitHubTokenScope, RecordedGitHubTokenScope } from '@propr/shared';
+export { readGitHubTokenScopes } from './auth/githubTokenScopeStore.js';
+export { resolveEffectiveContextRepositories, mintEffectiveAgentToken } from './agents/agentGitAccess.js';
 export { formatResetTime, addModelSpecificDelay, parseResetTimeFromMessage, calculateNextRoundHourPlus2Minutes, formatRetryTime, hoursUntil } from './utils/scheduling.js';
 export { isGithubUserWhitelisted } from './utils/userWhitelist.js';
 export { filterCommentByAuthor, checkCommentTrigger, checkCommentIgnore } from './utils/commentFilters.js';
@@ -153,8 +155,21 @@ export {
     createWorker,
     shutdownQueue
 } from './queue/taskQueue.js';
+export { repositoryStorageLifecycle } from './storage/lifecycle.js';
+export { isDurableIssueTriggerStillCurrent, readDurableIssueTriggerWithdrawal } from './daemon/durableIssueDetection.js';
+export { guardIssueQueueMode, readIssueDispatchMode } from './queue/issueDispatchCutover.js';
+export { issueDispatchLedger, type DispatchOwnership } from './queue/issueDispatchLedger.js';
+export { currentDispatchProcessIdentity } from './queue/issueDispatchProcessProof.js';
+export { recoverInterruptedIssueDispatch, INTERRUPTED_ISSUE_TASK, type RecoveredIssueTaskEvidence } from './queue/issueDispatchRestart.js';
+export { installIssueDispatchPublication, kickIssueDispatchPublication } from './queue/issueDispatchPublication.js';
+export { consumeIssueDispatch, deliverIssueDispatches, DURABLE_ISSUE_JOB, type IssueDispatchEnvelope } from './queue/issueDispatchDelivery.js';
+export { githubDispatchIdentity, reserveIssueIngress } from './services/issueDispatchIngress.js';
+export { bindProjectedDispatchTask, reserveProjectedDispatch, settleProjectedDispatch } from './services/issueDispatchProjection.js';
+export { reconcileIssueDispatchEffects } from './services/issueDispatchRecovery.js';
 export {
     decideIssueDiskPressure,
+    deferIssueJobOnDiskPressure,
+    endIssueDiskPressureWait,
     issueDiskPressureMaxWaitMs,
     ISSUE_DISK_PRESSURE_RETRY_DELAYS_MS,
     type IssueDiskPressureWaitData,
@@ -442,7 +457,7 @@ export {
 export { AgentRunStoppedError, DockerRuntime, DOCKER_RUNTIME_CAPABILITIES, type AgentRunOptions } from './agents/runtime/dockerRuntime.js';
 export {
     AGENT_RUNTIME_ENV, DEFAULT_AGENT_RUNTIME, assertAgentRuntimeSupports, assertNativeGoalRuntime, closeAgentRuntimes, getAgentRuntime, registerAgentRuntime,
-    registeredAgentRuntimes, resolveAgentRuntimeKind, runAgent, withAgentRunNetworkRequirement, type AgentRuntimeFactory, type ProviderAgentRuntime,
+    registeredAgentRuntimes, resolveAgentRuntimeKind, runAgent, runsRemoteGoalSteps, withAgentRunNetworkRequirement, type AgentRuntimeFactory, type ProviderAgentRuntime,
     AgentRuntimeCapabilityError, restrictedNetworkRefusal, runtimePackagesRefusal, runtimeSupportsMcpReachableUrl, type AgentRuntimeCapability,
 } from './agents/runtime/registry.js';
 export { OPEN_AGENT_RUN_NETWORK_POLICY, agentRunEgressRules, agentRunNetworkPolicy, withAgentRunNetworkPolicy } from './agents/runtime/agentRunNetworkPolicy.js';
@@ -517,6 +532,7 @@ export {
     getUserWhitelist,
     getBotUsername,
     detectBotUsername,
+    detectVerifiedBotUsername,
     loadReposFromConfig,
     loadSettingsFromConfig,
     loadAiPrimaryTagFromConfig,
@@ -919,3 +935,12 @@ export {
     skipAgentIntake, readAgentIntakeSkips, clearAgentIntakeIssueSkips,
     type AgentIntakeBlocker, type AgentIntakeReadiness,
 } from './intake/agentIntakeReadiness.js';
+
+export { readTriggerApplicationEvidence } from './daemon/triggerApplicationEvidence.js';
+export { issueExecutionKnownStopped, observeIssueAgentInvocation, withIssueExecutionEvidence, type IssueExecutionEvidence } from './agents/runtime/issueExecutionEvidence.js';
+
+export { durablePlanSelectors } from './services/taskPlanning/durablePlanSelectors.js';
+export { prepareDurablePlan, publishDurablePlanPreparation, type DurablePlanPreparation } from './services/taskPlanning/durablePlanPreparation.js';
+
+export { checkPlannerTextSources } from './services/planning/plannerTextSources.js';
+export { PlannerTextSourceError } from './services/planning/planningErrors.js';

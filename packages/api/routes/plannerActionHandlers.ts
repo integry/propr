@@ -39,6 +39,7 @@ import {
   validateRefineInput,
   GenerateRequestBody
 } from './plannerHelpers/index.js';
+import { checkGenerationTextInputs, generationErrorStatus } from './plannerHelpers/generationTextInputs.js';
 import {
   handleGitHubRepositoryAccessError,
   resolveGitHubMetadataToken,
@@ -128,7 +129,7 @@ export function createGenerateHandler(db: Knex, deps: PlannerActionAuthorization
     let preparationClaimed = false;
 
     try {
-      const ownership = await verifyDraftOwnership(db, draftId, req.user!.id, ['user_id', 'repository', 'context_config', 'status']);
+      const ownership = await verifyDraftOwnership(db, draftId, req.user!.id, ['user_id', 'repository', 'context_config', 'status', 'attachments', 'initial_prompt']);
       if (!ownership.authorized) { res.status(ownership.status!).json({ error: ownership.error }); return; }
 
       const draft = ownership.draft!;
@@ -153,6 +154,7 @@ export function createGenerateHandler(db: Knex, deps: PlannerActionAuthorization
         verifyRepositoryAccess,
       );
 
+      await checkGenerationTextInputs(body, draft, savedConfig);
       const { worktreePath, authToken } = importing
         ? { worktreePath: undefined, authToken: '' }
         : await setupRepository({ repository: draft.repository as string }, accessToken);
@@ -176,7 +178,7 @@ export function createGenerateHandler(db: Knex, deps: PlannerActionAuthorization
       if (await handleGitHubRepositoryAccessError(req, res, error)) return;
       console.error('Generate plan error:', error);
       if (generationClaimed && !res.headersSent) await releaseFailedGenerationClaim(db, draftId, error);
-      res.status(500).json({ error: generationErrorMessage(error, 'Failed to generate plan') });
+      res.status(generationErrorStatus(error)).json({ error: generationErrorMessage(error, 'Failed to generate plan') });
     } finally {
       if (preparationClaimed) releaseDraftPreparation(draftId, 'plan-generation');
     }

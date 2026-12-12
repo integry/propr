@@ -30,6 +30,7 @@ export interface RelayInstallationAuthentication {
   type: 'token';
   tokenType: 'installation';
   token: string;
+  expiresAt?: string;
   permissions?: Record<string, string>;
   repositoryIds?: number[];
 }
@@ -73,6 +74,7 @@ function assertRelayTokenScope(data: RelayTokenResponse, options: RelayAuthOptio
       throw new Error('GitHub token relay did not honor scoped permissions; update the relay before launching agents.');
     }
     if (options.repositoryIds && (!data.repositories
+        || new Set(data.repositories.map(repo => repo.id)).size !== options.repositoryIds.length
         || data.repositories.length !== options.repositoryIds.length
         || data.repositories.some(repo => !options.repositoryIds!.includes(repo.id)))) {
       throw new Error('GitHub token relay did not honor the context repository restriction.');
@@ -127,6 +129,7 @@ export function createRelayAuth(strategyOptions: RelayAuthStrategyOptions): Rela
 
     assertRelayTokenScope(data, options);
     cache.auth = { type: 'token', tokenType: 'installation', token: data.token,
+      ...(data.expires_at ? { expiresAt: data.expires_at } : {}),
       ...(data.permissions ? { permissions: data.permissions } : {}),
       ...(data.repositories ? { repositoryIds: data.repositories.map(repo => repo.id) } : {}),
     };

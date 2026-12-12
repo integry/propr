@@ -20,3 +20,10 @@ test('backend Dockerfiles run the Node 24 Active LTS runtime', () => {
     }
   }
 });
+
+test('standalone API retains working Git HTTPS transport after build-tool cleanup', () => {
+  const dockerfile = readFileSync(new URL('../packages/api/Dockerfile.prod', import.meta.url), 'utf8');
+  const runtime = dockerfile.split(/^FROM /m).at(-1);
+  assert.match(runtime, /^RUN apk add [^\n]*\bgit\b/m);
+  assert.match(runtime, /apk del [^\n]*\s*&& git --version[\s\S]*&& test -x "\$\(git --exec-path\)\/git-remote-https"/);
+});

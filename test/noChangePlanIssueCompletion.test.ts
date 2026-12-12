@@ -30,6 +30,8 @@ const octokit = {
     },
 };
 
+let currentDurable = true;
+await mock.module('../src/jobs/noChangeDispatchGeneration.js', { namedExports: { currentNoChangeDispatch: async () => currentDurable } });
 await mock.module('@propr/core', {
     namedExports: {
         getEpicExecutionQueue: mock.fn(async () => queue),
@@ -82,10 +84,10 @@ beforeEach(() => {
     getPlanIssuesByDraft.mock.resetCalls();
 });
 
-async function completeWithoutChanges(labels: string[]) {
+async function completeWithoutChanges(labels: string[], durableDispatchId?: string) {
     return handleNoCodeChanges({
         octokit: octokit as never,
-        issueRef: { repoOwner: 'acme', repoName: 'repo', number: 10 } as never,
+        issueRef: { repoOwner: 'acme', repoName: 'repo', number: 10, durableDispatchId } as never,
         claudeResult: { success: true } as never,
         currentIssueData: { data: { labels: labels.map(name => ({ name })) } },
         AI_PROCESSING_TAG: 'AI-processing',
@@ -210,4 +212,37 @@ test('settling one completion never releases another retained for the same issue
     // A stale copy of a record cannot release it.
     assert.equal(await obligations.replaceNoChangeCompletion({ ...newer, raw: older.raw }, null), null);
     assert.equal((await readNoChangeCompletions(issue)).length, 1);
+});
+
+test('durable completion preserves the plan for matrix settlement; replay without job metadata never becomes a legacy write', async () => {
+    const result = await completeWithoutChanges(['AI', 'auto-merge'], 'durable-dispatch');
+    assert.equal(result.noChangeAutoMerge, true);
+    assert.deepEqual(statusWrites, []);
+    rejectPrimaryRemoval = true;
+    assert.equal((await completeWithoutChanges(['AI', 'auto-merge'], 'durable-dispatch')).noChangeAutoMerge, true);
+    const held = await readNoChangeCompletion(issue);
+    assert.ok(held);
+    assert.equal(held.record.durableDispatchId, 'durable-dispatch');
+    rejectPrimaryRemoval = false;
+    requests.length = 0;
+    await replayNoChangeCompletion({ octokit: octokit as never, issueRef: issue, currentLabels: ['AI', 'AI-processing'], held, correlatedLogger: logger });
+    assert.equal(requests.filter(request => request.route.endsWith('/comments')).length, 1);
+    assert.equal(store.size, 0);
+    assert.deepEqual(statusWrites, []);
+});
+
+test('markerless durable recovery from an older dispatch never publishes or rewrites labels for its successor', async () => {
+    rejectPrimaryRemoval = true;
+    await completeWithoutChanges(['AI', 'auto-merge'], 'old-dispatch');
+    const held = await readNoChangeCompletion(issue);
+    assert.ok(held);
+    requests.length = 0;
+    currentDurable = false;
+    try {
+        const result = await replayNoChangeCompletion({ octokit: octokit as never, issueRef: issue, currentLabels: ['AI'], held, correlatedLogger: logger });
+        assert.deepEqual(result, ['AI']);
+        assert.deepEqual(requests, []);
+        assert.deepEqual(statusWrites, []);
+        assert.equal(store.size, 0);
+    } finally { currentDurable = true; }
 });

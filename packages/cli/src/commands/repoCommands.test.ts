@@ -218,3 +218,12 @@ test("repo add sends an explicit inherit as null and omits the field when no fla
   const omitted = await runRepoWrite(["add", "integry/other"], [existing]);
   assert.equal("autoResolveMergeConflicts" in (omitted[1] ?? {}), false);
 });
+
+test("repo add, toggle and remove address a single branch without changing its sibling", async () => {
+  const first: MonitoredRepo = { id: "tg", name: "acme/api", baseBranch: "prod-tg", enabled: true, autoFollowupOnFailedCi: false };
+  const both = await runRepoWrite(["add", "ACME/API", "-b", "prod-goforex"], [first]);
+  assert.deepEqual(both.map(r => [r.name, r.baseBranch]), [["acme/api", "prod-tg"], ["acme/api", "prod-goforex"]]);
+  const changed = await runRepoWrite(["toggle", "acme/api", "-b", "prod-goforex", "--disable"], both);
+  assert.deepEqual(changed.map(r => r.enabled), [true, false]);
+  assert.deepEqual(await runRepoWrite(["remove", "acme/api", "-b", "prod-goforex"], changed), [first]);
+});

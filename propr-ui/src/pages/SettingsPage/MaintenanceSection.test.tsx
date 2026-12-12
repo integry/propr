@@ -410,6 +410,11 @@ describe('held follow-up labels', () => {
     expect(phaseLabel('some_new_phase')).toBe('Some new phase');
   });
 
+  it('explains why a requested merge was held without claiming it failed', () => {
+    expect(reasonLabel({ ...held, statusReason: 'base_integration_unverified' }))
+      .toBe('ProPR couldn’t verify that the published commit includes the latest base branch changes.');
+  });
+
   it('labels release reasons', () => {
     const reason = (statusReason: string) => reasonLabel({ ...released, statusReason });
     expect(reason('released_by_operator')).toBe('Released by an administrator.');

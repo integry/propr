@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { uploadAttachment, removeAttachment, generatePlan, abortGeneration, getInstanceCatalog, getRepoBranches, updateDraft, PlannerDraft, PlannerAttachment, Granularity } from '../../api/proprApi';
 import { getRepositoriesIndexingStatus, getRepoStatusKey, RepositoryIndexingStatus } from '../../api/repoIndexingApi';
 import { getUserRepoPreferences, UserRepoPreferences } from '../../api/userRepoPreferencesApi';
+import { useHistoryEntryOwnership } from '../../hooks/useHistoryEntryOwnership';
 import { savePlannerSettings } from '../../hooks/usePlannerSettings';
 import { resizeImage } from './imageUtils';
 import { IndexedRepository } from './ContextRepositoriesSection';
@@ -169,23 +170,42 @@ export function usePlannerSettingsPersistence(config: PlannerConfig, draftReposi
 export function useFileHandling(isNewMode: boolean, draft: PlannerDraft | undefined, setConfig: PlannerConfigSetter, setError: React.Dispatch<React.SetStateAction<string | null>>, importing = false) {
   const [localFiles, setLocalFiles] = useState<File[]>([]);
   const [isUploading, setIsUploading] = useState(false);
+  const [failedUploads, setFailedUploads] = useState<File[]>([]);
+  const claimHistoryEntry = useHistoryEntryOwnership();
+  const currentDraftId = useRef(draft?.draft_id);
+  currentDraftId.current = draft?.draft_id;
+  useEffect(() => { setFailedUploads([]); }, [draft?.draft_id]);
+  const dismissUpload = useCallback((file: File) => {
+    setFailedUploads(prev => prev.filter(item => item !== file));
+    setError(null);
+  }, [setError]);
   const handleUpload = useCallback(async (file: File) => {
     setIsUploading(true);
     setError(null);
+    const stillInComposer = claimHistoryEntry();
+    let target = draft?.draft_id;
     try {
       if (importing && file.type.startsWith('image/')) throw new Error('Upload a text file to import a plan.');
       const processedFile = await processFileForUpload(file);
-      if (isNewMode) setLocalFiles(prev => [...prev, processedFile]);
-      else if (draft) {
-        const uploadedFile = await uploadAttachment(draft.draft_id, processedFile);
+      // The initial autosave may have finished while an image was being processed.
+      if (isNewMode) target = currentDraftId.current;
+      if (target !== currentDraftId.current || !stillInComposer(target ? `/studio/${target}` : undefined)) return;
+      if (!target) setLocalFiles(prev => [...prev, processedFile]);
+      else {
+        const uploadedFile = await uploadAttachment(target, processedFile);
+        if (!uploadedFile?.id) throw new Error('No upload confirmation received.');
+        if (target !== currentDraftId.current) return;
+        setFailedUploads(prev => prev.filter(item => item !== file));
         setConfig(prev => ({ ...prev, files: [...prev.files, uploadedFile] }));
       }
     } catch (err) {
+      if (target !== currentDraftId.current) return;
+      if (target) setFailedUploads(prev => prev.includes(file) ? prev : [...prev, file]);
       setError((err as Error).message || 'Failed to upload file');
     } finally {
       setIsUploading(false);
     }
-  }, [isNewMode, draft, setConfig, setError, importing]);
+  }, [isNewMode, draft, setConfig, setError, importing, claimHistoryEntry]);
   const handleRemoveFile = useCallback(async (attachmentId: string) => {
     if (!draft) return;
     try {
@@ -204,13 +224,14 @@ export function useFileHandling(isNewMode: boolean, draft: PlannerDraft | undefi
     const blob = imageItem.getAsFile();
     if (!blob) return;
     try {
-      await handleUpload(await resizeImage(new File([blob], `pasted-image-${Date.now()}.png`, { type: blob.type })));
+      // Claim the composer before asynchronous resizing, just as for the file picker.
+      await handleUpload(new File([blob], `pasted-image-${Date.now()}.png`, { type: blob.type }));
     } catch (err) {
       setError('Failed to process pasted image');
       console.error('Paste error:', err);
     }
   }, [handleUpload, setError, importing]);
-  return { localFiles, isUploading, handleUpload, handleRemoveFile, handleRemoveLocalFile, handlePaste };
+  return { localFiles, isUploading, failedUploads, hasPendingUploads: isUploading || failedUploads.length > 0, dismissUpload, handleUpload, handleRemoveFile, handleRemoveLocalFile, handlePaste };
 }
 const savePromptDirectly = async (draftId: string, prompt: string) => { const trimmed = prompt.trim(); await updateDraft(draftId, { initial_prompt: trimmed, name: truncateToSentences(trimmed) }); };
 

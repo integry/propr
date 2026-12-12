@@ -61,7 +61,7 @@ export interface ScopeCommandDeps {
 
 export type ScopeCommandOutcome =
     | { state: 'handled' }
-    | { state: 'refused'; message: string };
+    | { state: 'refused'; message: string; replyPosted?: boolean };
 
 /**
  * Digest of a GitHub comment body, independent of its line endings. Must equal
@@ -199,6 +199,7 @@ async function refuse(input: ScopeCommandInput, deps: ScopeCommandDeps, message:
     deps.correlatedLogger.info({ pullRequestNumber: prNumber, commentId: comment.id, commentAuthor }, message);
     try {
         await reply(input, deps, `${formatGitHubActor(commentAuthor)} ${body}`);
+        return { state: 'refused', message, replyPosted: true };
     } catch (error) {
         deps.correlatedLogger.warn({ pullRequestNumber: prNumber, commentId: comment.id, error: (error as Error).message }, 'Failed to post the /scope refusal');
     }

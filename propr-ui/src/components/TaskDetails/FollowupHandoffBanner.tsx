@@ -20,7 +20,8 @@ const runOutcome = (runs: FollowupHandoffRun[]) => {
 };
 
 function headline(handoff: FollowupHandoff): string {
-  if (handoff.phase === 'starting') return 'Follow-up accepted. Starting a new run…';
+  if (handoff.phase !== 'started') return handoff.phase === 'starting'
+    ? 'Follow-up accepted. Starting a new run…' : 'The follow-up did not start a new run';
   const many = handoff.runs.length > 1;
   switch (runOutcome(handoff.runs)) {
     case 'completed': return many ? 'The new runs completed' : 'The new run completed';
@@ -33,13 +34,19 @@ function headline(handoff: FollowupHandoff): string {
 
 function detail(handoff: FollowupHandoff): string {
   const thread = handoff.issueNumber ? `issue #${handoff.issueNumber}` : 'the issue';
+  if (handoff.phase === 'started') return 'This failed run and its history stay here unchanged.';
+  const publication = handoff.posted
+    ? `Your request was posted to ${thread}.`
+    : handoff.phase === 'not_started'
+      ? `Posting to ${thread} could not be confirmed.`
+      : `Your request is queued for ${thread}; posting is not confirmed yet.`;
   return handoff.phase === 'starting'
-    ? `Your request was posted to ${thread}. This failed run stays as it was; the new run appears here once it starts.`
-    : 'This failed run and its history stay here unchanged.';
+    ? `${publication} This failed run stays as it was; the new run appears here once it starts.`
+    : `${publication} This failed run stays as it was.`;
 }
 
 const StatusIcon: React.FC<{ handoff: FollowupHandoff }> = ({ handoff }) => {
-  const outcome = handoff.phase === 'starting' ? 'working' : runOutcome(handoff.runs);
+  const outcome = handoff.phase === 'started' ? runOutcome(handoff.runs) : handoff.phase === 'not_started' ? 'failed' : 'working';
   if (outcome === 'completed') return <CheckCircle2 size={16} className="mt-0.5 flex-none text-slate-500" aria-hidden="true" />;
   if (outcome === 'failed' || outcome === 'cancelled') return <XCircle size={16} className="mt-0.5 flex-none text-red-600" aria-hidden="true" />;
   return <Loader2 size={16} className="mt-0.5 flex-none animate-spin text-teal-700 motion-reduce:animate-none" aria-hidden="true" />;

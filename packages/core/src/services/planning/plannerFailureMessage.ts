@@ -1,4 +1,4 @@
-import { PlanImportInputError } from './planningErrors.js';
+import { PlanImportInputError, PlannerTextSourceError } from './planningErrors.js';
 
 const RESTRICTED_PLANNER_FAILURE = 'Plan generation failed. Detailed diagnostics are available in server logs.';
 const SAFE_PLANNER_FAILURE_CLASSES: Array<{ pattern: RegExp; summary: string }> = [
@@ -14,7 +14,7 @@ const SAFE_PLANNER_FAILURE_CLASSES: Array<{ pattern: RegExp; summary: string }> 
  * paths, hosts or credentials). The details stay in the server logs.
  */
 export function getSafePlannerFailureMessage(error: unknown): string {
-  if (error instanceof PlanImportInputError) return error.message;
+  if (error instanceof PlanImportInputError || error instanceof PlannerTextSourceError) return error.message;
   const detail = error instanceof Error ? error.message.trim() : '';
   if (!detail) return RESTRICTED_PLANNER_FAILURE;
   return SAFE_PLANNER_FAILURE_CLASSES.find(({ pattern }) => pattern.test(detail))?.summary

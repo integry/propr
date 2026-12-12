@@ -63,14 +63,16 @@ function waitForConnection(command: SpriteCommand, signal: AbortSignal, write: R
 interface SpriteExecution {
     output: LazyOutputStreams;
     signal: AbortSignal;
+    /** Ends the agent at a goal boundary: it is signalled and the run settles with `interrupted` set. */
+    interrupt?: AbortSignal;
     prepared: ReturnType<typeof prepareSpriteRun>;
     onSpawn: () => void;
 }
 
-export async function execute(sprite: Sprite, launch: SpriteLaunch, { output, signal, prepared, onSpawn }: SpriteExecution): Promise<ExecutionResult> {
+export async function execute(sprite: Sprite, launch: SpriteLaunch, { output, signal, interrupt, prepared, onSpawn }: SpriteExecution): Promise<ExecutionResult> {
     const { spec, options, token, inputPath } = launch;
     const stop = new AbortController();
-    const cancellation = AbortSignal.any([stop.signal, signal]);
+    const cancellation = AbortSignal.any([stop.signal, signal, ...(interrupt ? [interrupt] : [])]);
     let costMessage: string | undefined;
     const preserve = options.preserveOutputOnTimeout ?? false;
     const runOptions = { ...options, agentRun: { spec, onOutput: output.write.bind(output) } };
@@ -133,6 +135,6 @@ export async function execute(sprite: Sprite, launch: SpriteLaunch, { output, si
         else if (pipeline.watchdog.trip) settleWatchdogStop(pipeline.watchdog.trip, result, preserve, { resolve, reject });
         else if (signal.reason?.name === 'TimeoutError') settleTimeoutStop(options.timeout ?? 300_000, result, preserve, { resolve, reject });
         else if (signal.aborted) reject(signal.reason);
-        else resolve(result);
+        else resolve(interrupt?.aborted ? { ...result, interrupted: true } : result);
     });
 }

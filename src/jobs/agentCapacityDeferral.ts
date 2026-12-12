@@ -7,13 +7,14 @@
  * releases the worker, exactly like a repository capacity refusal. The atomic
  * acquire at container create stays authoritative.
  *
- * Without a per-agent policy every function here is a no-op, so no job is ever
- * deferred for agent capacity. `@propr/core` values are imported lazily: suites
+ * Subscription telemetry deferrals are independent of per-agent capacity and
+ * never join its waiter lists. `@propr/core` values are imported lazily: suites
  * that mock it with a fixed export list load this module indirectly.
  */
 import type { AgentCapacityDeferralData, AgentCapacityJobContext, AgentCapacityReservation, WorkerStateManager } from '@propr/core';
 import type { Logger } from 'pino';
 import { nextCapacityDeferral, recordCapacityDeferral } from './capacityDeferral.js';
+import { checkQueuedSubscriptionUsage, isSubscriptionUsageRefusal, persistSubscriptionUsageDeferral } from './subscriptionUsageDeferral.js';
 
 type CapacityJob<T extends AgentCapacityDeferralData> = {
     data: T; updateData(data: T): Promise<unknown>; queueName?: string; id?: string | null;
@@ -67,18 +68,21 @@ function sameRequest(selection: { requestedAlias: string; requestedModel?: strin
  * reuses it instead of selecting, and advancing the round-robin cursor, again.
  * Throws AgentCapacityError naming the saturated direct aliases. Returns the
  * context to run the job's agents under (pins for the chosen members), or
- * undefined when no per-agent policy is configured.
+ * undefined when no per-agent policy is configured. A capped pool with
+ * temporarily unusable telemetry can defer before any physical selection.
  */
 export async function checkJobAgentCapacity<T extends AgentCapacityDeferralData>(
     job: CapacityJob<T>, requested: AgentCapacityRequest[] | (() => Promise<AgentCapacityRequest[]>), options: { registry?: RoutingRegistry; raceWaitMs?: number } = {},
 ): Promise<(AgentCapacityJobContext & { reservations: AgentCapacityReservation[] }) | undefined> {
-    // Without a per-agent policy nothing loads, checks or changes (and core stays unloaded).
+    let resolved: AgentCapacityRequest[] | undefined;
+    const resolveOnce = async () => resolved ??= typeof requested === 'function' ? await requested() : requested;
+    await checkQueuedSubscriptionUsage(job, resolveOnce);
     if (!process.env.PROPR_AGENT_RUN_ALIAS_LIMITS?.trim()) return undefined;
     const capacity = await core();
     if (!capacity.agentCapacityPolicyConfigured()) return undefined;
     const registry = options.registry ?? await defaultRegistry();
     // Resolved only with a policy, so jobs without one never resolve their agent early.
-    const requests = typeof requested === 'function' ? await requested() : requested;
+    const requests = await resolveOnce();
     const previous = job.data.agentCapacitySelections ?? [];
     const reservations: AgentCapacityReservation[] = [];
     const saturated: string[] = [];
@@ -152,6 +156,7 @@ export async function persistAgentCapacityDeferral<T extends AgentCapacityDeferr
     resumed?: AdmittedAgentCapacityWait;
     now?: number;
 }): Promise<void> {
+    if (isSubscriptionUsageRefusal(options.error)) return persistSubscriptionUsageDeferral(options);
     const { job, error, correlatedLogger } = options;
     const capacity = await core();
     const now = options.now ?? Date.now();
@@ -204,9 +209,9 @@ export async function admitAgentCapacity<T extends AgentCapacityDeferralData>(jo
     const { agentCapacityDeferrals, agentCapacityWaitingSince, agentCapacitySelections, agentCapacityAliases: waiting } = job.data;
     const ended = { agentCapacityDeferrals, agentCapacityWaitingSince, agentCapacitySelections };
     const stale = !options.keepSelections && agentCapacitySelections !== undefined;
-    if (!agentCapacityDeferrals && !waiting?.length && !stale) return ended;
+    if (!agentCapacityDeferrals && !waiting?.length && !stale && !job.data.subscriptionUsageDeferrals) return ended;
     if (waiting?.length) await (await core()).forgetAgentCapacityWaiter(waiting, waiterOf(job));
-    await job.updateData({ ...job.data, ...CLEARED_AGENT_CAPACITY_DEFERRAL, ...(options.keepSelections ? {} : { agentCapacitySelections: undefined }) });
+    await job.updateData({ ...job.data, ...CLEARED_AGENT_CAPACITY_DEFERRAL, subscriptionUsageDeferrals: undefined, subscriptionUsageRetryAt: undefined, ...(options.keepSelections ? {} : { agentCapacitySelections: undefined }) });
     return ended;
 }
 
@@ -222,5 +227,5 @@ export async function runWithJobAgentCapacity<T>(context: AgentCapacityJobContex
  * waiting) is reported as a capacity wait, not deferred.
  */
 export function isAgentCapacityRefusal(error: unknown): boolean {
-    return (error as { name?: unknown } | null)?.name === 'AgentCapacityError';
+    return (error as { name?: unknown } | null)?.name === 'AgentCapacityError' || isSubscriptionUsageRefusal(error);
 }

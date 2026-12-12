@@ -5,6 +5,7 @@ import { DESKTOP_UI_COMMAND_EVENT } from '../desktop/useDesktopNativeCommands';
 import { useDesktop } from '../desktop/DesktopContext';
 import GlobalSearch from './GlobalSearch';
 import QuickAddTodo from './QuickAddTodo';
+import { SignedOutLink } from './SignedOutLink';
 import { useHeaderStats, type HeaderStats } from '../hooks/useHeaderStats';
 // The plans/tasks popovers are deliberately no longer imported: the sidebar
 // already carries those live counts as badges, so drawing them again in the
@@ -337,6 +338,7 @@ const GlobalHeader: React.FC<GlobalHeaderProps> = ({ user, onLogout, onMenuToggl
       </div>
 
       <div className="flex flex-none items-center gap-2">
+        <SignedOutLink user={user} isDemoMode={isDemoMode} />
         <QuickAddTodo
           externalOpen={quickAddOpen}
           onExternalOpenHandled={() => setQuickAddOpen(false)}

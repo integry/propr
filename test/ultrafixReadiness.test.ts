@@ -715,6 +715,12 @@ describe('stranded loop re-arming gate', () => {
         assert.strictEqual(determineNextAction(spent, null).action, null);
     });
 
+    test('recovers the published final fix verification but never rearms another step after its review', () => {
+        const state = makeState({ lastAction: 'fix', reviewCount: 5, fixCount: 5, terminalReviewCommit: 'published-sha' });
+        assert.equal(evaluateStrandedLoopRearm(state).action, 'rearm');
+        assert.equal(evaluateStrandedLoopRearm({ ...state, lastAction: 'review', reviewCount: 6 }).action, 'complete');
+    });
+
     test('derives legacy action counts when enforcing maxCycles', () => {
         const legacy = makeState({ lastAction: 'review', cycleCount: 4 }) as Partial<UltrafixLoopState>;
         delete legacy.reviewCount;
