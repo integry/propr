@@ -170,7 +170,7 @@ export const AttachmentUploader: React.FC<AttachmentUploaderProps> = ({
             className="hidden"
             id="file-upload-compact"
             ref={fileInputRef}
-            accept="image/*,.log,.txt,.json"
+            accept="image/*,text/markdown,.md,.log,.txt,.json"
           />
           <label
             htmlFor="file-upload-compact"
@@ -222,7 +222,7 @@ export const AttachmentUploader: React.FC<AttachmentUploaderProps> = ({
           className="hidden"
           id="file-upload"
           ref={fileInputRef}
-          accept="image/*,.log,.txt,.json"
+          accept="image/*,text/markdown,.md,.log,.txt,.json"
         />
         <label
           htmlFor="file-upload"

@@ -4,6 +4,7 @@
  */
 
 import { assignPlanItemIds, duplicatePlanItemIdErrors, preparePlanItemsFromModel, validatePlanItemGraph } from '@propr/shared';
+import { loadPlannerTextSources } from './planning/plannerTextSources.js';
 import { db } from '../db/connection.js';
 import { loadFileSummaries } from './relevance/contextBuilder.js';
 import logger from '../utils/logger.js';
@@ -244,7 +245,7 @@ async function generateRepositoryContext(options: GeneratePlanOptions & {
   const imageAttachmentCount = attachments.filter(a => a.type === 'image').length;
   const maxImageBytes = calculateMaxImageBytesForPlanning(config.tokenLimit, imageAttachmentCount);
   const { images: base64Images, totalTokens: imageTokens } = await loadImageAttachmentsAsBase64(attachments, correlatedLogger, { maxImageBytes });
-  const textAttachmentTokens = attachments.filter(a => a.type === 'text').reduce((sum, a) => sum + (a.tokenEstimate || 0), 0);
+  const { section: textSourceSection, tokens: textAttachmentTokens } = await loadPlannerTextSources(attachments, config.tokenLimit, generationModel, draft.initial_prompt);
   const attachmentTokens = imageTokens + textAttachmentTokens;
   correlatedLogger.info({ attachmentCount: attachments.length, imageCount: base64Images.length, maxImageBytes, imageTokens, textAttachmentTokens, attachmentTokens }, 'Loaded attachments from draft');
 
@@ -283,7 +284,7 @@ async function generateRepositoryContext(options: GeneratePlanOptions & {
 
   // Generate context with retry logic
   const { fullContext, contextResult } = await generateContextWithRetry({
-    worktreePath, config, relevantFilePaths, candidateSummaries, budgets, base64Images,
+    worktreePath, config, relevantFilePaths, candidateSummaries, budgets, base64Images, textSourceSection,
     draft, draftId, runId, githubToken, correlationId, generationModel, contextModel, correlatedLogger
   });
 
