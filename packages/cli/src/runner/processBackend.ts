@@ -122,11 +122,25 @@ export class ProcessRunnerBackend implements RunnerExecutionBackend {
     child.stderr.on("data", handlers.onStderr);
     child.stdin.on("error", () => {}); // The provider may close stdin early.
     child.stdin.end(stdin);
-    const ended = new Promise<void>(resolve => child.once("close", code => {
-      state.running = false;
-      state.exitCode = code;
-      resolve();
-    }));
+    const ended = new Promise<void>(resolve => {
+      let drainTimer: NodeJS.Timeout | undefined;
+      child.once("exit", code => {
+        state.running = false;
+        state.exitCode = code;
+        // The launcher owns the run. Stop its group, then drain buffered
+        // output even if a descendant in another session retains a pipe.
+        signalGroup(child.pid!, "SIGKILL");
+        drainTimer = setTimeout(() => {
+          child.stdout.destroy();
+          child.stderr.destroy();
+          resolve();
+        }, 250);
+      });
+      child.once("close", () => {
+        clearTimeout(drainTimer);
+        resolve();
+      });
+    });
     this.ended = ended;
     await once(child, "spawn");
     state.running = state.started = true;
@@ -134,15 +148,23 @@ export class ProcessRunnerBackend implements RunnerExecutionBackend {
   }
 
   async stop(_name: string, signal: string, timeoutSeconds: number) {
-    const pid = this.child?.pid;
-    if (!pid || !this.ended) return;
+    const pid = this.liveGroup();
+    if (!pid || !this.ended) return this.ended;
     if (signal === "SIGKILL") {
       this.forceStop(pid);
       return this.ended;
     }
     signalGroup(pid, signal as NodeJS.Signals);
-    const timer = setTimeout(() => this.forceStop(pid), timeoutSeconds * 1000);
+    const timer = setTimeout(() => {
+      if (this.liveGroup() === pid) this.forceStop(pid);
+    }, timeoutSeconds * 1000);
     try { await this.ended; } finally { clearTimeout(timer); }
+  }
+
+  // After exit the group has already been killed and its ID can be reused.
+  private liveGroup() {
+    const child = this.child;
+    return child && child.exitCode === null && child.signalCode === null ? child.pid : undefined;
   }
 
   private forceStop(pid: number) {
@@ -156,7 +178,8 @@ export class ProcessRunnerBackend implements RunnerExecutionBackend {
 
   async remove(name: string) {
     if (this.state?.name !== name) return;
-    if (this.child?.pid) this.forceStop(this.child.pid);
+    const pid = this.liveGroup();
+    if (pid) this.forceStop(pid);
     await this.ended;
     this.state = undefined;
   }

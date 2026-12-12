@@ -70,6 +70,30 @@ test('one direct job dials out, replays output, collects files, refuses reuse an
     await eventually(() => !api.hub.hasSession('job'));
 });
 
+for (const { runId, script, exitCode } of [
+    { runId: 'background', script: 'sleep 60 & echo done', exitCode: 0 },
+    {
+        runId: 'new-session',
+        // Wait for setsid before exiting so the group kill cannot close this pipe.
+        script: `setsid bash -c 'touch ready; exec sleep 5' &
+            while [ ! -e ready ]; do sleep .01; done
+            echo done; echo diagnostic >&2; exit 7`,
+        exitCode: 7,
+    },
+]) {
+    test(`direct job reports launcher exit promptly with inherited pipes (${runId})`, { timeout: 15000 }, async () => {
+        const { connect, direct, running } = await job();
+        const instance = await connect();
+        await instance.request<'start'>({ op: 'start', runId, spec: { ...direct, args: ['-c', script] }, files: [] });
+        await instance.waitFor(() => instance.runEvents(runId).some(e =>
+            e.kind === 'lifecycle' && e.state === 'exited' && e.exitCode === exitCode), 2000, 'launcher exit');
+        assert.equal(instance.output(runId), 'done\n');
+        if (runId === 'new-session') assert.equal(instance.output(runId, 'stderr'), 'diagnostic\n');
+        await instance.request<'remove'>({ op: 'remove', runId });
+        await running;
+    });
+}
+
 test('lease expiry kills the direct process and ends the session without a remove request', { timeout: 15000 }, async () => {
     const { connect, direct, running } = await job(true);
     const instance = await connect();
