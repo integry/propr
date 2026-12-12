@@ -1,3 +1,5 @@
+import { useState } from 'react';
+import { AuthProvider, useCurrentUser, userHasPermission } from '../contexts/AuthContext';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -92,6 +94,65 @@ describe('LoginPage hosted OAuth lifecycle', () => {
       expect(screen.getByText('plans page')).toBeInTheDocument();
     });
     expect(mockGetCurrentUser).toHaveBeenCalledTimes(3);
+    expect(screen.getByTestId('location')).toHaveTextContent('/plans');
+    expect(screen.queryByText(/closed before login completed/i)).not.toBeInTheDocument();
+  });
+
+  it('waits for the parent auth provider after a late tunnel cookie and enables the return page without reloading', async () => {
+    mockGetCurrentUser.mockRejectedValueOnce(new Error('Authentication required'))
+      .mockRejectedValueOnce(new Error('Authentication required'))
+      .mockRejectedValueOnce(new Error('Authentication required'))
+      .mockResolvedValue(authenticatedUser);
+    const popup = { closed: false, close: vi.fn() };
+    vi.spyOn(window, 'open').mockReturnValue(popup as unknown as Window);
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const Profile = () => {
+      const current = useCurrentUser();
+      return <button disabled={!userHasPermission(current, 'instance.manage_settings')}>{current?.username}</button>;
+    };
+    const Harness = () => {
+      const [current, setCurrent] = useState<CurrentUser | null>(null);
+      return <AuthProvider user={current} refreshUser={async () => {
+        await pending;
+        setCurrent({ ...authenticatedUser, permissions: ['instance.manage_settings'] });
+      }}><MemoryRouter initialEntries={[{ pathname: '/login', state: { from: '/plans' } }]}>
+        <Routes><Route path="/login" element={<LoginPage />} /><Route path="/plans" element={<Profile />} /></Routes>
+      </MemoryRouter></AuthProvider>;
+    };
+    render(<Harness />);
+    const button = await screen.findByRole('button', { name: 'Sign in with GitHub' });
+    vi.useFakeTimers();
+    fireEvent.click(button);
+    popup.closed = true;
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+    expect(screen.getByRole('button', { name: 'Waiting for GitHub...' })).toBeDisabled();
+    await act(async () => { release(); });
+    expect(screen.getByRole('button', { name: 'owner' })).toBeEnabled();
+  });
+
+  it.each([
+    { when: 'before the popup closes', immediateFailures: 1 },
+    { when: 'while the cookie is propagating', immediateFailures: 2 },
+  ])('rechecks the session after a slow 401 from a probe sent $when', async ({ immediateFailures }) => {
+    let rejectOld!: (reason: Error) => void;
+    const slowProbe = new Promise<CurrentUser>((_, reject) => { rejectOld = reject; });
+    for (let i = 0; i < immediateFailures; i++) mockGetCurrentUser.mockRejectedValueOnce(new Error('Authentication required'));
+    mockGetCurrentUser.mockReturnValueOnce(slowProbe).mockResolvedValue(authenticatedUser);
+    const popup = { closed: false, close: vi.fn() };
+    vi.spyOn(window, 'open').mockReturnValue(popup as unknown as Window);
+    renderHostedLogin();
+    const button = await screen.findByRole('button', { name: 'Sign in with GitHub' });
+    vi.useFakeTimers();
+    fireEvent.click(button);
+    popup.closed = true;
+    await act(async () => { await vi.advanceTimersByTimeAsync(4_000); });
+    expect(mockGetCurrentUser).toHaveBeenCalledTimes(immediateFailures + 1);
+    await act(async () => {
+      rejectOld(new Error('Authentication required'));
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(mockGetCurrentUser).toHaveBeenCalledTimes(immediateFailures + 2);
     expect(screen.getByTestId('location')).toHaveTextContent('/plans');
     expect(screen.queryByText(/closed before login completed/i)).not.toBeInTheDocument();
   });
