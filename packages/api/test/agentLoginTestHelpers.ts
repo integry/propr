@@ -1,7 +1,9 @@
 import { EventEmitter } from 'node:events';
 import os from 'node:os';
 import { PassThrough } from 'node:stream';
-import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { execFileSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { Response } from 'express';
 import type { AgentConfig } from '@propr/core';
 import { AgentLoginSessionManager } from '../services/agentLoginSessionManager.js';
@@ -65,4 +67,36 @@ export function managerWith(child: ChildProcessWithoutNullStreams, dockerCalls: 
   });
   managers.push(manager);
   return manager;
+}
+
+export function runGrokLoginFixture(dir: string, args: readonly string[], managed: boolean) {
+  fs.writeFileSync(path.join(dir, 'auth.json'), '{}', { mode: 0o600 });
+  fs.writeFileSync(path.join(dir, 'config.toml'), '', { mode: 0o600 });
+  // Exercise the root entrypoint branch without requiring host root or Docker.
+  const entrypoint = fs.readFileSync(new URL('../../../scripts/grok-entrypoint.sh', import.meta.url), 'utf8')
+    .replace('/usr/bin/id -u', 'echo 0')
+    .replace('store=/home/node/.grok', 'store="$TEST_STORE"')
+    .replace('export PATH=', 'export PATH="$TEST_STORE":');
+  const stub = (name: string, command: string) =>
+    fs.writeFileSync(path.join(dir, name), '#!/bin/sh\n' + command, { mode: 0o755 });
+  stub('stat', 'test "$1" = -c && test "$2" = "%u:%g" && test "$3" = "$TEST_STORE" && echo 2301:2302');
+  stub('chown', 'printf "%s\\n" "$*" >> "$CHOWN_LOG"');
+  // gosu must replace the root shell so no privileged work can follow the login.
+  stub('gosu', 'test "$$" = "$ENTRYPOINT_PID" || exit 98\nprintf "%s\\n" "$@"');
+  const runtimeDir = path.join(dir, managed ? 'managed runtime' : 'personal runtime');
+  const chownLog = path.join(dir, managed ? 'managed.log' : 'personal.log');
+  const output = execFileSync('/bin/sh', ['-c', 'export ENTRYPOINT_PID=$$\n' + entrypoint, 'entrypoint', ...args], {
+    encoding: 'utf8',
+    env: {
+      TEST_STORE: dir,
+      CHOWN_LOG: chownLog,
+      GROK_AGENT_HOST_RUNTIME_DIR: runtimeDir,
+      PROPR_MANAGED_CREDENTIALS: managed ? '1' : '0',
+    },
+  });
+  return {
+    runtimeDir,
+    gosuArgs: output.trim().split('\n'),
+    chowns: fs.readFileSync(chownLog, 'utf8').trim().split('\n'),
+  };
 }
