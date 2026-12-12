@@ -9,6 +9,7 @@ import { up as queueIssueStates } from '../src/db/migrations/20261112130000_add_
 import { up as createEvents } from '../src/db/migrations/20261112160000_create_repository_events.js';
 import { up as blockedEvents } from '../src/db/migrations/20261113000000_add_epic_queue_blocked_events.js';
 import { up as createLedger } from '../src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
+import { up as guardEffects } from '../src/db/migrations/20261211002000_guard_issue_dispatch_effects.js';
 import { up as createParkedPlans } from '../src/db/migrations/20261211008000_remember_parked_dispatch_plans.js';
 import { up as createPlanRefreshes } from '../src/db/migrations/20261211006000_refresh_settled_dispatch_plans.js';
 import { up as createProjectedLabelReceipts } from '../src/db/migrations/20261211003000_remember_projected_issue_labels.js';
@@ -36,7 +37,7 @@ await database.schema.createTable('task_submissions', table => {
     table.text('state'); table.boolean('dispatch_complete'); table.text('task_id'); table.text('latest_task_id');
     table.text('dispatch_claim'); table.text('error');
 });
-for (const migration of [createPullRequestState, createReviewScores, createQueues, queueEpicMode, queueIssueStates, createEvents, blockedEvents, createLedger, linkOccurrences, refusalReceipts, createProjectedLabelReceipts, createPlanRefreshes, createParkedPlans]) await migration(database);
+for (const migration of [createPullRequestState, createReviewScores, createQueues, queueEpicMode, queueIssueStates, createEvents, blockedEvents, createLedger, linkOccurrences, guardEffects, refusalReceipts, createProjectedLabelReceipts, createPlanRefreshes, createParkedPlans]) await migration(database);
 
 const repository = 'org/repo';
 const issueNumber = 17;
@@ -397,6 +398,56 @@ test('only all-final execution failures close the exact active plan row', async 
     await ledger.finish(b, 'failed', 'claude_processing_failed');
     assert.equal(await settleProjectedDispatch(ledger, identity), true);
     assert.deepEqual(await database('plan_issues').orderBy('id').pluck('status'), ['processing', 'closed']);
+});
+
+test('issue closed during dispatch settles the exact plan after preflight, without a retry hold', async () => {
+    const { identity, parent } = await startDispatch();
+    assert.ok(await ledger.completeParent(parent, [{ key: 'agent/base', payload: {} }]));
+    const child = await database('issue_dispatch_jobs').where({ dispatch_id: identity.dispatch_id, kind: 'execution' }).first('id');
+    const owner = await ledger.admit(identity, child.id, 'preflight');
+    assert.ok(owner);
+    // The withdrawal guard binds its task to the job, not to the plan. There
+    // will be no execution or task-level reconciliation to close this row.
+    assert.ok(await ledger.beginEffects(owner));
+    assert.ok(await ledger.bindTask(owner, 'withdrawn-task'));
+    assert.ok(await ledger.finish(owner, 'failed', 'preflight: cancelled_issue_closed'));
+    assert.equal(await settleProjectedDispatch(issueDispatchLedger(database), identity), true);
+    assert.deepEqual(await database('plan_issues').orderBy('id').select('status', 'task_id', 'issue_dispatch_id'), [
+        { status: 'processing', task_id: 'historical', issue_dispatch_id: null },
+        { status: 'closed', task_id: null, issue_dispatch_id: null },
+    ]);
+    assert.deepEqual(await database('issue_dispatch_plan_refreshes').pluck('draft_id'), ['active']);
+    assert.deepEqual(await database('epic_execution_queue_issues').first('state', 'blocked_kind'), { state: 'dispatched', blocked_kind: null });
+    assert.deepEqual(await database('epic_queue_blocked_events'), []);
+    assert.deepEqual(await database('task_submissions').first('state', 'issue_dispatch_id'), { state: 'failed', issue_dispatch_id: null });
+    assert.deepEqual(await ledger.unsettled(), []);
+});
+
+test('a live issue closure is terminal with other final execution failures but never before the last sibling', async () => {
+    const { identity, a, b } = await matrix();
+    await ledger.finish(a, 'failed', 'cancelled_issue_closed');
+    assert.equal(await settleProjectedDispatch(ledger, identity), false);
+    assert.equal((await database('plan_issues').where({ id: 2 }).first()).status, 'processing');
+    await ledger.finish(b, 'failed', 'claude_processing_failed');
+    assert.equal(await settleProjectedDispatch(ledger, identity), true);
+    assert.deepEqual(await database('plan_issues').orderBy('id').pluck('status'), ['processing', 'closed']);
+});
+
+test('a PR published by a sibling takes precedence over a close withdrawal', async () => {
+    const { identity, a, b } = await matrix();
+    await ledger.finish(a, 'failed', 'preflight: cancelled_issue_closed');
+    await ledger.finish(b, 'completed', 'complete_with_pr:81');
+    assert.equal(await settleProjectedDispatch(ledger, identity), true);
+    assert.deepEqual(await database('plan_issues').where({ id: 2 }).first('status', 'pr_number'), { status: 'under_review', pr_number: 81 });
+});
+
+test('label removal and manual cancellation are not evidence of issue closure', async () => {
+    const { identity, a, b } = await matrix();
+    await ledger.finish(a, 'failed', 'preflight: cancelled_label_removed');
+    await ledger.finish(b, 'failed', 'preflight: cancelled_by_user');
+    assert.equal(await settleProjectedDispatch(ledger, identity), true);
+    assert.equal((await database('plan_issues').where({ id: 2 }).first()).status, 'pending');
+    assert.equal((await database('epic_execution_queue_issues').first()).blocked_kind, 'dispatch_failed');
 });
 
 test('a late successful no-change sibling wins over a blocker; its exact queued plan merges on settlement', async () => {

@@ -130,6 +130,11 @@ export function dispatchDiskRefusalReason(issueNumber: number, startedAt: number
         + 'Free space on the worker host, then retry the issue.';
 }
 
+// The webhook defers closure while a dispatch owns the row. Its preflight
+// guard or running child may be the only durable witness to that closure.
+// Other withdrawals (label removal, user cancellation) remain retryable.
+const planClosingFailures = new Set(['claude_processing_failed', 'preflight: cancelled_issue_closed', 'cancelled_issue_closed']);
+
 /** Ignore handoff predecessors: only the outcomes of each final sibling
  * count. A published PR takes precedence over no-change or failure. */
 function matrixResult(evidence: DispatchSettlement, queued: boolean) {
@@ -142,7 +147,7 @@ function matrixResult(evidence: DispatchSettlement, queued: boolean) {
     const prNumber = prResults.map(match => Number(match[1])).find(n => Number.isSafeInteger(n) && n > 0);
     const successful = hasPr || children.some(job => job.state === 'completed');
     const blockedRun = !successful && children.some(job => job.state === 'failed' && job.reason === 'blocked');
-    const allFailed = children.length > 0 && children.every(job => job.state === 'failed' && job.reason === 'claude_processing_failed');
+    const allFailed = children.length > 0 && children.every(job => job.state === 'failed' && planClosingFailures.has(job.reason ?? ''));
     const mergeNoChange = !hasPr && children.some(job => job.state === 'completed' && (job.reason === 'no_change_auto_merge'
         || (queued && job.reason === 'no_change_completed')));
     // A terminal request with no successful implementation, PR, or reported
