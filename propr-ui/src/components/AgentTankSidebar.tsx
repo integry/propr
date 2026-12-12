@@ -19,7 +19,7 @@ import { noteAgentTankUsageEnabled } from './usageHistory/useUsageMetricHistory'
 import { describeFreshness, useMinuteClock, type UsageFreshness } from './agentTankUsageFreshness';
 import { UsageLoadingPlaceholder } from './AgentTankUsagePlaceholder';
 import { useRememberUsageShown } from './agentTankUsageShown';
-import { AgentRowStatus, humanizeQuotaError, isCapacityOrRunningWait } from './AgentTankRowStatus';
+import { AgentRowStatus, humanizeQuotaError, staleQuotaFailure } from './AgentTankRowStatus';
 import { usageSummary, usageSummaryTitle } from './agentTankSummaryItems';
 import { UsageSummaryItems } from './AgentTankUsageSummary';
 
@@ -115,7 +115,7 @@ interface AgentRowProps {
 export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, collapsible = true, staleTitle: stale }) => {
   const metrics = getAllMetrics(agent);
   const primaryMetric = getPrimaryMetric(agent);
-  const staleFailure = stale && !isCapacityOrRunningWait(stale) ? stale : undefined;
+  const staleFailure = staleQuotaFailure(agent.name, stale);
   const quotaErrorRaw = agent.authError === 'expired' ? undefined : (agent.error || staleFailure);
   const quotaErrorDetail = quotaErrorRaw ? humanizeQuotaError(quotaErrorRaw) : undefined;
   // Every provider with usage data or a quota error is an accordion parent so

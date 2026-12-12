@@ -1,7 +1,7 @@
 import type { AgentUsageData } from '../api/revertApi';
 import { getPrimaryMetric, getProviderDisplayName } from './agentTankMetrics';
 import type { UsageFreshness } from './agentTankUsageFreshness';
-import { isCapacityOrRunningWait, LOGIN_EXPIRED_LABEL } from './AgentTankRowStatus';
+import { LOGIN_EXPIRED_LABEL, staleQuotaFailure } from './AgentTankRowStatus';
 
 export interface SummaryItem {
   name: string;
@@ -17,7 +17,7 @@ export function usageSummary(agents: AgentUsageData[], freshness: UsageFreshness
       return [{ name: getProviderDisplayName(agent.name), authError: agent.authError }];
     }
     const staleTitle = freshness.rowTitle(agent.name);
-    if (agent.error || (staleTitle && !isCapacityOrRunningWait(staleTitle))) return [];
+    if (agent.error || staleQuotaFailure(agent.name, staleTitle)) return [];
     const metric = getPrimaryMetric(agent);
     return metric ? [{
       name: getProviderDisplayName(agent.name),

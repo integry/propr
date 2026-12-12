@@ -1,6 +1,6 @@
 import React from 'react';
 import type { AgentUsageData } from '../api/revertApi';
-import { getStatusColor, getTextColor, type UsageMetric } from './agentTankMetrics';
+import { getProviderDisplayName, getStatusColor, getTextColor, type UsageMetric } from './agentTankMetrics';
 
 // A row whose provider rejected the account's login: no usage can be measured until it logs in again.
 export const LOGIN_EXPIRED_LABEL = 'Login expired';
@@ -30,6 +30,23 @@ export function quotaErrorBadge(raw: string): string {
 
 export function isCapacityOrRunningWait(text: string): boolean {
   return /capacity|still (starting|running)/i.test(text);
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * The stale hover text when it reports this provider's own quota fetch failing,
+ * else undefined. The backend sends one `detail` for every stale row, so a
+ * Claude rate limit must not turn a Codex row that merely aged past its TTL
+ * into a failure: only text naming the provider counts as its failure.
+ */
+export function staleQuotaFailure(provider: string, staleTitle: string | undefined): string | undefined {
+  if (!staleTitle || isCapacityOrRunningWait(staleTitle)) return undefined;
+  const names = new Set([provider, getProviderDisplayName(provider)].filter(Boolean));
+  const named = [...names].some(name => new RegExp(`\\b${escapeRegExp(name)}\\b`, 'i').test(staleTitle));
+  return named ? staleTitle : undefined;
 }
 
 // Right-hand cell of a provider row: login expired, quota error, or the collapsed row's primary bar.

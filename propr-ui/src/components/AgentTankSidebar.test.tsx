@@ -467,6 +467,40 @@ describe('AgentTankSidebar when the latest probe measured nothing', () => {
     fireEvent.click(claude);
     expect(screen.getByTestId('usage-row-error')).toHaveTextContent(/rate limited.*retry after 15m/i);
   });
+
+  const claudeRateLimitResponse = (): AgentTankUsageResponse => {
+    const measuredAt = new Date(Date.now() - 12 * 60_000).toISOString();
+    return {
+      ...usageResponse(),
+      mode: 'bundled',
+      measuredAt: { claude: measuredAt, codex: measuredAt },
+      stale: ['claude', 'codex'],
+      detail: 'Agent Tank could not read claude usage: Claude usage API rate limited (HTTP 429, retry after 900s)',
+    };
+  };
+
+  it('keeps a stale provider greyed with its last percentages when the shared issue is about another provider', async () => {
+    mockGetAgentTankUsage.mockResolvedValue(claudeRateLimitResponse());
+
+    await renderSidebar();
+
+    const codex = providerRow('Codex');
+    expect(within(codex).getByText('12%')).toBeInTheDocument();
+    expect(within(codex).queryByText('Rate limited')).not.toBeInTheDocument();
+    expect(codex.parentElement).toHaveAttribute('data-stale', 'true');
+    expect(codex.parentElement).toHaveClass('opacity-50');
+    expect(within(providerRow('Claude')).getByText('Rate limited')).toBeInTheDocument();
+  });
+
+  it('keeps a stale provider in the summary when the shared issue is about another provider', async () => {
+    mockGetAgentTankUsage.mockResolvedValue(claudeRateLimitResponse());
+
+    render(<AgentTankSidebar layout="summary" onOpenDetails={vi.fn()} />);
+
+    const summary = await screen.findByTestId('usage-summary');
+    expect(summary).toHaveTextContent('Codex 12%');
+    expect(summary).not.toHaveTextContent(/Claude \d+%/);
+  });
 });
 
 describe('AgentTankSidebar first read', () => {
