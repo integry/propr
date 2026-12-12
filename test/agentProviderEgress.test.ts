@@ -50,13 +50,20 @@ const CASES: Array<{ name: string; agent: AgentType; env: string[]; setup?: stri
         name: 'Codex (SSE stream)', agent: 'codex', env: ['OPENAI_API_KEY=sk-propr-egress-invalid', 'CODEX_API_KEY=sk-propr-egress-invalid'],
         command: `codex exec --ephemeral --skip-git-repo-check ${codexTransport('sse')} '${PROMPT}'`,
     },
-    { name: 'OpenCode', agent: 'opencode', env: ['ANTHROPIC_API_KEY=sk-ant-propr-egress-invalid'], command: `opencode run --model anthropic/claude-sonnet-4-5 '${PROMPT}'` },
+    // Use a model in the pinned CLI's bundled Anthropic catalog. Sonnet 4.5 is
+    // absent in 2.5.1, so a fresh container failed before contacting Anthropic.
+    { name: 'OpenCode', agent: 'opencode', env: ['ANTHROPIC_API_KEY=sk-ant-propr-egress-invalid'], command: `opencode run --model anthropic/claude-sonnet-4-6 '${PROMPT}'` },
     {
-        // The entrypoint only rewrites `--prompt-file` when vibe is the container command, so call the
-        // prompt-file runner it would exec, the way VibeAgent's runs reach Vibe.
+        // The container command here is bash, so mirror vibe-entrypoint.sh's
+        // prompt-file selection: native in Vibe 3, Python adapter on older images.
         name: 'Vibe', agent: 'vibe', env: ['MISTRAL_API_KEY=propr-egress-invalid'],
         setup: `printf '%s' '${PROMPT}' > /tmp/propr-egress-prompt.txt && export PROPR_VIBE_PROMPT_FILE=/tmp/propr-egress-prompt.txt`,
-        command: 'propr-vibe-prompt-file --output json',
+        command: `/bin/bash -c '
+            if vibe --help 2>/dev/null | grep -q -- "--prompt-file"; then
+                exec vibe --prompt-file "$PROPR_VIBE_PROMPT_FILE" --output json
+            fi
+            exec propr-vibe-prompt-file --output json
+        '`,
     },
     {
         // JSON mode reports the provider's 401 in the assistant message's errorMessage.
