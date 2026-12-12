@@ -245,3 +245,24 @@ test('the GitHub notice names the cap, the spend and where the cap came from', a
     assert.match(body, /\$5\.12, reaching its \$5\.00 spend cap \(from \.propr\/workflow\.yml\)/);
     assert.ok(body.split('\n').length <= 5, 'the notice stays short');
 });
+
+test('a durable plan snapshot clears stale overrides and cannot raise the repository budget', async () => {
+    const data: IssueJobData = {
+        repoOwner: 'acme', repoName: 'app', number: 7, durableDispatchId: 'ledger-owned',
+        durableCostCapOverrideUsd: null, durablePlanBudgetUsd: 30,
+    };
+    const lookups = {
+        findSubmission: async () => assert.fail('Do not consult another submission'),
+        readOverride: async () => assert.fail('Do not consult old override'),
+        readPlanBudget: async () => assert.fail('Do not consult later budget'),
+    };
+    const target = await issueRunCostCapTarget(data, {
+        taskId: 'task-cap', modelName: 'test-model', correlatedLogger: { warn() {} } as never,
+        repositoryWorkflow: { config: { limits: { max_cost_usd: 2 } } },
+    }, undefined, lookups);
+    assert.equal(target.override, null);
+    assert.equal(target.planBudget, 30);
+    await withRunCostCap(target, async guard => {
+        assert.equal(guard.cap?.capUsd, 2);
+    }, harness({ instanceDefault: 10 }).deps);
+});

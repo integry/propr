@@ -1,3 +1,4 @@
+import { mintedCloneToken } from '../../../test/fixtures/mintedCloneToken.js';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -105,7 +106,7 @@ function stubRemoteRuntime(f: Fixture, agent: (checkout: string) => void): Agent
 
 function cloneTransport(f: Fixture): CloneWorkspaceTransport {
     return new CloneWorkspaceTransport({
-        mintToken: async () => 'ghs_cloneConflictTestToken',
+        recordScope: async () => {}, mintToken: async () => mintedCloneToken('ghs_cloneConflictTestToken'),
         revokeToken: async () => undefined,
         workerToken: async () => undefined,
         remoteUrl: () => f.remote,

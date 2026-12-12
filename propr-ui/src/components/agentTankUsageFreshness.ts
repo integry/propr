@@ -43,8 +43,9 @@ export interface UsageFreshness {
 
 export function describeFreshness(data: AgentTankUsageResponse, agents: AgentUsageData[], now: number): UsageFreshness {
   const stale = new Set(data.stale ?? []);
-  const issue = data.detail ?? NOTHING_NEW;
   const shownStale = agents.filter(agent => stale.has(agent.name));
+  // A single account's failure explains its own retained reading, not its siblings.
+  const issue = data.detail ?? (shownStale.length === 1 ? shownStale[0].error : null) ?? NOTHING_NEW;
   const oldest = shownStale
     .map(agent => data.measuredAt?.[agent.name])
     .filter((value): value is string => !!value)
@@ -56,9 +57,9 @@ export function describeFreshness(data: AgentTankUsageResponse, agents: AgentUsa
     waiting: agents.length === 0
       && (data.error === 'bundled_run_failed' || (data.mode === 'bundled' && !!data.detail)),
     waitingText,
-    issue: data.detail ?? waitingText,
+    issue: shownStale.length ? issue : data.detail ?? waitingText,
     rowTitle: agent => stale.has(agent)
-      ? `Last measured ${asOf(data.measuredAt?.[agent], now).replace(/^as of /, '')}. ${issue}`
+      ? `Last measured ${asOf(data.measuredAt?.[agent], now).replace(/^as of /, '')}. ${data.agents?.[agent]?.error ?? issue}`
       : undefined,
     ...(shownStale.length > 0 ? { note: asOf(oldest, now) } : {}),
   };

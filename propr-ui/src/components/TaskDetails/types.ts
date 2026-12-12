@@ -143,6 +143,7 @@ export interface HistoryItem {
 }
 
 export interface TaskInfo {
+  githubGrants?: { entries: import('@propr/shared').RecordedGitHubTokenScope[]; hasMore: boolean };
   title?: string;
   subtitle?: string;
   type?: string;

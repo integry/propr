@@ -30,14 +30,14 @@ import {
     invalidateConfigReadCache,
     setGitHubRateBudgetStorage,
     WRITE_GITHUB_RATE_WINDOW,
-    runMigrations,
+    runMigrations, installIssueDispatchPublication,
     readAgentIntakeBlocker, readAgentIntakeSkipBlocker, agentIntakeSkipBlocker,
     logger,
     loadAllConfigs,
     reloadConfigs,
     getRepos,
     monitoredRepositoryFilter,
-    getBotUsername,
+    getBotUsername, detectVerifiedBotUsername,
     getUserWhitelist,
     getFollowupKeywords,
     getPrimaryProcessingLabels,
@@ -59,8 +59,7 @@ import { scheduleAutoMergeSweep, sweepAutoMergeCandidates } from './daemon/autoM
 import { scheduleMergeConflictSweep } from './daemon/mergeConflictSweep.js';
 import { createDaemonWorkProducers } from './daemon/workProducers.js';
 import { createUltrafixDeps } from './jobs/ultrafixBootstrap.js';
-import { processDetectedIssue, fetchIssuesForRepo } from './daemon/issueDetection.js';
-import type { DetectedIssue } from './daemon/issueDetection.js';
+import { processDetectedIssue, fetchIssuesForRepo, type DetectedIssue } from './daemon/issueDetection.js';
 import { setCheckRunDeps, resumeDeferredContinuation } from './jobs/ultrafixLoopContinuation.js';
 import { parseArgs } from './daemon/cliArgs.js';
 import { startRoutingStatusPublisher } from './daemon/routingStatusPublisher.js';
@@ -144,7 +143,7 @@ async function pollForIssues(): Promise<DetectedIssue[]> {
             if (ENABLE_PR_COMMENT_POLLING) {
                 await pollForPullRequestComments(octokit, repoFullName, correlationId, {
                     redisClient,
-                    GITHUB_BOT_USERNAME: getBotUsername(),
+                    resolveReceiptAuthor: detectVerifiedBotUsername,
                     PR_FOLLOWUP_TRIGGER_KEYWORDS: getFollowupKeywords(),
                     MODEL_LABEL_PATTERN,
                     readIntakeBlocker: readBlocker,
@@ -230,7 +229,7 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
         await resumeDeferredContinuation({ owner, repo, pr: prNumber }, redisClient, log as unknown as Logger);
     });
     // The sweeps that queue work, create runs or act on GitHub: an idle drain pauses them before its last check.
-    const producers = createDaemonWorkProducers(logger);
+    const producers = createDaemonWorkProducers(logger, ['issue dispatch publication', installIssueDispatchPublication]);
     // Retry obligations and deferred reviews are swept here too, so a daemon
     // without the API server and with polling off does not wait for a webhook.
     const canAdmitWork = async () => !await readAgentIntakeBlocker(redisClient);

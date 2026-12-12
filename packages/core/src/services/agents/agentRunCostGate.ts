@@ -3,7 +3,7 @@ import { getConfig } from '../../config/configManager.js';
 import { loadAgents, type AgentConfig } from '../../config/configManagerAgents.js';
 import { loadSyntheticAgents } from '../../config/configManagerSyntheticAgents.js';
 import logger from '../../utils/logger.js';
-import type { SyntheticUsageSnapshotProvider } from '../syntheticRoutingTypes.js';
+import type { SubscriptionTelemetryState, SyntheticUsageSnapshotProvider } from '../syntheticRoutingTypes.js';
 import type { TokenOutlierPause } from '../../utils/tokenOutlierAlert.js';
 import { AliasSpecificAgentTankSnapshotProvider } from '../syntheticUsageSnapshotProvider.js';
 import { loadConfiguredDefaultAgentAlias, type AgentRunGate, type AgentRunGateDecision } from './agentRunTrigger.js';
@@ -72,6 +72,7 @@ export type ProviderCapacityStatus = 'ok' | 'near_limit' | 'unknown';
 
 export interface ProviderCapacity {
   status: ProviderCapacityStatus;
+  telemetryState?: SubscriptionTelemetryState;
   sessionPercent?: number;
   weeklyPercent?: number;
   /** Time until the session window resets, when Agent Tank reported it. */
@@ -91,7 +92,7 @@ export interface ProviderCapacityDependencies {
 }
 
 function defaultSnapshotProvider(): SyntheticUsageSnapshotProvider {
-  return new AliasSpecificAgentTankSnapshotProvider(() => new Date(), AGENT_RUN_USAGE_SNAPSHOT_MAX_AGE_MS);
+  return new AliasSpecificAgentTankSnapshotProvider(() => new Date(), AGENT_RUN_USAGE_SNAPSHOT_MAX_AGE_MS, undefined, { refresh: false });
 }
 
 function atOrOver(percent: number | undefined, threshold: number): boolean {
@@ -105,20 +106,28 @@ async function evaluateDirectAgent(
   now: number,
 ): Promise<ProviderCapacity> {
   let snapshot;
+  let telemetryState: SubscriptionTelemetryState | undefined;
   try {
-    snapshot = await provider.getSnapshot(agent.alias);
+    if (provider.getReading) {
+      const reading = await provider.getReading(agent.alias);
+      snapshot = reading.snapshot;
+      telemetryState = reading.state;
+    } else snapshot = await provider.getSnapshot(agent.alias);
   } catch (error) {
     logger.warn({ alias: agent.alias, err: error }, 'Agent Tank usage snapshot unavailable for the agent run cost gate');
     snapshot = null;
+    telemetryState = 'error';
   }
+  if (snapshot && snapshot.directAgentAlias !== agent.alias) return { status: 'unknown', provider: agent.type, telemetryState: 'wrong_account' };
   if (!snapshot || (snapshot.sessionPercent === undefined && snapshot.weeklyPercent === undefined)) {
-    return { status: 'unknown', provider: agent.type };
+    return { status: 'unknown', provider: agent.type, ...(telemetryState ? { telemetryState } : {}) };
   }
   const { sessionPercent, weeklyPercent, sessionResetsAt } = snapshot;
   const nearLimit = atOrOver(sessionPercent, threshold) || atOrOver(weeklyPercent, threshold);
   return {
     status: nearLimit ? 'near_limit' : 'ok',
     provider: agent.type,
+    ...(telemetryState === 'error' ? { telemetryState } : {}),
     ...(sessionPercent !== undefined ? { sessionPercent } : {}),
     ...(weeklyPercent !== undefined ? { weeklyPercent } : {}),
     ...(sessionResetsAt ? { resetsInMs: Math.max(0, sessionResetsAt.getTime() - now) } : {}),
@@ -140,7 +149,11 @@ function minimum(values: (number | undefined)[]): number | undefined {
  */
 function combinePoolCapacity(alias: string, members: ProviderCapacity[], threshold: number): ProviderCapacity {
   if (members.some(member => member.status === 'ok')) return { status: 'ok', provider: alias };
-  if (members.length === 0 || members.some(member => member.status === 'unknown')) return { status: 'unknown', provider: alias };
+  if (members.length === 0 || members.some(member => member.status === 'unknown')) {
+    const states = members.filter(member => member.status === 'unknown').map(member => member.telemetryState);
+    const telemetryState = (['error', 'wrong_account', 'stale', 'disabled', 'unknown'] as const).find(state => states.includes(state));
+    return { status: 'unknown', provider: alias, ...(telemetryState ? { telemetryState } : {}) };
+  }
   if (members.every(member => atOrOver(member.weeklyPercent, threshold))) {
     return { status: 'near_limit', provider: alias, weeklyPercent: minimum(members.map(member => member.weeklyPercent))! };
   }
@@ -290,7 +303,7 @@ export function createAgentRunCostGate({
       // Fail open, logged once per provider until its usage is known again.
       if (!loggedUnknown.has(providerKey)) {
         loggedUnknown.add(providerKey);
-        logger.info({ definitionId: definition.id, agentAlias: definition.agentAlias, provider: capacity.provider, capacity: 'unknown' },
+        logger.info({ definitionId: definition.id, agentAlias: definition.agentAlias, provider: capacity.provider, capacity: 'unknown', telemetryState: capacity.telemetryState ?? 'unknown' },
           'Agent run cost gate has no subscription usage for this provider; letting unattended runs proceed');
       }
       return { action: 'proceed' };

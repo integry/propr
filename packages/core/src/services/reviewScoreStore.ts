@@ -46,6 +46,8 @@ export interface ReviewScoreInput {
      * was incomplete) never records `goalReached` true.
      */
     epic?: ReviewScoreEpicProgress | null;
+    verifiedCompleteGoal?: number;
+    subReviewCoverage?: { covered: number; reviews: ReadonlyArray<{ pr: number; head: string; task: string; files: number }>; uncovered: readonly string[] };
 }
 
 /** Progress of the epic a review judged, recorded with each of its score rows. */
@@ -81,6 +83,9 @@ export interface ReviewScoreRow {
     source: ReviewScoreSource;
     head_sha: string | null;
     created_at: string;
+    /** Null when the exact complete manual-review goal is not known. */
+    verified_complete_goal?: number | null;
+    sub_pr_coverage?: string | null;
     /** Null for rows written before epic progress and for reviews of non-epic pull requests. */
     epic_partial?: boolean | number | null;
     epic_merged_count?: number | null;
@@ -181,6 +186,13 @@ function assertScoreInput(input: ReviewScoreInput): void {
     }
 }
 
+function coverageProofColumns(input: ReviewScoreInput) {
+    return {
+        ...(input.verifiedCompleteGoal && { verified_complete_goal: input.verifiedCompleteGoal }),
+        ...(input.subReviewCoverage && { sub_pr_coverage: JSON.stringify(input.subReviewCoverage) }),
+    };
+}
+
 /**
  * Write one row per parsed score. All rows of one call describe the same pull
  * request, so the implementation task is resolved once.
@@ -218,6 +230,7 @@ export async function recordReviewScores(database: Knex, inputs: readonly Review
             head_sha: input.headSha,
             // ISO text, so period bounds compare exactly as the other stats do.
             created_at: (input.createdAt ?? new Date()).toISOString(),
+            ...coverageProofColumns(input),
             ...(input.epic && {
                 epic_partial: input.epic.partial,
                 epic_merged_count: input.epic.mergedCount,
@@ -237,6 +250,7 @@ export async function recordReviewScores(database: Knex, inputs: readonly Review
                 prNumber: row.pr_number, headSha: row.head_sha, occurredAt: row.created_at,
                 payload: { score: row.score, goal: row.goal, goalReached: row.goal_reached, source: row.source,
                     cycle: row.cycle_number, reviewerModel: row.reviewer_model,
+                    ...(row.sub_pr_coverage && { coverage: 'sub_pr_reviews' }),
                     ...(row.epic_partial !== undefined && {
                         epicPartial: Boolean(row.epic_partial),
                         epicMergedCount: row.epic_merged_count ?? null,

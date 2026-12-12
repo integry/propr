@@ -6,7 +6,8 @@ import {
   getAllMetrics,
   getPrimaryMetric,
   getMetricTooltip,
-  getProviderDisplayName,
+  accountDisplayName,
+  accountStatusLabel,
   getProviderRank,
   getStatusColor,
   getTextColor,
@@ -142,9 +143,9 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, c
     children.push({ metric });
   });
 
-  if (!primaryMetric && !agent.error) return null;
+  if (!primaryMetric && !agent.error && !accountStatusLabel(agent)) return null;
 
-  const displayName = getProviderDisplayName(agent.name);
+  const displayName = accountDisplayName(agent);
   const rowTitle = quotaErrorDetail ?? stale;
 
   return (
@@ -172,7 +173,7 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, c
           <span className="flex h-3.5 w-3.5 flex-none items-center justify-center">
             {expandable && <RowChevron expanded={expanded} />}
           </span>
-          <ProviderLogo provider={agent.name} className="w-3.5 h-3.5 flex-none" />
+          <ProviderLogo provider={agent.accountProvider ?? agent.name} className="w-3.5 h-3.5 flex-none" />
           <span className="min-w-0 truncate text-xs leading-none" title={displayName}>{displayName}</span>
         </div>
         {/* leading-none keeps the right-hand text boxes shorter than the 14px icon
@@ -260,8 +261,8 @@ function projectUsage(data: AgentTankUsageResponse | null, now: number): {
 } {
   if (!data?.enabled) return { agents: [], freshness: null };
   const agents = Object.values(data.agents ?? {})
-    .filter(a => a.usage || a.error)
-    .sort((a, b) => getProviderRank(a.name) - getProviderRank(b.name));
+    .filter(a => a.usage || a.error || a.accountState || a.windows?.length)
+    .sort((a, b) => getProviderRank(a.accountProvider ?? a.name) - getProviderRank(b.accountProvider ?? b.name));
   const freshness = describeFreshness(data, agents, now);
   return { agents, freshness: agents.length > 0 || freshness.waiting ? freshness : null };
 }

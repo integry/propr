@@ -1,3 +1,5 @@
+import type { AgentTankAccountState, AgentTankUsageWindow } from '@propr/shared';
+
 /**
  * Agent Tank vocabulary shared by both transports (HTTP and bundled).
  *
@@ -39,6 +41,11 @@ export function toProprAgent(agent: string): string {
  */
 export interface AgentStatusResponse {
     name: string;
+    /** When present, name is the exact configured account alias, not a provider ID. */
+    accountProvider?: string;
+    /** Internal, non-enumerable provenance, never copy or expose credentials or paths. */
+    accountScope?: string;
+    accountState?: AgentTankAccountState;
     usage: Record<string, unknown>;
     metadata?: Record<string, unknown>;
     lastUpdated?: string;
@@ -52,18 +59,7 @@ export interface AgentStatusResponse {
     plan?: string | null;
 }
 
-/** One rate-limit window in Agent Tank 0.10's canonical provider shape. */
-export interface AgentTankUsageWindow {
-    /** `session`, `five_hour` or `weekly` upstream; kept open for new cycles. */
-    type: string;
-    label: string;
-    /** Model or model group the window is specific to; null for all models. */
-    model: string | null;
-    used_percent: number | null;
-    remaining_percent: number | null;
-    resets_at: string | null;
-    resets_in_seconds: number | null;
-}
+export type { AgentTankUsageWindow } from '@propr/shared';
 
 /**
  * Whether a status map describes any provider at all.
@@ -98,9 +94,9 @@ function hasUsableLegacyUsage(usage: Record<string, unknown> | undefined): boole
 }
 
 export function isUsableAgentTankStatus(status: AgentStatusResponse | undefined): boolean {
-    if (!status || status.error) return false;
+    if (!status || status.error || (status.accountState && status.accountState !== 'fresh')) return false;
     if (Array.isArray(status.windows)) {
-        return status.windows.some(window => typeof window.used_percent === 'number');
+        return status.windows.some(window => [window.used_percent, window.remaining_percent].some(value => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100));
     }
     return hasUsableLegacyUsage(status.usage);
 }
@@ -118,13 +114,14 @@ export function hasUsableAgentTankStatuses(agents: Record<string, AgentStatusRes
 
 /** Normalize a single Agent Tank status object to ProPR-facing agent names. */
 export function normalizeAgentTankStatus(status: AgentStatusResponse): AgentStatusResponse {
-    return { ...status, name: toProprAgent(status.name) };
+    return status.accountProvider ? status : { ...status, name: toProprAgent(status.name) };
 }
 
 /** Normalize a GET /status response map to ProPR-facing agent keys and names. */
 export function normalizeAgentTankAgents(agents: Record<string, AgentStatusResponse>): Record<string, AgentStatusResponse> {
     return Object.fromEntries(
         Object.entries(agents).map(([agent, status]) => {
+            if (status.accountProvider) return [agent, status];
             const proprAgent = toProprAgent(agent);
             return [proprAgent, { ...status, name: toProprAgent(status.name || agent) }];
         })
@@ -146,7 +143,8 @@ function stringOrNull(value: unknown): string | null {
 function parseWindows(value: unknown): AgentTankUsageWindow[] {
     if (!Array.isArray(value)) return [];
     return value.filter(isRecord).map(window => ({
-        type: typeof window.type === 'string' ? window.type : 'session',
+        // Do not turn malformed scopes into account-wide session quotas.
+        type: typeof window.type === 'string' && (window.model == null || typeof window.model === 'string') ? window.type : 'unknown',
         label: typeof window.label === 'string' ? window.label : '',
         model: stringOrNull(window.model),
         used_percent: finiteOrNull(window.used_percent),
@@ -187,8 +185,10 @@ function parseLegacyStatus(value: Record<string, unknown>, fallbackName: string)
 export function parseAgentTankStatus(value: unknown, fallbackName = ''): AgentStatusResponse | undefined {
     if (!isRecord(value)) return undefined;
     if (!isCanonicalAgentTankProvider(value)) return parseLegacyStatus(value, fallbackName);
-    const id = typeof value.id === 'string' && value.id ? value.id : fallbackName;
-    const status = parseLegacyStatus(isRecord(value.raw) ? value.raw : {}, id || stringOrNull(value.provider) || '');
+    const status = parseLegacyStatus(isRecord(value.raw) ? value.raw : {}, '');
+    // raw.name is a display label. Neither it nor the requested URL proves
+    // account identity when a canonical daemon omits its ID.
+    status.name = stringOrNull(value.id) ?? '';
     // The canonical object is the newer, authoritative view of freshness and failure.
     if (typeof value.last_updated === 'string') status.lastUpdated = value.last_updated;
     if (typeof value.error === 'string' && value.error) status.error = value.error;
@@ -212,7 +212,8 @@ export function parseAgentTankStatusMap(value: unknown): Record<string, AgentSta
             const key = stringOrNull(provider.id) || stringOrNull(provider.provider);
             if (!key) continue;
             const status = parseAgentTankStatus(provider, key);
-            if (status) agents[key] = status;
+            // Aggregate display may fall back to the provider key, unlike admission.
+            if (status) agents[key] = status.name ? status : { ...status, name: key };
         }
         return agents;
     }

@@ -38,7 +38,7 @@ export const mcpClients: McpClientSetup[] = [
       { label: 'Terminal', content: url => `codex mcp add propr --url ${shellArgument(url)}` },
       { label: '~/.codex/config.toml', content: url => `[mcp_servers.propr]\nurl = ${JSON.stringify(url)}` },
     ],
-    version: 'Codex CLI 0.175.0',
+    version: 'Codex CLI 0.177.3',
     docs: 'https://developers.openai.com/codex/mcp',
   },
   {

@@ -1,8 +1,8 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { getManagedAgentConfigPath } from '@propr/shared';
 import AgentConfigModal from './AgentConfigModal';
 import { discoverPiModels, type PiModelDiscoveryResult } from '../../api/piModelDiscoveryApi';
+import { argon, discovery, entry, googleDiscovery, keyedAgent, piAgent } from './piModelDiscovery.testUtils';
 import { groupPiDiscoveredModels } from './piAgentFieldsUtils';
 import { buildSelectableModels, getModelGithubLabel } from './modelSelectionHelpers';
 
@@ -11,54 +11,6 @@ vi.mock('../../api/agentVersionApi', () => ({
 }));
 vi.mock('../../api/proprApi', () => ({ getOpenCodeModels: vi.fn().mockResolvedValue({ models: [] }) }));
 vi.mock('../../api/piModelDiscoveryApi', () => ({ discoverPiModels: vi.fn() }));
-
-const piAgent = {
-  id: 'pi-1', type: 'pi' as const, alias: 'pi', enabled: true, dockerImage: 'propr/agent:test',
-  configPath: getManagedAgentConfigPath('pi-1', 'pi'),
-  supportedModels: ['pi-openai-codex/gpt-6.2-astra', 'pi-anthropic/claude-sonnet-5-5'],
-  defaultModel: 'pi-openai-codex/gpt-6.2-astra',
-};
-
-const entry = (provider: string, model: string, shortName: string, contextWindowLabel: string, inCatalog = false) => ({
-  id: `pi-${provider}/${model}`, provider, model, name: `Pi ${shortName}`, shortName, contextWindowLabel,
-  thinking: true, images: provider !== 'openrouter', githubLabel: `llm-pi~pi-${provider}/${model}`, inCatalog,
-});
-
-const discovery: PiModelDiscoveryResult = {
-  agentId: 'pi-1',
-  models: [
-    entry('openai-codex', 'gpt-6-luna', 'GPT 6 Luna', '272K'),
-    entry('openai-codex', 'gpt-6.2-astra', 'GPT-6.2 Astra', '1.05M', true),
-    entry('openrouter', 'qwen/qwen3-coder', 'Qwen3 Coder', '262K'),
-    entry('openrouter', 'mistralai/mistral-medium-3-5', 'Mistral Medium 3.5', '262K', true),
-  ],
-  providers: ['openai-codex', 'openrouter'],
-  providerEnvKeys: {},
-  catalog: [
-    { id: 'pi-anthropic/claude-opus-5-5', provider: 'anthropic', credentialed: false },
-    { id: 'pi-anthropic/claude-sonnet-5-5', provider: 'anthropic', credentialed: false },
-    { id: 'pi-openai-codex/gpt-6.2-astra', provider: 'openai-codex', credentialed: true },
-    { id: 'pi-google/gemini-4-argon', provider: 'google', credentialed: false },
-    { id: 'pi-openrouter/mistralai/mistral-medium-3-5', provider: 'openrouter', credentialed: true },
-  ],
-  discoveredAt: '2026-11-28T00:00:00.000Z',
-  expiresAt: '2026-11-28T00:05:00.000Z',
-  cached: false,
-};
-
-const argon = entry('google', 'gemini-4-argon', 'Gemini 4 Argon', '1M', true);
-const googleDiscovery: PiModelDiscoveryResult = {
-  ...discovery,
-  models: [argon, entry('google', 'gemini-custom', 'Gemini Custom', '1M'), ...discovery.models],
-  providers: ['google', ...discovery.providers],
-  providerEnvKeys: { google: { names: ['GEMINI_API_KEY'] } },
-  catalog: discovery.catalog.map(model => model.provider === 'google' ? { ...model, credentialed: true } : model),
-};
-const keyedAgent = {
-  ...piAgent,
-  supportedModels: [argon.id, piAgent.defaultModel],
-  envVars: { GEMINI_API_KEY: 'test-saved-key' },
-};
 
 beforeEach(() => {
   vi.mocked(discoverPiModels).mockReset();
@@ -86,7 +38,35 @@ describe('Pi model discovery helpers', () => {
 });
 
 describe('AgentConfigModal Pi model discovery', () => {
-  it('keeps an unavailable first checkbox selection from setting a default while the probe is pending or failed', async () => {
+  it('makes the first enabled ready model the default', async () => {
+    vi.mocked(discoverPiModels).mockResolvedValueOnce(discovery);
+    const onSave = vi.fn();
+    render(<AgentConfigModal agent={{ ...piAgent, supportedModels: [], defaultModel: undefined }}
+      existingAliases={[]} onClose={vi.fn()} onSave={onSave} modelsOnly />);
+    const openAI = await screen.findByRole('region', { name: 'OpenAI (ChatGPT subscription)' });
+    fireEvent.click(within(openAI).getByRole('checkbox', { name: 'Pi GPT-6.2 Astra' }));
+    expect(within(openAI).getByRole('radio', { name: 'Set Pi GPT-6.2 Astra as default' })).toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    expect(onSave.mock.calls[0][0]).toMatchObject({ defaultModel: piAgent.defaultModel, supportedModels: [piAgent.defaultModel] });
+  });
+
+  it('makes the first enabled model the default before its credentials are confirmed and explains what is missing', async () => {
+    vi.mocked(discoverPiModels).mockRejectedValueOnce(new Error('Could not discover models'));
+    const onSave = vi.fn();
+    render(<AgentConfigModal agent={{ ...piAgent, supportedModels: [], defaultModel: undefined }}
+      existingAliases={[]} onClose={vi.fn()} onSave={onSave} modelsOnly />);
+    await screen.findByRole('alert');
+    const unavailable = screen.getByText('Available after login').closest('details')!;
+    unavailable.open = true;
+    fireEvent.click(within(unavailable).getByRole('checkbox', { name: 'Pi Claude Opus 5.5', hidden: true }));
+    expect(screen.getByRole('radio', { name: 'Set Pi Claude Opus 5.5 as default', hidden: true })).toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    expect(screen.getByText('Select a default model from a provider with credentials.')).toBeInTheDocument();
+    expect(screen.queryByText(/choose a default model/i)).not.toBeInTheDocument();
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('makes an unavailable first checkbox selection the default but blocks saving while the probe is pending or failed', async () => {
     let rejectDiscovery!: (error: Error) => void;
     vi.mocked(discoverPiModels).mockImplementationOnce(() => new Promise((_, reject) => { rejectDiscovery = reject; }));
     const onSave = vi.fn();
@@ -100,7 +80,7 @@ describe('AgentConfigModal Pi model discovery', () => {
       fireEvent.click(gemini());
       const radio = screen.getByRole('radio', { name: 'Set Pi Gemini 4 Argon as default' });
       expect(radio).toBeDisabled();
-      expect(radio).not.toBeChecked();
+      expect(radio).toBeChecked();
       fireEvent.click(save);
       expect(screen.getByText('Select a default model from a provider with credentials.')).toBeInTheDocument();
       expect(onSave).not.toHaveBeenCalled();
@@ -142,7 +122,7 @@ describe('AgentConfigModal Pi model discovery', () => {
     const customDefault = screen.getByRole('radio', { name: /Custom Gemini/ });
     expect(customModel).toBeChecked();
     expect(customDefault).toBeDisabled();
-    expect(customDefault).not.toBeChecked();
+    expect(customDefault).toBeChecked();
     fireEvent.click(save);
     expect(screen.getByText('Select a default model from a provider with credentials.')).toBeInTheDocument();
     expect(onSave).not.toHaveBeenCalled();
@@ -150,7 +130,7 @@ describe('AgentConfigModal Pi model discovery', () => {
     await act(async () => rejectDiscovery(new Error('Could not discover models')));
     fireEvent.click(customModel);
     addCustomModel('another-gemini');
-    expect(screen.getByRole('radio', { name: /Another Gemini/ })).not.toBeChecked();
+    expect(screen.getByRole('radio', { name: /Another Gemini/ })).toBeChecked();
     fireEvent.click(save);
     expect(onSave).not.toHaveBeenCalled();
 
@@ -211,7 +191,7 @@ describe('AgentConfigModal Pi model discovery', () => {
 
     fireEvent.click(within(codex).getByRole('checkbox', { name: 'Pi GPT-6.2 Astra' }));
     fireEvent.change(gemini, { target: { value: '  test-saved-key  ' } });
-    expect(within(unavailable).getByRole('radio', { name: defaultName, hidden: true })).not.toBeChecked();
+    expect(within(unavailable).getByRole('radio', { name: defaultName, hidden: true })).toBeChecked();
     fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
     expect(onSave).not.toHaveBeenCalled();
 
@@ -273,7 +253,7 @@ describe('AgentConfigModal Pi model discovery', () => {
     expect(onSave.mock.calls[0][0]).toMatchObject({ defaultModel: piAgent.defaultModel, envVars: undefined });
   });
 
-  it('skips cleared-key providers when choosing a fallback on model removal or a key edit', async () => {
+  it('falls back to a cleared-key provider model only with the credentials message on model removal or a key edit', async () => {
     vi.mocked(discoverPiModels).mockResolvedValue(googleDiscovery);
     const onSave = vi.fn();
     render(<AgentConfigModal agent={keyedAgent} existingAliases={[]} onClose={vi.fn()} onSave={onSave} />);
@@ -282,9 +262,68 @@ describe('AgentConfigModal Pi model discovery', () => {
     fireEvent.click(within(codex).getByRole('checkbox', { name: 'Pi GPT-6.2 Astra' }));
     fireEvent.change(screen.getByLabelText(/^GEMINI_API_KEY/), { target: { value: '   ' } });
     const unavailable = screen.getByText('Available after login').closest('details')!;
-    expect(within(unavailable).getByRole('radio', { name: 'Set Pi Gemini 4 Argon as default', hidden: true })).not.toBeChecked();
+    expect(within(unavailable).getByRole('radio', { name: 'Set Pi Gemini 4 Argon as default', hidden: true })).toBeChecked();
     fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    expect(screen.getByText('Select a default model from a provider with credentials.')).toBeInTheDocument();
     expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('keeps a chosen default selected after its key is cleared and another model is enabled', async () => {
+    vi.mocked(discoverPiModels).mockResolvedValue(googleDiscovery);
+    const onSave = vi.fn();
+    render(<AgentConfigModal agent={keyedAgent} existingAliases={[]} onClose={vi.fn()} onSave={onSave} />);
+    const google = await screen.findByRole('region', { name: 'Google Gemini' });
+    const codex = screen.getByRole('region', { name: 'OpenAI (ChatGPT subscription)' });
+    const argonDefault = 'Set Pi Gemini 4 Argon as default';
+    fireEvent.click(within(google).getByRole('radio', { name: argonDefault }));
+    const key = screen.getByLabelText(/^GEMINI_API_KEY/);
+    fireEvent.change(key, { target: { value: '' } });
+    fireEvent.click(within(codex).getByRole('checkbox', { name: 'GPT-6 Luna' }));
+
+    expect(screen.getByRole('radio', { name: argonDefault, hidden: true })).toBeChecked();
+    expect(within(codex).getByRole('radio', { name: 'Set Pi GPT-6.2 Astra as default' })).not.toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    expect(screen.getByText('Select a default model from a provider with credentials.')).toBeInTheDocument();
+    expect(onSave).not.toHaveBeenCalled();
+
+    fireEvent.change(key, { target: { value: 'test-saved-key' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    expect(onSave.mock.calls[0][0]).toMatchObject({ defaultModel: argon.id });
+  });
+
+  it('forgets a chosen default once it is disabled, so re-enabling it makes it automatic', async () => {
+    vi.mocked(discoverPiModels).mockResolvedValue(googleDiscovery);
+    const onSave = vi.fn();
+    render(<AgentConfigModal agent={keyedAgent} existingAliases={[]} onClose={vi.fn()} onSave={onSave} />);
+    const google = await screen.findByRole('region', { name: 'Google Gemini' });
+    fireEvent.click(within(google).getByRole('radio', { name: 'Set Pi Gemini 4 Argon as default' }));
+    fireEvent.change(screen.getByLabelText(/^GEMINI_API_KEY/), { target: { value: '' } });
+    const argonBox = () => screen.getByRole('checkbox', { name: 'Pi Gemini 4 Argon', hidden: true });
+    const codex = screen.getByRole('region', { name: 'OpenAI (ChatGPT subscription)' });
+    const astraBox = () => within(codex).getByRole('checkbox', { name: 'Pi GPT-6.2 Astra' });
+    [argonBox, astraBox, argonBox, astraBox].forEach(box => fireEvent.click(box()));
+
+    expect(within(codex).getByRole('radio', { name: 'Set Pi GPT-6.2 Astra as default' })).toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    expect(onSave.mock.calls[0][0]).toMatchObject({ defaultModel: piAgent.defaultModel });
+  });
+
+  it('moves an automatic default to the only ready model when a provider key is entered', async () => {
+    vi.mocked(discoverPiModels).mockResolvedValue(discovery);
+    const onSave = vi.fn();
+    render(<AgentConfigModal agent={{ ...piAgent, supportedModels: [], defaultModel: undefined }}
+      existingAliases={[]} onClose={vi.fn()} onSave={onSave} />);
+    await screen.findByRole('region', { name: 'OpenAI (ChatGPT subscription)' });
+    const unavailable = screen.getByText('Available after login').closest('details')!;
+    unavailable.open = true;
+    fireEvent.click(within(unavailable).getByRole('checkbox', { name: 'Pi Claude Opus 5.5', hidden: true }));
+    fireEvent.click(within(unavailable).getByRole('checkbox', { name: 'Pi Gemini 4 Argon', hidden: true }));
+    expect(screen.getByRole('radio', { name: 'Set Pi Claude Opus 5.5 as default', hidden: true })).toBeChecked();
+
+    fireEvent.change(screen.getByLabelText(/^GEMINI_API_KEY/), { target: { value: 'test-new-key' } });
+    expect(screen.getByRole('radio', { name: 'Set Pi Gemini 4 Argon as default', hidden: true })).toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    expect(onSave.mock.calls[0][0]).toMatchObject({ defaultModel: argon.id });
   });
 
   it('keeps a discovered provider ready when its stored login survives removal of the saved key', async () => {

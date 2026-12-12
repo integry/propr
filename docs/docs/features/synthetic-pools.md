@@ -54,7 +54,9 @@ Every later failover applies the same context requirement. A smaller-context fal
 
 ## Usage data and degraded pools
 
-A capped member requires fresh Agent Tank data whose name exactly matches the direct-agent alias. Missing, refreshing, stale, provider-wide-only, or differently named data makes that capped member ineligible. The default freshness window is five minutes and can be changed with `SYNTHETIC_USAGE_FRESHNESS_MS`. In bundled Agent Tank mode, ProPR inspects only the first enabled account of each provider, so a capped member backed by a second account of the same provider (for example `codex-account-b`) has no alias-specific data and stays ineligible; use [external mode](../operations/agent-tank.md#external-mode) when every capped account must be measured, or leave that member uncapped.
+A capped member requires a fresh Agent Tank sample for its exact direct-agent alias. Provider-wide, differently named, stale, and unknown data cannot authorize a capped member. The default freshness window is five minutes and can be changed with `SYNTHETIC_USAGE_FRESHNESS_MS`. If a valid fallback is available, the pool selects it. If temporary telemetry loss leaves no usable member, queued work retries on the same job with bounded backoff, without using a worker slot or consuming an execution attempt between probes. The task timeline shows **Waiting for fresh subscription usage**, separate from runner capacity. A disabled monitor, a known subscription limit, or a persistent absence of usable telemetry still refuses capped routing. Leave a member uncapped only if you intend routing to proceed without subscription evidence.
+
+Model-specific windows remain visible in Agent Tank, but cannot stand in for all-account percentages in the existing session and weekly caps. These checks are admission thresholds, not guarantees against concurrent consumption.
 
 Uncapped pools do not require Agent Tank. If no member of a synthetic model is currently eligible, the pool reports **Degraded**. This does not mark its unrelated direct agents unhealthy; direct-agent health remains independent.
 

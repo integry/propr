@@ -1,7 +1,7 @@
 import { DEFAULT_MAX_PROVIDER_REPLACEMENTS, parseUsageTipsSettings } from '@propr/shared';
 import { AgentConfig, SummarizationSettings } from '../../api/proprApi';
 import { Settings } from './types';
-import { agentTankModeFromLegacyEnabled, isAgentTankMode, normalizeReviewContextBudgetPercent, normalizeReviewRepositoryAccess } from '@propr/shared';
+import { agentTankModeFromLegacyEnabled, isAgentTankMode, normalizeEpicSubPrCoverage, normalizeReviewContextBudgetPercent, normalizeReviewRepositoryAccess } from '@propr/shared';
 
 /** Mirror DEFAULT_PLAN_UNATTENDED_MAX_ISSUES and MAX_PLAN_UNATTENDED_MAX_ISSUES in @propr/core. */
 export const DEFAULT_PLAN_UNATTENDED_MAX_ISSUES = 25;
@@ -39,6 +39,7 @@ interface SettingsApiData {
   pr_review_context_model?: string;
   pr_review_max_context_tokens?: number;
   pr_review_context_budget_percent?: number;
+  epic_review_sub_pr_coverage?: string;
   pr_review_repository_access?: string;
   ultrafix_escalation_enabled?: boolean;
   ultrafix_escalation_models?: string[];
@@ -140,6 +141,21 @@ export function runLimitSettingsToSave(settings: Settings) {
   };
 }
 
+/** Shared defaults for the initial form and for settings omitted by older servers. */
+export function reviewSettings(settingsData: SettingsApiData) {
+  return {
+    pr_review_model: settingsData.pr_review_model || '',
+    pr_review_prompt: settingsData.pr_review_prompt || '',
+    pr_review_context_enabled: settingsData.pr_review_context_enabled ?? true,
+    pr_review_context_model: settingsData.pr_review_context_model || '',
+    pr_review_max_context_tokens: settingsData.pr_review_max_context_tokens ?? 0,
+    // Older servers omit the percentage; missing means automatic (100%).
+    pr_review_context_budget_percent: normalizeReviewContextBudgetPercent(settingsData.pr_review_context_budget_percent),
+    epic_review_sub_pr_coverage: normalizeEpicSubPrCoverage(settingsData.epic_review_sub_pr_coverage),
+    pr_review_repository_access: normalizeReviewRepositoryAccess(settingsData.pr_review_repository_access),
+  };
+}
+
 /** The Ultrafix settings, with the defaults an older server leaves out. */
 function ultrafixSettings(settingsData: SettingsApiData) {
   return {
@@ -173,15 +189,7 @@ function buildSettings(settingsData: SettingsApiData, enabledAgents: AgentConfig
     usage_tips_enabled: parseUsageTipsSettings({ ...settingsData }).enabled,
     dashboard_summary_enabled: settingsData.dashboard_summary_enabled === true,
     model_reasoning_level: settingsData.model_reasoning_level || '',
-    pr_review_model: settingsData.pr_review_model || '',
-    pr_review_prompt: settingsData.pr_review_prompt || '',
-    pr_review_context_enabled: settingsData.pr_review_context_enabled ?? true,
-    pr_review_context_model: settingsData.pr_review_context_model || '',
-    pr_review_max_context_tokens: settingsData.pr_review_max_context_tokens ?? 0,
-    // Older servers omit the percentage; missing means automatic (100%).
-    pr_review_context_budget_percent: normalizeReviewContextBudgetPercent(settingsData.pr_review_context_budget_percent),
-    // Older servers omit it; missing means off.
-    pr_review_repository_access: normalizeReviewRepositoryAccess(settingsData.pr_review_repository_access),
+    ...reviewSettings(settingsData),
     ...ultrafixSettings(settingsData),
     default_max_cost_usd: costCapInput(settingsData.default_max_cost_usd),
     default_max_plan_cost_usd: costCapInput(settingsData.default_max_plan_cost_usd),

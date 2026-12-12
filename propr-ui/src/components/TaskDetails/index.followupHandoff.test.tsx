@@ -9,7 +9,7 @@ import { HANDOFF_POLL_MS } from './useFollowupHandoff';
 
 const api = vi.hoisted(() => ({
   postTaskFollowup: vi.fn<(taskId: string, body: string) => Promise<PostFollowupResponse>>(),
-  getTaskFollowupRuns: vi.fn<(taskId: string, commentId: number, options?: { signal?: AbortSignal }) => Promise<FollowupRunsResponse>>(),
+  getTaskFollowupRuns: vi.fn<(taskId: string, receipt: number | string, options?: { signal?: AbortSignal }) => Promise<FollowupRunsResponse>>(),
 }));
 const loadedTaskIds = vi.hoisted(() => [] as Array<string | undefined>);
 
@@ -305,5 +305,65 @@ describe('a handoff never crosses an account or instance switch', () => {
     act(() => setDesktopConnectionScope(scope('instance-a')));
     await flush();
     expect(banner()).toHaveAttribute('data-phase', 'starting');
+  });
+});
+
+describe('durable follow-up receipts', () => {
+  const dispatchId = '6bf0e9ca-26b8-4a66-bf16-845e412d7884';
+  const receipt = { ...accepted, posted: false, commentId: undefined, dispatchId };
+  const lookup = (extra: Partial<FollowupRunsResponse> = {}): FollowupRunsResponse => ({
+    sourceTaskId: SOURCE, dispatchId, posted: false, settled: false, runs: [], ...extra,
+  });
+
+  it('waits with no claim of posting, resumes an exact dispatch on reload, and ignores a different receipt', async () => {
+    api.postTaskFollowup.mockResolvedValue(receipt);
+    api.getTaskFollowupRuns.mockResolvedValue(lookup());
+    const page = renderPage();
+    await postFollowup();
+    expect(banner()).toHaveAttribute('data-phase', 'starting');
+    expect(banner()).toHaveTextContent('posting is not confirmed yet');
+    expect(api.getTaskFollowupRuns).toHaveBeenCalledWith(SOURCE, dispatchId, expect.anything());
+    page.unmount();
+    renderPage();
+    await flush();
+    expect(banner()).toHaveTextContent('posting is not confirmed yet');
+    api.getTaskFollowupRuns.mockResolvedValue(lookup({
+      dispatchId: '3d7c5e1c-4c79-4a44-825f-9f7fe273c1cd', posted: true, runs: [{ taskId: 'not-mine', status: 'processing' }],
+    }));
+    await poll();
+    expect(banner()).toHaveTextContent('posting is not confirmed yet');
+    expect(within(banner()!).queryByRole('link')).toBeNull();
+    api.getTaskFollowupRuns.mockResolvedValue(lookup({ posted: true }));
+    await poll();
+    expect(banner()).toHaveTextContent('posted to issue #32');
+    api.getTaskFollowupRuns.mockResolvedValue(lookup({ posted: true, runs: [{ taskId: 'durable-run', status: 'processing' }] }));
+    await poll();
+    expect(within(banner()!).getByRole('link')).toHaveAttribute('href', '/tasks/durable-run');
+    expect(api.postTaskFollowup).toHaveBeenCalledTimes(1);
+    expectOriginalUntouched();
+  });
+
+  it('stops polling when an accepted dispatch finishes before any run and never says that it posted', async () => {
+    api.postTaskFollowup.mockResolvedValue(receipt);
+    api.getTaskFollowupRuns.mockResolvedValue(lookup());
+    renderPage();
+    await postFollowup();
+    api.getTaskFollowupRuns.mockResolvedValue(lookup({ settled: true }));
+    await poll();
+    expect(banner()).toHaveAttribute('data-phase', 'not_started');
+    expect(banner()).toHaveTextContent('did not start a new run');
+    expect(banner()).toHaveTextContent('Posting to issue #32 could not be confirmed');
+    const lookups = api.getTaskFollowupRuns.mock.calls.length;
+    await poll();
+    expect(api.getTaskFollowupRuns).toHaveBeenCalledTimes(lookups);
+    expect(api.postTaskFollowup).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not adopt a durable receipt that was issued for a different source task', async () => {
+    api.postTaskFollowup.mockResolvedValue({ ...receipt, sourceTaskId: 'different-source' });
+    renderPage();
+    await postFollowup();
+    expect(banner()).toBeNull();
+    expect(api.getTaskFollowupRuns).not.toHaveBeenCalled();
   });
 });

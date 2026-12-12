@@ -255,6 +255,7 @@ export interface SystemSettings {
   /** Review context budget: 10-100% of each reviewer's safe input capacity. */
   pr_review_context_budget_percent?: number;
   /** Read-only checkout of the reviewed head for reviewers: off (default), partial or always. */
+  epic_review_sub_pr_coverage?: string;
   pr_review_repository_access?: string;
   ultrafix_rating_goal?: number;
   ultrafix_max_cycles?: number;
@@ -350,6 +351,8 @@ export interface PostFollowupResponse {
   state?: 'queued' | 'batched' | 'handled' | 'refused' | 'failed' | 'unknown';
   posted?: boolean;
   commentId?: number;
+  /** Durable receipt for an issue retry accepted before its comment is posted. */
+  dispatchId?: string;
   jobId?: string;
   sourceTaskId?: string;
   /** Present when a failed implementation without a pull request was retried on its issue. */
@@ -360,7 +363,10 @@ export interface PostFollowupResponse {
 /** The runs an issue follow-up started, for the signed-in user who posted it; none until its run starts. */
 export interface FollowupRunsResponse {
   sourceTaskId: string;
-  commentId: number;
+  commentId?: number;
+  dispatchId?: string;
+  posted?: boolean;
+  settled?: boolean;
   runs: Array<{ taskId: string; status: string }>;
 }
 

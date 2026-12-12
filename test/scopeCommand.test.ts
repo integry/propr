@@ -376,6 +376,23 @@ describe('/scope through webhook intake', () => {
         assert.equal(github.posted.length, 2);
     });
 
+    test('a failed usage reply can be retried, but the posted refusal survives claim expiry', async () => {
+        const redis = createMockRedis();
+        const event = prCommentEvent('/scope', ALICE);
+        const key = `pr-comment-processed:${OWNER}:${REPO}:${PR}:${event.comment.id}`;
+        github.failPost = true;
+        await processCommentEvent(event, 'issue_comment', 'failed-usage', createConfig(redis));
+        assert.equal(github.posted.length, 0);
+        redis._store.delete(key);
+        github.failPost = false;
+        await processCommentEvent(event, 'issue_comment', 'retry-usage', createConfig(redis));
+        assert.equal(github.posted.length, 1);
+        redis._store.delete(key);
+        const repeat = await processCommentEvent(event, 'issue_comment', 'repeat-usage', createConfig(redis));
+        assert.equal(repeat.reason, 'duplicate_delivery');
+        assert.equal(github.posted.length, 1);
+    });
+
     test('a refused empty /scope edited to add the decision is recorded as it now reads', async () => {
         const redisClient = createMockRedis();
         const event = prCommentEvent('/scope', ALICE);

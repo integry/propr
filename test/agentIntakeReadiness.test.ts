@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import RedisMock from 'ioredis-mock';
 import { DelayedError } from 'bullmq';
 import type { AgentConfig } from '@propr/core';
+import { up as createIssueDispatchLedger } from '../packages/core/src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
 import { setPersistedConfig } from './fixtures/persistedConfig.js';
 
 process.env.NODE_ENV = 'test';
@@ -68,6 +69,7 @@ after(async () => {
     await closeConnection();
     await rm(testDir, { recursive: true, force: true });
 });
+await createIssueDispatchLedger(db);
 await setPersistedConfig(db, 'repos_to_monitor', [{ name: repository.full_name, enabled: true }]);
 await setPersistedConfig(db, 'primary_processing_labels', [label.name]);
 await setPersistedConfig(db, 'settings', { github_user_whitelist: [issue.user.login] });
@@ -147,7 +149,7 @@ test('PR webhooks and polling skip follow-ups before claiming comments or writin
     github.request.mock.resetCalls();
     await publishAgentIntakeReadiness(redis, 'worker:test', 'runtime_unavailable');
     const config = {
-        redisClient: redis, readIntakeBlocker: () => readAgentIntakeBlocker(redis),
+        redisClient: redis, resolveReceiptAuthor: async () => 'verified[bot]', readIntakeBlocker: () => readAgentIntakeBlocker(redis),
         PR_FOLLOWUP_TRIGGER_KEYWORDS: ['!propr'], MODEL_LABEL_PATTERN: '^llm-(.+)$',
     };
     await initializeWebhookHandler({
@@ -203,7 +205,7 @@ test('a PR comment delivered before the first readiness evaluation is processed 
     enqueue.mock.resetCalls();
     await publishAgentIntakeReadiness(redis, 'worker:test', 'worker_starting');
     const config = {
-        redisClient: redis, readIntakeBlocker: () => readAgentIntakeSkipBlocker(redis),
+        redisClient: redis, resolveReceiptAuthor: async () => 'verified[bot]', readIntakeBlocker: () => readAgentIntakeSkipBlocker(redis),
         PR_FOLLOWUP_TRIGGER_KEYWORDS: ['!propr'], MODEL_LABEL_PATTERN: '^llm-(.+)$',
     };
     const comment = { id: 502, body: '!propr please review the updates', user: issue.user, created_at: issue.updated_at };

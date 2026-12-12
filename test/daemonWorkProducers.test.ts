@@ -92,3 +92,19 @@ test('a resume that races another pause does not start the producer', async () =
     assert.equal(slow.starts, 1);
     await producers.stop();
 });
+
+test('an initial kick-only producer starts before discovery and follows daemon pause and resume', async () => {
+    const events: string[] = [];
+    const producers = createDaemonWorkProducers(quietLog, ['issue publication', () => {
+        events.push('installed');
+        return () => { events.push('removed'); };
+    }]);
+    assert.deepEqual(events, ['installed'], 'registration is synchronous at startup');
+    assert.deepEqual(await producers.pause(100), []);
+    assert.deepEqual(events, ['installed', 'removed']);
+    producers.resume();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(events, ['installed', 'removed', 'installed']);
+    await producers.stop();
+    assert.deepEqual(events, ['installed', 'removed', 'installed', 'removed']);
+});

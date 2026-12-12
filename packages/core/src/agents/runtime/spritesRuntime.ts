@@ -48,6 +48,15 @@ function mcpForwardTarget(spec: AgentRunSpec, environment: NodeJS.ProcessEnv, ga
 // Operator catalog executables are not part of a Sprite: those servers stay refused (explicit) or dropped (auto-applied).
 const SPRITES_EXTENSION_CAPABILITIES = Object.freeze({ skills: true, remoteMcp: true, packageMcp: true, catalogMcp: false });
 
+/**
+ * How long a finished run keeps its Sprite checked out for the caller to read or recover its
+ * result. A kept Sprite holds a pool slot and its renewed lease (it is `inUse`, which blocks
+ * Remove Sprites), so it is given back on its own after `unreleasedMs`, or `retainedMs` once
+ * the caller retains it, if nobody releases it first (issue #4207).
+ */
+export type SpriteRunRetention = { unreleasedMs: number; retainedMs: number };
+export const SPRITE_RUN_RETENTION: Readonly<SpriteRunRetention> = Object.freeze({ unreleasedMs: 10 * 60_000, retainedMs: 30 * 60_000 });
+
 export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionResult> {
     readonly kind = 'sprites';
     // Skill bundles travel with the run's upload and URL MCP servers through the extension gateway.
@@ -58,6 +67,8 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
     readonly capabilities = SpritesRuntime.capabilities;
     readonly unsupportedMount = unsupportedMount;
     private readonly pools = new Map<string, Promise<SpritePool>>();
+    /** How long a finished run that nobody released keeps its Sprite (tests shorten it). */
+    retention: SpriteRunRetention = SPRITE_RUN_RETENTION;
     private closing?: Promise<void>;
     private startupRetry?: NodeJS.Timeout;
 
@@ -192,6 +203,7 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
         let slot: Slot | undefined;
         let released: Promise<void> | undefined;
         const reads = new Set<Promise<Buffer | null>>();
+        const readDeadline = new AbortController();
         let commit: (() => Promise<void>) | undefined;
         let settled = false;
         const result = (async () => {
@@ -284,14 +296,39 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
             }
             throw error;
         }).finally(() => { settled = true; output.end(); });
+        let retained = false;
+        let releaseTimer: NodeJS.Timeout | undefined;
         const release = () => released ??= (async () => {
             await result.catch(() => {});
             if (!slot) return;
+            // Keep the deadline armed even for an explicit release racing an outstanding read.
             await Promise.allSettled(reads);
+            clearTimeout(releaseTimer);
+            if (readDeadline.signal.aborted) {
+                // The SDK read itself cannot be cancelled. Never restore or reuse this Sprite.
+                slot.lease?.throwIfAborted();
+                return (await pool).discard(slot.sprite);
+            }
             await (await pool).release(slot, commit);
         })();
+        // A finished run's Sprite stays checked out only for a bounded time: a caller that keeps
+        // it (an unreturned result) or never releases it must not hold the slot and its lease forever.
+        const releaseLater = () => {
+            if (released || !slot) return;
+            clearTimeout(releaseTimer);
+            const after = retained ? this.retention.retainedMs : this.retention.unreleasedMs;
+            releaseTimer = setTimeout(() => {
+                if (reads.size) readDeadline.abort();
+                logger.warn({ run: spec.name, sprite: slot?.sprite.name, afterMs: after }, readDeadline.signal.aborted
+                    ? 'Discarding Sprite with overdue result reads' : 'Releasing a finished run\'s Sprite that was never released');
+                void release().catch(() => {
+                    logger.warn({ run: spec.name }, 'Could not release a finished run\'s Sprite');
+                });
+            }, after);
+            releaseTimer.unref();
+        };
         // A rejected run has no result for the caller to retrieve.
-        void result.catch(() => release()).catch(() => {});
+        void result.then(releaseLater, () => release()).catch(() => {});
         return {
             get recoveryLocation() { return spec.workspace.mode === 'clone' && slot ? `Sprite ${slot.sprite.name} at /opt/propr/result` : undefined; },
             spec, get stdout() { return output.get('stdout'); }, get stderr() { return output.get('stderr'); },
@@ -306,18 +343,28 @@ export class SpritesRuntime implements AgentRuntime<AgentRunOptions, ExecutionRe
                 ...(diagnostics.length ? { diagnostics: [...diagnostics] } : {}) }),
             isAlive: async () => !settled,
             readFile: async file => {
-                if (spec.workspace.mode !== 'clone' || !slot || slot.lease?.aborted || released || !settled) return null;
+                // Only admit reads once a successful run has armed its retention deadline.
+                if (spec.workspace.mode !== 'clone' || !slot || slot.lease?.aborted || released || !releaseTimer) return null;
                 const name = ['status', 'result.bundle'].find(n => file === WORKSPACE_TRANSPORT_RESULT_DIR + '/' + n);
                 if (!name) return null;
-                const read = slot.sprite.filesystem().readFile('/opt/propr/result/' + name, null);
+                const { sprite } = slot;
+                const read = startupStep(readDeadline.signal, () => sprite.filesystem().readFile('/opt/propr/result/' + name, null));
                 reads.add(read);
                 try {
                     const content = await read;
-                    return slot.lease?.aborted ? null : content;
+                    return readDeadline.signal.aborted || slot.lease?.aborted ? null : content;
                 }
-                catch (error) { if ((error as { code?: string }).code === 'ENOENT') return null; throw error; }
+                catch (error) {
+                    if (readDeadline.signal.aborted || (error as { code?: string }).code === 'ENOENT') return null;
+                    throw error;
+                }
                 finally { reads.delete(read); }
             }, release,
+            retain: () => {
+                if (retained) return;
+                retained = true;
+                if (settled) releaseLater();
+            },
         };
     }
 }

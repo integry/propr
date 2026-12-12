@@ -35,6 +35,8 @@ export interface AgentConfig {
     dockerImage: string;
     configPath: string;
     supportedModels: string[];
+    /** Built-in models already offered to this account, independent of its selections. */
+    offeredCatalogModels?: string[];
     defaultModel?: string;
     envVars?: Record<string, string>;
     modelCustomLabels?: Record<string, string>;

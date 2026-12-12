@@ -97,8 +97,15 @@ export async function fencedGoal(job: GoalJobData): Promise<GoalRow | null> {
     return attemptWhere(db<GoalRow>('goals'), job).first() as Promise<GoalRow | null>;
 }
 
-export async function fencedGoalUpdate(job: GoalJobData, values: Record<string, unknown>): Promise<boolean> {
-    const changed = await attemptWhere(db('goals'), job).update({ ...values, updated_at: db.fn.now() }) === 1;
+/**
+ * Updates the goal only while this attempt still owns it. `expected` narrows
+ * the fence further, so a write decided from a read can require that the
+ * columns it read are unchanged.
+ */
+export async function fencedGoalUpdate(
+    job: GoalJobData, values: Record<string, unknown>, expected: Record<string, unknown> = {},
+): Promise<boolean> {
+    const changed = await attemptWhere(db('goals'), job).where(expected).update({ ...values, updated_at: db.fn.now() }) === 1;
     if (changed && Object.keys(values).some(key => key !== 'attempt_heartbeat_at')) {
         void getEventPublisher().publishGoalUpdate({ goalId: job.goalId });
     }

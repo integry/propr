@@ -1,3 +1,4 @@
+import { mintedCloneToken } from './fixtures/mintedCloneToken.js';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -32,7 +33,7 @@ function write(file: string, content: string, mode?: number): void {
 
 interface Fixture {
     root: string; remote: string; worktree: string; sandbox: string; resultDir: string; base: string;
-    minted: string[]; revoked: string[];
+    grants: Array<{ kind: string; taskId?: string; runName?: string }>; minted: string[]; revoked: string[];
     transport: InstanceType<typeof CloneWorkspaceTransport>;
 }
 
@@ -57,8 +58,10 @@ function fixture(base = os.tmpdir()): Fixture {
     write(path.join(worktree, 'node_modules/kept.js'), 'ignored, must survive\n');
     const minted: string[] = [];
     const revoked: string[] = [];
+    const grants: Fixture['grants'] = [];
     const transport = new CloneWorkspaceTransport({
-        mintToken: async (repository, access) => { minted.push(`${repository.owner}/${repository.repo}:${access}`); return TOKEN; },
+        recordScope: async (scope, run) => { grants.push({ kind: scope.kind, taskId: run.taskId, runName: run.runName }); },
+        mintToken: async (repository, access) => { minted.push(`${repository.owner}/${repository.repo}:${access}`); return mintedCloneToken(TOKEN); },
         revokeToken: async token => { revoked.push(token); },
         workerToken: async () => undefined,
         remoteUrl: () => remote,
@@ -66,7 +69,7 @@ function fixture(base = os.tmpdir()): Fixture {
     });
     return {
         root, remote, worktree, sandbox: path.join(root, 'sandbox'), resultDir: path.join(root, 'result'),
-        base: git(worktree, 'rev-parse', 'HEAD'), minted, revoked, transport,
+        base: git(worktree, 'rev-parse', 'HEAD'), grants, minted, revoked, transport,
     };
 }
 
@@ -76,6 +79,8 @@ set -e
 [ -z "\${${WORKSPACE_TRANSPORT_TOKEN_ENV}:-}" ] || { echo "token leaked into agent" >&2; exit 42; }
 grep -rq "${TOKEN}" .git && { echo "token persisted in .git" >&2; exit 43; }
 cat > prompt.seen
+[ -z "\${AGENT_EXPECT:-}" ] || [ -f "\$AGENT_EXPECT" ] || { echo "carried work missing" >&2; exit 44; }
+[ -z "\${AGENT_DELETE:-}" ] || rm -f "\$AGENT_DELETE"
 echo changed > a.txt
 rm remove-me.txt
 echo new > new.txt
@@ -306,7 +311,7 @@ test('clone mode falls back to a bundle read through the runtime file API when t
     assert.equal(grepToken(f.resultDir), '');
 });
 
-test('a pushed result whose worker fetch fails keeps the result ref and the kept run, and still revokes the token', async () => {
+test('a pushed result whose worker fetch fails keeps the result ref, releases the run that holds no bundle, and still revokes the token', async () => {
     const f = fixture();
     const runtime = localRuntime(f);
     const prepared = await f.transport.prepare(runSpec(f));
@@ -319,13 +324,14 @@ test('a pushed result whose worker fetch fails keeps the result ref and the kept
     const away = `${f.remote}.away`;
     fs.renameSync(f.remote, away);
     await assert.rejects(prepared.complete(handle, result),
-        /returned no workspace result.*kept for recovery at refs\/propr\/runs\/run-1\/result on .* and the kept run/);
+        /returned no workspace result.*kept for recovery at refs\/propr\/runs\/run-1\/result on [^ ]+$/);
     fs.renameSync(away, f.remote);
     await prepared.cleanup(handle);
 
     assert.equal(git(f.worktree, 'status', '--porcelain'), '', 'nothing was applied');
     assert.deepEqual(f.revoked, [TOKEN], 'credentials are revoked even though the result is kept');
-    assert.equal(runtime.released, 0, 'the kept run is not released while it may hold the only bundle');
+    // Its runtime resource (a pooled Sprite and its lease) is given back: it holds no copy of the result (issue #4207).
+    assert.equal(runtime.released, 1, 'the run left no bundle, so it is released');
     assert.equal(runtime.retained, 0, 'a pushed result\'s recoverable copy is the result ref; the run is not retained indefinitely');
     assert.equal(remoteRunRefs(f), `${snapshot}\trefs/propr/runs/run-1/result`, 'only the base ref is deleted');
     // The kept ref really recovers the run's work.
@@ -473,6 +479,38 @@ test('clone mode refuses a dirty worktree before publishing anything or minting 
     write(path.join(f.worktree, 'a.txt'), 'local edit\n');
     await assert.rejects(f.transport.prepare(runSpec(f)), /uncommitted changes/);
     assert.equal(remoteRunRefs(f), '');
+    assert.deepEqual(f.minted, []);
+});
+
+test('a goal step carries the worktree\'s uncommitted work into the clone and applies its result over it', async () => {
+    const f = fixture();
+    write(path.join(f.worktree, 'a.txt'), 'earlier step\n');
+    write(path.join(f.worktree, 'carried.txt'), 'kept by the run\n');
+    write(path.join(f.worktree, 'carried-gone.txt'), 'deleted by the run\n');
+    const spec = runSpec(f, { env: { AGENT_EXPECT: 'carried.txt', AGENT_DELETE: 'carried-gone.txt' } });
+    spec.workspace.carryUncommitted = true;
+    const runtime = localRuntime(f);
+    const result = await runWithWorkspaceTransport(runtime, spec, { stdinData: 'next step' }, { transport: f.transport });
+    assert.equal(result.exitCode, 0, result.stderr);
+    const carriedBase = runtime.started[0].spec.workspace.clone!.baseCommit;
+    assert.notEqual(carriedBase, f.base);
+    assert.equal(git(f.worktree, 'rev-parse', `${carriedBase}^`), f.base, 'the carried work sits on the worker HEAD');
+    // The worker's branch and HEAD are unchanged; the carried and new work are both uncommitted.
+    assert.equal(git(f.worktree, 'rev-parse', 'HEAD'), f.base);
+    assert.equal(fs.readFileSync(path.join(f.worktree, 'a.txt'), 'utf8'), 'changed\n');
+    assert.equal(fs.readFileSync(path.join(f.worktree, 'carried.txt'), 'utf8'), 'kept by the run\n');
+    assert.ok(!fs.existsSync(path.join(f.worktree, 'carried-gone.txt')), 'a carried file the run deleted is removed');
+    assert.deepEqual(git(f.worktree, 'status', '--porcelain').split('\n').sort(), [' D remove-me.txt', ' M a.txt', '?? carried.txt', '?? new.txt', '?? prompt.seen']);
+    assert.equal(git(f.worktree, 'diff', '--cached', '--name-only'), '', 'the index stays at HEAD');
+    assert.equal(remoteRunRefs(f), '', 'temporary refs are deleted');
+});
+
+test('uncommitted work is not carried for a run whose agent owns git', async () => {
+    const f = fixture();
+    write(path.join(f.worktree, 'a.txt'), 'local edit\n');
+    const spec = runSpec(f, { gitWritable: true });
+    spec.workspace.carryUncommitted = true;
+    await assert.rejects(f.transport.prepare(spec), /uncommitted changes/);
     assert.deepEqual(f.minted, []);
 });
 
@@ -801,4 +839,16 @@ test('a bundle result whose retrieval fails keeps the run retained and unrelease
     assert.equal(git(f.worktree, 'status', '--porcelain'), '');
     assert.deepEqual(f.revoked, [TOKEN]);
     assert.equal(remoteRunRefs(f), '', 'the base ref is deleted; no result ref was ever pushed');
+});
+
+test('clone transport records its distinct grant against the operator-visible task and run before launch', async () => {
+    const f = fixture();
+    try {
+        const spec = runSpec(f);
+        const prepared = await f.transport.prepare(spec, 'linked-task');
+        try {
+            assert.deepEqual(f.grants, [{ kind: 'clone-transport', taskId: 'linked-task', runName: spec.name }]);
+            assert.doesNotMatch(JSON.stringify(f.grants), new RegExp(TOKEN));
+        } finally { await prepared.cleanup(); }
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });

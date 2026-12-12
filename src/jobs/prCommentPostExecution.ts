@@ -27,6 +27,7 @@ import type {
     WorkerStateManager,
     WorktreeInfo,
 } from '@propr/core';
+import { verifyPublishedIntegration } from './followupBaseIntegration.js';
 import { buildCompletionComment } from './prCompletionComment.js';
 import { enabledPluginCommandHelp } from '../shared/pluginCommandHelp.js';
 import { AI_COMMIT_AUTHOR } from './commitAuthor.js';
@@ -282,9 +283,7 @@ async function publishCompletionComment(options: CompletionCommentPublicationOpt
     if (!state.worktreeInfo) throw new Error('Cannot publish visual previews without a worktree');
     try {
         const published = await publishPullRequestCommentVisualPreviews({
-            owner: repoOwner,
-            repo: repoName,
-            pullRequestNumber,
+            owner: repoOwner, repo: repoName, pullRequestNumber,
             body: prCommentTemplate,
             evidence: visualPreviewEvidence,
             worktreePath: state.worktreeInfo.worktreePath,
@@ -388,6 +387,7 @@ async function publishPostExecution(params: PostExecutionParams, taskUrl: string
             unprocessedComments: state.unprocessedComments, startingWorkComment: state.startingWorkComment,
             unprocessedReviewComments, llm, taskUrl, linkedIssue: params.linkedIssue,
         });
+        await verifyPublishedIntegration(state, context, commitResult);
         requirePartialExecutionChanges(partial, commitResult, terminationReason);
         const { declined: declinedFindings, unresolved: unresolvedDeclines } = resolveDeclineReports(state.claudeResult.declinedFindings, unprocessedReviewComments, correlatedLogger);
         if (commitResult?.filesChanged?.length) state.claudeResult.modifiedFiles = commitResult.filesChanged;

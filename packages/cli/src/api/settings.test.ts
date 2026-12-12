@@ -48,6 +48,14 @@ test('review_status_check_enabled accepts booleans only', async () => {
   assert.throws(() => parseSettingValue('review_status_check_enabled', 'off'), /review_status_check_enabled: must be "true" or "false"/);
 });
 
+test('epic sub-review setting accepts only on or off', async () => {
+  const { VALID_SETTING_KEYS, parseSettingValue } = await import('./settings.js');
+  assert.ok(VALID_SETTING_KEYS.includes('epic_review_sub_pr_coverage'));
+  assert.equal(parseSettingValue('epic_review_sub_pr_coverage', 'Off'), 'off');
+  assert.equal(parseSettingValue('epic_review_sub_pr_coverage', 'on'), 'on');
+  assert.throws(() => parseSettingValue('epic_review_sub_pr_coverage', 'partial'), /on or off/);
+});
+
 test('pr_review_repository_access accepts off, partial and always only', async () => {
   const { parseSettingValue, VALID_SETTING_KEYS } = await import('./settings.js');
   assert.ok(VALID_SETTING_KEYS.includes('pr_review_repository_access'));
@@ -141,5 +149,14 @@ test('default plan spend ceiling accepts a USD amount from 0 (no ceiling) to 100
   assert.equal(parseSettingValue('default_max_plan_cost_usd', '$12.50'), 12.5);
   for (const value of ['-1', '100001', 'many']) {
     assert.throws(() => parseSettingValue('default_max_plan_cost_usd', value), /default_max_plan_cost_usd: must be a USD amount from 0 \(no ceiling\) to 100000/);
+  }
+});
+
+test('list settings accept comma-separated or JSON values, rejecting invalid JSON lists', async () => {
+  const { parseSettingValue } = await import('./settings.js');
+  for (const key of ['github_user_whitelist', 'ultrafix_escalation_models'] as const) {
+    assert.deepEqual(parseSettingValue(key, ' a, b '), ['a', 'b']);
+    assert.deepEqual(parseSettingValue(key, '["a", "b"]'), ['a', 'b']);
+    assert.throws(() => parseSettingValue(key, '[1]'));
   }
 });

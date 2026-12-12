@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { beforeEach, mock, test } from 'node:test';
+import { DURABLE_ISSUE_JOB } from '../packages/core/src/queue/issueDispatchDelivery.js';
 import { isBookkeepingCancellation } from '../packages/core/src/utils/workerStateManager.types.js';
 
 const states = new Map<string, any>();
@@ -66,7 +67,7 @@ const queue = {
 };
 const reconciliationWarn = mock.fn();
 await mock.module('@propr/core', { namedExports: {
-    isBookkeepingCancellation,
+    DURABLE_ISSUE_JOB, isBookkeepingCancellation,
     issueQueue: queue,
     reconcileTaskIntents: (...args: Parameters<typeof reconcileTaskIntents>) => reconcileTaskIntents(...args),
     logger: { warn: reconciliationWarn },
@@ -114,9 +115,10 @@ await mock.module('../packages/core/src/utils/retryHandler.js', {
 });
 // Completed task history rows returned to sibling-PR lookups.
 const completedTaskRows: Array<{ initial_job_data: string; metadata: string }> = [];
-await mock.module('../packages/core/src/db/connection.js', { namedExports: { db: () => {
+await mock.module('../packages/core/src/db/connection.js', { namedExports: { db: (table: string) => {
     const query: any = {
-        join: () => query, whereRaw: () => query, where: () => query, select: () => query, first: async () => undefined,
+        join: () => query, whereRaw: () => query, where: () => query, select: () => query,
+        first: async () => table === 'issue_dispatch_mode' ? { mode: 'legacy' } : undefined,
         then: (resolve: (rows: unknown) => unknown, reject: (error: unknown) => unknown) => Promise.resolve([...completedTaskRows]).then(resolve, reject),
     };
     return query;
@@ -233,6 +235,30 @@ test('fresh pre-start checks ignore saved issue snapshots and never dispatch wit
         assert.equal(await preventWithdrawnJob(job), reason);
         assert.equal(states.get(reason).terminalReason, reason);
     }
+});
+
+test('worker preflight must still own its claim before cancelling or cleaning up a withdrawal', async () => {
+    const job = addJob('withdrawn-child', { ...target, isChildJob: true }, 'active');
+    const fence = mock.fn(async (taskId: string) => {
+        assert.equal(taskId, job.id);
+        throw new Error('lost claim');
+    });
+    assert.equal(await preventWithdrawnJob(job, fence), null);
+    assert.equal(fence.mock.callCount(), 0, 'reading an active intent must not begin effects');
+    tracker = { state: 'open', labels: [] };
+    await assert.rejects(preventWithdrawnJob(job, fence), /lost claim/);
+    assert.equal(states.size, 0, 'no task creation or cancellation after revocation');
+    assert.equal(redisValues.size, 0);
+    assert.equal(redisSets.size, 0);
+    assert.ok(requests.every(({ endpoint }) => endpoint.startsWith('GET ')));
+
+    states.set(job.id, { state: 'cancelled', terminalReason: 'cancelled_label_removed' });
+    requests.length = 0;
+    await assert.rejects(preventWithdrawnJob(job, fence), /lost claim/);
+    assert.equal(fence.mock.callCount(), 2);
+    assert.deepEqual(requests, [], 'an existing cancellation cannot trigger cleanup after revocation');
+    assert.equal(redisValues.size, 0);
+    assert.equal(redisSets.size, 0);
 });
 
 test('removing only model labels preserves intent; the configured trigger is the authority', () => {

@@ -39,6 +39,8 @@ export const REQUEUE_JITTER_MS = parseInt(process.env.REQUEUE_JITTER_MS || Strin
 export { getModelShortName };
 
 export interface PostProcessingResult {
+    /** A durable no-change completion; final plan effects wait for the other children. */
+    noChangeAutoMerge?: boolean;
     success: boolean;
     pr: {
         number: number;
@@ -437,8 +439,18 @@ function buildPostProcessingSection(postProcessingResult: PostProcessingResult |
 
 export function buildFinalResult(issueRef: IssueJobData, localRepoPath: string, results: FinalResultResults): JobResult {
     const { worktreeInfo, claudeResult, postProcessingResult, commitResult } = results;
+    const legacyStatus = determineResultStatus(claudeResult, postProcessingResult, commitResult);
+    const pr = postProcessingResult?.pr;
+    const durable = issueRef.durableDispatchId !== undefined;
+    const status = durable && pr && legacyStatus === 'claude_processing_failed' ? 'partial_with_pr' : legacyStatus;
+    // The PR number and no-change opt-in survive loss of a best-effort projection
+    // write. Keep legacy JobResults byte-for-byte unchanged.
+    const reason = status === 'claude_success_no_changes' && postProcessingResult?.noChangeAutoMerge !== undefined
+        ? (postProcessingResult.noChangeAutoMerge ? 'no_change_auto_merge' : 'no_change_completed')
+        : pr && ['complete_with_pr', 'partial_with_pr'].includes(status) ? `${status}:${pr.number}` : undefined;
     return {
-        status: determineResultStatus(claudeResult, postProcessingResult, commitResult),
+        status,
+        ...(durable && reason ? { reason } : {}),
         issueNumber: issueRef.number,
         repository: `${issueRef.repoOwner}/${issueRef.repoName}`,
         gitSetup: { localRepoPath, worktreeCreated: !!worktreeInfo, branchName: worktreeInfo?.branchName },

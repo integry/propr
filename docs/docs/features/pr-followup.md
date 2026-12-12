@@ -50,6 +50,8 @@ ProPR picks up the comment, includes PR context and the comment content, and que
 
 Comment pickup is gated by processing labels, trigger keywords, author permissions and, when it is turned on, the [assignment gate](./assignment.md#the-assignment-gate); see [Who Can Trigger Commands](./pr-commands.md#who-can-trigger-commands) for the rules.
 
+For an explicit instruction such as `Merge main and resolve the conflicts` or `Rebase this PR onto main`, ProPR checks the published commit against the PR’s current base on GitHub before reporting success. Copying the base branch’s files is not a merge, even if the tests pass. If the history is still behind or GitHub reports a conflict, use `/merge` to bring the base into the PR branch without merging the PR itself.
+
 ## The Review And Fix Loop
 
 When you want a quality pass on top of your own reading, the loop goes: ask, prune, apply.

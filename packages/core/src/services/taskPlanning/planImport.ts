@@ -1,4 +1,5 @@
 import type { Attachment } from '../attachmentService.js';
+import { isPartialTextUpload } from '../attachmentText.js';
 import { PlanImportInputError } from '../planning/planningErrors.js';
 import { truncateToSentences } from '../planning/sentenceTruncation.js';
 import { PLAN_TASKS_DIR, PLAN_VALIDATOR_FILE } from './planValidation.js';
@@ -19,7 +20,9 @@ export async function buildPlanImportSource(
     try {
       for (const attachment of attachments) {
         const content = await AttachmentService.getAttachmentContent(attachment.storedPath);
-        documents.push({ name: attachment.originalName, text: content.toString('utf8') });
+        const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(content);
+        if (isPartialTextUpload(text)) throw new PlanImportInputError('attachments');
+        documents.push({ name: attachment.originalName, text });
       }
     } catch {
       throw new PlanImportInputError('attachments');
