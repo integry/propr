@@ -168,6 +168,26 @@ function goalInputRow(overrides: Record<string, unknown>) {
   };
 }
 
+test('polling a Codex goal skips startup text quietly and still projects subsequent plan records', async t => {
+  const database = await inputProjectionDatabase();
+  t.after(() => database.destroy());
+  let output = 'Codex config: temporary profile\n[setup] Preparing workspace';
+  const redis = withLiveOutputReads({
+    get: async (key: string) => key === `agent:output:${inputGoalRow.current_task_id}` ? output : null,
+  }) as unknown as RedisClientType;
+  const warn = t.mock.method(console, 'warn', () => undefined);
+  for (let poll = 0; poll < 2; poll++) {
+    const goal = await serializeGoal(database, redis, inputGoalRow);
+    assert.equal(goal.liveSummary.currentTask, null);
+  }
+
+  const plan = [{ step: 'Check the results', status: 'inProgress' }];
+  output += '\n' + JSON.stringify({ method: 'turn/plan/updated', params: { plan } });
+  const updated = await serializeGoal(database, redis, inputGoalRow);
+  assert.equal(updated.liveSummary.currentTask, 'Check the results');
+  assert.equal(warn.mock.callCount(), 0);
+});
+
 test('goal projection exposes operator inputs and hides ProPR control-plane rows', async () => {
   const database = await inputProjectionDatabase();
   try {
