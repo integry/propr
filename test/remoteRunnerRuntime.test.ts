@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, test, type TestContext } from 'node:test';
 import {
+    RUNNER_PROTOCOL_VERSION, RUNNER_SESSION_FORWARD_HOST, RUNNER_SESSION_PROBE_PORT,
     createInProcessRunnerChannelPair, type InstanceSideChannel, type InstanceToRunnerMessage, type RemoteRunnerAgentImageStatus, type RunnerToInstanceMessage,
 } from '@propr/shared';
 import { ProprRunner, type ProprRunnerOptions } from '../packages/cli/src/runner/runner.ts';
@@ -44,6 +45,8 @@ interface Harness {
     sent: InstanceToRunnerMessage[];
     /** While true, a reconnect attempt fails (the runner is offline). */
     offline: boolean;
+    /** Advertise a different wire version on the next connection (e.g. a pre-probe runner). */
+    protocolVersion?: number;
     /** Runner-side messages for which this returns true are not delivered: the channel carrying them drops instead. */
     dropOnRunnerSend?: (message: RunnerToInstanceMessage) => boolean;
     /** The runtime packages accepted for the runner (default none). */
@@ -82,7 +85,7 @@ async function harness(t: TestContext, { runner: runnerOptions = {}, graceMs = 6
                 const reply = pair.runner.send.bind(pair.runner);
                 pair.runner.send = message => {
                     if (h.dropOnRunnerSend?.(message)) { pair.instance.close('dropped'); return; }
-                    reply(message);
+                    reply(message.type === 'hello' && h.protocolVersion !== undefined ? { ...message, protocolVersion: h.protocolVersion } : message);
                 };
                 current = pair;
                 // The runner says hello once the instance listens, as over a real transport.
@@ -656,6 +659,60 @@ test('a reconnect while the runner still pulls the image arms the execution time
     await handle.release!();
 });
 
+test('a v1 runner is unavailable before dispatch, not an image failure, and an upgraded runner is probed normally', async t => {
+    const h = await harness(t);
+    // A replacement may connect while a successful image probe and positive capacity are still cached.
+    assert.equal((await h.runtime.probeAgentImage(IMAGE)).execution, 'native');
+    assert.ok(((await h.runtime.capacity()).limit ?? 0) > 0);
+    h.drop();
+    h.sent.length = 0;
+    h.protocolVersion = 1;
+    const mismatch = /Runner protocol version 1 is not supported.*version 2.*[Uu]pgrade.*runner/;
+    const unavailable = await h.runtime.capacity();
+    assert.equal(unavailable.limit, 0);
+    assert.match(unavailable.source, mismatch);
+    await assert.rejects(h.runtime.probeAgentImage(IMAGE), mismatch);
+    const refused = h.runtime.start(cloneSpec(), { taskId: 'task-1' });
+    await assert.rejects(refused.wait(), mismatch);
+    await refused.release!();
+    assert.ok(h.sent.some(message => message.type === 'refused' && mismatch.test(message.message)));
+    assert.ok(!h.sent.some(message => message.type === 'welcome' || message.type === 'request'));
+    assert.deepEqual(h.imageStatuses.map(status => status.execution), ['native']);
+    assert.equal(h.simulator.runs.length, 1, 'no probe reached the incompatible peer');
+
+    h.protocolVersion = undefined;
+    h.simulator.program = (container, docker) => docker.exit(container.name, 0);
+    const handle = h.runtime.start(cloneSpec(), { taskId: 'task-2' });
+    assert.equal((await handle.wait()).exitCode, 0);
+    assert.ok(h.sent.some(message => message.type === 'welcome' && message.protocolVersion === RUNNER_PROTOCOL_VERSION));
+    assert.equal(h.simulator.runs.length, 2, 'the new connection did not reuse the previous runner’s probe');
+    assert.deepEqual(h.simulator.runs.at(-1), { image: IMAGE, argv: ['true'] });
+    assert.ok(((await h.runtime.capacity()).limit ?? 0) > 0);
+    await handle.release!();
+});
+
+test('Test Connection accepts only the probe forward matching the worker protocol', async () => {
+    const { acceptRunnerForward } = await import('../packages/core/src/runners/runnerSessionForwards.ts');
+    const session = { probeForward: false };
+    const offer = (bindPort: number) => acceptRunnerForward(session as never, 'tcpip-forward', { bindAddr: RUNNER_SESSION_FORWARD_HOST, bindPort });
+    assert.equal(offer(2), false, 'a pre-release v1 runner could offer probes but cannot run work for this worker');
+    assert.equal(session.probeForward, false);
+    assert.equal(offer(RUNNER_SESSION_PROBE_PORT), true);
+    assert.equal(session.probeForward, true);
+});
+
+test('a runner without the probe channel cannot be made ready by a previous runner’s successful probe', async () => {
+    const { checkRemoteRuntimeReadiness } = await import('../packages/core/src/agents/runtime/remoteRuntimeReadiness.ts');
+    const { RunnerProbeUnsupportedError } = await import('../packages/core/src/runners/runnerSessionFences.ts');
+    const result = await checkRemoteRuntimeReadiness({ type: 'claude', dockerImage: IMAGE } as never, 'remote', {}, {
+        runnerId: 'laptop', remoteRunnerConnected: async () => true,
+        probeRemoteRunnerImage: async id => { throw new RunnerProbeUnsupportedError(id); },
+        remoteRunnerImageStatus: async () => ({ image: IMAGE, execution: 'native', probedAt: new Date().toISOString() }),
+    });
+    assert.equal(result?.ready, false);
+    assert.match(result?.error ?? '', /[Uu]pgrade.*runner.*protocol version 2/);
+});
+
 test('the runner reports its capacity from its engine, and an unknown run counts as removed', async t => {
     const h = await harness(t);
     const capacity = await h.runtime.capacity();
@@ -888,7 +945,7 @@ test('an agent that selects a CLI version the image does not provide is refused 
 test('the connection test reports a runner refused by the image probe, and an emulated one as ready and emulated', async () => {
     const { checkRemoteRuntimeReadiness } = await import('../packages/core/src/agents/runtime/remoteRuntimeReadiness.ts');
     const claude = { type: 'claude', dockerImage: IMAGE } as never;
-    const unprobeable = { probeRemoteRunnerImage: async () => { throw new Error('Runner laptop does not offer a probe channel'); }, recordRemoteRunnerImageStatus: async () => undefined };
+    const unprobeable = { probeRemoteRunnerImage: async () => { throw new Error('Runner laptop probe timed out'); }, recordRemoteRunnerImageStatus: async () => undefined };
     const deps = (status: RemoteRunnerAgentImageStatus | undefined) => ({ remoteRunnerConnected: async () => true, runnerId: 'laptop', remoteRunnerImageStatus: async () => status, ...unprobeable });
     const probedAt = new Date().toISOString();
     const refused = await checkRemoteRuntimeReadiness(claude, 'remote', {}, deps({
@@ -906,7 +963,7 @@ test('the connection test reports a runner refused by the image probe, and an em
         assert.equal(stale?.ready, false);
         assert.equal(stale?.detail, undefined);
         assert.match(stale?.error ?? '', /^Unverified: runner laptop is connected, but the agent image ghcr\.io\/integry\/propr-agent@sha256:e{64} has not been shown to start on it/);
-        assert.match(stale?.error ?? '', /could not be probed now \(Runner laptop does not offer a probe channel\)/);
+        assert.match(stale?.error ?? '', /could not be probed now \(Runner laptop probe timed out\)/);
     }
     const pinned = await checkRemoteRuntimeReadiness({ type: 'claude', cliVersionType: 'specific', cliVersion: '1.0.0' } as never, 'remote', {}, deps(undefined));
     assert.equal(pinned?.ready, false);
@@ -975,10 +1032,10 @@ test('the connection test probes the configured image on the runner now, records
     assert.match(never?.error ?? '', /linux\/amd64 only and did not start/);
     assert.equal(recorded.at(-1)?.status.execution, 'refused');
 
-    // When the runner cannot be probed now (it predates probe channels), the recorded outcome stands and the check says so.
-    const fallback = await checkRemoteRuntimeReadiness(claude, 'remote', environment, base(oldRefusal, async () => { throw new Error('Runner laptop does not offer a probe channel'); }));
+    // When the runner cannot be probed now (a transient timeout), the recorded outcome stands and the check says so.
+    const fallback = await checkRemoteRuntimeReadiness(claude, 'remote', environment, base(oldRefusal, async () => { throw new Error('Runner laptop probe timed out'); }));
     assert.equal(fallback?.ready, false);
-    assert.match(fallback?.error ?? '', /before emulation was enabled.*recorded 2026-12-01.*could not be probed now: Runner laptop does not offer a probe channel/);
+    assert.match(fallback?.error ?? '', /before emulation was enabled.*recorded 2026-12-01.*could not be probed now: Runner laptop probe timed out/);
 
     // A probe that times out (or a lost channel) with nothing recorded for this image is unverified, never Ready.
     const timedOut = await checkRemoteRuntimeReadiness(claude, 'remote', environment, base(undefined, async () => { throw new Error('The image probe on runner laptop timed out'); }));

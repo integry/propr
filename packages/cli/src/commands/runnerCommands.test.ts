@@ -84,7 +84,7 @@ test("`propr runner run` fails with both versions when the instance refuses its 
   const stateDir = mkdtempSync(join(tmpdir(), "propr-runner-cmd-"));
   t.after(() => rmSync(stateDir, { recursive: true, force: true }));
   const pair = createInProcessRunnerChannelPair();
-  new TestInstance(pair.instance, { supportedVersions: [99] });
+  new TestInstance(pair.instance, { supportedVersions: [1] });
   const program = new Command().exitOverride();
   program.addCommand(createRunnerCommand({
     createBackend: () => new DockerSimulator(),
@@ -93,7 +93,7 @@ test("`propr runner run` fails with both versions when the instance refuses its 
   }));
   await assert.rejects(
     program.parseAsync(["node", "propr", "runner", "run", "--runner-id", "laptop", "--state-dir", stateDir]),
-    /The instance refused this runner: Runner protocol version 1 is not supported: this instance supports runner protocol version 99\./,
+    /The instance refused this runner: Runner protocol version 2 is not supported: this instance supports runner protocol version 1\./,
   );
 });
 

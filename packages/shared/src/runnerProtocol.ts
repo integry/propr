@@ -21,8 +21,8 @@
  */
 import type { DockerRenderableRunSpec } from './agentRunDocker.js';
 
-/** Protocol version this build speaks. */
-export const RUNNER_PROTOCOL_VERSION = 1;
+/** Version 2 requires probe-image and build-runtime-image; v1 cannot safely start these runs. */
+export const RUNNER_PROTOCOL_VERSION = 2;
 /** Protocol versions an instance of this build accepts from a runner. */
 export const SUPPORTED_RUNNER_PROTOCOL_VERSIONS: readonly number[] = [RUNNER_PROTOCOL_VERSION];
 
@@ -392,7 +392,7 @@ export function negotiateRunnerProtocol(
     const instanceVersions = supported.length === 1 ? `version ${supported[0]}` : `versions ${supported.join(', ')}`;
     return {
         ok: false,
-        message: `Runner protocol version ${String(runnerVersion)} is not supported: this instance supports runner protocol ${instanceVersions}.`,
+        message: `Runner protocol version ${String(runnerVersion)} is not supported: this instance supports runner protocol ${instanceVersions}. Upgrade the runner and instance together, then restart the runner.`,
     };
 }
 

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { RUNNER_PROTOCOL_VERSION } from '@propr/shared';
 import logger from '../utils/logger.js';
 import { RUNNER_SESSION_RECORD_TTL_MS, type RunnerSessionDirectory } from './runnerSessionDirectory.js';
 
@@ -15,7 +16,7 @@ export class RunnerNotConnectedError extends Error {
 export class RunnerProbeUnsupportedError extends Error {
     readonly code = 'RUNNER_PROBE_UNSUPPORTED';
     constructor(readonly runnerId: string) {
-        super(`Runner ${runnerId} does not offer a probe channel; update propr on the runner to probe it from the connection test`);
+        super(`Runner ${runnerId} does not offer a probe channel. Upgrade and restart the runner with a ProPR CLI matching the instance (runner protocol version ${RUNNER_PROTOCOL_VERSION}).`);
         this.name = 'RunnerProbeUnsupportedError';
     }
 }

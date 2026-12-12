@@ -21,8 +21,9 @@
  * channel on it answers only `probe-image` requests (no `hello`), and never
  * replaces the protocol connection a worker drives runs over. The connection
  * test probes a runner through it ({@link runnerInternalProbePath} from another
- * process). A runner that does not offer it predates probe channels.
+ * process). A runner that does not offer this version of the forward cannot be verified.
  */
+import { RUNNER_PROTOCOL_VERSION } from './runnerProtocol.js';
 
 /** Path of the WebSocket a runner connects to (under `/api` so proxies that route only `/api/*` carry it). */
 export const RUNNER_CONNECT_PATH = '/api/runners/connect';
@@ -82,8 +83,12 @@ export function runnerChannelSignaturePayload(runnerId: string, timestamp: numbe
 /** The virtual address of the runner's remote forward; never bound to a socket on either side. */
 export const RUNNER_SESSION_FORWARD_HOST = 'propr-runner';
 export const RUNNER_SESSION_FORWARD_PORT = 1;
-/** The virtual port of the runner's probe forward: channels answering `probe-image` only, beside the protocol connection. */
-export const RUNNER_SESSION_PROBE_PORT = 2;
+/**
+ * Probe channels have no hello: the virtual port advertises the runner protocol version.
+ * In particular, a pre-release v1 runner offering probes on port 2 must not appear ready
+ * when the worker would reject its v1 hello. The worker's own forward stays stable.
+ */
+export const RUNNER_SESSION_PROBE_PORT = RUNNER_SESSION_FORWARD_PORT + RUNNER_PROTOCOL_VERSION;
 
 /** How often each side of a session sends a keepalive when the session is otherwise quiet. */
 export const DEFAULT_RUNNER_KEEPALIVE_INTERVAL_MS = 15_000;

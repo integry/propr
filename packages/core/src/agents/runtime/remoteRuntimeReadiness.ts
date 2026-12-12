@@ -1,5 +1,6 @@
 import type { AgentConfig } from '../types.js';
 import { type RemoteRunnerAgentImageStatus, type RunnerImageProbe } from '@propr/shared';
+import { RunnerProbeUnsupportedError } from '../../runners/runnerSessionFences.js';
 import { redactSecrets } from '../../utils/secretRedaction.js';
 import { MachinesClient, MachinesHttpError, type MachinesApi } from './fly/api.js';
 import { flyCliVersionRefusal } from './fly/flyCliVersions.js';
@@ -152,7 +153,7 @@ function imageStatusReadiness(id: string, status: RemoteRunnerAgentImageStatus, 
  * runner's probe channel, so the check neither trusts a result recorded before an emulation fix
  * nor reports a runner that was never probed as ready; the outcome is recorded on the runner. The
  * probe channel never replaces the protocol connection a worker drives runs over. When the runner
- * cannot be probed now (it predates probe channels, the channel is lost, the probe times out), the
+ * temporarily cannot be probed (the channel is lost or the probe times out), the
  * outcome last recorded for that exact image (enrolment, or a run) stands, and the check says so.
  * Without either, the image is unverified on the runner: being connected does not show the image
  * starts there, so the check is not ready and names why the probe failed.
@@ -170,6 +171,8 @@ async function remoteRunnerImageReadiness(id: string, image: string, environment
         await (deps.recordRemoteRunnerImageStatus ?? recordRemoteRunnerAgentImageStatus)(id, status).catch(() => undefined);
         return imageStatusReadiness(id, status);
     } catch (error) {
+        // A successful image probe from a previous runner cannot establish protocol compatibility.
+        if (error instanceof RunnerProbeUnsupportedError) return { runtime: 'remote', ready: false, error: error.message };
         probeFailure = redactSecrets((error as Error).message).slice(0, 300);
     }
     // A probe of another image than the one a run would use says nothing about it.

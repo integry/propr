@@ -41,7 +41,7 @@ import { isRemoteAgentType } from './remoteRunMounts.js';
 import { unsupportedRemoteRunnerMount } from './remote/remoteRunLaunch.js';
 import { startRemoteRun, type RemoteExecutionRecord } from './remote/remoteRunExecution.js';
 import { recordRemoteRunTimeline, type RemoteRunTimelineRecorder } from './remote/remoteRunTimeline.js';
-import { RemoteRunnerConnection, RemoteRunnerTransportError } from './remote/runnerConnection.js';
+import { RemoteRunnerConnection, RemoteRunnerProtocolError, RemoteRunnerTransportError } from './remote/runnerConnection.js';
 import {
     agentImageStatus, recordRemoteRunnerAgentImageStatus, remoteRunnerAgentImage, remoteRunnerCliVersionRefusal, REMOTE_RUNNER_IMAGE_TIMEOUT_MS,
 } from './remote/remoteRunnerImage.js';
@@ -149,13 +149,13 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
     private readonly leaseMarginMs: number;
     /** Executions of this process, by run id (the admission handle). */
     private readonly records = new Map<string, RemoteExecutionRecord>();
-    private lastCapacity?: { at: number; capacity: AgentRuntimeCapacity };
+    private lastCapacity?: { at: number; capacity: AgentRuntimeCapacity; hello?: RemoteRunnerConnection['hello'] };
     private closing = false;
     private readonly definitionId: string;
     private readonly loadPackages: () => Promise<readonly string[]>;
     private readonly recordImageStatus: (runnerId: string, status: RemoteRunnerAgentImageStatus) => Promise<void>;
     /** Probe outcomes by image, with when they were taken. */
-    private readonly probes = new Map<string, { at: number; status: Promise<RemoteRunnerAgentImageStatus> }>();
+    private readonly probes = new Map<string, { at: number; hello: RemoteRunnerConnection['hello']; status: Promise<RemoteRunnerAgentImageStatus> }>();
 
     /** Admitted at dispatch: the run id is attached before the start request, and the slot is freed only once the runner confirms removal or the lease lapsed. */
     readonly admission: AgentRuntimeAdmission = {
@@ -210,9 +210,12 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
      * missing). Accepted natively or under emulation, or refused with how to enable emulation; the
      * outcome is kept on the runner record and reused for a while. `force` probes again.
      */
-    probeAgentImage(image: string, { force = false }: { force?: boolean } = {}): Promise<RemoteRunnerAgentImageStatus> {
+    async probeAgentImage(image: string, { force = false }: { force?: boolean } = {}): Promise<RemoteRunnerAgentImageStatus> {
+        // Reconnecting may have replaced the runner, even when the runner id and digest match.
+        await this.connection.ensure();
+        const hello = this.connection.hello;
         const cached = this.probes.get(image);
-        if (cached && !force) {
+        if (cached && cached.hello === hello && !force) {
             const age = Date.now() - cached.at;
             const fresh = cached.status.then(status => age < (status.execution === 'refused' ? PROBE_TTL_MS.refused : PROBE_TTL_MS.accepted));
             return fresh.then(ok => ok ? cached.status : this.probeAgentImage(image, { force: true }));
@@ -223,8 +226,11 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
                 const probe = await this.connection.request<'probe-image'>({ op: 'probe-image', image }, { timeoutMs: REMOTE_RUNNER_IMAGE_TIMEOUT_MS });
                 outcome = agentImageStatus(image, { probe });
             } catch (error) {
-                // A dropped connection says nothing about the image: not kept, so the next run probes again.
-                if (error instanceof RemoteRunnerTransportError) { this.probes.delete(image); throw error; }
+                // Neither a dropped connection nor an incompatible peer is an image refusal.
+                if (error instanceof RemoteRunnerTransportError || error instanceof RemoteRunnerProtocolError) {
+                    if (this.probes.get(image)?.hello === hello) this.probes.delete(image);
+                    throw error;
+                }
                 outcome = agentImageStatus(image, { error: (error as Error).message });
             }
             await this.recordImageStatus(this.runnerId, outcome)
@@ -233,7 +239,7 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
             if (outcome.execution === 'refused') logger.warn({ runner: this.runnerId, image, error: outcome.error }, 'Remote runner cannot start the agent image');
             return outcome;
         })();
-        this.probes.set(image, { at: Date.now(), status });
+        this.probes.set(image, { at: Date.now(), hello, status });
         return status;
     }
 
@@ -243,14 +249,21 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
      * cannot be reached its last report stands; before any, nothing is inferred.
      */
     async capacity(): Promise<AgentRuntimeCapacity> {
-        if (this.lastCapacity && Date.now() - this.lastCapacity.at < 60_000) return this.lastCapacity.capacity;
+        const cached = this.lastCapacity;
+        if (cached && this.connection.connected && cached.hello === this.connection.hello && Date.now() - cached.at < 60_000) return cached.capacity;
         try {
             const report = await this.connection.request<'capabilities'>({ op: 'capabilities' }, { timeoutMs: 15_000 });
             const inferred = dockerCapacityFromResources({ cpus: report.docker.cpus, memoryBytes: report.docker.memoryBytes }, this.environment);
             const capacity = { limit: inferred.limit, source: `runner ${this.runnerId} reports ${inferred.source.replace(/^docker info: /, '')}` };
-            this.lastCapacity = { at: Date.now(), capacity };
+            this.lastCapacity = { at: Date.now(), capacity, hello: this.connection.hello };
             return capacity;
         } catch (error) {
+            if (error instanceof RemoteRunnerProtocolError) {
+                // A former runner's capacity must not admit work on its incompatible replacement.
+                const capacity = { limit: 0, source: error.message };
+                this.lastCapacity = { at: Date.now(), capacity };
+                return capacity;
+            }
             logger.debug({ runner: this.runnerId, error: (error as Error).message }, 'Remote runner capacity unavailable');
             return this.lastCapacity?.capacity ?? { limit: null, source: `runner ${this.runnerId} has not reported its capacity (not connected)` };
         }
