@@ -34,7 +34,9 @@ import type { ClaudeNativeGoalLaunch } from '../packages/core/src/agents/impl/cl
 import type { AntigravityNativeGoalLaunch } from '../packages/core/src/agents/impl/antigravityNativeGoal.js';
 let goalArgs: string[][] = [];
 let failRelaunch = false;
-await mock.module('../packages/core/src/agents/impl/claudeNativeGoal.js', { namedExports: {
+// The remote Claude goal path imports more of this module; keep its real exports.
+const claudeNativeGoal = await import('../packages/core/src/agents/impl/claudeNativeGoal.js');
+await mock.module('../packages/core/src/agents/impl/claudeNativeGoal.js', { namedExports: { ...claudeNativeGoal,
     claudeSessionTranscriptExists: async () => true,
     claudeSessionTranscriptPath: () => path.join(root, "transcript"),
     executeClaudeNativeGoal: async (_options: AgentTaskOptions, launch: ClaudeNativeGoalLaunch) => {

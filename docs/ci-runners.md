@@ -469,7 +469,17 @@ the aggregate gate, including prior successful shard artifacts.
 ## Nightly
 
 `test-nightly.yml` keeps its unsharded full suite/live E2E and existing
-self-hosted labels. Scheduled/manual runs across refs share
+self-hosted labels. The schedule targets 02:17 UTC to avoid top-of-hour
+contention; GitHub can still deliver the schedule event late. Compare the
+run's creation time to the cron target separately from the job's wait between
+creation and runner start.
+
+The serial full suite has 180 minutes including setup (190-minute job).
+Parallel runs sharing a Redis database would flush each other's state. The
+live E2E job still requires a successful full suite and has its own 110-minute
+work deadline (120-minute job). Both leave time for cleanup and diagnostics.
+
+Scheduled/manual runs across refs share
 `nightly-test-suite` with `cancel-in-progress: false`: one active run, at most
 one pending run. This does not serialize other workflows; nightly retains the
 legacy pool while PR checks select only the rootless label. Nightly also
