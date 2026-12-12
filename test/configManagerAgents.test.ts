@@ -33,11 +33,33 @@ function createAgent(overrides: Partial<AgentConfig>): AgentConfig {
         dockerImage: 'propr/agent:latest',
         configPath: '/tmp/agent',
         supportedModels: [],
+        // Migration fixtures below simulate an earlier catalog, before these defaults were offered.
+        offeredCatalogModels: [],
         ...overrides
     };
 }
 
 describe('agent config migration', () => {
+    test('baselines saved selections without enabling unchecked catalog models', () => {
+        for (const type of ['claude', 'codex', 'antigravity', 'vibe'] as const) {
+            const catalog = AGENT_DEFAULTS[type].defaultModels;
+            const agent = createAgent({ type, supportedModels: [catalog[1]], offeredCatalogModels: undefined });
+            migrateAgentConfig(agent);
+            assert.deepEqual(agent.supportedModels, [catalog[1]]);
+            assert.deepEqual(agent.offeredCatalogModels, catalog);
+            assert.equal(migrateAgentConfig(agent), false);
+
+            // Simulate the release of a genuinely new catalog member.
+            agent.offeredCatalogModels = catalog.filter(id => id !== catalog[0]);
+            migrateAgentConfig(agent);
+            assert.deepEqual(agent.supportedModels, [catalog[0], catalog[1]]);
+            agent.supportedModels = [];
+            migrateAgentConfig(agent);
+            assert.deepEqual(agent.supportedModels, []);
+            assert.equal(agent.defaultModel, undefined);
+            assert.equal(migrateAgentConfig(agent), false);
+        }
+    });
     test('uses the mounted Codex host mapping instead of the backend HOME for the portable default', () => {
         const environment = {
             HOME: '/root',
@@ -429,6 +451,24 @@ test('Vibe migration preserves configured models, credentials, defaults and expl
     }
 });
 
+
+test('retiring the only selected Vibe model does not re-enable a deselected successor', () => {
+    const offered = ['devstral-small', ...AGENT_DEFAULTS.vibe.defaultModels];
+    const agent = createAgent({
+        type: 'vibe',
+        supportedModels: ['devstral-small'],
+        defaultModel: 'devstral-small',
+        offeredCatalogModels: offered,
+        cliVersionType: 'default',
+        cliVersionResolved: AGENT_DEFAULT_VERSIONS.vibe
+    });
+
+    assert.equal(migrateAgentConfig(agent), true);
+    assert.deepEqual(agent.supportedModels, []);
+    assert.equal(agent.defaultModel, undefined);
+    assert.deepEqual(agent.offeredCatalogModels, offered);
+    assert.equal(migrateAgentConfig(agent), false);
+});
 
 test('retired Vibe defaults migrate to Medium even when it was already enabled', () => {
     for (const retired of ['devstral-small', 'devstral-small-latest', 'devstral-2', 'devstral-2512']) {

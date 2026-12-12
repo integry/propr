@@ -74,7 +74,7 @@ function applyDefaultAgentFields(agent: AgentConfig): boolean {
     }
 
     // Pi accounts start with no models and choose them after saving credentials.
-    if (!agent.supportedModels || (agent.type !== 'pi' && agent.supportedModels.length === 0)) {
+    if (!agent.supportedModels || (agent.type === 'opencode' && agent.supportedModels.length === 0)) {
         agent.supportedModels = agent.type === 'pi' ? [] : [...defaults.defaultModels];
         migrated = true;
         logger.info({ agentAlias: agent.alias, supportedModels: agent.supportedModels }, 'Added default agent models');
@@ -89,18 +89,18 @@ function applyDefaultAgentFields(agent: AgentConfig): boolean {
     return migrated;
 }
 
-function addMissingModels(agent: AgentConfig, models: string[], logMessage: string): boolean {
-    if (!agent.supportedModels) {
-        return false;
+function offerNewCatalogModels(agent: AgentConfig, catalog: string[]): boolean {
+    // Older configs don't record why a model is missing. Treat their saved selection
+    // as intentional; only a subsequent catalog change may expand it.
+    const offered = Array.isArray(agent.offeredCatalogModels) ? agent.offeredCatalogModels : undefined;
+    const unseen = catalog.filter(model => !offered?.includes(model));
+    if (offered && unseen.length === 0) return false;
+    // Keep retired IDs in the history: a rollback/re-upgrade must not re-offer them.
+    agent.offeredCatalogModels = [...(offered ?? []), ...unseen];
+    if (offered && agent.supportedModels.length) {
+        const additions = unseen.filter(model => !agent.supportedModels.includes(model));
+        agent.supportedModels = [...additions, ...agent.supportedModels];
     }
-
-    const missingModels = models.filter(m => !agent.supportedModels.includes(m));
-    if (missingModels.length === 0) {
-        return false;
-    }
-
-    agent.supportedModels = [...missingModels, ...agent.supportedModels];
-    logger.info({ agentAlias: agent.alias, addedModels: missingModels }, logMessage);
     return true;
 }
 
@@ -111,7 +111,8 @@ function updateCodexDefaults(agent: AgentConfig): boolean {
         return false;
     }
 
-    if (!agent.defaultModel || agent.defaultModel === 'gpt-5.6-sol' || agent.defaultModel === 'gpt-5.5' || agent.defaultModel === 'gpt-5.4') {
+    if (agent.supportedModels.includes(AGENT_DEFAULTS.codex.defaultModels[0])
+        && (!agent.defaultModel || ['gpt-5.6-sol', 'gpt-5.5', 'gpt-5.4'].includes(agent.defaultModel))) {
         agent.defaultModel = AGENT_DEFAULTS.codex.defaultModels[0];
         migrated = true;
         logger.info({ agentAlias: agent.alias, defaultModel: agent.defaultModel }, 'Updated Codex default model');
@@ -135,7 +136,7 @@ function updateClaudeDefaults(agent: AgentConfig): boolean {
     }
 
     const defaultModel = AGENT_DEFAULTS.claude.defaultModels[0];
-    if (agent.defaultModel === defaultModel) {
+    if (agent.defaultModel === defaultModel || !agent.supportedModels.includes(defaultModel)) {
         return false;
     }
 
@@ -304,7 +305,7 @@ function replaceRetiredPiModels(agent: AgentConfig): boolean {
     return true;
 }
 
-function removeDeprecatedModels(agent: AgentConfig): boolean {
+function removeDeprecatedModels(agent: AgentConfig, previouslyOfferedVibeSuccessor: boolean): boolean {
     if (!agent.supportedModels) {
         return false;
     }
@@ -328,7 +329,11 @@ function removeDeprecatedModels(agent: AgentConfig): boolean {
 
     agent.supportedModels = validModels;
     if (!agent.defaultModel || !validModels.includes(agent.defaultModel)) {
-        agent.defaultModel = agent.type === 'vibe' ? AGENT_DEFAULTS.vibe.defaultModels[0] : validModels[0];
+        const vibeSuccessor = AGENT_DEFAULTS.vibe.defaultModels[0];
+        if (agent.type === 'vibe' && validModels.length === 0 && !previouslyOfferedVibeSuccessor) {
+            validModels.push(vibeSuccessor);
+        }
+        agent.defaultModel = agent.type === 'vibe' && validModels.includes(vibeSuccessor) ? vibeSuccessor : validModels[0];
     }
     logger.info({ agentAlias: agent.alias, removedModels, defaultModel: agent.defaultModel }, 'Removed deprecated models from agent');
     return true;
@@ -341,9 +346,13 @@ export function migrateAgentConfig(agent: AgentConfig): boolean {
     let migrated = false;
     migrated = migrateCliVersion(agent) || migrated;
     migrated = applyDefaultAgentFields(agent) || migrated;
+    // Capture history before the catalog migrator records this release’s offers.
+    const previouslyOfferedVibeSuccessor = agent.type === 'vibe' &&
+        Array.isArray(agent.offeredCatalogModels) &&
+        agent.offeredCatalogModels.includes(AGENT_DEFAULTS.vibe.defaultModels[0]);
     const currentDefaultModels = CURRENT_DEFAULT_MODELS[agent.type];
     if (agent.type !== 'opencode' && currentDefaultModels) {
-        migrated = addMissingModels(agent, currentDefaultModels, 'Added current default models to agent') || migrated;
+        migrated = offerNewCatalogModels(agent, currentDefaultModels) || migrated;
     }
 
     migrated = updateCodexDefaults(agent) || migrated;
@@ -353,6 +362,11 @@ export function migrateAgentConfig(agent: AgentConfig): boolean {
     migrated = normalizeOpenCodeModelIds(agent) || migrated;
     migrated = updateOpenCodeDefaultModels(agent) || migrated;
     migrated = replaceRetiredPiModels(agent) || migrated;
-    migrated = removeDeprecatedModels(agent) || migrated;
+    migrated = removeDeprecatedModels(agent, previouslyOfferedVibeSuccessor) || migrated;
+    if (currentDefaultModels && agent.type !== 'opencode' && agent.defaultModel !== undefined &&
+        !agent.supportedModels.includes(agent.defaultModel)) {
+        agent.defaultModel = agent.supportedModels[0];
+        migrated = true;
+    }
     return migrated;
 }

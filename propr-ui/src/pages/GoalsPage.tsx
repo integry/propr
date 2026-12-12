@@ -26,7 +26,7 @@ import TodoList from '../components/TaskDetails/TodoList';
 import ExecutionEventLog from '../components/TaskDetails/ExecutionEventLog';
 import ThinkingLog from '../components/TaskDetails/ThinkingLog';
 import { useThinkingLog } from '../components/TaskDetails/useThinkingLog';
-import { runtimeLabel, runtimeNames, runtimeForAgent, GOAL_OBJECTIVE_MAX_LENGTH, isValidGoalParallelTasks, MAX_GOAL_PARALLEL_TASKS, MIN_GOAL_PARALLEL_TASKS, trustedPreviewMedia } from '@propr/shared';
+import { runtimeLabel, runtimeNames, runtimeForAgent, goalAgentRuntimeNote, goalBoundarySteeringNote, GOAL_RUNTIME_REQUIREMENT, GOAL_OBJECTIVE_MAX_LENGTH, isValidGoalParallelTasks, MAX_GOAL_PARALLEL_TASKS, MIN_GOAL_PARALLEL_TASKS, trustedPreviewMedia } from '@propr/shared';
 import VisualPreviewGallery from '../components/VisualPreviewGallery';
 import { RepositorySelector, type RepoOption } from '../components/RepositorySelector';
 import { useDecoratedRepoOptions } from '../hooks/useDecoratedRepoOptions';
@@ -411,7 +411,7 @@ function CreateGoalForm({ onCancel, onCreated, onDirtyChange, onSubmittingChange
       {isDemoMode && <p className="mb-4 border-l-2 border-amber-400 bg-amber-50 p-3 text-sm text-amber-800">Demo mode is read-only. You can inspect existing goals, but cannot start a new one.</p>}
       {error && <p role="alert" className="mb-3 text-sm text-red-600">{error}</p>}
       {(noGoalRuntime || unsupportedRuntime) && <RuntimeCapabilityNote className="mb-4 rounded-md border border-amber-200 bg-amber-50 px-3 py-2">
-        Unavailable on {runtimeNames(unsupportedRuntime ? [goalRuntime.runtime] : runtimeData?.activeRuntimes ?? [])}. Goals need Docker with a bind-mounted workspace.
+        Unavailable on {runtimeNames(unsupportedRuntime ? [goalRuntime.runtime] : runtimeData?.activeRuntimes ?? [])}. {GOAL_RUNTIME_REQUIREMENT}
       </RuntimeCapabilityNote>}
       {showRuntimeDiagnostics && <div className="mb-3 border-l-2 border-amber-400 bg-amber-50 p-3 text-sm text-amber-800">
         <p>No configured coding-agent runtime currently supports goals.</p>
@@ -455,8 +455,11 @@ function CreateGoalForm({ onCancel, onCreated, onDirtyChange, onSubmittingChange
             {(selectedAgent?.models || []).map(item => <option key={item} value={item}>{getModelDisplayName(item)}</option>)}
           </select>
         </label>
+        {!noGoalRuntime && !unsupportedRuntime && goalRuntime?.goalSteering === 'boundary' && selectedAgent?.goalCapable && <RuntimeCapabilityNote className="sm:col-span-2">
+          {goalBoundarySteeringNote(goalRuntime.runtime)}
+        </RuntimeCapabilityNote>}
         {!noGoalRuntime && !unsupportedRuntime && unavailableRuntimeNames.length > 0 && <RuntimeCapabilityNote className="sm:col-span-2">
-          Unavailable on {runtimeNames(unavailableRuntimeNames)}. Goals need Docker with a bind-mounted workspace.
+          Unavailable on {runtimeNames(unavailableRuntimeNames)}. {GOAL_RUNTIME_REQUIREMENT}
         </RuntimeCapabilityNote>}
         <label className="text-sm font-medium text-slate-700 sm:col-span-2">Maximum parallel tasks (optional)
           <span className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-2">
@@ -868,9 +871,12 @@ function GoalDetails({ goalId }: { goalId: string }) {
   }, [goalResource.data]);
   const agentId = goalResource.data?.goal.agent.id;
   const requestedModel = goalResource.data?.goal.requestedModel;
-  const draftRuntimeData = useAgentExecutionCapabilities(draft);
+  const draftRuntimeData = useAgentExecutionCapabilities(Boolean(agentId));
   const draftRuntime = runtimeForAgent(draftRuntimeData, agentId);
-  const draftRuntimeBlocked = draftRuntime?.goals === false;
+  const agentType = goalResource.data?.goal.agent.type;
+  const draftRuntimeBlocked = draft && draftRuntime?.goals === false;
+  const agentRuntimeNote = draft && draftRuntime ? goalAgentRuntimeNote(draftRuntime, agentType) : undefined;
+  const boundarySteering = draftRuntime?.goalSteering === 'boundary' && !agentRuntimeNote;
   useEffect(() => {
     // The model list belongs to the agent, not to the goal's current state, so
     // it is read once rather than alongside every refresh of the goal.
@@ -1054,7 +1060,9 @@ function GoalDetails({ goalId }: { goalId: string }) {
       <main aria-label={draft ? 'Goal draft' : 'Goal monitor'} className="min-w-0 bg-white px-4 py-6 sm:px-6 lg:px-8">
         <section aria-labelledby="goal-context-heading">
           <h2 id="goal-context-heading" className="text-[10px] font-bold uppercase tracking-widest text-slate-500">Context</h2>
-          {draftRuntimeBlocked && <RuntimeCapabilityNote>Unavailable on {runtimeLabel(draftRuntime.runtime)}. Goals need Docker with a bind-mounted workspace.</RuntimeCapabilityNote>}
+          {draftRuntimeBlocked && <RuntimeCapabilityNote>Unavailable on {runtimeLabel(draftRuntime.runtime)}. {GOAL_RUNTIME_REQUIREMENT}</RuntimeCapabilityNote>}
+          {agentRuntimeNote && <RuntimeCapabilityNote>{agentRuntimeNote}</RuntimeCapabilityNote>}
+          {boundarySteering && <RuntimeCapabilityNote>{goalBoundarySteeringNote(draftRuntime.runtime)}</RuntimeCapabilityNote>}
           {canEditDraft ? <form className="max-w-3xl border-b border-slate-200 py-4" onSubmit={event => {
             event.preventDefault();
             if (!draftChanged || draftObjective === null || busy) return;
