@@ -7,20 +7,23 @@
  */
 import { Command } from "commander";
 import { homedir, hostname } from "node:os";
+import { mkdtempSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
+  RUNNER_JOIN_TOKEN_ENV, RUNNER_JOIN_URL_ENV,
   DEFAULT_RUNNER_GRACE_MS,
   DEFAULT_RUNNER_SPOOL_CAP_BYTES,
   type RunnerSideChannel,
 } from "@propr/shared";
 import type { RunnerExecutionBackend } from "../runner/backend.js";
+import { requireEphemeralLauncher } from "../runner/processBackend.js";
 import { DockerRunnerBackend } from "../runner/dockerBackend.js";
 import { attachToSupervisor, openAttachEndpoint, type AttachEndpoint } from "../runner/attach.js";
 import { ProprRunner, RunnerRefusedError, StateDirInUseError, runnerIdentityKey } from "../runner/runner.js";
 import { createStreamRunnerChannel } from "../runner/stdioChannel.js";
 import { parsePositiveInteger } from "../utils/positiveInteger.js";
 import { readRunnerConfig, runnerConfigDir } from "../runner/joinConfig.js";
-import { addDialOutRunnerCommands, loadJoinedRunner, type RunnerDialOutDependencies } from "./runnerDialOutCommands.js";
+import { addDialOutRunnerCommands, joinInstance, loadJoinedRunner, type RunnerDialOutDependencies } from "./runnerDialOutCommands.js";
 
 const IDLE_CHECK_MS = 1_000;
 
@@ -174,7 +177,7 @@ function defaultRunnerId(): string {
 }
 
 export function createRunnerCommand(dependencies: RunnerCommandDependencies = {}): Command {
-  const runner = new Command("runner").description("Run agent runs for a ProPR instance on this machine's Docker");
+  const runner = new Command("runner").description("Run agent runs for a ProPR instance on this machine");
   const environment = dependencies.environment ?? process.env;
   const parseRunOptions = (options: { spoolCapMib: string; graceSeconds: string }) => ({
     spoolCapBytes: parsePositiveInteger(options.spoolCapMib, "--spool-cap-mib") * 1024 * 1024,
@@ -183,7 +186,8 @@ export function createRunnerCommand(dependencies: RunnerCommandDependencies = {}
 
   runner
     .command("run")
-    .description("Start the runner process (manages Docker here; speaks the runner protocol over the transport)")
+    .description("Start the runner with Docker or inside a disposable agent image")
+    .option("--ephemeral", "Join with PROPR_RUNNER_URL and PROPR_RUNNER_TOKEN and run once inside the agent image as root")
     .option("--runner-id <id>", "Runner id (labels this runner's containers)", defaultRunnerId())
     .option("--instance <hash>", "Hash of the instance this runner serves")
     .option("--state-dir <dir>", "Directory for spools and leases, one per runner id and instance (default: ~/.propr/runner/<runner-id>/<identity-key>)")
@@ -193,6 +197,12 @@ export function createRunnerCommand(dependencies: RunnerCommandDependencies = {}
     .option("--config-dir <dir>", "Joined runner config directory, for the websocket transport (default: $PROPR_RUNNER_HOME or ~/.propr/runner)")
     .option("--refused-exit-code <n>", "Websocket transport: exit code when the instance refuses this runner (default 78; the launchd agent uses 0)")
     .addHelpText("after", `
+For a disposable Linux job, provision a runner of kind ephemeral. Start the
+agent image as uid 0 with PROPR_RUNNER_EPHEMERAL=1, PROPR_RUNNER_URL and
+PROPR_RUNNER_TOKEN. The image invokes this command with --ephemeral. The
+job service must discard the container on exit. Set PROPR_RUNNER_SERVICE_ALLOWLIST=1
+in both runner settings and the job only when the service enforces the allowlist.
+
 The websocket transport dials out to the instance this machine joined with
 \`propr runner join\`, using the stored key: no token is needed. The runner id
 and instance come from the join; --runner-id and --instance are ignored.
@@ -209,8 +219,22 @@ resumed rather than refused.
 `)
     .action(async (options: {
       runnerId: string; instance?: string; stateDir?: string; spoolCapMib: string; graceSeconds: string; transport: string; configDir?: string;
-      refusedExitCode?: string;
+      refusedExitCode?: string; ephemeral?: boolean;
     }) => {
+      if (options.ephemeral) {
+        if (!["auto", "websocket"].includes(options.transport) || options.configDir || options.stateDir) throw new Error("--ephemeral requires websocket and private temporary state");
+        requireEphemeralLauncher();
+        const dir = mkdtempSync("/root/propr-runner-");
+        try {
+          const { config, key } = await joinInstance({
+            configDir: dir, ephemeral: true, instanceUrl: environment[RUNNER_JOIN_URL_ENV], token: environment[RUNNER_JOIN_TOKEN_ENV],
+            fetchImpl: dependencies.fetchImpl, log: dependencies.log ?? (line => process.stderr.write(line + "\n")),
+          });
+          delete environment[RUNNER_JOIN_TOKEN_ENV];
+          await dialOut.startJoined(dir, config, key, options);
+        } finally { rmSync(dir, { recursive: true, force: true }); }
+        return;
+      }
       const configDir = resolve(options.configDir ?? runnerConfigDir(environment));
       const transport = options.transport === "auto"
         ? (!dependencies.createChannel && readRunnerConfig(configDir) ? "websocket" : "stdio")

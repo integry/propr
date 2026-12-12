@@ -29,6 +29,7 @@ import {
     CredentialBroker, MAX_RETURNED_CREDENTIAL_BYTES, readRegularFileInside, type CredentialBundle, type CredentialStoreBundle, type CredentialStoreRequest, type ReturnedCredentialFile,
 } from '../../credentials/broker.js';
 import { credentialRunRoot, envFileValues } from '../../credentials/hostCredentialStaging.js';
+import { agentRuntimePackageInstallCommand, AGENT_RUNTIME_PACKAGE_INSTALL_TIMEOUT_MS } from '../agentRuntimePackageProfile.js';
 import type { AgentRunOptions } from '../dockerRuntime.js';
 import {
     isRemoteAgentType, isRemoteCredentialStoreMount, isRemotePromptMount, readRemotePromptFile, remoteRuntimeHome, unsupportedRemoteRunMount,
@@ -81,6 +82,14 @@ export interface PreparedRemoteRun {
 
 const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
 
+/** Like Fly's start fallback, install only the accepted list, before any
+ * upload is installed or repository code runs, in a clean root environment. */
+export function ephemeralPackageInstall(packages: readonly string[]): string {
+    if (!packages.length) return '';
+    const argv = agentRuntimePackageInstallCommand(packages);
+    return `/usr/bin/env -i HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin timeout -k 10 ${AGENT_RUNTIME_PACKAGE_INSTALL_TIMEOUT_MS / 1000} ${argv.map(quote).join(' ')} >&2 || { echo 'ProPR runner: failed to install runtime packages' >&2; exit ${REMOTE_RUN_PREPARATION_FAILURE_EXIT}; }\n`;
+}
+
 /** The agent user owns what it must write; a store under root (Pi's source) stays root's, as its Docker bind is read by the root entrypoint. */
 const ownerOf = (target: string) => (target === '/root' || target.startsWith('/root/') ? '0:0' : 'node:node');
 
@@ -100,11 +109,11 @@ function resolveEnvironment(spec: AgentRunSpec, options: AgentRunOptions): Map<s
     return env;
 }
 
-function validate(spec: AgentRunSpec, options: AgentRunOptions) {
+function validate(spec: AgentRunSpec, options: AgentRunOptions, serviceEnforcesAllowlist: boolean) {
     if (options.extraMounts?.length) throw new Error('A remote runner cannot provide extra host mounts');
     const clone = spec.workspace.mode === 'clone' ? spec.workspace.clone : undefined;
     if (!clone || spec.workspace.readOnly) throw new Error(`Remote runner runs use the writable clone workspace transport; ${spec.name} is not prepared for it`);
-    if (spec.network.restriction || spec.network.policy?.mode === 'restricted') {
+    if (!serviceEnforcesAllowlist && (spec.network.restriction || spec.network.policy?.mode === 'restricted')) {
         throw new Error('A remote runner cannot confine a run to a restricted network policy');
     }
     if (spec.network.mode === 'named' || spec.mcpGrant?.network || spec.mcpGrant?.transport === 'private-network') {
@@ -233,7 +242,8 @@ function renderRunnerSpec(spec: AgentRunSpec, clone: { script: string; resultDir
         mounts,
         envFiles: [],
         ...(spec.resources ? { resources: { ...spec.resources } } : {}),
-        network: { mode: network, name: network },
+        network: { mode: network, name: network, ...(spec.network.restriction || spec.network.policy?.mode === 'restricted'
+            ? { policy: { mode: 'restricted' } } : {}) },
         security: { ...spec.security, securityOpts: [...spec.security.securityOpts], capAdd: [...spec.security.capAdd], capDrop: [...spec.security.capDrop] },
         labels: { ...spec.labels },
         // Its variables are resolved into the run's own above (later ones win, as in Docker's flag order).
@@ -242,8 +252,8 @@ function renderRunnerSpec(spec: AgentRunSpec, clone: { script: string; resultDir
 }
 
 /** Prepares `spec` for the runner: the rendered spec, its uploads and what to collect after the run. */
-export function prepareRemoteRun(spec: AgentRunSpec, options: AgentRunOptions, extension?: RemoteRunExtension): PreparedRemoteRun {
-    const clone = validate(spec, options);
+export function prepareRemoteRun(spec: AgentRunSpec, options: AgentRunOptions, extension?: RemoteRunExtension, serviceEnforcesAllowlist = false): PreparedRemoteRun {
+    const clone = validate(spec, options, serviceEnforcesAllowlist);
     const provider = spec.profile.agentType;
     const uploads = runUploads();
     const { files } = uploads;

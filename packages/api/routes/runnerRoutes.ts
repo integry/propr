@@ -113,7 +113,7 @@ export function createRunnerRoutes({ database = db, service }: RunnerRoutesDeps 
     async function enrol(req: Request, res: Response): Promise<void> {
         const body = (req.body ?? {}) as Record<string, unknown>;
         try {
-            res.json(await runners.enrol({ token: body.token, publicKey: body.publicKey }));
+            res.json(await runners.enrol({ token: body.token, publicKey: body.publicKey, ephemeral: body.ephemeral === true }));
         } catch (error) {
             sendRunnerError(error, res, 'Runner enrolment failed');
         }

@@ -13,10 +13,12 @@ import {
   DEFAULT_RUNNER_GRACE_MS, DEFAULT_RUNNER_SPOOL_CAP_BYTES, RUNNER_AGENT_IMAGE_PLATFORM, RUNNER_JOIN_TOKEN_ENV, RUNNER_JOIN_URL_ENV,
   type RemoteRunnerEnrolmentResult, type RunnerImageProbe,
 } from "@propr/shared";
+import { ProcessRunnerBackend } from "../runner/processBackend.js";
 import type { RunnerExecutionBackend } from "../runner/backend.js";
 import { DialOutConnector, DialOutRefusedError, type DialOutOptions, type DialOutStatus } from "../runner/dialOut.js";
 import {
   RUNNER_CONFIG_VERSION,
+  ephemeralRunnerKey,
   fingerprint,
   instanceHashFromHostKey,
   loadOrCreateRunnerKey,
@@ -143,6 +145,11 @@ export async function runDialOutRunner(options: DialOutRunnerOptions): Promise<v
     process.on("SIGINT", stop);
     process.on("SIGTERM", stop);
   }
+  // Keep the connection alive after exit for replay and collection. Removal
+  // (or a self-reap) ends the session once the response had a chance to drain.
+  const completion = options.backend.createProcess ? setInterval(() => {
+    if (runner.ephemeralComplete) stop();
+  }, options.drainCheckMs ?? 1000) : undefined;
   try {
     try {
       await connector.run();
@@ -163,6 +170,7 @@ export async function runDialOutRunner(options: DialOutRunnerOptions): Promise<v
       throw error;
     }
   } finally {
+    clearInterval(completion);
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
     await runner.shutdown();
@@ -193,23 +201,26 @@ export async function enrolRunner(
   token: string,
   publicKeyPem: string,
   fetchImpl: typeof fetch = fetch,
+  ephemeral = false,
 ): Promise<RemoteRunnerEnrolmentResult> {
   let response: Response;
   try {
     response = await fetchImpl(`${instanceUrl}/api/runners/enrol`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({ token, publicKey: publicKeyPem }),
+      body: JSON.stringify({ token, publicKey: publicKeyPem, ...(ephemeral ? { ephemeral } : {}) }),
     });
   } catch (error) {
     throw new Error(`Could not reach ${instanceUrl}: ${error instanceof Error ? error.message : String(error)}`);
   }
   const body = await response.json().catch(() => ({})) as Partial<RemoteRunnerEnrolmentResult> & { error?: string };
   if (!response.ok) throw new Error(`Enrolment refused (HTTP ${response.status}): ${body.error ?? response.statusText}`);
+  if (ephemeral && !body.ephemeral) throw new Error("Instance did not bind the enrolment to one ephemeral run");
   if (typeof body.runnerId !== "string" || typeof body.hostKey !== "string") {
     throw new Error("The instance answered the enrolment without a runner id and host key");
   }
   return {
+    ...(ephemeral ? { ephemeral: true } : {}),
     runnerId: body.runnerId, hostKey: body.hostKey, hostKeyFingerprint: body.hostKeyFingerprint ?? fingerprint(body.hostKey),
     ...(typeof body.agentImage === "string" && body.agentImage ? { agentImage: body.agentImage } : {}),
   };
@@ -245,6 +256,7 @@ export async function probeJoinedAgentImage(
  */
 export async function joinInstance(input: {
   configDir: string;
+  ephemeral?: boolean;
   instanceUrl?: string;
   token?: string;
   fetchImpl?: typeof fetch;
@@ -253,6 +265,7 @@ export async function joinInstance(input: {
   probe?: (image: string) => Promise<RunnerImageProbe>;
 }): Promise<{ config: RunnerJoinConfig; key: RunnerKey; enrolled: boolean; probe?: RunnerImageProbe }> {
   const existing = readRunnerConfig(input.configDir);
+  if (input.ephemeral && existing) throw new Error("Ephemeral enrolment requires fresh state");
   const instanceUrl = input.instanceUrl ? normalizeInstanceUrl(input.instanceUrl) : undefined;
   if (existing) {
     if (instanceUrl && instanceUrl !== existing.instanceUrl) {
@@ -265,8 +278,8 @@ export async function joinInstance(input: {
   }
   if (!instanceUrl) throw new Error(`The instance URL is required to join: pass it as an argument or set ${RUNNER_JOIN_URL_ENV}`);
   if (!input.token) throw new Error(`An enrolment token is required to join: pass --token or set ${RUNNER_JOIN_TOKEN_ENV}`);
-  const key = loadOrCreateRunnerKey(input.configDir);
-  const result = await enrolRunner(instanceUrl, input.token, key.publicKeyPem, input.fetchImpl);
+  const key = input.ephemeral ? ephemeralRunnerKey() : loadOrCreateRunnerKey(input.configDir);
+  const result = await enrolRunner(instanceUrl, input.token, key.publicKeyPem, input.fetchImpl, input.ephemeral);
   const config: RunnerJoinConfig = {
     version: RUNNER_CONFIG_VERSION,
     instanceUrl,
@@ -278,7 +291,7 @@ export async function joinInstance(input: {
     enrolledAt: new Date().toISOString(),
     ...(result.agentImage ? { agentImage: result.agentImage } : {}),
   };
-  writeRunnerConfig(input.configDir, config);
+  if (!input.ephemeral) writeRunnerConfig(input.configDir, config);
   input.log(`Enrolled as runner ${config.runnerId}; pinned instance host key ${config.hostKeyFingerprint}`);
   // The identity is kept even when the probe refuses the runner: joining again after enabling emulation re-runs it.
   const probe = result.agentImage && input.probe ? await probeJoinedAgentImage(result.agentImage, input.probe, input.log) : undefined;
@@ -354,6 +367,7 @@ function describeStatus(report: RunnerStatusReport): string[] {
 }
 
 export interface JoinedRunOptions {
+  ephemeral?: boolean;
   spoolCapMib: string;
   graceSeconds: string;
   stateDir?: string;
@@ -386,7 +400,8 @@ export function addDialOutRunnerCommands(runner: Command, dependencies: RunnerDi
         key,
         stateDir: options.stateDir ?? dialOutStateDir(configDir, config),
         ...limits,
-        backend: dependencies.createBackend?.() ?? dependencies.defaultBackend(),
+        backend: options.ephemeral ? new ProcessRunnerBackend(environment.PROPR_RUNNER_SERVICE_ALLOWLIST === "1")
+          : dependencies.createBackend?.() ?? dependencies.defaultBackend(),
         log,
         statusPath: runnerStatusPath(configDir),
         ...(dependencies.onRunner ? { onRunner: dependencies.onRunner } : {}),

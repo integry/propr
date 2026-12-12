@@ -397,12 +397,13 @@ test("tar archives carry root ownership and read-only modes and round-trip throu
   assert.throws(() => createTarArchive([{ path: "../escape", data: new Uint8Array(), mode: 0o444 }]), /Invalid archive path/);
 });
 
-test("the runner uses no Linux-only host facilities", () => {
+test("the Docker runner uses no Linux-only host facilities", () => {
   const dir = dirname(fileURLToPath(import.meta.url));
   // serviceInstall.ts only renders a per-platform service definition (a
   // systemd unit on Linux, a launchd agent on macOS) for `propr runner
   // install`; the running runner never depends on it.
-  const platformServiceFiles = new Set(["serviceInstall.ts"]);
+  // The direct backend runs only inside the Linux agent image.
+  const platformServiceFiles = new Set(["serviceInstall.ts", "processBackend.ts"]);
   const sources = [
     ...readdirSync(dir)
       .filter(name => name.endsWith(".ts") && !name.endsWith(".test.ts") && !platformServiceFiles.has(name))

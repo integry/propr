@@ -64,6 +64,28 @@ IMAGE_LICENSES="${IMAGE_LICENSES:-$PACKAGE_LICENSE}"
 
 AGENT_BUNDLE_CONTENT_FILES=(
   Dockerfile.agent
+  packages/cli/src/commands/runnerCommands.ts
+  packages/cli/src/commands/runnerDialOutCommands.ts
+  packages/cli/src/runner/attach.ts
+  packages/cli/src/runner/backend.ts
+  packages/cli/src/runner/dialOut.ts
+  packages/cli/src/runner/dockerBackend.ts
+  packages/cli/src/runner/forwardSidecar.ts
+  packages/cli/src/runner/joinConfig.ts
+  packages/cli/src/runner/processBackend.ts
+  packages/cli/src/runner/runner.ts
+  packages/cli/src/runner/runtimeImages.ts
+  packages/cli/src/runner/serviceInstall.ts
+  packages/cli/src/runner/spool.ts
+  packages/cli/src/runner/stdioChannel.ts
+  packages/cli/src/utils/positiveInteger.ts
+  packages/shared/src/agentRunDocker.ts
+  packages/shared/src/computeUsageParsers.ts
+  packages/shared/src/runnerExports.ts
+  packages/shared/src/runnerProtocol.ts
+  packages/shared/src/runnerTransport.ts
+  packages/shared/src/tarArchive.ts
+  packages/cli/src/agentRunner.ts
   scripts/agent-entrypoint.sh
   scripts/agent-tank-runtime.mjs
   patches/agent-tank-0.10.0.patch

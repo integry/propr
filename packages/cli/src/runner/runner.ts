@@ -441,7 +441,7 @@ export function uploadShadowingMount(spec: RunnerRunSpec, path: string): string 
 }
 
 /** Why the runner cannot execute a spec as given, or undefined. */
-export function unsupportedRunnerSpec(spec: RunnerRunSpec): string | undefined {
+export function unsupportedRunnerSpec(spec: RunnerRunSpec, serviceEnforcesAllowlist = false): string | undefined {
   const mode = spec.workspace.mode;
   if (mode !== "clone" && mode !== "none") {
     return `runner runs use the clone workspace transport (or none), not ${mode ?? "an unset"} workspace mode`;
@@ -457,7 +457,7 @@ export function unsupportedRunnerSpec(spec: RunnerRunSpec): string | undefined {
   if (multiline) {
     return `variable ${multiline} has a multi-line value; a runner passes variables only through an env file, which holds one line per variable (upload the value as a file instead)`;
   }
-  if (spec.network.restriction || spec.network.policy?.mode === "restricted") {
+  if (!serviceEnforcesAllowlist && (spec.network.restriction || spec.network.policy?.mode === "restricted")) {
     return "the runner cannot confine a run's network to an allowlist; restricted-network runs are refused";
   }
   if (spec.network.mode === "named" || !["bridge", "none"].includes(spec.network.name)) {
@@ -624,6 +624,9 @@ export class ProprRunner {
     if (this.ownership) releaseStateDir(this.options.stateDir, this.ownership);
     this.ownership = undefined;
   }
+
+  private consumed = false;
+  get ephemeralComplete(): boolean { return this.consumed && !this.hasOutstandingWork; }
 
   get runnerId(): string { return this.options.runnerId; }
   get runningCount(): number { return [...this.runs.values()].filter(run => run.state === "running").length; }
@@ -806,6 +809,7 @@ export class ProprRunner {
       });
       channel.send({
         type: "hello",
+        ...(this.backend.createProcess ? { ephemeral: true } : {}),
         protocolVersion: RUNNER_PROTOCOL_VERSION,
         runnerId: this.options.runnerId,
         ...(this.options.instanceHash ? { instanceHash: this.options.instanceHash } : {}),
@@ -856,6 +860,7 @@ export class ProprRunner {
       for (const forward of run.forwards.values()) forward.close();
       run.attachment?.detach();
       run.spool.close();
+      if (this.backend.createProcess) await this.backend.remove(run.container);
     }
     this.runs.clear();
     this.releaseOwnership();
@@ -926,7 +931,12 @@ export class ProprRunner {
       case "prepare-image": return this.prepareImage(request.image);
       case "probe-image": return this.probeImage(request.image);
       case "build-runtime-image": return this.runtimeImages.build(request, line => this.log(`build ${request.packagesDigest}: ${line}`));
-      case "start": return this.startRun(request);
+      case "start":
+        if (this.backend.createProcess) {
+          if (this.consumed) return Promise.reject(new Error("Ephemeral runner already consumed its one run"));
+          this.consumed = true;
+        }
+        return this.startRun(request);
       case "renew-lease": return Promise.resolve(this.renewLease(request.runId, request.leaseMs));
       case "stop": return this.stopRun(request.runId, request.signal ?? "SIGTERM", request.timeoutMs ?? 10_000);
       case "inspect": return this.inspectRun(request.runId);
@@ -954,7 +964,8 @@ export class ProprRunner {
       },
       runningCount: this.runningCount,
       workspaceTransports: ["clone", "none"],
-      restrictedNetwork: false,
+      restrictedNetwork: this.backend.serviceEnforcesAllowlist === true,
+      ...(this.backend.createProcess ? { limit: 1 as const } : {}),
     };
     if (image) {
       // The agent image is pulled, run and built for linux/amd64 only: before it is present that platform decides.
@@ -1002,7 +1013,7 @@ export class ProprRunner {
       || this.reapObligations.has(name) || this.readers.has(name) || this.unconfirmed.has(name)) {
       throw new Error(`Run ${runId} is still being cleaned up on this runner; retry the start later`);
     }
-    const unsupported = unsupportedRunnerSpec(spec);
+    const unsupported = unsupportedRunnerSpec(spec, this.backend.serviceEnforcesAllowlist);
     if (unsupported) throw new Error(`Run ${runId} refused: ${unsupported}`);
     const files = request.files.map(file => ({ file, path: validateUploadPath(file) }));
     for (const { path } of files) {
@@ -1077,9 +1088,11 @@ export class ProprRunner {
       this.runtimeImages.touch(spec.profile.image);
       this.emit(run, { kind: "startup", step: "create", status: "started" });
       const envFile = join(dir, "env");
-      writeFileSync(envFile, runnerEnvFileContent(spec), { mode: 0o600 });
       try {
-        const created = this.backend.create(runnerCreateArgs(spec, container, labels, envFile));
+        if (!this.backend.createProcess) writeFileSync(envFile, runnerEnvFileContent(spec), { mode: 0o600 });
+        const created = this.backend.createProcess
+          ? this.backend.createProcess(container, labels, spec)
+          : this.backend.create(runnerCreateArgs(spec, container, labels, envFile));
         await created.catch(() => { createFailed = true; });
         await created;
         run.containerOwned = true;
@@ -1743,7 +1756,7 @@ export class ProprRunner {
   private reapContainer(container: string): Promise<void> {
     return this.onContainer(container, async () => {
       try {
-        await this.backend.stop(container, "SIGTERM", REAP_STOP_TIMEOUT_SECONDS);
+        await this.backend.stop(container, this.backend.createProcess ? "SIGKILL" : "SIGTERM", REAP_STOP_TIMEOUT_SECONDS);
       } catch (error) {
         this.log(`Stopping ${container} failed: ${errorMessage(error)}`);
       }

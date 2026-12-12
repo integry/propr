@@ -311,7 +311,7 @@ export class RemoteRunnerService {
      * only key accepted for this runner id. Returns the instance host key the
      * runner pins.
      */
-    async enrol(input: { token: unknown; publicKey: unknown }): Promise<RemoteRunnerEnrolmentResult> {
+    async enrol(input: { token: unknown; publicKey: unknown; ephemeral?: boolean }): Promise<RemoteRunnerEnrolmentResult> {
         const token = typeof input.token === 'string' ? input.token.trim() : '';
         const publicKey = parseRunnerPublicKey(input.publicKey);
         if (!publicKey) throw invalid('publicKey must be an Ed25519 public key (SPKI PEM or base64 DER)', 'INVALID_RUNNER_PUBLIC_KEY');
@@ -329,6 +329,9 @@ export class RemoteRunnerService {
             // Compare even when nothing is stored, so timing does not reveal which ids exist.
             const matches = constantTimeEqual(presented, stored || hashToken(`${token}\0absent`));
             if (!row || !stored || row.state !== 'pending' || !matches) throw TOKEN_REFUSED();
+            if ((row.kind === 'ephemeral') !== (input.ephemeral === true)) {
+                throw new RemoteRunnerError('The enrolment token and runner must agree on ephemeral mode', 409, 'RUNNER_MODE_MISMATCH');
+            }
             const expiresAt = new Date(toIso(row.enrolment_token_expires_at) ?? 0).getTime();
             if (!Number.isFinite(expiresAt) || expiresAt <= this.now()) {
                 throw new RemoteRunnerError('The enrolment token has expired; ask an administrator for a new one', 401, 'ENROLMENT_TOKEN_EXPIRED');
@@ -338,6 +341,7 @@ export class RemoteRunnerService {
             const updated = await trx('runners')
                 .where({ id: runnerId, state: 'pending', enrolment_token_hash: stored })
                 .update({
+                    ...(input.ephemeral ? { reported_capacity: JSON.stringify({ limit: 1 }) } : {}),
                     public_key: publicKey.pem,
                     public_key_fingerprint: publicKey.fingerprint,
                     state: 'active',
@@ -352,7 +356,21 @@ export class RemoteRunnerService {
         logger.info({ runnerId, publicKeyFingerprint: publicKey.fingerprint }, 'Runner enrolled');
         // The runner probes the agent image it is told before it connects (see `propr runner join`).
         const agentImage = this.environment[REMOTE_RUNNER_IMAGE_SETTING]?.trim();
-        return { runnerId, hostKey: hostKey.publicKey, hostKeyFingerprint: hostKey.fingerprint, ...(agentImage && isDigestImageReference(agentImage) ? { agentImage } : {}) };
+        return { runnerId, ...(input.ephemeral ? { ephemeral: true } : {}), hostKey: hostKey.publicKey, hostKeyFingerprint: hostKey.fingerprint, ...(agentImage && isDigestImageReference(agentImage) ? { agentImage } : {}) };
+    }
+
+    /** Commit before sending start. Even a lost reply must never release the claim. */
+    async authorizeRunnerStart(id: string, runId: string, ephemeral: boolean): Promise<void> {
+        // A runner cannot evade its enrolment by omitting the ephemeral hello flag.
+        if (!ephemeral) {
+            const persistent = await this.database('runners').where({ id, state: 'active' }).whereNot('kind', 'ephemeral').first('id');
+            if (!persistent) throw new RemoteRunnerError('Runner is not an active persistent runner', 409, 'RUNNER_MODE_MISMATCH');
+            return;
+        }
+        const claimed = await this.database('runners')
+            .where({ id, state: 'active', kind: 'ephemeral' }).whereNull('ephemeral_run_id')
+            .update({ ephemeral_run_id: runId, updated_at: this.nowIso() });
+        if (claimed !== 1) throw new RemoteRunnerError('Ephemeral runner is unavailable or already used', 409, 'EPHEMERAL_RUNNER_USED');
     }
 
     /**

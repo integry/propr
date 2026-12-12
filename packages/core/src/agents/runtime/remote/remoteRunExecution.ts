@@ -26,7 +26,7 @@ import { AgentRunStoppedError, LazyOutputStreams, type AgentRunOptions } from '.
 import { startRunPipeline, type RunPipeline } from '../runPipeline.js';
 import { startupStep } from '../startupStep.js';
 import type { AgentRunHandle, AgentRunSpec } from '../types.js';
-import { collectRemoteRunResults, prepareRemoteRun, type RemoteRunExtension } from './remoteRunLaunch.js';
+import { ephemeralPackageInstall, collectRemoteRunResults, prepareRemoteRun, type RemoteRunExtension } from './remoteRunLaunch.js';
 import { describeStartupStep, type RemoteRunTimelineEvent, type RemoteRunTimelineRecorder } from './remoteRunTimeline.js';
 import { RemoteRunnerTransportError, type RemoteRunnerConnection, type RunnerRunListener } from './runnerConnection.js';
 import { prepareRemoteRunImage, type RemoteRunImageContext } from './remoteRunnerImage.js';
@@ -56,6 +56,8 @@ export interface RemoteRunContext extends RemoteRunImageContext {
     graceMs: number;
     timeline: RemoteRunTimelineRecorder;
     records: Map<string, RemoteExecutionRecord>;
+    authorizeRunnerStart: (id: string, runId: string, ephemeral: boolean) => Promise<void>;
+    serviceEnforcesAllowlist?: boolean;
     forwardTarget?: RunnerMcpForwardTarget;
     extension?: RemoteRunExtension & { beforeLaunch?: () => Promise<void> };
 }
@@ -254,13 +256,20 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
         },
     };
 
-    /** Connects, checks the agent image on the runner, and returns the image the run is created from. */
-    const connect = async (): Promise<string> => {
-        // The agent image by digest from the registry the instance names: refused before anything reaches the runner.
-        const baseImage = context.agentImage ? context.agentImage(spec.profile.image) : spec.profile.image;
+    let ephemeral = false;
+    /** A disposable job already runs inside its image. Other runners prepare it here. */
+    const connect = async (prepared: ReturnType<typeof prepareRemoteRun>): Promise<string> => {
         step('connect', 'started');
         await startupStep(external, () => connection.ensure()).catch(error => { step('connect', 'failed', (error as Error).message); throw error; });
         step('connect', 'completed');
+        ephemeral = connection.hello?.ephemeral === true;
+        if (ephemeral) {
+            const packages = context.loadPackages ? await startupStep(external, context.loadPackages) : [];
+            const clone = prepared.spec.workspace.clone!;
+            clone.script = ephemeralPackageInstall(packages) + clone.script;
+            return spec.profile.image;
+        }
+        const baseImage = context.agentImage ? context.agentImage(spec.profile.image) : spec.profile.image;
         // An emulated run is slower: shown with the run, timeouts unchanged.
         return prepareRemoteRunImage({ ...context, baseImage, signal: external, step, onEmulated: (message, architecture) => {
             diagnostics.push(emulation = message);
@@ -298,6 +307,7 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
         if (admission) await startupStep(external, () => admission.confirmHeld());
         external.throwIfAborted();
         if (stop.requested) throw new AgentRunStoppedError(spec.name);
+        await startupStep(external, () => context.authorizeRunnerStart(runnerId, runId, ephemeral));
         Object.assign(record, { mayExist: true, leaseExpiresAt: Date.now() + leaseMs });
         // The runner starts the lease when it receives the start, before it pulls the image and creates the
         // container: it is renewed from then on (only while this worker is there to renew it).
@@ -365,8 +375,8 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
         external.throwIfAborted();
         const refusal = await startupStep(external, () => admitCostExecution(kind, [], runOptions));
         if (refusal) return refuseCostExecution(refusal, preserve);
-        const prepared = prepareRemoteRun(spec, options, context.extension);
-        prepared.spec.profile.image = await connect();
+        const prepared = prepareRemoteRun(spec, options, context.extension, context.serviceEnforcesAllowlist);
+        prepared.spec.profile.image = await connect(prepared);
         const admission = options.executionAdmission;
         if (admission) {
             // Admission: the run id is recorded on the holder before the runner can create anything.
