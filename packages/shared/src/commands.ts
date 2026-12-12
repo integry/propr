@@ -69,6 +69,14 @@ export function parseCommandLine(body: string | null | undefined): CommandLine |
   return { name, argument, rest: firstNewline === -1 ? '' : body.slice(firstNewline + 1).trim() };
 }
 
+// Recognize a case typo without making built-in or plugin names case-insensitive.
+// Keep paths, prose and other non-command tokens out of the command dispatcher.
+const PR_COMMAND_ATTEMPT = new RegExp(COMMAND_NAME_PATTERN.source, 'i');
+export function prCommandAttemptName(body: string | null | undefined): string | undefined {
+  const line = parseCommandLine(body);
+  return line && PR_COMMAND_ATTEMPT.test(line.name) ? line.name : undefined;
+}
+
 /** The longest command argument handed to a task; longer text is cut. */
 export const PLUGIN_COMMAND_ARGUMENT_LIMIT = 2000;
 const ARGUMENT_OPEN = '<untrusted-command-argument>';

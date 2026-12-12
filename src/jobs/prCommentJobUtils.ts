@@ -294,7 +294,7 @@ async function handleUsageLimitError(error: UsageLimitError, job: Job<CommentJob
 function ultrafixTerminalMetadata(job: Job<CommentJobData>, outcome: 'stopped' | 'failed'): Record<string, unknown> | undefined {
     if (!job.data.ultrafixMeta) return undefined;
     return {
-        ultrafixOutcome: outcome,
+        ultrafixOutcome: outcome, ...(job.data.ultrafixMeta.pins && { ultrafixPins: job.data.ultrafixMeta.pins, ultrafixCycle: true }),
         ultrafixGoal: job.data.ultrafixMeta.goal,
         ultrafixMaxCycles: job.data.ultrafixMeta.maxCycles,
     };

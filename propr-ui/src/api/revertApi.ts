@@ -4,6 +4,8 @@ import {
   buildAgentTankSettingsRequest,
   supportsAgentTankModes,
   type AgentTankHistoryResponse,
+  type AgentTankAccountState,
+  type AgentTankUsageWindow,
   type AgentTankMode,
 } from '@propr/shared';
 import type { FollowupRunsResponse, PostFollowupResponse, SummarizationSettings } from './proprTypes';
@@ -143,16 +145,21 @@ export interface AgentUsageMetric {
 
 export interface AgentUsageData {
   name: string;
+  accountProvider?: string;
+  accountState?: AgentTankAccountState;
+  windows?: AgentTankUsageWindow[];
+  lastUpdated?: string;
   usage: {
     session?: AgentUsageMetric;
     weeklyAll?: AgentUsageMetric;
     weeklySonnet?: AgentUsageMetric;
     weeklyFable?: AgentUsageMetric;
-    weekly?: AgentUsageMetric;
+    weekly?: AgentUsageMetric | { percentUsed: number; resetsIn?: string };
     // `group`/`cycle` arrive from Agent Tank 0.9.9+ for grouped Antigravity
     // pools, including the separately tracked Gemini 4 Argon quota.
     models?: Array<{ model: string; percentUsed: number; resetsIn?: string; group?: string; cycle?: string }>;
     fiveHour?: { percentUsed: number; resetsIn?: string };
+    monthly?: { percentUsed: number; resetsIn?: string };
   } | null;
   error?: string | null;
   /** Set when the row carries no usage because the provider rejected the account's login. */

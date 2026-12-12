@@ -2,7 +2,7 @@
  * Worktree operations for GitHub issue job.
  */
 
-import { db, materializeSubmissionAttachments, createWorktreeForIssue, pushBranch, TaskStates, updateFileChangesFromWorktree, loadRepositoryVisualPreviewSettings, refineWorkflowPreviews, readAgentIntakeSkipBlocker, readIssueUpdates, drainIssueUpdatesToPullRequest, directIssueUpdateToPullRequest, retainIssueUpdateDrain, releaseIssueUpdateDrain, isAuthorizedIssueUpdateComment, type IssueUpdate } from '@propr/core';
+import { db, materializeSubmissionAttachments, createWorktreeForIssue, TaskStates, updateFileChangesFromWorktree, loadRepositoryVisualPreviewSettings, refineWorkflowPreviews, readAgentIntakeSkipBlocker, readIssueUpdates, drainIssueUpdatesToPullRequest, directIssueUpdateToPullRequest, retainIssueUpdateDrain, releaseIssueUpdateDrain, isAuthorizedIssueUpdateComment, type IssueUpdate } from '@propr/core';
 import { recordPushedBranch } from '../../taskReplacement/store.js';
 import { simpleGit } from 'simple-git';
 import type { ExecuteWorktreeParams, ExecuteWorktreeResult, ExecutionParams, JobContext } from './types.js';
@@ -86,12 +86,16 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
     body: `🤖 AI processing has started for this issue using **${agentAlias}** agent with **${modelName}** model.\n\nI'll analyze the problem and work on a solution. This may take a few minutes.\n\n**Processing Details:**\n- Agent: \`${agentAlias}\`\n- Model: \`${modelName}\`\n- Branch: \`${worktreeInfo.branchName}\`\n- Base Branch: \`${issueRef.baseBranch || repoValidation.repoData?.defaultBranch || 'main'}\`\n- Worktree: \`${worktreeInfo.worktreePath.split('/').pop()}\`\n${attemptLine}\n🔍 [Track Task Execution](${taskUrl})`,
   }, { log: correlatedLogger });
 
-  await pushBranch(worktreeInfo.worktreePath, worktreeInfo.branchName, { repoUrl, authToken: githubToken.token });
-  try {
-    await recordPushedBranch(db, taskId, worktreeInfo.branchName);
-  } catch (error) {
-    correlatedLogger.warn({ taskId, error: (error as Error).message }, 'Failed to record the pushed work branch');
-  }
+  // A fresh issue branch is local until post-processing pushes a commit.
+  // A replacement may already be continuing a published branch.
+  const rememberPublishedBranch = async () => {
+    try {
+      await recordPushedBranch(db, taskId, worktreeInfo.branchName);
+    } catch (error) {
+      correlatedLogger.warn({ taskId, error: (error as Error).message }, 'Failed to record the pushed work branch');
+    }
+  };
+  if (issueRef.replacementBranch === worktreeInfo.branchName) await rememberPublishedBranch();
   await job.updateProgress(80);
 
   // Resolve once so the prompt and preview publication share the run's workflow restrictions.
@@ -111,7 +115,7 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
   // fails. If this cannot be retained, no PR is opened that could lose them.
   if (drain) await retainIssueUpdateDrain(redisClient, issueRef, drain);
   const postProcessResult = await performPostProcessing({ octokit, issueRef, worktreeInfo, currentIssueData, claudeResult, modelName, repoValidation, repoUrl, githubToken, PR_LABEL, AI_PROCESSING_TAG, AI_DONE_TAG, jobId: context.jobId, correlatedLogger, taskId, stateManager, visualPreviewSettings,
-    issueUpdateCount, reportsBlockers: workflowReportsBlockers(context.repositoryWorkflow), diffBase: fileChangesBase, review: context.repositoryWorkflow?.config.review });
+    issueUpdateCount, onBranchPushed: rememberPublishedBranch, reportsBlockers: workflowReportsBlockers(context.repositoryWorkflow), diffBase: fileChangesBase, review: context.repositoryWorkflow?.config.review });
   const commitResult = postProcessResult.commitResult;
   const postProcessingResult = postProcessResult.postProcessingResult;
   if (drain) await routeRemainingIssueUpdates(issueRef, { ...drain, pr: postProcessingResult?.pr?.number }, correlatedLogger);

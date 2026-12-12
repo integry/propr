@@ -12,6 +12,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { getManagedAgentConfigPath } from '@propr/shared';
 import type { AgentConfig } from '../packages/core/src/agents/types.js';
 import type { ExecutionResult } from '../packages/core/src/claude/docker/dockerExecutor.js';
 
@@ -29,6 +30,7 @@ await mock.module('../packages/core/src/utils/logger.js', {
 let dockerRuns: string[][] = [];
 /** The stdin each run was handed, in run order. */
 let dockerStdin: Array<string | undefined> = [];
+let dockerExtraEnv: Array<Record<string, string> | undefined> = [];
 let dockerResult: ExecutionResult = {
     exitCode: 0,
     stdout: '{}',
@@ -79,9 +81,10 @@ function configEnvValue(args: string[]): string {
 
 await mock.module('../packages/core/src/claude/docker/dockerExecutor.js', {
     namedExports: {
-        executeDockerCommand: async (_command: string, args: string[], options?: { stdinData?: string }): Promise<ExecutionResult> => {
+        executeDockerCommand: async (_command: string, args: string[], options?: { stdinData?: string; extraEnvVars?: Record<string, string> }): Promise<ExecutionResult> => {
             dockerRuns.push(args);
             dockerStdin.push(options?.stdinData);
+            dockerExtraEnv.push(options?.extraEnvVars);
             if (dockerGate) await dockerGate;
             return dockerResultQueue.shift() ?? dockerResult;
         },
@@ -91,6 +94,12 @@ await mock.module('../packages/core/src/claude/docker/dockerExecutor.js', {
 // Two host credential directories that actually exist, because the runner
 // deliberately skips any agent whose credentials are not readable.
 const credentialRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-tank-test-'));
+process.env.DB_FILENAME = path.join(credentialRoot, 'usage.sqlite');
+const { db } = await import('../packages/core/src/db/connection.js');
+const { up } = await import('./helpers/accountUsageSnapshots.js');
+await up(db);
+await (await import('../packages/core/src/db/migrations/20261017230000_create_agent_tank_usage_history.js')).up(db);
+await (await import('../packages/core/src/db/migrations/20261211021000_scope_account_usage_history.js')).up(db);
 const claudeHome = path.join(credentialRoot, 'claude');
 const codexHome = path.join(credentialRoot, 'codex');
 // A second Claude account, for the case where two aliases share one provider.
@@ -163,10 +172,12 @@ const SAMPLE_OUTPUT = JSON.stringify({
     codex: { name: 'codex', usage: { fiveHour: { percentUsed: 3 } } },
 });
 
-beforeEach(() => {
+beforeEach(async () => {
+    await db('account_usage_snapshots').del();
     resetClaudeOAuthRefreshState();
     dockerRuns = [];
     dockerStdin = [];
+    dockerExtraEnv = [];
     dockerGate = undefined;
     dockerResultQueue = [];
     dockerResult = { exitCode: 0, stdout: SAMPLE_OUTPUT, stderr: '', messageTimestamps: new Map() };
@@ -250,7 +261,7 @@ test('credential directories are mounted read-only at the initialized agent runt
 
 test('unsupported providers are left out rather than failing the whole run', async () => {
     configuredAgents = [
-        agent({ alias: 'opencode', type: 'opencode', configPath: claudeHome }),
+        agent({ alias: 'pi', type: 'pi', configPath: claudeHome }),
         agent({ alias: 'vibe', type: 'vibe', configPath: codexHome }),
     ];
     clearBundledAgentTankCache();
@@ -260,6 +271,170 @@ test('unsupported providers are left out rather than failing the whole run', asy
     // Nothing to inspect means no container, and an empty (not failed) result.
     assert.deepEqual(result, {});
     assert.equal(dockerRuns.length, 0);
+});
+
+test('opencode mounts sibling .local/share/opencode at /home/node/.local/share/opencode', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tank-opencode-'));
+    try {
+        const openCodeConfig = path.join(root, 'opencode-home/.config/opencode');
+        const openCodeData = path.join(root, 'opencode-home/.local/share/opencode');
+        fs.mkdirSync(openCodeConfig, { recursive: true });
+        fs.mkdirSync(openCodeData, { recursive: true });
+
+        configuredAgents = [agent({ alias: 'opencode', type: 'opencode', configPath: `${openCodeConfig}///` })];
+        clearBundledAgentTankCache();
+        dockerResult = {
+            exitCode: 0,
+            stdout: '{"opencode":{"name":"opencode","usage":{"fiveHour":{"percentUsed":10},"weekly":{"percentUsed":20},"monthly":{"percentUsed":55}}}}',
+            stderr: '',
+            messageTimestamps: new Map(),
+        };
+
+        const result = await refreshBundledStatuses();
+
+        assert.equal((result?.opencode?.usage?.monthly as { percentUsed: number })?.percentUsed, 55);
+        const args = dockerRuns[0];
+        assert.ok(args.includes(mountSpec(openCodeData, '/home/node/.local/share/opencode')));
+        const configEnv = args.find(arg => arg.startsWith('PROPR_AGENT_TANK_CONFIG='));
+        assert.ok(configEnv);
+        const config = JSON.parse(configEnv.slice('PROPR_AGENT_TANK_CONFIG='.length));
+        assert.deepEqual(config.agents, [
+            { provider: 'opencode', id: 'opencode', configPath: '/home/node/.local/share/opencode' },
+        ]);
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test('managed OpenCode probes infer their own data store even with a host override', async () => {
+    const managedRoot = path.join(credentialRoot, 'managed');
+    const managedData = path.join(managedRoot, 'go-account/.local/share/opencode');
+    fs.mkdirSync(managedData, { recursive: true });
+    const previousRoot = process.env.PROPR_MANAGED_CREDENTIALS_DIR;
+    const previousData = process.env.HOST_OPENCODE_DATA_DIR;
+    process.env.PROPR_MANAGED_CREDENTIALS_DIR = managedRoot;
+    process.env.HOST_OPENCODE_DATA_DIR = path.join(credentialRoot, 'personal');
+    try {
+        configuredAgents = [agent({
+            alias: 'go-account', type: 'opencode', configPath: getManagedAgentConfigPath('go-account', 'opencode'),
+        })];
+        await refreshBundledStatuses();
+        assert.deepEqual(bindMounts(dockerRuns[0]), [mountSpec(managedData, '/home/node/.local/share/opencode')]);
+    } finally {
+        if (previousRoot === undefined) delete process.env.PROPR_MANAGED_CREDENTIALS_DIR;
+        else process.env.PROPR_MANAGED_CREDENTIALS_DIR = previousRoot;
+        if (previousData === undefined) delete process.env.HOST_OPENCODE_DATA_DIR;
+        else process.env.HOST_OPENCODE_DATA_DIR = previousData;
+    }
+});
+
+test('opencode uses HOST_OPENCODE_DATA_DIR when configured for an unmanaged agent', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tank-opencode-host-'));
+    const customData = path.join(root, 'custom-opencode-data');
+    fs.mkdirSync(customData, { recursive: true });
+    const previous = process.env.HOST_OPENCODE_DATA_DIR;
+    process.env.HOST_OPENCODE_DATA_DIR = customData;
+
+    try {
+        configuredAgents = [agent({ alias: 'opencode', type: 'opencode', configPath: '/home/node/.config/opencode' })];
+        clearBundledAgentTankCache();
+        dockerResult = {
+            exitCode: 0,
+            stdout: '{"opencode":{"name":"opencode","usage":{"monthly":{"percentUsed":42}}}}',
+            stderr: '',
+            messageTimestamps: new Map(),
+        };
+
+        const result = await refreshBundledStatuses();
+
+        assert.equal((result?.opencode?.usage?.monthly as { percentUsed: number })?.percentUsed, 42);
+        assert.ok(dockerRuns[0].includes(mountSpec(customData, '/home/node/.local/share/opencode')));
+    } finally {
+        if (previous === undefined) delete process.env.HOST_OPENCODE_DATA_DIR;
+        else process.env.HOST_OPENCODE_DATA_DIR = previous;
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test('OpenCode usage refuses ambiguous config-only or invalid host stores', () => {
+    const { resolveAgentTankCredentialPath } = realConfigPaths;
+    assert.equal(resolveAgentTankCredentialPath('opencode', '/custom/config', {}), undefined);
+    for (const invalid of ['/', 'relative/data', '/tmp/../']) {
+        assert.throws(() => resolveAgentTankCredentialPath('opencode', '/home/user/.config/opencode',
+            { HOST_OPENCODE_DATA_DIR: invalid }), /HOST_OPENCODE_DATA_DIR/);
+    }
+});
+
+test('mixed OpenCode usage keeps all three cycles scoped to each mounted data store', async t => {
+    const { getAllStatuses } = await import('../packages/core/src/services/agentTankService.js');
+    const { readAgentTankUsageHistory } = await import('../packages/core/src/services/agentTankHistoryService.js');
+    const { readAccountUsageForAlias } = await import('../packages/core/src/services/accountUsageSources.js');
+    const { localUsageCredentialRoot } = await import('../packages/core/src/services/accountUsageIdentity.js');
+    const { setCredentialRecoveryIssueStore } = await import('../packages/core/src/services/credentialRecoveryIssues.js');
+    const hostData = path.join(credentialRoot, 'host-data');
+    const managedRoot = path.join(credentialRoot, 'managed-accounts');
+    const managedData = path.join(managedRoot, 'work/.local/share/opencode');
+    for (const dir of [hostData, managedData]) fs.mkdirSync(dir, { recursive: true });
+    const previousRoot = process.env.PROPR_MANAGED_CREDENTIALS_DIR;
+    const previousData = process.env.HOST_OPENCODE_DATA_DIR;
+    process.env.PROPR_MANAGED_CREDENTIALS_DIR = managedRoot;
+    process.env.HOST_OPENCODE_DATA_DIR = hostData;
+    setCredentialRecoveryIssueStore(null);
+    t.after(() => {
+        if (previousRoot === undefined) delete process.env.PROPR_MANAGED_CREDENTIALS_DIR;
+        else process.env.PROPR_MANAGED_CREDENTIALS_DIR = previousRoot;
+        if (previousData === undefined) delete process.env.HOST_OPENCODE_DATA_DIR;
+        else process.env.HOST_OPENCODE_DATA_DIR = previousData;
+        setCredentialRecoveryIssueStore(undefined);
+    });
+    configuredAgents = [
+        agent({ alias: 'codex', type: 'codex', configPath: codexHome }),
+        agent({ alias: 'personal', type: 'opencode', configPath: '~/.config/opencode' }),
+        agent({ alias: 'work', type: 'opencode', configPath: getManagedAgentConfigPath('work', 'opencode') }),
+    ];
+    const lastUpdated = new Date().toISOString();
+    dockerResult.stdout = JSON.stringify({
+        codex: { name: 'codex', lastUpdated, usage: { weekly: { percentUsed: 7 } } },
+        opencode: { name: 'opencode', lastUpdated, usage: {
+            fiveHour: { percentUsed: 3 }, weekly: { percentUsed: 11 }, monthly: { percentUsed: 55 },
+        } },
+    });
+
+    const refreshed = await getAllStatuses({ refresh: true });
+    const cached = await getAllStatuses();
+    for (const statuses of [refreshed, cached]) {
+        assert.ok(statuses);
+        assert.deepEqual(Object.keys(statuses).sort(), ['codex', 'personal', 'work']);
+        assert.equal(statuses.codex.windows?.[0].used_percent, 7);
+        assert.notEqual(statuses.personal.accountScope, statuses.work.accountScope);
+        for (const [alias, data] of [['personal', hostData], ['work', managedData]]) {
+            const status = statuses[alias];
+            assert.equal(status.accountProvider, 'opencode');
+            assert.equal(status.accountState, 'fresh');
+            assert.equal(localUsageCredentialRoot(status), data);
+            assert.equal(JSON.stringify(status).includes(data), false);
+            assert.deepEqual(status.windows?.map(w => [w.type, w.used_percent]), [['five_hour', 3], ['weekly', 11], ['monthly', 55]]);
+        }
+    }
+    assert.deepEqual(dockerRuns.map(bindMounts).sort(), [
+        [mountSpec(codexHome, '/home/node/.codex')],
+        [mountSpec(hostData, '/home/node/.local/share/opencode')],
+        [mountSpec(managedData, '/home/node/.local/share/opencode')],
+    ]);
+    const query = { agents: ['personal', 'work'], since: 0, until: Date.now() };
+    const history = await readAgentTankUsageHistory(query);
+    assert.deepEqual(history.agents.map(row => row.agent), ['personal', 'work']);
+    for (const row of history.agents) {
+        assert.deepEqual(row.series.map(s => [s.key, s.points.map(p => p.percent)]), [
+            ['fiveHour', [3]], ['monthly', [55]], ['weekly', [11]],
+        ]);
+    }
+
+    process.env.HOST_OPENCODE_DATA_DIR = path.join(credentialRoot, 'replacement');
+    assert.equal((await readAccountUsageForAlias('personal', { refresh: false }))?.state, 'unknown');
+    assert.equal((await readAccountUsageForAlias('work', { refresh: false }))?.state, 'fresh');
+    assert.deepEqual((await readAgentTankUsageHistory(query)).agents.map(row => row.agent), ['work']);
+    assert.equal(dockerRuns.length, 3, 'cache and history reads never probe a replacement login');
 });
 
 test('the generated config uses the upstream provider/configPath schema', () => {
@@ -803,6 +978,16 @@ test('host-only Claude is probed read-only once the host refresh has persisted n
     assert.equal(dockerRuns[0][dockerRuns[0].indexOf('--entrypoint') + 1], 'node');
 });
 
+test('a daemon-side pasted token admits Claude without sending a secret or staging an unrelated file login', async () => {
+    configureHostOnlyClaude();
+    dockerResultQueue = [hostRefreshResult('pasted')];
+    const statuses = await refreshBundledStatuses();
+    assert.ok(statuses?.claude);
+    assert.ok(dockerRuns[1].includes('PROPR_AGENT_TANK_REQUIRE_PASTED_TOKEN=1'));
+    assert.equal(dockerExtraEnv[1]?.CLAUDE_CODE_OAUTH_TOKEN, undefined);
+    assert.ok(bindMounts(dockerRuns[1]).includes(mountSpec(HOST_ONLY_CLAUDE, '/home/node/.claude')));
+});
+
 test('a failed host refresh hands its cooldown to the next one', async () => {
     configureHostOnlyClaude();
     dockerResultQueue = [hostRefreshResult('failed')];
@@ -888,24 +1073,23 @@ for (const executingAlias of ['claude-primary', 'claude-secondary']) {
             agent({ alias: 'claude-primary', configPath: claudeHome }),
             agent({ alias: 'claude-secondary', configPath: secondaryClaudeHome }),
         ];
-        await refreshBundledStatuses();
+        const { readAccountUsageForAlias } = await import('../packages/core/src/services/accountUsageSources.js');
+        dockerResult.stdout = JSON.stringify({ claude: { name: 'claude', lastUpdated: new Date().toISOString(), usage: { session: { percent: 42 } } } });
+        await readAccountUsageForAlias(executingAlias);
         const { result, usageMetrics } = await executeWithUsageTracking('claude', async () => {
-            // Let the baseline settle and change the provider response for the
-            // post-call refresh.
-            await new Promise(resolve => setImmediate(resolve));
+            // The pre-call read is asynchronous; use a model call that outlives that read.
+            await new Promise(resolve => setTimeout(resolve, 100));
             dockerResult = { ...dockerResult, stdout: JSON.stringify({
-                claude: { name: 'claude', usage: { session: { percent: 58 } }, lastUpdated: '2026-09-26T00:01:00.000Z' },
+                claude: { name: 'claude', usage: { session: { percent: 58 } }, lastUpdated: new Date().toISOString() },
             }) };
             return 'output';
         }, { alias: executingAlias });
         assert.equal(result, 'output');
-        assert.equal(dockerRuns.length, executingAlias === 'claude-primary' ? 2 : 1);
-        assert.ok(bindMounts(dockerRuns[0]).includes(mountSpec(claudeHome, '/home/node/.claude')));
-        if (executingAlias === 'claude-primary') {
-            assert.deepEqual(usageMetrics?.records, [{ agent: 'claude', metricKey: 'Session', metricValue: 16 }]);
-        } else {
-            assert.equal(usageMetrics, null, 'the uninspected account must not inherit the primary account delta');
-        }
+        assert.equal(dockerRuns.length, 2);
+        for (const run of dockerRuns) assert.deepEqual(bindMounts(run), [
+            mountSpec(executingAlias === 'claude-primary' ? claudeHome : secondaryClaudeHome, '/home/node/.claude'),
+        ], 'both probes mount only the executing account');
+        assert.deepEqual(usageMetrics?.records, [{ agent: 'claude', metricKey: 'Session', metricValue: 16 }]);
     });
 }
 
@@ -921,23 +1105,24 @@ for (const provider of ['claude', 'codex', 'antigravity'] as const) {
                 [key]: { name: key, usage: { session: { percent } }, lastUpdated: new Date().toISOString() },
             });
             dockerResult.stdout = output(42);
-            if (baseline !== 'cold') await refreshBundledStatuses();
+            const { readAccountUsageForAlias } = await import('../packages/core/src/services/accountUsageSources.js');
+            if (baseline !== 'cold') await readAccountUsageForAlias(alias);
             if (baseline === 'stale') {
-                // Capacity gauges may accept older data; a per-call baseline
-                // must still obey its own freshness window.
-                process.env.AGENT_TANK_BUNDLED_CACHE_TTL_MS = '300000';
                 t.mock.timers.tick(91_000);
+                dockerResult.stdout = output(42);
             }
             const { result, usageMetrics } = await executeWithUsageTracking(provider, async () => {
-                // Wait for the wrapper's own cold-cache run, including its
-                // dynamic image import, without warming it from another caller.
-                for (let attempt = 0; !getBundledStatusForAlias(alias) && attempt < 100; attempt++) {
-                    await new Promise(resolve => setTimeout(resolve, 1));
+                // A cold worker must produce the baseline itself. Poll cache-only through the shared
+                // account contract; reading from this task never starts or re-times a refresh.
+                let ready = false;
+                for (let attempt = 0; attempt < 100; attempt++) {
+                    if ((await readAccountUsageForAlias(alias, { refresh: false, freshMs: 90_000 }))?.state === 'fresh') { ready = true; break; }
+                    await new Promise(resolve => setTimeout(resolve, 5));
                 }
-                assert.ok(getBundledStatusForAlias(alias), 'the wrapper populated its worker cache');
-                await new Promise(resolve => setImmediate(resolve));
+                assert.ok(ready, 'the wrapper populated the shared account baseline');
+                await new Promise(resolve => setTimeout(resolve, 50));
                 t.mock.timers.tick(91_000);
-                assert.equal(getBundledStatusForAlias(alias), undefined, 'the baseline has aged out of the shared cache');
+                assert.equal((await readAccountUsageForAlias(alias, { refresh: false, freshMs: 90_000 }))?.state, 'stale');
                 dockerResult.stdout = output(58);
                 return 'output';
             }, { alias });
@@ -949,60 +1134,60 @@ for (const provider of ['claude', 'codex', 'antigravity'] as const) {
     }
 }
 
+function quotaOutput(percent: number) {
+    return { ...dockerResult, stdout: JSON.stringify({ claude: { name: 'claude', usage: { session: { percent } }, lastUpdated: new Date().toISOString() } }) };
+}
+
 test('post-call capture waits past an older in-flight refresh and runs again', async () => {
     const { executeWithUsageTracking } = await import('../packages/core/src/agents/impl/utils/usageTrackingWrapper.js');
-    await refreshBundledStatuses();
+    const { readAccountUsageForAlias } = await import('../packages/core/src/services/accountUsageSources.js');
+    dockerResult = quotaOutput(42);
+    await readAccountUsageForAlias('claude');
     let release = () => {};
-    let olderRun: Promise<unknown> | undefined;
     const { usageMetrics } = await executeWithUsageTracking('claude', async () => {
-        await new Promise(resolve => setImmediate(resolve));
+        await new Promise(resolve => setTimeout(resolve, 50));
         dockerGate = new Promise<void>(resolve => { release = resolve; });
-        dockerResultQueue = [
-            { ...dockerResult, stdout: JSON.stringify({ claude: { name: 'claude', usage: { session: { percent: 45 } } } }) },
-            { ...dockerResult, stdout: JSON.stringify({ claude: { name: 'claude', usage: { session: { percent: 58 } } } }) },
-        ];
-        olderRun = refreshBundledStatuses({ force: true });
-        await new Promise(resolve => setImmediate(resolve));
-        // Finish this container only after the post-call phase has begun.
-        setImmediate(release);
+        dockerResultQueue = [quotaOutput(45), quotaOutput(58)];
+        await readAccountUsageForAlias('claude', { force: true, waitMs: 0 });
+        setTimeout(release, 25);
         return 'output';
     });
-    await olderRun;
     assert.equal(dockerRuns.length, 3);
     assert.deepEqual(usageMetrics?.records, [{ agent: 'claude', metricKey: 'Session', metricValue: 16 }]);
 });
 
 test('a failed post-call refresh cannot reuse a still-fresh baseline', async () => {
     const { executeWithUsageTracking } = await import('../packages/core/src/agents/impl/utils/usageTrackingWrapper.js');
-    await refreshBundledStatuses();
+    const { readAccountUsageForAlias } = await import('../packages/core/src/services/accountUsageSources.js');
+    dockerResult = quotaOutput(42);
+    await readAccountUsageForAlias('claude');
     const { result, usageMetrics } = await executeWithUsageTracking('claude', async () => {
-        await new Promise(resolve => setImmediate(resolve));
+        await new Promise(resolve => setTimeout(resolve, 50));
         dockerResult.exitCode = 1;
         return 'output';
     });
-    assert.equal(result, 'output');
-    assert.equal(usageMetrics, null);
-    assert.ok(getBundledStatusForAlias('claude'), 'failed refresh retains the capacity cache');
+    assert.equal(result, 'output'); assert.equal(usageMetrics, null);
+    const retained = await readAccountUsageForAlias('claude', { refresh: false });
+    assert.equal(retained?.state, 'error');
+    assert.equal(retained?.sample?.windows[0].used_percent, 42, 'failed refresh retains the last measurement for display only');
 });
 
 test('the post-call budget includes an older run and starts no deferred run after timeout', async () => {
     const { executeWithUsageTracking } = await import('../packages/core/src/agents/impl/utils/usageTrackingWrapper.js');
-    process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS = '10';
-    await refreshBundledStatuses();
+    const { readAccountUsageForAlias } = await import('../packages/core/src/services/accountUsageSources.js');
+    dockerResult = quotaOutput(42);
+    await readAccountUsageForAlias('claude');
     let release = () => {};
     let olderRun: Promise<unknown> | undefined;
     const { result, usageMetrics } = await executeWithUsageTracking('claude', async () => {
-        await new Promise(resolve => setImmediate(resolve));
+        await new Promise(resolve => setTimeout(resolve, 50));
         dockerGate = new Promise<void>(resolve => { release = resolve; });
-        olderRun = refreshBundledStatuses({ force: true });
-        await new Promise(resolve => setImmediate(resolve));
+        olderRun = readAccountUsageForAlias('claude', { force: true });
+        while (dockerRuns.length < 2) await new Promise(resolve => setTimeout(resolve, 2));
         return 'output';
-    });
-    assert.equal(result, 'output');
-    assert.equal(usageMetrics, null);
-    release();
-    await olderRun;
-    await new Promise(resolve => setImmediate(resolve));
+    }, { timeoutMs: 10 });
+    assert.equal(result, 'output'); assert.equal(usageMetrics, null);
+    release(); await olderRun;
     assert.equal(dockerRuns.length, 2);
 });
 
@@ -1036,6 +1221,148 @@ test('a Docker Claude measurement refused for an OAuth-expired login records the
     await refreshBundledStatuses({ force: true });
     assert.equal(fetchMock.mock.callCount(), 0);
     assert.equal((await readAgentAuthFailure('claude', login))?.source, 'probe');
+});
+
+test('long-lived CLAUDE_CODE_OAUTH_TOKEN skips OAuth refresh and forwards via extraEnvVars', async () => {
+    configuredAgents = [
+        agent({
+            alias: 'claude',
+            type: 'claude',
+            configPath: claudeHome,
+            envVars: { CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-long-lived-test' },
+        }),
+    ];
+    dockerResult = {
+        exitCode: 0,
+        stdout: JSON.stringify({ claude: { name: 'claude', usage: { session: { percent: 12 } }, error: null } }),
+        stderr: '',
+        messageTimestamps: new Map(),
+    };
+    const statuses = await refreshBundledStatuses({ force: true });
+    assert.equal(statuses?.claude.usage.session && (statuses.claude.usage.session as { percent: number }).percent, 12);
+    assert.equal(dockerRuns.length, 1);
+    const args = dockerRuns[0];
+    const flagIndex = args.indexOf('CLAUDE_CODE_OAUTH_TOKEN');
+    assert.ok(flagIndex > 0 && args[flagIndex - 1] === '-e', 'token name is forwarded with -e without embedding secret in argv');
+    assert.equal(args.some(arg => arg.includes('sk-ant-oat01-long-lived-test')), false);
+    assert.equal(dockerExtraEnv[0]?.CLAUDE_CODE_OAUTH_TOKEN, 'sk-ant-oat01-long-lived-test');
+});
+
+function quotaFailure(error: string) {
+    return { ...dockerResult, stdout: JSON.stringify({ claude: { name: 'claude', usage: {}, error } }) };
+}
+
+test('two Claude accounts never spend or clear each other’s Retry-After', async () => {
+    const { probeBundledUsageAccount } = await import('../packages/core/src/services/agentTankBundledRunner.js');
+    const one = agent({ alias: 'one', configPath: claudeHome, envVars: { CLAUDE_CODE_OAUTH_TOKEN: 'test-one' } });
+    const two = agent({ alias: 'two', configPath: secondaryClaudeHome, envVars: { CLAUDE_CODE_OAUTH_TOKEN: 'test-two' } });
+    dockerResultQueue = [quotaFailure('HTTP 429, retry after 600s'), quotaOutput(42), quotaOutput(28), quotaOutput(31)];
+    assert.match((await probeBundledUsageAccount(one))!.error!, /429/);
+    assert.ok((await probeBundledUsageAccount(two))!.usage.session, 'sibling is probed normally');
+    assert.ok((await probeBundledUsageAccount(two, true))!.usage.session);
+    assert.match((await probeBundledUsageAccount(one))!.error!, /retrying in/);
+    assert.equal(dockerRuns.length, 3, 'neither sibling success clears the first cooldown');
+    assert.ok((await probeBundledUsageAccount({ ...one, configPath: secondaryClaudeHome }))!.usage.session,
+        'a replacement credential store does not inherit the previous deadline');
+    assert.equal(dockerRuns.length, 4);
+    dockerResult = quotaOutput(71);
+    assert.ok((await probeBundledUsageAccount(one, true))!.usage.session);
+    assert.ok((await probeBundledUsageAccount(one))!.usage.session, 'a successful operator retry clears this cooldown');
+    assert.equal(dockerRuns.length, 6);
+});
+
+test('a direct 429 also defers a same-account ledger read until the operator retries', async () => {
+    const { readAccountUsageForAlias } = await import('../packages/core/src/services/accountUsageSources.js');
+    const { probeBundledUsageAccount } = await import('../packages/core/src/services/agentTankBundledRunner.js');
+    const one = agent({ alias: 'one', configPath: claudeHome, envVars: { CLAUDE_CODE_OAUTH_TOKEN: 'test-one' } });
+    configuredAgents = [one];
+    dockerResultQueue = [quotaFailure('HTTP 429, retry after 600s'), quotaOutput(42)];
+    await probeBundledUsageAccount(one);
+    const blocked = await readAccountUsageForAlias('one', { force: true });
+    assert.equal(blocked?.failure, 'rate_limit');
+    assert.ok((blocked?.retryAt ?? 0) > Date.now() + 500_000);
+    assert.equal(dockerRuns.length, 1);
+    assert.equal((await readAccountUsageForAlias('one', { force: true, operator: true }))?.state, 'fresh');
+    assert.equal(dockerRuns.length, 2);
+});
+
+test('scoped Claude status preserves a safe failure reason, last measurement and provider deadline', async () => {
+    const { readAccountUsageForAlias, accountUsageStatus } = await import('../packages/core/src/services/accountUsageSources.js');
+    const envVars = { CLAUDE_CODE_OAUTH_TOKEN: 'test-only' };
+    configuredAgents = [agent({ alias: 'one', configPath: claudeHome, envVars }),
+        agent({ alias: 'two', configPath: secondaryClaudeHome, envVars })];
+    dockerResultQueue = [quotaOutput(42), quotaFailure('HTTP 429, retry after 600s, private-raw-detail'),
+        quotaOutput(8), quotaOutput(66)];
+    assert.equal((await readAccountUsageForAlias('one'))?.state, 'fresh');
+    const limited = (await readAccountUsageForAlias('one', { force: true }))!;
+    assert.equal(limited.state, 'error');
+    assert.equal(limited.sample?.windows[0].used_percent, 42);
+    assert.match(accountUsageStatus(limited).error!, /rate limited; retrying in \d+s/);
+    assert.equal(JSON.stringify(await db('account_usage_snapshots')).includes('private-raw-detail'), false);
+    clearBundledAgentTankCache();
+    assert.equal((await readAccountUsageForAlias('two'))?.sample?.windows[0].used_percent, 8);
+    assert.equal((await readAccountUsageForAlias('one', { force: true }))?.failure, 'rate_limit');
+    assert.equal(dockerRuns.length, 3, 'ledger retains the deadline even after process-local cache reset');
+    const operator = await readAccountUsageForAlias('one', { force: true, operator: true });
+    assert.equal(operator?.sample?.windows[0].used_percent, 66);
+    assert.equal(operator?.failure, undefined);
+    assert.equal(dockerRuns.length, 4);
+});
+
+test('Claude HTTP 429 retry-after backs off non-operator probes while keeping other agents probing', async () => {
+    configuredAgents = [
+        agent({
+            alias: 'claude',
+            type: 'claude',
+            configPath: claudeHome,
+            envVars: { CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-long-lived-test' },
+        }),
+        agent({
+            alias: 'codex',
+            type: 'codex',
+            configPath: codexHome,
+        }),
+    ];
+    dockerResultQueue = [
+        {
+            exitCode: 0,
+            stdout: JSON.stringify({
+                claude: { name: 'claude', usage: {}, error: 'Claude usage API rate limited (HTTP 429, retry after 600s)' },
+                codex: { name: 'codex', usage: { weekly: { percentUsed: 5 } }, error: null },
+            }),
+            stderr: '',
+            messageTimestamps: new Map(),
+        },
+        {
+            exitCode: 0,
+            stdout: JSON.stringify({
+                codex: { name: 'codex', usage: { weekly: { percentUsed: 6 } }, error: null },
+            }),
+            stderr: '',
+            messageTimestamps: new Map(),
+        },
+        {
+            exitCode: 0,
+            stdout: JSON.stringify({
+                claude: { name: 'claude', usage: { session: { percent: 9 } }, error: null },
+                codex: { name: 'codex', usage: { weekly: { percentUsed: 7 } }, error: null },
+            }),
+            stderr: '',
+            messageTimestamps: new Map(),
+        },
+    ];
+    await refreshBundledStatuses({ force: true });
+    assert.equal(dockerRuns.length, 1);
+    const second = await refreshBundledStatuses({ force: true });
+    assert.equal(dockerRuns.length, 2);
+    const secondConfig = JSON.parse(configEnvValue(dockerRuns[1])) as { agents: Array<{ provider: string }> };
+    assert.deepEqual(secondConfig.agents.map(entry => entry.provider), ['codex']);
+    assert.match(second?.claude?.error ?? '', /rate-limited/i);
+    const manual = await refreshBundledStatuses({ force: true, operator: true });
+    assert.equal(dockerRuns.length, 3);
+    const thirdConfig = JSON.parse(configEnvValue(dockerRuns[2])) as { agents: Array<{ provider: string }> };
+    assert.deepEqual(thirdConfig.agents.map(entry => entry.provider), ['claude', 'codex']);
+    assert.equal(manual?.claude.error, null);
 });
 
 after(async () => {

@@ -26,6 +26,9 @@ export interface RepositoryWorkflowDeferralData {
  * ceiling (`PROPR_AGENT_RUN_ALIAS_LIMITS`); cleared once the job proceeds.
  */
 export interface AgentCapacityDeferralData {
+    /** Separate from physical capacity; set only for a capped synthetic job awaiting a usage probe. */
+    subscriptionUsageDeferrals?: number;
+    subscriptionUsageRetryAt?: number;
     agentCapacityDeferrals?: number;
     /** Epoch milliseconds of the next capacity check, shared by the delayed job and the task timeline. */
     agentCapacityRetryAt?: number;
@@ -71,6 +74,8 @@ export interface IssueJobData extends RepositoryWorkflowDeferralData, AgentCapac
     modelName?: string;
     correlationId?: string;
     triggeringLabel?: string;
+    /** Deduplication only: never authorizes or restores a request. */
+    legacyPollEventId?: string;
     /** Verified timeline application that authorized this durable label intent. */
     durableTriggerEventId?: string;
     /** Configured exclusions at reservation; a new marker must fence a delayed label parent. */
@@ -111,6 +116,8 @@ export interface IssueJobData extends RepositoryWorkflowDeferralData, AgentCapac
     issueUpdatesSince?: number;
     /** Original trigger-body snapshot; only separately authorized changes may extend it. */
     issueBodySnapshot?: { body: string | null };
+    /** At least one other distinct (agent, model, base) child in this matrix. */
+    hasDispatchSibling?: boolean;
     issuePayload?: Record<string, unknown>;
     repoPayload?: Record<string, unknown>;
     title?: string;

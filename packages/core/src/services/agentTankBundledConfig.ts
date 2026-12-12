@@ -13,9 +13,15 @@
  * the same stores and requires the same files, modes and config.
  */
 
+/** Use the same budget for starting a bundled probe and joining it during routing. */
+export function bundledProbeTimeoutMs(): number {
+    const parsed = Number.parseInt(process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS || '', 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 120_000;
+}
+
 /** One entry of the generated Agent Tank `agents` array. */
 export interface BundledAgentTankEntry {
-    /** Agent Tank provider key (`claude`, `codex`, `agy`). */
+    /** Agent Tank provider key (`claude`, `codex`, `agy`, `opencode`). */
     provider: string;
     /** ProPR alias of the agent whose credentials are mounted for that provider. */
     alias: string;
@@ -32,6 +38,7 @@ export const AGENT_TANK_PROVIDER_FILES: Readonly<Record<string, readonly string[
     claude: ['.credentials.json'],
     codex: ['auth.json'],
     agy: ['antigravity-cli/antigravity-oauth-token', 'antigravity-cli/cache/onboarding.json'],
+    opencode: ['auth.json'],
 });
 
 /** Keys of `.claude.json` kept for Claude (`CLAUDE_PROFILE_KEYS` of `scripts/agent-tank-runtime.mjs`). */

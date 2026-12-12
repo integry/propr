@@ -61,6 +61,9 @@ export interface DetectedIssue {
     triggeredById?: string;
     // Recovery scans resolve the actor by timeline like polling, but still receive late updates.
     source?: 'webhook' | 'webhook-recovery' | 'polling';
+    /** Legacy discovery: null means no still-applied event was verified.
+     * Deduplication only, never authorizes or restores a request. */
+    legacyPollEventId?: string | null;
     // A possible renewed trigger, not proof: durable admission must verify
     // the timeline orders its active application after every stale marker.
     triggerReapplied?: boolean;

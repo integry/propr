@@ -541,6 +541,7 @@ export {
     reloadConfigs
 } from './daemon/configLoader.js';
 export { processDetectedIssue, fetchIssuesForRepo } from './daemon/issueDetection.js';
+export { claimLegacyPoll } from './daemon/pollingTriggerEvidence.js';
 
 // Agent abstraction exports
 export { AgentRegistry, getAgentRegistry, type AgentRegistryOperationalStatus } from './agents/AgentRegistry.js';

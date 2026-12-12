@@ -383,7 +383,7 @@ function findAntigravityCompatibilityModel(lowerShort: string, config: AgentConf
     return isCompatibility && antigravitySupportedModel(config, compatibility) ? compatibility : null;
 }
 
-function findMatchingModel(shortName: string, config: AgentConfig): string | null {
+function findMatchingModel(shortName: string, config: AgentConfig, exactOnly = false): string | null {
     const lowerShort = shortName.toLowerCase();
     if (config.type === 'antigravity') {
         const compatibility = findAntigravityCompatibilityModel(lowerShort, config);
@@ -422,6 +422,8 @@ function findMatchingModel(shortName: string, config: AgentConfig): string | nul
             return model;
         }
     }
+
+    if (exactOnly) return null;
 
     // Try partial match (model ID contains the short name)
     for (const model of config.supportedModels) {

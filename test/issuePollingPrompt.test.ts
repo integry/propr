@@ -17,7 +17,7 @@ const redis = new RedisMock();
 const noOp = async () => undefined;
 const queued: IssueJobData[] = [];
 const queue = {
-    getActive: async () => [], getWaiting: async () => [],
+    getActive: async () => [], getWaiting: async () => [], getJobs: async () => [],
     add: async (_name: string, data: IssueJobData) => { queued.push(JSON.parse(JSON.stringify(data))); },
 };
 const queues = await import('../packages/core/src/queue/taskQueue.js');
@@ -96,7 +96,7 @@ for (const [intake, mode, events] of [
         retain.mock.resetCalls();
         const github = {
             paginate: async () => [issue],
-            request: async () => ({ data: [{ event: 'labeled', label, actor: user, created_at: issue.updated_at }], headers: {} }),
+            request: async () => ({ data: [{ id: 501, event: 'labeled', label, actor: user, created_at: issue.updated_at }], headers: {} }),
         };
         if (intake === 'API') {
             await enqueueIssueImplementationJob({ owner: 'example', repo: 'widgets', issueNumber: issue.number,

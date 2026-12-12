@@ -4,6 +4,8 @@ import { mock, test } from 'node:test';
 // Each run stops once the agent would start: only the start notice matters here.
 const stopAtAgent = new Error('stop at agent');
 const noOp = async () => undefined;
+const pushBranch = mock.fn(noOp);
+const recordPushedBranch = mock.fn(noOp);
 const log = { debug() {}, info() {}, warn() {}, error() {} };
 let branchName = 'propr/42-fix';
 
@@ -15,14 +17,14 @@ await mock.module('@propr/core', { namedExports: {
     isAuthorizedIssueUpdateComment: async () => false, resolveIssueUpdateOrder: noOp,
     materializeSubmissionAttachments: noOp,
     createWorktreeForIssue: async () => ({ worktreePath: `/worktrees/${branchName}`, branchName }),
-    pushBranch: noOp,
+    pushBranch,
     TaskStates: { CANCELLED: 'cancelled', COMPLETED: 'completed' },
     updateFileChangesFromWorktree: async () => [],
     loadRepositoryVisualPreviewSettings: async () => ({ enabled: false, types: [] }),
     refineWorkflowPreviews: (settings: unknown) => settings,
 } });
 await mock.module('simple-git', { namedExports: { simpleGit: () => ({ revparse: async () => 'base-sha\n' }) } });
-await mock.module('../src/taskReplacement/store.js', { namedExports: { recordPushedBranch: noOp } });
+await mock.module('../src/taskReplacement/store.js', { namedExports: { recordPushedBranch } });
 await mock.module('../src/jobs/issueJob/github.js', { namedExports: { fetchIssueComments: async () => [] } });
 await mock.module('../src/jobs/issueJob/agent.js', { namedExports: { executeAgentAndRecordMetrics: async () => { throw stopAtAgent; } } });
 await mock.module('../src/jobs/issueJobPostProcessing.js', { namedExports: { performPostProcessing: noOp } });
@@ -50,11 +52,11 @@ function thread() {
     return { comments, octokit: { request } };
 }
 
-function startRun(octokit: unknown, taskId: string) {
+function startRun(octokit: unknown, taskId: string, replacementBranch?: string) {
     return assert.rejects(executeWorktreeOperations({
         job: { updateProgress: noOp },
         context: {
-            issueRef: { repoOwner: 'owner', repoName: 'repo', number: 42 }, agentAlias: 'claude', modelName: 'opus',
+            issueRef: { repoOwner: 'owner', repoName: 'repo', number: 42, replacementBranch }, agentAlias: 'claude', modelName: 'opus',
             taskId, jobId: `job-${taskId}`, correlatedLogger: log, stateManager: { getTaskState: async () => null },
             AI_PROCESSING_TAG: 'AI-processing', AI_DONE_TAG: 'AI-done', PR_LABEL: 'propr',
         },
@@ -79,6 +81,8 @@ test('a retry of the same task updates its start notice instead of announcing a 
     assert.match(comments[0].body, /🤖 AI processing has started for this issue/);
     assert.match(comments[0].body, /Branch: `propr\/42-fix-retry`/, 'the notice shows the latest attempt');
     assert.match(comments[0].body, /Reported 3 times/);
+    assert.equal(pushBranch.mock.callCount(), 0, 'a retry with no commit does not create remote branches');
+    assert.equal(recordPushedBranch.mock.callCount(), 0, 'nothing to reuse was published');
 });
 
 test('a new task, a new run, posts its own start notice', async () => {
@@ -86,4 +90,16 @@ test('a new task, a new run, posts its own start notice', async () => {
     await startRun(octokit, 'task-42-opus');
     await startRun(octokit, 'task-42-sonnet');
     assert.equal(comments.length, 2);
+});
+
+test('a replacement records an existing published branch only when the worktree actually reuses it', async () => {
+    const { octokit } = thread();
+    recordPushedBranch.mock.resetCalls();
+    branchName = 'propr/42-existing';
+    await startRun(octokit, 'reused', branchName);
+    branchName = 'propr/42-fresh';
+    await startRun(octokit, 'fresh', 'propr/42-missing');
+    assert.equal(recordPushedBranch.mock.callCount(), 1);
+    assert.deepEqual(recordPushedBranch.mock.calls[0].arguments.slice(1), ['reused', 'propr/42-existing']);
+    assert.equal(pushBranch.mock.callCount(), 0);
 });
