@@ -3,6 +3,7 @@ import test, { after, type TestContext } from 'node:test';
 import knex from 'knex';
 import { closeConnection } from '../src/db/connection.js';
 import { addCutoverLegacyFixture, dispatchMigrations } from './fixtures/issueDispatchCutover.js';
+import { recoverInterruptedIssueDispatch } from '../src/queue/issueDispatchRestart.js';
 import { issueDispatchLedger } from '../src/queue/issueDispatchLedger.js';
 import { reserveIssueIngress } from '../src/services/issueDispatchIngress.js';
 import { bindProjectedDispatchTask, settleProjectedDispatch } from '../src/services/issueDispatchProjection.js';
@@ -159,4 +160,92 @@ test('a later generation prevents adoption of an older no-task refusal even when
     await assert.rejects(reserveIssueIngress(ledger, {
         issueId: 91, observedGeneration: 2, source: { kind: 'label', timelineEvent: '41' }, data, ...fresh,
     }), /changed/);
+});
+
+async function withdrawTasklessRetry(t: TestContext, reason: string, child = false) {
+    const { database, ledger, data, prepare, admit, event } = await refusedBeforeTask(t, 'parent');
+    const fresh = await prepare([event(41, 31)]);
+    assert.ok(fresh);
+    const retry = await admit(fresh);
+    assert.equal(retry.outcome, 'accepted');
+    const parent = await ledger.admit(retry.identity, retry.jobId, retry.jobId);
+    assert.ok(parent);
+    if (child) {
+        assert.ok(await ledger.beginEffects(parent));
+        assert.ok(await ledger.completeParent(parent, [{ key: 'main', payload: {} }], async trx => {
+            await trx('task_submissions').update({ dispatch_complete: true, retry_event_id: '41' });
+        }));
+        const job = await database('issue_dispatch_jobs').where({ dispatch_id: retry.identity.dispatch_id, kind: 'execution' }).first();
+        const owner = await ledger.admit(retry.identity, job.id, job.id);
+        assert.ok(owner);
+        // Intent withdrawal is fenced before any execution or submission task binding.
+        assert.ok(await ledger.beginEffects(owner));
+        assert.ok(await ledger.bindTask(owner, 'withdrawn-child'));
+        if (reason === 'withdrawal_interrupted') {
+            await database.schema.alterTable('tasks', table => { table.text('job_id'); table.text('initial_job_data'); });
+            assert.ok(await ledger.finish(owner, reason, 'withdrawn-child'));
+            assert.equal(await recoverInterruptedIssueDispatch(database, owner, {
+                workerStatus: async () => 'alive', prepareTask: async () => null,
+            }), 'settled');
+        } else assert.ok(await ledger.finish(owner, 'failed', reason));
+    } else assert.ok(await ledger.finish(parent, 'failed', reason));
+    assert.ok(await settleProjectedDispatch(ledger, retry.identity));
+    const submission = await database<TaskSubmission>('task_submissions').first();
+    assert.ok(submission && submission.latest_task_id === null && submission.state === 'failed');
+    const next = (history = [event(41, 31), event(42, 32)]) => prepareDurableSubmissionRelabel(database, submission, {
+        issueId: 91, timelineEvent: String(history.at(-1)?.id), triggers: ['AI'], octokit: { request: async () => ({ data: history }) } as never,
+    });
+    const reserve = (prepared: NonNullable<Awaited<ReturnType<typeof next>>>) => reserveIssueIngress(ledger, {
+        issueId: 91, observedGeneration: 2, source: { kind: 'label', timelineEvent: '42' }, ...prepared,
+        data: { ...data, durableTriggerEventId: '42' },
+    });
+    return { database, next, reserve, retry, event };
+}
+
+for (const [reason, child] of [
+    ['intent_not_current', false], ['preflight: cancelled_label_removed', true], ['preflight: cancelled_issue_closed', true],
+    ['preflight: cancelled_by_user', true], ['withdrawal_interrupted', true],
+] as const) {
+    test('a fresh relabel survives disk refusal followed by withdrawal before launch: ' + reason, async t => {
+        const { database, next, reserve, retry, event } = await withdrawTasklessRetry(t, reason, child);
+        const prepared = await next();
+        assert.ok(prepared, 'a withdrawal before first task binding must not strand the submission');
+        assert.equal(await next([event(41, 31)]), null, 'the withdrawn request is not fresh');
+        assert.equal(await next([event(42, 32)]), null, 'the previous label receipt must be visible');
+        const accepted = await reserve(prepared);
+        assert.equal(accepted.outcome, 'accepted');
+        assert.equal(accepted.identity.generation, 3);
+        assert.equal((await reserve(prepared)).outcome, 'replay');
+        const current = await database('task_submissions').first();
+        assert.equal(current.issue_dispatch_id, accepted.identity.dispatch_id);
+        assert.equal(current.state, 'queued');
+        assert.equal((await database('issue_dispatch_jobs').where({ dispatch_id: retry.identity.dispatch_id, state: 'failed' }).first()).reason, reason);
+        assert.equal((await database('issue_dispatch_refusal_reports')).length, 1, 'never invent a refusal to justify a withdrawal');
+    });
+}
+
+test('an opaque failure is not proof of withdrawal before launch', async t => {
+    const { next } = await withdrawTasklessRetry(t, 'exception: unrelated failure');
+    assert.equal(await next(), null);
+});
+
+test('a preflight failure without a recognized withdrawal reason does not permit a retry', async t => {
+    const { next } = await withdrawTasklessRetry(t, 'preflight: unknown', true);
+    assert.equal(await next(), null);
+});
+
+test('a parent that already began effects cannot claim it withdrew before admission', async t => {
+    const { database, next, retry } = await withdrawTasklessRetry(t, 'intent_not_current');
+    await database('issue_dispatch_jobs').where({ dispatch_id: retry.identity.dispatch_id }).update({ effects_started_at: 1 });
+    assert.equal(await next(), null);
+});
+
+test('a later runtime checkpoint invalidates the withdrawal proof inside the reservation transaction', async t => {
+    const { database, next, retry, reserve } = await withdrawTasklessRetry(t, 'preflight: cancelled_label_removed', true);
+    const prepared = await next();
+    assert.ok(prepared);
+    await database('issue_dispatch_jobs').where({ dispatch_id: retry.identity.dispatch_id, kind: 'execution' }).update({ runtime_started_at: 1 });
+    assert.equal(await next(), null);
+    await assert.rejects(reserve(prepared), /changed/);
+    assert.equal((await database('issue_dispatch').first()).generation, 2);
 });
