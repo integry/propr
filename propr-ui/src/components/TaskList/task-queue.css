@@ -3,7 +3,16 @@
   width: 100%;
   min-width: 0;
 }
-.task-ledger-table { display: none; }
+.task-ledger-table {
+  display: none;
+  border: 1px solid #e2e8f0;
+  border-radius: .625rem;
+  background: white;
+}
+
+.task-ledger-table > [role="rowgroup"]:first-child {
+  border-radius: .625rem .625rem 0 0;
+}
 
 @container task-ledger (min-width: 56rem) {
   .task-ledger-cards { display: none; }
@@ -23,33 +32,64 @@
   padding-inline: 1rem;
 }
 
-/* A task row's metadata lines up with the first line of its title, so a title
-   that wraps (or a rollup line under it) never leaves REPO, STATUS, AGENT,
-   ASSIGNEES and the times floating in the middle of a taller row. Each metadata cell is a
-   box one title line tall (25px: the lead chip on the title's baseline), centred in that box. */
-.task-queue-row { align-items: start; }
+/* Make the entire first column a two-line unit. The reference and history
+   share a gutter so a long task ID or a busy run never indents the title. */
+.task-identity {
+  grid-template-columns: 5.375rem minmax(0, 1fr);
+  column-gap: .75rem;
+}
+.task-identity .task-reference { height: 2.625rem; min-width: 0; }
+.task-reference > span[title]:first-child,
+.task-ledger .task-repo-name {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  line-height: 1.25rem;
+  color: #334155;
+}
+.task-reference > span[title]:first-child {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: .8125rem;
+  font-weight: 600;
+}
+.task-ledger-table .task-repo-name,
+.task-ledger-table .task-repo-name > span {
+  font-family: inherit;
+  font-size: .8125rem;
+}
+.task-queue-row > [role="cell"] { min-width: 0; }
 .task-queue-row > [role="cell"]:not(:first-child) {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  align-content: center;
-  min-height: 1.5625rem;
+  align-items: center;
+  min-height: 1.25rem;
+}
+
+.task-result { height: 1.25rem; }
+.task-work-type::after {
+  content: "·";
+  margin-left: .375rem;
+  color: #64748b;
+}
+.task-card-detail .task-result { flex: 1 1 9rem; }
+@container task-ledger (max-width: 38rem) {
+  .task-card-detail .task-result { flex-basis: 100%; }
 }
 
 /* Earlier runs are one timeline block spanning TASK / PR through STATUS:
    when · what it did · summary. Each summary stays beside its timestamp. */
 .task-run { grid-template-columns: 5rem minmax(0, 1fr); column-gap: .75rem; }
 
-/* The tree rail. It drops from the run chip's caret (a fixed .75rem box after
-   the chip's 1px border and .375rem padding, so its centre is .75rem + 1px in) into the runs, and
-   each run branches off it with a short tick; the rail ends at the last run.
-   --rail-stem bridges the gap from just under the caret to the list: the
-   row's bottom padding (.5rem) plus the part of the 1.25rem rollup line below
-   the caret. The mobile card leaves the same .5rem above the list. */
+/* Connect the timeline to the 12px caret, centred 6px from the start
+   of the gutter. Bridge the row's 10px padding plus half the toggle. */
 .task-earlier-runs {
   --rail: #cbd5e1;
-  --rail-stem: 1rem;
+  --rail-stem: 1.25rem;
   position: relative;
-  margin-left: .75rem;
+  margin-left: calc(.375rem - 1px);
 }
 .task-earlier-runs::before {
   content: '';
@@ -88,6 +128,8 @@
 .task-rollup-toggle:focus { outline: none; }
 .task-rollup-toggle:focus-visible {
   color: #0f172a;
+  outline: 2px solid #0f766e;
+  outline-offset: 2px;
   text-decoration: underline;
   text-decoration-color: #0d9488;
   text-decoration-thickness: 2px;

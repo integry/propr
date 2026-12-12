@@ -214,10 +214,10 @@ describe('task ledger rows', () => {
     const table = screen.getByRole('table', { name: 'Tasks' });
     const title = within(table).getByRole('link', { name: 'Support configuration paths' });
     const titleLine = title.parentElement!;
-    // Line 1 is the chip and the title alone, held to one line; line 2 is the type, why the run failed, and its previews.
-    expect([...titleLine.children].map(child => child.textContent)).toEqual(['Issue #86', 'Support configuration paths']);
+    // Task ID and run history now live in a fixed gutter next to the two lines.
+    expect(titleLine.previousElementSibling!).toHaveTextContent('Issue #86');
     expect(title.firstElementChild).toHaveClass('truncate');
-    expect([...titleLine.nextElementSibling!.children].map(child => child.textContent)).toEqual(['Implement', 'Typecheck failed during test execution', '1 preview']);
+    expect([...title.nextElementSibling!.children].map(child => child.textContent)).toEqual(['Implement', 'Typecheck failed during test execution', '1 preview']);
     // The owner is the same on every row, so the repository cell shows the name; the tooltip keeps both.
     const repo = within(table).getByTestId('task-repository');
     expect(repo).toHaveTextContent(/^desktop-workspaces$/);
@@ -253,9 +253,35 @@ describe('task ledger rows', () => {
     const [reviewedRow, unscoredRow] = within(table).getAllByTestId('task-row');
     // A fix's score belongs to the loop, not the fix, so the newest review's 8 is the task's score.
     const score = within(reviewedRow).getByTitle('Review score: 8/10');
-    expect(score.textContent).toBe('[8]');
+    expect(score.textContent).toBe('8/10');
     expect(score.closest('[role="cell"]')).toBe(reviewedRow.querySelector('[role="row"]')!.lastElementChild);
     expect(within(unscoredRow).getByLabelText('No score')).toHaveTextContent('—');
+  });
+
+  it('shows review results separately from run state, time and score on wide and narrow lists', () => {
+    const review: Task = {
+      ...group.tasks[0], commandMode: 'review', title: 'Review PR #2664: Guard branch publication',
+      subtitle: '<!-- bookkeeping --> 2 blockers found', status: 'completed', reviewOutcome: 'findings',
+      score: 6, updatedAt: '2026-09-10T12:15:00Z', completedAt: '2026-09-10T12:14:00Z',
+    };
+    render(<Fixture groups={[{ ...group, tasks: [review] }]} />);
+    for (const container of [screen.getByRole('table'), screen.getByTestId('task-card')]) {
+      const area = within(container);
+      expect(area.getByText('Completed')).toBeInTheDocument();
+      expect(area.getByText('2 blockers found')).toHaveClass('text-amber-700');
+      expect(area.queryByText('Failed')).toBeNull();
+      expect(area.getByTitle('Review score: 6/10')).toHaveTextContent('6/10');
+      expect(area.getByText('5m 00s')).toBeInTheDocument();
+      expect(container.querySelector('time')).toHaveAttribute('datetime', review.updatedAt);
+      expect(container.innerHTML).not.toContain('bookkeeping');
+    }
+  });
+
+  it('does not count the time a queued task spends waiting as its run duration', () => {
+    render(<Fixture groups={[{ ...group, tasks: [{ ...group.tasks[0], status: 'queued' }] }]} />);
+    const cells = within(screen.getByRole('table')).getAllByRole('cell');
+    expect(cells[5]).toHaveTextContent('—');
+    expect(within(screen.getByTestId('task-card')).queryByTitle('Run time')).toBeNull();
   });
 
   it('keeps selection from opening a row and permits intentional keyboard activation', () => {

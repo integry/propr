@@ -5,12 +5,12 @@ import { getDisplayStatus } from './utils.tsx';
 /**
  * A run's outcome as a shape and a colour, so it reads without colour too:
  * a red triangle for a failure, an amber square for a review that left
- * findings (6/10 or lower), a slate dot for a pass, a turning teal
+ * findings, an amber outline for an incomplete review, a slate dot for a pass, a turning teal
  * arc for a run in flight, a still dashed ring for a run waiting to start, and
  * a hollow ring for a run that was stopped.
  */
 export const RunOutcomeMarker: React.FC<{ outcome: RunOutcome; size?: 'sm' | 'md' }> = ({ outcome, size = 'sm' }) => {
-  const box = size === 'sm' ? 'h-2 w-2' : 'h-2.5 w-2.5';
+  const box = size === 'sm' ? 'h-[7px] w-[7px]' : 'h-2.5 w-2.5';
   switch (outcome) {
     case 'failed':
       return (
@@ -40,9 +40,9 @@ export const RunOutcomeMarker: React.FC<{ outcome: RunOutcome; size?: 'sm' | 'md
 
 /**
  * The trend of a task's runs on its list card: `[+4] ●─■─■─⟳`. Never more than
- * the newest four, joined by a 1px rail and set on a quiet slate pill, so a
+ * the newest four, joined by a 1px rail, so a
  * row of identical dots reads as a track rather than a masked password. The
- * older runs are counted inside the pill; the task pane's timeline carries
+ * older runs are counted beside the track; the task pane's timeline carries
  * every run in full. Once the pull request merges, the newest node is a
  * solid slate dot: the track ends where the task did (success stays quiet).
  */
@@ -51,10 +51,10 @@ export const RunTrack: React.FC<{ runs: TaskRunEntry[] }> = ({ runs }) => {
   const hidden = runs.length - shown.length;
   return (
     // The count is a badge of its own, set against the nodes it stands for, so it reads as their quantity, never as a number set off by a separator.
-    <span data-testid="run-track" className="inline-flex flex-none items-center rounded-sm bg-slate-100/70 px-1.5 py-0.5">
+    <span data-testid="run-track" className="inline-flex flex-none items-center">
       {hidden > 0 && (
         // Trimmed to the digits' cap height and centred, so the count sits mid-badge instead of riding above the font's empty descender space.
-        <span data-testid="run-track-overflow" className="mr-1 inline-flex h-3 items-center rounded-sm bg-slate-200 px-1 font-mono text-[10px] font-medium leading-none text-slate-600">
+        <span data-testid="run-track-overflow" className="mr-1 inline-flex h-3 items-center font-mono text-[10px] font-medium leading-none text-slate-600">
           <span className="block [text-box:trim-both_cap_alphabetic]">+{hidden}</span>
         </span>
       )}
@@ -63,7 +63,7 @@ export const RunTrack: React.FC<{ runs: TaskRunEntry[] }> = ({ runs }) => {
           const merged = index === shown.length - 1 && getDisplayStatus(run.task) === 'merged';
           return (
             <React.Fragment key={run.task.id}>
-              {index > 0 && <span aria-hidden="true" className="h-px w-2 bg-slate-300" />}
+              {index > 0 && <span aria-hidden="true" className="h-px w-1 bg-slate-300" />}
               <span title={merged ? `${describeRun(run)}, then merged` : describeRun(run)} className="inline-flex">
                 {merged
                   ? <span data-outcome="merged" aria-hidden="true" className="h-2 w-2 flex-none rounded-full bg-slate-600" />
