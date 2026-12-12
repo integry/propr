@@ -70,8 +70,8 @@ export const tasks = [
   ]),
   ...pullRequest(2647, 2645, [{ title: `Review PR #2647: ${tag(2645)} Add keyboard shortcuts to the plan editor`, subtitle: 'Shortcuts do not clash with browser defaults', minutes: 270, took: 5, score: 8 }]),
   {
-    id: 'long-title', repository: 'integry/desktop-workspaces', repositoryOwner: 'integry', repositoryName: 'desktop-workspaces', issueNumber: 86,
-    title: `New Issue: ${tag(86)} Support configuration/desktop/workspaces/a-very-long-unbroken-configuration-filename.json in the task history`,
+    id: 'long-title', repository: 'integry/desktop-workspaces', repositoryOwner: 'integry', repositoryName: 'desktop-workspaces', issueNumber: 4041,
+    title: `New Issue: ${tag(4041)} Support configuration/desktop/workspaces/a-very-long-unbroken-configuration-filename.json in the task history`,
     status: 'failed', failedReason: 'Typecheck failed during test execution', createdAt: ago(300), processedAt: ago(300), completedAt: ago(262),
     llmProvider: 'claude', model: 'a-long-model-identifier-for-desktop-layout-verification', critiqueScore: 4,
   },

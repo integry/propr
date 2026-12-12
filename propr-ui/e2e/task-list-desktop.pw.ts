@@ -37,6 +37,9 @@ for (const platform of [undefined, 'macos', 'linux'] as const) {
       const singleRun = rows.filter({ hasText: 'a-very-long-unbroken' });
       const singleTitle = singleRun.getByRole('link', { name: /^Support configuration/ });
       await expect(singleTitle.getByTestId('work-type-badge')).toHaveCount(0);
+      const issue = singleRun.getByTitle('Issue #4041');
+      await expect(issue).toHaveText('Issue #4041');
+      expect(await issue.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
       const detailLine = singleRun.locator('.task-result');
       await expect(detailLine.getByTestId('work-type-badge')).toHaveText('Implement');
       await expect(detailLine).toContainText('Typecheck failed during test execution');
@@ -47,7 +50,7 @@ for (const platform of [undefined, 'macos', 'linux'] as const) {
       expect(layout.pageFits).toBe(true);
       expect(new Set(layout.rows.map(row => row.height)).size).toBe(1);
       for (const row of layout.rows) {
-        expect(row.gutter).toEqual({ width: 86, gap: width === 1280 ? 8 : 12, indent: 0 });
+        expect(row.gutter).toEqual({ width: 98, gap: width === 1280 ? 8 : 12, indent: 0 });
         expect(row.height).toBeLessThanOrEqual(84);
         expect(row.metadata).toEqual(layout.metadata);
         expect(row.verticalOffset).toBeLessThanOrEqual(1);
