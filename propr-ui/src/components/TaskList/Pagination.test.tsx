@@ -29,6 +29,11 @@ describe('Pagination', () => {
     expect(screen.getByRole('button', { name: 'Next' })).toBeDisabled();
   });
 
+  it('shows a singular count rather than a range for one task', () => {
+    footer({ totalTasks: 1, returnedCount: 1, pinned: true });
+    expect(screen.getByTestId('pagination-summary')).toHaveTextContent(/^1 task$/);
+  });
+
   it('counts no tasks in a pinned footer', () => {
     footer({ totalTasks: 0, returnedCount: 0, pinned: true });
     expect(screen.getByTestId('pagination-summary')).toHaveTextContent(/^0 tasks$/);

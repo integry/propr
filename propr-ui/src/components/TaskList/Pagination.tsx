@@ -20,6 +20,7 @@ interface PaginationProps {
  * a task's runs come with it and are counted in its `N runs` chip, never here.
  */
 
+const WIDE_LABEL = 'hidden sm:inline [@container(max-width:30rem)]:hidden';
 const PAGE_BUTTON = 'ledger-control inline-flex min-h-9 min-w-9 items-center justify-center gap-1 px-2 text-sm font-medium hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60 sm:px-3 touch:min-h-11 touch:min-w-11';
 
 export const Pagination: React.FC<PaginationProps> = ({
@@ -44,8 +45,12 @@ export const Pagination: React.FC<PaginationProps> = ({
   return (
     <div className="flex items-center justify-between gap-2 px-4 py-2 [container-type:inline-size] sm:px-6">
       <span data-testid="pagination-summary" className="text-xs tabular-nums text-muted sm:text-sm">
-        {totalTasks === 0 ? '0 tasks' : (
-          <><span className="hidden sm:inline [@container(max-width:30rem)]:hidden">Showing </span>{formatCount(firstTask)}–{formatCount(lastTask)}<span> of {formatCount(totalTasks)}<span className="hidden sm:inline [@container(max-width:30rem)]:hidden"> tasks</span></span></>
+        {totalTasks < 2 ? (totalTasks === 1 ? '1 task' : '0 tasks') : (
+          <>
+            <span className={WIDE_LABEL}>Showing </span>
+            {formatCount(firstTask)}–{formatCount(lastTask)} of {formatCount(totalTasks)}
+            <span className={WIDE_LABEL}> tasks</span>
+          </>
         )}
       </span>
       <div className="flex flex-none items-center gap-1 sm:gap-2">
@@ -57,10 +62,12 @@ export const Pagination: React.FC<PaginationProps> = ({
           className={PAGE_BUTTON}
         >
           <ChevronLeft size={16} aria-hidden="true" />
-          <span className="hidden sm:inline [@container(max-width:30rem)]:hidden">Previous</span>
+          <span className={WIDE_LABEL}>Previous</span>
         </button>
         <span className="px-1 text-xs tabular-nums text-muted sm:text-sm">
-          <span className="sr-only">Page </span>{formatCount(displayPage)}<span aria-hidden="true"> / </span><span className="sr-only"> of </span>{formatCount(totalPages)}
+          <span className="sr-only">Page </span>{formatCount(displayPage)}
+          <span aria-hidden="true"> / </span>
+          <span className="sr-only"> of </span>{formatCount(totalPages)}
         </span>
         <button
           type="button"
@@ -69,7 +76,7 @@ export const Pagination: React.FC<PaginationProps> = ({
           disabled={(currentPage + 1) * tasksPerPage >= totalTasks}
           className={PAGE_BUTTON}
         >
-          <span className="hidden sm:inline [@container(max-width:30rem)]:hidden">Next</span>
+          <span className={WIDE_LABEL}>Next</span>
           <ChevronRight size={16} aria-hidden="true" />
         </button>
       </div>

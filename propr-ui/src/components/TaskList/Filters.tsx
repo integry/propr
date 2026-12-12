@@ -128,7 +128,8 @@ export const Filters: React.FC<FiltersProps> = ({
   assigneePeople,
   canFilterToMe,
 }) => {
-  const isMobile = useIsMobile();
+  // Match the shell: its fixed bottom navigation reserves space up to md.
+  const isMobile = useIsMobile(768);
 
   const viewAll = showViewAll && (
     <Link to="/tasks" className="ml-auto text-sm font-medium text-teal-700 hover:underline">
@@ -165,13 +166,13 @@ export const Filters: React.FC<FiltersProps> = ({
 
   if (isMobile) {
     return (
-      <div className="task-filters space-y-2">
-        <div className="task-mobile-scope flex items-center gap-2">
+      <div className="task-filters task-mobile-filters grid gap-2">
+        <div className="task-mobile-scope flex min-w-0 items-center gap-2">
           <PageHeading className="mr-auto flex-none">Tasks</PageHeading>
           {status}
           {repository}
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex min-w-0 items-center gap-2">
           {search}
           {assignee}
         </div>

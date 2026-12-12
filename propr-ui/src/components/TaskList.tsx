@@ -114,6 +114,12 @@ const TaskBlockingState: React.FC<{
   return dashboard ? <DashboardErrorState error={state.message} /> : <FullPageErrorState error={state.message} />;
 };
 
+function emptyTaskHint(status: string, repository: string, assignee: string, search: string) {
+  return search || status !== 'all' || assignee !== 'all' || repository !== 'all'
+    ? 'Try another search or clear a filter.'
+    : 'To start a task, create a plan or add your ProPR trigger label to a GitHub issue.';
+}
+
 const NEXT_ROW_KEYS = new Set(['j', 'ArrowDown']);
 const PREVIOUS_ROW_KEYS = new Set(['k', 'ArrowUp']);
 
@@ -479,16 +485,14 @@ const TaskList: React.FC<TaskListProps> = ({ limit, showViewAll = false, hideFil
         padding is the list's run-out: scrolled to the end, the last row stops
         2rem above the footer's border instead of sitting on it.
       */}
-      <div {...scrollRestoration} className="min-h-0 flex-1 overflow-y-auto pb-8 sm:bg-canvas sm:px-6" data-testid="task-list-scroll">
+      <div {...scrollRestoration} className="task-list-scroll min-h-0 flex-1 overflow-y-auto pb-8 sm:bg-canvas sm:px-6" data-testid="task-list-scroll">
         {currentError && <div className="mb-3 max-sm:px-4"><DashboardErrorState error={currentError} /></div>}
         {visibleTasks.length === 0 ? (
           <div className="rounded-xl border border-dashed border-slate-300 bg-white px-6 py-10 text-center max-sm:m-4 sm:py-16">
             <Inbox className="mx-auto mb-2 h-6 w-6 text-muted" aria-hidden="true" />
             <p className="font-semibold text-ink">No tasks found</p>
             <p className="mx-auto mt-1 max-w-md text-sm text-muted">
-              {debouncedSearch || filter !== 'all' || assigneeFilter !== 'all' || repoFilter !== 'all'
-                ? 'Try another search or clear a filter.'
-                : 'To start a task, create a plan or add your ProPR trigger label to a GitHub issue.'}
+              {emptyTaskHint(filter, repoFilter, assigneeFilter, debouncedSearch)}
             </p>
           </div>
         ) : (
@@ -497,7 +501,7 @@ const TaskList: React.FC<TaskListProps> = ({ limit, showViewAll = false, hideFil
       </div>
 
       {/* Anchored Footer, pinned to the bottom like the other sections, however few tasks there are */}
-      <div className="flex-none border-t border-hairline bg-white" data-testid="task-list-footer">
+      <div className="task-list-footer flex-none border-t border-hairline bg-white" data-testid="task-list-footer">
         <Pagination
           hideFilters={false}
           pinned

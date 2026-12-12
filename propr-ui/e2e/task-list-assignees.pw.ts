@@ -360,3 +360,52 @@ for (const width of [768, 1440, 1920]) {
     await capture(page, `tasks-assignees-split-${width}`);
   });
 }
+
+test.describe('Short landscape phones', () => {
+  test.use({ hasTouch: true, isMobile: true });
+  for (const width of [568, 640, 667]) {
+    test(`${width}×320 a task stays in view and every filter remains usable`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 320 });
+      await assigneeFixture(page);
+      await page.goto('/tasks');
+      const list = page.getByTestId('task-list-scroll');
+      const title = list.getByTestId('task-card').first().getByRole('link');
+      const status = page.getByRole('combobox', { name: 'Task status' });
+      const repo = page.getByRole('button', { name: 'All Repos' });
+      const search = page.getByRole('textbox', { name: 'Search tasks' });
+      const footer = page.getByTestId('task-list-footer');
+      await expect(title).toBeInViewport({ ratio: 1 });
+      await expect(list.getByTestId('task-card-status').first()).toBeInViewport({ ratio: 1 });
+      await expect(footer).toBeInViewport({ ratio: 1 });
+      // Even with the 36px demo banner, leave room for a task and keep the
+      // full pager above the fixed mobile navigation (not just in the DOM).
+      const nav = await page.getByRole('navigation', { name: 'Primary navigation' }).boundingBox();
+      const pager = await footer.boundingBox();
+      expect(pager!.y + pager!.height).toBeLessThanOrEqual(nav!.y + 1);
+      expect((await list.boundingBox())!.height).toBeGreaterThanOrEqual(112);
+      expect(await pageFits(page)).toBe(true);
+      for (const control of [search, status, repo, assigneeTrigger(page), footer.getByRole('button', { name: 'Next' })]) {
+        const bounds = await control.boundingBox();
+        expect(Math.min(bounds!.height, bounds!.width)).toBeGreaterThanOrEqual(44);
+      }
+      await capture(page, `tasks-landscape-${width}`);
+      await footer.getByRole('button', { name: 'Next' }).tap();
+      await expect(page).toHaveURL(/page=2/);
+      await status.selectOption('attention');
+      await expect(page).toHaveURL(/status=attention/);
+      await repo.tap();
+      await page.getByTestId('repo-item').filter({ hasText: 'propr' }).tap();
+      await expect(page).toHaveURL(/repository=integry%2Fpropr/);
+      await search.fill('issue');
+      await expect(page).toHaveURL(/search=issue/);
+      const dialog = await openAssigneeFilter(page);
+      const octocatFilter = dialog.getByRole('checkbox', { name: '@octocat' });
+      await octocatFilter.tap();
+      await expect(octocatFilter).toBeChecked();
+      await expect(page).toHaveURL(/assignee=octocat/);
+      await page.keyboard.press('Escape');
+      await expect(title).toBeInViewport({ ratio: 1 });
+      expect(await pageFits(page)).toBe(true);
+    });
+  }
+});
