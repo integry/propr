@@ -19,6 +19,7 @@ import { SkeletonBlock } from '../ui/Skeleton';
 import UsageMetricHistoryChart from './UsageMetricHistoryChart';
 import { currentPeriodStart, twoPeriodWindow } from './usageHistoryModel';
 import { useDemoMode } from '../../contexts/DemoModeContext';
+import { stripRemainingSuffix } from '../../utils/usageMetricLabels';
 import { useUsageHistoryDisabled, useUsageMetricHistory, type UsageMetricHistoryState } from './useUsageMetricHistory';
 
 export const HOVER_OPEN_DELAY_MS = 250;
@@ -240,7 +241,8 @@ export const UsageMetricHistoryTrigger: React.FC<UsageMetricHistoryTriggerProps>
     setPinned(true);
   };
 
-  const title = `${getProviderDisplayName(agent)} · ${metric.title ?? metric.label}`;
+  const label = stripRemainingSuffix(metric.label);
+  const title = `${getProviderDisplayName(agent)} · ${metric.title ?? label}`;
 
   return (
     <>
@@ -252,7 +254,7 @@ export const UsageMetricHistoryTrigger: React.FC<UsageMetricHistoryTriggerProps>
         aria-expanded={open}
         aria-controls={open ? dialogId : undefined}
         // Compact cycle names can repeat under several different pools.
-        aria-label={metric.displayLabel ? `${metric.label} ${formatUsagePercent(metric.percent)}` : undefined}
+        aria-label={metric.displayLabel ? `${label} ${formatUsagePercent(metric.percent)} used` : undefined}
         aria-description="Show usage history"
         className={`cursor-pointer rounded hover:bg-slate-900/5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-slate-400 ${className}`}
         onPointerEnter={hoverIn}

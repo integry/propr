@@ -82,8 +82,8 @@ describe('AgentTankSidebar Antigravity rows', () => {
     mockGetAgentTankUsage.mockResolvedValue({ enabled: true, agents: { work: agent } });
     await renderSidebar();
 
-    expect(screen.getByText('Weekly')).toHaveAttribute('title', `${label} · Resets at ${formatDateTime(resets)}`);
-    expect(screen.getByRole('button', { name: `${label} 10.98%` })).toHaveTextContent('Weekly10.98%');
+    expect(screen.getByText('Weekly')).toHaveAttribute('title', `Claude and GPT · Weekly Limit · Resets at ${formatDateTime(resets)}`);
+    expect(screen.getByRole('button', { name: 'Claude and GPT · Weekly Limit 10.98% used' })).toHaveTextContent('Weekly10.98%');
     expect(screen.getByText('Custom weekly quota')).toBeInTheDocument();
     expect(getPrimaryMetric(agent)).toMatchObject({
       label, historyKey: 'model:original-series', percent: 100 - 89.02, resetsAt: resets,

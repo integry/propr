@@ -202,7 +202,7 @@ function canonicalMetrics(agent: AgentUsageData): UsageMetric[] {
         label, group, displayLabel: windowDisplayLabel(label, group), percent, cycle: window.type,
         historyKey: agentTankWindowKey(agent.accountProvider ?? agent.name, window),
         ...(agent.accountState === 'stale' || agent.accountState === 'error' ? { stale: true } : {}),
-        ...(window.resets_at && resetTime ? { resetsAt: window.resets_at, title: `${label} · Resets at ${resetTime}` } : {}),
+        ...(window.resets_at && resetTime ? { resetsAt: window.resets_at, title: `${stripRemainingSuffix(label)} · Resets at ${resetTime}` } : {}),
       });
     }
   }
@@ -346,5 +346,6 @@ export function getPrimaryMetric(agent: AgentUsageData): UsageMetric | null {
 export function getMetricTooltip(metric: UsageMetric): string {
   const resets = metric.resetsIn ? `Resets in ${metric.resetsIn}` : null;
   if (metric.title) return resets ? `${metric.title} · ${resets}` : metric.title;
-  return resets ?? metric.label;
+  const label = stripRemainingSuffix(metric.label);
+  return metric.displayLabel && resets ? `${label} · ${resets}` : resets ?? label;
 }
