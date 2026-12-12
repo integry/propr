@@ -228,7 +228,7 @@ export function claudeTranscriptReceived(prior: string, saved: string, text: str
 }
 
 /** Starts one step: `resume` continues the session's transcript, otherwise the step creates it. */
-export type StartClaudeStep = (stdin: string, options: { resume: boolean }) => Promise<RemoteGoalStep>;
+export type StartClaudeStep = (stdin: string, options: { resume: boolean; inputIds: string[] }) => Promise<RemoteGoalStep>;
 
 interface StepObservation {
     step: RemoteGoalStep;
@@ -381,7 +381,9 @@ class ClaudeRemoteGoalProtocol {
 
     private async runStep(message: StepMessage): Promise<StepObservation> {
         const priorTranscript = await this.readTranscript();
-        const step = await this.startStep(claudeStepStdin(message.texts), { resume: this.transcriptExists });
+        const step = await this.startStep(claudeStepStdin(message.texts), {
+            resume: this.transcriptExists, inputIds: message.inputIds,
+        });
         this.turn += 1;
         const turnId = `${this.context.sessionId}:${this.turn}`;
         await this.control.setActiveTurn(turnId);
@@ -550,14 +552,26 @@ class ClaudeRemoteGoalProtocol {
         if (failure) return { status: 'failed', error: failure };
         this.transcriptExists = true;
         const state = await this.goalState();
+        if (state.status === 'unknown') {
+            return { status: 'failed', error: 'Could not verify the Claude native goal verdict: the session transcript is unreadable' };
+        }
+        if ((state.setCount ?? 0) > this.priorSetCount) await this.acknowledgeRearm();
+        // Continue starts with the previous verdict still in the transcript.
+        // Until the new /goal is saved it proves neither completion nor delivery.
+        if (this.options.continueTerminalGoal && !this.rearmAcknowledged) {
+            const current = await this.control.load();
+            if (stopRequested || current.desiredState !== 'running') {
+                return { status: 'interrupted', error: 'Goal stopped before Claude re-armed the native goal' };
+            }
+            if (current.requestedModel !== this.model) return modelChangedCompletion();
+            if (interrupted && controlBoundary) return this.nextMessage(undefined, true);
+            const error = output.lastResult?.isError && output.lastResult.text;
+            return { status: 'failed', error: error || 'Claude did not re-arm the continued native goal' };
+        }
         // Settled only once the saved transcript holds them; otherwise they stay
         // pending, so the next step (or a Continue) sends them again.
         if (message.inputIds.length && await this.inputsReceived(message, priorTranscript, state)) {
             for (const id of message.inputIds) await this.control.markInputDelivered(id, turnId);
-        }
-        if ((state.setCount ?? 0) > this.priorSetCount) await this.acknowledgeRearm();
-        if (state.status === 'unknown') {
-            return { status: 'failed', error: 'Could not verify the Claude native goal verdict: the session transcript is unreadable' };
         }
         const feedback = declaration ? await this.publish(declaration, turnId) : undefined;
         const latest = await this.control.load();
@@ -663,7 +677,9 @@ export async function executeClaudeRemoteGoal(options: AgentTaskOptions, launch:
     const deadline = setTimeout(() => { expired = true; stopCurrent(); }, launch.timeoutMs);
     const stopped = (): Error | null => getExecutionAbortError(ownership?.signal)
         ?? (expired ? new Error('Claude native goal attempt exceeded its execution timeout') : null);
-    const startStep: StartClaudeStep = async (stdin, { resume }) => {
+    let attemptedInputIds: string[] = [];
+    const startStep: StartClaudeStep = async (stdin, { resume, inputIds }) => {
+        attemptedInputIds = inputIds;
         const stop = stopped();
         if (stop) throw stop;
         assertNativeGoalRuntime({ runtime: launch.runtime, type: 'claude' });
@@ -710,6 +726,7 @@ export async function executeClaudeRemoteGoal(options: AgentTaskOptions, launch:
         raw: output.raw, steps, outputs: run?.outputs ?? [], completion,
         command, model: launch.model, sessionId: launch.sessionId, executionTimeMs: Date.now() - start, failure,
     });
+    if (!response.success && attemptedInputIds.length) response.goalAttemptedInputIds = attemptedInputIds;
     if (sessionUncarriable && !response.success) response.goalSessionUnusable = true;
     return withRemoteGoalStepOutcome(response, steps);
 }

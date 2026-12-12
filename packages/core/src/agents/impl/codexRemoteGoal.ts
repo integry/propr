@@ -429,7 +429,7 @@ function checkpointFeedback(outcome: GoalCheckpointOutcome): string {
         : 'ProPR accepted your checkpoint, but there were no matching changes to commit. Continue working toward the goal.';
 }
 
-export type StartCodexStep = (plan: CodexGoalStepPlan) => Promise<RemoteGoalStep>;
+export type StartCodexStep = (plan: CodexGoalStepPlan, inputIds: string[]) => Promise<RemoteGoalStep>;
 
 export interface CodexRemoteGoalCompletion {
     status: 'completed' | 'failed' | 'interrupted';
@@ -500,7 +500,7 @@ class CodexRemoteGoalProtocol {
         const step = await this.startStep({
             ...(this.threadId && { threadId: this.threadId }), objective: this.options.nativeGoalObjective!,
             ...(this.model && { model: this.model }), messages: message.texts, rearm: this.rearmPending,
-        });
+        }, message.inputIds);
         this.steps += 1;
         const turnId = `${this.threadId ?? 'codex'}:step-${this.steps}`;
         await this.control.setActiveTurn(turnId);
@@ -626,7 +626,7 @@ class CodexRemoteGoalProtocol {
             await this.options.onGoalRearmed?.();
         }
         // The message reached the native turn and the saved thread holds it.
-        if (output.delivered !== undefined) {
+        if (!this.rearmPending && output.delivered !== undefined) {
             for (const id of message.inputIds) await this.control.markInputDelivered(id, output.delivered || turnId);
         }
         const end = output.end;
@@ -635,7 +635,8 @@ class CodexRemoteGoalProtocol {
         const current = await this.control.load();
         const stop = observedStop ?? (current.desiredState === 'running' ? null : current.desiredState);
         const goalStatus = end?.goal?.status;
-        if (goalStatus === 'complete' && stop !== 'cancelled') {
+        // A stop between thread/resume and goal/set can still report the old verdict.
+        if (!this.rearmPending && goalStatus === 'complete' && stop !== 'cancelled') {
             if (output.delivered === undefined && message.inputIds.length) {
                 for (const id of message.inputIds) {
                     await this.control.markInputUndeliverable(id, 'Codex native goal completed before this input could be delivered');
@@ -711,7 +712,9 @@ export async function executeCodexRemoteGoal(options: AgentTaskOptions, launch: 
     const deadline = setTimeout(() => { expired = true; stopCurrent(); }, launch.timeoutMs);
     const stopped = (): Error | null => getExecutionAbortError(ownership?.signal)
         ?? (expired ? new Error('Codex native goal attempt exceeded its execution timeout') : null);
-    const startStep: StartCodexStep = async plan => {
+    let attemptedInputIds: string[] = [];
+    const startStep: StartCodexStep = async (plan, inputIds) => {
+        attemptedInputIds = inputIds;
         const stop = stopped();
         if (stop) throw stop;
         assertNativeGoalRuntime({ runtime: launch.runtime, type: 'codex' });
@@ -749,6 +752,7 @@ export async function executeCodexRemoteGoal(options: AgentTaskOptions, launch: 
         await output.close();
     }
     const response = codexRemoteGoalResult(run, { raw: output.raw, steps, failure, model: launch.model, startedAt: start, options });
+    if (!response.success && attemptedInputIds.length) response.goalAttemptedInputIds = attemptedInputIds;
     if (storeUncarriable && !response.success) response.goalSessionUnusable = true;
     return withRemoteGoalStepOutcome(response, steps);
 }

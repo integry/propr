@@ -420,6 +420,45 @@ describe('Codex goal protocol on a remote runtime', () => {
         assert.deepEqual(state.delivered, ['input-1']);
     });
 
+    test('a stop before Codex re-arms cannot consume the old goal completion', async () => {
+        const state = harness();
+        const store = dir('protocol-continue');
+        write(path.join(store, ROLLOUT), 'before');
+        write(path.join(store, 'goals_1.sqlite'), 'goals');
+        state.snapshot.pendingInputs.push({ id: 'continued', message: 'Also handle negatives.', sequence: 4 });
+        const rejected: string[] = [];
+        state.control.markInputUndeliverable = async id => { rejected.push(id); };
+        const { launch } = fakeRemote(store, [
+            { lines: [threadLine()], waitForInterrupt: true, afterInterrupt: [stepEnd('stopped', 'complete')] },
+        ]);
+        let rearmed = 0;
+        const options = goalOptions(state, {
+            resumeSessionId: THREAD, resumeConversationId: THREAD, continueTerminalGoal: true,
+            onGoalRearmed: async () => { rearmed++; },
+        });
+        state.control.setActiveTurn = async turnId => { if (turnId) state.snapshot.desiredState = 'paused'; };
+        const result = await executeCodexRemoteGoal(options, launch);
+        assert.equal(result.success, false);
+        assert.match(result.error ?? '', /stopped at a provider turn boundary/);
+        assert.equal(rearmed, 0);
+        assert.deepEqual(rejected, []);
+        assert.deepEqual(state.delivered, []);
+        assert.deepEqual(result.goalAttemptedInputIds, ['continued']);
+
+        state.snapshot.desiredState = 'running';
+        state.control.setActiveTurn = async () => undefined;
+        const resumed = fakeRemote(store, [
+            {
+                lines: [threadLine(), marker('propr/step/armed'), marker('propr/step/delivered', { turnId: 'turn-2' }), stepEnd('goal', 'complete')],
+                returns: { [ROLLOUT]: 'after rearm', 'goals_1.sqlite': 'new goal completed' },
+            },
+        ]);
+        const completed = await executeCodexRemoteGoal(options, resumed.launch);
+        assert.equal(completed.success, true, completed.error);
+        assert.equal(rearmed, 1);
+        assert.deepEqual(state.delivered, ['continued']);
+    });
+
     test('a model change stops the running step; the next step resumes the same thread with the new model', async () => {
         const state = harness();
         const store = dir('protocol-model');

@@ -432,6 +432,11 @@ export interface AgentExecutionResult {
      * and the next attempt resumes it with the requested model.
      */
     goalModelChanged?: boolean;
+    /**
+     * Inputs carried by the failed remote goal step, not delivery receipts.
+     * Their pending state alone must not retry a permanent failure.
+     */
+    goalAttemptedInputIds?: string[];
     commitMessage?: string | null;
     /** Set when the small summary-selection call decided the published summary. */
     summarySelection?: 'selected' | 'none';

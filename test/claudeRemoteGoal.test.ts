@@ -468,6 +468,38 @@ describe('Claude goal protocol on a remote runtime', () => {
         assert.deepEqual(state.delivered, ['answer-1']);
     });
 
+    test('Continue does not consume an old completion or discard input when Claude fails before rearming', async () => {
+        const store = dir('protocol-continue');
+        fs.writeFileSync(path.join(store, TRANSCRIPT), [goalSet(), goalEvaluated(true, 'previously met'), ''].join('\n'));
+        const state = harness();
+        state.snapshot.pendingInputs.push({ id: 'continued', message: 'Also handle negatives.', sequence: 4 });
+        const rejected: string[] = [];
+        state.control.markInputUndeliverable = async id => { rejected.push(id); };
+        let rearmed = 0;
+        const options = goalOptions(state, {
+            resumeSessionId: SESSION, continueTerminalGoal: true, onGoalRearmed: async () => { rearmed++; },
+        });
+        const failed = fakeRemote(store, [
+            { lines: [init(), result('API Error: invalid account', true)], appends: [assistant('API Error: invalid account')] },
+        ]);
+        const response = await executeClaudeRemoteGoal(options, failed.launch);
+        assert.equal(response.success, false);
+        assert.match(response.error ?? '', /invalid account/);
+        assert.deepEqual(response.goalAttemptedInputIds, ['continued']);
+        assert.equal(rearmed, 0);
+        assert.deepEqual(rejected, []);
+        assert.deepEqual(state.delivered, []);
+        assert.deepEqual(state.snapshot.pendingInputs.map(input => input.id), ['continued']);
+
+        const resumed = fakeRemote(store, [
+            { lines: [init(), result('ok')], appends: [goalSet(), RECEIVED, goalEvaluated(true, 'new work finished')] },
+        ]);
+        const completed = await executeClaudeRemoteGoal(options, resumed.launch);
+        assert.equal(completed.success, true, completed.error);
+        assert.equal(rearmed, 1);
+        assert.deepEqual(state.delivered, ['continued']);
+    });
+
     test('a correction stays pending when the saved transcript does not hold it, and the next step sends it again', async () => {
         const store = dir('protocol-unreceived');
         fs.writeFileSync(path.join(store, TRANSCRIPT), `${goalSet()}\n`);
@@ -482,6 +514,7 @@ describe('Claude goal protocol on a remote runtime', () => {
         }), launch);
         assert.equal(response.success, false);
         assert.equal(steps.length, 1);
+        assert.deepEqual(response.goalAttemptedInputIds, ['input-1']);
         assert.deepEqual(state.delivered, [], 'Continue replays the correction');
         assert.deepEqual(state.snapshot.pendingInputs.map(input => input.id), ['input-1']);
 

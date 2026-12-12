@@ -660,12 +660,14 @@ export async function scheduleFurtherWork(
     }
     const recoverable = !result.success && isRecoverableInterruption(result)
         && Boolean(latest.session_id) && Boolean(latest.worktree_path);
-    // An undelivered restoration warning must survive failure, but cannot by
-    // itself turn a permanent execution error into another attempt forever.
+    // Keep restoration warnings and unacknowledged remote inputs pending for
+    // Continue, without retrying a permanent error on the very same inputs.
+    // A newer operator request can still start another attempt.
     const pending = result.success || recoverable
         ? await firstPendingGoalInput(latest)
         : await db('goal_inputs').where({ goal_id: latest.goal_id, owner_id: latest.owner_id, state: 'pending' })
-            .whereNot({ kind: 'restoration' }).first('input_id');
+            .whereNot({ kind: 'restoration' })
+            .whereNotIn('input_id', result.goalAttemptedInputIds ?? []).first('input_id');
     if (pending) {
         await enqueue(latest, data);
         return { status: 'continuing' };
