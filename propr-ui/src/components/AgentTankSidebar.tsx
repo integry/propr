@@ -86,6 +86,19 @@ interface AgentRowProps {
   staleTitle?: string;
 }
 
+function usageTreeRows(metrics: UsageMetric[]) {
+  // Grouped metrics get a sub-header row each time their pool changes; their
+  // rows are indented one step under it.
+  const children: Array<{ group?: string; metric?: UsageMetric }> = [];
+  metrics.forEach((metric, idx) => {
+    if (metric.group && metric.group !== metrics[idx - 1]?.group) {
+      children.push({ group: metric.group });
+    }
+    children.push({ metric });
+  });
+  return children;
+}
+
 export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, collapsible = true, staleTitle: stale }) => {
   const metrics = getAllMetrics(agent);
   const primaryMetric = getPrimaryMetric(agent);
@@ -96,15 +109,7 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, c
   // render a status instead of data) are inert.
   const expandable = collapsible && metrics.length > 0;
   const fullTrack = expandable && !expanded && !agent.error && agent.authError !== 'expired';
-  // Grouped metrics get a sub-header row each time their pool changes; their
-  // rows are indented one step under it.
-  const children: Array<{ group?: string; metric?: UsageMetric }> = [];
-  metrics.forEach((metric, idx) => {
-    if (metric.group && metric.group !== metrics[idx - 1]?.group) {
-      children.push({ group: metric.group });
-    }
-    children.push({ metric });
-  });
+  const children = usageTreeRows(metrics);
 
   if (!primaryMetric && !agent.error) return null;
 

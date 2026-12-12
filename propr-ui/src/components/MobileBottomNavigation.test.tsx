@@ -159,11 +159,12 @@ describe('MobileBottomNavigation', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 
-  it('keeps creation out of the More sheet', () => {
-    renderNavigation('/');
+  it('marks a studio draft under Plans and keeps creation out of the More sheet', () => {
+    renderNavigation('/studio/draft-1');
     fireEvent.click(screen.getByRole('button', { name: 'More' }));
     const more = screen.getByRole('dialog', { name: 'ProPR' });
     expect(within(more).queryAllByRole('link', { name: /^New / })).toHaveLength(0);
+    expect(within(more).getByRole('link', { current: 'page' })).toHaveTextContent('Plans');
   });
 
   it('brands the More sheet as ProPR with the decorative logo, while Create keeps its own name', () => {
@@ -305,7 +306,7 @@ describe('MobileBottomNavigation', () => {
     renderNavigation('/plugins/example-pack', vi.fn(), { ...user, permissions: ['instance.manage_settings'] });
     expect(screen.getByRole('button', { name: 'More' })).toHaveAttribute('aria-current', 'page');
     fireEvent.click(screen.getByRole('button', { name: 'More' }));
-    expect(screen.getByRole('link', { name: 'Plugins' })).toHaveAttribute('href', '/plugins');
+    expect(screen.getByRole('link', { name: 'Plugins', current: 'page' })).toHaveAttribute('href', '/plugins');
   });
 
   it('hides Plugins from members and from administrators without the settings permission', () => {

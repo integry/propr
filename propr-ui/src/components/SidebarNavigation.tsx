@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { isNavigationItemActive } from './navigationPaths';
 import {
   LayoutDashboard, ScrollText, ListTodo, BookMarked, Bot, ChartColumn, ChevronDown, ChevronRight,
   Cpu, Logs, Plug, Puzzle, Settings, ShieldCheck, Inbox, Target, TriangleAlert, Workflow,
@@ -79,23 +80,6 @@ function getResourceNavigation(
   if (canManagePlugins) navigation.push({ name: 'Plugins', href: '/plugins', icon: Puzzle });
   if (canManageMembers) navigation.push({ name: 'Access', href: '/admin/members', icon: ShieldCheck });
   return navigation;
-}
-
-function isNavigationItemActive(currentPath: string, itemPath: string): boolean {
-  // Dashboard should only be active on exact match.
-  if (itemPath === '/') return currentPath === '/';
-
-  // Plans also owns studio routes.
-  if (itemPath === '/plans') {
-    return currentPath === '/plans' || currentPath.startsWith('/plans/') || currentPath.startsWith('/studio');
-  }
-
-  // Repository content browsing includes summaries routes.
-  if (itemPath === '/repositories') {
-    return currentPath === '/repositories' || currentPath.startsWith('/repositories/') || currentPath.startsWith('/summaries');
-  }
-
-  return currentPath === itemPath || currentPath.startsWith(itemPath + '/');
 }
 
 // Single badge component for all nav counts: forms a circle for one digit and
