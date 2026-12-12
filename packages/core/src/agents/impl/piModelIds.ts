@@ -79,7 +79,24 @@ export interface PiThinkingSources {
  * setting for the model, then the model id's suffix, then the global default.
  */
 export function resolvePiThinkingLevel(sources: PiThinkingSources): PiThinkingLevel | null {
-    return sources.explicit || sources.agentModel || piModelThinkingSuffix(sources.modelId) || sources.globalDefault || null;
+    const level = sources.explicit || sources.agentModel || piModelThinkingSuffix(sources.modelId) || sources.globalDefault || null;
+    return level ? supportedPiThinkingLevel(sources.modelId, level) : null;
+}
+
+// Models whose provider rejects Pi's lowest thinking levels, with the lowest
+// level each accepts. GPT-6.3 Astra rejects the `none` and `minimal` reasoning
+// efforts that Pi sends for `off` and `minimal`.
+const PI_MODEL_MIN_THINKING: Readonly<Record<string, PiThinkingLevel>> = {
+    'openai-codex/gpt-6.3-astra': 'low',
+};
+const PI_THINKING_ORDER: readonly PiThinkingLevel[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+/** Raises a thinking level the model rejects to the lowest one it accepts. */
+export function supportedPiThinkingLevel(modelId: string, level: PiThinkingLevel): PiThinkingLevel {
+    let model: string;
+    try { model = toPiCliModel(modelId).model.toLowerCase(); } catch { return level; }
+    const minimum = PI_MODEL_MIN_THINKING[model];
+    return minimum && PI_THINKING_ORDER.indexOf(level) < PI_THINKING_ORDER.indexOf(minimum) ? minimum : level;
 }
 
 /**

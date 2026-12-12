@@ -56,6 +56,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Bundled agent versions (December 12 update).** Codex 0.177.3, Antigravity
+  CLI 1.5.30, Pi 1.10.0 and Mistral Vibe 3.2.3, with ProPR's own
+  `@earendil-works/pi-ai` moved to 1.10.0 to match Pi. Vibe 3.2.3's new
+  built-in `web_search` tool, which runs without asking, is turned off for
+  ProPR runs (`VIBE_DISABLED_TOOLS`); setting that variable on the agent
+  overrides it. (#4231)
+- **GPT-6.3 Astra is the `astra` model (December 12 update).** The `astra`
+  alias and the `llm-codex-astra` and `llm-pi-astra` labels now run GPT-6.3
+  Astra (Codex 0.177.0 or later). GPT-6.2 Astra stays selectable as a legacy
+  model through `llm-codex-gpt62-astra` and `llm-pi-gpt62-astra`, and saved
+  selections of it keep running on it. Pi agents that use GPT-6.2 Astra are
+  offered GPT-6.3 Astra once, and Pi runs of GPT-6.3 Astra use the `low`
+  thinking level instead of `off` or `minimal`, which it rejects. (#4231)
 - **Bundled agent versions (December 10 update).** Antigravity CLI 1.5.28,
   OpenCode 2.5.1 and Pi 1.9.0, with ProPR's own `@earendil-works/pi-ai` moved
   to 1.9.0 to match Pi. Before an OpenCode Zen run, the run wrapper now lists

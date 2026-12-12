@@ -113,10 +113,10 @@ const CLAUDE_CODE_DEFAULT_WINDOW = 200000;
 // window before auto-compacting a session.
 const CLAUDE_CODE_RUNTIME_RESERVE = 20000;
 
-// Codex CLI 0.175.0 (AGENT_DEFAULTS.codex.defaultCliVersion) bundled
+// Codex CLI 0.177.3 (AGENT_DEFAULTS.codex.defaultCliVersion) bundled
 // models.json: GPT-6.2 Sol, GPT-6.1 Sol and GPT-6.1 Terra have a default
-// `context_window` of 500,000; every other listed model, GPT-6.2 Astra
-// included, has 272,000, even where the provider advertises a larger model
+// `context_window` of 500,000; every other listed model, GPT-6.3 Astra and
+// GPT-6.2 Astra included, has 272,000, even where the provider advertises a larger model
 // maximum (the catalog lists `max_context_window` 872,000 for the GPT-6 family
 // and the ProPR catalog 1,050,000). The larger window is opt-in through
 // `model_context_window`, which ProPR never sets, so the runtime default is
@@ -125,8 +125,10 @@ const CLAUDE_CODE_RUNTIME_RESERVE = 20000;
 // GPT-6.2 Astra and GPT-6.2 Sol entered the bundled catalog in Codex 0.170.0
 // (openai/codex#62106). They also run on 0.169.0, which does not bundle them,
 // because signed-in accounts get them from the server (#3679), so their
-// minimum CLI version stays 0.169.0.
+// minimum CLI version stays 0.169.0. GPT-6.3 Astra entered it in 0.177.0,
+// which is also its `minimal_client_version`.
 const CODEX_RUNTIME_WINDOWS: Record<string, number> = {
+  'gpt-6.3-astra': 272000,
   'gpt-6.2-astra': 272000,
   'gpt-6.2-sol': 500000,
   'gpt-6-astra': 272000,
