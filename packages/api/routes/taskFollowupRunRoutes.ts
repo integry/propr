@@ -11,6 +11,7 @@ export interface FollowupRun {
 }
 
 interface RetryJobData {
+  durableDispatchId?: unknown;
   retryCommentId?: unknown;
   retryRequesterId?: unknown;
 }
@@ -49,7 +50,9 @@ export async function findFollowupRuns(db: Knex, source: { task_id: string; repo
     .select('task_id', 'replay_job_data') as Array<{ task_id: string; replay_job_data: unknown }>;
   const owned = rows.filter(row => {
     const data = retryJobData(row.replay_job_data);
-    return data?.retryCommentId === request.commentId
+    // A durable child also carries its posted comment for the worker. Only
+    // the dispatch lookup verifies its exact source task and job binding.
+    return data?.retryCommentId === request.commentId && data.durableDispatchId === undefined
       && data.retryRequesterId !== undefined && String(data.retryRequesterId) === request.userId;
   });
   const runs: FollowupRun[] = [];

@@ -26,7 +26,9 @@ await database.schema.createTable('task_history', table => {
 
 await migrateDispatch(database);
 
-const retry = (commentId: number, requesterId: string) => JSON.stringify({ triggeringLabel: 'AI', retryCommentId: commentId, retryRequesterId: requesterId });
+const retry = (commentId: number, requesterId: string) => JSON.stringify({
+  triggeringLabel: 'AI', dispatchId: 'legacy-matrix-job', retryCommentId: commentId, retryRequesterId: requesterId,
+});
 await database('tasks').insert([
   { task_id: 'failed-issue-run', repository: 'acme/widgets', issue_number: 32, replay_job_data: JSON.stringify({ triggeringLabel: 'AI' }) },
   // Not yet started: the worker records the retry's job data when the run begins.
@@ -126,6 +128,13 @@ test('the exact accepted dispatch reports publication and its own children acros
     await database('issue_dispatch_jobs').insert({ id: jobId, dispatch_id: task.dispatch, execution_key: task.id,
       kind: 'execution', payload: '{}', task_key: task.id, state: 'running' });
   }
+  // The worker saves both the posted comment and its dispatch ID for replay.
+  // A comment lookup must not bypass the source task and job binding above.
+  await database('tasks').where({ task_id: 'durable-child' }).update({
+    replay_job_data: JSON.stringify({ retryCommentId: 555, retryRequesterId: 'user-1', durableDispatchId: dispatchId }),
+  });
+  assert.deepEqual((await read('earlier-request', { commentId: '555' })).json.runs, []);
+  assert.deepEqual((await read(sourceTask, { commentId: '555' })).json.runs, []);
   await database('task_history').insert([{ task_id: 'durable-child', state: 'QUEUED' }, { task_id: 'durable-child', state: 'PROCESSING' }]);
   assert.deepEqual(await result(), { status: 200, json: { sourceTaskId: sourceTask, dispatchId, posted: true, settled: false,
     runs: [{ taskId: 'durable-child', status: 'processing' }] } });
