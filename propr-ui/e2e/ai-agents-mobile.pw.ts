@@ -21,14 +21,15 @@ const agents = [{
   enabled: true,
   dockerImage: 'propr/agent:latest',
   configPath: '/home/node/.config/propr/agents/production-codex-account',
-  defaultModel: 'gpt-6.2-astra',
+  defaultModel: 'gpt-6.3-astra',
   supportedModels: [
-    'gpt-6.2-astra',
+    'gpt-6.3-astra',
     'gpt-6.2-sol',
     'gpt-6-sol',
     'gpt-6-luna',
-    'gpt-6.2-astra-high',
-    'gpt-6.2-astra-xhigh',
+    'gpt-6.3-astra-high',
+    'gpt-6.3-astra-xhigh',
+    'gpt-6.2-astra',
     'gpt-5.6-sol',
     'gpt-5.6-sol-high',
     'gpt-5.5',
@@ -115,12 +116,13 @@ test('keeps the Playground usable at 320px', async ({ page, baseURL }) => {
   const mobileConfiguration = page.getByTestId('ai-agents-mobile-configuration-scroll');
   await expect(page.getByText('Production Codex Agent').first()).toBeVisible();
   await expect(page.getByText('/home/node/.config/propr/agents/production-codex-account').first()).toBeVisible();
+  await expect(mobileConfiguration.getByRole('button', { name: 'Copy astra', exact: true })).toBeVisible();
   const latestModel = mobileConfiguration.getByRole('button', { name: 'Copy gpt62-sol', exact: true });
   await latestModel.scrollIntoViewIfNeeded();
   await expect(latestModel).toBeVisible();
   await expect(mobileConfiguration.getByRole('button', { name: 'Copy gpt6-sol', exact: true })).toBeVisible();
   await expect(mobileConfiguration.getByRole('button', { name: 'Copy gpt6-luna', exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Show 2 legacy models' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Show 3 legacy models' })).toBeVisible();
   await expectNoPageOverflow(page);
 
   if (process.env.PROPR_CAPTURE_PREVIEWS) {
