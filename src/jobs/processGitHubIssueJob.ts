@@ -31,7 +31,7 @@ import { redisClient } from './issueJob/config.js';
 import { admitAgentCapacity, checkJobAgentCapacity, isAgentCapacityRefusal, persistAgentCapacityDeferral, runWithJobAgentCapacity } from './agentCapacityDeferral.js';
 import { isAgentExecutionFailure } from './providerReplacement.js';
 import { recordReplayableIssueTask } from '../taskReplacement/store.js';
-import { admitNoChangeRequest, noChangeRequestId, readNoChangeCompletions } from './noChangeCompletionObligation.js';
+import { admitNoChangeRequest, noChangeRequestId, ownsAdmittedIssueRequest, readNoChangeCompletions } from './noChangeCompletionObligation.js';
 
 const TERMINAL_TASK_STATES = new Set<string>([TaskStates.COMPLETED, TaskStates.FAILED, TaskStates.CANCELLED]);
 
@@ -296,7 +296,12 @@ async function processIssueWithAdmission(
       }
     }
     const ownTask = await stateManager.getTaskState(taskId);
-    const labelCheck = checkLabelConditions(currentLabels, context, ownTask?.state);
+    // Durable jobs already hold an exact generation claim; their models
+    // intentionally have different correlation IDs. Legacy delays need proof
+    // that a sibling's completion still belongs to this request.
+    const staleRetry = currentLabels.includes(AI_DONE_TAG) && issueRef.isRetryFromRateLimit && issueRef.hasDispatchSibling
+      && !context.lifecycle && !await ownsAdmittedIssueRequest(issueRef, AI_PRIMARY_TAG);
+    const labelCheck = checkLabelConditions(currentLabels, context, ownTask?.state, staleRetry);
     if (labelCheck.skip) {
       await terminalizeSkippedTask(context, ownTask, labelCheck.terminalReason ?? 'skipped_issue_done');
       return { status: 'skipped', reason: labelCheck.reason, issueNumber: issueRef.number };

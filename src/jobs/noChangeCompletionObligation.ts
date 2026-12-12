@@ -153,6 +153,15 @@ export async function isCurrentNoChangeRequest(
 }
 
 /**
+ * A rate-limit handoff already passed admission once. The request holder
+ * distinguishes a completion by its sibling from one by a newer request;
+ * the deterministic legacy parent job ID alone cannot do so.
+ */
+export async function ownsAdmittedIssueRequest(issue: IssueJobData, trigger: string): Promise<boolean> {
+    return !!issue.correlationId && await redisClient.get(requestKey(issue, trigger)) === issue.correlationId;
+}
+
+/**
  * Requests are ordered per issue by an ordinal each is assigned once, when it
  * is first dispatched or, failing that, first admitted. Every sibling and
  * retry of a request carries its request ID, so it finds the ordinal already

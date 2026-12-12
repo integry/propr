@@ -132,6 +132,8 @@ export interface PostProcessOptions {
     visualPreviewSettings: VisualPreviewSettings; // Already restricted by the run's workflow snapshot.
     /** `on_blocker: report` in the run's workflow snapshot: a reported blocker ends the run without publishing. */
     reportsBlockers?: boolean;
+    /** Records a successfully published work branch for replacement attempts. */
+    onBranchPushed?: () => Promise<void>;
     /** The task's starting commit, for the review digest. */
     diffBase?: string;
     /** `review` from the run's workflow snapshot. */
@@ -262,6 +264,7 @@ export async function performPostProcessing(options: PostProcessOptions): Promis
 
         step = 'push';
         const pushed = await pushImplementationBranch(options);
+        await options.onBranchPushed?.();
         if (pushed?.commitHash) commitResult.commitHash = pushed.commitHash;
         step = 'pull_request';
 

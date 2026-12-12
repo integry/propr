@@ -95,7 +95,7 @@ test('fetchIssuesForRepo assigns polling ownership to the label applier, not the
             data: [{
                 event: 'labeled',
                 label: { name: 'AI' },
-                actor: { id: 991188, login: 'label-applier' },
+                id: 716, actor: { id: 991188, login: 'label-applier' },
             }],
             headers: {},
         }),
@@ -115,7 +115,7 @@ test('fetchIssuesForRepo assigns polling ownership to the label applier, not the
         createdAt: '2024-01-01T00:00:00Z',
         updatedAt: '2024-01-02T00:00:00Z',
         triggeredBy: 'label-applier',
-        triggeredById: '991188',
+        triggeredById: '991188', legacyPollEventId: '716',
         source: 'polling',
     });
 });
@@ -139,6 +139,7 @@ test('fetchIssuesForRepo keeps unowned polling issues when no whitelist is confi
     assert.strictEqual(issues[0].number, 2);
     assert.strictEqual(issues[0].triggeredBy, 'issue-author');
     assert.ok(!('triggeredById' in issues[0]));
+    assert.equal(issues[0].legacyPollEventId, null);
 });
 
 test('fetchIssuesForRepo drops issues with unresolved label appliers when a whitelist is configured', async () => {
