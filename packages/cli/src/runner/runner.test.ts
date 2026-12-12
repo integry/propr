@@ -1402,12 +1402,13 @@ test("a restarted runner whose reap of an expired run fails keeps recovering: it
   const stateDir = mkdtempSync(join(tmpdir(), "propr-runner-"));
   const simulator = new DockerSimulator();
   simulator.program = () => undefined;
-  const first = await harness(t, { stateDir, backend: simulator });
+  let now = Date.now();
+  const first = await harness(t, { stateDir, backend: simulator, now: () => now });
   await first.instance.request<"start">({ op: "start", runId: "expires", spec: cloneSpec(), files: [], leaseMs: 50 });
   await first.instance.request<"start">({ op: "start", runId: "short", spec: cloneSpec(), files: [], leaseMs: 400 });
   await first.instance.request<"start">({ op: "start", runId: "survives", spec: cloneSpec(), files: [], leaseMs: 60_000 });
   await first.runner.shutdown();
-  await new Promise(resolve => setTimeout(resolve, 80));
+  now += 80; // Only "expires" lapses while the runner is down.
 
   // The engine refuses removals for now.
   simulator.failRemovals = 1_000;
@@ -1429,6 +1430,7 @@ test("a restarted runner whose reap of an expired run fails keeps recovering: it
   await eventually(() => !simulator.containers.has(containerOf("expires")), 2000, "expired run reaped on retry");
   assert.deepEqual(restarted.pendingReaps, []);
   assert.equal(existsSync(join(stateDir, "runs", "expires")), false);
+  now += 400; // "short" lapses after adoption.
   await eventually(() => !simulator.containers.has(containerOf("short")), 3000, "adopted run reaped at its lease");
   await instance.waitFor(() => instance.reaped.length === 2);
   assert.deepEqual(instance.reaped.map(report => [report.runId, report.whileDown]).sort(), [["expires", true], ["short", false]]);
