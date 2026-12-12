@@ -28,6 +28,38 @@ test('independence compares physical model, not account, provider, or route spel
     assert.throws(() => assertIndependentModels(reviewer, { ...fixer, model: reviewer.model }), /different/);
     assert.throws(() => assertIndependentModels({ ...reviewer, model: 'opencode-provider/model-1.6' }, { ...fixer, model: 'model-1-6' }), /different/);
 });
+test('strict startup compares the Pi execution model without changing either pinned thinking level', async t => {
+    const { AgentRegistry } = await import('@propr/core');
+    const astra = 'pi-openai-codex/gpt-6.3-astra';
+    const older = 'pi-openai-codex/gpt-6.2-astra:high';
+    const agents = [
+        { config: { id: 'r', alias: 'read', type: 'codex', enabled: true, supportedModels: ['gpt-6.3-astra'] } },
+        { config: { id: 'p', alias: 'work', type: 'pi', enabled: true, supportedModels: [astra + ':high', older] } },
+        { config: { id: 'q', alias: 'other', type: 'pi', enabled: true, supportedModels: [astra + ':low'] } },
+    ];
+    t.mock.method(AgentRegistry, 'getInstance', () => ({
+        ensureInitialized: async () => {}, getAllAgents: () => agents, getDefaultAgent: () => agents[0],
+        getAgentByAlias: (alias: string) => agents.find(agent => agent.config.alias === alias),
+    }));
+    const log = { debug() {} } as never;
+    for (const review of ['read:gpt-6.3-astra', 'other:' + astra + ':low']) {
+        await assert.rejects(resolveLoopPins(review, 'work:' + astra + ':high', log), /requires different reviewer and fixer/);
+    }
+    const pins = await resolveLoopPins('other:' + astra + ':low', 'work:' + older, log);
+    assert.equal(pins.reviewer.model, astra + ':low');
+    assert.equal(pins.fixer.model, older);
+    await validateStrictStep({ pins });
+});
+
+test('Pi independence follows retired presets but preserves non-thinking model suffixes', () => {
+    const pi = (model: string) => ({ ...fixer, provider: 'pi', model });
+    assert.throws(() => assertIndependentModels(pi('pi-openrouter/mistralai/devstral-2512:high'),
+        { ...reviewer, provider: 'vibe', model: 'mistral-medium-3.5' }), /requires different reviewer and fixer/);
+    const custom = 'pi-openrouter/qwen/qwen3-coder';
+    assertIndependentModels(pi(custom + ':free'), pi(custom + ':high'));
+    assert.throws(() => assertIndependentModels(pi(custom + ':free'), pi(custom + ':free:xhigh')), /requires different reviewer and fixer/);
+});
+
 test('plan settings reach both issue and epic commands, and pins are visible in history and status', () => {
     const roles = { reviewModel: 'review:model-r', fixModel: 'fix:model-f', independent: true };
     const stored = buildUpdatedExecutionConfig({}, { runUltrafix: true, ...roles });

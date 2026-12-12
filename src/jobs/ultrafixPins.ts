@@ -1,5 +1,5 @@
 import { currentClaudeModel, currentOpenCodeModel, currentPiModel, getAntigravityCompatibilityRoute, getModelInfoWithAntigravityCompatibility, type UltrafixAgentPin, type UltrafixPins } from '@propr/shared';
-import { AgentRegistry, getConfigStrict, resolveLlmLabel } from '@propr/core';
+import { AgentRegistry, getConfigStrict, resolveLlmLabel, toPiCliModel, toProprPiModelId } from '@propr/core';
 import type { Agent } from '@propr/core';
 import type { Logger } from 'pino';
 
@@ -60,7 +60,9 @@ export async function resolveLoopPins(reviewModel: string, fixModel: string | nu
 /** Known wrappers and differently named accounts can serve the same underlying model. */
 export function assertIndependentModels(reviewer: UltrafixAgentPin, fixer: UltrafixAgentPin): void {
     const identity = (pin: UltrafixAgentPin) => {
-        const name = getModelInfoWithAntigravityCompatibility(pin.model)?.openRouterId || pin.model;
+        // Pi sends a thinking suffix as --thinking, not as part of --model. Keep the saved pin intact.
+        const model = pin.provider === 'pi' ? toProprPiModelId(toPiCliModel(pin.model).model) : pin.model;
+        const name = getModelInfoWithAntigravityCompatibility(model)?.openRouterId || model;
         return name.toLowerCase().split('/').at(-1)?.replace(/^(?:antigravity|opencode|pi)-/, '').replace(/[.]/g, '-');
     };
     if (identity(reviewer) === identity(fixer)) throw new Error('Strict independent review requires different reviewer and fixer models');
