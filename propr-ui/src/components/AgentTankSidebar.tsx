@@ -8,8 +8,6 @@ import {
   getMetricTooltip,
   getProviderDisplayName,
   getProviderRank,
-  getStatusColor,
-  getTextColor,
   type UsageMetric,
 } from './agentTankMetrics';
 import { SIDEBAR_ICON_STROKE_WIDTH, SIDEBAR_ICON_STROKE_CLASS } from './icons/sidebarIconStroke';
@@ -19,7 +17,7 @@ import { noteAgentTankUsageEnabled } from './usageHistory/useUsageMetricHistory'
 import { describeFreshness, useMinuteClock, type UsageFreshness } from './agentTankUsageFreshness';
 import { UsageLoadingPlaceholder } from './AgentTankUsagePlaceholder';
 import { useRememberUsageShown } from './agentTankUsageShown';
-import { AgentRowStatus } from './AgentTankRowStatus';
+import { AgentRowStatus, UsageGauge } from './AgentTankRowStatus';
 import { usageSummary, usageSummaryTitle } from './agentTankSummaryItems';
 import { UsageSummaryItems } from './AgentTankUsageSummary';
 
@@ -64,39 +62,15 @@ function defaultExpansion(agents: AgentUsageData[], expandAll: boolean): Set<str
     : new Set();
 }
 
-interface MetricRowProps {
-  metric: UsageMetric;
-  compact?: boolean;
-}
-
-// Compact rows (the expanded tree children) use a fixed 20px height rather
-// than padding so every child of the threading rail has a known center line.
-//
-// Capacity tracks are a shared w-14 (56px) everywhere so equal percentages
-// paint equal pixels across rows. The fill's width is pure math from the
-// datum (`${percent}%` of the track); only the track's outer pill is rounded —
-// the fill itself is a clipped rectangle, because rounding a few-px-wide fill
-// into its own pill would erase the visible difference between single-digit
-// values (at 56px, 8% / 12% / 17% must resolve as 4.5 / 6.7 / 9.5px).
-const MetricRow: React.FC<MetricRowProps> = ({ metric, compact = false }) => (
-  <div className={`flex min-w-0 items-center gap-2 ${compact ? 'h-5' : 'py-1'}`}>
+const MetricRow: React.FC<{ metric: UsageMetric }> = ({ metric }) => (
+  <div className="flex h-5 min-w-0 items-center gap-2 touch:h-11">
     <span
-      className="min-w-0 max-w-[100px] flex-1 truncate text-[10px] text-gray-500"
+      className="min-w-0 flex-1 truncate text-[11px] text-slate-600"
       title={getMetricTooltip(metric)}
     >
       {metric.displayLabel ?? metric.label}
     </span>
-    <div className="flex flex-none items-center gap-1">
-      <div className="h-1.5 w-14 flex-none overflow-hidden rounded-full bg-gray-200">
-        <div
-          className={`h-full ${getStatusColor(metric.percent)}`}
-          style={{ width: `${Math.min(100, metric.percent)}%` }}
-        />
-      </div>
-      <span className={`text-[10px] font-medium leading-none w-7 text-right ${getTextColor(metric.percent)}`}>
-        {metric.percent}%
-      </span>
-    </div>
+    <UsageGauge percent={metric.percent} />
   </div>
 );
 
@@ -121,6 +95,7 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, c
   // parent yet lack the parent's affordance. Only error-only rows (which
   // render a status instead of data) are inert.
   const expandable = collapsible && metrics.length > 0;
+  const fullTrack = expandable && !expanded && !agent.error && agent.authError !== 'expired';
   // Grouped metrics get a sub-header row each time their pool changes; their
   // rows are indented one step under it.
   const children: Array<{ group?: string; metric?: UsageMetric }> = [];
@@ -142,7 +117,7 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, c
       title={stale}
     >
       <div
-        className={`flex min-w-0 items-center gap-1 ${expandable ? 'cursor-pointer rounded hover:bg-slate-900/5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-slate-400' : ''}`}
+        className={`relative flex min-w-0 items-center gap-1 ${fullTrack ? 'pb-3' : ''} ${expandable ? 'cursor-pointer rounded touch:min-h-11 hover:bg-slate-900/5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-slate-400' : ''}`}
         onClick={expandable ? onToggle : undefined}
         role={expandable ? 'button' : undefined}
         tabIndex={expandable ? 0 : undefined}
@@ -154,23 +129,20 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, c
           }
         } : undefined}
       >
-        <div className="flex min-w-0 flex-1 items-center gap-1.5 text-gray-600">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 text-slate-800">
           {/* Fixed-size chevron slot keeps provider icons and labels on the same
               vertical axis; error-only rows leave the slot empty. */}
           <span className="flex h-3.5 w-3.5 flex-none items-center justify-center">
             {expandable && (
               expanded
-                ? <ChevronDown className={`${SIDEBAR_ICON_STROKE_CLASS} w-3 h-3 text-gray-400`} strokeWidth={SIDEBAR_ICON_STROKE_WIDTH} />
-                : <ChevronRight className={`${SIDEBAR_ICON_STROKE_CLASS} w-3 h-3 text-gray-400`} strokeWidth={SIDEBAR_ICON_STROKE_WIDTH} />
+                ? <ChevronDown className={`${SIDEBAR_ICON_STROKE_CLASS} w-3 h-3 text-slate-500`} strokeWidth={SIDEBAR_ICON_STROKE_WIDTH} />
+                : <ChevronRight className={`${SIDEBAR_ICON_STROKE_CLASS} w-3 h-3 text-slate-500`} strokeWidth={SIDEBAR_ICON_STROKE_WIDTH} />
             )}
           </span>
           <ProviderLogo provider={agent.name} className="w-3.5 h-3.5 flex-none" />
-          <span className="min-w-0 truncate text-xs leading-none" title={displayName}>{displayName}</span>
+          <span className="min-w-0 truncate text-xs font-medium leading-none" title={displayName}>{displayName}</span>
         </div>
-        {/* leading-none keeps the right-hand text boxes shorter than the 14px icon
-            slot on the left, so the row height stays an even 14px and the chevron,
-            provider icon, and label center on whole pixels. */}
-        <AgentRowStatus agent={agent} primaryMetric={primaryMetric} expanded={expanded} />
+        <AgentRowStatus agent={agent} primaryMetric={primaryMetric} expanded={expanded} fullWidth={fullTrack} />
       </div>
 
       {/* Expanded details. The threading rail is drawn as one segment per
@@ -197,11 +169,11 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, c
               {child.metric ? (
                 // Hovering or tapping a metric opens its last two periods of history.
                 <UsageMetricHistoryTrigger agent={agent.name} metric={child.metric}>
-                  <MetricRow metric={child.metric} compact />
+                  <MetricRow metric={child.metric} />
                 </UsageMetricHistoryTrigger>
               ) : (
                 <div className="flex h-5 min-w-0 items-center">
-                  <span className="min-w-0 truncate text-[10px] font-medium text-gray-600" title={child.group}>
+                  <span className="min-w-0 truncate text-[11px] font-medium text-slate-700" title={child.group}>
                     {child.group}
                   </span>
                 </div>
@@ -217,7 +189,7 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, c
 // "as of 12m ago" beside the heading while a row is a last known measurement.
 const StaleNote: React.FC<{ freshness: UsageFreshness }> = ({ freshness }) => freshness.note ? (
   <span
-    className="min-w-0 truncate text-[10px] font-normal normal-case tracking-normal text-slate-400"
+    className="min-w-0 truncate text-[11px] font-normal normal-case tracking-normal text-slate-500"
     title={freshness.issue}
     data-testid="usage-stale-note"
   >
@@ -229,7 +201,7 @@ const StaleNote: React.FC<{ freshness: UsageFreshness }> = ({ freshness }) => fr
 const UsagePanelBody: React.FC<{ freshness: UsageFreshness; scrollable: boolean; children: React.ReactNode }> = ({
   freshness, scrollable, children,
 }) => freshness.waiting ? (
-  <p className="text-[11px] leading-snug text-slate-400" title={freshness.issue} data-testid="usage-waiting">
+  <p className="text-[11px] leading-snug text-slate-500" title={freshness.issue} data-testid="usage-waiting">
     {freshness.waitingText}
   </p>
 ) : (
@@ -341,7 +313,7 @@ const AgentTankSidebar: React.FC<AgentTankSidebarProps> = ({
       type="button"
       onClick={() => { void handleManualRefresh(); }}
       disabled={refreshing}
-      className="-my-1 -mr-1 rounded p-1 text-slate-400 hover:text-slate-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-slate-400 disabled:opacity-50"
+      className="-my-1 -mr-1 flex items-center justify-center rounded-md p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800 touch:h-11 touch:w-11 focus-visible:outline focus-visible:outline-2 focus-visible:outline-slate-400 disabled:opacity-50"
       title="Refresh usage"
       aria-label="Refresh usage"
     >
@@ -367,7 +339,7 @@ const AgentTankSidebar: React.FC<AgentTankSidebarProps> = ({
       <div className={`px-4 pt-2 pb-1 ${className}`} data-testid="usage-rows">
         <div className="mb-1 flex items-center justify-between gap-2">
           <span className="flex min-w-0 items-baseline gap-1.5">
-            <span className="flex-none text-[11px] uppercase font-bold tracking-wider text-slate-400">Usage</span>
+            <span className="flex-none text-xs font-semibold text-slate-800">Usage</span>
             <StaleNote freshness={freshness} />
           </span>
           {refreshButton}
@@ -407,14 +379,11 @@ const AgentTankSidebar: React.FC<AgentTankSidebarProps> = ({
   }
 
   return (
-    // In the sidebar, zone boundaries are whitespace, not rules: the utility
-    // group's mt-auto (in Layout) absorbs the flexible space above, so the
-    // widget draws no divider of its own. Surfaces that still want a rule
-    // (e.g. the mobile sheet) pass border classes via className.
-    <div className={`px-4 pt-4 pb-3 ${className}`}>
+    // Layout supplies the sidebar divider; the sheet already has its own.
+    <div className={`px-4 pt-3 pb-2 ${className}`}>
       <div className="mb-2 flex items-center justify-between gap-2">
         <span className="flex min-w-0 items-baseline gap-1.5">
-          <span className="flex-none text-[11px] uppercase font-bold tracking-wider text-slate-400">
+          <span className="flex-none text-xs font-semibold text-slate-800">
             Usage
           </span>
           <StaleNote freshness={freshness} />
