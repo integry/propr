@@ -123,7 +123,7 @@ export const SectionHeading: React.FC<{
 export const PeriodButton: React.FC<React.ButtonHTMLAttributes<HTMLButtonElement>> = props => (
   <button
     type="button"
-    className="touch-hit min-w-8 rounded-sm border-b-2 border-transparent px-2 py-1 text-xs font-medium text-slate-500 transition-colors hover:text-slate-800 focus-visible:outline-teal-600 aria-pressed:border-teal-600 aria-pressed:text-teal-700"
+    className="touch-hit min-w-8 rounded-sm border-y-2 border-transparent px-2 py-1 text-xs font-medium text-slate-500 transition-colors hover:text-slate-800 focus-visible:outline-teal-600 aria-pressed:border-b-teal-600 aria-pressed:text-teal-700"
     {...props}
   />
 );
