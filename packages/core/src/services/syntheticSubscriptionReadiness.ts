@@ -1,13 +1,13 @@
 import type { SyntheticModelMember, SyntheticUsageLimits } from '@propr/shared';
-import { SubscriptionUsageWaitError, type SubscriptionTelemetryState, type SyntheticMemberDiagnostic, type SyntheticUsageSnapshot, type SyntheticUsageSnapshotProvider } from './syntheticRoutingTypes.js';
+import { SubscriptionUsageWaitError, type SubscriptionTelemetryState, type SyntheticMemberDiagnostic, type SyntheticUsageSnapshot, type SyntheticUsageSnapshotProvider, type SyntheticUsageWait } from './syntheticRoutingTypes.js';
 
 type UsageAdmission = { headroom: number } | { refusal: string; state?: SubscriptionTelemetryState };
 
-export async function inspectSubscriptionLimits(member: SyntheticModelMember, provider: SyntheticUsageSnapshotProvider, waitMs?: number): Promise<UsageAdmission> {
+export async function inspectSubscriptionLimits(member: SyntheticModelMember, provider: SyntheticUsageSnapshotProvider, wait: SyntheticUsageWait = 'brief'): Promise<UsageAdmission> {
   const limits = member.usageLimits;
   if (!limits || (limits.sessionMaxPercent === undefined && limits.weeklyMaxPercent === undefined)) return { headroom: 1 };
 
-  const reading = provider.getReading ? await provider.getReading(member.directAgentAlias, limits, waitMs) : null;
+  const reading = provider.getReading ? await provider.getReading(member.directAgentAlias, limits, wait) : null;
   const snapshot = reading ? reading.snapshot : await provider.getSnapshot(member.directAgentAlias);
   if (!snapshot) {
     const state = reading?.state ?? 'unknown';

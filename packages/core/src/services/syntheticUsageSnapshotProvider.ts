@@ -5,7 +5,7 @@ import { accountUsageWindows } from './agentTankAccountUsage.js';
 import { loadAgentTankSettings } from '../config/configManager.js';
 import logger from '../utils/logger.js';
 import type { AgentStatusResponse } from './agentTankService.js';
-import type { SyntheticUsageReading, SyntheticUsageSnapshot, SyntheticUsageSnapshotProvider } from './syntheticRoutingTypes.js';
+import type { SyntheticUsageReading, SyntheticUsageSnapshot, SyntheticUsageSnapshotProvider, SyntheticUsageWait } from './syntheticRoutingTypes.js';
 
 const DEFAULT_USAGE_FRESHNESS_MS = 5 * 60_000;
 const NOT_FRESH = { snapshot: null } as const;
@@ -32,10 +32,10 @@ export class AliasSpecificAgentTankSnapshotProvider implements SyntheticUsageSna
     return (await this.getReading(directAgentAlias)).snapshot;
   }
 
-  async getReading(directAgentAlias: string, limits?: SyntheticUsageLimits, waitMs?: number): Promise<SyntheticUsageReading> {
+  async getReading(directAgentAlias: string, limits?: SyntheticUsageLimits, wait: SyntheticUsageWait = 'brief'): Promise<SyntheticUsageReading> {
     try {
       if (!(await this.loadSettings()).enabled) return { state: 'disabled', ...NOT_FRESH };
-      return this.fetchStatus ? await this.legacyReading(directAgentAlias, this.fetchStatus) : await this.accountReading(directAgentAlias, limits, waitMs);
+      return this.fetchStatus ? await this.legacyReading(directAgentAlias, this.fetchStatus) : await this.accountReading(directAgentAlias, limits, wait);
     } catch {
       logger.warn({ directAgentAlias }, 'Account-specific subscription usage unavailable');
       return { state: 'error', ...NOT_FRESH };
@@ -47,10 +47,11 @@ export class AliasSpecificAgentTankSnapshotProvider implements SyntheticUsageSna
     return Number.isFinite(age) && age >= -5_000 && age <= this.freshnessMs;
   }
 
-  private async accountReading(alias: string, limits?: SyntheticUsageLimits, waitMs?: number): Promise<SyntheticUsageReading> {
+  private async accountReading(alias: string, limits: SyntheticUsageLimits | undefined, wait: SyntheticUsageWait): Promise<SyntheticUsageReading> {
     const { readAccountUsageForAlias } = await import('./accountUsageSources.js');
     const project = (sample: UsageSample) => this.project(alias, { name: alias, usage: {}, windows: sample.windows }, new Date(sample.measuredAt));
-    const usage = await readAccountUsageForAlias(alias, { refresh: this.refresh, freshMs: this.freshnessMs, waitMs,
+    const usage = await readAccountUsageForAlias(alias, { refresh: this.refresh, freshMs: this.freshnessMs,
+      ...(this.refresh && wait === 'brief' ? { waitMs: 2_000 } : {}),
       retryPartial: limits ? sample => {
         const assessment = assessSubscriptionWindows(limits, project(sample));
         return 'state' in assessment && assessment.state === 'unknown';

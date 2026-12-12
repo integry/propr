@@ -8,7 +8,7 @@ import { loadSyntheticAgents } from '../config/configManager.js';
 import type { Agent, AgentExecutionResult, AgentTaskOptions, AnalysisResult, AnalyzeOptions } from '../agents/types.js';
 import logger from '../utils/logger.js';
 import { estimateTokens } from '../utils/tokenCalculation.js';
-import { SyntheticPoolExhaustedError, addKnownCost, analysisAttemptCost, isCapacityWaitFailure, isNonRetryableSyntheticFailure, withAnalysisSpend, type BeginSyntheticRoutingOptions, type SubscriptionTelemetryState, type SyntheticMemberDiagnostic, type SyntheticPhysicalSelection, type SyntheticRoutingServiceOptions, type SyntheticUsageSnapshotProvider } from './syntheticRoutingTypes.js';
+import { SyntheticPoolExhaustedError, addKnownCost, analysisAttemptCost, isCapacityWaitFailure, isNonRetryableSyntheticFailure, withAnalysisSpend, type BeginSyntheticRoutingOptions, type SubscriptionTelemetryState, type SyntheticMemberDiagnostic, type SyntheticPhysicalSelection, type SyntheticRoutingServiceOptions, type SyntheticUsageSnapshotProvider, type SyntheticUsageWait } from './syntheticRoutingTypes.js';
 import { inspectSubscriptionLimits, assertSubscriptionTelemetryReady } from './syntheticSubscriptionReadiness.js';
 import { AliasSpecificAgentTankSnapshotProvider } from './syntheticUsageSnapshotProvider.js';
 import { AgentCapacityError, agentAliasHasCapacity } from '../agents/agentCapacity.js';
@@ -18,8 +18,6 @@ export * from './syntheticRoutingTypes.js';
 export { AliasSpecificAgentTankSnapshotProvider } from './syntheticUsageSnapshotProvider.js';
 
 const DEFAULT_OUTPUT_RESERVE_TOKENS = 16_000;
-// Queue preflight can defer; a health check can retry. Execution must await the actual probe.
-const BRIEF_USAGE_WAIT_MS = 2_000;
 
 /**
  * Estimate every caller-provided field that can become part of an implementation
@@ -270,7 +268,7 @@ export class SyntheticRoutingService {
   private async inspectMember(
     member: SyntheticModelMember,
     session: SyntheticRoutingSession,
-    usageWaitMs?: number,
+    usageWait: SyntheticUsageWait,
   ): Promise<{ diagnostic: SyntheticMemberDiagnostic; eligible?: EligibleMember }> {
     const reject = (reason: string, telemetryState?: SubscriptionTelemetryState) => ({
       diagnostic: { memberId: member.id, directAgentAlias: member.directAgentAlias, model: member.model, eligible: false, reason,
@@ -285,7 +283,7 @@ export class SyntheticRoutingService {
     const hardLimit = getModelHardLimit(`${member.directAgentAlias}:${member.model}`);
     if (session.requiredTokens > hardLimit) return reject(`context window ${hardLimit} is below required ${session.requiredTokens} tokens`);
 
-    const usage = await inspectSubscriptionLimits(member, this.usageProvider, usageWaitMs);
+    const usage = await inspectSubscriptionLimits(member, this.usageProvider, usageWait);
     if ('refusal' in usage) return reject(usage.refusal, usage.state);
     return {
       diagnostic: { memberId: member.id, directAgentAlias: member.directAgentAlias, model: member.model, eligible: true, reason: 'eligible' },
@@ -296,7 +294,7 @@ export class SyntheticRoutingService {
   async assertSubscriptionUsageAvailable(session: SyntheticRoutingSession): Promise<void> {
     const synthetic = await this.loadSyntheticModel(session.requestedAgentAlias, session.requestedModel, session.callId);
     if (!synthetic?.agent.enabled || !synthetic.model.enabled || !synthetic.model.members.some(member => member.enabled && member.usageLimits)) return;
-    assertSubscriptionTelemetryReady(await Promise.all(synthetic.model.members.map(async member => (await this.inspectMember(member, session, BRIEF_USAGE_WAIT_MS)).diagnostic)));
+    assertSubscriptionTelemetryReady(await Promise.all(synthetic.model.members.map(async member => (await this.inspectMember(member, session, 'brief')).diagnostic)));
   }
 
   private async nextCursor(key: string): Promise<number> {
@@ -336,7 +334,8 @@ export class SyntheticRoutingService {
       }]);
     }
 
-    const inspected = await Promise.all(synthetic.model.members.map(member => this.inspectMember(member, session)));
+    // Unlike queue preflight, selection and mid-call failover cannot defer the job.
+    const inspected = await Promise.all(synthetic.model.members.map(member => this.inspectMember(member, session, 'probe')));
     const diagnostics = inspected.map(item => item.diagnostic);
     const eligible = inspected.flatMap(item => item.eligible ? [item.eligible] : []);
     if (eligible.length === 0) {
@@ -389,7 +388,7 @@ export class SyntheticRoutingService {
 
     if (!synthetic.agent.enabled || !synthetic.model.enabled) return false;
 
-    const inspected = await Promise.all(synthetic.model.members.map(member => this.inspectMember(member, session, BRIEF_USAGE_WAIT_MS)));
+    const inspected = await Promise.all(synthetic.model.members.map(member => this.inspectMember(member, session, 'brief')));
     const eligible = inspected.flatMap(item => item.eligible ? [item.eligible] : []);
     const candidates = [...eligible].sort((a, b) => {
       const priority = b.member.priority - a.member.priority;

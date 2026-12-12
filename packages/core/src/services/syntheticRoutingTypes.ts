@@ -14,9 +14,11 @@ export interface SyntheticUsageSnapshot {
 export type SubscriptionTelemetryState = 'fresh' | 'stale' | 'unknown' | 'error' | 'disabled' | 'wrong_account';
 export type SyntheticUsageReading = { state: SubscriptionTelemetryState; snapshot: SyntheticUsageSnapshot | null };
 
+export type SyntheticUsageWait = 'brief' | 'probe';
+
 export interface SyntheticUsageSnapshotProvider {
   getSnapshot(directAgentAlias: string): Promise<SyntheticUsageSnapshot | null>;
-  getReading?(directAgentAlias: string, limits?: SyntheticUsageLimits, waitMs?: number): Promise<SyntheticUsageReading>;
+  getReading?(directAgentAlias: string, limits?: SyntheticUsageLimits, wait?: SyntheticUsageWait): Promise<SyntheticUsageReading>;
 }
 
 export interface SyntheticMemberDiagnostic {
