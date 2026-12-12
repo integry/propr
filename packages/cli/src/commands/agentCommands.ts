@@ -45,6 +45,7 @@ function formatType(type: string): string {
     antigravity: "Antigravity",
     opencode: "OpenCode",
     vibe: "Mistral Vibe",
+    grok: "Grok",
     pi: "Pi",
   };
   return typeMap[type?.toLowerCase()] || type;
@@ -217,6 +218,7 @@ Agent Types:
   codex        OpenAI Codex models
   antigravity  Antigravity models
   opencode     OpenCode models
+  grok         Grok Build models
   vibe         Mistral Vibe models
   pi           Pi coding agent models (pi-<provider>/<model>)
 

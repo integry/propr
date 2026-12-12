@@ -22,7 +22,7 @@ export type CredentialRootResolution =
     | { root?: undefined; reason: CredentialRootRefusal };
 type Environment = Record<string, string | undefined>;
 
-const providers = new Set<string>(['codex', 'claude', 'antigravity', 'opencode', 'vibe', 'pi']);
+const providers = new Set<string>(['codex', 'claude', 'antigravity', 'opencode', 'vibe', 'pi', 'grok']);
 
 /**
  * The credential directory a provider container actually mounts, resolved by

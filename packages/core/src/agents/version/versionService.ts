@@ -29,7 +29,7 @@ import {
 } from './pypiClient.js';
 
 const PYPI_AGENT_TYPES = new Set<AgentType>(['vibe']);
-const INSTALLER_AGENT_TYPES = new Set<AgentType>(['antigravity']);
+const INSTALLER_AGENT_TYPES = new Set<AgentType>(['antigravity', 'grok']);
 
 /** One CLI version per CLI bundled in the unified agent image. */
 export type AgentCliVersionMatrix = Record<AgentType, string>;

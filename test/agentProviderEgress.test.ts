@@ -50,6 +50,10 @@ const CASES: Array<{ name: string; agent: AgentType; env: string[]; setup?: stri
         name: 'Codex (SSE stream)', agent: 'codex', env: ['OPENAI_API_KEY=sk-propr-egress-invalid', 'CODEX_API_KEY=sk-propr-egress-invalid'],
         command: `codex exec --ephemeral --skip-git-repo-check ${codexTransport('sse')} '${PROMPT}'`,
     },
+    {
+        name: 'Grok Build', agent: 'grok', env: ['XAI_API_KEY=xai-propr-egress-invalid'],
+        command: `grok -p '${PROMPT}' --output-format streaming-json -m grok-4.7`,
+    },
     { name: 'OpenCode', agent: 'opencode', env: ['ANTHROPIC_API_KEY=sk-ant-propr-egress-invalid'], command: `opencode run --model anthropic/claude-sonnet-4-5 '${PROMPT}'` },
     {
         // The entrypoint only rewrites `--prompt-file` when vibe is the container command, so call the

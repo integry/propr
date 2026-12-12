@@ -102,7 +102,7 @@ export type { PlanIssueSelectionAgent } from './config/planIssueDefaultSelection
 export { resolveConfiguredModel } from './config/configuredModel.js';
 export { resolveModelAlias, getDefaultModel, getPreferredModelForAgent, getModelShortName, getModelName, MODEL_ALIASES, MODEL_SHORT_NAMES, resolveLlmLabel, getOpenRouterId, getAgentTypeFromModel, resolveCustomLabel, getAllCustomLabels, findMatchingModel, resolveReviewModels, ReviewModelResolutionError, NoDefaultModelConfiguredError, UnknownAgentAliasError } from './config/modelAliases.js';
 export type { LlmLabelResolution, ReviewAssignment } from './config/modelAliases.js';
-export { CLAUDE_MODELS, CODEX_MODELS, ANTIGRAVITY_MODELS, OPENCODE_MODELS, VIBE_MODELS, PI_MODELS, ALL_MODELS, AGENT_MODELS, AGENT_DISPLAY, AGENT_DISPLAY_ORDER, MODEL_INFO_MAP, AGENT_DEFAULTS, typeBadgeColors } from './config/modelDefinitions.js';
+export { CLAUDE_MODELS, CODEX_MODELS, ANTIGRAVITY_MODELS, OPENCODE_MODELS, VIBE_MODELS, PI_MODELS, GROK_MODELS, ALL_MODELS, AGENT_MODELS, AGENT_DISPLAY, AGENT_DISPLAY_ORDER, MODEL_INFO_MAP, AGENT_DEFAULTS, typeBadgeColors } from './config/modelDefinitions.js';
 export type { AgentType as ModelAgentType, AgentDisplayInfo, ModelInfo } from './config/modelDefinitions.js';
 export { getEffectiveTokenLimit, getModelHardLimit, DEFAULT_CONTEXT_LEVEL, MIN_CONTEXT_LEVEL, MAX_CONTEXT_LEVEL, EFFECTIVE_MAX_RATIO, MODEL_LIMITS } from './config/modelLimits.js';
 export type { ContextLevel } from './config/modelLimits.js';
@@ -624,6 +624,8 @@ export { bundledProbeAgent } from './services/agentTankBundledSources.js';
 export { setLastKnownStore as setBundledLastKnownStore, type LastKnownStore as BundledLastKnownStore } from './services/agentTankBundledLastKnown.js';
 export type { BuildOpenCodePromptOptions, OpenCodeDockerArgsParams, OpenCodeEvent, ParsedOpenCodeOutput } from './agents/impl/openCodeUtils.js';
 export { VibeAgent, parseVibeConversationLog, parseVibeOutput } from './agents/impl/VibeAgent.js';
+export { grokStreamEvent } from './agents/impl/utils/grokOutput.js';
+export { GrokAgent } from './agents/impl/GrokAgent.js';
 export { PiAgent, parsePiConversationLog, parsePiOutput, isSuccessfulPiResult } from './agents/impl/PiAgent.js';
 export { buildPiCliArgs, buildPiDockerArgs } from './agents/impl/utils/piDockerArgsBuilder.js';
 export { buildPiAuthCheckDockerArgs, parsePiAuthCheckOutput } from './agents/impl/utils/piAuthCheck.js';

@@ -93,14 +93,25 @@ function antigravityMetrics(usage: UsageRecord): AgentTankUsageMetric[] {
     return rows;
 }
 
-const CODEX_SECTIONS = [
+type WindowSection = { readonly key: string; readonly label: string; readonly cycle: string };
+
+const CODEX_SECTIONS: readonly WindowSection[] = [
     { key: 'fiveHour', label: '5h limit', cycle: 'five_hour' },
     { key: 'weekly', label: 'Weekly limit', cycle: 'weekly' },
-] as const;
+];
 
-function codexSectionMetrics(source: UsageRecord, model: string | null): AgentTankUsageMetric[] {
+const GROK_SECTIONS: readonly WindowSection[] = [
+    { key: 'weekly', label: 'Weekly limit', cycle: 'weekly' },
+    { key: 'monthly', label: 'Monthly limit', cycle: 'monthly' },
+];
+
+function windowSectionMetrics(
+    source: UsageRecord,
+    model: string | null,
+    sections: readonly WindowSection[],
+): AgentTankUsageMetric[] {
     const rows: AgentTankUsageMetric[] = [];
-    for (const section of CODEX_SECTIONS) {
+    for (const section of sections) {
         const entry = source[section.key];
         if (!isRecord(entry)) continue;
         const percentUsed = isFiniteNumber(entry.percentUsed)
@@ -119,20 +130,29 @@ function codexSectionMetrics(source: UsageRecord, model: string | null): AgentTa
 }
 
 function codexMetrics(usage: UsageRecord): AgentTankUsageMetric[] {
-    const rows = codexSectionMetrics(usage, null);
+    const rows = windowSectionMetrics(usage, null, CODEX_SECTIONS);
     if (Array.isArray(usage.modelLimits)) {
         for (const limit of usage.modelLimits) {
             if (!isRecord(limit)) continue;
-            rows.push(...codexSectionMetrics(limit, typeof limit.name === 'string' && limit.name ? limit.name : 'Model'));
+            rows.push(...windowSectionMetrics(
+                limit,
+                typeof limit.name === 'string' && limit.name ? limit.name : 'Model',
+                CODEX_SECTIONS,
+            ));
         }
     }
     return rows;
+}
+
+function grokMetrics(usage: UsageRecord): AgentTankUsageMetric[] {
+    return windowSectionMetrics(usage, null, GROK_SECTIONS);
 }
 
 const EXTRACTORS: Record<string, (usage: UsageRecord) => AgentTankUsageMetric[]> = {
     claude: claudeMetrics,
     agy: antigravityMetrics,
     codex: codexMetrics,
+    grok: grokMetrics,
 };
 
 /**

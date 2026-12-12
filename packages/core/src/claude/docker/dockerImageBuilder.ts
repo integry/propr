@@ -52,6 +52,7 @@ function bundleBuildArgs(versions: AgentCliVersionMatrix): string[] {
         '--build-arg', `ANTIGRAVITY_CLI_VERSION=${versions.antigravity}`,
         '--build-arg', `OPENCODE_CLI_VERSION=${versions.opencode}`,
         '--build-arg', `VIBE_CLI_VERSION=${versions.vibe}`,
+        '--build-arg', `GROK_CLI_VERSION=${versions.grok}`,
         '--build-arg', `PI_CLI_VERSION=${versions.pi}`
     ];
 }

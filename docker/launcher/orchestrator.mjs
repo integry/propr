@@ -430,6 +430,7 @@ export function resolveConfig(env = process.env, overrides = {}) {
         hostCodexDir, hostAntigravityDir,
         hostOpencodeXdgDir, hostOpencodeDataDir,
         hostVibeDir, vibePromptCacheDir, hostVibePromptCacheDir,
+        hostGrokDir: get('HOST_GROK_DIR'),
         hostPiDir,
         hostGhPrivateKey,
         // Hosted UI tunnel settings (see resolution above). Defaults keep local
@@ -567,6 +568,10 @@ export function agentCredentialArgs(cfg, { opencodeDataReadWrite = false, readOn
     if (cfg.hostVibeDir) {
         args.push('-v', `${cfg.hostVibeDir}:${cfg.hostVibeDir}${readOnly ? ':ro' : ''}`);
         args.push('-e', `VIBE_CONFIG_PATH=${cfg.hostVibeDir}`);
+    }
+    if (cfg.hostGrokDir) {
+        args.push('-v', `${cfg.hostGrokDir}:${cfg.hostGrokDir}${readOnly ? ':ro' : ''}`);
+        args.push('-e', `GROK_CONFIG_PATH=${cfg.hostGrokDir}`);
     }
     if (cfg.hostPiDir) {
         args.push('-v', `${cfg.hostPiDir}:${cfg.hostPiDir}${readOnly ? ':ro' : ''}`);
@@ -2484,6 +2489,7 @@ export function validateEnv(cfg) {
         ['HOST_OPENCODE_XDG_DIR', cfg.hostOpencodeXdgDir],
         ['HOST_OPENCODE_DATA_DIR', cfg.hostOpencodeDataDir],
         ['HOST_VIBE_DIR', cfg.hostVibeDir],
+        ['HOST_GROK_DIR', cfg.hostGrokDir],
         ['HOST_PI_DIR', cfg.hostPiDir],
     ];
     const invalidCredential = credentialDirs

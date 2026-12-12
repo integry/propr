@@ -6,11 +6,12 @@ import { stripRemainingSuffix } from '../utils/usageMetricLabels';
 // Visible provider labels keyed by ProPR-facing provider key.
 const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   antigravity: 'Antigravity',
+  grok: 'Grok',
 };
 
 // Order providers appear in the status list. Codex must appear before Antigravity.
 // Unknown providers retain their original relative order after these.
-const PROVIDER_ORDER = ['claude', 'gemini', 'codex', 'antigravity'];
+const PROVIDER_ORDER = ['claude', 'gemini', 'codex', 'antigravity', 'grok'];
 
 export function getProviderDisplayName(name: string): string {
   return PROVIDER_DISPLAY_NAMES[name.toLowerCase()] ?? (name.charAt(0).toUpperCase() + name.slice(1));
@@ -255,6 +256,17 @@ export function getAllMetrics(agent: AgentUsageData): UsageMetric[] {
       resetsIn: weeklyData.resetsIn,
       historyKey: 'weekly',
       cycle: 'weekly'
+    });
+  }
+
+  // Grok monthly quota
+  if (agent.usage.monthly) {
+    metrics.push({
+      label: 'Monthly',
+      percent: agent.usage.monthly.percentUsed,
+      resetsIn: agent.usage.monthly.resetsIn,
+      historyKey: 'monthly',
+      cycle: 'monthly'
     });
   }
 

@@ -14,11 +14,11 @@ import type { BundledAgentTankEntry } from './agentTankBundledConfig.js';
 import type { ConfiguredAccounts } from './agentTankBundledLastKnown.js';
 
 /**
- * Agent Tank only knows these three providers (`SUPPORTED_PROVIDERS` upstream).
+ * Agent Tank only knows these providers (`SUPPORTED_PROVIDERS` upstream).
  * OpenCode and Vibe have no usage endpoint to read, so including them would
  * make the whole run exit non-zero on an "Unsupported agent provider" error.
  */
-const BUNDLED_SUPPORTED_TANK_AGENTS = new Set(['claude', 'codex', 'agy']);
+const BUNDLED_SUPPORTED_TANK_AGENTS = new Set(['claude', 'codex', 'grok', 'agy']);
 
 /** A generated config entry together with the bind source that feeds it. */
 export interface BundledCredentialSource {

@@ -373,7 +373,7 @@ export function parseStoredOutputContent(output: string): ParsedStoredOutput {
   return { parsed: null, rawFallback, format };
 }
 function parseStoredOutputWithFormat(output: string, format: StoredOutputFormat, rawFallback: ConversationResult | null): ParsedStoredOutput {
-  if (format === 'codex' && hasCodexAppServerNotification(output)) {
+  if (format === 'grok' || (format === 'codex' && hasCodexAppServerNotification(output))) {
     const appServerOutput = parseRedisOutput(output.split('\n').filter(line => line.trim()));
     return {
       parsed: {

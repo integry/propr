@@ -38,6 +38,7 @@ ANTIGRAVITY_CLI_RELEASE_ID="${ANTIGRAVITY_CLI_RELEASE_ID:-5974023193100288}"
 ANTIGRAVITY_CLI_SHA512="${ANTIGRAVITY_CLI_SHA512:-011437903a2f6ecd91e7ad84730a8601429ae143efdbd3ffe1878147674bd5d083a692d6af5324dd85bb81806d7e78deacf0b97b2cb24e5a75711699597ebc11}"
 OPENCODE_CLI_VERSION="${OPENCODE_CLI_VERSION:-2.5.1}"
 VIBE_CLI_VERSION="${VIBE_CLI_VERSION:-3.2.2}"
+GROK_CLI_VERSION="${GROK_CLI_VERSION:-2.0.13}"
 PI_CLI_VERSION="${PI_CLI_VERSION:-1.9.0}"
 # Keep this default identical to the ARG default in Dockerfile.agent: only the
 # Dockerfile literal participates in the agent bundle content hash, so a
@@ -78,6 +79,7 @@ AGENT_BUNDLE_CONTENT_FILES=(
   scripts/opencode-run.sh
   scripts/vibe-entrypoint.sh
   scripts/vibe-prompt-file-runner.py
+  scripts/grok-entrypoint.sh
   scripts/pi-entrypoint.sh
   scripts/pi-credentials.py
   scripts/gh-wrapper.sh
@@ -121,11 +123,12 @@ resolve_agent_bundle_tag() {
   ANTIGRAVITY_CLI_VERSION="$ANTIGRAVITY_CLI_VERSION" \
   OPENCODE_CLI_VERSION="$OPENCODE_CLI_VERSION" \
   VIBE_CLI_VERSION="$VIBE_CLI_VERSION" \
+  GROK_CLI_VERSION="$GROK_CLI_VERSION" \
   PI_CLI_VERSION="$PI_CLI_VERSION" \
     node --input-type=module -e '
       import crypto from "node:crypto";
       import fs from "node:fs";
-      const types = ["claude", "codex", "antigravity", "opencode", "vibe", "pi"];
+      const types = ["claude", "codex", "antigravity", "opencode", "vibe", "pi", "grok"];
       const versions = Object.fromEntries(types.map(type => [
         type,
         process.env[`${type.toUpperCase()}_CLI_VERSION`]
@@ -637,6 +640,7 @@ build_image() {
         "--build-arg" "ANTIGRAVITY_CLI_SHA512=$ANTIGRAVITY_CLI_SHA512"
         "--build-arg" "OPENCODE_CLI_VERSION=$OPENCODE_CLI_VERSION"
         "--build-arg" "VIBE_CLI_VERSION=$VIBE_CLI_VERSION"
+        "--build-arg" "GROK_CLI_VERSION=$GROK_CLI_VERSION"
         "--build-arg" "PI_CLI_VERSION=$PI_CLI_VERSION"
         "--build-arg" "AGENT_TANK_CLI_VERSION=$AGENT_TANK_CLI_VERSION"
       )

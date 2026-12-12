@@ -13,9 +13,9 @@ import type { ReasoningLevel } from "@propr/shared";
 /**
  * Agent type identifier.
  */
-export type AgentType = "claude" | "codex" | "antigravity" | "opencode" | "vibe" | "pi";
+export type AgentType = "claude" | "codex" | "antigravity" | "opencode" | "vibe" | "pi" | "grok";
 
-export const AGENT_TYPES: readonly AgentType[] = ["claude", "codex", "antigravity", "opencode", "vibe", "pi"] as const;
+export const AGENT_TYPES: readonly AgentType[] = ["claude", "codex", "antigravity", "opencode", "vibe", "pi", "grok"] as const;
 
 // Keep in sync with the core unified agent image name.
 const AGENT_IMAGE_NAME = "propr/agent";

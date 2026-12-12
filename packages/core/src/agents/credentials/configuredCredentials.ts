@@ -73,6 +73,7 @@ export function environmentCredentialPresent(
     const envVars = agent.envVars ?? {};
     const apiKeyEnv = providerCredentialManifest(agent.type, 'config')?.apiKeyEnv ?? [];
     if (apiKeyEnv.some(name => envVars[name]?.trim())) return true;
+    if (agent.type === 'grok') return Boolean((options.env ?? process.env).XAI_API_KEY?.trim());
     if (agent.type === 'vibe') {
         return Boolean((options.env ?? process.env).MISTRAL_API_KEY?.trim())
             || Boolean(options.settings && getMistralApiKeyFromSettings(options.settings));

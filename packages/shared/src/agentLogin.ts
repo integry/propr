@@ -17,6 +17,7 @@ const MANAGED_CONFIG_SUFFIXES = {
   codex: '.codex',
   antigravity: '.gemini',
   opencode: '.config/opencode',
+  grok: '.grok',
   pi: '.pi/agent',
 } as const satisfies Record<LoginableAgentType, string>;
 
@@ -114,6 +115,7 @@ export const AGENT_LOGIN_DESCRIPTORS = {
     command: ['opencode', 'auth', 'login'],
     additionalCredentialStore: 'opencode-data',
   },
+  grok: { type: 'grok', containerConfigPath: '/home/node/.grok', command: ['grok', 'login', '--device-auth'] },
   pi: {
     type: 'pi',
     containerConfigPath: '/home/node/.pi/agent',
