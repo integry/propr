@@ -27,3 +27,15 @@ export class PlanImportInputError extends PlanningFailedError {
     this.name = 'PlanImportInputError';
   }
 }
+
+/** Only fixed, path-free messages from this class may be shown to draft owners. */
+export class PlannerTextSourceError extends PlanningFailedError {
+  constructor(reason: 'unreadable' | 'partial' | 'size') {
+    super({
+      unreadable: 'A text attachment could not be read. Remove it and attach a UTF-8 copy before generating.',
+      partial: 'A text attachment was truncated by an earlier upload. Remove it and reattach the complete source before generating.',
+      size: 'Text attachments exceed the selected context budget. Shorten them or increase the context size before generating.',
+    }[reason]);
+    this.name = 'PlannerTextSourceError';
+  }
+}

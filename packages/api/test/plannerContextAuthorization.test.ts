@@ -31,6 +31,8 @@ function inaccessibleRepositoryError(): Error & { status: number } {
 async function createPlannerDatabase(contextRepositories: string[]): Promise<Knex> {
   const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
   await database.schema.createTable('task_drafts', table => {
+    table.text('attachments');
+    table.text('initial_prompt');
     table.text('draft_id').primary();
     table.text('user_id').notNullable();
     table.text('repository').notNullable();
@@ -218,4 +220,24 @@ test('import verifies only the target repository and starts without setting up a
   } finally {
     await database.destroy();
   }
+});
+
+test('normal Generate returns an actionable client error before setup or starting a run for an unreadable text source', async () => {
+  const database = await createPlannerDatabase([]);
+  try {
+    await database('task_drafts').where({ draft_id: 'draft-1' }).update({
+      status: 'draft', attachments: JSON.stringify([{ type: 'text', originalName: 'spec.md', storedPath: 'private/missing' }]),
+    });
+    const handler = createGenerateHandler(database, {
+      hasRunningContainer: async () => false, resolveMetadataToken: async () => 'user-grant', verifyRepositoryAccess: async () => {},
+      setupRepository: async () => assert.fail('should not prepare worktree'),
+      runGeneration: async () => assert.fail('should not call the agent'),
+    });
+    const recorder = responseRecorder();
+    await handler({ user: { id: 'user-1' }, body: { draftId: 'draft-1', generationModel: 'codex:gpt-5.3-codex' } } as Request, recorder.response);
+    assert.equal(recorder.record.status, 400);
+    assert.match(JSON.stringify(recorder.record.body), /attach a UTF-8 copy/);
+    assert.doesNotMatch(JSON.stringify(recorder.record.body), /private\/missing/);
+    assert.equal((await database('task_drafts').where({ draft_id: 'draft-1' }).first()).status, 'draft');
+  } finally { await database.destroy(); }
 });

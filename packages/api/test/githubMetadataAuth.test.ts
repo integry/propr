@@ -275,6 +275,8 @@ test('planner metadata refreshes a browser token rejected before its recorded ex
 
 test('planner authorization refreshes a browser token rejected before its recorded expiry', async () => {
   await database.schema.createTable('task_drafts', table => {
+    table.text('attachments');
+    table.text('initial_prompt');
     table.text('draft_id').primary();
     table.text('user_id').notNullable();
     table.text('repository').notNullable();
