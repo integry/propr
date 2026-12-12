@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { beforeEach, mock, test } from 'node:test';
+import { commitDispatchPublication, publishDispatchChildren } from '../packages/core/src/queue/issueDispatch.js';
 import { isBookkeepingCancellation } from '../packages/core/src/utils/workerStateManager.types.js';
 import { formatRetryTime, hoursUntil } from '../packages/core/src/utils/scheduling.js';
 
@@ -42,6 +43,7 @@ function fakeThread(initial: Comment[] = []) {
 
 const jobs = new Map<string, any>();
 await mock.module('@propr/core', { namedExports: {
+    commitDispatchPublication, publishDispatchChildren,
     isBookkeepingCancellation,
     issueQueue: {
         add: async (name: string, data: any, opts: any) => {

@@ -4,7 +4,7 @@ import type { Logger } from 'pino';
 import { handleError } from '@propr/core';
 import { withRetry, retryConfigs } from '@propr/core';
 import { getAiPrimaryTag, getDefaultModel, resolveLlmLabel, NoDefaultModelConfiguredError } from '@propr/core';
-import { issueQueue, type IssueJobData } from '@propr/core';
+import { getIssueQueue, enqueueIssueDispatch, type IssueJobData } from '@propr/core';
 import { checkAndMigrateRepository } from '@propr/core';
 import { Redis } from 'ioredis';
 
@@ -63,7 +63,6 @@ interface ActivityLog {
 }
 
 interface EnqueueOptions {
-    correlationId: string;
     correlatedLogger: Logger;
     modelName: string;
     agentAlias: string;
@@ -206,8 +205,7 @@ async function enqueueIssueForModel(
     repoFullName: string,
     options: EnqueueOptions
 ): Promise<void> {
-    const { correlationId, correlatedLogger, modelName, agentAlias } = options;
-    const jobId = `issue-${issue.repoOwner}-${issue.repoName}-${issue.number}-${agentAlias}-${modelName}`;
+    const { correlatedLogger, modelName, agentAlias } = options;
     // This legacy poller does not resolve the label-applier's stable GitHub ID.
     // Leave userId absent so user-scoped queue views exclude the unowned job.
     const issueJob: IssueJobData = {
@@ -219,17 +217,9 @@ async function enqueueIssueForModel(
         correlationId: generateCorrelationId()
     };
 
-    const addToQueueWithRetry = () => withRetry(
-        () => issueQueue.add('processGitHubIssue', issueJob, {
-            jobId,
-            attempts: 3,
-            backoff: { type: 'exponential', delay: 2000 },
-        }),
-        { ...retryConfigs.redis, correlationId },
-        `add_issue_to_queue_${issue.number}_${modelName}`
-    );
-
-    await addToQueueWithRetry();
+    const { row, created } = await enqueueIssueDispatch(issueJob, await getIssueQueue());
+    if (!created) return;
+    const jobId = row.dispatch_id;
 
     try {
         const activity: ActivityLog = {
@@ -253,7 +243,6 @@ async function enqueueIssueForModel(
 async function processIssue(
     issue: DetectedIssue,
     repoFullName: string,
-    correlationId: string,
     correlatedLogger: Logger
 ): Promise<void> {
     correlatedLogger.info({
@@ -261,19 +250,11 @@ async function processIssue(
         issueUrl: issue.url, repository: repoFullName, targetConfigs: issue.targetConfigs
     }, 'Detected eligible issue');
 
-    for (const config of issue.targetConfigs) {
-        correlatedLogger.info({ issueId: issue.id, issueNumber: issue.number, repository: repoFullName, agent: config.agent, model: config.model }, `Enqueueing job for agent: ${config.agent}, model: ${config.model}`);
-        try {
-            await enqueueIssueForModel(issue, repoFullName, {
-                correlationId,
-                correlatedLogger,
-                modelName: config.model,
-                agentAlias: config.agent
-            });
-        } catch (error) {
-            handleError(error, `Failed to add issue ${issue.number} with agent ${config.agent} model ${config.model} to queue`, { correlationId });
-        }
-    }
+    // The parent dispatcher expands all current model and base labels.
+    const config = issue.targetConfigs[0];
+    if (config) await enqueueIssueForModel(issue, repoFullName, {
+        correlatedLogger, modelName: config.model, agentAlias: config.agent,
+    });
 }
 
 export async function pollForIssues(
@@ -294,7 +275,7 @@ export async function pollForIssues(
             const issues = await fetchIssuesForRepo(octokit, repoFullName, correlationId);
 
             for (const issue of issues) {
-                await processIssue(issue, repoFullName, correlationId, correlatedLogger);
+                await processIssue(issue, repoFullName, correlatedLogger);
                 allDetectedIssues.push(issue);
             }
 

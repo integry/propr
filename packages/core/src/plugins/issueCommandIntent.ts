@@ -244,7 +244,7 @@ export async function withdrawIssueCommandIntent(redis: Pick<Redis, 'eval'>, key
 }
 
 /**
- * Whether the job stored under the issue's deterministic ID is the one the
+ * Whether the job stored under the dispatch ID is the one the
  * caller queued, carrying its command. Adding a job whose ID is taken keeps
  * the existing job and its data (for example a delayed retry of the issue's
  * ordinary task), so a successful add is no evidence on its own.
@@ -257,7 +257,7 @@ export function issueJobCarriesCommand(stored: unknown, queued: { correlationId?
 
 /**
  * Durable evidence that a job carries a claimed command, read from the issue
- * queue: the data of the job stored under the issue's deterministic job ID
+ * queue: the data of the issue's current dispatch job
  * (null or undefined when there is none).
  */
 export interface IssueCommandJobEvidence {
@@ -454,7 +454,8 @@ export async function carryClaimedIssueCommand(
   let carried = false;
   try {
     await job.add();
-    carried = issueJobCarriesCommand(await job.storedJobData(), job.queued);
+    const stored = await job.storedJobData();
+    carried = issueJobCarriesToken(stored, claimed.intent.token) || issueJobCarriesCommand(stored, job.queued);
     if (carried) log.info({ ...context, command: claimed.intent.pluginCommand.command }, 'Queued the plugin command whose own enqueue failed');
     else log.warn(context, 'The issue job ID is held by other work; the plugin command stays pending');
   } finally {

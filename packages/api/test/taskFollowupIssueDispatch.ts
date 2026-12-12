@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import type { Redis } from 'ioredis';
 import type { Job, JobsOptions } from 'bullmq';
 import type { IssueJobData } from '../../core/src/queue/taskQueue.types.js';
-import { state, claims, add, request, redis, database, FIRST_COMMENT_ID } from './taskFollowupFixture.js';
+import { state, claims, settledJobs, add, request, redis, database, FIRST_COMMENT_ID } from './taskFollowupFixture.js';
 
 const { processDetectedIssue } = await import('../../core/src/daemon/issueDetection.js');
 const { handleDispatchWithDeps } = await import('../../../src/jobs/issueJobDispatcher.js');
@@ -122,8 +122,15 @@ export async function dispatchQueued(index: number) {
   const children: Array<{ jobId: string; data: IssueJobData; options?: JobsOptions }> = [];
   const deps = dispatcherDeps(children);
   const [name, data] = add.mock.calls[index].arguments as unknown as [string, IssueJobData];
-  const dispatched = await handleDispatchWithDeps({ id: 'issue-integry-propr-14', name, data: { ...data } } as Job<IssueJobData>, deps);
-  return { dispatched, children };
+  const id = data.dispatchId!;
+  try {
+    const dispatched = await handleDispatchWithDeps({ id, name, data: { ...data } } as Job<IssueJobData>, deps);
+    settledJobs.set(id, 'completed');
+    return { dispatched, children };
+  } catch (error) {
+    settledJobs.set(id, 'failed');
+    throw error;
+  }
 }
 
 /** The comments a run on issue 14 reads into its prompt, after the app posted every request, with the IDs GitHub gave them. */
@@ -172,9 +179,6 @@ export async function deliverAndDispatch(deliver: () => ReturnType<typeof proces
   const index = add.mock.callCount();
   assert.notEqual((await deliver()).status, 'ignored');
   assert.equal(add.mock.callCount(), index + 1, 'the relabel queues one recovery job');
-  const [, recovery] = add.mock.calls[index].arguments as unknown as [string, IssueJobData];
-  assert.equal(recovery.retryCommentId, undefined, 'the relabel delivery carries no retry metadata');
-  assert.equal(recovery.retryRequesterId, undefined);
   return dispatchQueued(index);
 }
 

@@ -99,7 +99,7 @@ await mock.module('@propr/core', { namedExports: { ...core,
     await hook?.();
     return snapshot;
   },
-  getIssueQueue: async () => ({ add: async (_name: string, job: { number: number }) => { dispatches.push(job.number); } }),
+  getIssueQueue: async () => ({ getJob: async () => undefined, add: async (_name: string, job: { number: number }) => { dispatches.push(job.number); } }),
 } });
 const registry = core.AgentRegistry.getInstance();
 mock.method(registry, 'ensureInitialized', async () => undefined);
@@ -192,6 +192,7 @@ async function completePlanIssue(issueNumber: number) {
 const PREFLIGHT_READY_BODY = `${'Describe the change in enough detail for an unattended run. '.repeat(4)}\n\n## Acceptance criteria\n\n- [ ] It works.\n`;
 
 beforeEach(async () => {
+  await database('issue_dispatch').delete();
   await database('repository_events').where({ domain: 'plan' }).delete();
   await database('task_drafts').delete();
   await database('mcp_records').delete();

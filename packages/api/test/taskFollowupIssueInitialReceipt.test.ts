@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Job, JobsOptions } from 'bullmq';
 import type { IssueJobData } from '../../core/src/queue/taskQueue.types.js';
-import { state, claims, add, postFollowup, applyLabels, HUMAN_ACTOR_ID, FIRST_COMMENT_ID } from './taskFollowupFixture.js';
+import { state, claims, add, acceptedJobs, postFollowup, applyLabels, HUMAN_ACTOR_ID, FIRST_COMMENT_ID } from './taskFollowupFixture.js';
 import {
   openRequests, dispatchQueued, dispatcherDeps, promptFor, onIssue, deliverAndDispatch, pollDelivery, dedupKey, requestChildId, consumedTrigger, receiptRecorded,
 } from './taskFollowupIssueDispatch.js';
@@ -38,8 +38,9 @@ async function initialDispatchWithoutReceipt() {
     }
   } finally {
     state.recordDispatchFails = false;
+    acceptedJobs.delete(data.dispatchId!);
   }
-  assert.deepEqual(children.map(ownership), Array.from({ length: 3 }, () => [ORDINARY_CHILD, 'submitter', undefined, undefined]),
+  assert.deepEqual(children.map(ownership), Array.from({ length: 3 }, () => [`${data.dispatchId}-claude-claude-opus-5-5-main`, 'submitter', undefined, undefined]),
     'every attempt adds the submitter\'s ordinary child, which the queue deduplicates');
   assert.equal(await receiptRecorded(), false, 'the receipt is still not recorded');
   assert.equal(await consumedTrigger(), null);
@@ -84,7 +85,7 @@ test('an initial dispatch that records its receipt runs the submitter\'s ordinar
     assert.notEqual((await pollDelivery()).status, 'ignored');
     const initial = await dispatchQueued(index);
     assert.equal(initial.dispatched.status, 'dispatched');
-    assert.deepEqual(initial.children.map(ownership), [[ORDINARY_CHILD, 'submitter', undefined, undefined]], 'a delivery without a request is the submitter\'s');
+    assert.deepEqual(initial.children.map(ownership), [[`${initial.children[0].data.dispatchId}-claude-claude-opus-5-5-main`, 'submitter', undefined, undefined]], 'a delivery without a request is the submitter\'s');
     assert.equal(await receiptRecorded(), true);
     assert.equal(await consumedTrigger(), String(state.timeline.at(-1)!.id));
 

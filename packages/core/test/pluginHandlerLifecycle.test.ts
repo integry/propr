@@ -422,12 +422,13 @@ test('the GitHub backend rechecks the installation after the App client or the q
   const backend = githubPluginProprBackend({
     database: f.database, signal, authorize,
     github: async () => ({ request: async (route: string) => { sent.push(route); return { data: { number: 1, html_url: 'u' } }; } }),
-    issueQueue: async () => ({ add: async (_name: string, _data: unknown, options: Record<string, unknown>) => { sent.push(String(options.jobId)); } }),
+    issueQueue: async () => ({ getJob: async () => undefined, add: async (_name: string, _data: unknown, options: Record<string, unknown>) => { sent.push(String(options.jobId)); } }),
   });
   // A live installation is served.
   assert.equal((await backend.createIssue('owner/allowed', { title: 't', body: 'b', labels: [] })).number, 1);
-  assert.equal((await backend.createTask('owner/allowed', 3, { requestedBy: 'plugin:x' })).jobId, 'issue-owner-allowed-3');
-  assert.deepEqual(sent, ['POST /repos/{owner}/{repo}/issues', 'issue-owner-allowed-3']);
+  const { jobId } = await backend.createTask('owner/allowed', 3, { requestedBy: 'plugin:x' });
+  assert.match(jobId, /^issue-owner-allowed-3-[0-9a-f-]+$/);
+  assert.deepEqual(sent, ['POST /repos/{owner}/{repo}/issues', jobId]);
   sent.length = 0;
 
   // Uninstalled while the App token is fetched and while the queue is initialized.
@@ -435,7 +436,7 @@ test('the GitHub backend rechecks the installation after the App client or the q
   const heldBackend = githubPluginProprBackend({
     database: f.database, signal, authorize,
     github: async () => { await held.token.promise; return { request: async (route: string) => { sent.push(route); return { data: {} }; } }; },
-    issueQueue: async () => { await held.queue.promise; return { add: async (_n: string, _d: unknown, options: Record<string, unknown>) => { sent.push(String(options.jobId)); } }; },
+    issueQueue: async () => { await held.queue.promise; return { getJob: async () => undefined, add: async (_n: string, _d: unknown, options: Record<string, unknown>) => { sent.push(String(options.jobId)); } }; },
   });
   const issue = heldBackend.createIssue('owner/allowed', { title: 't', body: 'b', labels: [] });
   const task = heldBackend.createTask('owner/allowed', 3, { requestedBy: 'plugin:x' });
@@ -567,7 +568,7 @@ test('the GitHub backend rechecks the installation\'s enabled state, grants and 
   const backend = githubPluginProprBackend({
     database: f.database, signal: new AbortController().signal, authorize,
     github: async () => { await held.token.promise; return { request: async (route: string) => { sent.push(route); return { data: { number: 1, html_url: 'u', id: 5 } }; } }; },
-    issueQueue: async () => { await held.queue.promise; return { add: async (_n: string, _d: unknown, options: Record<string, unknown>) => { sent.push(String(options.jobId)); } }; },
+    issueQueue: async () => { await held.queue.promise; return { getJob: async () => undefined, add: async (_n: string, _d: unknown, options: Record<string, unknown>) => { sent.push(String(options.jobId)); } }; },
   });
   // The limit changes to exclude owner/allowed while the App token is fetched and the queue is initialized: nothing for it is sent, a call on owner/second is.
   const refused = [backend.createIssue('owner/allowed', { title: 't', body: 'b', labels: [] }), backend.createTask('owner/allowed', 3, { requestedBy: 'plugin:x' }), backend.addLabel('owner/allowed', 3, 'late')];

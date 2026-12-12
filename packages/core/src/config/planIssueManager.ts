@@ -220,7 +220,8 @@ export async function getPlanIssue(draftId: string, issueNumber: number): Promis
 export async function updatePlanIssue(
     draftId: string,
     issueNumber: number,
-    updates: UpdatePlanIssueInput
+    updates: UpdatePlanIssueInput,
+    dispatchId?: string
 ): Promise<PlanIssue | null> {
     try {
         const updateData: Record<string, unknown> = {
@@ -232,8 +233,12 @@ export async function updatePlanIssue(
             if (updates[field] !== undefined) updateData[field] = updates[field];
         }
 
-        await updatePlanIssuesWithStatusJournal(rows => rows.where({ draft_id: draftId, issue_number: issueNumber }),
-            updateData, updates.status);
+        const updated = await updatePlanIssuesWithStatusJournal(rows => {
+            const target = rows.where({ draft_id: draftId, issue_number: issueNumber });
+            return dispatchId ? target.where({ dispatch_id: dispatchId })
+                .whereExists(db('issue_dispatch').where({ dispatch_id: dispatchId }).whereNot('state', 'terminal')).whereIn('status', [PlanIssueStatus.PENDING, PlanIssueStatus.PROCESSING]) : target;
+        }, updateData, updates.status);
+        if (!updated && dispatchId) return null;
 
         const issue = await db('plan_issues')
             .where({ draft_id: draftId, issue_number: issueNumber })

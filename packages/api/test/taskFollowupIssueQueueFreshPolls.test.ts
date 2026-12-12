@@ -24,13 +24,13 @@ for (const [routing, backed, later] of [['issue-only', false, false], ['issue-on
         state.consumeFails = true;
         assert.equal((await postFollowup({ body: 'First instructions' }, 'failed-issue-task')).json.state, 'queued');
         // The child fails at once; the dispatch's retry recognizes its run but cannot settle it, and the parent
-        // carrying the request's metadata completes and is removed.
+        // carrying the request's metadata completes.
         assertFailedAttempt(await live.settled(), /database is locked/);
         assert.equal((await live.childSettled()).event, 'failed');
         assertCompleted(await live.settled(), alreadyDispatched(backed));
         await live.drained();
         const childId = await requestChildId();
-        assert.equal(await live.queue.getJob(JOB_ID), undefined, 'the original parent is gone');
+        assert.equal(await (await live.queue.getJob(JOB_ID))?.getState(), 'completed', 'the dispatcher retains its outcome');
         assert.equal((await openRequests()).length, 1, 'the request is still open');
         assert.equal((await runRecords()).length, 1, 'with the record of its run');
 
@@ -55,7 +55,7 @@ for (const [routing, backed, later] of [['issue-only', false, false], ['issue-on
         assertChildRun(live.runs[0], { jobId: childId, requester: 'user-1', commentId: FIRST_COMMENT_ID, instructions: /First instructions/ });
         if (later) {
           const ordinary = live.runs[1];
-          assert.equal(ordinary.jobId, 'issue-integry-propr-14-claude-claude-opus-5-5-main', 'an ordinary run of the issue');
+          assert.equal(ordinary.jobId, `${ordinary.data.dispatchId}-claude-claude-opus-5-5-main`, 'an ordinary run of the issue');
           assert.deepEqual([ordinary.data.userId, ordinary.data.retryRequesterId, ordinary.data.retryCommentId], ['99', undefined, undefined]);
         }
         assert.deepEqual(live.children.map(child => child.jobId).slice(0, 1), [childId]);
@@ -85,7 +85,7 @@ test('an issue-only retry\'s consumed trigger stays settled for fresh polls afte
       assert.equal((await live.childSettled()).event, 'completed');
       await live.drained();
       const childId = await requestChildId();
-      assert.equal(await live.queue.getJob(childId), undefined, 'the finished child is removed');
+      assert.equal(await (await live.queue.getJob(childId))?.getState(), 'completed');
       assert.deepEqual(await openRequests(), [], 'the request is recorded consumed');
       assert.equal((await retiredRecords()).length, 1, 'its run\'s record is retired as its tombstone');
 
@@ -127,7 +127,7 @@ test('an issue-only retry\'s consumed trigger stays settled for fresh polls afte
       assert.equal(live.runs.length, 2);
       assertChildRun(live.runs[0], { jobId: childId, requester: 'user-1', commentId: FIRST_COMMENT_ID, instructions: /First instructions/ });
       const ordinary = live.runs[1];
-      assert.equal(ordinary.jobId, 'issue-integry-propr-14-claude-claude-opus-5-5-main', 'an ordinary run of the issue');
+      assert.equal(ordinary.jobId, `${ordinary.data.dispatchId}-claude-claude-opus-5-5-main`, 'an ordinary run of the issue');
       assert.deepEqual([ordinary.data.userId, ordinary.data.retryRequesterId, ordinary.data.retryCommentId], ['99', undefined, undefined]);
       assert.doesNotMatch(ordinary.prompt, /First instructions/);
     });
@@ -166,7 +166,7 @@ test('an issue-only follow-up suspended after its claim, which reserves and runs
       state.now += 60_000;
 
       // Follow-up B, requested later, reserves the issue, publishes E2 and runs; its request is recorded consumed,
-      // and its child and parent finish and are removed.
+      // and its child and parent finish.
       const followupB = await postFollowup({ body: 'Second instructions' }, 'failed-issue-task', 'user-2');
       assert.equal(followupB.json.state, 'queued', String(followupB.json.message ?? followupB.json.error));
       const commentB = FIRST_COMMENT_ID;
@@ -175,8 +175,8 @@ test('an issue-only follow-up suspended after its claim, which reserves and runs
       assert.equal((await live.childSettled()).event, 'completed');
       await live.drained();
       assert.deepEqual(await openRequests(), [], 'B is recorded consumed');
-      assert.equal(await live.queue.getJob(JOB_ID), undefined, 'B\'s parent is removed');
-      assert.equal(await live.queue.getJob(await requestChildId(commentB)), undefined, 'and so is its child');
+      assert.equal(await (await live.queue.getJob(JOB_ID))?.getState(), 'completed', 'the dispatcher retains its outcome');
+      assert.equal(await (await live.queue.getJob(await requestChildId(commentB)))?.getState(), 'completed');
       assert.deepEqual(await runRecordOf(live, commentB), { receiptEventId: String(e2) }, 'B\'s retired record names E2');
 
       // A resumes from its accepted claim. No request is owed, so it reserves the issue after B, with the earlier
@@ -241,7 +241,7 @@ test('an issue-only follow-up suspended after its claim, which reserves and runs
       await live.drained();
       assert.equal(live.runs.length, 3, 'the later trigger ran once');
       const ordinary = live.runs[2];
-      assert.equal(ordinary.jobId, 'issue-integry-propr-14-claude-claude-opus-5-5-main', 'an ordinary run of the issue');
+      assert.equal(ordinary.jobId, `${ordinary.data.dispatchId}-claude-claude-opus-5-5-main`, 'an ordinary run of the issue');
       assert.deepEqual([ordinary.data.userId, ordinary.data.retryRequesterId, ordinary.data.retryCommentId], ['99', undefined, undefined]);
       assert.doesNotMatch(ordinary.prompt, /First instructions|Second instructions/);
       assert.equal(live.children.length, 3);

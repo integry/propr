@@ -1,3 +1,4 @@
+import { up as issueDispatch } from '../src/db/migrations/20261206020000_issue_dispatch.js';
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import knex, { type Knex } from 'knex';
@@ -21,6 +22,8 @@ async function fixture() {
   const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
   await up(database);
   await identityMigration(database);
+  await database.schema.createTable('plan_issues', t => t.increments('id'));
+  await issueDispatch(database);
   const row = await insertTaskSubmission(database, { user_id: '297689653', submission_key: 'key-1', payload_hash: 'hash', repository: 'owner/repo',
     payload: JSON.stringify({ instruction: 'Audit the repository', agentAlias: 'astra', model: 'gpt-6-astra', routingLabel: 'llm-astra', trigger: 'AI', username: 'ultrafix' }),
     attachments: JSON.stringify([{ id: 'a1', originalName: 'notes.txt', mimeType: 'text/plain', content: 'bm90ZXM=', extension: '.txt' }]) });
@@ -54,7 +57,7 @@ test('an intake job that exhausts its attempts before its processor runs makes t
     assert.equal(await finalizeSubmissionIntakeFailure(intakeJob(id), new Error(ADMISSION), finalizerDeps(database)), 'recorded');
     const failed = await read(database, id);
     assert.equal(failed.state, 'failed');
-    assert.match(failed.error!, /^Implementation did not start after 3 attempts: Worktree disk pressure: admission reserve unavailable; data retained\. /);
+    assert.match(failed.error!, /^Implementation intake failed after 3 attempts: Worktree disk pressure: admission reserve unavailable; data retained\. /);
     assert.match(failed.error!, /Retry agent starts this same issue again without creating another/);
     // The issue, identity, owner, selection and attachments are kept as they were.
     assert.equal(failed.issue_number, 34);

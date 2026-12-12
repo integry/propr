@@ -4,7 +4,7 @@ import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { after, beforeEach, mock } from 'node:test';
 import type { Request, Response } from 'express';
-import knex from 'knex';
+import { issueDispatchSchema } from '../../core/test/helpers/issueDispatchSchema.js';
 import type { Redis } from 'ioredis';
 import type { JobsOptions } from 'bullmq';
 import type { IssueCommentEvent } from '@octokit/webhooks-types';
@@ -95,14 +95,17 @@ const redis = {
   rpush: mock.fn(async (...args: [string, string]) => { assert.equal(args.length, 2); return 1; }),
   expire: async () => 1,
   smembers: async () => [],
+  exists: async (key: string) => Number(claims.has(key)),
 };
 const acceptedJobs = new Map<string, CommentJobData>();
+export const settledJobs = new Map<string, 'completed' | 'failed'>();
 const add = mock.fn(async (...args: [string, CommentJobData, JobsOptions]) => {
   assert.ok(['processPullRequestComment', 'processGitHubIssue'].includes(args[0]));
-  if (!state.queueFails || state.acceptBeforeFailure) acceptedJobs.set(args[2].jobId!, args[1]);
+  if ((!state.queueFails || state.acceptBeforeFailure) && !acceptedJobs.has(args[2].jobId!)) acceptedJobs.set(args[2].jobId!, args[1]);
   if (state.queueFails) throw new Error('connection lost');
 });
 const queue = {
+  getJob: async (id: string) => acceptedJobs.has(id) ? { data: acceptedJobs.get(id), getState: async () => settledJobs.get(id) ?? 'waiting' } : undefined,
   add, client: Promise.resolve(redis), toKey: (type: string) => `bull:github-issue-processor:${type}`,
   getActive: async () => state.existingJobs, getWaiting: async () => [], getDelayed: async () => [],
 };
@@ -222,6 +225,7 @@ setUltrafixDeps({
   getPendingReviewState: async () => ({ hasPendingReview: state.pendingReview }),
 });
 beforeEach(async () => {
+  await database('issue_dispatch').delete();
   await database('issue_retry_request_states').delete();
   state.nextCommentId = FIRST_COMMENT_ID;
   state.startLoopFails = false; state.prState = 'open'; state.commentPostError = undefined;
@@ -232,18 +236,18 @@ beforeEach(async () => {
   state.onDispatchTimelineRead = undefined; state.dispatchTimelineFails = false;
   state.now = Date.parse('2026-10-15T10:00:00.700Z'); state.sleeps = []; state.processingLabels = ['AI'];
   state.timeline = [{ id: 1, event: 'labeled', created_at: '2026-10-15T09:59:00Z', label: { name: 'AI' }, actor: { id: HUMAN_ACTOR_ID } }];
-  claims.clear(); hashes.clear(); state.existingJobs = []; state.queueFails = false; state.pendingReview = false; state.webhookFirst = false; state.acceptBeforeFailure = false; acceptedJobs.clear();
+  claims.clear(); hashes.clear(); state.existingJobs = []; state.queueFails = false; state.pendingReview = false; state.webhookFirst = false; state.acceptBeforeFailure = false; acceptedJobs.clear(); settledJobs.clear();
   for (const fn of [add, request, invalidate, startLoop, clearState, updateLabels, redis.rpush]) fn.mock.resetCalls();
 });
 
-const { closeConnection } = await import('@propr/core');
+const { closeConnection, db: database } = await import('@propr/core');
 const { up: submissionsTable } = await import('../../core/src/db/migrations/20260922000000_add_task_submissions.js');
 const { up: submissionIdentity } = await import('../../core/src/db/migrations/20260922010000_preserve_task_submission_identity.js');
 const { up: retryRequestStates } = await import('../../core/src/db/migrations/20261015080000_create_issue_retry_request_states.js');
 const { up: retryRequestRestarts } = await import('../../core/src/db/migrations/20261015090000_add_issue_retry_request_resumed_at.js');
 const { createTaskRoutes, resolveFollowupThread } = await import('../routes/taskRoutes.js');
 
-const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+await issueDispatchSchema(database);
 await database.schema.createTable('tasks', table => {
   table.text('task_id').primary();
   table.text('repository').notNullable();
@@ -279,7 +283,6 @@ await database('task_history').insert([
 ]);
 
 after(async () => {
-  await database.destroy();
   await closeConnection();
   await rm(isolatedDbDir, { recursive: true, force: true });
   if (originalNodeEnv === undefined) delete process.env.NODE_ENV;

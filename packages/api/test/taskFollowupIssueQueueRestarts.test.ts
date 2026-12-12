@@ -52,7 +52,7 @@ for (const [routing, backed] of routings) {
         for (let attempt = 0; attempt < 3; attempt++) assertFailedAttempt(await live.settled(), /Connection is closed/);
         await live.drained();
         state.runEnqueueFails = false;
-        assert.equal(await live.queue.getJob(JOB_ID), undefined, 'the exhausted parent is removed');
+        assert.equal(await (await live.queue.getJob(JOB_ID))?.getState(), 'failed', 'the dispatcher retains its outcome');
         assert.equal(live.runs.length, 0);
         assert.deepEqual(await runRecords(), []);
 
@@ -86,12 +86,12 @@ test('a submission-backed follow-up by another user, after the initial dispatch 
       assert.equal((await live.childSettled()).event, 'failed');
       await live.drained();
       state.recordDispatchFails = false;
-      const initialChild = 'issue-integry-propr-14-claude-claude-opus-5-5-main';
+      const initialChild = `${JOB_ID}-claude-claude-opus-5-5-main`;
       assert.deepEqual(live.children.map(child => child.jobId), [initialChild, initialChild, initialChild], 'every attempt adds the same ordinary child');
       assert.equal(live.runs.length, 1, 'which BullMQ deduplicates, so it ran once');
       assert.deepEqual([live.runs[0].data.userId, live.runs[0].data.retryRequesterId, live.runs[0].data.retryCommentId], ['submitter', undefined, undefined]);
       assert.equal(await (await live.queue.getJob(initialChild))?.getState(), 'failed', 'the failed child is kept, and blocks nothing');
-      assert.equal(await live.queue.getJob(JOB_ID), undefined, 'the exhausted parent is removed');
+      assert.equal(await (await live.queue.getJob(JOB_ID))?.getState(), 'failed', 'the dispatcher retains its outcome');
       assert.equal(await receiptRecorded(), false, 'the receipt is still not recorded');
 
       // The run failed without a PR; another user follows up, and their own child runs for them, once.
@@ -136,7 +136,7 @@ test('a delivery while an issue-only retry\'s job waits does not replace it, and
 });
 
 for (const [routing, backed] of [['a submission-backed', true], ['an issue-only', false]] as const) {
-  test(`${routing} job carrying a confirmation that exhausts its attempts while the database is down is removed, and the outcome Redis kept runs the request on the next poll`, { skip, timeout: 60_000 }, async () => {
+  test(`${routing} job carrying a confirmation that exhausts its attempts while the database is down stays failed, and the next poll recovers the request`, { skip, timeout: 60_000 }, async () => {
     await onIssue(backed, `live-exhausted-${backed}`, async () => {
       await withLiveQueue(async live => {
         // GitHub confirms the write while the request records are offline; the job carrying it is queued.
@@ -158,14 +158,14 @@ for (const [routing, backed] of [['a submission-backed', true], ['an issue-only'
         for (let attempt = 0; attempt < 3; attempt++) attempts.push(await live.settled());
         assert.deepEqual(attempts.map(settled => settled.event), ['failed', 'failed', 'failed']);
         assert.equal(attempts[2].job.attemptsMade, 3);
-        assert.equal(await live.queue.getJob(JOB_ID), undefined, 'the exhausted job is removed');
+        assert.equal(await (await live.queue.getJob(JOB_ID))?.getState(), 'failed', 'the dispatcher retains its outcome');
         assert.equal(live.children.length, 0);
         assert.equal(await raw.get(outcomes[0]), 'possible', 'the outcome outlives the job');
 
         await restore();
         assert.deepEqual((await openRequests()).map(held => held.publication), ['pending']);
         await owned.del(dedupKey);
-        assert.equal((await livePoll()).status, 'accepted', 'a fresh job takes the freed ID');
+        assert.equal((await livePoll()).status, 'accepted', 'a fresh dispatch is accepted');
         await assertDispatched(await live.settled(), live.children[0], { requester: 'user-1', commentId: FIRST_COMMENT_ID, instructions: new RegExp(ORIGINAL) });
         assert.equal(live.children[0].jobId, await requestChildId());
         if (backed) assert.equal(live.children[0].data.correlationId?.split('-').at(-1), String(own), 'it runs on its own trigger');

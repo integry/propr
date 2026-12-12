@@ -130,13 +130,13 @@ for (const [routing, backed] of routings) {
       state.consumeFails = false;
       assert.deepEqual(await retryRuns.read({ id: await requestId(), commentId: FIRST_COMMENT_ID }), { receiptEventId: e3 });
 
-      // Polls queue two recovery parents carrying no request, A's and C's.
+      // A second poll joins the same dispatch. Two deliveries of that parent can race after a stall.
       claims.delete(dedupKey);
       const a = add.mock.callCount();
       assert.notEqual((await pollDelivery()).status, 'ignored');
       claims.delete(dedupKey);
-      const c = add.mock.callCount();
-      assert.notEqual((await pollDelivery()).status, 'ignored');
+      const c = a;
+      assert.equal((await pollDelivery()).reason, 'job_already_queued');
 
       // GitHub answers A's history read through E2, before E3 shows. A reads R's run through E3 and reads the history
       // afresh. That read is answered through E3, but while its answer is on its way E4 is labelled and C's dispatch
@@ -158,7 +158,7 @@ for (const [routing, backed] of routings) {
       const e4 = state.timeline.at(-1)!.id;
       assert.equal(later?.dispatched.status, 'dispatched');
       assert.deepEqual(later.children.map(child => [child.jobId, child.data.userId, child.data.retryCommentId]),
-        [[`issue-integry-propr-14-claude-claude-opus-5-5-main${backed ? `-trigger-${e4}` : ''}`, backed ? 'submitter' : '99', undefined]], 'C runs the later E4');
+        [[`${backed ? 'issue-integry-propr-14' : later.children[0].data.dispatchId}-claude-claude-opus-5-5-main${backed ? `-trigger-${e4}` : ''}`, backed ? 'submitter' : '99', undefined]], 'C runs the later E4');
 
       // A, whose selection admitted triggers after E0 and found R settled, runs nothing, neither E3 nor E4 again.
       assert.deepEqual(stale.dispatched, { status: 'skipped', reason: backed ? 'submission_already_dispatched' : 'retry_request_already_dispatched', issueNumber: 14 });
@@ -295,7 +295,7 @@ for (const [routing, backed] of routings) {
       state.now += 60_000;
       applyLabels(['AI'], APP_ACTOR_ID);
       const { children: [plain] } = await deliverAndDispatch();
-      assert.equal(plain.jobId, 'issue-integry-propr-14-claude-claude-opus-5-5-main');
+      assert.equal(plain.jobId, `${plain.data.dispatchId}-claude-claude-opus-5-5-main`);
       assert.equal(plain.data.retryCommentId, undefined);
     });
   }

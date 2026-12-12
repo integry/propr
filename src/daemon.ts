@@ -6,42 +6,22 @@ import { Redis } from 'ioredis';
 import type { Logger } from 'pino';
 import { parseTruthyEnvValue, resolveGithubEventIntakeMode } from '@propr/shared';
 import {
-    getAuthenticatedOctokit,
-    generateCorrelationId,
-    withErrorHandling,
-    handleError,
-    withRetry,
-    retryConfigs,
-    shutdownQueue,
+    getAuthenticatedOctokit, generateCorrelationId, logger,
+    withErrorHandling, handleError, withRetry, retryConfigs,
+    shutdownQueue, recoverPendingIssueDispatches, getIssueQueue,
     getDefaultModel,
-    initializeWebhookHandler,
-    validateGithubIntakePrerequisites,
-    RoutingWebSocketIntakeService,
-    handleCommentDeleted,
-    handleCommentEdited,
-    processCommentEvent,
-    setUltrafixDeps,
-    setUltrafixCheckRunHook,
-    areAllChecksPassing,
-    getCurrentPRHead,
-    getCheckRunsStatusForRepo,
+    initializeWebhookHandler, validateGithubIntakePrerequisites, RoutingWebSocketIntakeService,
+    handleCommentDeleted, handleCommentEdited, processCommentEvent,
+    setUltrafixDeps, setUltrafixCheckRunHook,
+    areAllChecksPassing, getCurrentPRHead, getCheckRunsStatusForRepo,
     AgentRegistry,
-    enableConfigReadCache,
-    invalidateConfigReadCache,
-    setGitHubRateBudgetStorage,
-    WRITE_GITHUB_RATE_WINDOW,
+    enableConfigReadCache, invalidateConfigReadCache,
+    setGitHubRateBudgetStorage, WRITE_GITHUB_RATE_WINDOW,
     runMigrations,
     readAgentIntakeBlocker, readAgentIntakeSkipBlocker, agentIntakeSkipBlocker,
-    logger,
-    loadAllConfigs,
-    reloadConfigs,
-    getRepos,
-    monitoredRepositoryFilter,
-    getBotUsername, detectVerifiedBotUsername,
-    getUserWhitelist,
-    getFollowupKeywords,
-    getPrimaryProcessingLabels,
-    loadSettingsFromConfig,
+    loadAllConfigs, reloadConfigs, loadSettingsFromConfig,
+    getRepos, monitoredRepositoryFilter,
+    getBotUsername, detectVerifiedBotUsername, getUserWhitelist, getFollowupKeywords, getPrimaryProcessingLabels,
     type AgentIntakeBlocker, type CommentPayload, type CommentEventConfig, type CommentEventType, type DeliveryDisposition,
 } from '@propr/core';
 import { pollForPullRequestComments } from './polling/prCommentPolling.js';
@@ -463,6 +443,17 @@ async function startDaemon(options: DaemonStartOptions = {}): Promise<StartedDae
     if (EVENT_INTAKE_MODE !== 'polling') {
         producers.add('skipped issue recovery', () => scheduleSkippedIssueRecovery({ redis: redisClient, intervalMs: POLLING_INTERVAL_MS }));
     }
+    producers.add('pending issue dispatches', () => {
+        let running: Promise<void> | undefined;
+        const recover = () => {
+            running ??= recoverPendingIssueDispatches(getIssueQueue)
+                .catch(error => logger.warn({ error }, 'Could not recover pending issue dispatches'))
+                .finally(() => { running = undefined; });
+        };
+        const timer = setInterval(recover, POLLING_INTERVAL_MS);
+        recover();
+        return async () => { clearInterval(timer); await running; };
+    });
     producers.add('merge conflict sweep', () => scheduleMergeConflictSweep(EVENT_INTAKE_MODE, redisClient));
 
     // In all-in-one the API is listening before the daemon starts. Finish direct

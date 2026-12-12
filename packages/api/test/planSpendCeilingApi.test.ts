@@ -39,7 +39,7 @@ await mock.module('@propr/core', { namedExports: { ...core,
   loadPrimaryProcessingLabels: async () => ['AI'],
   safeAddLabel: async () => true, safeRemoveLabel: async () => true,
   safeUpdateLabels: async () => ({ success: true, removed: [], added: [], errors: [] }),
-  getIssueQueue: async () => ({ add: async () => ({}) }),
+  getIssueQueue: async () => ({ getJob: async () => undefined, add: async () => ({}) }),
 } });
 // The real start resolves LLM labels through the agent registry; keep its initialization (and the
 // agent image preparation it starts, which never settles without a worker) out of the test.

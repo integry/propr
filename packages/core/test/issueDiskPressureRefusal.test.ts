@@ -1,4 +1,8 @@
+import type { IssueJobData } from '../src/queue/taskQueue.types.js';
+import { enqueueIssueDispatch, publishIssueDispatch, readIssueDispatch, publishDispatchChildren,
+  reserveIssueDispatch, startIssueDispatch } from '../src/queue/issueDispatch.js';
 import { up as blockedEvents } from '../src/db/migrations/20261113000000_add_epic_queue_blocked_events.js';
+import { up as dispatch } from '../src/db/migrations/20261206020000_issue_dispatch.js';
 import assert from 'node:assert/strict';
 import { after, beforeEach, mock, test } from 'node:test';
 import knex from 'knex';
@@ -50,7 +54,7 @@ await database.schema.createTable('plan_issues', table => {
   table.string('status'); table.string('task_id'); table.timestamp('updated_at'); table.timestamp('created_at').defaultTo(database.fn.now());
 });
 await database.schema.createTable('tasks', table => { table.string('task_id').primary(); table.string('correlation_id'); });
-for (const migrate of [up, finalization, useEpic, parallel, recovery, issueStates, graph, externalBlockers, blockedEvents]) await migrate(database);
+for (const migrate of [up, finalization, useEpic, parallel, recovery, issueStates, graph, externalBlockers, blockedEvents, dispatch]) await migrate(database);
 after(async () => database.destroy());
 
 const comments: Array<{ route: string; params: Record<string, unknown> }> = [];
@@ -59,15 +63,20 @@ const NOW = 10_000_000;
 const deps = { startIssue, now: () => NOW - 60 * 60_000 };
 
 beforeEach(async () => {
-  for (const table of ['epic_execution_queue_issues', 'epic_execution_queues', 'plan_issues', 'task_drafts', 'tasks']) await database(table).delete();
+  for (const table of ['issue_dispatch', 'epic_execution_queue_issues', 'epic_execution_queues', 'plan_issues', 'task_drafts', 'tasks']) await database(table).delete();
   await database('task_drafts').insert({ draft_id: 'draft', context_config: '{}' });
   await database('plan_issues').insert([1, 2].map(issue_number => ({ draft_id: 'draft', repository: 'acme/repo', issue_number, status: 'pending' })));
+  for (const n of [1, 2, 3, 9]) {
+    const id = `attempt-${n}`;
+    await database('issue_dispatch').insert({ issue: `acme/repo#${n}`, generation: 1, dispatch_id: id, state: 'queued', payload: '{}' });
+    await database('plan_issues').where({ issue_number: n }).update({ dispatch_id: id });
+  }
   starts.length = 0; comments.length = 0;
 });
 
 const JOB_TIMESTAMP = 1_764_300_000_000;
 const refusedJob = (number: number) => ({ id: `issue-acme-repo-${number}`, timestamp: JOB_TIMESTAMP, data: {
-  repoOwner: 'acme', repoName: 'repo', number, triggeringLabel: 'AI', correlationId: `corr-${number}`, diskPressureDeferrals: 6, diskPressureSince: NOW - 60 * 60_000,
+  repoOwner: 'acme', repoName: 'repo', number, dispatchId: `attempt-${number}`, dispatchGeneration: 1, triggeringLabel: 'AI', correlationId: `corr-${number}`, diskPressureDeferrals: 6, diskPressureSince: NOW - 60 * 60_000,
 } });
 const planIssue = (number: number) => database('plan_issues').where({ issue_number: number }).first();
 
@@ -77,7 +86,7 @@ test('an exhausted refusal of a queued issue is reported on the issue and blocks
   assert.deepEqual(starts, [1]);
   await updatePlanIssue('draft', 1, { status: S.PROCESSING });
 
-  const outcome = await reportIssueDiskPressureRefusal(refusedJob(1), { octokit, database, now: () => NOW, retention: 'retained' });
+  const outcome = await reportIssueDiskPressureRefusal(refusedJob(1), { octokit, database, now: () => NOW });
   assert.deepEqual(outcome, { commented: true, planIssueReleased: true, queueBlocked: true });
 
   assert.equal(comments.length, 1);
@@ -86,15 +95,9 @@ test('an exhausted refusal of a queued issue is reported on the issue and blocks
   const body = String(comments[0].params.body);
   assert.match(body, /no free disk space/);
   assert.match(body, /waited about 60 minutes/);
-  assert.match(body, /Then remove the `AI` label from this issue and add it again, or retry the issue from its plan\.$/);
-  // The failed job stays as evidence and deduplicates a relabel: the comment says so, and how to clear only that instance.
-  assert.match(body, /\*\*Relabeling will not retry this issue until the stale job `issue-acme-repo-1` is cleared\*\* \(or until integry\/propr#3873 lands\)\./);
-  const key = 'bull:github-issue-processor:issue-acme-repo-1';
-  assert.ok(body.includes(`\`\`\`\nredis-cli EVAL "`), body);
-  assert.ok(body.includes(`" 3 bull:github-issue-processor:failed ${key} ${key}:logs issue-acme-repo-1 ${JOB_TIMESTAMP}\n\`\`\``), body);
-  assert.match(body, /removes it only while it is still this failed job, and otherwise prints `0` and changes nothing/);
-  assert.doesNotMatch(body, /redis-cli (ZREM|DEL) /, 'no unconditional deletion of the job ID');
-  assert.doesNotMatch(body, /automatic|will be retried|picks it up again/i, 'no automatic retry is promised');
+  assert.match(body, /remove the `AI` label from this issue and add it again, or retry the issue from its plan/);
+  assert.doesNotMatch(body, /redis-cli/);
+  assert.match(body, /No attempt of this run started/);
 
   assert.equal((await planIssue(1)).status, 'pending', 'no longer reported as processing');
   const queue = (await getEpicExecutionQueue('draft'))!;
@@ -111,7 +114,7 @@ test('an exhausted refusal of a queued issue is reported on the issue and blocks
 test('a plan issue another run\'s task owns is left alone; the issue still gets the report', async () => {
   await createEpicExecutionQueue({ draftId: 'draft', repository: 'acme/repo', issues: [2] }, deps);
   await database('tasks').insert({ task_id: 'task-2', correlation_id: 'corr-other-run' });
-  await database('plan_issues').where({ issue_number: 2 }).update({ status: 'processing', task_id: 'task-2' });
+  await database('plan_issues').where({ issue_number: 2 }).update({ status: 'processing', task_id: 'task-2', dispatch_id: 'another-dispatch' });
   const outcome = await reportIssueDiskPressureRefusal(refusedJob(2), { octokit, database, now: () => NOW });
   assert.deepEqual(outcome, { commented: true, planIssueReleased: false, queueBlocked: false });
   assert.equal((await planIssue(2)).status, 'processing');
@@ -146,7 +149,7 @@ test('only the refused occurrence is released; the issue\'s completed occurrence
   await database('plan_issues').where({ issue_number: 3 }).delete();
   // The older draft's row first, so the lookup picks the newer draft's row.
   const [oldId] = await database('plan_issues').insert({ draft_id: 'older', repository: 'acme/repo', issue_number: 3, status: 'merged', pr_number: 30 });
-  await database('plan_issues').insert({ draft_id: 'draft', repository: 'acme/repo', issue_number: 3, status: 'processing' });
+  await database('plan_issues').insert({ draft_id: 'draft', repository: 'acme/repo', issue_number: 3, status: 'processing', dispatch_id: 'attempt-3' });
   const before = await database('plan_issues').where({ id: oldId }).first();
 
   const outcome = await reportIssueDiskPressureRefusal(refusedJob(3), { octokit, database, now: () => NOW });
@@ -158,32 +161,9 @@ test('only the refused occurrence is released; the issue\'s completed occurrence
 test('an issue outside any plan gets the report without a plan retry hint', async () => {
   const outcome = await reportIssueDiskPressureRefusal({ ...refusedJob(9), data: { ...refusedJob(9).data, triggeringLabel: 'propr' } }, { octokit, database, now: () => NOW });
   assert.deepEqual(outcome, { commented: true, planIssueReleased: false, queueBlocked: false });
-  assert.match(String(comments[0].params.body), /Then remove the `propr` label from this issue and add it again\.$/);
-  // Without a job ID a retained job still blocks a relabel; no command is given that could hit another job.
-  const noId = diskPressureRefusalCommentBody({ data: { triggeringLabel: 'propr' } }, { inPlan: false, queueName: 'q', retention: 'retained' });
-  assert.match(noId, /\*\*Relabeling will not retry this issue until the stale failed job for it is cleared\*\* from the worker's queue `q`/);
-  assert.match(noId, /`bull:q:failed`; remove it only after checking that it is this issue's failed job\./);
-  assert.doesNotMatch(noId, /redis-cli/);
-  assert.equal(diskPressureRefusalCommentBody({ data: {} }, { inPlan: false }).includes('waited about'), false);
-});
-
-test('a job removed on failure, as the daemon and the plan route add it, is retried by an ordinary relabel', async () => {
-  // Both producers set removeOnFail: true, so BullMQ deleted the failed job and a new trigger enqueues a fresh one.
-  await reportIssueDiskPressureRefusal(refusedJob(9), { octokit, database, now: () => NOW, retention: 'removed' });
-  const body = String(comments[0].params.body);
-  assert.match(body, /The refused job was removed from the worker's queue\. To retry once space has been freed on the worker host, remove the `AI` label from this issue and add it again\.$/);
-  assert.doesNotMatch(body, /will not retry|stale|redis-cli|cleared/, 'no stale-job warning and no deletion command for an ID a replacement may reuse');
-});
-
-test('when retention could not be read, the comment gives both outcomes and only the guarded command', () => {
-  const body = diskPressureRefusalCommentBody(refusedJob(9), { inPlan: true, queueName: 'q' });
-  assert.match(body, /\*\*If relabeling does not start a new run, the refused job is still kept\*\* in the worker's queue as the failed job `issue-acme-repo-9`/);
-  assert.ok(body.includes(`" 3 bull:q:failed bull:q:issue-acme-repo-9 bull:q:issue-acme-repo-9:logs issue-acme-repo-9 ${JOB_TIMESTAMP}\n`), body);
-  assert.doesNotMatch(body, /redis-cli (ZREM|DEL) /);
-  // Without the job's instance (its creation timestamp) no command can tell it from a replacement.
-  const noInstance = diskPressureRefusalCommentBody({ id: 'issue-acme-repo-9', data: {} }, { inPlan: false, queueName: 'q', retention: 'retained' });
-  assert.doesNotMatch(noInstance, /redis-cli/);
-  assert.match(noInstance, /remove it only after checking that it is this issue's failed job/);
+  assert.match(String(comments[0].params.body), /remove the `propr` label from this issue and add it again\.$/);
+  const legacy = diskPressureRefusalCommentBody({ data: {} }, { inPlan: false });
+  assert.doesNotMatch(legacy, /No attempt of this run started|nothing was changed|redis-cli/);
 });
 
 test('a failed comment is logged, never thrown', async () => {
@@ -206,7 +186,8 @@ test('a refused retry of a job whose earlier attempt ran says the latest attempt
   // An earlier attempt of this run passed admission, recorded its task on the plan issue and failed; its retry was refused.
   await database('tasks').insert({ task_id: 'task-2', correlation_id: 'corr-2' });
   await database('plan_issues').where({ issue_number: 2 }).update({ status: 'processing', task_id: 'task-2' });
-  const job = { ...refusedJob(2), data: { ...refusedJob(2).data, issueJobAdmitted: true } };
+  await database('issue_dispatch').where({ dispatch_id: 'attempt-2' }).update({ started_at: NOW - 100 });
+  const job = refusedJob(2);
   const outcome = await reportIssueDiskPressureRefusal(job, { octokit, database, now: () => NOW });
   assert.deepEqual(outcome, { commented: true, planIssueReleased: true, queueBlocked: false });
   const body = String(comments[0].params.body);
@@ -220,7 +201,7 @@ test('a refused retry of a job whose earlier attempt ran says the latest attempt
   assert.equal((await planIssue(2)).status, 'pending', 'the task of this run does not keep the plan issue processing');
 
   // Without an admitted attempt the job never started, and the comment says so.
-  assert.match(diskPressureRefusalCommentBody(refusedJob(2), { inPlan: true, now: NOW }), /No attempt of this run started, so nothing was changed: no branch, commit or pull request was created\./);
+  assert.match(diskPressureRefusalCommentBody(refusedJob(2), { inPlan: true, now: NOW, startedAt: null }), /No attempt of this run started, so nothing was changed: no branch, commit or pull request was created\./);
 });
 
 for (const status of ['processing', 'pending'] as const) {
@@ -229,11 +210,10 @@ for (const status of ['processing', 'pending'] as const) {
     await startEpicQueueHead('draft', deps);
     await database('plan_issues').where({ issue_number: 1 }).update({ status });
     const before = (await getEpicExecutionQueue('draft'))!.items[0];
-    // The refused job was removed on failure; a replacement under its job ID records its task after the refusal read
-    // the plan issue as linked (no task), before the refusal writes anything.
+    // A replacement takes the plan reservation before the delayed refusal can write.
     const takeOver = async () => {
       await database('tasks').insert({ task_id: 'task-replacement', correlation_id: 'corr-replacement' });
-      await database('plan_issues').where({ issue_number: 1 }).update({ status: 'processing', task_id: 'task-replacement' });
+      await database('plan_issues').where({ issue_number: 1 }).update({ status: 'processing', task_id: 'task-replacement', dispatch_id: 'new-attempt' });
     };
     const racing = new Proxy(database, {
       get(target, property, receiver) {
@@ -252,3 +232,89 @@ for (const status of ['processing', 'pending'] as const) {
     assert.equal(comments.length, 1, 'the issue still gets the report');
   });
 }
+
+test('matrix and execution refusals release only their non-terminal reservation', async () => {
+  for (const [isChildJob, status, owns, expected] of [
+    [false, 'processing', true, true], [true, 'processing', true, true],
+    [true, 'merged', true, false], [false, 'processing', false, false], [true, 'processing', false, false],
+  ] as const) {
+    await database('plan_issues').where({ issue_number: 1 }).update({ status, dispatch_id: owns ? 'attempt-1' : 'another-attempt' });
+    const job = refusedJob(1);
+    const outcome = await reportIssueDiskPressureRefusal({ ...job, id: isChildJob ? 'execution-child' : job.id,
+      data: { ...job.data, ...{ isChildJob } } }, { database, octokit });
+    assert.equal(outcome.planIssueReleased, expected);
+    assert.equal((await planIssue(1)).status, expected ? 'pending' : status);
+  }
+});
+
+test('dispatch transitions preserve the request, start evidence and generation across failures and child retries', async () => {
+  const issue = { repoOwner: 'Owner', repoName: 'Repo', number: 42, userId: 'original' };
+  const jobs = new Map<string, { data: IssueJobData; state: string }>();
+  const queue = {
+    async add(_name: string, data: IssueJobData, options: { jobId?: string }) {
+      assert.ok(options.jobId);
+      if (!jobs.has(options.jobId)) jobs.set(options.jobId, { data, state: 'waiting' });
+    },
+    async getJob(id: string) {
+      const job = jobs.get(id);
+      return job && { getState: async () => job.state };
+    },
+  };
+  await database('task_drafts').insert(['current', 'historical'].map(draft_id => ({ draft_id, context_config: '{}' })));
+  await database('plan_issues').insert(['current', 'historical'].map(draft_id => ({
+    repository: 'Owner/Repo', issue_number: 42, draft_id, status: 'processing',
+  })));
+  const { row } = await reserveIssueDispatch(issue, undefined, database, 'current');
+  const data = JSON.parse(row.payload);
+  const child = row.dispatch_id + '-matrix-child';
+  const trigger = () => enqueueIssueDispatch({ ...issue, userId: 'redelivery' }, queue, database);
+  const transitions: Array<[string, () => Promise<unknown>, number, string, boolean]> = [
+    ['reservation links only its own plan occurrence', async () => {
+      const links = await database('plan_issues').where({ issue_number: 42 }).orderBy('id').pluck('dispatch_id');
+      assert.deepEqual(links, [row.dispatch_id, null]);
+    }, 1, 'pending', false],
+    ['enqueue acknowledged by Redis but response lost', async () => {
+      await assert.rejects(publishIssueDispatch(row, { add: async (...args) => {
+        await queue.add(...args); throw Error('connection lost');
+      } }, database));
+    }, 1, 'pending', false],
+    ['redelivery helps publish the original request', async () => {
+      await trigger();
+      assert.equal(jobs.size, 1);
+      assert.equal(jobs.get(row.dispatch_id)?.data.userId, 'original');
+    }, 1, 'queued', false],
+    ['disk pressure delays the existing job', async () => {
+      jobs.get(row.dispatch_id)!.state = 'delayed';
+      assert.equal((await trigger()).created, false);
+    }, 1, 'queued', false],
+    ['admission writes a start fact before running', async () => {
+      assert.equal(await startIssueDispatch(data, database), true);
+      await publishDispatchChildren(data, [child], async () => {}, database);
+    }, 1, 'queued', true],
+    ['completed matrix still has a delayed execution child', async () => {
+      jobs.get(row.dispatch_id)!.state = 'completed';
+      jobs.set(child, { data, state: 'delayed' });
+      assert.equal((await trigger()).created, false);
+    }, 1, 'queued', true],
+    ['final child refusal permits a fresh attempt and preserves evidence', async () => {
+      const refused = await reportIssueDiskPressureRefusal({ id: child, data }, { octokit, database });
+      assert.equal(refused.planIssueReleased, true);
+      assert.match(String(comments.at(-1)?.params.body), /earlier attempt of this run had already started/);
+      assert.deepEqual(await database('plan_issues').where({ issue_number: 42 }).orderBy('id').pluck('status'), ['pending', 'processing']);
+      jobs.get(child)!.state = 'failed';
+      assert.equal((await trigger()).created, true);
+      assert.equal(jobs.get(child)?.state, 'failed');
+    }, 2, 'queued', false],
+    ['stale publication and admission after takeover', async () => {
+      await publishIssueDispatch(row, { add: async () => assert.fail('superseded producer added a job') }, database);
+      assert.equal(await startIssueDispatch(data, database), false);
+      await assert.rejects(publishDispatchChildren(data, ['stale'], async () => assert.fail('superseded child publication'), database), /superseded/);
+    }, 2, 'queued', false],
+  ];
+  for (const [description, transition, generation, state, started] of transitions) {
+    await transition();
+    const current = (await readIssueDispatch(issue, database))!;
+    assert.deepEqual([current.generation, current.state, current.started_at !== null], [generation, state, started], description);
+  }
+});
+

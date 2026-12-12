@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { state, add, postFollowup, database, applyLabels, landDelayedLabels, APP_ACTOR_ID, FIRST_COMMENT_ID } from './taskFollowupFixture.js';
-import { openRequests, dispatchQueued, promptFor, onIssue, takeRecordsOffline, deliverAndDispatch, requestChildId, consumedTrigger } from './taskFollowupIssueDispatch.js';
+import { openRequests, dispatchQueued, promptFor, onIssue, takeRecordsOffline, pollDelivery, deliverAndDispatch, requestChildId, consumedTrigger } from './taskFollowupIssueDispatch.js';
 
 // A request's publication window opens when its trigger write begins, however
 // long posting it took, and a trigger write the route saw land keeps a path to
@@ -91,7 +91,7 @@ for (const [routing, backed] of routings) {
       const own = state.timeline.at(-1)!.id;
 
       // A relabel delivery carries no evidence of the outcome, so it still defers.
-      assert.deepEqual((await deliverAndDispatch()).dispatched, unreconciled);
+      assert.equal((await pollDelivery()).status, 'ignored', 'the original queued dispatch owns the issue');
       if (backed) assert.equal((await submissionRow())?.retry_event_id, null);
 
       // The queued job's record fails at first: its dispatch fails to be retried, not skipped for good.
@@ -132,6 +132,11 @@ for (const [routing, backed] of routings) {
         state.now += 5000;
         if (write === 'timed-out') landDelayedLabels();
         if (write === 'refused') applyLabels(['AI'], APP_ACTOR_ID);
+        if (write === 'confirmed') {
+          await assertRequestRun(await deliverAndDispatch(), /Retry with these instructions/);
+          assert.equal(await state.outcomeRetries[0](), true);
+          return;
+        }
         assert.deepEqual((await deliverAndDispatch()).dispatched, unreconciled, 'until it is recorded, the trigger is deferred');
         assert.equal(await state.outcomeRetries[0](), true);
 

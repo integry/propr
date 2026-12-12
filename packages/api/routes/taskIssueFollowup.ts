@@ -1,7 +1,7 @@
 import type { Knex } from 'knex';
 import type { Redis } from 'ioredis';
 import {
-  getAuthenticatedOctokit, getIssueQueue, loadPrimaryProcessingLabels, parseSlashCommand,
+  observeIssueDispatch, DispatchPublicationError, getAuthenticatedOctokit, getIssueQueue, loadPrimaryProcessingLabels, parseSlashCommand,
   safeRemoveLabel, generateCorrelationId, logger, findIssueSubmission, submissionRetryAdmissibleAt,
   reserveIssueRetryRequest, beginIssueRetryPublication, releaseIssueRetryReservation, recordIssueRetryPublication, restartIssueRetryPublication,
   retryRequestTrigger, triggerLabelEvents, redisRetryOutcomeEvidence, reconcileIssueRetryOutcomes, issueRetryPublicationOpen, queueRetryRunEvidence,
@@ -332,7 +332,7 @@ async function beginPublication(
  * was recorded.
  */
 type PublishOutcome = 'queued' | 'refused' | 'lapsed' | 'superseded' | 'unconfirmed' | 'unsubmitted' | 'unrecorded';
-interface Published { outcome: PublishOutcome; recorded: boolean }
+interface Published { outcome: PublishOutcome; recorded: boolean; jobId?: string }
 const outcomeState = (outcome: PublishOutcome) => outcome === 'queued' ? 'queued' : outcome === 'refused' || outcome === 'lapsed' ? 'failed' : 'unknown';
 
 interface PublishContext {
@@ -362,6 +362,7 @@ const strandedHint = ({ outcome, recorded }: Published) => recorded || outcome =
  */
 async function publishRetry(db: Knex, deps: IssueFollowupDeps, context: PublishContext, request: IssueRetryRequest): Promise<Published> {
   const { input, trigger } = context;
+  const dispatchSnapshot = { row: await observeIssueDispatch(issueKeyOf(input), await getIssueQueue(), db) };
   const added = await addTrigger(db, context, request, clock(deps));
   const applied = added === 'lapsed' ? false : added;
   const { recorded, superseded } = await recordTriggerOutcome(db, deps, { request, applied, redis: input.redis });
@@ -379,20 +380,21 @@ async function publishRetry(db: Knex, deps: IssueFollowupDeps, context: PublishC
     await releaseClaim(input.redis, context.dedupeKey, context.correlationId);
     return { outcome: 'refused', recorded };
   }
+  let jobId: string;
   try {
-    await (deps.enqueueIssue ?? enqueueIssueImplementationJob)({
+    jobId = await (deps.enqueueIssue ?? enqueueIssueImplementationJob)({
       owner: input.owner, repo: input.repo, issueNumber: input.issueNumber, userId: request.requesterId,
       retryRequesterId: request.requesterId, retryCommentId: request.commentId!, retryPublishedAt: request.publishedAt!,
-      triggeringLabel: trigger, correlationId: context.correlationId,
+      triggeringLabel: trigger, correlationId: context.correlationId, dispatchSnapshot,
     });
   } catch (error) {
     // The queue may have accepted the job before failing; the trigger label
     // stays for polling, and the held request lets that recovery run it once
     // its outcome is recorded.
     console.warn(`[followup] Issue retry dispatch failed: ${(error as Error).message}`);
-    return { outcome: 'unsubmitted', recorded };
+    return { outcome: 'unsubmitted', recorded, jobId: error instanceof DispatchPublicationError ? error.jobId : undefined };
   }
-  return { outcome: recorded ? 'queued' : 'unrecorded', recorded };
+  return { outcome: recorded ? 'queued' : 'unrecorded', recorded, jobId };
 }
 
 async function checkRetryable(db: Knex, input: IssueFollowupInput): Promise<FollowupResult | null> {
@@ -409,6 +411,17 @@ async function checkRetryable(db: Knex, input: IssueFollowupInput): Promise<Foll
     return refused(409, `A run for issue #${issueNumber} is already queued or running. Refresh the task before retrying.`);
   }
   return null;
+}
+
+async function selectRetryTrigger(task: IssueFollowupInput['task'], issue: IssueData, issueNumber: number, deps: IssueFollowupDeps) {
+  const labels = (issue.labels ?? []).map(label => typeof label === 'string' ? label : label.name ?? '');
+  const triggers = await (deps.processingLabels ?? loadPrimaryProcessingLabels)();
+  const trigger = retryTrigger(task, labels, triggers);
+  if (!trigger) return refused(409, 'No processing label is configured, so the issue cannot be retried.');
+  if (labels.includes(`${trigger}-done`) || labels.includes(`${trigger}-cancelled`)) {
+    return refused(409, `Issue #${issueNumber} is marked ${labels.includes(`${trigger}-done`) ? 'done' : 'cancelled'}; remove that label before retrying.`);
+  }
+  return { trigger, triggers };
 }
 
 /**
@@ -434,13 +447,9 @@ export async function postIssueFollowup(db: Knex, deps: IssueFollowupDeps, input
   if (admissibleAt === null) {
     return refused(409, `Issue #${issueNumber}'s latest run is not recorded as finished, so a new trigger would not start a run. Refresh the task before retrying.`);
   }
-  const labels = (issue.labels ?? []).map(label => typeof label === 'string' ? label : label.name ?? '');
-  const triggers = await (deps.processingLabels ?? loadPrimaryProcessingLabels)();
-  const trigger = retryTrigger(task, labels, triggers);
-  if (!trigger) return refused(409, 'No processing label is configured, so the issue cannot be retried.');
-  if (labels.includes(`${trigger}-done`) || labels.includes(`${trigger}-cancelled`)) {
-    return refused(409, `Issue #${issueNumber} is marked ${labels.includes(`${trigger}-done`) ? 'done' : 'cancelled'}; remove that label before retrying.`);
-  }
+  const selection = await selectRetryTrigger(task, issue, issueNumber, deps);
+  if ('status' in selection) return selection;
+  const { trigger, triggers } = selection;
 
   // Re-applying records a trigger after the failure; an already present label
   // would emit no event, and submission-backed issues only rerun on a new one.
@@ -457,6 +466,9 @@ export async function postIssueFollowup(db: Knex, deps: IssueFollowupDeps, input
     return refused(502, `Issue #${issueNumber}'s label history could not be read, so the retry could not be tied to its trigger. Try again.`);
   }
 
+  if ((await observeIssueDispatch(issueKeyOf(input), await getIssueQueue(), db))?.state === 'queued') {
+    return refused(409, `A run for issue #${issueNumber} is already queued or running. Refresh the task before retrying.`);
+  }
   const correlationId = generateCorrelationId();
   const dedupeKey = `issue:dedup:${owner}:${repo}:${issueNumber}`;
   // Reserved before anything is posted or published: a relabel delivery that
@@ -497,9 +509,8 @@ export async function postIssueFollowup(db: Knex, deps: IssueFollowupDeps, input
     return notStarted(retryRequest);
   }
 
-  const jobId = `issue-${owner}-${repo}-${issueNumber}`;
   const published = await publishRetry(db, deps, publishing, retryRequest);
-  const { outcome } = published;
+  const { outcome, jobId } = published;
   if (outcome === 'refused') return notStarted(`Make sure issue #${issueNumber} has the '${trigger}' label, then try again.`);
   if (outcome === 'lapsed') {
     return notStarted(`Its publication lapsed before the '${trigger}' label was added, because it took too long or a later retry took the issue over, so no label was added. Inspect issue #${issueNumber} before retrying.`);
@@ -526,9 +537,9 @@ async function restartRetry(db: Knex, deps: IssueFollowupDeps, context: PublishC
   const { input, trigger, dedupeKey } = context;
   const { issueNumber } = input;
   const earlier = `Issue #${issueNumber}'s earlier retry (comment ${request.commentId}) was never confirmed to start`;
-  const receipt = (state: ReturnType<typeof outcomeState>, message: string): FollowupResult => ({ status: 202, body: {
+  const receipt = (state: ReturnType<typeof outcomeState>, message: string, jobId?: string): FollowupResult => ({ status: 202, body: {
     success: false, state: 'refused', posted: false, commentId: request.commentId, sourceTaskId: input.task.task_id, intent: 'issue', issueNumber,
-    ...(state === 'failed' ? {} : { jobId: `issue-${input.owner}-${input.repo}-${issueNumber}` }),
+    ...(jobId ? { jobId } : {}),
     restartedRequest: { state, commentId: request.commentId },
     message: `${message} Your new message was not posted${state === 'failed' ? '.' : '; send it again once that run finishes.'}`,
   } });
@@ -563,5 +574,5 @@ async function restartRetry(db: Knex, deps: IssueFollowupDeps, context: PublishC
     unsubmitted: `${earlier}, so it was restarted with its original instructions, but its submission could not be confirmed.`,
     unrecorded: `${earlier}, so it was restarted with its original instructions and submitted, but its '${trigger}' label could not be recorded yet.`,
   };
-  return receipt(outcomeState(published.outcome), messages[published.outcome] + strandedHint(published));
+  return receipt(outcomeState(published.outcome), messages[published.outcome] + strandedHint(published), published.jobId);
 }

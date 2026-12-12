@@ -9,7 +9,7 @@ import { Octokit } from '@octokit/core';
 import type { Request, RequestHandler, Response } from 'express';
 import type { Knex } from 'knex';
 import {
-  AttachmentService, AgentRegistry, getAuthenticatedOctokit, loadMonitoredReposRaw,
+  AttachmentService, AgentRegistry, getIssueQueue, observeIssueDispatch, getAuthenticatedOctokit, loadMonitoredReposRaw,
   describeAgentExecutionRuntime, effectiveAgentRuntimeName, registeredAgentRuntimes,
   loadPrimaryProcessingLabels, resolvePlanIssueDefaultSelection, resolveLlmLabel, safeAddLabel, logger,
   insertTaskSubmission, resumeTaskSubmission, completeTodosForIssue, submissionMarker, submissionAssetPath, resolveVisualPreviewUploadToken,
@@ -201,6 +201,10 @@ function submissionServices(octokit: SubmissionOctokit, enqueue = enqueueIssueIm
       }
     },
     async dispatch(row: TaskSubmission, recovering: boolean) {
+      const [repoOwner, repoName] = row.repository.split('/');
+      const dispatchSnapshot = enqueue === enqueueIssueImplementationJob
+        ? { row: await observeIssueDispatch({ repoOwner, repoName, number: row.issue_number! }, await getIssueQueue()) }
+        : undefined;
       const payload = JSON.parse(row.payload) as SubmissionPayload;
       // A trigger can already have been consumed and removed by a worker. Check
       // the timeline, not just current labels, before replaying an interrupted write.
@@ -225,7 +229,7 @@ function submissionServices(octokit: SubmissionOctokit, enqueue = enqueueIssueIm
         }
         if (!await safeAddLabel(context, payload.trigger)) throw new Error('Could not trigger implementation. Retry to start the existing issue.');
       }
-      await enqueue({ ...coordinates(row), issueNumber: row.issue_number!, userId: row.user_id, triggeringLabel: payload.trigger, correlationId: row.id });
+      await enqueue({ ...(dispatchSnapshot ? { dispatchSnapshot } : {}), ...coordinates(row), issueNumber: row.issue_number!, userId: row.user_id, triggeringLabel: payload.trigger, correlationId: row.id });
     },
   };
 }
@@ -408,11 +412,10 @@ export function createTaskSubmissionRoutes({ db, services = {} }: { db: Knex; se
       if (body.extensionProfile) await legacyExtensionReplay(req, row);
       if (!row) {
         const { agentAlias, model, routingLabel } = await resolveRouting(body);
-        const selection = { agentAlias, model, routingLabel };
         const octokit = await getOctokit();
         const [owner, repo] = repository.split('/');
         await octokit.request('GET /repos/{owner}/{repo}', { owner, repo });
-        const payload: SubmissionPayload = { instruction: body.instruction, ...selection, baseBranch: config.baseBranch,
+        const payload: SubmissionPayload = { instruction: body.instruction, agentAlias, model, routingLabel, baseBranch: config.baseBranch,
           trigger: (await processingLabels())[0] || 'AI', username: req.user!.username, todoIds: body.todoIds,
           ...submissionAutomation(body), ...submissionBudget(body), ...submissionExtensions(body) };
         let attachments: SubmissionAttachment[];

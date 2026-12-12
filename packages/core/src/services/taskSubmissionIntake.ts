@@ -1,4 +1,5 @@
 import type { Knex } from 'knex';
+import { readIssueDispatch } from '../queue/issueDispatch.js';
 import { db } from '../db/connection.js';
 import type { IssueJobData } from '../queue/taskQueue.types.js';
 import { acquireDispatchLock, findIssueSubmission, type TaskSubmission } from './taskSubmissionService.js';
@@ -45,7 +46,10 @@ export interface SubmissionIntakeEvidence {
 }
 
 /** How an intake ended: the last attempt's error, and how many attempts failed, when known. */
-export interface IntakeFailure { reason: string; attempts?: number }
+export interface IntakeFailure {
+  reason: string; attempts?: number;
+  dispatch?: { issue: string; id: string | null; started: boolean | undefined };
+}
 
 /** Drops trailing periods and whitespace with a linear scan; an anchored regex backtracks on long runs. */
 const trimTrailingPunctuation = (text: string): string => {
@@ -54,8 +58,8 @@ const trimTrailingPunctuation = (text: string): string => {
   return text.slice(0, end);
 };
 
-const intakeFailureMessage = ({ reason, attempts }: IntakeFailure) =>
-  `Implementation did not start${attempts && attempts > 1 ? ` after ${attempts} attempts` : ''}: ${trimTrailingPunctuation(reason)}. `
+const intakeFailureMessage = ({ reason, attempts, dispatch }: IntakeFailure) =>
+  `${dispatch?.started === false ? 'Implementation did not start' : 'Implementation intake failed'}${attempts && attempts > 1 ? ` after ${attempts} attempts` : ''}: ${trimTrailingPunctuation(reason)}. `
   + 'Once the cause is fixed, Retry agent starts this same issue again without creating another.';
 
 /**
@@ -65,10 +69,15 @@ const intakeFailureMessage = ({ reason, attempts }: IntakeFailure) =>
  * retry leaves the submission as it is.
  */
 export async function recordSubmissionIntakeFailure(database: Knex, id: string, failure: IntakeFailure): Promise<boolean> {
-  const updated = await database('task_submissions')
+  const target = database('task_submissions')
     .where({ id, state: 'queued', dispatch_complete: false })
-    .whereNull('task_id').whereNull('latest_task_id').whereNull('dispatch_claim')
-    .update({ state: 'failed', error: intakeFailureMessage(failure) });
+    .whereNull('task_id').whereNull('latest_task_id').whereNull('dispatch_claim');
+  if (failure.dispatch) {
+    const current = database('issue_dispatch').where({ issue: failure.dispatch.issue });
+    if (failure.dispatch.id) target.whereExists(current.where({ dispatch_id: failure.dispatch.id }));
+    else target.whereNotExists(current);
+  }
+  const updated = await target.update({ state: 'failed', error: intakeFailureMessage(failure) });
   return Number(updated) === 1;
 }
 
@@ -133,7 +142,12 @@ export async function finalizeSubmissionIntakeFailure(job: FinalizableJob | unde
   const establish = async (): Promise<IntakeFailure | null> => {
     const current = await deps.job(jobId);
     const superseded = current.state !== 'absent' && (current.state !== 'failed' || current.timestamp !== timestamp);
-    return superseded ? null : { reason: error.message, attempts: attemptsMade };
+    const dispatch = await readIssueDispatch(job.data, database);
+    if (superseded || (dispatch && dispatch.dispatch_id !== jobId)) return null;
+    return { reason: error.message, attempts: attemptsMade, dispatch: {
+      issue: `${job.data.repoOwner}/${job.data.repoName}#${job.data.number}`.toLowerCase(),
+      id: dispatch?.dispatch_id ?? null, started: dispatch && dispatch.generation > 0 ? dispatch.started_at != null : undefined,
+    } };
   };
   if (!await establish()) return 'superseded';
   return settleSubmissionIntake(database, submission.id, establish);
@@ -151,15 +165,18 @@ export async function finalizeSubmissionIntakeFailure(job: FinalizableJob | unde
 export async function reconcileSubmissionIntake(database: Knex, row: TaskSubmission, evidence: SubmissionIntakeEvidence): Promise<TaskSubmission> {
   if (!awaitingIntake(row)) return row;
   const [owner, repo] = row.repository.split('/');
-  const jobId = submissionIntakeJobId(owner, repo, row.issue_number!);
   const establish = async (): Promise<IntakeFailure | null> => {
+    const currentDispatch = await readIssueDispatch({ repoOwner: owner, repoName: repo, number: row.issue_number! }, database);
+    const jobId = currentDispatch?.dispatch_id ?? submissionIntakeJobId(owner, repo, row.issue_number!);
+    const dispatch = { issue: `${row.repository}#${row.issue_number}`.toLowerCase(), id: currentDispatch?.dispatch_id ?? null,
+      started: currentDispatch && currentDispatch.generation > 0 ? currentDispatch.started_at != null : undefined };
     const current = await evidence.job(jobId);
-    if (current.state === 'failed') return { reason: current.reason };
-    if (current.state !== 'absent') return null;
+    if (current.state === 'failed') return { reason: current.reason, dispatch };
+    if (current.state !== 'absent' || currentDispatch) return null;
     const failures = await evidence.failures(row);
     if (!failures || (!failures.final && failures.failures < SUBMISSION_INTAKE_ATTEMPTS)) return null;
     // A delivery added while the log was read is the intake now.
-    return (await evidence.job(jobId)).state === 'absent' ? { reason: failures.reason, attempts: failures.failures } : null;
+    return (await evidence.job(jobId)).state === 'absent' ? { reason: failures.reason, attempts: failures.failures, dispatch } : null;
   };
   if (!await establish() || await settleSubmissionIntake(database, row.id, establish) !== 'recorded') return row;
   return (await database<TaskSubmission>('task_submissions').where({ id: row.id }).first()) ?? row;

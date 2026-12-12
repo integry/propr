@@ -39,7 +39,7 @@ function suspendedAtTimelineRead(): { reached: Promise<void>; resume: () => void
 }
 
 /** The ID of the ordinary child a trigger runs without a request: a submission's is the trigger's, an issue-only one the issue's. */
-const ordinaryChildId = (backed: boolean, eventId: number) => `issue-integry-propr-14-claude-claude-opus-5-5-main${backed ? `-trigger-${eventId}` : ''}`;
+const ordinaryChildId = (backed: boolean, eventId: number) => `${backed ? 'issue-integry-propr-14' : JOB_ID}-claude-claude-opus-5-5-main${backed ? `-trigger-${eventId}` : ''}`;
 
 /**
  * After the first request's run was its only child, a genuinely later relabel runs once, as an ordinary run of
@@ -189,7 +189,7 @@ for (const [routing, backed] of routings) {
         if (backed) assert.equal(await consumedTrigger(), String(e3));
         assert.deepEqual(await openRequests(), []);
         assert.equal((await retiredRecords()).length, 1, 'R\'s retired record names its run through E3');
-        assert.equal(await live.queue.getJob(JOB_ID), undefined, 'the recovered parent is removed');
+        assert.equal(await (await live.queue.getJob(JOB_ID))?.getState(), 'completed', 'the dispatcher retains its outcome');
 
         // A's answer arrives: a history through E2, and, read after it, no open request.
         const before = live.dispatches.length;

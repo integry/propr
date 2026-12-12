@@ -1,3 +1,4 @@
+import { commitDispatchPublication } from '../queue/issueDispatch.js';
 import { Job, type JobsOptions, type Queue } from 'bullmq';
 import type { IssueJobData } from '../queue/taskQueue.types.js';
 import { repositoryStorageLifecycle } from '../storage/lifecycle.js';
@@ -253,7 +254,8 @@ export async function enqueueIssueRetryRun(
     if (transaction.length !== undefined && transaction.length !== pending.length + 3) {
       throw new Error(`Retry request ${request.id}'s run was not queued as built, so it was not added`);
     }
-    const results = await transaction.exec();
+    const results = children[0]?.data.dispatchGeneration
+      ? await commitDispatchPublication(children[0].data, () => transaction.exec()) : await transaction.exec();
     if (!results) throw new Error(`Retry request ${request.id}'s run was not added`);
     const [recordError, recorded] = results.at(-1)!;
     if (recordError) throw recordError;

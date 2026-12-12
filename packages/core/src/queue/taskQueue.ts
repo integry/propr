@@ -226,42 +226,23 @@ async function finalizeSubmissionIntakeAttempt(job: Job | undefined, err: Error)
     }
 }
 
-/**
- * Whether this failed job instance is still in the queue, read after BullMQ moved it to failed: `removed` when
- * its `removeOnFail` deleted it, or when the ID now holds another job (a replacement, recognised by its
- * creation timestamp); `retained` when this instance is in the failed set. The retry instructions follow it.
- */
-async function failedJobRetention(job: Job): Promise<'removed' | 'retained' | 'unknown'> {
-    if (job.opts?.removeOnFail === true) return 'removed';
-    if (!job.id) return 'unknown';
+async function reportFinalDiskPressure(job: Job, err: Error): Promise<void> {
     try {
-        const stored = await (await getIssueQueue()).getJob(job.id) as Job | undefined;
-        if (!stored || stored.timestamp !== job.timestamp) return 'removed';
-        return await stored.getState() === 'failed' ? 'retained' : 'unknown';
+        const { reportIssueDiskPressureRefusal } = await import('../services/issueDiskPressureRefusal.js');
+        await reportIssueDiskPressureRefusal(job as unknown as Parameters<typeof reportIssueDiskPressureRefusal>[0], { error: err });
     } catch (error) {
-        logger.warn({ jobId: job.id, error: (error as Error).message }, 'Could not read whether a failed issue job is retained');
-        return 'unknown';
+        logger.warn({ jobId: job.id, error: (error as Error).message }, 'Failed to report an issue job refused for disk pressure');
     }
 }
 
-/**
- * An issue job that failed for good on a disk-pressure refusal (its wait for
- * free space ran out, or waiting is disabled and its retries are spent): the
- * refused attempt never reached its processor, so nothing told the issue or its
- * plan. Earlier attempts may have run (`issueJobAdmitted`); the report says
- * which. The failed job is left to its retention: removed on failure, a
- * relabel retries it; kept as evidence, BullMQ deduplicates the issue's next
- * trigger against its job ID. The report reads which (`failedJobRetention`)
- * and tells the issue how to retry accordingly. Runs after the
- * submission intake read the failed job. Best effort.
- */
-async function settleIssueDiskPressureFailure(job: Job | undefined, err: Error): Promise<void> {
-    if (!job || job.name !== ISSUE_JOB_NAME || !isWorktreeDiskPressureError(err) || !isFinalJobFailure(job, err)) return;
+async function settleDispatch(job?: Job) {
+    if (!job?.data?.dispatchGeneration || job.name !== ISSUE_JOB_NAME) return;
     try {
-        const { reportIssueDiskPressureRefusal } = await import('../services/issueDiskPressureRefusal.js');
-        await reportIssueDiskPressureRefusal(job as unknown as Parameters<typeof reportIssueDiskPressureRefusal>[0], { error: err, retention: await failedJobRetention(job) });
+        const { readIssueDispatch, reconcileIssueDispatch } = await import('./issueDispatch.js');
+        const row = await readIssueDispatch(job.data);
+        if (row && row.dispatch_id === job.data.dispatchId) await reconcileIssueDispatch(row, await getIssueQueue());
     } catch (error) {
-        logger.warn({ jobId: job.id, error: (error as Error).message }, 'Failed to report an issue job refused for disk pressure');
+        logger.warn({ jobId: job.id, error }, 'Dispatch settlement will be reconciled on the next trigger');
     }
 }
 
@@ -290,18 +271,43 @@ export async function createWorker<T extends JobData = JobData, R extends JobRes
             await stopStalledAttemptContainers({ jobId: job.id, correlationId: (job.data as { correlationId?: string })?.correlationId, jobName: job.name })
                 .catch(error => logger.warn({ jobId: job.id, error: (error as Error).message }, 'Could not stop containers of a stalled job attempt'));
         }
+        const data = job?.data as unknown as IssueJobData | undefined;
+        const versioned = job?.name === ISSUE_JOB_NAME && data?.dispatchGeneration !== undefined;
+        if (versioned) {
+            const { readIssueDispatch } = await import('./issueDispatch.js');
+            const row = await readIssueDispatch(data);
+            if (!row || row.dispatch_id !== data.dispatchId || row.generation !== data.dispatchGeneration || row.state === 'terminal') {
+                return { status: 'skipped', reason: 'dispatch_superseded' } as unknown as R;
+            }
+        }
         // An issue job refused at admission for disk pressure waits for free space on the same job.
         return deferIssueJobOnDiskPressure(job, () => repositoryStorageLifecycle.use(async () => {
-            if (job?.name === ISSUE_JOB_NAME) await endIssueDiskPressureWait(job);
+            if (job?.name === ISSUE_JOB_NAME) {
+                const data = job.data as unknown as IssueJobData;
+                await endIssueDiskPressureWait(job);
+                if (data.dispatchGeneration !== undefined) {
+                    const { startIssueDispatch } = await import('./issueDispatch.js');
+                    if (!await startIssueDispatch(data)) return { status: 'skipped', reason: 'dispatch_superseded' } as unknown as R;
+                }
+            }
             return processorFunction(job);
         }, {
             filesystem: process.env.GIT_WORKTREES_BASE_PATH || '/tmp/git-processor/worktrees',
             reserveBytes: Number(process.env.WORKTREE_ADMISSION_RESERVE_BYTES || 2 * 1024 ** 3),
             taskBytes: Number(process.env.WORKTREE_TASK_BUDGET_BYTES || 1024 ** 3),
-        }));
+        })).catch(async (error: Error) => {
+            // Release the linked plan while this failed job still holds the issue.
+            // Once BullMQ moves it to failed a relabel can advance the generation.
+            if (versioned && isWorktreeDiskPressureError(error)
+                && (error.name === 'UnrecoverableError' || job.attemptsMade + 1 >= (job.opts.attempts ?? 1))) {
+                await reportFinalDiskPressure(job, error);
+            }
+            throw error;
+        });
     }, workerOptions);
 
     worker.on('completed', async (job: Job<T>, result: R) => {
+        void settleDispatch(job);
         // BullMQ emits this after moving the job out of active work.
         void syncPlanRefinementForJobAttempt(job as unknown as Job);
         const duration = Date.now() - job.timestamp;
@@ -337,7 +343,11 @@ export async function createWorker<T extends JobData = JobData, R extends JobRes
         void syncPlanRefinementForJobAttempt(job as unknown as Job | undefined);
         if (queueName === GITHUB_ISSUE_QUEUE_NAME) {
             void finalizeSubmissionIntakeAttempt(job as unknown as Job | undefined, err)
-                .then(() => settleIssueDiskPressureFailure(job as unknown as Job | undefined, err));
+                .then(() => {
+                    if (job?.name === ISSUE_JOB_NAME && !(job.data as IssueJobData).dispatchGeneration
+                        && isWorktreeDiskPressureError(err) && isFinalJobFailure(job, err)) return reportFinalDiskPressure(job, err);
+                })
+                .then(() => settleDispatch(job));
         }
         const jobData = job?.data as unknown as IssueJobData | undefined;
         logger.error({

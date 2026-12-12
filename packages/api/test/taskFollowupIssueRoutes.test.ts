@@ -22,12 +22,12 @@ test('a failed issue-only implementation is retried through the issue job for th
   assert.equal(result.json.intent, 'issue');
   assert.equal(result.json.issueNumber, 14);
   assert.equal(result.json.sourceTaskId, 'failed-issue-task');
-  assert.equal(result.json.jobId, 'issue-integry-propr-14');
+  assert.match(String(result.json.jobId), /^issue-integry-propr-14-[0-9a-f-]+$/);
 
   assert.equal(add.mock.callCount(), 1);
   const [name, job, options] = add.mock.calls[0].arguments as unknown as [string, Record<string, unknown>, { jobId: string }];
   assert.equal(name, 'processGitHubIssue');
-  assert.equal(options.jobId, 'issue-integry-propr-14');
+  assert.equal(options.jobId, result.json.jobId);
   assert.deepEqual({ repoOwner: job.repoOwner, repoName: job.repoName, number: job.number, userId: job.userId, triggeringLabel: job.triggeringLabel },
     { repoOwner: 'integry', repoName: 'propr', number: 14, userId: 'user-1', triggeringLabel: 'AI' });
   assert.equal(job.retryRequesterId, 'user-1');
@@ -56,14 +56,14 @@ test('the relabel webhook and a repeated request do not queue a second run', asy
   assert.deepEqual(await relabelWebhook(), { status: 'ignored', reason: 'duplicate_delivery' });
   const repeated = await postFollowup({ body: 'Retry' }, 'failed-issue-task');
   assert.equal(repeated.status, 409);
-  assert.match(String(repeated.json.error), /just requested/);
+  assert.match(String(repeated.json.error), /already queued or running/);
   assert.equal(add.mock.callCount(), 1);
   assert.equal(postedComments().length, 1);
 
-  // Outside the shared window the same delivery is admitted, so the claim is what held it back.
+  // The pending job still owns its dispatch after the publication window.
   claims.clear();
-  assert.notEqual((await relabelWebhook()).status, 'ignored');
-  assert.equal(add.mock.callCount(), 2);
+  assert.equal((await relabelWebhook()).reason, 'job_already_queued');
+  assert.equal(add.mock.callCount(), 1);
 });
 
 test('a first retry within the failure second relabels after it, so the submission dispatcher starts a run for the requester with their instructions', async () => {
@@ -117,7 +117,7 @@ async function recoverFailedEnqueue(body: string) {
   claims.delete('issue:dedup:integry:propr:14');
   assert.notEqual((await relabelWebhook()).status, 'ignored');
   const [, recovered] = add.mock.calls[1].arguments as unknown as [string, IssueJobData];
-  assert.equal(recovered.retryCommentId, undefined, 'the relabel delivery carries no retry metadata');
+  assert.equal(recovered.retryCommentId, result.json.commentId, 'redelivery publishes the original request');
   return dispatchQueued(1);
 }
 
@@ -271,7 +271,7 @@ async function recoverLostTrigger(body: string) {
   assert.equal(add.mock.callCount(), 0);
   assert.equal((await openRequests()).length, 1, 'the request survives an unconfirmed trigger');
   assert.ok(claims.has('issue:dedup:integry:propr:14'), 'the window still holds back a second run');
-  assert.deepEqual(await relabelWebhook(), { status: 'ignored', reason: 'duplicate_delivery' });
+  await assert.rejects(relabelWebhook(), /publication is still in progress/);
   claims.delete('issue:dedup:integry:propr:14');
   assert.notEqual((await relabelWebhook()).status, 'ignored');
   assert.equal(add.mock.callCount(), 1);
@@ -340,7 +340,7 @@ test('a queue failure after relabelling reports an unconfirmed submission with i
   assert.equal(result.status, 202);
   assert.equal(result.json.success, false);
   assert.equal(result.json.state, 'unknown');
-  assert.equal(result.json.jobId, 'issue-integry-propr-14');
+  assert.match(String(result.json.jobId), /^issue-integry-propr-14-[0-9a-f-]+$/);
   assert.equal(result.json.posted, true);
 });
 

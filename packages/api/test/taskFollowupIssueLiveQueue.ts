@@ -46,7 +46,7 @@ const REDIS_PORT = Number.parseInt(process.env.REDIS_PORT ?? '6379', 10);
 const RUN_ID = `${process.pid}-${Date.now()}-${randomUUID()}`;
 // The suite's own keys; nothing outside this namespace is written or deleted, but the sentinels.
 const NAMESPACE = `propr-itest:issue-retry:${RUN_ID}:`;
-export const JOB_ID = 'issue-integry-propr-14';
+export let JOB_ID: string;
 export const ORIGINAL = 'Retry with the original instructions';
 export const DAY_MS = 24 * 60 * 60_000;
 // Unrelated recovery evidence and a duplicate claim, outside the namespace, as another request or process
@@ -298,6 +298,10 @@ export async function withLiveQueue(body: (live: LiveQueue) => Promise<void>) {
   } });
   useLiveQueue(new Proxy(queue, { get: (target, prop) => {
     if (prop === 'client') return Promise.resolve(routeRedis);
+    if (prop === 'add') return (...args: Parameters<typeof queue.add>) => {
+      JOB_ID = args[2]!.jobId!;
+      return target.add(...args);
+    };
     if (prop === 'toKey') return (type: string) => target.toKey(type).slice(NAMESPACE.length);
     const value = Reflect.get(target, prop, target) as unknown;
     return typeof value === 'function' ? value.bind(target) : value;

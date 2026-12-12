@@ -1,15 +1,17 @@
 import { after, test, mock } from 'node:test';
 import assert from 'node:assert/strict';
+import { issueDispatchSchema } from '../packages/core/test/helpers/issueDispatchSchema.js';
 
 process.env.NODE_ENV = 'test';
 
 const core = await import('@propr/core');
+await issueDispatchSchema(core.db);
 const mockQueueAdd = mock.fn(async () => undefined);
 const mockUpdatePlanIssue = mock.fn(async () => null);
 await mock.module('@propr/core', {
   namedExports: {
     ...core,
-    getIssueQueue: async () => ({ add: mockQueueAdd }),
+    getIssueQueue: async () => ({ add: mockQueueAdd, getJob: async () => undefined }),
     updatePlanIssue: mockUpdatePlanIssue
   }
 });

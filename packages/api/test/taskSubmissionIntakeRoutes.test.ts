@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import knex from 'knex';
+import { issueDispatchSchema } from '../../core/test/helpers/issueDispatchSchema.js';
 import type { Request, Response } from 'express';
 import { closeConnection } from '@propr/core';
 import { up } from '../../core/src/db/migrations/20260922000000_add_task_submissions.js';
@@ -25,6 +26,7 @@ function response() {
 /** The observed legacy submission: accepted and queued on issue #34, its intake gone, no task. */
 async function fixture() {
   const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+  await issueDispatchSchema(db);
   await up(db);
   await identityMigration(db);
   await db('task_submissions').insert({ id: 'cb70c6a3-45ed-4311-803e-84540911fc09', user_id: '297689653', submission_key: 'stable-key', payload_hash: 'hash',
@@ -74,7 +76,7 @@ test('polling a legacy queued submission whose intake exhausted its attempts rep
     await routes.get(request(), failed.res);
     assert.deepEqual(failed.state.body, {
       id: 'cb70c6a3-45ed-4311-803e-84540911fc09', state: 'failed', issueNumber: 34, issueUrl: 'https://github.com/owner/repo/issues/34', taskId: null, firstTaskId: null, latestTaskId: null,
-      error: `Implementation did not start after 3 attempts: ${ADMISSION}. Once the cause is fixed, Retry agent starts this same issue again without creating another.`,
+      error: `Implementation intake failed after 3 attempts: ${ADMISSION}. Once the cause is fixed, Retry agent starts this same issue again without creating another.`,
     });
     // Another user cannot read or retry it.
     const foreign = response();

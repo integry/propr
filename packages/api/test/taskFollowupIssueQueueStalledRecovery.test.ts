@@ -58,7 +58,7 @@ async function withFastFailures(body: (failsWithin: (eventId: number) => Promise
 }
 
 for (const evidence of ['retained', 'retired'] as const) {
-  test(`an issue-only retry's dispatch that resumes after another worker recovered its stalled job, and ran and removed the request's child, adds nothing again, with the run's record ${evidence}`, { skip, timeout: 60_000 }, async () => {
+  test(`an issue-only retry's dispatch that resumes after another worker recovered its stalled job, and ran the request's child, adds nothing again, with the run's record ${evidence}`, { skip, timeout: 60_000 }, async () => {
     await withLiveQueue(async live => {
       // Worker A's dispatch reads the record, finds no run, builds its children and is suspended at its child check,
       // as a process that misses its lock renewals: its lock expires, and it recovers no stalled job itself.
@@ -72,7 +72,7 @@ for (const evidence of ['retained', 'retired'] as const) {
       const childId = await requestChildId();
 
       // Worker B's stalled check recovers the same parent once A's lock expires; its dispatch adds and records the
-      // child, which runs and is removed, and the parent finishes and is removed too.
+      // child, which runs once, and the parent finishes.
       live.startWorker({ stalledInterval: 250 });
       if (evidence === 'retained') {
         assertFailedAttempt(await live.settled(), /database is locked/);
@@ -83,8 +83,8 @@ for (const evidence of ['retained', 'retired'] as const) {
       assert.equal((await live.childSettled()).event, 'completed');
       await live.drained();
       assert.deepEqual(live.stalls, [JOB_ID], 'B recovered A\'s parent from its stalled check');
-      assert.equal(await live.queue.getJob(childId), undefined, 'the child ran and was removed, freeing its ID');
-      assert.equal(await live.queue.getJob(JOB_ID), undefined, 'the recovered parent finished and was removed');
+      assert.equal(await (await live.queue.getJob(childId))?.getState(), 'completed');
+      assert.equal(await (await live.queue.getJob(JOB_ID))?.getState(), 'completed', 'the dispatcher retains its outcome');
       assert.equal((await runRecords()).length, evidence === 'retained' ? 1 : 0);
       assert.equal((await retiredRecords()).length, evidence === 'retained' ? 0 : 1);
       const recovered = live.dispatches.length;
@@ -101,7 +101,7 @@ for (const evidence of ['retained', 'retired'] as const) {
       assert.equal(live.runs.length, 1, 'the accepted instructions ran once');
       assertChildRun(live.runs[0], { jobId: childId, requester: 'user-1', commentId: FIRST_COMMENT_ID, instructions: /First instructions/ });
       assert.deepEqual(live.children.map(child => child.jobId), [childId], 'only B added the child');
-      assert.equal(await raw.exists(live.queue.toKey(childId)), 0, 'nothing is left under the child\'s ID');
+      assert.equal(await raw.exists(live.queue.toKey(childId)), 1, 'the completed child remains available');
 
       state.consumeFails = false;
       await assertNextFollowupRunsOnce(live, 1);
@@ -127,13 +127,13 @@ test('a submission-backed retry\'s dispatch that resumes after another worker re
 
         // A's retry reads R1's unretired record, and is suspended before acting on it, missing its lock renewals.
         await suspended.reached;
-        // Worker B's stalled check recovers the same parent: it records E1, consumes R1, and the parent completes and is removed.
+        // Worker B's stalled check recovers the same parent: it records E1, consumes R1, and the parent completes.
         live.startWorker({ stalledInterval: 250 });
         assertCompleted(await live.settled(), alreadyDispatched(true));
         assert.deepEqual(live.stalls, [JOB_ID]);
         assert.equal(await consumedTrigger(), String(e1));
         assert.deepEqual(await openRequests(), []);
-        assert.equal(await live.queue.getJob(JOB_ID), undefined, 'the recovered parent is removed');
+        assert.equal(await (await live.queue.getJob(JOB_ID))?.getState(), 'completed', 'the dispatcher retains its outcome');
 
         // A genuinely new follow-up R2 publishes E2; its dispatch accepts its run, records E2 and consumes R2. Its
         // child fails at once, within E2's second.
@@ -241,7 +241,7 @@ for (const resumes of ['before-retry', 'unrecordable', 'after-newer-request'] as
           await until(async () => live.dispatches.length === before + 1, 'the suspended dispatch did not return');
           const stale = live.dispatches.at(-1);
           if (resumes === 'unrecordable') assert.match(stale instanceof Error ? stale.message : '', /database is locked/);
-          else assert.deepEqual(stale, { status: 'skipped', reason: 'retry_request_already_dispatched', issueNumber: 14 });
+          else assert.deepEqual(stale, { status: 'skipped', reason: resumes === 'after-newer-request' ? 'dispatch_superseded' : 'retry_request_already_dispatched', issueNumber: 14 });
           if (resumes !== 'after-newer-request') assert.equal(await (await live.queue.getJob(JOB_ID))?.getState(), 'delayed', 'A resumed before B\'s retry');
           await workerA.close(true);
 

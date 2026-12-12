@@ -32,6 +32,11 @@ await mock.module('@propr/core', {
     ensureEpicPR: mock.fn(),
     ensureEpicTrackingIssue: mock.fn(async () => null),
     updatePlanIssue,
+    observeIssueDispatch: async () => undefined,
+    enqueueIssueDispatch: mock.fn(),
+    abandonUnpublishedPlanDispatch: mock.fn(),
+    reserveIssueDispatch: async () => ({ row: { dispatch_id: 'dispatch-1' }, publishable: true }),
+    publishIssueDispatch: async () => { events.push('enqueue'); },
     PlanIssueStatus: { PROCESSING: 'processing' },
     AgentRegistry: { getInstance: mock.fn() },
     resolvePlanIssueDefaultSelection: mock.fn(),
@@ -101,7 +106,8 @@ test('planner publishes the trigger label only after model and epic selectors', 
   assert.deepStrictEqual(updatePlanIssue.mock.calls[0]?.arguments, [
     'draft-id',
     888,
-    { status: 'processing', model_name: 'gpt-test' },
+    { status: 'processing', agent_alias: null, model_name: 'gpt-test' },
+    'dispatch-1',
   ]);
 });
 

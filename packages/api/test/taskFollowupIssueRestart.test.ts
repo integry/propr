@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { IssueJobData } from '../../core/src/queue/taskQueue.types.js';
 import type { Job } from 'bullmq';
-import { state, claims, add, postFollowup, database, applyLabels, APP_ACTOR_ID, HUMAN_ACTOR_ID, FIRST_COMMENT_ID } from './taskFollowupFixture.js';
+import { state, claims, add, acceptedJobs, postFollowup, database, applyLabels, APP_ACTOR_ID, HUMAN_ACTOR_ID, FIRST_COMMENT_ID } from './taskFollowupFixture.js';
 import {
   openRequests, postedComments, dispatchQueued, dispatcherDeps, promptFor, onIssue, takeRecordsOffline, deliverAndDispatch, relabelWebhook, pollDelivery, dedupKey,
   requestChildId, consumedTrigger, routes,
@@ -53,6 +53,8 @@ async function strandConfirmedRequest(body = ORIGINAL) {
   assert.equal(add.mock.callCount(), 1);
   assert.equal(state.outcomeRetries.length, 1);
   state.outcomeRetries = [];
+  // Model a pre-migration request for which even the dispatch outbox has no evidence.
+  await database('issue_dispatch').delete();
   assert.deepEqual((await openRequests()).map(held => held.publication), ['pending']);
   return result;
 }
@@ -233,6 +235,7 @@ for (const [routing, backed] of routings) {
       assert.equal((await postFollowup({ body: ORIGINAL }, 'failed-issue-task')).json.state, 'unknown');
       await restore();
       state.redisFails = false;
+      acceptedJobs.clear(); // The first job was lost before dispatch.
       const [staleRetry] = state.outcomeRetries;
       state.outcomeRetries = [];
 
@@ -407,6 +410,7 @@ test('a restarted submission-backed request whose run was dispatched but not rec
   await onIssue(true, 'restart-consumption-unrecorded-reservation', async () => {
     const { index, fresh } = await restartStranded();
     await dispatchWithoutConsumption(index, fresh);
+    acceptedJobs.clear(); // The dispatch exhausted its attempts.
     // No delivery or dispatch retry comes before the next follow-up.
     await assertNewFollowupRuns();
     assert.equal((await firstRequest()).owed_issue, null, 'the carried request is released, not restarted');
