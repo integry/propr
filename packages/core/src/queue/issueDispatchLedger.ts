@@ -90,7 +90,8 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
     const ready = (db: Knex, identity: DispatchIdentity, jobId: string) => exactJob(db, identity, jobId)
         .where({ state: 'pending' }).where(q => q.whereNull('not_before').orWhere('not_before', '<=', now()))
         .where(q => q.whereNull('hold_until').orWhere('hold_until', '<=', now()));
-    const ownedJob = (db: Knex, owner: DispatchOwnership) => exactJob(db, owner.identity, owner.jobId).where({ state: 'running', claim_token: owner.token });
+    const ownedJob = (db: Knex, owner: DispatchOwnership) => exactJob(db, owner.identity, owner.jobId)
+        .where({ state: 'running', claim_token: owner.token }).whereNull('last_finished_claim');
 
     /** Admission is a single fenced write, including before a publish ACK. A
      * second delivery, or an expired lease without proof of termination, cannot
@@ -241,8 +242,18 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
             .whereNull('runtime_stopped_at').update({ runtime_stopped_at: now() }));
     }
 
-    async function finish(owner: DispatchOwnership, state: Outcome, reason: string | null = null): Promise<boolean> {
-        return Boolean(await ownedJob(database, owner).update({ state, reason, claim_token: null }));
+    async function finish(owner: DispatchOwnership, state: Outcome | 'withdrawal_interrupted', detail: string | null = null): Promise<boolean> {
+        if (state === 'withdrawal_interrupted') {
+            // The preflight callback exited after it could have written a
+            // cancellation but before any agent launch. Retire this exact
+            // claim, leaving the job occupied for task reconciliation only.
+            // Neither the old worker nor a redelivery can launch this child.
+            return Boolean(detail && await ownedJob(database, owner).where({ kind: 'execution', task_key: detail })
+                .whereNotNull('effects_started_at').whereNull('runtime_started_at').whereNull('runtime_stopped_at')
+                .whereNull('provider_retry_error').whereNull('restart_attestation')
+                .update({ last_finished_claim: owner.token, reason: state }));
+        }
+        return Boolean(await ownedJob(database, owner).update({ state, reason: detail, claim_token: null }));
     }
 
     /** The worker completed all child effects and confirmed its provider

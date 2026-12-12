@@ -1,6 +1,6 @@
 import type { DispatchOwnership } from '@propr/core';
 
-type TerminalResult = { state: 'completed' | 'failed'; reason: string };
+type TerminalResult = { state: 'completed' | 'failed' | 'refused' | 'withdrawal_interrupted'; reason: string };
 type Finish = (owner: DispatchOwnership, state: TerminalResult['state'], reason: string) => Promise<boolean>;
 type WriteTerminal = (state: TerminalResult['state'], reason: string) => Promise<boolean>;
 

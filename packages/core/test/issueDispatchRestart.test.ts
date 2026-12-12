@@ -119,6 +119,33 @@ test('proof that the worker stopped is not proof its runtime stopped; then settl
     assert.equal(JSON.parse(terminal.metadata).prResult.prNumber, 104);
 });
 
+test('only an exact no-launch withdrawal exit permits reconciliation while the worker is still alive', async t => {
+    const { db, dispatch, child } = await fixture(t);
+    const owner = await child();
+    const dependencies = { workerStatus: async () => 'alive' as const, prepareTask: absentTask };
+    assert.equal(await dispatch.finish(owner, 'withdrawal_interrupted', 'foreign-task'), false);
+    assert.equal(await recoverInterruptedIssueDispatch(db, owner, dependencies), 'live');
+    assert.equal(await dispatch.finish(owner, 'withdrawal_interrupted', 'task'), true);
+    assert.equal(await dispatch.allowRetry(owner), false, 'a retired guard cannot reopen admission');
+    assert.equal(await dispatch.recordExecutionStart(owner, true), false, 'the retired claim cannot launch');
+    assert.equal(await dispatch.finish(owner, 'completed'), false);
+    assert.equal(await dispatch.claimDelivery(owner.identity, owner.jobId, 'execution', 'runner-child'), null);
+    const outcomes = await Promise.all([0, 1].map(() => recoverInterruptedIssueDispatch(db, owner, dependencies)));
+    assert.deepEqual(outcomes.sort(), ['settled', 'stale']);
+    assert.deepEqual(await db('task_history').orderBy('history_id').pluck('state'), ['processing', 'failed']);
+    assert.deepEqual(await db('issue_dispatch_jobs').where({ id: owner.jobId }).first('state', 'reason'), {
+        state: 'failed', reason: 'withdrawal_interrupted',
+    });
+});
+
+test('a withdrawal checkpoint cannot be issued over a launched runtime', async t => {
+    const { db, dispatch, child } = await fixture(t);
+    const owner = await child();
+    assert.equal(await dispatch.recordExecutionStart(owner, true), true);
+    assert.equal(await dispatch.finish(owner, 'withdrawal_interrupted', 'task'), false);
+    assert.equal(await recoverInterruptedIssueDispatch(db, owner, { workerStatus: stopped, prepareTask: absentTask }), 'held');
+});
+
 test('a proved no-launch boundary finalizes only its exact task and never enqueues another child', async t => {
     const { db, child } = await fixture(t);
     const owner = await child();

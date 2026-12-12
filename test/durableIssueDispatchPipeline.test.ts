@@ -262,6 +262,46 @@ test('durable issue ingress, worker admission and recovery on SQLite and BullMQ'
         assert.equal((await recoverDurableIssueDispatches()).settled, 1);
     });
 
+    await t.test('a lost withdrawal response can reconcile the exact task but cannot readmit the child', async () => {
+        const accepted = await reserve(48, 108);
+        assert.equal(accepted.outcome, 'accepted');
+        const parent = await ledger.claimDelivery(accepted.identity, accepted.jobId, 'parent', accepted.jobId);
+        assert.ok(parent);
+        assert.ok(await ledger.completeParent(parent.owner, [{ key: 'agent/model/main', payload: {
+            repoOwner: 'Owner', repoName: 'Repo', number: 48, isChildJob: true,
+        } }]));
+        await core.deliverIssueDispatches(ledger, queue);
+        const child = await db('issue_dispatch_jobs').where({ dispatch_id: accepted.identity.dispatch_id, kind: 'execution' }).first('id');
+        const job = await queue.getJob(child.id);
+        assert.ok(job);
+        await db.schema.createTable('tasks', table => {
+            table.text('task_id').primary(); table.text('job_id'); table.text('initial_job_data'); table.text('repository');
+        });
+        await db.schema.createTable('task_history', table => {
+            table.increments('history_id'); table.text('task_id'); table.text('state'); table.text('metadata');
+        });
+        const guard = guardWorkerIntake(() => true, { get: async () => null }, async (_, beforeWithdrawal) => {
+            assert.ok(beforeWithdrawal);
+            await beforeWithdrawal('cancelled-task');
+            await db('tasks').insert({ task_id: 'cancelled-task', job_id: child.id, repository: 'Owner/Repo',
+                initial_job_data: JSON.stringify({ durableDispatchId: accepted.identity.dispatch_id }) });
+            await db('task_history').insert({ task_id: 'cancelled-task', state: 'cancelled' });
+            throw new Error('lost GitHub label response');
+        });
+        await assert.rejects(processDurableIssueDispatch(job, guard), /lost GitHub label response/);
+        const held = await row(child.id);
+        assert.equal(held.state, 'running');
+        assert.equal(held.last_finished_claim, held.claim_token);
+        assert.ok(held.effects_started_at);
+        assert.equal((await processDurableIssueDispatch(job, async () => assert.fail('old trigger was readmitted'))).status, 'skipped');
+        await recoverDurableIssueDispatches();
+        assert.equal((await row(child.id)).state, 'failed');
+        assert.equal((await row(child.id)).reason, 'withdrawal_interrupted');
+        assert.deepEqual(await db('task_history').pluck('state'), ['cancelled']);
+        assert.equal((await recoverDurableIssueDispatches()).settled, 1);
+        await job.remove();
+    });
+
     await t.test('a disk wait survives loss of its Redis job with the same deadline, request and attempt budget', async () => {
         process.env.WORKTREE_ADMISSION_RESERVE_BYTES = String(Number.MAX_SAFE_INTEGER);
         const accepted = await reserve(43, 103);

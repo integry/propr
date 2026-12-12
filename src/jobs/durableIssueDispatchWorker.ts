@@ -177,23 +177,34 @@ async function runChild(
     return result;
 }
 
+class InterruptedWithdrawal extends UnrecoverableError {
+    constructor(readonly taskId: string, error: unknown) {
+        super(`Issue withdrawal interrupted: ${sanitizeErrorMessage(reason(error))}`);
+    }
+}
+
 /** Readiness and GitHub lookup can be redriven until the first mutation.
  * A withdrawn child can create a task or clean up labels in the guard itself.
  * Fence that path before either write, not just before launching an agent. */
 async function guardChild(
     job: Job<IssueJobData>, ledger: Ledger, owner: DispatchOwnership, beforeProcess?: MainJobPreflight,
 ): Promise<JobResult | null> {
-    let fenced = false;
+    let withdrawalTask: string | undefined;
     const begin = async () => {
         if (!await ledger.beginEffects(owner, await currentDispatchProcessIdentity())) throw lostClaim();
-        fenced = true;
     };
-    const stopped = await beforeProcess?.(job, async taskId => {
-        await begin();
-        if (!await ledger.bindTask(owner, taskId)) throw lostClaim();
-    });
-    if (!stopped && !fenced) await begin();
-    return stopped ?? null;
+    try {
+        const stopped = await beforeProcess?.(job, async taskId => {
+            await begin();
+            if (!await ledger.bindTask(owner, taskId)) throw lostClaim();
+            withdrawalTask = taskId;
+        });
+        if (!stopped && !withdrawalTask) await begin();
+        return stopped ?? null;
+    } catch (error) {
+        if (!withdrawalTask || delayed(error)) throw error;
+        throw new InterruptedWithdrawal(withdrawalTask, error);
+    }
 }
 
 /** The production worker can execute this transport. It never uses the copy
@@ -225,7 +236,8 @@ export async function processDurableIssueDispatch(
                     return await runChild(scoped, ledger, owner, finish);
                 }
                 if (!await isDurableIssueTriggerStillCurrent(scoped.data)) {
-                    if (!await ledger.finish(owner, 'failed', 'intent_not_current')) throw lostClaim();
+                    canRetryAdmission = false;
+                    if (!await finish('failed', 'intent_not_current')) throw lostClaim();
                     return { status: 'cancelled', reason: 'intent_not_current' };
                 }
                 // A crash in any of the preceding read-only checks can be
@@ -249,7 +261,8 @@ export async function processDurableIssueDispatch(
                         await scoped.moveToDelayed(Date.now() + 30_000, job.token);
                         throw new DelayedError();
                     }
-                    if (!await ledger.finish(owner, 'failed', String(result.reason ?? result.status))) throw lostClaim();
+                    canRetryAdmission = false;
+                    if (!await finish('failed', String(result.reason ?? result.status))) throw lostClaim();
                 }
                 return result;
             }, {
@@ -259,13 +272,17 @@ export async function processDurableIssueDispatch(
             }));
         } catch (error) {
             if (delayed(error)) throw error;
+            if (error instanceof InterruptedWithdrawal) {
+                if (!await finish('withdrawal_interrupted', error.taskId)) throw lostClaim();
+                throw error;
+            }
             const diskRefusal = isWorktreeDiskPressureError(error);
             if ((canRetryAdmission || diskRefusal) && !(error instanceof UnrecoverableError)
                 && job.attemptsMade + 1 < (job.opts.attempts ?? 1)) {
                 if (!await ledger.allowRetry(owner)) throw lostClaim();
                 throw error;
             }
-            if (diskRefusal) await ledger.finish(owner, 'refused', worktreeDiskPressureDetails(error) ?? reason(error));
+            if (diskRefusal) await finish('refused', worktreeDiskPressureDetails(error) ?? reason(error));
             // An execution throwing is not sufficient proof that a remote
             // runtime or a replacement stopped. Preserve its claim for the
             // provider-aware reconciliation path rather than blindly replay.

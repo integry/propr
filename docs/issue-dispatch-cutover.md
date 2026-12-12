@@ -109,6 +109,9 @@ Status shows the exact dispatch/job, task/run key, state, reason, process identi
 where available, and whether the runtime start/stop checkpoints were saved.
 A null effects checkpoint permits claim-token revocation before effects. Once
 effects may have started, a restart can proceed only on positive evidence.
+If a preflight withdrawal throws after it may have created or cancelled a
+task, its exact no-launch exit receipt permits only task reconciliation.
+Restoring the trigger cannot cause that old child to run.
 If a verified terminal child or completed withdrawal cannot persist its final
 SQLite write, the same executor retries that exact write from a bounded
 in-memory receipt. It does not rerun the child or the withdrawal. A graceful

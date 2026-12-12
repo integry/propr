@@ -7,7 +7,7 @@ import type { DispatchOwnership } from './issueDispatchLedger.js';
 export const INTERRUPTED_ISSUE_TASK = 'Issue worker interrupted; its previous execution was reconciled. Existing work was retained.';
 type RecoveryRow = {
     id: string; issue: string; generation: number; dispatch_id: string; claim_token: string; kind: 'parent' | 'execution';
-    effects_owner: string | null; task_key: string | null; run_key: string | null; runtime_started_at: number | null;
+    effects_owner: string | null; task_key: string | null; run_key: string | null; last_finished_claim: string | null; runtime_started_at: number | null;
     runtime_stopped_at: number | null; restart_attestation: string | null; reason: string | null;
 };
 
@@ -16,14 +16,14 @@ const outstandingJobs = (db: Knex) => db('issue_dispatch_jobs as job')
     .join('issue_dispatch as slot', 'job.dispatch_id', 'slot.dispatch_id')
     .where('job.state', 'running').whereNotNull('job.effects_started_at')
     .select<RecoveryRow[]>('job.id', 'slot.issue', 'slot.generation', 'job.dispatch_id', 'job.claim_token', 'job.kind',
-        'job.effects_owner', 'job.task_key', 'job.run_key', 'job.runtime_started_at', 'job.runtime_stopped_at', 'job.restart_attestation', 'job.reason');
+        'job.effects_owner', 'job.task_key', 'job.run_key', 'job.last_finished_claim', 'job.runtime_started_at', 'job.runtime_stopped_at', 'job.restart_attestation', 'job.reason');
 
 /** The exact current claim and the proof inspected by recovery; any new claim
  * or runtime checkpoint arriving afterwards invalidates our fenced write. */
 const exact = (db: Knex, row: RecoveryRow) => db('issue_dispatch_jobs').where({
     id: row.id, dispatch_id: row.dispatch_id, state: 'running', claim_token: row.claim_token,
     effects_owner: row.effects_owner, runtime_started_at: row.runtime_started_at, runtime_stopped_at: row.runtime_stopped_at,
-    restart_attestation: row.restart_attestation,
+    restart_attestation: row.restart_attestation, task_key: row.task_key, last_finished_claim: row.last_finished_claim,
 }).whereNotNull('effects_started_at').whereNull('provider_retry_error')
     .whereIn('dispatch_id', db('issue_dispatch').where({ issue: row.issue, generation: row.generation }).select('dispatch_id'));
 
@@ -166,6 +166,7 @@ async function settleInterruptedTask(db: Knex, row: RecoveryRow, taskEvidence: R
                 return 'held';
             }
         }
+        if (outcome === interruptedResult && row.reason === 'withdrawal_interrupted') outcome = { state: 'failed', reason: row.reason };
         await exact(trx, row).update({ ...outcome, claim_token: null });
         return 'settled';
     });
@@ -208,6 +209,13 @@ export async function recoverInterruptedIssueDispatch(
         'slot.issue': owner.identity.issue, 'slot.generation': owner.identity.generation,
     }).first();
     if (!row || await readIssueDispatchMode(db) !== 'durable') return 'stale';
+    // A guard that returned a positive exit receipt has relinquished every
+    // worker write on this claim. Reconcile only the task it may have created,
+    // even if the worker has since taken another job or changed namespaces.
+    if (row.kind === 'execution' && row.task_key && row.reason === 'withdrawal_interrupted'
+        && row.claim_token === row.last_finished_claim && row.runtime_started_at === null && row.runtime_stopped_at === null) {
+        return recoverChild(db, row, dependencies.prepareTask);
+    }
     const process = await (dependencies.workerStatus ?? workerStatus)(row);
     const resolution = attestedResolution(row);
     if (process === 'alive') return 'live';
