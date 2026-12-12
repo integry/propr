@@ -87,6 +87,10 @@ interface AgentRowProps {
   staleTitle?: string;
 }
 
+function accountProvider(agent: AgentUsageData): string {
+  return agent.accountProvider ?? agent.name;
+}
+
 function providerHeaderClass(expandable: boolean, fullTrack: boolean): string {
   const base = 'relative flex min-w-0 items-center gap-1';
   if (!expandable) return base;
@@ -152,7 +156,7 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, c
                 : <ChevronRight className={`${SIDEBAR_ICON_STROKE_CLASS} w-3 h-3 text-slate-500`} strokeWidth={SIDEBAR_ICON_STROKE_WIDTH} />
             )}
           </span>
-          <ProviderLogo provider={agent.accountProvider ?? agent.name} className="w-3.5 h-3.5 flex-none" />
+          <ProviderLogo provider={accountProvider(agent)} className="w-3.5 h-3.5 flex-none" />
           <span className="min-w-0 truncate text-xs font-medium leading-none" title={displayName}>{displayName}</span>
         </div>
         <AgentRowStatus agent={agent} primaryMetric={primaryMetric} expanded={expanded} fullWidth={fullTrack} />
@@ -236,7 +240,7 @@ function projectUsage(data: AgentTankUsageResponse | null, now: number): {
   if (!data?.enabled) return { agents: [], freshness: null };
   const agents = Object.values(data.agents ?? {})
     .filter(a => a.usage || a.error || a.accountState || a.windows?.length)
-    .sort((a, b) => getProviderRank(a.accountProvider ?? a.name) - getProviderRank(b.accountProvider ?? b.name));
+    .sort((a, b) => getProviderRank(accountProvider(a)) - getProviderRank(accountProvider(b)));
   const freshness = describeFreshness(data, agents, now);
   return { agents, freshness: agents.length > 0 || freshness.waiting ? freshness : null };
 }
