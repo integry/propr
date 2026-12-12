@@ -447,6 +447,7 @@ try {
   currentScenario = "api";
   currentStage = "api-spawn";
   failureStatus = null;
+  currentNativeStage = null;
   const api = spawnSync(process.execPath, [
     "--import", "tsx", "--test", join(repo, "packages", "api", "test", "statusRoutes.test.ts"),
   ], {
@@ -454,7 +455,9 @@ try {
     shell: false,
     windowsHide: true,
     encoding: "utf8",
-    timeout: 30_000,
+    // The limited user starts with an empty profile, so tsx compiles the
+    // status route's import graph from a cold cache on the Windows runner.
+    timeout: 120_000,
     maxBuffer: 4 * 1024 * 1024,
     env: process.env,
   });

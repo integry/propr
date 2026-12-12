@@ -1,3 +1,4 @@
+import { matchesMonitoredBranch } from "@propr/shared";
 import { describeGitHubAttachmentCapacity, isGitHubLogin, resolveGitHubAttachmentCapacity, type GitHubAttachmentPlanOverride } from "@propr/shared";
 /**
  * Repository Management Commands
@@ -505,7 +506,7 @@ Examples:
             console.log(
               `  Automatic CI follow-up: ${formatEnabled(options.autoCiFollowup ?? false)}`
             );
-            const savedRepo = result.repos_to_monitor.find((r) => r.name.toLowerCase() === fullName.toLowerCase());
+            const savedRepo = result.repos_to_monitor.find((r) => matchesMonitoredBranch(r, fullName, options.branch));
             console.log(`  Notifications: ${formatEnabled((savedRepo?.notificationsEnabled ?? notificationsEnabled) !== false)}`);
             console.log(`  Auto-resolve merge conflicts: ${formatAutoResolveConflicts(savedRepo?.autoResolveMergeConflicts ?? autoResolveMergeConflicts)}`);
             console.log(`  Auto-assign pull requests: ${formatAutoAssign(savedRepo ?? autoAssign)}`);
@@ -557,6 +558,7 @@ Examples:
   // repo remove
   repo
     .command("remove <fullName>")
+    .option("-b, --branch <branch>", "Select the existing branch entry (:default for an unspecified base branch)")
     .description("Remove a repository from the monitored list")
     .addHelpText("after", `
 Argument:
@@ -565,7 +567,7 @@ Argument:
 Example:
   $ propr repo remove myorg/myrepo
 `)
-    .action(async (fullName: string) => {
+    .action(async (fullName: string, options: { branch?: string }) => {
       try {
         if (!fullName.includes("/")) {
           console.error(
@@ -578,7 +580,7 @@ Example:
 
         console.log(`Removing repository: ${fullName}...`);
 
-        const result = await removeRepo(fullName);
+        const result = await removeRepo(fullName, undefined, options.branch);
 
         if (result.success) {
           console.log("");
@@ -622,6 +624,7 @@ Example:
   // repo toggle
   repo
     .command("toggle <fullName>")
+    .option("-b, --branch <branch>", "Select the existing branch entry (:default for an unspecified base branch)")
     .description("Update monitoring, automatic CI follow-up, notifications, merge-conflict auto-resolution, GitHub PR template fallback, automatic pull request assignment, or visual previews for a repository")
     .option("--enable", "Enable monitoring for the repository")
     .option("--disable", "Disable monitoring for the repository")
@@ -663,7 +666,7 @@ Examples:
     .action(
       async (
         fullName: string,
-        options: AutoAssignFlags & { prTitleStatus?: string; enable?: boolean; disable?: boolean; autoCiFollowup?: boolean; notifications?: boolean; autoResolveConflicts?: string; githubPrTemplate?: boolean; visualPreviews?: boolean; previewTypes?: string; previewInstructions?: string; githubAttachmentPlan?: string }
+        options: AutoAssignFlags & { prTitleStatus?: string; branch?: string; enable?: boolean; disable?: boolean; autoCiFollowup?: boolean; notifications?: boolean; autoResolveConflicts?: string; githubPrTemplate?: boolean; visualPreviews?: boolean; previewTypes?: string; previewInstructions?: string; githubAttachmentPlan?: string }
       ) => {
         try {
           if (options.enable && options.disable) {
@@ -717,6 +720,7 @@ Examples:
           console.log(`Updating repository settings: ${fullName}...`);
 
           const result = await updateRepo(fullName, {
+            selectBranch: options.branch,
             ...(enabled !== undefined && { enabled }),
             ...(options.autoCiFollowup !== undefined && {
               autoFollowupOnFailedCi: options.autoCiFollowup,

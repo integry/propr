@@ -16,6 +16,7 @@
  * honor a previous toggle.
  */
 
+import { detectGithubAuthMode } from "@propr/local-setup";
 import { Command } from "commander";
 import { join } from "node:path";
 import {
@@ -658,11 +659,11 @@ async function runTunnelSetup(options: {
   console.log("Tunnel configuration saved.");
   console.log(`  saved to: ${envPath}`);
   console.log(`  public API: ${vars.PROPR_UI_PUBLIC_API_URL}`);
-  console.log(`  hosted UI: ${vars.FRONTEND_URL}`);
-  console.log(`  OAuth callback: ${vars.GH_OAUTH_CALLBACK_URL}`);
-  console.log("  GitHub OAuth: register the callback URL above in your GitHub OAuth App");
-  console.log(`  Hosted UI link: ${vars.FRONTEND_URL}?tunnel=${new URL(vars.PROPR_UI_PUBLIC_API_URL).hostname}`);
-  console.log("");
+  const ownApp = detectGithubAuthMode(rootDir).mode === "app";
+  if (ownApp) {
+    console.log(`  GitHub OAuth: register ${vars.GH_OAUTH_CALLBACK_URL} in your own GitHub OAuth App`);
+  }
+  const openStack = () => console.log(`Open this stack: ${vars.FRONTEND_URL}?tunnel=${new URL(vars.PROPR_UI_PUBLIC_API_URL).hostname}`);
 
   if (options.start) {
     const { orch, cfg } = await getHostConfig({ configManager, root: rootDir });
@@ -671,15 +672,16 @@ async function runTunnelSetup(options: {
       process.exit(1);
     }
     await startOrRestartTunnelStack(orch, cfg, rootDir, configManager);
+    openStack();
     return;
   }
 
   console.log("Next steps:");
   console.log("  propr start --restart   # apply the hosted UI/API URLs to the stack");
-  console.log("  update GitHub OAuth App  # add the callback URL printed above");
   console.log("  propr tunnel verify     # confirm the public proxy can reach this stack");
   console.log("");
   console.log("Use 'propr tunnel setup --start ...' next time to save config and start or restart the stack in one step.");
+  openStack();
 }
 
 export function createTunnelCommand(): Command {

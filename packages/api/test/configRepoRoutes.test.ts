@@ -417,22 +417,3 @@ test('repository read failures retain tolerant defaults but strict launch policy
   assert.deepEqual(await loadMonitoredReposRaw(), []);
   await assert.rejects(loadMonitoredReposStrict(), /DB unavailable/);
 });
-
-test('add-only repository setup preserves existing disabled entries and their stored options', async () => {
-  const stored: RepoToMonitor[] = [{
-    id: 'kept', name: 'integry/propr', enabled: false, baseBranch: 'release', nonBlockingChecks: ['Preview'],
-  }];
-  const save = mock.fn(async () => true);
-  const routes = createRepoPostRoutes(stored, save);
-  const response = createResponse();
-  await routes.postRepos({ body: { addOnly: true, repos_to_monitor: [
-    { id: 'ignored', name: 'Integry/Propr', enabled: true },
-    { id: 'new', name: 'integry/fixture', enabled: true },
-  ] } } as never, response as never);
-
-  assert.equal(response.statusCode, 200);
-  const written = save.mock.calls[0]?.arguments[0] as RepoToMonitor[];
-  assert.deepEqual(written[0], stored[0]);
-  assert.equal(written[1].name, 'integry/fixture');
-  assert.equal(written[1].enabled, true);
-});

@@ -58,6 +58,7 @@ test("getAllDisplaySettings includes label and keyword config values", async () 
     "/api/config/ai-primary-tag": { ai_primary_tag: "ai" },
     "/api/config/primary-processing-labels": { primary_processing_labels: ["propr", "ai"] },
     "/api/config/followup-keywords": { followup_keywords: ["/fix", "/ultrafix"] },
+    "/api/config/followup-ignore-keywords": { followup_ignore_keywords: ["/skip"] },
   };
 
   const { settings: displaySettings, errors } = await getAllDisplaySettings(SETTINGS, async (endpoint) => responses[endpoint]);
@@ -69,6 +70,7 @@ test("getAllDisplaySettings includes label and keyword config values", async () 
   assert.equal(displaySettings["ai-primary-tag"], "ai");
   assert.deepEqual(displaySettings["primary-processing-labels"], ["propr", "ai"]);
   assert.deepEqual(displaySettings["followup-keywords"], ["/fix", "/ultrafix"]);
+  assert.deepEqual(displaySettings["followup-ignore-keywords"], ["/skip"]);
   assert.deepEqual(errors, []);
 });
 
@@ -77,11 +79,13 @@ test("getAllDisplaySettings keeps system settings when an extra config endpoint 
     if (endpoint === "/api/config/followup-keywords") {
       throw new Error("backend unavailable");
     }
-    return {
+    const responses: Record<string, Record<string, unknown>> = {
       "/api/config/pr-label": { pr_label: "propr" },
       "/api/config/ai-primary-tag": { ai_primary_tag: "ai" },
       "/api/config/primary-processing-labels": { primary_processing_labels: ["propr", "ai"] },
-    }[endpoint] ?? {};
+      "/api/config/followup-ignore-keywords": { followup_ignore_keywords: ["/skip"] },
+    };
+    return responses[endpoint] ?? {};
   });
 
   assert.equal(displaySettings.worker_concurrency, 2);
@@ -89,6 +93,7 @@ test("getAllDisplaySettings keeps system settings when an extra config endpoint 
   assert.ok(!('auto_followup_score_threshold' in displaySettings));
   assert.equal(displaySettings["pr-label"], "propr");
   assert.equal(displaySettings["followup-keywords"], undefined);
+  assert.deepEqual(displaySettings["followup-ignore-keywords"], ["/skip"]);
   assert.deepEqual(errors, ["followup-keywords: backend unavailable"]);
 });
 

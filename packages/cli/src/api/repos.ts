@@ -1,3 +1,4 @@
+import { matchesMonitoredBranch, selectMonitoredBranch } from '@propr/shared';
 import type { ConnectInlinePreviewPolicy, GitHubAttachmentCapacity, GitHubAttachmentPlanOverride } from '@propr/shared';
 /**
  * Repository Configuration API
@@ -307,6 +308,8 @@ export interface AddRepoOptions {
  * Options for updating a repository.
  */
 export interface UpdateRepoOptions {
+  /** Select the existing branch entry; baseBranch is its new value. */
+  selectBranch?: string;
   /**
    * Optional new display alias.
    */
@@ -423,7 +426,7 @@ export async function addRepo(
 
   // Check if repo already exists
   const existingRepo = currentRepos.repos_to_monitor.find(
-    (r) => r.name.toLowerCase() === fullName.toLowerCase()
+    (r) => options.ifMissing && !options.baseBranch ? r.name.toLowerCase() === fullName.toLowerCase() : matchesMonitoredBranch(r, fullName, options.baseBranch)
   );
   if (existingRepo) {
     if (options.ifMissing) return { ...currentRepos, success: true };
@@ -436,7 +439,7 @@ export async function addRepo(
   // Create new repo entry
   const newRepo: MonitoredRepo = {
     id: crypto.randomUUID(),
-    name: fullName,
+    name: currentRepos.repos_to_monitor.find(r => r.name.toLowerCase() === fullName.toLowerCase())?.name ?? fullName,
     enabled: options.enabled ?? true,
     autoFollowupOnFailedCi: options.autoFollowupOnFailedCi ?? false,
     // Omitted so the server inherits the repository-wide value (enabled for new repositories).
@@ -491,15 +494,16 @@ export async function updateRepo(
   const apiClient = client ?? (await createApiClient());
 
   // Fetch current repos
-  const currentRepos = await getRepos(apiClient);
+  const snapshot = await apiClient.get<GetReposResponse>("/api/config/repos");
+  const currentRepos = snapshot.data;
+  const expectedRevision = snapshot.headers?.get("X-ProPR-Config-Revision");
 
   // Find the repo to update
-  const repoIndex = currentRepos.repos_to_monitor.findIndex(
-    (r) => r.name.toLowerCase() === fullName.toLowerCase()
-  );
-
-  if (repoIndex === -1) {
-    throw new Error(`Repository "${fullName}" is not being monitored`);
+  const selected = selectMonitoredBranch(currentRepos.repos_to_monitor, fullName, updates.selectBranch);
+  const repoIndex = currentRepos.repos_to_monitor.indexOf(selected);
+  if (updates.baseBranch !== undefined && currentRepos.repos_to_monitor.some(r =>
+    r !== selected && matchesMonitoredBranch(r, fullName, updates.baseBranch))) {
+    throw new Error(`Repository "${fullName}" already has that branch entry`);
   }
 
   // Apply updates
@@ -546,7 +550,7 @@ export async function updateRepo(
   };
 
   const response = await apiClient.post<RepoConfigResponse>("/api/config/repos", {
-    body: { repos_to_monitor: updatedRepos },
+    body: { repos_to_monitor: updatedRepos, ...(expectedRevision && { expectedRevision }) },
   });
 
   return response.data;
@@ -567,21 +571,19 @@ export async function updateRepo(
  */
 export async function removeRepo(
   fullName: string,
-  client?: ApiClient
+  client?: ApiClient,
+  selectBranch?: string
 ): Promise<RepoConfigResponse> {
   const apiClient = client ?? (await createApiClient());
 
   // Fetch current repos
-  const currentRepos = await getRepos(apiClient);
+  const snapshot = await apiClient.get<GetReposResponse>("/api/config/repos");
+  const currentRepos = snapshot.data;
+  const expectedRevision = snapshot.headers?.get("X-ProPR-Config-Revision");
 
   // Find the repo to remove
-  const repoIndex = currentRepos.repos_to_monitor.findIndex(
-    (r) => r.name.toLowerCase() === fullName.toLowerCase()
-  );
-
-  if (repoIndex === -1) {
-    throw new Error(`Repository "${fullName}" is not being monitored`);
-  }
+  const selected = selectMonitoredBranch(currentRepos.repos_to_monitor, fullName, selectBranch);
+  const repoIndex = currentRepos.repos_to_monitor.indexOf(selected);
 
   // Remove from list
   const updatedRepos = currentRepos.repos_to_monitor.filter(
@@ -589,7 +591,7 @@ export async function removeRepo(
   );
 
   const response = await apiClient.post<RepoConfigResponse>("/api/config/repos", {
-    body: { repos_to_monitor: updatedRepos },
+    body: { repos_to_monitor: updatedRepos, ...(expectedRevision && { expectedRevision }) },
   });
 
   return response.data;
