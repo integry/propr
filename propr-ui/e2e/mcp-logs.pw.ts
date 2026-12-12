@@ -165,18 +165,19 @@ test('groups the log destinations in the sidebar and lists MCP requests', async 
 
 test('fits the table to the pane at laptop and desktop widths', async ({ page }) => {
   await installFixture(page);
-  for (const width of [1440, 1280]) {
+  for (const width of [1440, 1280, 1024]) {
     await page.setViewportSize({ width, height: 900 });
     await page.goto('/mcp-logs');
     const table = page.getByTestId('mcp-log-table');
     await expect(table).toBeVisible();
-    const code = table.getByRole('columnheader', { name: 'Error code' });
-    await expect(code).toBeVisible();
-    expect(await code.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+    const clipped = await table.getByRole('columnheader').evaluateAll(elements => elements
+      .filter(element => element.scrollWidth > element.clientWidth)
+      .map(element => element.textContent));
+    expect(clipped).toEqual([]);
     // Every column, the last included, is inside the pane: no scrolling sideways to reach it.
     const fit = await table.evaluate(element => {
       const pane = element.parentElement!;
-      const last = element.querySelector('thead th:last-child')!.getBoundingClientRect();
+      const last = [...element.querySelectorAll('thead th')].filter(cell => cell.getBoundingClientRect().width).at(-1)!.getBoundingClientRect();
       return { overflow: pane.scrollWidth - pane.clientWidth, lastRight: last.right, paneRight: pane.getBoundingClientRect().right };
     });
     expect(fit.overflow).toBeLessThanOrEqual(0);

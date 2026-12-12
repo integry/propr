@@ -263,7 +263,7 @@ export const McpLogRow: React.FC<{ entry: McpAccessLogEntry }> = ({ entry }) => 
   );
 };
 
-const headerCell = 'truncate px-3 py-3 text-left text-xs font-medium uppercase tracking-wider text-gray-500';
+const headerCell = 'truncate py-3 pl-3 text-left text-xs font-medium uppercase tracking-wider text-gray-500';
 
 /**
  * Column widths, in table order. `null` columns share the width the others
@@ -292,7 +292,7 @@ export const McpLogTable: React.FC<{ entries: McpAccessLogEntry[] }> = ({ entrie
             key={column.label}
             scope="col"
             title={column.label}
-            className={`${headerCell} ${column.width ?? ''} ${column.xlOnly ? 'hidden xl:table-cell' : ''}`}
+            className={`${headerCell} ${column.width ?? ''} ${column.width ? 'pr-3' : 'pr-0'} ${column.xlOnly ? 'hidden xl:table-cell' : ''}`}
           >
             {column.label}
           </th>
