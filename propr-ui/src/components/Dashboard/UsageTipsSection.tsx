@@ -57,12 +57,12 @@ export function UsageTipsSection() {
   if (!tips.length) return null;
   return (
     <section aria-label="Usage tips" className="border-t border-slate-200 bg-slate-50/70 px-4 py-4">
-      <div className="mb-2 flex items-center gap-2 text-[11px] font-medium uppercase tracking-wide text-slate-500">
+      <div className="mb-2 flex items-center gap-2 text-sm font-semibold tracking-tight text-slate-800">
         <Lightbulb aria-hidden="true" size={13} /> For your workflow
       </div>
       <div className="space-y-3">
         {tips.map(tip => (
-          <div key={tip.id} className="flex items-start gap-3 text-xs">
+          <div key={tip.id} className="flex items-start gap-3 text-xs [overflow-wrap:anywhere]">
             <div className="min-w-0 flex-1">
               <a href={tip.docUrl} target="_blank" rel="noreferrer" className="font-medium text-slate-800 hover:underline">{tip.title}</a>
               {tip.kind === 'discovery' && <span className="ml-2 text-[10px] text-slate-500">New to you</span>}
@@ -70,7 +70,7 @@ export function UsageTipsSection() {
               {failures[tip.id] && <button className="mt-1 text-slate-600 underline" onClick={() => void dismiss(tip)}>Dismissal not saved. Retry</button>}
             </div>
             <button type="button" aria-label={`Dismiss ${tip.title}`} title="Dismiss for now" onClick={() => void dismiss(tip)}
-              className="-mr-1 -mt-1 rounded p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"><X size={14} aria-hidden="true" /></button>
+              className="touch-hit -mr-1 -mt-1 rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-700"><X size={14} aria-hidden="true" /></button>
           </div>
         ))}
       </div>

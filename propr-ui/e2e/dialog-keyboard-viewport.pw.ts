@@ -1,10 +1,11 @@
 /**
- * Follow Up on Task, the Logs viewer and the mobile Create sheet's New To-do form keep
+ * Draft discard, Follow Up on Task, the Logs viewer and the mobile Create sheet's New To-do form keep
  * their header and close control inside the visible area while an on-screen keyboard
  * shrinks and pans the visual viewport, and restore their layout once it closes.
  */
 import { expect, test, type Page } from '@playwright/test';
 import { blockWebFonts, conversationName, interLoaded, layerOf, openTaskAction, outputLines, outputName, stubTask, taskId, taskShown } from './task-logs.fixture';
+import { fixture as taskFixture } from './new-task.fixture';
 import { fixture as todoFixture } from './quick-add-todo.fixture';
 import { captureVisible, expectFieldVisible, expectReadableLines, expectShown, expectUnframed, installKeyboardViewport, listenerCount, setKeyboard, type Band } from './keyboard-viewport.fixture';
 
@@ -19,6 +20,38 @@ const todoBand: Band = { height: 382.133, offsetTop: 310.667 };
 const landscape: Band = { height: 180, offsetTop: 204 };
 
 test.use({ viewport: layout, isMobile: true, hasTouch: true });
+
+test('the discard confirmation fits the panned keyboard band and keeps editing in the same form', async ({ page }) => {
+  const narrow = { width: 320, height: layout.height };
+  const band = { height: 248, offsetTop: 298 };
+  await page.setViewportSize(narrow);
+  await installKeyboardViewport(page, narrow);
+  const requests = await taskFixture(page);
+  const draft = 'Keep this draft above the on-screen keyboard.';
+  await page.goto('/tasks/new');
+  const dialog = page.getByRole('dialog', { name: 'New task' });
+  const prompt = dialog.getByLabel('Prompt', { exact: true });
+  await expect(prompt).toBeFocused();
+  await prompt.fill(draft);
+  await setKeyboard(page, band);
+  await dialog.getByRole('button', { name: 'Close task creation' }).tap();
+
+  const confirm = page.getByRole('dialog', { name: 'Discard this unsaved task?' });
+  const keep = confirm.getByRole('button', { name: 'Keep editing' });
+  const discard = confirm.getByRole('button', { name: 'Discard', exact: true });
+  await expect(keep).toBeFocused();
+  await expectShown([confirm.getByRole('heading'), keep, discard], band);
+  for (const action of [keep, discard]) {
+    const box = (await action.boundingBox())!;
+    expect(box.height).toBeGreaterThanOrEqual(44);
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(narrow.width);
+  }
+  await keep.tap();
+  await expect(confirm).toBeHidden();
+  await expect(prompt).toHaveValue(draft);
+  expect(requests.filter(request => !request.startsWith('GET '))).toEqual([]);
+});
 
 test('Follow Up on Task keeps its heading and close above the keyboard, keeps the draft and destination, and shows the receipt', async ({ page }) => {
   const posts: string[] = [];

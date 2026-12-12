@@ -444,6 +444,35 @@ test('keeps navigation compact and saves settings for the selected repository', 
   await expect(settings.getByRole('textbox', { name: 'Visual preview instructions for integry/propr', exact: true })).toHaveValue('Capture separate desktop and mobile views.');
   await page.mouse.move(1400, 850);
   await capturePreview(page, 'repositories-desktop');
+
+  // A narrow split view needs the same compact tabs as a phone even though the viewport is desktop.
+  await page.setViewportSize({ width: 1024, height: 768 });
+  const tabs = page.getByRole('button', { name: 'Settings', exact: true }).locator('../..');
+  expect(await tabs.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+  await expect(page.getByRole('button', { name: 'Settings', exact: true })).toBeInViewport({ ratio: 1 });
+});
+
+test('repository controls and branch metadata fit together on a narrow phone', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  const branch = 'release/' + 'very-long-branch-name'.repeat(6);
+  await stubRepositoryApis(page, true, [
+    { id: 'release', name: 'integry/propr', baseBranch: branch, enabled: true },
+    { id: 'sdk', name: 'integry/sdk', enabled: false },
+  ]);
+  await page.route('**/api/user/repo-preferences', route => route.fulfill({
+    json: { preferences: { 'integry/sdk': { hidden: true } } },
+  }));
+  await page.goto('/repositories');
+  const showHidden = page.getByRole('checkbox', { name: 'Show hidden (1)' });
+  await expect(showHidden).toBeInViewport({ ratio: 1 });
+  await expect(page.getByRole('button', { name: '+ Add Repository' })).toBeInViewport({ ratio: 1 });
+  await expect(page.getByTitle(branch)).toBeInViewport({ ratio: 1 });
+  await expect(page.getByRole('button', { name: 'Select integry/sdk' })).toHaveCount(0);
+  await showHidden.check();
+  await expect(page.getByRole('button', { name: 'Select integry/sdk' })).toBeVisible();
+  await expect(page.getByText('Disabled', { exact: true })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'View integry/sdk on GitHub' })).toBeInViewport({ ratio: 1 });
+  expect(await page.getByRole('main').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
 });
 
 for (const width of [320, 390]) {

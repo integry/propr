@@ -77,22 +77,20 @@ function formatAntigravityModelLabel(fullName: string): { display: React.ReactNo
 const USAGE_WARNING_PERCENT = 50;
 const USAGE_CRITICAL_PERCENT = 80;
 
-// Capacity bars stay neutral for light usage; past the thresholds they take on
-// pastel orange then pastel red. The tints are deliberately soft — the sidebar
-// reports a level, it does not raise an alarm — but still separate clearly from
-// the gray-200 track behind them.
+// Normal consumption uses the workspace accent; warning and critical
+// thresholds remain distinct even in the folded sidebar.
 export function getStatusColor(percent: number): string {
   if (percent > USAGE_CRITICAL_PERCENT) return 'bg-red-400';
   if (percent > USAGE_WARNING_PERCENT) return 'bg-orange-300';
-  return 'bg-slate-400';
+  return 'bg-teal-600';
 }
 
 // Text follows the same thresholds as the bar, but at a darker step: these are
-// 10px numerals, so they need readable contrast rather than the bar's pastel.
+// small numerals, so they need readable contrast rather than the bar's pastel.
 export function getTextColor(percent: number): string {
   if (percent > USAGE_CRITICAL_PERCENT) return 'text-red-600';
-  if (percent > USAGE_WARNING_PERCENT) return 'text-orange-600';
-  return 'text-gray-500';
+  if (percent > USAGE_WARNING_PERCENT) return 'text-orange-700';
+  return 'text-slate-600';
 }
 
 export interface UsageMetric {

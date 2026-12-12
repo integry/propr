@@ -33,6 +33,7 @@ import { ProviderLogo } from './ui/ProviderLogo';
 import { SkeletonBlock, SkeletonRegion } from './ui/Skeleton';
 import { SystemAlert } from './ui/SystemAlert';
 import { formatCompactNumber, formatUsd } from './Analytics/analyticsFormat';
+import { PINNED_COLUMN } from './Analytics/pinnedColumn';
 import { DrillDownCell, DrillDownRow } from './Analytics/DrillDownRow';
 import { modelLogsHref } from './Analytics/drillDownLinks';
 
@@ -85,14 +86,14 @@ const modelRows = (overview: StatsOverviewResponse): ModelRow[] =>
       .map(([model, tasks]) => ({ model: model as string | null, tasks, tokens: null, cost_usd: null }))
       .sort((a, b) => b.tasks - a.tasks);
 
-const HEAD = 'whitespace-nowrap px-3 py-2 text-[10px] font-bold uppercase tracking-wider text-slate-500 sm:px-4';
+const HEAD = 'whitespace-nowrap px-3 py-2 text-[11px] font-semibold uppercase tracking-wide text-muted sm:px-4';
 /**
  * One width for every figure column, so runs, tokens and cost read as three
  * evenly spaced columns instead of a cluster pinched against the right edge.
  * The table lays out automatically, so the width is a floor: a figure wider
  * than it (`$2,255.86`) widens its column rather than being clipped.
  */
-const METRIC_COLUMN = 'w-20 whitespace-nowrap 2xl:w-28';
+const METRIC_COLUMN = 'w-16 whitespace-nowrap sm:w-[5.25rem] 2xl:w-28';
 const CELL = 'px-3 py-2 text-sm tabular-nums sm:px-4';
 const FIGURE_CELL = `${CELL} whitespace-nowrap text-right`;
 const UNKNOWN = '—';
@@ -102,7 +103,7 @@ const UNKNOWN_MODEL = 'Unknown model';
 const TableHead: React.FC<{ countsRuns?: boolean }> = ({ countsRuns = true }) => (
   <thead>
     <tr className="border-b border-slate-200">
-      <th className={`${HEAD} text-left`}>Model</th>
+      <th className={`${HEAD} ${PINNED_COLUMN} min-w-[8.5rem] text-left`}>Model</th>
       <th
         className={`${HEAD} ${METRIC_COLUMN} text-right`}
         title={countsRuns ? 'Agent executions on the model in the period' : 'Distinct tasks with a run on the model'}
@@ -170,7 +171,7 @@ const TopModels: React.FC<TopModelsProps> = ({ overview, loading, error, limit }
           if (row.model === null) {
             return (
               <tr key="unknown-model" className="border-b border-slate-100 last:border-b-0" data-testid="model-unknown-row">
-                <td className={CELL}>
+                <td className={`${CELL} ${PINNED_COLUMN}`}>
                   <span className="flex min-w-0 items-center gap-2">
                     <ModelIcon modelId="" />
                     <span className="min-w-0 [overflow-wrap:anywhere] font-medium text-slate-500" title="Runs that recorded no model">{UNKNOWN_MODEL}</span>

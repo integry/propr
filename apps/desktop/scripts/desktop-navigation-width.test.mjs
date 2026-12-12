@@ -140,16 +140,16 @@ it('fits desktop and mobile navigation rows, including group headers, inside the
       // The rows are bounded, not clipped: horizontal overflow stays scrollable.
       assert.equal(geometry.overflowX, 'auto', context);
       assert.equal(geometry.overflowY, 'auto', context);
-      const inset = state.desktop ? 8 : 0;
+      const inset = 8;
       for (const row of geometry.rows) {
         assert.ok(Math.abs(row.leftInset - inset) < 0.5 && Math.abs(row.rightInset - inset) < 0.5,
           `${row.name} keeps the ${inset}px inset on both sides for ${context}`);
-        assert.equal(row.height, state.desktop ? 32 : 36, `${row.name} keeps the row height for ${context}`);
+        assert.equal(row.height, state.desktop ? 32 : 44, `${row.name} keeps the row height for ${context}`);
         assert.ok(row.contentFits, `${row.name} keeps its label, badges and indicators inside the row for ${context}`);
-        if (state.desktop) assert.equal(row.radius, '6px', `${row.name} keeps the rounded desktop row for ${context}`);
+        assert.equal(row.radius, state.desktop ? '6px' : '8px', `${row.name} keeps the rounded row for ${context}`);
         if (row.chevron) {
           assert.ok(row.chevron.inside, `Chevron stays inside the group header for ${context}`);
-          assert.equal(row.chevron.rightInset, state.desktop ? 8 : 16, `Chevron sits on the trailing rail for ${context}`);
+          assert.equal(row.chevron.rightInset, 8, `Chevron sits on the trailing rail for ${context}`);
         }
       }
       // The header is one of the rows, so it shares their exact width.

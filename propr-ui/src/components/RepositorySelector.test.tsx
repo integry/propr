@@ -51,6 +51,25 @@ describe('RepositorySelector', () => {
     expect(items[0].textContent).toContain('repo-alpha');
   });
 
+  it('clears the picker query without losing keyboard focus or changing the selection', () => {
+    const onRepoChange = vi.fn();
+    renderSelector({ onRepoChange });
+    const trigger = screen.getByRole('button', { expanded: false });
+    fireEvent.click(trigger);
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    const filter = screen.getByRole('textbox', { name: 'Filter repositories' });
+    fireEvent.change(filter, { target: { value: 'beta' } });
+    const clear = screen.getByRole('button', { name: 'Clear repository filter' });
+    clear.focus();
+    fireEvent.click(clear);
+    expect(filter).toHaveFocus();
+    expect(filter).toHaveValue('');
+    expect(getVisibleRepoButtons()).toHaveLength(mockRepos.length);
+    expect(onRepoChange).not.toHaveBeenCalled();
+    fireEvent.keyDown(filter, { key: 'Escape' });
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+  });
+
   // Regression: repeated filtering must not multiply dropdown items
   it('does not multiply items after repeated filter changes', () => {
     renderSelector();

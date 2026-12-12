@@ -23,7 +23,7 @@ const MobileProfileRow: React.FC<{ user: CurrentUser; onLogout: () => void }> = 
     <button
       type="button"
       onClick={onLogout}
-      className="ml-auto inline-flex min-h-10 flex-none items-center gap-2 rounded-md px-3 text-sm font-medium text-slate-600 hover:bg-red-50 hover:text-red-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500"
+      className="ml-auto inline-flex min-h-11 flex-none items-center gap-2 rounded-md px-3 text-sm font-medium text-slate-600 hover:bg-red-50 hover:text-red-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500"
     >
       <LogOut className="h-4 w-4" aria-hidden="true" />
       Sign out

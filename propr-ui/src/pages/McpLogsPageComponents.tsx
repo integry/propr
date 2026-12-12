@@ -285,7 +285,7 @@ const MCP_COLUMNS: Array<{ label: string; width: string | null; xlOnly?: boolean
 
 export const McpLogTable: React.FC<{ entries: McpAccessLogEntry[] }> = ({ entries }) => (
   <table data-testid="mcp-log-table" className="block w-full lg:table lg:table-fixed">
-    <thead className="hidden bg-gray-50 lg:table-header-group">
+    <thead className="hidden bg-slate-50 lg:table-header-group">
       <tr className="border-b border-gray-200">
         {MCP_COLUMNS.map(column => (
           <th
@@ -299,7 +299,7 @@ export const McpLogTable: React.FC<{ entries: McpAccessLogEntry[] }> = ({ entrie
         ))}
       </tr>
     </thead>
-    <tbody className="block divide-y divide-gray-200 bg-white lg:table-row-group">
+    <tbody className="block divide-y divide-slate-200 bg-white lg:table-row-group">
       {entries.map(entry => <McpLogRow key={entry.id} entry={entry} />)}
     </tbody>
   </table>

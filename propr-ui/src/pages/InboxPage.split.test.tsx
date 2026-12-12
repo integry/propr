@@ -315,9 +315,11 @@ describe('Inbox triage console', () => {
     await screen.findByRole('article', { name: review.title });
     fireEvent.keyDown(window, { key: 'ArrowDown' });
     expect(pane()).not.toBeInTheDocument();
+    expect(screen.queryByText('Esc', { selector: 'kbd' })).not.toBeInTheDocument();
     fireEvent.keyDown(window, { key: 'j' });
     // Keyboard navigation commits the URL in a React Router transition.
     await waitFor(() => expect(search().get('notification')).toBe(review.id));
+    for (const key of ['j', 'k', 'Esc']) expect(screen.getByText(key, { selector: 'kbd' })).toBeVisible();
     fireEvent.keyDown(window, { key: 'j' });
     fireEvent.keyDown(window, { key: 'ArrowDown' });
     await waitFor(() => expect(search().get('notification')).toBe(failed.id));
@@ -336,6 +338,7 @@ describe('Inbox triage console', () => {
     fireEvent.keyDown(window, { key: 'Escape' });
     await waitFor(() => expect(search().get('notification')).toBeNull());
     expect(pane()).not.toBeInTheDocument();
+    expect(screen.queryByText('Esc', { selector: 'kbd' })).not.toBeInTheDocument();
   });
 
   test('dismissing opens the next item, the last one opens the previous, and an empty queue closes the pane', async () => {

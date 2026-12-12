@@ -57,7 +57,7 @@ interface RepositorySelectorProps {
 
 const FormatRepoName: React.FC<{ name: string }> = ({ name }) => {
   const parts = name.split('/');
-  if (parts.length === 2) return <><span className="text-gray-400">{parts[0]}/</span><span className="font-medium">{parts[1]}</span></>;
+  if (parts.length === 2) return <><span className="text-muted">{parts[0]}/</span><span className="font-medium">{parts[1]}</span></>;
   return <span>{name}</span>;
 };
 
@@ -70,10 +70,10 @@ const StackedRepoLabel: React.FC<{ repo: RepoOption }> = ({ repo }) => {
 
   return (
     <span className="min-w-0 flex flex-col leading-none">
-      <span className="truncate text-[10px] text-gray-500">{parts[0]}</span>
-      <span className="truncate text-xs font-medium text-gray-900">
+      <span className="truncate text-[10px] text-muted">{parts[0]}</span>
+      <span className="truncate text-xs font-medium text-ink">
         {parts[1]}
-        {repo.baseBranch && <span className="font-normal text-gray-500"> ({repo.baseBranch})</span>}
+        {repo.baseBranch && <span className="font-normal text-muted"> ({repo.baseBranch})</span>}
       </span>
     </span>
   );
@@ -82,7 +82,7 @@ const StackedRepoLabel: React.FC<{ repo: RepoOption }> = ({ repo }) => {
 const RepoLabel: React.FC<{ repo: RepoOption; labelLayout: 'inline' | 'stacked' }> = ({ repo, labelLayout }) => (
   labelLayout === 'stacked'
     ? <StackedRepoLabel repo={repo} />
-    : (repo.displayName ? <>{repo.displayName}</> : <><FormatRepoName name={repo.name} />{repo.baseBranch && <span className="text-gray-500"> ({repo.baseBranch})</span>}</>)
+    : (repo.displayName ? <>{repo.displayName}</> : <><FormatRepoName name={repo.name} />{repo.baseBranch && <span className="text-muted"> ({repo.baseBranch})</span>}</>)
 );
 
 const RepoCountBadge: React.FC<{ count: number; className?: string }> = ({ count, className = '' }) => <span data-repo-count className={`inline-flex items-center justify-center px-1.5 py-0.5 text-xs font-medium rounded-full bg-gray-100 text-gray-600 flex-shrink-0 ${className}`}>{formatCount(count)}</span>;
@@ -109,12 +109,28 @@ const FilterInput: React.FC<{
   onChange: (value: string) => void;
   onKeyDown: (e: React.KeyboardEvent) => void;
 }> = ({ inputRef, value, onChange, onKeyDown }) => (
-  <div className="p-2 border-b border-gray-100">
+  <div className="border-b border-hairline p-2">
     <div className="relative">
-      <Search className="w-4 h-4 text-gray-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-      <input ref={inputRef} type="text" value={value} onChange={(e) => onChange(e.target.value)} onKeyDown={onKeyDown} placeholder="Filter repositories..." className="w-full pl-8 pr-8 py-1.5 text-sm border border-gray-200 rounded-md focus:ring-1 focus:ring-indigo-500 focus:border-indigo-500" />
+      <Search aria-hidden="true" className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted" />
+      <input
+        ref={inputRef}
+        type="text"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        onKeyDown={onKeyDown}
+        aria-label="Filter repositories"
+        placeholder="Filter repositories..."
+        className="ledger-control w-full py-1.5 pl-8 pr-8 text-base placeholder:text-muted max-sm:h-10 max-sm:pr-10 sm:text-sm"
+      />
       {value && (
-        <button type="button" onClick={() => onChange('')} className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"><X className="w-3.5 h-3.5" /></button>
+        <button
+          type="button"
+          aria-label="Clear repository filter"
+          onClick={() => { onChange(''); inputRef.current?.focus(); }}
+          className="absolute right-0 top-1/2 flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-md text-muted hover:bg-slate-100 hover:text-ink focus-visible:-outline-offset-2 sm:right-1 sm:h-7 sm:w-7"
+        >
+          <X className="h-4 w-4" aria-hidden="true" />
+        </button>
       )}
     </div>
   </div>
@@ -157,11 +173,11 @@ const BreadcrumbTrigger: React.FC<{
   <>
     {/* From md the breadcrumb shares its row with the branch chip and truncates; a phone's pill has a row of its own
         (the phase badge wraps under it), so with enlarged text its repository/branch label wraps rather than being cut. */}
-    <button type="button" onClick={onClick} disabled={disabled || reposCount === 0} className="appearance-none bg-transparent border-none text-sm py-0.5 font-mono text-left text-gray-700 hover:text-indigo-600 focus:outline-none cursor-pointer transition-colors max-w-full min-w-0 flex items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-50" title={getBreadcrumbTitle(selectedRepoData, selectedRepo, placeholder, reposCount)}>
-      {selectedRepoData ? <RepositoryIcon repository={selectedRepoData.name} iconPath={selectedRepoData.iconPath} revision={selectedRepoData.iconRevision || selectedRepoData.baseBranch} /> : <Github className="w-4 h-4 text-gray-500 flex-shrink-0" />}
+    <button type="button" onClick={onClick} aria-expanded={isOpen} disabled={disabled || reposCount === 0} className="appearance-none bg-transparent border-none text-sm py-0.5 font-mono text-left text-slate-700 hover:text-teal-700 cursor-pointer transition-colors max-w-full min-w-0 flex items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-50" title={getBreadcrumbTitle(selectedRepoData, selectedRepo, placeholder, reposCount)}>
+      {selectedRepoData ? <RepositoryIcon repository={selectedRepoData.name} iconPath={selectedRepoData.iconPath} revision={selectedRepoData.iconRevision || selectedRepoData.baseBranch} /> : <Github className="w-4 h-4 text-muted flex-shrink-0" />}
       <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere] md:truncate">{getBreadcrumbLabel(selectedRepoData, selectedRepo, placeholder, reposCount)}{labelSuffix}</span>
       {/* Keep the chevron in flow so intrinsic trigger sizing includes its width. Only the label shrinks. */}
-      <ChevronDown className={`w-3.5 h-3.5 text-gray-400 flex-shrink-0 pointer-events-none transition-transform ${isOpen ? 'rotate-180' : ''}`} />
+      <ChevronDown className={`w-3.5 h-3.5 text-muted flex-shrink-0 pointer-events-none transition-transform ${isOpen ? 'rotate-180' : ''}`} />
     </button>
   </>
 );
@@ -176,8 +192,8 @@ const defaultTriggerStyles = (size: 'default' | 'compact', appearance: 'field' |
     // A title hugs its label in the middle of the bar; a field fills it from the left.
     labelFlow: title ? 'min-w-0' : 'flex-1 min-w-0 text-left',
     chrome: title
-      ? 'justify-center border border-transparent hover:bg-slate-50 focus:ring-2 focus:ring-primary-500'
-      : 'border border-gray-300 focus:ring-2 focus:ring-primary-500 focus:border-primary-500',
+      ? 'justify-center rounded-md border border-transparent bg-white text-ink hover:bg-slate-50 disabled:bg-slate-50 disabled:text-muted'
+      : 'ledger-control',
   };
 };
 
@@ -197,7 +213,7 @@ const DefaultTrigger: React.FC<{
 }> = ({ selectedRepoData, selectedRepo, placeholder, reposCount, disabled, isLoading, isOpen, onClick, labelLayout, size, appearance, hideCountOnMobile }) => {
   const { iconClassName, padding, textSize, labelFlow, chrome } = defaultTriggerStyles(size, appearance, labelLayout);
   return (
-    <button type="button" onClick={onClick} disabled={disabled || isLoading || reposCount === 0} title={getBreadcrumbTitle(selectedRepoData, selectedRepo, placeholder, reposCount)} className={`w-full min-w-0 ${padding} bg-white text-gray-900 ${chrome} rounded-md flex items-center disabled:cursor-not-allowed disabled:bg-gray-50 disabled:text-gray-500`}>
+    <button type="button" onClick={onClick} aria-expanded={isOpen} disabled={disabled || isLoading || reposCount === 0} title={getBreadcrumbTitle(selectedRepoData, selectedRepo, placeholder, reposCount)} className={`w-full min-w-0 ${padding} ${chrome} flex items-center disabled:cursor-not-allowed`}>
       {selectedRepoData ? (
         <>
           <RepositoryIcon repository={selectedRepoData.name} iconPath={selectedRepoData.iconPath} revision={selectedRepoData.iconRevision || selectedRepoData.baseBranch} className={iconClassName} />
@@ -214,11 +230,11 @@ const DefaultTrigger: React.FC<{
         </>
       ) : (
         <>
-          {isLoading ? <Loader2 className={`${iconClassName} text-gray-400 flex-shrink-0 animate-spin`} /> : <Github className={`${iconClassName} text-gray-400 flex-shrink-0`} />}
-          <span className={`${labelFlow} truncate text-gray-500 ${textSize}`}>{isLoading ? 'Loading repositories...' : selectedRepo ? <FormatRepoName name={selectedRepo} /> : reposCount === 0 ? 'No repositories configured' : placeholder}</span>
+          {isLoading ? <Loader2 className={`${iconClassName} text-muted flex-shrink-0 animate-spin`} /> : <Github className={`${iconClassName} text-muted flex-shrink-0`} />}
+          <span className={`${labelFlow} truncate text-muted ${textSize}`}>{isLoading ? 'Loading repositories...' : selectedRepo ? <FormatRepoName name={selectedRepo} /> : reposCount === 0 ? 'No repositories configured' : placeholder}</span>
         </>
       )}
-      <ChevronDown className={`${iconClassName} text-gray-400 flex-shrink-0 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
+      <ChevronDown className={`${iconClassName} text-muted flex-shrink-0 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
     </button>
   );
 };
@@ -356,9 +372,9 @@ export const RepositorySelector: React.FC<RepositorySelectorProps> = ({
       : size === 'compact' ? 'right-0 w-72' : 'left-0 right-0';
 
   const dropdownContent = isOpen && (
-    <div className={`absolute top-full ${menuPosition} mt-1 bg-white border border-gray-200 rounded-lg shadow-lg z-50 overflow-hidden`}>
+    <div className={`absolute top-full ${menuPosition} z-50 mt-1 overflow-hidden rounded-xl border border-hairline bg-white shadow-lg`}>
       <FilterInput inputRef={inputRef} value={filter} onChange={setFilter} onKeyDown={handleKeyDown} />
-      <div className="max-h-64 overflow-y-auto">
+      <div className="repository-options max-h-64 overflow-y-auto overscroll-contain">
         <style>{repositoryListStyles}</style>
         <RepositoryGroups pinnedRepos={pinnedRepos} starredRepos={starredRepos} otherRepos={otherRepos} renderRow={repo => (
           <RepoItem repo={repo} isSelected={selectedRepoKeyValue === repoKey(repo)} onSelect={handleSelect} labelLayout={menuLabelLayout} />

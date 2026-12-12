@@ -109,14 +109,15 @@ export interface NotificationStatus {
   shape: NotificationStatusShape;
   /** Background colour of the status mark. */
   className: string;
+  textClassName: string;
   label: string;
 }
 
 const STATUS = {
-  failed: { shape: 'triangle', className: 'bg-red-500', label: 'Failed' },
-  attention: { shape: 'square', className: 'bg-amber-500', label: 'Needs attention' },
-  action: { shape: 'circle', className: 'bg-teal-500', label: 'Ready for you' },
-  done: { shape: 'circle', className: 'bg-slate-400', label: 'Completed' },
+  failed: { shape: 'triangle', className: 'bg-red-500', textClassName: 'text-red-700', label: 'Failed' },
+  attention: { shape: 'square', className: 'bg-amber-500', textClassName: 'text-amber-800', label: 'Needs attention' },
+  action: { shape: 'circle', className: 'bg-teal-500', textClassName: 'text-teal-700', label: 'Ready for you' },
+  done: { shape: 'circle', className: 'bg-slate-400', textClassName: 'text-slate-600', label: 'Completed' },
 } as const satisfies Record<string, NotificationStatus>;
 
 /**
@@ -131,7 +132,7 @@ function reviewStatus(outcome: ReviewOutcome): NotificationStatus {
   const label = `${scoreLabel}${issues}${reviewerFailed ? ' · reviewer failed' : ''}`;
   if (score !== null && score <= 4) return { ...STATUS.failed, label };
   if ((score !== null && score <= 6) || issueCount > 0 || reviewerFailed) return { ...STATUS.attention, label };
-  if (score !== null && score <= 8) return { shape: 'diamond', className: 'bg-slate-500', label };
+  if (score !== null && score <= 8) return { shape: 'diamond', className: 'bg-slate-500', textClassName: 'text-slate-700', label };
   return score === null ? { ...STATUS.done, label } : { ...STATUS.action, label };
 }
 

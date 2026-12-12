@@ -121,6 +121,10 @@ export async function expectControlsDispatch(page: Page, dialog: Locator) {
 
 /** The workspace behind the dialog is inert, and keyboard focus never reaches it in either Tab direction. */
 export async function expectWorkspaceInert(page: Page, dialog: Locator, workspace: Locator[]) {
+  // The drawer and bottom bar can both be hidden at tablet widths. Still
+  // check both shells: resizing must not expose an interactive background.
+  expect(await inert(page.locator('aside nav'))).toBe(true);
+  expect(await inert(page.locator('nav[aria-label="Primary navigation"]'))).toBe(true);
   for (const part of workspace) expect(await inert(part.first())).toBe(true);
   for (const key of ['Tab', 'Shift+Tab']) {
     for (let step = 0; step < 8; step += 1) {

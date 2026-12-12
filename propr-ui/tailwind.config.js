@@ -1,3 +1,11 @@
+import colors from 'tailwindcss/colors.js'
+
+// Keep the legacy primary utilities and the newer teal controls in sync.
+// 500 is for focus rings and icons; 600 and 700 also support white text.
+const action = { ...colors.teal, 500: '#00928C', 600: '#007F7A', 700: '#006F69' }
+const canvas = '#F6F8FA'
+const hairline = '#DFE5EB'
+
 /** @type {import('tailwindcss').Config} */
 export default {
   content: {
@@ -15,18 +23,19 @@ export default {
         sans: ['Inter', 'ui-sans-serif', 'system-ui', '-apple-system', 'BlinkMacSystemFont', 'Segoe UI', 'Roboto', 'Helvetica Neue', 'Arial', 'sans-serif'],
       },
       colors: {
-        primary: {
-          '500': '#24A3A3',
-          '600': '#1D8A8A',
-          '700': '#167575',
-        },
+        primary: action,
+        teal: action,
+        canvas,
+        hairline,
+        ink: '#152532',
+        muted: '#5C6E80',
         light: {
-          '100': '#F8F9FA',
+          '100': canvas,
           '200': '#EDF2F7',
         },
         // Dashboard card styling
         'card-bg': '#FFFFFF',
-        'card-border': '#E2E8F0',
+        'card-border': hairline,
       },
       // Mobile bottom sheets rise from the screen's edge over a fading scrim.
       keyframes: {

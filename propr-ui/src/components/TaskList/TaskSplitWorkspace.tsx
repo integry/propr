@@ -77,7 +77,7 @@ const TaskSplitWorkspace: React.FC<TaskSplitWorkspaceProps> = ({ list, selectedT
     <PanelGroup id="task-split-workspace" direction="horizontal" keyboardResizeBy={5} className="relative h-full bg-white" data-testid="task-split-workspace" data-layout={split ? 'split' : 'single'}>
       <Panel id="task-split-list" order={1} defaultSize={selectedTaskId ? 45 : 100} minSize={32}>
         {/* Hidden, not removed, under the task: the list keeps its page, filters and scroll for the way back. */}
-        <div ref={listRef} inert={listCovered} className={`flex h-full min-h-0 min-w-0 flex-col bg-white${listCovered ? ' invisible' : ''}`} data-testid="task-split-list">
+        <div ref={listRef} inert={listCovered} className={`task-list-pane flex h-full min-h-0 min-w-0 flex-col bg-white${listCovered ? ' invisible' : ''}`} data-testid="task-split-list">
           {list}
         </div>
       </Panel>

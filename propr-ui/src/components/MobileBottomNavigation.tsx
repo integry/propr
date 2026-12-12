@@ -31,6 +31,7 @@ import { publicAssetUrl } from '../config/runtimeMode';
 import AgentTankSidebar from './AgentTankSidebar';
 import QuickAddTodo from './QuickAddTodo';
 import { creationActions } from './creationActions';
+import { isNavigationItemActive } from './navigationPaths';
 import BottomSheet from './MobileBottomSheet';
 import MobileMenuSearchButton from './MobileMenuSearchButton';
 import MobileProfileRow from './MobileProfileRow';
@@ -115,6 +116,12 @@ const getMoreGroups = (user: CurrentUser | null) => ({
   ] as MoreItem[],
 });
 
+// Five equal targets, including the two sheet triggers. The active tab gets
+// a shape as well as a color so it remains identifiable in low contrast.
+const tabClass = 'flex min-h-11 min-w-0 flex-1 flex-col items-center justify-center gap-0.5 px-1 text-[11px] max-[359.98px]:px-0 max-[359.98px]:text-[10px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-teal-600';
+const tabInk = (active: boolean) => active ? 'font-semibold text-teal-800' : 'font-medium text-slate-600 hover:text-slate-900';
+const tabIcon = (active: boolean) => `relative flex h-8 w-10 items-center justify-center rounded-lg ${active ? 'bg-teal-600/10' : ''}`;
+
 interface MobileNavLinkProps {
   to: string;
   label: string;
@@ -139,16 +146,14 @@ const MobileNavLink: React.FC<MobileNavLinkProps> = ({
     onClick={onClick}
     aria-label={accessibleLabel}
     aria-current={active ? 'page' : undefined}
-    className={`relative flex min-w-0 flex-1 flex-col items-center justify-center gap-0.5 px-1 text-[11px] max-[359.98px]:px-0 max-[359.98px]:text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary-500 ${
-      active ? 'text-primary-700' : 'text-slate-500 hover:text-slate-800'
-    }`}
+    className={`${tabClass} ${tabInk(active)}`}
   >
     {/*
       A fixed icon slot, the height of the Create button's pill. Without one
       the icon-only items were 20px tall and the pill 32px, so every label on
       the bar sat on a different baseline from its neighbour's.
     */}
-    <span className="relative flex h-8 w-9 items-center justify-center">
+    <span className={tabIcon(active)}>
       {icon}
       {badge}
     </span>
@@ -160,10 +165,10 @@ const listRowClassName = 'flex min-h-12 items-center gap-3 px-4 py-3 text-sm tex
 
 // More rows are a step tighter than the Create sheet's (44px, still a full
 // touch target) so the whole menu fits one screen without scrolling.
-const moreRowClassName = 'flex min-h-11 items-center gap-3 px-4 py-2.5 text-sm text-slate-700 transition-colors hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary-500';
+const moreRowClassName = 'flex min-h-11 items-center gap-3 px-4 py-2.5 text-sm text-slate-700 transition-colors hover:bg-slate-50 aria-[current=page]:bg-teal-50 aria-[current=page]:text-teal-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-teal-600';
 
 const sectionId = (title: string) => `mobile-more-${title.toLowerCase().replace(/[^a-z]+/g, '-')}`;
-const sectionHeadingClassName = 'px-4 pb-1 pt-3 text-[11px] font-bold uppercase tracking-wider text-slate-400';
+const sectionHeadingClassName = 'px-4 pb-1 pt-3 text-[11px] font-semibold uppercase tracking-wider text-slate-500';
 
 const ListSection: React.FC<{ title: string; children: React.ReactNode }> = ({ title, children }) => (
   <section aria-labelledby={sectionId(title)} className="border-t border-slate-100">
@@ -178,16 +183,16 @@ const ListSection: React.FC<{ title: string; children: React.ReactNode }> = ({ t
 // four across only once the sheet is wide enough for "Repositories" at the
 // current text size (the rem query grows with enlarged text), two by two
 // below that, and a label that still runs long wraps instead.
-const WorkspaceSection: React.FC<{ items: MoreItem[]; onNavigate: () => void }> = ({ items, onNavigate }) => (
+const WorkspaceSection: React.FC<{ items: MoreItem[]; currentPath: string; onNavigate: () => void }> = ({ items, currentPath, onNavigate }) => (
   <section aria-labelledby={sectionId('Workspace')} className="[container-type:inline-size]">
     <h3 id={sectionId('Workspace')} className={sectionHeadingClassName}>Workspace</h3>
     <ul className="grid grid-cols-2 gap-2 px-3 pb-3 pt-1 [@container(min-width:23rem)]:grid-cols-4">
       {items.map(item => (
         <li key={item.to} className="flex min-w-0">
-          <Link to={item.to} onClick={onNavigate}
-            className="flex min-h-16 w-full min-w-0 flex-col items-center justify-center gap-1 rounded-xl bg-slate-50 px-1 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500"
+          <Link to={item.to} onClick={onNavigate} aria-current={isNavigationItemActive(currentPath, item.to) ? 'page' : undefined}
+            className="flex min-h-16 w-full min-w-0 flex-col items-center justify-center gap-1 rounded-lg bg-slate-50 px-1 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 aria-[current=page]:bg-teal-600/10 aria-[current=page]:text-teal-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500"
           >
-            <item.icon className="h-5 w-5 flex-none text-primary-700" aria-hidden="true" />
+            <item.icon className="h-5 w-5 flex-none text-teal-700" aria-hidden="true" />
             <span className="max-w-full break-words text-center leading-tight">{item.label}</span>
           </Link>
         </li>
@@ -196,9 +201,9 @@ const WorkspaceSection: React.FC<{ items: MoreItem[]; onNavigate: () => void }> 
   </section>
 );
 
-const MoreLink: React.FC<{ item: MoreItem; onNavigate: () => void }> = ({ item, onNavigate }) => (
+const MoreLink: React.FC<{ item: MoreItem; currentPath: string; onNavigate: () => void }> = ({ item, currentPath, onNavigate }) => (
   <li>
-    <Link to={item.to} onClick={onNavigate} className={moreRowClassName}>
+    <Link to={item.to} onClick={onNavigate} aria-current={isNavigationItemActive(currentPath, item.to) ? 'page' : undefined} className={moreRowClassName}>
       <item.icon className="h-5 w-5 flex-none text-slate-500" aria-hidden="true" />
       <span className="min-w-0 flex-1 truncate font-medium">{item.label}</span>
       <ChevronRight className="h-4 w-4 flex-none text-slate-400" aria-hidden="true" />
@@ -289,12 +294,14 @@ const MobileBottomNavigation: React.FC<MobileBottomNavigationProps> = ({
   }, [isDemoMode, quickAddRequest]);
 
   const active = getNavigationState(location.pathname, location.search);
+  const morePath = active.more ? location.pathname : '';
+  const moreSelected = active.more || openSheet === 'more' || openSheet === 'usage';
   const groups = getMoreGroups(user);
   const showUsage = isDemoMode || userHasPermission(user, 'instance.manage_agents');
 
   const unread = unreadCount ?? 0;
   const unreadBadge = unread > 0 ? (
-    <span className="absolute right-0 top-0 inline-flex min-w-4 items-center justify-center rounded-full bg-primary-500 px-1 text-[9px] font-bold leading-4 text-white">
+    <span className="absolute -right-0.5 -top-0.5 inline-flex min-w-4 items-center justify-center rounded-full bg-teal-600 px-1 text-[10px] font-semibold leading-4 tabular-nums text-white ring-1 ring-white">
       {unread > 99 ? '99+' : unread}
     </span>
   ) : undefined;
@@ -308,7 +315,7 @@ const MobileBottomNavigation: React.FC<MobileBottomNavigationProps> = ({
               {createItems.map(action => (
                 <li key={action.id}>
                   <Link to={action.to} onClick={closeForNavigation} className={listRowClassName}>
-                    <span className="flex h-8 w-8 flex-none items-center justify-center rounded-lg bg-primary-50 text-primary-700">
+                    <span className="flex h-8 w-8 flex-none items-center justify-center rounded-lg bg-teal-50 text-teal-700">
                       <action.icon className="h-4 w-4" aria-hidden="true" />
                     </span>
                     <span className="min-w-0 flex-1 truncate font-medium">{action.label}</span>
@@ -345,9 +352,9 @@ const MobileBottomNavigation: React.FC<MobileBottomNavigationProps> = ({
           <SignedOutLink user={user} isDemoMode={isDemoMode} onClick={closeForNavigation} />
 
           <nav aria-label="More navigation">
-            <WorkspaceSection items={groups.workspace} onNavigate={closeForNavigation} />
+            <WorkspaceSection items={groups.workspace} currentPath={morePath} onNavigate={closeForNavigation} />
             <ListSection title="Telemetry & system">
-              {groups.telemetry.map(item => <MoreLink key={item.to} item={item} onNavigate={closeForNavigation} />)}
+              {groups.telemetry.map(item => <MoreLink key={item.to} item={item} currentPath={morePath} onNavigate={closeForNavigation} />)}
               <li><HealthDetails systemHealth={systemHealth} /></li>
               {showUsage && (
                 <li className="empty:hidden">
@@ -356,7 +363,7 @@ const MobileBottomNavigation: React.FC<MobileBottomNavigationProps> = ({
               )}
             </ListSection>
             <ListSection title="Configuration">
-              {groups.configuration.map(item => <MoreLink key={item.to} item={item} onNavigate={closeForNavigation} />)}
+              {groups.configuration.map(item => <MoreLink key={item.to} item={item} currentPath={morePath} onNavigate={closeForNavigation} />)}
             </ListSection>
           </nav>
         </BottomSheet>
@@ -377,7 +384,7 @@ const MobileBottomNavigation: React.FC<MobileBottomNavigationProps> = ({
 
       <nav
         aria-label="Primary navigation"
-        className="mobile-bottom-navigation fixed inset-x-0 bottom-0 z-40 flex h-[calc(4rem+env(safe-area-inset-bottom))] border-t border-slate-200 bg-white/95 shadow-[0_-4px_16px_rgba(15,23,42,0.08)] backdrop-blur md:hidden"
+        className="mobile-bottom-navigation fixed inset-x-0 bottom-0 z-40 flex h-[var(--mobile-bottom-navigation-height)] border-t border-slate-200 bg-white pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] md:hidden"
       >
         <MobileNavLink
           to="/"
@@ -403,11 +410,9 @@ const MobileBottomNavigation: React.FC<MobileBottomNavigationProps> = ({
           aria-controls="mobile-create-sheet"
           aria-current={active.creating ? 'page' : undefined}
           aria-label={isDemoMode ? 'Create unavailable in demo mode' : 'Create'}
-          className={`flex min-w-0 flex-1 flex-col items-center justify-center gap-0.5 px-1 text-[11px] max-[359.98px]:px-0 max-[359.98px]:text-[10px] font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary-500 disabled:text-slate-400 ${
-            active.creating || openSheet === 'create' ? 'text-primary-800' : 'text-primary-700'
-          }`}
+          className={`${tabClass} font-semibold text-teal-700 disabled:text-slate-400`}
         >
-          <span className={`flex h-8 w-9 items-center justify-center rounded-lg ${isDemoMode ? 'bg-slate-200' : 'bg-primary-600 text-white shadow-sm'}`}>
+          <span className={`flex h-8 w-10 items-center justify-center rounded-lg ${isDemoMode ? 'bg-slate-200' : active.creating || openSheet === 'create' ? 'bg-teal-800 text-white' : 'bg-teal-600 text-white'}`}>
             <Plus className="h-5 w-5" aria-hidden="true" />
           </span>
           <span className="max-w-full truncate">Create</span>
@@ -430,11 +435,9 @@ const MobileBottomNavigation: React.FC<MobileBottomNavigationProps> = ({
           aria-expanded={openSheet === 'more'}
           aria-controls="mobile-more-sheet"
           aria-current={active.more ? 'page' : undefined}
-          className={`flex min-w-0 flex-1 flex-col items-center justify-center gap-0.5 px-1 text-[11px] max-[359.98px]:px-0 max-[359.98px]:text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary-500 ${
-            active.more || openSheet === 'more' || openSheet === 'usage' ? 'text-primary-700' : 'text-slate-500 hover:text-slate-800'
-          }`}
+          className={`${tabClass} ${tabInk(moreSelected)}`}
         >
-          <span className="flex h-8 w-9 items-center justify-center">
+          <span className={tabIcon(moreSelected)}>
             <MoreHorizontal className="h-5 w-5" aria-hidden="true" />
           </span>
           <span>More</span>

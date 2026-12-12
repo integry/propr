@@ -1,5 +1,5 @@
 /** The `/tasks` ledger and details pane data for `task-list-desktop.pw.ts`. */
-import type { Page } from '@playwright/test';
+import type { Locator, Page } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -198,3 +198,28 @@ export const capture = async (page: Page, name: string) => {
   await mkdir(directory, { recursive: true });
   await page.screenshot({ animations: 'disabled', path: path.join(directory, `${name}.png`) });
 };
+
+/** Compare the same physical tracks in the header and every body row, in CSS pixels. */
+export const ledgerGeometry = (table: Locator) => table.evaluate(element => {
+  const box = (node: Element) => node.getBoundingClientRect();
+  const widths = (cells: Element[]) => cells.map(cell => Math.round(box(cell).width));
+  return {
+    available: element.parentElement!.clientWidth,
+    fits: box(element).right <= window.innerWidth && element.scrollWidth <= element.clientWidth,
+    pageFits: document.documentElement.scrollWidth <= window.innerWidth,
+    metadata: widths([...element.querySelectorAll('[role="columnheader"]')].slice(1)),
+    rows: [...element.querySelectorAll('[data-testid="task-row"] > [role="row"]')].map(row => {
+      const [identity, ...metadata] = [...row.children];
+      const reference = box(identity.querySelector('.task-reference')!);
+      const title = box(identity.querySelector('.task-title')!);
+      const result = box(identity.querySelector('.task-result')!);
+      const center = (node: Element) => (box(node).top + box(node).bottom) / 2;
+      return {
+        height: Math.round(box(row).height),
+        metadata: widths(metadata),
+        verticalOffset: Math.max(...metadata.map(cell => Math.abs(center(cell) - center(identity)))),
+        gutter: { width: Math.round(reference.width), gap: Math.round(title.left - reference.right), indent: Math.round(result.left - title.left) },
+      };
+    }),
+  };
+});

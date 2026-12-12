@@ -1,30 +1,20 @@
-/* The task ledger: one grid row per task group, with real column headers.
-   TASK / PR · REPO · STATUS · AGENT · ASSIGNEES · DURATION · UPDATED · SCORE
-
-   The schema is locked: every width that shows the table shows all eight
-   columns, so nothing is added or dropped as the window or a pane resizes.
-   REPO (10rem) and AGENT (190px) are fixed at every width and never shrink.
-   REPO shows the repository name without its owner (the repo filter already
-   scopes the list), so a 20-character name fits whole; AGENT's 190px holds a
-   long model identifier beside its provider logo. ASSIGNEES (4.5rem) holds
-   its header and a stack of three overlapping avatars with a `+N` marker,
-   so zero, one or five assignees never change its width. The title column takes only what is left
-   (`minmax(0, 1fr)`), so a long or unbroken title wraps inside its own cell
-   and never takes width from the columns beside it. Only STATUS and the
-   gutters tighten on a laptop-width list (~1280px windows), and SCORE
-   narrows to its bracketed badge there to leave the title its width.
-
-   A list too narrow to hold those fixed columns and a readable title (a
-   phone, or a narrow pane in the desktop app) shows the stacked cards
-   instead of squeezing the metadata. */
 .task-ledger {
   container: task-ledger / inline-size;
   width: 100%;
   min-width: 0;
 }
-.task-ledger-table { display: none; }
+.task-ledger-table {
+  display: none;
+  border: 1px solid #e2e8f0;
+  border-radius: .625rem;
+  background: white;
+}
 
-@container task-ledger (min-width: 60rem) {
+.task-ledger-table > [role="rowgroup"]:first-child {
+  border-radius: .625rem .625rem 0 0;
+}
+
+@container task-ledger (min-width: 56rem) {
   .task-ledger-cards { display: none; }
   .task-ledger-table { display: block; }
 }
@@ -36,46 +26,76 @@
 
 .task-queue-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 10rem 8rem 190px 4.5rem 4.25rem 4.5rem 5rem;
-  column-gap: .75rem;
+  grid-template-columns: var(--task-grid);
+  column-gap: clamp(.4375rem, calc(2cqi - .8125rem), 1rem);
   align-items: center;
+  padding-inline: 1rem;
 }
 
-@container task-ledger (max-width: 1100px) {
-  .task-queue-grid {
-    grid-template-columns: minmax(0, 1fr) 10rem 7rem 190px 4.5rem 4.25rem 4.5rem 3rem;
-    column-gap: .5rem;
-  }
+/* Make the entire first column a two-line unit. The reference and history
+   share a gutter so a long task ID or a busy run never indents the title. */
+.task-identity {
+  grid-template-columns: 5.375rem minmax(0, 1fr);
+  column-gap: clamp(.5rem, .8cqi, .75rem);
 }
-
-/* A task row's metadata lines up with the first line of its title, so a title
-   that wraps (or a rollup line under it) never leaves REPO, STATUS, AGENT,
-   ASSIGNEES and the times floating in the middle of a taller row. Each metadata cell is a
-   box one title line tall (25px: the lead chip on the title's baseline), centred in that box. */
-.task-queue-row { align-items: start; }
+.task-identity .task-reference { height: 2.625rem; min-width: 0; }
+.task-reference > span[title]:first-child,
+.task-ledger .task-repo-name {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  line-height: 1.25rem;
+  color: #334155;
+}
+.task-reference > span[title]:first-child {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: .8125rem;
+  font-weight: 600;
+}
+.task-ledger-table .task-repo-name,
+.task-ledger-table .task-repo-name > span {
+  font-family: inherit;
+  font-size: .8125rem;
+}
+/* Let a laptop show a full short slug and four-digit issue number
+   without widening their tracks at the expense of the task title. */
+@container task-ledger (max-width: 68rem) {
+  .task-ledger-table .task-repo-name > span,
+  .task-ledger-table .task-reference > span[title]:first-child { font-size: .75rem; }
+}
+.task-queue-row > [role="cell"] { min-width: 0; }
 .task-queue-row > [role="cell"]:not(:first-child) {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  align-content: center;
-  min-height: 1.5625rem;
+  align-items: center;
+  min-height: 1.25rem;
+}
+
+.task-result { height: 1.25rem; }
+.task-work-type::after {
+  content: "·";
+  margin-left: .375rem;
+  color: #64748b;
+}
+.task-card-detail .task-result { flex: 1 1 9rem; }
+@container task-ledger (max-width: 38rem) {
+  .task-card-detail .task-result { flex-basis: 100%; }
 }
 
 /* Earlier runs are one timeline block spanning TASK / PR through STATUS:
    when · what it did · summary. Each summary stays beside its timestamp. */
-.task-runs-cell { grid-column: 1 / span 3; }
 .task-run { grid-template-columns: 5rem minmax(0, 1fr); column-gap: .75rem; }
 
-/* The tree rail. It drops from the run chip's caret (a fixed .75rem box after
-   the chip's 1px border and .375rem padding, so its centre is .75rem + 1px in) into the runs, and
-   each run branches off it with a short tick; the rail ends at the last run.
-   --rail-stem bridges the gap from just under the caret to the list: the
-   row's bottom padding (.5rem) plus the part of the 1.25rem rollup line below
-   the caret. The mobile card leaves the same .5rem above the list. */
+/* Connect the timeline to the 12px caret, centred 6px from the start
+   of the gutter. Bridge the row's 10px padding plus half the toggle. */
 .task-earlier-runs {
   --rail: #cbd5e1;
-  --rail-stem: 1rem;
+  --rail-stem: 1.25rem;
   position: relative;
-  margin-left: .75rem;
+  margin-left: calc(.375rem - 1px);
 }
 .task-earlier-runs::before {
   content: '';
@@ -114,6 +134,8 @@
 .task-rollup-toggle:focus { outline: none; }
 .task-rollup-toggle:focus-visible {
   color: #0f172a;
+  outline: 2px solid #0f766e;
+  outline-offset: 2px;
   text-decoration: underline;
   text-decoration-color: #0d9488;
   text-decoration-thickness: 2px;
@@ -122,29 +144,3 @@
 
 /* Only keyboard focus tints the row, so a clicked row does not stay lit. */
 .task-queue [role="row"]:has(:focus-visible) { background: #f0fdfa; }
-
-/* Keep query state readable in narrow list panes. Search takes its own line
-   when the labelled filters cannot share one row with it. */
-/* Desktop panes retain labels; phones reserve that space for search. */
-.task-assignee-filter-icon { display: none; }
-.task-filters { container: task-filters / inline-size; }
-@media (min-width: 640px) {
-  @container task-filters (max-width: 49rem) {
-    .task-filter-layout { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .5rem; }
-    .task-filter-controls { display: contents; }
-    .task-filter-controls .task-search { min-width: 0; max-width: none; flex-basis: 100%; }
-    .task-filter-selectors { grid-column: 1 / -1; width: 100%; flex-wrap: wrap; }
-    .task-filter-controls [data-testid="task-status-filter"] select { width: 8rem; }
-    .task-filter-controls .task-repo-filter { flex: 1; width: auto; min-width: 8rem; }
-    .task-filter-controls .task-assignee-filter { flex: 1; min-width: 10rem; max-width: none; }
-    /* Hide RepositorySelector’s RepoCountBadge (selected repository task count) in the narrow task pane. */
-    .task-repo-filter > button > [data-repo-count] { display: none; }
-  }
-}
-
-@media (max-width: 639px) {
-  .task-assignee-filter { width: 2.75rem; }
-  .task-assignee-filter > button { justify-content: center; }
-  .task-assignee-filter-icon { display: block; }
-  .task-assignee-filter-label, .task-assignee-filter-chevron { display: none; }
-}

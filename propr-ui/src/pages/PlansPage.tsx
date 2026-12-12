@@ -4,12 +4,13 @@ import { useNavigate } from 'react-router-dom';
 import { useListSearchParams } from '../components/TaskList/hooks';
 import { useDocumentTitle } from '../hooks/useDocumentTitle';
 import { getDrafts, deleteDraft, abortGeneration, DraftListItem, getDraftRepositories } from '../api/proprApi';
-import { Filter } from 'lucide-react';
-import { RepositorySelector, type RepoOption } from '../components/RepositorySelector';
+import { WorkflowFilters } from './WorkflowFilters';
+import type { RepoOption } from '../components/RepositorySelector';
 import { useDecoratedRepoOptions } from '../hooks/useDecoratedRepoOptions';
 import { ListPageHeader } from '../components/ListPageHeader';
 import { ListSkeleton } from '../components/ui/Skeleton';
 import { EmptyState, PlansTable, PaginationControls } from './PlansPageComponents';
+import { useDemoMode } from '../contexts/DemoModeContext';
 import { useSocket } from '../contexts/useSocket';
 import type { ActivityUpdatePayload, DraftUpdatePayload } from '@propr/shared';
 import { useLiveRefreshScheduler } from '../hooks/useLiveRefreshScheduler';
@@ -19,6 +20,8 @@ const DEFAULT_PAGE_SIZE = 50;
 
 const PlansPage: React.FC = () => {
   useDocumentTitle('Plans');
+  const { isDemoMode, isLoading: loadingMode } = useDemoMode();
+  const readOnly = isDemoMode || loadingMode;
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useListSearchParams();
   const { onDraftUpdate, onActivityUpdate, subscribeToActivity, unsubscribeFromActivity, isConnected } = useSocket();
@@ -277,6 +280,7 @@ const PlansPage: React.FC = () => {
   const handleDelete = async (id: string, e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    if (readOnly) return;
     if (!confirm('Are you sure you want to delete this plan?')) return;
 
     setDrafts(drafts.filter(d => d.draft_id !== id));
@@ -293,6 +297,7 @@ const PlansPage: React.FC = () => {
   const handleAbort = async (id: string, e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    if (readOnly) return;
     setAbortingId(id);
     try {
       await abortGeneration(id);
@@ -373,6 +378,7 @@ const PlansPage: React.FC = () => {
       <PlansTable
         drafts={visibleDrafts}
         repositories={allRepositoryNames}
+        readOnly={readOnly}
         abortingId={abortingId}
         onDelete={handleDelete}
         onAbort={handleAbort}
@@ -381,52 +387,42 @@ const PlansPage: React.FC = () => {
   };
 
   return (
-    <div className="flex h-full w-full min-w-0 flex-col bg-white">
+    <div className="flex h-full w-full min-w-0 flex-col bg-canvas">
       <ListPageHeader
         title="Plans"
         search={{ value: searchQuery, onChange: setSearchQuery, onClear: handleSearchClear, label: 'Search plans' }}
         filters={
-          <div className="flex items-center gap-2 min-w-0 sm:flex-shrink-0">
-            <Filter size={16} className="text-gray-500 hidden sm:block" />
-            <select
-              value={statusFilter}
-              onChange={(e) => handleStatusFilterChange(e.target.value)}
-              className="w-[120px] sm:w-auto px-2 sm:px-3 py-1.5 sm:py-2 border border-gray-300 rounded-md text-sm bg-white text-gray-700 focus:outline-none focus:ring-2 focus:ring-teal-500 focus:border-teal-500"
-            >
-              <option value="all">All Statuses</option>
-              <option value="draft">Draft</option>
-              <option value="review">Ready for Review</option>
-              <option value="generating">Generating</option>
-              <option value="refining">Refining</option>
-              <option value="executed">Issues Created</option>
-              <option value="pr_created">PR Created</option>
-              <option value="merged">Merged</option>
-            </select>
-            {allRepositories.length > 0 && (
-              <RepositorySelector
-                repos={repoFilterOptions}
-                selectedRepo={repoFilter}
-                onRepoChange={handleFilterChange}
-                variant="default"
-                labelLayout="stacked"
-                className="flex-1 min-w-0 max-w-[220px] sm:flex-none sm:w-[220px] xl:w-[320px] xl:max-w-[320px]"
-              />
-            )}
-          </div>
+          <WorkflowFilters
+            kind="plans"
+            status={statusFilter}
+            onStatusChange={handleStatusFilterChange}
+            repository={repoFilter}
+            onRepositoryChange={handleFilterChange}
+            repositories={allRepositories.length > 0 ? repoFilterOptions : undefined}
+          >
+            <option value="all">All Statuses</option>
+            <option value="draft">Draft</option>
+            <option value="review">Ready for Review</option>
+            <option value="generating">Generating</option>
+            <option value="refining">Refining</option>
+            <option value="executed">Issues Created</option>
+            <option value="pr_created">PR Created</option>
+            <option value="merged">Merged</option>
+          </WorkflowFilters>
         }
       />
 
       {/* Scrollable Content Area */}
       {blockingBody ?? (
-        <div className="flex-1 overflow-y-auto overflow-x-hidden w-full max-w-full">
-          {currentError && <div className="mx-4 mt-4 border-l-2 border-red-500 bg-red-50 p-3 text-sm text-red-700 sm:mx-6">Couldn’t refresh plans: {currentError}</div>}
+        <div className="min-h-0 min-w-0 flex-1 overflow-y-auto">
+          {currentError && <div className="mx-4 mt-4 border-l-2 border-red-500 bg-red-50 p-3 text-sm text-red-700 [overflow-wrap:anywhere] sm:mx-6">Couldn’t refresh plans: {currentError}</div>}
           {renderContent()}
         </div>
       )}
 
       {/* Anchored Footer */}
       {visibleDrafts.length > 0 && totalPages > 1 && (
-        <div className="flex-shrink-0 bg-slate-50 border-t border-gray-200">
+        <div className="flex-none border-t border-hairline bg-white">
           <PaginationControls
             currentPage={currentPage}
             totalPages={totalPages}

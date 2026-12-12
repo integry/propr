@@ -118,7 +118,7 @@ describe('Layout desktop instance selector', () => {
       'rounded-[6px]',
       'border-0',
       'bg-black/5',
-      'text-slate-900',
+      'text-teal-800',
     );
     expect(screen.getByRole('link', { name: 'Dashboard' }).className).not.toMatch(/\bborder-l(?:-|\b)/);
     expect(screen.getByTestId('global-header')).toHaveTextContent('GitHub user');

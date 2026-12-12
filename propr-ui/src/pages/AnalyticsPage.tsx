@@ -9,14 +9,9 @@
  * describe the same period. It lives in `?period=`, omitted for the default,
  * so a view survives reload and back/forward and can be shared.
  *
- * The page is one console on a white canvas, not a grid of cards: a totals
- * band across the top and a delivery band under it, then a split pane —
- * activity and repositories on the left 60% (with the agent efficacy matrix
- * under them); models, task status and token consumption on the right 40% —
- * divided by the same 1px rules the dashboard uses. Each pane is as tall as
- * its content, and the column rule runs to the bottom of the canvas, so there
- * is no card padded out to match its neighbour and no grey floor under the
- * last row.
+ * One ledger contains the totals, delivery and quota history. The primary
+ * 60/40 split beneath stacks in reading order on phones. Only the tables
+ * can scroll horizontally, never the whole report.
  */
 
 import React, { useCallback } from 'react';
@@ -39,6 +34,7 @@ import AgentUsageHistory from '../components/Analytics/AgentUsageHistory';
 import ReviewQualityByModel from '../components/Analytics/ReviewQualityByModel';
 import AnalyticsTimeframeSelector from '../components/Analytics/AnalyticsTimeframeSelector';
 import { AnalyticsMetricStrip, UNAVAILABLE, type AnalyticsMetric } from '../components/Analytics/AnalyticsMetricStrip';
+import { HorizontalScrollTable } from '../components/Analytics/HorizontalScrollTable';
 import { LockedRepositoryScope } from '../components/Analytics/LockedRepositoryScope';
 import { useTimeframeRead } from '../components/Analytics/useTimeframeRead';
 import { formatActivityDate } from '../components/Analytics/activityAxis';
@@ -182,7 +178,7 @@ const AnalyticsPage: React.FC = () => {
   }));
 
   return (
-    <div className="flex min-h-full flex-col bg-white">
+    <div className="flex min-h-full min-w-0 flex-col bg-canvas p-3 sm:p-5 lg:p-6">
       {/*
         The toolbar keeps a repository scope on every page that has one, so
         search and the controls beside it never shift between tabs. Analytics
@@ -190,72 +186,75 @@ const AnalyticsPage: React.FC = () => {
       */}
       {headerScopeSlot && createPortal(<LockedRepositoryScope />, headerScopeSlot)}
 
-      <div className="flex flex-none flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 sm:px-6">
-        <div className="min-w-0">
-          <PageHeading>Analytics</PageHeading>
-          {/* Static: the pressed timeframe and the activity heading already say which period. */}
-          <p className="text-sm text-slate-500" data-testid="analytics-timeframe-summary">
-            Aggregate activity across all repositories
-          </p>
-        </div>
+      <div className="grid flex-none grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 px-1 pb-4">
+        <PageHeading>Analytics</PageHeading>
+        <p className="col-span-2 text-sm text-muted sm:col-span-1 sm:col-start-1 sm:row-start-2" data-testid="analytics-timeframe-summary">
+          Aggregate activity across all repositories
+        </p>
         <AnalyticsTimeframeSelector value={timeframe} onChange={changeTimeframe} />
       </div>
 
       {/* The panes load side by side, so the page announces their wait once. */}
       <PageLoadingStatus label="Loading analytics…">
-        <AnalyticsMetricStrip metrics={buildMetrics(tasks, overview)} />
-        <AnalyticsMetricStrip metrics={buildDeliveryMetrics(overview)} testId="analytics-delivery-strip" label="Delivery" />
-        {/* Provider quota over time, full width: a time series reads best wide. */}
-        <AgentUsageHistory />
+        <div className="ledger-panel flex min-w-0 flex-1 flex-col overflow-clip">
+          <AnalyticsMetricStrip metrics={buildMetrics(tasks, overview)} />
+          <AnalyticsMetricStrip metrics={buildDeliveryMetrics(overview)} testId="analytics-delivery-strip" label="Delivery" />
+          {/* Provider quota over time, full width: a time series reads best wide. */}
+          <AgentUsageHistory />
 
-        <div className="grid flex-1 grid-cols-1 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]" data-testid="analytics-split">
-          <div className="min-w-0 lg:border-r lg:border-slate-200" data-testid="analytics-primary-pane">
-            <Pane
-              id="analytics-activity-heading"
-              title={`Activity · ${timeframeLabel}`}
-              first
-              actions={tasks.loading || tasks.error ? undefined : <ActivityLegend data={sparklineData} />}
-            >
-              <div className="px-3 py-3 sm:px-4">
-                {tasks.error
-                  ? <SystemAlert>{tasks.error}</SystemAlert>
-                  : <ActivitySparkline data={sparklineData} isLoading={tasks.loading} />}
-              </div>
-            </Pane>
-            <Pane
-              id="analytics-repositories-heading"
-              title="Repository performance"
-              count={repositories.data ? repositories.data.repositories.length : null}
-            >
-              <RepositoryBreakdown
-                repositories={repositories.data?.repositories ?? null}
-                loading={repositories.loading}
-                error={repositories.error}
-              />
-            </Pane>
-            <Pane
-              id="analytics-review-quality-heading"
-              title="Agent efficacy by model"
-              count={reviewScores.data ? reviewScores.data.models.length : null}
-            >
-              <ReviewQualityByModel summary={reviewScores.data} loading={reviewScores.loading} error={reviewScores.error} />
-            </Pane>
-          </div>
+          <div className="grid flex-1 grid-cols-1 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]" data-testid="analytics-split">
+            <div className="min-w-0 lg:border-r lg:border-slate-200" data-testid="analytics-primary-pane">
+              <Pane
+                id="analytics-activity-heading"
+                title={`Activity · ${timeframeLabel}`}
+                first
+                actions={tasks.loading || tasks.error ? undefined : <ActivityLegend data={sparklineData} />}
+              >
+                <div className="px-3 py-3 sm:px-4">
+                  {tasks.error
+                    ? <SystemAlert>{tasks.error}</SystemAlert>
+                    : <ActivitySparkline data={sparklineData} isLoading={tasks.loading} />}
+                </div>
+              </Pane>
+              <Pane
+                id="analytics-repositories-heading"
+                title="Repository performance"
+                count={repositories.data ? repositories.data.repositories.length : null}
+              >
+                <HorizontalScrollTable testId="repository-breakdown-scroller">
+                  <RepositoryBreakdown
+                    repositories={repositories.data?.repositories ?? null}
+                    loading={repositories.loading}
+                    error={repositories.error}
+                  />
+                </HorizontalScrollTable>
+              </Pane>
+              <Pane
+                id="analytics-review-quality-heading"
+                title="Agent efficacy by model"
+                count={reviewScores.data ? reviewScores.data.models.length : null}
+              >
+                <ReviewQualityByModel summary={reviewScores.data} loading={reviewScores.loading} error={reviewScores.error} />
+              </Pane>
+            </div>
 
-          <div className="min-w-0 border-t border-slate-200 lg:border-t-0" data-testid="analytics-secondary-pane">
-            <Pane id="analytics-models-heading" title="Models" first>
-              <TopModels overview={overview.data} loading={overview.loading} error={overview.error} limit={10} />
-            </Pane>
-            <Pane id="analytics-status-heading" title="Task status">
-              <div className="px-3 py-3 sm:px-4">
-                {tasks.error
-                  ? <SystemAlert>{tasks.error}</SystemAlert>
-                  : <TaskStatsChart data={tasks.data} mode="distribution" isLoading={tasks.loading} showHeading={false} />}
-              </div>
-            </Pane>
-            <Pane id="analytics-tokens-heading" title="Token consumption">
-              <TokenConsumption overview={overview.data} loading={overview.loading} error={overview.error} />
-            </Pane>
+            <div className="min-w-0 border-t border-slate-200 lg:border-t-0" data-testid="analytics-secondary-pane">
+              <Pane id="analytics-models-heading" title="Models" first>
+                <HorizontalScrollTable testId="model-breakdown-scroller">
+                  <TopModels overview={overview.data} loading={overview.loading} error={overview.error} limit={10} />
+                </HorizontalScrollTable>
+              </Pane>
+              <Pane id="analytics-status-heading" title="Task status">
+                <div className="px-3 py-3 sm:px-4">
+                  {tasks.error
+                    ? <SystemAlert>{tasks.error}</SystemAlert>
+                    : <TaskStatsChart data={tasks.data} mode="distribution" isLoading={tasks.loading} showHeading={false} />}
+                </div>
+              </Pane>
+              <Pane id="analytics-tokens-heading" title="Token consumption">
+                <TokenConsumption overview={overview.data} loading={overview.loading} error={overview.error} />
+              </Pane>
+            </div>
           </div>
         </div>
       </PageLoadingStatus>

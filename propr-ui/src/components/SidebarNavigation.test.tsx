@@ -19,6 +19,19 @@ describe('SidebarNavigation', () => {
     expect(screen.getByRole('link', { name: /Plugins/ })).toHaveAttribute('href', '/plugins');
   });
 
+  it.each([
+    ['/tasks/run-1', 'Tasks'],
+    ['/studio/draft-1', 'Plans'],
+    ['/summaries/example', 'Repositories'],
+  ])('marks only the owning destination of %s as current', (currentPath, destination) => {
+    render(
+      <MemoryRouter>
+        <SidebarNavigation state={{ ...state, currentPath }} permissions={{ canManageAgents: true, canManageMembers: false, canReadMcpLog: false }} />
+      </MemoryRouter>,
+    );
+    expect(screen.getAllByRole('link', { current: 'page' })).toEqual([screen.getByRole('link', { name: destination })]);
+  });
+
   it('hides Plugins from everyone else', () => {
     renderSidebar(false);
     expect(screen.queryByRole('link', { name: /Plugins/ })).not.toBeInTheDocument();

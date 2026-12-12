@@ -23,6 +23,7 @@ import {
   notificationRepository,
   notificationStatus,
   repositoryParts,
+  type NotificationStatus,
   type NotificationStatusShape,
 } from './inboxUtils';
 
@@ -162,8 +163,7 @@ const STATUS_SHAPE_CLASS: Record<NotificationStatusShape, string> = {
 };
 
 /** Status mark whose colour and shape carry the notification's state. */
-const StatusMark: React.FC<{ notification: Notification; unread: boolean }> = ({ notification, unread }) => {
-  const status = notificationStatus(notification);
+const StatusMark: React.FC<{ status: NotificationStatus; unread: boolean }> = ({ status, unread }) => {
   const label = unread ? `Unread · ${status.label}` : status.label;
   return (
     <span className="inline-flex h-4 w-3 flex-none items-center justify-center" role="img" aria-label={label} title={status.label}>
@@ -173,11 +173,11 @@ const StatusMark: React.FC<{ notification: Notification; unread: boolean }> = ({
 };
 
 /** "integry/propr" in full on desktop; phones drop the owner rather than truncate the name. */
-const RepositoryName: React.FC<{ repository: string }> = ({ repository }) => {
+const RepositoryName: React.FC<{ repository: string; compact: boolean }> = ({ repository, compact }) => {
   const { owner, name } = repositoryParts(repository);
   return (
     <span className="min-w-0 truncate" title={repository}>
-      {owner && <span className="hidden sm:inline">{owner}</span>}
+      {!compact && owner && <span className="hidden text-slate-500 sm:inline">{owner}</span>}
       {name}
     </span>
   );
@@ -190,9 +190,11 @@ const RepositoryName: React.FC<{ repository: string }> = ({ repository }) => {
  * clusters status · chip · repository · time on the left above the title and
  * summary; the fixed-width right rail holds only the preview and dismiss, so
  * every row's text ends on the same edge. Rows carry no commands: those live
- * in the triage verdict and on the run in Tasks.
+ * in the triage verdict and on the run in Tasks. The time column only needs
+ * its min-content width: max-content also measures the spanning recap and can
+ * squeeze the status and repository to zero on tablets.
  */
-const ROW_GRID = 'grid grid-cols-[minmax(0,1fr)_auto_auto] sm:grid-cols-[auto_minmax(0,auto)_minmax(0,1fr)_4rem_2rem]';
+const ROW_GRID = 'grid grid-cols-[minmax(0,1fr)_auto_auto] sm:grid-cols-[auto_minmax(0,max-content)_minmax(min-content,1fr)_4rem_2rem]';
 const TEXT_SPAN = 'col-start-1 col-span-3 min-w-0 pl-[18px]';
 
 /** The row open in the verdict: a teal rule and a teal tint, so it reads at a glance beside the pane. */
@@ -221,6 +223,7 @@ interface InboxCardProps {
 export const InboxCard: React.FC<InboxCardProps> = ({ notification, onDismiss, onOpen, mutationsEnabled, selectedId, onSelect, compact = false }) => {
   const rowLayout = compact ? phoneLayout : (classes: string) => classes;
   const unread = notification.readAt === null;
+  const status = notificationStatus(notification);
   const canDismiss = mutationsEnabled && notification.actions.includes('dismiss');
   const [expanded, setExpanded] = useState(false);
   const dismiss = () => { void onDismiss(notification.id); };
@@ -251,25 +254,25 @@ export const InboxCard: React.FC<InboxCardProps> = ({ notification, onDismiss, o
         ref={articleRef}
         aria-label={notification.title}
         style={{ transform: `translate3d(${swipe.offset}px, 0, 0)` }}
-        className={rowLayout(`relative ${ROW_GRID} min-w-0 items-center py-2 pl-4 pr-4 transition-transform sm:pl-6 ${
-          selected ? SELECTED_ROW : 'bg-white hover:bg-slate-50'
+        className={rowLayout(`relative ${ROW_GRID} min-w-0 items-center px-3 py-3 transition-transform motion-reduce:transition-none sm:px-4 sm:py-2 ${
+          selected ? SELECTED_ROW : 'bg-white hover:bg-slate-50 focus-within:bg-slate-50'
         } ${
           swipe.dragging ? 'duration-0' : 'duration-200 ease-out'
         }`)}
       >
         <span className="col-start-1 row-start-1 flex min-w-0 items-center gap-x-1.5 text-xs leading-5 text-slate-500">
-          <StatusMark notification={notification} unread={unread} />
-          <span className="min-w-0 truncate font-medium text-slate-700">{notificationKindLabel(notification)}</span>
+          <StatusMark status={status} unread={unread} />
+          <span className={`min-w-0 truncate font-medium ${status.textClassName}`}>{notificationKindLabel(notification)}</span>
         </span>
-        <span className={rowLayout(`col-start-2 row-start-1 flex items-center gap-x-1.5 justify-self-end whitespace-nowrap pl-3 text-xs leading-5 text-slate-500 sm:col-start-3 sm:mr-0 sm:justify-self-start sm:pl-1.5 ${canDismiss ? 'mr-3' : ''}`)}>
+        <span className={rowLayout(`col-start-2 row-start-1 flex items-center gap-x-1.5 justify-self-end whitespace-nowrap pl-2 text-xs leading-5 tabular-nums text-muted sm:col-start-3 sm:mr-0 sm:justify-self-start sm:pl-1.5 ${canDismiss ? 'mr-3' : ''}`)}>
           <span className={rowLayout('hidden sm:inline')}><Dot /></span>
           <time dateTime={notification.occurredAt} title={formatDateTime(notification.occurredAt)}>
             {formatRelativeTime(notification.occurredAt)}
           </time>
         </span>
-        <Title className={rowLayout(`${TEXT_SPAN} row-start-2 mt-1 break-words text-sm leading-5 sm:mt-0.5 ${
+        <Title className={rowLayout(`${TEXT_SPAN} row-start-2 mt-1 text-sm leading-5 [overflow-wrap:anywhere] sm:mt-0.5 ${
           expanded ? '' : 'line-clamp-2 sm:line-clamp-1'
-        } ${unread ? 'font-semibold text-slate-900' : 'font-medium text-slate-700'}`)}>
+        } ${unread ? 'font-semibold text-ink' : 'font-medium text-slate-700'}`)}>
           {inPlace ? (
             <button
               type="button"
@@ -292,13 +295,13 @@ export const InboxCard: React.FC<InboxCardProps> = ({ notification, onDismiss, o
             </DetailLink>
           )}
         </Title>
-        <p className={rowLayout(`${TEXT_SPAN} row-start-3 mt-0.5 break-words text-xs leading-4 text-slate-500 ${
+        <p className={rowLayout(`${TEXT_SPAN} row-start-3 mt-0.5 text-[13px] leading-5 text-muted [overflow-wrap:anywhere] sm:leading-4 ${
           expanded ? 'whitespace-pre-line' : 'line-clamp-2 sm:line-clamp-1'
         }`)}>
           {notification.body}
         </p>
         {/* Phones keep the chip and preview on one line, truncating the repository if they must; desktop grids both cells. */}
-        <div className={rowLayout('col-start-1 col-span-3 row-start-4 mt-2 flex items-center gap-x-3 sm:contents')}>
+        <div className={rowLayout('col-start-1 col-span-3 row-start-4 mt-2 flex min-w-0 items-center gap-x-3 sm:contents')}>
           <span className={rowLayout('flex min-w-0 items-center gap-x-1.5 pl-[18px] text-xs leading-5 text-slate-500 sm:col-start-2 sm:row-start-1 sm:pl-1.5')}>
             {reference && (
               <>
@@ -314,7 +317,7 @@ export const InboxCard: React.FC<InboxCardProps> = ({ notification, onDismiss, o
               </>
             )}
             <span className={rowLayout('hidden sm:inline')}><Dot /></span>
-            <RepositoryName repository={notificationRepository(notification)} />
+            <RepositoryName repository={notificationRepository(notification)} compact={compact} />
           </span>
           <div className={rowLayout('relative z-10 ml-auto flex flex-none items-center justify-end gap-2 empty:hidden sm:col-start-4 sm:row-span-3 sm:row-start-1 sm:ml-0')}>
             {isNotificationPreviewEligible(notification) && (
@@ -326,7 +329,7 @@ export const InboxCard: React.FC<InboxCardProps> = ({ notification, onDismiss, o
           <button
             type="button"
             onClick={dismiss}
-            className={rowLayout('touch-hit relative z-10 col-start-3 row-start-1 -my-1.5 -mr-2 flex h-8 w-8 items-center justify-center rounded-full text-slate-400 hover:text-slate-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 active:bg-slate-100 sm:col-start-5 sm:row-span-3 sm:row-start-1 sm:my-0 sm:mr-0 sm:h-6 sm:w-6 sm:justify-self-end sm:rounded sm:hover:bg-slate-100')}
+            className={rowLayout('touch-hit relative z-10 col-start-3 row-start-1 -my-1.5 -mr-2 flex h-8 w-8 items-center justify-center rounded-md text-muted hover:text-slate-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 active:bg-slate-100 sm:col-start-5 sm:row-span-3 sm:row-start-1 sm:my-0 sm:mr-0 sm:h-6 sm:w-6 sm:justify-self-end sm:rounded sm:hover:bg-slate-100')}
             aria-label={`Dismiss ${notification.title}`}
             title="Dismiss"
           >
@@ -362,10 +365,10 @@ export const InboxSystemSection: React.FC<InboxListProps> = ({ notifications, ..
           aria-expanded={expanded}
           aria-controls="inbox-system-list"
           onClick={() => setExpanded(value => !value)}
-          className="flex w-full items-center gap-2 px-4 py-2 text-left text-slate-500 hover:text-slate-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-teal-500 sm:px-6"
+          className="flex min-h-11 w-full items-center gap-2 px-3 py-2 text-left text-slate-700 hover:text-teal-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-teal-500 sm:px-4"
         >
-          <span id="inbox-system" className="text-[10px] font-bold uppercase tracking-wider">System</span>
-          <span className="text-xs font-semibold">{notifications.length}</span>
+          <span id="inbox-system" className="text-sm font-semibold">System</span>
+          <span className="text-xs font-medium tabular-nums text-muted">{notifications.length}</span>
           <ChevronDown className={`ml-auto h-4 w-4 transition-transform ${expanded ? 'rotate-180' : ''}`} aria-hidden="true" />
         </button>
       </h2>
@@ -392,7 +395,7 @@ export const InboxBanners: React.FC<{
         </div>
       )}
       {error && (
-        <div role="alert" className="border-b border-red-200 bg-red-50 px-4 py-2 text-sm text-red-700 sm:px-6">
+        <div role="alert" className="border-b border-red-200 bg-red-50 px-4 py-2 text-sm text-red-700 [overflow-wrap:anywhere] sm:px-6">
           {error} Retrying automatically.
         </div>
       )}
@@ -417,11 +420,11 @@ export const InboxState: React.FC<{
   }
   return (
     <div className="flex min-h-[55vh] flex-col items-center justify-center bg-white px-5 py-10 text-center">
-      <Inbox className="h-9 w-9 text-slate-300" />
+      <Inbox aria-hidden="true" className="h-8 w-8 text-slate-400" />
       <h2 className="mt-4 text-base font-semibold text-slate-800">
         {kind === 'empty' ? 'You’re all caught up' : kind === 'offline' ? 'Inbox unavailable offline' : 'Couldn’t load your Inbox'}
       </h2>
-      <p className="mt-1 max-w-sm text-sm leading-5 text-slate-500">
+      <p className="mt-1 max-w-sm text-sm leading-5 text-muted [overflow-wrap:anywhere]">
         {message || INBOX_STATE_FALLBACK[kind]}
       </p>
       {kind !== 'empty' && (

@@ -114,6 +114,7 @@ const viewports = [
   { name: '1440', width: 1440, height: 900 },
   { name: '1280x720', width: 1280, height: 720 },
   { name: '390', width: 390, height: 844 },
+  { name: '360', width: 360, height: 800 },
 ];
 
 for (const viewport of viewports) {
@@ -123,12 +124,32 @@ for (const viewport of viewports) {
 
     await page.goto('/goals');
     const goalsHeader = await measureHeader(page, 'Goals');
+    if (viewport.width < 640) {
+      const firstGoal = page.getByRole('list', { name: 'Goal work queue' }).getByRole('link').first();
+      const labels = await Promise.all(['Tokens', 'Active time', 'Output'].map(label => firstGoal.getByText(label, { exact: true }).boundingBox()));
+      expect(new Set(labels.map(box => box!.y)).size).toBe(1);
+      expect(await firstGoal.evaluate(row => row.scrollWidth <= row.clientWidth)).toBe(true);
+    }
     await capture(page, `goals-header-${viewport.name}`);
     await page.goto('/plans');
     const plansHeader = await measureHeader(page, 'Plans');
+    if (viewport.width < 640) {
+      await expect(page.getByRole('combobox', { name: 'Filter plans by status' })).toBeInViewport({ ratio: 1 });
+      for (const action of [
+        page.getByRole('button', { name: 'Delete Mobile search for list pages' }),
+        page.getByRole('link', { name: 'Resume Mobile search for list pages' }),
+      ]) {
+        await expect(action).toBeInViewport({ ratio: 1 });
+        const bounds = await action.boundingBox();
+        expect(Math.min(bounds!.width, bounds!.height)).toBeGreaterThanOrEqual(40);
+      }
+    }
     await capture(page, `plans-header-${viewport.name}`);
     await page.goto('/automations');
     const automationsHeader = await measureHeader(page, 'Automations');
+    const rows = page.getByTestId('agent-row');
+    await expect(rows).toHaveCount(definitions.length);
+    expect(await rows.evaluateAll(items => items.every(row => row.scrollWidth <= row.clientWidth))).toBe(true);
     await capture(page, `automations-header-${viewport.name}`);
 
     for (const other of [goalsHeader, plansHeader]) {

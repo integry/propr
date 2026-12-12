@@ -6,23 +6,10 @@ import { EmptyRepositoryState } from './EmptyRepositoryState';
 import { RepositoriesLoadingState } from './RepositoriesLoadingState';
 import { RepositoriesErrorState } from './RepositoriesErrorState';
 
-// Organization header component - Utility Header style
-const OrganizationHeader: React.FC<{ name: string; isFirst?: boolean }> = ({ name, isFirst }) => (
-  <div className={`px-4 ${isFirst ? 'pt-3' : 'pt-6'} pb-2`}>
-    <span className="text-[10px] font-bold uppercase tracking-widest text-slate-500">
-      {name}
-    </span>
-  </div>
-);
-
-// Starred section header component
-const StarredHeader: React.FC<{ isFirst?: boolean }> = ({ isFirst }) => (
-  <div className={`px-4 ${isFirst ? 'pt-3' : 'pt-6'} pb-2 flex items-center gap-1.5`}>
-    <Star className="w-3 h-3 text-amber-500 fill-amber-500" />
-    <span className="text-[10px] font-bold uppercase tracking-widest text-amber-600">
-      Starred
-    </span>
-  </div>
+const SectionHeading: React.FC<{ children: React.ReactNode }> = ({ children }) => (
+  <h2 className="flex items-center gap-1.5 border-b border-slate-200 bg-slate-50 px-4 py-2 text-xs font-semibold tracking-wide text-slate-600 sm:px-6">
+    {children}
+  </h2>
 );
 
 interface RepositoryListContentProps {
@@ -99,7 +86,10 @@ export const RepositoryListContent: React.FC<RepositoryListContentProps> = ({
       {/* Starred repositories section */}
       {hasStarred && (
         <div>
-          <StarredHeader isFirst={true} />
+          <SectionHeading>
+            <Star className="h-3.5 w-3.5 fill-amber-400 text-amber-500" aria-hidden="true" />
+            Starred
+          </SectionHeading>
           {starredRepos.map(renderRepoItem)}
         </div>
       )}
@@ -107,9 +97,9 @@ export const RepositoryListContent: React.FC<RepositoryListContentProps> = ({
       {/* Non-starred repositories */}
       {orgNames.length > 1 ? (
         // Multiple organizations - show grouped with headers
-        orgNames.map((org, orgIndex) => (
+        orgNames.map((org) => (
           <div key={org}>
-            <OrganizationHeader name={org} isFirst={!hasStarred && orgIndex === 0} />
+            <SectionHeading><span className="truncate" title={org}>{org}</span></SectionHeading>
             {groupedRepos[org].map(renderRepoItem)}
           </div>
         ))
