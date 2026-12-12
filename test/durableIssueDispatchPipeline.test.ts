@@ -55,11 +55,14 @@ test('durable issue ingress, worker admission and recovery on SQLite and BullMQ'
     // boundary with one open issue that does not yet have a processing label.
     const githubReads: number[] = [];
     const githubLabels = new Set<number>();
+    const closedIssues = new Map<number, { id: number; pull_request?: object }>();
     const github = {
         async request(route: string, input: { issue_number: number }) {
             if (route === 'GET /app') return { data: { slug: 'fixture' } };
             if (route === 'GET /repos/{owner}/{repo}/issues/{issue_number}') {
                 githubReads.push(input.issue_number);
+                const closed = closedIssues.get(input.issue_number);
+                if (closed) return { data: { ...closed, state: 'closed', labels: [] } };
                 return { data: { id: input.issue_number, state: 'open', labels: githubLabels.has(input.issue_number) ? [{ name: 'AI' }] : [] } };
             }
             if (route === 'POST /repos/{owner}/{repo}/issues/{issue_number}/labels') {
@@ -186,6 +189,28 @@ test('durable issue ingress, worker admission and recovery on SQLite and BullMQ'
         const record = await db('issue_dispatch_label_receipts').where({ dispatch_id: accepted.identity.dispatch_id }).first();
         assert.equal(record?.request_key, 'github-label:700');
         assert.equal((await recoverDurableIssueDispatches()).settled, 1);
+    });
+
+    await t.test('only a verified close of the reserved GitHub issue is a terminal parent withdrawal', async () => {
+        for (const [number, closed, reason] of [
+            [49, { id: 49 }, 'cancelled_issue_closed'],
+            [50, { id: 501 }, 'intent_not_current'],
+            [51, { id: 51, pull_request: {} }, 'intent_not_current'],
+        ] as const) {
+            const accepted = await reserve(number, number + 100);
+            assert.equal(accepted.outcome, 'accepted');
+            closedIssues.set(number, closed);
+            await core.deliverIssueDispatches(ledger, queue);
+            const job = await queue.getJob(accepted.jobId);
+            assert.ok(job);
+            const result = await processDurableIssueDispatch(job);
+            const record = await row(accepted.jobId);
+            await job.remove();
+            assert.equal((await recoverDurableIssueDispatches()).settled, 1);
+            assert.deepEqual(result, { status: 'cancelled', reason });
+            assert.equal(record.reason, reason);
+            assert.equal(record.effects_started_at, null);
+        }
     });
 
     await t.test('transient child preflight failure retries without marking effects or quarantining the slot', async () => {

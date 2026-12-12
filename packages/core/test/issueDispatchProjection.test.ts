@@ -400,6 +400,22 @@ test('only all-final execution failures close the exact active plan row', async 
     assert.deepEqual(await database('plan_issues').orderBy('id').pluck('status'), ['processing', 'closed']);
 });
 
+test('a verified close before the parent starts the matrix settles the plan instead of parking the epic', async () => {
+    const { identity, parent } = await startDispatch();
+    await ledger.finish(parent, 'failed', 'cancelled_issue_closed');
+    assert.equal(await settleProjectedDispatch(ledger, identity), true);
+    assert.deepEqual(await database('plan_issues').orderBy('id').pluck('status'), ['processing', 'closed']);
+    assert.equal((await database('epic_execution_queue_issues').first()).blocked_kind, null);
+});
+
+test('a stale parent trigger alone cannot close its plan', async () => {
+    const { identity, parent } = await startDispatch();
+    await ledger.finish(parent, 'failed', 'intent_not_current');
+    assert.equal(await settleProjectedDispatch(ledger, identity), true);
+    assert.deepEqual(await database('plan_issues').orderBy('id').pluck('status'), ['processing', 'pending']);
+    assert.equal((await database('epic_execution_queue_issues').first()).blocked_kind, 'dispatch_failed');
+});
+
 test('issue closed during dispatch settles the exact plan after preflight, without a retry hold', async () => {
     const { identity, parent } = await startDispatch();
     assert.ok(await ledger.completeParent(parent, [{ key: 'agent/base', payload: {} }]));

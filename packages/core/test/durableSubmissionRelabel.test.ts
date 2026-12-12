@@ -203,7 +203,7 @@ async function withdrawTasklessRetry(t: TestContext, reason: string, child = fal
 }
 
 for (const [reason, child] of [
-    ['intent_not_current', false], ['preflight: cancelled_label_removed', true], ['preflight: cancelled_issue_closed', true],
+    ['intent_not_current', false], ['cancelled_issue_closed', false], ['preflight: cancelled_label_removed', true], ['preflight: cancelled_issue_closed', true],
     ['preflight: cancelled_by_user', true], ['withdrawal_interrupted', true],
 ] as const) {
     test('a fresh relabel survives disk refusal followed by withdrawal before launch: ' + reason, async t => {

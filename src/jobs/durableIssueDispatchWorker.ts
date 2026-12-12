@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { DelayedError, UnrecoverableError, type Job, type Queue } from 'bullmq';
 import {
     bindProjectedDispatchTask, consumeIssueDispatch, currentDispatchProcessIdentity, DURABLE_ISSUE_JOB, db, deferIssueJobOnDiskPressure, deliverIssueDispatches, endIssueDiskPressureWait, getIssueQueue, reconcileIssueDispatchEffects, recoverInterruptedIssueDispatch,
-    isDurableIssueTriggerStillCurrent, isWorktreeDiskPressureError, issueDispatchLedger, kickIssueDispatchPublication, issueExecutionKnownStopped, publishDurablePlanPreparation, logger, withIssueExecutionEvidence, repositoryStorageLifecycle, worktreeDiskPressureDetails, type DispatchOwnership, type IssueDispatchEnvelope,
+    readDurableIssueTriggerWithdrawal, isWorktreeDiskPressureError, issueDispatchLedger, kickIssueDispatchPublication, issueExecutionKnownStopped, publishDurablePlanPreparation, logger, withIssueExecutionEvidence, repositoryStorageLifecycle, worktreeDiskPressureDetails, type DispatchOwnership, type IssueDispatchEnvelope,
     type IssueExecutionEvidence, type IssueJobData, type JobResult,
 } from '@propr/core';
 import type { MainJobPreflight } from '../workerFactory.js';
@@ -235,10 +235,11 @@ export async function processDurableIssueDispatch(
                     canRetryAdmission = false;
                     return await runChild(scoped, ledger, owner, finish);
                 }
-                if (!await isDurableIssueTriggerStillCurrent(scoped.data)) {
+                const withdrawal = await readDurableIssueTriggerWithdrawal(scoped.data, owner.identity.issue);
+                if (withdrawal) {
                     canRetryAdmission = false;
-                    if (!await finish('failed', 'intent_not_current')) throw lostClaim();
-                    return { status: 'cancelled', reason: 'intent_not_current' };
+                    if (!await finish('failed', withdrawal)) throw lostClaim();
+                    return { status: 'cancelled', reason: withdrawal };
                 }
                 // A crash in any of the preceding read-only checks can be
                 // redriven. After this CAS, external requests may have landed.

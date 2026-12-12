@@ -216,12 +216,15 @@ type IssueRef = { owner: string; repo: string; issueNumber: number };
 export async function readCurrentIssueLabels(
     { owner, repo, issueNumber }: IssueRef,
     octokit?: PaginatedOctokitInstance,
-): Promise<{ open: boolean; labels: string[] }> {
+): Promise<{ open: boolean; labels: string[]; closedIssueId?: number }> {
     const client = octokit ?? await getAuthenticatedOctokit();
     const issue = await withRetry(() => client.request('GET /repos/{owner}/{repo}/issues/{issue_number}', { owner, repo, issue_number: issueNumber }),
         retryConfigs.githubApi, 'read_trigger_labels');
-    const data = issue.data as { state?: string; labels?: Array<string | { name?: string }> };
+    const data = issue.data as { id?: number; state?: string; pull_request?: unknown; labels?: Array<string | { name?: string }> };
     const labels = (data.labels ?? []).map(label => typeof label === 'string' ? label : label.name ?? '');
+    if (data.state === 'closed' && !data.pull_request && data.id && Number.isSafeInteger(data.id) && data.id > 0) {
+        return { open: false, labels, closedIssueId: data.id };
+    }
     return { open: data.state !== 'closed', labels };
 }
 

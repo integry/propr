@@ -147,7 +147,10 @@ function matrixResult(evidence: DispatchSettlement, queued: boolean) {
     const prNumber = prResults.map(match => Number(match[1])).find(n => Number.isSafeInteger(n) && n > 0);
     const successful = hasPr || children.some(job => job.state === 'completed');
     const blockedRun = !successful && children.some(job => job.state === 'failed' && job.reason === 'blocked');
-    const allFailed = children.length > 0 && children.every(job => job.state === 'failed' && planClosingFailures.has(job.reason ?? ''));
+    const allFailed = children.length > 0
+        ? children.every(job => job.state === 'failed' && planClosingFailures.has(job.reason ?? ''))
+        : evidence.jobs.length === 1 && evidence.jobs.some(job => job.kind === 'parent' && job.effects_started_at === null
+            && job.state === 'failed' && job.reason === 'cancelled_issue_closed');
     const mergeNoChange = !hasPr && children.some(job => job.state === 'completed' && (job.reason === 'no_change_auto_merge'
         || (queued && job.reason === 'no_change_completed')));
     // A terminal request with no successful implementation, PR, or reported

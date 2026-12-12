@@ -38,7 +38,8 @@ function unlaunchedMatrix(jobs: Job[]) {
     const parent = jobs.find(job => job.kind === 'parent');
     if (!parent || parent.task_key !== null) return false;
     if (jobs.length === 1) return parent.state === 'refused'
-        || (parent.state === 'failed' && parent.reason === 'intent_not_current' && parent.effects_started_at === null);
+        || (parent.state === 'failed' && parent.effects_started_at === null
+            && (parent.reason === 'intent_not_current' || parent.reason === 'cancelled_issue_closed'));
     return parent.state === 'completed' && jobs.every(job => job === parent || unlaunchedChild(job));
 }
 

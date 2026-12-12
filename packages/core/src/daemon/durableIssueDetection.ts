@@ -136,23 +136,30 @@ export async function admitDurableDetectedIssue(
     }
 }
 
-/** The transport may wait behind a restart; the trigger can be withdrawn
- * while it waits. Verify the same exact receipt just before the matrix. */
-export async function isDurableIssueTriggerStillCurrent(data: Pick<IssueJobData,
+type DurableTrigger = Pick<IssueJobData,
     'repoOwner' | 'repoName' | 'number' | 'triggeringLabel' | 'durableTriggerEventId' | 'durableTriggerExclusions' | 'durableLabels'
->): Promise<boolean> {
+>;
+
+export async function isDurableIssueTriggerStillCurrent(data: DurableTrigger): Promise<boolean> {
+    return await readDurableIssueTriggerWithdrawal(data) === null;
+}
+
+/** Verify the receipt immediately before the matrix. A stale label is not a
+ * closure: only a live read of the exact reserved GitHub issue can close its plan. */
+export async function readDurableIssueTriggerWithdrawal(data: DurableTrigger, issue?: string): Promise<'cancelled_issue_closed' | 'intent_not_current' | null> {
     const octokit = await getAuthenticatedOctokit();
     const target = { owner: data.repoOwner, repo: data.repoName, issueNumber: data.number };
     const current = await readCurrentIssueLabels(target, octokit);
-    if (!current.open) return false;
-    if (!data.durableTriggerEventId) return true;
-    if (!data.triggeringLabel || !current.labels.includes(data.triggeringLabel)) return false;
+    if (!current.open) return current.closedIssueId && githubDispatchIdentity(current.closedIssueId) === issue
+        ? 'cancelled_issue_closed' : 'intent_not_current';
+    if (!data.durableTriggerEventId) return null;
+    if (!data.triggeringLabel || !current.labels.includes(data.triggeringLabel)) return 'intent_not_current';
     const remove = data.durableLabels?.remove ?? [];
     // A status added after admission, including a replacement of one we
     // planned to remove, must not be cleared or bypassed by a delayed parent.
-    if (data.durableTriggerExclusions?.some(label => current.labels.includes(label) && !remove.includes(label))) return false;
+    if (data.durableTriggerExclusions?.some(label => current.labels.includes(label) && !remove.includes(label))) return 'intent_not_current';
     const evidence = await readTriggerApplicationEvidence({
         ...target, octokit, targetLabels: [data.triggeringLabel], staleMarkers: remove, appliedMarkers: current.labels,
     });
-    return verifiedReceipt(evidence) === data.durableTriggerEventId && !evidence.staleSinceApplied;
+    return verifiedReceipt(evidence) === data.durableTriggerEventId && !evidence.staleSinceApplied ? null : 'intent_not_current';
 }
