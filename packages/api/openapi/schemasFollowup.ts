@@ -1,5 +1,8 @@
 import { z } from 'zod';
+import { FOLLOWUP_DISPATCH_ID_REGEX } from '../routes/validation.js';
 import { component, querySet } from './schemas.js';
+
+const dispatchId = z.string().regex(FOLLOWUP_DISPATCH_ID_REGEX).meta({ format: 'uuid' }).optional();
 
 export const TaskFollowupRequest = component('TaskFollowupRequest', z.object({
   body: z.string().min(1).max(65_536).describe('Comment text posted on the task\'s pull request or issue.'),
@@ -11,7 +14,7 @@ export const TaskFollowupResult = component('TaskFollowupResult', z.object({
   state: z.enum(['queued', 'batched', 'handled', 'refused', 'failed', 'unknown']),
   posted: z.boolean(),
   commentId: z.number().int().optional(),
-  dispatchId: z.uuid().optional().describe('An issue retry accepted before its comment is posted; use this receipt to look up its runs.'),
+  dispatchId: dispatchId.describe('An issue retry accepted before its comment is posted; use this receipt to look up its runs.'),
   jobId: z.string().optional(),
   sourceTaskId: z.string(),
   intent: z.literal('issue').optional().describe('Present when a failed implementation without a pull request was retried on its issue.'),
@@ -26,7 +29,7 @@ export const TaskFollowupResult = component('TaskFollowupResult', z.object({
 export const TaskFollowupRuns = component('TaskFollowupRuns', z.object({
   sourceTaskId: z.string(),
   commentId: z.number().int().optional(),
-  dispatchId: z.uuid().optional().describe('The exact requested durable receipt, when looked up by dispatch ID.'),
+  dispatchId: dispatchId.describe('The exact requested durable receipt, when looked up by dispatch ID.'),
   posted: z.boolean().optional().describe('Whether the durable follow-up comment was confirmed on GitHub.'),
   settled: z.boolean().optional().describe('Whether the durable dispatch finished; no more runs will be created.'),
   runs: z.array(z.object({
@@ -43,5 +46,5 @@ export const TaskReviewResult = component('TaskReviewResult', TaskFollowupResult
 
 export const TaskFollowupRunsQuery = querySet('TaskFollowupRunsQuery', z.object({
   commentId: z.string().regex(/^[1-9]\d{0,15}$/).optional().describe('The comment ID from the receipt. Pass this or dispatchId, not both.'),
-  dispatchId: z.uuid().optional().describe('The durable dispatch ID from the receipt. Pass this or commentId, not both.'),
+  dispatchId: dispatchId.describe('The durable dispatch ID from the receipt. Pass this or commentId, not both.'),
 }));

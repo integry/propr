@@ -1,6 +1,6 @@
 import type { Request, Response } from 'express';
 import type { Knex } from 'knex';
-import { validateTaskId } from './validation.js';
+import { FOLLOWUP_DISPATCH_ID_REGEX, validateTaskId } from './validation.js';
 import { readDurableFollowupRuns } from './durableFollowupRuns.js';
 
 /** A run a follow-up's issue retry started, as the page that sent it reads it. */
@@ -65,7 +65,7 @@ function validFollowupLookup(query: Request['query'], commentId: number | null, 
 }
 
 function dispatchIdOf(value: unknown): string | null {
-  return typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value) ? value : null;
+  return typeof value === 'string' && FOLLOWUP_DISPATCH_ID_REGEX.test(value) ? value : null;
 }
 
 export function createTaskFollowupRunRoutes({ db }: { db: Knex }) {

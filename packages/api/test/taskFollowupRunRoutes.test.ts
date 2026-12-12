@@ -4,6 +4,7 @@ import { after, test } from 'node:test';
 import type { Request, Response } from 'express';
 import knex from 'knex';
 import { up as migrateDispatch } from '../../core/src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
+import { TaskFollowupResult, TaskFollowupRuns, TaskFollowupRunsQuery } from '../openapi/schemasFollowup.js';
 import { createTaskFollowupRunRoutes } from '../routes/taskFollowupRunRoutes.js';
 
 const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
@@ -157,4 +158,19 @@ test('a settled authorized receipt with no confirmed post or launched run report
   assert.deepEqual(await read(sourceTask, { dispatchId }), {
     status: 200, json: { sourceTaskId: sourceTask, dispatchId, posted: false, settled: true, runs: [] },
   });
+});
+
+test('the published follow-up schemas and the lookup route only accept canonical lower-case UUIDv4 dispatch IDs', async () => {
+  const valid = 'c60dbea2-1954-4aa3-8db6-bbcec3bab45e';
+  for (const dispatchId of [
+    valid, valid.toUpperCase(), valid.replace('-4aa3-', '-7aa3-'), valid.replace('-8db6-', '-cdb6-'),
+    '00000000-0000-0000-0000-000000000000', 'ffffffff-ffff-ffff-ffff-ffffffffffff', 'not-an-id',
+  ]) {
+    const canonical = dispatchId === valid;
+    for (const schema of [TaskFollowupRunsQuery, TaskFollowupResult, TaskFollowupRuns]) {
+      assert.equal(schema.shape.dispatchId.safeParse(dispatchId).success, canonical, dispatchId);
+    }
+    // A valid but unowned ID gets a not-found response, not a validation error.
+    assert.equal((await read('failed-issue-run', { dispatchId })).status, canonical ? 404 : 400, dispatchId);
+  }
 });
