@@ -24,6 +24,17 @@ function isRenewedApplication(evidence: TriggerEvidence, deliveredAt: string | u
     return delivered > marked;
 }
 
+/** While intake is paused, record a possible renewal for later evidence
+ * checks. Never restore labels or accept work from the payload alone. */
+export async function shouldRecheckPausedTrigger(payload: IssuesLabeledEvent): Promise<boolean> {
+    const triggers = await loadPrimaryProcessingLabels();
+    const labels = payload.issue.labels?.map(l => typeof l === 'string' ? l : l.name) ?? [];
+    if (!triggers.some(trigger => labels.includes(trigger))) return false;
+    if (!triggers.some(trigger => labels.includes(`${trigger}-done`))) return true;
+    const name = payload.label?.name;
+    return !!name && labels.includes(name) && triggers.includes(name) && await readIssueDispatchMode(db) === 'durable';
+}
+
 /** Resolves current issue labels for a label event, restoring stale `-processing`/`-cancelled` labels first for a trigger event. */
 export async function resolveIssueTriggerLabels(
     payload: IssuesLabeledEvent,

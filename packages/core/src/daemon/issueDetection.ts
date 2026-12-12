@@ -13,7 +13,7 @@ import { getGithubUserWhitelist } from '../utils/userWhitelist.js';
 import type { DetectedIssue } from '../webhook/webhookHandler.js';
 import { restoreIssueTrigger, settleWithdrawalCleanups } from '../services/taskIntent.js';
 import type { CleanupVerdict } from '../services/withdrawalCleanup.js';
-import { hasStaleTriggerLabels, readTriggerApplicationEvidence, staleTriggerMarkers, type TriggerEvidence } from './triggerApplicationEvidence.js';
+import { excludeLabelsFor, hasStaleTriggerLabels, provesTriggerReapplied, readTriggerApplicationEvidence, staleTriggerMarkers, type TriggerEvidence } from './triggerApplicationEvidence.js';
 import { skipAgentIntake, type AgentIntakeBlocker } from '../intake/agentIntakeReadiness.js';
 import type { DeliveryDisposition } from '../intake/routingWebSocketProtocol.js';
 import { isEpicTrackingIssue } from '../services/taskPlanning/epicTrackingIssue.js';
@@ -30,8 +30,8 @@ const LABEL_APPLIER_CACHE_MAX = 500;
 // timeline lag behind the issue's updatedAt, so it is rechecked periodically.
 const STALE_EVIDENCE_CACHE_TTL_MS = 5 * 60 * 1000;
 
-function getLabelApplierCacheKey(opts: { owner: string; repo: string; issueNumber: number; updatedAt: string; targetLabels: string[]; appliedMarkers?: string[] }): string {
-    return `${opts.owner}/${opts.repo}#${opts.issueNumber}:${opts.updatedAt}:${opts.targetLabels.join(',')}:${(opts.appliedMarkers ?? []).join(',')}`;
+function getLabelApplierCacheKey(opts: { owner: string; repo: string; issueNumber: number; updatedAt: string; targetLabels: string[]; staleMarkers: string[]; appliedMarkers?: string[] }): string {
+    return `${opts.owner}/${opts.repo}#${opts.issueNumber}:${opts.updatedAt}:${opts.targetLabels.join(',')}:${opts.staleMarkers.join(',')}:${(opts.appliedMarkers ?? []).join(',')}`;
 }
 
 interface GitHubIssue {
@@ -79,7 +79,8 @@ async function resolveLabelApplierCached(opts: {
             }
             labelApplierCache.set(cacheKey, {
                 evidence: result,
-                expiresAt: result.staleSinceApplied || result.orderingUnverified || result.appliedMarkerUnseen ? Date.now() + STALE_EVIDENCE_CACHE_TTL_MS : Infinity,
+                expiresAt: !result.activeApplicationId || result.staleSinceApplied || result.orderingUnverified || result.appliedMarkerUnseen
+                    ? Date.now() + STALE_EVIDENCE_CACHE_TTL_MS : Infinity,
             });
         }
         return result;
@@ -95,16 +96,6 @@ async function resolveLabelApplierCached(opts: {
     }
 }
 
-function excludeLabelsFor(triggers: string[]): string[] {
-    return triggers.flatMap(label => [`${label}-processing`, `${label}-done`, `${label}-cancelled`]);
-}
-
-// Restoration evidence must show an application ordered after every stale
-// marker, including each currently applied one.
-function provesTriggerReapplied(evidence: TriggerEvidence | null): boolean {
-    return Boolean(evidence?.actor) && !evidence?.staleSinceApplied && !evidence?.orderingUnverified && !evidence?.appliedMarkerUnseen;
-}
-
 // The trigger admission selects; restoration evidence must be for this trigger.
 // A producer's verified renewed trigger wins while it is still configured and
 // present, so the job records the trigger that requested it; otherwise the
@@ -114,15 +105,23 @@ function admissionTrigger(labels: string[], triggers: string[], renewed?: string
     return triggers.find(label => labels.includes(label));
 }
 
-type PollingEvidenceReader = (targetLabels: string[], staleFor?: string) => Promise<TriggerEvidence | null>;
+type PollingEvidenceReader = (targetLabels: string[], staleMarkers?: string[]) => Promise<TriggerEvidence | null>;
 
 /**
  * Timeline evidence for a polled issue and the trigger whose application
  * requested it, so admission records that trigger rather than the first
  * configured one present. `stale` without a `renewedTrigger` is not restorable.
  */
-async function pollingTriggerEvidence(labels: string[], triggers: string[], read: PollingEvidenceReader): Promise<{ stale: boolean; evidence: TriggerEvidence | null; renewedTrigger?: string }> {
+async function pollingTriggerEvidence(labels: string[], triggers: string[], read: PollingEvidenceReader, durableMarkers?: string[]): Promise<{ stale: boolean; evidence: TriggerEvidence | null; renewedTrigger?: string }> {
     const present = triggers.filter(label => labels.includes(label));
+    const appliedPresent = (found: TriggerEvidence | null) => present.find(label => label.toLowerCase() === found?.appliedLabel);
+    if (durableMarkers?.length) {
+        // Only the latest application of a still-present trigger can be a
+        // renewal. Durable admission verifies the receipt again without cache.
+        const evidence = await read(present, durableMarkers);
+        const renewedTrigger = evidence?.activeApplicationId && provesTriggerReapplied(evidence) ? appliedPresent(evidence) : undefined;
+        return { stale: true, evidence, renewedTrigger };
+    }
     const stale = !!present[0] && hasStaleTriggerLabels(labels, present[0], triggers);
     if (!stale) {
         const evidence = await read(triggers);
@@ -131,18 +130,17 @@ async function pollingTriggerEvidence(labels: string[], triggers: string[], read
         // settled without publishing one): the request is the latest
         // application of a present trigger. The latest application of any
         // trigger may be of one since removed, so present ones are reread.
-        const appliedPresent = (found: TriggerEvidence | null) => present.find(label => label.toLowerCase() === found?.appliedLabel);
         return { stale, evidence, renewedTrigger: appliedPresent(evidence) ?? appliedPresent(await read(present)) };
     }
     // Restoration needs an application of the trigger admission will use;
     // another trigger's newer (possibly removed) application is not renewed
     // intent for it. Another present trigger applied after the stale markers
     // is a new request of its own.
-    const evidence = await read([present[0]], present[0]);
+    const evidence = await read([present[0]], staleTriggerMarkers(present[0], triggers));
     if (provesTriggerReapplied(evidence)) return { stale, evidence, renewedTrigger: present[0] };
     for (const other of present.slice(1)) {
         if (!hasStaleTriggerLabels(labels, other, triggers)) continue;
-        const otherEvidence = await read([other], other);
+        const otherEvidence = await read([other], staleTriggerMarkers(other, triggers));
         if (provesTriggerReapplied(otherEvidence)) return { stale, evidence: otherEvidence, renewedTrigger: other };
     }
     return { stale, evidence };
@@ -387,7 +385,7 @@ export async function fetchIssuesForRepo(
 
     const primaryProcessingLabels = getPrimaryProcessingLabels();
     const allExcludeLabels = excludeLabelsFor(primaryProcessingLabels);
-    const fetchWithRetry = (): Promise<GitHubIssue[]> => withRetry(
+    const fetchWithRetry = (durable: boolean): Promise<GitHubIssue[]> => withRetry(
         async () => {
             const allIssues: GitHubIssue[] = [];
 
@@ -412,9 +410,10 @@ export async function fetchIssuesForRepo(
             const filteredIssues = allIssues.filter(issue => {
                 if (issue.pull_request || (recovery && !recovery.includeOtherIssues && !recovery.issueNumbers.has(issue.number))) return false;
 
-                const labelNames = issue.labels.map(label =>
-                    typeof label === 'string' ? label : label.name
-                );
+                // Durable renewal can also supersede a done marker, but
+                // only with a strictly later, still-active timeline receipt.
+                if (durable) return true;
+                const labelNames = issue.labels.map(label => typeof label === 'string' ? label : label.name);
 
                 // Cancelled requests, and requests whose processing marker
                 // survived failed cleanup, need to reach timeline evidence and
@@ -442,7 +441,8 @@ export async function fetchIssuesForRepo(
     );
 
     try {
-        const items = await fetchWithRetry();
+        const durable = await readIssueDispatchMode(db) === 'durable';
+        const items = await fetchWithRetry(durable);
 
         correlatedLogger.info({
             repo: repoFullName,
@@ -463,13 +463,11 @@ export async function fetchIssuesForRepo(
             const batch = items.slice(i, i + MAX_CONCURRENT_TIMELINE);
             const results = await Promise.all(batch.map(async (issue) => {
                 const labels = issue.labels.map(l => typeof l === 'string' ? l : l.name);
-                const { stale, evidence, renewedTrigger } = await pollingTriggerEvidence(labels, primaryProcessingLabels, (targetLabels, staleFor) => resolveLabelApplierCached({
+                const { stale, evidence, renewedTrigger } = await pollingTriggerEvidence(labels, primaryProcessingLabels, (targetLabels, staleMarkers = []) => resolveLabelApplierCached({
                     octokit, owner, repo, issueNumber: issue.number, updatedAt: issue.updated_at,
                     targetLabels,
-                    staleMarkers: staleFor ? staleTriggerMarkers(staleFor, primaryProcessingLabels) : [],
-                    appliedMarkers: staleFor ? labels : [],
-                    log: correlatedLogger
-                }));
+                    staleMarkers, appliedMarkers: staleMarkers.length ? labels : [], log: correlatedLogger,
+                }), durable ? allExcludeLabels.filter(marker => labels.includes(marker)) : undefined);
                 // Reopening a cancelled issue is not renewed intent: restoration
                 // requires the trigger to have been reapplied after its stale
                 // `-processing`/`-cancelled` marker, matching webhook-mode behaviour.

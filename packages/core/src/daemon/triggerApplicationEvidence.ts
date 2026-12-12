@@ -50,6 +50,16 @@ function labelApplierTimelineMaxPages(): number {
     return Number.isInteger(raw) && raw > 0 ? raw : LABEL_APPLIER_TIMELINE_MAX_PAGES_DEFAULT;
 }
 
+export function excludeLabelsFor(triggers: string[]): string[] {
+    return triggers.flatMap(label => [`${label}-processing`, `${label}-done`, `${label}-cancelled`]);
+}
+
+// Restoration evidence must show an application ordered after every stale
+// marker, including each currently applied one.
+export function provesTriggerReapplied(evidence: TriggerEvidence | null): boolean {
+    return Boolean(evidence?.actor) && !evidence?.staleSinceApplied && !evidence?.orderingUnverified && !evidence?.appliedMarkerUnseen;
+}
+
 /** Labels that keep an issue with `trigger` out of discovery until the trigger is reapplied. */
 export function staleTriggerMarkers(trigger: string, triggers: string[]): string[] {
     return [`${trigger}-processing`, ...triggers.map(label => `${label}-cancelled`)];
