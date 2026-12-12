@@ -76,6 +76,8 @@ export interface IssueJobData extends RepositoryWorkflowDeferralData, AgentCapac
     triggeringLabel?: string;
     /** Deduplication only: never authorizes or restores a request. */
     legacyPollEventId?: string;
+    /** Configured markers at ordinary legacy label intake, checked again before the first matrix. */
+    legacyProcessingMarkers?: string[];
     /** Verified timeline application that authorized this durable label intent. */
     durableTriggerEventId?: string;
     /** Configured exclusions at reservation; a new marker must fence a delayed label parent. */

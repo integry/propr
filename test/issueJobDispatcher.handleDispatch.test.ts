@@ -90,6 +90,55 @@ function parentJob(data: Partial<IssueJobData> = {}): Job<IssueJobData> {
 }
 
 describe('issueJobDispatcher handleDispatch', () => {
+  const markers = ['AI-processing', 'build-processing'];
+
+  for (const [source, payload, marker] of [
+    ['webhook', { legacyProcessingMarkers: markers }, 'AI-processing'],
+    ['poll', { legacyProcessingMarkers: markers, legacyPollEventId: '37' }, 'BUILD-Processing'],
+    ['durable label', { durableTriggerEventId: '37', durableTriggerExclusions: [...markers, 'AI-done'] }, 'build-processing'],
+  ] as const) {
+    test(`a queued ${source} parent backs off when another instance has started before dispatch`, async () => {
+      const { deps, queuedJobs, order } = dispatcherFixture();
+      const calls: string[] = [];
+      const labels = ['AI', marker];
+      deps.getAuthenticatedOctokit = (async () => ({ request: async (route: string) => {
+        calls.push(route);
+        return { data: { labels: source === 'poll' ? labels : labels.map(name => ({ name })) } };
+      } })) as never;
+      deps.claimPoll = async () => true;
+      if (source === 'durable label') deps.persistMatrix = async () => { order.push('persist'); };
+      deps.saveDispatchData = async () => { order.push('snapshot'); };
+      const result = await handleDispatchWithDeps(parentJob({ triggeringLabel: 'AI', ...payload }), deps);
+      assert.deepEqual(result, { status: 'skipped', reason: 'issue_already_processing', issueNumber: 1701 });
+      assert.deepEqual(calls, ['GET /repos/{owner}/{repo}/issues/{issue_number}'], 'no comment or label cleanup');
+      assert.deepEqual(order, [], 'no snapshot, registration, or persisted child');
+      assert.equal(queuedJobs.length, 0);
+    });
+  }
+
+  test('a partially dispatched matrix can resume behind its own child’s processing marker', async () => {
+    const { deps, queuedJobs } = dispatcherFixture();
+    const labels = ['AI', 'team-processing', 'base-main', 'base-next'];
+    deps.getAuthenticatedOctokit = (async () => ({ request: async () => ({ data: { labels: labels.map(name => ({ name })) } }) })) as never;
+    const job = parentJob({ triggeringLabel: 'AI', legacyProcessingMarkers: markers });
+    deps.saveDispatchData = async (_job, data) => { job.data = data; };
+    const add = deps.issueQueue.add;
+    let interrupted = false;
+    deps.issueQueue.add = (async (...args: Parameters<typeof add>) => {
+      if (queuedJobs.length === 1 && !interrupted) {
+        interrupted = true;
+        throw new Error('partial publication');
+      }
+      return add(...args);
+    }) as typeof add;
+    await assert.rejects(handleDispatchWithDeps(job, deps), /partial publication/);
+    assert.equal(queuedJobs.length, 1, 'an unrelated processing suffix did not block the first child');
+    labels.push('AI-processing');
+    assert.equal((await handleDispatchWithDeps(job, deps)).status, 'dispatched');
+    assert.equal(queuedJobs.at(-1)?.jobData.baseBranch, 'next');
+    assert.ok(!queuedJobs.at(-1)?.jobData.dispatchIssueLabels?.includes('AI-processing'));
+  });
+
   test('a polled event survives dispatcher retries but cannot start another parent after terminal failure', async () => {
     const { claimLegacyPoll } = await import('../packages/core/src/daemon/pollingTriggerEvidence.js');
     const { queuedJobs, deps } = dispatcherFixture();
@@ -173,8 +222,9 @@ describe('issueJobDispatcher handleDispatch', () => {
   test('settles the plugin command intent the job names before any child carries the command', async () => {
     const { queuedJobs, order, deps } = dispatcherFixture();
     const settled: IssueJobData[] = [];
+    deps.getAuthenticatedOctokit = (async () => ({ request: async () => ({ data: { labels: [{ name: 'AI' }, { name: 'AI-processing' }] } }) })) as never;
     deps.settleIssueCommand = async issue => { settled.push(issue); order.push(`settle:${issue.pluginCommandIntent}`); return 'carried'; };
-    const result = await handleDispatchWithDeps(parentJob({ pluginCommand, pluginCommandIntent: 'intent-token' } as Partial<IssueJobData>), deps);
+    const result = await handleDispatchWithDeps(parentJob({ legacyProcessingMarkers: markers, pluginCommand, pluginCommandIntent: 'intent-token' } as Partial<IssueJobData>), deps);
     assert.equal(result.status, 'dispatched');
     assert.equal(settled.length, 1);
     assert.equal(settled[0].pluginCommandIntent, 'intent-token');
