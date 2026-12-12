@@ -243,8 +243,38 @@ export class RemoteGoalStep {
             });
         await Promise.all([ended(this.handle?.stdout), ended(this.handle?.stderr)]);
         if (!this.received.stdout && result?.stdout) this.noteStdout(result.stdout.endsWith('\n') ? result.stdout : `${result.stdout}\n`);
+        else if (result?.stdout) this.completeFromRecorded(result.stdout);
         if (!this.received.stderr && result?.stderr) this.stderr = result.stderr.slice(-64 * 1024);
     }
+
+    /**
+     * Adds the recorded stdout lines the live stream never delivered. A live
+     * stream can end before the run's last lines arrive (Fly's log stream stops
+     * when the Machine exits), and those lines (the provider's last events, the
+     * Codex driver's `propr/step/end`) are the ones that say why the step ended.
+     */
+    private completeFromRecorded(stdout: string): void {
+        const recorded = stdout.split('\n').filter(Boolean);
+        const tail = missingRecordedLines(this.lines, recorded);
+        if (!tail.length) return;
+        // The recorded output holds the complete form of a line the stream cut short.
+        this.partialLine = '';
+        for (const line of tail) this.noteLine(line);
+    }
+}
+
+/**
+ * The lines of a run's recorded stdout after those its live stream delivered,
+ * aligned on the last live line (recorded output can be a tail of the whole);
+ * none when the two cannot be aligned.
+ */
+export function missingRecordedLines(live: readonly string[], recorded: readonly string[]): string[] {
+    if (!live.length) return [...recorded];
+    const last = live[live.length - 1];
+    // By position first: a line printed more than once (a heartbeat) would align too late.
+    if (recorded[live.length - 1] === last) return recorded.slice(live.length);
+    const index = recorded.lastIndexOf(last);
+    return index >= 0 ? recorded.slice(index + 1) : [];
 }
 
 /**

@@ -1,7 +1,7 @@
 /* eslint-disable max-lines -- native goal execution and its fenced result reconciliation share one worker boundary */
 import fs from 'node:fs';
 import type { Job } from 'bullmq';
-import { agentFailureLine } from '@propr/shared';
+import { agentFailureLine, isBetaAgentRuntime } from '@propr/shared';
 import {
     AgentRegistry,
     GOAL_CONTINUE_INPUT,
@@ -28,6 +28,7 @@ import {
     recordLLMMetrics,
     runAsAgentAdmissionParent,
     runWithExecutionAbortSignal,
+    selectedAgentRuntimeName,
     type AgentExecutionResult,
     type Agent,
     type GoalJobData,
@@ -343,6 +344,21 @@ async function previousCheckpointFeedback(
     return undefined;
 }
 
+/**
+ * The checkpoint acknowledgement the attempt leads with. One a remote step
+ * held because its provider never took it in comes first, ahead of any
+ * operator input queued since; otherwise the previous attempt's checkpoint.
+ */
+async function attemptCheckpointFeedback(
+    data: GoalJobData, goal: GoalRow, agent: Agent, pendingInput: PreparedGoalAttempt['pendingInput'],
+): Promise<string | undefined> {
+    const held = goal.pending_checkpoint_feedback || undefined;
+    if (!held) return previousCheckpointFeedback(goal, pendingInput);
+    // Docker steers it into its live session; only the remote protocols clear it on proof of receipt.
+    if (!isBetaAgentRuntime(selectedAgentRuntimeName(agent.config))) await fencedGoalUpdate(data, { pending_checkpoint_feedback: null });
+    return held;
+}
+
 type GoalCheckout = { ready: true; worktree: GoalWorktree }
     | { ready: false; result: { status: string; reason?: string } };
 
@@ -416,7 +432,7 @@ async function prepareClaimedGoalAttempt(data: GoalJobData, claimed: GoalRow): P
         if (!boundaryGoal) return { ready: false, result: { status: 'skipped', reason: 'goal_bootstrap_fence' } };
     }
     const { pendingInput, restorationInputIds } = await prepareGoalAttemptInputs(boundaryGoal);
-    const checkpointFeedback = await previousCheckpointFeedback(boundaryGoal, pendingInput);
+    const checkpointFeedback = await attemptCheckpointFeedback(data, boundaryGoal, agent, pendingInput);
     return {
         ready: true,
         value: { goal: boundaryGoal, agent, githubToken: githubToken.token, worktree, pendingInput, checkpointFeedback, restorationInputIds },

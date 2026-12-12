@@ -424,6 +424,9 @@ function checkpointFeedback(outcome: GoalCheckpointOutcome): string {
     if (!outcome.accepted) {
         return `ProPR rejected your checkpoint declaration: ${outcome.error || 'The declaration could not be published'}. No checkpoint was committed. Correct the declaration and continue working toward the goal.`;
     }
+    if (!outcome.commitSha && outcome.alreadyPublishedSha) {
+        return `ProPR already accepted and published this checkpoint as commit ${outcome.alreadyPublishedSha}. Continue working toward the goal.`;
+    }
     return outcome.commitSha
         ? `ProPR accepted and published your checkpoint as commit ${outcome.commitSha}. Continue working toward the goal.`
         : 'ProPR accepted your checkpoint, but there were no matching changes to commit. Continue working toward the goal.';
@@ -443,6 +446,8 @@ export interface CodexRemoteGoalCompletion {
 interface StepMessage {
     texts: string[];
     inputIds: string[];
+    /** ProPR's checkpoint acknowledgement the message leads with; held with the goal until a step delivers it. */
+    feedback?: string;
 }
 
 class CodexRemoteGoalProtocol {
@@ -481,10 +486,11 @@ class CodexRemoteGoalProtocol {
     private initialMessage(pending: readonly GoalControlInput[]): StepMessage {
         const inputs = this.initialInputs(pending);
         const objective = this.options.nativeGoalObjective;
-        const texts = [this.options.initialGoalFeedback, ...inputs.map(input => input.message)
+        const feedback = this.options.initialGoalFeedback || undefined;
+        const texts = [feedback, ...inputs.map(input => input.message)
             .filter(text => text && text !== GOAL_CONTINUE_INPUT && text !== objective)]
             .filter((text): text is string => Boolean(text));
-        return { texts, inputIds: inputs.map(input => input.id) };
+        return { texts, inputIds: inputs.map(input => input.id), ...(feedback && { feedback }) };
     }
 
     private async nextMessage(feedback: string | undefined): Promise<StepMessage> {
@@ -493,6 +499,7 @@ class CodexRemoteGoalProtocol {
         return {
             texts: [feedback, ...pendingInputs.map(input => input.message)].filter((text): text is string => Boolean(text)),
             inputIds: pendingInputs.map(input => input.id),
+            ...(feedback && { feedback }),
         };
     }
 
@@ -628,10 +635,14 @@ class CodexRemoteGoalProtocol {
         // The message reached the native turn and the saved thread holds it.
         if (!this.rearmPending && output.delivered !== undefined) {
             for (const id of message.inputIds) await this.control.markInputDelivered(id, output.delivered || turnId);
+            if (message.feedback) await this.control.holdCheckpointFeedback?.(null);
         }
         const end = output.end;
         const declaration = parseGoalCheckpointDeclaration(output.agentMessages.join('\n'));
         const feedback = declaration && output.declared ? await this.publish(declaration, turnId) : undefined;
+        // Kept with the goal until a step delivers it: a stop before Codex takes in
+        // the next step's message would otherwise lose the acknowledgement.
+        if (feedback) await this.control.holdCheckpointFeedback?.(feedback);
         const current = await this.control.load();
         const stop = observedStop ?? (current.desiredState === 'running' ? null : current.desiredState);
         const goalStatus = end?.goal?.status;
@@ -645,6 +656,7 @@ class CodexRemoteGoalProtocol {
             for (const input of current.pendingInputs.filter(pending => !message.inputIds.includes(pending.id))) {
                 await this.control.markInputUndeliverable(input.id, 'Codex native goal completed before this input could be delivered');
             }
+            if (feedback || message.feedback) await this.control.holdCheckpointFeedback?.(null);
             return { status: 'completed' };
         }
         if (stop) return { status: 'interrupted', error: 'Goal stopped at a provider turn boundary' };
@@ -652,12 +664,13 @@ class CodexRemoteGoalProtocol {
             const awaiting = await this.awaitAnswer(end.request);
             if (awaiting) return awaiting;
         }
-        if (!end) return { status: 'failed', error: 'The Codex goal step ended without reporting why' };
-        if (end.reason === 'error') return { status: 'failed', error: end.error || 'The Codex goal step failed' };
-        if (end.reason === 'goal' && goalStatus !== 'paused' && goalStatus !== 'active') {
+        // A declared checkpoint explains the end even when the driver's own record of it was lost.
+        if (!end && !feedback) return { status: 'failed', error: 'The Codex goal step ended without reporting why' };
+        if (end?.reason === 'error') return { status: 'failed', error: end.error || 'The Codex goal step failed' };
+        if (end?.reason === 'goal' && goalStatus !== 'paused' && goalStatus !== 'active') {
             return { status: 'failed', error: goalStatus ? `Codex native goal entered ${goalStatus} status` : 'Persisted Codex thread has no native goal' };
         }
-        if (end.reason === 'turn' && !controlBoundary) {
+        if (end?.reason === 'turn' && !controlBoundary) {
             return { status: 'failed', error: end.turn?.error?.message || `Codex turn ${end.turn?.status ?? 'failed'}` };
         }
         counters.rejections = declaration && 'rejected' in declaration ? counters.rejections + 1 : 0;
@@ -666,7 +679,7 @@ class CodexRemoteGoalProtocol {
         }
         // The thread is saved and its inputs settled: the next attempt resumes it with the new model.
         if (current.requestedModel !== this.requestedModel) return modelChangedCompletion();
-        counters.nudges = feedback || controlBoundary || end.reason === 'question' || end.reason === 'stopped' ? 0 : counters.nudges + 1;
+        counters.nudges = feedback || controlBoundary || end?.reason === 'question' || end?.reason === 'stopped' ? 0 : counters.nudges + 1;
         if (counters.nudges > MAX_UNEXPLAINED_TURN_ENDS) {
             return { status: 'failed', error: 'Codex repeatedly ended its goal step without progress' };
         }

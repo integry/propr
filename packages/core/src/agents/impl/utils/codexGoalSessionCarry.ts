@@ -49,11 +49,18 @@ export function isCodexRolloutOf(name: string, threadId: string): boolean {
     return name.startsWith('sessions/') && name.endsWith(`-${threadId}.jsonl`) && path.posix.basename(name).startsWith('rollout-');
 }
 
-const DEFAULT_CODEX_GOAL_STORES_ROOT = path.join('/tmp/git-processor', 'codex-goal-sessions');
+const STORES_DIR = 'codex-goal-sessions';
 const SAFE_IDENTIFIER = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?$/;
 
+/**
+ * Where the per-goal stores live: `CODEX_GOAL_SESSIONS_PATH`, else under the
+ * data directory (`DATA_DIR`, the volume on Fly and the data mount in
+ * Compose), so a deploy or restart keeps every goal's thread; without either,
+ * under the worker's scratch directory.
+ */
 export function codexGoalStoresRoot(environment: NodeJS.ProcessEnv = process.env): string {
-    return path.resolve(environment.CODEX_GOAL_SESSIONS_PATH || DEFAULT_CODEX_GOAL_STORES_ROOT);
+    if (environment.CODEX_GOAL_SESSIONS_PATH) return path.resolve(environment.CODEX_GOAL_SESSIONS_PATH);
+    return path.resolve(environment.DATA_DIR ? path.join(environment.DATA_DIR, STORES_DIR) : path.join('/tmp/git-processor', STORES_DIR));
 }
 
 export function codexGoalStoreDir(goalId: string, root: string = codexGoalStoresRoot()): string {

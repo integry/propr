@@ -20,6 +20,7 @@ import {
 } from '../packages/core/src/agents/runtime/goalSessionState.ts';
 import type { AgentConfig, AgentTaskOptions, GoalBlockerReport, GoalControlSnapshot, GoalExecutionControl } from '../packages/core/src/agents/types.ts';
 import type { AgentRunMount, AgentRunSpec } from '../packages/core/src/agents/runtime/types.ts';
+import { missingRecordedLines } from '../packages/core/src/agents/runtime/remoteGoalStep.ts';
 
 after(closeConnection);
 // These boundary steps are not yet verified on a real runtime, so their goals stay refused unless a verification run opts in.
@@ -276,6 +277,8 @@ interface Script {
     waitForInterrupt?: boolean;
     afterInterrupt?: Array<Record<string, unknown>>;
     returns?: 'none' | Record<string, string>;
+    /** Lines the run recorded after those it streamed live (Fly's log stream ends when the Machine exits). */
+    recordedOnly?: Array<Record<string, unknown>>;
 }
 
 const marker = (method: string, params: Record<string, unknown> = {}) => ({ method, params });
@@ -310,7 +313,8 @@ function fakeRemote(storeDir: string, scripts: Script[], model = 'gpt-test'): { 
                 stdout.end();
                 stderr.end();
                 returnStore(sessions.get(spec)!, script.returns ?? { [ROLLOUT]: `after step ${steps.length}`, 'goals_1.sqlite': `goals ${steps.length}` });
-                return { stdout: '', stderr: '', exitCode: 0, messageTimestamps: new Map(), interrupted: step.interrupted };
+                const recorded = script.recordedOnly ? [...script.lines, ...script.recordedOnly].map(item => `${JSON.stringify(item)}\n`).join('') : '';
+                return { stdout: recorded, stderr: '', exitCode: 0, messageTimestamps: new Map(), interrupted: step.interrupted };
             },
         },
         buildRunSpec: session => {
@@ -343,12 +347,14 @@ interface Harness {
     blockers: GoalBlockerReport[];
     sessions: string[];
     awaiting: number;
+    /** The checkpoint acknowledgement held with the goal. */
+    held: string | null;
 }
 
 function harness(): Harness {
     const state: Harness = {
         snapshot: { desiredState: 'running', requestedModel: 'gpt-test', pendingInputs: [], controlGeneration: 1 },
-        delivered: [], published: [], blockers: [], sessions: [], awaiting: 0, control: undefined as never,
+        delivered: [], published: [], blockers: [], sessions: [], awaiting: 0, held: null, control: undefined as never,
     };
     state.control = {
         load: async () => ({ ...state.snapshot, pendingInputs: [...state.snapshot.pendingInputs] }),
@@ -359,8 +365,14 @@ function harness(): Harness {
             state.snapshot.pendingInputs = state.snapshot.pendingInputs.filter(input => input.id !== inputId);
         },
         markInputUndeliverable: async () => undefined,
-        publishCheckpoint: async request => { state.published.push(request.commitMessage); return { accepted: true, commitSha: 'abc1234' }; },
+        publishCheckpoint: async request => {
+            // A checkpoint declared again has nothing new to commit; the publisher finds the commit it already made.
+            const again = state.published.includes(request.commitMessage);
+            state.published.push(request.commitMessage);
+            return again ? { accepted: true, commitSha: null, alreadyPublishedSha: 'abc1234' } : { accepted: true, commitSha: 'abc1234' };
+        },
         rejectCheckpoint: async () => undefined,
+        holdCheckpointFeedback: async feedback => { state.held = feedback; },
         appendOutput: async () => undefined,
         reportBlocker: async report => { state.blockers.push(report); return 3; },
         resolveBlocker: async () => undefined,
@@ -400,6 +412,63 @@ describe('Codex goal protocol on a remote runtime', () => {
         assert.deepEqual(state.delivered, ['context-1']);
         assert.deepEqual(state.sessions, [THREAD], 'the identity is reported once, after its store was saved');
         assert.equal(response.sessionId, THREAD);
+    });
+
+    test('an acknowledgement a stopped step never delivered is held with the goal and leads the next attempt', async () => {
+        const ACK = 'ProPR accepted and published your checkpoint as commit abc1234. Continue working toward the goal.';
+        const state = harness();
+        const store = dir('protocol-held-ack');
+        const first = fakeRemote(store, [
+            { lines: [threadLine(), marker('propr/step/armed'), marker('propr/step/delivered', { turnId: 'turn-1' }), agentMessage(`Milestone 1. ${CHECKPOINT}`), stepEnd('checkpoint', 'paused')] },
+            // Paused before Codex ran a turn: the acknowledgement never reached the thread.
+            { lines: [threadLine(), marker('propr/step/armed')], waitForInterrupt: true, afterInterrupt: [stepEnd('stopped', 'paused')] },
+        ]);
+        setTimeout(() => { state.snapshot.desiredState = 'paused'; }, 150);
+        const paused = await executeCodexRemoteGoal(goalOptions(state), first.launch);
+        assert.equal(paused.success, false);
+        assert.equal(first.steps.length, 2);
+        assert.deepEqual(first.steps[1].plan.messages, [ACK]);
+        assert.equal(first.steps[1].interrupted, true);
+        assert.equal(state.held, ACK, 'the undelivered acknowledgement stays with the goal');
+
+        // A correction resumes the goal: its first message leads with the held acknowledgement.
+        state.snapshot = { ...state.snapshot, desiredState: 'running', pendingInputs: [{ id: 'fix-1', message: 'Name it convertLength.', sequence: 4 }] };
+        const second = fakeRemote(store, [
+            // Codex declares the same checkpoint again; the driver's end record is lost on the way back.
+            { lines: [threadLine(), marker('propr/step/armed'), marker('propr/step/delivered', { turnId: 'turn-3' }), agentMessage(`Still milestone 1. ${CHECKPOINT}`)] },
+            { lines: [threadLine(), marker('propr/step/armed'), marker('propr/step/delivered', { turnId: 'turn-4' }), stepEnd('goal', 'complete')] },
+        ]);
+        const resumed = await executeCodexRemoteGoal(goalOptions(state, {
+            resumeSessionId: THREAD, resumeConversationId: THREAD, initialGoalFeedback: state.held ?? undefined,
+            initialControlInputId: 'fix-1', initialControlInputMessage: 'Name it convertLength.',
+        }), second.launch);
+        assert.equal(resumed.success, true, resumed.error);
+        assert.deepEqual(second.steps[0].plan.messages, [ACK, 'Name it convertLength.']);
+        assert.deepEqual(state.published, ['feat(math): add subtract', 'feat(math): add subtract']);
+        assert.deepEqual(second.steps[1].plan.messages,
+            ['ProPR already accepted and published this checkpoint as commit abc1234. Continue working toward the goal.'],
+            'the checkpoint declared again is acknowledged again, not failed');
+        assert.equal(state.held, null, 'delivered acknowledgements are released');
+    });
+
+    test('the step end the live stream missed is read from the run\'s recorded output', async () => {
+        const state = harness();
+        const { launch, steps } = fakeRemote(dir('protocol-recorded-end'), [
+            { lines: [threadLine(), marker('propr/step/armed'), marker('propr/step/delivered', { turnId: 'turn-1' })],
+                recordedOnly: [agentMessage('All done.'), stepEnd('goal', 'complete')] },
+        ]);
+        const response = await executeCodexRemoteGoal(goalOptions(state), launch);
+        assert.equal(response.success, true, response.error);
+        assert.equal(steps.length, 1);
+    });
+
+    test('recorded output is aligned on the last live line', () => {
+        assert.deepEqual(missingRecordedLines(['a', 'b'], ['a', 'b', 'c']), ['c']);
+        assert.deepEqual(missingRecordedLines([], ['a']), ['a']);
+        assert.deepEqual(missingRecordedLines(['a', 'b', 'c'], ['b', 'c', 'd']), ['d'], 'a recorded tail aligns by content');
+        assert.deepEqual(missingRecordedLines(['a', 'b'], ['a', 'b']), []);
+        assert.deepEqual(missingRecordedLines(['x'], ['a', 'b']), [], 'output that cannot be aligned adds nothing');
+        assert.deepEqual(missingRecordedLines(['h', 'h'], ['h', 'h', 'h', 'end']), ['h', 'end'], 'repeated lines align by position');
     });
 
     test('a correction stops the step and the next resumes the thread with it', async () => {

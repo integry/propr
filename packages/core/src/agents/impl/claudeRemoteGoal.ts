@@ -61,6 +61,8 @@ interface StepMessage {
     carrier: string;
     /** Whether the messages set the native goal (`/goal <condition>`). */
     setsGoal: boolean;
+    /** ProPR's checkpoint acknowledgement `carrier` leads with; held with the goal until the saved transcript holds it. */
+    feedback?: string;
 }
 
 export interface ClaudeRemoteQuestion {
@@ -79,6 +81,13 @@ interface StepResult {
 export class ClaudeStepOutput {
     readonly texts: string[] = [];
     results: StepResult[] = [];
+    /**
+     * Whether the step's latest turn has ended: a `result` closed it and no
+     * later event opened another. A step whose stdin holds several messages
+     * (launch context, then `/goal`) runs one turn per message, so a `result`
+     * alone does not mean the step is about to exit.
+     */
+    turnEnded = false;
     question?: ClaudeRemoteQuestion;
     model?: string;
     reportedSessionId?: string;
@@ -93,6 +102,7 @@ export class ClaudeStepOutput {
         try { envelope = JSON.parse(line) as Record<string, unknown>; } catch { return false; }
         const type = envelope.type;
         if (typeof type !== 'string') return false;
+        this.turnEnded = type === 'result';
         if (type === 'system' && envelope.subtype === 'init') {
             if (typeof envelope.session_id === 'string') this.reportedSessionId = envelope.session_id;
             if (typeof envelope.model === 'string') this.model = envelope.model;
@@ -148,6 +158,9 @@ export function parseQuestion(id: unknown, input: unknown): ClaudeRemoteQuestion
 function checkpointFeedback(outcome: GoalCheckpointOutcome): string {
     if (!outcome.accepted) {
         return `ProPR rejected your checkpoint declaration: ${outcome.error || 'The declaration could not be published'}. No checkpoint was committed. Correct the declaration and continue working toward the goal.`;
+    }
+    if (!outcome.commitSha && outcome.alreadyPublishedSha) {
+        return `ProPR already accepted and published this checkpoint as commit ${outcome.alreadyPublishedSha}. Continue working toward the goal.`;
     }
     return outcome.commitSha
         ? `ProPR accepted and published your checkpoint as commit ${outcome.commitSha}. Continue working toward the goal.`
@@ -346,23 +359,26 @@ class ClaudeRemoteGoalProtocol {
         // A bare resume adds nothing to the default continuation.
         const inputTexts = inputs.map(input => input.message)
             .filter(text => text && text !== GOAL_CONTINUE_INPUT && text !== objective && text !== this.context.command);
-        const texts = [this.options.initialGoalFeedback, ...inputTexts].filter((text): text is string => Boolean(text));
+        const feedback = this.options.initialGoalFeedback || undefined;
+        const texts = [feedback, ...inputTexts].filter((text): text is string => Boolean(text));
+        const held = feedback ? { feedback } : {};
         if (!this.options.resumeSessionId) {
             // A fresh session receives its launch context before the goal exists,
             // so the goal's first turn already works under ProPR's delivery policy.
             const command = this.context.command;
-            if (!texts.length) return { texts: [command], inputIds, carrier: command, setsGoal: true };
-            const launch = [...texts, ...(this.context.questions ? [CLAUDE_BOUNDARY_OPERATOR_QUESTION_POLICY] : [])].join('\n\n');
+            const launchTexts = [...texts, ...(this.context.questions ? [CLAUDE_BOUNDARY_OPERATOR_QUESTION_POLICY] : [])];
+            if (!launchTexts.length) return { texts: [command], inputIds, carrier: command, setsGoal: true };
+            const launch = launchTexts.join('\n\n');
             const context = `${CLAUDE_GOAL_CONTEXT_PREAMBLE}\n\n${launch}`;
-            return { texts: [context, command], inputIds, carrier: context, setsGoal: true };
+            return { texts: [context, command], inputIds, carrier: context, setsGoal: true, ...held };
         }
         if (state.status === 'active') {
             const body = texts.length ? texts.join('\n\n') : GOAL_CONTINUE_INPUT;
-            return { texts: [body], inputIds, carrier: body, setsGoal: false };
+            return { texts: [body], inputIds, carrier: body, setsGoal: false, ...held };
         }
         // A resumed session without a live goal (cleared, completed and continued,
         // or created before native goals) sets it again, then gets its messages.
-        return this.goalMessage(texts, inputIds);
+        return { ...this.goalMessage(texts, inputIds), ...held };
     }
 
     /**
@@ -405,7 +421,9 @@ class ClaudeRemoteGoalProtocol {
         };
         while (!step.exited) {
             read();
-            // A checkpoint or a question ends the step; a finished turn ends it by itself.
+            // A checkpoint or a question ends the step. The step's last turn ends it by
+            // itself, but a turn that ended before the next message's turn (the launch
+            // context before `/goal`) does not: that turn is interrupted like any other.
             let boundary = Boolean(declaration || output.question);
             if (Date.now() >= nextControlCheck) {
                 nextControlCheck = Date.now() + CONTROL_POLL_MS;
@@ -417,7 +435,7 @@ class ClaudeRemoteGoalProtocol {
                     boundary = Boolean(controls.stop) || controls.control;
                 }
             }
-            if (boundary && !interrupted && !output.results.length) {
+            if (boundary && !interrupted && !output.turnEnded) {
                 interrupted = true;
                 step.interrupt();
             }
@@ -489,9 +507,10 @@ class ClaudeRemoteGoalProtocol {
         this.generation = controlGeneration;
         const texts = [feedback, ...pendingInputs.map(input => input.message)].filter((text): text is string => Boolean(text));
         const inputIds = pendingInputs.map(input => input.id);
-        if (setGoal) return this.goalMessage(texts, inputIds);
+        const held = feedback ? { feedback } : {};
+        if (setGoal) return { ...this.goalMessage(texts, inputIds), ...held };
         const body = texts.length ? texts.join('\n\n') : GOAL_CONTINUE_INPUT;
-        return { texts: [body], inputIds, carrier: body, setsGoal: false };
+        return { texts: [body], inputIds, carrier: body, setsGoal: false, ...held };
     }
 
     /** Sets the native goal, then sends the texts as one message after it. */
@@ -570,16 +589,21 @@ class ClaudeRemoteGoalProtocol {
         }
         // Settled only once the saved transcript holds them; otherwise they stay
         // pending, so the next step (or a Continue) sends them again.
-        if (message.inputIds.length && await this.inputsReceived(message, priorTranscript, state)) {
+        if ((message.inputIds.length || message.feedback) && await this.inputsReceived(message, priorTranscript, state)) {
             for (const id of message.inputIds) await this.control.markInputDelivered(id, turnId);
+            if (message.feedback) await this.control.holdCheckpointFeedback?.(null);
         }
         const feedback = declaration ? await this.publish(declaration, turnId) : undefined;
+        // Kept with the goal until a saved transcript holds it: a stop before Claude
+        // takes in the next step's message would otherwise lose the acknowledgement.
+        if (feedback) await this.control.holdCheckpointFeedback?.(feedback);
         const latest = await this.control.load();
         const stop = stopRequested ?? latest.desiredState;
         const stopState = stop === 'running' ? null : stop;
         if (state.status === 'complete' && stopState !== 'cancelled') {
             this.recordGoal('complete', state);
             await this.settleUndeliveredInputs();
+            if (feedback || message.feedback) await this.control.holdCheckpointFeedback?.(null);
             return { status: 'completed' };
         }
         if (state.status === 'failed') {

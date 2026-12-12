@@ -54,6 +54,8 @@ export interface GoalRow {
     checkpoint_interval_minutes: number | null;
     last_checkpoint_at: string | null;
     checkpoint_error: string | null;
+    /** ProPR's acknowledgement of a remote step's checkpoint, until the provider's saved session holds it. */
+    pending_checkpoint_feedback?: string | null;
 }
 
 function attemptWhere(query: Knex.QueryBuilder, job: GoalJobData): Knex.QueryBuilder {
@@ -244,7 +246,7 @@ export function createGoalExecutionControl(job: GoalJobData): GoalExecutionContr
             });
             return published.rejected
                 ? { accepted: false, error: published.error }
-                : { accepted: true, commitSha: published.commitSha };
+                : { accepted: true, commitSha: published.commitSha, ...(published.alreadyPublishedSha && { alreadyPublishedSha: published.alreadyPublishedSha }) };
         },
         async rejectCheckpoint(request, turnId) {
             await rejectDirectGoalCheckpoint(job, {
@@ -256,6 +258,11 @@ export function createGoalExecutionControl(job: GoalJobData): GoalExecutionContr
                 summary: request.summary,
                 turnId,
             });
+        },
+        async holdCheckpointFeedback(feedback) {
+            if (!await fencedGoalUpdate(job, { pending_checkpoint_feedback: feedback })) {
+                throw new Error('Goal checkpoint feedback write was fenced');
+            }
         },
         async reportBlocker(report) {
             const recorded = await db.transaction(async trx => {

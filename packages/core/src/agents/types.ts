@@ -222,6 +222,12 @@ export interface GoalCheckpointRejection {
 export interface GoalCheckpointOutcome {
     accepted: boolean;
     commitSha?: string | null;
+    /**
+     * Nothing new to commit, but an earlier checkpoint of the goal with the
+     * same message already published this commit: the agent declared it again
+     * because it never received that acknowledgement.
+     */
+    alreadyPublishedSha?: string;
     error?: string;
 }
 
@@ -257,6 +263,13 @@ export interface GoalExecutionControl {
     markInputUndeliverable(inputId: string, reason: string): Promise<void>;
     publishCheckpoint(request: GoalCheckpointRequest, turnId: string): Promise<GoalCheckpointOutcome>;
     rejectCheckpoint(request: GoalCheckpointRejection, turnId: string): Promise<void>;
+    /**
+     * Keeps ProPR's acknowledgement of a checkpoint a remote goal step declared
+     * with the goal until the provider's saved session proves it arrived
+     * (`null` then). The next attempt leads its first message with a held one,
+     * so a step stopped before the provider took in its message does not lose it.
+     */
+    holdCheckpointFeedback?(feedback: string | null): Promise<void>;
     appendOutput(records: string[]): Promise<void>;
     /**
      * Persist an open provider blocker for this attempt. Repeated reports update the same blocker.

@@ -350,6 +350,60 @@ describe('Claude goal protocol on a remote runtime', () => {
         assert.equal(response.computeUsage?.costUsd, 0.02, 'both steps are billed');
     });
 
+    // A fresh goal's stdin holds two messages: the launch context, then `/goal`.
+    // `claude -p` answers the context with a turn of its own and a `result`;
+    // that earlier result must not make the `/goal` turn uninterruptible.
+    const contextTurn = () => [init(), assistant('Acknowledged — ready for the goal.'), result('Acknowledged — ready for the goal.'), init()];
+    const freshAppends = (...records: string[]) => [RECEIVED, goalSet(), ...records, goalEvaluated(false)];
+
+    test('a fresh goal\'s context turn result does not stop its /goal turn from ending at a checkpoint', async () => {
+        const store = dir('protocol-two-message-checkpoint');
+        const state = harness();
+        const { launch, steps } = fakeRemote(store, [
+            { lines: [...contextTurn(), assistant(`Milestone 1 done.\n${CHECKPOINT}`)], waitForInterrupt: true, appends: freshAppends(assistant(CHECKPOINT)) },
+            { lines: [init(), result('Done.')], appends: [goalEvaluated(true, 'met')] },
+        ]);
+        const response = await executeClaudeRemoteGoal(goalOptions(state), launch);
+        assert.equal(response.success, true, response.error);
+        const first = messages(steps[0]);
+        assert.equal(first.length, 2, 'context and /goal are separate messages');
+        assert.match(first[0], /ask_operator/, 'a fresh goal with no launch texts still gets the question policy');
+        assert.equal(first[1], COMMAND);
+        assert.equal(steps[0].interrupted, true, 'the checkpoint ends the /goal turn');
+        assert.deepEqual(state.published, ['feat(math): add subtract']);
+        assert.match(messages(steps[1])[0], /published your checkpoint as commit abc1234/);
+    });
+
+    test('a fresh goal\'s context turn result does not stop a question from ending the step and pausing the goal', async () => {
+        const store = dir('protocol-two-message-question');
+        const state = harness();
+        const { launch, steps } = fakeRemote(store, [
+            { lines: [...contextTurn(), assistant('Milestone 1 done.'), askOperator('Wait for the acknowledgement?')], waitForInterrupt: true,
+                appends: freshAppends(assistant('asking')) },
+        ]);
+        const response = await executeClaudeRemoteGoal(goalOptions(state), launch);
+        assert.equal(response.success, false);
+        assert.equal(steps.length, 1);
+        assert.equal(steps[0].interrupted, true, 'the question ends the step instead of waiting in boundary mode');
+        assert.equal(state.awaiting, 1, 'the goal pauses with the question under Needs you');
+        assert.equal(state.blockers[0]?.summary, 'Wait for the acknowledgement?');
+    });
+
+    test('a fresh goal\'s context turn result does not stop a pause or cancel from ending the step', async () => {
+        for (const desiredState of ['paused', 'cancelled'] as const) {
+            const store = dir(`protocol-two-message-${desiredState}`);
+            const state = harness();
+            const { launch, steps } = fakeRemote(store, [
+                { lines: [...contextTurn(), assistant('Working on milestone 1.')], waitForInterrupt: true, appends: freshAppends(assistant('stopped')) },
+            ]);
+            setTimeout(() => { state.snapshot.desiredState = desiredState; }, 80);
+            const response = await executeClaudeRemoteGoal(goalOptions(state), launch);
+            assert.equal(response.success, false);
+            assert.equal(steps.length, 1);
+            assert.equal(steps[0].interrupted, true, `${desiredState} ends the /goal turn`);
+        }
+    });
+
     test('a correction ends the running step and the next step resumes the same session with it', async () => {
         const store = dir('protocol-correction');
         fs.writeFileSync(path.join(store, TRANSCRIPT), `${goalSet()}\n`);
