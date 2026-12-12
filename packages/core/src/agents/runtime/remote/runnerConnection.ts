@@ -28,6 +28,11 @@ import logger from '../../../utils/logger.js';
 
 type HelloMessage = Extract<RunnerToInstanceMessage, { type: 'hello' }>;
 
+/** An incompatible peer cannot run work, even if its transport is connected. */
+export class RemoteRunnerProtocolError extends Error {
+    readonly name = 'RemoteRunnerProtocolError';
+}
+
 /** The run's runner connection was lost (and not regained in time), or the runner no longer has the run. */
 export class RemoteRunnerTransportError extends Error {
     readonly code = 'RUNNER_TRANSPORT_LOST';
@@ -113,6 +118,7 @@ export class RemoteRunnerConnection {
         const channel = await this.options.channel();
         return new Promise<InstanceSideChannel>((resolve, reject) => {
             let welcomed = false;
+            let refused = false;
             const timer = setTimeout(() => {
                 if (welcomed) return;
                 channel.close('handshake timeout');
@@ -120,14 +126,18 @@ export class RemoteRunnerConnection {
             }, this.options.handshakeTimeoutMs ?? 15_000);
             timer.unref?.();
             channel.onMessage(message => {
+                if (refused) return;
                 if (welcomed) { this.receive(channel, message); return; }
                 if (message.type !== 'hello') return;
                 clearTimeout(timer);
                 const negotiation = negotiateRunnerProtocol(message.protocolVersion);
                 if (!negotiation.ok) {
+                    // Stream channels notify onClose synchronously. Preserve the refusal instead of
+                    // turning it into a transient disconnect, and let the peer receive the reason.
+                    refused = true;
+                    reject(new RemoteRunnerProtocolError(negotiation.message));
                     channel.send({ type: 'refused', message: negotiation.message });
-                    channel.close('refused');
-                    reject(new Error(negotiation.message));
+                    queueMicrotask(() => channel.close('refused'));
                     return;
                 }
                 if (this.closed) { channel.close('closed'); reject(new Error(`The connection to runner ${this.runnerId} is closed`)); return; }

@@ -6,9 +6,11 @@ import {
     RUNNER_CHANNEL_TIMESTAMP_HEADER,
     runnerChannelSignaturePayload,
     runnerInternalChannelPath,
+    runnerInternalProbePath,
     type InstanceSideChannel,
+    type RunnerImageProbe,
 } from '@propr/shared';
-import { getProcessRunnerSessionHub, RunnerNotConnectedError, type RunnerSessionHub } from './runnerSessionHub.js';
+import { getProcessRunnerSessionHub, RunnerNotConnectedError, RunnerProbeUnsupportedError, type RunnerSessionHub } from './runnerSessionHub.js';
 import type { RunnerSessionDirectory } from './runnerSessionDirectory.js';
 import { createInstanceStreamChannel } from './runnerStreamChannel.js';
 
@@ -73,20 +75,19 @@ function webSocketUrl(base: string, path: string): string {
     return url.toString();
 }
 
-/**
- * Opens a runner protocol connection to `runnerId` for the instance side
- * (the worker driving its runs). Throws {@link RunnerNotConnectedError} when
- * no API process holds a session of that runner.
- */
-export async function openRunnerChannel(runnerId: string, options: OpenRunnerChannelOptions): Promise<InstanceSideChannel> {
+/** HTTP status the API refuses a probe channel upgrade with when the runner offers none. */
+export const RUNNER_PROBE_UNSUPPORTED_STATUS = 501;
+
+async function openKind(runnerId: string, kind: 'channel' | 'probe', options: OpenRunnerChannelOptions): Promise<InstanceSideChannel> {
     const hub = options.hub ?? getProcessRunnerSessionHub();
-    if (hub?.hasSession(runnerId)) return hub.openChannel(runnerId);
+    if (hub?.hasSession(runnerId)) return createInstanceStreamChannel(await hub.openStream(runnerId, kind));
     const record = await options.directory.lookup(runnerId);
     if (!record) throw new RunnerNotConnectedError(runnerId);
     const environment = options.environment ?? process.env;
     const timestamp = (options.now ?? Date.now)();
     const base = record.url || internalApiUrl(environment);
-    const socket = new WebSocket(webSocketUrl(base, runnerInternalChannelPath(runnerId)), {
+    const path = kind === 'probe' ? runnerInternalProbePath(runnerId) : runnerInternalChannelPath(runnerId);
+    const socket = new WebSocket(webSocketUrl(base, path), {
         headers: {
             [RUNNER_CHANNEL_TIMESTAMP_HEADER]: String(timestamp),
             [RUNNER_CHANNEL_SIGNATURE_HEADER]: signRunnerChannelRequest(runnerId, timestamp, channelSecret(environment)),
@@ -99,9 +100,55 @@ export async function openRunnerChannel(runnerId: string, options: OpenRunnerCha
         socket.once('unexpected-response', (_request, response) => {
             socket.terminate();
             if (response.statusCode === 404 || response.statusCode === 409) reject(new RunnerNotConnectedError(runnerId));
+            else if (kind === 'probe' && response.statusCode === RUNNER_PROBE_UNSUPPORTED_STATUS) reject(new RunnerProbeUnsupportedError(runnerId));
             else reject(new Error(`The API refused the runner channel (HTTP ${response.statusCode})`));
         });
         socket.once('error', reject);
     });
     return createInstanceStreamChannel(createWebSocketStream(socket));
+}
+
+/**
+ * Opens a runner protocol connection to `runnerId` for the instance side
+ * (the worker driving its runs). Throws {@link RunnerNotConnectedError} when
+ * no API process holds a session of that runner.
+ */
+export function openRunnerChannel(runnerId: string, options: OpenRunnerChannelOptions): Promise<InstanceSideChannel> {
+    return openKind(runnerId, 'channel', options);
+}
+
+/** How a probe through the probe channel ended: the runner's outcome, or its refusal of the image. */
+export type RunnerImageProbeOutcome = { ok: true; probe: RunnerImageProbe } | { ok: false; error: string };
+
+/**
+ * Probes `image` on a connected runner through its probe channel, beside (never
+ * replacing) the protocol connection a worker drives its runs over: the runner
+ * pulls the image by digest when missing and starts it with a trivial command.
+ * Resolves with the runner's answer, an accepted probe or its refusal; throws
+ * {@link RunnerNotConnectedError}, {@link RunnerProbeUnsupportedError} (a runner
+ * that predates probe channels), or when the channel fails or times out.
+ */
+export async function probeRunnerAgentImage(
+    runnerId: string, image: string, options: OpenRunnerChannelOptions & { probeTimeoutMs?: number },
+): Promise<RunnerImageProbeOutcome> {
+    const channel = await openKind(runnerId, 'probe', options);
+    const timeoutMs = options.probeTimeoutMs ?? 10 * 60_000;
+    try {
+        return await new Promise<RunnerImageProbeOutcome>((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error(`Runner ${runnerId} did not answer the image probe within ${Math.round(timeoutMs / 1000)} s (a pull of the image may still be in progress on it; check again once it is done)`)), timeoutMs);
+            timer.unref?.();
+            channel.onMessage((message) => {
+                if (message.type !== 'response' || message.id !== 1) return;
+                clearTimeout(timer);
+                resolve(message.ok ? { ok: true, probe: message.result as RunnerImageProbe } : { ok: false, error: message.error });
+            });
+            channel.onClose((reason) => {
+                clearTimeout(timer);
+                reject(new Error(`The probe channel to runner ${runnerId} closed before it answered: ${reason}`));
+            });
+            channel.send({ type: 'request', id: 1, request: { op: 'probe-image', image } });
+        });
+    } finally {
+        channel.close('probe answered');
+    }
 }

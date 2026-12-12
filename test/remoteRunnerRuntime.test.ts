@@ -6,7 +6,10 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test, type TestContext } from 'node:test';
-import { createInProcessRunnerChannelPair, type InstanceSideChannel, type InstanceToRunnerMessage, type RunnerToInstanceMessage } from '@propr/shared';
+import {
+    RUNNER_PROTOCOL_VERSION, RUNNER_SESSION_FORWARD_HOST, RUNNER_SESSION_PROBE_PORT,
+    createInProcessRunnerChannelPair, type InstanceSideChannel, type InstanceToRunnerMessage, type RemoteRunnerAgentImageStatus, type RunnerToInstanceMessage,
+} from '@propr/shared';
 import { ProprRunner, type ProprRunnerOptions } from '../packages/cli/src/runner/runner.ts';
 import { DockerSimulator, type SimulatedContainer } from '../packages/cli/src/runner/testing/dockerSimulator.ts';
 import { eventually } from '../packages/cli/src/runner/testing/testInstance.ts';
@@ -42,8 +45,14 @@ interface Harness {
     sent: InstanceToRunnerMessage[];
     /** While true, a reconnect attempt fails (the runner is offline). */
     offline: boolean;
+    /** Advertise a different wire version on the next connection (e.g. a pre-probe runner). */
+    protocolVersion?: number;
     /** Runner-side messages for which this returns true are not delivered: the channel carrying them drops instead. */
     dropOnRunnerSend?: (message: RunnerToInstanceMessage) => boolean;
+    /** The runtime packages accepted for the runner (default none). */
+    packages: string[];
+    /** Probe outcomes the runtime kept on the runner record. */
+    imageStatuses: RemoteRunnerAgentImageStatus[];
     drop(): void;
 }
 
@@ -61,8 +70,10 @@ async function harness(t: TestContext, { runner: runnerOptions = {}, graceMs = 6
     const timeline: RemoteRunTimelineEvent[] = [];
     const sent: InstanceToRunnerMessage[] = [];
     const h: Harness = {
-        simulator, runner, timeline, sent, offline: false,
+        simulator, runner, timeline, sent, offline: false, packages: [], imageStatuses: [],
         runtime: new RemoteRunnerRuntime({
+            loadPackages: async () => h.packages,
+            recordImageStatus: async (_runnerId, status) => { h.imageStatuses.push(status); },
             runnerId: 'laptop', graceMs, leaseMarginMs: 0, reconnectDelayMs: 10, maxReconnectDelayMs: 20,
             environment: { ...process.env, PROPR_INTERNAL_API_URL: 'http://127.0.0.1:4000', ...environment },
             timeline: async (_taskId, _reason, entry) => { timeline.push(entry); },
@@ -74,7 +85,7 @@ async function harness(t: TestContext, { runner: runnerOptions = {}, graceMs = 6
                 const reply = pair.runner.send.bind(pair.runner);
                 pair.runner.send = message => {
                     if (h.dropOnRunnerSend?.(message)) { pair.instance.close('dropped'); return; }
-                    reply(message);
+                    reply(message.type === 'hello' && h.protocolVersion !== undefined ? { ...message, protocolVersion: h.protocolVersion } : message);
                 };
                 current = pair;
                 // The runner says hello once the instance listens, as over a real transport.
@@ -562,6 +573,8 @@ test('past the grace window the run fails with a transport error, and its slot i
 test('a cold image pull that outlasts the initial lease does not lose a connected run: the lease is renewed while the runner prepares it', async t => {
     const graceMs = 200;
     const h = await harness(t, { graceMs });
+    // The probe (cached for this worker) ran while the image was present; it was removed since, so the start pulls it.
+    await h.runtime.probeAgentImage(IMAGE);
     h.simulator.images.delete(IMAGE);
     const pull = h.simulator.pullImage.bind(h.simulator);
     h.simulator.pullImage = async (image, onProgress) => {
@@ -614,6 +627,8 @@ test('a lost reply to a successful start is reconciled on reconnect: the same ru
 
 test('a reconnect while the runner still pulls the image arms the execution timeout only once the command started', async t => {
     const h = await harness(t);
+    // The probe (cached for this worker) ran while the image was present; it was removed since, so the start pulls it.
+    await h.runtime.probeAgentImage(IMAGE);
     h.simulator.images.delete(IMAGE);
     let pulling = false;
     let finishPull!: () => void;
@@ -642,6 +657,60 @@ test('a reconnect while the runner still pulls the image arms the execution time
     const runId = await runIdOf(handle);
     assert.ok(h.sent.some(message => message.type === 'request' && message.request.op === 'renew-lease' && message.request.runId === runId), 'the lease was renewed while provisioning');
     await handle.release!();
+});
+
+test('a v1 runner is unavailable before dispatch, not an image failure, and an upgraded runner is probed normally', async t => {
+    const h = await harness(t);
+    // A replacement may connect while a successful image probe and positive capacity are still cached.
+    assert.equal((await h.runtime.probeAgentImage(IMAGE)).execution, 'native');
+    assert.ok(((await h.runtime.capacity()).limit ?? 0) > 0);
+    h.drop();
+    h.sent.length = 0;
+    h.protocolVersion = 1;
+    const mismatch = /Runner protocol version 1 is not supported.*version 2.*[Uu]pgrade.*runner/;
+    const unavailable = await h.runtime.capacity();
+    assert.equal(unavailable.limit, 0);
+    assert.match(unavailable.source, mismatch);
+    await assert.rejects(h.runtime.probeAgentImage(IMAGE), mismatch);
+    const refused = h.runtime.start(cloneSpec(), { taskId: 'task-1' });
+    await assert.rejects(refused.wait(), mismatch);
+    await refused.release!();
+    assert.ok(h.sent.some(message => message.type === 'refused' && mismatch.test(message.message)));
+    assert.ok(!h.sent.some(message => message.type === 'welcome' || message.type === 'request'));
+    assert.deepEqual(h.imageStatuses.map(status => status.execution), ['native']);
+    assert.equal(h.simulator.runs.length, 1, 'no probe reached the incompatible peer');
+
+    h.protocolVersion = undefined;
+    h.simulator.program = (container, docker) => docker.exit(container.name, 0);
+    const handle = h.runtime.start(cloneSpec(), { taskId: 'task-2' });
+    assert.equal((await handle.wait()).exitCode, 0);
+    assert.ok(h.sent.some(message => message.type === 'welcome' && message.protocolVersion === RUNNER_PROTOCOL_VERSION));
+    assert.equal(h.simulator.runs.length, 2, 'the new connection did not reuse the previous runner’s probe');
+    assert.deepEqual(h.simulator.runs.at(-1), { image: IMAGE, argv: ['true'] });
+    assert.ok(((await h.runtime.capacity()).limit ?? 0) > 0);
+    await handle.release!();
+});
+
+test('Test Connection accepts only the probe forward matching the worker protocol', async () => {
+    const { acceptRunnerForward } = await import('../packages/core/src/runners/runnerSessionForwards.ts');
+    const session = { probeForward: false };
+    const offer = (bindPort: number) => acceptRunnerForward(session as never, 'tcpip-forward', { bindAddr: RUNNER_SESSION_FORWARD_HOST, bindPort });
+    assert.equal(offer(2), false, 'a pre-release v1 runner could offer probes but cannot run work for this worker');
+    assert.equal(session.probeForward, false);
+    assert.equal(offer(RUNNER_SESSION_PROBE_PORT), true);
+    assert.equal(session.probeForward, true);
+});
+
+test('a runner without the probe channel cannot be made ready by a previous runner’s successful probe', async () => {
+    const { checkRemoteRuntimeReadiness } = await import('../packages/core/src/agents/runtime/remoteRuntimeReadiness.ts');
+    const { RunnerProbeUnsupportedError } = await import('../packages/core/src/runners/runnerSessionFences.ts');
+    const result = await checkRemoteRuntimeReadiness({ type: 'claude', dockerImage: IMAGE } as never, 'remote', {}, {
+        runnerId: 'laptop', remoteRunnerConnected: async () => true,
+        probeRemoteRunnerImage: async id => { throw new RunnerProbeUnsupportedError(id); },
+        remoteRunnerImageStatus: async () => ({ image: IMAGE, execution: 'native', probedAt: new Date().toISOString() }),
+    });
+    assert.equal(result?.ready, false);
+    assert.match(result?.error ?? '', /[Uu]pgrade.*runner.*protocol version 2/);
 });
 
 test('the runner reports its capacity from its engine, and an unknown run counts as removed', async t => {
@@ -719,12 +788,262 @@ test('an agent whose runner list names a remote runner completes a task: clone, 
 
 test('readiness of an agent on a remote runner: its agent type, and the runner connected', async () => {
     const { checkRemoteRuntimeReadiness } = await import('../packages/core/src/agents/runtime/remoteRuntimeReadiness.ts');
-    const claude = { type: 'claude' } as never;
-    const connected = await checkRemoteRuntimeReadiness(claude, 'remote', {}, { remoteRunnerConnected: async id => id === 'laptop', runnerId: 'laptop' });
+    const claude = { type: 'claude', dockerImage: IMAGE } as never;
+    const probeRemoteRunnerImage = async () => ({ ok: true as const, probe: { image: IMAGE, architecture: 'amd64', engineArchitecture: 'amd64', execution: 'native' } as never });
+    const connected = await checkRemoteRuntimeReadiness(claude, 'remote', {}, {
+        remoteRunnerConnected: async id => id === 'laptop', runnerId: 'laptop', probeRemoteRunnerImage, recordRemoteRunnerImageStatus: async () => undefined,
+    });
     assert.deepEqual(connected, { runtime: 'remote', ready: true, detail: 'Remote runner laptop' });
     const offline = await checkRemoteRuntimeReadiness(claude, 'remote', {}, { remoteRunnerConnected: async () => false, runnerId: 'laptop' });
     assert.equal(offline?.ready, false);
     assert.match(offline?.error ?? '', /Runner laptop is not connected/);
     const unsupported = await checkRemoteRuntimeReadiness({ type: 'gemini' } as never, 'remote', {}, { remoteRunnerConnected: async () => true, runnerId: 'laptop' });
     assert.equal(unsupported?.ready, false);
+});
+
+test('a run whose agent image the runner cannot pull is refused with the registry and what to check', async t => {
+    const h = await harness(t);
+    h.simulator.images.delete(IMAGE);
+    h.simulator.pullError = 'denied: requested access to the resource is denied';
+    const handle = h.runtime.start(cloneSpec(), { taskId: 'task-1' });
+    await assert.rejects(handle.wait(), (error: Error) => {
+        assert.match(error.message, /could not pull the agent image ghcr\.io\/integry\/propr-agent@sha256:a{64} \(linux\/amd64\) from ghcr\.io/);
+        assert.match(error.message, /requested access to the resource is denied/);
+        assert.match(error.message, /docker login ghcr\.io/);
+        return true;
+    });
+    assert.equal(h.simulator.containers.size, 0);
+    await handle.release!();
+});
+
+test('the runner pulls the agent image by digest from the registry the instance names; a run without one is refused', async t => {
+    const named = `registry.example.com/team/propr-agent@sha256:${'d'.repeat(64)}`;
+    const h = await harness(t, { environment: { PROPR_REMOTE_RUNNER_IMAGE: named } });
+    h.simulator.program = (container, docker) => docker.exit(container.name, 0);
+    const handle = h.runtime.start(cloneSpec({ profile: { agentType: 'claude', image: 'propr-agent:latest' } }), { taskId: 'task-1' });
+    assert.equal((await handle.wait()).exitCode, 0);
+    assert.deepEqual(h.simulator.pulls, [named]);
+    assert.equal(containerOf(h.simulator).image, named);
+    assert.deepEqual(containerOf(h.simulator).createArgs.slice(0, 2), ['--platform', 'linux/amd64']);
+    await handle.release!();
+
+    // `_` in a repository path component and uppercase in a tag are valid in Docker references.
+    const underscored = `ghcr.io/acme/propr_agent:V1_2@sha256:${'d'.repeat(64)}`;
+    const valid = await harness(t, { environment: { PROPR_REMOTE_RUNNER_IMAGE: underscored } });
+    valid.simulator.program = (container, docker) => docker.exit(container.name, 0);
+    const validHandle = valid.runtime.start(cloneSpec(), { taskId: 'task-1' });
+    assert.equal((await validHandle.wait()).exitCode, 0);
+    assert.deepEqual(valid.simulator.pulls, [underscored]);
+    await validHandle.release!();
+
+    const local = await harness(t);
+    const refused = local.runtime.start(cloneSpec({ profile: { agentType: 'claude', image: 'propr-agent:latest' } }), { taskId: 'task-1' });
+    await assert.rejects(refused.wait(), /pulls the agent image by digest from a registry.*set PROPR_REMOTE_RUNNER_IMAGE/);
+    assert.equal(local.sent.filter(message => message.type === 'request' && message.request.op === 'start').length, 0);
+    await refused.release!();
+    const tagged = await harness(t, { environment: { PROPR_REMOTE_RUNNER_IMAGE: 'registry.example.com/team/propr-agent:latest' } });
+    await assert.rejects(tagged.runtime.start(cloneSpec(), { taskId: 'task-1' }).wait(), /PROPR_REMOTE_RUNNER_IMAGE must name the agent image by digest/);
+});
+
+test('a runner that runs the image under emulation is accepted, recorded as emulated, and its runs are marked', async t => {
+    const h = await harness(t);
+    h.simulator.engine = { ...h.simulator.engine, engineArchitecture: 'arm64', operatingSystem: 'Docker Desktop' };
+    h.simulator.program = (container, docker) => docker.exit(container.name, 0);
+    const handle = h.runtime.start(cloneSpec(), { taskId: 'task-1' });
+    const result = await handle.wait();
+    assert.equal(result.exitCode, 0);
+    assert.deepEqual(h.simulator.runs, [{ image: IMAGE, argv: ['true'] }], 'probed by starting the image, not by the host architecture');
+    assert.equal(h.imageStatuses.at(-1)?.execution, 'emulated');
+    assert.equal(h.imageStatuses.at(-1)?.engineArchitecture, 'arm64');
+    assert.ok(h.timeline.some(entry => entry.event === 'agent.runner.emulation' && entry.image === IMAGE), 'the run is marked on its timeline');
+    assert.ok((await handle.inspect()).diagnostics?.some(line => /executes the agent image under emulation/.test(line)), 'the run is marked in its diagnostics');
+    await handle.release!();
+    // The probe is reused for later runs.
+    const again = h.runtime.start(cloneSpec(), { taskId: 'task-1' });
+    await again.wait();
+    assert.equal(h.simulator.runs.length, 1);
+    await again.release!();
+});
+
+test('a runner where the image does not start is refused with a message that says it is amd64 and how to enable emulation', async t => {
+    const h = await harness(t);
+    h.simulator.engine = { ...h.simulator.engine, engineArchitecture: 'arm64', operatingSystem: 'Ubuntu 24.04 LTS' };
+    h.simulator.runError = 'exec /usr/bin/true: exec format error';
+    const handle = h.runtime.start(cloneSpec(), { taskId: 'task-1' });
+    await assert.rejects(handle.wait(), /Runner laptop refused the run: The agent image .* is linux\/amd64 only and did not start on this runner's arm64 Docker engine.*(binfmt|Rosetta)/);
+    assert.equal(h.sent.filter(message => message.type === 'request' && message.request.op === 'start').length, 0, 'never started');
+    assert.equal(h.imageStatuses.at(-1)?.execution, 'refused');
+    assert.match(h.imageStatuses.at(-1)?.error ?? '', /amd64/);
+    await handle.release!();
+});
+
+test('a runner without the image is probed before its first run: refused when the image does not start, never started', async t => {
+    const h = await harness(t);
+    h.simulator.images.delete(IMAGE);
+    h.simulator.engine = { ...h.simulator.engine, engineArchitecture: 'arm64', operatingSystem: 'Ubuntu 24.04 LTS' };
+    h.simulator.runError = 'exec /usr/bin/true: exec format error';
+    const handle = h.runtime.start(cloneSpec(), { taskId: 'task-1' });
+    await assert.rejects(handle.wait(), /Runner laptop refused the run: The agent image .* is linux\/amd64 only and did not start on this runner's arm64 Docker engine.*(binfmt|Rosetta)/);
+    assert.deepEqual(h.simulator.pulls, [IMAGE], 'the probe pulled the missing image by digest');
+    assert.equal(h.sent.filter(message => message.type === 'request' && message.request.op === 'start').length, 0, 'never started');
+    assert.equal(h.simulator.containers.size, 0);
+    assert.equal(h.imageStatuses.at(-1)?.execution, 'refused');
+    await handle.release!();
+});
+
+test('a runner without the image that runs it under emulation is recorded and marked emulated on its first run', async t => {
+    const h = await harness(t);
+    h.simulator.images.delete(IMAGE);
+    h.simulator.engine = { ...h.simulator.engine, engineArchitecture: 'arm64', operatingSystem: 'Docker Desktop' };
+    h.simulator.program = (container, docker) => docker.exit(container.name, 0);
+    const handle = h.runtime.start(cloneSpec(), { taskId: 'task-1' });
+    assert.equal((await handle.wait()).exitCode, 0);
+    assert.deepEqual(h.simulator.runs, [{ image: IMAGE, argv: ['true'] }]);
+    assert.equal(h.imageStatuses.at(-1)?.execution, 'emulated');
+    assert.ok(h.timeline.some(entry => entry.event === 'agent.runner.emulation'), 'the first run is marked on its timeline');
+    await handle.release!();
+});
+
+test('runtime packages run from a derived image the runner builds once per list, reuses, and rebuilds when the list changes', async t => {
+    const h = await harness(t);
+    h.packages = ['jq'];
+    h.simulator.program = (container, docker) => docker.exit(container.name, 0);
+    const run = async () => {
+        const handle = h.runtime.start(cloneSpec(), { taskId: 'task-1' });
+        assert.equal((await handle.wait()).exitCode, 0);
+        const image = containerOf(h.simulator).image;
+        await handle.release!();
+        return image;
+    };
+    const first = await run();
+    assert.match(first, /^propr\/runner-runtime:a{16}-[0-9a-f]{16}$/);
+    assert.equal(h.simulator.builds.length, 1);
+    assert.match(h.simulator.builds[0].dockerfile, new RegExp(`^FROM ${IMAGE.replace(/[.]/g, '\\.')}\\nLABEL dev\\.propr\\.agent-runtime="true"\\nUSER root\\nRUN apt-get update`));
+    assert.match(h.simulator.builds[0].dockerfile, /\n {8}jq \\\n/);
+    assert.match(h.simulator.builds[0].dockerfile, /USER node\n$/);
+    assert.ok(h.timeline.some(entry => entry.event === 'agent.runner.startup' && entry.step === 'runtime-image' && entry.status === 'completed' && /built/.test(entry.detail ?? '')));
+
+    assert.equal(await run(), first, 'reused');
+    assert.equal(h.simulator.builds.length, 1);
+    assert.ok(h.timeline.some(entry => entry.event === 'agent.runner.startup' && entry.step === 'runtime-image' && /reused/.test(entry.detail ?? '')));
+
+    h.packages = ['jq', 'ripgrep'];
+    const changed = await run();
+    assert.notEqual(changed, first);
+    assert.equal(h.simulator.builds.length, 2);
+});
+
+test('an agent that selects a CLI version the image does not provide is refused on a remote runner', async t => {
+    const h = await harness(t);
+    const spec = { profile: { agentType: 'claude' as const } };
+    assert.match(h.runtime.unsupportedAgentConfig({ cliVersionType: 'specific', cliVersion: '1.0.0' } as never, spec as never) ?? '', /uses the CLI version in its agent image/);
+    assert.equal(h.runtime.unsupportedAgentConfig({ cliVersionType: 'default' } as never, spec as never), undefined);
+    assert.equal(h.runtime.unsupportedAgentConfig(null, spec as never), undefined);
+    assert.equal(RemoteRunnerRuntime.capabilities.supportsRuntimePackages, true);
+});
+
+test('the connection test reports a runner refused by the image probe, and an emulated one as ready and emulated', async () => {
+    const { checkRemoteRuntimeReadiness } = await import('../packages/core/src/agents/runtime/remoteRuntimeReadiness.ts');
+    const claude = { type: 'claude', dockerImage: IMAGE } as never;
+    const unprobeable = { probeRemoteRunnerImage: async () => { throw new Error('Runner laptop probe timed out'); }, recordRemoteRunnerImageStatus: async () => undefined };
+    const deps = (status: RemoteRunnerAgentImageStatus | undefined) => ({ remoteRunnerConnected: async () => true, runnerId: 'laptop', remoteRunnerImageStatus: async () => status, ...unprobeable });
+    const probedAt = new Date().toISOString();
+    const refused = await checkRemoteRuntimeReadiness(claude, 'remote', {}, deps({
+        image: IMAGE, execution: 'refused', probedAt, error: `The agent image ${IMAGE} is linux/amd64 only and did not start on this runner's arm64 Docker engine. Install amd64 emulation ...`,
+    }));
+    assert.equal(refused?.ready, false);
+    assert.match(refused?.error ?? '', /linux\/amd64 only/);
+    const emulated = await checkRemoteRuntimeReadiness(claude, 'remote', {}, deps({ image: IMAGE, execution: 'emulated', engineArchitecture: 'arm64', probedAt }));
+    assert.equal(emulated?.ready, true);
+    assert.match(emulated?.detail ?? '', /^Remote runner laptop, agent image under emulation on its arm64 engine \(runs are slower\) \(from the probe recorded/);
+    // A probe of another image than the one now configured says nothing about it; with no fresh probe either, the image is unverified, not ready.
+    const other = `ghcr.io/integry/propr-agent@sha256:${'e'.repeat(64)}`;
+    for (const recorded of [{ image: IMAGE, execution: 'refused' as const, probedAt, error: 'old' }, { image: IMAGE, execution: 'native' as const, probedAt }, undefined]) {
+        const stale = await checkRemoteRuntimeReadiness(claude, 'remote', { PROPR_REMOTE_RUNNER_IMAGE: other }, deps(recorded));
+        assert.equal(stale?.ready, false);
+        assert.equal(stale?.detail, undefined);
+        assert.match(stale?.error ?? '', /^Unverified: runner laptop is connected, but the agent image ghcr\.io\/integry\/propr-agent@sha256:e{64} has not been shown to start on it/);
+        assert.match(stale?.error ?? '', /could not be probed now \(Runner laptop probe timed out\)/);
+    }
+    const pinned = await checkRemoteRuntimeReadiness({ type: 'claude', cliVersionType: 'specific', cliVersion: '1.0.0' } as never, 'remote', {}, deps(undefined));
+    assert.equal(pinned?.ready, false);
+    assert.match(pinned?.error ?? '', /CLI version in its agent image/);
+    const tagged = await checkRemoteRuntimeReadiness(claude, 'remote', { PROPR_REMOTE_RUNNER_IMAGE: 'ghcr.io/integry/propr-agent:latest' }, deps(undefined));
+    assert.match(tagged?.error ?? '', /must name the agent image by digest/);
+    const underscoredImage = `ghcr.io/acme/propr_agent@sha256:${'e'.repeat(64)}`;
+    const underscored = await checkRemoteRuntimeReadiness(claude, 'remote', { PROPR_REMOTE_RUNNER_IMAGE: underscoredImage },
+        deps({ image: underscoredImage, execution: 'native', probedAt }));
+    assert.equal(underscored?.ready, true);
+});
+
+test('without PROPR_REMOTE_RUNNER_IMAGE the connection test resolves the run image as a run does: a tag is refused, a digest is probed', async () => {
+    const { checkRemoteRuntimeReadiness } = await import('../packages/core/src/agents/runtime/remoteRuntimeReadiness.ts');
+    const probed: string[] = [];
+    const deps = {
+        remoteRunnerConnected: async () => true, runnerId: 'laptop', remoteRunnerImageStatus: async () => undefined,
+        probeRemoteRunnerImage: async (_runnerId: string, image: string) => {
+            probed.push(image);
+            return { ok: true as const, probe: { image, architecture: 'amd64', engineArchitecture: 'amd64', execution: 'native' } as never };
+        },
+        recordRemoteRunnerImageStatus: async () => undefined,
+    };
+    // The run would refuse a tag (remote execution pulls by digest), so the connection test is not Ready either.
+    const tagged = await checkRemoteRuntimeReadiness({ type: 'claude', dockerImage: 'propr/agent:latest' } as never, 'remote', {}, deps);
+    assert.equal(tagged?.ready, false);
+    assert.match(tagged?.error ?? '', /the run's image propr\/agent:latest is not a digest reference/);
+    assert.match(tagged?.error ?? '', /PROPR_REMOTE_RUNNER_IMAGE/);
+    assert.deepEqual(probed, [], 'an image a run would refuse is not probed');
+    const unnamed = await checkRemoteRuntimeReadiness({ type: 'claude' } as never, 'remote', {}, deps);
+    assert.equal(unnamed?.ready, false);
+    // A run image named by digest is the one probed.
+    const pinned = await checkRemoteRuntimeReadiness({ type: 'claude', dockerImage: IMAGE } as never, 'remote', {}, deps);
+    assert.deepEqual(pinned, { runtime: 'remote', ready: true, detail: 'Remote runner laptop' });
+    assert.deepEqual(probed, [IMAGE]);
+    // PROPR_REMOTE_RUNNER_IMAGE takes precedence over the run image, as for a run.
+    const configured = `registry.example.com/team/propr-agent@sha256:${'d'.repeat(64)}`;
+    await checkRemoteRuntimeReadiness({ type: 'claude', dockerImage: 'propr/agent:latest' } as never, 'remote', { PROPR_REMOTE_RUNNER_IMAGE: configured }, deps);
+    assert.deepEqual(probed, [IMAGE, configured]);
+});
+
+test('the connection test probes the configured image on the runner now, records the outcome, and falls back to the recorded one only when it cannot', async () => {
+    const { checkRemoteRuntimeReadiness } = await import('../packages/core/src/agents/runtime/remoteRuntimeReadiness.ts');
+    const claude = { type: 'claude' } as never;
+    const environment = { PROPR_REMOTE_RUNNER_IMAGE: IMAGE };
+    const recorded: Array<{ runnerId: string; status: RemoteRunnerAgentImageStatus }> = [];
+    const probed: Array<[string, string]> = [];
+    const base = (stored: RemoteRunnerAgentImageStatus | undefined, answer: () => Promise<{ ok: true; probe: never } | { ok: false; error: string }>) => ({
+        remoteRunnerConnected: async () => true, runnerId: 'laptop', remoteRunnerImageStatus: async () => stored,
+        probeRemoteRunnerImage: async (runnerId: string, image: string) => { probed.push([runnerId, image]); return answer(); },
+        recordRemoteRunnerImageStatus: async (runnerId: string, status: RemoteRunnerAgentImageStatus) => { recorded.push({ runnerId, status }); },
+    });
+    const oldRefusal: RemoteRunnerAgentImageStatus = { image: IMAGE, execution: 'refused', probedAt: '2026-12-01T00:00:00.000Z', error: 'linux/amd64 only (before emulation was enabled)' };
+
+    // A refusal recorded before emulation was enabled does not outlive the fix: the fresh probe decides.
+    const fixed = await checkRemoteRuntimeReadiness(claude, 'remote', environment, base(oldRefusal, async () => ({
+        ok: true, probe: { image: IMAGE, architecture: 'amd64', engineArchitecture: 'arm64', execution: 'emulated' } as never,
+    })));
+    assert.deepEqual(fixed, { runtime: 'remote', ready: true, detail: 'Remote runner laptop, agent image under emulation on its arm64 engine (runs are slower)' });
+    assert.deepEqual(probed, [['laptop', IMAGE]]);
+    assert.equal(recorded.at(-1)?.status.execution, 'emulated', 'the fresh outcome replaces the recorded refusal');
+
+    // A runner never probed for this image is not reported ready when the image does not start on it.
+    const never = await checkRemoteRuntimeReadiness(claude, 'remote', environment, base(undefined, async () => ({ ok: false, error: `The agent image ${IMAGE} is linux/amd64 only and did not start` })));
+    assert.equal(never?.ready, false);
+    assert.match(never?.error ?? '', /linux\/amd64 only and did not start/);
+    assert.equal(recorded.at(-1)?.status.execution, 'refused');
+
+    // When the runner cannot be probed now (a transient timeout), the recorded outcome stands and the check says so.
+    const fallback = await checkRemoteRuntimeReadiness(claude, 'remote', environment, base(oldRefusal, async () => { throw new Error('Runner laptop probe timed out'); }));
+    assert.equal(fallback?.ready, false);
+    assert.match(fallback?.error ?? '', /before emulation was enabled.*recorded 2026-12-01.*could not be probed now: Runner laptop probe timed out/);
+
+    // A probe that times out (or a lost channel) with nothing recorded for this image is unverified, never Ready.
+    const timedOut = await checkRemoteRuntimeReadiness(claude, 'remote', environment, base(undefined, async () => { throw new Error('The image probe on runner laptop timed out'); }));
+    assert.equal(timedOut?.ready, false);
+    assert.match(timedOut?.error ?? '', /^Unverified: .*could not be probed now \(The image probe on runner laptop timed out\)/);
+    // A successful probe recorded for this exact image stands when the runner cannot be probed now.
+    const recordedOk = await checkRemoteRuntimeReadiness(claude, 'remote', environment, base({ image: IMAGE, execution: 'native', probedAt: '2026-12-10T00:00:00.000Z' },
+        async () => { throw new Error('The image probe on runner laptop timed out'); }));
+    assert.equal(recordedOk?.ready, true);
+    assert.match(recordedOk?.detail ?? '', /^Remote runner laptop \(from the probe recorded 2026-12-10.*could not be probed now: The image probe on runner laptop timed out\)$/);
 });

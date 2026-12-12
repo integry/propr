@@ -318,7 +318,8 @@ test("create arguments come from the shared Docker renderer, with variables in a
   };
   const args = runnerCreateArgs(spec, "propr-runner-r", { "propr.runner.id": "r" }, "/state/env");
   const rendered = renderDockerRunArgs({ ...spec, name: "propr-runner-r", labels: { "propr.runner.id": "r" }, env: [], repoSetup: { ...spec.repoSetup!, env: [] } });
-  assert.deepEqual(args.filter(arg => arg !== "--env-file" && arg !== "/state/env"), rendered.slice(1));
+  assert.deepEqual(args.slice(0, 2), ["--platform", "linux/amd64"], "the agent image platform is always named");
+  assert.deepEqual(args.slice(2).filter(arg => arg !== "--env-file" && arg !== "/state/env"), rendered.slice(1));
   assert.ok(!args.includes("--rm"));
   assert.ok(!args.includes("-e"));
   assert.equal(args[args.indexOf("--env-file") + 2], "img@sha256:1", "the env file precedes the image");

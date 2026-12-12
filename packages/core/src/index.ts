@@ -449,6 +449,7 @@ export {
     REMOTE_LOGIN_HOME, REMOTE_LOGIN_SLOT_WAIT_MS, RemoteLoginCapacityError, sizeOpenCodeLoginPty, type RemoteLoginFile, type RemoteLoginProcess, type RemoteLoginRequest,
 } from './agents/runtime/remoteLogin.js';
 export { checkAgentRunnerReadiness, checkRemoteRuntimeReadiness, type RemoteRuntimeReadiness, type RemoteRuntimeReadinessDeps } from './agents/runtime/remoteRuntimeReadiness.js';
+export { emulatedRemoteRunnerIds, remoteRunnerAgentImage, REMOTE_RUNNER_IMAGE_SETTING } from './agents/runtime/remote/remoteRunnerImage.js';
 export { REMOTE_AGENT_RUNTIME, RemoteRunnerRuntime, remoteRunnerConnected, type RemoteRunnerRuntimeOptions } from './agents/runtime/remoteRunnerRuntime.js';
 export { RemoteRunnerConnection, RemoteRunnerTransportError } from './agents/runtime/remote/runnerConnection.js';
 export {

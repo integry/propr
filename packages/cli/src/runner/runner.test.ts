@@ -123,8 +123,9 @@ test("the runner reports its host, Docker engine, capacity and whether the agent
   h.simulator.engine = { ...h.simulator.engine, engineArchitecture: "arm64", operatingSystem: "Docker Desktop" };
   const emulated = await h.instance.request<"capabilities">({ op: "capabilities", image: IMAGE });
   assert.equal(emulated.agentImage?.execution, "emulated");
+  // Before the image is present the platform it is pulled for (linux/amd64) decides, not the host.
   const missing = await h.instance.request<"capabilities">({ op: "capabilities", image: `other@sha256:${"b".repeat(64)}` });
-  assert.equal(missing.agentImage?.execution, "unknown");
+  assert.deepEqual(missing.agentImage, { image: `other@sha256:${"b".repeat(64)}`, architecture: null, execution: "emulated" });
 
   h.simulator.program = () => undefined;
   await h.instance.request<"start">({ op: "start", runId: "run-1", spec: cloneSpec(), files: [] });
@@ -134,7 +135,7 @@ test("the runner reports its host, Docker engine, capacity and whether the agent
 test("images are prepared by digest", async (t) => {
   const h = await harness(t);
   const digest = `ghcr.io/integry/propr-agent@sha256:${"c".repeat(64)}`;
-  assert.deepEqual(await h.instance.request<"prepare-image">({ op: "prepare-image", image: digest }), { image: digest, architecture: "amd64" });
+  assert.deepEqual(await h.instance.request<"prepare-image">({ op: "prepare-image", image: digest }), { image: digest, architecture: "amd64", user: "node" });
   assert.deepEqual(h.simulator.pulls, [digest]);
   await assert.rejects(h.instance.request<"prepare-image">({ op: "prepare-image", image: "ghcr.io/integry/propr-agent:latest" }), /by digest/);
 });

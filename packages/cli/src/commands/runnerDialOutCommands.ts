@@ -9,7 +9,10 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Command } from "commander";
-import { DEFAULT_RUNNER_GRACE_MS, DEFAULT_RUNNER_SPOOL_CAP_BYTES, RUNNER_JOIN_TOKEN_ENV, RUNNER_JOIN_URL_ENV, type RemoteRunnerEnrolmentResult } from "@propr/shared";
+import {
+  DEFAULT_RUNNER_GRACE_MS, DEFAULT_RUNNER_SPOOL_CAP_BYTES, RUNNER_AGENT_IMAGE_PLATFORM, RUNNER_JOIN_TOKEN_ENV, RUNNER_JOIN_URL_ENV,
+  type RemoteRunnerEnrolmentResult, type RunnerImageProbe,
+} from "@propr/shared";
 import type { RunnerExecutionBackend } from "../runner/backend.js";
 import { DialOutConnector, DialOutRefusedError, type DialOutOptions, type DialOutStatus } from "../runner/dialOut.js";
 import {
@@ -33,6 +36,7 @@ import {
 import { ProprRunner, RunnerRefusedError, StateDirInUseError, runnerIdentityKey } from "../runner/runner.js";
 import { RUNNER_REFUSED_EXIT_CODE, runnerServiceDefinition, servicePath, writeServiceFile } from "../runner/serviceInstall.js";
 import { createOwnedStreamRunnerChannel } from "../runner/stdioChannel.js";
+import { probeAgentImage } from "../runner/runtimeImages.js";
 
 export interface DialOutRunnerOptions {
   config: RunnerJoinConfig;
@@ -122,6 +126,7 @@ export async function runDialOutRunner(options: DialOutRunnerOptions): Promise<v
         },
       );
     },
+    onProbeChannel: (stream) => runner.serveProbe(createOwnedStreamRunnerChannel(stream)),
     log,
     onStatus: status => writeStatus(options.statusPath, config, status),
     ...options.dialOut,
@@ -204,7 +209,34 @@ export async function enrolRunner(
   if (typeof body.runnerId !== "string" || typeof body.hostKey !== "string") {
     throw new Error("The instance answered the enrolment without a runner id and host key");
   }
-  return { runnerId: body.runnerId, hostKey: body.hostKey, hostKeyFingerprint: body.hostKeyFingerprint ?? fingerprint(body.hostKey) };
+  return {
+    runnerId: body.runnerId, hostKey: body.hostKey, hostKeyFingerprint: body.hostKeyFingerprint ?? fingerprint(body.hostKey),
+    ...(typeof body.agentImage === "string" && body.agentImage ? { agentImage: body.agentImage } : {}),
+  };
+}
+
+/**
+ * The enrolment probe: starts the agent image the instance named with a
+ * trivial command. A runner whose engine cannot start it (an arm64 host
+ * without amd64 emulation) is refused with how to enable emulation; one that
+ * runs it under emulation is accepted and told its runs are slower.
+ */
+export async function probeJoinedAgentImage(
+  image: string, probe: (image: string) => Promise<RunnerImageProbe>, log: (line: string) => void,
+): Promise<RunnerImageProbe> {
+  log(`Checking that this machine runs the agent image ${image} (${RUNNER_AGENT_IMAGE_PLATFORM})...`);
+  let result: RunnerImageProbe;
+  try {
+    result = await probe(image);
+  } catch (error) {
+    throw new Error(`Runner refused: ${error instanceof Error ? error.message : String(error)} Running propr runner join again repeats the check.`);
+  }
+  if (result.execution === "emulated") {
+    log(`The agent image runs under emulation on this ${result.engineArchitecture} Docker engine: runs are accepted, and slower than on an amd64 host.`);
+  } else {
+    log("The agent image runs natively on this Docker engine.");
+  }
+  return result;
 }
 
 /**
@@ -217,7 +249,9 @@ export async function joinInstance(input: {
   token?: string;
   fetchImpl?: typeof fetch;
   log: (line: string) => void;
-}): Promise<{ config: RunnerJoinConfig; key: RunnerKey; enrolled: boolean }> {
+  /** Runs the enrolment probe of the agent image the instance names (skipped when absent). */
+  probe?: (image: string) => Promise<RunnerImageProbe>;
+}): Promise<{ config: RunnerJoinConfig; key: RunnerKey; enrolled: boolean; probe?: RunnerImageProbe }> {
   const existing = readRunnerConfig(input.configDir);
   const instanceUrl = input.instanceUrl ? normalizeInstanceUrl(input.instanceUrl) : undefined;
   if (existing) {
@@ -226,7 +260,8 @@ export async function joinInstance(input: {
     }
     const { key } = loadJoinedRunner(input.configDir);
     if (input.token) input.log(`Already joined ${existing.instanceUrl} as runner ${existing.runnerId}; the token is not needed and was not used.`);
-    return { config: existing, key, enrolled: false };
+    const probe = existing.agentImage && input.probe ? await probeJoinedAgentImage(existing.agentImage, input.probe, input.log) : undefined;
+    return { config: existing, key, enrolled: false, ...(probe ? { probe } : {}) };
   }
   if (!instanceUrl) throw new Error(`The instance URL is required to join: pass it as an argument or set ${RUNNER_JOIN_URL_ENV}`);
   if (!input.token) throw new Error(`An enrolment token is required to join: pass --token or set ${RUNNER_JOIN_TOKEN_ENV}`);
@@ -241,10 +276,13 @@ export async function joinInstance(input: {
     instanceHash: instanceHashFromHostKey(result.hostKeyFingerprint),
     publicKeyFingerprint: key.fingerprint,
     enrolledAt: new Date().toISOString(),
+    ...(result.agentImage ? { agentImage: result.agentImage } : {}),
   };
   writeRunnerConfig(input.configDir, config);
   input.log(`Enrolled as runner ${config.runnerId}; pinned instance host key ${config.hostKeyFingerprint}`);
-  return { config, key, enrolled: true };
+  // The identity is kept even when the probe refuses the runner: joining again after enabling emulation re-runs it.
+  const probe = result.agentImage && input.probe ? await probeJoinedAgentImage(result.agentImage, input.probe, input.log) : undefined;
+  return { config, key, enrolled: true, ...(probe ? { probe } : {}) };
 }
 
 function processAlive(pid: unknown): boolean {
@@ -399,6 +437,8 @@ ${RUNNER_JOIN_TOKEN_ENV} instead of passing arguments.
       const { config, key } = await joinInstance({
         configDir, ...(instanceUrl ? { instanceUrl } : {}), ...(token ? { token } : {}),
         ...(dependencies.fetchImpl ? { fetchImpl: dependencies.fetchImpl } : {}), log,
+        probe: image => probeAgentImage(dependencies.createBackend?.() ?? dependencies.defaultBackend(), image,
+          { onProgress: line => log(`pull ${image}: ${line}`) }),
       });
       if (!options.connect) return;
       await startJoined(configDir, config, key, options);

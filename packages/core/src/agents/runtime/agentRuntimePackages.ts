@@ -13,8 +13,8 @@ import {
     type AgentRuntimeUsage,
     type RuntimePackageValidation,
 } from './agentRuntimePackageProfile.js';
-import { acceptRemoteAgentRuntimePackages, buildOutcomeWithoutDocker, isRemoteAgentRuntime, normalizeRemoteRuntimePackageRecords,
-    remoteRecordsForAppliedProfile, type RemoteRuntimePackageRecords } from './agentRuntimeRemotePackages.js';
+import { acceptRemoteAgentRuntimePackages, buildOutcomeWithoutDocker, normalizeRemoteRuntimePackageRecords,
+    remoteRecordsForAppliedProfile, usageRemoteRunners, type RemoteRuntimePackageRecords } from './agentRuntimeRemotePackages.js';
 
 export { validateAgentRuntimePackages, type RuntimePackageValidation };
 
@@ -58,7 +58,7 @@ export interface AgentRuntimePackageState {
     buildLog?: string;
     /** Set when a remote runtime installs the packages itself instead of a Docker image build, e.g. "Installed when Sprites are provisioned; …". */
     appliedBy?: string;
-    /** Each remote runtime's own accepted list (see `agentRuntimeRemotePackages.ts`). */
+    /** Each remote runner's own accepted list, by runner id (see `agentRuntimeRemotePackages.ts`). */
     remote?: RemoteRuntimePackageRecords;
     updatedAt: string;
 }
@@ -322,7 +322,8 @@ export async function buildAgentRuntimePackageProfile(
     // running only remote runtimes has no Docker daemon, so the list is applied without a build.
     const usage = await readUsage();
     const remote = describeRemoteAgentRuntimePackageInstall(usage);
-    const remoteRuntimes = usage.runtimes.filter(isRemoteAgentRuntime);
+    // Each remote runner in use keeps its own list (records by runner id).
+    const remoteRuntimes = usageRemoteRunners(usage);
     const records = remoteRuntimes.length ? await acceptRemoteAgentRuntimePackages(validation.packages, remoteRuntimes, current, { buildId: job.buildId }) : current.remote;
     if (remoteRuntimes.length) {
         const latest = await loadAgentRuntimePackageState();

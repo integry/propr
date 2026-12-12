@@ -24,13 +24,18 @@ import {
   DEFAULT_RUNNER_SEND_WINDOW_BYTES,
   DEFAULT_RUNNER_SPOOL_CAP_BYTES,
   DOCKER_CONTAINER_FILE_LIMIT_BYTES,
+  RUNNER_AGENT_IMAGE_PLATFORM,
   RUNNER_CONTAINER_LABELS,
   RUNNER_PROTOCOL_VERSION,
+  agentImagePullRefusal,
   createTarArchive,
   extractSingleFileFromTar,
   extractTarFiles,
   renderDockerResourceArgs,
   renderDockerRunArgs,
+  isDigestImageReference,
+  isRunnerRuntimeImage,
+  runnerImageExecution,
   type InstanceToRunnerMessage,
   type RunnerCapabilities,
   type RunnerCollectedFile,
@@ -49,6 +54,7 @@ import {
 import { normalizeArchitecture, type BackendAttachment, type BackendContainer, type RunnerExecutionBackend } from "./backend.js";
 import { ForwardRelay, forwardSidecarCommand } from "./forwardSidecar.js";
 import { RunSpool } from "./spool.js";
+import { RunnerRuntimeImages, ensureAgentImage, probeAgentImage } from "./runtimeImages.js";
 
 export const DEFAULT_RUNNER_SAMPLE_INTERVAL_MS = 15_000;
 const DEFAULT_LEASE_CHECK_MS = 1_000;
@@ -82,6 +88,10 @@ export interface ProprRunnerOptions {
   /** Resource sample interval; `0` turns sampling off. */
   sampleIntervalMs?: number;
   leaseCheckMs?: number;
+  /** How long a derived runtime package image no run used is kept (7 days by default). */
+  runtimeImageRetentionMs?: number;
+  /** How often unused derived images are pruned; `0` turns the timer off (default hourly). */
+  runtimeImagePruneMs?: number;
   now?: () => number;
   log?: (line: string) => void;
 }
@@ -106,6 +116,8 @@ interface PersistedRun {
   exitCode: number | null;
   streamOffsets: Record<RunnerStream, number>;
   resultDir?: string;
+  /** The image the run's container was created from (a derived runtime image is kept while a run uses it). */
+  image?: string;
 }
 
 interface ActiveRun extends PersistedRun {
@@ -497,7 +509,8 @@ export function runnerCreateArgs(spec: RunnerRunSpec, container: string, labels:
     if (options[rmAt] !== "--rm") throw new Error("Unexpected Docker rendering: --rm not where the renderer puts it");
     options.splice(rmAt, 1);
   }
-  return [...options, "--env-file", envFile, ...rendered.slice(imageAt)];
+  // The agent image exists for linux/amd64 only: an arm64 engine runs it under emulation, never another manifest.
+  return ["--platform", RUNNER_AGENT_IMAGE_PLATFORM, ...options, "--env-file", envFile, ...rendered.slice(imageAt)];
 }
 
 /** Env-file content for a spec's variables in their effective order; refuses a name or value an env file cannot carry. */
@@ -526,6 +539,11 @@ export class ProprRunner {
   private forwardsPausedFor?: RunnerSideChannel;
   private pendingReaped: RunnerReapedRun[] = [];
   private leaseTimer?: NodeJS.Timeout;
+  private pruneTimer?: NodeJS.Timeout;
+  /** Derived runtime package images this runner builds and prunes. */
+  readonly runtimeImages: RunnerRuntimeImages;
+  /** Agent image probes in flight, by image. */
+  private readonly probing = new Map<string, Promise<RunnerRequestMap["probe-image"]["result"]>>();
   private stopped = false;
   /**
    * Containers this runner created and dropped, whose removal has not succeeded yet: the lease
@@ -573,6 +591,10 @@ export class ProprRunner {
     this.now = options.now ?? Date.now;
     this.runsDir = join(options.stateDir, "runs");
     mkdirSync(options.stateDir, { recursive: true, mode: 0o700 });
+    this.runtimeImages = new RunnerRuntimeImages({
+      backend: options.backend, stateDir: options.stateDir, now: this.now, log: line => this.log(line),
+      ...(options.runtimeImageRetentionMs !== undefined ? { retentionMs: options.runtimeImageRetentionMs } : {}),
+    });
     const identity = { runnerId: options.runnerId, ...(options.instanceHash ? { instanceHash: options.instanceHash } : {}) };
     // Another identity's directory is refused as such; then the directory is owned before anything in it is read or written.
     claimStateDir(options.stateDir, identity, false);
@@ -731,6 +753,21 @@ export class ProprRunner {
       this.checkLeases().catch((error: unknown) => this.log(`Lease check failed: ${errorMessage(error)}`));
     }, interval);
     this.leaseTimer.unref?.();
+    const pruneEvery = this.options.runtimeImagePruneMs ?? 60 * 60_000;
+    if (pruneEvery > 0) {
+      this.pruneTimer = setInterval(() => { void this.pruneRuntimeImages(); }, pruneEvery);
+      this.pruneTimer.unref?.();
+    }
+  }
+
+  /** Removes derived runtime package images no run used within the retention period (never one a tracked run uses). */
+  async pruneRuntimeImages(): Promise<string[]> {
+    const inUse = new Set<string>();
+    for (const run of this.runs.values()) if (run.image) inUse.add(run.image);
+    return this.runtimeImages.prune(inUse).catch((error: unknown) => {
+      this.log(`Runtime image prune failed: ${errorMessage(error)}`);
+      return [];
+    });
   }
 
   /**
@@ -778,10 +815,40 @@ export class ProprRunner {
     });
   }
 
+  /**
+   * Serves a probe channel: answers `probe-image` requests (shared with a probe of the same image
+   * in flight) and refuses any other operation. It sends no `hello` and never replaces the
+   * protocol connection, so the instance can probe the runner while a worker drives its runs.
+   */
+  serveProbe(channel: RunnerSideChannel): void {
+    channel.onMessage((message) => {
+      if (message.type !== "request") return;
+      const { id, request } = message;
+      const answer = request.op === "probe-image"
+        ? this.probeImage(request.image)
+        : Promise.reject(new Error(`A probe channel answers probe-image only, not ${(request as { op?: unknown }).op}`));
+      answer.then(
+        (result) => { if (!channel.closed) channel.send({ type: "response", id, ok: true, result }); },
+        (error: unknown) => { if (!channel.closed) channel.send({ type: "response", id, ok: false, error: errorMessage(error) }); },
+      );
+    });
+  }
+
+  /** The run probe of `image`; concurrent probes of one image (a run's and the connection test's) share one. */
+  private probeImage(image: string): Promise<RunnerRequestMap["probe-image"]["result"]> {
+    const pending = this.probing.get(image);
+    if (pending) return pending;
+    const probe = probeAgentImage(this.backend, image, { onProgress: line => this.log(`pull ${image}: ${line}`) })
+      .finally(() => this.probing.delete(image));
+    this.probing.set(image, probe);
+    return probe;
+  }
+
   /** Stops the lease clock and detaches from every run, leaving containers and spools for a successor. */
   async shutdown(): Promise<void> {
     this.stopped = true;
     if (this.leaseTimer) clearInterval(this.leaseTimer);
+    if (this.pruneTimer) clearInterval(this.pruneTimer);
     this.channel?.close("runner shutting down");
     for (const run of this.runs.values()) {
       run.ending = true;
@@ -857,6 +924,8 @@ export class ProprRunner {
     switch (request.op) {
       case "capabilities": return this.capabilities(request.image);
       case "prepare-image": return this.prepareImage(request.image);
+      case "probe-image": return this.probeImage(request.image);
+      case "build-runtime-image": return this.runtimeImages.build(request, line => this.log(`build ${request.packagesDigest}: ${line}`));
       case "start": return this.startRun(request);
       case "renew-lease": return Promise.resolve(this.renewLease(request.runId, request.leaseMs));
       case "stop": return this.stopRun(request.runId, request.signal ?? "SIGTERM", request.timeoutMs ?? 10_000);
@@ -888,20 +957,17 @@ export class ProprRunner {
       restrictedNetwork: false,
     };
     if (image) {
+      // The agent image is pulled, run and built for linux/amd64 only: before it is present that platform decides.
       const architecture = await this.backend.imageArchitecture(image);
-      capabilities.agentImage = {
-        image,
-        architecture,
-        execution: architecture === null ? "unknown" : architecture === info.engineArchitecture ? "native" : "emulated",
-      };
+      capabilities.agentImage = { image, architecture, execution: runnerImageExecution(info.engineArchitecture, architecture) };
     }
     return capabilities;
   }
 
   private async prepareImage(image: string): Promise<RunnerRequestMap["prepare-image"]["result"]> {
-    if (!/@sha256:[a-f0-9]{64}$/.test(image)) throw new Error(`Images are prepared by digest (name@sha256:...), not ${image}`);
-    await this.backend.pullImage(image, line => this.log(`pull ${image}: ${line}`));
-    return { image, architecture: await this.backend.imageArchitecture(image) };
+    if (!isDigestImageReference(image)) throw new Error(`Images are prepared by digest (name@sha256:...), not ${image}`);
+    const architecture = await ensureAgentImage(this.backend, image, line => this.log(`pull ${image}: ${line}`));
+    return { image, architecture, user: await this.backend.imageUser(image) };
   }
 
   private requireRun(runId: string): ActiveRun {
@@ -966,7 +1032,7 @@ export class ProprRunner {
     const leaseMs = request.leaseMs ?? DEFAULT_RUNNER_LEASE_MS;
     const run = this.newRun({
       runId, container, leaseExpiresAt: this.now() + leaseMs, state: "created", exitCode: null,
-      streamOffsets: { stdout: 0, stderr: 0 },
+      streamOffsets: { stdout: 0, stderr: 0 }, image: spec.profile.image,
       ...(spec.workspace.mode === "clone" && spec.workspace.clone ? { resultDir: spec.workspace.clone.resultDir } : {}),
     }, dir, RunSpool.create(join(dir, "spool"), this.spoolOptions()), false);
     this.runs.set(runId, run);
@@ -986,16 +1052,29 @@ export class ProprRunner {
     const proceed = () => {
       if (!this.live(run)) throw new RunCancelledError(`Run ${runId} was removed while it was starting`);
     };
+    // Pruning leaves the run's image alone until its container exists (the engine then refuses to remove it).
+    let releaseImage = () => {};
     try {
-      if (await this.backend.imageArchitecture(spec.profile.image) === null) {
+      const image = await this.runtimeImages.beginStart(spec.profile.image);
+      releaseImage = image.release;
+      if (!image.present) {
         proceed();
+        // A derived runtime package image exists only on this runner: it is never pulled from a registry.
+        if (isRunnerRuntimeImage(spec.profile.image)) {
+          throw new Error(`Runtime package image ${spec.profile.image} is not present on the runner; the next run's preparation builds it again`);
+        }
         // `pull: 'never'` runs only an image already present: a missing one fails the start, unpulled.
         if (spec.pull === "never") throw new Error(`Image ${spec.profile.image} is not present on the runner and the run's pull policy is never`);
         this.emit(run, { kind: "startup", step: "pull", status: "started", detail: spec.profile.image });
-        await this.backend.pullImage(spec.profile.image, line => this.emit(run, { kind: "startup", step: "pull", status: "progress", detail: line }));
+        try {
+          await this.backend.pullImage(spec.profile.image, line => this.emit(run, { kind: "startup", step: "pull", status: "progress", detail: line }));
+        } catch (error) {
+          throw new Error(agentImagePullRefusal(spec.profile.image, errorMessage(error)));
+        }
         this.emit(run, { kind: "startup", step: "pull", status: "completed" });
       }
       proceed();
+      this.runtimeImages.touch(spec.profile.image);
       this.emit(run, { kind: "startup", step: "create", status: "started" });
       const envFile = join(dir, "env");
       writeFileSync(envFile, runnerEnvFileContent(spec), { mode: 0o600 });
@@ -1008,6 +1087,7 @@ export class ProprRunner {
         this.addOrphan(container);
       } finally {
         rmSync(envFile, { force: true });
+        releaseImage();
       }
       proceed();
       this.emit(run, { kind: "lifecycle", state: "created" });
@@ -1032,6 +1112,7 @@ export class ProprRunner {
       this.orphans.delete(container);
       this.saveOrphans();
     } catch (error) {
+      releaseImage();
       run.attachment?.detach();
       const cancelled = !this.live(run);
       if (!cancelled) {
@@ -1755,6 +1836,7 @@ export class ProprRunner {
     const persisted: PersistedRun = {
       runId: run.runId, container: run.container, leaseExpiresAt: run.leaseExpiresAt, state: run.state,
       exitCode: run.exitCode, streamOffsets: run.streamOffsets, ...(run.resultDir ? { resultDir: run.resultDir } : {}),
+      ...(run.image ? { image: run.image } : {}),
     };
     writeJsonAtomic(join(run.dir, RUN_FILE), persisted);
   }

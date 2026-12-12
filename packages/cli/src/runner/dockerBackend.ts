@@ -4,12 +4,13 @@
  * `DOCKER_HOST` and contexts are honoured as the CLI honours them).
  */
 import { spawn } from "node:child_process";
-import { CONTAINER_CGROUP_REPORT_SCRIPT, parseCgroupReport, parseDockerStatsLine, type ComputeUsageSample } from "@propr/shared";
+import { CONTAINER_CGROUP_REPORT_SCRIPT, RUNNER_AGENT_IMAGE_PLATFORM, parseCgroupReport, parseDockerStatsLine, type ComputeUsageSample } from "@propr/shared";
 import {
   normalizeArchitecture,
   type BackendAttachment,
   type BackendContainer,
   type BackendEngineInfo,
+  type BackendImage,
   type BackendOutputHandlers,
   type BackendProcess,
   type RunnerExecutionBackend,
@@ -183,9 +184,67 @@ export class DockerRunnerBackend implements RunnerExecutionBackend {
   }
 
   async pullImage(image: string, onProgress: (line: string) => void): Promise<void> {
-    const args = ["pull", image];
+    const args = ["pull", "--platform", RUNNER_AGENT_IMAGE_PLATFORM, image];
     const result = await this.docker(args, { timeoutMs: 30 * 60_000, onStdoutLine: onProgress });
     if (result.code !== 0) throw failure(args, result);
+  }
+
+  async imageUser(image: string): Promise<string | null> {
+    const args = ["image", "inspect", "--format", "{{json .Config.User}}", image];
+    const result = await this.docker(args);
+    if (result.code !== 0) {
+      if (notFound(result.stderr)) return null;
+      throw failure(args, result);
+    }
+    try {
+      const user = JSON.parse(result.stdout.toString("utf8").trim() || '""') as unknown;
+      return typeof user === "string" ? user : "";
+    } catch {
+      return "";
+    }
+  }
+
+  async runOnce(image: string, argv: readonly string[]): Promise<void> {
+    const [entrypoint, ...rest] = argv;
+    if (!entrypoint) throw new Error("A probe needs a command");
+    const args = ["run", "--rm", "--pull", "never", "--platform", RUNNER_AGENT_IMAGE_PLATFORM, "--network", "none", "--entrypoint", entrypoint, image, ...rest];
+    const result = await this.docker(args, { timeoutMs: 120_000 });
+    if (result.code !== 0) throw failure(args, result);
+  }
+
+  async buildImage(tag: string, dockerfile: string, labels: Record<string, string>, onProgress: (line: string) => void): Promise<string> {
+    const args = ["build", "--pull=false", "--platform", RUNNER_AGENT_IMAGE_PLATFORM,
+      ...Object.entries(labels).flatMap(([key, value]) => ["--label", `${key}=${value}`]), "-t", tag, "-"];
+    const result = await this.docker(args, { input: Buffer.from(dockerfile, "utf8"), timeoutMs: 30 * 60_000, onStdoutLine: onProgress });
+    const log = `${result.stdout.toString("utf8")}\n${result.stderr}`.trim();
+    if (result.code !== 0) throw new Error(`docker build failed: ${log.split("\n").slice(-20).join("\n") || `exit ${result.code}`}`);
+    return log;
+  }
+
+  async listImages(labels: Record<string, string>): Promise<BackendImage[]> {
+    const args = ["image", "ls", "--no-trunc", "--format", "{{.Repository}}:{{.Tag}}",
+      ...Object.entries(labels).flatMap(([key, value]) => ["--filter", `label=${key}=${value}`])];
+    const result = await this.docker(args);
+    if (result.code !== 0) throw failure(args, result);
+    const references = [...new Set(result.stdout.toString("utf8").split("\n").map(line => line.trim()).filter(line => line && !line.endsWith(":<none>")))];
+    const images: BackendImage[] = [];
+    for (const reference of references) {
+      const inspected = await this.docker(["image", "inspect", "--format", "{{json .Created}}\t{{json .Config.Labels}}", reference]);
+      if (inspected.code !== 0) continue;
+      const [created = '""', encodedLabels = "null"] = inspected.stdout.toString("utf8").trim().split("\t");
+      let createdAt = 0;
+      let imageLabels: Record<string, string> = {};
+      try { createdAt = Date.parse(JSON.parse(created) as string) || 0; } catch { createdAt = 0; }
+      try { imageLabels = (JSON.parse(encodedLabels) as Record<string, string> | null) ?? {}; } catch { imageLabels = {}; }
+      images.push({ reference, createdAt, labels: imageLabels });
+    }
+    return images;
+  }
+
+  async removeImage(reference: string): Promise<void> {
+    const args = ["image", "rm", reference];
+    const result = await this.docker(args);
+    if (result.code !== 0 && !notFound(result.stderr) && !/being used by|is using its referenced image|conflict/i.test(result.stderr)) throw failure(args, result);
   }
 
   async create(args: string[]): Promise<void> {

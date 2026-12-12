@@ -21,8 +21,8 @@
  */
 import type { DockerRenderableRunSpec } from './agentRunDocker.js';
 
-/** Protocol version this build speaks. */
-export const RUNNER_PROTOCOL_VERSION = 1;
+/** Version 2 requires probe-image and build-runtime-image; v1 cannot safely start these runs. */
+export const RUNNER_PROTOCOL_VERSION = 2;
 /** Protocol versions an instance of this build accepts from a runner. */
 export const SUPPORTED_RUNNER_PROTOCOL_VERSIONS: readonly number[] = [RUNNER_PROTOCOL_VERSION];
 
@@ -48,6 +48,103 @@ export type RunnerStream = 'stdout' | 'stderr';
 
 /** Whether the agent image runs natively on the runner's Docker engine or under emulation. */
 export type RunnerImageExecution = 'native' | 'emulated' | 'unknown';
+
+/**
+ * The agent image is built for linux/amd64 only (`Dockerfile.agent` pins
+ * `AGENT_PLATFORM`). A runner passes this platform to every pull, run and
+ * build, so an arm64 engine never resolves another manifest of a multi-arch
+ * reference, nor builds a derived image that mixes architectures.
+ */
+export const RUNNER_AGENT_IMAGE_PLATFORM = 'linux/amd64';
+export const RUNNER_AGENT_IMAGE_ARCHITECTURE = 'amd64';
+
+/** Command the run probe starts the agent image with: it only proves the image's binaries execute on this engine. */
+export const RUNNER_IMAGE_PROBE_COMMAND: readonly string[] = ['true'];
+
+/** Labels on derived runtime package images a runner builds, so it finds, reuses and prunes its own. */
+export const RUNNER_RUNTIME_IMAGE_LABELS = {
+    marker: 'dev.propr.runner.runtime-image',
+    baseDigest: 'dev.propr.runner.base-digest',
+    packagesDigest: 'dev.propr.runner.packages-digest',
+} as const;
+/** Repository of derived runtime package images on a runner. */
+export const RUNNER_RUNTIME_IMAGE_REPOSITORY = 'propr/runner-runtime';
+/** How long a runner keeps a derived image no run used. */
+export const DEFAULT_RUNNER_RUNTIME_IMAGE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+// Docker's reference grammar (distribution/reference): an optional registry host (`host[:port]/`),
+// lowercase path components joined by `.`, `_`, `__` or dashes, an optional tag, then the digest.
+const REFERENCE_DOMAIN_COMPONENT = '(?:[a-zA-Z0-9]|[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9])';
+const REFERENCE_DOMAIN = `${REFERENCE_DOMAIN_COMPONENT}(?:\\.${REFERENCE_DOMAIN_COMPONENT})*(?::[0-9]+)?`;
+const REFERENCE_PATH_COMPONENT = '[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*';
+const REFERENCE_TAG = '[\\w][\\w.-]{0,127}';
+const DIGEST_REFERENCE = new RegExp(
+    `^(?:${REFERENCE_DOMAIN}/)?${REFERENCE_PATH_COMPONENT}(?:/${REFERENCE_PATH_COMPONENT})*(?::${REFERENCE_TAG})?@sha256:[a-f0-9]{64}$`,
+);
+const PACKAGES_DIGEST = /^[a-f0-9]{16,64}$/;
+
+/** Whether `image` names an image by digest (`name@sha256:<64 hex>`, a tag before the digest allowed). */
+export function isDigestImageReference(image: string): boolean {
+    return DIGEST_REFERENCE.test(image);
+}
+
+/** Execution of the agent image on an engine of `engineArchitecture`: the image platform is fixed. */
+export function runnerImageExecution(engineArchitecture: string, imageArchitecture: string | null = RUNNER_AGENT_IMAGE_ARCHITECTURE): RunnerImageExecution {
+    if (!engineArchitecture) return 'unknown';
+    return (imageArchitecture ?? RUNNER_AGENT_IMAGE_ARCHITECTURE) === engineArchitecture ? 'native' : 'emulated';
+}
+
+/**
+ * The derived runtime package image for `baseImage` (by digest) and a package
+ * list digest: one tag per pair, so a run reuses it and a changed list (or a
+ * new agent image) gets a new one.
+ */
+export function runnerRuntimeImageTag(baseImage: string, packagesDigest: string): string {
+    const digest = /@sha256:([a-f0-9]{64})$/.exec(baseImage)?.[1];
+    if (!digest) throw new Error(`Derived runtime images are built from an image by digest (name@sha256:...), not ${baseImage}`);
+    if (!PACKAGES_DIGEST.test(packagesDigest)) throw new Error(`Invalid package list digest: ${packagesDigest}`);
+    return `${RUNNER_RUNTIME_IMAGE_REPOSITORY}:${digest.slice(0, 16)}-${packagesDigest.slice(0, 16)}`;
+}
+
+/** Whether `image` is a derived runtime package image (built on the runner, never pulled from a registry). */
+export function isRunnerRuntimeImage(image: string): boolean {
+    return image.startsWith(`${RUNNER_RUNTIME_IMAGE_REPOSITORY}:`);
+}
+
+/** How to let an engine run linux/amd64 images, for the host the runner reports. */
+export function agentImageEmulationAdvice(os: string, engineOperatingSystem?: string): string {
+    const desktop = os === 'darwin' || /docker desktop/i.test(engineOperatingSystem ?? '');
+    if (desktop) {
+        return 'In Docker Desktop, open Settings > General and turn on "Use Rosetta for x86_64/amd64 emulation on Apple Silicon" '
+            + '(or keep the default QEMU emulation), apply and restart, then test the runner again.';
+    }
+    return 'Install amd64 emulation on the host with `docker run --privileged --rm tonistiigi/binfmt --install amd64` '
+        + '(or your distribution\'s qemu-user-static and binfmt-support packages), then test the runner again.';
+}
+
+/** Why the agent image did not start on a runner, and how to enable emulation there. */
+export function agentImageProbeRefusal(input: { image: string; engineArchitecture: string; os: string; engineOperatingSystem?: string; reason: string }): string {
+    const reason = input.reason.trim().split('\n').filter(Boolean).slice(-3).join(' ').slice(0, 500);
+    return `The agent image ${input.image} is ${RUNNER_AGENT_IMAGE_PLATFORM} only and did not start on this runner's ${input.engineArchitecture || 'unknown'} Docker engine`
+        + `${reason ? ` (${reason})` : ''}. ${agentImageEmulationAdvice(input.os, input.engineOperatingSystem)}`;
+}
+
+/** Why a runner could not pull the agent image the instance named. */
+export function agentImagePullRefusal(image: string, reason: string): string {
+    const detail = reason.trim().split('\n').filter(Boolean).slice(-3).join(' ').slice(0, 500);
+    const registry = image.includes('/') && /[.:]|^localhost$/.test(image.split('/')[0]) ? image.split('/')[0] : 'docker.io';
+    return `The runner could not pull the agent image ${image} (${RUNNER_AGENT_IMAGE_PLATFORM}) from ${registry}${detail ? `: ${detail}` : ''}. `
+        + `Check that the runner host reaches ${registry} and, for a private registry, is logged in (docker login ${registry}).`;
+}
+
+/** What the run probe found: the image started, natively or under emulation. */
+export interface RunnerImageProbe {
+    image: string;
+    /** The image's architecture as the engine records it. */
+    architecture: string | null;
+    engineArchitecture: string;
+    execution: Exclude<RunnerImageExecution, 'unknown'>;
+}
 
 export interface RunnerCapabilities {
     runnerId: string;
@@ -184,7 +281,19 @@ export interface RunnerInspection {
 /** Requests the instance sends, keyed by operation. */
 export interface RunnerRequestMap {
     capabilities: { request: { op: 'capabilities'; image?: string }; result: RunnerCapabilities };
-    'prepare-image': { request: { op: 'prepare-image'; image: string }; result: { image: string; architecture: string | null } };
+    /** Pulls the image by digest (for {@link RUNNER_AGENT_IMAGE_PLATFORM}) unless present; `user` is its configured USER. */
+    'prepare-image': { request: { op: 'prepare-image'; image: string }; result: { image: string; architecture: string | null; user?: string | null } };
+    /** Pulls the image when missing and starts it with {@link RUNNER_IMAGE_PROBE_COMMAND}; fails with {@link agentImageProbeRefusal}'s message. */
+    'probe-image': { request: { op: 'probe-image'; image: string }; result: RunnerImageProbe };
+    /**
+     * Builds (or reuses) the derived image of `baseImage` with the runtime
+     * packages, tagged {@link runnerRuntimeImageTag}. `dockerfile` is the
+     * instance's generated Dockerfile; it must start `FROM <baseImage>`.
+     */
+    'build-runtime-image': {
+        request: { op: 'build-runtime-image'; baseImage: string; packagesDigest: string; dockerfile: string };
+        result: { image: string; reused: boolean };
+    };
     start: {
         request: {
             op: 'start';
@@ -283,7 +392,7 @@ export function negotiateRunnerProtocol(
     const instanceVersions = supported.length === 1 ? `version ${supported[0]}` : `versions ${supported.join(', ')}`;
     return {
         ok: false,
-        message: `Runner protocol version ${String(runnerVersion)} is not supported: this instance supports runner protocol ${instanceVersions}.`,
+        message: `Runner protocol version ${String(runnerVersion)} is not supported: this instance supports runner protocol ${instanceVersions}. Upgrade the runner and instance together, then restart the runner.`,
     };
 }
 

@@ -5,7 +5,7 @@ import { describe, test } from 'node:test';
 import ssh2 from 'ssh2';
 import WebSocket, { createWebSocketStream } from 'ws';
 import { RUNNER_SESSION_CLOSE, RUNNER_SESSION_FORWARD_HOST, RUNNER_SESSION_FORWARD_PORT, RUNNER_SESSION_SUBPROTOCOL } from '@propr/shared';
-import { RunnerNotConnectedError, idleActivity, openRunnerChannel } from '@propr/core';
+import { RunnerNotConnectedError, RunnerProbeUnsupportedError, idleActivity, openRunnerChannel, probeRunnerAgentImage } from '@propr/core';
 import { runnerSessionAdvertiseUrl } from '../runnerSessionSetup.js';
 import { DialOutConnector, DialOutRefusedError, type DialOutStatus } from '../../cli/src/runner/dialOut.js';
 import { opensshPrivateKeyText, pinnedHostKeyBlob, runnerKeyPath, runnerConfigPath } from '../../cli/src/runner/joinConfig.js';
@@ -79,6 +79,65 @@ describe('dial-out runner transport', () => {
         channel.close();
         connector!.stop();
         await running;
+    });
+
+    test('the connection test probes the agent image through a probe channel, beside the worker connection, which it never replaces', async () => {
+        const api = await startApi();
+        const joined = await enrolledRunner(api);
+        const simulator = new DockerSimulator();
+        simulator.images.set(IMAGE, 'amd64');
+        simulator.engine = { ...simulator.engine, engineArchitecture: 'arm64' };
+        let connector: DialOutConnector | undefined;
+        const running = runDialOutRunner({
+            config: joined.config, key: joined.key, stateDir: dialOutStateDir(configDir, joined.config),
+            spoolCapBytes: 1024 * 1024, graceMs: 60_000, backend: simulator, log: () => undefined,
+            handleSignals: false, dialOut: FAST_DIAL, onConnector: created => { connector = created; },
+            sampleIntervalMs: 0, leaseCheckMs: 20,
+        });
+        await eventually(() => api.hub.hasSession('laptop'), 5_000, 'the runner session');
+        const channel = await openRunnerChannel('laptop', { directory, hub: undefined, environment: secretEnvironment });
+        const worker = new TestInstance(channel);
+        await worker.hello;
+
+        // From another process (through the API holding the session), and in the API process itself.
+        const remote = await probeRunnerAgentImage('laptop', IMAGE, { directory, hub: undefined, environment: secretEnvironment });
+        assert.deepEqual(remote, { ok: true, probe: { image: IMAGE, architecture: 'amd64', engineArchitecture: 'arm64', execution: 'emulated' } });
+        const local = await probeRunnerAgentImage('laptop', IMAGE, { directory, hub: api.hub, environment: secretEnvironment });
+        assert.equal(local.ok, true);
+        // A runner that cannot start the image answers with its refusal.
+        simulator.runError = 'exec format error';
+        const refused = await probeRunnerAgentImage('laptop', IMAGE, { directory, hub: undefined, environment: secretEnvironment });
+        assert.equal(refused.ok, false);
+        assert.match(refused.ok ? '' : refused.error, /linux\/amd64 only/);
+        simulator.runError = undefined;
+
+        // The worker's protocol connection is still the runner's: requests on it keep being answered.
+        assert.equal(channel.closed, false);
+        const capabilities = await worker.request<'capabilities'>({ op: 'capabilities' });
+        assert.equal(capabilities.docker.engineArchitecture, 'arm64');
+        assert.deepEqual(worker.violations, []);
+
+        channel.close();
+        connector!.stop();
+        await running;
+    });
+
+    test('a runner that predates probe channels is reported as such, and its protocol connection is left alone', async () => {
+        const api = await startApi();
+        const joined = await enrolledRunner(api);
+        const channels: unknown[] = [];
+        const connector = new DialOutConnector({
+            instanceUrl: api.url, runnerId: joined.config.runnerId,
+            privateKey: opensshPrivateKeyText(joined.key.privateKey), hostKeyBlob: pinnedHostKeyBlob(joined.config.hostKey),
+            onChannel: stream => { channels.push(stream); }, log: () => undefined, ...FAST_DIAL,
+        });
+        const running = connector.run();
+        await eventually(() => api.hub.hasSession('laptop'), 5_000, 'the runner session');
+        await assert.rejects(probeRunnerAgentImage('laptop', IMAGE, { directory, hub: undefined, environment: secretEnvironment }), RunnerProbeUnsupportedError);
+        await assert.rejects(probeRunnerAgentImage('laptop', IMAGE, { directory, hub: api.hub, environment: secretEnvironment }), RunnerProbeUnsupportedError);
+        assert.equal(channels.length, 0, 'no protocol channel was opened');
+        connector.stop();
+        await running.catch(() => undefined);
     });
 
     test('a wrong key for the claimed runner id is refused', async () => {
