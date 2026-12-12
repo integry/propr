@@ -19,7 +19,8 @@ import { noteAgentTankUsageEnabled } from './usageHistory/useUsageMetricHistory'
 import { describeFreshness, useMinuteClock, type UsageFreshness } from './agentTankUsageFreshness';
 import { UsageLoadingPlaceholder } from './AgentTankUsagePlaceholder';
 import { useRememberUsageShown } from './agentTankUsageShown';
-import { AgentRowStatus, humanizeQuotaError, staleQuotaFailure } from './AgentTankRowStatus';
+import { AgentRowStatus } from './AgentTankRowStatus';
+import { rowQuotaErrorDetail } from './agentTankQuotaError';
 import { usageSummary, usageSummaryTitle } from './agentTankSummaryItems';
 import { UsageSummaryItems } from './AgentTankUsageSummary';
 
@@ -100,6 +101,18 @@ const MetricRow: React.FC<MetricRowProps> = ({ metric, compact = false }) => (
   </div>
 );
 
+const RowChevron: React.FC<{ expanded: boolean }> = ({ expanded }) => {
+  const Icon = expanded ? ChevronDown : ChevronRight;
+  return <Icon className={`${SIDEBAR_ICON_STROKE_CLASS} w-3 h-3 text-gray-400`} strokeWidth={SIDEBAR_ICON_STROKE_WIDTH} />;
+};
+
+// Why an expanded row's quota could not be fetched.
+const RowQuotaError: React.FC<{ expanded: boolean; detail?: string }> = ({ expanded, detail }) => expanded && detail ? (
+  <p className="mt-1 pl-[22px] text-[10px] leading-snug text-red-600/90" data-testid="usage-row-error">
+    {detail}
+  </p>
+) : null;
+
 interface AgentRowProps {
   agent: AgentUsageData;
   expanded: boolean;
@@ -115,9 +128,7 @@ interface AgentRowProps {
 export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, collapsible = true, staleTitle: stale }) => {
   const metrics = getAllMetrics(agent);
   const primaryMetric = getPrimaryMetric(agent);
-  const staleFailure = staleQuotaFailure(agent.name, stale);
-  const quotaErrorRaw = agent.authError === 'expired' ? undefined : (agent.error || staleFailure);
-  const quotaErrorDetail = quotaErrorRaw ? humanizeQuotaError(quotaErrorRaw) : undefined;
+  const quotaErrorDetail = rowQuotaErrorDetail(agent, stale);
   // Every provider with usage data or a quota error is an accordion parent so
   // clicking a failing provider reveals why its quota could not be fetched.
   const expandable = collapsible && (metrics.length > 0 || Boolean(quotaErrorDetail));
@@ -159,11 +170,7 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, c
           {/* Fixed-size chevron slot keeps provider icons and labels on the same
               vertical axis. */}
           <span className="flex h-3.5 w-3.5 flex-none items-center justify-center">
-            {expandable && (
-              expanded
-                ? <ChevronDown className={`${SIDEBAR_ICON_STROKE_CLASS} w-3 h-3 text-gray-400`} strokeWidth={SIDEBAR_ICON_STROKE_WIDTH} />
-                : <ChevronRight className={`${SIDEBAR_ICON_STROKE_CLASS} w-3 h-3 text-gray-400`} strokeWidth={SIDEBAR_ICON_STROKE_WIDTH} />
-            )}
+            {expandable && <RowChevron expanded={expanded} />}
           </span>
           <ProviderLogo provider={agent.name} className="w-3.5 h-3.5 flex-none" />
           <span className="min-w-0 truncate text-xs leading-none" title={displayName}>{displayName}</span>
@@ -174,11 +181,7 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, c
         <AgentRowStatus agent={agent} primaryMetric={primaryMetric} expanded={expanded} quotaErrorDetail={quotaErrorDetail} />
       </div>
 
-      {expanded && quotaErrorDetail && (
-        <p className="mt-1 pl-[22px] text-[10px] leading-snug text-red-600/90" data-testid="usage-row-error">
-          {quotaErrorDetail}
-        </p>
-      )}
+      <RowQuotaError expanded={expanded} detail={quotaErrorDetail} />
 
       {/* Expanded details. The threading rail is drawn as one segment per
           child, each anchored to its own relative row: full-height (top-0

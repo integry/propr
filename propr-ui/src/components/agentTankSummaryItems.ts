@@ -1,7 +1,8 @@
 import type { AgentUsageData } from '../api/revertApi';
 import { getPrimaryMetric, getProviderDisplayName } from './agentTankMetrics';
 import type { UsageFreshness } from './agentTankUsageFreshness';
-import { LOGIN_EXPIRED_LABEL, staleQuotaFailure } from './AgentTankRowStatus';
+import { LOGIN_EXPIRED_LABEL } from './AgentTankRowStatus';
+import { staleQuotaFailure } from './agentTankQuotaError';
 
 export interface SummaryItem {
   name: string;
