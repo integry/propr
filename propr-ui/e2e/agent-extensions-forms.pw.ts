@@ -176,9 +176,10 @@ for (const width of [1440, 390]) {
     await expect(add).toBeEnabled();
     expect(requests).toEqual([]);
 
-    // The standard Settings control: the same height as the other Settings fields.
+    // The standard Settings control: the same height as the other Settings fields,
+    // which grow to a 44px touch target at phone widths.
     const box = await url.boundingBox();
-    expect(box!.height).toBeLessThanOrEqual(36);
+    expect(box!.height).toBeLessThanOrEqual(width < 640 ? 44 : 36);
 
     // The long repository list has a filter and shows whole rows.
     const limit = form.getByRole('group', { name: 'Limit to repositories' });
