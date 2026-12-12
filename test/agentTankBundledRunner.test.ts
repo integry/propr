@@ -806,6 +806,16 @@ test('host-only Claude is probed read-only once the host refresh has persisted n
     assert.equal(dockerRuns[0][dockerRuns[0].indexOf('--entrypoint') + 1], 'node');
 });
 
+test('a daemon-side pasted token admits Claude without sending a secret or staging an unrelated file login', async () => {
+    configureHostOnlyClaude();
+    dockerResultQueue = [hostRefreshResult('pasted')];
+    const statuses = await refreshBundledStatuses();
+    assert.ok(statuses?.claude);
+    assert.ok(dockerRuns[1].includes('PROPR_AGENT_TANK_REQUIRE_PASTED_TOKEN=1'));
+    assert.equal(dockerExtraEnv[1]?.CLAUDE_CODE_OAUTH_TOKEN, undefined);
+    assert.ok(bindMounts(dockerRuns[1]).includes(mountSpec(HOST_ONLY_CLAUDE, '/home/node/.claude')));
+});
+
 test('a failed host refresh hands its cooldown to the next one', async () => {
     configureHostOnlyClaude();
     dockerResultQueue = [hostRefreshResult('failed')];

@@ -14,7 +14,7 @@ import {
     settleClaudeHostRefresh,
     type ClaudeOAuthRefreshStatus,
 } from './agentTankClaudeOAuthRefresh.js';
-import { noteClaudeProbeRefresh } from './agentTankClaudeLoginOutcome.js';
+import { noteClaudeProbeRefresh, stageClaudeProbeLogin, type ClaudeProbeLogin } from './agentTankClaudeLoginOutcome.js';
 import { isUsableAgentTankStatus, type AgentStatusResponse } from './agentTankTypes.js';
 import { backendSharesHostFilesystem, mountField } from './agentTankBundledMounts.js';
 import { CLAUDE_CREDENTIALS_UNUSABLE_ISSUE, PROBEABLE_CLAUDE_STATUSES } from './agentTankBundledRemote.js';
@@ -41,7 +41,7 @@ function readPastedClaudeOAuthToken(hostPath: string): string | undefined {
 }
 
 /** The account's long-lived Claude token, from its env vars or a pasted `settings.json`. */
-export function resolveClaudeOAuthToken(source: BundledCredentialSource): string | undefined {
+function resolveClaudeOAuthToken(source: BundledCredentialSource): string | undefined {
     return source.agent.envVars?.CLAUDE_CODE_OAUTH_TOKEN?.trim() || readPastedClaudeOAuthToken(source.hostPath);
 }
 
@@ -145,21 +145,36 @@ async function refreshClaudeCredentials(
  * would then retry the refresh inside the container: traffic the cooldown must
  * stop, and a rotated token that dies with the container if it works.
  */
-async function claudeCredentialsProbeable(
+async function claudeProbeAuth(
     source: BundledCredentialSource,
     image: string,
     refreshTimeoutMs: number,
-): Promise<boolean> {
-    if (resolveClaudeOAuthToken(source)) return true;
+): Promise<ClaudeProbeAuth | undefined> {
+    const token = resolveClaudeOAuthToken(source);
+    if (token) return { kind: 'token', token };
     const status = await refreshClaudeCredentials(source, image, refreshTimeoutMs);
     await noteClaudeProbeRefresh(source.agent.id, source.hostPath, status);
-    if (PROBEABLE_CLAUDE_STATUSES.has(status)) return true;
+    if (status === 'pasted') return { kind: 'mounted' };
+    if (PROBEABLE_CLAUDE_STATUSES.has(status)) return { kind: 'login' };
     logger.debug({ agentAlias: source.entry.alias, status },
         'Skipping Claude in bundled Agent Tank: credentials are not known to be usable');
-    return false;
+    return undefined;
+}
+
+type ClaudeProbeAuth = { kind: 'login' } | { kind: 'mounted' } | { kind: 'token'; token: string };
+
+// A missing mount retry may have dropped Claude from the probe. Never give
+// the remaining providers the old token or attribute a result to a file login.
+export function stageClaudeProbeAuth(source: BundledCredentialSource | undefined, auth: ClaudeProbeAuth | undefined):
+    { args: string[]; token?: string; login?: ClaudeProbeLogin } {
+    if (!source || !auth) return { args: [] };
+    if (auth.kind === 'mounted') return { args: ['-e', 'PROPR_AGENT_TANK_REQUIRE_PASTED_TOKEN=1'] };
+    if (auth.kind === 'token') return { args: ['-e', 'CLAUDE_CODE_OAUTH_TOKEN'], token: auth.token };
+    return { args: [], login: stageClaudeProbeLogin(source.agent.id, source.hostPath) };
 }
 
 export interface AdmittedProbeSources {
+    claudeAuth?: ClaudeProbeAuth;
     probeable: BundledCredentialSource[];
     /** Why each account left out keeps its last measurement on display, stale (see `recordLastKnown`). */
     unmeasured: Record<string, string>;
@@ -190,7 +205,8 @@ export async function admitBundledProbeSources(
                 admitted.backedOffAliases[provider] = source.entry.alias;
                 continue;
             }
-            if (!(await claudeCredentialsProbeable(source, image, options.refreshTimeoutMs))) {
+            admitted.claudeAuth = await claudeProbeAuth(source, image, options.refreshTimeoutMs);
+            if (!admitted.claudeAuth) {
                 admitted.unmeasured[provider] = CLAUDE_CREDENTIALS_UNUSABLE_ISSUE;
                 continue;
             }

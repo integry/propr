@@ -19,9 +19,9 @@ import {
     admitBundledProbeSources,
     recordClaudeRateLimitCooldown,
     resetClaudeRateLimitCooldown,
-    resolveClaudeOAuthToken,
+    stageClaudeProbeAuth,
 } from './agentTankClaudeProbeGate.js';
-import { noteClaudeProbeMeasured, stageClaudeProbeLogin } from './agentTankClaudeLoginOutcome.js';
+import { noteClaudeProbeMeasured } from './agentTankClaudeLoginOutcome.js';
 import { parseAgentTankStatusMap, toProprAgent, type AgentStatusResponse } from './agentTankTypes.js';
 import { buildBundledUsageView, describesConfiguredAccount, noteUnmeasured, outstandingProbeIssue, recordLastKnown, resetLastKnown, type BundledUsageView } from './agentTankBundledLastKnown.js';
 
@@ -230,8 +230,7 @@ async function runDockerProbe(
             const aliases = Object.fromEntries(entries.map(entry => [entry.provider, entry.alias]));
             // The Claude login the container is about to read from its mount.
             const claude = sources.find(source => source.entry.provider === 'claude');
-            const claudeOAuthToken = claude ? resolveClaudeOAuthToken(claude) : undefined;
-            const claudeLogin = claude && !claudeOAuthToken ? stageClaudeProbeLogin(claude.agent.id, claude.hostPath) : undefined;
+            const auth = stageClaudeProbeAuth(claude, admitted.claudeAuth);
 
             const result = await executeDockerCommand('docker', [
                 'run', '--rm', '--user', '0:0', '--entrypoint', '/bin/sh',
@@ -241,7 +240,7 @@ async function runDockerProbe(
                 '--name', `propr-agent-tank-${randomBytes(6).toString('hex')}`,
                 '-e', 'PROPR_AGENT_TYPE=agent-tank',
                 '-e', `${CONFIG_ENV_VAR}=${buildBundledAgentTankConfig(entries)}`,
-                ...(claudeOAuthToken ? ['-e', 'CLAUDE_CODE_OAUTH_TOKEN'] : []),
+                ...auth.args,
                 ...buildCredentialMountArgs(sources),
                 image,
                 // `sh -c <script> <$0> <$1>`: the config path is passed as an
@@ -252,7 +251,7 @@ async function runDockerProbe(
                 // run, but spends nothing: a run stopped at its cap still reads usage.
             ], {
                 timeout: timeoutMs(), costCapExempt: true,
-                ...(claudeOAuthToken ? { extraEnvVars: { CLAUDE_CODE_OAUTH_TOKEN: claudeOAuthToken } } : {}),
+                ...(auth.token ? { extraEnvVars: { CLAUDE_CODE_OAUTH_TOKEN: auth.token } } : {}),
                 // Read-only credential mounts and ProPR's own probe, never repository or agent code.
                 networkPolicyExempt: 'Agent Tank usage probe runs only ProPR code and reads provider usage APIs',
             });
@@ -260,7 +259,7 @@ async function runDockerProbe(
             if (result.exitCode === 0) {
                 const agents = parseBundledAgentTankOutput(result.stdout || '');
                 recordClaudeRateLimitCooldown(agents);
-                await noteClaudeProbeMeasured(claudeLogin, agents.claude, Date.now());
+                await noteClaudeProbeMeasured(auth.login, agents.claude, Date.now());
                 return {
                     agents: { ...backedOffStatuses, ...agents },
                     aliases: { ...backedOffAliases, ...aliases },

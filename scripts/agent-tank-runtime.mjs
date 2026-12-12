@@ -1,5 +1,5 @@
 /** Prepare private CLI state without giving providers write access to host credentials. */
-import { copyFileSync, chmodSync, chownSync, readdirSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, chmodSync, chownSync, lstatSync, readdirSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -23,7 +23,7 @@ export const AGY_ONBOARDING = Object.freeze({
   content: '{"onboardingComplete":true}',
 });
 
-export function prepareAgentTankRuntime(configFile) {
+export function prepareAgentTankRuntime(configFile, useClaudeToken = false) {
   const config = JSON.parse(readFileSync(configFile, 'utf8'));
   const root = mkdtempSync(join(dirname(configFile), 'runtime-'));
   chmodSync(root, 0o700);
@@ -33,7 +33,8 @@ export function prepareAgentTankRuntime(configFile) {
       if (!filenames) return entry;
       const home = join(root, String(index));
       mkdirSync(home, { mode: 0o700 });
-      for (const filename of filenames) {
+      // A token-authenticated probe must not refresh another login in its disposable copy.
+      for (const filename of entry.provider === 'claude' && useClaudeToken ? [] : filenames) {
         const source = join(entry.configPath, filename);
         if (existsSync(source)) {
           mkdirSync(dirname(join(home, filename)), { recursive: true, mode: 0o700 });
@@ -75,7 +76,8 @@ function readPastedClaudeOAuthToken(configFile) {
     const claude = Array.isArray(config?.agents) ? config.agents.find(entry => entry?.provider === 'claude') : undefined;
     if (!claude || typeof claude.configPath !== 'string') return undefined;
     const settingsPath = join(claude.configPath, 'settings.json');
-    if (!existsSync(settingsPath)) return undefined;
+    const stat = lstatSync(settingsPath);
+    if (!stat.isFile() || stat.size > 1024 * 1024) return undefined;
     const settings = JSON.parse(readFileSync(settingsPath, 'utf8'));
     const token = settings?.env?.CLAUDE_CODE_OAUTH_TOKEN;
     return typeof token === 'string' && token.trim() ? token.trim() : undefined;
@@ -88,7 +90,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   try {
     const configFile = process.argv[2];
     const pastedClaudeToken = readPastedClaudeOAuthToken(configFile);
-    const root = prepareAgentTankRuntime(configFile);
+    if (process.env.PROPR_AGENT_TANK_REQUIRE_PASTED_TOKEN === '1' && !pastedClaudeToken) {
+      throw new Error('Claude token changed after preflight');
+    }
+    const root = prepareAgentTankRuntime(configFile, Boolean(pastedClaudeToken || process.env.CLAUDE_CODE_OAUTH_TOKEN?.trim()));
     if (process.argv[3] === '--run') {
       // Root only copies the allowlisted files from read-only host mounts. All
       // provider processes run unprivileged against disposable private copies.

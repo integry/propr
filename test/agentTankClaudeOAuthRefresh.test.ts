@@ -481,6 +481,23 @@ async function tokenServer(t: TestContext, reply: () => [number, object]): Promi
     return { endpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}/`, requests: () => requests };
 }
 
+test('a pasted token in the daemon store bypasses expired file credentials without disclosing either token', async t => {
+    const dir = makeTempDir();
+    const file = writeExpired(dir);
+    const original = fs.readFileSync(file, 'utf8');
+    const settings = path.join(dir, 'settings.json');
+    fs.writeFileSync(settings, JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: 'synthetic-pasted-token' } }));
+    const { endpoint, requests } = await tokenServer(t, () => [401, {}]);
+    const stdout = await runHostScript(dir, endpoint);
+    assert.equal(requests(), 0, 'must not refresh an unrelated login when a pasted token takes precedence');
+    assert.equal(settleClaudeHostRefresh(dir, stdout), 'pasted');
+    assert.doesNotMatch(stdout, /synthetic-pasted-token|refresh-1/);
+    assert.equal(fs.readFileSync(file, 'utf8'), original);
+    fs.writeFileSync(settings, '{"env":{"CLAUDE_CODE_OAUTH_TOKEN":"  "}}');
+    assert.equal(settleClaudeHostRefresh(dir, await runHostScript(dir, endpoint)), 'failed');
+    assert.equal(requests(), 1);
+});
+
 test('the host refresh program persists rotation, honours cooldowns and prints no credentials', async (t) => {
     const dir = makeTempDir();
     const file = writeExpired(dir);
@@ -711,7 +728,7 @@ test('the host refresh program honours a lock held by the backend', async (t) =>
  */
 async function importCompiledModule(tsconfig: string): Promise<typeof import('../packages/core/src/services/agentTankClaudeOAuthRefresh.js')> {
     const root = path.resolve(import.meta.dirname, '..');
-    const sources = ['agentTankClaudeOAuthRefresh', 'agentTankClaudeRefreshRejection']
+    const sources = ['agentTankClaudeOAuthRefresh', 'agentTankClaudeRefreshRejection', 'agentTankClaudeMountedToken']
         .map(name => ({ name, path: path.join(root, `packages/core/src/services/${name}.ts`) }));
     const config = ts.getParsedCommandLineOfConfigFile(path.join(root, tsconfig), {}, {
         ...ts.sys,
