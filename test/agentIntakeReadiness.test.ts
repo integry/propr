@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import RedisMock from 'ioredis-mock';
 import { DelayedError } from 'bullmq';
 import type { AgentConfig } from '@propr/core';
+import { up as dispatchMigration } from '../packages/core/src/db/migrations/20261203000000_add_issue_dispatch.js';
 import { setPersistedConfig } from './fixtures/persistedConfig.js';
 
 process.env.NODE_ENV = 'test';
@@ -36,6 +37,7 @@ const queuedJobs = new Map<string, { name: string; id: string; data: object; rem
 const queue = {
     add: enqueue, getActive: async () => [], getWaiting: async () => [], getDelayed: async () => [],
     getJobs: async () => [...queuedJobs.values()],
+    getJob: async () => undefined,
 };
 const restore = mock.fn(async () => [label.name]);
 await mock.module('../packages/core/src/auth/githubAuth.js', { namedExports: {
@@ -72,6 +74,10 @@ await setPersistedConfig(db, 'repos_to_monitor', [{ name: repository.full_name, 
 await setPersistedConfig(db, 'primary_processing_labels', [label.name]);
 await setPersistedConfig(db, 'settings', { github_user_whitelist: [issue.user.login] });
 await loadAllConfigs();
+await db.schema.createTable('plan_issues', table => {
+    table.increments('id'); table.string('repository'); table.integer('issue_number'); table.string('status'); table.string('task_id'); table.timestamp('created_at');
+});
+await dispatchMigration(db);
 
 const agent: AgentConfig = {
     id: 'claude', alias: 'claude', type: 'claude', configPath: '/credentials/claude',

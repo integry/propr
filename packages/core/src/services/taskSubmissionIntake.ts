@@ -1,6 +1,7 @@
 import type { Knex } from 'knex';
 import { db } from '../db/connection.js';
 import type { IssueJobData } from '../queue/taskQueue.types.js';
+import { isLiveDispatch, legacyIssueJobId, readIssueDispatch } from '../queue/issueDispatch.js';
 import { acquireDispatchLock, findIssueSubmission, type TaskSubmission } from './taskSubmissionService.js';
 
 /**
@@ -13,7 +14,14 @@ export const SUBMISSION_INTAKE_JOB_NAME = 'processGitHubIssue';
 /** The attempts the route gives its intake job; exhausting them ends the intake. */
 export const SUBMISSION_INTAKE_ATTEMPTS = 3;
 
-export const submissionIntakeJobId = (owner: string, repo: string, issueNumber: number): string => `issue-${owner}-${repo}-${issueNumber}`;
+/** The intake's job ID when the issue has no dispatch record. */
+export const submissionIntakeJobId = legacyIssueJobId;
+
+/** The issue's current intake job: its dispatch's, and whether that is still to be added to the queue. */
+async function currentIntake(database: Knex, owner: string, repo: string, issueNumber: number): Promise<{ jobId: string; pending: boolean } | null> {
+  const dispatch = await readIssueDispatch(database, owner, repo, issueNumber);
+  return dispatch ? { jobId: dispatch.job_id, pending: isLiveDispatch(dispatch) && dispatch.enqueued_at === null } : null;
+}
 
 /** The queue's view of the intake job, by its ID. */
 export type IntakeJobState =
@@ -119,8 +127,8 @@ export interface IntakeFinalizerDeps {
  * Settles a submission whose intake job failed for good. BullMQ sets
  * `finishedOn` only when it moves the job to failed rather than to its retry,
  * so an attempt it will retry, however it failed, leaves the submission
- * queued. A newer delivery under the same job ID, live or finished, is the
- * submission's intake now, and decides it instead.
+ * queued. A newer delivery, live or finished, under the same job ID or as the
+ * issue's later dispatch, is the submission's intake now, and decides it instead.
  */
 export async function finalizeSubmissionIntakeFailure(job: FinalizableJob | undefined, error: Error, deps: IntakeFinalizerDeps): Promise<IntakeFinalization> {
   if (!job?.id || job.name !== SUBMISSION_INTAKE_JOB_NAME || job.data?.isChildJob || !job.data?.repoOwner || !job.data.repoName || !job.data.number) return 'ignored';
@@ -131,6 +139,8 @@ export async function finalizeSubmissionIntakeFailure(job: FinalizableJob | unde
   const jobId = job.id;
   const { timestamp, attemptsMade } = job;
   const establish = async (): Promise<IntakeFailure | null> => {
+    const dispatch = await currentIntake(database, job.data.repoOwner, job.data.repoName, job.data.number);
+    if (dispatch && dispatch.jobId !== jobId) return null;
     const current = await deps.job(jobId);
     const superseded = current.state !== 'absent' && (current.state !== 'failed' || current.timestamp !== timestamp);
     return superseded ? null : { reason: error.message, attempts: attemptsMade };
@@ -151,8 +161,11 @@ export async function finalizeSubmissionIntakeFailure(job: FinalizableJob | unde
 export async function reconcileSubmissionIntake(database: Knex, row: TaskSubmission, evidence: SubmissionIntakeEvidence): Promise<TaskSubmission> {
   if (!awaitingIntake(row)) return row;
   const [owner, repo] = row.repository.split('/');
-  const jobId = submissionIntakeJobId(owner, repo, row.issue_number!);
   const establish = async (): Promise<IntakeFailure | null> => {
+    const dispatch = await currentIntake(database, owner, repo, row.issue_number!);
+    // A dispatch whose job is still to be added is recovered: the intake has not ended.
+    if (dispatch?.pending) return null;
+    const jobId = dispatch?.jobId ?? submissionIntakeJobId(owner, repo, row.issue_number!);
     const current = await evidence.job(jobId);
     if (current.state === 'failed') return { reason: current.reason };
     if (current.state !== 'absent') return null;

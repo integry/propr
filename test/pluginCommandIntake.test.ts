@@ -189,6 +189,41 @@ await mock.module('../packages/core/src/utils/retryHandler.js', {
     },
 });
 
+// The issue's dispatch record lives in SQLite, which this suite stubs out. Its
+// stand-in keeps the queue model the tests drive: no record, one parent job ID
+// per issue, refused while a parent of the issue is active or waiting, and an
+// add whose ID is taken keeps the existing job. The record itself is covered
+// by packages/core/test/issueDispatch.test.ts.
+type StubDispatchQueue = {
+    add(name: string, data: unknown, opts: { jobId: string }): Promise<unknown>;
+    getActive(): Promise<Array<{ name: string; data: Record<string, unknown> }>>;
+    getWaiting(): Promise<Array<{ name: string; data: Record<string, unknown> }>>;
+};
+const legacyIssueJobId = (owner: string, repo: string, issueNumber: number) => `issue-${owner}-${repo}-${issueNumber}`;
+await mock.module('../packages/core/src/queue/issueDispatch.js', {
+    namedExports: {
+        legacyIssueJobId,
+        dispatchRepository: (owner: string, repo: string) => `${owner}/${repo}`.toLowerCase(),
+        isLiveDispatch: (row: { state: string }) => row.state === 'queued' || row.state === 'running',
+        readIssueDispatch: async () => undefined,
+        readIssueDispatchJobData: async (
+            queue: { getJob(jobId: string): Promise<{ data?: unknown } | null | undefined> },
+            { owner, repo, issueNumber }: { owner: string; repo: string; issueNumber: number },
+        ) => (await queue.getJob(legacyIssueJobId(owner, repo, issueNumber)))?.data,
+        enqueueIssueDispatch: async (
+            { owner, repo, issueNumber, data }: { owner: string; repo: string; issueNumber: number; data: unknown },
+            { queue, retryAdd = add => add() }: { queue: StubDispatchQueue; retryAdd?: (add: () => Promise<unknown>) => Promise<unknown> },
+        ) => {
+            const jobId = legacyIssueJobId(owner, repo, issueNumber);
+            const live = [...await queue.getActive(), ...await queue.getWaiting()].some(job => job.name === 'processGitHubIssue'
+                && job.data.number === issueNumber && job.data.repoOwner === owner && job.data.repoName === repo && !job.data.isChildJob);
+            if (live) return { outcome: 'already_queued', jobId };
+            await retryAdd(() => queue.add('processGitHubIssue', data, { jobId }));
+            return { outcome: 'enqueued', jobId, dispatchId: 'dispatch' };
+        },
+    },
+});
+
 // Import module under test AFTER mocks
 const { processCommentEvent, setUltrafixDeps } = await import('../packages/core/src/webhook/commentEventHandler.js');
 const { processIssueCommentCommand } = await import('../packages/core/src/webhook/issueCommentCommands.js');

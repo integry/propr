@@ -15,6 +15,9 @@ import {
   buildDynamicLlmLabel,
   buildAgentModelLlmLabel,
   getIssueQueue,
+  enqueueIssueDispatch,
+  type DispatchQueue,
+  type IssueDispatchResult,
   generateCorrelationId,
   withRetry,
   retryConfigs,
@@ -68,11 +71,11 @@ export async function enqueueIssueImplementationJob(params: {
   retryRequesterId?: string;
   retryCommentId?: number;
   retryPublishedAt?: number;
-}): Promise<void> {
+  /** The plan whose issue waits for this run. */
+  draftId?: string;
+}): Promise<IssueDispatchResult> {
   const { owner, repo, issueNumber, userId, triggeringLabel } = params;
-  const queue = await getIssueQueue();
-  const jobId = `issue-${owner}-${repo}-${issueNumber}`;
-  await queue.add('processGitHubIssue', {
+  const result = await enqueueIssueDispatch({ owner, repo, issueNumber, ...(params.draftId ? { draftId: params.draftId } : {}), data: {
     repoOwner: owner,
     repoName: repo,
     number: issueNumber,
@@ -82,13 +85,11 @@ export async function enqueueIssueImplementationJob(params: {
     ...(params.retryCommentId ? { retryCommentId: params.retryCommentId } : {}),
     ...(params.retryPublishedAt ? { retryPublishedAt: params.retryPublishedAt } : {}),
     correlationId: params.correlationId || generateCorrelationId()
-  }, {
-    jobId,
-    attempts: 3,
-    backoff: { type: 'exponential', delay: 2000 },
-    removeOnComplete: true,
-    removeOnFail: true
-  });
+  } }, { queue: await getIssueQueue() as DispatchQueue });
+  if (result.outcome === 'already_queued') {
+    logger.info({ owner, repo, issueNumber, jobId: result.jobId }, 'A dispatch of this issue is already queued or running; it keeps the request');
+  }
+  return result;
 }
 
 async function publishImplementationLabels(params: {
@@ -223,9 +224,9 @@ export async function handleMultiAgentImplementation(params: MultiAgentParams): 
   });
 
   try {
-    await enqueueIssueImplementationJob({ owner, repo, issueNumber, userId: params.userId, triggeringLabel: implementLabel });
+    await enqueueIssueImplementationJob({ owner, repo, issueNumber, userId: params.userId, triggeringLabel: implementLabel, draftId });
   } catch (err) {
-    labelLogger.warn({ error: (err as Error).message }, 'Issue enqueue failed; relies on webhook or polling being enabled to process the labeled issue');
+    labelLogger.warn({ error: (err as Error).message }, 'Issue enqueue failed; a recorded dispatch is recovered, otherwise webhook or polling processes the labeled issue');
   }
 
   const primaryModel = models[0];
@@ -277,9 +278,9 @@ export async function handleSingleAgentImplementation(params: SingleAgentParams)
   });
 
   try {
-    await enqueueIssueImplementationJob({ owner, repo, issueNumber, userId: params.userId, triggeringLabel: implementLabel });
+    await enqueueIssueImplementationJob({ owner, repo, issueNumber, userId: params.userId, triggeringLabel: implementLabel, draftId });
   } catch (err) {
-    labelLogger.warn({ error: (err as Error).message }, 'Issue enqueue failed; relies on webhook or polling being enabled to process the labeled issue');
+    labelLogger.warn({ error: (err as Error).message }, 'Issue enqueue failed; a recorded dispatch is recovered, otherwise webhook or polling processes the labeled issue');
   }
 
   // Update status and also persist agent_alias/model_name if provided

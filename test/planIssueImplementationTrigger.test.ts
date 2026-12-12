@@ -42,6 +42,11 @@ await mock.module('@propr/core', {
     getIssueQueue: async () => ({
       add: async () => { events.push('enqueue'); },
     }),
+    enqueueIssueDispatch: async (request: { draftId?: string }, { queue }: { queue: { add: () => Promise<void> } }) => {
+      assert.equal(request.draftId, 'draft-id');
+      await queue.add();
+      return { outcome: 'enqueued', jobId: 'job', dispatchId: 'dispatch' };
+    },
     generateCorrelationId: () => 'correlation-id',
     withRetry: mock.fn(),
     retryConfigs: {},

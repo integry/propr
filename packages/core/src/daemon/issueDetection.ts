@@ -4,7 +4,8 @@ import type { PaginatedOctokitInstance } from '../auth/githubAuth.js';
 import logger, { generateCorrelationId } from '../utils/logger.js';
 import { handleError } from '../utils/errorHandler.js';
 import { withRetry, retryConfigs } from '../utils/retryHandler.js';
-import { getIssueQueue, type IssueJobData } from '../queue/taskQueue.js';
+import { getIssueQueue } from '../queue/taskQueue.js';
+import { enqueueIssueDispatch, readIssueDispatchJobData, type DispatchQueue, type IssueDispatchResult } from '../queue/issueDispatch.js';
 import { getPrimaryProcessingLabels, loadPrimaryProcessingLabelsFromConfig } from './configLoader.js';
 import { getGithubUserWhitelist } from '../utils/userWhitelist.js';
 import { isAuthorizedIssueTriggerActor } from './issueTriggerAuthorization.js';
@@ -189,6 +190,31 @@ function authorizeTrigger(issue: DetectedIssue, repository: string, log: Logger)
     return false;
 }
 
+async function logIssueDetectedActivity(redisClient: Redis, issue: DetectedIssue, timestamp: number, log: Logger): Promise<void> {
+    try {
+        const activity = {
+            id: `activity-${timestamp}-${issue.id}`,
+            type: 'issue_created',
+            timestamp: new Date().toISOString(),
+            repository: `${issue.repoOwner}/${issue.repoName}`,
+            issueNumber: issue.number,
+            description: `New issue #${issue.number} detected for matrix processing`,
+            status: 'info'
+        };
+        await redisClient.lpush('system:activity:log', JSON.stringify(activity));
+        await redisClient.ltrim('system:activity:log', 0, 999);
+    } catch (activityError) {
+        log.warn({ error: (activityError as Error).message }, 'Failed to log activity');
+    }
+}
+
+async function resolvePrimaryProcessingLabels(): Promise<string[]> {
+    const labels = getPrimaryProcessingLabels();
+    if (labels.length > 0) return labels;
+    await loadPrimaryProcessingLabelsFromConfig();
+    return getPrimaryProcessingLabels();
+}
+
 export async function processDetectedIssue(
     issue: DetectedIssue, correlationId: string, redisClient: Redis,
     readBlocker?: () => Promise<AgentIntakeBlocker | null>,
@@ -196,12 +222,7 @@ export async function processDetectedIssue(
     const correlatedLogger: Logger = logger.withCorrelation(correlationId);
     const repoFullName = `${issue.repoOwner}/${issue.repoName}`;
 
-    let primaryProcessingLabels = getPrimaryProcessingLabels();
-    if (primaryProcessingLabels.length === 0) {
-        await loadPrimaryProcessingLabelsFromConfig();
-        primaryProcessingLabels = getPrimaryProcessingLabels();
-    }
-
+    const primaryProcessingLabels = await resolvePrimaryProcessingLabels();
     const allExcludeLabels = excludeLabelsFor(primaryProcessingLabels);
 
     // Check for processing labels BEFORE acquiring dedup lock
@@ -280,20 +301,6 @@ export async function processDetectedIssue(
         triggeringLabel
     }, 'Detected eligible issue');
 
-    const queue = await getIssueQueue();
-    const activeJobs = await queue.getActive();
-    const waitingJobs = await queue.getWaiting();
-    const jobExists = [...activeJobs, ...waitingJobs].some(job => {
-        if (job.name !== 'processGitHubIssue') return false;
-        const { number, repoOwner, repoName, isChildJob } = job.data as IssueJobData;
-        return number === issue.number && repoOwner === issue.repoOwner && repoName === issue.repoName && !isChildJob;
-    });
-
-    if (jobExists) {
-        correlatedLogger.debug({ issueNumber: issue.number, repository: repoFullName }, 'A parent job for this issue is already active or waiting, skipping duplicate');
-        return { status: 'ignored', reason: 'job_already_queued' };
-    }
-
     correlatedLogger.info({
         issueId: issue.id,
         issueNumber: issue.number,
@@ -301,9 +308,7 @@ export async function processDetectedIssue(
         triggeringLabel
     }, 'Enqueueing parent job for matrix dispatch');
 
-    // Use consistent jobId without timestamp for deduplication - BullMQ will reject duplicates
-    const jobId = `issue-${issue.repoOwner}-${issue.repoName}-${issue.number}`;
-    const storedJobData = async (): Promise<unknown> => (await (await getIssueQueue()).getJob(jobId))?.data;
+    const storedJobData = async (): Promise<unknown> => readIssueDispatchJobData(await getIssueQueue(), { owner: issue.repoOwner, repo: issue.repoName, issueNumber: issue.number });
 
     // A plugin command that published this issue's label but failed to queue
     // its job: the label starts the job carrying that command, not ordinary work.
@@ -338,38 +343,28 @@ export async function processDetectedIssue(
             ...issueCommandJobFields(pendingCommand),
         };
 
-        const addToQueueWithRetry = (): Promise<unknown> => withRetry(
-            async () => (await getIssueQueue()).add('processGitHubIssue', issueJob, {
-                jobId,
-                attempts: 3,
-                backoff: { type: 'exponential', delay: 2000 },
-                removeOnComplete: true, // Allow new job with same ID after completion
-                removeOnFail: true,     // Allow retry by re-adding label after failure
-            }),
-            { ...retryConfigs.redis, correlationId },
-            `add_issue_to_queue_${issue.number}`
-        );
-
-        // An add whose ID is taken keeps the existing job (e.g. one delayed for a
-        // retry), so the claim is kept only once the stored job carries the command.
-        const carried = await carryClaimedIssueCommand(redisClient, pendingCommand, { add: addToQueueWithRetry, queued: issueJob, storedJobData }, correlatedLogger);
-
-        try {
-            const activity = {
-                id: `activity-${timestamp}-${issue.id}`,
-                type: 'issue_created',
-                timestamp: new Date().toISOString(),
-                repository: repoFullName,
-                issueNumber: issue.number,
-                description: `New issue #${issue.number} detected for matrix processing`,
-                status: 'info'
-            };
-            await redisClient.lpush('system:activity:log', JSON.stringify(activity));
-            await redisClient.ltrim('system:activity:log', 0, 999);
-        } catch (activityError) {
-            const err = activityError as Error;
-            correlatedLogger.warn({ error: err.message }, 'Failed to log activity');
+        // The issue's dispatch record decides whether this trigger starts a run; each run's job has an ID of its own.
+        const dispatch: { result?: IssueDispatchResult } = {};
+        const enqueue = async (): Promise<void> => {
+            dispatch.result = await enqueueIssueDispatch(
+                { owner: issue.repoOwner, repo: issue.repoName, issueNumber: issue.number, data: issueJob },
+                {
+                    queue: await getIssueQueue() as DispatchQueue,
+                    retryAdd: add => withRetry(add, { ...retryConfigs.redis, correlationId }, `add_issue_to_queue_${issue.number}`),
+                },
+            );
+        };
+        // A dispatch already queued or running keeps its own data: a claimed command
+        // is kept only once the issue's dispatch job carries it.
+        const carried = await carryClaimedIssueCommand(redisClient, pendingCommand, { add: enqueue, queued: issueJob, storedJobData }, correlatedLogger);
+        const dispatched = dispatch.result;
+        if (dispatched?.outcome === 'already_queued') {
+            correlatedLogger.debug({ issueNumber: issue.number, repository: repoFullName, jobId: dispatched.jobId }, 'A dispatch of this issue is already queued or running, skipping duplicate');
+            return { status: 'ignored', reason: 'job_already_queued' };
         }
+        const jobId = dispatched?.jobId;
+
+        await logIssueDetectedActivity(redisClient, issue, timestamp, correlatedLogger);
 
         correlatedLogger.info({
             jobId,
