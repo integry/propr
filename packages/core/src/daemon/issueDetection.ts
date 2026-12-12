@@ -7,13 +7,14 @@ import { withRetry, retryConfigs } from '../utils/retryHandler.js';
 import { admitDurableDetectedIssue, authorizeTrigger, queuedSeatConsumed } from './durableIssueDetection.js';
 import { db } from '../db/connection.js';
 import { readIssueDispatchMode } from '../queue/issueDispatchCutover.js';
-import { getIssueQueue, type IssueJobData } from '../queue/taskQueue.js';
+import { getIssueQueue } from '../queue/taskQueue.js';
 import { getPrimaryProcessingLabels, loadPrimaryProcessingLabelsFromConfig } from './configLoader.js';
 import { getGithubUserWhitelist } from '../utils/userWhitelist.js';
 import type { DetectedIssue } from '../webhook/webhookHandler.js';
 import { restoreIssueTrigger, settleWithdrawalCleanups } from '../services/taskIntent.js';
 import type { CleanupVerdict } from '../services/withdrawalCleanup.js';
-import { excludeLabelsFor, hasStaleTriggerLabels, provesTriggerReapplied, readTriggerApplicationEvidence, staleTriggerMarkers, type TriggerEvidence } from './triggerApplicationEvidence.js';
+import { excludeLabelsFor, hasStaleTriggerLabels, readTriggerApplicationEvidence, type TriggerEvidence } from './triggerApplicationEvidence.js';
+import { pollingTriggerEvidence, waitingForRetry, hasLiveIssueJob, pollReceipt } from './pollingTriggerEvidence.js';
 import { skipAgentIntake, type AgentIntakeBlocker } from '../intake/agentIntakeReadiness.js';
 import type { DeliveryDisposition } from '../intake/routingWebSocketProtocol.js';
 import { isEpicTrackingIssue } from '../services/taskPlanning/epicTrackingIssue.js';
@@ -105,47 +106,6 @@ function admissionTrigger(labels: string[], triggers: string[], renewed?: string
     return triggers.find(label => labels.includes(label));
 }
 
-type PollingEvidenceReader = (targetLabels: string[], staleMarkers?: string[]) => Promise<TriggerEvidence | null>;
-
-/**
- * Timeline evidence for a polled issue and the trigger whose application
- * requested it, so admission records that trigger rather than the first
- * configured one present. `stale` without a `renewedTrigger` is not restorable.
- */
-async function pollingTriggerEvidence(labels: string[], triggers: string[], read: PollingEvidenceReader, durableMarkers?: string[]): Promise<{ stale: boolean; evidence: TriggerEvidence | null; renewedTrigger?: string }> {
-    const present = triggers.filter(label => labels.includes(label));
-    const appliedPresent = (found: TriggerEvidence | null) => present.find(label => label.toLowerCase() === found?.appliedLabel);
-    if (durableMarkers?.length) {
-        // Only the latest application of a still-present trigger can be a
-        // renewal. Durable admission verifies the receipt again without cache.
-        const evidence = await read(present, durableMarkers);
-        const renewedTrigger = evidence?.activeApplicationId && provesTriggerReapplied(evidence) ? appliedPresent(evidence) : undefined;
-        return { stale: true, evidence, renewedTrigger };
-    }
-    const stale = !!present[0] && hasStaleTriggerLabels(labels, present[0], triggers);
-    if (!stale) {
-        const evidence = await read(triggers);
-        if (present.length < 2) return { stale, evidence };
-        // Several triggers without a stale marker (e.g. a closure obligation
-        // settled without publishing one): the request is the latest
-        // application of a present trigger. The latest application of any
-        // trigger may be of one since removed, so present ones are reread.
-        return { stale, evidence, renewedTrigger: appliedPresent(evidence) ?? appliedPresent(await read(present)) };
-    }
-    // Restoration needs an application of the trigger admission will use;
-    // another trigger's newer (possibly removed) application is not renewed
-    // intent for it. Another present trigger applied after the stale markers
-    // is a new request of its own.
-    const evidence = await read([present[0]], staleTriggerMarkers(present[0], triggers));
-    if (provesTriggerReapplied(evidence)) return { stale, evidence, renewedTrigger: present[0] };
-    for (const other of present.slice(1)) {
-        if (!hasStaleTriggerLabels(labels, other, triggers)) continue;
-        const otherEvidence = await read([other], staleTriggerMarkers(other, triggers));
-        if (provesTriggerReapplied(otherEvidence)) return { stale, evidence: otherEvidence, renewedTrigger: other };
-    }
-    return { stale, evidence };
-}
-
 // A closure whose `-cancelled` marker failed to publish still withdraws intent:
 // reopening alone must not admit the issue. Settlement failures fail closed.
 async function settleIssueWithdrawalCleanup(issue: DetectedIssue, redisClient: Redis, log: Logger): Promise<CleanupVerdict> {
@@ -222,13 +182,14 @@ async function processLegacyDetectedIssue(
     const allExcludeLabels = excludeLabelsFor(primaryProcessingLabels);
     // Only a trigger reapplication is renewed intent. Unrelated label events
     // fall through to the exclude check, which keeps cancelled issues idle.
-    if (issue.triggerReapplied && hasStaleTriggerLabels(issue.labels, triggeringLabel, primaryProcessingLabels)) {
-        const labels = await restoreIssueTrigger({ repoOwner: issue.repoOwner, repoName: issue.repoName, number: issue.number, kind: 'issue', triggeringLabel });
+    const waiting = issue.source === 'polling' && issue.labels.includes(`${triggeringLabel}-waiting`);
+    if (issue.triggerReapplied && (waiting || hasStaleTriggerLabels(issue.labels, triggeringLabel, primaryProcessingLabels))) {
+        const labels = await restoreIssueTrigger({ repoOwner: issue.repoOwner, repoName: issue.repoName, number: issue.number, kind: 'issue', triggeringLabel }, { restoreWaiting: waiting });
         if (!labels) return { status: 'ignored', reason: 'intent_not_current' };
         issue = { ...issue, labels };
     }
 
-    if (allExcludeLabels.some(excludeLabel => issue.labels.includes(excludeLabel))) {
+    if (allExcludeLabels.some(excludeLabel => issue.labels.includes(excludeLabel)) || waitingForRetry(issue, primaryProcessingLabels)) {
         correlatedLogger.debug({ issueNumber: issue.number, repository: repoFullName }, 'Issue has exclude labels, skipping');
         return { status: 'ignored', reason: 'issue_has_terminal_label' };
     }
@@ -267,16 +228,8 @@ async function processLegacyDetectedIssue(
     }, 'Detected eligible issue');
 
     const queue = await getIssueQueue();
-    const activeJobs = await queue.getActive();
-    const waitingJobs = await queue.getWaiting();
-    const jobExists = [...activeJobs, ...waitingJobs].some(job => {
-        if (job.name !== 'processGitHubIssue') return false;
-        const { number, repoOwner, repoName, isChildJob } = job.data as IssueJobData;
-        return number === issue.number && repoOwner === issue.repoOwner && repoName === issue.repoName && !isChildJob;
-    });
-
-    if (jobExists) {
-        correlatedLogger.debug({ issueNumber: issue.number, repository: repoFullName }, 'A parent job for this issue is already active or waiting, skipping duplicate');
+    if (await hasLiveIssueJob(queue, issue)) {
+        correlatedLogger.debug({ issueNumber: issue.number, repository: repoFullName }, 'An issue job is already queued or running, skipping duplicate');
         return { status: 'ignored', reason: 'job_already_queued' };
     }
 
@@ -313,8 +266,11 @@ async function processLegacyDetectedIssue(
     }
 
     try {
+        const receipt = await pollReceipt(redisClient, issue, !!pendingCommand);
+        if (!receipt) return { status: 'ignored', reason: 'duplicate_delivery' };
         const timestamp = Date.now();
         const issueJob = {
+            ...receipt,
             repoOwner: issue.repoOwner,
             repoName: issue.repoName,
             number: issue.number,
@@ -505,6 +461,7 @@ export async function fetchIssuesForRepo(
                     ...(triggeredBy ? { triggeredBy } : {}),
                     ...(labelApplier ? { triggeredById: labelApplier.userId } : {}),
                     source: 'polling' as const,
+                    ...(!durable && evidence?.activeApplicationId ? { legacyPollEventId: evidence.activeApplicationId } : {}),
                     // The stale-marker gate above already required newer trigger evidence.
                     ...(stale ? { triggerReapplied: true } : {}),
                     ...(renewedTrigger ? { renewedTrigger } : {})

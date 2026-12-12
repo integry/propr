@@ -90,6 +90,32 @@ function parentJob(data: Partial<IssueJobData> = {}): Job<IssueJobData> {
 }
 
 describe('issueJobDispatcher handleDispatch', () => {
+  test('a polled event survives dispatcher retries but cannot start another parent after terminal failure', async () => {
+    const { claimLegacyPoll } = await import('../packages/core/src/daemon/pollingTriggerEvidence.js');
+    const { queuedJobs, deps } = dispatcherFixture();
+    const receipts = new Map<string, string>();
+    const store = {
+      set: async (key: string, value: string, _mode: string, _ttl: number, when: string) => {
+        assert.equal(when, 'NX');
+        if (receipts.has(key)) return null;
+        receipts.set(key, value);
+        return 'OK';
+      },
+      get: async (key: string) => receipts.get(key) ?? null,
+    };
+    deps.claimPoll = issue => claimLegacyPoll(store as never, issue);
+    const dispatch = (event: string, id: string) => handleDispatchWithDeps(parentJob({ legacyPollEventId: event, correlationId: id }), deps);
+    const authenticate = deps.getAuthenticatedOctokit;
+    deps.getAuthenticatedOctokit = async () => { throw new Error('terminal failure before marker'); };
+    await assert.rejects(dispatch('701', 'original'), /terminal failure/);
+    await assert.rejects(dispatch('701', 'original'), /terminal failure/);
+    deps.getAuthenticatedOctokit = authenticate;
+    assert.equal((await dispatch('701', 'fresh-parent')).status, 'skipped');
+    assert.equal(queuedJobs.length, 0);
+    assert.equal((await dispatch('702', 'new-request')).status, 'dispatched');
+    assert.equal(queuedJobs.length, 1);
+  });
+
   test('reads GitHub label objects and stamps the parsed reasoning level onto queued child jobs', async () => {
     const { queuedJobs, order, deps } = dispatcherFixture();
     const result = await handleDispatchWithDeps(parentJob(), deps);

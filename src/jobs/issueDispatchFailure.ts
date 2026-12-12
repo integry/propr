@@ -4,6 +4,17 @@ import { UnknownAgentAliasError, type getAuthenticatedOctokit, type IssueJobData
 import type { DispatcherDeps, Submission } from './issueJobDispatcher.js';
 import { publishRepeatedNotice } from './repeatedNoticeComment.js';
 
+// Only ordinary selected polls are consumed. Deferred deliveries, retries
+// and submissions must still reconcile their own receipts. A dispatch attempt
+// may fail before the first GitHub read, let alone publishing a marker.
+export async function isDuplicatePoll(issue: IssueJobData, submission: Submission, request: IssueRetryRequest | null, deps: DispatcherDeps): Promise<boolean> {
+    if (!issue.legacyPollEventId || deps.persistMatrix || submission || request || issue.pluginCommand) return false;
+    if (deps.claimPoll) return !await deps.claimPoll(issue);
+    const { redisClient } = await import('./issueJob/config.js');
+    const { claimLegacyPoll } = await import('@propr/core');
+    return !await claimLegacyPoll(redisClient, issue);
+}
+
 export async function handleDispatchFailure(
     error: unknown,
     context: { job: Job<IssueJobData>; issueRef: IssueJobData; submission: Submission; octokit?: Awaited<ReturnType<typeof getAuthenticatedOctokit>>; log: Logger },
@@ -37,6 +48,10 @@ export async function commitMatrix(
     deps: DispatcherDeps,
     publishLegacy: () => Promise<boolean>,
 ): Promise<JobResult | undefined> {
+    // Count distinct queue identities, not labels: aliases may resolve to
+    // the same child. Persist the proof before publishing even the first job.
+    const hasSibling = new Set(children.map(child => child.opts.jobId)).size > 1;
+    for (const child of children) child.data.hasDispatchSibling = hasSibling;
     if (deps.persistMatrix) {
         await deps.registerRequest?.(issueRef);
         await deps.persistMatrix(children, { request, submission, triggerEventId: receiptEventId, observedEventId: submission?.retry_event_id ?? null });

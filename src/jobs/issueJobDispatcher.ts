@@ -10,7 +10,7 @@ import {
     type RunReceiptFence, type TriggerLabelEvent, type IssueCommandSettlement, type RepoValidationResult, type IssueJobData, type JobResult,
 } from '@propr/core';
 import { resolveCurrentRun, receiptFence, recordAcceptedRun } from './issueRetryRunSelection.js';
-import { commitMatrix, handleDispatchFailure } from './issueDispatchFailure.js';
+import { commitMatrix, handleDispatchFailure, isDuplicatePoll } from './issueDispatchFailure.js';
 import { isReasoningLevelLabel, parseReasoningLevelFromLabels } from '@propr/shared';
 
 interface CurrentIssueData {
@@ -91,6 +91,7 @@ export interface DispatcherDeps {
      * so a child that runs after a later request's children is still known to be older.
      */
     registerRequest?: (issueRef: IssueJobData) => Promise<void>;
+    claimPoll?: (issueRef: IssueJobData) => Promise<boolean>;
     /**
      * Marks the issue's plugin command intent this job names (`pluginCommandIntent`)
      * as carried, before any child is added: the intake's own settlement of it may
@@ -465,6 +466,7 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
 
     try {
         await settleCarriedCommand(issueRef, storedData, deps, correlatedLogger);
+        if (await isDuplicatePoll(issueRef, submission, retryRequest, deps)) return { status: 'skipped', reason: 'duplicate_delivery', issueNumber: issueRef.number };
         octokit = await deps.withRetry(
             () => deps.getAuthenticatedOctokit(),
             { ...deps.retryConfigs.githubApi, correlationId },
