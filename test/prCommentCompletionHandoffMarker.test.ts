@@ -235,3 +235,42 @@ test('discussion, quoted examples and opposite-direction merges do not impose an
     }
     assert.equal(requestsBaseIntegration([{ body: 'Please merge `origin/release/1.2` and resolve the conflicts.' }], 'release/1.2'), true);
 });
+
+test('editing a named object is not a request to merge or rebase a branch', async () => {
+    const { requestsBaseIntegration } = await import('../src/jobs/followupBaseIntegration.js');
+    for (const [base, body] of [
+        ['main', 'Merge main menu and footer links into one component'],
+        ['dev', 'Merge dev dependencies into one block'],
+        ['release', 'Merge release notes into CHANGELOG'],
+        ['main', 'Merge the base config with the overrides'],
+        ['main', 'Merge main into this component'],
+        ['main', 'Merge main branch settings with the defaults'],
+        ['main', 'Sync with main menu changes'],
+        ['main', 'Rebase it onto main layout'],
+    ]) assert.equal(requestsBaseIntegration([{ body }], base), false, body);
+});
+
+test('common direct integration requests still require proof', async () => {
+    const { requestsBaseIntegration } = await import('../src/jobs/followupBaseIntegration.js');
+    for (const body of [
+        'Hi, can you merge main and resolve the conflicts?', 'Also merge main', 'Merge in main',
+        'Sync with main', 'Rebase it onto main', 'Merge main branch into this PR',
+        'Merge in the latest changes from main, then run tests.', 'Please merge the base branch.',
+        'Merge main then fix conflicts', 'Merge main into the pull request.',
+    ]) assert.equal(requestsBaseIntegration([{ body }], 'main'), true, body);
+});
+
+test('an ordinary edit on an unpublished continuation completes without checking ancestry', async () => {
+    const head = 'c'.repeat(40);
+    nextCommit = { commitHash: head, filesChanged: ['menu.ts'] };
+    const body = await runFollowUp(null, {
+        instruction: 'Merge main menu and footer links into one component',
+        continuation: { continuation_pr: null, base_branch: 'main', branch_name: 'propr/continuation-pr-7' },
+        pull(number) {
+            assert.equal(number, undefined, 'no verification read');
+            return { head: { sha: head }, base: { ref: 'main', sha: 'a'.repeat(40) } };
+        },
+        compare: () => assert.fail('an unrelated edit needs no base comparison'),
+    });
+    assert.match(body, /Follow-up done/);
+});

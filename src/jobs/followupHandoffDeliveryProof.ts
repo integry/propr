@@ -1,10 +1,11 @@
 import { db } from '@propr/core';
 import type { Knex } from 'knex';
+import { continuationBranchName } from './prGitTarget.js';
 import type { ContinuationRecord } from './prContinuation.js';
 import { normalDelivery, type OwedCommentDelivery } from './followupHandoffMessages.js';
 import { parseClaimedComments, type FollowupHandoffRecord } from './followupHandoffStore.js';
 import { splitHandoffRepository, type IssueComment, type ResumeFollowupHandoffParams } from './followupHandoffResumeTypes.js';
-import { assertFollowupBaseIntegrated, UnverifiedFollowupBaseError } from './followupBaseIntegration.js';
+import { assertFollowupBaseIntegrated, requestsBaseIntegration, UnverifiedFollowupBaseError } from './followupBaseIntegration.js';
 
 /** Reconcile previous delivery before checking a moving base: an already published result belongs to that earlier instant. */
 export function previousHandoffDelivery(comments: IssueComment[], marker: string, supersedeFailure: boolean): { existing?: IssueComment; receipt?: OwedCommentDelivery } {
@@ -22,23 +23,33 @@ export function previousHandoffDelivery(comments: IssueComment[], marker: string
  */
 async function recoveryBinding(params: ResumeFollowupHandoffParams, record: FollowupHandoffRecord) {
     const repository = splitHandoffRepository(record.repository);
+    const discussion = { ...repository, pullNumber: record.pull_request, headRef: record.head_ref, baseRef: record.base_ref };
     const redirected = record.head_ref && record.head_ref !== record.branch_name;
-    if (!redirected && record.branch_name !== `propr/continuation-pr-${record.pull_request}`) {
-        return { ...repository, pullNumber: record.pull_request, headRef: record.head_ref, baseRef: record.base_ref };
-    }
+    if (!redirected && record.branch_name !== continuationBranchName(record.pull_request)) return discussion;
+    if (record.target_repository !== record.repository) return null;
     const database = params.store.database ?? db as unknown as Knex;
     const continuation = await database<ContinuationRecord>('pr_continuations')
-        .where({ repository: record.repository, source_pr: record.pull_request, branch_name: record.branch_name })
-        .first('continuation_pr', 'base_branch');
-    if (!continuation?.continuation_pr || !continuation.base_branch || record.target_repository !== record.repository) return null;
-    return { ...repository, pullNumber: continuation.continuation_pr, headRef: record.branch_name, baseRef: continuation.base_branch };
+        .where({ repository: record.repository, source_pr: record.pull_request })
+        .first('continuation_pr', 'base_branch', 'branch_name');
+    if (continuation && (continuation.branch_name !== record.branch_name || !continuation.base_branch)) return null;
+    // Keep an unpublished destination distinct from the discussion. The
+    // completion gate checks intent first and cannot prove a null PR number.
+    return { ...repository, pullNumber: continuation?.continuation_pr ?? null, headRef: record.branch_name, baseRef: continuation?.base_branch };
 }
 
 /** Before a recovery push validate the actual destination, not the source fork. */
 export async function recoveryRefsMatch(params: ResumeFollowupHandoffParams, record: FollowupHandoffRecord): Promise<boolean> {
     const binding = await recoveryBinding(params, record);
     if (!binding) return false;
-    const { owner, repo, pullNumber, headRef, baseRef } = binding;
+    // A reservation can precede PR creation. Only ordinary work may use the
+    // original discussion's pre-push ref check while that PR is unavailable.
+    if (!binding.pullNumber) {
+        const comments = parseClaimedComments(record);
+        if (requestsBaseIntegration(comments, record.base_ref) || requestsBaseIntegration(comments, binding.baseRef)) return false;
+    }
+    const { owner, repo } = binding;
+    const { pullNumber, headRef, baseRef } = binding.pullNumber ? binding
+        : { pullNumber: record.pull_request, headRef: record.head_ref, baseRef: record.base_ref };
     if (!headRef && !baseRef) return true;
     const { data } = await params.octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
         owner, repo, pull_number: pullNumber,

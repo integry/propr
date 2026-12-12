@@ -366,3 +366,84 @@ for (const phase of ['agent_exited', 'pushed'] as const) {
         assert.equal(await loadFollowupHandoff({ database }, KEY), undefined);
     });
 }
+
+async function unresolvedContinuation(h: Harness, phase: 'agent_exited' | 'committed' | 'pushed', reserved: boolean, instruction?: string) {
+    const exited = await exitAgent(h, true, instruction);
+    if (phase !== 'agent_exited') assert.ok(await advanceFollowupHandoff({ database }, exited, { phase, commit_hash: exited.head_sha }));
+    await database(PR_FOLLOWUP_HANDOFFS_TABLE).where(KEY).update({ head_ref: 'source-fork' });
+    if (reserved) await database('pr_continuations').insert({
+        repository: KEY.repository, source_pr: 7, source_sha: 'f'.repeat(40), branch_name: BRANCH,
+        base_branch: 'release/1.2', source_title: 'widget', source_body: '', source_author: 'alice', continuation_pr: null,
+    });
+}
+
+for (const phase of ['agent_exited', 'committed', 'pushed'] as const) {
+    for (const reserved of [false, true]) {
+        test(`ordinary recovery works with a ${reserved ? 'reserved' : 'missing'} continuation (${phase})`, async () => {
+            const h = await createHarness();
+            await unresolvedContinuation(h, phase, reserved, reserved ? 'Merge main menu and footer links' : 'please fix the widget');
+            const events: string[] = [];
+            const request = h.octokit.request;
+            h.octokit.request = async (route, params) => {
+                if (route.includes('/pulls/')) {
+                    events.push(`validate:${params?.pull_number}`);
+                    return { data: { head: { ref: 'source-fork' }, base: { ref: 'main' } } };
+                }
+                return request(route, params);
+            };
+            h.deps.git.push = async (wt, target) => {
+                assert.deepEqual(target, { repoOwner: 'acme', repoName: 'widgets', branchName: BRANCH });
+                events.push('push');
+                git(wt, 'push', 'origin', BRANCH);
+            };
+            const summary = await recoverInterruptedFollowupHandoffs(h.deps as never);
+            assert.equal(summary.errors, 0);
+            assert.deepEqual(events, phase === 'committed' ? ['validate:7', 'push'] : []);
+            assert.deepEqual(h.octokit.mutations, ['PATCH']);
+            assert.deepEqual(h.stateManager.transitions, ['completed']);
+            assert.equal(await loadFollowupHandoff({ database }, KEY), undefined);
+        });
+    }
+
+    test(`an unpublished continuation cannot prove a merge of its own base (${phase})`, async () => {
+        const h = await createHarness();
+        await unresolvedContinuation(h, phase, true, 'Merge release/1.2');
+        const summary = await recoverInterruptedFollowupHandoffs(h.deps as never);
+        assert.equal(summary.errors, 0);
+        const held = await loadFollowupHandoff({ database }, KEY);
+        assert.equal(held?.status_reason, phase === 'committed' ? 'pr_binding_mismatch' : 'base_integration_unverified');
+        assert.deepEqual(h.octokit.mutations, []);
+        assert.deepEqual(h.stateManager.transitions, []);
+    });
+}
+
+test('ordinary recovery still refuses a retargeted source before pushing a reserved branch', async () => {
+    const h = await createHarness();
+    await unresolvedContinuation(h, 'committed', true); // fixture returns BRANCH, not source-fork
+    const summary = await recoverInterruptedFollowupHandoffs(h.deps as never);
+    assert.equal(summary.errors, 0);
+    assert.equal((await loadFollowupHandoff({ database }, KEY))?.status_reason, 'pr_binding_mismatch');
+    assert.deepEqual(h.octokit.mutations, []);
+    assert.deepEqual(h.stateManager.transitions, []);
+});
+
+test('a mismatched reservation is not treated as an unpublished continuation', async () => {
+    const h = await createHarness();
+    await unresolvedContinuation(h, 'committed', true);
+    await database('pr_continuations').where({ source_pr: 7 }).update({ branch_name: 'different-destination' });
+    h.octokit.request = async () => assert.fail('an explicit mismatch is not a missing reservation');
+    const summary = await recoverInterruptedFollowupHandoffs(h.deps as never);
+    assert.equal(summary.errors, 0);
+    assert.equal((await loadFollowupHandoff({ database }, KEY))?.status_reason, 'pr_binding_mismatch');
+    assert.deepEqual(h.stateManager.transitions, []);
+});
+
+test('a stated source merge cannot pass on an uncreated continuation with a different base', async () => {
+    const h = await createHarness();
+    await unresolvedContinuation(h, 'pushed', true, 'Merge main');
+    h.octokit.request = async () => assert.fail('the source PR is not the destination');
+    const summary = await recoverInterruptedFollowupHandoffs(h.deps as never);
+    assert.equal(summary.errors, 0);
+    assert.equal((await loadFollowupHandoff({ database }, KEY))?.status_reason, 'base_integration_unverified');
+    assert.deepEqual(h.stateManager.transitions, []);
+});

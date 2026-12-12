@@ -16,7 +16,7 @@ const sha = /^[a-f0-9]{40}$/i;
 /** Only strip request prefixes and an affirmative first clause, never search arbitrary prose for a verb. */
 function integrationInstruction(line: string): string {
     return line.trim().replace(/\s+/g, ' ')
-        .replace(/^(?:[-*] |\d+[.)] )?(?:@[\w-]+(?:\[bot\])?[:,]? )?(?:(?:can|could|would) you )?(?:please )?/i, '')
+        .replace(/^(?:[-*] |\d+[.)] )?(?:@[\w-]+(?:\[bot\])?[:,]? )?(?:(?:hi|hey|hello),? )?(?:also,? )?(?:(?:can|could|would) you )?(?:please )?/i, '')
         .replace(/^(?:resolve|fix) (?:(?:the|any|all) )*(?:merge )?conflicts,? (?:and(?: then)?|then) (?:please )?(?=merge |rebase )/i, '')
         // Markdown on a branch name is fine; a quoted command is not an instruction.
         .replace(/ `([^`\s]+)`/g, ' $1');
@@ -25,9 +25,15 @@ function integrationInstruction(line: string): string {
 /** Detect affirmative integration instructions, not quoted examples, arbitrary "merge" mentions or requests to merge the PR into main. */
 export function requestsBaseIntegration(comments: readonly Instruction[], baseRef?: string | null): boolean {
     const escape = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const base = `(?:(?:the )?(?:PR |pull request )?base(?: branch)?${baseRef ? `|(?:origin/)?${escape(baseRef)}` : ''})(?= |[.,;!?](?: |$)|$)`;
-    const merge = new RegExp(`^merge (?:the )?(?:latest )?(?:(?:changes? )?from )?${base}`, 'i');
-    const rebase = new RegExp(`^rebase (?:(?:(?:this|the) )?(?:PR|branch|pull request) )?(?:on(?:to| top of)?|against) (?:the )?(?:latest )?${base}`, 'i');
+    // When recovery has no reservation, its destination base is unknown. A
+    // branch path or an explicit branch/destination still signals a merge.
+    const named = baseRef ? `(?:origin/)?${escape(baseRef)}` : String.raw`(?:[\w.-]+/)+[\w.-]+|[\w.-]+(?= (?:branch|into|in|to)\b)`;
+    // A space alone is not a boundary: "merge main menu" edits the UI, not Git.
+    const destination = String.raw`(?:into|in|to) (?:this|the) (?:PR|pull request|branch)\b`;
+    const nextAction = String.raw`(?:and(?: then)?|then) (?:resolve|fix|rebase)\b`;
+    const base = `(?:(?:the )?(?:PR |pull request )?base|${named})(?: branch)?(?=$|[.,;!?](?: |$)| ${destination}| ${nextAction})`;
+    const merge = new RegExp(`^(?:merge (?:in )?|sync with )(?:the )?(?:latest )?(?:(?:changes? )?from )?${base}`, 'i');
+    const rebase = new RegExp(`^rebase (?:it |(?:(?:this|the) )?(?:PR|branch|pull request) )?(?:on(?:to| top of)?|against) (?:the )?(?:latest )?${base}`, 'i');
     const conflictsWithBase = new RegExp(`^(?:resolve|fix) (?:(?:the|any|all) )*(?:merge conflicts\\b|conflicts(?=$|[.!?]| (?:with|against) ${base}))`, 'i');
     return comments.some(({ body }) => {
         let fence = '';
