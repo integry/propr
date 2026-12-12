@@ -77,7 +77,7 @@ function ConnectedApps({ setup }: { setup?: McpSetup }) {
               <li key={app.id} className="flex items-start gap-2.5 px-3 py-2.5 text-sm">
                 <Bot className="mt-0.5 h-4 w-4 shrink-0 text-slate-500" aria-hidden="true" />
                 <div className="flex min-w-0 flex-1 flex-wrap items-baseline justify-between gap-x-4 gap-y-0.5">
-                  <p className="min-w-0 flex-[1_1_7rem] break-words font-medium text-ink">{app.name}</p>
+                  <p className="min-w-0 flex-[1_1_7rem] [overflow-wrap:anywhere] font-medium text-ink">{app.name}</p>
                   <p className="text-xs tabular-nums text-slate-600">
                     {app.lastUsedAt ? <>Last used <time dateTime={app.lastUsedAt} title={formatDateTime(app.lastUsedAt)}>{formatRelativeTime(app.lastUsedAt)}</time></>
                       : app.lastUsedAt === null ? 'No recorded activity' : 'Activity unavailable'}
@@ -155,7 +155,7 @@ export default function ConnectAgentPage() {
               {prompts.map(prompt => <li key={prompt} className="flex items-center gap-2.5 py-2.5 text-sm text-slate-700"><Terminal className="h-4 w-4 shrink-0 text-primary-700" aria-hidden="true" />{prompt}</li>)}
             </ul>
           </section>
-          <div className="space-y-5">
+          <div className="min-w-0 space-y-5">
             <section aria-labelledby="sign-in-heading">
               <h2 id="sign-in-heading" className="text-base font-semibold text-slate-900">Sign-in and permissions</h2>
               <p className="mt-1 text-sm leading-6 text-slate-600">Sign in with GitHub in your browser using OAuth. On the consent screen, choose the permissions and repositories the client can use. Revoke access any time under Connected apps.</p>
