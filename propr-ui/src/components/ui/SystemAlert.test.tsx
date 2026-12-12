@@ -12,7 +12,9 @@ describe('SystemAlert', () => {
     expect(alert).toHaveClass('w-full', 'rounded-md', 'border-red-100', 'bg-red-50', 'p-4', 'text-sm', 'font-medium', 'text-red-700');
     expect(alert.querySelector('svg')).toHaveAttribute('aria-hidden', 'true');
 
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    const retry = screen.getByRole('button', { name: 'Retry' });
+    expect(retry).toHaveClass('touch:min-h-11');
+    fireEvent.click(retry);
     expect(onRetry).toHaveBeenCalledOnce();
   });
 
@@ -23,6 +25,6 @@ describe('SystemAlert', () => {
       </div>,
     );
 
-    expect(screen.getByRole('status')).toHaveClass('h-full', 'items-center', 'justify-center', 'text-center', 'text-sm', 'text-slate-400');
+    expect(screen.getByRole('status')).toHaveClass('h-full', 'items-center', 'justify-center', 'text-center', 'text-sm', 'text-muted');
   });
 });
