@@ -458,8 +458,11 @@ export async function reconcileTaskIntents(redis: Redis, repositories: string[],
         (target, error) => logger.warn({ target, error }, 'Failed to publish retained cancellation exclusion; will retry next poll'));
 }
 
-/** Runs before any dispatcher, review, worktree or agent side effects. API errors fail closed. */
-export async function preventWithdrawnJob(job: { id?: string; name: string; data: unknown }): Promise<string | null> {
+/** Intent reads are retryable. A durable worker must still own its delivery
+ * before it writes task state or publishes a withdrawal to GitHub. */
+export async function preventWithdrawnJob(
+    job: { id?: string; name: string; data: unknown }, beforeWithdrawal?: (taskId: string) => Promise<void>,
+): Promise<string | null> {
     if (!['processGitHubIssue', 'processPullRequestComment', 'processMergeConflict'].includes(job.name)) return null;
     const data = job.data as Record<string, unknown>;
     const target = jobIntentTarget(job);
@@ -470,11 +473,13 @@ export async function preventWithdrawnJob(job: { id?: string; name: string; data
     if (existing?.state === 'cancelled' && !isBookkeepingCancellation(existing)) {
         // A retry of a late worker cancellation whose cleanup failed: the
         // request is no longer scanned, so its obligation must outlive this attempt.
+        await beforeWithdrawal?.(taskId);
         await excludeWithdrawnIssue(target, existing.terminalReason, taskId);
         return existing.terminalReason ?? 'cancelled_by_user';
     }
     const reason = await checkCurrentTaskIntent(target);
     if (!reason || reason === 'cancelled_issue_closed' && await isIssueClosureProtected(target, await manager.getTaskState(taskId))) return null;
+    await beforeWithdrawal?.(taskId);
     await manager.createTaskStateIfAbsent(taskId, taskIntentIssueRef(data, target), typeof data.correlationId === 'string' ? data.correlationId : null, job.id ?? null);
     // Queue pickup shares the webhook/polling Redis instance.
     const cleanup = await retainClosureCleanup(target, reason);

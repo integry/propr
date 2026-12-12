@@ -308,8 +308,13 @@ jobs:
         if: matrix.platform == 'linux'
         # A stalled runner mirror connection once held apt-get update silent until
         # the 60-minute job timeout. Bound each connection and the step instead.
+        # Every package below comes from the Ubuntu archive, so drop the runner
+        # image's preinstalled packages.microsoft.com source: when that repository
+        # answers 403 or loses its signature, apt-get update exits 100.
         timeout-minutes: 15
         run: |
+          mapfile -t microsoft_sources < <(grep -lrs 'packages.microsoft.com' /etc/apt/sources.list.d/ || true)
+          if ((${#microsoft_sources[@]})); then sudo rm -f -- "${microsoft_sources[@]}"; fi
           apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
           sudo apt-get "${apt_options[@]}" update
           sudo apt-get "${apt_options[@]}" install --yes cpio dbus-x11 desktop-file-utils fakeroot fonts-liberation gnome-keyring libglib2.0-bin libsecret-1-0 rpm tesseract-ocr unzip xdg-utils xvfb zip
@@ -690,7 +695,11 @@ jobs:
 
       - name: Install cross-format inspection tools
         if: steps.applicability.outputs.applicable == 'true'
+        # These packages come from the Ubuntu archive; skip the runner's
+        # packages.microsoft.com source so its outages cannot fail apt-get update.
         run: |
+          mapfile -t microsoft_sources < <(grep -lrs 'packages.microsoft.com' /etc/apt/sources.list.d/ || true)
+          if ((${#microsoft_sources[@]})); then sudo rm -f -- "${microsoft_sources[@]}"; fi
           sudo apt-get update
           sudo apt-get install --yes cpio p7zip-full rpm
 

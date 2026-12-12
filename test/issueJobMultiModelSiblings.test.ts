@@ -265,3 +265,24 @@ test('an unknown agent alias posts the configuration error before dispatching an
   assert.equal(posted.length, 1);
   assert.equal(posted[0].split('\n')[0], message);
 });
+
+test('the versioned matrix takes the durable publication path, never legacy queue adds', async () => {
+  liveLabels = ['AI', 'llm-model-a', 'llm-model-b'];
+  const rows: IssueJobData[] = [];
+  const deps = {
+    findSubmission: async () => undefined,
+    getAuthenticatedOctokit: async () => ({ request: async () => ({ data: { labels: liveLabels.map(name => ({ name })) } }) }),
+    withRetry: async (fn: () => Promise<unknown>) => fn(),
+    retryConfigs: { githubApi: {} },
+    validateRepositoryInfo: async () => ({ isValid: true, repoData: { defaultBranch: 'main' } }),
+    issueQueue: { add: async () => assert.fail('versioned dispatch must never add a legacy child') },
+    resolveLlmLabel: async (model: string) => ({ agentAlias: 'claude', model }),
+    getAllCustomLabels: async () => [],
+    saveDispatchData: async () => undefined,
+    persistMatrix: async (children: { data: IssueJobData }[]) => { rows.push(...children.map(child => child.data)); },
+  } as unknown as Parameters<typeof handleDispatchWithDeps>[1];
+  const dispatcher = { id: 'dispatch-durable', name: 'processGitHubIssue', data: { repoOwner: 'o', repoName: 'r', number: 7, correlationId: 'durable' } } as Job<IssueJobData>;
+  assert.deepEqual(await handleDispatchWithDeps(dispatcher, deps), { status: 'dispatched', jobsEnqueued: 2, issueNumber: 7 });
+  assert.deepEqual(rows.map(row => row.modelName).sort(), ['model-a', 'model-b']);
+  assert.ok(rows.every(row => row.dispatchId === 'dispatch-durable'));
+});

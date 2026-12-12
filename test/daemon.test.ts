@@ -1,5 +1,6 @@
 import { test, mock, before, after } from 'node:test';
 import assert from 'node:assert';
+import { up as migrateIssueDispatch } from '../packages/core/src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
 import { setPersistedConfig } from './fixtures/persistedConfig.js';
 import { db, closeConnection, fetchIssuesForRepo, loadSettingsFromConfig, loadPrimaryProcessingLabelsFromConfig } from '@propr/core';
 
@@ -36,6 +37,7 @@ function makeOctokit(
 }
 
 before(async () => {
+    if (!await db.schema.hasTable('issue_dispatch_mode')) await migrateIssueDispatch(db);
     await setPersistedConfig(db, 'primary_processing_labels', ['AI']);
     await loadPrimaryProcessingLabelsFromConfig();
 });

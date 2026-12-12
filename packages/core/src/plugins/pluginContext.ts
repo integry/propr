@@ -17,6 +17,8 @@ export interface PluginInstallationTarget { pluginId: string; manifest: PluginMa
 
 export interface PluginContextDeps {
   database: Knex;
+  /** Trusted delivery scope, if this invocation may be retried. */
+  deliveryScope?: string;
   environment?: NodeJS.ProcessEnv;
   /** The ProPR services behind `ctx.propr`; defaults to GitHub, the event journal and the task queue. */
   backend?: PluginProprBackend;
@@ -242,7 +244,7 @@ export function buildPluginContext(target: PluginInstallationTarget, deps: Plugi
     // Its permissions and repository limit are this installation's: every call (and, by default, every GitHub request and queued task) requires it to
     // still be installed and enabled, and to still grant the call's permission on its repository.
     propr: liveMethods(scopedProprClient({
-      pluginId, grantedPermissions: effectivePluginPermissions(manifest, record), repositories: record.repositories,
+      pluginId, deliveryScope: deps.deliveryScope, grantedPermissions: effectivePluginPermissions(manifest, record), repositories: record.repositories,
       backend: deps.backend ?? githubPluginProprBackend({ database: deps.database, signal, authorize: authorize.call }), record: recordCall,
       onRecordFailure: (call, error) => logger.error({ pluginId, handler, operation: call.operation, callId: call.callId, outcome: call.outcome, error: error instanceof Error ? error.message : String(error) }, '[plugins] Could not record the outcome of an attempted handler call'),
       authorize: authorize.call,

@@ -25,6 +25,8 @@ import {
 } from '@propr/core';
 import { setCheckRunDeps } from './jobs/ultrafixLoopContinuation.js';
 import { createUltrafixDeps } from './jobs/ultrafixBootstrap.js';
+import { drainIssueDispatchTerminalReceipts, isVersionedIssueTask, processDurableIssueDispatch } from './jobs/durableIssueDispatchWorker.js';
+import { startDurableIssueDispatchMaintenance } from './jobs/durableIssueDispatchRecoveryLoop.js';
 import { processGitHubIssueJob } from './jobs/processGitHubIssueJob.js';
 import { processPullRequestCommentJob } from './jobs/processPullRequestCommentJob.js';
 import { processTaskImportJob } from './jobs/processTaskImportJob.js';
@@ -382,8 +384,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
         concurrency: workerConcurrency,
         workerFactory: createWorker,
         processors: {
-            processGitHubIssueJob,
-            processPullRequestCommentJob,
+            processGitHubIssueJob, processDurableIssueDispatch, processPullRequestCommentJob,
             processTaskImportJob,
             processSystemTaskJob,
             processMergeConflictJob,
@@ -398,7 +399,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
     if (!taskStateFinalizers) throw new Error('PR comment task state finalizers were not attached');
     const attachedTaskStateFinalizers = taskStateFinalizers;
     const taskStateRecovery = await startWorkerTaskStateRecovery({
-        stateManager, replacement: getTaskReplacementService(),
+        stateManager, replacement: getTaskReplacementService(), isVersionedIssueTask,
         recoverGoals: () => recoverNonterminalGoals(),
         reconcileCiSuspensions: async () => ({
             ...await reconcileFollowupCiSuspensions(),
@@ -406,7 +407,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
             epicQueues: await reconcileEpicExecutionQueues(),
         }),
         recoverFollowupHandoffs: () => recoverFollowupHandoffsAndClosedHolds(),
-    });
+    }, startDurableIssueDispatchMaintenance);
 
     // Plans set to generate when their prerequisites land are generated in this process when a landing is
     // recorded here; the epic-queue reconciliation above sweeps for the ones it missed.
@@ -428,6 +429,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
         await taskStateRecovery.close();
         // Proxies close only after running jobs (and their containers) have drained.
         await worker.close().finally(() => egressProxySweeper.close());
+        await drainIssueDispatchTerminalReceipts();
         await closeAgentRuntimes();
         await attachedTaskStateFinalizers.close();
         await closeStateManager();

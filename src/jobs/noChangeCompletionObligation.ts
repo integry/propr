@@ -24,6 +24,8 @@ export interface NoChangeCompletion {
      * supersedes it; work under another configured trigger is independent.
      */
     requestId?: string;
+    /** Labels/comment can replay; the durable ledger alone settles the exact plan row. */
+    durableDispatchId?: string;
     triggeringLabel?: string;
     processingTag: string;
     doneTag: string;
@@ -141,6 +143,10 @@ export async function replaceNoChangeCompletion(
 export async function isCurrentNoChangeRequest(
     issue: IssueCoordinates, record: NoChangeCompletion, store: NoChangeCompletionStore = redisClient,
 ): Promise<boolean> {
+    if (record.durableDispatchId !== undefined) {
+        const { currentNoChangeDispatch } = await import('./noChangeDispatchGeneration.js');
+        if (!await currentNoChangeDispatch(issue, record.durableDispatchId)) return false;
+    }
     if (!record.requestId) return true;
     const current = await store.get(requestKey(issue, noChangeCompletionTrigger(record)));
     return !current || current === record.requestId;

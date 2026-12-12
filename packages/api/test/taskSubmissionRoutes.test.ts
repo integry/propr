@@ -8,6 +8,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Request, Response } from 'express';
 import { closeConnection, insertTaskSubmission } from '@propr/core';
 import { up } from '../../core/src/db/migrations/20260922000000_add_task_submissions.js';
+import { up as dispatchLedgerMigration } from '../../core/src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
+import { up as linkDispatchOccurrence } from '../../core/src/db/migrations/20261211001000_link_issue_dispatch_occurrences.js';
 import { up as identityMigration } from '../../core/src/db/migrations/20260922010000_preserve_task_submission_identity.js';
 import { createTaskSubmissionRoutes, authorizeTaskSubmissionRepository, uploadSubmissionImages, submissionIssueTitle } from '../routes/taskSubmissionRoutes.js';
 import { configureDemoMode } from '../demoMode.js';
@@ -25,6 +27,7 @@ async function fixture() {
   const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
   await up(db);
   await identityMigration(db);
+  await dispatchLedgerMigration(db);
   return db;
 }
 
@@ -541,4 +544,63 @@ test('extension submission routing rejects label round trips that change the ali
     }), error => (error as Error & { status?: number }).status === 400 && /routed exactly/.test((error as Error).message));
   }
   assert.deepEqual(await routing(body, registry, async () => 'llm-selection', async () => ({ agentAlias: 'selected', model: 'model' })), { agentAlias: 'selected', model: 'model', routingLabel: 'llm-selection', runtime: 'codex' });
+});
+
+test('durable New Task reserves before labels and retries a refused occurrence on the same GitHub issue', async () => {
+  configureDemoMode(false);
+  const db = await fixture();
+  try {
+    await db.schema.createTable('plan_issues', table => { table.integer('id').primary(); });
+    await linkDispatchOccurrence(db);
+    await db('issue_dispatch_mode').where({ id: 1 }).update({ mode: 'durable' });
+    const calls: string[] = [];
+    const routes = createTaskSubmissionRoutes({ db, services: {
+      authorize: async () => ({ id: 'repo', name: 'owner/repo', enabled: true, baseBranch: 'release' }),
+      routing: async () => ({ agentAlias: 'agent', model: 'model', routingLabel: 'llm-agent-model' }),
+      processingLabels: async () => ['AI'],
+      enqueue: async () => assert.fail('Durable ingress must not call the legacy publisher'),
+      intake: { job: async () => assert.fail('Legacy queue has no authority over a bound submission'),
+        failures: async () => assert.fail('Legacy failures have no authority over a bound submission') },
+      getOctokit: async () => ({ request: async (route: string) => {
+        calls.push(route);
+        if (route === 'POST /repos/{owner}/{repo}/issues') {
+          return { data: { number: 42, html_url: 'https://github.com/owner/repo/issues/42' } };
+        }
+        if (route === 'GET /repos/{owner}/{repo}') return { data: { id: 99, default_branch: 'main' } };
+        assert.equal(route, 'GET /repos/{owner}/{repo}/issues/{issue_number}');
+        return { data: { id: 742, state: 'open' } };
+      } }) as never,
+    } });
+    const first = response();
+    await routes.submit(request({ repository: 'owner/repo', instruction: 'Fix dates' }), first.res);
+    assert.equal(first.state.body.state, 'queued', JSON.stringify(first.state));
+    assert.equal(first.state.body.issueNumber, 42);
+    const slot = await db('issue_dispatch').first();
+    assert.equal(slot.issue, 'github/issue/742');
+    const pending = await db('issue_dispatch_jobs').where({ dispatch_id: slot.dispatch_id }).first();
+    assert.equal(pending.state, 'pending');
+    assert.deepEqual(JSON.parse(pending.payload).durableRouteLabels, ['llm-agent-model', 'base-release']);
+    const submission = await db('task_submissions').first();
+    assert.equal(submission.issue_dispatch_id, slot.dispatch_id);
+    assert.equal(submission.dispatch_claim, null);
+    const status = response();
+    await routes.get(request({}), status.res);
+    assert.equal(status.state.body.state, 'queued');
+    assert.deepEqual(calls.filter(route => route !== 'GET /repos/{owner}/{repo}'), ['POST /repos/{owner}/{repo}/issues', 'GET /repos/{owner}/{repo}/issues/{issue_number}']);
+    const { issueDispatchLedger, settleProjectedDispatch } = await import('@propr/core');
+    const ledger = issueDispatchLedger(db);
+    const claim = await ledger.admit(slot, pending.id, pending.id);
+    assert.ok(claim);
+    assert.equal(await ledger.finish(claim, 'refused', 'no disk space'), true);
+    assert.equal(await settleProjectedDispatch(ledger, slot), true);
+
+    const retry = response();
+    await routes.retry(request({}), retry.res);
+    assert.equal(retry.state.body.state, 'queued');
+    const successor = await db('issue_dispatch').first();
+    assert.equal(successor.generation, slot.generation + 1);
+    assert.notEqual(successor.dispatch_id, slot.dispatch_id);
+    assert.equal((await db('task_submissions').first()).issue_dispatch_id, successor.dispatch_id);
+    assert.equal(calls.filter(route => route.startsWith('POST')).length, 1);
+  } finally { await db.destroy(); }
 });

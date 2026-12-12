@@ -1,4 +1,6 @@
 import type { IssuesLabeledEvent } from '@octokit/webhooks-types';
+import { db } from '../db/connection.js';
+import { readIssueDispatchMode } from '../queue/issueDispatchCutover.js';
 import { restoreIssueTrigger } from '../services/taskIntent.js';
 import { isAuthorizedIssueTriggerActor } from '../daemon/issueTriggerAuthorization.js';
 import { hasStaleTriggerLabels, readCurrentIssueLabels, readCurrentTriggerEvidence, type TriggerEvidence } from '../daemon/triggerApplicationEvidence.js';
@@ -22,6 +24,17 @@ function isRenewedApplication(evidence: TriggerEvidence, deliveredAt: string | u
     return delivered > marked;
 }
 
+/** While intake is paused, record a possible renewal for later evidence
+ * checks. Never restore labels or accept work from the payload alone. */
+export async function shouldRecheckPausedTrigger(payload: IssuesLabeledEvent): Promise<boolean> {
+    const triggers = await loadPrimaryProcessingLabels();
+    const labels = payload.issue.labels?.map(l => typeof l === 'string' ? l : l.name) ?? [];
+    if (!triggers.some(trigger => labels.includes(trigger))) return false;
+    if (!triggers.some(trigger => labels.includes(`${trigger}-done`))) return true;
+    const name = payload.label?.name;
+    return !!name && labels.includes(name) && triggers.includes(name) && await readIssueDispatchMode(db) === 'durable';
+}
+
 /** Resolves current issue labels for a label event, restoring stale `-processing`/`-cancelled` labels first for a trigger event. */
 export async function resolveIssueTriggerLabels(
     payload: IssuesLabeledEvent,
@@ -39,6 +52,15 @@ export async function resolveIssueTriggerLabels(
         const current = await readCurrentIssueLabels({ owner, repo, issueNumber: payload.issue.number });
         if (!current.open) return { status: 'ignored', reason: 'intent_not_current' };
         return { labels: current.labels, triggerReapplied: false };
+    }
+    const mode = await readIssueDispatchMode(db);
+    if (mode === 'transition') throw new Error('Issue dispatch is paused for cutover');
+    if (mode === 'durable') {
+        // The detector will reserve the exact timeline event, and only the
+        // admitted processor may change its GitHub labels.
+        const current = await readCurrentIssueLabels({ owner, repo, issueNumber: payload.issue.number });
+        if (!current.open || !current.labels.includes(labelName)) return { status: 'ignored', reason: 'intent_not_current' };
+        return { labels: current.labels, triggerReapplied: true, renewedTrigger: labelName };
     }
     const current = await readCurrentTriggerEvidence({ owner, repo, issueNumber: payload.issue.number }, labelName, triggers);
     // The applied trigger is the one this request stands on: admission records

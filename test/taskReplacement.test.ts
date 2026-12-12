@@ -4,7 +4,13 @@ import knex, { type Knex } from 'knex';
 import { isDefaultRetryableError } from '../packages/core/src/utils/retryHandler.js';
 import { up as addLineage } from '../packages/core/src/db/migrations/20261006000000_add_task_replacement_lineage.js';
 
-await mock.module('@propr/core', { namedExports: { isDefaultRetryableError } });
+import { issueDispatchLedger } from '../packages/core/src/queue/issueDispatchLedger.js';
+import { up as createDispatchLedger } from '../packages/core/src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
+import { up as addEffectsGuard } from '../packages/core/src/db/migrations/20261211002000_guard_issue_dispatch_effects.js';
+import { up as addProviderRetries } from '../packages/core/src/db/migrations/20261211004000_record_issue_dispatch_provider_retries.js';
+
+const kickIssueDispatchPublication = mock.fn();
+await mock.module('@propr/core', { namedExports: { isDefaultRetryableError, issueDispatchLedger, kickIssueDispatchPublication, db: null } });
 
 const { createTaskReplacementService, PENDING_REPLACEMENT_RECOVERY_MS, REPLACEMENT_JOB_NAME } = await import('../src/taskReplacement/service.js');
 const { createTaskReplacementStore, recordLineageCostCap, recordReplayableIssueTask } = await import('../src/taskReplacement/store.js');
@@ -961,4 +967,54 @@ test('an undelivered failure alert is not dropped while the final comment is pen
     assert.equal(issue.length, 1);
     assert.deepEqual(recovery.published, ['task-1']);
     assert.equal(await failureNotice(database, 'task-1'), undefined);
+});
+
+test('a provider replacement lost after task claim rejoins the same durable dispatch after restart', async () => {
+    const database = await createDatabase();
+    for (const migration of [createDispatchLedger, addEffectsGuard, addProviderRetries]) await migration(database);
+    const { enqueueDurableIssueReplacement, settleDurableProviderRetry } = await import('../src/taskReplacement/durableIssueReplacement.js');
+    const ledger = issueDispatchLedger(database);
+    const accepted = await ledger.reserve({
+        issue: 'github/issue/2739', observedGeneration: 0, requestKey: 'fixture', jobPrefix: 'issue-2739',
+        parentPayload: ISSUE_JOB, intent: {},
+    });
+    assert.equal(accepted.outcome, 'accepted');
+    const parent = await ledger.admit(accepted.identity, accepted.jobId, accepted.jobId);
+    assert.ok(parent);
+    await ledger.completeParent(parent, [{ key: 'one', payload: ISSUE_JOB }]);
+    let childId = '';
+    await ledger.publishPending(async child => { childId = child.jobId; });
+    const child = await ledger.admit(accepted.identity, childId, childId);
+    assert.ok(child);
+    await seedTask(database, 'failed-durable-attempt', { state: 'failed' });
+    await ledger.bindTask(child, 'failed-durable-attempt');
+    const replacementData = { ...ISSUE_JOB, reasoningLevel: 'high' as const, replacesTaskId: 'failed-durable-attempt' };
+    await assert.rejects(enqueueDurableIssueReplacement(replacementData, 'unproved', database), /no verified runtime stop/);
+
+    await ledger.recordProviderRetry(child, 'failed-durable-attempt', 'Provider returned HTTP 503');
+    const first = harness(database, { enqueue: async () => { throw new Error('injected interruption before ledger delivery'); } });
+    const [owed] = await ledger.pendingProviderRetries();
+    assert.ok(owed);
+    await settleDurableProviderRetry(ledger, owed, first.service, database);
+    const original = await task(database, 'failed-durable-attempt');
+    const claimed = JSON.parse(String(original.replacement_request)).dispatch;
+    assert.ok(claimed.jobId);
+    assert.equal(await ledger.settle(accepted.identity, async () => assert.fail('still holds slot')), false);
+
+    const replacement = harness(database, {
+        now: new Date(new Date(claimed.claimedAt).getTime() + PENDING_REPLACEMENT_RECOVERY_MS + 1),
+        enqueue: async entry => {
+        assert.equal(entry.jobId, claimed.jobId);
+        assert.equal(await enqueueDurableIssueReplacement(entry.data as never, entry.jobId, database), true);
+        },
+    });
+    const resumed = await replacement.service.resumePending();
+    assert.equal(resumed.resumed, 1);
+    assert.deepEqual(await ledger.pendingProviderRetries(), []);
+    const assigned = await database('issue_dispatch_jobs').where({ handoff_from: childId }).first();
+    assert.equal(assigned?.id, claimed.jobId);
+    assert.equal(assigned?.dispatch_id, accepted.identity.dispatch_id);
+    assert.equal(assigned?.state, 'pending');
+    assert.equal(await enqueueDurableIssueReplacement(claimed.jobData, claimed.jobId, database), true);
+    assert.equal((await database('issue_dispatch_jobs').where({ handoff_from: childId })).length, 1);
 });

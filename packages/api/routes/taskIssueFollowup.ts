@@ -33,7 +33,8 @@ export interface FollowupResult {
   body: Record<string, unknown>;
 }
 
-interface IssueData {
+export interface IssueData {
+  id?: number;
   state?: string;
   pull_request?: unknown;
   labels?: Array<{ name?: string } | string>;
@@ -411,6 +412,23 @@ async function checkRetryable(db: Knex, input: IssueFollowupInput): Promise<Foll
   return null;
 }
 
+export function followupLabelNames(issue: IssueData): string[] {
+  return (issue.labels ?? []).map(label => typeof label === 'string' ? label : label.name ?? '');
+}
+
+async function readFollowupIssue(octokit: Octokit, { owner, repo, issueNumber }: Pick<IssueFollowupInput, 'owner' | 'repo' | 'issueNumber'>): Promise<IssueData> {
+  const { data } = await octokit.request('GET /repos/{owner}/{repo}/issues/{issue_number}', { owner, repo, issue_number: issueNumber });
+  return data;
+}
+
+async function tryDurableFollowup(db: Knex, deps: IssueFollowupDeps, input: Omit<IssueFollowupInput, 'redis'>): Promise<FollowupResult | null> {
+  const { admitDurableFollowup } = await import('./durableIssueFollowup.js');
+  return admitDurableFollowup(db, input, {
+    readIssue: async () => readFollowupIssue(await getAuthenticatedOctokit(), input),
+    getTrigger: async labels => retryTrigger(input.task, labels, await (deps.processingLabels ?? loadPrimaryProcessingLabels)()),
+  });
+}
+
 /**
  * Retries a failed issue-only implementation through the issue execution
  * path: the request is posted on the issue (the run reads issue comments as
@@ -418,23 +436,23 @@ async function checkRetryable(db: Knex, input: IssueFollowupInput): Promise<Foll
  * issues record a fresh trigger, and the issue job is queued for the
  * requesting user. The issue's model labels keep the original selection.
  */
-export async function postIssueFollowup(db: Knex, deps: IssueFollowupDeps, input: IssueFollowupInput): Promise<FollowupResult> {
+export async function postIssueFollowup(db: Knex, deps: IssueFollowupDeps, request: Omit<IssueFollowupInput, 'redis'> & { getRedis: () => Promise<Redis> }): Promise<FollowupResult> {
+  const durable = await tryDurableFollowup(db, deps, request);
+  if (durable) return durable;
+  const input = { ...request, redis: await request.getRedis() };
   const { task, owner, repo, issueNumber, userId, redis } = input;
   const body = input.body.trim();
   const refusal = await checkRetryable(db, input);
   if (refusal) return refusal;
-
   const octokit = await getAuthenticatedOctokit();
-  const { data: issue } = await octokit.request('GET /repos/{owner}/{repo}/issues/{issue_number}', {
-    owner, repo, issue_number: issueNumber,
-  }) as { data: IssueData };
+  const issue = await readFollowupIssue(octokit, input);
   if (issue.pull_request) return refused(409, `#${issueNumber} is a pull request, not the task's issue.`);
+  const labels = followupLabelNames(issue);
   if (issue.state !== 'open') return refused(409, `Issue #${issueNumber} is closed. Reopen it before retrying.`);
   const { admissibleAt, consumedEventId } = await retryAdmission(db, owner, repo, issueNumber);
   if (admissibleAt === null) {
     return refused(409, `Issue #${issueNumber}'s latest run is not recorded as finished, so a new trigger would not start a run. Refresh the task before retrying.`);
   }
-  const labels = (issue.labels ?? []).map(label => typeof label === 'string' ? label : label.name ?? '');
   const triggers = await (deps.processingLabels ?? loadPrimaryProcessingLabels)();
   const trigger = retryTrigger(task, labels, triggers);
   if (!trigger) return refused(409, 'No processing label is configured, so the issue cannot be retried.');

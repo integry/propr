@@ -270,7 +270,9 @@ class DockerRunHandle implements AgentRunHandle<ExecutionResult> {
             return { liveness: /No such (?:container|object)/i.test(inspected.stderr) ? 'not_found' : 'unavailable', name };
         }
         const [id, status] = inspected.stdout.trim().split(/\s+/);
-        return { liveness: status === 'running' ? 'running' : 'stopped', ...(id ? { id } : {}), name };
+        const liveness = status === 'exited' || status === 'dead' ? 'stopped'
+            : ['running', 'restarting', 'paused'].includes(status ?? '') ? 'running' : 'unavailable';
+        return { liveness, ...(id ? { id } : {}), name };
     }
 
     async isAlive(): Promise<boolean> {

@@ -16,6 +16,10 @@ let graphqlError: Error | null = null;
 let onLabelRequest: (() => void) | null = null;
 let onMarkReady: (() => Promise<void>) | null = null;
 
+// These suites cover legacy finalization and labeling, not durable intake.
+await mock.module('../src/services/taskPlanning/durableEpicIssueStart.js', {
+  namedExports: { tryReserveDurableEpicIssue: async () => false },
+});
 await mock.module('../src/db/connection.js', { namedExports: { db: database } });
 await mock.module('../src/utils/logger.js', { defaultExport: log });
 await mock.module('../src/config/planIssueManager.js', { namedExports: {

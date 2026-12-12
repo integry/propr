@@ -1,16 +1,16 @@
-import { Job, UnrecoverableError } from 'bullmq';
+import { Job } from 'bullmq';
 import type { Logger } from 'pino';
 import {
     db, findIssueSubmission, resolveTaskSubmissionRetry, admittedSubmissionTriggers, logger, selectRetryRun, consumeIssueRetryRequest,
-    confirmIssueRetryPublication, redisRetryOutcomeEvidence, queueRetryRunEvidence, enqueueIssueRetryRun, recordIssueRetryRunReceipt,
+    confirmIssueRetryPublication, redisRetryOutcomeEvidence, queueRetryRunEvidence, enqueueIssueRetryRun, recordIssueRetryRunReceipt, guardIssueQueueMode,
     submissionTriggerEvents, settleDispatchedIssueCommand, generateCorrelationId, parentScopeFromIssueBody,
     getAuthenticatedOctokit, withRetry, retryConfigs, validateRepositoryInfo, issueQueue, AgentRegistry,
-    getDefaultModel, resolveLlmLabel, findPlanBaseBranchForIssue, resolvePlanBaseBranch, loadSettings, resolveCustomLabel, getAllCustomLabels, NoDefaultModelConfiguredError, UnknownAgentAliasError,
+    getDefaultModel, resolveLlmLabel, findPlanBaseBranchForIssue, resolvePlanBaseBranch, loadSettings, resolveCustomLabel, getAllCustomLabels, NoDefaultModelConfiguredError,
     type IssueRetryRequest, type RetryPublicationOutcome, type RetryRun, type RetryRunChild, type RetryRunReceipt, type SubmissionRetry,
     type RunReceiptFence, type TriggerLabelEvent, type IssueCommandSettlement, type RepoValidationResult, type IssueJobData, type JobResult,
 } from '@propr/core';
 import { resolveCurrentRun, receiptFence, recordAcceptedRun } from './issueRetryRunSelection.js';
-import { publishRepeatedNotice } from './repeatedNoticeComment.js';
+import { commitMatrix, handleDispatchFailure } from './issueDispatchFailure.js';
 import { isReasoningLevelLabel, parseReasoningLevelFromLabels } from '@propr/shared';
 
 interface CurrentIssueData {
@@ -57,7 +57,15 @@ interface RetryRequestStore {
     consume(issue: IssueJobData, request: IssueRetryRequest): Promise<void>;
 }
 
+type PersistMatrix = (children: RetryRunChild[], receipt: {
+    request: IssueRetryRequest | null;
+    submission: Submission;
+    triggerEventId: string | undefined;
+    observedEventId: string | null;
+}) => Promise<void>;
+
 export interface DispatcherDeps {
+    persistMatrix?: PersistMatrix;
     findSubmission: typeof findIssueSubmission;
     /** Records the submission's dispatch receipt through `triggerEventId`, fenced on the receipt the dispatch read. */
     recordDispatch: (id: string, triggerEventId: string | undefined, fence: RunReceiptFence) => Promise<void>;
@@ -124,11 +132,12 @@ async function resolveDefaultAgentForDispatcher(correlatedLogger: Logger): Promi
     return { agentAlias, modelToUse };
 }
 
-export async function handleDispatch(job: Job<IssueJobData>): Promise<JobResult> {
+export async function handleDispatch(job: Job<IssueJobData>, persistMatrix?: PersistMatrix): Promise<JobResult> {
     // Read through the issue queue's own connection, and only when a request is deferred.
     const retryOutcomes = redisRetryOutcomeEvidence(() => issueQueue.client);
     const retryRuns = queueRetryRunEvidence(() => issueQueue);
     return handleDispatchWithDeps(job, {
+        persistMatrix,
         findSubmission: findIssueSubmission,
         resolveSubmissionRetry: resolveTaskSubmissionRetry,
         recordDispatchFailure: async (id, error) => { await db('task_submissions').where({ id, dispatch_complete: false }).update({ state: 'failed', error }); },
@@ -155,13 +164,16 @@ export async function handleDispatch(job: Job<IssueJobData>): Promise<JobResult>
             const { registerNoChangeRequest, noChangeRequestId } = await import('./noChangeCompletionObligation.js');
             await registerNoChangeRequest(issue, noChangeRequestId(issue));
         },
-        retryRequests: {
+        retryRequests: persistMatrix ? undefined : {
             select: (issue, { submission }) => selectRetryRun(issue, submission
                 ? { admitted: events => admittedSubmissionTriggers(submission, events), consumedEventId: submission.retry_event_id, runs: request => retryRuns.read(request) }
                 : { runs: request => retryRuns.read(request), accepted: request => retryRuns.accepted(request) }),
             evidence: (_issue, request) => retryOutcomes.read(request),
             confirm: async (_issue, request, publication) => { await confirmIssueRetryPublication({ database: db, evidence: retryOutcomes }, request, publication); },
-            enqueue: (_issue, request, children, receiptEventId) => enqueueIssueRetryRun(issueQueue, request, children, { receiptEventId }),
+            enqueue: async (_issue, request, children, receiptEventId) => {
+                await guardIssueQueueMode(db, 'processGitHubIssue');
+                return enqueueIssueRetryRun(issueQueue, request, children, { receiptEventId });
+            },
             accepted: (_issue, request) => retryRuns.accepted(request),
             consume: async (_issue, request) => consumeIssueRetryRequest({ database: db, evidence: retryOutcomes, runs: retryRuns }, request),
         },
@@ -387,11 +399,6 @@ async function enqueueChildren(
     return true;
 }
 
-/** An attempt BullMQ retries leaves the submission queued; only the last one fails it. */
-function isLastAttempt(job: Job<IssueJobData>): boolean {
-    return (job.attemptsMade ?? 0) + 1 >= (job.opts?.attempts ?? 1);
-}
-
 /**
  * The issue's labels when this dispatch first ran, saved before any child is added. A retry
  * reuses them: a child it adds late is not made stale by a sibling that already labelled the issue done.
@@ -425,42 +432,29 @@ async function settleCarriedCommand(issueRef: IssueJobData, storedData: IssueJob
     }
 }
 
-async function handleDispatchFailure(
-    error: unknown,
-    context: { job: Job<IssueJobData>; issueRef: IssueJobData; submission: Submission; octokit?: Awaited<ReturnType<typeof getAuthenticatedOctokit>>; log: Logger },
-    deps: DispatcherDeps,
-): Promise<never> {
-    const { job, issueRef, submission, octokit, log } = context;
-    const { id: jobId } = job;
-    if (error instanceof UnknownAgentAliasError && octokit) {
-        log.error({ jobId, issue: issueRef.number, agentAlias: error.alias }, error.message);
-        await publishRepeatedNotice(octokit, { owner: issueRef.repoOwner, repo: issueRef.repoName, issueNumber: issueRef.number }, {
-            kind: 'agent-configuration', scope: 'dispatch', fingerprint: error.alias, body: error.message,
-        }, { log });
-        if (submission) await deps.recordDispatchFailure(submission.id, error.message);
-        throw new UnrecoverableError(error.message);
+async function selectDispatcherInput(issueRef: IssueJobData, deps: DispatcherDeps) {
+    if (deps.persistMatrix) {
+        const run: Exclude<RetryRun, { deferred: unknown }> = { request: null };
+        return { submission: await deps.findSubmission(issueRef), run, trigger: null, retry: null, retryRequest: null };
     }
-    if (submission && isLastAttempt(job)) await deps.recordDispatchFailure(submission.id, (error as Error).message);
-    log.error({
-        jobId,
-        issue: issueRef.number,
-        errMessage: (error as Error).message,
-        stack: (error as Error).stack
-    }, 'Error in matrix dispatcher, job will fail and not dispatch children');
-    throw error;
+    const { submission, run, trigger } = await resolveCurrentRun(issueRef, deps);
+    if ('deferred' in run) return { skipped: deferredDispatch(issueRef, submission, run) };
+    const unowned = unownedRequest(issueRef, submission, run);
+    if (unowned) return { skipped: unowned };
+    const retry = submission?.dispatch_complete ? trigger : null;
+    if (submission?.dispatch_complete && !retry) {
+        return { skipped: { status: 'skipped', reason: 'submission_already_dispatched', issueNumber: issueRef.number } };
+    }
+    applyRunRequest(issueRef, submission, run.request, retry);
+    return { submission, run, trigger, retry, retryRequest: run.request };
 }
 
 export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: DispatcherDeps): Promise<JobResult> {
     const { id: jobId, name: jobName, data: issueRef } = job;
-    const { submission, run, trigger } = await resolveCurrentRun(issueRef, deps);
-    if ('deferred' in run) return deferredDispatch(issueRef, submission, run);
-    const unowned = unownedRequest(issueRef, submission, run);
-    if (unowned) return unowned;
-    const retry = submission?.dispatch_complete ? trigger : null;
-    if (submission?.dispatch_complete && !retry) return { status: 'skipped', reason: 'submission_already_dispatched', issueNumber: issueRef.number };
-    const retryRequest = run.request;
     const storedData = { ...issueRef };
-    applyRunRequest(issueRef, submission, retryRequest, retry);
+    const selected = await selectDispatcherInput(issueRef, deps);
+    if (selected.skipped) return selected.skipped;
+    const { submission, run, trigger, retry, retryRequest } = selected;
     const correlationId = issueRef.correlationId || generateCorrelationId();
     const correlatedLogger: Logger = logger.withCorrelation(correlationId);
     correlatedLogger.info({ jobId, issueRef: issueRef.number }, 'Running as matrix dispatcher...');
@@ -494,8 +488,10 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
             throw new Error(errorMessage);
         }
 
+        const routing = issueRef.durableRouteLabels
+            ? { data: { labels: issueRef.durableRouteLabels.map(name => ({ name })) } } : currentIssueData;
         const { basesToProcess, agentModelsToProcess, reasoningLevel } = await resolveDispatchTargets(
-            { currentIssueData, repoValidation, issueNumber: issueRef.number, repository: `${issueRef.repoOwner}/${issueRef.repoName}` }, deps, correlatedLogger,
+            { currentIssueData: routing, repoValidation, issueNumber: issueRef.number, repository: `${issueRef.repoOwner}/${issueRef.repoName}` }, deps, correlatedLogger,
         );
 
         issueRef.dispatchIssueLabels = await firstDispatchLabels(job, storedData, currentIssueData, deps);
@@ -534,11 +530,12 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
         }
 
         const receiptEventId = consumedTrigger(run, trigger);
-        if (!await enqueueChildren(issueRef, { request: retryRequest, receiptEventId }, children, deps)) {
-            correlatedLogger.info({ jobId, issue: issueRef.number, retryCommentId: retryRequest?.commentId }, 'Retry request\'s run was already accepted; adding nothing');
+        const decision = await commitMatrix({ issueRef, request: retryRequest, submission, receiptEventId, children }, deps, async () => {
+            if (await enqueueChildren(issueRef, { request: retryRequest, receiptEventId }, children, deps)) return true;
             await settleAcceptedRequest(issueRef, submission, retryRequest, deps);
-            return { status: 'skipped', reason: 'retry_request_already_dispatched', issueNumber: issueRef.number };
-        }
+            return false;
+        });
+        if (decision) return decision;
         for (const child of children) {
             correlatedLogger.info({
                 jobId,

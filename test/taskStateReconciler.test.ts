@@ -702,3 +702,18 @@ test('invalid, future, and numeric timestamps are handled conservatively', () =>
     assert.equal(taskAgeMs(NOW - 1_000, NOW), 1_000);
     assert.equal(taskAgeMs(String(Math.floor((NOW - 2_000) / 1_000)), NOW), 2_000);
 });
+
+test('legacy reconciliation never finalizes or retries a ledger-owned issue task', async () => {
+    const candidate = makeCandidate('versioned-issue', { jobId: 'ledger-job' });
+    const { store, transitions } = createStore([candidate]);
+    const result = await reconcileStaleTaskStates({
+        queue: { getJob: async () => assert.fail('legacy queue evidence cannot classify this task') },
+        stateManager: createStateManager(),
+        store,
+        now: NOW,
+        isVersionedTask: async id => id === candidate.taskId,
+        inspectContainer: async () => assert.fail('legacy Docker heuristics cannot classify this task'),
+    });
+    assert.equal(result.summary.skipped, 1);
+    assert.deepEqual(transitions, []);
+});

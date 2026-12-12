@@ -127,6 +127,10 @@ async function deliverNoChangeComment(
     if (!claimed) return null;
     try {
         if (!uncertain || !await commentAlreadyPosted(octokit, issueRef, record)) {
+            if (record.durableDispatchId !== undefined && !await noChangeCompletionStillApplies(issueRef, claimed, store)) {
+                await replaceNoChangeCompletion(claimed, null, store);
+                return null;
+            }
             await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
                 owner: issueRef.repoOwner, repo: issueRef.repoName, issue_number: issueRef.number,
                 body: `${record.comment}\n\n${noChangeCommentMarker(record)}`,
@@ -181,7 +185,9 @@ async function settleNoChangeCompletion(
     }
     if (await dropIfSuperseded(issueRef, current, options)) return true;
     const finalizing = current;
-    const outcome = await markNoChangePlanIssueMerged(
+    // A replay's issueRef can be the next job for this issue or bare coordinates.
+    // It is the stored record, not that replay context, that owns the plan effect.
+    const outcome = record.durableDispatchId !== undefined ? 'settled' : await markNoChangePlanIssueMerged(
         issueRef, record.labels, () => noChangeCompletionStillApplies(issueRef, finalizing, store), log,
     );
     if (outcome === 'superseded') {
@@ -208,11 +214,19 @@ export async function completeNoChangeIssue(options: {
     const completion: Omit<NoChangeCompletion, 'id'> = {
         ...(issueRef.triggeringLabel ? { triggeringLabel: issueRef.triggeringLabel } : {}),
         ...(noChangeRequestId(issueRef) ? { requestId: noChangeRequestId(issueRef) } : {}),
+        ...(issueRef.durableDispatchId !== undefined ? { durableDispatchId: issueRef.durableDispatchId } : {}),
         processingTag: AI_PROCESSING_TAG, doneTag: AI_DONE_TAG, labels, comment,
     };
     // Retained before the done marker exists, so no moment has the marker without the record.
     const held = await retainNoChangeCompletion(issueRef, completion);
-    await settleNoChangeCompletion(octokit, issueRef, held, { log: correlatedLogger });
+    try {
+        await settleNoChangeCompletion(octokit, issueRef, held, { log: correlatedLogger });
+    } catch (error) {
+        if (issueRef.durableDispatchId === undefined) throw error;
+        // The outcome is known and the external writes are now durably owed.
+        // Do not turn a delivery error into a generic run result that loses the plan intent.
+        correlatedLogger.warn({ issueNumber: issueRef.number, error: (error as Error).message }, 'Retained no-change publication for retry');
+    }
 }
 
 /**
@@ -231,9 +245,9 @@ export async function replayNoChangeCompletion(options: {
     now?: () => number;
 }): Promise<string[]> {
     const { octokit, issueRef, currentLabels, held, correlatedLogger, store, now } = options;
-    if (!currentLabels.includes(held.record.doneTag)) return currentLabels;
+    if (held.record.durableDispatchId === undefined && !currentLabels.includes(held.record.doneTag)) return currentLabels;
     correlatedLogger.info({ issueNumber: issueRef.number }, 'Finishing an interrupted no-change completion');
     if (!await settleNoChangeCompletion(octokit, issueRef, held, { log: correlatedLogger, store, now })) return currentLabels;
     const released = releasedTriggerLabels(held.record.triggeringLabel, held.record.processingTag);
-    return currentLabels.filter(label => !released.includes(label));
+    return [...new Set([...currentLabels, held.record.doneTag])].filter(label => !released.includes(label));
 }

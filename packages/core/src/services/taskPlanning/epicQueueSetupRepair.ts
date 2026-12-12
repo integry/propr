@@ -1,4 +1,5 @@
 import { db } from '../../db/connection.js';
+import { readIssueDispatchMode } from '../../queue/issueDispatchCutover.js';
 import logger from '../../utils/logger.js';
 import { getAuthenticatedOctokit } from '../../auth/githubAuth.js';
 import { safeUpdateLabels } from '../../utils/github/labelOperations.js';
@@ -14,6 +15,9 @@ import { getEpicExecutionQueue, type EpicExecutionQueue } from './epicQueueState
 
 /** Recover a crash during initial selector configuration without publishing processing labels. */
 export async function repairQueueSetup(queue: EpicExecutionQueue): Promise<boolean> {
+  const mode = await readIssueDispatchMode(db);
+  if (mode === 'transition') throw new Error('Issue dispatch is paused for cutover');
+  if (mode === 'durable') return acceptedDurableHead(queue);
   const [owner, repo] = queue.repository.split('/');
   const octokit = await getAuthenticatedOctokit();
   const head = await octokit.request('GET /repos/{owner}/{repo}/issues/{issue_number}', {
@@ -77,4 +81,14 @@ async function verifiedQueueHeadSelectors(queue: EpicExecutionQueue,
   // Do not silently create an epic or choose a default model during recovery.
   if (!modelLabel || !labels.includes(modelLabel) || (queue.useEpic && (!epicLabel || !labels.includes(epicLabel)))) return null;
   return { epicLabel, modelLabel };
+}
+
+async function acceptedDurableHead(queue: EpicExecutionQueue): Promise<boolean> {
+    // The transaction's receipt, not mutable GitHub labels, proves this head was admitted.
+    // Successor configuration is saved on the queue or resolved at the child's reservation.
+    const head = queue.items[0];
+    if (!head) return false;
+    if (head.dispatchedAt === null) return queue.mode === 'graph' && queue.items.some(item => item.externalBlockers.length > 0);
+    const key = 'plan:' + JSON.stringify([queue.draftId, queue.executionId, head.position, head.dispatchedAt]);
+    return Boolean(await db('issue_dispatch_attempts').where({ request_key: key }).first('id'));
 }

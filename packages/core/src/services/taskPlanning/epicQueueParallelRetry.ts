@@ -18,9 +18,15 @@ export async function dispatchRetriedParallelChildren(queue: EpicExecutionQueue,
   if (!queue.ready) return;
   const candidates = queue.items.filter(item => (item.state === 'pending' || item.state === 'dispatched')
     && children.some(child => child.issue_number === item.issueNumber && child.status === PlanIssueStatus.PENDING));
+  // In durable MCP fan-out, a crash between individual reservations can leave the initial
+  // request's own row unadmitted. Its persisted settings make it replayable after the same
+  // cooldown as a lost retry. Legacy parallel requests have no such intent.
+  const scheduled = new Set<number>(candidates.length && await database.schema.hasColumn('epic_execution_queue_issues', 'dispatch_settings')
+    ? await database('epic_execution_queue_issues').where({ draft_id: queue.draftId, execution_id: queue.executionId })
+      .whereNotNull('dispatch_settings').pluck('issue_number') as number[] : []);
   const owed: EpicQueueIssue[] = [];
   for (const item of candidates) {
-    if (item.state === 'pending') { owed.push(item); continue; }
+    if (item.state === 'pending' || scheduled.has(item.issueNumber)) { owed.push(item); continue; }
     const latest = await latestBlockedEvent(database, { draftId: queue.draftId, executionId: queue.executionId,
       issueNumber: item.issueNumber, position: item.position });
     if (latest?.type === 'resolved' && latest.resolution === 'retried') owed.push(item);

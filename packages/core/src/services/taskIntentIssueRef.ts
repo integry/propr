@@ -19,6 +19,10 @@ export function taskIntentIssueRef(data: object, target: IntentTarget): IssueRef
         number: target.number, repoOwner: target.repoOwner, repoName: target.repoName,
         type: target.kind === 'pr' ? 'pr-comment' : 'issue',
         ...(target.kind === 'pr' ? { pullRequestNumber: target.number } : {}),
+        // Runtime recovery must match both SQLite history and the Redis task
+        // state to the exact issue-dispatch occurrence, not just its issue.
+        ...(target.kind === 'issue' && typeof fields.durableDispatchId === 'string'
+            ? { durableDispatchId: fields.durableDispatchId } : {}),
         ...Object.fromEntries(TASK_INTENT_CARRIED_FIELDS.flatMap(key =>
             typeof fields[key] === 'string' ? [[key, fields[key]]] : [])),
     };

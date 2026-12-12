@@ -32,6 +32,8 @@ export interface TaskSubmission {
   dispatch_claim: string | null;
   retry_event_id: string | null;
   dispatch_complete: boolean;
+  /** When set, only the SQLite dispatch ledger may settle this intake. */
+  issue_dispatch_id?: string | null;
   /** Set together with completing the payload's to-dos, so replays never reapply it. */
   todos_linked: boolean;
   error: string | null;
@@ -69,9 +71,18 @@ export const submissionAssetPath = (file: SubmissionAttachment, issue: string | 
   `.propr/assets/${issue}/${file.id}${file.extension}`;
 
 export async function findIssueSubmission(issue: IssueJobData, database: Knex = db): Promise<TaskSubmission | undefined> {
-  return database<TaskSubmission>('task_submissions').where({
+  const match = database<TaskSubmission>('task_submissions').where({
     repository: `${issue.repoOwner}/${issue.repoName}`.toLowerCase(), issue_number: issue.number,
-  }).first();
+  });
+  // For a versioned child, extensions, budget and submission ownership
+  // come from the row bound to this dispatch, never from historical work.
+  if (issue.durableDispatchId) void match.where({ issue_dispatch_id: issue.durableDispatchId });
+  const submission = await match.first();
+  // A fresh human label is a retry, even if disk admission refused the
+  // original submission before it could bind a first task. Keep the durable
+  // receipt intact, but never lend that label the submitter's write grant.
+  return submission && issue.durableDispatchId && issue.durableTriggerEventId
+    ? { ...submission, extension_authorization: null } : submission;
 }
 
 /** Persisted only by authenticated submission handling; issue text/labels cannot create authority. */
@@ -141,7 +152,7 @@ export async function materializeSubmissionAttachments(issue: IssueJobData, root
 interface SubmissionServices {
   createIssue: (row: TaskSubmission) => Promise<{ number: number; url: string }>;
   reconcileIssue: (row: TaskSubmission) => Promise<{ number: number; url: string } | null>;
-  dispatch: (row: TaskSubmission, recovering: boolean) => Promise<void>;
+  dispatch: (row: TaskSubmission, recovering: boolean, claim: string) => Promise<void>;
 }
 
 // A separate SQLite file keeps dispatch exclusion independent of task writes.
@@ -213,7 +224,7 @@ export async function resumeTaskSubmission(database: Knex, id: string, services:
     const pending = await database('task_submissions').where({ id, dispatch_complete: false })
       .whereNot('state', 'queued').whereNull('task_id').update({ dispatch_claim: claim, state: 'issue_created', error: null });
     if (!pending) return read();
-    await services.dispatch(row, recovering);
+    await services.dispatch(row, recovering, claim);
     await database('task_submissions').where({ id, dispatch_claim: claim, state: 'issue_created' }).update({ state: 'queued', error: null });
   } catch (error) {
     await database('task_submissions').where({ id, dispatch_claim: claim, dispatch_complete: false }).whereNot('state', 'queued')

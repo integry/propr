@@ -2,16 +2,10 @@ import { getBotUsername, getPrimaryProcessingLabels } from '../daemon/configLoad
 import logger from '../utils/logger.js';
 import { stripStatusSlot } from '@propr/shared';
 import {
-    findPlanIssueByRepoAndNumber,
-    findPlanIssueByRepoAndPR,
-    updatePlanIssueStatus,
-    linkPRToPlanIssue,
-    updatePlanIssueByPR
+    findPlanIssueByRepoAndNumber, findPlanIssueByRepoAndPR, linkPRToPlanIssue,
+    updatePlanIssueStatus, updatePlanIssueByPR, type PlanIssue,
 } from '../config/planIssueManager.js';
-import {
-    determinePRStatusUpdate,
-    PlanIssueStatus
-} from './statusMachine.js';
+import { determinePRStatusUpdate, PlanIssueStatus } from './statusMachine.js';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { loadPrLabel } from '../config/configManager.js';
 import { checkAndMigrateRepositoryFromWebhook } from './planIssueTrackingHelpers.js';
@@ -32,6 +26,37 @@ export function isEpicPullRequestTitle(title: string | null | undefined): boolea
 
 export type CommentEventType = 'issue_comment' | 'pull_request_review_comment';
 
+async function ledgerOwnsPlanTracking(planIssue: PlanIssue): Promise<boolean> {
+    if (planIssue.issue_dispatch_id !== null) return Boolean(planIssue.issue_dispatch_id);
+    const [{ db }, { readIssueDispatchMode }] = await Promise.all([import('../db/connection.js'), import('../queue/issueDispatchCutover.js')]);
+    return await readIssueDispatchMode(db) !== 'legacy';
+}
+
+/** Match the exact observed occurrence in SQL, including null association
+ * values. A read or rename preceding a webhook is not a write fence. */
+function updateObservedPlanIssue(planIssue: PlanIssue, status: PlanIssueStatus) {
+    return updatePlanIssueStatus(planIssue.repository, planIssue.issue_number, status, {
+        exact: rows => rows.where({
+            id: planIssue.id, draft_id: planIssue.draft_id, updated_at: planIssue.updated_at, status: planIssue.status,
+            issue_dispatch_id: planIssue.issue_dispatch_id ?? null, task_id: planIssue.task_id, pr_number: planIssue.pr_number,
+        }),
+    });
+}
+
+async function applyDurableIssueClosure(planIssue: PlanIssue, payload: IssuesEvent): Promise<void> {
+    // An ordinary label event cannot start an occurrence before its accepted
+    // dispatch. Even a close delivery can arrive after a reopen and a new run.
+    if (payload.action !== 'closed' || planIssue.issue_dispatch_id || planIssue.status === PlanIssueStatus.MERGED || planIssue.status === PlanIssueStatus.CLOSED) return;
+    const [owner, repo] = planIssue.repository.split('/');
+    const octokit = await getAuthenticatedOctokit();
+    const { data: issue } = await octokit.request('GET /repos/{owner}/{repo}/issues/{issue_number}', {
+        owner, repo, issue_number: planIssue.issue_number,
+    });
+    if (issue.state === 'closed' && !issue.pull_request && issue.id === payload.issue.id) {
+        await updateObservedPlanIssue(planIssue, PlanIssueStatus.CLOSED);
+    }
+}
+
 /**
  * Handles plan issue status updates based on issue label events.
  */
@@ -49,6 +74,7 @@ export async function handlePlanIssueStatusUpdate(
 
         const planIssue = await findPlanIssueByRepoAndNumber(repository, issueNumber);
         if (!planIssue) return;
+        if (await ledgerOwnsPlanTracking(planIssue)) return await applyDurableIssueClosure(planIssue, payload);
 
         const labels = payload.issue.labels?.map(l => typeof l === 'string' ? l : l.name) ?? [];
         let newStatus: PlanIssueStatus | null = null;
@@ -125,6 +151,9 @@ async function linkPRToReferencedPlanIssue(
         const linkedIssueNumber = parseInt(match[1], 10);
         const linkedPlanIssue = await findPlanIssueByRepoAndNumber(repository, linkedIssueNumber);
         if (!linkedPlanIssue) continue;
+        // A PR body is not evidence that the worker for this occurrence
+        // published this PR. Only the worker may create a durable association.
+        if (await ledgerOwnsPlanTracking(linkedPlanIssue)) continue;
 
         // A different PR is already linked. Normally we keep it (this
         // prevents Epic PRs from overwriting the implementation PR link).
@@ -309,16 +338,32 @@ export async function handlePlanPRUpdate(
         const planIssue = await findOrLinkPlanIssue(payload, repository, prNumber, log);
         if (!planIssue) return;
 
-        const newStatus = determinePRStatusUpdate(action, payload.pull_request.merged ?? false, planIssue.status)
-            ?? await recoverPRClosedPlanIssue(payload, repository, planIssue, log);
-
-        if (newStatus) {
-            await updatePlanIssueByPR(repository, prNumber, { status: newStatus });
-            log.info({ repository, prNumber, newStatus }, 'Updated plan issue status from PR event');
-        }
+        await applyLinkedPullRequestUpdate(payload, planIssue, log);
     } catch (error) {
         log.error({ error, repository, prNumber }, 'Failed to handle plan PR update');
     }
+}
+
+async function applyLinkedPullRequestUpdate(
+    payload: PullRequestEvent, planIssue: PlanIssue, log: ReturnType<typeof logger.withCorrelation>,
+): Promise<void> {
+    const repository = payload.repository.full_name;
+    const { action, pull_request: { number: prNumber, merged } } = payload;
+    const exact = await ledgerOwnsPlanTracking(planIssue);
+    if (exact && (planIssue.status === PlanIssueStatus.PENDING || planIssue.status === PlanIssueStatus.PROCESSING)) {
+        // A reprocessing occurrence can retain its previous PR number. Until
+        // the worker links its actual PR, the prior PR cannot end the new run.
+        return;
+    }
+    const next = determinePRStatusUpdate(action, merged ?? false, planIssue.status)
+        ?? await recoverPRClosedPlanIssue(payload, repository, planIssue, log);
+    if (!next || (exact && next === planIssue.status)) return;
+    if (exact) {
+        if (!await updateObservedPlanIssue(planIssue, next)) return;
+    } else {
+        await updatePlanIssueByPR(repository, prNumber, { status: next });
+    }
+    log.info({ repository, prNumber, newStatus: next }, 'Updated plan issue status from PR event');
 }
 
 /**

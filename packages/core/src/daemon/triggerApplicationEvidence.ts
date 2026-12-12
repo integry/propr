@@ -23,6 +23,8 @@ export interface TriggerActor {
 export interface TriggerEvidence {
     actor: TriggerActor | null;
     appliedLabel?: string;
+    /** ID of the latest still-applied timeline event; absent if unknown. */
+    activeApplicationId?: string;
     staleSinceApplied: boolean;
     staleMarkedAt?: string;
     orderingUnverified?: boolean;
@@ -30,6 +32,7 @@ export interface TriggerEvidence {
 }
 
 interface TimelineEvent {
+    id?: number;
     event: string;
     actor?: { id: number; login: string } | null;
     label?: { name: string };
@@ -47,6 +50,16 @@ function labelApplierTimelineMaxPages(): number {
     return Number.isInteger(raw) && raw > 0 ? raw : LABEL_APPLIER_TIMELINE_MAX_PAGES_DEFAULT;
 }
 
+export function excludeLabelsFor(triggers: string[]): string[] {
+    return triggers.flatMap(label => [`${label}-processing`, `${label}-done`, `${label}-cancelled`]);
+}
+
+// Restoration evidence must show an application ordered after every stale
+// marker, including each currently applied one.
+export function provesTriggerReapplied(evidence: TriggerEvidence | null): boolean {
+    return Boolean(evidence?.actor) && !evidence?.staleSinceApplied && !evidence?.orderingUnverified && !evidence?.appliedMarkerUnseen;
+}
+
 /** Labels that keep an issue with `trigger` out of discovery until the trigger is reapplied. */
 export function staleTriggerMarkers(trigger: string, triggers: string[]): string[] {
     return [`${trigger}-processing`, ...triggers.map(label => `${label}-cancelled`)];
@@ -59,11 +72,22 @@ export function hasStaleTriggerLabels(labels: string[], trigger: string, trigger
 interface TimelineScan {
     actor: TriggerActor | null;
     appliedLabel?: string;
+    activeApplicationId?: string;
+    laterTriggerChanges: Set<string>;
     staleSinceApplied: boolean;
     staleMarkedAt?: string;
     // Currently applied stale markers whose latest timeline event is not yet seen.
     pendingMarkers: Set<string>;
     appliedMarkerUnseen: boolean;
+}
+
+function recordTrigger(scan: TimelineScan, name: string, event: TimelineEvent): void {
+    if (!event.actor?.login || !Number.isSafeInteger(event.actor.id)) return;
+    scan.actor = { login: event.actor.login, userId: String(event.actor.id) };
+    scan.appliedLabel = name;
+    if (typeof event.id === 'number' && Number.isSafeInteger(event.id) && event.id > 0 && !scan.laterTriggerChanges.has(name)) {
+        scan.activeApplicationId = String(event.id);
+    }
 }
 
 // Walks one page backwards. Returns true once the application and the latest
@@ -78,13 +102,20 @@ function scanTimelineEvents(events: TimelineEvent[], targetLabels: string[], sta
             // it applied: its current application is not visible yet.
             scan.appliedMarkerUnseen = true;
         }
-        if (scan.actor || ev.event !== 'labeled') continue;
+        if (scan.actor) continue;
+        if (ev.event === 'unlabeled') {
+            if (targetLabels.includes(name)) scan.laterTriggerChanges.add(name);
+            continue;
+        }
         if (staleMarkers.includes(name)) {
             scan.staleSinceApplied = true;
             scan.staleMarkedAt ??= ev.created_at;
-        } else if (targetLabels.includes(name) && ev.actor?.login && Number.isSafeInteger(ev.actor.id)) {
-            scan.actor = { login: ev.actor.login, userId: String(ev.actor.id) };
-            scan.appliedLabel = name;
+        } else if (targetLabels.includes(name)) {
+            recordTrigger(scan, name, ev);
+            // An unidentifiable recent application still supersedes an older
+            // application of this trigger. Keep the legacy actor lookup
+            // separate from the durable permission to admit this event.
+            scan.laterTriggerChanges.add(name);
         }
         if (scan.actor && scan.pendingMarkers.size === 0) return true;
     }
@@ -96,6 +127,7 @@ function evidenceFromScan(scan: TimelineScan, orderingUnverified: boolean): Trig
     return {
         actor: scan.actor,
         ...(scan.appliedLabel ? { appliedLabel: scan.appliedLabel } : {}),
+        ...(scan.activeApplicationId && !orderingUnverified ? { activeApplicationId: scan.activeApplicationId } : {}),
         staleSinceApplied: scan.staleSinceApplied,
         ...(scan.staleMarkedAt ? { staleMarkedAt: scan.staleMarkedAt } : {}),
         ...(scan.actor && orderingUnverified ? { orderingUnverified: true } : {}),
@@ -140,6 +172,7 @@ export async function readTriggerApplicationEvidence(opts: {
     const staleMarkers = opts.staleMarkers.map(l => l.toLowerCase());
     const scan: TimelineScan = {
         actor: null,
+        laterTriggerChanges: new Set(),
         staleSinceApplied: false,
         pendingMarkers: new Set((opts.appliedMarkers ?? []).map(l => l.toLowerCase()).filter(l => staleMarkers.includes(l))),
         appliedMarkerUnseen: false,
@@ -183,12 +216,15 @@ type IssueRef = { owner: string; repo: string; issueNumber: number };
 export async function readCurrentIssueLabels(
     { owner, repo, issueNumber }: IssueRef,
     octokit?: PaginatedOctokitInstance,
-): Promise<{ open: boolean; labels: string[] }> {
+): Promise<{ open: boolean; labels: string[]; closedIssueId?: number }> {
     const client = octokit ?? await getAuthenticatedOctokit();
     const issue = await withRetry(() => client.request('GET /repos/{owner}/{repo}/issues/{issue_number}', { owner, repo, issue_number: issueNumber }),
         retryConfigs.githubApi, 'read_trigger_labels');
-    const data = issue.data as { state?: string; labels?: Array<string | { name?: string }> };
+    const data = issue.data as { id?: number; state?: string; pull_request?: unknown; labels?: Array<string | { name?: string }> };
     const labels = (data.labels ?? []).map(label => typeof label === 'string' ? label : label.name ?? '');
+    if (data.state === 'closed' && !data.pull_request && data.id && Number.isSafeInteger(data.id) && data.id > 0) {
+        return { open: false, labels, closedIssueId: data.id };
+    }
     return { open: data.state !== 'closed', labels };
 }
 

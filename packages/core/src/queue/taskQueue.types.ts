@@ -1,11 +1,13 @@
 // Task queue type definitions
 import type { Job } from 'bullmq';
+import type { IssueDispatchEnvelope } from './issueDispatchDelivery.js';
 import type { ConversationStep, TokenUsage } from '../utils/llmMetrics.types.js';
 import type { SubscriptionUsageMetrics } from '../utils/github/formatSubscriptionUsage.js';
 import type { AgentRunComputeUsage } from '../agents/runtime/computeUsage.js';
 import type { CommandMeta, UltrafixCommandMeta } from '../webhook/slashCommandParser.js';
 import type { ReasoningLevel } from '@propr/shared';
 import type { ResolvedRepositoryWorkflow } from '../workflow/repositoryWorkflow.js';
+import type { DurablePlanPreparation } from '../services/taskPlanning/durablePlanPreparation.js';
 import type { PluginCommandRun } from '../plugins/pluginCommands.js';
 
 /** Retained only while the same job waits for repository capacity; cleared on admission. */
@@ -69,6 +71,17 @@ export interface IssueJobData extends RepositoryWorkflowDeferralData, AgentCapac
     modelName?: string;
     correlationId?: string;
     triggeringLabel?: string;
+    /** Verified timeline application that authorized this durable label intent. */
+    durableTriggerEventId?: string;
+    /** Configured exclusions at reservation; a new marker must fence a delayed label parent. */
+    durableTriggerExclusions?: string[];
+    /** Mutations owned by an accepted durable parent, in desired order.
+     * The trigger (if needed) belongs last. Do not copy to children. */
+    durableLabels?: { add: string[]; remove?: string[] };
+    durableRouteLabels?: string[];
+    /** Frozen, worker-owned preparation; never perform it from intake. */
+    durablePlanPreparation?: DurablePlanPreparation;
+    durableFollowup?: { body: string; commentStarted?: boolean };
     baseBranch?: string;
     baseLabel?: string | null;
     modelLabel?: string | null;
@@ -80,6 +93,13 @@ export interface IssueJobData extends RepositoryWorkflowDeferralData, AgentCapac
      * of one request so a sibling's completion label does not skip the others.
      */
     dispatchId?: string;
+    /** SQLite claim identifier; set by the durable worker, not by legacy queue payloads. */
+    durableDispatchId?: string;
+    /** Verified trigger written by a previously fenced explicit parent. */
+    durableProjectedTriggerId?: string;
+    /** Explicit plan start snapshots; null suppresses prior Redis overrides. */
+    durablePlanBudgetUsd?: number | null;
+    durableCostCapOverrideUsd?: number | null;
     /** The issue's label names when the dispatch first ran; its retries keep them. */
     dispatchIssueLabels?: string[];
     issuePayload?: Record<string, unknown>;
@@ -310,7 +330,7 @@ export interface AgentRunJobData extends AgentCapacityDeferralData {
     actingMutationsOwed?: { actingMutations: number | null };
 }
 
-export type JobData = IssueJobData | CommentJobData | TaskImportJobData | GoalJobData | SystemTaskJobData | IndexingJobData | MergeConflictJobData | AgentRunJobData;
+export type JobData = IssueDispatchEnvelope | IssueJobData | CommentJobData | TaskImportJobData | GoalJobData | SystemTaskJobData | IndexingJobData | MergeConflictJobData | AgentRunJobData;
 
 export interface ClaudeOutputResult {
     type?: string;

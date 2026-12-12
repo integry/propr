@@ -1,5 +1,8 @@
 import { test, mock, describe, beforeEach, afterEach, after } from 'node:test';
 import assert from 'node:assert';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { IssueCommentEvent } from '@octokit/webhooks-types';
 import { createWebhookIssueCommentCreatedEvent, createWebhookPRReviewCommentCreatedEvent } from './testHelpers.js';
 import { getOfficialPlugin } from '../packages/plugins/src/index.js';
@@ -70,17 +73,11 @@ await mock.module('bullmq', {
     },
 });
 
-// Mock better-sqlite3
-await mock.module('better-sqlite3', {
-    defaultExport: function Database() {
-        return {
-            exec: mock.fn(),
-            prepare: mock.fn(() => ({ run: mock.fn(), get: mock.fn(), all: mock.fn(() => []) })),
-            close: mock.fn(),
-            pragma: mock.fn(),
-        };
-    },
-});
+// These tests exercise legacy issue intake. Use the actual migrated mode
+// marker rather than weakening the queue guard or faking SQLite's pragmas.
+const databaseDir = await mkdtemp(join(tmpdir(), 'propr-plugin-command-intake-'));
+process.env.DB_FILENAME = join(databaseDir, 'propr.sqlite');
+process.env.NODE_ENV = 'test';
 
 // Mock GitHub auth
 await mock.module('../packages/core/src/auth/githubAuth.js', {
@@ -196,7 +193,8 @@ const { resolvePluginCommand, setPluginCommandResolver, setPluginCommandWriteAut
 const { setPluginCommandEnqueuer } = await import('../packages/core/src/plugins/pluginCommandDeliveries.js');
 const { pullRequestJobAllowed } = await import('../src/jobs/prCommentLabelGate.js');
 const { pluginCommandExtensionBase, pluginCommandIssuePrompt } = await import('../src/jobs/pluginCommandTask.js');
-const { closeConnection } = await import('../packages/core/src/db/connection.js');
+const { db, closeConnection } = await import('../packages/core/src/db/connection.js');
+await db.migrate.latest();
 const { shutdownQueue } = await import('../packages/core/src/queue/taskQueue.js');
 const { processDetectedIssue } = await import('../packages/core/src/daemon/issueDetection.js');
 const { detectVerifiedBotUsername } = await import('../packages/core/src/daemon/configLoader.js');
@@ -300,6 +298,7 @@ after(async () => {
     setPluginCommandEnqueuer(null);
     await shutdownQueue();
     await closeConnection();
+    await rm(databaseDir, { recursive: true, force: true });
 });
 
 /**

@@ -1,4 +1,5 @@
 import logger from '../utils/logger.js';
+import { tryReserveDurableEpicIssue, type EpicDispatchFence } from '../services/taskPlanning/durableEpicIssueStart.js';
 import {
     getPlanIssuesByDraft,
     updatePlanIssueStatus,
@@ -64,12 +65,22 @@ export async function reconcileTerminalInProgressIssues(
     const reconciledIssues = [...planIssues];
 
     await Promise.all(reconciledIssues.map(async (issue, index) => {
-        if (!isInProgressStatus(issue.status) || !issue.task_id || issue.pr_number) return;
+        // A terminal task may be only the first sibling or the predecessor of
+        // a retry. The durable ledger owns the result of the whole matrix.
+        if (issue.issue_dispatch_id || !isInProgressStatus(issue.status) || !issue.task_id || issue.pr_number) return;
 
         const latestHistory = await latestTaskHistory(issue.task_id);
         if (!isTerminalNoPrTask(latestHistory)) return;
 
-        await updatePlanIssueStatus(repository, issue.issue_number, PlanIssueStatus.CLOSED);
+        const closed = await updatePlanIssueStatus(repository, issue.issue_number, PlanIssueStatus.CLOSED, {
+            // Reserve or relink can race between the history read and this write.
+            exact: rows => rows.where({
+                id: issue.id, draft_id: issue.draft_id, task_id: issue.task_id, status: issue.status,
+            }).whereNull('pr_number').whereNull('issue_dispatch_id').whereNotExists(
+                db('issue_dispatch_jobs').where({ task_key: issue.task_id }).select('id'),
+            ),
+        });
+        if (!closed) return;
         reconciledIssues[index] = { ...issue, status: PlanIssueStatus.CLOSED };
         log.warn({
             repository,
@@ -280,7 +291,7 @@ async function addProcessingLabelToEpicPR(
  * the label triggers it: the remaining plan budget, or null to clear one an earlier dispatch stored.
  */
 export async function labelPlanIssueForProcessing({
-    repository, issueNumber, correlationId, draftId, epicLabel, autoMerge = true, planBudgetUsd
+    repository, issueNumber, correlationId, draftId, epicLabel, autoMerge = true, planBudgetUsd, fence
 }: {
     repository: string;
     issueNumber: number;
@@ -289,11 +300,14 @@ export async function labelPlanIssueForProcessing({
     epicLabel?: string;
     autoMerge?: boolean;
     planBudgetUsd?: number | null;
+    fence?: EpicDispatchFence;
 }): Promise<void> {
     const log = logger.withCorrelation(correlationId || `epic-queue-${draftId}-${issueNumber}`);
     const [owner, repo] = repository.split('/');
     const processingLabels = getPrimaryProcessingLabels();
     const primaryLabel = processingLabels[0] || 'AI';
+
+    if (await tryReserveDurableEpicIssue({ repository, issueNumber, draftId, epicLabel, autoMerge, primaryLabel, planBudgetUsd, fence })) return;
 
     // Build labels list: processing label, auto-merge, and epic label if present
     const labelsToAdd = [primaryLabel];
