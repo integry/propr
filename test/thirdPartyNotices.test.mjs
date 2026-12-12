@@ -236,13 +236,31 @@ describe('third-party notice validation', () => {
   });
 
   test('matches inventory rows that drop semver build metadata from a pinned version', () => {
-    // license-checker lists tar 8.0.5+propr.1 as tar@8.0.5.
-    const tar = dependencies.find(({ name }) => name === 'tar');
-    assert.match(tar.version, /^8\.0\.5\+propr\.\d+$/);
-    assert.match(committedNotice, /^"tar@8\.0\.5",/m);
-    assert.doesNotThrow(() => validateNoticeText(committedNotice));
-    const missing = committedNotice.replace(/^"tar@[^\n]*\n/m, '');
-    assert.throws(() => validateNoticeText(missing), /inventory is missing tar@8\.0\.5\+propr\.\d+/);
+    const root = mkdtempSync(join(tmpdir(), 'propr-notice-versions-'));
+    fixtures.push(root);
+    const pins = {
+      '@anthropic-ai/claude-code': '1.0.0',
+      '@anthropic-ai/sdk': '1.0.0',
+      'example-package': '1.2.3+local.1',
+    };
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ dependencies: pins }));
+    writeFileSync(join(root, 'package-lock.json'), JSON.stringify({
+      lockfileVersion: 3,
+      packages: Object.fromEntries(Object.entries(pins).map(([name, version]) =>
+        ['node_modules/' + name, { version }])),
+    }));
+
+    const notice = [
+      '## @anthropic-ai/claude-code@1.0.0', '', '```', 'Example license', '```', '',
+      '## @anthropic-ai/sdk@1.0.0', '', '```', 'Example license', '```', '',
+      '### Full per-package list', '', '```', '"module name","license","repository"',
+      '"@anthropic-ai/claude-code@1.0.0","MIT",""', '"@anthropic-ai/sdk@1.0.0","MIT",""',
+      '"example-package@1.2.3","MIT",""', '"transitive-package@1.0.0","MIT",""', '```', '',
+    ].join('\n');
+    assert.deepEqual(validateNoticeText(notice, root), { packages: 4 });
+    assert.deepEqual(validateNoticeText(notice.replace('@1.2.3"', '@1.2.3+local.1"'), root), { packages: 4 });
+    assert.throws(() => validateNoticeText(notice.replace('@1.2.3"', '@1.2.2"'), root),
+      /inventory is missing example-package@1\.2\.3\+local\.1/);
   });
 
   test('rejects an empty bundled license section and a failed inventory', () => {
@@ -252,14 +270,6 @@ describe('third-party notice validation', () => {
     assert.throws(() => validateNoticeText(text), /section for @anthropic-ai\/sdk@[\s\S]*inventory failed to generate/);
   });
 
-  test('accepts an inventory version without the build metadata license-checker drops', () => {
-    const tar = dependencies.find(dependency => dependency.name === 'tar');
-    assert.match(tar.version, /\+propr\./);
-    const listed = `"tar@${tar.version.split('+')[0]}",`;
-    assert.ok(committedNotice.includes(listed));
-    assert.doesNotThrow(() => validateNoticeText(committedNotice));
-    assert.throws(() => validateNoticeText(committedNotice.replace(listed, '"tar@8.0.4",')), /inventory is missing tar@/);
-  });
 });
 
 describe('preview image builds install the pinned tree before baking notices', () => {
