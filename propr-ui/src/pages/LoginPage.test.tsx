@@ -322,7 +322,7 @@ describe('LoginPage session recovery', () => {
 
     Object.defineProperty(popup, 'closed', { value: true, configurable: true });
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(500);
+      await vi.advanceTimersByTimeAsync(4_000);
     });
 
     expect(clearIntervalSpy).toHaveBeenCalled();

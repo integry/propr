@@ -1,3 +1,4 @@
+import { addTaskGitHubGrants } from './taskGitHubGrants.js';
 import { fetchUsageMetrics } from './taskHistoryUsage.js';
 import { loadAgentRunsByTask, taskModelIdentity } from './taskModelIdentity.js';
 import type { Response } from 'express';
@@ -33,13 +34,13 @@ interface TaskHistoryRoutesDeps { redisClient: RedisClientType; taskQueue: Queue
 
 export function createTaskHistoryRoutes(deps: TaskHistoryRoutesDeps) {
   const { redisClient, taskQueue, db, previewReader = previewMediaReader } = deps;
-
   async function getTaskHistory(req: FlatRequest, res: Response): Promise<void> {
     try {
       const { taskId } = req.params;
 
       const dbResult = await getHistoryFromDb(db, taskId, previewReader);
       if (dbResult) {
+        await addTaskGitHubGrants(db, req, taskId, dbResult);
         const budget = await loadTaskBudget(db, redisClient, taskId, dbResult.history);
         sendSafeJson(res, redactVisualPreviewValue({ taskId, ...dbResult, ...(budget ? { budget } : {}) }));
         return;
@@ -423,12 +424,7 @@ function addPostProcessingEntry(history: Array<Record<string, unknown>>, job: Jo
     state: 'POST_PROCESSING',
     timestamp: new Date((job.finishedOn || Date.now()) - 5000).toISOString(),
     message: pp.success ? 'Creating pull request' : 'Post-processing failed',
-    metadata: pp.pr ? {
-      pullRequest: {
-        number: pp.pr.number,
-        url: pp.pr.url
-      }
-    } : undefined
+    metadata: pp.pr ? { pullRequest: { number: pp.pr.number, url: pp.pr.url } } : undefined
   });
 }
 

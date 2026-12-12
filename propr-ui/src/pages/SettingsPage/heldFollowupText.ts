@@ -41,6 +41,7 @@ const REASON_LABELS: Record<string, string> = {
   cancelled_by_user: 'The work was cancelled before it was published.',
   head_advanced_externally: 'Newer commits reached the pull request after this attempt.',
   recorded_commit_mismatch: 'The kept commit no longer matches the one recorded.',
+  base_integration_unverified: 'ProPR couldn’t verify that the published commit includes the latest base branch changes.',
   pr_binding_mismatch: 'The pull request no longer matches this follow-up.',
   worktree_missing: 'The kept work is gone from the server.',
   worktree_not_on_branch: 'The kept work is no longer on its branch.',

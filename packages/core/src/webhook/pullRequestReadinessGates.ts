@@ -100,6 +100,7 @@ export interface ReviewScoreFact {
     blocker_count: number;
     head_sha: string | null;
     cycle_number?: number | null;
+    sub_pr_coverage?: string | null;
     /** `review` for a manual `/review`, `ultrafix` for a loop's cycle; absent on older projections. */
     source?: string | null;
     /** When the score was recorded (ISO text). */
@@ -107,6 +108,7 @@ export interface ReviewScoreFact {
 }
 
 export interface ReviewSummary {
+    coverage?: 'sub_pr_reviews';
     score: number;
     goal: number;
     goalReached: boolean;
@@ -129,7 +131,7 @@ export function summarizeReview(scores: readonly ReviewScoreFact[], head: string
     const goal = latest.goal ?? defaultGoal;
     const jobVerdict = latest.goal_reached === null || latest.goal_reached === undefined ? true : Boolean(latest.goal_reached);
     const goalReached = jobVerdict && round.score >= goal && round.blockerCount === 0;
-    return { score: round.score, goal, goalReached, reviewedHead: latest.head_sha, matchesCurrentHead: latest.head_sha === head };
+    return { ...(round.rows.some(row => row.sub_pr_coverage) && { coverage: 'sub_pr_reviews' as const }), score: round.score, goal, goalReached, reviewedHead: latest.head_sha, matchesCurrentHead: latest.head_sha === head };
 }
 
 /**
@@ -142,6 +144,7 @@ export function summarizeReview(scores: readonly ReviewScoreFact[], head: string
  * a review of an older head never counts.
  */
 export interface HeadReview {
+    coverage?: 'sub_pr_reviews';
     goalReached: boolean;
     ultrafix: boolean;
     /** When the review was recorded (ISO), when the row says. */
@@ -156,7 +159,7 @@ export function headReviewVerdict(scores: readonly ReviewScoreFact[], head: stri
     const ultrafix = latest.source === 'ultrafix' || (latest.cycle_number !== null && latest.cycle_number !== undefined);
     const reviewedAt = latest.created_at instanceof Date ? latest.created_at.toISOString()
         : typeof latest.created_at === 'string' ? latest.created_at : null;
-    return { goalReached: summary.goalReached, ultrafix, reviewedAt };
+    return { goalReached: summary.goalReached, ultrafix, reviewedAt, ...(summary.coverage && { coverage: summary.coverage }) };
 }
 
 /** Never blocks a PR ProPR is not reviewing: no score and no `ultrafix` label is not applicable. */
@@ -167,7 +170,7 @@ export function aiReviewGate(input: { review: ReviewSummary | null; scoresUnavai
     const scored = `Score ${review.score}/10, goal ${review.goal}.`;
     if (!review.matchesCurrentHead) return gate('ai_review', 'waiting', 'review_stale_head', `Reviewed ${review.reviewedHead ?? 'an unrecorded head'}. ${scored}`);
     if (!review.goalReached) return gate('ai_review', 'fail', 'score_below_goal', scored);
-    return gate('ai_review', 'pass', 'goal_reached', scored);
+    return gate('ai_review', 'pass', 'goal_reached', review.coverage ? scored + ' Coverage: sub_pr_reviews.' : scored);
 }
 
 export interface UltrafixFacts {

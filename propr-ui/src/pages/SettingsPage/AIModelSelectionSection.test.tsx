@@ -38,7 +38,7 @@ describe('AIModelSelectionSection', () => {
           pr_review_prompt: '',
           pr_review_context_enabled: true,
           pr_review_context_model: '',
-          pr_review_max_context_tokens: 0, pr_review_context_budget_percent: 100, pr_review_repository_access: 'off'
+          pr_review_max_context_tokens: 0, pr_review_context_budget_percent: 100, epic_review_sub_pr_coverage: 'on', pr_review_repository_access: 'off'
         }}
         summarizationSettings={{ enabled: true, agent_alias: '' }}
         agents={[]}
@@ -81,7 +81,7 @@ describe('AIModelSelectionSection', () => {
       settings={{ analysis_model_fast: '', planner_context_model: '', planner_generation_model: '',
         default_agent_alias: '', model_reasoning_level: '', pr_review_model: '', pr_review_prompt: '',
         pr_review_context_enabled: true, pr_review_context_model: '', pr_review_max_context_tokens: 0,
-        pr_review_context_budget_percent: 100, pr_review_repository_access: 'off' }}
+        pr_review_context_budget_percent: 100, epic_review_sub_pr_coverage: 'on', pr_review_repository_access: 'off' }}
       summarizationSettings={{ enabled: true, agent_alias: '' }} agents={[]}
       onSettingChange={vi.fn()} onReviewPromptChange={vi.fn()} onReviewPromptBlur={vi.fn()}
       onReviewContextEnabledChange={vi.fn()} onReviewContextBudgetPercentChange={vi.fn()}
@@ -99,7 +99,7 @@ describe('AIModelSelectionSection', () => {
         settings={{
           analysis_model_fast: '', planner_context_model: '', planner_generation_model: '',
           default_agent_alias: '', model_reasoning_level: '', pr_review_model: '', pr_review_prompt: '',
-          pr_review_context_enabled: true, pr_review_context_model: '', pr_review_max_context_tokens: 0, pr_review_context_budget_percent: 100, pr_review_repository_access: 'off'
+          pr_review_context_enabled: true, pr_review_context_model: '', pr_review_max_context_tokens: 0, pr_review_context_budget_percent: 100, epic_review_sub_pr_coverage: 'on', pr_review_repository_access: 'off'
         }}
         summarizationSettings={{ enabled: true, agent_alias: '' }}
         agents={[]}
@@ -130,7 +130,7 @@ describe('AIModelSelectionSection', () => {
         settings={{
           analysis_model_fast: '', planner_context_model: '', planner_generation_model: '',
           default_agent_alias: '', model_reasoning_level: '', pr_review_model: '', pr_review_prompt: '',
-          pr_review_context_enabled: true, pr_review_context_model: '', pr_review_max_context_tokens: 0, pr_review_context_budget_percent: 100, pr_review_repository_access: 'off'
+          pr_review_context_enabled: true, pr_review_context_model: '', pr_review_max_context_tokens: 0, pr_review_context_budget_percent: 100, epic_review_sub_pr_coverage: 'on', pr_review_repository_access: 'off'
         }}
         summarizationSettings={{ enabled: true, agent_alias: '' }}
         agents={[]}
@@ -176,7 +176,7 @@ describe('AIModelSelectionSection', () => {
         settings={{
           analysis_model_fast: '', planner_context_model: '', planner_generation_model: '',
           default_agent_alias: '', model_reasoning_level: '', pr_review_model: '', pr_review_prompt: '',
-          pr_review_context_enabled: true, pr_review_context_model: '', pr_review_max_context_tokens: 0, pr_review_context_budget_percent: 100, pr_review_repository_access: 'off'
+          pr_review_context_enabled: true, pr_review_context_model: '', pr_review_max_context_tokens: 0, pr_review_context_budget_percent: 100, epic_review_sub_pr_coverage: 'on', pr_review_repository_access: 'off'
         }}
         summarizationSettings={{ enabled: true, agent_alias: 'balanced:virtual-code', fallback_agent_alias: fallback }}
         agents={[]}

@@ -88,6 +88,7 @@ export const SETTINGS_CATALOG: SettingEntry[] = [
   execution('review.context_model', 'Pull request review context model', 'Settings → AI models & reasoning → PR review context', ['pr_review_context_model']),
   execution('review.max_context_tokens', 'Pull request review legacy context cap', 'Settings → AI models & reasoning → PR review context', ['pr_review_max_context_tokens']),
   execution('review.context_budget_percent', 'Pull request review context budget', 'Settings → AI models & reasoning → PR review context', ['pr_review_context_budget_percent', 'review context budget', 'safe input allowance']),
+  execution('review.epic_sub_pr_coverage', 'Epic sub-PR review coverage', 'Settings → AI models & reasoning → PR review context', ['epic_review_sub_pr_coverage', 'sub-PR coverage']),
   { ...execution('review.repository_access', 'Pull request review repository access', 'Settings → AI models & reasoning → PR review context', ['pr_review_repository_access', 'review_repository_access', 'review repository access', 'read-only checkout', 'reviewer worktree']),
     reason: 'off (default) = one prompt without the repository; partial = a read-only checkout of the reviewed head only when files were omitted from the supplied diff; always = for every review. Reviews with access take longer and cost more.' },
   execution('ultrafix.escalation.enabled', 'Ultrafix automatic escalation', 'Settings → Ultrafix & escalation → Ultrafix', ['ultrafix_escalation_enabled']),

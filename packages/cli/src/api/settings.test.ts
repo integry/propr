@@ -48,6 +48,14 @@ test('review_status_check_enabled accepts booleans only', async () => {
   assert.throws(() => parseSettingValue('review_status_check_enabled', 'off'), /review_status_check_enabled: must be "true" or "false"/);
 });
 
+test('epic sub-review setting accepts only on or off', async () => {
+  const { VALID_SETTING_KEYS, parseSettingValue } = await import('./settings.js');
+  assert.ok(VALID_SETTING_KEYS.includes('epic_review_sub_pr_coverage'));
+  assert.equal(parseSettingValue('epic_review_sub_pr_coverage', 'Off'), 'off');
+  assert.equal(parseSettingValue('epic_review_sub_pr_coverage', 'on'), 'on');
+  assert.throws(() => parseSettingValue('epic_review_sub_pr_coverage', 'partial'), /on or off/);
+});
+
 test('pr_review_repository_access accepts off, partial and always only', async () => {
   const { parseSettingValue, VALID_SETTING_KEYS } = await import('./settings.js');
   assert.ok(VALID_SETTING_KEYS.includes('pr_review_repository_access'));

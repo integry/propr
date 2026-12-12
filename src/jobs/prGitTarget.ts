@@ -17,6 +17,10 @@ export interface PullRequestGitTarget {
     isFork: boolean;
 }
 
+export function continuationBranchName(sourcePr: number): string {
+    return `propr/continuation-pr-${sourcePr}`;
+}
+
 export function pullRequestHeadRepository(repository: PullRequestHead['repo']) {
     const [fullNameOwner, fullNameRepo] = repository?.full_name?.split('/', 2) ?? [];
     const repoOwner = repository?.owner?.login?.trim() || fullNameOwner?.trim();

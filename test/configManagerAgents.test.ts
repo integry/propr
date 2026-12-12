@@ -33,11 +33,33 @@ function createAgent(overrides: Partial<AgentConfig>): AgentConfig {
         dockerImage: 'propr/agent:latest',
         configPath: '/tmp/agent',
         supportedModels: [],
+        // Migration fixtures below simulate an earlier catalog, before these defaults were offered.
+        offeredCatalogModels: [],
         ...overrides
     };
 }
 
 describe('agent config migration', () => {
+    test('baselines saved selections without enabling unchecked catalog models', () => {
+        for (const type of ['claude', 'codex', 'antigravity', 'vibe'] as const) {
+            const catalog = AGENT_DEFAULTS[type].defaultModels;
+            const agent = createAgent({ type, supportedModels: [catalog[1]], offeredCatalogModels: undefined });
+            migrateAgentConfig(agent);
+            assert.deepEqual(agent.supportedModels, [catalog[1]]);
+            assert.deepEqual(agent.offeredCatalogModels, catalog);
+            assert.equal(migrateAgentConfig(agent), false);
+
+            // Simulate the release of a genuinely new catalog member.
+            agent.offeredCatalogModels = catalog.filter(id => id !== catalog[0]);
+            migrateAgentConfig(agent);
+            assert.deepEqual(agent.supportedModels, [catalog[0], catalog[1]]);
+            agent.supportedModels = [];
+            migrateAgentConfig(agent);
+            assert.deepEqual(agent.supportedModels, []);
+            assert.equal(agent.defaultModel, undefined);
+            assert.equal(migrateAgentConfig(agent), false);
+        }
+    });
     test('uses the mounted Codex host mapping instead of the backend HOME for the portable default', () => {
         const environment = {
             HOME: '/root',
@@ -211,6 +233,7 @@ describe('agent config migration', () => {
         assert.ok(codex.supportedModels.includes('gpt-5.6-terra'));
         assert.ok(codex.supportedModels.includes('gpt-5.6-luna'));
         assert.ok(codex.supportedModels.includes('gpt-5.5'));
+        assert.ok(codex.supportedModels.includes('gpt-6.3-astra'));
         assert.ok(codex.supportedModels.includes('gpt-6.2-astra'));
         assert.ok(codex.supportedModels.includes('gpt-6.2-sol'));
         assert.ok(codex.supportedModels.includes('gpt-6-astra'));
@@ -218,7 +241,7 @@ describe('agent config migration', () => {
         assert.ok(codex.supportedModels.includes('gpt-6.1-terra'));
         assert.ok(codex.supportedModels.includes('gpt-6-sol'));
         assert.ok(codex.supportedModels.includes('gpt-6-luna'));
-        assert.strictEqual(codex.defaultModel, 'gpt-6.2-astra');
+        assert.strictEqual(codex.defaultModel, 'gpt-6.3-astra');
     });
 
     test('normalizes custom images during default CLI migration', () => {
@@ -232,7 +255,7 @@ describe('agent config migration', () => {
         assert.strictEqual(migrateAgentConfig(agent), true);
         assert.strictEqual(agent.cliVersionType, 'default');
         assert.strictEqual(agent.dockerImage, 'propr/agent:latest');
-        assert.strictEqual(agent.defaultModel, 'gpt-6.2-astra');
+        assert.strictEqual(agent.defaultModel, 'gpt-6.3-astra');
         assert.strictEqual(agent.cliVersionResolved, AGENT_DEFAULT_VERSIONS.codex);
     });
 
@@ -249,6 +272,7 @@ describe('agent config migration', () => {
         assert.ok(agent.supportedModels.includes('gpt-5.6-sol'));
         assert.ok(agent.supportedModels.includes('gpt-5.6-terra'));
         assert.ok(agent.supportedModels.includes('gpt-5.6-luna'));
+        assert.ok(agent.supportedModels.includes('gpt-6.3-astra'));
         assert.ok(agent.supportedModels.includes('gpt-6.2-astra'));
         assert.ok(agent.supportedModels.includes('gpt-6.2-sol'));
         assert.ok(agent.supportedModels.includes('gpt-6-astra'));
@@ -256,15 +280,15 @@ describe('agent config migration', () => {
         assert.ok(agent.supportedModels.includes('gpt-6.1-terra'));
         assert.ok(agent.supportedModels.includes('gpt-6-sol'));
         assert.ok(agent.supportedModels.includes('gpt-6-luna'));
-        assert.strictEqual(agent.defaultModel, 'gpt-6.2-astra');
+        assert.strictEqual(agent.defaultModel, 'gpt-6.3-astra');
         assert.strictEqual(agent.cliVersionResolved, AGENT_DEFAULT_VERSIONS.codex);
     });
 
-    test('keeps Codex agents that explicitly default to GPT-6 Astra or GPT-6.1 Sol', () => {
-        for (const savedDefault of ['gpt-6-astra', 'gpt-6.1-sol']) {
+    test('keeps Codex agents that explicitly default to GPT-6.2 Astra, GPT-6 Astra or GPT-6.1 Sol', () => {
+        for (const savedDefault of ['gpt-6.2-astra', 'gpt-6-astra', 'gpt-6.1-sol']) {
             const agent = createAgent({
                 type: 'codex',
-                supportedModels: ['gpt-6-astra', 'gpt-6.1-sol'],
+                supportedModels: ['gpt-6.2-astra', 'gpt-6-astra', 'gpt-6.1-sol'],
                 defaultModel: savedDefault,
                 cliVersionType: 'default',
                 cliVersionResolved: AGENT_DEFAULT_VERSIONS.codex
@@ -272,6 +296,7 @@ describe('agent config migration', () => {
 
             migrateAgentConfig(agent);
             assert.strictEqual(agent.defaultModel, savedDefault);
+            assert.ok(agent.supportedModels.includes('gpt-6.3-astra'));
             assert.ok(agent.supportedModels.includes('gpt-6.2-astra'));
             assert.ok(agent.supportedModels.includes('gpt-6.2-sol'));
             assert.ok(agent.supportedModels.includes(savedDefault));
@@ -430,6 +455,24 @@ test('Vibe migration preserves configured models, credentials, defaults and expl
 });
 
 
+test('retiring the only selected Vibe model does not re-enable a deselected successor', () => {
+    const offered = ['devstral-small', ...AGENT_DEFAULTS.vibe.defaultModels];
+    const agent = createAgent({
+        type: 'vibe',
+        supportedModels: ['devstral-small'],
+        defaultModel: 'devstral-small',
+        offeredCatalogModels: offered,
+        cliVersionType: 'default',
+        cliVersionResolved: AGENT_DEFAULT_VERSIONS.vibe
+    });
+
+    assert.equal(migrateAgentConfig(agent), true);
+    assert.deepEqual(agent.supportedModels, []);
+    assert.equal(agent.defaultModel, undefined);
+    assert.deepEqual(agent.offeredCatalogModels, offered);
+    assert.equal(migrateAgentConfig(agent), false);
+});
+
 test('retired Vibe defaults migrate to Medium even when it was already enabled', () => {
     for (const retired of ['devstral-small', 'devstral-small-latest', 'devstral-2', 'devstral-2512']) {
         const agent = createAgent({ type: 'vibe',
@@ -437,7 +480,7 @@ test('retired Vibe defaults migrate to Medium even when it was already enabled',
             cliVersionType: 'default', cliVersionResolved: '2.25.4' });
         assert.equal(migrateAgentConfig(agent), true);
         assert.equal(agent.defaultModel, 'mistral-medium-3.5');
-        assert.equal(agent.cliVersionResolved, '3.2.2');
+        assert.equal(agent.cliVersionResolved, '3.2.3');
         assert.ok(!agent.supportedModels.includes(retired));
         assert.ok(agent.supportedModels.includes('zai-glm-5-3'));
         assert.equal(migrateAgentConfig(agent), false);
@@ -470,6 +513,29 @@ test('Pi agents move from the retired Devstral 2 preset to Mistral Medium 3.5', 
     assert.equal(migrateAgentConfig(both), true);
     assert.deepEqual(both.supportedModels, [medium]);
     assert.deepEqual(both.modelCustomLabels, { [medium]: 'medium', [devstral]: 'devstral' });
+});
+
+test('Pi agents that use GPT-6.2 Astra are offered GPT-6.3 Astra once and keep 6.2', () => {
+    const astra62 = 'pi-openai-codex/gpt-6.2-astra';
+    const astra63 = 'pi-openai-codex/gpt-6.3-astra';
+    const sonnet = 'pi-anthropic/claude-sonnet-5-5';
+    const agent = createAgent({ type: 'pi', supportedModels: [sonnet, astra62], defaultModel: astra62,
+        modelCustomLabels: { [astra62]: 'my-astra' }, modelReasoningLevels: { [astra62]: 'high' } });
+    assert.equal(migrateAgentConfig(agent), true);
+    assert.deepEqual(agent.supportedModels, [sonnet, astra63, astra62]);
+    assert.equal(agent.defaultModel, astra62);
+    assert.deepEqual(agent.modelCustomLabels, { [astra62]: 'my-astra' });
+    assert.deepEqual(agent.modelReasoningLevels, { [astra62]: 'high' });
+    assert.equal(migrateAgentConfig(agent), false);
+
+    // Removing the offered model sticks.
+    agent.supportedModels = [sonnet, astra62];
+    assert.equal(migrateAgentConfig(agent), false);
+    assert.deepEqual(agent.supportedModels, [sonnet, astra62]);
+
+    const without = createAgent({ type: 'pi', supportedModels: [sonnet], defaultModel: sonnet });
+    migrateAgentConfig(without);
+    assert.deepEqual(without.supportedModels, [sonnet]);
 });
 
 test('Antigravity migration preserves colliding custom labels and default effort', () => {

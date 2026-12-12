@@ -1,3 +1,4 @@
+import { GitHubTokenScopes } from '../GitHubTokenScopes';
 import React, { useMemo } from 'react';
 import type { RunRevealHistory } from './RunTimeline';
 import TaskStatusTable from './TaskStatusTable';
@@ -112,6 +113,7 @@ const RunNotes: React.FC<RunNotesProps> = ({ history, taskInfo, currentStatus, p
 
       {pullRequest && <ReviewScoreHistory prNumber={pullRequest.prNumber} history={pullRequest.history} variant="standalone" />}
 
+      <GitHubTokenScopes scopes={taskInfo?.githubGrants} />
       {taskInfo?.commandMode === 'review' && currentStatus === 'COMPLETED' && !prInfo && (
         <div className="bg-indigo-50 border border-indigo-100 rounded-md px-3 py-2 text-xs text-indigo-700">
           This was a review-only run — no file changes or PR expected.
