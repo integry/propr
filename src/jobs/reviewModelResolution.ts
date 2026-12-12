@@ -13,6 +13,7 @@ import type { Logger } from 'pino';
 import { resolveDefaultAgentAndModel } from './prCommentAgentUtils.js';
 import type { ReviewAssignment } from './prReviewRunner.js';
 import {
+    eligiblePanelCandidates,
     expandSyntheticPoolCandidates,
     inferProviderFamily,
     logPanelSelection,
@@ -188,7 +189,7 @@ async function resolveCandidatesFromModelList(
     const candidates: ReviewPanelCandidate[] = [];
     for (const modelLabel of modelLabels) {
         const expanded = expandSyntheticPoolCandidates(modelLabel, syntheticAgents, registry);
-        if (expanded && expanded.length > 0) {
+        if (expanded) {
             candidates.push(...expanded);
             continue;
         }
@@ -266,7 +267,7 @@ async function tryResolveUltrafixReviewPanel(
         : null;
 
     const selected = selectReviewPanelMembers({
-        candidates,
+        candidates: await eligiblePanelCandidates(candidates),
         panelSize: effectivePanelSize,
         excludeAuthor: panelSettings.excludeAuthor,
         author,
