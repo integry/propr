@@ -24,7 +24,10 @@ const RepositoriesPage: React.FC = () => {
   const { '*': repositorySplat } = useParams();
   const { isDemoMode } = useDemoMode();
   const currentUser = useCurrentUser();
-  const isReadOnly = isDemoMode || !userHasPermission(currentUser, 'instance.manage_settings');
+  const readOnlyReason = isDemoMode ? 'Demo mode is read-only'
+    : !currentUser ? 'Sign in to manage repositories'
+    : !userHasPermission(currentUser, 'instance.manage_settings') ? 'Administrator access required' : undefined;
+  const isReadOnly = readOnlyReason !== undefined;
 
   const {
     repos, loading, error, availableRepos, indexingStatuses, saveStatus, showHiddenRepos,
@@ -131,7 +134,7 @@ const RepositoriesPage: React.FC = () => {
         showHiddenRepos={showHiddenRepos}
         onToggleShowHidden={handleToggleShowHidden}
         hiddenCount={hiddenCount}
-        isReadOnly={isReadOnly}
+        readOnlyReason={readOnlyReason}
       />
 
       {/* One layout for every width, so the action panel is a single live instance:

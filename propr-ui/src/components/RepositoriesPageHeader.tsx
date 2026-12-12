@@ -8,7 +8,7 @@ interface RepositoriesPageHeaderProps {
   showHiddenRepos: boolean;
   onToggleShowHidden: () => void;
   hiddenCount: number;
-  isReadOnly?: boolean;
+  readOnlyReason?: string;
 }
 
 export const RepositoriesPageHeader: React.FC<RepositoriesPageHeaderProps> = ({
@@ -17,7 +17,7 @@ export const RepositoriesPageHeader: React.FC<RepositoriesPageHeaderProps> = ({
   showHiddenRepos,
   onToggleShowHidden,
   hiddenCount,
-  isReadOnly = false,
+  readOnlyReason,
 }) => {
   return (
     <header className="flex flex-none flex-wrap items-center gap-x-3 gap-y-1 border-b border-slate-200 bg-slate-50 px-4 py-2 sm:px-6 sm:py-4">
@@ -38,7 +38,7 @@ export const RepositoriesPageHeader: React.FC<RepositoriesPageHeaderProps> = ({
             type="checkbox"
             checked={showHiddenRepos}
             onChange={onToggleShowHidden}
-            disabled={isReadOnly}
+            disabled={readOnlyReason !== undefined}
             className="h-4 w-4 rounded border-slate-300 accent-teal-600 focus-visible:outline-teal-600"
           />
           <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
@@ -48,8 +48,8 @@ export const RepositoriesPageHeader: React.FC<RepositoriesPageHeaderProps> = ({
       <button
         type="button"
         onClick={onAddRepository}
-        disabled={isReadOnly}
-        title={isReadOnly ? 'Demo mode is read-only' : 'Add Repository'}
+        disabled={readOnlyReason !== undefined}
+        title={readOnlyReason ?? 'Add Repository'}
         aria-label="+ Add Repository"
         className="inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-md bg-teal-600 px-3 text-sm font-medium text-white transition-colors hover:bg-teal-700 focus-visible:outline-offset-2 focus-visible:outline-teal-600 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-9"
       >
