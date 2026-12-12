@@ -33,6 +33,8 @@ import { resolveUltrafixFixExecution } from './ultrafixEscalation.js';
 import { generateSummaryTitle, resolveAndExecuteAgent, resolvePRCommentModelName } from './prCommentAgentUtils.js';
 import { admitAgentCapacity, checkJobAgentCapacity, isAgentCapacityRefusal, persistAgentCapacityDeferral, runWithJobAgentCapacity } from './agentCapacityDeferral.js';
 import { isReviewComment } from './reviewCommentFormatter.js';
+import { fixInstructions, instructionReportPrompt } from './ultrafixInstructionReport.js';
+import { reselectUltrafixStartup, waitingForUltrafixPredecessor } from './ultrafixStartup.js';
 import { hasAuthorizedFixFeedback, prepareFixReviewFeedback } from './reviewFindingSelector.js';
 import { retainOriginalScope } from './ultrafixOrchestrationService.js';
 import {
@@ -318,7 +320,9 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
         job, allComments, repoOwner, repoName, pullRequestNumber, correlatedLogger, redisClient, proprLogin: getBotUsername(),
     });
 
-    if (isFixMode && !hasAuthorizedFixFeedback(selectedReviewComments)) {
+    const instructions = fixInstructions(job.data);
+    const instructionFix = !!(job.data.ultrafixInstructionFix && instructions);
+    if (isFixMode && !instructionFix && !hasAuthorizedFixFeedback(selectedReviewComments)) {
         correlatedLogger.info({ pullRequestNumber, unresolved: resolution.unresolved, malformedIds: resolution.malformedIds },
             'Skipping fix processing because no review findings or suggestions were selected');
         await handleNoAuthorizedFindings({
@@ -441,7 +445,7 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
             repoOwner, repoName, pullRequestNumber, head: prData!.data.head, linkedIssues: linkedIssueResult.issueBodies, github: octokit as unknown as IssueBodyGitHub, logger: correlatedLogger,
         });
         const visualPreviewSettings = refineWorkflowPreviews(await loadRepositoryVisualPreviewSettings(`${repoOwner}/${repoName}`), repositoryWorkflow);
-        const prompt = [publication.status, buildPrompt({ pullRequestNumber, combinedCommentBody: localizedCombinedCommentBody, commentHistory, originalTaskSpec: localizedOriginalTaskSpec, worktreeInfo: state.worktreeInfo, repoOwner, repoName, commentCount: state.unprocessedComments.length, commandMode: job.data.commandMode || 'default', reviewCommentsSection, scopeDecisionsSection, scopeExclusionsSection, visualPreviewSettings }), repositoryWorkflowPrompt(repositoryWorkflow)].filter(Boolean).join('\n\n');
+        const prompt = [publication.status, buildPrompt({ pullRequestNumber, combinedCommentBody: localizedCombinedCommentBody, commentHistory, originalTaskSpec: localizedOriginalTaskSpec, worktreeInfo: state.worktreeInfo, repoOwner, repoName, commentCount: state.unprocessedComments.length, commandMode: job.data.commandMode || 'default', instructionFix, instructionReport: instructionReportPrompt(instructions), reviewCommentsSection, scopeDecisionsSection, scopeExclusionsSection, visualPreviewSettings }), repositoryWorkflowPrompt(repositoryWorkflow)].filter(Boolean).join('\n\n');
 
         const { worktreePath, branchName } = state.worktreeInfo;
         // An allowed `needsWrite` plugin command's single-use write grant is consumed by this run only.
@@ -564,6 +568,9 @@ async function processInitializedPRCommentJob(job: Job<CommentJobData>, context:
 
     const taskId = job.id || `pr-comment-${pullRequestNumber}-${Date.now()}`;
     const stateManager = getStateManager();
+    if (await waitingForUltrafixPredecessor(job.data, job.id, async id => (await import('@propr/core')).issueQueue.getJobState(id))) {
+        return handlePRCommentLockContention({ job, taskId, stateManager, redisClient, pickedUpComments: context.pickedUpComments, correlatedLogger });
+    }
     // Requests on either PR share the source lease so they cannot implement in parallel.
     const octokit = await getAuthenticatedOctokit();
     const resolveLockKey = async () => {
@@ -650,6 +657,20 @@ async function processLockedPRCommentJob(
     }
     executionSignal.throwIfAborted();
 
+    const settleStartup = async (): Promise<JobResult | undefined> => {
+        if (!job.data.ultrafixMeta || !job.data.ultrafixPredecessorIds) return;
+        if (!await reselectUltrafixStartup(job.data, redisClient, correlatedLogger, () => fetchAllComments(octokit, repoOwner, repoName, pullRequestNumber))) {
+            await restorePendingComments(context.pickedUpComments, { ...context, redisClient });
+            await stateManager.updateTaskState(taskId, TaskStates.COMPLETED, { reason: 'Ultrafix startup superseded' });
+            return { status: 'cancelled', reason: 'ultrafix_superseded' };
+        }
+        context.jobRequest = { ...context.jobRequest, commandMode: job.data.commandMode };
+        await job.updateData(job.data);
+        // This is the first non-provisional routing evidence, including for a review
+        // that is immediately deferred for CI before its normal processing event.
+        await stateManager.updateTaskState(taskId, TaskStates.PROCESSING, { reason: 'Ultrafix selected the initial step after earlier PR work', historyMetadata: { commandMode: job.data.commandMode } });
+    };
+
     // Pending pickup can replace the command, and the awaited predecessor gate
     // can remove released claims. Validate only the surviving resource proof
     // before any capacity check or physical execution; cached scopes confer no authority.
@@ -684,6 +705,8 @@ async function processLockedPRCommentJob(
                 await stateManager.updateTaskState(taskId, TaskStates.COMPLETED, { reason: 'Strict Ultrafix loop is no longer active' });
                 return { status: 'skipped', reason: 'strict_ultrafix_no_longer_active', pullRequestNumber };
             }
+            const superseded = await settleStartup();
+            if (superseded) return superseded;
             return await runLockedCommentCommand({ job, context, llm, taskId, stateManager, state, lockKey, lockToken }, executionSignal);
         } catch (error) {
             executionFailed = true;

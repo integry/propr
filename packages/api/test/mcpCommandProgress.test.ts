@@ -57,6 +57,19 @@ test('detectPickup binds each receipt to its selected comment and ultrafix epoch
   assert.equal(await detectPickup(db, { repository: 'acme/repo', pullRequest: 42, commentId: 103, tool: 'run_ultrafix' }), undefined);
 });
 
+test('Ultrafix startup does not count a provisional review before the predecessor settles', async t => {
+  const db = await fixture(t);
+  const input = { repository: 'acme/repo', pullRequest: 42, sinceMs: 0, goal: 9, maxCycles: 3, workEpoch: 5 };
+  await db('tasks').insert({ task_id: 'waiting', repository: 'acme/repo', issue_number: 42, task_type: 'pr-comment',
+    initial_job_data: JSON.stringify({ ...JSON.parse(job(105, 5, 'review')), ultrafixPredecessorIds: ['prior'] }), created_at: '2026-09-29T02:00:00Z' });
+  assert.equal((await ultrafixProgress(db, input)).firstAction, undefined);
+  await db('task_history').insert({ task_id: 'waiting', state: 'processing', metadata: JSON.stringify({ commandMode: 'fix' }) });
+  const progress = await ultrafixProgress(db, input);
+  assert.equal(progress.firstAction, 'fix');
+  assert.equal(progress.cycles[0].fixTaskId, 'waiting');
+  assert.equal(progress.cycles[0].reviewTaskId, undefined);
+});
+
 test('ultrafixProgress reports cycle two in review without borrowing another epoch', async t => {
   const db = await fixture(t);
   await db('tasks').insert([
@@ -168,6 +181,7 @@ test('ultrafix tracking keeps fix-first continuation and result navigation on th
 
   const tracked = operations.project(await operations.get(principal, String(receipt.operationId)));
   assert.equal(tracked.state, 'running');
+  assert.equal(tracked.result.firstAction, 'fix');
   assert.equal(tracked.result.continuation.taskId, 'review-after-fix-1');
   assert.equal(tracked.result.results.taskId, 'review-after-fix-1');
 });

@@ -513,6 +513,24 @@ test('the MCP pull request surface lists, correlates, comments, routes models an
       assert.equal(bounded.scanTruncated, false);
     });
 
+    await t.test('Ultrafix starts expose the first action without disclosing instruction text or guessing from a bare request', async () => {
+      for (const name of ['run_ultrafix', 'start_ultrafix']) {
+        const base = { repository: 'acme/repo', pullRequest: 42, expectedHead: 'a'.repeat(40) };
+        const instructions = '1. fix A\n2. fix B';
+        const request = await mutate(name, { ...base, instructions });
+        assert.equal(request.result.firstAction, 'fix');
+        assert.equal(request.result.instructionsAttached, true);
+        assert.ok(comments.at(-1)!.body.includes(instructions));
+        assert.ok(!JSON.stringify(request.result).includes('fix A'));
+        const bare = await mutate(name, base);
+        assert.equal(bare.result.firstAction, 'pending');
+        assert.equal(bare.result.instructionsAttached, false);
+        const count = comments.length;
+        assert.equal((await mutate(name, { ...base, instructions: 'fix A\n/merge' })).result.error.code, 'INVALID_INPUT');
+        assert.equal(comments.length, count);
+      }
+    });
+
     await t.test('both Ultrafix start tools post the requested role pins as a real command; unsafe model text cannot be posted', async () => {
       const roles = { reviewModel: 'review:r', fixModel: 'work:f', independent: true };
       for (const name of ['run_ultrafix', 'start_ultrafix']) {

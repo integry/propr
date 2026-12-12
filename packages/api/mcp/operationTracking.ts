@@ -6,9 +6,7 @@ import type { McpPrincipal } from './policy.js';
 import { McpError } from './config.js';
 import { redactDetails } from './errorEnvelope.js';
 import {
-  COMMAND_NOT_PICKED_UP_FAILURE,
-  COMMAND_RECEIPT_TOOLS,
-  PICKUP_DEADLINE_MS,
+  COMMAND_NOT_PICKED_UP_FAILURE, COMMAND_RECEIPT_TOOLS, PICKUP_DEADLINE_MS,
   detectPickup,
   ultrafixProgress,
   type UltrafixProgress,
@@ -259,7 +257,7 @@ interface ExecutionResult {
   reviews?: ReviewReceipt[];
   jobId?: string; commentId?: number; pullRequest?: number;
   submissionId?: string; taskId?: string; progress?: SubmissionProgress;
-  goal?: number; maxCycles?: number;
+  goal?: number; maxCycles?: number; firstAction?: string;
   continuation?: { taskId?: string; jobId?: string; sourceTaskId?: string };
   targetState?: Record<string, unknown>;
   reviewResults?: Array<{ success: boolean; commentId?: number; commentUrl?: string }>;
@@ -372,6 +370,7 @@ async function trackUltrafix(deps: ToolDeps, row: Operation, context: TrackingCo
         completionStatus: loop.completionStatus, completionReason: loop.completionReason, finalScore: loop.finalScore };
     } catch { /* Durable task history remains authoritative when Redis is unavailable. */ }
   }
+  if (progress.firstAction) result.firstAction = progress.firstAction;
   result.ultrafixProgress = progress;
   result.loop = { ...result.loop, ...(jobData?.ultrafixMeta?.pins && { pinnedRoles: ultrafixPinLabels(jobData.ultrafixMeta.pins) }), workEpoch: epoch,
     tasks: progress.cycles.flatMap(cycle => [cycle.reviewTaskId, cycle.fixTaskId].filter(Boolean)),

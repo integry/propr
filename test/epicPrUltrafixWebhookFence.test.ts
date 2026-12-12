@@ -269,8 +269,13 @@ test('webhook first: a plan paused while the command is posted starts no loop un
     assert.equal(queueAdd.mock.callCount(), 1);
     const loopOptions = startLoop.mock.calls[0].arguments[1] as { sourceCommentId?: number; instructions?: string };
     assert.equal(loopOptions.sourceCommentId, 1000);
-    // The marker never becomes loop instructions.
-    assert.equal(loopOptions.instructions, EPIC_PR_ULTRAFIX_REASON);
+    // Neither the marker nor its explanatory caption authorizes a first fix.
+    assert.ok(comments[0].body.includes(EPIC_PR_ULTRAFIX_REASON));
+    assert.equal(loopOptions.instructions, '');
+    const job = queueAdd.mock.calls[0].arguments[1] as { commandMode: string; commandInstructions: string; ultrafixInstructionFix?: true };
+    assert.equal(job.commandMode, 'review');
+    assert.equal(job.commandInstructions, '');
+    assert.equal(job.ultrafixInstructionFix, undefined);
     assert.equal(dispatchedRecord(), '1000');
 });
 

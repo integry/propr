@@ -1,4 +1,4 @@
-import { optionalUltrafixRoles, ultrafixRoleOptions, ultrafixRoleArgs, type UltrafixRoles } from '@propr/shared';
+import { DEFAULT_SYSTEM_ULTRAFIX_REASON, optionalUltrafixRoles, ultrafixRoleOptions, ultrafixRoleArgs, type UltrafixRoles } from '@propr/shared';
 import type { Logger } from 'pino';
 import {
     getEpicExecutionQueue,
@@ -170,8 +170,6 @@ async function resolveSubmissionUltrafixSettings(
         return NO_ULTRAFIX;
     }
 }
-
-const DEFAULT_SYSTEM_ULTRAFIX_REASON = 'Triggered automatically by the requested execution settings.';
 
 export function buildSystemUltrafixComment(goal: number | null, maxCycles: number | null,
     validation: UltrafixValidationMode | null = null, details: string | { reason?: string; roles?: UltrafixRoles } = DEFAULT_SYSTEM_ULTRAFIX_REASON): string {

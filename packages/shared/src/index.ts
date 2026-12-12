@@ -702,6 +702,7 @@ export * from './prTitleStatusSlot.js';
 export * from './repositoryEvents.js';
 export * from './epicOnComplete.js';
 export * from './ultrafixCycle.js';
+export * from './ultrafixInstructions.js';
 export * from './proprReviewCheck.js';
 export * from './ultrafixValidation.js';
 export * from './ultrafixReviewPanel.js';

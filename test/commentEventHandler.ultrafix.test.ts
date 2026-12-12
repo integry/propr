@@ -1,3 +1,4 @@
+import { ultrafixInstructionText } from '@propr/shared';
 import { parentExecutionMarker } from '../packages/core/src/agents/agentRunNesting.js';
 import { test, mock, describe, beforeEach, after } from 'node:test';
 import assert from 'node:assert';
@@ -338,7 +339,7 @@ describe('commentEventHandler — /ultrafix command', () => {
         // Default: startLoop returns review as initial action
         mockStartLoop.mock.mockImplementation(async (_redis: unknown, _options: unknown, hasPendingReviews: boolean) => ({
             state: {},
-            initialAction: (hasPendingReviews ? 'fix' : 'review') as 'review' | 'fix',
+            initialAction: (hasPendingReviews || ultrafixInstructionText((_options as { instructions?: string }).instructions) ? 'fix' : 'review') as 'review' | 'fix',
         }));
     });
 
@@ -371,6 +372,52 @@ describe('commentEventHandler — /ultrafix command', () => {
         const result = await processCommentEvent(event, 'issue_comment', 'corr-pending-parent', createTestConfig());
         assert.strictEqual(result.status, 'ignored');
         assert.strictEqual(mockQueueAdd.mock.callCount(), 0);
+    });
+
+    test('instructions enqueue a scoped first fix, not an extra panel review; receipt metadata stays private', async () => {
+        const instructions = '1. fix A\n2. fix B';
+        const event = createPRCommentEvent(`/ultrafix goal=8 max=5 reviewers=2\n${instructions}\n\n<!-- propr-mcp:receipt; head:abc -->`);
+        Object.assign(event.comment.user, { type: 'Bot', login: 'propr-dev[bot]' });
+        await processCommentEvent(event, 'issue_comment', 'corr-uf-first-fix', createTestConfig());
+        const data = mockQueueAdd.mock.calls[0].arguments[1] as Record<string, unknown>;
+        assert.equal(data.commandMode, 'fix');
+        assert.equal(data.ultrafixInstructionFix, true);
+        assert.equal(data.commandInstructions, instructions);
+        assert.equal(data.requestedModels, undefined);
+        assert.equal((data.ultrafixMeta as Record<string, unknown>).reviewPanelSize, 2);
+        const notice = postedCommentBodies().at(-1)!;
+        assert.match(notice, /First action: \`\/fix\`/);
+        assert.match(notice, /Maintainer instructions: .2 item.*SHA-256/);
+        assert.doesNotMatch(notice, /fix A|fix B|receipt/);
+    });
+
+    for (const reason of ['Triggered automatically by the requested execution settings.', "Triggered automatically by the plan's finalization policy."]) {
+        for (const pending of [true, false]) {
+            test(`system caption never grants a write or appears as instructions (pending=${pending}): ${reason}`, async () => {
+                if (pending) mockGetPendingReviewState.mock.mockImplementation(async () => ({
+                    unprocessedComments: [{ id: 1, actionableFindings: [{ id: 'F1', evidence: 'pending' }] }], latestScore: 4, hasPendingReview: true,
+                }) as never);
+                const event = createPRCommentEvent(`/ultrafix goal=8 max=5\n${reason}`);
+                Object.assign(event.comment.user, { type: 'Bot', login: 'propr-dev[bot]' });
+                await processCommentEvent(event, 'issue_comment', 'corr-uf-automatic', createTestConfig());
+                const data = mockQueueAdd.mock.calls[0].arguments[1] as Record<string, unknown>;
+                assert.equal(data.commandMode, pending ? 'fix' : 'review');
+                assert.equal(data.commandInstructions, '');
+                assert.equal(data.ultrafixInstructionFix, undefined);
+                assert.equal((mockStartLoop.mock.calls[0].arguments[1] as { instructions: string }).instructions, '');
+                assert.ok(!JSON.stringify(data).includes(reason));
+                assert.doesNotMatch(postedCommentBodies().at(-1)!, /Maintainer instructions|Triggered automatically/);
+            });
+        }
+    }
+
+    test('a bare MCP command has no work hidden in the receipt', async () => {
+        const event = createPRCommentEvent('/ultrafix\n\n<!-- propr-mcp:receipt; head:abc -->');
+        await processCommentEvent(event, 'issue_comment', 'corr-uf-mcp-empty', createTestConfig());
+        const data = mockQueueAdd.mock.calls[0].arguments[1] as Record<string, unknown>;
+        assert.equal(data.commandMode, 'review');
+        assert.equal(data.commandInstructions, '');
+        assert.equal(data.ultrafixInstructionFix, undefined);
     });
 
     test('/ultrafix persists its instructions and starting user in the loop state', async () => {
@@ -668,9 +715,10 @@ describe('commentEventHandler — /ultrafix command', () => {
         assert.strictEqual(jobData.commandMode, 'review');
     });
 
-    test('/ultrafix supersedes an existing job with an independent conservative review', async () => {
+    test('/ultrafix waits for its predecessor before committing to review or fix', async () => {
         // Simulate an active job for PR 42
         mockActiveJobs = [{
+            id: 'existing-review',
             name: 'processPullRequestComment',
             data: { pullRequestNumber: 42, repoOwner: 'testowner', repoName: 'testrepo' },
         }];
@@ -683,6 +731,8 @@ describe('commentEventHandler — /ultrafix command', () => {
         assert.strictEqual(mockQueueAdd.mock.callCount(), 1);
         assert.strictEqual(config.redisClient.rpush.mock.callCount(), 0);
         assert.strictEqual(mockReserveAutomaticWork.mock.callCount(), 1);
+        assert.deepStrictEqual((mockQueueAdd.mock.calls[0].arguments[1] as Record<string, unknown>).ultrafixPredecessorIds, ['existing-review']);
+        assert.match(postedCommentBodies().at(-1)!, /First action: pending/);
         assert.strictEqual(mockGetPendingReviewState.mock.callCount(), 0);
         assert.strictEqual(mockStartLoop.mock.callCount(), 1);
         assert.strictEqual(mockStartLoop.mock.calls[0].arguments[2], false);
@@ -715,12 +765,13 @@ describe('commentEventHandler — /ultrafix command', () => {
 
         await processCommentEvent(event, 'issue_comment', 'corr-uf-reservation-race', config);
 
-        assert.strictEqual(mockStartLoop.mock.calls[0].arguments[2], false);
+        assert.strictEqual(mockStartLoop.mock.calls[0].arguments[2], true);
         const jobData = mockQueueAdd.mock.calls[0].arguments[1] as Record<string, unknown>;
-        assert.strictEqual(jobData.commandMode, 'review');
+        assert.strictEqual(jobData.commandMode, 'fix');
+        assert.ok(jobData.ultrafixPredecessorIds);
     });
 
-    test('/ultrafix starts with review when automatic work exists without a queue job', async () => {
+    test('/ultrafix retains pending blockers when automatic work exists without a queue job', async () => {
         mockGetPendingReviewState.mock.mockImplementation(async () => ({
             unprocessedComments: [{ id: 1, body: 'Review feedback' }],
             latestScore: 4,
@@ -740,9 +791,10 @@ describe('commentEventHandler — /ultrafix command', () => {
             createTestConfig(),
         );
 
-        assert.strictEqual(mockStartLoop.mock.calls[0].arguments[2], false);
+        assert.strictEqual(mockStartLoop.mock.calls[0].arguments[2], true);
         const jobData = mockQueueAdd.mock.calls[0].arguments[1] as Record<string, unknown>;
-        assert.strictEqual(jobData.commandMode, 'review');
+        assert.strictEqual(jobData.commandMode, 'fix');
+        assert.deepStrictEqual(jobData.ultrafixPredecessorIds, []);
     });
 
     test('/ultrafix reasserts the ultrafix label even when the PR snapshot contains it', async () => {
