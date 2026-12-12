@@ -3,6 +3,8 @@
  * live, and which image the Docker probe runs in.
  */
 
+import { isManagedAgentConfigPath } from '@propr/shared';
+import { inferOpenCodeDataPath } from '../config/agentConfigPaths.js';
 import { readManagedAgentPin } from '../agents/managedAgentPin.js';
 import logger from '../utils/logger.js';
 import { loadAgents, resolveConfigPath, resolveCodexConfigPath } from '../config/configManager.js';
@@ -14,11 +16,11 @@ import type { BundledAgentTankEntry } from './agentTankBundledConfig.js';
 import type { ConfiguredAccounts } from './agentTankBundledLastKnown.js';
 
 /**
- * Agent Tank only knows these three providers (`SUPPORTED_PROVIDERS` upstream).
- * OpenCode and Vibe have no usage endpoint to read, so including them would
- * make the whole run exit non-zero on an "Unsupported agent provider" error.
+ * Providers supported by the bundled Agent Tank image.
  */
-const BUNDLED_SUPPORTED_TANK_AGENTS = new Set(['claude', 'codex', 'agy']);
+const BUNDLED_SUPPORTED_TANK_AGENTS = new Set(['claude', 'codex', 'agy', 'opencode']);
+
+const OPENCODE_CONTAINER_DATA_PATH = '/home/node/.local/share/opencode';
 
 /** A generated config entry together with the bind source that feeds it. */
 export interface BundledCredentialSource {
@@ -44,9 +46,18 @@ export interface BundledCredentialSource {
  */
 function hostCredentialPath(agent: AgentConfig): string | undefined {
     try {
-        return agent.type === 'codex'
-            ? resolveCodexConfigPath(agent.configPath)
-            : resolveConfigPath(agent.configPath);
+        if (agent.type === 'codex') {
+            return resolveCodexConfigPath(agent.configPath);
+        }
+        if (agent.type === 'opencode') {
+            const configuredHostDataPath = process.env.HOST_OPENCODE_DATA_DIR?.trim();
+            if (configuredHostDataPath && !isManagedAgentConfigPath(agent.configPath)) {
+                return configuredHostDataPath;
+            }
+            const resolvedConfig = resolveConfigPath(agent.configPath);
+            return inferOpenCodeDataPath(resolvedConfig) ?? undefined;
+        }
+        return resolveConfigPath(agent.configPath);
     } catch (error) {
         logger.debug({ agentAlias: agent.alias, error: (error as Error).message },
             'Skipping agent for bundled Agent Tank: credential path is unavailable');
@@ -91,7 +102,9 @@ export async function collectBundledAgents(configured?: AgentConfig[]): Promise<
         // usage for another account of the same provider.
         if (seen.has(provider)) continue;
         const hostPath = hostCredentialPath(agent);
-        const containerConfigPath = CONTAINER_CONFIG_PATHS[agent.type];
+        const containerConfigPath = agent.type === 'opencode'
+            ? OPENCODE_CONTAINER_DATA_PATH
+            : CONTAINER_CONFIG_PATHS[agent.type];
         if (!hostPath || !containerConfigPath) continue;
         if (!credentialSourceIsUsable(agent, hostPath)) continue;
         seen.add(provider);

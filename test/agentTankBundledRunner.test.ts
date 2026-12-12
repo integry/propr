@@ -12,6 +12,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { getManagedAgentConfigPath } from '@propr/shared';
 import type { AgentConfig } from '../packages/core/src/agents/types.js';
 import type { ExecutionResult } from '../packages/core/src/claude/docker/dockerExecutor.js';
 
@@ -250,7 +251,7 @@ test('credential directories are mounted read-only at the initialized agent runt
 
 test('unsupported providers are left out rather than failing the whole run', async () => {
     configuredAgents = [
-        agent({ alias: 'opencode', type: 'opencode', configPath: claudeHome }),
+        agent({ alias: 'pi', type: 'pi', configPath: claudeHome }),
         agent({ alias: 'vibe', type: 'vibe', configPath: codexHome }),
     ];
     clearBundledAgentTankCache();
@@ -260,6 +261,89 @@ test('unsupported providers are left out rather than failing the whole run', asy
     // Nothing to inspect means no container, and an empty (not failed) result.
     assert.deepEqual(result, {});
     assert.equal(dockerRuns.length, 0);
+});
+
+test('opencode mounts sibling .local/share/opencode at /home/node/.local/share/opencode', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tank-opencode-'));
+    try {
+        const openCodeConfig = path.join(root, 'opencode-home/.config/opencode');
+        const openCodeData = path.join(root, 'opencode-home/.local/share/opencode');
+        fs.mkdirSync(openCodeConfig, { recursive: true });
+        fs.mkdirSync(openCodeData, { recursive: true });
+
+        configuredAgents = [agent({ alias: 'opencode', type: 'opencode', configPath: `${openCodeConfig}///` })];
+        clearBundledAgentTankCache();
+        dockerResult = {
+            exitCode: 0,
+            stdout: '{"opencode":{"name":"opencode","usage":{"fiveHour":{"percentUsed":10},"weekly":{"percentUsed":20},"monthly":{"percentUsed":55}}}}',
+            stderr: '',
+            messageTimestamps: new Map(),
+        };
+
+        const result = await refreshBundledStatuses();
+
+        assert.equal((result?.opencode?.usage?.monthly as { percentUsed: number })?.percentUsed, 55);
+        const args = dockerRuns[0];
+        assert.ok(args.includes(mountSpec(openCodeData, '/home/node/.local/share/opencode')));
+        const configEnv = args.find(arg => arg.startsWith('PROPR_AGENT_TANK_CONFIG='));
+        assert.ok(configEnv);
+        const config = JSON.parse(configEnv.slice('PROPR_AGENT_TANK_CONFIG='.length));
+        assert.deepEqual(config.agents, [
+            { provider: 'opencode', id: 'opencode', configPath: '/home/node/.local/share/opencode' },
+        ]);
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test('managed OpenCode probes infer their own data store even with a host override', async () => {
+    const managedRoot = path.join(credentialRoot, 'managed');
+    const managedData = path.join(managedRoot, 'go-account/.local/share/opencode');
+    fs.mkdirSync(managedData, { recursive: true });
+    const previousRoot = process.env.PROPR_MANAGED_CREDENTIALS_DIR;
+    const previousData = process.env.HOST_OPENCODE_DATA_DIR;
+    process.env.PROPR_MANAGED_CREDENTIALS_DIR = managedRoot;
+    process.env.HOST_OPENCODE_DATA_DIR = path.join(credentialRoot, 'personal');
+    try {
+        configuredAgents = [agent({
+            alias: 'go-account', type: 'opencode', configPath: getManagedAgentConfigPath('go-account', 'opencode'),
+        })];
+        await refreshBundledStatuses();
+        assert.deepEqual(bindMounts(dockerRuns[0]), [mountSpec(managedData, '/home/node/.local/share/opencode')]);
+    } finally {
+        if (previousRoot === undefined) delete process.env.PROPR_MANAGED_CREDENTIALS_DIR;
+        else process.env.PROPR_MANAGED_CREDENTIALS_DIR = previousRoot;
+        if (previousData === undefined) delete process.env.HOST_OPENCODE_DATA_DIR;
+        else process.env.HOST_OPENCODE_DATA_DIR = previousData;
+    }
+});
+
+test('opencode uses HOST_OPENCODE_DATA_DIR when configured for an unmanaged agent', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tank-opencode-host-'));
+    const customData = path.join(root, 'custom-opencode-data');
+    fs.mkdirSync(customData, { recursive: true });
+    const previous = process.env.HOST_OPENCODE_DATA_DIR;
+    process.env.HOST_OPENCODE_DATA_DIR = customData;
+
+    try {
+        configuredAgents = [agent({ alias: 'opencode', type: 'opencode', configPath: '/home/node/.config/opencode' })];
+        clearBundledAgentTankCache();
+        dockerResult = {
+            exitCode: 0,
+            stdout: '{"opencode":{"name":"opencode","usage":{"monthly":{"percentUsed":42}}}}',
+            stderr: '',
+            messageTimestamps: new Map(),
+        };
+
+        const result = await refreshBundledStatuses();
+
+        assert.equal((result?.opencode?.usage?.monthly as { percentUsed: number })?.percentUsed, 42);
+        assert.ok(dockerRuns[0].includes(mountSpec(customData, '/home/node/.local/share/opencode')));
+    } finally {
+        if (previous === undefined) delete process.env.HOST_OPENCODE_DATA_DIR;
+        else process.env.HOST_OPENCODE_DATA_DIR = previous;
+        fs.rmSync(root, { recursive: true, force: true });
+    }
 });
 
 test('the generated config uses the upstream provider/configPath schema', () => {

@@ -117,3 +117,23 @@ test('Claude keeps account onboarding but excludes project commands and MCP sett
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).claudeApi, true);
   assert.deepEqual(JSON.parse(readFileSync(join(source, '.claude.json'), 'utf8')), profile);
 }));
+
+test('OpenCode copies only auth.json without copying database or config files', () => fixture(root => {
+  const source = join(root, 'opencode');
+  mkdirSync(source);
+  const auth = '{"opencode-go":{"type":"api","key":"fake-key"}}';
+  writeFileSync(join(source, 'auth.json'), auth, { mode: 0o600 });
+  writeFileSync(join(source, 'opencode.db'), 'sqlite-data');
+  writeFileSync(join(source, 'config.json'), '{"theme":"dark"}');
+  const file = join(root, 'config.json');
+  writeFileSync(file, JSON.stringify({ agents: [{ provider: 'opencode', configPath: source }] }));
+  prepareAgentTankRuntime(file);
+  const home = JSON.parse(readFileSync(file, 'utf8')).agents[0].configPath;
+  assert.deepEqual(readdirSync(home), ['auth.json']);
+  assert.equal(statSync(join(home, 'auth.json')).mode & 0o777, 0o600);
+  assert.equal(readFileSync(join(home, 'auth.json'), 'utf8'), auth);
+  writeFileSync(join(home, 'auth.json'), 'mutated');
+  assert.equal(readFileSync(join(source, 'auth.json'), 'utf8'), auth);
+  assert.equal(existsSync(join(home, 'opencode.db')), false);
+  assert.equal(existsSync(join(home, 'config.json')), false);
+}));

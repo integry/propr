@@ -2,6 +2,7 @@ import { buildAgentGitCredentialArgs, buildAgentGitMountArgs } from '../agentGit
 import fs from 'fs';
 import { currentOpenCodeModel, isManagedAgentConfigPath } from '@propr/shared';
 import logger from '../../utils/logger.js';
+import { inferOpenCodeDataPath } from '../../config/agentConfigPaths.js';
 import { resolveConfigPath } from '../../config/configManager.js';
 import { applyAgentRunLaunchWrapper } from '../../claude/docker/repoSetupWrapper.js';
 import { AgentRunSpecBuilder, agentRunMcpGrant, agentRunNetwork } from '../runtime/agentRunSpec.js';
@@ -16,6 +17,7 @@ import {
     buildOpenCodeRepositoryScoutConfig,
     REPOSITORY_SCOUT_CONTAINER_ROOT,
 } from './utils/repositoryScoutMcpServer.js';
+export { inferOpenCodeDataPath };
 export { normalizeOpenCodeCliModelName, toOpenCodeExternalModelId, toProprOpenCodeExternalModelId, toProprOpenCodeModelId, toOpenCodeGoOpenRouterId } from './openCodeModelIds.js';
 export { hasOpenCodeTokenUsage, isOpenCodeJsonlEvent, normalizeOpenCodeUsage, parseOpenCodeJsonl, parseOpenCodeStreamOutput, resolveOpenCodeFailureReason } from './openCodeParsing.js';
 export type { NormalizedOpenCodeUsage, OpenCodeEvent, OpenCodeUsage, ParsedOpenCodeOutput } from './openCodeParsing.js';
@@ -227,16 +229,6 @@ function resolveOpenCodeDataMount(
     return inferredHostDataPath && fs.existsSync(inferredHostDataPath)
         ? { hostPath: inferredHostDataPath, mode: 'rw' }
         : null;
-}
-
-export function inferOpenCodeDataPath(configPath: string): string | null {
-    let end = configPath.length;
-    while (end > 0 && configPath.charCodeAt(end - 1) === 47) end--;
-    const normalized = configPath.slice(0, end);
-    if (normalized.endsWith('/.config/opencode')) {
-        return `${normalized.slice(0, -'/.config/opencode'.length)}/.local/share/opencode`;
-    }
-    return null;
 }
 
 function addEnvVars(builder: AgentRunSpecBuilder, config: AgentConfig): void {

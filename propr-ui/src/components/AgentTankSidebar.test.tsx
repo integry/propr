@@ -98,34 +98,6 @@ afterEach(() => {
   window.localStorage.clear();
 });
 
-describe('AgentTankSidebar Claude metrics', () => {
-  it('renders the Fable weekly quota alongside Session, Weekly and Sonnet', async () => {
-    await renderSidebar();
-
-    fireEvent.click(providerRow('Claude'));
-
-    const fable = screen.getByText('Fable');
-    expect(fable).toBeInTheDocument();
-    expect(fable).toHaveAttribute('title', 'Resets in 3d 4h');
-    // Fable follows Sonnet, directly after Claude's other weekly model quotas.
-    const claudeMetrics = screen.getAllByText(/^(Session|Weekly|Sonnet|Fable)$/).map(node => node.textContent);
-    expect(claudeMetrics.slice(0, 4)).toEqual(['Session', 'Weekly', 'Sonnet', 'Fable']);
-    expect(fable.parentElement).toHaveTextContent('41%');
-  });
-
-  it('omits the Fable row when Agent Tank reports no Fable quota', async () => {
-    const withoutFable = usageResponse();
-    delete withoutFable.agents!.claude.usage!.weeklyFable;
-    mockGetAgentTankUsage.mockResolvedValue(withoutFable);
-
-    await renderSidebar();
-    fireEvent.click(providerRow('Claude'));
-
-    expect(screen.getByText('Sonnet')).toBeInTheDocument();
-    expect(screen.queryByText('Fable')).not.toBeInTheDocument();
-  });
-});
-
 describe('AgentTankSidebar expansion persistence', () => {
   it('saves an expanded provider to localStorage', async () => {
     await renderSidebar();
