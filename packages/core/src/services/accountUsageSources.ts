@@ -1,6 +1,7 @@
 import { loadAgents, loadAgentTankSettings } from '../config/configManager.js';
 import path from 'node:path';
 import { resolveConfigPath, resolveCodexConfigPath } from '../config/agentConfigPaths.js';
+import { bundledProbeTimeoutMs } from './agentTankBundledConfig.js';
 import { bindAccountUsageIdentity } from './accountUsageIdentity.js';
 import type { AgentConfig } from '../agents/types.js';
 import { getEventPublisher } from '../utils/eventPublisher.js';
@@ -17,6 +18,7 @@ interface ReadOptions {
 }
 const SUPPORTED = new Set(['claude', 'agy', 'codex']);
 const HTTP_BUDGET = 25_000;
+const probeBudget = (settings: Settings) => settings.mode === 'bundled' ? bundledProbeTimeoutMs() : HTTP_BUDGET;
 const ledger = async () => new AccountUsageLedger((await import('../db/connection.js')).db);
 
 async function resolveSources(settings: Settings): Promise<Source[]> {
@@ -113,7 +115,10 @@ export async function readAccountUsageForAlias(alias: string, options: ReadOptio
   const settings = await loadAgentTankSettings();
   const source = (await resolveSources(settings)).find(s => s.account.alias === alias);
   if (!source) return;
-  const result = await readSource(source, { ...options, waitMs: options.waitMs === undefined ? undefined : Math.max(0, options.waitMs - (performance.now() - start)) });
+  // Execution and failover cannot requeue: allow the transport's full probe budget
+  // unless the caller has a shorter deadline (e.g. queue preflight).
+  const waitMs = options.waitMs ?? probeBudget(settings);
+  const result = await readSource(source, { ...options, waitMs: Math.max(0, waitMs - (performance.now() - start)) });
   // A concurrent account edit must not release a sample for its former credentials to an admission reader.
   if (!options.waitMs && options.refresh === false) return result;
   const current = (await resolveSources(await loadAgentTankSettings())).find(s => s.account.alias === alias);
@@ -133,8 +138,7 @@ export async function readAccountUsageForDisplay(settings: Settings, refresh: bo
   const sources = await resolveSources(settings);
   if (!sources.length) return;
   const entries: [string, AgentStatusResponse][] = [];
-  const budget = settings.mode === 'bundled' ? Number(process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS) || 120_000 : HTTP_BUDGET;
-  const deadline = performance.now() + Math.max(0, budget);
+  const deadline = performance.now() + probeBudget(settings);
   let next = 0;
   async function visit() {
     while (next < sources.length) {

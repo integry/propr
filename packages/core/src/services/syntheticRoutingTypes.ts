@@ -16,7 +16,7 @@ export type SyntheticUsageReading = { state: SubscriptionTelemetryState; snapsho
 
 export interface SyntheticUsageSnapshotProvider {
   getSnapshot(directAgentAlias: string): Promise<SyntheticUsageSnapshot | null>;
-  getReading?(directAgentAlias: string, limits?: SyntheticUsageLimits): Promise<SyntheticUsageReading>;
+  getReading?(directAgentAlias: string, limits?: SyntheticUsageLimits, waitMs?: number): Promise<SyntheticUsageReading>;
 }
 
 export interface SyntheticMemberDiagnostic {

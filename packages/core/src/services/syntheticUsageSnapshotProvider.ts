@@ -32,10 +32,10 @@ export class AliasSpecificAgentTankSnapshotProvider implements SyntheticUsageSna
     return (await this.getReading(directAgentAlias)).snapshot;
   }
 
-  async getReading(directAgentAlias: string, limits?: SyntheticUsageLimits): Promise<SyntheticUsageReading> {
+  async getReading(directAgentAlias: string, limits?: SyntheticUsageLimits, waitMs?: number): Promise<SyntheticUsageReading> {
     try {
       if (!(await this.loadSettings()).enabled) return { state: 'disabled', ...NOT_FRESH };
-      return this.fetchStatus ? await this.legacyReading(directAgentAlias, this.fetchStatus) : await this.accountReading(directAgentAlias, limits);
+      return this.fetchStatus ? await this.legacyReading(directAgentAlias, this.fetchStatus) : await this.accountReading(directAgentAlias, limits, waitMs);
     } catch {
       logger.warn({ directAgentAlias }, 'Account-specific subscription usage unavailable');
       return { state: 'error', ...NOT_FRESH };
@@ -47,16 +47,15 @@ export class AliasSpecificAgentTankSnapshotProvider implements SyntheticUsageSna
     return Number.isFinite(age) && age >= -5_000 && age <= this.freshnessMs;
   }
 
-  private async accountReading(alias: string, limits?: SyntheticUsageLimits): Promise<SyntheticUsageReading> {
+  private async accountReading(alias: string, limits?: SyntheticUsageLimits, waitMs?: number): Promise<SyntheticUsageReading> {
     const { readAccountUsageForAlias } = await import('./accountUsageSources.js');
     const project = (sample: UsageSample) => this.project(alias, { name: alias, usage: {}, windows: sample.windows }, new Date(sample.measuredAt));
-    const usage = await readAccountUsageForAlias(alias, { refresh: this.refresh, freshMs: this.freshnessMs,
+    const usage = await readAccountUsageForAlias(alias, { refresh: this.refresh, freshMs: this.freshnessMs, waitMs,
       retryPartial: limits ? sample => {
         const assessment = assessSubscriptionWindows(limits, project(sample));
         return 'state' in assessment && assessment.state === 'unknown';
       } : undefined,
-      // Queue admission returns promptly while the coalesced probe continues.
-      ...(this.refresh ? { waitMs: 2_000 } : {}) });
+    });
     if (!usage) return { state: 'unknown', ...NOT_FRESH };
     if (usage.account.alias !== alias) return { state: 'wrong_account', ...NOT_FRESH };
     if (usage.state !== 'fresh' || !usage.sample) return { state: usage.state === 'fresh' ? 'unknown' : usage.state, ...NOT_FRESH };

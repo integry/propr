@@ -3,11 +3,11 @@ import { SubscriptionUsageWaitError, type SubscriptionTelemetryState, type Synth
 
 type UsageAdmission = { headroom: number } | { refusal: string; state?: SubscriptionTelemetryState };
 
-export async function inspectSubscriptionLimits(member: SyntheticModelMember, provider: SyntheticUsageSnapshotProvider): Promise<UsageAdmission> {
+export async function inspectSubscriptionLimits(member: SyntheticModelMember, provider: SyntheticUsageSnapshotProvider, waitMs?: number): Promise<UsageAdmission> {
   const limits = member.usageLimits;
   if (!limits || (limits.sessionMaxPercent === undefined && limits.weeklyMaxPercent === undefined)) return { headroom: 1 };
 
-  const reading = provider.getReading ? await provider.getReading(member.directAgentAlias, limits) : null;
+  const reading = provider.getReading ? await provider.getReading(member.directAgentAlias, limits, waitMs) : null;
   const snapshot = reading ? reading.snapshot : await provider.getSnapshot(member.directAgentAlias);
   if (!snapshot) {
     const state = reading?.state ?? 'unknown';
