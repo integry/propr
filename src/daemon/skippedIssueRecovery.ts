@@ -29,7 +29,8 @@ export async function scanIssueRepository(
     const clear = (numbers: number[]) =>
         clearAgentIntakeIssueSkips(redis, numbers.flatMap(number => skipped?.get(number) ?? []));
     const issues = await fetchIssuesForRepo(octokit, repository, correlationId, skipped?.size ? {
-        issueNumbers: new Set(skipped.keys()), includeOtherIssues: !onlySkipped, onNoLongerEligible: clear,
+        // A recovery-only scan runs under webhook/relay intake, not the regular polling loop.
+        issueNumbers: new Set(skipped.keys()), includeOtherIssues: !onlySkipped, eventIntake: onlySkipped, onNoLongerEligible: clear,
     } : undefined);
     for (const issue of issues) {
         const result = await processDetectedIssue(issue, correlationId, redis, readBlocker);

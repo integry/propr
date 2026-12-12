@@ -37,6 +37,8 @@ Environment variables and CLI commands are mostly for install and development wo
 
 The issue can come from anywhere. It does not have to be created by Planner Studio — a hand-written issue, or one produced by another planning tool, works the same way. Adding the processing label is what triggers ProPR to implement it. This makes "issue implementation only" a valid way to use ProPR: write the spec yourself, then label it.
 
+With webhook or routing relay intake, repository collaborators with write access who pass the configured author filters can revise the issue body or comment while implementation is queued or running. The first turn includes authorized updates already received. Updates that arrive during a turn are delivered in a new agent invocation on the same worktree at the next safe boundary; they do not interrupt or live-steer the provider's session. The task timeline shows whether a batch was applied. If the run has already opened a pull request, ProPR points further issue updates to that PR for follow-up. Polling-only runs use the issue body and allowed comments fetched when execution starts, including changes made while queued. They do not receive further updates during execution; post those changes on the pull request instead.
+
 The exact labels and model IDs come from your repository and AI Agent settings.
 
 ### How Labels Work

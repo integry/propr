@@ -1,6 +1,7 @@
 import { skipAgentIntake, type AgentIntakeBlocker } from '../intake/agentIntakeReadiness.js';
 import { isAuthorizedIssueTriggerActor } from '../daemon/issueTriggerAuthorization.js';
 import { cancelWithdrawnIntent } from '../services/taskIntent.js';
+import { processIssueUpdate } from './issueUpdates.js';
 import { resolveIssueTriggerLabels } from './issueTriggerRestoration.js';
 import { loadPrimaryProcessingLabels } from '../config/configManager.js';
 import logger from '../utils/logger.js';
@@ -46,6 +47,8 @@ export interface DetectedIssue {
     labels: string[];
     createdAt: string;
     updatedAt: string;
+    /** Body observed with an event trigger or its recovery; later edits require authorized intake. */
+    issueBodySnapshot?: { body: string | null };
     // GitHub login of the actor that triggered processing. For webhooks: the
     // sender (label applier). For polling with a whitelist: the label applier
     // resolved from the issue timeline. For polling without a whitelist: the
@@ -56,8 +59,8 @@ export interface DetectedIssue {
     // Stable GitHub ID for the verified trigger actor. Jobs omit ownership when
     // this cannot be established, so user-scoped queue views fail closed.
     triggeredById?: string;
-    // How this issue was detected: 'webhook' (label event) or 'polling'.
-    source?: 'webhook' | 'polling';
+    // Recovery scans resolve the actor by timeline like polling, but still receive late updates.
+    source?: 'webhook' | 'webhook-recovery' | 'polling';
     // Set only when the producer saw the trigger applied after any stale
     // `-cancelled`/`<trigger>-processing` marker. Without it, the issue stays excluded.
     triggerReapplied?: boolean;
@@ -129,7 +132,8 @@ export function getWebhookDeliveryInterest(): DeliveryInterest {
 
 async function handleIssuesEvent(
     payload: IssuesEvent,
-    correlationId: string
+    correlationId: string,
+    deliveryId?: string,
 ): Promise<DeliveryDisposition> {
     if (!processDetectedIssue) {
         throw new Error('Issue processor not initialized');
@@ -151,6 +155,7 @@ async function handleIssuesEvent(
             labels,
             createdAt: payload.issue.created_at,
             updatedAt: payload.issue.updated_at,
+            issueBodySnapshot: { body: payload.issue.body ?? null },
             // Fail closed: use only the webhook sender (the label applier).
             // Do NOT fall back to the issue author — see readTriggerApplicationEvidence
             // doc comment in triggerApplicationEvidence.ts for the threat model.
@@ -164,6 +169,11 @@ async function handleIssuesEvent(
         return normalizeDisposition(await processDetectedIssue(issue, correlationId));
     }
 
+    if (payload.action === 'edited') {
+        // The delivery id tells a redelivered body edit from the same edit made again.
+        const update = await processIssueUpdate(payload, correlationId, { redis: webhookRedisClient ?? getUltrafixStateRedis() }, deliveryId);
+        if (update) return update;
+    }
     return { status: 'ignored', reason: 'unsupported_issue_action' };
 }
 
@@ -194,20 +204,10 @@ async function clearStateForCurrentUltrafixLabelRemoval(
         async () => {
             try {
                 const octokit = await getAuthenticatedOctokit();
-                const response = await withRetry(
-                    () => octokit.request('GET /repos/{owner}/{repo}/issues/{issue_number}', {
-                        owner,
-                        repo,
-                        issue_number: prNumber,
-                    }),
-                    retryConfigs.githubApi,
-                    'verify_ultrafix_label_removal',
-                );
+                const response = await withRetry(() => octokit.request('GET /repos/{owner}/{repo}/issues/{issue_number}', { owner, repo, issue_number: prNumber }),
+                    retryConfigs.githubApi, 'verify_ultrafix_label_removal');
                 const labels = response.data.labels as Array<string | { name?: string }>;
-                const labelPresent = labels.some(label =>
-                    (typeof label === 'string' ? label : label.name) === 'ultrafix',
-                );
-                return labelPresent;
+                return labels.some(label => (typeof label === 'string' ? label : label.name) === 'ultrafix');
             } catch (error) {
                 verificationError = error;
                 throw error;
@@ -217,15 +217,10 @@ async function clearStateForCurrentUltrafixLabelRemoval(
     );
     if (result === 'kept_failed') log.info({ owner, repo, prNumber }, 'Kept the failed Ultrafix result after label removal; auto-merge stays blocked');
     if (result === 'label_present') {
-        log.info(
-            { owner, repo, prNumber },
-            'Ignoring stale Ultrafix label-removal event after label was re-added',
-        );
+        log.info({ owner, repo, prNumber }, 'Ignoring stale Ultrafix label-removal event after label was re-added');
     } else if (result === 'unverified') {
-        log.warn(
-            { owner, repo, prNumber, error: (verificationError as Error | undefined)?.message },
-            'Failed to verify current Ultrafix label state; preserving loop state',
-        );
+        log.warn({ owner, repo, prNumber, error: (verificationError as Error | undefined)?.message },
+            'Failed to verify current Ultrafix label state; preserving loop state');
         throw verificationError ?? new Error('Failed to verify current Ultrafix label state');
     }
     return result === 'cleared';
@@ -257,10 +252,13 @@ async function handlePullRequestComment(
 async function handleIssueComment(payload: IssueCommentEvent, correlationId: string, blocker?: AgentIntakeBlocker): Promise<DeliveryDisposition> {
     if ('pull_request' in payload.issue && payload.issue.pull_request) return handlePullRequestComment(payload, 'issue_comment', correlationId, blocker);
     if (blocker || payload.action !== 'created') return { status: 'ignored', reason: 'not_pull_request_comment' };
+    const redis = webhookRedisClient ?? getUltrafixStateRedis();
 
     // Load the plugin command dependencies only for new comments on issues.
     const { processIssueCommentCommand } = await import('./issueCommentCommands.js');
-    return processIssueCommentCommand(payload, correlationId, { redis: webhookRedisClient ?? getUltrafixStateRedis() });
+    const command = await processIssueCommentCommand(payload, correlationId, { redis });
+    if (command.status !== 'ignored' || command.reason !== 'not_pull_request_comment') return command;
+    return await processIssueUpdate(payload, correlationId, { redis }) ?? command;
 }
 
 /**
@@ -308,14 +306,14 @@ async function processStandardWebhookEvent(
     payload: unknown,
     eventType: WebhookEventType,
     correlationId: string,
-    blocker?: AgentIntakeBlocker,
+    { blocker, deliveryId }: { blocker?: AgentIntakeBlocker; deliveryId?: string } = {},
 ): Promise<DeliveryDisposition> {
     const correlatedLogger = logger.withCorrelation(correlationId);
     assertWebhookHandlerInitialized(correlatedLogger);
 
     switch (eventType) {
         case 'issues':
-            if (isIssuesEvent(payload)) return await handleIssuesEvent(payload, correlationId);
+            if (isIssuesEvent(payload)) return await handleIssuesEvent(payload, correlationId, deliveryId);
             break;
         case 'issue_comment':
             if (isIssueCommentEvent(payload)) return await handleIssueComment(payload, correlationId, blocker);
@@ -429,7 +427,7 @@ async function processPausedWebhookEvent(payload: unknown, eventType: WebhookEve
     }
     if ((eventType === 'issue_comment' && isIssueCommentEvent(payload))
         || (eventType === 'pull_request_review_comment' && isPullRequestReviewCommentEvent(payload))) {
-        return processStandardWebhookEvent(payload, eventType, correlationId, blocker);
+        return processStandardWebhookEvent(payload, eventType, correlationId, { blocker });
     }
     return { status: 'ignored', reason: blocker };
 }
@@ -499,5 +497,5 @@ export async function processWebhookEvent(
     startConflictDetection(payload, eventType, correlationId, correlatedLogger);
 
     // 8. Standard Local Processing; 9. then a plan issue refines only while a PR comment left follow-up work
-    return await processStandardWebhookEvent(payload, eventType, correlationId).finally(() => handlePlanPRCommentActivity(payload, eventType, correlationId));
+    return await processStandardWebhookEvent(payload, eventType, correlationId, { deliveryId }).finally(() => handlePlanPRCommentActivity(payload, eventType, correlationId));
 }

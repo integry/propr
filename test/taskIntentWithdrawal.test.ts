@@ -93,9 +93,10 @@ await mock.module('../packages/core/src/auth/githubAuth.js', { namedExports: { g
     }
     return { data: tracker };
 } }) } });
-await mock.module('../packages/core/src/config/configManager.js', { namedExports: { loadPrimaryProcessingLabels: async () => ['AI', 'build'] } });
+await mock.module('../packages/core/src/config/configManager.js', { namedExports: { loadPrimaryProcessingLabels: async () => ['AI', 'build'], loadFollowupIgnoreKeywords: async () => [] } });
 await mock.module('../packages/core/src/daemon/configLoader.js', { namedExports: {
     getBotUsername: () => undefined,
+    getFollowupKeywords: () => [],
     getUserWhitelist: () => [],
     getPrimaryProcessingLabels: () => ['AI', 'build'],
     loadPrimaryProcessingLabelsFromConfig: async () => {},

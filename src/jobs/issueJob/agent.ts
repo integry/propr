@@ -76,7 +76,7 @@ export function agentResultToClaudeResponse(result: AgentExecutionResult): Claud
 }
 
 export async function executeAgentAndRecordMetrics(executionParams: ExecutionParams, context: JobContext): Promise<ClaudeCodeResponse> {
-  const { worktreeInfo, fileChangesBase, issueRef, githubToken, currentIssueData, issueComments, visualPreviewSettings } = executionParams;
+  const { worktreeInfo, fileChangesBase, issueRef, githubToken, currentIssueData, issueComments, issueUpdatePrompt, visualPreviewSettings } = executionParams;
   const { taskId, agentAlias, modelName, stateManager, correlatedLogger, correlationId } = context;
 
   // Get the agent from registry
@@ -164,7 +164,7 @@ export async function executeAgentAndRecordMetrics(executionParams: ExecutionPar
       ...extensions,
       worktreePath: worktreeInfo.worktreePath,
       issueRef: agentIssueRef,
-      prompt: [prompt, commandPrompt, workflowPrompt].filter(Boolean).join('\n\n'),
+      prompt: [prompt, commandPrompt, workflowPrompt, issueUpdatePrompt].filter(Boolean).join('\n\n'),
       model: modelName,
       githubToken: githubToken.token,
       branchName: worktreeInfo.branchName,

@@ -82,6 +82,15 @@ export interface IssueJobData extends RepositoryWorkflowDeferralData, AgentCapac
     dispatchId?: string;
     /** The issue's label names when the dispatch first ran; its retries keep them. */
     dispatchIssueLabels?: string[];
+    /**
+     * True reads the issue and comments at execution; false requires event intake.
+     * When omitted, a saved boundary requires events; otherwise dispatch uses the deployment mode.
+     */
+    pollingOnly?: boolean;
+    /** Original trigger-job timestamp, retained across child admission and retries. */
+    issueUpdatesSince?: number;
+    /** Original trigger-body snapshot; only separately authorized changes may extend it. */
+    issueBodySnapshot?: { body: string | null };
     issuePayload?: Record<string, unknown>;
     repoPayload?: Record<string, unknown>;
     title?: string;

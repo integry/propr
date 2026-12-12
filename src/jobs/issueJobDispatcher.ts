@@ -10,11 +10,13 @@ import {
     type RunReceiptFence, type TriggerLabelEvent, type IssueCommandSettlement, type RepoValidationResult, type IssueJobData, type JobResult,
 } from '@propr/core';
 import { resolveCurrentRun, receiptFence, recordAcceptedRun } from './issueRetryRunSelection.js';
+import { issueUpdateFields } from './issueJob/updateBoundary.js';
 import { publishRepeatedNotice } from './repeatedNoticeComment.js';
 import { isReasoningLevelLabel, parseReasoningLevelFromLabels } from '@propr/shared';
 
 interface CurrentIssueData {
     data: {
+        body?: string | null;
         labels: Array<{ name: string }>;
     };
 }
@@ -479,26 +481,21 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
 
         const issueClient = octokit;
         currentIssueData = await deps.withRetry(
-            () => issueClient.request('GET /repos/{owner}/{repo}/issues/{issue_number}', {
-                owner: issueRef.repoOwner,
-                repo: issueRef.repoName,
-                issue_number: issueRef.number,
-            }),
+            () => issueClient.request('GET /repos/{owner}/{repo}/issues/{issue_number}', { owner: issueRef.repoOwner, repo: issueRef.repoName, issue_number: issueRef.number }),
             { ...deps.retryConfigs.githubApi, correlationId },
             `get_issue_${issueRef.number}_dispatcher`
         ) as CurrentIssueData;
 
         repoValidation = await deps.validateRepositoryInfo({ repoOwner: issueRef.repoOwner, repoName: issueRef.repoName, number: issueRef.number }, octokit, correlationId);
-        if (!repoValidation.isValid) {
-            const errorMessage = repoValidation.error || 'Repository validation failed';
-            throw new Error(errorMessage);
-        }
+        if (!repoValidation.isValid) throw new Error(repoValidation.error || 'Repository validation failed');
 
         const { basesToProcess, agentModelsToProcess, reasoningLevel } = await resolveDispatchTargets(
             { currentIssueData, repoValidation, issueNumber: issueRef.number, repository: `${issueRef.repoOwner}/${issueRef.repoName}` }, deps, correlatedLogger,
         );
 
-        issueRef.dispatchIssueLabels = await firstDispatchLabels(job, storedData, currentIssueData, deps);
+        // Persist the same boundary before the first child, so a partially retried matrix cannot switch intake policy.
+        const updates = issueUpdateFields(issueRef, job.timestamp, currentIssueData.data.body);
+        issueRef.dispatchIssueLabels = await firstDispatchLabels(job, { ...storedData, ...updates }, currentIssueData, deps);
         const children: RetryRunChild[] = [];
         // Explicit parent link from an orchestrating goal (#3480); never inferred from timing.
         const parentLink = admissionParentLink(currentIssueData, issueRef);
@@ -515,6 +512,7 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
                     isChildJob: true,
                     // A retried dispatch keeps its job ID so re-added children remain siblings.
                     dispatchId: jobId ?? correlationId,
+                    ...updates,
                     issuePayload: currentIssueData.data as unknown as Record<string, unknown>,
                     repoPayload: repoValidation.repoData as unknown as Record<string, unknown>,
                     ...parentLink,

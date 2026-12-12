@@ -2,15 +2,57 @@
  * Worktree operations for GitHub issue job.
  */
 
-import { db, materializeSubmissionAttachments, createWorktreeForIssue, pushBranch, TaskStates, updateFileChangesFromWorktree, loadRepositoryVisualPreviewSettings, refineWorkflowPreviews } from '@propr/core';
+import { db, materializeSubmissionAttachments, createWorktreeForIssue, pushBranch, TaskStates, updateFileChangesFromWorktree, loadRepositoryVisualPreviewSettings, refineWorkflowPreviews, readIssueUpdates, drainIssueUpdatesToPullRequest, directIssueUpdateToPullRequest, retainIssueUpdateDrain, releaseIssueUpdateDrain, isAuthorizedIssueUpdateComment, type IssueUpdate } from '@propr/core';
 import { recordPushedBranch } from '../../taskReplacement/store.js';
 import { simpleGit } from 'simple-git';
-import type { ExecuteWorktreeParams, ExecuteWorktreeResult } from './types.js';
+import type { ExecuteWorktreeParams, ExecuteWorktreeResult, ExecutionParams, JobContext } from './types.js';
 import { fetchIssueComments } from './github.js';
 import { executeAgentAndRecordMetrics } from './agent.js';
 import { performPostProcessing } from '../issueJobPostProcessing.js';
 import { workflowReportsBlockers } from '../blockedRunText.js';
 import { publishRepeatedNotice } from '../repeatedNoticeComment.js';
+import { redisClient } from './config.js';
+import { runIssueUpdateTurns, triggerTimeComments, withoutStoredTriggerSecondComments } from './lateUpdates.js';
+
+type IssueRef = ExecuteWorktreeParams['context']['issueRef'];
+type CurrentIssueData = ExecuteWorktreeParams['currentIssueData'];
+
+/** Prompt with the body observed at trigger time; later edits arrive only through authorized intake. */
+function authorizedPromptIssue(currentIssueData: CurrentIssueData, authorizedBody: IssueRef['issueBodySnapshot']): CurrentIssueData {
+  if (!authorizedBody || authorizedBody.body === currentIssueData.data.body) return currentIssueData;
+  return { ...currentIssueData, data: { ...currentIssueData.data, body: authorizedBody.body, body_html: undefined } } as CurrentIssueData;
+}
+
+async function routeRemainingIssueUpdates(issueRef: IssueRef, opened: { pr: number | undefined; branch: string; since: number; applied: ReadonlySet<string> },
+  correlatedLogger: ExecuteWorktreeParams['context']['correlatedLogger']): Promise<void> {
+  const { pr, branch, since, applied } = opened;
+  if (!pr) {
+    // No PR was opened, so nothing is owed. A failed release is harmless: the
+    // sweep finds no PR on the branch and drops the drain when it lapses.
+    await releaseIssueUpdateDrain(redisClient, issueRef, branch).catch((error: Error) =>
+      correlatedLogger.warn({ error: error.message }, 'Could not release the retained issue update drain'));
+    return;
+  }
+  let unhandled: Awaited<ReturnType<typeof drainIssueUpdatesToPullRequest>>;
+  try {
+    // The drain was retained for this branch before the PR was opened and is
+    // released only once every pending update is owed a redirection, so a
+    // failure here is retried by the redirect sweep rather than abandoning the updates.
+    unhandled = await drainIssueUpdatesToPullRequest(redisClient, issueRef, { pr, branch, since, applied });
+  } catch (error) {
+    correlatedLogger.warn({ error: (error as Error).message }, 'Could not route remaining issue updates to the opened pull request; retrying later');
+    return;
+  }
+  // Each redirection is already retained; a failed one stays owed to the
+  // redirect sweep, and does not stop the rest of this drain.
+  for (const update of unhandled) {
+    try {
+      await directIssueUpdateToPullRequest(redisClient, issueRef, { pr, update });
+    } catch (error) {
+      correlatedLogger.warn({ error: (error as Error).message, issueUpdateId: update.id }, 'Could not redirect an issue update to the opened pull request; retrying later');
+    }
+  }
+}
 
 export async function executeWorktreeOperations(params: ExecuteWorktreeParams): Promise<ExecuteWorktreeResult> {
   const { job, context, octokit, currentIssueData, repoValidation, githubToken, repoUrl, localRepoPath } = params;
@@ -51,10 +93,10 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
   }
   await job.updateProgress(80);
 
-  const issueComments = await fetchIssueComments(octokit, issueRef, correlatedLogger);
   // Resolve once so the prompt and preview publication share the run's workflow restrictions.
   const visualPreviewSettings = refineWorkflowPreviews(await loadRepositoryVisualPreviewSettings(`${issueRef.repoOwner}/${issueRef.repoName}`), context.repositoryWorkflow);
-  const claudeResult = await executeAgentAndRecordMetrics({ octokit, worktreeInfo, fileChangesBase, issueRef, githubToken, currentIssueData, issueComments, visualPreviewSettings }, context);
+  const execution = { octokit, worktreeInfo, fileChangesBase, issueRef, githubToken, currentIssueData, visualPreviewSettings };
+  const { result: claudeResult, drain, issueUpdateCount } = await executeIssueTurns(execution, context, job.timestamp);
 
   // Check for cancellation after agent execution and before post-processing
   const currentState = await stateManager.getTaskState(taskId);
@@ -63,10 +105,15 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
     throw new Error('Execution aborted by user request');
   }
 
+  // Retain the final drain before a PR can be opened, so updates arriving after
+  // the last checkpoint stay owed to that PR even if recording the drain later
+  // fails. If this cannot be retained, no PR is opened that could lose them.
+  if (drain) await retainIssueUpdateDrain(redisClient, issueRef, drain);
   const postProcessResult = await performPostProcessing({ octokit, issueRef, worktreeInfo, currentIssueData, claudeResult, modelName, repoValidation, repoUrl, githubToken, PR_LABEL, AI_PROCESSING_TAG, AI_DONE_TAG, jobId: context.jobId, correlatedLogger, taskId, stateManager, visualPreviewSettings,
-    reportsBlockers: workflowReportsBlockers(context.repositoryWorkflow), diffBase: fileChangesBase, review: context.repositoryWorkflow?.config.review });
+    issueUpdateCount, reportsBlockers: workflowReportsBlockers(context.repositoryWorkflow), diffBase: fileChangesBase, review: context.repositoryWorkflow?.config.review });
   const commitResult = postProcessResult.commitResult;
   const postProcessingResult = postProcessResult.postProcessingResult;
+  if (drain) await routeRemainingIssueUpdates(issueRef, { ...drain, pr: postProcessingResult?.pr?.number }, correlatedLogger);
 
   // Update file changes after post-processing to capture final state
   try {
@@ -78,4 +125,65 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
   await job.updateProgress(95);
 
   return { worktreeInfo, claudeResult, postProcessingResult, commitResult };
+}
+
+async function executeIssueTurns(execution: Omit<ExecutionParams, 'issueComments' | 'issueUpdatePrompt'>, context: JobContext, timestamp: number) {
+  const { octokit, issueRef, worktreeInfo } = execution;
+  const { correlatedLogger, stateManager, taskId } = context;
+  // Without an event stream, freezing context at discovery or dispatch would
+  // silently discard changes made while waiting for the worker.
+  if (issueRef.pollingOnly) {
+    const issueComments = await fetchIssueComments(octokit, issueRef, correlatedLogger);
+    const result = await executeAgentAndRecordMetrics({ ...execution, issueComments }, context);
+    return { result, issueUpdateCount: 0, drain: undefined };
+  }
+
+  // Use the original dispatch boundary on deferred or rate-limited retries.
+  // New comments are delivered only through the authorized intake path.
+  const since = Math.floor((issueRef.issueUpdatesSince ?? timestamp) / 1000) * 1000;
+  // A comment in the trigger's own second may postdate it; admit it only on late-update authorization terms.
+  const triggerComments = await fetchIssueComments(octokit, issueRef, correlatedLogger, comments => triggerTimeComments(comments, {
+    since, retryCommentId: issueRef.retryCommentId,
+    authorize: comment => isAuthorizedIssueUpdateComment(issueRef, { actor: comment.user.login, actorType: comment.user.type ?? '', text: comment.body ?? '' }, String(context.jobId)),
+  }));
+  // Settled from the updates read for the initial invocation, right before it
+  // is built: a same-second comment intake already stored is delivered through
+  // the ordered update stream, keeping its ordering evidence against body edits
+  // in that second. One stored only later stays ordinary context; the update
+  // turns reconcile its stored record into the history, outcome, and count
+  // (delivering it in a continuation when its ordering evidence places it after
+  // a delivered update), and once settled that way it is not redirected to the PR.
+  let issueComments = triggerComments;
+  const ordinaryContext = (initial: readonly IssueUpdate[]) => {
+    issueComments = withoutStoredTriggerSecondComments(triggerComments, initial, { since, retryCommentId: issueRef.retryCommentId });
+    const promptCommentIds = new Set(issueComments.map(comment => comment.id));
+    return (update: IssueUpdate) => update.commentId !== undefined && promptCommentIds.has(update.commentId);
+  };
+  const promptIssue = authorizedPromptIssue(execution.currentIssueData, issueRef.issueBodySnapshot);
+  const terminalStates: string[] = [TaskStates.CANCELLED, TaskStates.COMPLETED, TaskStates.FAILED];
+  const activeState = async () => {
+    const state = await stateManager.getTaskState(taskId);
+    return state && !terminalStates.includes(state.state) ? state : null;
+  };
+  const { result, applied, contextSettled } = await runIssueUpdateTurns({
+    authorizedBody: promptIssue.data.body,
+    read: () => readIssueUpdates(redisClient, issueRef, since),
+    ordinaryContext,
+    canContinue: async () => Boolean(await activeState()),
+    execute: issueUpdatePrompt => executeAgentAndRecordMetrics({ ...execution, currentIssueData: promptIssue, issueComments, issueUpdatePrompt }, context),
+    record: async (updates, outcome, continuation) => {
+      const state = await activeState();
+      if (!state) return;
+      await stateManager.updateTaskStateIfCurrent(taskId, state, state.state, {
+        reason: {
+          applied: 'Issue updated while running: applied',
+          agent_failed: 'Issue updated while running: not applied (agent did not complete)',
+          no_boundary: 'Issue updated while running: not applied (execution ended before another safe boundary)',
+        }[outcome],
+        historyMetadata: { issueUpdateIds: updates.map(update => update.id), phase: continuation ? 'continuation' : 'initial_prompt' },
+      });
+    },
+  });
+  const drain = { branch: worktreeInfo.branchName, since, applied: new Set([...applied, ...contextSettled]) };
+  return { result, issueUpdateCount: applied.size, drain };
 }
