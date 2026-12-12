@@ -3,25 +3,31 @@ import type { DetectedIssue } from '../webhook/webhookHandler.js';
 import type { getIssueQueue, IssueJobData } from '../queue/taskQueue.js';
 import { provesTriggerReapplied, type TriggerEvidence } from './triggerApplicationEvidence.js';
 
+// Webhook recovery scans the current issue just like polling. It still uses
+// the event stream for later edits, but the scan itself is not a new request.
+function isScanObservation(issue: DetectedIssue): boolean {
+    return issue.source === 'polling' || issue.source === 'webhook-recovery';
+}
+
 /** Another trigger's stale marker must not veto an explicitly renewed
  * request. Its live job, if any, still blocks admission across triggers. */
 export function waitingForRetry(issue: DetectedIssue, trigger: string): boolean {
-    return issue.source === 'polling' && issue.labels.includes(`${trigger}-waiting`);
+    return isScanObservation(issue) && issue.labels.includes(`${trigger}-waiting`);
 }
 
 /** Polls are observations, not new requests. A delayed handoff or a child
  * between attempts owns the issue even when GitHub is missing its marker.
  * Preserve the separate webhook/command admission contract. */
 export async function hasLiveIssueJob(queue: Awaited<ReturnType<typeof getIssueQueue>>, issue: DetectedIssue): Promise<boolean> {
-    const polling = issue.source === 'polling';
-    const jobs = polling
+    const scan = isScanObservation(issue);
+    const jobs = scan
         ? await queue.getJobs(['active', 'waiting', 'paused', 'prioritized', 'delayed', 'waiting-children'])
         : [...await queue.getActive(), ...await queue.getWaiting()];
     return jobs.some(job => {
         if (job.name !== 'processGitHubIssue') return false;
         const { number, repoOwner, repoName, isChildJob } = job.data as IssueJobData;
         return number === issue.number && repoOwner?.toLowerCase() === issue.repoOwner.toLowerCase()
-            && repoName?.toLowerCase() === issue.repoName.toLowerCase() && (polling || !isChildJob);
+            && repoName?.toLowerCase() === issue.repoName.toLowerCase() && (scan || !isChildJob);
     });
 }
 
@@ -35,7 +41,7 @@ const legacyPollKey = (issue: PollRequest) =>
 // A prior dispatch may have failed before GitHub recorded a marker.
 // Never consume a plugin claim or suppress its reconciliation here.
 export async function pollReceipt(store: Pick<Redis, 'get'>, issue: DetectedIssue, carriesCommand: boolean): Promise<Pick<IssueJobData, 'legacyPollEventId'> | null> {
-    if (carriesCommand || issue.source !== 'polling') return {};
+    if (carriesCommand || !isScanObservation(issue)) return {};
     // Discovery still reports unowned issues for recovery. A newly polled
     // ordinary request must wait until the event itself is visible.
     if (issue.legacyPollEventId === null) return null;
