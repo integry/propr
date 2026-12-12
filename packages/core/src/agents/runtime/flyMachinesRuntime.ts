@@ -23,6 +23,7 @@ import { flyCliVersionRefusal } from './fly/flyCliVersions.js';
 import { RUN } from './fly/wrapper.js';
 import { flyLogDisplay } from './fly/logDisplay.js';
 import { probe, waitForExit } from './fly/exitPoll.js';
+import { flyWriteBackReason } from './fly/credentialDiagnostics.js';
 import { FlyRunCredentials } from './fly/credentialRecovery.js';
 import { flyRecoveryTarget, inspectFlyTaskLiveness, ownFlyMachine, startOrphanedFlyAgentMachineSweeps, sweepOrphanedFlyAgentMachines } from './fly/orphans.js';
 import { FlyStartInstalls, POLL_FAILURE_TOLERANCE } from './fly/startInstalls.js';
@@ -279,8 +280,10 @@ export class FlyMachinesRuntime implements AgentRuntime<AgentRunOptions, Executi
                         const ack = await api.exec(machine, command).catch(() => undefined);
                         if (ack?.exit_code !== 0) logger.warn({ machine }, 'Fly credential acknowledgement failed after write-back');
                     }
-                } catch {
-                    failures.push('Fly credential write-back failed. ' + credentialRecovery());
+                } catch (error) {
+                    const reason = flyWriteBackReason(error);
+                    logger.warn({ machine, reason }, 'Fly credential write-back failed');
+                    failures.push('Fly credential write-back failed: ' + reason + '. ' + credentialRecovery());
                 }
                 await destroy();
             };

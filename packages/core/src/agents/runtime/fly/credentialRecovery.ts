@@ -21,6 +21,7 @@ import type { OperatorMutationState } from '../../credentials/operatorMutations.
 import type { AgentType } from '../../types.js';
 import logger from '../../../utils/logger.js';
 import type { MachinesApi } from './api.js';
+import { flyWriteBackReason } from './credentialDiagnostics.js';
 import { exportMachineFile } from './launch.js';
 import { RUN } from './wrapper.js';
 
@@ -189,27 +190,22 @@ async function collect(api: MachinesApi, id: string, name: string | undefined, w
     const record = name && MACHINE_NAME.test(name) ? readFlyCredentialRecoveryRecord(name) : undefined;
     if (!record) return { ok: false, reason: 'no recovery record for this Machine on this control plane' };
     const returned: ReturnedCredentialFile[] = [];
+    let results: CredentialWriteBackResult[];
     try {
         for (const store of record.stores) {
             for (const relative of store.outputs) {
                 const exported = await exportMachineFile(api, id, path.posix.join(store.guestPath, relative));
-                if (exported === 'failed') throw new Error('the guest could not export ' + path.posix.join(store.guestPath, relative));
                 if (exported) returned.push({ storeId: store.id, path: relative, ...exported });
             }
         }
-    } catch (error) {
-        return { ok: false, reason: 'export failed: ' + (error instanceof Error ? error.message : String(error)), record };
-    }
-    const stores: CredentialStoreBundle[] = record.stores.map(store => ({
-        id: store.id, provider: store.provider, store: store.store, canonicalRoot: store.canonicalRoot, directories: [], skipped: [],
-        outputs: store.outputs, baseline: store.baseline, operatorMutations: store.operatorMutations,
-        files: store.received.map(file => ({ path: file.path, mode: file.mode, content: Buffer.from(file.content, 'base64'), mtimeMs: 0, uid: 0, gid: 0, refresh: true })),
-    }));
-    let results: CredentialWriteBackResult[];
-    try {
+        const stores: CredentialStoreBundle[] = record.stores.map(store => ({
+            id: store.id, provider: store.provider, store: store.store, canonicalRoot: store.canonicalRoot, directories: [], skipped: [],
+            outputs: store.outputs, baseline: store.baseline, operatorMutations: store.operatorMutations,
+            files: store.received.map(file => ({ path: file.path, mode: file.mode, content: Buffer.from(file.content, 'base64'), mtimeMs: 0, uid: 0, gid: 0, refresh: true })),
+        }));
         results = await new CredentialBroker({ lock: { lockRoot: path.join(credentialRunRoot(), '.locks') } }).commit({ stores, secretEnv: {} }, returned);
     } catch (error) {
-        return { ok: false, reason: 'write-back failed: ' + (error instanceof Error ? error.message : String(error)), record };
+        return { ok: false, reason: flyWriteBackReason(error), record };
     }
     const written = results.filter(result => result.outcome === 'written' || result.outcome === 'written-newer');
     if (written.length) {
