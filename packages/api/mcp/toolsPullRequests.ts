@@ -34,7 +34,7 @@ import { MAX_REVIEW_MODELS, postModelReviews, resolveReviewModels, reviewModelSc
 import { addPullRequestTriageTools } from './toolsPullRequestTriage.js';
 import { addPullRequestCommandTools, explicitToolError } from './toolsPullRequestCommands.js';
 import { markScopeDecisions } from './pullRequestCommandOutcomes.js';
-import { ULTRAFIX_COMMAND_TOOLS, resolveUltrafixGoal, resolveUltrafixMaxCycles, ultrafixCommandLine, ultrafixGoalSchema, ultrafixValidationSchema } from './ultrafix.js';
+import { ULTRAFIX_COMMAND_TOOLS, resolveUltrafixGoal, resolveUltrafixMaxCycles, ultrafixCommandLine, ultrafixGoalSchema, ultrafixRoleShape, ultrafixValidationSchema } from './ultrafix.js';
 
 /** The `/ultrafix` command line, in the key=value form the worker's command parser documents. */
 const ultrafixCommand = ultrafixCommandLine;
@@ -265,7 +265,7 @@ export function addPullRequestTools(tools: McpTool[], deps: ToolDeps): void {
       // `resolveFixSelection` instead: a cross-field `.superRefine` would return
       // ZodEffects and break the `schema: z.ZodObject` contract that
       // `tools/list` depends on.
-      schema: z.object({ ...appendOnlyMutation, instructions: textSchema.optional(), ...(command === 'fix' ? { reviewCommentId: z.number().int().positive(), findingIds: z.array(z.string().regex(REVIEW_FINDING_ID_PATTERN)).max(MAX_REVIEW_FEEDBACK_SELECTION).default([]), suggestionIds: z.array(z.string().regex(REVIEW_SUGGESTION_ID_PATTERN)).max(MAX_REVIEW_FEEDBACK_SELECTION).default([]) } : {}), ...(command === 'ultrafix' ? { goal: ultrafixGoalSchema, maxCycles: z.number().int().min(1).max(10).default(3), validation: ultrafixValidationSchema } : {}), ...(command === 'review' ? { model: z.union([reviewModelSchema, z.array(reviewModelSchema).min(1).max(MAX_REVIEW_MODELS)]).optional().describe('Reviewing model alias, or a list of aliases for one independent review per model. Read list_models for valid choices.') } : {}) }).strict(),
+      schema: z.object({ ...appendOnlyMutation, instructions: textSchema.optional(), ...(command === 'fix' ? { reviewCommentId: z.number().int().positive(), findingIds: z.array(z.string().regex(REVIEW_FINDING_ID_PATTERN)).max(MAX_REVIEW_FEEDBACK_SELECTION).default([]), suggestionIds: z.array(z.string().regex(REVIEW_SUGGESTION_ID_PATTERN)).max(MAX_REVIEW_FEEDBACK_SELECTION).default([]) } : {}), ...(command === 'ultrafix' ? { ...ultrafixRoleShape, goal: ultrafixGoalSchema, maxCycles: z.number().int().min(1).max(10).default(3), validation: ultrafixValidationSchema } : {}), ...(command === 'review' ? { model: z.union([reviewModelSchema, z.array(reviewModelSchema).min(1).max(MAX_REVIEW_MODELS)]).optional().describe('Reviewing model alias, or a list of aliases for one independent review per model. Read list_models for valid choices.') } : {}) }).strict(),
       run: async ({ principal, args, operationId }) => {
         if (command === 'ultrafix') deps.policy.requireScope(principal, 'review');
         const { owner, repo, pr } = await pull(principal, args);
@@ -294,7 +294,7 @@ export function addPullRequestTools(tools: McpTool[], deps: ToolDeps): void {
         // Canonical upper-case identifiers on one line, instructions below it:
         // exactly the shape the worker's command parser documents, so the MCP
         // path and a hand-typed comment produce an identical fix run.
-        const body = `${command === 'ultrafix' ? ultrafixCommand(goal!, args.maxCycles, args.validation) : `/${command}`}${command === 'fix' ? ` ${formatReviewFeedbackSelection(selection)}` : ''}${args.instructions ? `\n\n${args.instructions}` : ''}\n\n<!-- propr-mcp:${operationId}; head:${resolvedHead} -->`;
+        const body = `${command === 'ultrafix' ? ultrafixCommand(goal!, args.maxCycles, args.validation, args) : `/${command}`}${command === 'fix' ? ` ${formatReviewFeedbackSelection(selection)}` : ''}${args.instructions ? `\n\n${args.instructions}` : ''}\n\n<!-- propr-mcp:${operationId}; head:${resolvedHead} -->`;
         const { data } = await principal.github.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', { owner, repo, issue_number: args.pullRequest, body });
         return { status: 202, data: { repository: args.repository, pullRequest: args.pullRequest, commentId: data.id, url: data.html_url, expectedHead: args.expectedHead, resolvedHead, headSource, state: 'posted',
           ...(fix ? { findingIds: selection.findingIds, suggestionIds: selection.suggestionIds, reviewedHead: fix.report.reviewedHead, reanchored: fix.report.reanchored,
@@ -387,7 +387,7 @@ export function addPullRequestTools(tools: McpTool[], deps: ToolDeps): void {
           : 'No ultrafix label was present, so no loop continuation was stopped.' });
     } });
   tools.push({ name: 'start_ultrafix', description: 'Start or re-arm the ultrafix review/fix loop on an open PR; the counterpart of stop_ultrafix. Posts the same /ultrafix command a hand-typed comment does, whose normal intake re-adds the ultrafix circuit-breaker label and starts the loop, so no label is written here directly. expectedHead is required because the loop should start from the code you have seen; a moved head is rejected with STALE_HEAD. Omit ultrafixGoal and ultrafixMaxCycles to use the instance ultrafix rating goal and max cycles; the resolved goal and maxCycles are returned. ultrafixValidation (off, static, on_stall) sets when the loop validates findings before a fix; omitted, the instance ultrafix_validation applies. Returns a durable receipt that follows the loop through get_operation, like run_ultrafix. Requires review scope.', scope: 'execute',
-    schema: z.object({ ...mutation, ultrafixGoal: ultrafixGoalSchema,
+    schema: z.object({ ...mutation, ...ultrafixRoleShape, ultrafixGoal: ultrafixGoalSchema,
       ultrafixMaxCycles: z.number().int().min(1).max(10).optional().describe('Maximum review/fix cycles. Defaults to the instance ultrafix max cycles (ultrafix_max_cycles).'),
       ultrafixValidation: ultrafixValidationSchema }).strict(),
     run: async ({ principal, args, operationId }) => {
@@ -399,7 +399,7 @@ export function addPullRequestTools(tools: McpTool[], deps: ToolDeps): void {
       const wasActive = hasUltrafixLabel(pr.labels);
       // The /ultrafix intake owns the label: it asserts it under the same lease that starts the
       // loop and rolls back a label it introduced if startup fails.
-      const body = `${ultrafixCommand(goal, maxCycles, args.ultrafixValidation)}\n\n<!-- propr-mcp:${operationId}; head:${pr.head.sha} -->`;
+      const body = `${ultrafixCommand(goal, maxCycles, args.ultrafixValidation, args)}\n\n<!-- propr-mcp:${operationId}; head:${pr.head.sha} -->`;
       const { data } = await principal.github.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', { owner, repo, issue_number: args.pullRequest, body });
       return { status: 202, data: { repository: args.repository, pullRequest: args.pullRequest, commentId: data.id, url: data.html_url, expectedHead: args.expectedHead,
         resolvedHead: pr.head.sha, headSource: 'caller', state: 'posted', goal, maxCycles, wasActive, circuitBreaker: 'requested' } };

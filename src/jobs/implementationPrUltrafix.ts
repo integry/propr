@@ -1,6 +1,6 @@
-import type { UltrafixValidationMode } from '@propr/shared';
+import { ultrafixRoleOptions, type UltrafixRoles, type UltrafixValidationMode } from '@propr/shared';
 
-export interface PlannerUltrafixSettings {
+export interface PlannerUltrafixSettings extends UltrafixRoles {
     runUltrafix: boolean;
     goal: number | null;
     maxCycles: number | null;
@@ -8,7 +8,7 @@ export interface PlannerUltrafixSettings {
     validation?: UltrafixValidationMode | null;
 }
 
-export interface ImplementationPrUltrafixTrigger {
+export interface ImplementationPrUltrafixTrigger extends UltrafixRoles {
     goal: number | null;
     maxCycles: number | null;
     /** Passed on as the `validate=` key of the automatic `/ultrafix`. */
@@ -32,6 +32,7 @@ export function resolveImplementationPrUltrafixTrigger(
         goal: plannerSettings.runUltrafix ? plannerSettings.goal : null,
         maxCycles: plannerSettings.runUltrafix ? plannerSettings.maxCycles : null,
         // A plan-wide setting: it applies however the pull request's loop was requested.
+        ...ultrafixRoleOptions({ ...plannerSettings }),
         validation: plannerSettings.validation ?? null,
     };
 }

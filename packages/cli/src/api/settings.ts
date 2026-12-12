@@ -95,6 +95,7 @@ export interface SystemSettings extends Partial<TokenOutlierSettings> {
   /** Maximum automatic merge-conflict resolution attempts per PR within a rolling 24h window (1-50, default 3). */
   auto_resolve_merge_conflicts_max_attempts?: number;
   dashboard_summary_enabled: boolean;
+  ultrafix_independent?: boolean;
   followup_requires_assignment: boolean;
   /** Publish each review result as a `ProPR review` check run or commit status (default true). */
   review_status_check_enabled?: boolean;
@@ -300,6 +301,7 @@ export interface UpdateSettingsOptions extends Partial<TokenOutlierSettings> {
   auto_resolve_merge_conflicts?: boolean;
   auto_resolve_merge_conflicts_max_attempts?: number;
   dashboard_summary_enabled?: boolean;
+  ultrafix_independent?: boolean;
   followup_requires_assignment?: boolean;
   review_status_check_enabled?: boolean;
   /** Graph epics read the GitHub "blocked by" links of unstarted issues back (default true). */
@@ -447,6 +449,7 @@ export const VALID_SETTING_KEYS: SettingKey[] = [
   "auto_resolve_merge_conflicts",
   "auto_resolve_merge_conflicts_max_attempts",
   "dashboard_summary_enabled",
+  "ultrafix_independent",
   "followup_requires_assignment",
   "review_status_check_enabled",
   "plan_dependency_links_readback",
@@ -672,6 +675,7 @@ export function parseSettingValue(key: SettingKey, value: string): number | stri
     case "ultrafix_escalation_enabled":
     case "usage_tips_enabled":
     case "dashboard_summary_enabled":
+    case "ultrafix_independent":
     case "followup_requires_assignment":
     case "review_status_check_enabled":
     case "plan_dependency_links_readback":

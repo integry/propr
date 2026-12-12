@@ -1,3 +1,4 @@
+import { getModelDisplayName } from '../../utils/modelDisplay';
 import { GitHubTokenScopes } from '../GitHubTokenScopes';
 import React, { useMemo } from 'react';
 import type { RunRevealHistory } from './RunTimeline';
@@ -54,6 +55,39 @@ function getUltrafixMeta(history: HistoryItem[]): HistoryItemMetadata | null {
   return bestMeta;
 }
 
+/** The ultrafix loop's pinned roles, cycle, goal, score and where it stopped. */
+const UltrafixLoopNote: React.FC<{ meta: HistoryItemMetadata }> = ({ meta }) => (
+  <div className="bg-violet-50 border border-violet-100 rounded-md px-3 py-2 text-xs text-violet-700 space-y-1">
+    <div className="flex items-center gap-1.5 font-medium">
+      <RefreshCw className="h-3 w-3" />
+      Ultrafix Loop
+    </div>
+    <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-[11px]">
+      {meta.ultrafixPins && (['reviewer', 'fixer'] as const).map(role => {
+        const pin = meta.ultrafixPins![role];
+        return <span key={role} className="col-span-2">{role === 'reviewer' ? 'Pinned reviewer' : 'Pinned fixer'}: <strong>{getModelDisplayName(pin.model)}</strong> ({pin.agentAlias})</span>;
+      })}
+      {meta.ultrafixCycleCount != null && (
+        <span>Cycle: <span className="font-semibold">{meta.ultrafixCycleCount}</span>{meta.ultrafixMaxCycles != null && ` / ${meta.ultrafixMaxCycles}`}</span>
+      )}
+      {meta.ultrafixGoal != null && (
+        <span>Goal: <span className="font-semibold">{meta.ultrafixGoal}</span></span>
+      )}
+      {meta.ultrafixScore != null && (
+        <span>Score: <span className="font-semibold">{meta.ultrafixScore}</span></span>
+      )}
+      {meta.ultrafixNextAction && (
+        <span>Next: <span className="font-semibold capitalize">{meta.ultrafixNextAction}</span></span>
+      )}
+    </div>
+    {meta.ultrafixStopReason && (
+      <div className="text-[11px] text-violet-600">
+        Stopped: {meta.ultrafixStopReason}
+      </div>
+    )}
+  </div>
+);
+
 type RunNotesProps = Pick<LeftPaneBodyProps, 'history' | 'taskInfo' | 'currentStatus' | 'prInfo' | 'consumedReviewCommentIds'> & {
   pullRequest: { prNumber: number; history: PullRequestScoresResponse | null } | null;
 };
@@ -83,33 +117,7 @@ const RunNotes: React.FC<RunNotesProps> = ({ history, taskInfo, currentStatus, p
         </div>
       )}
 
-      {ultrafixMeta && (
-        <div className="bg-violet-50 border border-violet-100 rounded-md px-3 py-2 text-xs text-violet-700 space-y-1">
-          <div className="flex items-center gap-1.5 font-medium">
-            <RefreshCw className="h-3 w-3" />
-            Ultrafix Loop
-          </div>
-          <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-[11px]">
-            {ultrafixMeta.ultrafixCycleCount != null && (
-              <span>Cycle: <span className="font-semibold">{ultrafixMeta.ultrafixCycleCount}</span>{ultrafixMeta.ultrafixMaxCycles != null && ` / ${ultrafixMeta.ultrafixMaxCycles}`}</span>
-            )}
-            {ultrafixMeta.ultrafixGoal != null && (
-              <span>Goal: <span className="font-semibold">{ultrafixMeta.ultrafixGoal}</span></span>
-            )}
-            {ultrafixMeta.ultrafixScore != null && (
-              <span>Score: <span className="font-semibold">{ultrafixMeta.ultrafixScore}</span></span>
-            )}
-            {ultrafixMeta.ultrafixNextAction && (
-              <span>Next: <span className="font-semibold capitalize">{ultrafixMeta.ultrafixNextAction}</span></span>
-            )}
-          </div>
-          {ultrafixMeta.ultrafixStopReason && (
-            <div className="text-[11px] text-violet-600">
-              Stopped: {ultrafixMeta.ultrafixStopReason}
-            </div>
-          )}
-        </div>
-      )}
+      {ultrafixMeta && <UltrafixLoopNote meta={ultrafixMeta} />}
 
       {pullRequest && <ReviewScoreHistory prNumber={pullRequest.prNumber} history={pullRequest.history} variant="standalone" />}
 

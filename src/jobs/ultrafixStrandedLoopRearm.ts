@@ -1,3 +1,4 @@
+import { restoredUltrafixRoles } from '@propr/shared';
 /**
  * Ultrafix Stranded Loop Re-arming
  *
@@ -259,6 +260,7 @@ function buildRearmParams({ prId, ctx, snapshot }: RearmAttempt, workEpoch: numb
             maxCycles: state.maxCycles,
             pauseSeconds: state.pauseSeconds,
             reviewModel: state.reviewModel || undefined,
+            ...restoredUltrafixRoles(state),
             ...(state.validationMode && { validation: state.validationMode }),
             // The deferred record that carried them is gone; the loop state keeps them.
             instructions: state.instructions ?? '',

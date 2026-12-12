@@ -2,6 +2,7 @@
  * The `onPrerequisitesLanded` setting of a plan and the execution settings a `generate_and_start` plan starts
  * with, as stored in its `context_config`; the chain that acts on them is `planDeferredGeneration`.
  */
+import { ULTRAFIX_MODEL_TOKEN, type UltrafixRoles } from '@propr/shared';
 import type { Knex } from 'knex';
 import { listPlanPrerequisites } from './planPrerequisites.js';
 import { lockPlanRow } from './planStartAdmission.js';
@@ -24,7 +25,7 @@ export interface DeferredExecutionModel { agent_alias: string; model_name: strin
  * `ultrafixMaxCycles`, `ultrafixValidation`, `maxPlanCostUsd`), with the models as `executionModels`
  * and the epic scheduling as `epicExecution`, `maxParallel` and `epicAdvanceOn`.
  */
-export interface DeferredExecutionSettings {
+export interface DeferredExecutionSettings extends UltrafixRoles {
     models: DeferredExecutionModel[];
     useEpic?: boolean;
     autoMerge?: boolean;
@@ -152,6 +153,8 @@ export function storedDeferredExecutionSettings(contextConfig: unknown): Deferre
     copy('epicAdvanceOn', value => value === 'merged' || value === 'terminal');
     copy('epicOnComplete', value => value === 'none' || value === 'review' || value === 'merge');
     copy('runUltrafix', bool);
+    copy('independent', bool);
+    for (const key of ['reviewModel', 'fixModel'] as const) copy(key, value => typeof value === 'string' && ULTRAFIX_MODEL_TOKEN.test(value));
     copy('ultrafixGoal', positive);
     copy('ultrafixMaxCycles', positive);
     copy('ultrafixValidation', value => value === 'off' || value === 'static' || value === 'on_stall');
@@ -203,6 +206,7 @@ export function parseDeferredExecutionSettings(value: unknown): DeferredExecutio
     const checks: Array<[keyof DeferredExecutionSettings, string]> = [
         ['useEpic', 'a boolean'], ['autoMerge', 'a boolean'], ['epicExecution', 'sequential, parallel or graph'],
         ['maxParallel', 'an integer from 1 to 20'], ['epicAdvanceOn', 'merged or terminal'], ['epicOnComplete', 'none, review or merge'],
+        ['independent', 'a boolean'], ['reviewModel', 'a model alias'], ['fixModel', 'a model alias'],
         ['runUltrafix', 'a boolean'], ['ultrafixGoal', 'a positive number'], ['ultrafixMaxCycles', 'an integer from 1 to 10'],
         ['ultrafixValidation', 'off, static or on_stall'], ['maxPlanCostUsd', 'a positive number'],
     ];
@@ -226,7 +230,7 @@ function withinIntegerRange(value: number | undefined, maximum: number): boolean
  */
 export const EXECUTION_SETTINGS_KEYS = [
     'executionModels', 'useEpic', 'autoMerge', 'epicExecution', 'maxParallel', 'epicAdvanceOn', 'epicOnComplete',
-    'runUltrafix', 'ultrafixGoal', 'ultrafixMaxCycles', 'ultrafixValidation', 'maxPlanCostUsd',
+    'reviewModel', 'fixModel', 'independent', 'runUltrafix', 'ultrafixGoal', 'ultrafixMaxCycles', 'ultrafixValidation', 'maxPlanCostUsd',
 ] as const;
 
 /**

@@ -1,6 +1,6 @@
 import { loadUltrafixMaxCycles, loadUltrafixRatingGoal } from '@propr/core';
 import { z } from 'zod';
-import { ULTRAFIX_VALIDATION_MODES } from '@propr/shared';
+import { ultrafixRoleArgs, type UltrafixRoles, ULTRAFIX_MODEL_TOKEN, ULTRAFIX_VALIDATION_MODES } from '@propr/shared';
 
 /** Tools whose receipt follows a posted `/ultrafix` command through the review/fix loop. */
 export const ULTRAFIX_COMMAND_TOOLS: readonly string[] = ['run_ultrafix', 'start_ultrafix'];
@@ -31,7 +31,13 @@ export async function resolveUltrafixMaxCycles(maxCycles: number | undefined): P
 export const ultrafixValidationSchema = z.enum(ULTRAFIX_VALIDATION_MODES).optional()
   .describe('When the loop validates findings before a fix: off (never), static (findings without executed evidence, every cycle) or on_stall (all selected findings once the score has stalled for 2 reviews). Defaults to the instance ultrafix_validation.');
 
+export const ultrafixRoleShape = {
+  reviewModel: z.string().regex(ULTRAFIX_MODEL_TOKEN).optional().describe('Reviewer model alias or agent:model.'),
+  fixModel: z.string().regex(ULTRAFIX_MODEL_TOKEN).optional().describe('Fixer model alias or agent:model; omitted uses the PR model.'),
+  independent: z.boolean().optional().describe('Pin two distinct physical models for every review and fix. Omitted uses the instance setting.'),
+};
+
 /** The `/ultrafix` command line an MCP tool posts. */
-export function ultrafixCommandLine(goal: number, maxCycles: number, validation?: string): string {
-  return `/ultrafix goal=${goal} max=${maxCycles}${validation ? ` validate=${validation}` : ''}`;
+export function ultrafixCommandLine(goal: number, maxCycles: number, validation?: string, roles: UltrafixRoles = {}): string {
+  return `/ultrafix goal=${goal} max=${maxCycles}${validation ? ` validate=${validation}` : ''}${ultrafixRoleArgs(roles)}`;
 }

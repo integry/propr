@@ -1,3 +1,4 @@
+import { ultrafixHistoryPins } from '@propr/shared';
 import type { Logger } from 'pino';
 import type { UltrafixOutcome } from '@propr/shared';
 import type { UltrafixCommandMeta, WorkerStateManager } from '@propr/core';
@@ -24,12 +25,12 @@ export function buildUltrafixHistoryMeta(
     const cycle = action === 'review' ? (ufState?.reviewCount ?? ufState?.cycleCount ?? 0) + 1
         : action === 'fix' ? (ufState?.fixCount ?? ufState?.cycleCount ?? 0) + 1
         : (ufState?.cycleCount ?? 0) + 1;
-    return { ultrafixCycle: cycle, ultrafixGoal: ultrafixMeta.goal ?? ufState?.goal,
+    return { ...ultrafixHistoryPins(ultrafixMeta), ultrafixCycle: cycle, ultrafixGoal: ultrafixMeta.goal ?? ufState?.goal,
         ultrafixCycleCount: ufState?.cycleCount ?? 0, ultrafixMaxCycles: ultrafixMeta.maxCycles ?? ufState?.maxCycles };
 }
 
 export function buildContinuationMeta(r: ContinuationMetaInput, ultrafixMeta?: UltrafixCommandMeta): Record<string, unknown> {
-    return { ...(r.score != null && { ultrafixScore: r.score }),
+    return { ...ultrafixHistoryPins(ultrafixMeta), ...(r.score != null && { ultrafixScore: r.score }),
         ...(r.cycleCount != null && { ultrafixCycleCount: r.cycleCount }),
         ...(r.nextAction && { ultrafixNextAction: r.nextAction }), ...(r.deferred && { ultrafixDeferred: true, ultrafixDeferralReason: r.reason }),
         ...(r.blockingChecks?.length && { ultrafixBlockingChecks: r.blockingChecks }),

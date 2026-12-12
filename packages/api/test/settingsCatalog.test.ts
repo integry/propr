@@ -192,6 +192,7 @@ test('find_setting finds held follow-ups, the extension library and the 0.9.2 se
   assert.ok(ceilings.env.includes('PROPR_AGENT_RUN_ALIAS_LIMITS'));
 
   const expectations: Array<[string, string, string]> = [
+    ['ultrafix_independent', 'automation.ultrafix_independent', 'ultrafix_independent'],
     ['cost anomaly alerts', 'cost.token_outlier_multiplier', 'token_outlier_multiplier'],
     ['usage pause percent', 'agents.usage_pause_percent', 'agent_run_usage_pause_percent'],
     ['unproductive run threshold', 'agents.unproductive_run_threshold', 'automation_unproductive_run_threshold'],

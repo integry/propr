@@ -35,13 +35,16 @@ import { ensurePendingCommentDrain, pendingCommentsRetainedUntil } from './pendi
 import { isRegisteredEpicPRUltrafixCommand } from '../services/epicPRUltrafix.js';
 
 export interface UltrafixDeps {
+    loadIndependent?: () => Promise<boolean>;
+    resolvePins?: (reviewModel: string, fixModel: string | null, log: ReturnType<typeof logger.withCorrelation>) => Promise<NonNullable<UltrafixCommandMeta['pins']>>;
     loadUltrafixRatingGoal: () => Promise<number>;
     loadUltrafixMaxCycles: () => Promise<number>;
     loadUltrafixPauseSeconds: () => Promise<number>;
     /** Instance `ultrafix_validation`; absent: the default mode. */
     loadUltrafixValidation?: () => Promise<UltrafixValidationMode>;
+    loadStrictReviewModel?: () => Promise<string>;
     loadPrReviewModel: () => Promise<string>;
-    startLoop: (redis: Redis, options: { owner: string; repo: string; pr: number; goal?: number; maxCycles?: number; pauseSeconds?: number; reviewModel?: string; validation?: UltrafixValidationMode; workEpoch?: number; sourceCommentId?: number; sourceCommentType?: 'issue' | 'review'; instructions?: string; userId?: string }, hasPendingReviews: boolean, pendingReviewComments?: readonly UltrafixPendingReviewComment[]) => Promise<{ state: unknown; initialAction: UltrafixInitialAction }>;
+    startLoop: (redis: Redis, options: { owner: string; repo: string; pr: number; goal?: number; maxCycles?: number; pauseSeconds?: number; reviewModel?: string; fixModel?: string; pins?: UltrafixCommandMeta['pins']; validation?: UltrafixValidationMode; workEpoch?: number; sourceCommentId?: number; sourceCommentType?: 'issue' | 'review'; instructions?: string; userId?: string }, hasPendingReviews: boolean, pendingReviewComments?: readonly UltrafixPendingReviewComment[]) => Promise<{ state: unknown; initialAction: UltrafixInitialAction }>;
     clearStateIfCurrent: (redis: Redis, identity: { owner: string; repo: string; pr: number }, workEpoch: number) => Promise<boolean>;
     hasAutomaticWork: (redis: Redis, owner: string, repo: string, pr: number) => Promise<boolean>;
     reserveAutomaticWork: (redis: Redis, owner: string, repo: string, pr: number) => Promise<number>;
@@ -508,7 +511,7 @@ async function rejectUltrafixCommand(opts: UltrafixCommandOptions, error: string
     await withRetry(
         () => octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
             owner, repo, issue_number: prNumber,
-            body: `❌ **Ultrafix loop not started.** ${error}.\n\nValid \`validate=\` values: ${ULTRAFIX_VALIDATION_MODES.map(mode => `\`${mode}\``).join(', ')}.`,
+            body: `❌ **Ultrafix loop not started.** ${error}.` + (error.toLowerCase().includes('validat') ? `\n\nValid \`validate=\` values: ${ULTRAFIX_VALIDATION_MODES.map(mode => `\`${mode}\``).join(', ')}.` : ''),
         }),
         { maxAttempts: 3, baseDelay: 2000, maxDelay: 10000, exponentialBase: 2 },
         `post_ultrafix_rejection_${owner}_${repo}_${prNumber}`,
@@ -535,6 +538,15 @@ async function resolveUltrafixSettings(deps: UltrafixDeps, commandMeta: Ultrafix
         // A plan's setting reaches this point as the `validate=` key of its automatic command.
         effectiveValidation: commandMeta.validation ?? dbValidation,
     };
+}
+
+async function strictLoopMeta(opts: UltrafixCommandOptions, deps: UltrafixDeps, pr: PRBranchAndLabels, effectiveReviewer: string): Promise<UltrafixCommandMeta> {
+    const { commandMeta, eventContext: { prNumber }, config, correlatedLogger } = opts;
+    const prModel = extractLlmFromLabels(pr.prLabels, config.MODEL_LABEL_PATTERN ?? '^llm-(.+)$', prNumber, correlatedLogger);
+    if (!deps.resolvePins) throw new Error('Strict Ultrafix resolver is not available');
+    const reviewer = commandMeta.reviewModel ?? await deps.loadStrictReviewModel?.() ?? effectiveReviewer;
+    const pins = await deps.resolvePins(reviewer || prModel || 'default', commandMeta.fixModel ?? prModel, correlatedLogger);
+    return { ...commandMeta, independent: true, pins, reviewModel: `${pins.reviewer.agentAlias}:${pins.reviewer.model}`, fixModel: `${pins.fixer.agentAlias}:${pins.fixer.model}` };
 }
 
 async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<CommentDispatchOutcome> {
@@ -576,6 +588,8 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
     let prData: PRBranchAndLabels | undefined;
     let workEpoch: number | undefined;
     let loopMeta: UltrafixCommandMeta = commandMeta;
+    const independent = commandMeta.independent ?? await deps.loadIndependent?.() ?? false;
+    let pinRefusal: string | undefined;
     let initialAction: UltrafixInitialAction = 'review';
     let labelIntroduced = false;
     let outcome: CommentDispatchOutcome;
@@ -590,11 +604,19 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
             // cleanup so rollback can distinguish an inherited circuit breaker
             // from one introduced by this startup.
             prData = await getLivePRBranchAndLabels({ owner, repo, prNumber });
+            if (independent) {
+                try {
+                    loopMeta = await strictLoopMeta(opts, deps, prData, effectiveReviewModel);
+                } catch (error) {
+                    pinRefusal = (error as Error).message;
+                    return;
+                }
+            }
             const labelWasPresent = prData.prLabels.some(label => label.name === 'ultrafix');
             // Snapshot live or deferred work before reservation invalidates it.
             const hadAutomaticWork = await deps.hasAutomaticWork(redisClient, owner, repo, prNumber);
             workEpoch = await deps.reserveAutomaticWork(redisClient, owner, repo, prNumber);
-            loopMeta = { ...commandMeta, validation: effectiveValidation, workEpoch, sourceCommentId: comment.id, sourceCommentType: isReviewComment(comment, eventContext.eventType) ? 'review' : 'issue' };
+            loopMeta = { ...loopMeta, validation: effectiveValidation, workEpoch, sourceCommentId: comment.id, sourceCommentType: isReviewComment(comment, eventContext.eventType) ? 'review' : 'issue' };
             // Close the gap between the first queue snapshot and reservation. Work
             // that appeared in that interval must settle before this loop reviews it.
             olderPrWorkExists = Boolean(hadAutomaticWork || existingJob || await checkExistingJob(prNumber, owner, repo));
@@ -620,7 +642,8 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
                 goal: effectiveGoal,
                 maxCycles: effectiveMaxCycles,
                 pauseSeconds: effectivePauseSeconds,
-                reviewModel: effectiveReviewModel,
+                reviewModel: loopMeta.reviewModel ?? effectiveReviewModel,
+                ...(loopMeta.fixModel && { fixModel: loopMeta.fixModel }), ...(loopMeta.pins && { pins: loopMeta.pins }),
                 validation: effectiveValidation,
                 workEpoch,
                 sourceCommentId: comment.id,
@@ -630,6 +653,7 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
             }, startWithPendingReview, startWithPendingReview ? pendingReviewComments : []));
         });
 
+        if (pinRefusal !== undefined) return rejectUltrafixCommand(opts, pinRefusal);
         correlatedLogger.info(
             { pullRequestNumber: prNumber, initialAction, olderPrWorkExists, workEpoch, effectiveGoal, effectiveMaxCycles, effectivePauseSeconds, effectiveReviewModel, effectiveValidation },
             `/ultrafix initialized, first action: ${initialAction}`,
@@ -637,7 +661,7 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
 
         // 7. Build a command meta for the first action (review or fix), carrying ultrafix metadata
         const firstActionMeta: CommandMeta = initialAction === 'review'
-            ? { mode: 'review', models: effectiveReviewModel ? [effectiveReviewModel] : [], instructions: commandMeta.instructions }
+            ? { mode: 'review', models: loopMeta.reviewModel ? [loopMeta.reviewModel] : effectiveReviewModel ? [effectiveReviewModel] : [], instructions: commandMeta.instructions }
             // No command line: an ultrafix loop selects blockers itself, so none of
             // its instruction prose may ever be read as a record selection.
             : initialAction === 'validate'
@@ -706,7 +730,7 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
                 owner,
                 repo,
                 issue_number: prNumber,
-                body: `🔄 **Ultrafix loop started** (goal: ${effectiveGoal}/10, max cycles: ${effectiveMaxCycles}${ultrafixValidationNote(effectiveValidation)})\n\nFirst action: \`/${initialAction}\`\n\n> 💡 **Tip:** Remove the \`ultrafix\` label from this PR to stop further ultrafix cycles.`,
+                body: `🔄 **Ultrafix loop started** (goal: ${effectiveGoal}/10, max cycles: ${effectiveMaxCycles}${ultrafixValidationNote(effectiveValidation)})${loopMeta.pins ? `\n\nPinned reviewer: \`${loopMeta.reviewModel}\`; pinned fixer: \`${loopMeta.fixModel}\`.` : ''}\n\nFirst action: \`/${initialAction}\`\n\n> 💡 **Tip:** Remove the \`ultrafix\` label from this PR to stop further ultrafix cycles.`,
             }),
             { maxAttempts: 3, baseDelay: 2000, maxDelay: 10000, exponentialBase: 2 },
             `post_ultrafix_comment_${owner}_${repo}_${prNumber}`

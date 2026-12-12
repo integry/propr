@@ -31,6 +31,7 @@ export interface ReviewAssignment {
     label: string;
     /** Physical route selected before this reviewer's own input budget is resolved. */
     routingSession?: SyntheticRoutingSession;
+    pin?: import('@propr/shared').UltrafixAgentPin;
     physicalAgentAlias?: string;
     physicalModel?: string;
 }
@@ -193,6 +194,20 @@ function epicScopeOptions(scope: EpicReviewScopeText | undefined): { epicScope?:
     return scope ? { epicScope: scope.rules, epicScopeIssues: scope.issues, epicScopeIssuesCompact: scope.compactIssues } : {};
 }
 
+async function assignedReviewer(assignment: ReviewAssignment, alias: string, registry: AgentRegistry) {
+    return assignment.pin ? (await import('./ultrafixPins.js')).requirePhysicalPin(assignment.pin, registry) : registry.getAgentByAlias(alias);
+}
+
+async function analyzeAsAssigned({ assignment, registry, agent }: { assignment: ReviewAssignment; registry: AgentRegistry; agent: Agent }, prompt: string, options: AnalyzeOptions) {
+    // Never use a pool session for a pinned review; check again immediately before physical invocation.
+    if (assignment.pin) return (await import('./ultrafixPins.js')).requirePhysicalPin(assignment.pin, registry).analyze(prompt, options);
+    return assignment.routingSession ? assignment.routingSession.analyze(prompt, options) : agent.analyze(prompt, options);
+}
+
+function propagatePinnedReviewError(assignment: ReviewAssignment, error: unknown) {
+    if ((error as Error).name === 'UnavailableUltrafixPin' || (assignment.pin && (error as Error).name === 'UsageLimitError')) throw error;
+}
+
 export async function runSingleReview(
     assignment: ReviewAssignment,
     ctx: RunReviewsContext
@@ -203,7 +218,7 @@ export async function runSingleReview(
 
     const executionAgentAlias = assignment.physicalAgentAlias || agentAlias;
     const executionModel = assignment.physicalModel || model;
-    const agent = registry.getAgentByAlias(executionAgentAlias);
+    const agent = await assignedReviewer(assignment, executionAgentAlias, registry);
     if (!agent) {
         const errorMsg = `Agent not found for alias: ${agentAlias}`;
         correlatedLogger.error({ agentAlias }, errorMsg);
@@ -286,9 +301,7 @@ export async function runSingleReview(
             // The scout's sandbox: a read-only mount and read-only repository tools only.
             ...(repositoryWorkspace && { readOnlyWorkspacePath: repositoryWorkspace.path, allowReadOnlyCommands: true }),
         };
-        const analysisResult = assignment.routingSession
-            ? await assignment.routingSession.analyze(reviewPrompt, analyzeOptions)
-            : await agent.analyze(reviewPrompt, analyzeOptions);
+        const analysisResult = await analyzeAsAssigned({ assignment, registry, agent }, reviewPrompt, analyzeOptions);
         // The reviewer is done with the checkout; `finally` covers a failed or timed-out analysis.
         await releaseRepositoryWorkspace();
         correlatedLogger.info({
@@ -333,6 +346,7 @@ export async function runSingleReview(
         // Still partial with repository access: ProPR cannot know which omitted files the reviewer read.
         return { assignment, analysisResult, commentId: reviewComment.data.id, commentUrl: reviewComment.data.html_url, prompt: reviewPrompt, findingCount, suggestionCount, isPartial, ...(coverage?.covered && { subReviewCoverage: coverage }), commentBody: body, repositoryAccess };
     } catch (reviewError) {
+        propagatePinnedReviewError(assignment, reviewError);
         const errorMsg = (reviewError as Error).message;
         correlatedLogger.error({ pullRequestNumber, model, error: errorMsg }, 'Review analysis failed');
 
@@ -421,7 +435,10 @@ export async function routeReviewAssignments(
         }
     }));
     if (saturated.length) throw reviewCapacityRefusal(saturated);
-    return outcomes.filter((outcome): outcome is ReviewRoutingOutcome => outcome !== null);
+    const routed = outcomes.filter((outcome): outcome is ReviewRoutingOutcome => outcome !== null);
+    const pin = assignments[0]?.pin;
+    if (pin) (await import('./ultrafixPins.js')).requirePinnedReviewRoute(pin, routed);
+    return routed;
 }
 
 /** One refusal naming every saturated reviewer alias; matched by name like core's AgentCapacityError. */
