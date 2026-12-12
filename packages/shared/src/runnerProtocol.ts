@@ -212,7 +212,7 @@ export interface RunnerUploadFile {
 export type RunnerLifecycleState = 'created' | 'started' | 'exited' | 'removed';
 
 export type RunnerRunEvent =
-    | { kind: 'network.egress'; stats: import('./egressProxy.js').EgressProxyStats }
+    | { kind: 'network.egress'; stats: import('./egressStats.js').EgressProxyStats }
     | {
         kind: 'output';
         stream: RunnerStream;

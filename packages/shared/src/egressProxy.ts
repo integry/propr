@@ -7,6 +7,7 @@ import type { Duplex } from 'node:stream';
 import type { EgressAllowlist } from './egressAllowlist.js';
 import { normalizeEgressHost } from './egressAllowlist.js';
 import { connectToFirstAddress, type EgressConnectAttempt } from './egressConnect.js';
+import { EGRESS_DENIED_HOST_LIMIT, type EgressDeniedHost, type EgressProxyStats } from './egressStats.js';
 
 /**
  * A per-run HTTP proxy that only opens connections to allowlisted hosts. It
@@ -22,21 +23,7 @@ import { connectToFirstAddress, type EgressConnectAttempt } from './egressConnec
  * administrator's IP-literal entry names that address.
  */
 
-/** Distinct denied hosts kept by name; the rest are still counted. */
-export const EGRESS_DENIED_HOST_LIMIT = 100;
-
-export interface EgressDeniedHost { host: string; count: number }
-export interface EgressProxyStats {
-    allowedConnections: number;
-    deniedConnections: number;
-    deniedHosts: EgressDeniedHost[];
-    /** Distinct denied hosts beyond {@link EGRESS_DENIED_HOST_LIMIT}, and their attempts. */
-    omittedDeniedHosts: number;
-    omittedDeniedAttempts: number;
-    /** Allowed connections the upstream (or the worker's proxy) refused or never answered. */
-    failedConnections: number;
-    failedHosts: EgressDeniedHost[];
-}
+export { EGRESS_DENIED_HOST_LIMIT, type EgressDeniedHost, type EgressProxyStats };
 
 export class EgressDenialRecorder {
     private readonly hosts = new Map<string, number>();
