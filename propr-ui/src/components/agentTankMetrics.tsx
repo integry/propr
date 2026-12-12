@@ -16,7 +16,8 @@ const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
 const PROVIDER_ORDER = ['claude', 'gemini', 'codex', 'antigravity'];
 
 export function getProviderDisplayName(name: string): string {
-  return PROVIDER_DISPLAY_NAMES[name] ?? name;
+  const label = PROVIDER_DISPLAY_NAMES[name.toLowerCase()];
+  return typeof label === 'string' ? label : name.charAt(0).toUpperCase() + name.slice(1);
 }
 
 export function accountDisplayName(agent: AgentUsageData): string {
@@ -25,7 +26,7 @@ export function accountDisplayName(agent: AgentUsageData): string {
 
 export function accountStatusLabel(agent: AgentUsageData): string | undefined {
   if (agent.accountState === 'unknown') return 'Not measured';
-  if (agent.accountState === 'error') return 'Unavailable';
+  if (agent.accountState === 'error' && !agent.windows?.length) return 'Unavailable';
   return undefined;
 }
 
@@ -173,7 +174,7 @@ function canonicalMetrics(agent: AgentUsageData): UsageMetric[] {
       metrics.push({
         label, ...(window.model && window.model !== label ? { group: window.model } : {}), percent, cycle: window.type,
         historyKey: agentTankWindowKey(agent.accountProvider ?? agent.name, window),
-        ...(agent.accountState === 'stale' ? { stale: true } : {}),
+        ...(agent.accountState === 'stale' || agent.accountState === 'error' ? { stale: true } : {}),
         ...(window.resets_at && resetTime ? { resetsAt: window.resets_at, title: `${label} · Resets at ${resetTime}` } : {}),
       });
     }

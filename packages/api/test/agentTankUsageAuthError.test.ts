@@ -108,3 +108,23 @@ test('account-scoped rows bypass the legacy provider cache and resolve expired c
   assert.equal((response.agents?.spare as { authError?: string }).authError, 'expired');
   assert.equal(response.agents?.missing.accountState, 'unknown');
 });
+
+test('a failed account probe marks only retained windows stale and never restores an expired login', async () => {
+  const captured = '2026-12-09T08:00:00Z';
+  const failed = { accountProvider: 'claude', accountState: 'error', usage: {}, error: 'Probe failed.' };
+  const retained = { ...failed, lastUpdated: captured, windows: [{ type: 'session', label: 'Session', model: null,
+    used_percent: 42, remaining_percent: 58, resets_at: null, resets_in_seconds: null }] };
+  snapshot = {
+    team: { ...retained, name: 'team' },
+    expired: { ...retained, name: 'expired' },
+    missing: { ...failed, name: 'missing', windows: [] },
+  };
+  const response = await readAgentTankUsageResponse({ claudeLoginsExpired: async alias => alias === 'expired' });
+  assert.deepEqual(response.stale, ['team']);
+  assert.deepEqual({ ...response.measuredAt }, { team: captured });
+  assert.equal(response.agents?.team.accountState, 'error');
+  assert.equal(response.agents?.team.windows?.[0].used_percent, 42);
+  assert.equal(response.agents?.team.error, 'Probe failed.');
+  assert.equal((response.agents?.expired as { authError?: string }).authError, 'expired');
+  assert.equal(response.agents?.expired.windows, undefined);
+});

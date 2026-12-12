@@ -17,6 +17,7 @@ await mock.module('../packages/core/src/config/configManager.js', { namedExports
 await mock.module('../packages/core/src/db/connection.js', { namedExports: { db } });
 await mock.module('../packages/core/src/utils/eventPublisher.js', { namedExports: { getEventPublisher: () => ({ publishUsageUpdate: async () => true }) } });
 const clock = () => new Date().toISOString();
+let failDisplayRefresh = false;
 let wrongAccount = true;
 let exactAgy: 'supported' | 'missing' | 'wrong' = 'supported';
 let includeSession = false;
@@ -24,6 +25,15 @@ const hits: string[] = [];
 const server = createServer((req, res) => {
   hits.push(req.method + ' ' + req.url);
   res.setHeader('content-type', 'application/json');
+  if (req.url === '/status') {
+    // The aggregate endpoint may have unbound rows or an outdated value for a configured account.
+    res.end(JSON.stringify({ standalone: { name: 'standalone', usage: { session: { percent: 18 } } },
+      display: { name: 'display', usage: { session: { percent: 99 } } } })); return;
+  }
+  if (req.url === '/refresh/display' && failDisplayRefresh) { res.statusCode = 503; res.end('{}'); return; }
+  if (req.url === '/status/display') {
+    res.end(JSON.stringify({ name: 'display', lastUpdated: clock(), usage: { session: { percent: 42 } } })); return;
+  }
   if (req.url === '/refresh/antigravity' && exactAgy === 'missing') { res.statusCode = 404; res.end('{}'); return; }
   if (req.method === 'POST') { res.end('{}'); return; }
   if (req.url === '/status/alpha') {
@@ -74,15 +84,16 @@ test('configured external accounts use exact endpoint and ID, share fresh data, 
     captured = await db('agent_tank_usage_history').where({ agent: 'alpha' }).first();
     if (!captured) await new Promise(resolve => setTimeout(resolve, 5));
   }
-  assert.equal(captured?.percent_used, 5);
-  assert.equal(captured?.account_scope, a!.account.scope);
+  assert.ok(captured, 'the worker recorded the measured account in history');
+  assert.equal(captured.percent_used, 5);
+  assert.equal(captured.account_scope, a!.account.scope);
   const { AliasSpecificAgentTankSnapshotProvider } = await import('../packages/core/src/services/syntheticUsageSnapshotProvider.js');
   const routed = await new AliasSpecificAgentTankSnapshotProvider().getReading('alpha');
   const costGate = new AliasSpecificAgentTankSnapshotProvider(undefined, 3_600_000, undefined, { refresh: false });
   const manual = (await readAccountUsageForDisplay(settings, false))!;
-  assert.equal(manual.alpha.windows?.[0].used_percent, captured?.percent_used);
-  assert.equal(routed.snapshot?.sessionPercent, captured?.percent_used, 'router sees exactly the historical/display measurement');
-  assert.equal((await costGate.getSnapshot('alpha'))?.sessionPercent, captured?.percent_used, 'cost gate is cache only');
+  assert.equal(manual.alpha.windows?.[0].used_percent, captured.percent_used);
+  assert.equal(routed.snapshot?.sessionPercent, captured.percent_used, 'router sees exactly the historical/display measurement');
+  assert.equal((await costGate.getSnapshot('alpha'))?.sessionPercent, captured.percent_used, 'cost gate is cache only');
   assert.equal((await costGate.getReading('beta')).state, 'error');
   assert.equal(hits.length, 4, 'consumer comparisons did not trigger a new probe');
   const original = accountDeltaStatus(a!);
@@ -161,4 +172,59 @@ test('missing account window gets coalesced retries before the full TTL without 
   assert.ok(admitted.every(result => 'headroom' in result));
   assert.equal(hits.length, 6, 'concurrent readers only start one recovery probe');
   assert.equal((await reader.getSnapshot('partial'))?.sessionPercent, 7);
+});
+
+test('external display retains failed samples without admitting them and never probes unsupported accounts', async t => {
+  const unexpected = () => { throw Error('external usage must not start a bundled probe'); };
+  await mock.module('../packages/core/src/services/agentTankBundledRunner.js', { namedExports: {
+    getBundledStatusForAlias: unexpected, getBundledStatusesForDelta: unexpected, isBundledRefreshDeferred: unexpected,
+    readBundledStatusesWithoutWaiting: unexpected, refreshBundledStatuses: unexpected, scheduleBundledRefresh: unexpected,
+  } });
+  const { getAllStatuses } = await import('../packages/core/src/services/agentTankService.js');
+  const { setCredentialRecoveryIssueStore } = await import('../packages/core/src/services/credentialRecoveryIssues.js');
+  const { AliasSpecificAgentTankSnapshotProvider } = await import('../packages/core/src/services/syntheticUsageSnapshotProvider.js');
+  const { inspectSubscriptionLimits } = await import('../packages/core/src/services/syntheticSubscriptionReadiness.js');
+  setCredentialRecoveryIssueStore(null);
+  const oldMode = settings.mode;
+  settings.mode = 'external';
+  const display: AgentConfig = { ...agents[0], type: 'claude', id: 'display', alias: 'display' };
+  const oldAgents = agents.splice(0, agents.length, display,
+    { ...display, type: 'opencode', id: 'other', alias: 'other' },
+    { ...display, type: 'vibe', id: 'spare', alias: 'spare' });
+  t.after(() => {
+    agents.splice(0, agents.length, ...oldAgents);
+    settings.mode = oldMode;
+    failDisplayRefresh = false;
+    setCredentialRecoveryIssueStore(undefined);
+  });
+  hits.length = 0;
+  const first = (await getAllStatuses({ refresh: true }))!;
+  assert.deepEqual(Object.keys(first).sort(), ['display', 'standalone']);
+  assert.deepEqual(hits, ['POST /refresh/display', 'GET /status/display', 'GET /status']);
+  assert.equal(first.display.accountState, 'fresh');
+  assert.equal(first.display.windows?.[0].used_percent, 42);
+  assert.deepEqual(first.standalone.usage, { session: { percent: 18 } });
+  const reader = new AliasSpecificAgentTankSnapshotProvider();
+  const member = { id: 'member', directAgentAlias: 'display', model: 'test', priority: 1, enabled: true,
+    usageLimits: { sessionMaxPercent: 80 } };
+  assert.ok('headroom' in await inspectSubscriptionLimits(member, reader));
+
+  failDisplayRefresh = true;
+  hits.length = 0;
+  const failed = (await getAllStatuses({ refresh: true }))!.display;
+  assert.equal(failed.accountState, 'error');
+  assert.equal(failed.lastUpdated, first.display.lastUpdated);
+  assert.deepEqual(failed.windows, first.display.windows);
+  assert.match(failed.error ?? '', /probe/);
+  assert.deepEqual(await inspectSubscriptionLimits(member, reader),
+    { refusal: 'fresh alias-specific usage data unavailable (error)', state: 'error' });
+  assert.deepEqual(hits, ['POST /refresh/display', 'GET /status'], 'failed probes back off, even during admission');
+
+  display.enabled = false;
+  hits.length = 0;
+  assert.deepEqual(await readAccountUsageForDisplay(settings, true), undefined);
+  assert.equal(await readAccountUsageForAlias('spare'), undefined);
+  assert.equal((await configuredUsageHistoryScopes(settings)).size, 0);
+  assert.deepEqual((await getAllStatuses())?.standalone.usage, { session: { percent: 18 } });
+  assert.deepEqual(hits, ['GET /status'], 'daemon-native reporting still works when no configured account is measurable');
 });

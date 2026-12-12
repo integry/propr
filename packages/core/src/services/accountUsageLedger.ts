@@ -107,7 +107,9 @@ export class AccountUsageLedger {
     const row = await this.row(account);
     if (row?.outcome === 'success' && (row.success_owner === owner || Number(row.success_started_at) > requested))
       return this.read(account, freshMs);
-    if (won || performance.now() >= deadline || !row || row.lease_owner || row.retry_after > this.now()) return unavailable;
+    // The joined owner may have crashed. Let the conditional claim below check
+    // lease expiry and backoff atomically instead of relying on an owner ID.
+    if (won || performance.now() >= deadline || !row) return unavailable;
     owner = randomUUID();
     if (!await this.claim(account, owner, { force: true })) return unavailable;
     await this.startProbe(account, owner, measure, { ...timing, started: this.now() });

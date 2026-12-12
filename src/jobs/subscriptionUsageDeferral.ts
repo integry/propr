@@ -17,7 +17,7 @@ export function isSubscriptionUsageRefusal(error: unknown): boolean {
 /**
  * Check only pools with a subscription cap and only before launch. The
  * assertion neither selects a member nor advances a round-robin cursor.
- * After a bounded number of delays the ordinary route result is authoritative.
+ * If telemetry is still missing after the wait budget, refuse the run instead of deferring again.
  */
 export async function checkQueuedSubscriptionUsage(
     job: { data: AgentCapacityDeferralData },

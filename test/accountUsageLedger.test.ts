@@ -80,3 +80,18 @@ test('lease takeover fences a prior late measurement and global budget bounds co
   assert.equal((await other.read(account)).sample?.windows[0].used_percent, 22);
   assert.equal((await other.refresh(extraAccount, async () => sample(now, 66))).state, 'fresh');
 });
+
+test('a post-call reader may take over a joined lease that expires during its wait', async t => {
+  const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+  t.after(() => db.destroy());
+  await up(db);
+  let now = Date.now();
+  await db('account_usage_snapshots').insert({ scope: account.scope, touched_at: now, lease_owner: 'crashed', lease_until: now + 30_000 });
+  const ledger = new AccountUsageLedger(db, () => now);
+  const pending = ledger.refresh(account, async () => sample(now, 31), { force: true, afterCall: true, waitMs: 2000 });
+  // The initial claim uses the pre-expiry clock. Only the second, fenced claim can take over.
+  now += 30_000;
+  const result = await pending;
+  assert.equal(result.state, 'fresh');
+  assert.deepEqual(result.sample, sample(now, 31));
+});

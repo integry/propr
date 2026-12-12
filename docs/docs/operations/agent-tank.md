@@ -90,6 +90,8 @@ If two enabled agents use the same provider, each configured alias is probed sep
 
 The API, history recorder, pool router and unattended cost gate use the same normalized windows from the same account. Each window carries its provider-reported percentage, model scope (if any), measurement time and absolute reset time when supplied. A model-specific limit does not stand in for the whole account. Changing the credential path, runtime, daemon or configured account identity for an alias invalidates its old measurements. A credential replaced in-place outside ProPR without changing its configuration is not detected from the path alone; explicitly refresh before relying on its new reading.
 
+For API and worker processes to share measurements, give them the same runtime configuration and, in bundled mode, the same resolved credential paths. After upgrading, bundled account charts start with the first account-scoped measurement. Older provider-only history cannot be safely attributed to an alias.
+
 Both full and minimal deployments coordinate refreshes using short, renewable SQLite leases. A cold worker can request its own measurement. Other workers join an in-flight probe for that account; at most two account probes run concurrently across the deployment. A crashed owner ages out, a late result cannot overwrite a successor, and a failed refresh backs off for 15 seconds. The provider's timestamp is authoritative: reading a cached response never makes it newer.
 
 | Consumer | How it uses the observation |

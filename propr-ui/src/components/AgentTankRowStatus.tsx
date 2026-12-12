@@ -22,7 +22,7 @@ export const AgentRowStatus: React.FC<{ agent: AgentUsageData; primaryMetric?: U
   }
   const stateLabel = accountStatusLabel(agent);
   if (stateLabel) return <span className="flex-none text-[10px] text-slate-500" title={agent.error ?? undefined}>{stateLabel}</span>;
-  if (agent.error && agent.accountState !== 'stale') {
+  if (agent.error && !primaryMetric?.stale) {
     return <span className="flex-none text-[10px] leading-none text-red-500">Error</span>;
   }
   if (!primaryMetric || expanded) return null;

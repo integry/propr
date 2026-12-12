@@ -24,7 +24,9 @@ async function resolveSources(settings: Settings): Promise<Source[]> {
   const agents = await loadAgents();
   // Even a disabled sibling owns its ID. Never borrow its quota.
   const agyClaimed = agents.some(agent => agent.alias === 'agy');
-  return agents.filter(agent => agent.enabled && (settings.mode === 'external' || SUPPORTED.has(toAgentTankAgent(agent.type)))).map(agent => {
+  // Only probe providers with a subscription endpoint. External daemons can
+  // still report their own display-only rows through the aggregate /status.
+  return agents.filter(agent => agent.enabled && SUPPORTED.has(toAgentTankAgent(agent.type))).map(agent => {
     const provider = toAgentTankAgent(agent.type);
     // Replacing an alias or changing its credential store/transport must invalidate its old observations.
     let credentialRoot: string | undefined;

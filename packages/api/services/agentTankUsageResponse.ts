@@ -97,7 +97,9 @@ async function accountUsageView(
       continue;
     }
     if (status.lastUpdated) measuredAt[alias] = status.lastUpdated;
-    if (status.accountState === 'stale') stale.push(alias);
+    // A failed probe can retain the previous windows for display only. Preserve
+    // the error state and original capture time; this is not a new reading.
+    if (status.accountState === 'stale' || (status.accountState === 'error' && status.windows?.length)) stale.push(alias);
   }
   return { enabled: true, mode, agents, measuredAt, ...(stale.length ? { stale } : {}) };
 }

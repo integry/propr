@@ -29,3 +29,19 @@ it('does not assign a standalone external provider row to a different configured
   expect(await screen.findByText('No usage data available for this account yet.')).toBeInTheDocument();
   expect(screen.queryByText('99%')).not.toBeInTheDocument();
 });
+
+it('keeps the selected account’s last measurement and probe error together in Settings', async () => {
+  const agent = { alias: 'weekend', type: 'codex' } as AgentConfig;
+  const measured = new Date(Date.now() - 12 * 60_000).toISOString();
+  vi.mocked(getAgentTankUsage).mockResolvedValue({ enabled: true, mode: 'external', stale: ['weekend'],
+    measuredAt: { weekend: measured }, agents: {
+      weekend: { name: 'weekend', accountProvider: 'codex', accountState: 'error', usage: {}, error: 'Probe failed.',
+        windows: [{ type: 'weekly', label: 'Weekly', model: null, used_percent: 42,
+          remaining_percent: 58, resets_at: null, resets_in_seconds: null }] },
+    } });
+  render(<AgentQuotaUsage agent={agent} id="usage-weekend" />);
+  const row = await screen.findByTitle('Last measured 12m ago. Probe failed.');
+  expect(row).toHaveAttribute('data-stale', 'true');
+  expect(row).toHaveTextContent('42%');
+  expect(screen.queryByText('Unavailable')).not.toBeInTheDocument();
+});
