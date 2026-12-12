@@ -1,6 +1,7 @@
 import type { Knex } from 'knex';
 import type { Queue } from 'bullmq';
 import { DURABLE_ISSUE_JOB } from './issueDispatchDelivery.js';
+import { assertIssueDispatchSchema } from './issueDispatchSchema.js';
 
 const LIVE_STATES = ['active', 'paused', 'waiting', 'prioritized', 'delayed', 'waiting-children'] as const;
 export type ReadQueue = Pick<Queue, 'isPaused' | 'getJobs'>;
@@ -88,6 +89,7 @@ export async function lockIssueDispatchForCutover(database: Knex, now = Date.now
 /** Include orphaned jobs/attempts as well as the slot. Corruption or an incomplete
  * migration should block a protocol switch, not turn into an empty inventory. */
 export async function inspectDurableDispatchWork(database: Knex) {
+    await assertIssueDispatchSchema(database);
     const slots = await database('issue_dispatch').whereNotNull('dispatch_id').select('issue', 'dispatch_id');
     const attempts = await database('issue_dispatch_attempts').whereNull('settled_at').select('issue', 'id');
     const jobs = await database('issue_dispatch_jobs').whereIn('state', ['pending', 'running'])

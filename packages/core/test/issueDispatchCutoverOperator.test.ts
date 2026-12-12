@@ -8,28 +8,22 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import knex from 'knex';
 import { Queue } from 'bullmq';
-import { up } from '../src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
-import { up as parkedPlans } from '../src/db/migrations/20261211008000_remember_parked_dispatch_plans.js';
-import { up as occurrences } from '../src/db/migrations/20261211001000_link_issue_dispatch_occurrences.js';
-import { up as retry } from '../src/db/migrations/20261211004000_record_issue_dispatch_provider_retries.js';
 import { issueDispatchLedger } from '../src/queue/issueDispatchLedger.js';
 import { recoverInterruptedIssueDispatch } from '../src/queue/issueDispatchRestart.js';
-import { up as restart } from '../src/db/migrations/20261211007000_record_issue_dispatch_restart_evidence.js';
-import { up as effects } from '../src/db/migrations/20261211002000_guard_issue_dispatch_effects.js';
 import { activateIssueDispatchCutover, inspectDurableDispatchWork, lockIssueDispatchForCutover, prepareIssueDispatchCutover, readIssueDispatchMode,
     rollbackIssueDispatch, type ReadQueue } from '../src/queue/issueDispatchCutover.js';
-import { addCutoverLegacyFixture } from './fixtures/issueDispatchCutover.js';
+import { addCutoverLegacyFixture, dispatchMigrations } from './fixtures/issueDispatchCutover.js';
 import { parseCutoverArgs } from '../../../scripts/issue-dispatch-cutover.js';
 
 const proof = { producersStopped: true, executionsReconciled: true };
 const empty = { isPaused: async () => true, getJobs: async () => [] };
-async function setup(t: TestContext) {
+async function setup(t: TestContext, applied = dispatchMigrations.length) {
     const dir = await mkdtemp(join(tmpdir(), 'propr-cutover-operator-'));
     const filename = join(dir, 'test.sqlite');
     const db = knex({ client: 'better-sqlite3', connection: { filename }, useNullAsDefault: true });
     t.after(async () => { await db.destroy(); await rm(dir, { recursive: true, force: true }); });
-    await addCutoverLegacyFixture(db, false);
-    await up(db); await occurrences(db); await effects(db); await retry(db); await restart(db); await parkedPlans(db);
+    await addCutoverLegacyFixture(db);
+    for (const migration of dispatchMigrations.slice(0, applied)) await migration.up(db);
     return { db, filename };
 }
 
@@ -95,6 +89,32 @@ test('unexpected durable activity after a staged lock cannot be abandoned by abo
     ]) assert.equal(result.state, 'durable_work');
     assert.equal(await readIssueDispatchMode(db), 'transition');
     assert.equal((await db('issue_dispatch_attempts').where({ id: 'legacy-writer-race' }).first()).settled_at, null);
+});
+
+test('a partial dispatch upgrade cannot lock legacy intake or activate an unusable protocol', async t => {
+    // At this point the empty ledger and effects columns exist, but even
+    // the first label reservation would need a table not yet installed.
+    const { db } = await setup(t, 3);
+    for (const migration of dispatchMigrations.slice(3)) {
+        await assert.rejects(prepareIssueDispatchCutover(db, empty, proof), /no such (?:column|table)/);
+        assert.equal(await readIssueDispatchMode(db), 'legacy');
+        await migration.up(db);
+    }
+    assert.equal((await prepareIssueDispatchCutover(db, empty, proof)).state, 'locked');
+    assert.equal((await activateIssueDispatchCutover(db, empty, proof)).state, 'activated');
+    const result = await issueDispatchLedger(db).reserve({
+        issue: 'github/issue/1', requestKey: 'github-label:1', observedGeneration: 0,
+        jobPrefix: 'issue-org-repo-1', intent: {}, parentPayload: {}, requireDurable: true,
+    });
+    assert.equal(result.outcome, 'accepted');
+});
+
+test('the final activation rechecks label receipts even when later migrations are present', async t => {
+    const { db } = await setup(t);
+    assert.equal((await prepareIssueDispatchCutover(db, empty, proof)).state, 'locked');
+    await db.schema.dropTable('issue_dispatch_label_receipts');
+    await assert.rejects(activateIssueDispatchCutover(db, empty, proof), /no such table: issue_dispatch_label_receipts/);
+    assert.equal(await readIssueDispatchMode(db), 'transition');
 });
 
 test('a missing migration raises an error and does not change mode', async t => {

@@ -6,11 +6,7 @@ import test, { type TestContext } from 'node:test';
 import { randomUUID } from 'node:crypto';
 import { Queue, UnrecoverableError, Worker } from 'bullmq';
 import knex from 'knex';
-import { up, down } from '../src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
-import { up as addEffectsGuard } from '../src/db/migrations/20261211002000_guard_issue_dispatch_effects.js';
-import { up as addLabelReceipts, down as dropLabelReceipts } from '../src/db/migrations/20261211003000_remember_projected_issue_labels.js';
-import { up as addProviderRetries } from '../src/db/migrations/20261211004000_record_issue_dispatch_provider_retries.js';
-import { addCutoverLegacyFixture } from './fixtures/issueDispatchCutover.js';
+import { addCutoverLegacyFixture, dispatchMigrations } from './fixtures/issueDispatchCutover.js';
 import { installSqliteRetry } from '../src/db/sqliteRetry.js';
 import { consumeIssueDispatch, deliverIssueDispatches, type IssueDispatchEnvelope } from '../src/queue/issueDispatchDelivery.js';
 import { issueDispatchLedger } from '../src/queue/issueDispatchLedger.js';
@@ -32,16 +28,9 @@ async function setup(t: TestContext) {
     const second = connect();
     await Promise.all([database.raw('PRAGMA busy_timeout = 20'), second.raw('PRAGMA busy_timeout = 20')]);
     t.after(async () => { await Promise.all([database.destroy(), second.destroy()]); await rm(dir, { force: true, recursive: true }); });
-    await up(database);
-    await addEffectsGuard(database);
-    await addLabelReceipts(database);
-    await addProviderRetries(database);
     await addCutoverLegacyFixture(database);
+    for (const migration of dispatchMigrations) await migration.up(database);
     await database.schema.createTable('projections', table => { table.text('value'); });
-    await database.schema.createTable('issue_dispatch_refusal_reports', table => {
-        table.text('dispatch_id').primary();
-        table.bigInteger('delivered_at').nullable();
-    });
     let time = 0;
     const now = () => ++time;
     const ledger = issueDispatchLedger(database, now);
@@ -156,10 +145,9 @@ test('terminal projection survives restart, retains refusal facts and fences a l
 
 test('migration can run up, down and up on an empty SQLite database', async t => {
     const { database } = await setup(t);
-    await dropLabelReceipts(database);
-    await down(database);
+    for (const migration of [...dispatchMigrations].reverse()) await migration.down(database);
     assert.equal(await database.schema.hasTable('issue_dispatch'), false);
-    await up(database);
+    for (const migration of dispatchMigrations) await migration.up(database);
     assert.equal(await database.schema.hasTable('issue_dispatch_jobs'), true);
 });
 
