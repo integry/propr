@@ -16,6 +16,7 @@ COPY vendor ./vendor
 
 # Copy all workspace packages
 COPY packages/shared ./packages/shared
+COPY packages/local-setup ./packages/local-setup
 COPY packages/core ./packages/core
 COPY packages/api ./packages/api
 # The bundled operator skill the MCP server serves; the root build copies it
@@ -36,6 +37,10 @@ RUN npm ci
 WORKDIR /app/packages/shared
 RUN npm run build
 
+# The API's public instance identity uses the local-setup workspace.
+WORKDIR /app/packages/local-setup
+RUN npm run build
+
 # Build core (depends on shared)
 WORKDIR /app/packages/core
 RUN npm run build
@@ -54,8 +59,9 @@ WORKDIR /app
 COPY --from=builder /app/package.json /app/package-lock.json ./
 COPY --from=builder /app/vendor ./vendor
 
-# Copy built packages (shared and core)
+# Copy built packages needed by the standalone API
 COPY --from=builder /app/packages/shared ./packages/shared
+COPY --from=builder /app/packages/local-setup ./packages/local-setup
 COPY --from=builder /app/packages/core ./packages/core
 COPY --from=builder /app/packages/api/package.json ./packages/api/
 
@@ -64,9 +70,12 @@ COPY --from=builder /app/dist ./dist
 
 # Keep docker-cli and script(1) for sibling agent containers and interactive
 # browser logins. Remove only the native-module build toolchain after install.
-RUN apk add --no-cache docker-cli util-linux-misc python3 make g++ \
+# MCP plan admission runs a Git HTTPS dry-run before dispatch.
+RUN apk add --no-cache docker-cli util-linux-misc git python3 make g++ \
     && npm ci --production \
-    && apk del make g++
+    && apk del make g++ \
+    && git --version \
+    && test -x "$(git --exec-path)/git-remote-https"
 
 # API server is at dist/packages/api/server.js
 WORKDIR /app

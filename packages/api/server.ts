@@ -1,4 +1,6 @@
 import { once } from 'node:events';
+import { createScopedTokenPreflightRoute } from './routes/scopedTokenPreflightRoutes.js';
+import { checkScopedAgentToken } from './services/scopedTokenPreflight.js';
 import { createExtensionLibraryRoutes } from './routes/extensionProfileRoutes.js';
 import { startConfiguredFleetData, refusePublicFleetData } from './fleetDataListener.js';
 import { createStorageRouteEntries } from './instanceStorageRouteRegistry.js';
@@ -467,7 +469,7 @@ export function setupRoutes(): void {
   // only ProPR's name and this instance's redirect URI.
   app.get('/api/instance/extensions/v1/oauth/client-metadata.json', extensionRoutes.clientMetadata);
   // MCP authenticates its own bearer tokens before the shared API guard.
-  mountMcp(app, { db, taskQueue, redisClient, runtimeBuildQueue });
+  mountMcp(app, { db, taskQueue, redisClient, runtimeBuildQueue, scopedTokenPreflight: checkScopedAgentToken });
   // Starts plans that wait for prerequisite plans once those land.
   if (!demoMode) installPlanStartRunner();
   // Worker-only: run-scoped MCP grants for agent containers, authenticated by
@@ -633,6 +635,7 @@ export function setupRoutes(): void {
     ...createIdleShutdownRouteEntries(idleShutdownRoutes),
     ...createProprUpdateRouteEntries(proprUpdateRoutes),
     ...createInstanceSpritesRouteEntries(instanceSpritesRoutes),
+    createScopedTokenPreflightRoute(createOperatorRequestRateLimiter()),
     ...createManagementRouteEntries({
       adminRoutes,
       adminMcpRoutes,

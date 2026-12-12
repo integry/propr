@@ -6,6 +6,9 @@ const INTERNAL_PLACEHOLDER = /^\[[^[\]\n]{1,80}\]$/;
 // `{"content":[…` or `[{"type":…`: a serialized tool response or content-block list.
 const WIRE_PAYLOAD = /^(?:\{\s*"content"\s*:\s*\[|\[\s*\{\s*"type"\s*:)/;
 
+// Antigravity's goal-complete marker: a protocol signal for ProPR, never prose.
+const GOAL_COMPLETE_MARKER = /<!--\s*GOAL_COMPLETE\s*-->/g;
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
@@ -44,7 +47,9 @@ export const readableThoughtContent = (content: string | undefined): string | nu
   // is also stripped. Retain this compatibility behavior until the wire layer
   // distinguishes transport labels from authored prose; then remove this strip.
   // Interior mentions and raw tool output retain their original meaning.
-  const unwrapped = unwrapWirePayload(content).replace(/^\s*(?:\*\*Result:\*\*|Result:)\s*/i, '');
+  const unwrapped = unwrapWirePayload(content)
+    .replace(/^\s*(?:\*\*Result:\*\*|Result:)\s*/i, '')
+    .replace(GOAL_COMPLETE_MARKER, '');
   const text = unwrapped.trim();
   if (!text || INTERNAL_PLACEHOLDER.test(text)) return null;
   return unwrapped === content ? content : text;

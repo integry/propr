@@ -40,9 +40,11 @@ test('GPT-5.6 Codex models are in the catalog with labels and OpenRouter IDs', (
 
 test('current GPT-6 Codex models are in the catalog with runtime requirements', () => {
     const expectedModels = [
+        // GPT-6.3 Astra is bundled from Codex 0.177.0, its minimal_client_version
+        ['gpt-6.3-astra', 'llm-codex-astra', '0.177.0'],
         // GPT-6.2 Astra and Sol are bundled from Codex 0.170.0 but also run on
         // 0.169.0 for signed-in accounts (verified 2026-11-17)
-        ['gpt-6.2-astra', 'llm-codex-astra', '0.169.0'],
+        ['gpt-6.2-astra', 'llm-codex-gpt62-astra', '0.169.0'],
         ['gpt-6.2-sol', 'llm-codex-gpt62-sol', '0.169.0'],
         ['gpt-6-astra', 'llm-codex-gpt6-astra', '0.153.1'],
         ['gpt-6.1-sol', 'llm-codex-gpt61-sol', '0.153.0'],
@@ -279,13 +281,36 @@ test('Pi Devstral 2, retired by Mistral, is replaced by Mistral Medium 3.5 throu
     assert.ok(!agentSupportsSavedModel({ type: 'opencode', supportedModels: [medium] }, devstral));
 });
 
-test('GPT-6.2 Astra is the preferred Codex default', () => {
-    assert.strictEqual(CODEX_MODELS[0]?.id, 'gpt-6.2-astra');
-    assert.strictEqual(AGENT_DEFAULTS.codex.defaultModels[0], 'gpt-6.2-astra');
-    assert.strictEqual(MODEL_INFO_MAP['gpt-6.2-astra']?.githubLabel, 'llm-codex-astra');
-    assert.strictEqual(MODEL_INFO_MAP['gpt-6.2-astra']?.shortAlias, 'astra');
-    assert.strictEqual(MODEL_INFO_MAP['gpt-6.2-astra']?.openRouterId, 'openai/gpt-6.2-astra');
-    assert.strictEqual(MODEL_INFO_MAP['gpt-6.2-astra']?.minAgentVersion, '0.169.0');
+test('GPT-6.3 Astra is the preferred Codex default', () => {
+    assert.strictEqual(CODEX_MODELS[0]?.id, 'gpt-6.3-astra');
+    assert.strictEqual(AGENT_DEFAULTS.codex.defaultModels[0], 'gpt-6.3-astra');
+    assert.strictEqual(MODEL_INFO_MAP['gpt-6.3-astra']?.githubLabel, 'llm-codex-astra');
+    assert.strictEqual(MODEL_INFO_MAP['gpt-6.3-astra']?.shortAlias, 'astra');
+    assert.strictEqual(MODEL_INFO_MAP['gpt-6.3-astra']?.openRouterId, 'openai/gpt-6.3-astra');
+    assert.strictEqual(MODEL_INFO_MAP['gpt-6.3-astra']?.minAgentVersion, '0.177.0');
+    assert.strictEqual(AGENT_DEFAULTS.codex.defaultCliVersion, '0.177.3');
+});
+
+test('GPT-6.2 Astra stays selectable as a legacy Codex model under its versioned alias and label', () => {
+    const ids = CODEX_MODELS.map(model => model.id);
+    assert.ok(ids.includes('gpt-6.2-astra'));
+    assert.ok(ids.indexOf('gpt-6.2-astra') > ids.indexOf('gpt-6-luna'));
+    assert.strictEqual(MODEL_INFO_MAP['gpt-6.2-astra']?.shortAlias, 'gpt62-astra');
+    assert.strictEqual(MODEL_INFO_MAP['gpt-6.2-astra']?.githubLabel, 'llm-codex-gpt62-astra');
+    assert.ok(AGENT_DEFAULTS.codex.defaultModels.includes('gpt-6.2-astra'));
+});
+
+test('Pi GPT-6.3 Astra takes the llm-pi-astra label; Pi GPT-6.2 Astra stays as a legacy preset', () => {
+    const astra63 = MODEL_INFO_MAP['pi-openai-codex/gpt-6.3-astra'];
+    const astra62 = MODEL_INFO_MAP['pi-openai-codex/gpt-6.2-astra'];
+    assert.strictEqual(astra63?.githubLabel, 'llm-pi-astra');
+    assert.strictEqual(astra63?.shortAlias, 'astra');
+    assert.strictEqual(astra63?.openRouterId, 'openai/gpt-6.3-astra');
+    assert.strictEqual(astra62?.githubLabel, 'llm-pi-gpt62-astra');
+    assert.strictEqual(astra62?.shortAlias, 'gpt62-astra');
+    const ids = PI_MODELS.map(model => model.id);
+    assert.ok(ids.indexOf('pi-openai-codex/gpt-6.2-astra') > ids.indexOf('pi-openai-codex/gpt-6.3-astra'));
+    assert.strictEqual(PI_MODELS.filter(model => model.githubLabel === 'llm-pi-astra').length, 1);
 });
 
 test('GPT-6.2 Sol supersedes GPT-6.1 Sol; GPT-6 Astra and GPT-6.1 Sol stay as legacy entries', () => {
@@ -312,7 +337,7 @@ test('Claude Code CLI default supports every catalog model', () => {
 });
 
 test('Codex CLI defaults agree and support every catalog model', () => {
-    assert.strictEqual(AGENT_DEFAULTS.codex.defaultCliVersion, '0.175.0');
+    assert.strictEqual(AGENT_DEFAULTS.codex.defaultCliVersion, '0.177.3');
     assert.strictEqual(AGENT_DEFAULTS.codex.defaultCliVersion, AGENT_DEFAULT_VERSIONS.codex);
     for (const { id, minAgentVersion } of CODEX_MODELS) {
         if (!minAgentVersion) continue;
@@ -499,8 +524,8 @@ test('Vibe GLM models share defaults, names, labels, limits, and runtime version
         assert.strictEqual(MODEL_INFO_MAP[id].minAgentVersion, '2.25.8');
     }
     assert.strictEqual(AGENT_DEFAULTS.vibe.defaultModels[0], 'mistral-medium-3.5');
-    assert.strictEqual(AGENT_DEFAULTS.vibe.defaultCliVersion, '3.2.2');
-    assert.strictEqual(AGENT_DEFAULT_VERSIONS.vibe, '3.2.2');
+    assert.strictEqual(AGENT_DEFAULTS.vibe.defaultCliVersion, '3.2.3');
+    assert.strictEqual(AGENT_DEFAULT_VERSIONS.vibe, '3.2.3');
 });
 
 test('Antigravity offers one model entry with separate supported reasoning choices', () => {

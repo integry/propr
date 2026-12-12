@@ -14,6 +14,10 @@ import { VIBE_CONTAINER_RUNTIME_HOME } from './vibeExportUsage.js';
  */
 export const VIBE_CONTAINER_SESSION_SAVE_DIR = `${VIBE_CONTAINER_RUNTIME_HOME}/logs/session`;
 
+export const VIBE_DISABLED_TOOLS_ENV = 'VIBE_DISABLED_TOOLS';
+/** Vibe built-in tools ProPR turns off by default. */
+export const VIBE_DEFAULT_DISABLED_TOOLS: readonly string[] = ['web_search'];
+
 /**
  * Stdio secret values live only inside VIBE_MCP_SERVERS. Their environment
  * names go into the diagnostic credentials so captured output redacts them.
@@ -27,6 +31,13 @@ export function buildVibeDockerEnvVars(config: AgentConfig, params: { cleanModel
     const forwardedEnvVars = getForwardedVibeEnvVars(config.envVars, true);
     for (const envVar of forwardedEnvVars.skipped) logger.warn({ agentAlias: config.alias, envVar }, 'Skipping invalid Vibe Docker environment variable');
     const envVars = forwardedEnvVars.dockerArgs;
+    // Vibe 3.2.3 adds a built-in `web_search` tool that runs without asking.
+    // Keep runs as they were before it: Vibe's environment layer appends this
+    // list to any `disabled_tools` in config.toml. An operator-set
+    // VIBE_DISABLED_TOOLS (`[]` turns web search back on) replaces it.
+    if (!Object.hasOwn(config.envVars ?? {}, VIBE_DISABLED_TOOLS_ENV)) {
+        envVars.push('-e', `${VIBE_DISABLED_TOOLS_ENV}=${JSON.stringify(VIBE_DEFAULT_DISABLED_TOOLS)}`);
+    }
     envVars.push('-e', 'PROPR_AGENT_TYPE=vibe');
     // Vibe 3.2 signs in with OIDC by default and then ignores API keys, which
     // a headless run cannot complete. ProPR authenticates with stored
