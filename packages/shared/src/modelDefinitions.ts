@@ -68,15 +68,17 @@ export const CLAUDE_RETAINED_MODELS: ModelInfo[] = [
 ];
 
 // Codex (OpenAI) models - availability depends on account type (ChatGPT login vs API key)
-// Recommended: gpt-6.2-astra (default), gpt-6.2-sol (balanced), gpt-6.1-terra (lower cost), gpt-6-luna (fast/low-cost)
-// GPT-6.2 Astra and Sol are in the Codex CLI 0.170.0 bundled catalog. They also
-// run on 0.169.0, which lacks them, because signed-in accounts take the model
-// list from the server (live run, #3679).
+// Recommended: gpt-6.3-astra (default), gpt-6.2-sol (balanced), gpt-6.1-terra (lower cost), gpt-6-luna (fast/low-cost)
+// GPT-6.3 Astra is in the Codex CLI 0.177.0 bundled catalog. GPT-6.2 Astra and
+// Sol are in the 0.170.0 catalog and also run on 0.169.0, which lacks them,
+// because signed-in accounts take the model list from the server (live run, #3679).
 export const CODEX_MODELS: ModelInfo[] = [
-  { id: 'gpt-6.2-astra', name: 'GPT-6.2 Astra', shortName: 'GPT-6.2 Astra', shortAlias: 'astra', githubLabel: 'llm-codex-astra', contextWindow: '1.05M', maxTokens: 1050000, openRouterId: 'openai/gpt-6.2-astra', minAgentVersion: '0.169.0' },
+  { id: 'gpt-6.3-astra', name: 'GPT-6.3 Astra', shortName: 'GPT-6.3 Astra', shortAlias: 'astra', githubLabel: 'llm-codex-astra', contextWindow: '1.05M', maxTokens: 1050000, openRouterId: 'openai/gpt-6.3-astra', minAgentVersion: '0.177.0' },
   { id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol', shortName: 'GPT-6.2 Sol', shortAlias: 'gpt62-sol', githubLabel: 'llm-codex-gpt62-sol', contextWindow: '1.05M', maxTokens: 1050000, openRouterId: 'openai/gpt-6.2-sol', minAgentVersion: '0.169.0' },
   { id: 'gpt-6.1-terra', name: 'GPT-6.1 Terra', shortName: 'GPT-6.1 Terra', shortAlias: 'gpt61-terra', githubLabel: 'llm-codex-gpt61-terra', contextWindow: '1.05M', maxTokens: 1050000, openRouterId: 'openai/gpt-6.1-terra', minAgentVersion: '0.165.0' },
   { id: 'gpt-6-luna', name: 'GPT-6 Luna', shortName: 'GPT-6 Luna', shortAlias: 'gpt6-luna', githubLabel: 'llm-codex-gpt6-luna', contextWindow: '1.05M', maxTokens: 1050000, openRouterId: 'openai/gpt-6-luna', minAgentVersion: '0.155.0' },
+  // Superseded by GPT-6.3 Astra; a legacy entry that stays selectable
+  { id: 'gpt-6.2-astra', name: 'GPT-6.2 Astra', shortName: 'GPT-6.2 Astra', shortAlias: 'gpt62-astra', githubLabel: 'llm-codex-gpt62-astra', contextWindow: '1.05M', maxTokens: 1050000, openRouterId: 'openai/gpt-6.2-astra', minAgentVersion: '0.169.0' },
   // Superseded by GPT-6.2 Astra and GPT-6.2 Sol; legacy entries that stay selectable
   { id: 'gpt-6-astra', name: 'GPT-6 Astra', shortName: 'GPT-6 Astra', shortAlias: 'gpt6-astra', githubLabel: 'llm-codex-gpt6-astra', contextWindow: '1.05M', maxTokens: 1050000, openRouterId: 'openai/gpt-6-astra', minAgentVersion: '0.153.1' },
   { id: 'gpt-6.1-sol', name: 'GPT-6.1 Sol', shortName: 'GPT-6.1 Sol', shortAlias: 'gpt61-sol', githubLabel: 'llm-codex-gpt61-sol', contextWindow: '1.05M', maxTokens: 1050000, openRouterId: 'openai/gpt-6.1-sol', minAgentVersion: '0.153.0' },
@@ -100,7 +102,7 @@ export const CODEX_MODELS: ModelInfo[] = [
 // Antigravity models. Antigravity can route to multiple model families, so
 // these IDs are intentionally namespaced instead of treating every model as a
 // Google/Gemini model.
-// None declares `cliEffort`: agy 1.5.28 decides per model from the signed-in
+// None declares `cliEffort`: agy 1.5.30 decides per model from the signed-in
 // account's model list whether `--effort` is accepted, so it cannot be checked
 // offline. It rejects `--model gemini-3.8-flash --effort medium` with
 // "--effort is not supported for model", and accepts every base model without
@@ -122,7 +124,7 @@ export const ANTIGRAVITY_MODELS: ModelInfo[] = [
 // Retired models the pinned Antigravity CLI no longer serves. Saved references
 // resolve through compatibility routes; metadata identifies historical runs.
 export const ANTIGRAVITY_RETAINED_MODELS: ModelInfo[] = [
-  // Discontinued; agy 1.5.28 rejects gemini-3.8-flash-* selections.
+  // Discontinued; agy 1.5.30 rejects gemini-3.8-flash-* selections.
   { id: 'antigravity-gemini-3.8-flash', name: 'Antigravity Gemini 3.8 Flash', shortName: 'Gemini 3.8 Flash', shortAlias: 'flash38', githubLabel: 'llm-antigravity-flash38', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-3.8-flash', minAgentVersion: '1.1.25' },
   { id: 'antigravity-gemini-4-argon', name: 'Antigravity Gemini 4 Argon', shortName: 'Gemini 4 Argon', shortAlias: 'argon', githubLabel: 'llm-antigravity-argon', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-4-argon', minAgentVersion: '1.4.0' },
   { id: 'antigravity-gemini-3.7-flash', name: 'Antigravity Gemini 3.7 Flash', shortName: 'Gemini 3.7 Flash', shortAlias: 'flash37', githubLabel: 'llm-antigravity-flash37', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-3.7-flash', minAgentVersion: '1.1.12' },
@@ -161,15 +163,18 @@ export const VIBE_MODELS: ModelInfo[] = [
 // Pi coding agent models. ProPR IDs are `pi-<provider>/<model>` and run as
 // `pi --model <provider>/<model>`; any provider/model Pi knows can be added to
 // an agent's supportedModels the same way. Defaults use providers on Pi's
-// egress allowlist, checked against the Pi 1.9.0 bundled catalog (2026-12-10).
+// egress allowlist, checked against the Pi 1.10.0 bundled catalog (2026-12-12).
 export const PI_MODELS: ModelInfo[] = [
   { id: 'pi-anthropic/claude-opus-5-5', name: 'Pi Claude Opus 5.5', shortName: 'Claude Opus 5.5', shortAlias: 'opus55', githubLabel: 'llm-pi-opus55', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-opus-5.5' },
   { id: 'pi-anthropic/claude-sonnet-5-5', name: 'Pi Claude Sonnet 5.5', shortName: 'Claude Sonnet 5.5', shortAlias: 'sonnet55', githubLabel: 'llm-pi-sonnet55', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-sonnet-5.5' },
-  { id: 'pi-openai-codex/gpt-6.2-astra', name: 'Pi GPT-6.2 Astra', shortName: 'GPT-6.2 Astra', shortAlias: 'astra', githubLabel: 'llm-pi-astra', contextWindow: '1.05M', maxTokens: 1050000, openRouterId: 'openai/gpt-6.2-astra' },
+  // GPT-6.3 Astra rejects the `off` and `minimal` thinking levels; Pi runs send `low` instead (piModelIds.ts).
+  { id: 'pi-openai-codex/gpt-6.3-astra', name: 'Pi GPT-6.3 Astra', shortName: 'GPT-6.3 Astra', shortAlias: 'astra', githubLabel: 'llm-pi-astra', contextWindow: '1.05M', maxTokens: 1050000, openRouterId: 'openai/gpt-6.3-astra' },
   { id: 'pi-google/gemini-4-argon', name: 'Pi Gemini 4 Argon', shortName: 'Gemini 4 Argon', shortAlias: 'argon', githubLabel: 'llm-pi-argon', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-4-argon' },
   // Replaces Devstral 2, which Mistral retired; saved Devstral 2 IDs and the
   // `llm-pi-devstral2` label run on it (piCompatibility.ts).
   { id: 'pi-openrouter/mistralai/mistral-medium-3-5', name: 'Pi Mistral Medium 3.5 (OpenRouter)', shortName: 'Mistral Medium 3.5', shortAlias: 'mistral-medium35', githubLabel: 'llm-pi-mistral-medium35', contextWindow: '262K', maxTokens: 262144, openRouterId: 'mistralai/mistral-medium-3-5' },
+  // Superseded by GPT-6.3 Astra; a legacy entry that stays selectable
+  { id: 'pi-openai-codex/gpt-6.2-astra', name: 'Pi GPT-6.2 Astra', shortName: 'GPT-6.2 Astra', shortAlias: 'gpt62-astra', githubLabel: 'llm-pi-gpt62-astra', contextWindow: '1.05M', maxTokens: 1050000, openRouterId: 'openai/gpt-6.2-astra' },
 ];
 
 export const GROK_MODELS: ModelInfo[] = ['4.7', '4.7-high', '4.6', '4.5'].map(version => {
@@ -242,7 +247,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: CODEX_MODELS.map(m => m.id),
     defaultAlias: 'codex',
     npmPackage: '@openai/codex',
-    defaultCliVersion: '0.175.0'
+    defaultCliVersion: '0.177.3'
   },
   antigravity: {
     dockerImage: 'propr/agent:latest',
@@ -250,7 +255,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: ANTIGRAVITY_MODELS.map(m => m.id),
     defaultAlias: 'antigravity',
     npmPackage: 'https://antigravity.google/cli/install.sh',
-    defaultCliVersion: '1.5.28'
+    defaultCliVersion: '1.5.30'
   },
   opencode: {
     dockerImage: 'propr/agent:latest',
@@ -266,7 +271,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: VIBE_MODELS.map(m => m.id),
     defaultAlias: 'vibe',
     npmPackage: 'mistral-vibe',
-    defaultCliVersion: '3.2.2'
+    defaultCliVersion: '3.2.3'
   },
   grok: {
     dockerImage: 'propr/agent:latest', configPath: '~/.grok',
@@ -279,7 +284,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: PI_MODELS.map(m => m.id),
     defaultAlias: 'pi',
     npmPackage: '@earendil-works/pi-coding-agent',
-    defaultCliVersion: '1.9.0'
+    defaultCliVersion: '1.10.0'
   }
 };
 

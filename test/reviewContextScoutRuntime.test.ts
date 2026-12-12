@@ -87,6 +87,17 @@ test('review settings preserve dedicated and fast scout candidates separately', 
     assert.equal(settings.fastAnalysisModel, 'fast:analysis-model');
 });
 
+test('workers explicitly disable epic review proof on off or corrupt settings; absent defaults on', async () => {
+    const logger = { warn() {} } as never;
+    loadedSettings = {};
+    assert.equal((await loadReviewRuntimeSettings(logger)).epicReviewSubPrCoverage, 'on');
+    for (const value of ['off', null, 'unexpected']) {
+        loadedSettings = { epic_review_sub_pr_coverage: value };
+        assert.equal((await loadReviewRuntimeSettings(logger)).epicReviewSubPrCoverage, 'off');
+    }
+    loadedSettings = {};
+});
+
 test('review settings ignore the retired fast model environment variable when no persisted value exists', async () => {
     const previousFastModel = process.env.ANALYSIS_MODEL_FAST;
     loadedSettings = {};

@@ -276,6 +276,44 @@ function updateOpenCodeDefaultModels(agent: AgentConfig): boolean {
     return migrated;
 }
 
+// A Pi preset that a newer one replaces as the canonical label target. The old
+// one still runs, so it stays selected; the new one is offered once next to it.
+const PI_SUPERSEDED_MODELS: Record<string, string> = {
+    'pi-openai-codex/gpt-6.2-astra': 'pi-openai-codex/gpt-6.3-astra',
+};
+
+/**
+ * Offers a Pi agent that selected a superseded preset its successor, once.
+ * The successor needs the same provider login, and the canonical label now
+ * targets it. Removing it afterwards sticks.
+ */
+function offerPiSuccessorModels(agent: AgentConfig): boolean {
+    if (agent.type !== 'pi' || !agent.supportedModels?.length) {
+        return false;
+    }
+    const offered = Array.isArray(agent.offeredCatalogModels) ? agent.offeredCatalogModels : [];
+    const added: string[] = [];
+    for (const [predecessor, successor] of Object.entries(PI_SUPERSEDED_MODELS)) {
+        const index = agent.supportedModels.findIndex(model => model.toLowerCase() === predecessor);
+        if (index < 0 || offered.includes(successor)) continue;
+        if (!agent.supportedModels.some(model => model.toLowerCase() === successor)) {
+            agent.supportedModels = [...agent.supportedModels.slice(0, index), successor, ...agent.supportedModels.slice(index)];
+        }
+        added.push(successor);
+    }
+    if (added.length === 0) return false;
+    agent.offeredCatalogModels = [...offered, ...added];
+    logger.info({ agentAlias: agent.alias, offeredModels: added }, 'Offered successor Pi models');
+    return true;
+}
+
+/** Replaces retired Pi presets, then offers successors of superseded ones. */
+function migratePiModels(agent: AgentConfig): boolean {
+    const replaced = replaceRetiredPiModels(agent);
+    const offered = offerPiSuccessorModels(agent);
+    return replaced || offered;
+}
+
 /** Moves Pi agents off presets the provider no longer serves, keeping per-model settings. */
 function replaceRetiredPiModels(agent: AgentConfig): boolean {
     if (agent.type !== 'pi' || !agent.supportedModels) {
@@ -361,7 +399,7 @@ export function migrateAgentConfig(agent: AgentConfig): boolean {
     migrated = updateAntigravityDefaults(agent) || migrated;
     migrated = normalizeOpenCodeModelIds(agent) || migrated;
     migrated = updateOpenCodeDefaultModels(agent) || migrated;
-    migrated = replaceRetiredPiModels(agent) || migrated;
+    migrated = migratePiModels(agent) || migrated;
     migrated = removeDeprecatedModels(agent, previouslyOfferedVibeSuccessor) || migrated;
     if (currentDefaultModels && agent.type !== 'opencode' && agent.defaultModel !== undefined &&
         !agent.supportedModels.includes(agent.defaultModel)) {

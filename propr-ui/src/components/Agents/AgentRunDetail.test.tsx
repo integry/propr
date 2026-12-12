@@ -92,6 +92,17 @@ describe('AgentRunDetail', () => {
     expect(await screen.findByRole('button', { name: 'Copied' })).toBeInTheDocument();
   });
 
+  it('shows effective grant details and dropped optional permissions', async () => {
+    serveRun({ ...baseRun, githubGrants: {hasMore:false, entries:[{kind:'agent', authMode:'app', permissions:{contents:'read'},
+      repositories:[{id:98,fullName:'acme/app'}], repositorySelection:'selected', omittedRepositories:1,
+      droppedOptionalPermissions:['checks'], recordedAt:'2026-12-11T00:00:00Z', expiresAt:'2026-12-11T01:00:00Z'}]}});
+    renderDetail();
+    const region = await screen.findByRole('region',{name:'GitHub token access'});
+    fireEvent.click(within(region).getByText(/2 granted repositories/));
+    expect(region).toHaveTextContent('acme/app (#98)'); expect(region).toHaveTextContent('1 not shown');
+    expect(region).toHaveTextContent('contents: read'); expect(region).toHaveTextContent('checks');
+  });
+
   it('refuses a run that belongs to another agent and links to its own agent instead', async () => {
     const server = serveRun({ ...baseRun, definitionId: 'agent-2', state: 'awaiting_approval', finishedAt: null });
     renderDetail();

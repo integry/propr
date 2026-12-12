@@ -11,6 +11,8 @@ Most PR refinement needs only a plain comment. If you want ProPR to make a norma
 
 Slash commands are for specific actions: AI review, applying AI review feedback, model routing, branch updates, and automated correction loops. This page is the full reference for every command.
 
+Pull request comment polling checks prior receipts against the authenticated GitHub App, including custom self-hosted Apps. If GitHub cannot verify that identity, ProPR defers comment intake until the next successful poll; it does not guess the bot name or replay old requests. A new comment has its own request ID.
+
 ## Works On Any Pull Request
 
 You can run `/review`, `/fix`, and the others on any eligible pull request — including ones opened by a teammate, another agent, or yourself outside ProPR — as long as you are an allowed author. A slash command from an allowed author is processed directly and does not require the PR to carry a processing label; the exception is `/merge`, which only runs on PRs that carry one.
@@ -158,7 +160,7 @@ The output sections, finding fields and the final `Score: N/10` line are unchang
 | Runtime | Context window used | Source |
 |---|---|---|
 | Claude Code | 1M for models the runtime marks native-1M (Opus 4.7+, Opus 5.x, Sonnet 5.x, Haiku 5.5, Fable, Mythos); 200K otherwise, including Opus/Sonnet 4.6 without the `[1m]` suffix or with `CLAUDE_CODE_DISABLE_1M_CONTEXT` | Model catalog bundled with Claude Code 2.1.329 |
-| Codex | 500K for GPT-6.2 Sol, GPT-6.1 Sol and GPT-6.1 Terra; 272K for every other listed model, including GPT-6.2 Astra and the rest of the GPT-6 family | `context_window` in the models catalog bundled with Codex CLI 0.171.0; larger windows are opt-in through `model_context_window`, which ProPR does not set |
+| Codex | 500K for GPT-6.2 Sol, GPT-6.1 Sol and GPT-6.1 Terra; 272K for every other listed model, including GPT-6.3 Astra, GPT-6.2 Astra and the rest of the GPT-6 family | `context_window` in the models catalog bundled with Codex CLI 0.177.3; larger windows are opt-in through `model_context_window`, which ProPR does not set |
 | Other runtimes | ProPR model catalog window, with a runtime reserve of 10% of the window (minimum 16K) | Catalog only; the runtime limit is not verified |
 | Unknown model | 200K (Codex: its historical 272K) | Conservative fallback |
 
@@ -779,3 +781,9 @@ When a command or follow-up task finishes, ProPR posts a completion comment on t
 
 - [Observability And Control](/docs/features/observability)
 - [Agents and Models](/docs/features/agents-and-models)
+
+### Review coverage on completed epics
+
+When every plan issue has merged or been skipped, an epic review prioritizes files with no verified sub-PR coverage. For an omitted path ProPR checks the actual epic Git history and passing, complete ProPR reviews at the exact merged sub-PR heads. Direct edits, foreign changes, manual conflict resolutions, missing review evidence, and unavailable history are not credited. A high score alone is not proof. The limitations in the review name the credited sub-PRs and any remaining omissions. Only a fully covered result can clear the existing review gate; other merge requirements remain unchanged.
+
+This behavior is on by default. Change **Settings → AI models & reasoning → PR review context → Epic sub-PR review coverage**, set `epic_review_sub_pr_coverage` to `on` or `off` using the settings API or MCP `update_execution_settings`, or run `propr setting update epic_review_sub_pr_coverage off`. Disabling it restores the ordinary partial-review behavior.

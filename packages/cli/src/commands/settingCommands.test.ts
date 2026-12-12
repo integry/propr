@@ -28,6 +28,7 @@ const SETTINGS: SystemSettings = {
   pr_review_context_model: "",
   pr_review_max_context_tokens: 0,
   pr_review_context_budget_percent: 100,
+  epic_review_sub_pr_coverage: "on",
   pr_review_repository_access: "off",
   ultrafix_rating_goal: 8,
   ultrafix_max_cycles: 3,
@@ -62,6 +63,7 @@ test("getAllDisplaySettings includes label and keyword config values", async () 
   const { settings: displaySettings, errors } = await getAllDisplaySettings(SETTINGS, async (endpoint) => responses[endpoint]);
 
   assert.equal(displaySettings.worker_concurrency, 2);
+  assert.equal(displaySettings.epic_review_sub_pr_coverage, "on");
   assert.ok(!('auto_followup_score_threshold' in displaySettings));
   assert.equal(displaySettings["pr-label"], "propr");
   assert.equal(displaySettings["ai-primary-tag"], "ai");
@@ -83,6 +85,7 @@ test("getAllDisplaySettings keeps system settings when an extra config endpoint 
   });
 
   assert.equal(displaySettings.worker_concurrency, 2);
+  assert.equal(displaySettings.epic_review_sub_pr_coverage, "on");
   assert.ok(!('auto_followup_score_threshold' in displaySettings));
   assert.equal(displaySettings["pr-label"], "propr");
   assert.equal(displaySettings["followup-keywords"], undefined);
