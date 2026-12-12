@@ -542,3 +542,19 @@ test('the phone Inbox shows the unread count and keeps Clear all confirmation in
   await expect(page.getByRole('article')).toHaveCount(3);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
 });
+
+test('on a tablet a long recap leaves the status, repository and timestamp readable', async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 768 });
+  await stubInbox(page);
+  await page.goto('/inbox');
+  const review = page.getByRole('article', { name: prTitle }).first();
+  const repository = review.getByTitle('integry/propr', { exact: true });
+  for (const width of [1024, 640]) {
+    await page.setViewportSize({ width, height: 768 });
+    for (const cell of [review.getByText('Review completed'), repository, review.locator('time')]) {
+      await expect(cell).toBeVisible();
+      expect(await cell.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+    }
+    expect(await review.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+  }
+});

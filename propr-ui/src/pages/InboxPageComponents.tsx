@@ -190,9 +190,11 @@ const RepositoryName: React.FC<{ repository: string; compact: boolean }> = ({ re
  * clusters status · chip · repository · time on the left above the title and
  * summary; the fixed-width right rail holds only the preview and dismiss, so
  * every row's text ends on the same edge. Rows carry no commands: those live
- * in the triage verdict and on the run in Tasks.
+ * in the triage verdict and on the run in Tasks. The time column only needs
+ * its min-content width: max-content also measures the spanning recap and can
+ * squeeze the status and repository to zero on tablets.
  */
-const ROW_GRID = 'grid grid-cols-[minmax(0,1fr)_auto_auto] sm:grid-cols-[auto_minmax(0,auto)_minmax(max-content,1fr)_4rem_2rem]';
+const ROW_GRID = 'grid grid-cols-[minmax(0,1fr)_auto_auto] sm:grid-cols-[auto_minmax(0,max-content)_minmax(min-content,1fr)_4rem_2rem]';
 const TEXT_SPAN = 'col-start-1 col-span-3 min-w-0 pl-[18px]';
 
 /** The row open in the verdict: a teal rule and a teal tint, so it reads at a glance beside the pane. */
