@@ -30,6 +30,7 @@ await mock.module('@propr/core', {
       warn: mock.fn(),
     },
     ensureEpicPR: mock.fn(),
+    ensureEpicTrackingIssue: mock.fn(async () => null),
     updatePlanIssue,
     PlanIssueStatus: { PROCESSING: 'processing' },
     AgentRegistry: { getInstance: mock.fn() },

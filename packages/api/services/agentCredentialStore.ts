@@ -10,6 +10,7 @@ import {
 import {
   AGENT_DEFAULTS,
   applyPastedCredential,
+  claudeLoginFingerprint,
   CredentialBrokerError,
   describePastedCredentials,
   environmentCredentialPresent,
@@ -18,13 +19,16 @@ import {
   loadSettings,
   PastedCredentialError,
   providerCredentialManifest,
+  readAgentAuthFailure,
   readCredentialStoreFile,
   removePastedCredential,
   resolveConfigPath,
   storedConfigCredentialPresent,
   storedLoginPresent,
+  storedLoginRejected,
   withoutPastedClaudeAuthentication,
   writeCredentialStoreFiles,
+  type AgentAuthFailure,
   type AgentConfig,
   type CredentialFileReader,
   type CredentialStoreKind,
@@ -258,6 +262,12 @@ function offersCredentialFreeModel(agent: AgentConfig): boolean {
 export interface RemoteCredentialProblemOptions {
   /** ProPR settings, read for Vibe's Mistral key setting. Defaults to the stored settings. */
   loadSettings?: () => Promise<Record<string, unknown>>;
+  /**
+   * The login failure a run or usage probe recorded for the agent's login
+   * `fingerprint` (see `agentAuthFailures.ts` in core). Defaults to the
+   * instance's record.
+   */
+  readAuthFailure?: (agentId: string, fingerprint: string | undefined) => Promise<AgentAuthFailure | undefined>;
 }
 
 type StoredAgentAuth = { status: 'ready' } | { status: 'not_signed_in' | 'expired' | 'unknown'; problem: string };
@@ -277,13 +287,21 @@ function claudeLoginExpired(content: Buffer | undefined, now: number): boolean {
   }
 }
 
-function storedLoginStatus(type: AgentConfig['type'], read: CredentialFileReader, now: number) {
+async function storedLoginStatus(
+  agent: AgentConfig, read: CredentialFileReader, now: number, options: RemoteCredentialProblemOptions,
+): Promise<'ready' | 'expired' | undefined> {
+  const { type } = agent;
   if (type !== 'claude') {
     return storedLoginPresent(type, read) || storedConfigCredentialPresent(type, read) ? 'ready' : undefined;
   }
   const login = read('config', '.credentials.json');
   if (!login?.length) return undefined;
-  return claudeLoginExpired(login, now) ? 'expired' : 'ready';
+  if (claudeLoginExpired(login, now)) return 'expired';
+  // A refresh token says nothing of whether the provider still accepts it: a
+  // run or probe that saw this very login rejected has recorded so.
+  const failure = await (options.readAuthFailure ?? readAgentAuthFailure)(agent.id, claudeLoginFingerprint(login))
+    .catch(() => undefined);
+  return storedLoginRejected(failure, login) ? 'expired' : 'ready';
 }
 
 /**
@@ -317,7 +335,7 @@ export async function readStoredAgentAuth(
     const stores = agent.type === 'vibe' ? vibeExecutionStores(agent) : resolveAgentCredentialStores(agent);
     const read = reader(stores, () => { storeProblem = 'The agent credential store could not be read.'; });
     if (pasted && describePastedCredentials(agent.type, read).some(credential => credential.set)) return AUTH_READY;
-    const login = storedLoginStatus(agent.type, read, now);
+    const login = await storedLoginStatus(agent, read, now, options);
     if (login === 'ready') return AUTH_READY;
     if (login === 'expired' && !storeProblem) return { status: 'expired', problem: CLAUDE_LOGIN_EXPIRED };
   } catch (error) {

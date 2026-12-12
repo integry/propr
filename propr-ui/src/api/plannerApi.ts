@@ -22,6 +22,7 @@ export type {
   PlanTask,
   ChatMessage,
   DraftContextConfig,
+  UltrafixValidationSetting,
   RefinementResult,
   DraftWithPlan,
   RefineResponse,
@@ -30,7 +31,8 @@ export type {
   DraftListItem,
   GetDraftsOptions,
   PaginatedDraftsResponse,
-  RepositoryInfo
+  RepositoryInfo,
+  EpicOnComplete
 } from './plannerTypes';
 
 import type {
@@ -47,11 +49,13 @@ import type {
   PlanTask,
   ChatMessage,
   DraftContextConfig,
+  UltrafixValidationSetting,
   RefineResponse,
   FinalizeResponse,
   GetDraftsOptions,
   PaginatedDraftsResponse,
-  RepositoryInfo
+  RepositoryInfo,
+  EpicOnComplete
 } from './plannerTypes';
 
 // Re-export from plannerDraftManagementApi for backwards compatibility
@@ -185,9 +189,12 @@ export const finalizePlan = async (draftId: string): Promise<FinalizeResponse> =
 export interface UpdateExecutionSettingsOptions {
   useEpic?: boolean;
   autoMerge?: boolean;
+  epicOnComplete?: EpicOnComplete;
   runUltrafix?: boolean;
   ultrafixGoal?: number | null;
   ultrafixMaxCycles?: number | null;
+  /** The plan's Ultrafix validation mode; null clears it so the instance setting applies. */
+  ultrafixValidation?: UltrafixValidationSetting | null;
   /** The plan spend ceiling in USD; null or 0 clears it. */
   maxPlanCostUsd?: number | null;
 }
@@ -196,9 +203,11 @@ export interface UpdateExecutionSettingsResponse {
   success: boolean;
   useEpic: boolean;
   autoMerge: boolean;
+  epicOnComplete: EpicOnComplete;
   runUltrafix: boolean;
   ultrafixGoal: number | null;
   ultrafixMaxCycles: number | null;
+  ultrafixValidation?: UltrafixValidationSetting | null;
   maxPlanCostUsd?: number | null;
 }
 

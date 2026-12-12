@@ -251,12 +251,59 @@ export function getBotUsername(): string | undefined {
     return botUsername;
 }
 
+const VIEWER_LOGIN_QUERY = 'query { viewer { login } }';
+
+interface BotIdentityClient {
+    request(route: string, parameters?: Record<string, unknown>): Promise<{ data: unknown }>;
+}
+
+function extractAppSlug(data: unknown): string | undefined {
+    const slug = (data as { slug?: unknown } | null | undefined)?.slug;
+    return typeof slug === 'string' && slug.trim() ? slug.trim() : undefined;
+}
+
+function extractViewerLogin(data: unknown): string | undefined {
+    const login = (data as { data?: { viewer?: { login?: unknown } } } | null | undefined)?.data?.viewer?.login;
+    return typeof login === 'string' && login.trim() ? login.trim() : undefined;
+}
+
+/**
+ * Resolve the authenticated GitHub App's bot login.
+ *
+ * GitHub's REST API has no `GET /installation` endpoint (it returns 404).
+ * - Own-App auth (`@octokit/auth-app`) signs `GET /app` with an App JWT and returns `{ slug }`.
+ * - Relay / installation-token auth has no App JWT (`GET /app` returns 403/401), so fall back to
+ *   GraphQL `query { viewer { login } }`, which accepts an installation token and returns `<slug>[bot]`.
+ */
+export async function resolveInstallationBotUsername(octokit: BotIdentityClient): Promise<string> {
+    let appError: unknown;
+    try {
+        const { data } = await octokit.request('GET /app');
+        const slug = extractAppSlug(data);
+        if (slug) return `${slug}[bot]`;
+    } catch (error) {
+        appError = error;
+    }
+
+    try {
+        const { data } = await octokit.request('POST /graphql', { query: VIEWER_LOGIN_QUERY });
+        const login = extractViewerLogin(data);
+        if (login) return login;
+    } catch (graphqlError) {
+        if (appError) {
+            throw new Error(
+                `Failed to detect GitHub App identity via GET /app (${(appError as Error).message}) and GraphQL viewer (${(graphqlError as Error).message})`,
+            );
+        }
+        throw graphqlError;
+    }
+
+    throw new Error('GitHub did not report the authenticated App identity');
+}
+
 async function detectInstallationBotUsername(): Promise<string> {
     const octokit = await getAuthenticatedOctokit();
-    const { data: installation } = await octokit.request('GET /installation');
-    const appSlug = (installation as { app_slug?: unknown }).app_slug;
-    if (typeof appSlug !== 'string' || !appSlug) throw new Error('GitHub did not report the installation App slug');
-    botUsername = `${appSlug}[bot]`;
+    botUsername = await resolveInstallationBotUsername(octokit);
     botUsernameVerified = true;
     logger.info({ botUsername }, 'Auto-detected bot username');
     return botUsername;

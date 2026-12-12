@@ -117,7 +117,7 @@ export interface HistoryItemMetadata {
   ultrafixScore?: number;
   ultrafixNextAction?: string;
   ultrafixStopReason?: string;
-  ultrafixOutcome?: 'goal_reached' | 'cycles_exhausted' | 'style_findings_only' | 'stopped' | 'failed' | 'epic_incomplete' | 'findings_disputed';
+  ultrafixOutcome?: 'goal_reached' | 'cycles_exhausted' | 'style_findings_only' | 'stopped' | 'failed' | 'epic_incomplete' | 'findings_disputed' | 'stalled';
   replacementTaskId?: string;
   attemptNumber?: number;
   syntheticRouting?: {
@@ -143,6 +143,7 @@ export interface HistoryItem {
 }
 
 export interface TaskInfo {
+  githubGrants?: { entries: import('@propr/shared').RecordedGitHubTokenScope[]; hasMore: boolean };
   title?: string;
   subtitle?: string;
   type?: string;

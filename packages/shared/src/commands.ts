@@ -22,6 +22,7 @@ export interface BuiltInCommand {
 export const BUILT_IN_COMMANDS = [
   { name: 'review', description: 'Review the pull request, optionally with the named models', where: ['pull_request'] },
   { name: 'fix', description: 'Fix selected review findings or apply the instructions that follow', where: ['pull_request'] },
+  { name: 'validate', description: 'Try to demonstrate open review blockers before they are fixed, without changing the branch', where: ['pull_request'] },
   { name: 'merge', description: 'Merge the base branch into the pull request and resolve conflicts', where: ['pull_request'] },
   { name: 'switch', description: 'Switch the pull request to another model for every later run', where: ['pull_request'] },
   { name: 'use', description: 'Run one follow-up with another model', where: ['pull_request'] },

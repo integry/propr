@@ -73,6 +73,12 @@ export interface AgentRunWorkspace {
     mode?: WorkspaceTransportMode | 'none';
     /** Set by the clone transport: what the run clones and where it returns the result. */
     clone?: AgentRunWorkspaceClone;
+    /**
+     * Clone mode only: a worktree with uncommitted changes (earlier goal steps'
+     * work) is cloned from a commit carrying them instead of being refused. The
+     * result is applied over them as usual. Ignored when the agent owns git.
+     */
+    carryUncommitted?: boolean;
 }
 
 export interface AgentRunWorkspaceClone {
@@ -347,6 +353,16 @@ export interface AgentRunHandle<Result extends AgentRunResult = AgentRunResult> 
     wait(): Promise<Result>;
     /** Asks the run to exit with `signal`, forcing it after `timeoutMs`. */
     stop(signal?: NodeJS.Signals, timeoutMs?: number): Promise<void>;
+    /**
+     * Ends the run at a goal boundary (pause, input, model change) without
+     * cancelling it. Offered by runtimes whose results come back only when a run
+     * ends (Sprites, Fly Machines). A started agent is signalled and the run
+     * settles as usual, with its workspace and runtime-home results returned and
+     * `interrupted` set on the result. A run whose agent has not started yet
+     * never starts it and rejects with {@link AgentRunInterruptedBeforeStartError}.
+     * Returns at once; idempotent.
+     */
+    interrupt?(): void;
     inspect(): Promise<AgentRunInspection>;
     isAlive(): Promise<boolean>;
     /**

@@ -21,7 +21,7 @@ import { useDesktop } from '../../desktop/DesktopContext';
 import SettingsNavigation, { type SettingsNavigationSection } from './SettingsNavigation';
 import McpServerSection from './McpServerSection';
 import { useSettingsCategoryRoute } from './useSettingsCategoryRoute';
-import { agentExtensionSections, agentRuntimeSections, idleShutdownSections, maintenanceSections, settingsDataSections } from './settingsDataSections';
+import { aboutSections, agentExtensionSections, agentRuntimeSections, idleShutdownSections, maintenanceSections, settingsDataSections } from './settingsDataSections';
 import SettingsSaveStatusBar from './SettingsSaveStatusBar';
 
 const AdminSettingsPage: React.FC = () => {
@@ -42,7 +42,7 @@ const AdminSettingsPage: React.FC = () => {
     summarizationSettings,
     isReindexing,
     agentTankSettings,
-    agentTankAvailable, agentTankCheckingStatus,
+    agentTankAvailable, agentTankUnavailableReason, agentTankCheckingStatus,
     setSettings,
     setPrLabel,
     setNewWhitelistItem,
@@ -73,7 +73,7 @@ const AdminSettingsPage: React.FC = () => {
   const handleGeneralSettingChange = (event: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
     const settingName = event.target.name;
     let value: string | number | boolean;
-    const numericFields = ['max_provider_replacements', 'ultrafix_escalation_patience', 'ultrafix_escalation_max_reasoning_levels', 'ultrafix_rating_goal', 'ultrafix_max_cycles', 'ultrafix_pause_seconds'];
+    const numericFields = ['max_provider_replacements', 'ultrafix_escalation_patience', 'ultrafix_escalation_max_reasoning_levels', 'ultrafix_rating_goal', 'ultrafix_max_cycles', 'ultrafix_pause_seconds', 'ultrafix_stall_limit'];
     if (numericFields.includes(settingName)) {
       const raw = event.target.value;
       // Only accept strings that are strictly integer digits (with optional leading minus)
@@ -82,7 +82,7 @@ const AdminSettingsPage: React.FC = () => {
       const parsed = Number(raw);
       if (!Number.isSafeInteger(parsed)) return;
       value = parsed;
-    } else if (settingName === 'ultrafix_escalation_enabled' || settingName === 'auto_resolve_merge_conflicts' || settingName === 'followup_requires_assignment' || settingName === 'usage_tips_enabled') {
+    } else if (settingName === 'ultrafix_escalation_enabled' || settingName === 'auto_resolve_merge_conflicts' || settingName === 'followup_requires_assignment' || settingName === 'review_status_check_enabled' || settingName === 'plan_dependency_links_readback' || settingName === 'epic_tracking_issue_enabled' || settingName === 'usage_tips_enabled') {
       value = (event.target as HTMLInputElement).checked;
     } else {
       value = event.target.value;
@@ -102,7 +102,7 @@ const AdminSettingsPage: React.FC = () => {
     {
       id: 'model-selection',
       category: 'models',
-      searchText: 'model selection AI implementation agent reasoning level effort GitHub level label planning context analysis plan generation summarization fallback pull request PR review prompt guidance review context budget percentage token limit safe input allowance partial reviews scout',
+      searchText: 'model selection AI implementation agent reasoning level effort GitHub level label planning context analysis plan generation summarization fallback pull request PR review prompt guidance review context budget percentage token limit safe input allowance partial reviews scout repository access read-only checkout worktree',
       content: (
         <AIModelSelectionSection
           settings={{
@@ -116,7 +116,9 @@ const AdminSettingsPage: React.FC = () => {
             pr_review_context_enabled: settings.pr_review_context_enabled,
             pr_review_context_model: settings.pr_review_context_model,
             pr_review_max_context_tokens: settings.pr_review_max_context_tokens,
-            pr_review_context_budget_percent: settings.pr_review_context_budget_percent
+            pr_review_context_budget_percent: settings.pr_review_context_budget_percent,
+            epic_review_sub_pr_coverage: settings.epic_review_sub_pr_coverage,
+            pr_review_repository_access: settings.pr_review_repository_access
           }}
           summarizationSettings={summarizationSettings}
           agents={agents}
@@ -150,7 +152,7 @@ const AdminSettingsPage: React.FC = () => {
     {
       id: 'workflow-processing',
       category: 'workflow',
-      searchText: 'workflow processing worker concurrency provider failure replacements retry retries transient 5xx overloaded usage limits 429 spend cap cost budget max cost usd max_cost_usd workflow.yml unattended plan issue limit epic auto-merge preflight plan_unattended_max_issues plan spend ceiling plan budget default_max_plan_cost_usd repository defaults resolve merge conflicts follow-up followup comments assignment assignee assigned users',
+      searchText: 'workflow processing worker concurrency provider failure replacements retry retries transient 5xx overloaded usage limits 429 spend cap cost budget max cost usd max_cost_usd workflow.yml unattended plan issue limit epic auto-merge preflight plan_unattended_max_issues plan_dependency_links_readback epic_tracking_issue_enabled tracking issue sub-issues parent issue blocked by dependency links read back graph epic external blocker plan spend ceiling plan budget default_max_plan_cost_usd repository defaults resolve merge conflicts follow-up followup comments assignment assignee assigned users propr review status check run commit status required check branch protection',
       content: (
         <WorkflowSettingsSection
           settings={{
@@ -158,6 +160,9 @@ const AdminSettingsPage: React.FC = () => {
             max_provider_replacements: settings.max_provider_replacements,
             auto_resolve_merge_conflicts: settings.auto_resolve_merge_conflicts,
             followup_requires_assignment: settings.followup_requires_assignment,
+            review_status_check_enabled: settings.review_status_check_enabled,
+            plan_dependency_links_readback: settings.plan_dependency_links_readback,
+            epic_tracking_issue_enabled: settings.epic_tracking_issue_enabled,
             default_max_cost_usd: settings.default_max_cost_usd,
             default_max_plan_cost_usd: settings.default_max_plan_cost_usd,
             plan_unattended_max_issues: settings.plan_unattended_max_issues
@@ -260,7 +265,7 @@ const AdminSettingsPage: React.FC = () => {
     {
       id: 'ultrafix',
       category: 'ultrafix',
-      searchText: 'ultrafix target review score rating goal maximum max cycles pause seconds automatic escalation chain models fallback order patience reasoning levels',
+      searchText: 'ultrafix target review score rating goal maximum max cycles pause seconds stall limit stalled not improving validation validate before fixes not reproduced automatic escalation chain models fallback order patience reasoning levels',
       content: (
         <UltrafixSettingsSection
           modelAgents={catalogAgents?.length ? catalogAgents : agents}
@@ -272,7 +277,9 @@ const AdminSettingsPage: React.FC = () => {
             ultrafix_escalation_max_reasoning_levels: settings.ultrafix_escalation_max_reasoning_levels,
             ultrafix_rating_goal: settings.ultrafix_rating_goal,
             ultrafix_max_cycles: settings.ultrafix_max_cycles,
-            ultrafix_pause_seconds: settings.ultrafix_pause_seconds
+            ultrafix_pause_seconds: settings.ultrafix_pause_seconds,
+            ultrafix_stall_limit: settings.ultrafix_stall_limit,
+            ultrafix_validation: settings.ultrafix_validation
           }}
           onSettingChange={handleGeneralSettingChange}
           onBlur={triggerSettingsSave}
@@ -307,8 +314,7 @@ const AdminSettingsPage: React.FC = () => {
           settings={agentTankSettings}
           onChange={handleAgentTankChange}
           onBlur={triggerSettingsSave}
-          isAvailable={agentTankAvailable}
-          isCheckingStatus={agentTankCheckingStatus}
+          isAvailable={agentTankAvailable} unavailableReason={agentTankUnavailableReason} isCheckingStatus={agentTankCheckingStatus}
         />
       )
     },
@@ -345,7 +351,8 @@ const AdminSettingsPage: React.FC = () => {
       category: 'experimental',
       searchText: 'experimental features opt-in voice briefings microphone speech spoken listen briefing catch me up device account dashboard AI summary summaries activity overview summarization LLM cost enable disable desktop browser',
       content: <ExperimentalSettingsSection dashboardSummaryEnabled={settings.dashboard_summary_enabled === true} onDashboardSummaryChange={handleDashboardSummaryChange} />
-    }
+    },
+    ...aboutSections(user),
   ];
 
   return (

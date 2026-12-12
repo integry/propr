@@ -3,6 +3,7 @@ import path from 'node:path';
 import { readRegularFileInside } from '../credentials/broker.js';
 import type { CredentialStoreKind } from '../credentials/providerManifests.js';
 import { VIBE_CONTAINER_RUNTIME_HOME, VIBE_EXPORT_DIR_NAME } from '../impl/utils/vibeExportUsage.js';
+import { GOAL_SESSION_RETURN_FILES, REMOTE_GOAL_SESSION_DIR, REMOTE_GOAL_SESSION_SEED } from './goalSessionState.js';
 import type { AgentType } from '../types.js';
 import type { AgentRunMount } from './types.js';
 
@@ -52,9 +53,17 @@ export function isRemoteCredentialStoreMount(mount: Bind): boolean {
 export const MAX_REMOTE_PROMPT_BYTES = 2 * 1024 * 1024;
 const PROMPT_TARGET = /^\/(?:home\/node|tmp)\/[\w.-]+$/;
 
-/** A read-only single-file prompt bind (Vibe's `--prompt-file`) the runtime uploads to the same path. */
+/**
+ * A read-only single-file prompt bind (Vibe's `--prompt-file`, a goal's saved
+ * session archive) the runtime uploads to the same path.
+ */
 export function isRemotePromptMount(mount: Bind): boolean {
     return mount.purpose === 'prompt' && mount.readOnly && PROMPT_TARGET.test(mount.target) && path.posix.normalize(mount.target) === mount.target;
+}
+
+/** The uploaded archive of a goal's saved session (see goalSessionState.ts). */
+export function isRemoteGoalSessionSeedMount(mount: Bind): boolean {
+    return isRemotePromptMount(mount) && mount.target === REMOTE_GOAL_SESSION_SEED;
 }
 
 /** The prompt file's bytes, read without following a link. */
@@ -76,9 +85,17 @@ export interface RemoteRuntimeHome { target: string; source: string; returnFiles
 /** Vibe 3 writes its usage export here (`--output-dir`); cost parsing reads it from the host runtime home. */
 const VIBE_RETURN_FILES = Object.freeze([`${VIBE_EXPORT_DIR_NAME}/export.json`]);
 
+/** Runtime homes the remote runtimes create, and the files each returns. */
+const RUNTIME_HOME_RETURN_FILES: Readonly<Record<string, readonly string[]>> = Object.freeze({
+    [VIBE_CONTAINER_RUNTIME_HOME]: VIBE_RETURN_FILES,
+    // A goal step's session directory: the archive parts of its session state.
+    [REMOTE_GOAL_SESSION_DIR]: GOAL_SESSION_RETURN_FILES,
+});
+
 export function remoteRuntimeHome(mount: Bind): RemoteRuntimeHome | undefined {
-    if (mount.purpose !== 'runtime-home' || mount.readOnly || mount.target !== VIBE_CONTAINER_RUNTIME_HOME) return undefined;
-    return { target: mount.target, source: mount.source, returnFiles: VIBE_RETURN_FILES };
+    if (mount.purpose !== 'runtime-home' || mount.readOnly) return undefined;
+    const returnFiles = Object.hasOwn(RUNTIME_HOME_RETURN_FILES, mount.target) ? RUNTIME_HOME_RETURN_FILES[mount.target] : undefined;
+    return returnFiles && { target: mount.target, source: mount.source, returnFiles };
 }
 
 /** Why the remote runtimes cannot provide `mount`, or undefined when they can (credential stores, prompts and runtime homes). */

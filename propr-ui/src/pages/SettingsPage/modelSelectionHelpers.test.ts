@@ -31,19 +31,20 @@ describe('Claude model recommendations', () => {
     }
   });
 
-  it('recommends GPT-6.2 Astra instead of the legacy GPT-6 Astra for planning and review', () => {
+  it('recommends GPT-6.3 Astra instead of the legacy GPT-6.2 and GPT-6 Astra for planning and review', () => {
     const agents = [{
       alias: 'codex',
       enabled: true,
-      supportedModels: ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.2-sol', 'gpt-6.2-astra'],
+      supportedModels: ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.3-astra'],
     }];
 
     for (const options of [buildPlanGenerationOptions(agents), buildPrReviewOptions(agents)]) {
-      expect(options.find(option => option.value === 'codex:gpt-6.2-astra')?.isRecommended).toBe(true);
+      expect(options.find(option => option.value === 'codex:gpt-6.3-astra')?.isRecommended).toBe(true);
+      expect(options.find(option => option.value === 'codex:gpt-6.2-astra')?.isRecommended).toBe(false);
       expect(options.find(option => option.value === 'codex:gpt-6-astra')?.isRecommended).toBe(false);
       expect(options.find(option => option.value === 'codex:gpt-6.2-sol')?.isRecommended).toBe(false);
       expect(options.find(option => option.value === 'codex:gpt-6.1-sol')?.isRecommended).toBe(false);
-      expect(options[0]?.value).toBe('codex:gpt-6.2-astra');
+      expect(options[0]?.value).toBe('codex:gpt-6.3-astra');
     }
   });
 
@@ -63,18 +64,19 @@ describe('Claude model recommendations', () => {
 });
 
 describe('Antigravity model recommendations', () => {
-  it('recommends Gemini 4 Argon for planning and review, and Flash for lightweight work', () => {
+  it('recommends Gemini 4 Hydrogen for planning, review and lightweight work', () => {
     const agents = [{
       alias: 'antigravity',
       enabled: true,
-      supportedModels: ['antigravity-gemini-3.8-flash', 'antigravity-gemini-4-argon', 'antigravity-gpt-oss-120b'],
+      supportedModels: ['antigravity-gemini-4-carbon', 'antigravity-gemini-4-hydrogen', 'antigravity-gpt-oss-120b'],
     }];
 
     for (const options of [buildPlanGenerationOptions(agents), buildPrReviewOptions(agents)]) {
-      expect(options[0]).toMatchObject({ value: 'antigravity:antigravity-gemini-4-argon', label: 'antigravity - Antigravity Gemini 4 Argon', isRecommended: true });
-      expect(options.find(option => option.value === 'antigravity:antigravity-gemini-3.8-flash')?.isRecommended).toBe(false);
+      expect(options[0]).toMatchObject({ value: 'antigravity:antigravity-gemini-4-hydrogen', label: 'antigravity - Antigravity Gemini 4 Hydrogen', isRecommended: true });
+      expect(options.find(option => option.value === 'antigravity:antigravity-gemini-4-carbon')?.isRecommended).toBe(false);
     }
-    expect(buildSummarizationOptions(agents)[0]?.value).toBe('antigravity:antigravity-gemini-3.8-flash');
+    // Gemini 3.8 Flash is discontinued; Hydrogen is the fast Gemini for summaries.
+    expect(buildSummarizationOptions(agents)[0]).toMatchObject({ value: 'antigravity:antigravity-gemini-4-hydrogen', isRecommended: true });
   });
 });
 

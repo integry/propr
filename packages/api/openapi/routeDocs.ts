@@ -3,10 +3,12 @@ import { GOAL_ROUTE_DOCS } from './routeDocsGoals.js';
 import { PLAN_QUEUE_ROUTE_DOCS } from './routeDocsPlanQueue.js';
 import { STATS_ROUTE_DOCS } from './routeDocsStats.js';
 import { SYSTEM_ROUTE_DOCS } from './routeDocsSystem.js';
+import { SCOPED_TOKEN_ROUTE_DOCS } from './routeDocsScopedToken.js';
 import { EXTENSION_OAUTH_ROUTE_DOCS } from './routeDocsExtensionOAuth.js';
 import { PLUGIN_ROUTE_DOCS } from './routeDocsPlugins.js';
 import { TASK_ROUTE_DOCS } from './routeDocsTasks.js';
 import { IDLE_SHUTDOWN_ROUTE_DOCS } from './routeDocsIdleShutdown.js';
+import { PROPR_UPDATE_ROUTE_DOCS } from './routeDocsProprUpdate.js';
 import { INSTANCE_SPRITES_ROUTE_DOCS } from './routeDocsInstanceSprites.js';
 import { MCP_SETUP_ROUTE_DOCS } from './routeDocsMcpSetup.js';
 import type { RouteDoc } from './types.js';
@@ -21,11 +23,13 @@ export const ROUTE_DOCS: Readonly<Record<string, RouteDoc>> = {
   ...GOAL_ROUTE_DOCS,
   ...STATS_ROUTE_DOCS,
   ...SYSTEM_ROUTE_DOCS,
+  ...SCOPED_TOKEN_ROUTE_DOCS,
   ...EXTENSION_OAUTH_ROUTE_DOCS,
   ...PLUGIN_ROUTE_DOCS,
   ...TASK_ROUTE_DOCS,
   ...PLAN_QUEUE_ROUTE_DOCS,
   ...IDLE_SHUTDOWN_ROUTE_DOCS,
+  ...PROPR_UPDATE_ROUTE_DOCS,
   ...INSTANCE_SPRITES_ROUTE_DOCS,
   ...MCP_SETUP_ROUTE_DOCS,
 };

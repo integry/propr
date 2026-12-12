@@ -1,9 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import assert from 'node:assert';
-import { claudeModelRetirement, currentClaudeModel, isClaudeModelRetired } from '../packages/shared/src/claudeCompatibility.ts';
+import { claudeModelRetirement, claudeRetainedModelForLabel, currentClaudeModel, isClaudeModelRetired } from '../packages/shared/src/claudeCompatibility.ts';
 import { OPENCODE_RETIRED_MODEL_ALIASES, OPENCODE_RETIRED_MODEL_ROUTES, currentOpenCodeModel, retiredOpenCodeModelLabel } from '../packages/shared/src/openCodeCompatibility.ts';
-import { AGENT_DEFAULTS, AGENT_MODELS, ALL_MODELS, ANTIGRAVITY_MODELS, CLAUDE_MODELS, CODEX_MODELS, MODEL_INFO_MAP, OPENCODE_MODELS, VIBE_MODELS } from '../packages/shared/src/modelDefinitions.ts';
+import { PI_RETIRED_MODEL_ALIASES, PI_RETIRED_MODEL_ROUTES, currentPiModel } from '../packages/shared/src/piCompatibility.ts';
+import { AGENT_DEFAULTS, AGENT_MODELS, ALL_MODELS, ANTIGRAVITY_MODELS, ANTIGRAVITY_RETAINED_MODELS, CLAUDE_MODELS, CODEX_MODELS, MODEL_INFO_MAP, OPENCODE_MODELS, PI_MODELS, VIBE_MODELS } from '../packages/shared/src/modelDefinitions.ts';
 import { ANTIGRAVITY_COMPATIBILITY_ALIASES, ANTIGRAVITY_COMPATIBILITY_ROUTES, agentSupportsSavedModel, currentAntigravityModel, getModelInfoWithAntigravityCompatibility } from '../packages/shared/src/antigravityCompatibility.ts';
 import { getReasoningLevelsForAgentType } from '../packages/shared/src/reasoningLevels.ts';
 import { buildAgentModelLlmLabel } from '../packages/shared/src/labelUtils.ts';
@@ -39,9 +40,11 @@ test('GPT-5.6 Codex models are in the catalog with labels and OpenRouter IDs', (
 
 test('current GPT-6 Codex models are in the catalog with runtime requirements', () => {
     const expectedModels = [
+        // GPT-6.3 Astra is bundled from Codex 0.177.0, its minimal_client_version
+        ['gpt-6.3-astra', 'llm-codex-astra', '0.177.0'],
         // GPT-6.2 Astra and Sol are bundled from Codex 0.170.0 but also run on
         // 0.169.0 for signed-in accounts (verified 2026-11-17)
-        ['gpt-6.2-astra', 'llm-codex-astra', '0.169.0'],
+        ['gpt-6.2-astra', 'llm-codex-gpt62-astra', '0.169.0'],
         ['gpt-6.2-sol', 'llm-codex-gpt62-sol', '0.169.0'],
         ['gpt-6-astra', 'llm-codex-gpt6-astra', '0.153.1'],
         ['gpt-6.1-sol', 'llm-codex-gpt61-sol', '0.153.0'],
@@ -71,7 +74,7 @@ test('Claude Opus 5.5 leads the Claude catalog as the default Claude model', () 
     assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-5']?.maxTokens, 1000000);
     // Opus 5.5 shipped in Claude Code 2.1.280, so the pinned CLI must support it
     assert.strictEqual(MODEL_INFO_MAP['claude-opus-5-5']?.minAgentVersion, '2.1.280');
-    assert.strictEqual(AGENT_DEFAULTS.claude.defaultCliVersion, '2.1.330');
+    assert.strictEqual(AGENT_DEFAULTS.claude.defaultCliVersion, '2.1.332');
     assert.strictEqual(AGENT_DEFAULTS.claude.defaultCliVersion, AGENT_DEFAULT_VERSIONS.claude);
 });
 
@@ -91,9 +94,16 @@ test('Claude Fable 5.2 is the current canonical Fable model', () => {
     assert.ok(ids.indexOf('claude-fable-5-1') < ids.indexOf('claude-fable-5'));
 });
 
-test('Claude Sonnet 4.5 stays selectable until its retirement, then runs on Sonnet 5.5', () => {
+test('retired Claude Sonnet 4.5 leaves the catalog and runs on Sonnet 5.5', () => {
     const sonnet45 = 'claude-sonnet-4-5-20250929';
-    assert.ok(CLAUDE_MODELS.some(model => model.id === sonnet45), 'kept in the catalog before retirement');
+    assert.ok(!CLAUDE_MODELS.some(model => model.id === sonnet45), 'not offered for new selections');
+    assert.ok(!ALL_MODELS.some(model => model.id === sonnet45));
+    // Saved IDs and labels still resolve to its catalog entry and to its successor
+    assert.strictEqual(MODEL_INFO_MAP[sonnet45]?.githubLabel, 'llm-claude-sonnet45');
+    assert.strictEqual(MODEL_INFO_MAP[sonnet45]?.name, 'Claude Sonnet 4.5');
+    assert.strictEqual(claudeRetainedModelForLabel('llm-claude-sonnet45'), sonnet45);
+    assert.strictEqual(claudeRetainedModelForLabel('claude-sonnet45'), sonnet45);
+    assert.strictEqual(claudeRetainedModelForLabel('llm-claude-sonnet55'), undefined);
     assert.deepStrictEqual(claudeModelRetirement(sonnet45), { id: sonnet45, retiresOn: '2026-11-30', successor: 'claude-sonnet-5-5' });
     assert.ok(CLAUDE_MODELS.some(model => model.id === claudeModelRetirement(sonnet45)!.successor));
 
@@ -107,11 +117,24 @@ test('Claude Sonnet 4.5 stays selectable until its retirement, then runs on Sonn
     assert.strictEqual(currentClaudeModel('claude-sonnet-4-5', on), 'claude-sonnet-5-5');
     assert.strictEqual(currentClaudeModel('claude:Claude-Sonnet-4-5-20250929', on), 'claude-sonnet-5-5');
 
-    // Opus 4.5, Haiku 4.5 and Fable 5.1 are still active
-    for (const active of ['claude-opus-4-5-20251101', 'claude-haiku-4-5-20251001', 'claude-fable-5-1', 'claude-sonnet-5-5']) {
+    // Haiku 4.5 and Fable 5.1 are still active
+    for (const active of ['claude-haiku-4-5-20251001', 'claude-fable-5-1', 'claude-sonnet-5-5']) {
         assert.strictEqual(claudeModelRetirement(active), undefined, active);
         assert.strictEqual(currentClaudeModel(active, new Date('2030-01-01T00:00:00Z')), active);
     }
+});
+
+test('Claude Opus 4.5 stays selectable until 2027-01-22, then runs on Opus 5.5', () => {
+    const opus45 = 'claude-opus-4-5-20251101';
+    assert.ok(CLAUDE_MODELS.some(model => model.id === opus45), 'kept in the catalog before retirement');
+    assert.deepStrictEqual(claudeModelRetirement(opus45), { id: opus45, retiresOn: '2027-01-22', successor: 'claude-opus-5-5' });
+    assert.ok(CLAUDE_MODELS.some(model => model.id === 'claude-opus-5-5'));
+    const before = new Date('2027-01-21T23:59:59Z');
+    const on = new Date('2027-01-22T00:00:00Z');
+    assert.strictEqual(currentClaudeModel(opus45, before), opus45);
+    assert.strictEqual(currentClaudeModel(opus45, on), 'claude-opus-5-5');
+    assert.strictEqual(currentClaudeModel('claude-opus-4-5', on), 'claude-opus-5-5');
+    assert.strictEqual(currentClaudeModel('claude:Claude-Opus-4-5-20251101', on), 'claude-opus-5-5');
 });
 
 test('Claude Sonnet 5.5 is the current canonical Sonnet model', () => {
@@ -160,12 +183,10 @@ test('legacy Claude Fable 5.1, Opus 5, and Sonnet 5 remain supported Claude Code
 test('OpenCode catalog matches the current built-in free model set', () => {
     assert.deepStrictEqual(OPENCODE_MODELS.map(model => model.id), [
         'opencode-big-pickle',
-        'opencode-beam-free',
         'opencode-deepseek-v4.1-flash-free',
-        'opencode-flint-40b-free',
+        'opencode-flint-v1.1-free',
         'opencode-hy4-flash-free',
         'opencode-iceman-free',
-        'opencode-longcat-2.5-free',
         'opencode-mimo-v2.6-flash-free',
         'opencode-nemotron-3.5-lightning-free',
         'opencode-nemotron-3.5-super-vl-free',
@@ -207,13 +228,89 @@ test('GLM 5.3 Flash Free, no longer served by OpenCode Zen, routes to DeepSeek V
     });
 });
 
-test('GPT-6.2 Astra is the preferred Codex default', () => {
-    assert.strictEqual(CODEX_MODELS[0]?.id, 'gpt-6.2-astra');
-    assert.strictEqual(AGENT_DEFAULTS.codex.defaultModels[0], 'gpt-6.2-astra');
-    assert.strictEqual(MODEL_INFO_MAP['gpt-6.2-astra']?.githubLabel, 'llm-codex-astra');
-    assert.strictEqual(MODEL_INFO_MAP['gpt-6.2-astra']?.shortAlias, 'astra');
-    assert.strictEqual(MODEL_INFO_MAP['gpt-6.2-astra']?.openRouterId, 'openai/gpt-6.2-astra');
-    assert.strictEqual(MODEL_INFO_MAP['gpt-6.2-astra']?.minAgentVersion, '0.169.0');
+test('Beam Free and LongCat 2.5 Free, deprecated in the OpenCode feed, route to Big Pickle', () => {
+    for (const [id, label] of [['opencode-beam-free', 'llm-opencode-beam-free'], ['opencode-longcat-2.5-free', 'llm-opencode-longcat25-free']] as const) {
+        assert.ok(!MODEL_INFO_MAP[id], `${id} must not stay in the catalog`);
+        assert.strictEqual(currentOpenCodeModel(id), 'opencode-big-pickle');
+        assert.strictEqual(OPENCODE_RETIRED_MODEL_ALIASES[label.replace(/^llm-/, '')], 'opencode-big-pickle');
+        assert.deepStrictEqual(retiredOpenCodeModelLabel(id), { id, githubLabel: label });
+    }
+});
+
+test('Flint 40B Free, replaced on OpenCode Zen, routes to Flint 1.1 Free', () => {
+    assert.ok(!MODEL_INFO_MAP['opencode-flint-40b-free'], 'the retired model must not stay in the catalog');
+    const flint = MODEL_INFO_MAP['opencode-flint-v1.1-free'];
+    assert.strictEqual(flint?.name, 'Flint 1.1 Free');
+    assert.strictEqual(flint?.githubLabel, 'llm-opencode-flint11-free');
+    assert.strictEqual(flint?.openRouterId, 'recursive/flint-v1.1:free');
+    for (const id of ['opencode-flint-40b-free', 'opencode/flint-40b-free', 'opencode:opencode-flint-40b-free']) {
+        assert.strictEqual(currentOpenCodeModel(id), 'opencode-flint-v1.1-free', id);
+    }
+    assert.strictEqual(OPENCODE_RETIRED_MODEL_ALIASES['opencode-flint-40b-free'], 'opencode-flint-v1.1-free');
+    assert.deepStrictEqual(retiredOpenCodeModelLabel('opencode-flint-40b-free'), {
+        id: 'opencode-flint-40b-free', githubLabel: 'llm-opencode-flint-40b-free',
+    });
+    assert.ok(agentSupportsSavedModel({ type: 'opencode', supportedModels: ['opencode-flint-v1.1-free'] }, 'opencode-flint-40b-free'));
+});
+
+test('Pi Devstral 2, retired by Mistral, is replaced by Mistral Medium 3.5 through OpenRouter', () => {
+    const medium = 'pi-openrouter/mistralai/mistral-medium-3-5';
+    const devstral = 'pi-openrouter/mistralai/devstral-2512';
+    assert.ok(!PI_MODELS.some(model => model.id === devstral), 'Devstral 2 must not stay selectable');
+    assert.ok(!MODEL_INFO_MAP[devstral]);
+    assert.strictEqual(MODEL_INFO_MAP[medium]?.openRouterId, 'mistralai/mistral-medium-3-5');
+    assert.strictEqual(MODEL_INFO_MAP[medium]?.githubLabel, 'llm-pi-mistral-medium35');
+    assert.strictEqual(MODEL_INFO_MAP[medium]?.maxTokens, 262144);
+    assert.strictEqual(currentPiModel(devstral), medium);
+    assert.strictEqual(currentPiModel(`${devstral}:high`), `${medium}:high`);
+    assert.strictEqual(currentPiModel(`pi:${devstral}`), `pi:${medium}`);
+    assert.strictEqual(currentPiModel('pi-OpenRouter/mistralai/devstral-2512'), medium);
+    assert.strictEqual(currentPiModel(medium), medium);
+    assert.strictEqual(currentPiModel('pi-anthropic/claude-sonnet-5-5'), 'pi-anthropic/claude-sonnet-5-5');
+    assert.strictEqual(PI_RETIRED_MODEL_ALIASES['pi-devstral2'], medium);
+    const current = new Set(PI_MODELS.map(model => model.id));
+    for (const [retired, successor] of Object.entries(PI_RETIRED_MODEL_ROUTES)) {
+        assert.ok(!current.has(retired), retired);
+        assert.ok(current.has(successor), successor);
+    }
+    for (const alias of Object.keys(PI_RETIRED_MODEL_ALIASES)) {
+        assert.ok(!PI_MODELS.some(model => `pi-${model.shortAlias}` === alias), `${alias} must not shadow a current label`);
+    }
+    const agent = { type: 'pi', supportedModels: [medium] };
+    assert.ok(agentSupportsSavedModel(agent, devstral));
+    assert.ok(!agentSupportsSavedModel({ type: 'opencode', supportedModels: [medium] }, devstral));
+});
+
+test('GPT-6.3 Astra is the preferred Codex default', () => {
+    assert.strictEqual(CODEX_MODELS[0]?.id, 'gpt-6.3-astra');
+    assert.strictEqual(AGENT_DEFAULTS.codex.defaultModels[0], 'gpt-6.3-astra');
+    assert.strictEqual(MODEL_INFO_MAP['gpt-6.3-astra']?.githubLabel, 'llm-codex-astra');
+    assert.strictEqual(MODEL_INFO_MAP['gpt-6.3-astra']?.shortAlias, 'astra');
+    assert.strictEqual(MODEL_INFO_MAP['gpt-6.3-astra']?.openRouterId, 'openai/gpt-6.3-astra');
+    assert.strictEqual(MODEL_INFO_MAP['gpt-6.3-astra']?.minAgentVersion, '0.177.0');
+    assert.strictEqual(AGENT_DEFAULTS.codex.defaultCliVersion, '0.177.3');
+});
+
+test('GPT-6.2 Astra stays selectable as a legacy Codex model under its versioned alias and label', () => {
+    const ids = CODEX_MODELS.map(model => model.id);
+    assert.ok(ids.includes('gpt-6.2-astra'));
+    assert.ok(ids.indexOf('gpt-6.2-astra') > ids.indexOf('gpt-6-luna'));
+    assert.strictEqual(MODEL_INFO_MAP['gpt-6.2-astra']?.shortAlias, 'gpt62-astra');
+    assert.strictEqual(MODEL_INFO_MAP['gpt-6.2-astra']?.githubLabel, 'llm-codex-gpt62-astra');
+    assert.ok(AGENT_DEFAULTS.codex.defaultModels.includes('gpt-6.2-astra'));
+});
+
+test('Pi GPT-6.3 Astra takes the llm-pi-astra label; Pi GPT-6.2 Astra stays as a legacy preset', () => {
+    const astra63 = MODEL_INFO_MAP['pi-openai-codex/gpt-6.3-astra'];
+    const astra62 = MODEL_INFO_MAP['pi-openai-codex/gpt-6.2-astra'];
+    assert.strictEqual(astra63?.githubLabel, 'llm-pi-astra');
+    assert.strictEqual(astra63?.shortAlias, 'astra');
+    assert.strictEqual(astra63?.openRouterId, 'openai/gpt-6.3-astra');
+    assert.strictEqual(astra62?.githubLabel, 'llm-pi-gpt62-astra');
+    assert.strictEqual(astra62?.shortAlias, 'gpt62-astra');
+    const ids = PI_MODELS.map(model => model.id);
+    assert.ok(ids.indexOf('pi-openai-codex/gpt-6.2-astra') > ids.indexOf('pi-openai-codex/gpt-6.3-astra'));
+    assert.strictEqual(PI_MODELS.filter(model => model.githubLabel === 'llm-pi-astra').length, 1);
 });
 
 test('GPT-6.2 Sol supersedes GPT-6.1 Sol; GPT-6 Astra and GPT-6.1 Sol stay as legacy entries', () => {
@@ -240,7 +337,7 @@ test('Claude Code CLI default supports every catalog model', () => {
 });
 
 test('Codex CLI defaults agree and support every catalog model', () => {
-    assert.strictEqual(AGENT_DEFAULTS.codex.defaultCliVersion, '0.171.0');
+    assert.strictEqual(AGENT_DEFAULTS.codex.defaultCliVersion, '0.177.3');
     assert.strictEqual(AGENT_DEFAULTS.codex.defaultCliVersion, AGENT_DEFAULT_VERSIONS.codex);
     for (const { id, minAgentVersion } of CODEX_MODELS) {
         if (!minAgentVersion) continue;
@@ -251,34 +348,41 @@ test('Codex CLI defaults agree and support every catalog model', () => {
     }
 });
 
-test('Gemini 3.8 Flash is one namespaced Antigravity model with 1M limits', () => {
+test('discontinued Gemini 3.8 Flash is retained for reports but no longer offered or the default', () => {
     const modelId = 'antigravity-gemini-3.8-flash';
-    const model = MODEL_INFO_MAP[modelId];
-    assert.ok(ANTIGRAVITY_MODELS.some(candidate => candidate.id === modelId));
-    assert.strictEqual(model?.githubLabel, 'llm-antigravity-flash38');
-    assert.strictEqual(model?.shortAlias, 'flash38');
-    assert.strictEqual(model?.openRouterId, 'google/gemini-3.8-flash');
-    assert.strictEqual(model?.minAgentVersion, '1.1.25');
-    assert.strictEqual(model?.contextWindow, '1M');
-    assert.strictEqual(model?.maxTokens, 1_000_000);
+    const hydrogen = 'antigravity-gemini-4-hydrogen';
+    for (const models of [ANTIGRAVITY_MODELS, AGENT_MODELS.antigravity, ALL_MODELS]) {
+        assert.ok(!models.some(candidate => candidate.id === modelId));
+    }
+    assert.ok(!AGENT_DEFAULTS.antigravity.defaultModels.includes(modelId));
+    assert.strictEqual(AGENT_DEFAULTS.antigravity.defaultModels[0], hydrogen);
+    assert.strictEqual(MODEL_INFO_MAP[modelId], undefined);
+    const retained = ANTIGRAVITY_RETAINED_MODELS.find(candidate => candidate.id === modelId);
+    assert.strictEqual(retained?.shortName, 'Gemini 3.8 Flash');
+    assert.strictEqual(retained?.githubLabel, 'llm-antigravity-flash38');
+    assert.strictEqual(retained?.shortAlias, 'flash38');
+    assert.strictEqual(currentAntigravityModel(modelId), hydrogen);
+    assert.strictEqual(currentAntigravityModel('antigravity-flash38'), hydrogen);
+    assert.strictEqual(ANTIGRAVITY_COMPATIBILITY_ALIASES['antigravity-flash38'], modelId);
+    for (const effort of ['low', 'medium', 'high'] as const) {
+        assert.deepStrictEqual(ANTIGRAVITY_COMPATIBILITY_ROUTES[`${modelId}-${effort}`], { model: hydrogen, effort });
+        assert.strictEqual(ANTIGRAVITY_COMPATIBILITY_ALIASES[`antigravity-flash38-${effort}`], `${modelId}-${effort}`);
+    }
+    assert.strictEqual(getModelInfoWithAntigravityCompatibility(modelId)?.id, hydrogen);
     assert.strictEqual(AGENT_DEFAULTS.antigravity.defaultCliVersion, AGENT_DEFAULT_VERSIONS.antigravity);
 });
 
-test('Gemini 4 Argon is one namespaced Antigravity model with 1M limits', () => {
-    const modelId = 'antigravity-gemini-4-argon';
-    const model = MODEL_INFO_MAP[modelId];
-    assert.ok(ANTIGRAVITY_MODELS.some(candidate => candidate.id === modelId));
-    assert.ok(AGENT_DEFAULTS.antigravity.defaultModels.includes(modelId));
-    assert.strictEqual(model?.name, 'Antigravity Gemini 4 Argon');
-    assert.strictEqual(model?.shortName, 'Gemini 4 Argon');
-    assert.strictEqual(model?.githubLabel, 'llm-antigravity-argon');
-    assert.strictEqual(model?.shortAlias, 'argon');
-    assert.strictEqual(model?.openRouterId, 'google/gemini-4-argon');
-    assert.strictEqual(model?.minAgentVersion, '1.4.0');
-    assert.strictEqual(AGENT_DEFAULTS.antigravity.defaultCliVersion, '1.5.15');
-    assert.strictEqual(model?.contextWindow, '1M');
-    assert.strictEqual(model?.maxTokens, 1_000_000);
-    assert.deepStrictEqual(getReasoningLevelsForAgentType('antigravity', modelId), ['low', 'medium', 'high']);
+test('retired Argon is hidden from the catalog but saved routes use Hydrogen', () => {
+    const argon = 'antigravity-gemini-4-argon';
+    const hydrogen = 'antigravity-gemini-4-hydrogen';
+    assert.ok(!ANTIGRAVITY_MODELS.some(candidate => candidate.id === argon));
+    assert.ok(!AGENT_DEFAULTS.antigravity.defaultModels.includes(argon));
+    assert.strictEqual(MODEL_INFO_MAP[argon], undefined);
+    assert.strictEqual(currentAntigravityModel(argon), hydrogen);
+    assert.strictEqual(currentAntigravityModel('antigravity-pro'), hydrogen);
+    assert.strictEqual(ANTIGRAVITY_COMPATIBILITY_ALIASES['antigravity-argon'], argon);
+    assert.deepStrictEqual(ANTIGRAVITY_COMPATIBILITY_ROUTES[`${argon}-high`], { model: hydrogen, effort: 'high' });
+    assert.strictEqual(getModelInfoWithAntigravityCompatibility(argon)?.id, hydrogen);
 });
 
 test('Gemini 4 Hydrogen is a new Antigravity model with 1M limits and XHigh effort', () => {
@@ -320,9 +424,12 @@ test('Antigravity compatibility routes give Gemini 4 Hydrogen and Neon, and only
     for (const model of ANTIGRAVITY_MODELS.filter(candidate => candidate.id !== hydrogen && candidate.id !== neon)) {
         assert.strictEqual(ANTIGRAVITY_COMPATIBILITY_ROUTES[`${model.id}-xhigh`], undefined, model.id);
     }
-    // A new model: no saved selection of another model is routed to Hydrogen.
+    // Only retired Gemini models are routed to Hydrogen, and none gains an XHigh alias.
     assert.ok(!Object.entries(ANTIGRAVITY_COMPATIBILITY_ROUTES).some(([id, route]) =>
-        route.model === hydrogen && !id.startsWith(`${hydrogen}-`)));
+        route.model === hydrogen && !/^(?:antigravity-gemini-4-(?:hydrogen|argon)|antigravity-gemini-3\.[678]-flash|antigravity-gemini-3\.1-pro)(?:-|$)/.test(id)));
+    for (const retired of ['antigravity-gemini-4-argon', 'antigravity-gemini-3.8-flash']) {
+        assert.strictEqual(ANTIGRAVITY_COMPATIBILITY_ROUTES[`${retired}-xhigh`], undefined);
+    }
 });
 
 test('Gemini 4 Neon is a new Antigravity model with 1M limits and XHigh effort', () => {
@@ -417,8 +524,8 @@ test('Vibe GLM models share defaults, names, labels, limits, and runtime version
         assert.strictEqual(MODEL_INFO_MAP[id].minAgentVersion, '2.25.8');
     }
     assert.strictEqual(AGENT_DEFAULTS.vibe.defaultModels[0], 'mistral-medium-3.5');
-    assert.strictEqual(AGENT_DEFAULTS.vibe.defaultCliVersion, '3.1.5');
-    assert.strictEqual(AGENT_DEFAULT_VERSIONS.vibe, '3.1.5');
+    assert.strictEqual(AGENT_DEFAULTS.vibe.defaultCliVersion, '3.2.3');
+    assert.strictEqual(AGENT_DEFAULT_VERSIONS.vibe, '3.2.3');
 });
 
 test('Antigravity offers one model entry with separate supported reasoning choices', () => {
@@ -432,8 +539,6 @@ test('Antigravity offers one model entry with separate supported reasoning choic
         assert.deepStrictEqual(getReasoningLevelsForAgentType('antigravity', model.id), ['low', 'medium', 'high']);
     }
     const expected = [
-        ['antigravity-gemini-3.8-flash', 'flash38'],
-        ['antigravity-gemini-4-argon', 'argon'],
         ['antigravity-gemini-4-hydrogen', 'hydrogen'],
         ['antigravity-gemini-4-neon', 'neon'],
         ['antigravity-gemini-4-carbon', 'carbon'],
@@ -448,11 +553,6 @@ test('Antigravity offers one model entry with separate supported reasoning choic
     }
     assert.ok(!ANTIGRAVITY_MODELS.some(model => model.id.includes('4.6-thinking')));
     assert.ok(!ANTIGRAVITY_MODELS.some(model => /-(low|medium|high)$/.test(model.id)));
-    for (const version of ['3.8']) {
-        const modelId = `antigravity-gemini-${version}-flash`;
-        assert.ok(ANTIGRAVITY_MODELS.some(model => model.id === modelId));
-        assert.deepStrictEqual(getReasoningLevelsForAgentType('antigravity', modelId), ['low', 'medium', 'high']);
-    }
     for (const [modelId, levels] of [
         ['antigravity-gpt-oss-120b', ['medium']],
     ] as const) {
@@ -464,18 +564,18 @@ test('Antigravity offers one model entry with separate supported reasoning choic
 });
 
 
-test('retired Gemini 3.6/3.7 Flash stay out of the catalog and route to Gemini 3.8 Flash', () => {
-    const flash = MODEL_INFO_MAP['antigravity-gemini-3.8-flash'];
-    for (const version of ['3.6', '3.7']) {
+test('retired Gemini 3.6/3.7/3.8 Flash stay out of the catalog and route to Gemini 4 Hydrogen', () => {
+    const hydrogen = MODEL_INFO_MAP['antigravity-gemini-4-hydrogen'];
+    for (const version of ['3.6', '3.7', '3.8']) {
         const base = `antigravity-gemini-${version}-flash`;
         for (const models of [ANTIGRAVITY_MODELS, AGENT_MODELS.antigravity, ALL_MODELS]) {
             assert.ok(!models.some(model => model.id === base));
         }
         assert.ok(!AGENT_DEFAULTS.antigravity.defaultModels.includes(base));
         assert.equal(MODEL_INFO_MAP[base], undefined);
-        assert.equal(getModelInfoWithAntigravityCompatibility(base), flash);
+        assert.equal(getModelInfoWithAntigravityCompatibility(base), hydrogen);
         for (const effort of ['low', 'medium', 'high']) {
-            assert.equal(getModelInfoWithAntigravityCompatibility(`${base}-${effort}`), flash);
+            assert.equal(getModelInfoWithAntigravityCompatibility(`${base}-${effort}`), hydrogen);
         }
     }
     assert.equal(getModelInfoWithAntigravityCompatibility('antigravity-gemini-3.5-flash'), undefined);
@@ -484,7 +584,7 @@ test('retired Gemini 3.6/3.7 Flash stay out of the catalog and route to Gemini 3
 test('documented Antigravity model labels agree with the selectable catalog', () => {
     const text = readFileSync(new URL('../docs/docs/features/agents-and-models.md', import.meta.url), 'utf8');
     const section = text.split('## Antigravity Models')[1].split('## OpenCode Models')[0];
-    const labels = [...section.matchAll(/`(llm-antigravity-[^`]+)`/g)].map(match => match[1]);
+    const labels = [...section.matchAll(/^\|[^|]+\| `(llm-antigravity-[^`]+)` \|/gm)].map(match => match[1]);
     assert.deepStrictEqual(labels, ANTIGRAVITY_MODELS.map(model => model.githubLabel));
     for (const name of ['daemon', 'worker-runtime']) {
         const examples = readFileSync(new URL(`../docs/docs/architecture/${name}.md`, import.meta.url), 'utf8');

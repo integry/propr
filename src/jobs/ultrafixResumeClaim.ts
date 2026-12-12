@@ -41,7 +41,10 @@ const RESUME_RECHECK_TTL_MS = RESUME_CLAIM_TTL_MS * 2;
 /** Bound on back-to-back passes one trigger runs for re-check requests. */
 const MAX_RESUME_PASSES = 3;
 
-/** Ordinal of the next step for `action` (completed steps of that action + 1). */
+/**
+ * Ordinal of the next step for `action` (completed steps of that action + 1).
+ * A validation is numbered after the fix it precedes, so each cycle has its own.
+ */
 export function getNextStepNumber(state: UltrafixLoopState, action: UltrafixAction): number {
     const { reviewCount, fixCount } = getActionCounts(state);
     return (action === 'review' ? reviewCount : fixCount) + 1;
@@ -189,7 +192,8 @@ export function evaluateStrandedLoopRearm(state: UltrafixLoopState | null): Stra
     const budgetSpent = wait
         ? (wait.action === 'fix' ? fixCount : reviewCount) >= state.maxCycles
         : reviewCount >= state.maxCycles || (state.lastAction !== 'fix' && fixCount >= state.maxCycles);
-    if (budgetSpent) {
+    const owesTerminalReview = state.terminalReviewCommit && state.lastAction === 'fix' && (!wait || wait.action === 'review');
+    if (budgetSpent && !owesTerminalReview) {
         return {
             action: 'complete',
             completionStatus: 'failed',

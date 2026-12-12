@@ -4,7 +4,9 @@ import { Paperclip, Loader2 } from 'lucide-react';
 import { AttachmentChip, RemoteAttachmentChip } from './ComposerControls';
 import { GenerationProgress } from './GenerationProgress';
 import { NewModeHeader, EditModeHeader, ScopeError } from './SetupWizardHeaders';
+import { PromptIssueSources } from './PromptIssueSources';
 import { ManualFileSelector } from './ManualFileSelector';
+import { DraftPrerequisitesPanel } from './PlanPrerequisitesPanel';
 import { RepoSelection } from '../RepositorySelector';
 import { StudioPhaseSwitcher } from './StudioStepper';
 
@@ -13,7 +15,7 @@ interface Repo { name: string; enabled: boolean; baseBranch?: string; starred?: 
 // New plans only resolve the repository's branch; an existing draft can also report a branch it could not use.
 const scopeErrorFor = (isNewMode: boolean, branchError: string | null, repoError: string | null) => (isNewMode ? repoError : branchError || repoError);
 
-function normalizePlanImportFile(file: File): File {
+function normalizePlannerTextFile(file: File): File {
   if ((!file.type || file.type === 'application/octet-stream') && /\.(txt|md|csv|json|log)$/i.test(file.name)) {
     return new File([file], file.name, { type: 'text/plain' });
   }
@@ -37,7 +39,7 @@ const AttachmentsSection: React.FC<{
   const fileInputRef = useRef<HTMLInputElement>(null);
   const handleFileInputChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
     for (const file of Array.from(event.target.files ?? [])) {
-      await onUploadFile(importing ? normalizePlanImportFile(file) : file);
+      await onUploadFile(normalizePlannerTextFile(file));
     }
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
@@ -55,7 +57,7 @@ const AttachmentsSection: React.FC<{
         ref={fileInputRef}
         onChange={handleFileInputChange}
         className="hidden"
-        accept={importing ? 'text/plain,text/markdown,text/csv,application/json,.md,.csv,.log,.txt,.json' : 'image/*,.log,.txt,.json'}
+        accept={importing ? 'text/plain,text/markdown,text/csv,application/json,.md,.csv,.log,.txt,.json' : 'image/*,text/markdown,.md,.log,.txt,.json'}
         aria-label={importing ? 'Attach plan files' : undefined}
         multiple
       />
@@ -128,6 +130,8 @@ interface SetupWizardLeftPaneProps {
   onPaste: (e: React.ClipboardEvent<HTMLTextAreaElement>) => void;
   files: PlannerAttachment[];
   localFiles?: File[];
+  failedUploads?: File[];
+  dismissUpload?: (file: File) => void;
   draftId?: string;
   onRemoveFile: (attachmentId: string) => void;
   onRemoveLocalFile?: (fileIndex: number) => void;
@@ -147,6 +151,8 @@ interface SetupWizardLeftPaneProps {
   attachButtonPressed?: boolean;
   /** Generation settings and the Generate button, docked to the bottom edge of the prompt box. */
   composerFooter?: React.ReactNode;
+  /** The saved draft's prerequisites, shown under the composer. */
+  prerequisites?: Omit<React.ComponentProps<typeof DraftPrerequisitesPanel>, 'isReadOnly'> & { isReadOnly?: boolean };
 }
 
 function PlanSourceSelector({ importing, onModeChange, modeChangeDisabled, composerDisabled }: Pick<SetupWizardLeftPaneProps, 'importing' | 'onModeChange' | 'modeChangeDisabled'> & { composerDisabled: boolean }) {
@@ -168,6 +174,25 @@ function PlanSourceSelector({ importing, onModeChange, modeChangeDisabled, compo
       })}
     </fieldset>
   );
+}
+
+function PendingUploads({ files, disabled, retry, dismiss }: {
+  files?: File[]; disabled: boolean; retry: (file: File) => Promise<void>; dismiss?: (file: File) => void;
+}) {
+  return files?.map((file, index) => (
+    <div key={index} className="flex items-center gap-2 text-sm text-red-700">
+      <span>Not uploaded: {file.name}</span>
+      <button type="button" className="underline" disabled={disabled} onClick={() => retry(file)}>Retry upload</button>
+      <button type="button" className="underline" disabled={disabled} onClick={() => dismiss?.(file)}>Remove</button>
+    </div>
+  ));
+}
+
+function ComposerIssueSources(props: Pick<SetupWizardLeftPaneProps, 'importing' | 'prompt' | 'isNewMode' | 'selectedRepo' | 'repository' | 'localFiles' | 'files' | 'onUploadFile'> & { disabled: boolean }) {
+  if (props.importing) return null;
+  const names = props.isNewMode ? props.localFiles?.map(file => file.name) : props.files?.map(file => file.originalName);
+  return <PromptIssueSources prompt={props.prompt} repository={(props.isNewMode ? props.selectedRepo : props.repository) || ''}
+    attachmentNames={names ?? []} disabled={props.disabled} addFile={props.onUploadFile} />;
 }
 
 export const SetupWizardLeftPane: React.FC<SetupWizardLeftPaneProps> = ({
@@ -193,6 +218,8 @@ export const SetupWizardLeftPane: React.FC<SetupWizardLeftPaneProps> = ({
   onPaste,
   files,
   localFiles = [],
+  failedUploads,
+  dismissUpload,
   draftId,
   onRemoveFile,
   onRemoveLocalFile,
@@ -210,6 +237,7 @@ export const SetupWizardLeftPane: React.FC<SetupWizardLeftPaneProps> = ({
   hideManualFileSelector,
   attachButtonPressed,
   composerFooter,
+  prerequisites,
 }) => {
   const composerDisabled = isGenerating || isUploading;
   const displayError = error || generationError;
@@ -272,6 +300,7 @@ export const SetupWizardLeftPane: React.FC<SetupWizardLeftPaneProps> = ({
               composerDisabled ? 'opacity-70 cursor-not-allowed bg-gray-50' : ''
             }`}
           />
+          <ComposerIssueSources {...{ importing, prompt, isNewMode, selectedRepo, repository, localFiles, files, onUploadFile }} disabled={composerDisabled} />
           <div className="px-4 py-3 border-t border-slate-100">
             <div className="flex flex-col gap-3">
               <AttachmentsSection
@@ -287,6 +316,7 @@ export const SetupWizardLeftPane: React.FC<SetupWizardLeftPaneProps> = ({
                 onUploadFile={onUploadFile}
                 attachButtonPressed={attachButtonPressed}
               />
+              <PendingUploads files={failedUploads} disabled={composerDisabled} retry={onUploadFile} dismiss={dismissUpload} />
               {!hideManualFileSelector && (
                 <ManualFileSelector
                   manualFiles={manualFiles}
@@ -303,6 +333,7 @@ export const SetupWizardLeftPane: React.FC<SetupWizardLeftPaneProps> = ({
             </div>
           )}
         </div>
+        <DraftPrerequisitesPanel isReadOnly={false} {...prerequisites} />
       </div>
 
       {/* Error display - above footer */}

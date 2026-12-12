@@ -132,7 +132,7 @@ await mock.module('../packages/core/src/webhook/checkRunHandler.js', { namedExpo
     handleCheckRunEvent: async () => {}, handleCheckSuiteEvent: async () => {}, handleStatusEvent: async () => {}, reevaluatePRAutoMerge: async () => {},
 } });
 await mock.module('../packages/core/src/webhook/epicPRHandler.js', { namedExports: {
-    handleEpicPRCreationOnMerge: async () => {}, handleEpicPRLabelCleanup: async () => {},
+    handleEpicPRCreationOnMerge: async () => {}, handleEpicPRLabelCleanup: async () => {}, settleEpicMergeHandoffOnClose: async () => {},
 } });
 await mock.module('../packages/core/src/webhook/closedPullRequestCi.js', { namedExports: {
     getClosedPullRequestCiRedis: () => redis, recordClosedPullRequestForCiCancellation: async () => {},

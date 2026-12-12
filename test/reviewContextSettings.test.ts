@@ -57,6 +57,35 @@ describe('PR review context setting validation', () => {
         });
     }
 
+    for (const invalid of ['sometimes', 'OFF', '', true, 1, null]) {
+        test(`rejects review repository access ${JSON.stringify(invalid)} before persistence`, async () => {
+            const result = await saveSettingsWithRollback({
+                settings: { pr_review_repository_access: invalid },
+                ...unusedDependencies,
+            });
+            assert.equal(result.status, 400);
+            assert.equal(result.body.error, 'pr_review_repository_access must be one of off, partial, always');
+        });
+    }
+
+    test('reads a missing or unreadable review repository access setting as off', async () => {
+        const { reviewContextBudgetSettingsResponse } = await import('../packages/api/routes/configRoutesSettings.js');
+        assert.equal(reviewContextBudgetSettingsResponse({}).pr_review_repository_access, 'off');
+        assert.equal(reviewContextBudgetSettingsResponse({ pr_review_repository_access: 'maybe' }).pr_review_repository_access, 'off');
+        assert.equal(reviewContextBudgetSettingsResponse({ pr_review_repository_access: 'partial' }).pr_review_repository_access, 'partial');
+    });
+
+    test('epic sub-review setting defaults on; invalid and legacy values cannot opt in', async () => {
+        const { reviewContextBudgetSettingsResponse: read } = await import('../packages/api/routes/configRoutesSettings.js');
+        assert.equal(read({}).epic_review_sub_pr_coverage, 'on');
+        for (const invalid of [null, true, ['on'], 'maybe']) {
+            assert.equal(read({ epic_review_sub_pr_coverage: invalid }).epic_review_sub_pr_coverage, 'off');
+            const result = await saveSettingsWithRollback({ settings: { epic_review_sub_pr_coverage: invalid }, ...unusedDependencies });
+            assert.equal(result.status, 400);
+        }
+        assert.equal(read({ epic_review_sub_pr_coverage: 'off' }).epic_review_sub_pr_coverage, 'off');
+    });
+
     test('reports context-scout model validation errors using the context setting name', async () => {
         const result = await saveSettingsWithRollback({
             settings: { pr_review_context_model: 'invalid model' },

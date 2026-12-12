@@ -130,7 +130,7 @@ test('resolveLlmLabel - 7-step model resolution', async (t) => {
                 type: 'codex' as const,
                 alias: 'codex',
                 enabled: true,
-                supportedModels: ['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-astra', 'gpt-6.1-sol', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.5', 'gpt-5.5-pro', 'gpt-5.4', 'gpt-5.4-pro', 'gpt-5.4-mini', 'gpt-5.4-nano', 'gpt-5.3-codex', 'gpt-5.3-codex-spark', 'gpt-5.2', 'gpt-5-mini', 'gpt-5-nano'],
+                supportedModels: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6.2-astra', 'gpt-6-astra', 'gpt-6.1-sol', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.5', 'gpt-5.5-pro', 'gpt-5.4', 'gpt-5.4-pro', 'gpt-5.4-mini', 'gpt-5.4-nano', 'gpt-5.3-codex', 'gpt-5.3-codex-spark', 'gpt-5.2', 'gpt-5-mini', 'gpt-5-nano'],
                 defaultModel: 'gpt-5.6-sol'
             }
         },
@@ -178,6 +178,27 @@ test('resolveLlmLabel - 7-step model resolution', async (t) => {
         const result = await resolveLlmLabel('claude-opus46');
         assert.strictEqual(result.agentAlias, 'claude', 'Should resolve to claude agent');
         assert.strictEqual(result.model, 'claude-opus-4-6', 'Should resolve to exact model from modelDefinitions');
+    });
+
+    await t.test('the retired Claude Sonnet 4.5 label still resolves and runs on Sonnet 5.5', async () => {
+        for (const label of ['claude-sonnet45', 'llm-claude-sonnet45']) {
+            const result = await resolveLlmLabel(label);
+            assert.strictEqual(result.agentAlias, 'claude', label);
+            assert.strictEqual(result.model, 'claude-sonnet-5-5', label);
+        }
+        // Saved IDs and the explicit alias keep resolving to the retained entry
+        assert.strictEqual(resolveModelAlias('sonnet45'), 'claude-sonnet-4-5-20250929');
+        assert.strictEqual(getModelShortName('claude-sonnet-4-5-20250929'), 'Claude Sonnet 4.5');
+    });
+
+    await t.test('the retired Pi Devstral 2 label and saved ID run on Mistral Medium 3.5', async () => {
+        const medium = 'pi-openrouter/mistralai/mistral-medium-3-5';
+        for (const label of ['pi-devstral2', 'llm-pi-devstral2', 'pi-mistral-medium35']) {
+            const result = await resolveLlmLabel(label);
+            assert.strictEqual(result.agentAlias, 'pi', label);
+            assert.strictEqual(result.model, medium, label);
+        }
+        assert.strictEqual(resolveModelAlias('pi-openrouter/mistralai/devstral-2512'), medium);
     });
 
     await t.test('Step 1: resolves exact githubLabel for antigravity models', async () => {
@@ -407,9 +428,11 @@ test('resolveLlmLabel - 7-step model resolution', async (t) => {
         assert.strictEqual(result.model, 'gpt-6.1-terra');
     });
 
-    await t.test('Codex Astra label targets GPT-6.2 Astra; versioned labels keep their models', async () => {
+    await t.test('Codex Astra label targets GPT-6.3 Astra; versioned labels keep their models', async () => {
         for (const [label, model] of [
-            ['codex-astra', 'gpt-6.2-astra'],
+            ['codex-astra', 'gpt-6.3-astra'],
+            ['codex-gpt62-astra', 'gpt-6.2-astra'],
+            ['codex-gpt-6.2-astra', 'gpt-6.2-astra'],
             ['codex-gpt62-sol', 'gpt-6.2-sol'],
             ['codex-gpt6-astra', 'gpt-6-astra'],
             ['codex-gpt61-sol', 'gpt-6.1-sol'],

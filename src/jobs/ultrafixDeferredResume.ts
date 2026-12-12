@@ -366,6 +366,7 @@ async function resumeClaimedDeferredStep(
         maxCycles: state.maxCycles,
         pauseSeconds: state.pauseSeconds,
         reviewModel: state.reviewModel || undefined,
+        ...(state.validationMode && { validation: state.validationMode }),
         instructions: state.instructions ?? '',
         sourceCommentId: state.sourceCommentId,
         sourceCommentType: state.sourceCommentType,

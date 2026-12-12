@@ -1674,8 +1674,8 @@ describe('plugin prompt command on an issue', () => {
         appEvent.comment.user.type = 'Bot';
         assert.deepStrictEqual(await processIssueCommentCommand(appEvent, 'corr-app', app.deps as never), { status: 'accepted', billing: { seatConsumed: false } });
 
-        // ProPR's own login, detected from the installation, posting as a user.
-        mockOctokit.request.mock.mockImplementation(async (route: string) => ({ data: route === 'GET /installation' ? { app_slug: 'propr-helper' } : {} }));
+        // ProPR's own login, detected from the GitHub App, posting as a user.
+        mockOctokit.request.mock.mockImplementation(async (route: string) => ({ data: route === 'GET /app' ? { slug: 'propr-helper' } : {} }));
         assert.strictEqual(await detectVerifiedBotUsername(), 'propr-helper[bot]');
         const system = deps();
         const systemEvent = issueComment('/example-notes cover the CLI');

@@ -27,7 +27,7 @@ after(async () => {
 });
 
 const FIXTURE = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures/pi/pi-1.6.1-json-tool-task.jsonl'), 'utf8');
-const MODEL = 'pi-openrouter/mistralai/devstral-2512';
+const MODEL = 'pi-openrouter/mistralai/mistral-medium-3-5';
 
 function piConfig(overrides: Partial<AgentConfig> = {}): AgentConfig {
     return {
@@ -54,7 +54,7 @@ describe('Pi JSON output parser (Pi 1.6.1 fixture)', () => {
 
     test('takes the summary from the last assistant message_end text', () => {
         assert.equal(parsed.summary, 'Done. Added subtract(a, b) to math.js, exported it, and added a test; node --test passes.');
-        assert.equal(parsed.providerModel, 'openrouter/mistralai/devstral-2512');
+        assert.equal(parsed.providerModel, 'openrouter/mistralai/devstral-2512', 'the recorded Pi 1.6.1 run used Devstral 2');
     });
 
     test('a settled, unaborted run that exited 0 with a stop reason of "stop" succeeds', () => {
@@ -161,7 +161,7 @@ describe('Pi run outcome', () => {
         const output = [
             JSON.stringify({ type: 'session', version: 3, id: 'err-session', timestamp: '2026-11-27T16:37:51.458Z', cwd: '/home/node/workspace' }),
             JSON.stringify({ type: 'message_end', message: { role: 'user', content: [{ type: 'text', text: 'Say hi' }], timestamp: 1795797471505 } }),
-            JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [], provider: 'openrouter', model: 'mistralai/devstral-2512', usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { total: 0 } }, stopReason: 'error', errorMessage: '401: {"message":"Missing Authentication header","code":401}', timestamp: 1795797471582 } }),
+            JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [], provider: 'openrouter', model: 'mistralai/mistral-medium-3-5', usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { total: 0 } }, stopReason: 'error', errorMessage: '401: {"message":"Missing Authentication header","code":401}', timestamp: 1795797471582 } }),
             JSON.stringify({ type: 'agent_end', messages: [], willRetry: false }),
             JSON.stringify({ type: 'agent_settled', aborted: false }),
         ].join('\n');
@@ -174,7 +174,7 @@ describe('Pi run outcome', () => {
     const retryRun = (retryEnd: Record<string, unknown>, afterRetry: Record<string, unknown>[] = []): string => [
         JSON.stringify({ type: 'session', version: 3, id: 'retry-session', timestamp: '2026-11-27T16:37:51.458Z', cwd: '/home/node/workspace' }),
         JSON.stringify({ type: 'message_end', message: { role: 'user', content: [{ type: 'text', text: 'Say hi' }], timestamp: 1795797471505 } }),
-        JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'Working on it.' }], provider: 'openrouter', model: 'mistralai/devstral-2512', stopReason: 'stop', timestamp: 1795797471582 } }),
+        JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'Working on it.' }], provider: 'openrouter', model: 'mistralai/mistral-medium-3-5', stopReason: 'stop', timestamp: 1795797471582 } }),
         JSON.stringify({ type: 'auto_retry_start', attempt: 1, maxAttempts: 3, delayMs: 1000, errorMessage: '429 rate limited' }),
         ...afterRetry.map(event => JSON.stringify(event)),
         JSON.stringify({ type: 'auto_retry_end', ...retryEnd }),
@@ -194,8 +194,8 @@ describe('Pi run outcome', () => {
 
     test('a retry that succeeds clears the error and the run succeeds', () => {
         const output = retryRun({ success: true, attempt: 2 }, [
-            { type: 'message_end', message: { role: 'assistant', content: [], provider: 'openrouter', model: 'mistralai/devstral-2512', stopReason: 'error', errorMessage: '429 rate limited', timestamp: 1795797471600 } },
-            { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'Hi.' }], provider: 'openrouter', model: 'mistralai/devstral-2512', stopReason: 'stop', timestamp: 1795797471700 } },
+            { type: 'message_end', message: { role: 'assistant', content: [], provider: 'openrouter', model: 'mistralai/mistral-medium-3-5', stopReason: 'error', errorMessage: '429 rate limited', timestamp: 1795797471600 } },
+            { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'Hi.' }], provider: 'openrouter', model: 'mistralai/mistral-medium-3-5', stopReason: 'stop', timestamp: 1795797471700 } },
         ]);
         const parsed = parsePiOutput(output);
         assert.equal(parsed.error, undefined);
@@ -242,7 +242,7 @@ describe('Pi run outcome', () => {
 describe('Pi Docker args', () => {
     test('runs pi in JSON mode with model, thinking, session dir and --no-approve', () => {
         assert.deepEqual(buildPiCliArgs({ modelName: MODEL, thinkingLevel: 'high', mode: 'execute' }), [
-            'pi', '-p', '--mode', 'json', '--model', 'openrouter/mistralai/devstral-2512', '--thinking', 'high', '--session-dir', PI_CONTAINER_SESSION_DIR, '--no-approve',
+            'pi', '-p', '--mode', 'json', '--model', 'openrouter/mistralai/mistral-medium-3-5', '--thinking', 'high', '--session-dir', PI_CONTAINER_SESSION_DIR, '--no-approve',
         ]);
         // A thinking suffix on the ProPR id never reaches --model: one level is sent, as --thinking.
         assert.deepEqual(buildPiCliArgs({ modelName: 'pi-anthropic/claude-opus-5-5:low', mode: 'execute' }).slice(4, 8), ['--model', 'anthropic/claude-opus-5-5', '--thinking', 'low']);
@@ -297,7 +297,7 @@ describe('Pi Docker args', () => {
                 ...(analysis ? ['-e', 'PROPR_REPO_SETUP=0'] : []),
                 '-e', 'OPENROUTER_API_KEY', '-e', 'GH_TOKEN', '-e', 'GITHUB_TOKEN', ...buildAgentGitCredentialArgs(),
                 '-w', '/home/node/workspace', config.dockerImage,
-                'pi', '-p', '--mode', 'json', '--model', 'openrouter/mistralai/devstral-2512', '--thinking', 'medium',
+                'pi', '-p', '--mode', 'json', '--model', 'openrouter/mistralai/mistral-medium-3-5', '--thinking', 'medium',
                 ...(analysis ? ['--no-session', '--no-tools'] : ['--session-dir', '/tmp/propr-pi-home/agent/sessions']), '--no-approve',
             ];
             assert.deepEqual(renderDockerRunArgs(spec), analysis
@@ -392,8 +392,13 @@ describe('Pi agent type wiring', () => {
         assert.equal(getAgentTypeFromModel('pi-anthropic/claude-opus-5-5'), 'pi');
         assert.equal(getModelShortName('pi-anthropic/claude-opus-5-5:high'), 'Claude Opus 5.5');
         assert.equal(getModelShortName('pi-openrouter/qwen/qwen3-coder:free'), 'Qwen3 Coder');
+        assert.equal(resolveModelAlias('pi-mistral-medium35'), MODEL);
+        // The retired Devstral 2 preset, its alias and its saved ID run on Mistral Medium 3.5.
         assert.equal(resolveModelAlias('pi-devstral2'), MODEL);
-        assert.equal(getOpenRouterId(MODEL), 'mistralai/devstral-2512');
+        assert.equal(resolveModelAlias('pi-openrouter/mistralai/devstral-2512'), MODEL);
+        assert.equal(toPiCliModel('pi-openrouter/mistralai/devstral-2512:high').model, 'openrouter/mistralai/mistral-medium-3-5');
+        assert.equal(getOpenRouterId('pi-openrouter/mistralai/devstral-2512'), 'mistralai/mistral-medium-3-5');
+        assert.equal(getOpenRouterId(MODEL), 'mistralai/mistral-medium-3-5');
         assert.equal(getOpenRouterId('pi-openrouter/qwen/qwen3-coder'), 'qwen/qwen3-coder');
     });
 
@@ -407,6 +412,33 @@ describe('Pi agent type wiring', () => {
         assert.equal(resolvePiThinkingLevel({ modelId: suffixed, explicit: 'medium', agentModel: 'xhigh', globalDefault: 'low' }), 'medium');
         assert.equal(resolvePiThinkingLevel({ modelId: 'pi-anthropic/claude-opus-5-5' }), null);
         assert.equal(resolvePiThinkingLevel({ modelId: 'not-a-pi-model', globalDefault: 'max' }), 'max');
+    });
+
+    test('GPT-6.3 Astra never gets the off or minimal thinking level; it runs at low instead', () => {
+        const astra63 = 'pi-openai-codex/gpt-6.3-astra';
+        for (const level of ['off', 'minimal'] as const) {
+            assert.equal(resolvePiThinkingLevel({ modelId: astra63, explicit: level }), 'low', level);
+            assert.equal(resolvePiThinkingLevel({ modelId: astra63, agentModel: level }), 'low', level);
+            assert.equal(resolvePiThinkingLevel({ modelId: astra63, globalDefault: level }), 'low', level);
+            assert.equal(resolvePiThinkingLevel({ modelId: `${astra63}:${level}` }), 'low', level);
+            assert.equal(resolvePiThinkingLevel({ modelId: `pi:${astra63.toUpperCase()}:${level}` }), 'low', level);
+            // The CLI args clamp too, whatever level the caller passes or the ID carries.
+            for (const args of [
+                buildPiCliArgs({ modelName: astra63, thinkingLevel: level, mode: 'execute' }),
+                buildPiCliArgs({ modelName: `${astra63}:${level}`, mode: 'analysis' }),
+            ]) {
+                assert.equal(args[args.indexOf('--thinking') + 1], 'low', level);
+            }
+        }
+        // Supported levels pass through, and no level still leaves the model default.
+        for (const level of ['low', 'medium', 'high', 'xhigh', 'max'] as const) {
+            assert.equal(resolvePiThinkingLevel({ modelId: astra63, explicit: level }), level);
+        }
+        assert.equal(resolvePiThinkingLevel({ modelId: astra63 }), null);
+        assert.equal(buildPiCliArgs({ modelName: astra63, mode: 'execute' }).includes('--thinking'), false);
+        // Other models keep off and minimal.
+        assert.equal(resolvePiThinkingLevel({ modelId: 'pi-openai-codex/gpt-6.2-astra', explicit: 'minimal' }), 'minimal');
+        assert.equal(resolvePiThinkingLevel({ modelId: 'pi-anthropic/claude-opus-5-5', explicit: 'off' }), 'off');
     });
 
     test('ProPR reasoning levels map to Pi thinking levels', () => {

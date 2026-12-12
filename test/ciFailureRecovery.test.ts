@@ -52,3 +52,9 @@ test('disabled automation makes no GitHub requests', async () => {
     await recoverCiFailureFollowups('o', 'r', 1, 'head');
     assert.equal(paginate.mock.callCount(), 0);
 });
+test('never recovers a failing ProPR review check run or commit status as CI', async () => {
+    checks = [check('ProPR review'), check('build')];
+    statuses = [{ context: 'ProPR review', state: 'failure' }];
+    await recoverCiFailureFollowups('o', 'r', 1, 'head');
+    assert.deepEqual(posted.map(p => p.evidence.source), ['check-run:build']);
+});

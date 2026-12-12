@@ -87,7 +87,13 @@ export const triggerReindexAll = async (ignoreCooldown = false): Promise<Trigger
 
 // Agent Tank settings API
 export interface AgentTankSettingsResponse { mode?: AgentTankMode; enabled: boolean; url: string; }
-export interface AgentTankStatusResponse { available: boolean; mode?: AgentTankMode; reason?: string; }
+export interface AgentTankStatusResponse {
+  available: boolean;
+  mode?: AgentTankMode;
+  reason?: string;
+  /** Bundled mode: why the usage probe cannot run here or why its last run failed. */
+  detail?: string;
+}
 
 export const getAgentTankSettings = async (): Promise<AgentTankSettingsResponse> => {
   const response = await apiFetch(`${API_BASE_URL}/api/config/agent-tank`, { credentials: 'include' });
@@ -149,13 +155,22 @@ export interface AgentUsageData {
     fiveHour?: { percentUsed: number; resetsIn?: string };
   } | null;
   error?: string | null;
+  /** Set when the row carries no usage because the provider rejected the account's login. */
+  authError?: 'expired';
   isRefreshing?: boolean;
 }
 
 export interface AgentTankUsageResponse {
   enabled: boolean;
+  mode?: string;
   agents?: Record<string, AgentUsageData>;
+  /** Bundled mode: agent -> when its row was measured (ISO 8601). */
+  measuredAt?: Record<string, string>;
+  /** Bundled mode: agents shown from their last measurement because the latest probe measured nothing. */
+  stale?: string[];
   error?: string;
+  /** Why the latest probe measured nothing (bundled mode). */
+  detail?: string;
 }
 
 export const getAgentTankUsage = async (
@@ -208,6 +223,8 @@ export interface AgentTankDetectResponse {
   mode?: AgentTankMode;
   url?: string;
   reason?: string;
+  /** Whether bundled mode can run on this deployment, and why not. */
+  bundled?: { supported: boolean; transports: string[]; reason?: string };
 }
 
 export const detectAgentTank = async (): Promise<AgentTankDetectResponse> => {

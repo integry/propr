@@ -18,7 +18,8 @@ import {
   generateCorrelationId,
   withRetry,
   retryConfigs,
-  parseContextConfigRecord
+  parseContextConfigRecord,
+  ensureEpicTrackingIssue
 } from '@propr/core';
 import { agentSupportsSavedModel, currentAntigravityModel, currentOpenCodeModel, retiredOpenCodeModelLabel } from '@propr/shared';
 
@@ -370,6 +371,9 @@ export async function getOrCreateEpicLabel(params: GetOrCreateEpicLabelParams): 
   // Check if epic label already exists in context_config
   if (contextConfig?.epicLabel && typeof contextConfig.epicLabel === 'string') {
     labelLogger.info({ epicLabel: contextConfig.epicLabel }, 'Using existing epic label from draft');
+    // A start after the epic was set up (another issue, a retry) creates the tracking issue only if
+    // the plan has none yet; the stored number is the once-guard.
+    await setUpEpicTrackingIssue(params);
     return contextConfig.epicLabel;
   }
 
@@ -413,5 +417,18 @@ export async function getOrCreateEpicLabel(params: GetOrCreateEpicLabelParams): 
     }
   }
 
+  await setUpEpicTrackingIssue(params);
   return epicLabelName;
+}
+
+/**
+ * Creates the plan's GitHub tracking issue when `epic_tracking_issue_enabled` is on and the plan
+ * has none yet. Best effort: a failure is logged and the plan starts without one.
+ */
+async function setUpEpicTrackingIssue(params: GetOrCreateEpicLabelParams): Promise<void> {
+  if (!params.db) return;
+  await ensureEpicTrackingIssue(
+    { draftId: params.draftId, owner: params.owner, repo: params.repo },
+    { database: params.db, log: params.labelLogger }
+  );
 }

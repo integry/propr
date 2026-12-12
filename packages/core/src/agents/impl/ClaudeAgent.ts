@@ -4,6 +4,7 @@ import { prepareAgentGitAccess, prepareAnalysisGitAccess } from '../agentGitAcce
 
 import logger from '../../utils/logger.js';
 import { isAgentCapacityError } from '../agentCapacity.js';
+import { noteClaudeRunAuthOutcome, withClaudeRunLogin } from '../credentials/agentAuthFailures.js';
 import {
     Agent,
     AgentConfig,
@@ -105,6 +106,8 @@ function warnIfAnswerContinued(claudeOutput: ClaudeOutput, analysisText: string,
 export class ClaudeAgent implements Agent {
     readonly config: AgentConfig;
     readonly goalCapable = true;
+    /** analyze() honours readOnlyWorkspacePath with runtime-enforced read-only repository tools. */
+    readonly readOnlyRepositoryInspection = true;
     private readonly maxTurns: number;
     private readonly timeoutMs: number;
 
@@ -116,7 +119,10 @@ export class ClaudeAgent implements Agent {
 
     /** Executes a task that modifies files in the worktree. */
     async executeTask(options: AgentTaskOptions): Promise<AgentExecutionResult> {
-        return executeWithExtensions(this.config, options, prepared => this.executeTaskWithoutExtensions(prepared));
+        const { result, login } = await withClaudeRunLogin(this.config,
+            () => executeWithExtensions(this.config, options, prepared => this.executeTaskWithoutExtensions(prepared)));
+        await noteClaudeRunAuthOutcome(this.config, result, login);
+        return result;
     }
 
     private async executeTaskWithoutExtensions(options: AgentTaskOptions): Promise<AgentExecutionResult> {
@@ -309,6 +315,12 @@ export class ClaudeAgent implements Agent {
 
     /** Runs a lightweight, read-only analysis for planning, summarization, and PR reviews. */
     async analyze(prompt: string, options?: AnalyzeOptions): Promise<AnalysisResult> {
+        const { result, login } = await withClaudeRunLogin(this.config, () => this.runAnalysis(prompt, options));
+        await noteClaudeRunAuthOutcome(this.config, result, login);
+        return result;
+    }
+
+    private async runAnalysis(prompt: string, options?: AnalyzeOptions): Promise<AnalysisResult> {
         const { context, model, taskId, taskNumber, prNumber, executionType, correlationId, repository, metadata, timeoutMs, responseFormat = 'text', reasoningLevel, useConfiguredReasoningLevel = false, suppressLlmLog, readOnlyWorkspacePath, allowReadOnlyCommands = false } = options || {};
         const startTime = Date.now();
 

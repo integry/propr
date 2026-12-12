@@ -2,10 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { type SpriteInventory, spriteGone } from './spritesInventory.js';
-import path from 'node:path';
 import logger from '../../../utils/logger.js';
 import type { Sprite, SpritesClient, StreamMessage } from '@fly/sprites';
-import { projectRoot, readSpritesCliPins, type SpritesCliPins } from './spritesCliPins.js';
+import { readSpritesCliPins, spriteSetupUploads, type SpritesCliPins } from './spritesCliPins.js';
 import { sameSpriteNetworkPolicy, OPEN_SPRITE_NETWORK_POLICY } from './spritesNetwork.js';
 import { installSpritePackageServers } from './spritesPackageServers.js';
 import {
@@ -17,6 +16,7 @@ import { startupStep } from '../startupStep.js';
 import { checkAgentRuntimePackagesBeforeInstall } from '../agentRuntimePackageIndex.js';
 import { installSpriteRuntimePackages, type SpritePackageSource } from './spritesPackageBase.js';
 import { agentRuntimePackagesDigest } from '../agentRuntimePackageProfile.js';
+import { reportSpriteSetupOutput } from './spritesSetupOutput.js';
 
 export { startupStep, SpritePoolCapacityError, readSpritesCliPins, type Slot, type SpritesCliPins };
 
@@ -40,11 +40,6 @@ async function complete(stream: AsyncIterable<StreamMessage>) {
     }
     if (!finished) throw new Error('Sprite checkpoint operation ended before completion');
 }
-
-const setupFiles = ['sprites-agent-setup.sh', 'sprites-launcher.py', 'sprites-mcp-forward.sh', 'gh-wrapper.sh', 'extension-stdio-bridge.mjs',
-    'claude-entrypoint.sh', 'codex-entrypoint.sh', 'antigravity-entrypoint.sh', 'opencode-entrypoint.sh', 'vibe-entrypoint.sh',
-    'pi-entrypoint.sh', 'pi-credentials.py', 'oauth_refresh_policy.py', 'privileged-post-task.sh', 'task-file-transfer.py', 'opencode-credentials.py',
-    'opencode-run.sh', 'vibe-prompt-file-runner.py'];
 
 export class SpritePool {
     private idle: Slot[] = [];
@@ -101,15 +96,13 @@ export class SpritePool {
             const fs = sprite.filesystem();
             const dir = '/var/tmp/propr-setup';
             await step(() => fs.mkdir(dir, { mode: 0o700 }));
-            for (const file of setupFiles) {
-                await step(() => fs.writeFile(dir + '/' + file, readFileSync(path.join(projectRoot(), 'scripts', file))));
+            for (const [file, source] of spriteSetupUploads()) {
+                await step(() => fs.writeFile(dir + '/' + file, readFileSync(source)));
             }
             const pins = Object.entries(readSpritesCliPins()).map(([name, value]) => `${name}=${value}`);
             const { stderr } = await step(() => sprite.execFile('sudo', ['-n', 'env', ...pins, '/bin/bash', dir + '/sprites-agent-setup.sh', dir],
                 { signal, timeout: 20 * 60_000 }));
-            const warningPrefix = 'ProPR Sprite setup: Warning: ';
-            stderr.toString().split('\n').filter(line => line.startsWith(warningPrefix))
-                .forEach(line => logger.warn({ sprite: sprite.name }, line.slice(warningPrefix.length)));
+            reportSpriteSetupOutput(sprite.name, stderr.toString());
             // Instance runtime packages go into the clean checkpoint, so every run on this Sprite has them.
             const packageInstallMs = await installSpriteRuntimePackages(this.loadPackages, sprite, packages, signal);
             // Package MCP servers go into the clean checkpoint too, after the runtime packages they may need.

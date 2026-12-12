@@ -34,7 +34,7 @@ export async function repositoryNotificationsEnabled(repository: string): Promis
 }
 
 /** The plan's owner and every instance member, as the Inbox projection addresses repository notifications. */
-async function recipientsFor(database: Knex, draft: Draft): Promise<Array<{ userId: string; pushEnabled: boolean }>> {
+export async function recipientsFor(database: Knex, draft: Draft): Promise<Array<{ userId: string; pushEnabled: boolean }>> {
   const members = await database.schema.hasTable('instance_members')
     ? await database('instance_members').distinct('github_user_id') as Array<{ github_user_id?: unknown }> : [];
   const ids = new Set<string>();

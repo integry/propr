@@ -6,7 +6,7 @@ import { digest } from './store.js';
 import type { McpPrincipal } from './policy.js';
 import type { ContentBlock } from '@modelcontextprotocol/sdk/types.js';
 import { artifactsFromReceipt, failureFromReceipt } from './operationLifecycle.js';
-import { COMMAND_NOT_PICKED_UP_FAILURE, summarizeLifecycle } from './commandProgress.js';
+import { COMMAND_NOT_PICKED_UP_FAILURE, COMMAND_RECEIPT_TOOLS, summarizeLifecycle } from './commandProgress.js';
 
 const interruptionTimeoutMs = 120_000;
 const REFINEMENT_OUTCOME_UNAVAILABLE = 'REFINEMENT_OUTCOME_UNAVAILABLE';
@@ -427,7 +427,7 @@ export class McpOperations {
       artifacts: json(row.artifacts) ?? {},
       progress: json(row.progress),
     };
-    const commandReceipt = ['review_pull_request', 'fix_review_findings', 'run_ultrafix', 'start_ultrafix', 'resolve_merge_conflicts', 'comment_on_pull_request'].includes(row.tool);
+    const commandReceipt = COMMAND_RECEIPT_TOOLS.includes(row.tool);
     return { operationId: row.id, tool: row.tool, state, result: json(row.result), lifecycle: {
       ...lifecycle, ...(commandReceipt ? { summary: summarizeLifecycle(row.tool, lifecycle) } : {}),
     },

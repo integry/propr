@@ -1,10 +1,10 @@
 import { PlanIssueStatus, logger } from '@propr/core';
-import { MAX_RUN_COST_CAP_USD, withPlanIssueDependencies } from '@propr/shared';
+import { EPIC_ON_COMPLETE_VALUES, isEpicOnComplete, MAX_RUN_COST_CAP_USD, resolveEpicOnComplete, withPlanIssueDependencies, type EpicOnComplete } from '@propr/shared';
 
 // Plan issue responses carry the item id and prerequisite issue numbers.
 export { withPlanIssueDependencies };
-export interface ImplementationSettings { useEpic: boolean; autoMerge: boolean; }
-export interface ImplementationSettingsOverrides { useEpic?: boolean; autoMerge?: boolean; }
+export interface ImplementationSettings { useEpic: boolean; autoMerge: boolean; epicOnComplete: EpicOnComplete; }
+export interface ImplementationSettingsOverrides { useEpic?: boolean; autoMerge?: boolean; epicOnComplete?: EpicOnComplete; }
 export interface ResolvedUltrafixSettings { runUltrafix: boolean; ultrafixGoal: number | null; ultrafixMaxCycles: number | null; }
 export interface PersistedIssueUltrafixSettings { runUltrafix: boolean | null; ultrafixGoal: number | null; ultrafixMaxCycles: number | null; }
 export interface UpdateIssueRequestBody {
@@ -111,16 +111,20 @@ function validateOptionalBoolean(value: unknown, fieldName: string): string | nu
 }
 
 export function parseImplementationSettingsOverrides(
-  reqBody: { useEpic?: unknown; autoMerge?: unknown }
+  reqBody: { useEpic?: unknown; autoMerge?: unknown; epicOnComplete?: unknown }
 ): { settings: ImplementationSettingsOverrides; error: string | null } {
   const useEpicError = validateOptionalBoolean(reqBody.useEpic, 'useEpic');
   if (useEpicError) return { settings: {}, error: useEpicError };
   const autoMergeError = validateOptionalBoolean(reqBody.autoMerge, 'autoMerge');
   if (autoMergeError) return { settings: {}, error: autoMergeError };
+  if (reqBody.epicOnComplete !== undefined && !isEpicOnComplete(reqBody.epicOnComplete)) {
+    return { settings: {}, error: `epicOnComplete must be one of: ${EPIC_ON_COMPLETE_VALUES.join(', ')}` };
+  }
   return {
     settings: {
       ...(reqBody.useEpic !== undefined ? { useEpic: reqBody.useEpic as boolean } : {}),
-      ...(reqBody.autoMerge !== undefined ? { autoMerge: reqBody.autoMerge as boolean } : {})
+      ...(reqBody.autoMerge !== undefined ? { autoMerge: reqBody.autoMerge as boolean } : {}),
+      ...(reqBody.epicOnComplete !== undefined ? { epicOnComplete: reqBody.epicOnComplete as EpicOnComplete } : {})
     },
     error: null
   };
@@ -132,7 +136,8 @@ export function resolveImplementationSettings(
 ): ImplementationSettings {
   return {
     useEpic: reqBody.useEpic ?? (contextConfig?.useEpic === true),
-    autoMerge: reqBody.autoMerge ?? (contextConfig?.autoMerge === true)
+    autoMerge: reqBody.autoMerge ?? (contextConfig?.autoMerge === true),
+    epicOnComplete: reqBody.epicOnComplete ?? resolveEpicOnComplete(contextConfig?.epicOnComplete)
   };
 }
 

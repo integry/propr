@@ -13,7 +13,7 @@ import { agentResultToClaudeResponse } from './prCommentJobUtils.js';
 import { isGenericPrTitleText, selectFallbackSummaryLine } from './prTaskTitleHelpers.js';
 import type { Redis } from 'ioredis';
 import type { GitHubToken } from './githubTypes.js';
-import { extractDeclinedFindings, stripStatusSlot, type ReasoningLevel } from '@propr/shared';
+import { extractDeclinedFindings, extractValidatedFindings, stripStatusSlot, type ReasoningLevel } from '@propr/shared';
 
 const MAX_GENERATED_SUBTITLE_LENGTH = 140;
 const DEFAULT_TITLE_GENERATION_TIMEOUT_MS = 30_000;
@@ -312,7 +312,14 @@ export interface AgentExecutionParams {
     onContainerInfo?: (containerId: string, containerName: string) => Promise<void>;
     /** Library items for an implementation follow-up, resolved at launch. */
     extensions?: AgentExtensionRequest;
+    /**
+     * The runtime kind recorded for this launch (the follow-up handoff's). The
+     * launch is refused if the resolved agent would run anywhere else, so the
+     * recorded runtime is always the one liveness probes must ask.
+     */
+    expectedRuntime?: string;
 }
+
 
 export async function resolveAndExecuteAgent(params: AgentExecutionParams): Promise<{ claudeResult: ClaudeCodeResponse; agentType: string }> {
     const { llm, worktreePath, branchName, prompt, pullRequestNumber, repoOwner, repoName, taskId, stateManager, correlatedLogger, githubToken, redisClient, reasoningLevel } = params;
@@ -323,6 +330,13 @@ export async function resolveAndExecuteAgent(params: AgentExecutionParams): Prom
 
     if (!agent) {
         throw new Error(`Agent not found for alias: ${agentAlias}`);
+    }
+    if (params.expectedRuntime !== undefined) {
+        const { resolveAgentRuntimeKind } = await import('@propr/core');
+        const launchRuntime = resolveAgentRuntimeKind(agent.config);
+        if (launchRuntime !== params.expectedRuntime) {
+            throw new Error(`Agent ${agentAlias} would launch on runtime "${launchRuntime}", not the recorded "${params.expectedRuntime}"; the launch is refused`);
+        }
     }
 
     correlatedLogger.info({
@@ -368,6 +382,9 @@ export async function resolveAndExecuteAgent(params: AgentExecutionParams): Prom
     // Decline lines are taken out of the final message before any summary is chosen from it.
     const declined = extractDeclinedFindings(agentResult.summary);
     if (declined.reports.length > 0) agentResult.summary = declined.prose;
+    // A `/validate` run's verdict lines are taken out the same way.
+    const validated = extractValidatedFindings(agentResult.summary);
+    if (validated.reports.length > 0) agentResult.summary = validated.prose;
     // Implementation follow-ups publish a summary and commit subject: one small call picks it.
     const published = params.applyRepositoryWorkflow
         ? await applyRunSummarySelection(agentResult, { taskId, issueRef: { number: pullRequestNumber, repoOwner, repoName }, prNumber: pullRequestNumber, commitSubject: {} })
@@ -377,6 +394,7 @@ export async function resolveAndExecuteAgent(params: AgentExecutionParams): Prom
         claudeResult: {
             ...agentResultToClaudeResponse(published), agentAlias: agent.config.alias,
             ...(declined.reports.length > 0 && { declinedFindings: declined.reports }),
+            ...(validated.reports.length > 0 && { validatedFindings: validated.reports }),
         },
         agentType: agent.config.type,
     };

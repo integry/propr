@@ -90,6 +90,8 @@ export function formatRuntimeLines(runtime: AdmissionRuntime | null | undefined,
     if (network.refusal) lines.push(`  ${network.refusal}`);
   }
   lines.push(`  ProPR MCP: ${mcp.transport}. ${mcp.reason}`);
+  const previews = runtime.visualPreviews;
+  if (previews) lines.push(`  Visual previews: images ${previews.images}, video ${previews.video}. ${previews.reason}`);
   return lines;
 }
 

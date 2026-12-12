@@ -84,8 +84,8 @@ describe('Pi login descriptor', () => {
 
   test('derives login providers from Pi model ids, default model first', () => {
     assert.deepEqual(getPiLoginProviders([
-      'pi-anthropic/claude-opus-5-5', 'pi-openrouter/mistralai/devstral-2512', 'pi:pi-anthropic/claude-sonnet-5-5', 'gpt-6-luna',
-    ], 'pi-openrouter/mistralai/devstral-2512'), ['openrouter', 'anthropic']);
+      'pi-anthropic/claude-opus-5-5', 'pi-openrouter/mistralai/mistral-medium-3-5', 'pi:pi-anthropic/claude-sonnet-5-5', 'gpt-6-luna',
+    ], 'pi-openrouter/mistralai/mistral-medium-3-5'), ['openrouter', 'anthropic']);
     assert.deepEqual(getPiLoginProviders(['anthropic/claude-opus-5-5'], 'OpenAI-Codex/gpt-6.2-astra'), ['openai-codex', 'anthropic']);
     assert.deepEqual(getPiLoginProviders([]), []);
   });

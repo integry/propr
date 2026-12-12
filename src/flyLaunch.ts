@@ -10,7 +10,8 @@
  *      once and stored there with mode 0600 (flyLaunch/bootSecrets.ts).
  *   2. While the instance is unconfigured, the first-visit setup wizard runs
  *      on the API port, bound to a one-time setup code printed to the logs
- *      (flyLaunch/setupWizard.ts).
+ *      and reprinted every minute until claimed (flyLaunch/setupWizard.ts,
+ *      flyLaunch/setupCodeAnnouncer.ts).
  *   3. What the wizard saved, and the env `propr deploy fly` derives from the
  *      app name, fill the variables the environment leaves unset.
  *   4. The control plane starts in this process (allInOne.ts); migrations run
@@ -26,7 +27,8 @@ import { createFlySetupSession, type FlySetupSession } from '../packages/api/fly
 import { ensureBootSecrets, flyLaunchEnablesMcp } from './flyLaunch/bootSecrets.js';
 import { applyLaunchEnv, launchPublicUrl, readLaunchConfig, setupRequired, writeLaunchConfig } from './flyLaunch/launchConfig.js';
 import { createLaunchStore, launchStoreDir } from './flyLaunch/launchStore.js';
-import { createSetupAccess, formatSetupCode } from './flyLaunch/setupAccess.js';
+import { createSetupAccess } from './flyLaunch/setupAccess.js';
+import { announceSetupCode, reportClaims } from './flyLaunch/setupCodeAnnouncer.js';
 import { runSetupWizard } from './flyLaunch/setupWizard.js';
 
 const log = (message: string): void => console.log(message);
@@ -43,28 +45,26 @@ export async function prepareFlyLaunch(env: NodeJS.ProcessEnv = process.env, das
     if (setupRequired(config, startEnv)) {
         const publicUrl = launchPublicUrl(env);
         const access = createSetupAccess(store);
-        const code = access.issueCode();
-        if (code) {
-            log('fly-launch: ======================================================');
-            log(`fly-launch: ProPR setup code: ${formatSetupCode(code)}`);
-            log(`fly-launch: open ${publicUrl}/setup and enter it to set up this instance.`);
-            log('fly-launch: ======================================================');
-        } else {
-            log(`fly-launch: setup at ${publicUrl}/setup was already claimed by a browser; continue there`);
+        // Reprinted every minute until claimed, so it stays near the end of Fly's Live Logs.
+        const announcer = announceSetupCode({ access, publicUrl, log });
+        try {
+            config = await runSetupWizard({
+                // A claim stops the reprints at once and is reported a single time.
+                store, access: reportClaims(access, announcer), publicUrl, dashboardSession,
+                controlPlaneApp: env.FLY_APP_NAME?.trim(),
+                // As the control plane will see them: a Fly secret wins over the derived PROPR_INSTANCE_ID.
+                ...(env.PROPR_INSTANCE_ID?.trim() ? { instanceId: env.PROPR_INSTANCE_ID.trim() } : {}),
+                ...(env.DATA_DIR?.trim() ? { dataDir: env.DATA_DIR.trim() } : {}),
+                // A Fly secret PROPR_GH_RELAY_URL wins on boot, so the relay token must come from that relay.
+                ...(env.PROPR_GH_RELAY_URL?.trim() ? { relayUrl: env.PROPR_GH_RELAY_URL.trim() } : {}),
+                // The App behind that relay, for enrollment and administrator device sign-in.
+                ...(env.PROPR_GH_DEVICE_CLIENT_ID?.trim() ? { deviceClientId: env.PROPR_GH_DEVICE_CLIENT_ID.trim() } : {}),
+                host: env.DASHBOARD_API_HOST?.trim() || '::',
+                port: Number(env.DASHBOARD_API_PORT || 4000),
+            });
+        } finally {
+            announcer.stop();
         }
-        config = await runSetupWizard({
-            store, access, publicUrl, dashboardSession,
-            controlPlaneApp: env.FLY_APP_NAME?.trim(),
-            // As the control plane will see them: a Fly secret wins over the derived PROPR_INSTANCE_ID.
-            ...(env.PROPR_INSTANCE_ID?.trim() ? { instanceId: env.PROPR_INSTANCE_ID.trim() } : {}),
-            ...(env.DATA_DIR?.trim() ? { dataDir: env.DATA_DIR.trim() } : {}),
-            // A Fly secret PROPR_GH_RELAY_URL wins on boot, so the relay token must come from that relay.
-            ...(env.PROPR_GH_RELAY_URL?.trim() ? { relayUrl: env.PROPR_GH_RELAY_URL.trim() } : {}),
-            // The App behind that relay, for enrollment and administrator device sign-in.
-            ...(env.PROPR_GH_DEVICE_CLIENT_ID?.trim() ? { deviceClientId: env.PROPR_GH_DEVICE_CLIENT_ID.trim() } : {}),
-            host: env.DASHBOARD_API_HOST?.trim() || '::',
-            port: Number(env.DASHBOARD_API_PORT || 4000),
-        });
     }
     const applied = applyLaunchEnv(env, store, config, { mcp, keyExists: existsSync });
     // A Fly secret can replace the installation or relay the wizard verified.

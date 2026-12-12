@@ -105,7 +105,7 @@ type AgentConfig = import('../packages/core/src/agents/types.js').AgentConfig;
 type AgentTaskOptions = import('../packages/core/src/agents/types.js').AgentTaskOptions;
 type AgentExecutionResult = import('../packages/core/src/agents/types.js').AgentExecutionResult;
 
-const MODEL = 'pi-openrouter/mistralai/devstral-2512';
+const MODEL = 'pi-openrouter/mistralai/mistral-medium-3-5';
 const worktreePath = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-pi-goal-worktree-'));
 fs.mkdirSync(path.join(worktreePath, '.git'));
 

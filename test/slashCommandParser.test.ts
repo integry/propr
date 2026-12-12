@@ -414,6 +414,21 @@ describe('buildCommandMeta', () => {
         });
     });
 
+    test('builds ultrafix meta with a validation mode', () => {
+        for (const mode of ['off', 'static', 'on_stall'] as const) {
+            const meta = buildCommandMeta(parseSlashCommand(`/ultrafix goal=8 validate=${mode}`)!);
+            assert.deepStrictEqual(meta, { mode: 'ultrafix', goal: 8, validation: mode, instructions: '' });
+        }
+        const upper = buildCommandMeta(parseSlashCommand('/ultrafix validate=STATIC')!);
+        assert.strictEqual((upper as { validation?: string }).validation, 'static');
+    });
+
+    test('rejects an unknown ultrafix validation mode with the list of valid ones', () => {
+        const meta = buildCommandMeta(parseSlashCommand('/ultrafix validate=always')!) as { validation?: string; error?: string };
+        assert.strictEqual(meta.validation, undefined);
+        assert.strictEqual(meta.error, "validate must be one of off, static, on_stall, got 'always'");
+    });
+
     test('builds ultrafix meta with multiline instructions', () => {
         const parsed = parseSlashCommand('/ultrafix goal=3\nFocus on the auth module')!;
         const meta = buildCommandMeta(parsed);
@@ -606,7 +621,7 @@ describe('buildCommandMeta', () => {
 
 describe('built-in command list shared with plugin commands', () => {
     test('the parser recognizes exactly the shared built-in commands, unchanged', () => {
-        assert.deepStrictEqual([...BUILT_IN_COMMAND_NAMES], ['review', 'fix', 'merge', 'switch', 'use', 'ultrafix', 'scope']);
+        assert.deepStrictEqual([...BUILT_IN_COMMAND_NAMES], ['review', 'fix', 'validate', 'merge', 'switch', 'use', 'ultrafix', 'scope']);
         for (const name of BUILT_IN_COMMAND_NAMES) {
             assert.deepStrictEqual(parseSlashCommand(`/${name} a b\nmore`), { command: name, args: ['a', 'b'], instructions: 'more' });
         }
@@ -659,5 +674,23 @@ describe('/scope', () => {
         assert.strictEqual(parseSlashCommand('please /scope this'), null);
         assert.strictEqual(parseSlashCommand('\n/scope Remove it.'), null);
         assert.strictEqual(parseSlashCommand('/scoped Remove it.'), null);
+    });
+});
+
+describe('/validate', () => {
+    test('bare /validate selects nothing by name', () => {
+        const parsed = parseSlashCommand('/validate');
+        assert.deepStrictEqual(parsed, { command: 'validate', args: [], instructions: '' });
+        assert.deepStrictEqual(buildCommandMeta(parsed!), { mode: 'validate', commandLine: '', instructions: '' });
+    });
+
+    test('finding identifiers stay on the command line, apart from the lines below it', () => {
+        const meta = buildCommandMeta(parseSlashCommand('/validate F3 F5\nUse the integration database.')!);
+        assert.deepStrictEqual(meta, { mode: 'validate', commandLine: 'F3 F5', instructions: 'Use the integration database.' });
+    });
+
+    test('/validate is a built-in command and is not taken for a longer name', () => {
+        assert.ok(BUILT_IN_COMMAND_NAMES.includes('validate'));
+        assert.strictEqual(parseSlashCommand('/validated F3'), null);
     });
 });

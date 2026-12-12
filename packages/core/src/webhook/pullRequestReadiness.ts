@@ -22,8 +22,8 @@ import {
     evaluateAutoMergeEligibilityWithReason, type AutoMergeEligibility, type AutoMergeEligibilityReason,
 } from './autoMergeEvaluation.js';
 import {
-    activeWorkGate, aiReviewGate, checksGate, decideVerdict, draftGate, humanReviewGate, mergeableGate, openGate, policyGate,
-    summarizeReview, ultrafixGate,
+    activeWorkGate, aiReviewGate, checksGate, decideVerdict, draftGate, eligibilityPolicyGate, headReviewVerdict, humanReviewGate,
+    mergeableGate, openGate, policyGate, summarizeReview, ultrafixGate,
     type HumanReviewFacts, type PullRequestState, type ReadinessGate, type ReadinessVerdict, type ReviewScoreFact, type ReviewSummary,
     type UltrafixFacts,
 } from './pullRequestReadinessGates.js';
@@ -180,7 +180,8 @@ function autoMergeInfo(pr: PullRequestFacts, ultrafixState: UltrafixState): PRAu
     return {
         state: pr.state === 'open' ? 'open' : 'closed', hasLabel: pr.labels.includes('auto-merge'), hasUltrafixLabel: pr.labels.includes('ultrafix'),
         hasActiveUltrafixLoop: ultrafixState?.active ?? false, ultrafixCompletionStatus: ultrafixState?.completionStatus ?? null,
-        ultrafixStateUnavailable: ultrafixState?.unavailable === true, isDraft: pr.draft, baseBranch: pr.base, headBranch: pr.headRef,
+        ultrafixCompletedAt: ultrafixState?.completedAt ?? null,
+        ultrafixStateUnavailable: ultrafixState?.unavailable === true, isDraft: pr.draft, baseBranch: pr.base, headBranch: pr.headRef, headSha: pr.head,
         mergeable: pr.mergeable, mergeableState: pr.mergeableState, autoMergeArmed: pr.autoMergeArmed,
     };
 }
@@ -268,8 +269,16 @@ export async function evaluatePullRequestReadiness(
 
     const { review, scoresUnavailable } = reviewFacts(scores, ratingGoal, pr.head);
     const prInfo = autoMergeInfo(pr, ultrafixState);
-    const eligibility = await evaluateAutoMergeEligibilityWithReason({ owner, repoName: repo, prNumber, prInfo, log: quietLog, readLinkedIssueLabel });
-    const policy = await readPolicy({ owner, repo, prNumber, octokit }, pr, hasLabel || issueLabel === true ? true : issueLabel === null ? null : false);
+    // The review of the head comes from the scores already read, judged as the auto-merge path judges it.
+    const readHeadReview = async () => {
+        if (scores === null || ratingGoal === null) throw new Error('review scores are unavailable');
+        return headReviewVerdict(scores, pr.head, ratingGoal);
+    };
+    const eligibility = await evaluateAutoMergeEligibilityWithReason({
+        owner, repoName: repo, prNumber, prInfo, log: quietLog, readLinkedIssueLabel, readHeadReview,
+    });
+    const requested = hasLabel || issueLabel === true ? true : issueLabel === null ? null : false;
+    const policy = await readPolicy({ owner, repo, prNumber, octokit }, pr, requested);
     const checks = checksGate(ci);
     const human = humanReviewGate(humanReviews);
     const gates: ReadinessGate[] = [
@@ -279,9 +288,14 @@ export async function evaluatePullRequestReadiness(
         mergeableGate({ mergeable: pr.mergeable, mergeableState: pr.mergeableState, othersWaiting: [checks, human].some(isUnsettled) }),
         human,
         aiReviewGate({ review, scoresUnavailable, ultrafixLabel }),
-        ultrafixGate({ labelPresent: ultrafixLabel, state: ultrafixState }),
+        ultrafixGate({
+            labelPresent: ultrafixLabel, state: ultrafixState,
+            // A failed loop the eligibility no longer refuses for was lifted by a manual review that reached the goal.
+            failureLiftedByReview: eligibility.reason !== 'ultrafix_failed' && eligibility.reason !== 'ultrafix_active',
+        }),
         activeWorkGate(activeWork),
-        policy.gate,
+        // An auto-merge request that the Ultrafix result or the head's review refuses fails here, before any merge attempt.
+        requested === true ? eligibilityPolicyGate(eligibility, policy.gate) : policy.gate,
     ];
     return {
         repository, number: prNumber, head: pr.head, base: pr.base, state: pr.state, draft: pr.draft,

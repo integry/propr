@@ -11,5 +11,5 @@
   - paragraph: Run codex mcp login propr if the add command has not already opened browser sign-in. Start a new Codex session and run /mcp to see the server.
   - paragraph:
     - text: Syntax checked against
-    - link "Codex CLI 0.171.0":
+    - link "Codex CLI 0.177.3":
       - /url: https://developers.openai.com/codex/mcp

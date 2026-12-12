@@ -38,6 +38,8 @@ export interface ProcessingState {
     octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>> | null;
     localRepoPath: string | undefined;
     worktreeInfo: WorktreeInfo | undefined;
+    /** Set when a reviewer read the worktree: the job's cleanup always removes it. */
+    disposableWorktree?: boolean;
     claudeResult: ClaudeCodeResponse | null;
     authorsText: string;
     unprocessedComments: UnprocessedComment[];
@@ -224,7 +226,7 @@ async function completePendingPublication(
         repoOwner: originalContext.repoOwner, repoName: originalContext.repoName,
         pullRequestNumber: originalContext.pullRequestNumber, correlatedLogger: context.correlatedLogger,
         correlationId: originalContext.correlationId, declinedFindings: result.declinedFindings,
-        unresolvedFindings: result.unresolvedFindings,
+        unresolvedFindings: result.unresolvedFindings, publishedFixCommit: result.commitHash, blocked: result.blocked,
     });
     const completedIds = new Set(completion.instructionCommentIds);
     context.commentsToProcess = context.commentsToProcess.filter(comment => !completedIds.has(comment.id));

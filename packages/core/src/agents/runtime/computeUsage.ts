@@ -127,6 +127,32 @@ export function attachComputeUsage<T extends { computeUsage?: AgentRunComputeUsa
     return target;
 }
 
+const sumOrNull = (values: Array<number | null | undefined>): number | null =>
+    values.every(value => typeof value === 'number') ? (values as number[]).reduce((total, value) => total + value, 0) : null;
+
+/**
+ * The compute usage of several runs that make up one attempt (an Antigravity
+ * goal's invocations on a remote runtime): times and costs add up, peak memory
+ * is the highest; a measure any run lacks is unknown for the whole, and the
+ * average memory is weighted by wall time.
+ */
+export function sumComputeUsage(usages: ReadonlyArray<AgentRunComputeUsage>): AgentRunComputeUsage | undefined {
+    if (!usages.length) return undefined;
+    if (usages.length === 1) return usages[0];
+    const wallTimeMs = usages.reduce((total, usage) => total + usage.wallTimeMs, 0);
+    const averages = sumOrNull(usages.map(usage => usage.avgMemoryBytes === null ? null : usage.avgMemoryBytes * usage.wallTimeMs));
+    const sources = new Set(usages.map(usage => usage.costSource));
+    return {
+        runtime: usages[0].runtime,
+        wallTimeMs,
+        cpuSeconds: sumOrNull(usages.map(usage => usage.cpuSeconds)),
+        peakMemoryBytes: usages.some(usage => usage.peakMemoryBytes === null) ? null : Math.max(...usages.map(usage => usage.peakMemoryBytes!)),
+        avgMemoryBytes: averages === null || !wallTimeMs ? null : averages / wallTimeMs,
+        costUsd: sumOrNull(usages.map(usage => usage.costUsd)),
+        costSource: sources.size === 1 ? usages[0].costSource : null,
+    };
+}
+
 const finiteOrNull = (value: unknown): number | null =>
     typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
 

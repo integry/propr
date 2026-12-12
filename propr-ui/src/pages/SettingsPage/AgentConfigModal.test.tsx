@@ -3,6 +3,7 @@ import { describe, it, expect, vi } from 'vitest';
 import AgentConfigModal from './AgentConfigModal';
 import { AGENT_DEFAULTS, AGENT_MODELS } from '../../config/modelDefinitions';
 import { getManagedAgentConfigPath } from '@propr/shared';
+import { buildSelectableModels } from './modelSelectionHelpers';
 
 vi.mock('../../api/agentVersionApi', () => ({
   getAgentVersions: vi.fn().mockResolvedValue({
@@ -30,8 +31,8 @@ describe('AgentConfigModal', () => {
     render(<AgentConfigModal
       agent={{ id: 'migrated', type: 'antigravity', alias: 'antigravity', enabled: true,
         dockerImage: 'propr/agent:latest', configPath: '~/.gemini',
-        supportedModels: ['antigravity-gemini-3.8-flash', 'antigravity-claude-opus-5.5'],
-        defaultModel: 'antigravity-gemini-3.8-flash', modelCustomLabels: labels }}
+        supportedModels: ['antigravity-gemini-4-hydrogen', 'antigravity-claude-opus-5.5'],
+        defaultModel: 'antigravity-gemini-4-hydrogen', modelCustomLabels: labels }}
       existingAliases={[]} onClose={vi.fn()} onSave={onSave}
     />);
     fireEvent.change(screen.getByLabelText('ID / Alias'), { target: { value: 'edited-antigravity' } });
@@ -255,12 +256,12 @@ describe('AgentConfigModal', () => {
  it('offers one Antigravity entry per model with model-specific reasoning choices', () => {
     render(<AgentConfigModal agent={null} existingAliases={[]} onClose={vi.fn()} onSave={vi.fn()} />);
     fireEvent.click(screen.getByRole('button', { name: /^Antigravity$/ }));
-    const flash = screen.getByLabelText('Reasoning level for Antigravity Gemini 3.8 Flash');
-    expect(flash).toHaveValue('');
-    expect(Array.from(flash.querySelectorAll('option')).map(option => option.value)).toEqual(['', 'low', 'medium', 'high']);
-    for (const name of ['Argon', 'Carbon']) {
-      const select = screen.getByLabelText(`Reasoning level for Antigravity Gemini 4 ${name}`);
-      expect(Array.from(select.querySelectorAll('option')).map(option => option.value)).toEqual(['', 'low', 'medium', 'high']);
+    const carbon = screen.getByLabelText('Reasoning level for Antigravity Gemini 4 Carbon');
+    expect(carbon).toHaveValue('');
+    expect(Array.from(carbon.querySelectorAll('option')).map(option => option.value)).toEqual(['', 'low', 'medium', 'high']);
+    for (const retired of ['Gemini 4 Argon', 'Gemini 3.8 Flash']) {
+      expect(screen.queryByText(`Antigravity ${retired}`)).not.toBeInTheDocument();
+      expect(screen.queryByLabelText(`Reasoning level for Antigravity ${retired}`)).not.toBeInTheDocument();
     }
     // Gemini 4 Hydrogen and Neon also offer XHigh, labelled as supported.
     for (const name of ['Hydrogen', 'Neon']) {
@@ -273,3 +274,61 @@ describe('AgentConfigModal', () => {
     expect(Array.from(oss.querySelectorAll('option')).map(option => option.value)).toEqual(['', 'medium']);
     expect(screen.queryByText('Antigravity Claude Opus 5.5 High')).not.toBeInTheDocument();
  });
+
+describe('AgentConfigModal default model selection', () => {
+  const models = buildSelectableModels('claude', []).slice(0, 3);
+  const [first, second, third] = models;
+  const renderClaude = (defaultModel?: string, supportedModels: string[] = []) => {
+    const onSave = vi.fn();
+    render(
+      <AgentConfigModal
+        agent={{
+          id: 'agent-claude-2', type: 'claude', alias: 'claude2', enabled: true,
+          dockerImage: AGENT_DEFAULTS.claude.dockerImage, configPath: AGENT_DEFAULTS.claude.configPath,
+          supportedModels, defaultModel,
+        }}
+        existingAliases={['claude2']}
+        onClose={vi.fn()}
+        onSave={onSave}
+      />
+    );
+    return onSave;
+  };
+  const defaultRadio = (name: string) => screen.getByRole('radio', { name: `Set ${name} as default` });
+  const save = () => fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+
+  it('makes the first enabled model the default', () => {
+    const onSave = renderClaude();
+    fireEvent.click(screen.getByRole('checkbox', { name: second.name }));
+    expect(defaultRadio(second.name)).toBeChecked();
+    save();
+    expect(onSave.mock.calls[0][0]).toMatchObject({ supportedModels: [second.id], defaultModel: second.id });
+  });
+
+  it('picks the first model when Select all runs without a default', () => {
+    const onSave = renderClaude();
+    fireEvent.click(screen.getByRole('button', { name: 'Select all' }));
+    expect(defaultRadio(first.name)).toBeChecked();
+    save();
+    expect(onSave.mock.calls[0][0]).toMatchObject({ defaultModel: first.id });
+  });
+
+  it('falls back to the next enabled model when the default is deselected', () => {
+    const onSave = renderClaude(first.id, [first.id, second.id]);
+    fireEvent.click(screen.getByRole('checkbox', { name: first.name }));
+    expect(defaultRadio(second.name)).toBeChecked();
+    save();
+    expect(onSave.mock.calls[0][0]).toMatchObject({ supportedModels: [second.id], defaultModel: second.id });
+  });
+
+  it('keeps a chosen default when other models are toggled', () => {
+    const onSave = renderClaude(first.id, [first.id, second.id]);
+    fireEvent.click(defaultRadio(second.name));
+    fireEvent.click(screen.getByRole('checkbox', { name: third.name }));
+    fireEvent.click(screen.getByRole('checkbox', { name: first.name }));
+    fireEvent.click(screen.getByRole('button', { name: 'Select all' }));
+    expect(defaultRadio(second.name)).toBeChecked();
+    save();
+    expect(onSave.mock.calls[0][0]).toMatchObject({ defaultModel: second.id });
+  });
+});

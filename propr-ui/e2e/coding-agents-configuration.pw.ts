@@ -69,10 +69,10 @@ test('adding Pi logs in first, discovers models and saves a ready default', asyn
 
   const editor = page.getByRole('dialog', { name: 'Edit models for pi' });
   const provider = editor.getByRole('region', { name: 'OpenAI (ChatGPT subscription)' });
-  const model = provider.getByRole('checkbox', { name: 'Pi GPT-6.2 Astra' });
+  const model = provider.getByRole('checkbox', { name: 'Pi GPT-6.3 Astra' });
   await expect(model).not.toBeChecked();
   await model.check();
-  await expect(provider.getByRole('radio', { name: 'Set Pi GPT-6.2 Astra as default' })).toBeChecked();
+  await expect(provider.getByRole('radio', { name: 'Set Pi GPT-6.3 Astra as default' })).toBeChecked();
   await expect(editor.getByText('Available after login').locator('..')).not.toHaveAttribute('open');
   await capture(page, editor, 'pi-discovered-models');
   await editor.getByRole('button', { name: 'Save Changes' }).click();
@@ -110,7 +110,7 @@ test('Pi shows model readiness after logging in to a provider other than the def
   await expect(provider).toHaveValue('anthropic');
   await expect(dialog.getByText('Unlocks Pi Claude Opus 5.5, Pi Claude Sonnet 5.5.')).toBeVisible();
   await provider.selectOption('openai-codex');
-  await expect(dialog.getByText('Unlocks Pi GPT-6.2 Astra.')).toBeVisible();
+  await expect(dialog.getByText('Unlocks Pi GPT-6.3 Astra, Pi GPT-6.2 Astra.')).toBeVisible();
   await dialog.getByRole('button', { name: 'Start login' }).click();
   const editor = page.getByRole('dialog', { name: 'Edit models for pi' });
   const checking = editor.getByRole('status').filter({ hasText: 'Checking models…' });
@@ -122,14 +122,14 @@ test('Pi shows model readiness after logging in to a provider other than the def
     releaseDiscovery();
   }
   await expect(checking).toHaveCount(0);
-  await expect(editor.getByRole('button', { name: 'Make Pi GPT-6.2 Astra the default' })).toBeVisible();
+  await expect(editor.getByRole('button', { name: 'Make Pi GPT-6.3 Astra the default' })).toBeVisible();
   await editor.getByRole('button', { name: 'Cancel' }).click();
 
   await expect(alert).toContainText('Default model needs login');
   await expect(alert).toContainText('Credentials are available for OpenAI (ChatGPT subscription).');
   await expect(alert).toContainText('To use the default model, Pi Claude Opus 5.5, log in to Anthropic.');
   await card.getByRole('button', { name: 'Expand pi models' }).click();
-  await expect(card.getByRole('button', { name: /Select Pi GPT-6.2 Astra.*Ready/ })).toBeEnabled();
+  await expect(card.getByRole('button', { name: /Select Pi GPT-6.3 Astra.*Ready/ })).toBeEnabled();
   await expect(card.getByRole('button', { name: /Select Pi Claude Opus 5.5/ })).toBeEnabled();
   await card.getByRole('button', { name: 'Check again' }).click();
   const disclosure = card.getByText('Available after login', { exact: false });
@@ -144,7 +144,7 @@ test('Pi shows model readiness after logging in to a provider other than the def
   await capture(page, dialog, 'pi-login-provider');
   await dialog.getByRole('button', { name: 'Cancel' }).click();
   await card.getByRole('button', { name: 'Edit models', exact: true }).click();
-  await editor.getByRole('button', { name: 'Make Pi GPT-6.2 Astra the default' }).click();
+  await editor.getByRole('button', { name: 'Make Pi GPT-6.3 Astra the default' }).click();
   await editor.getByRole('button', { name: 'Save Changes' }).click();
   await expect(editor).toHaveCount(0);
   expect(saved()?.defaultModel).toBe(piAstra);
@@ -170,7 +170,7 @@ test('clearing a saved Pi key disables its default and allows switching to a sto
   await capture(page, discovery, 'pi-default-after-saved-key-removal');
   await editor.getByText('Available after login').click();
   await expect(editor.getByRole('radio', { name: 'Set Pi Gemini 4 Argon as default' })).toBeDisabled();
-  await editor.getByRole('button', { name: 'Make Pi GPT-6.2 Astra the default' }).click();
+  await editor.getByRole('button', { name: 'Make Pi GPT-6.3 Astra the default' }).click();
   await editor.getByRole('button', { name: 'Save Changes' }).click();
   await expect(editor).toHaveCount(0);
   expect(saved()?.defaultModel).toBe(piAstra);
@@ -300,18 +300,18 @@ for (const [name, width] of [['desktop', 1440], ['mobile', 320]] as const) {
       await expect(antigravityCard.getByRole('button', { name: `Copy ${model.shortAlias}`, exact: true })).toHaveCount(1);
     }
     await expect(antigravityCard.getByRole('button', { name: /^Copy / })).toHaveCount(AGENT_MODELS.antigravity.length);
-    await expect(antigravityCard.getByRole('button', { name: /^Copy (flash36|flash37|pro)$/ })).toHaveCount(0);
+    await expect(antigravityCard.getByRole('button', { name: /^Copy (flash36|flash37|flash38|argon|pro)$/ })).toHaveCount(0);
     await capture(page, antigravityCard, `antigravity-models-${name}`);
-    await expect(configuration.getByRole('button', { name: 'Copy flash38', exact: true })).toBeVisible();
+    await expect(configuration.getByRole('button', { name: 'Copy hydrogen', exact: true })).toBeVisible();
     await configuration.getByRole('button', { name: 'Collapse claude models' }).click();
     await expect(opusAlias).toBeHidden();
-    await expect(configuration.getByRole('button', { name: 'Copy flash38', exact: true })).toBeVisible();
+    await expect(configuration.getByRole('button', { name: 'Copy hydrogen', exact: true })).toBeVisible();
     await configuration.getByRole('button', { name: 'More actions for antigravity' }).click();
     await expect(configuration.getByRole('menuitem', { name: 'Log in' })).toBeFocused();
     const [menu, trigger, firstModel] = await Promise.all([
       configuration.getByRole('menu').boundingBox(),
       configuration.getByRole('button', { name: 'More actions for antigravity' }).boundingBox(),
-      configuration.getByRole('button', { name: 'Copy flash38', exact: true }).locator('xpath=../..').boundingBox(),
+      configuration.getByRole('button', { name: 'Copy hydrogen', exact: true }).locator('xpath=../..').boundingBox(),
     ]);
     expect(menu!.y).toBeGreaterThanOrEqual(trigger!.y + trigger!.height);
     expect(Math.abs(menu!.x + menu!.width - trigger!.x - trigger!.width)).toBeLessThanOrEqual(1);

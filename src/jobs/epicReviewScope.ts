@@ -2,6 +2,7 @@
  * Resolves the objective and epic plan scope a pull request review runs against,
  * and keeps it across Ultrafix cycles.
  */
+import type { EpicCoverage } from './epicCoverageGit.js';
 import type { Logger } from 'pino';
 import type { Job } from 'bullmq';
 import type { Redis } from 'ioredis';
@@ -12,6 +13,7 @@ import { retainOriginalReviewScope } from './ultrafixReviewScope.js';
 import { buildEpicReviewObjective, formatEpicReviewPlan, formatEpicReviewScope, partialEpicReviewLine, type EpicReviewScopeText } from './epicReviewPrompt.js';
 import { collectEpicSeams, type EpicSeams, type EpicSeamsGitHub } from './epicReviewSeams.js';
 import { formatEpicCarriedFindings, loadEpicCarriedFindings, selectEpicCarriedIssues } from './epicCarriedFindings.js';
+import { epicScopeExclusionSources, type EpicScopeExclusions } from './reviewScopeExclusions.js';
 
 /**
  * An epic PR with a resolvable plan is reviewed as an integration of its plan
@@ -25,6 +27,7 @@ export async function resolveReviewScope(
     ref: {
         repoOwner: string; repoName: string; pullRequestNumber: number;
         octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>;
+        coverageToken?: string;
         changedFiles: readonly string[]; reviewer: { login: string } | null | undefined;
     },
     objective: string, correlatedLogger: Logger,
@@ -42,6 +45,12 @@ export async function resolveReviewScope(
     const epicSeams = await collectEpicSeams(ref.octokit as unknown as EpicSeamsGitHub, context, {
         repoOwner: ref.repoOwner, repoName: ref.repoName, changedFiles: ref.changedFiles, logger: correlatedLogger,
     });
+    const owner = prData.data.head.repo?.full_name?.toLowerCase();
+    const coverage = context.complete && ref.coverageToken && prData.data.base?.sha &&
+        owner === `${ref.repoOwner}/${ref.repoName}`.toLowerCase()
+        ? await (await import('./epicSubReviewCoverage.js')).collectEpicSubReviewCoverage(context, { github: ref.octokit as unknown as EpicSeamsGitHub,
+            owner: ref.repoOwner, repo: ref.repoName, base: prData.data.base.sha, changed: ref.changedFiles,
+            githubToken: ref.coverageToken, logger: correlatedLogger }) : undefined;
     const selection = selectEpicCarriedIssues(context);
     const carriedFindings = await loadEpicCarriedFindings(ref.octokit, selection.carried, {
         repoOwner: ref.repoOwner, repoName: ref.repoName, reviewerLogin: ref.reviewer?.login ?? getBotUsername(),
@@ -56,7 +65,9 @@ export async function resolveReviewScope(
         ...(epicProgress.partial && { epicPartialLine: partialEpicReviewLine(context) }),
         epicProgress,
         ...(epicSeams && { epicSeams }),
+        ...(coverage?.size && { coverage }),
         ...(epicCarriedFindings && { epicCarriedFindings }),
+        epicScopeExclusions: epicScopeExclusionSources(context),
     };
 }
 
@@ -87,7 +98,7 @@ export class EpicReviewHeadMovedError extends Error {
 export async function resolveConsistentReviewScope<S extends EpicReviewSnapshot>(input: {
     snapshot: S;
     resolveScope: (snapshot: S) => Promise<ReviewScope>;
-    readHeadSha: () => Promise<string | null>;
+    readRevision: () => Promise<{ head: string | null; base?: string }>;
     refreshSnapshot: () => Promise<S>;
     pullRequestNumber: number;
     logger: Pick<Logger, 'warn'>;
@@ -100,10 +111,11 @@ export async function resolveConsistentReviewScope<S extends EpicReviewSnapshot>
         // Only a resolved plan read has progress to pair with the head.
         if (!reviewScope.epicProgress) return { snapshot, reviewScope };
         const reviewedHead = snapshot.prData.data.head.sha ?? null;
-        const currentHead = await input.readHeadSha();
-        if (reviewedHead !== null && currentHead === reviewedHead) return { snapshot, reviewScope };
+        const { head: currentHead, base } = await input.readRevision();
+        const sameBase = !reviewScope.coverage?.size || (base !== undefined && base === snapshot.prData.data.base?.sha);
+        if (reviewedHead !== null && currentHead === reviewedHead && sameBase) return { snapshot, reviewScope };
         input.logger.warn({ pullRequestNumber: input.pullRequestNumber, reviewedHead, currentHead, attempt },
-            'Epic pull request head moved while its plan progress was read; reading the diff and progress again');
+            'Epic pull request head or coverage base moved while its plan progress was read; reading the diff and progress again');
         if (attempt >= attempts) throw new EpicReviewHeadMovedError(input.pullRequestNumber, attempts);
         snapshot = await input.refreshSnapshot();
     }
@@ -172,4 +184,15 @@ export interface ReviewScope {
     epicCarriedFindings?: string;
     /** Seam files and unreviewed commits of this head; read on every cycle and never retained. */
     epicSeams?: EpicSeams;
+    /** Never retained across attempts or heads. */
+    coverage?: EpicCoverage;
+    /** The plan brief's constraints and every plan issue's exclusions; read on every cycle and never retained. */
+    epicScopeExclusions?: EpicScopeExclusions;
+}
+
+/** Recompute provenance and seam priorities from this head, not a retained earlier cycle. */
+export function freshEpicDiffOrder(plan: string | undefined, scope: ReviewScope) {
+    if (plan === undefined || (!scope.epicSeams?.priorityFiles.size && !scope.coverage?.size)) return;
+    return { seams: scope.epicSeams?.priorityFiles, coverage: scope.coverage,
+        provenFiles: scope.coverage && new Set(scope.coverage.keys()) };
 }

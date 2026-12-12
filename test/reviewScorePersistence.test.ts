@@ -5,6 +5,7 @@ import pino from 'pino';
 import { up as createPullRequestState } from '../packages/core/src/db/migrations/20260829010000_add_notification_pull_request_state.js';
 import { up as createReviewScores } from '../packages/core/src/db/migrations/20261006000000_create_review_scores.js';
 import { up as addReasoningLevels } from '../packages/core/src/db/migrations/20261111000000_add_reasoning_level_columns.js';
+import { up as addCoverage } from '../packages/core/src/db/migrations/20261211010000_record_epic_review_coverage.js';
 import { up as addBlockerCategories } from '../packages/core/src/db/migrations/20261112000000_add_review_score_blocker_categories.js';
 
 const { buildReviewScoreInputs, persistReviewScores } = await import('../src/jobs/reviewScorePersistence.js');
@@ -73,6 +74,7 @@ describe('review score persistence', () => {
         await createReviewScores(database);
         await addReasoningLevels(database);
         await addBlockerCategories(database);
+        await addCoverage(database);
         await database('tasks').insert([
             { task_id: 'issue-12', repository: 'acme/repo', issue_number: 12, pr_number: 40, task_type: 'issue', model_name: 'opus',
                 initial_job_data: JSON.stringify({ agentAlias: 'claude' }), created_at: '2026-10-01T00:00:00.000Z' },
@@ -117,9 +119,39 @@ describe('review score persistence', () => {
             cycle_number: null,
             goal: null,
             goal_reached: null,
+            verified_complete_goal: null, sub_pr_coverage: null,
             source: 'review',
             head_sha: 'abc123',
         });
+    });
+
+    test('records proof and exact heads in SQLite; an older, partial, blocking or below-goal round is never credited', async () => {
+        const { passingReviewAtHead } = await import('../src/jobs/epicSubReviewCoverage.js');
+        const { buildReviewStatusVerdict } = await import('../src/jobs/proprReviewVerdict.js');
+        const { summarizeReview, aiReviewGate } = await import('../packages/core/src/webhook/pullRequestReadinessGates.js');
+        const { recordReviewScores } = await import('@propr/core');
+        const head = 'a'.repeat(40);
+        const context = { repository: 'acme/repo', pullRequestNumber: 40, taskId: 'round-1', headSha: head, manualGoal: 8 };
+        const credit = { covered: 1, reviews: [{ pr: 37, head: 'b'.repeat(40), files: 1, task: 'round-zero' }], uncovered: [] };
+        const complete = { ...result(reviewBody(9, 0, 0)), subReviewCoverage: credit };
+        await recordReviewScores(database, buildReviewScoreInputs([complete], context));
+        const rows = await loadPullRequestScoreHistory(database, 'acme/repo', 40);
+        assert.equal(rows[0].verified_complete_goal, 8);
+        assert.deepEqual(JSON.parse(rows[0].sub_pr_coverage!), credit);
+        assert.equal(passingReviewAtHead(40, head, rows)?.task, 'round-1');
+        const summary = summarizeReview(rows, head, 8);
+        assert.equal(summary?.coverage, 'sub_pr_reviews');
+        assert.match(JSON.stringify(aiReviewGate({ review: summary, scoresUnavailable: false, ultrafixLabel: true })), /sub_pr_reviews/);
+        assert.match(buildReviewStatusVerdict([complete], {}, 8)!.summary, /sub_pr_reviews/);
+        const comment = buildReviewComment(complete.assignment, complete.analysisResult as never, undefined, { subReviewCoverage: credit });
+        assert.match(comment, /#37/); assert.doesNotMatch(comment, /Review scope:\*\* Partial/);
+        const partial = { ...rows[0], task_id: 'partial', score: 10, goal_reached: 0 };
+        assert.equal(passingReviewAtHead(40, head, [...rows, partial]), undefined);
+        assert.equal(passingReviewAtHead(40, head, [...rows, { ...partial, goal_reached: 1, blocker_count: 1 }]), undefined);
+        assert.equal(passingReviewAtHead(40, head, [...rows, { ...partial, goal_reached: 1, score: 5 }]), undefined);
+        assert.equal(passingReviewAtHead(40, head, [{ ...rows[0], verified_complete_goal: null }]), undefined);
+        assert.equal(passingReviewAtHead(40, 'b'.repeat(40), rows), undefined);
+        assert.equal(passingReviewAtHead(40, head, []), undefined);
     });
 
     test('a clean review keeps its own score', () => {
@@ -201,6 +233,29 @@ describe('review score persistence', () => {
         assert.deepEqual(verdicts([result(reviewBody(9, 0, 0), true, { commentId: 12, isPartial: true })]), [false]);
         // A plain review has no goal verdict.
         assert.equal(buildReviewScoreInputs([result(reviewBody(9, 0, 0))], { ...context, ultrafix: undefined }, CREATED_AT)[0].goalReached, null);
+    });
+
+    test('a partial or incomplete plain /review is stored as not reaching the goal, as the ProPR review status judges it', () => {
+        const plain = { repository: 'acme/repo', pullRequestNumber: 40, taskId: 'review', headSha: 'head1' };
+        const verdicts = (results: ReturnType<typeof result>[]) =>
+            [...new Set(buildReviewScoreInputs(results, plain, CREATED_AT).map(input => input.goalReached))];
+        // Complete: the goal is judged later, against the instance goal.
+        assert.deepEqual(verdicts([result(reviewBody(9, 0, 0), true, { commentId: 12 })]), [null]);
+        // Partial, never posted, or with a reviewer that produced no scored review: never reaches the goal.
+        assert.deepEqual(verdicts([result(reviewBody(9, 0, 0), true, { commentId: 12, isPartial: true })]), [false]);
+        assert.deepEqual(verdicts([result(reviewBody(9, 0, 0), true, {})]), [false]);
+        assert.deepEqual(verdicts([result(reviewBody(9, 0, 0), true, { commentId: 12 }), result('', false, { commentId: 13 })]), [false]);
+    });
+
+    test('a partial review that reports its limitations and meets the goal still does not reach it', () => {
+        const context = { repository: 'acme/repo', pullRequestNumber: 40, taskId: 'ultrafix-review', headSha: null,
+            ultrafix: { ultrafixCycle: 2, ultrafixGoal: 8 } };
+        const response = reviewBody(9, 0, 0).replace('Evaluation.',
+            'Evaluation.\n\nReview limitations: the diff omitted two files, so they were not checked.');
+        const [complete] = buildReviewScoreInputs([result(response, true, { commentId: 12 })], context, CREATED_AT);
+        assert.deepEqual([complete.score, complete.blockerCount, complete.suggestionCount, complete.goalReached], [9, 0, 0, true]);
+        const [partial] = buildReviewScoreInputs([result(response, true, { commentId: 12, isPartial: true })], context, CREATED_AT);
+        assert.deepEqual([partial.score, partial.goalReached], [9, false]);
     });
 
     test('a job\'s scores are stored in publication order, so the newest posted review is the last row', async () => {

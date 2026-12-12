@@ -240,3 +240,43 @@ test('a failed post releases every claim, so a redelivery reports the failures',
     await suiteEvent();
     assert.equal(comments.length, 1);
 });
+
+// ProPR's own `ProPR review` status is never CI: a failing one starts no "CI failed" follow-up.
+test('a failing ProPR review check run starts no follow-up and wakes nothing', async () => {
+    const own = { ...run(1, 'ProPR review'), external_id: `propr-review:${SHA}` };
+    runs = [own];
+    await runEvent(own);
+    await runEvent({ ...run(2, 'ProPR review', 'success'), external_id: `propr-review:${SHA}` });
+    assert.deepEqual(comments, []);
+    assert.deepEqual(hookCalls, [], 'its success is no green CI signal either');
+});
+
+test('a failing suite whose only failure is the ProPR review status starts nothing', async () => {
+    runs = [run(1, 'ProPR review'), run(2, 'build', 'success')];
+    await suiteEvent();
+    assert.deepEqual(comments, []);
+    assert.deepEqual(hookCalls, []);
+
+    runs = [run(1, 'ProPR review'), run(2, 'build')];
+    await suiteEvent();
+    assert.equal(comments.length, 1);
+    assert.match(comments[0].body, /^CI failed: \*\*build\*\*\n/);
+    assert.doesNotMatch(comments[0].body, /ProPR review/);
+});
+
+test('a suite created by ProPR\'s own App is skipped without listing its runs', async () => {
+    const { rememberProprReviewApp, resetProprReviewAppsForTesting } = await import('../packages/core/src/webhook/proprReviewCheck.js');
+    rememberProprReviewApp(4242);
+    try {
+        runs = [run(1, 'ProPR review')];
+        await handleCheckSuiteEvent({
+            action: 'completed', repository,
+            check_suite: { id: 56, head_sha: SHA, conclusion: 'failure', app: { id: 4242 }, pull_requests: [{ number: 7 }] },
+        } as unknown as CheckSuiteEvent, 'cid');
+        assert.deepEqual(listings, []);
+        assert.deepEqual(comments, []);
+        assert.deepEqual(hookCalls, []);
+    } finally {
+        resetProprReviewAppsForTesting();
+    }
+});

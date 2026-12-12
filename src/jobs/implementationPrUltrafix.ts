@@ -1,12 +1,18 @@
+import type { UltrafixValidationMode } from '@propr/shared';
+
 export interface PlannerUltrafixSettings {
     runUltrafix: boolean;
     goal: number | null;
     maxCycles: number | null;
+    /** The plan's validation mode; absent or null: the instance value. */
+    validation?: UltrafixValidationMode | null;
 }
 
 export interface ImplementationPrUltrafixTrigger {
     goal: number | null;
     maxCycles: number | null;
+    /** Passed on as the `validate=` key of the automatic `/ultrafix`. */
+    validation: UltrafixValidationMode | null;
 }
 
 /**
@@ -25,5 +31,7 @@ export function resolveImplementationPrUltrafixTrigger(
     return {
         goal: plannerSettings.runUltrafix ? plannerSettings.goal : null,
         maxCycles: plannerSettings.runUltrafix ? plannerSettings.maxCycles : null,
+        // A plan-wide setting: it applies however the pull request's loop was requested.
+        validation: plannerSettings.validation ?? null,
     };
 }

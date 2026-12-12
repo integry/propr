@@ -14,17 +14,20 @@ import { ReviewTokenStatsCache } from './reviewTokenEstimator.js';
 import { pullRequestHeadRepository, resolvePullRequestGitTarget } from './prGitTarget.js';
 import { prepareRelatedReviewContext } from './reviewContextScout.js';
 import { loadReviewRuntimeSettings } from './reviewRuntimeSettings.js';
+import { reviewRepositoryAccessContext } from './reviewRepositoryWorkspace.js';
 import { getNextAuthenticatedReviewRecordNumbers } from './reviewCommentFormatter.js';
 import { routeReviewAssignments, runReviewRoutingOutcomes, type ReviewResult, type RunReviewsContext } from './prReviewRunner.js';
 import { recordReviewMetrics } from './reviewResultMetrics.js';
 import { buildReviewCompletionCommentBody, countReviewOutcomes } from './reviewCompletionComment.js';
 import { taskPageUrl } from './taskPageUrl.js';
-import { persistReviewScores } from './reviewScorePersistence.js';
+import { persistReviewScores, type ReviewScoreContext } from './reviewScorePersistence.js';
+import { publishReviewOutcomeStatus } from './proprReviewVerdict.js';
 import { generateSummaryTitle } from './prCommentAgentUtils.js';
 import { admitAgentCapacity } from './agentCapacityDeferral.js';
 import { continueUltrafixLoop } from './ultrafixLoopContinuation.js';
-import { buildUltrafixHistoryMeta, buildContinuationMeta, patchUltrafixContinuationMeta } from './ultrafixContinuationMeta.js';
+import { buildContinuationMeta, patchUltrafixContinuationMeta } from './ultrafixContinuationMeta.js';
 import { loadState as loadUltrafixState, type UltrafixAction } from './ultrafixOrchestrationService.js';
+import { resolveUltrafixHistoryMeta } from './ultrafixJobHelpers.js';
 import {
     buildDeterministicPrTaskSubtitle, buildPrTaskTitle, buildPrTaskTitleContext,
     buildPrTaskTitleContextHistoryMetadata, getPrTaskWorkflowLabel, resolvePrTaskWorkflow,
@@ -35,7 +38,9 @@ import { buildReviewNotificationRecap, buildReviewNotificationSummary } from './
 import { resolveReviewAssignments } from './reviewModelResolution.js';
 import { collectFollowupRequestEvidence, formatAuthorizedFollowupRequests } from './reviewFollowupRequests.js';
 import { collectLoggedDeclinedFindings } from './reviewDeclinedFindings.js';
-import { partialEpicCounts, resolveConsistentReviewScope, resolveReviewScope, retainReviewScope } from './epicReviewScope.js';
+import { collectLoggedAddressedFindings } from './reviewAddressedFindings.js';
+import { partialEpicCounts, freshEpicDiffOrder, resolveConsistentReviewScope, resolveReviewScope, retainReviewScope } from './epicReviewScope.js';
+import { resolveReviewScopeExclusions, type IssueBodyGitHub } from './reviewScopeExclusions.js';
 
 export { resolveReviewAssignments } from './reviewModelResolution.js';
 
@@ -146,14 +151,6 @@ async function handleUltrafixContinuation(
     }
 }
 
-async function resolveUltrafixHistoryMeta(
-    job: Job<CommentJobData>, redisClient: Redis, issueRef: { repoOwner: string; repoName: string; pullRequestNumber: number }
-): Promise<Record<string, unknown> | undefined> {
-    if (!job.data.ultrafixMeta) return undefined;
-    return buildUltrafixHistoryMeta(job.data.ultrafixMeta,
-        await loadUltrafixState(redisClient, issueRef.repoOwner, issueRef.repoName, issueRef.pullRequestNumber), job.data.commandMode);
-}
-
 async function handleSkippedPRValidation(
     params: ExecuteReviewParams,
     reason: string | undefined,
@@ -245,6 +242,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
         fastAnalysisModel,
         configuredReviewMaxContextTokens,
         reviewContextBudgetPercent,
+        reviewRepositoryAccess, epicReviewSubPrCoverage,
     } = await loadReviewRuntimeSettings(correlatedLogger);
     // Route each available physical reviewer first; every routed reviewer is
     // later fitted to its own capacity from the shared, untrimmed inputs.
@@ -320,9 +318,9 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     const consistent = await resolveConsistentReviewScope({
         snapshot: { prData: prData!, reviewContext },
         resolveScope: snapshot => resolveReviewScope(snapshot.prData, {
-            repoOwner, repoName, pullRequestNumber, octokit: github, changedFiles: snapshot.reviewContext.changedFilePaths, reviewer,
+            repoOwner, repoName, pullRequestNumber, octokit: github, ...(epicReviewSubPrCoverage === 'on' && { coverageToken: githubToken.token }), changedFiles: snapshot.reviewContext.changedFilePaths, reviewer,
         }, snapshot.reviewContext.linkedIssueResult.context || snapshot.prData.data.body || '', correlatedLogger),
-        readHeadSha: async () => (await readPullRequest()).data.head.sha ?? null,
+        readRevision: async () => { const { data } = await readPullRequest(); return { head: data.head.sha ?? null, base: data.base?.sha }; },
         refreshSnapshot: async () => {
             const data = await readPullRequest();
             return { prData: data, reviewContext: await readReviewContext(data) };
@@ -340,12 +338,8 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     // from an earlier cycle is reused only at the head it was read at (see retainReviewScope).
     const { objective: originalTaskSpec, epicPlan, epicScope, epicPartialLine, epicProgress, epicCarriedFindings } = await retainReviewScope(
         job, redisClient, { repoOwner, repoName, pullRequestNumber, headSha: prData!.data.head.sha ?? null }, reviewScope);
-    // Seam and unreviewed files are known only once the scope is read, so the snapshot's patches are
-    // re-selected with them: they then outrank ordinary files of their tier under the I/O guard as well
-    // as under each reviewer's token budget.
-    if (epicPlan !== undefined && reviewScope.epicSeams?.priorityFiles.size) {
-        ({ preparedDiff, prDiff } = reviewContext.prepareDiff(reviewScope.epicSeams.priorityFiles));
-    }
+    const order = freshEpicDiffOrder(epicPlan, reviewScope);
+    if (order) ({ preparedDiff, prDiff } = reviewContext.prepareDiff(order.seams, order.provenFiles));
 
     // The scout and every reviewer run under the run's network policy, like implementation agents.
     const { octokit, startingWorkComment } = state;
@@ -354,6 +348,8 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     const followupRequests = collectLoggedFollowupRequests(allComments, proprLogin, pullRequestNumber, correlatedLogger);
     // Read from ProPR's own fix summaries, so Ultrafix reviews (without comment history) honour declines too.
     const declinedFindings = collectLoggedDeclinedFindings(allComments, proprLogin, pullRequestNumber, correlatedLogger);
+    // Likewise read from ProPR's own comments: the findings fix runs addressed since the previous review.
+    const addressedFindings = collectLoggedAddressedFindings(allComments, proprLogin, pullRequestNumber, correlatedLogger);
     const reviewResults = await runWithNetworkPolicy({ workflow: state.repositoryWorkflow, taskId, correlatedLogger }, async () => {
         let relatedContext = '';
         if (reviewContextEnabled) {
@@ -398,10 +394,13 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
             originalTaskSpec,
             // Unlike comment history, these amend the objective in Ultrafix reviews too.
             authorizedFollowups: formatAuthorizedFollowupRequests(followupRequests),
+            scopeExclusions: await resolveReviewScopeExclusions({ repoOwner, repoName, pullRequestNumber, linkedIssues: linkedIssueResult.issueBodies, epic: reviewScope.epicScopeExclusions, github: octokit as unknown as IssueBodyGitHub, logger: correlatedLogger }),
             declinedFindings,
+            addressedFindings,
             epicPlan,
             // The scope and carried findings describe the same plan read as the plan section (never given without one).
             epicScope, epicPartialLine, epicCarriedFindings,
+            subReviewCoverage: order?.coverage,
             // Seams describe this head, so they are read on every cycle and never retained.
             ...(epicPlan !== undefined && reviewScope.epicSeams?.text && { epicSeams: reviewScope.epicSeams.text }),
             // The plan's merged issues are an epic review's objective, so the first linked
@@ -410,6 +409,8 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
             acceptanceCriteriaOmittedIssues: epicPlan === undefined ? linkedIssueResult.acceptanceCriteriaOmittedIssues : undefined,
             commandInstructions: job.data.commandInstructions,
             preparedDiff,
+            // Ultrafix reviews carry it too: their re-reviews are the main case.
+            changesSinceReview: reviewContext.changesSinceReview,
             tokenStats: new ReviewTokenStatsCache(),
             changedFilePaths,
             findingStartNumber: 1,
@@ -422,6 +423,8 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
                 legacyMaxContextTokens: configuredReviewMaxContextTokens,
             },
             reasoningLevel: job.data.reasoningLevel,
+            ...reviewRepositoryAccessContext(reviewRepositoryAccess, { state, githubToken: githubToken.token,
+                resolveTarget: () => resolvePullRequestGitTarget(prData!.data.head, { repoOwner, repoName }), headSha: prData!.data.head.sha, pullRequestNumber, correlatedLogger }),
             correlatedLogger,
         };
 
@@ -436,10 +439,14 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
 
     const { posted: successCount, failed: failCount } = countReviewOutcomes(reviewResults);
 
-    const ultrafixHistoryMeta = await resolveUltrafixHistoryMeta(job, redisClient, { repoOwner, repoName, pullRequestNumber });
-    await persistReviewScores(reviewResults, { repository: `${repoOwner}/${repoName}`, pullRequestNumber, taskId,
+    const ultrafixHistoryMeta = await resolveUltrafixHistoryMeta(job, { repoOwner, repoName, pullRequestNumber }, redisClient);
+    const scoreContext: ReviewScoreContext = { repository: `${repoOwner}/${repoName}`, pullRequestNumber, taskId,
         headSha: prData!.data.head.sha, hasCurrentCheckFailure, changedFilePaths, ultrafix: ultrafixHistoryMeta,
-        epic: epicProgress }, correlatedLogger);
+        epic: epicProgress };
+    await persistReviewScores(reviewResults, scoreContext, correlatedLogger);
+    // The `ProPR review` status on the reviewed head; best effort, never fails the review.
+    await publishReviewOutcomeStatus({ owner: repoOwner, repo: repoName, pullRequestNumber, results: reviewResults, context: scoreContext,
+        redis: redisClient }, { logger: correlatedLogger });
 
     await stateManager.updateTaskState(taskId, TaskStates.COMPLETED, {
         reason: 'Review processing completed successfully',

@@ -77,7 +77,7 @@ export function installationChecks(installation: AppInstallation): AppCheck[] {
     const actual = installation.permissions?.[permission];
     const ok = actual === 'write' || actual === required;
     out.push({ name: `GitHub ${permission}`, status: ok ? 'ok' : 'warn',
-      detail: ok ? `${permission}: ${actual}` : `${permission}: requires ${required}; ${permission === 'actions' ? 'CI cancellation is inert without Actions write access. ' : ''}Update App permissions and approve them on the installation.` });
+      detail: ok ? `${permission}: ${actual}` : `${permission}: requires ${required}; ${permission === 'actions' ? 'CI cancellation is inert without Actions write access. ' : ''}${permission === 'checks' ? 'Without Checks write access ProPR publishes its review result as a "ProPR review" commit status only if Commit statuses is write, otherwise not at all. ' : ''}Update App permissions and approve them on the installation.` });
   }
   const missing = GITHUB_APP_DEFAULT_EVENTS.filter(event => !installation.events?.includes(event));
   out.push({ name: 'GitHub events', status: missing.length ? 'warn' : 'ok',

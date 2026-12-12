@@ -11,6 +11,9 @@ import {
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { getPrimaryProcessingLabels } from '../daemon/configLoader.js';
 import { db } from '../db/connection.js';
+import { epicOnCompleteMarksReady } from '@propr/shared';
+import { markPullRequestReadyForReview, type ReadyForReviewPullRequest } from '../services/epicPRReady.js';
+import { epicPRUltrafixStillOwed, getEpicPRUltrafixTrigger, resolveEpicPRUltrafixSettings } from '../services/epicPRUltrafix.js';
 
 interface LatestTaskHistoryRow {
     state: string;
@@ -79,6 +82,118 @@ export async function reconcileTerminalInProgressIssues(
     return reconciledIssues;
 }
 
+/** A finalization step that failed without stopping the rest of finalization. */
+export interface EpicFinalizationFailure {
+    step: 'mark_ready' | 'start_ultrafix';
+    prNumber: number;
+    error: string;
+}
+
+interface EpicCompletionOptions {
+    /** The plan's `epicOnComplete` policy; `review` and `merge` mark the epic PR ready for review. */
+    epicOnComplete?: unknown;
+    /** Records a failed step (the epic queue journals it); finalization still completes. */
+    onFailure?: (failure: EpicFinalizationFailure) => Promise<void>;
+    /** The plan being finalized and its saved settings, which carry the Ultrafix bounds for the epic PR. */
+    draftId?: string;
+    contextConfig?: unknown;
+}
+
+async function reportFailure(
+    log: ReturnType<typeof logger.withCorrelation>,
+    repository: string,
+    onFailure: EpicCompletionOptions['onFailure'],
+    failure: EpicFinalizationFailure
+): Promise<void> {
+    try {
+        await onFailure?.(failure);
+    } catch (recordError) {
+        log.warn({ repository, prNumber: failure.prNumber, step: failure.step, error: (recordError as Error).message },
+            'Failed to record the Epic PR finalization failure');
+    }
+}
+
+/**
+ * Starts Ultrafix on the epic PR once it is ready for review. The registered trigger posts the
+ * system `/ultrafix` command at most once per epic PR and does nothing while a loop is active.
+ * Authority is rechecked first, and again by the trigger after its comment lookup and after posting
+ * the command (before starting the loop from it), so a finalizer
+ * that lost its lease (or a plan paused meanwhile, including by its spend ceiling) starts nothing
+ * and returns false: the start stays owed, and a later finalization (after resuming) starts it.
+ * A start claimed by another attempt that has not confirmed a dispatch also returns false. A failure is logged and reported, never thrown.
+ */
+async function startEpicPRUltrafix(
+    { epicPR, repository, log, canFinalize }: {
+        epicPR: ReadyForReviewPullRequest;
+        repository: string;
+        log: ReturnType<typeof logger.withCorrelation>;
+        canFinalize: () => Promise<boolean>;
+    },
+    { onFailure, draftId, contextConfig }: EpicCompletionOptions
+): Promise<boolean> {
+    const trigger = getEpicPRUltrafixTrigger();
+    if (!trigger || !draftId) return true;
+    try {
+        if (!await canFinalize()) {
+            log.info({ repository, prNumber: epicPR.number },
+                'Epic finalization lost authority; Ultrafix start deferred until finalization runs again');
+            return false;
+        }
+        const [owner, repo] = repository.split('/');
+        // The trigger rechecks authority after its comment lookup, before posting or dispatching,
+        // and again after posting, before starting the loop from the posted command.
+        const outcome = await trigger({ owner, repo, prNumber: epicPR.number, draftId,
+            ...resolveEpicPRUltrafixSettings(contextConfig), canStart: canFinalize });
+        if (epicPRUltrafixStillOwed(outcome)) {
+            // Another start holds the claim without a confirmed dispatch, or authority was lost
+            // during the lookup or the post: nothing started yet, so finalization stays owed.
+            log.info({ repository, prNumber: epicPR.number, outcome },
+                'Ultrafix start on the Epic PR is not confirmed; finalization stays owed');
+            return false;
+        }
+        log.info({ repository, prNumber: epicPR.number, outcome }, outcome === 'started'
+            ? 'Started Ultrafix on the Epic PR' : 'Ultrafix was already started on the Epic PR');
+    } catch (error) {
+        const message = (error as Error).message;
+        log.warn({ repository, prNumber: epicPR.number, error: message },
+            'Failed to start Ultrafix on the Epic PR; finalization continues');
+        await reportFailure(log, repository, onFailure, { step: 'start_ultrafix', prNumber: epicPR.number, error: message });
+    }
+    return true;
+}
+
+/**
+ * Applies the plan's finalization policy to the completed epic's PR. Safe to repeat: a PR that is
+ * already not a draft is left alone. A failure is logged and reported, never thrown. Returns false
+ * when a step was deferred because finalization lost authority, so finalization stays owed.
+ */
+async function applyEpicOnComplete(
+    { octokit, epicPR, repository, log, canFinalize }: {
+        octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>;
+        epicPR: ReadyForReviewPullRequest;
+        repository: string;
+        log: ReturnType<typeof logger.withCorrelation>;
+        canFinalize: () => Promise<boolean>;
+    },
+    completion: EpicCompletionOptions
+): Promise<boolean> {
+    const { epicOnComplete, onFailure } = completion;
+    if (!epicOnCompleteMarksReady(epicOnComplete)) return true;
+    try {
+        const outcome = await markPullRequestReadyForReview(octokit, epicPR);
+        log.info({ repository, prNumber: epicPR.number, epicOnComplete, outcome },
+            outcome === 'marked_ready' ? 'Marked Epic PR ready for review' : 'Epic PR is already ready for review');
+    } catch (error) {
+        const message = (error as Error).message;
+        log.warn({ repository, prNumber: epicPR.number, epicOnComplete, error: message },
+            'Failed to mark Epic PR ready for review; finalization continues');
+        await reportFailure(log, repository, onFailure, { step: 'mark_ready', prNumber: epicPR.number, error: message });
+        return true;
+    }
+    // The whole-epic integration review runs once the epic PR is ready for review.
+    return await startEpicPRUltrafix({ epicPR, repository, log, canFinalize }, completion);
+}
+
 /**
  * Adds the processing label to the Epic PR when all child issues are done.
  * This allows the Epic PR to react to CI checks and followup comments.
@@ -87,7 +202,7 @@ async function addProcessingLabelToEpicPR(
     repository: string,
     epicLabel: string,
     log: ReturnType<typeof logger.withCorrelation>,
-    canFinalize: () => Promise<boolean>
+    { canFinalize, ...completion }: EpicCompletionOptions & { canFinalize: () => Promise<boolean> }
 ): Promise<boolean> {
     try {
         // Extract the Epic branch name from the label (format: base-{branchName})
@@ -123,7 +238,7 @@ async function addProcessingLabelToEpicPR(
         const existingLabels = epicPR.labels?.map(l => typeof l === 'string' ? l : l.name) || [];
         if (existingLabels.includes(primaryLabel)) {
             log.debug({ repository, prNumber: epicPR.number, primaryLabel }, 'Epic PR already has processing label');
-            return true;
+            return await applyEpicOnComplete({ octokit, epicPR, repository, log, canFinalize }, completion);
         }
 
         // Add the processing label to the Epic PR
@@ -139,7 +254,15 @@ async function addProcessingLabelToEpicPR(
             prNumber: epicPR.number,
             label: primaryLabel
         }, 'Added processing label to Epic PR - all child issues are done');
-        return true;
+        // The label request was awaited: a replacement execution may have taken over meanwhile.
+        // Recheck authority before the completion policy mutates the epic PR.
+        if (epicOnCompleteMarksReady(completion.epicOnComplete) && !await canFinalize()) {
+            log.info({ repository, prNumber: epicPR.number },
+                'Epic finalization lost authority after labeling; not applying epicOnComplete');
+            return false;
+        }
+        // A step deferred by lost authority (such as a pause) keeps finalization owed.
+        return await applyEpicOnComplete({ octokit, epicPR, repository, log, canFinalize }, completion);
 
     } catch (error) {
         log.warn({
@@ -219,13 +342,16 @@ export async function labelPlanIssueForProcessing({
 }
 
 /**
- * Labels the epic PR only after all children in the draft are done.
+ * Labels the epic PR only after all children in the draft are done, then applies the plan's
+ * `epicOnComplete` policy (for `review` and `merge`: marking the PR ready for review, then
+ * starting Ultrafix on it once).
  * A missing saved selector never counts as success: it is recovered or finalization stays owed.
  */
 export async function finalizeEpicPlanIfComplete(
     draftId: string,
     canFinalize: () => Promise<boolean> = async () => true,
-    recoverEpicLabel?: () => Promise<string | undefined>
+    recoverEpicLabel?: () => Promise<string | undefined>,
+    onFailure?: (failure: EpicFinalizationFailure) => Promise<void>
 ): Promise<boolean> {
     const isReady = async () => {
         const issues = await getPlanIssuesByDraft(draftId);
@@ -242,6 +368,8 @@ export async function finalizeEpicPlanIfComplete(
             'Epic branch selector is missing; epic PR finalization deferred');
         return false;
     }
+    // After labeling, the plan's finalization policy (`epicOnComplete`) may mark the epic PR ready for review.
     return addProcessingLabelToEpicPR(draft.repository, epicLabel,
-        logger.withCorrelation(`epic-complete-${draftId}`), isReady);
+        logger.withCorrelation(`epic-complete-${draftId}`), { canFinalize: isReady, epicOnComplete: context.epicOnComplete, onFailure,
+            draftId, contextConfig: context });
 }

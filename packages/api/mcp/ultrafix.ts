@@ -1,5 +1,6 @@
 import { loadUltrafixMaxCycles, loadUltrafixRatingGoal } from '@propr/core';
 import { z } from 'zod';
+import { ULTRAFIX_VALIDATION_MODES } from '@propr/shared';
 
 /** Tools whose receipt follows a posted `/ultrafix` command through the review/fix loop. */
 export const ULTRAFIX_COMMAND_TOOLS: readonly string[] = ['run_ultrafix', 'start_ultrafix'];
@@ -21,4 +22,16 @@ export async function resolveUltrafixGoal(goal: number | undefined): Promise<num
 /** The cycle bound a caller asked for, or the instance `ultrafix_max_cycles` when they omitted it. */
 export async function resolveUltrafixMaxCycles(maxCycles: number | undefined): Promise<number> {
   return maxCycles ?? await loadUltrafixMaxCycles();
+}
+
+/**
+ * The loop's `validate=` key. Omitted: the instance `ultrafix_validation`
+ * applies when the posted command is taken up.
+ */
+export const ultrafixValidationSchema = z.enum(ULTRAFIX_VALIDATION_MODES).optional()
+  .describe('When the loop validates findings before a fix: off (never), static (findings without executed evidence, every cycle) or on_stall (all selected findings once the score has stalled for 2 reviews). Defaults to the instance ultrafix_validation.');
+
+/** The `/ultrafix` command line an MCP tool posts. */
+export function ultrafixCommandLine(goal: number, maxCycles: number, validation?: string): string {
+  return `/ultrafix goal=${goal} max=${maxCycles}${validation ? ` validate=${validation}` : ''}`;
 }

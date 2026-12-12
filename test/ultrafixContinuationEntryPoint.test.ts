@@ -11,9 +11,10 @@ const mockGetIssueQueue = mock.fn(async () => ({
     getJobs: mockQueueGetJobs,
     getJob: mockQueueGetJob,
 }));
-const mockOctokitRequest = mock.fn(async () => ({
+const defaultOctokitRequest = async (_route: string, _args?: Record<string, unknown>): Promise<{ data: unknown }> => ({
     data: { labels: [{ name: 'ultrafix' }] },
-}));
+});
+const mockOctokitRequest = mock.fn(defaultOctokitRequest);
 const mockGetCurrentPRHead = mock.fn(async () => 'red-head-sha');
 const mockGetCheckRunsStatus = mock.fn(async () => ({
     count: 1,
@@ -37,7 +38,12 @@ const mockGateAutoMergeArming = mock.fn(async (_input: Record<string, unknown>) 
     arm: true, reason: 'armed', mergeMethod: 'SQUASH', pullRequest: evaluatedPullRequest,
 }));
 let escalationEnabled = false;
+let stallLimit = 4;
 
+// Epic finalization has its own tests (test/epicPrFinalization.test.ts); here only that every loop end reaches it.
+const mockFinalizeEpicPullRequest = mock.fn(async (..._args: unknown[]) => null);
+await mock.module('../src/jobs/epicPrFinalization.js', { namedExports: { finalizeEpicPullRequest: mockFinalizeEpicPullRequest } });
+const lastEpicFinalization = () => mockFinalizeEpicPullRequest.mock.calls.at(-1)?.arguments[0] as Record<string, unknown> | undefined;
 await mock.module('@propr/core', {
     namedExports: {
         ...admissionNesting,
@@ -48,6 +54,9 @@ await mock.module('@propr/core', {
         loadModelReasoningLevel: async () => '',
         DEFAULT_ULTRAFIX_CI_WAIT_TIMEOUT_MS: 2 * 60 * 60 * 1000,
         loadUltrafixCiWaitTimeoutMs: async () => 2 * 60 * 60 * 1000,
+        loadUltrafixStallLimit: async () => stallLimit,
+        loadReviewStatusCheckEnabled: async () => true,
+        getModelName: (model: string) => model,
         resolveAgentModelReasoningLevel: () => undefined,
         resolveRuntimeModelReasoningLevel: () => null,
         resolveLlmLabel: async (model: string) => ({ agentAlias: model.split(':')[0], model: model.split(':')[1] }),
@@ -97,6 +106,7 @@ const {
     resumeDeferredContinuation,
     setCheckRunDeps,
 } = await import('../src/jobs/ultrafixLoopContinuation.js');
+const { publishReviewOutcomeStatus } = await import('../src/jobs/proprReviewVerdict.js');
 const { acquireResumeClaim } = await import('../src/jobs/ultrafixResumeClaim.js');
 const { getUltrafixStepJobId } = await import('../src/jobs/ultrafixLoopContinuationHelpers.js');
 const {
@@ -189,6 +199,84 @@ describe('Ultrafix continuation entry point', () => {
         assert.ok(mockGetIssueQueue.mock.callCount() >= 2, 'readiness and enqueue both resolve the lazy queue');
         assert.equal(mockQueueAdd.mock.calls[0].arguments[1].commandMode, 'fix');
         assert.equal(await loadDeferredContinuation(redis as never, 'acme', 'web', 42), null);
+    });
+
+    test('a published final fix gets one verifying review, with the pinned model and no further fix', async () => {
+        const redis = createUltrafixRedis();
+        const identity = { owner: 'acme', repo: 'web', pr: 86 };
+        const meta = { mode: 'ultrafix' as const, goal: 9, maxCycles: 1, instructions: '' };
+        await saveState(redis as never, { ...createDefaultState({ ...identity, ...meta, reviewModel: 'pinned-reviewer' }), lastAction: 'review', reviewCount: 1 });
+        mockGetCheckRunsStatus.mock.mockImplementationOnce(async () => ({ count: 1, allPassing: true, anyPending: false, anyFailed: false }));
+        const params = { owner: 'acme', repo: 'web', pullRequestNumber: 86, redisClient: redis as never, correlatedLogger: logger as never, correlationId: 'final', ultrafixMeta: meta };
+        const afterFix = await continueUltrafixLoop({ ...params, completedAction: 'fix', publishedFixCommit: 'published-sha' });
+        assert.equal(afterFix.nextAction, 'review');
+        assert.equal(afterFix.continued, true);
+        assert.deepEqual((mockQueueAdd.mock.calls.at(-1)?.arguments as unknown as [string, { requestedModels: string[] }])[1].requestedModels, ['pinned-reviewer']);
+        assert.equal((await loadState(redis as never, 'acme', 'web', 86))?.terminalReviewCommit, 'published-sha');
+
+        const afterReview = await continueUltrafixLoop({ ...params, completedAction: 'review', currentReviewCommentIds: [862], currentReviewResultCount: 1 });
+        assert.equal(afterReview.outcome, 'cycles_exhausted');
+        assert.equal(afterReview.score, 5);
+        assert.equal(mockQueueAdd.mock.callCount(), 1);
+    });
+
+    test('a clean final review publishes success on the newly reviewed head', async context => {
+        const redis = createUltrafixRedis();
+        const identity = { owner: 'acme', repo: 'web', pr: 88 };
+        const head = 'a'.repeat(40);
+        const meta = { mode: 'ultrafix' as const, goal: 9, maxCycles: 1, instructions: '' };
+        const started = createDefaultState({ ...identity, ...meta, reviewModel: 'pinned-reviewer' });
+        await saveState(redis as never, { ...started, lastAction: 'review', reviewCount: 1 });
+        mockGetCurrentPRHead.mock.mockImplementationOnce(async () => head);
+        mockGetCheckRunsStatus.mock.mockImplementationOnce(async () => ({ count: 1, allPassing: true, anyPending: false, anyFailed: false }));
+        const params = {
+            owner: identity.owner, repo: identity.repo, pullRequestNumber: identity.pr,
+            redisClient: redis as never, correlatedLogger: logger as never, correlationId: 'final-clean', ultrafixMeta: meta,
+        };
+        const afterFix = await continueUltrafixLoop({ ...params, completedAction: 'fix', publishedFixCommit: head });
+        assert.equal(afterFix.nextAction, 'review');
+
+        const checkRequests = context.mock.fn(async (route: string, _args?: Record<string, unknown>) => ({
+            data: route.startsWith('POST') ? { id: 8801 } : { check_runs: [], labels: [{ name: 'ultrafix' }] },
+        }));
+        mockOctokitRequest.mock.mockImplementation(checkRequests);
+        try {
+            const response = [
+                '## Overall Evaluation', 'The published fix is correct.',
+                '## Actionable Findings', 'No actionable findings.',
+                '## Suggestions and Follow-ups', 'No suggestions.',
+                '## Score', 'Score: 9/10',
+            ].join('\n');
+            const receipt = await publishReviewOutcomeStatus({
+                ...identity, pullRequestNumber: identity.pr, redis: redis as never,
+                results: [{ analysisResult: { success: true, response }, commentId: 881 }],
+                context: {
+                    repository: 'acme/web', pullRequestNumber: identity.pr, taskId: 'final-review',
+                    headSha: head, ultrafix: { ultrafixGoal: meta.goal, ultrafixCycle: 1 },
+                },
+            }, { github: { request: checkRequests } });
+            assert.equal(receipt, 'check_run');
+            mockGetPendingReviewState.mock.mockImplementationOnce(async () => ({
+                latestScore: 9,
+                reviewStatus: 'valid_clean',
+                hasPendingReview: false,
+                unprocessedComments: [],
+                isPartial: false,
+            }));
+            const afterReview = await continueUltrafixLoop({
+                ...params, completedAction: 'review', currentReviewCommentIds: [881], currentReviewResultCount: 1,
+            });
+
+            assert.equal(afterReview.outcome, 'goal_reached');
+            assert.equal(mockQueueAdd.mock.callCount(), 1);
+            const writes = checkRequests.mock.calls.map(call => call.arguments).filter(([route]) => route.includes('/check-runs') && /^(POST|PATCH) /.test(route));
+            assert.deepEqual(writes.map(([, body]) => [body?.head_sha, body?.check_run_id, body?.status, body?.conclusion]), [
+                [head, undefined, 'in_progress', undefined],
+                [undefined, 8801, 'completed', 'success'],
+            ]);
+        } finally {
+            mockOctokitRequest.mock.mockImplementation(defaultOctokitRequest);
+        }
     });
 
     test('a completed fix defers the concrete review action while CI is red', async () => {
@@ -350,6 +438,8 @@ describe('Ultrafix continuation entry point', () => {
         assert.notEqual(state?.completionStatus, 'succeeded');
         assert.equal(state?.completionStatus, 'failed');
         assert.equal(mockEnableAutoMerge.mock.callCount(), enableCalls, 'a partial epic review never arms auto-merge');
+        assert.deepEqual({ pr: lastEpicFinalization()?.pullRequestNumber, outcome: lastEpicFinalization()?.outcome, score: lastEpicFinalization()?.score },
+            { pr: 47, outcome: 'epic_incomplete', score: 9 }, 'the epic finalization learns the loop did not succeed');
     });
 
     test('a continuation without the review\'s epic flag is held to the partial epic progress the loop retained', async () => {
@@ -376,11 +466,15 @@ describe('Ultrafix continuation entry point', () => {
         assert.equal(mockEnableAutoMerge.mock.callCount(), enableCalls);
     });
 
-    test('a complete epic that meets the goal still ends with goal_reached', async () => {
-        const redis = createMockRedis();
+    test('a complete epic whose omitted files have passing sub-PR reviews ends succeeded at the goal', async () => {
+        const redis = createUltrafixRedis();
+        const writes = mock.method(redis, 'eval');
         await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 48, goal: 8 }, false);
+        const { assessOmissions } = await import('../src/jobs/epicCoverageOmissions.js');
+        const { isPartial } = assessOmissions({ prDiffTruncated: true, budgetOmittedFiles: ['reviewed.ts'],
+            ioGuardOmittedFiles: [], missingPatchFiles: [] }, new Map([['reviewed.ts', [{ pr: 11, head: 'a'.repeat(40), task: 'review-11' }]]]));
         mockGetPendingReviewState.mock.mockImplementation(async () => ({
-            latestScore: 9, reviewStatus: 'valid_clean', hasPendingReview: false, unprocessedComments: [], isPartial: false,
+            latestScore: 9, reviewStatus: 'valid_clean', hasPendingReview: false, unprocessedComments: [], isPartial,
         }));
         const result = await continueUltrafixLoop({
             owner: 'acme', repo: 'web', pullRequestNumber: 48, completedAction: 'review',
@@ -389,6 +483,14 @@ describe('Ultrafix continuation entry point', () => {
             currentReviewCommentIds: [206], currentReviewResultCount: 1,
         });
         assert.equal(result.outcome, 'goal_reached');
+        // The successful handoff clears its loop state. Observe the actual epoch-fenced
+        // write before that clear, not a stale record that happened to be left behind.
+        assert.ok(writes.mock.calls.some(call => call.arguments.some(arg => typeof arg === 'string'
+            && arg.includes('"completionStatus":"succeeded"'))));
+        // The epic's finalization policy decides the merge or the notification from here.
+        assert.deepEqual({ pr: lastEpicFinalization()?.pullRequestNumber, outcome: lastEpicFinalization()?.outcome, score: lastEpicFinalization()?.score,
+            goal: lastEpicFinalization()?.goal, currentJobId: lastEpicFinalization()?.currentJobId },
+        { pr: 48, outcome: 'goal_reached', score: 9, goal: 8, currentJobId: 'completed-epic-complete-review-job' });
     });
 
     test('a partial clean review cannot complete Ultrafix or re-enable auto-merge', async () => {
@@ -555,6 +657,260 @@ describe('Ultrafix continuation entry point', () => {
         assert.match(stopNotice(), /Last score: unknown\. Stopped in cycle 1 of 10\./);
     });
 
+    /** Run reviews with these scores, completing a fix after every review that schedules one. */
+    async function runReviews(redis: ReturnType<typeof createMockRedis>, pullRequestNumber: number, scores: number[]) {
+        const results: Awaited<ReturnType<typeof continueUltrafixLoop>>[] = [];
+        let fixes = 0;
+        for (const [index, score] of scores.entries()) {
+            const commentId = pullRequestNumber * 100 + index;
+            mockGetPendingReviewState.mock.mockImplementation(async () => ({
+                ...reviewWithBlockers(commentId, ['correctness', 'tests']), latestScore: score,
+            }));
+            const result = await completeReview(redis, pullRequestNumber, commentId);
+            results.push(result);
+            if (!result.continued || result.nextAction !== 'fix') break;
+            if (index < scores.length - 1) {
+                await completeFix(redis, pullRequestNumber);
+                fixes++;
+            }
+        }
+        return { results, last: results[results.length - 1], fixes };
+    }
+
+    test('a loop whose score stops improving ends as stalled after the stall limit, before another fix', async () => {
+        const { setUltrafixJournalWriter } = await import('../src/jobs/ultrafixJournal.js');
+        const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
+        setUltrafixJournalWriter(async event => { events.push(event); });
+        try {
+            stallLimit = 4;
+            const redis = createMockRedis();
+            await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 60, goal: 9, maxCycles: 10 }, false);
+
+            const { results, last, fixes } = await runReviews(redis, 60, [4, 5, 6, 5, 6, 6, 6]);
+
+            assert.equal(results.length, 7);
+            assert.ok(results.slice(0, 6).every(result => result.continued && result.nextAction === 'fix'));
+            assert.equal(fixes, 6);
+            assert.equal(last.continued, false);
+            assert.equal(last.outcome, 'stalled');
+            assert.match(last.reason, /^Review score stopped improving: no improvement for 4 reviews since the best score of 6\/10 \(stall limit 4\)/);
+            // The seventh fix was never queued: six fixes after the first six reviews, nothing after the seventh.
+            assert.equal(mockQueueAdd.mock.calls.filter(call => call.arguments[1].commandMode === 'fix').length, 6);
+            assert.equal(mockEnableAutoMerge.mock.callCount(), 0);
+
+            const state = await loadState(redis as never, 'acme', 'web', 60);
+            assert.equal(state?.active, false);
+            assert.equal(state?.completionStatus, 'failed');
+            assert.equal(state?.stalledReviews, 4);
+            assert.deepEqual(state?.scoreHistory?.map(entry => [entry.cycle, entry.score, entry.blockers]),
+                [[1, 4, 2], [2, 5, 2], [3, 6, 2], [4, 5, 2], [5, 6, 2], [6, 6, 2], [7, 6, 2]]);
+
+            const notice = stopNotice();
+            assert.match(notice, /\| Cycle \| Score \| Blockers \|/);
+            assert.match(notice, /\| 3 \| 6\/10 \| 2 \|/);
+            assert.match(notice, /\| 7 \| 6\/10 \| 2 \|/);
+            assert.match(notice, /has not improved for 4 reviews/);
+            assert.match(notice, /converging/);
+            assert.match(notice, /`\/scope`/);
+            assert.match(notice, /`\/ultrafix`/);
+
+            const ended = events.find(event => event.type === 'ultrafix_ended');
+            assert.equal(ended?.payload.outcome, 'stalled');
+        } finally {
+            setUltrafixJournalWriter();
+        }
+    });
+
+    test('a loop whose score keeps improving is not stopped by the stall limit', async () => {
+        stallLimit = 1;
+        const redis = createMockRedis();
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 61, goal: 9, maxCycles: 10 }, false);
+
+        const { results, last } = await runReviews(redis, 61, [3, 4, 5, 6, 7, 8]);
+
+        assert.equal(results.length, 6);
+        assert.equal(last.continued, true);
+        assert.equal(last.nextAction, 'fix');
+        const state = await loadState(redis as never, 'acme', 'web', 61);
+        assert.equal(state?.stalledReviews, 0);
+        assert.equal(state?.scoreHistory?.length, 6);
+        stallLimit = 4;
+    });
+
+    test('a stall limit of 0 lets a non-improving loop run on as before', async () => {
+        stallLimit = 0;
+        const redis = createMockRedis();
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 62, goal: 9, maxCycles: 10 }, false);
+
+        const { results, last } = await runReviews(redis, 62, [4, 5, 6, 5, 6, 6, 6, 6]);
+
+        assert.equal(results.length, 8);
+        assert.equal(last.continued, true);
+        assert.equal(last.nextAction, 'fix');
+        stallLimit = 4;
+    });
+
+    test('a loop state saved before the stall stop continues without error', async () => {
+        stallLimit = 4;
+        const redis = createMockRedis();
+        const legacy = { ...createDefaultState({ owner: 'acme', repo: 'web', pr: 63, goal: 9, maxCycles: 10 }),
+            lastAction: 'fix' as const, reviewCount: 3, fixCount: 3, cycleCount: 3, lastReviewScore: 6 };
+        await saveState(redis as never, legacy as never);
+        assert.equal('scoreHistory' in legacy, false);
+        assert.equal('stalledReviews' in legacy, false);
+
+        const { last } = await runReviews(redis, 63, [6]);
+
+        assert.equal(last.continued, true);
+        assert.equal(last.nextAction, 'fix');
+        const state = await loadState(redis as never, 'acme', 'web', 63);
+        assert.deepEqual(state?.scoreHistory, [{ cycle: 4, score: 6, blockers: 2 }]);
+        assert.equal(state?.stalledReviews, 0);
+    });
+
+    /** A review whose findings carry this evidence, one finding per entry. */
+    const reviewWithEvidence = (commentId: number, evidence: string[], score = 6) => {
+        const review = reviewWithBlockers(commentId, evidence.map(() => 'correctness'));
+        review.latestScore = score;
+        review.unprocessedComments[0].actionableFindings.forEach((finding, index) => { finding.evidence = evidence[index]; });
+        return review;
+    };
+
+    const completeValidation = (
+        redis: ReturnType<typeof createMockRedis>,
+        pullRequestNumber: number,
+        result?: { remaining: number; declined: number },
+        declinedFindings: Array<{ findingId: string; commentId: number; reason: string; explanation: string }> = [],
+    ) => continueUltrafixLoop({
+        owner: 'acme', repo: 'web', pullRequestNumber, completedAction: 'validate',
+        ultrafixMeta: { mode: 'ultrafix', goal: 8, instructions: '' },
+        redisClient: redis as never, correlatedLogger: logger as never,
+        correlationId: `validate-${pullRequestNumber}`, currentJobId: `completed-validate-${pullRequestNumber}`,
+        ...(result && { validationResult: result }),
+        ...(declinedFindings.length > 0 && { declinedFindings }),
+    });
+
+    const queuedModes = (): string[] => mockQueueAdd.mock.calls.map(call => (call.arguments as unknown[])[1] as { commandMode: string }).map(data => data.commandMode);
+
+    test('validation off: a stalled loop still goes straight from review to fix', async () => {
+        stallLimit = 4;
+        const redis = createMockRedis();
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 70, goal: 9, maxCycles: 10, validation: 'off' }, false);
+
+        const { results } = await runReviews(redis, 70, [6, 6, 6, 6]);
+
+        assert.ok(results.every(result => result.continued && result.nextAction === 'fix'));
+        assert.equal((await loadState(redis as never, 'acme', 'web', 70))?.stalledReviews, 3);
+        assert.equal(queuedModes().includes('validate'), false);
+    });
+
+    test('validation static: a review with a finding lacking executed evidence queues a validation before the fix', async () => {
+        const redis = createMockRedis();
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 71, goal: 9, validation: 'static' }, false);
+        mockGetPendingReviewState.mock.mockImplementation(async () => reviewWithEvidence(7101, [
+            'src/a.ts:1\n1. call it\nexecuted: `npm test` fails with TypeError', 'src/b.ts:2\nstatic trace: the guard is skipped',
+        ]));
+
+        const result = await completeReview(redis, 71, 7101);
+
+        assert.equal(result.continued, true);
+        assert.equal(result.nextAction, 'validate');
+        assert.deepEqual(queuedModes(), ['validate']);
+        const data = (mockQueueAdd.mock.calls[0].arguments as unknown[])[1] as { comments: Array<{ body: string }> };
+        assert.match(data.comments[0].body, /^\/validate\n/);
+    });
+
+    test('validation static: no validation runs when every selected finding was executed', async () => {
+        const redis = createMockRedis();
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 72, goal: 9, validation: 'static' }, false);
+        mockGetPendingReviewState.mock.mockImplementation(async () => reviewWithEvidence(7201, [
+            'executed: `npm test` fails', 'Executed: node repro.js prints the wrong total',
+        ]));
+
+        const result = await completeReview(redis, 72, 7201);
+
+        assert.equal(result.nextAction, 'fix');
+        assert.deepEqual(queuedModes(), ['fix']);
+    });
+
+    test('validation on_stall: no validation below a stall count of 2, then one before each fix', async () => {
+        stallLimit = 0;
+        const redis = createMockRedis();
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 73, goal: 9, maxCycles: 10, validation: 'on_stall' }, false);
+
+        const first = await runReviews(redis, 73, [6, 6]);
+        assert.deepEqual(first.results.map(result => result.nextAction), ['fix', 'fix']);
+        assert.equal((await loadState(redis as never, 'acme', 'web', 73))?.stalledReviews, 1);
+        await completeFix(redis, 73);
+
+        mockGetPendingReviewState.mock.mockImplementation(async () => reviewWithEvidence(7399, ['executed: npm test fails']));
+        const third = await completeReview(redis, 73, 7399);
+        assert.equal((await loadState(redis as never, 'acme', 'web', 73))?.stalledReviews, 2);
+        // on_stall validates all selected findings, executed ones included.
+        assert.equal(third.nextAction, 'validate');
+        assert.deepEqual(queuedModes().slice(-1), ['validate']);
+        stallLimit = 4;
+    });
+
+    test('a validation is not a cycle: it changes no step count and the fix after it still fits the cycle limit', async () => {
+        const redis = createMockRedis();
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 74, goal: 9, maxCycles: 1, validation: 'static' }, false);
+        mockGetPendingReviewState.mock.mockImplementation(async () => reviewWithEvidence(7401, ['static trace: x', 'proposed regression: y']));
+        assert.equal((await completeReview(redis, 74, 7401)).nextAction, 'validate');
+        const before = await loadState(redis as never, 'acme', 'web', 74);
+
+        const result = await completeValidation(redis, 74, { remaining: 1, declined: 1 },
+            [{ findingId: 'F1', commentId: 7401, reason: 'not_reproduced', explanation: 'ran node repro.js; total was correct' }]);
+
+        assert.equal(result.continued, true);
+        assert.equal(result.nextAction, 'fix');
+        const after = await loadState(redis as never, 'acme', 'web', 74);
+        assert.deepEqual([after?.reviewCount, after?.fixCount, after?.cycleCount], [before?.reviewCount, before?.fixCount, before?.cycleCount]);
+        assert.equal(after?.lastAction, 'validate');
+        // Declined exactly like a fix decline, so the next review sees it and the dispute rules apply.
+        assert.equal(after?.findingLifecycle?.['7401:F1']?.status, 'declined');
+        assert.equal(after?.findingLifecycle?.['7401:F1']?.decline?.reason, 'not_reproduced');
+        assert.equal(after?.findingLifecycle?.['7401:F2']?.status, 'open');
+    });
+
+    test('when validation declines every selected finding, no fix runs and the next step is a review', async () => {
+        const redis = createMockRedis();
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 75, goal: 9, validation: 'static' }, false);
+        mockGetPendingReviewState.mock.mockImplementation(async () => reviewWithEvidence(7501, ['static trace: x']));
+        await completeReview(redis, 75, 7501);
+        mockQueueAdd.mock.resetCalls();
+        mockAreAllChecksPassing.mock.mockImplementation(async () => true);
+        mockGetCheckRunsStatus.mock.mockImplementation(async () => ({ count: 1, allPassing: true, anyPending: false, anyFailed: false }));
+
+        try {
+            const result = await completeValidation(redis, 75, { remaining: 0, declined: 1 },
+                [{ findingId: 'F1', commentId: 7501, reason: 'not_reproduced', explanation: 'could not reproduce' }]);
+
+            assert.equal(result.continued, true);
+            assert.equal(result.nextAction, 'review');
+            assert.deepEqual(queuedModes(), ['review']);
+        } finally {
+            mockAreAllChecksPassing.mock.mockImplementation(async () => false);
+            mockGetCheckRunsStatus.mock.mockImplementation(async () => ({ count: 1, allPassing: false, anyPending: false, anyFailed: true }));
+        }
+    });
+
+    test('a failed validation run continues with the fix on all selected findings', async () => {
+        const redis = createMockRedis();
+        await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 76, goal: 9, validation: 'static' }, false);
+        mockGetPendingReviewState.mock.mockImplementation(async () => reviewWithEvidence(7601, ['static trace: x', 'static trace: y']));
+        await completeReview(redis, 76, 7601);
+        mockQueueAdd.mock.resetCalls();
+
+        const result = await completeValidation(redis, 76);
+
+        assert.equal(result.nextAction, 'fix');
+        assert.deepEqual(queuedModes(), ['fix']);
+        const state = await loadState(redis as never, 'acme', 'web', 76);
+        assert.equal(state?.lastValidation?.failed, true);
+        assert.ok(Object.values(state?.findingLifecycle ?? {}).every(finding => finding.status === 'open'));
+    });
+
     test('state lost after record decides reason and outcome from one epoch read', async () => {
         const { getUltrafixStateKey } = await import('../src/jobs/ultrafixOrchestrationService.js');
         const { getUltrafixAutomaticWorkEpochKey } = await import('../src/jobs/ultrafixAutomaticWorkEpoch.js');
@@ -636,6 +992,60 @@ test('reaching the final model keeps the loop running with its current execution
     const comments = mockOctokitRequest.mock.calls.slice(before).filter(call => call.arguments[0].startsWith('POST'));
     assert.equal(comments.length, 0);
     assert.equal(mockQueueAdd.mock.callCount(), 1);
+});
+
+test('a model escalation between non-improving reviews does not reset the stall count', async () => {
+    escalationEnabled = true;
+    stallLimit = 3;
+    try {
+        const redis = createMockRedis();
+        const { state } = await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 92, goal: 9, maxCycles: 20 }, false);
+        state.escalation = {
+            models: ['base'], patience: 1, maxReasoningLevels: 2, modelIndex: 0,
+            current: { model: 'base', levels: ['low', 'medium', 'high'], effort: 'low' },
+            climbs: 0, bestScore: null, stalledReviews: 0, exhausted: false,
+        };
+        await saveState(redis as never, state);
+        const review = (score: number, commentId: number) => {
+            mockGetPendingReviewState.mock.mockImplementation(async () => ({
+                latestScore: score, reviewStatus: 'valid_with_blockers', hasPendingReview: true, unprocessedComments: [], isPartial: false,
+            }));
+            return continueUltrafixLoop({
+                owner: 'acme', repo: 'web', pullRequestNumber: 92, completedAction: 'review',
+                ultrafixMeta: { mode: 'ultrafix', goal: 9, instructions: '' },
+                redisClient: redis as never, correlatedLogger: logger as never,
+                correlationId: `stall-escalation-${commentId}`, currentReviewCommentIds: [commentId], currentReviewResultCount: 1,
+            });
+        };
+        const fix = () => continueUltrafixLoop({
+            owner: 'acme', repo: 'web', pullRequestNumber: 92, completedAction: 'fix',
+            ultrafixMeta: { mode: 'ultrafix', goal: 9, instructions: '' },
+            redisClient: redis as never, correlatedLogger: logger as never, correlationId: 'stall-escalation-fix',
+        });
+
+        assert.equal((await review(6, 1)).nextAction, 'fix');
+        await fix();
+        assert.equal((await review(5, 2)).nextAction, 'fix');
+        const escalated = await loadState(redis as never, 'acme', 'web', 92);
+        // Escalation stepped up and reset its own patience; the stall count kept going.
+        assert.equal(escalated?.escalation?.climbs, 1);
+        assert.equal(escalated?.escalation?.current.effort, 'medium');
+        assert.equal(escalated?.escalation?.stalledReviews, 0);
+        assert.equal(escalated?.stalledReviews, 1);
+        await fix();
+        assert.equal((await review(6, 3)).nextAction, 'fix');
+        assert.equal((await loadState(redis as never, 'acme', 'web', 92))?.escalation?.climbs, 2);
+        await fix();
+
+        const result = await review(5, 4);
+
+        assert.equal(result.continued, false);
+        assert.equal(result.outcome, 'stalled');
+        assert.equal((await loadState(redis as never, 'acme', 'web', 92))?.stalledReviews, 3);
+    } finally {
+        escalationEnabled = false;
+        stallLimit = 4;
+    }
 });
 
 test('disabled escalation leaves persisted review state byte-for-byte unchanged', async () => {

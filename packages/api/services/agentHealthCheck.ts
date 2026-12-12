@@ -1,13 +1,13 @@
 import type { Agent, AgentConfig, AgentCredentialCheckResult, RemoteRuntimeReadiness } from '@propr/core';
 import { checkStoredPiCredentials, effectiveAgentBaseImage, redactSecrets } from '@propr/core';
-import { AGENT_MODELS } from '@propr/shared';
+import { AGENT_MODELS, getAntigravityCompatibilityRoute } from '@propr/shared';
 
 // Prefer inexpensive, quick models already offered by this configuration.
 // Codex login accounts may not offer API-only nano models, so prefer Luna.
 const PROBE_MODELS: Record<Exclude<AgentConfig['type'], 'pi'>, string[]> = {
   claude: ['claude-haiku-5-5', 'claude-haiku-4-5-20251001', ...AGENT_MODELS.claude.map(model => model.id).filter(id => id.includes('sonnet'))],
   codex: ['gpt-6-luna', 'gpt-5.6-luna', 'gpt-5.3-codex-spark', 'gpt-5.4-mini', 'gpt-5.4-nano', 'gpt-5-nano', 'gpt-5-mini', 'gpt-6.1-sol', 'gpt-6-sol', 'gpt-5.6-sol'],
-  antigravity: ['antigravity-gemini-4-hydrogen', 'antigravity-gemini-4-argon', 'antigravity-gemini-4-neon', 'antigravity-gemini-4-carbon', ...AGENT_MODELS.antigravity.map(model => model.id).filter(id => id.includes('flash'))],
+  antigravity: ['antigravity-gemini-4-hydrogen', 'antigravity-gemini-4-neon', 'antigravity-gemini-4-carbon'],
   opencode: ['opencode-deepseek-v4.1-flash-free', 'opencode-nemotron-3.5-lightning-free', 'opencode-big-pickle', ...AGENT_MODELS.opencode.map(model => model.id)],
   vibe: ['mistral-medium-3.5'],
 };
@@ -15,9 +15,14 @@ const PROBE_MODELS: Record<Exclude<AgentConfig['type'], 'pi'>, string[]> = {
 export function agentHealthModel(config: AgentConfig): string | undefined {
   // Pi checks credentials for one provider without invoking a model.
   if (config.type === 'pi') return config.defaultModel || config.supportedModels[0];
-  return PROBE_MODELS[config.type].find(model => config.supportedModels.includes(model))
-    ?? (config.defaultModel && config.supportedModels.includes(config.defaultModel) ? config.defaultModel : undefined)
-    ?? config.supportedModels[0];
+  const current = (id: string) => config.type === 'antigravity'
+    ? getAntigravityCompatibilityRoute(id)?.model ?? id
+    : id;
+  const models = config.supportedModels.map(current);
+  const preferred = config.defaultModel && current(config.defaultModel);
+  return PROBE_MODELS[config.type].find(model => models.includes(model))
+    ?? (preferred && models.includes(preferred) ? preferred : undefined)
+    ?? models[0];
 }
 
 export interface AgentHealthResult {

@@ -6,6 +6,9 @@ import logger from '../../utils/logger.js';
 import { type ModelReasoningLevel } from '@propr/shared';
 import { Agent, AgentConfig, AgentTaskOptions, AgentExecutionResult, AnalysisResult, AnalyzeOptions, type TokenUsage } from '../types.js';
 import { runAgent } from '../runtime/registry.js';
+import { goalSessionCarryCommand, type RemoteGoalSessionStage } from '../runtime/goalSessionState.js';
+import { ANTIGRAVITY_GOAL_STORE_CARRY, AntigravityGoalStoreError } from './utils/antigravityGoalStore.js';
+import { remoteAntigravityGoalLaunch } from './antigravityRemoteGoal.js';
 import { renderDockerRunArgs } from '../runtime/dockerRunArgs.js';
 import type { AgentRunSpec } from '../runtime/types.js';
 import { agentDockerImageExists } from '../../claude/docker/dockerImagePresence.js';
@@ -21,8 +24,9 @@ import { parseAntigravityJsonl, normalizeAntigravityModelId, type AntigravityOut
 import { buildAntigravityConversationLog, hasAntigravityStreamToolSteps } from './utils/antigravityConversationLog.js';
 import { cleanupAntigravityTranscript, createAntigravityTranscriptPath } from './utils/antigravityTranscriptPaths.js';
 import { estimateTokens } from '../../utils/tokenCalculation.js';
-import { antigravityModelIdsMatch, antigravityReportedIdentity, getAntigravityCompatibilityRoute, toAntigravityCliModelId } from './antigravityModelIds.js';
+import { antigravityReportedIdentity, antigravityRequestedCliModel, formatAntigravityCliModelArgs, getAntigravityCompatibilityRoute, resolveAntigravityCliModel } from './antigravityModelIds.js';
 import { resolveAntigravityProtocolError } from './utils/antigravityProtocol.js';
+import { resolveAntigravityEvidenceConflict, resolveAntigravityModelIdentity } from './utils/antigravityModelIdentity.js';
 import { executeAntigravityNativeGoal } from './antigravityNativeGoal.js';
 import fs from 'fs';
 import { randomUUID } from 'node:crypto';
@@ -31,6 +35,7 @@ import type { AgentWatchdogTrip } from '../../claude/docker/agentActivityWatchdo
 import { buildAntigravityRunSpec } from './utils/antigravityDockerArgsBuilder.js';
 import { readBoundedProviderOutputFile } from './utils/boundedProviderOutput.js';
 import { detectAntigravityPrintTimeout } from './utils/antigravityPrintTimeout.js';
+import { describeAntigravityRunFailure, extractAntigravityFailureDetail, formatAntigravityAnalysisFailure, stripAntigravityEntrypointOutput } from './utils/antigravityFailureDetail.js';
 import { antigravityRunLoginFailure, inspectAntigravityCredentials, resolveAntigravityLoginFailure } from './utils/antigravityCredentialCheck.js';
 
 // Re-export UsageLimitError for convenience
@@ -43,16 +48,6 @@ function isSuccessfulAnalysisResult(result: { timedOut?: boolean; exitCode: numb
     return !protocolError && !result.timedOut && (result.exitCode === 0 || !!summary);
 }
 
-function resolveAntigravityModelIdentity(reportedModel: string | undefined, requestedModel: string | undefined, requireReportedModel: boolean, requestedCliModel?: string): { modelUsed: string; error?: string } {
-    const requested = requestedModel ? normalizeAntigravityModelId(requestedModel) : undefined;
-    const reported = reportedModel ? normalizeAntigravityModelId(reportedModel) : undefined;
-    if (requireReportedModel && requested && !reported) return { modelUsed: 'unknown', error: `Antigravity stream did not report a model identity for requested model "${requested}"` };
-    if (reportedModel && requested && !antigravityModelIdsMatch(requestedCliModel ?? requested, reportedModel)) {
-        return { modelUsed: reported!, error: `Antigravity reported model "${reported}" but "${requested}" was requested${requestedCliModel ? ` (requested CLI model "${requestedCliModel}", reported "${reportedModel}")` : ''}` };
-    }
-    return { modelUsed: requested ?? reported ?? 'unknown' };
-}
-
 function resolveAntigravityExecutionError(terminalStatus: 'success' | 'error' | undefined, protocolError: string | undefined, hasStreamEnvelopes: boolean, modelIdentityError: string | undefined): string | undefined { return resolveAntigravityProtocolError(terminalStatus, protocolError, hasStreamEnvelopes) ?? modelIdentityError; }
 
 /** A print timeout leaves a partial answer on stdout; an analysis must never accept it. */
@@ -60,30 +55,17 @@ function resolveAntigravityAnalysisError(result: { stderr: string; exitCode: num
     return detectAntigravityPrintTimeout(result.stderr, result.exitCode)?.message ?? resolveAntigravityExecutionError(parsed.terminalStatus, parsed.protocolError, parsed.hasStreamEnvelopes, modelIdentityError);
 }
 
-function resolveAntigravityEvidenceConflict(stdoutModel: string | undefined, transcriptModel: string | undefined, stdoutConversation: string | undefined, transcriptConversation: string | undefined): string | undefined {
-    if (stdoutConversation && transcriptConversation && stdoutConversation !== transcriptConversation) return `Conflicting Antigravity conversation identities: stdout reported "${stdoutConversation}" but transcript reported "${transcriptConversation}"`;
-    if (stdoutModel && transcriptModel) {
-        const stdout = antigravityReportedIdentity(stdoutModel);
-        const transcript = antigravityReportedIdentity(transcriptModel);
-        if (stdout.model !== transcript.model || (stdout.effort && transcript.effort && stdout.effort !== transcript.effort)) return `Conflicting Antigravity model identities: stdout reported "${stdoutModel}" but transcript reported "${transcriptModel}"`;
-    }
-    return undefined;
-}
-
-function formatAnalysisFailure(protocolError: string | undefined, stderr: string, loginFailure?: string): string {
-    return `Analysis failed: ${loginFailure || protocolError || stderr || 'No result returned'}`;
-}
-
-type AntigravityRunParams = { toolPolicy?: AgentTaskOptions['toolPolicy']; gitMountArgs?: string[]; worktreePath: string; githubToken: string; modelName?: string; reasoningLevel?: ModelReasoningLevel; issueNumber: number; environment?: Record<string, string>; taskId?: string; executionType?: string; transcriptPath?: string; readOnlyWorkspace?: boolean; repositoryInspection?: boolean; executionMode?: 'task' | 'goal'; resumeConversationId?: string; nativeGoalLaunch?: boolean; printTimeoutMs?: number; streamOutput?: boolean };
+type AntigravityRunParams = { toolPolicy?: AgentTaskOptions['toolPolicy']; gitMountArgs?: string[]; worktreePath: string; githubToken: string; modelName?: string; reasoningLevel?: ModelReasoningLevel; issueNumber: number; environment?: Record<string, string>; taskId?: string; executionType?: string; transcriptPath?: string; readOnlyWorkspace?: boolean; repositoryInspection?: boolean; executionMode?: 'task' | 'goal'; resumeConversationId?: string; nativeGoalLaunch?: boolean; printTimeoutMs?: number; streamOutput?: boolean; remoteGoalSession?: RemoteGoalSessionStage };
 
 export class AntigravityAgent implements Agent {
     readonly config: AgentConfig;
     readonly goalCapable = true;
-    private readonly timeoutMs: number;
+    /** analyze() honours readOnlyWorkspacePath with runtime-enforced read-only repository tools. */
+    readonly readOnlyRepositoryInspection = true;
+    private readonly timeoutMs = parseInt(process.env.ANTIGRAVITY_TIMEOUT_MS || String(DEFAULT_AGENT_EXECUTION_TIMEOUT_MS), 10);
 
     constructor(config: AgentConfig) {
         this.config = config;
-        this.timeoutMs = parseInt(process.env.ANTIGRAVITY_TIMEOUT_MS || String(DEFAULT_AGENT_EXECUTION_TIMEOUT_MS), 10);
     }
 
     private getHostConfigPath(): string {
@@ -113,7 +95,7 @@ export class AntigravityAgent implements Agent {
             const worktreeGitContent = verifyWorktreeStructure(worktreePath, issueRef.number);
             const { githubToken, gitMountArgs } = await prepareAgentGitAccess(options);
             const reasoningLevel = await this.resolveReasoningLevel(options.reasoningLevel, effectiveModel);
-            const requestedCliModel = effectiveModel ? toAntigravityCliModelId(effectiveModel, reasoningLevel) : undefined;
+            const requestedCliModel = effectiveModel ? antigravityRequestedCliModel(effectiveModel, reasoningLevel) : undefined;
             const runSpec = this.buildRunSpec({ worktreePath, githubToken, gitMountArgs, modelName: effectiveModel, reasoningLevel, issueNumber: issueRef.number, environment, taskId, transcriptPath, toolPolicy: options.toolPolicy, streamOutput: true });
 
             const { result, usageMetrics } = await executeWithUsageTracking(
@@ -149,18 +131,21 @@ export class AntigravityAgent implements Agent {
             });
             const worktreeGitContent = verifyWorktreeStructure(worktreePath, issueRef.number);
             const reasoningLevel = await this.resolveReasoningLevel(options.reasoningLevel, model);
+            const diagnostics = { provider: this.config.type, agent: this.config.id, configPath: this.config.configPath, authenticationRoot: this.getHostConfigPath(), credentials: this.config.envVars };
+            // One invocation of the goal conversation; a remote one carries the goal's conversation store.
+            const goalRunSpec = async ({ conversationId, launch, session }: { conversationId?: string; launch: boolean; session?: RemoteGoalSessionStage }) => {
+                const { githubToken, gitMountArgs } = await prepareAgentGitAccess(options);
+                return this.buildRunSpec({
+                    worktreePath, githubToken, gitMountArgs, modelName: model, reasoningLevel, issueNumber: issueRef.number, environment, taskId,
+                    executionMode: 'goal', resumeConversationId: conversationId, nativeGoalLaunch: launch, remoteGoalSession: session,
+                });
+            };
             const response = await executeAntigravityNativeGoal(options, {
-                agentAlias: this.config.alias, runtime: this.config.runtime,
-                diagnostics: { provider: this.config.type, agent: this.config.id, configPath: this.config.configPath, authenticationRoot: this.getHostConfigPath(), credentials: this.config.envVars },
-                buildDockerArgs: async ({ conversationId, launch }) => {
-                    const { githubToken, gitMountArgs } = await prepareAgentGitAccess(options);
-                    return this.buildDockerArgs({
-                        worktreePath, githubToken, gitMountArgs, modelName: model, reasoningLevel, issueNumber: issueRef.number, environment, taskId,
-                        executionMode: 'goal', resumeConversationId: conversationId, nativeGoalLaunch: launch,
-                    });
-                },
+                agentAlias: this.config.alias, runtime: this.config.runtime, diagnostics,
+                remote: remoteAntigravityGoalLaunch(this.config, options, goalRunSpec, { agentAlias: this.config.alias, diagnostics, timeout: this.timeoutMs, model }),
+                buildDockerArgs: async segment => renderDockerRunArgs(await goalRunSpec(segment)),
                 model: model ? normalizeAntigravityModelId(model) : 'unknown',
-                requestedCliModel: model ? toAntigravityCliModelId(model, reasoningLevel) : undefined,
+                requestedCliModel: model ? antigravityRequestedCliModel(model, reasoningLevel) : undefined,
                 timeoutMs: this.timeoutMs,
             });
             if (response.success) verifyWorktreePostExecution(worktreePath, issueRef.number, worktreeGitContent);
@@ -172,6 +157,8 @@ export class AntigravityAgent implements Agent {
             return {
                 success: false, error: (error as Error).message, executionTimeMs: Date.now() - startTime,
                 logs: (error as Error).message, modifiedFiles: [], commitMessage: null, modelUsed: model || 'unknown',
+                // The conversation is out of the selected runtime's reach: a retry fails the same way.
+                ...(error instanceof AntigravityGoalStoreError && { goalSessionUnusable: true }),
             };
         }
     }
@@ -223,7 +210,7 @@ export class AntigravityAgent implements Agent {
     }
 
     // A print timeout names its own cause; otherwise prefer a login failure, then stderr.
-    private resolveRunError(result: { stdout: string; stderr: string; exitCode: number | null }, executionError: string | undefined, printTimedOut: boolean): string { return (printTimedOut && executionError) || antigravityRunLoginFailure(result, this.getHostConfigPath(), this.config.envVars) || result.stderr || executionError || 'Antigravity execution failed'; }
+    private resolveRunError(result: { stdout: string; stderr: string; exitCode: number | null }, executionError: string | undefined, printTimedOut: boolean): string { return (printTimedOut && executionError) || antigravityRunLoginFailure(result, this.getHostConfigPath(), this.config.envVars) || extractAntigravityFailureDetail(result.stderr) || executionError || describeAntigravityRunFailure(result); }
     private async resolveSessionOutput(stdout: string, transcriptPath?: string, taskId?: string) {
         const parsedOutput = parseAntigravityJsonl(stdout);
         const sessionOutput = await this.readTransientSessionOutput(transcriptPath, parsedOutput.sessionId, taskId);
@@ -396,7 +383,7 @@ export class AntigravityAgent implements Agent {
             const reasoningLevel = useConfiguredReasoningLevel
                 ? await this.resolveReasoningLevel(requestedReasoningLevel, effectiveModel)
                 : requestedReasoningLevel;
-            const requestedCliModel = toAntigravityCliModelId(effectiveModel, reasoningLevel);
+            const requestedCliModel = antigravityRequestedCliModel(effectiveModel, reasoningLevel);
             const runSpec = this.buildRunSpec({ worktreePath: readOnlyWorkspacePath || '/tmp/antigravity-analysis', ...await prepareAnalysisGitAccess(options, readOnlyWorkspacePath || '/tmp/antigravity-analysis', this.config), modelName: effectiveModel, reasoningLevel, issueNumber: 0, taskId, executionType, readOnlyWorkspace: !!readOnlyWorkspacePath, repositoryInspection: !!readOnlyWorkspacePath && allowReadOnlyCommands, printTimeoutMs: effectiveTimeoutMs });
 
             runSpec.workspace.kind = readOnlyWorkspacePath ? 'repository' : 'scratch';
@@ -406,7 +393,9 @@ export class AntigravityAgent implements Agent {
                 { timeoutMs: ANALYSIS_AGENT_TANK_TIMEOUT_MS, alias: this.config.alias, skipUsageTracking: options?.skipUsageTracking }
             );
             const executionTimeMs = Date.now() - startTime;
-            const { summary, tokenUsage, sessionId, modelUsed, reportedModel, terminalStatus, protocolError, hasStreamEnvelopes } = parseAntigravityJsonl(result.stdout);
+            // Entrypoint output merged into stdout is neither the answer nor proof of one. It is
+            // removed before parsing, so the model's extracted answer is never filtered.
+            const { summary, tokenUsage, sessionId, modelUsed, reportedModel, terminalStatus, protocolError, hasStreamEnvelopes } = parseAntigravityJsonl(stripAntigravityEntrypointOutput(result.stdout, result.stderr));
             const modelIdentity = resolveAntigravityModelIdentity(reportedModel ?? modelUsed, effectiveModel, hasStreamEnvelopes, requestedCliModel); const resolvedModel = modelIdentity.modelUsed;
             const resolvedProtocolError = resolveAntigravityAnalysisError(result, { terminalStatus, protocolError, hasStreamEnvelopes }, modelIdentity.error);
 
@@ -433,7 +422,8 @@ export class AntigravityAgent implements Agent {
                 return { response: analysisText, modelUsed: resolvedModel, executionTimeMs, success: true,
                     tokenUsage: antigravityTokenUsage, sessionId };
             }
-            return { response: '', modelUsed: resolvedModel, executionTimeMs, success: false, error: formatAnalysisFailure(resolvedProtocolError, result.stderr, antigravityRunLoginFailure(result, this.getHostConfigPath(), this.config.envVars)) };
+            logger.warn({ agentAlias: this.config.alias, exitCode: result.exitCode, timedOut: result.timedOut, protocolError: resolvedProtocolError, stderrTail: result.stderr.slice(-4000) }, 'Antigravity analysis failed');
+            return { response: '', modelUsed: resolvedModel, executionTimeMs, success: false, error: formatAntigravityAnalysisFailure(resolvedProtocolError, result, antigravityRunLoginFailure(result, this.getHostConfigPath(), this.config.envVars)) };
         } catch (error) {
             const executionTimeMs = Date.now() - startTime;
             const err = error as Error;
@@ -486,6 +476,7 @@ export class AntigravityAgent implements Agent {
             readOnlyWorkspace, repositoryInspection, executionMode, configPath,
             dockerImage: this.config.dockerImage, agentAlias: this.config.alias,
             shellCommand: this.buildAntigravityShellCommand(repositoryInspection), toolPolicy: params.toolPolicy,
+            remoteGoalSession: params.remoteGoalSession,
         });
         const cliArgs = spec.args;
         // The prompt is delivered through non-TTY stdin, not as an argv element,
@@ -505,14 +496,17 @@ export class AntigravityAgent implements Agent {
         // skills must not consume instead of the conversation.
         if (executionMode === 'goal' && !nativeGoalLaunch) cliArgs.push('--disable-slash-commands');
         if (modelName) {
-            // Convert ProPR's namespaced id (e.g. 'antigravity-gpt-oss-120b')
-            // to the Antigravity CLI's native model name. Passing the prefixed id
-            // makes `agy` fall back to its default model.
-            const cleanModelName = toAntigravityCliModelId(modelName, params.reasoningLevel);
-            cliArgs.push('--model', cleanModelName);
-            logger.info({ issueNumber, requestedModel: cleanModelName, originalModel: modelName, agentAlias: this.config.alias }, 'Model specified for Antigravity agent');
+            // Convert ProPR's namespaced id (e.g. 'antigravity-gemini-3.8-flash')
+            // to the CLI's base model, plus `--effort` only for models that
+            // accept it. Every launch path (implementation, follow-up, goal,
+            // review/analysis, context scout) builds its argv here.
+            const cli = resolveAntigravityCliModel(modelName, params.reasoningLevel);
+            cliArgs.push(...formatAntigravityCliModelArgs(cli));
+            logger.info({ issueNumber, requestedModel: cli.model, requestedEffort: cli.effort, omittedEffort: cli.omittedEffort, originalModel: modelName, agentAlias: this.config.alias }, cli.omittedEffort ? 'Model specified for Antigravity agent; it takes no --effort, so agy uses its default level' : 'Model specified for Antigravity agent');
         } else { logger.debug({ issueNumber, agentAlias: this.config.alias }, 'No model specified, Antigravity agent will use default'); }
         if (executionMode === 'goal' && resumeConversationId) cliArgs.push('--conversation', resumeConversationId);
+        // A remote goal invocation unpacks the conversation store before agy starts and packs it after agy exits.
+        if (params.remoteGoalSession) spec.args = goalSessionCarryCommand(cliArgs, ANTIGRAVITY_GOAL_STORE_CARRY);
         logger.info({ issueNumber, agentAlias: this.config.alias }, 'Docker args built for Antigravity agent');
         return applyAgentRunLaunchWrapper(spec, 'antigravity');
     }

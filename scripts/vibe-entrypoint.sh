@@ -15,6 +15,13 @@ export VIBE_HOME="$RUNTIME_VIBE_HOME"
 # so Vibe exits before running. Vibe's env layer (VIBE_ prefix, __ nesting)
 # outranks config.toml, so pin session logs inside the runtime home.
 export VIBE_SESSION_LOGGING__SAVE_DIR="$RUNTIME_VIBE_HOME/logs/session"
+# Vibe 3.2 defaults to OIDC sign-in, which ignores MISTRAL_API_KEY and cannot
+# finish headless. ProPR's stored credentials are API keys.
+export VIBE_CLI_OIDC_ENABLED="${VIBE_CLI_OIDC_ENABLED:-0}"
+# Vibe 3.2.3's built-in web_search runs without asking; ProPR keeps it off by
+# default (appended to any config.toml disabled_tools). Set the variable to
+# override, e.g. `[]` to turn web search on.
+export VIBE_DISABLED_TOOLS="${VIBE_DISABLED_TOOLS-[\"web_search\"]}"
 
 copy_vibe_home() {
     mkdir -p "$RUNTIME_VIBE_HOME"

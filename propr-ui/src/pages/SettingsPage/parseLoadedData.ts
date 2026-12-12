@@ -1,7 +1,7 @@
 import { DEFAULT_MAX_PROVIDER_REPLACEMENTS, parseUsageTipsSettings } from '@propr/shared';
 import { AgentConfig, SummarizationSettings } from '../../api/proprApi';
 import { Settings } from './types';
-import { agentTankModeFromLegacyEnabled, isAgentTankMode, normalizeReviewContextBudgetPercent } from '@propr/shared';
+import { agentTankModeFromLegacyEnabled, isAgentTankMode, normalizeEpicSubPrCoverage, normalizeReviewContextBudgetPercent, normalizeReviewRepositoryAccess } from '@propr/shared';
 
 /** Mirror DEFAULT_PLAN_UNATTENDED_MAX_ISSUES and MAX_PLAN_UNATTENDED_MAX_ISSUES in @propr/core. */
 export const DEFAULT_PLAN_UNATTENDED_MAX_ISSUES = 25;
@@ -28,6 +28,9 @@ interface SettingsApiData {
   usage_tips_enabled?: boolean;
   auto_resolve_merge_conflicts?: boolean;
   followup_requires_assignment?: boolean;
+  review_status_check_enabled?: boolean;
+  plan_dependency_links_readback?: boolean;
+  epic_tracking_issue_enabled?: boolean;
   dashboard_summary_enabled?: boolean;
   model_reasoning_level?: string;
   pr_review_model?: string;
@@ -36,6 +39,8 @@ interface SettingsApiData {
   pr_review_context_model?: string;
   pr_review_max_context_tokens?: number;
   pr_review_context_budget_percent?: number;
+  epic_review_sub_pr_coverage?: string;
+  pr_review_repository_access?: string;
   ultrafix_escalation_enabled?: boolean;
   ultrafix_escalation_models?: string[];
   ultrafix_escalation_patience?: number;
@@ -43,6 +48,8 @@ interface SettingsApiData {
   ultrafix_rating_goal?: number;
   ultrafix_max_cycles?: number;
   ultrafix_pause_seconds?: number;
+  ultrafix_stall_limit?: number;
+  ultrafix_validation?: string;
   default_max_cost_usd?: number;
   default_max_plan_cost_usd?: number;
   plan_unattended_max_issues?: number;
@@ -134,6 +141,36 @@ export function runLimitSettingsToSave(settings: Settings) {
   };
 }
 
+/** Shared defaults for the initial form and for settings omitted by older servers. */
+export function reviewSettings(settingsData: SettingsApiData) {
+  return {
+    pr_review_model: settingsData.pr_review_model || '',
+    pr_review_prompt: settingsData.pr_review_prompt || '',
+    pr_review_context_enabled: settingsData.pr_review_context_enabled ?? true,
+    pr_review_context_model: settingsData.pr_review_context_model || '',
+    pr_review_max_context_tokens: settingsData.pr_review_max_context_tokens ?? 0,
+    // Older servers omit the percentage; missing means automatic (100%).
+    pr_review_context_budget_percent: normalizeReviewContextBudgetPercent(settingsData.pr_review_context_budget_percent),
+    epic_review_sub_pr_coverage: normalizeEpicSubPrCoverage(settingsData.epic_review_sub_pr_coverage),
+    pr_review_repository_access: normalizeReviewRepositoryAccess(settingsData.pr_review_repository_access),
+  };
+}
+
+/** The Ultrafix settings, with the defaults an older server leaves out. */
+function ultrafixSettings(settingsData: SettingsApiData) {
+  return {
+    ultrafix_escalation_enabled: settingsData.ultrafix_escalation_enabled ?? false,
+    ultrafix_escalation_models: settingsData.ultrafix_escalation_models ?? [],
+    ultrafix_escalation_patience: settingsData.ultrafix_escalation_patience ?? 3,
+    ultrafix_escalation_max_reasoning_levels: settingsData.ultrafix_escalation_max_reasoning_levels ?? 2,
+    ultrafix_rating_goal: settingsData.ultrafix_rating_goal ?? 7,
+    ultrafix_max_cycles: settingsData.ultrafix_max_cycles ?? 5,
+    ultrafix_pause_seconds: settingsData.ultrafix_pause_seconds ?? 60,
+    ultrafix_stall_limit: settingsData.ultrafix_stall_limit ?? 4,
+    ultrafix_validation: settingsData.ultrafix_validation ?? 'on_stall',
+  };
+}
+
 function buildSettings(settingsData: SettingsApiData, enabledAgents: AgentConfig[]): Settings {
   return {
     worker_concurrency: settingsData.worker_concurrency || '',
@@ -144,23 +181,16 @@ function buildSettings(settingsData: SettingsApiData, enabledAgents: AgentConfig
     default_agent_alias: resolveDefaultAgentAlias(settingsData.default_agent_alias, enabledAgents),
     auto_resolve_merge_conflicts: settingsData.auto_resolve_merge_conflicts ?? false,
     followup_requires_assignment: settingsData.followup_requires_assignment === true,
+    // On unless explicitly turned off.
+    review_status_check_enabled: settingsData.review_status_check_enabled !== false,
+    plan_dependency_links_readback: settingsData.plan_dependency_links_readback !== false,
+    // Off unless explicitly turned on.
+    epic_tracking_issue_enabled: settingsData.epic_tracking_issue_enabled === true,
     usage_tips_enabled: parseUsageTipsSettings({ ...settingsData }).enabled,
     dashboard_summary_enabled: settingsData.dashboard_summary_enabled === true,
     model_reasoning_level: settingsData.model_reasoning_level || '',
-    pr_review_model: settingsData.pr_review_model || '',
-    pr_review_prompt: settingsData.pr_review_prompt || '',
-    pr_review_context_enabled: settingsData.pr_review_context_enabled ?? true,
-    pr_review_context_model: settingsData.pr_review_context_model || '',
-    pr_review_max_context_tokens: settingsData.pr_review_max_context_tokens ?? 0,
-    // Older servers omit the percentage; missing means automatic (100%).
-    pr_review_context_budget_percent: normalizeReviewContextBudgetPercent(settingsData.pr_review_context_budget_percent),
-    ultrafix_escalation_enabled: settingsData.ultrafix_escalation_enabled ?? false,
-    ultrafix_escalation_models: settingsData.ultrafix_escalation_models ?? [],
-    ultrafix_escalation_patience: settingsData.ultrafix_escalation_patience ?? 3,
-    ultrafix_escalation_max_reasoning_levels: settingsData.ultrafix_escalation_max_reasoning_levels ?? 2,
-    ultrafix_rating_goal: settingsData.ultrafix_rating_goal ?? 7,
-    ultrafix_max_cycles: settingsData.ultrafix_max_cycles ?? 5,
-    ultrafix_pause_seconds: settingsData.ultrafix_pause_seconds ?? 60,
+    ...reviewSettings(settingsData),
+    ...ultrafixSettings(settingsData),
     default_max_cost_usd: costCapInput(settingsData.default_max_cost_usd),
     default_max_plan_cost_usd: costCapInput(settingsData.default_max_plan_cost_usd),
     plan_unattended_max_issues: planIssueLimitInput(settingsData.plan_unattended_max_issues),

@@ -13,7 +13,8 @@ import type { AgentRunMount, AgentRunSpec } from '../types.js';
 import { AGENT_WORKSPACE_PATH } from '../agentRunSpec.js';
 import type { MachineLaunch, MachinesApi } from './api.js';
 import type { FlyConfig } from './config.js';
-import { RUN, AGENT, WRAPPER, PACKAGE_SERVERS, wrapper } from './wrapper.js';
+import type { FlyCredentialRecoveryStore } from './credentialRecovery.js';
+import { RUN, AGENT, WRAPPER, PACKAGE_SERVERS, GUEST_ORPHAN_TIMEOUT_MS, wrapper } from './wrapper.js';
 import { PACKAGE_SERVER_INSTALLER, packageServerInstallSpec, type RemotePackageInstall } from '../../../extensions/remotePackageServers.js';
 import { FLY_PATH as PATH, flyPackageInstallSpec } from './packages.js';
 import { PI_REMOTE_SOURCE_DIR, isRemoteAgentType, isRemotePromptMount, readRemotePromptFile, remoteRuntimeHome, unsupportedRemoteRunMount,
@@ -184,7 +185,17 @@ function buildScratchCommand(provider: RemoteAgentType): string[] {
     return ['/bin/bash', '-c', script, 'propr-scratch', AGENT_WORKSPACE_PATH, ...helper, 'agent'];
 }
 
-export function prepareLaunch(spec: AgentRunSpec, options: AgentRunOptions, config: FlyConfig, extension?: FlyExtensionLaunch) {
+function setProviderEnv(provider: RemoteAgentType, env: Map<string, string>, storePaths: Map<string, string>) {
+    if (provider === 'pi') env.set('PROPR_PI_SOURCE_DIR', PI_REMOTE_SOURCE_DIR);
+    if (provider === 'antigravity') {
+        env.set('AGY_CLI_DISABLE_AUTO_UPDATE', 'true');
+        env.set('PROPR_ANTIGRAVITY_SOURCE_CONFIG', storePaths.get('config') ?? '');
+    }
+}
+
+/** `name` keeps the launch name of an earlier preparation of the same run (credentials staged again). */
+export function prepareLaunch(spec: AgentRunSpec, options: AgentRunOptions, config: FlyConfig, launchOptions?: { extension?: FlyExtensionLaunch; name?: string }) {
+    const { extension, name = 'propr-' + randomUUID() } = launchOptions ?? {};
     const { clone, containerPath, provider } = validateLaunch(spec, options);
     const files: MachineLaunch['config']['files'] = [];
     const add = (guest_path: string, content: string | Buffer, mode = 0o600) => {
@@ -208,11 +219,7 @@ export function prepareLaunch(spec: AgentRunSpec, options: AgentRunOptions, conf
     const credentialNames = credentialEnvNames(provider, env);
     const extensionStaged = stageExtension(extension, add);
     const secrets = redactableSecrets([transportToken, ...extensionStaged.secrets, ...Object.values(bundle.secretEnv), ...storeSecrets, ...credentialNames.map(k => env.get(k))]);
-    if (provider === 'pi') env.set('PROPR_PI_SOURCE_DIR', PI_REMOTE_SOURCE_DIR);
-    if (provider === 'antigravity') {
-        env.set('AGY_CLI_DISABLE_AUTO_UPDATE', 'true');
-        env.set('PROPR_ANTIGRAVITY_SOURCE_CONFIG', storePaths.get('config') ?? '');
-    }
+    setProviderEnv(provider, env, storePaths);
     const environment = { PATH, ...Object.fromEntries(env), ...bundle.secretEnv, HOME: '/home/node', USER: 'node', LOGNAME: 'node' };
     // Only trusted values enter the root shell. Provider settings such as
     // BASH_ENV, PATH and LD_PRELOAD take effect after dropping privileges.
@@ -229,17 +236,25 @@ export function prepareLaunch(spec: AgentRunSpec, options: AgentRunOptions, conf
     add(WRAPPER, wrapper, 0o644);
     const command = prepareProviderCommand(spec, clone, provider, add);
     const credentialPath = returning.length ? returning.map(storePath).join(', ') : undefined;
-    add(RUN + '/input', JSON.stringify({ command, transportEnv, owned, backupTmpfs, credentialPath, bootTimeout: config.bootTimeout, credentialRetention: config.credentialRetention, timeout: options.timeout ?? 300_000, directories: [...directories], extensions: extensionStaged.skills, secrets }));
+    add(RUN + '/input', JSON.stringify({ command, transportEnv, owned, backupTmpfs, credentialPath, bootTimeout: config.bootTimeout, credentialRetention: config.credentialRetention, orphanTimeout: GUEST_ORPHAN_TIMEOUT_MS, timeout: options.timeout ?? 300_000, directories: [...directories], extensions: extensionStaged.skills, secrets }));
     add(RUN + '/stdin', options.stdinData ?? '');
-    const name = 'propr-' + randomUUID();
     const launch: MachineLaunch = { name, skip_service_registration: true, skip_secrets: true, region: config.region, config: {
         image: config.image, guest: config.guest,
-        metadata: { propr_run_id: name, ...(options.taskId && { propr_task_id: options.taskId }) },
+        metadata: { propr_run_id: name, propr_agent: provider, ...(options.taskId && { propr_task_id: options.taskId }) },
         auto_destroy: true, restart: { policy: 'no' },
         processes: [{ user: 'root', ignore_app_secrets: true, entrypoint: ['/usr/bin/setpriv', '--no-new-privs', ...helper], cmd: ['launch'] }], files,
     } };
     validateMachineConfig(launch, config.token, extension);
-    return { launch, credentialPath, secrets: [...new Set([config.token, ...secrets].filter(Boolean))], packageServers: extensionStaged.packageServers,
+    return { launch, credentialPath,
+        /** The canonical stores a refreshed token of this run is written back to. */
+        credentialRoots: returning.map(store => store.canonicalRoot),
+        /** What recovery in a later worker process needs to write this run's refreshed tokens back (see `credentialRecovery.ts`). */
+        credentialRecovery: (): FlyCredentialRecoveryStore[] => returning.map(store => ({
+            id: store.id, provider: store.provider, store: store.store, canonicalRoot: store.canonicalRoot, guestPath: storePath(store),
+            outputs: store.outputs, baseline: store.baseline, operatorMutations: store.operatorMutations,
+            received: store.files.filter(file => store.outputs.includes(file.path)).map(file => ({ path: file.path, mode: file.mode, content: file.content.toString('base64') })),
+        })),
+        secrets: [...new Set([config.token, ...secrets].filter(Boolean))], packageServers: extensionStaged.packageServers,
         markerArgs: transportEnv.PROPR_REPO_SETUP === '0' || !setup ? [] : [setup.script],
         /** Have the Machine install the instance runtime packages as root before the agent starts (none: no apt step at all). */
         installPackages(packages: readonly string[]) {
@@ -275,7 +290,7 @@ export function prepareLaunch(spec: AgentRunSpec, options: AgentRunOptions, conf
 }
 
 /** A file read by the node user in the Machine without following links (see the wrapper's export), or null when absent. */
-async function exportMachineFile(api: MachinesApi, id: string, file: string): Promise<{ mtimeMs: number; content: Buffer } | null | 'failed'> {
+export async function exportMachineFile(api: MachinesApi, id: string, file: string): Promise<{ mtimeMs: number; content: Buffer } | null | 'failed'> {
     const res = await api.exec(id, ['su-exec', 'node', ...helper, 'export', file]);
     if (res.exit_code !== 0) return 'failed';
     const exported = JSON.parse(res.stdout);

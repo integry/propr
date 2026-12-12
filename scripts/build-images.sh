@@ -31,14 +31,14 @@ cd "$REPO_ROOT"
 
 # --- Config -------------------------------------------------------------------
 DOCKERHUB_NS="${DOCKERHUB_NS:-propr}"
-CLAUDE_CLI_VERSION="${CLAUDE_CLI_VERSION:-2.1.330}"
-CODEX_CLI_VERSION="${CODEX_CLI_VERSION:-0.171.0}"
-ANTIGRAVITY_CLI_VERSION="${ANTIGRAVITY_CLI_VERSION:-1.5.15}"
-ANTIGRAVITY_CLI_RELEASE_ID="${ANTIGRAVITY_CLI_RELEASE_ID:-5514532022517760}"
-ANTIGRAVITY_CLI_SHA512="${ANTIGRAVITY_CLI_SHA512:-af3f0be58b8475940d79f9abea19e762ecc3d265ea9f56cff8dd805e27ba299b44a305a79504a7ffe6ebdfa29a294c56edc4caed1875990bfaf2fef1508ec8b0}"
-OPENCODE_CLI_VERSION="${OPENCODE_CLI_VERSION:-2.4.2}"
-VIBE_CLI_VERSION="${VIBE_CLI_VERSION:-3.1.5}"
-PI_CLI_VERSION="${PI_CLI_VERSION:-1.6.1}"
+CLAUDE_CLI_VERSION="${CLAUDE_CLI_VERSION:-2.1.332}"
+CODEX_CLI_VERSION="${CODEX_CLI_VERSION:-0.177.3}"
+ANTIGRAVITY_CLI_VERSION="${ANTIGRAVITY_CLI_VERSION:-1.5.30}"
+ANTIGRAVITY_CLI_RELEASE_ID="${ANTIGRAVITY_CLI_RELEASE_ID:-6546581994995712}"
+ANTIGRAVITY_CLI_SHA512="${ANTIGRAVITY_CLI_SHA512:-de52a594377781005cf96e28736e15f9e198abec6c473a366ada3c96072798d37a6327c8af4e6297e9bada5f3a1419c686588d85d09ac59a38335525d99dc868}"
+OPENCODE_CLI_VERSION="${OPENCODE_CLI_VERSION:-2.5.1}"
+VIBE_CLI_VERSION="${VIBE_CLI_VERSION:-3.2.3}"
+PI_CLI_VERSION="${PI_CLI_VERSION:-1.10.0}"
 # Keep this default identical to the ARG default in Dockerfile.agent: only the
 # Dockerfile literal participates in the agent bundle content hash, so a
 # mismatch here would ship a different Agent Tank build under an existing tag.
@@ -50,6 +50,13 @@ PUSH_LATEST="${PUSH_LATEST:-true}"
 VERSION="$(node -p "require('./package.json').version")"
 GIT_SHA="${GIT_SHA:-$(git rev-parse HEAD 2>/dev/null || echo 'nogit')}"
 BUILD_DATE="${BUILD_DATE:-$(git show -s --format=%cI HEAD 2>/dev/null || date -u +'%Y-%m-%dT%H:%M:%SZ')}"
+# `dev` for the nightly development build of main (.github/workflows/dev-app-image.yml, #4119);
+# every other build is a release (or a preview of one).
+PROPR_BUILD_CHANNEL="${PROPR_BUILD_CHANNEL:-stable}"
+if [[ "$PROPR_BUILD_CHANNEL" != stable && "$PROPR_BUILD_CHANNEL" != dev ]]; then
+  echo "PROPR_BUILD_CHANNEL must be stable or dev; got '$PROPR_BUILD_CHANNEL'" >&2
+  exit 1
+fi
 IMAGE_SOURCE="${IMAGE_SOURCE:-https://github.com/integry/propr}"
 IMAGE_URL="${IMAGE_URL:-https://github.com/integry/propr}"
 PACKAGE_LICENSE="$(node -p "require('./package.json').license || 'Apache-2.0'")"
@@ -614,7 +621,12 @@ build_image() {
 
   case "$name" in
     app)
-      build_args+=("--build-arg" "GIT_SHA=$GIT_SHA")
+      build_args+=(
+        "--build-arg" "GIT_SHA=$GIT_SHA"
+        "--build-arg" "PROPR_BUILD_CHANNEL=$PROPR_BUILD_CHANNEL"
+        "--build-arg" "PROPR_BUILD_SHA=$GIT_SHA"
+        "--build-arg" "PROPR_BUILD_DATE=$BUILD_DATE"
+      )
       ;;
     agent)
       build_args+=(

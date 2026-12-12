@@ -1,10 +1,14 @@
+import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import type { SimpleGit } from 'simple-git';
 import type { AgentRunHandle, AgentRunMount, AgentRunResult, AgentRunSpec, AgentRunWorkspaceClone } from '../agents/runtime/types.js';
 import { getAuthenticatedOctokit, getGitHubInstallationToken } from '../auth/githubAuth.js';
+import { revokeScopedGitHubToken, scopeFromGrant, freshScopedGrant, type MintedGitHubToken } from '../auth/githubTokenScope.js';
+import { recordGitHubTokenScope } from '../auth/githubTokenScopeStore.js';
 import { getExecutionAbortError } from '../claude/docker/dockerExecutionOwnership.js';
 import logger from '../utils/logger.js';
 import { createHooklessGit } from './hooklessGit.js';
@@ -24,7 +28,8 @@ export interface GitHubRepository { owner: string; repo: string }
 
 export interface CloneWorkspaceTransportDependencies {
     /** A short-lived installation token scoped to this one repository. */
-    mintToken(repository: GitHubRepository, access: 'read' | 'write'): Promise<string>;
+    mintToken(repository: GitHubRepository, access: 'read' | 'write'): Promise<MintedGitHubToken>;
+    recordScope?: typeof recordGitHubTokenScope;
     revokeToken(token: string): Promise<void>;
     /** The worker's own token for publishing the base and fetching/deleting run refs; undefined for unauthenticated remotes. */
     workerToken(repository: GitHubRepository): Promise<string | undefined>;
@@ -33,33 +38,29 @@ export interface CloneWorkspaceTransportDependencies {
     createRunId(spec: AgentRunSpec): string;
 }
 
-const GITHUB_API_URL = 'https://api.github.com';
-
-async function mintRepositoryToken(repository: GitHubRepository, access: 'read' | 'write'): Promise<string> {
+async function mintRepositoryToken(repository: GitHubRepository, access: 'read' | 'write'): Promise<MintedGitHubToken> {
     const octokit = await getAuthenticatedOctokit();
     const { data } = await octokit.request('GET /repos/{owner}/{repo}', { owner: repository.owner, repo: repository.repo });
-    const auth = await octokit.auth({
-        type: 'installation', refresh: true, repositoryIds: [data.id],
+    const auth = await freshScopedGrant(octokit, {
+        repositoryIds: [data.id],
         permissions: { contents: access, metadata: 'read' },
-    }) as { token: string; permissions?: Record<string, string>; repositorySelection?: string };
-    const granted = auth.permissions ?? {};
-    if (granted.contents !== access || Object.entries(granted).some(([key, value]) => !['contents', 'metadata'].includes(key) || (key === 'metadata' && value !== 'read'))) {
-        throw new WorkspaceTransportError(`GitHub did not return a ${access} token scoped to ${repository.owner}/${repository.repo} contents; refusing to launch`);
-    }
-    return auth.token;
-}
-
-async function revokeInstallationToken(token: string): Promise<void> {
-    const response = await fetch(`${GITHUB_API_URL}/installation/token`, {
-        method: 'DELETE',
-        headers: { Authorization: `token ${token}`, Accept: 'application/vnd.github+json', 'User-Agent': 'propr-workspace-transport' },
     });
-    if (response.status !== 204 && response.status !== 401) throw new Error(`token revocation returned ${response.status}`);
+    try {
+        const granted = auth.permissions ?? {};
+        if (granted.contents !== access || Object.entries(granted).some(([key, value]) => !['contents', 'metadata'].includes(key) || (key === 'metadata' && value !== 'read'))) {
+            throw new WorkspaceTransportError(`GitHub did not return a ${access} token scoped to ${repository.owner}/${repository.repo} contents; refusing to launch`);
+        }
+        const scope = await scopeFromGrant(auth, 'clone-transport', [{ id: data.id, fullName: data.full_name }]);
+        return { token: auth.token, scope };
+    } catch (error) {
+        await revokeScopedGitHubToken(auth.token).catch(() => undefined);
+        throw error;
+    }
 }
 
 export const defaultCloneWorkspaceTransportDependencies: CloneWorkspaceTransportDependencies = {
     mintToken: mintRepositoryToken,
-    revokeToken: revokeInstallationToken,
+    revokeToken: revokeScopedGitHubToken,
     workerToken: () => getGitHubInstallationToken(),
     remoteUrl: ({ owner, repo }) => `https://github.com/${owner}/${repo}.git`,
     createRunId: spec => {
@@ -100,8 +101,35 @@ async function rev(git: SimpleGit, ref: string): Promise<string> {
     return (await git.raw(['rev-parse', '--verify', '-q', ref])).trim();
 }
 
+const execFileAsync = promisify(execFile);
+const CARRIED_WORK_IDENTITY = { GIT_AUTHOR_NAME: 'ProPR', GIT_AUTHOR_EMAIL: 'propr@localhost', GIT_COMMITTER_NAME: 'ProPR', GIT_COMMITTER_EMAIL: 'propr@localhost' };
+
+/**
+ * A commit on top of `head` holding the worktree's uncommitted changes
+ * (untracked files included, ignored ones not), built in a temporary index so
+ * the worktree, its index and its branch are left as they are. Plumbing only:
+ * no hook runs.
+ */
+async function carriedWorkCommit(worktree: string, head: string): Promise<string> {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'propr-carried-work-'));
+    try {
+        const env = { ...process.env, ...CARRIED_WORK_IDENTITY, GIT_INDEX_FILE: path.join(directory, 'index') };
+        const git = async (...args: string[]) => (await execFileAsync('git', ['-c', 'core.hooksPath=/dev/null', '-C', worktree, ...args], { env, maxBuffer: 1024 * 1024 })).stdout.trim();
+        await git('read-tree', head);
+        await git('add', '-A', '.');
+        const tree = await git('write-tree');
+        return await git('commit-tree', tree, '-p', head, '-m', 'ProPR: uncommitted goal work carried into the run');
+    } finally {
+        await fs.rm(directory, { recursive: true, force: true });
+    }
+}
+
 interface CloneRun {
     worktree: string;
+    /** The worker worktree's HEAD; the clone's base unless uncommitted work is carried. */
+    workerHead: string;
+    /** Set when the clone's base is a commit carrying the worktree's uncommitted changes. */
+    carried?: boolean;
     repository: GitHubRepository;
     remote: string;
     runId: string;
@@ -142,7 +170,7 @@ export class CloneWorkspaceTransport implements WorkspaceTransport {
         return git;
     }
 
-    async prepare(spec: AgentRunSpec): Promise<PreparedWorkspace> {
+    async prepare(spec: AgentRunSpec, taskId?: string): Promise<PreparedWorkspace> {
         // A read-only workspace is a kernel read-only mount in bind mode. A sandbox checkout
         // cannot give the same guarantee: file modes do not stop an agent that runs as root
         // (Vibe's read-only analysis config does), and an agent-owned parent directory lets the
@@ -166,15 +194,21 @@ export class CloneWorkspaceTransport implements WorkspaceTransport {
         } catch (cause) {
             throw new WorkspaceTransportError(`Clone workspace transport needs a git worktree with a commit at ${worktree}`, { cause });
         }
+        const workerHead = baseCommit;
         const dirty = (await local.raw(['status', '--porcelain', '--untracked-files=all'])).trim();
-        if (dirty) throw new WorkspaceTransportError(`Clone workspace transport needs a clean worktree; ${worktree} has uncommitted changes`);
+        // A goal step may continue earlier steps' uncommitted work: it clones a
+        // commit that carries it. An agent that owns git commits on the branch
+        // itself, so its run never starts from a commit the branch does not have.
+        const carried = Boolean(dirty) && Boolean(spec.workspace.carryUncommitted) && !agentOwnsCommits(spec);
+        if (dirty && !carried) throw new WorkspaceTransportError(`Clone workspace transport needs a clean worktree; ${worktree} has uncommitted changes`);
+        if (carried) baseCommit = await carriedWorkCommit(worktree, workerHead);
         const repository = parseGitHubRepository((await local.raw(['config', '--get', 'remote.origin.url']).catch(() => '')).trim());
         const runId = this.deps.createRunId(spec);
         const branch = (await local.raw(['symbolic-ref', '--short', '-q', 'HEAD']).catch(() => '')).trim() || `propr/run-${runId}`;
         const prefix = `${WORKSPACE_RUN_REF_PREFIX}/${runId}`;
         const remote = this.deps.remoteUrl(repository);
         const run: CloneRun = {
-            worktree, repository, remote, runId, localRef: prefix, ownsCommits: agentOwnsCommits(spec),
+            worktree, workerHead, ...(carried && { carried }), repository, remote, runId, localRef: prefix, ownsCommits: agentOwnsCommits(spec),
             clone: {
                 remote, baseRef: `${prefix}/base`, baseCommit, branch, resultRef: `${prefix}/result`,
                 resultDir: WORKSPACE_TRANSPORT_RESULT_DIR, script: WORKSPACE_TRANSPORT_SCRIPT,
@@ -182,13 +216,17 @@ export class CloneWorkspaceTransport implements WorkspaceTransport {
         };
         try {
             await (await this.workerGit(run)).raw(['push', '--no-verify', '--quiet', remote, `${baseCommit}:${run.clone.baseRef}`]);
-            run.token = await this.deps.mintToken(repository, 'write');
+            const minted = await this.deps.mintToken(repository, 'write');
+            run.token = minted.token;
+            await (this.deps.recordScope ?? recordGitHubTokenScope)(minted.scope, {
+                repository: `${repository.owner}/${repository.repo}`, taskId: taskId ?? spec.labels['propr.task.id'], runName: spec.name,
+            });
         } catch (error) {
             await this.cleanup(run);
             if (error instanceof WorkspaceTransportError) throw error;
             throw new WorkspaceTransportError(`Could not publish the task base for ${repository.owner}/${repository.repo}: ${redactAuthenticatedGitUrl((error as Error).message)}`, { cause: error });
         }
-        logger.info({ run: spec.name, runId, repository: `${repository.owner}/${repository.repo}`, baseCommit }, 'Prepared clone-mode workspace');
+        logger.info({ run: spec.name, runId, repository: `${repository.owner}/${repository.repo}`, baseCommit, carriedUncommittedWork: carried }, 'Prepared clone-mode workspace');
         return {
             spec: this.cloneSpec(spec, run.clone),
             launchEnvironment: { [WORKSPACE_TRANSPORT_TOKEN_ENV]: run.token! },
@@ -291,8 +329,8 @@ export class CloneWorkspaceTransport implements WorkspaceTransport {
     /** Lay the snapshot over the worktree: working tree = snapshot, index and branch = worker HEAD (or the agent's own commits). */
     private async apply(run: CloneRun, git: SimpleGit, snapshot: string, signal?: AbortSignal): Promise<void> {
         const head = await rev(git, 'HEAD');
-        if (head !== run.clone.baseCommit) {
-            throw new WorkspaceTransportError(`Worktree ${run.worktree} moved from ${run.clone.baseCommit} to ${head} during the run; not applying its result`);
+        if (head !== run.workerHead) {
+            throw new WorkspaceTransportError(`Worktree ${run.worktree} moved from ${run.workerHead} to ${head} during the run; not applying its result`);
         }
         const agentHead = await rev(git, `${snapshot}^`);
         // Last point before the worktree changes: a run cancelled during retrieval applies
@@ -301,6 +339,9 @@ export class CloneWorkspaceTransport implements WorkspaceTransport {
         const aborted = getExecutionAbortError(signal);
         if (aborted) throw new WorkspaceTransportError(`${aborted.message}; not applying the run's result`, { cause: aborted });
         if (run.ownsCommits && agentHead !== head) await git.raw(['reset', '--quiet', '--hard', agentHead]);
+        // The carried work is the worktree's starting point: indexing it first
+        // lets the update below also remove carried files the run deleted.
+        if (run.carried) await git.raw(['read-tree', '--reset', run.clone.baseCommit]);
         await git.raw(['read-tree', '--reset', '-u', snapshot]);
         await git.raw(['reset', '--quiet']);
     }

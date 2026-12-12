@@ -72,6 +72,8 @@ const mockAreAllChecksPassing = mock.fn(async () => ciStatus.allPassing);
 const mockGetCurrentPRHead = mock.fn(async () => prHead);
 const mockSafeRemoveLabel = mock.fn(async (_target: unknown, _label: string) => undefined);
 
+// Epic finalization has its own tests (test/epicPrFinalization.test.ts).
+await mock.module('../src/jobs/epicPrFinalization.js', { namedExports: { finalizeEpicPullRequest: async () => null } });
 await mock.module('@propr/core', {
     namedExports: {
         parentScopeFromIssueBody,
@@ -82,6 +84,7 @@ await mock.module('@propr/core', {
         loadModelReasoningLevel: async () => '',
         DEFAULT_ULTRAFIX_CI_WAIT_TIMEOUT_MS: 2 * 60 * 60 * 1000,
         loadUltrafixCiWaitTimeoutMs: async () => 2 * 60 * 60 * 1000,
+        loadUltrafixStallLimit: async () => 4,
         resolveAgentModelReasoningLevel: () => undefined,
         resolveRuntimeModelReasoningLevel: () => null,
         resolveLlmLabel: async (model: string) => ({ agentAlias: model.split(':')[0], model: model.split(':')[1] }),

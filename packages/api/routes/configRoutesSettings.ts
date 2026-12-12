@@ -9,26 +9,14 @@ import {
   REVIEW_LEGACY_MAX_CONTEXT_TOKENS_MIN,
   isValidLegacyReviewMaxContextTokens,
   isValidReviewContextBudgetPercent,
+  isValidReviewRepositoryAccess,
   MAX_PROVIDER_REPLACEMENTS_LIMIT,
-  normalizeLegacyReviewMaxContextTokens,
-  normalizeReviewContextBudgetPercent,
+  REVIEW_REPOSITORY_ACCESS_MODES,
   TOKEN_OUTLIER_SETTING_NAMES,
 } from '@propr/shared';
 
-/**
- * Review context budget fields for the settings response. A missing or legacy
- * `0` percentage reads as automatic (100%); a retained legacy absolute cap is
- * returned unchanged so clients can explain it (the lower of the two applies).
- */
-export function reviewContextBudgetSettingsResponse(settings: Record<string, unknown>): {
-  pr_review_max_context_tokens: number;
-  pr_review_context_budget_percent: number;
-} {
-  return {
-    pr_review_max_context_tokens: normalizeLegacyReviewMaxContextTokens(settings.pr_review_max_context_tokens),
-    pr_review_context_budget_percent: normalizeReviewContextBudgetPercent(settings.pr_review_context_budget_percent),
-  };
-}
+import { validateEpicCoverageSetting } from './epicReviewSettings.js';
+export { reviewContextBudgetSettingsResponse } from './epicReviewSettings.js';
 
 /** Unreadable or non-boolean stored values read as disabled. */
 export async function followupRequiresAssignmentResponse(configStore: typeof configManager): Promise<boolean> {
@@ -261,6 +249,12 @@ async function normalizePrReviewContextSettings(settings: Record<string, unknown
       error: `pr_review_context_budget_percent must be one of ${REVIEW_CONTEXT_BUDGET_PERCENT_OPTIONS.join(', ')}`,
     });
   }
+  validateEpicCoverageSetting(settings);
+  if ('pr_review_repository_access' in settings && !isValidReviewRepositoryAccess(settings.pr_review_repository_access)) {
+    throw new ConfigRouteError(400, {
+      error: `pr_review_repository_access must be one of ${REVIEW_REPOSITORY_ACCESS_MODES.join(', ')}`,
+    });
+  }
   return normalized;
 }
 
@@ -277,6 +271,9 @@ async function saveNormalizedSettingsWithRollback({
     auto_resolve_merge_conflicts_max_attempts,
     dashboard_summary_enabled,
     followup_requires_assignment,
+    review_status_check_enabled,
+    plan_dependency_links_readback,
+    epic_tracking_issue_enabled,
     usage_tips_enabled,
     model_reasoning_level,
     pr_review_model,
@@ -287,6 +284,8 @@ async function saveNormalizedSettingsWithRollback({
     ultrafix_rating_goal,
     ultrafix_max_cycles,
     ultrafix_pause_seconds,
+    ultrafix_stall_limit,
+    ultrafix_validation,
     default_max_cost_usd,
     default_max_plan_cost_usd,
     plan_unattended_max_issues,
@@ -311,6 +310,9 @@ async function saveNormalizedSettingsWithRollback({
     auto_resolve_merge_conflicts_max_attempts,
     dashboard_summary_enabled,
     followup_requires_assignment,
+    review_status_check_enabled,
+    plan_dependency_links_readback,
+    epic_tracking_issue_enabled,
     usage_tips_enabled,
     model_reasoning_level,
     pr_review_model,
@@ -321,6 +323,8 @@ async function saveNormalizedSettingsWithRollback({
     ultrafix_rating_goal,
     ultrafix_max_cycles,
     ultrafix_pause_seconds,
+    ultrafix_stall_limit,
+    ultrafix_validation,
     default_max_cost_usd,
     default_max_plan_cost_usd,
     plan_unattended_max_issues,

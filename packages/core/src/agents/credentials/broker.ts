@@ -5,6 +5,7 @@ import type { AgentType } from '../types.js';
 import {
     CredentialStoreLeaseRevokedError, withCredentialStoreLock, type CredentialStoreLease, type CredentialStoreLockOptions,
 } from './credentialStoreLock.js';
+import { noteStagedClaudeLogin } from './claudeRunLogin.js';
 import { mergePiCredentialRefreshes } from './piCredentialRefresh.js';
 import { parseDotenv } from './dotenv.js';
 import { operatorMutatedSince, readOperatorMutations, type OperatorMutationState } from './operatorMutations.js';
@@ -325,6 +326,21 @@ function writeCanonical(
     }
 }
 
+/** Copy the store's secret-env file values the run does not define itself into `secretEnv`. */
+function extractSecretEnv(
+    root: string, manifest: ProviderCredentialManifest, definedEnv: Set<string>, secretEnv: Record<string, string>,
+): void {
+    for (const source of manifest.secretEnvFiles ?? []) {
+        const canonical = readRegularFileInside(root, source.path, MAX_SECRET_ENV_FILE_BYTES);
+        if (!canonical || canonical === 'oversized') continue;
+        const values = parseDotenv(canonical.content.toString('utf8'));
+        for (const name of source.variables) {
+            const value = values.get(name);
+            if (value && !definedEnv.has(name) && !(name in secretEnv)) secretEnv[name] = value;
+        }
+    }
+}
+
 export class CredentialBroker {
     constructor(private readonly options: CredentialBrokerOptions) {}
 
@@ -352,15 +368,7 @@ export class CredentialBroker {
         // withholds the recency rule (below).
         const operatorMutations = readOperatorMutations(root);
         const reader = new StoreReader(root, { maxFiles: this.options.maxFiles ?? DEFAULT_MAX_FILES, maxBytes: this.options.maxBytes ?? DEFAULT_MAX_BYTES });
-        for (const source of manifest.secretEnvFiles ?? []) {
-            const canonical = readRegularFileInside(root, source.path, MAX_SECRET_ENV_FILE_BYTES);
-            if (!canonical || canonical === 'oversized') continue;
-            const values = parseDotenv(canonical.content.toString('utf8'));
-            for (const name of source.variables) {
-                const value = values.get(name);
-                if (value && !definedEnv.has(name) && !(name in secretEnv)) secretEnv[name] = value;
-            }
-        }
+        extractSecretEnv(root, manifest, definedEnv, secretEnv);
         // A key the run defines itself or one the broker extracted above (a
         // nonempty value in the store's secret file) both make this an API-key
         // run, so the stored login is withheld either way.
@@ -373,6 +381,10 @@ export class CredentialBroker {
             if (refresh && !request.readOnly) outputs.push(entry.path);
         }
         const { files, directories, skipped } = reader.result();
+        // The login a Claude run starts with, so its failure is noted against it (see claudeRunLogin.ts).
+        if (request.provider === 'claude' && request.store === 'config') {
+            noteStagedClaudeLogin(root, files.find(file => file.path === '.credentials.json')?.content);
+        }
         const baseline: Record<string, string | null> = {};
         for (const output of outputs) {
             const staged = files.find(candidate => candidate.path === output);

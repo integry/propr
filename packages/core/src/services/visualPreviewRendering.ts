@@ -141,9 +141,15 @@ function appendPublishedAsset(
   if (!asset) return;
   parts.push(`### ${markdownText(asset.title)}`);
   if (item.githubAttachmentUrl) {
-    parts.push(`![${asset.type === 'image' ? markdownText(asset.title) : ''}](${item.githubAttachmentUrl})`);
+    // GitHub shows its video player only for a bare attachment URL on its own
+    // line, the way its uploader inserts it; image markdown renders an empty <img>.
+    parts.push(asset.type === 'video'
+      ? item.githubAttachmentUrl
+      : `![${markdownText(asset.title)}](${item.githubAttachmentUrl})`);
   }
-  if (item.connectInlineUrl) {
+  // Image markdown cannot play a video, so Connect inline media is images only;
+  // videos rely on the managed viewer link below.
+  if (item.connectInlineUrl && asset.type === 'image') {
     parts.push(`![${markdownText(asset.title)}](${markdownTarget(item.connectInlineUrl)})`);
     parts.push('Shown from ProPR Connect');
   }

@@ -203,6 +203,9 @@ echo "✓ app contains version-matched MCP documentation"
 # Core must offer every official plugin from the registry package.
 "$REPO_ROOT/scripts/smoke-check-app-plugins.sh" "$APP_TAG"
 
+# The MCP server must serve the bundled propr skill, byte-identical to the CLI's.
+"$REPO_ROOT/scripts/smoke-check-app-mcp-skill.sh" "$APP_TAG"
+
 # The worker builds custom agent bundles from the app image's /usr/src/app.
 "$REPO_ROOT/scripts/smoke-check-app-agent-build-context.sh" "$APP_TAG"
 

@@ -33,6 +33,9 @@ import { getHostConfig, loadOrchestrator } from "../orchestrator/index.js";
 import type { OrchestratorConfig, OrchestratorModule } from "../orchestrator/index.js";
 import { upsertEnvVars } from "../utils/envFile.js";
 import { checkIdleShutdown } from "./idleShutdownCheck.js";
+import { checkAgentTankBundled } from "./agentTankBundledCheck.js";
+import { getAgentTank, getAgentTankBundledSupport } from "../api/agentTank.js";
+import { checkVisualPreviewTools, VISUAL_PREVIEW_TOOLS_CHECK_NAME } from "./visualPreviewToolsCheck.js";
 import { printOutput } from "../utils/index.js";
 import { localImagePresent, validateAgents, validateAgentFilter, validAgentTypes, agentRowsToChecks, probeAntigravityToken, getAgentTankUsage, loadConfiguredPiAgents, checkStackAgentHealth, resolvePiValidationProvider, type AgentCell, type AgentValidationRow, type AgentTankUsage } from "./agentValidation.js";
 import type { PiAgentHealthCheck } from "./piConfiguredAgentCheck.js";
@@ -526,6 +529,13 @@ export async function runChecks(options: RunChecksOptions = {}): Promise<ChecksO
       const result = computed.get(key);
       if (result) results.push(result);
     }
+
+    // Visual previews need Chromium's system libraries and ffmpeg in the agent image (#4115).
+    const agentTag = cfg.images.agent;
+    if (agentTag && localImagePresent(orch, agentTag)) {
+      options.onPending?.({ name: VISUAL_PREVIEW_TOOLS_CHECK_NAME, group: "Images" });
+      emit(await checkVisualPreviewTools(agentTag, (args, opts) => orch.dockerAsync(args, opts), options.signal));
+    }
   }
 
   // 6. Agent credential dirs
@@ -621,6 +631,14 @@ export async function runChecks(options: RunChecksOptions = {}): Promise<ChecksO
     if (process.env[key] !== undefined) idleEnv[key] = process.env[key];
   }
   for (const r of await checkIdleShutdown(idleEnv, readStatus)) emit(r);
+
+  // 7e. Bundled Agent Tank: whether the running stack can run its usage probe
+  // (a Docker daemon, or the agents' Sprites / Fly Machines runtime).
+  for (const r of await checkAgentTankBundled(async () => {
+    const client = await createApiClient({ defaultTimeout: 1000 });
+    const { mode } = await getAgentTank(client);
+    return { mode, support: mode === "bundled" ? await getAgentTankBundledSupport(client) : undefined };
+  })) emit(r);
 
   // 8. User whitelist — warn when no whitelist is configured for non-demo stacks
   const proprDemoMode = process.env.PROPR_DEMO_MODE ?? fileEnv.PROPR_DEMO_MODE;
@@ -1615,15 +1633,33 @@ async function runAndPrintValidation(
   return rows.some((r) => r.host?.status === "fail" || r.image.status === "fail");
 }
 
+interface RepositoryTokenCheck {
+  repository: string;
+  ok: boolean;
+  scope: { authMode: string; kind: string; repositorySelection: string; repositories: Array<{ fullName: string }>;
+    permissions: Record<string, string>; droppedOptionalPermissions: string[]; expiresAt: string | null } | null;
+  probes: Record<string, { status: string; detail: string }>;
+  error?: string;
+}
+
+async function repositoryTokenCheck(repository: string): Promise<RepositoryTokenCheck> {
+  const client = await createApiClient();
+  return (await client.post<RepositoryTokenCheck>('/api/admin/github/scoped-token-preflight', {
+    body: { repository }, timeout: 60_000,
+  })).data;
+}
+
 /** Creates the `check` command. */
 export function createCheckCommand(
-  agentValidationDependencies: AgentValidationFlowDependencies = defaultAgentValidationFlowDependencies
+  agentValidationDependencies: AgentValidationFlowDependencies = defaultAgentValidationFlowDependencies,
+  checkRepositoryToken: (repository: string) => Promise<RepositoryTokenCheck> = repositoryTokenCheck
 ): Command {
   return new Command("check")
     .alias("doctor")
     .description("Verify the host is ready to run a local ProPR stack")
     .argument("[mode]", "what to check: system (default) | agents | all", "system")
     .option("--root <dir>", "Stack root directory (where .env/data/logs/repos live)")
+    .option("--repo <owner/name>", "Run a scoped GitHub token preflight on the connected backend")
     .option("--verify", "Also verify GitHub App access and run an image/CLI smoke test for each agent (slower)")
     .option("--agents <list>", "Comma-separated agent types to validate (default: configured stack agents)")
     .option("--provider <provider>", "Pi provider to validate credentials for (default: the configured Pi agent's default model's provider)")
@@ -1645,6 +1681,7 @@ Examples:
   $ propr check agents --agents claude,codex
   $ propr check agents --agents pi --provider openrouter
   $ propr check --json
+  $ propr check --repo owner/name --json
 
 Notes:
   "check all", "check agents", and --validate-agents run a real prompt through
@@ -1655,7 +1692,7 @@ Notes:
   provider of the configured Pi agent's default model.
   Use --skip-remote-image-check or PROPR_SKIP_REMOTE_IMAGE_CHECK=1 for offline image checks.
 `)
-    .action(async (mode: string, options: { root?: string; verify?: boolean; agents?: string; provider?: string; skipRemoteImageCheck?: boolean; json?: boolean; fix?: boolean; validateAgents?: boolean }) => {
+    .action(async (mode: string, options: { root?: string; repo?: string; verify?: boolean; agents?: string; provider?: string; skipRemoteImageCheck?: boolean; json?: boolean; fix?: boolean; validateAgents?: boolean }) => {
       try {
         const MODES = ["system", "agents", "all"];
         if (!MODES.includes(mode)) {
@@ -1665,6 +1702,37 @@ Notes:
         if (options.json && options.fix) {
           console.error("Error: --json cannot be combined with --fix; JSON output is data-only and never prompts.");
           process.exit(1);
+        }
+        if (options.repo !== undefined) {
+          if (mode !== "system" || options.root || options.verify || options.agents || options.provider
+            || options.skipRemoteImageCheck || options.fix || options.validateAgents) {
+            console.error("Error: --repo runs the backend token preflight alone; combine it only with --json.");
+            process.exitCode = 1;
+            return;
+          }
+          if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9_.-]+$/.test(options.repo)
+            || options.repo.length > 255 || options.repo.split("/").some(part => part === "." || part === "..")) {
+            console.error("Error: --repo must be a GitHub repository in owner/name form.");
+            process.exitCode = 1;
+            return;
+          }
+          const report = await checkRepositoryToken(options.repo);
+          if (options.json) printOutput(report, true);
+          else {
+            console.log("Scoped GitHub token: " + (report.ok ? "passed" : "failed") + " (" + report.repository + ")");
+            if (report.scope) {
+              const { scope } = report;
+              console.log("  Grant: " + scope.kind + " via " + scope.authMode + " (" + scope.repositorySelection + ")");
+              console.log("  Repositories: " + (scope.repositories.map(repo => repo.fullName).join(", ") || "installation scope"));
+              console.log("  Permissions: " + Object.entries(scope.permissions).map(([name, value]) => name + "=" + value).join(", "));
+              if (scope.droppedOptionalPermissions.length) console.log("  Dropped: " + scope.droppedOptionalPermissions.join(", "));
+              if (scope.expiresAt) console.log("  Expires: " + scope.expiresAt);
+            }
+            if (report.error) console.log("  " + report.error);
+            for (const [name, probe] of Object.entries(report.probes)) console.log("  " + name + " [" + probe.status + "]: " + probe.detail);
+          }
+          if (!report.ok) process.exitCode = 1;
+          return;
         }
         const runOptions: RunChecksOptions = {
           root: options.root,

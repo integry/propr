@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react';
 import { Info, X } from 'lucide-react';
 import {
-  FLY_BETA_FEEDBACK, FLY_BETA_MESSAGE, FLY_SETUP_DOCS, RUNTIME_CAPABILITY_DOCS,
+  FLY_BETA_FEEDBACK, FLY_BETA_MESSAGE, FLY_SETUP_DOCS, GOAL_RUNTIME_REQUIREMENT, RUNTIME_CAPABILITY_DOCS, goalBoundarySteeringNote,
   isBetaAgentRuntime, runtimeLabel, runtimeNames,
 } from '@propr/shared';
 import { dismissFlyBeta, useAgentExecutionCapabilities } from '../hooks/useAgentExecutionCapabilities';
@@ -18,13 +18,24 @@ export function RuntimeCapabilityNote({ children, className = '' }: { children: 
   </p>;
 }
 
+const GOAL_AGENT_LABELS: Record<string, string> = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity CLI', pi: 'Pi' };
+const goalAgentLabel = (type: string) => GOAL_AGENT_LABELS[type] ?? type;
+
 export function ActiveRuntimeNotes({ feature, className }: { feature: 'network' | 'repository-network' | 'runtime-packages' | 'mcp' | 'goals'; className?: string }) {
   const data = useAgentExecutionCapabilities();
   if (!data) return null;
   const active = data.runtimes.filter(runtime => data.activeRuntimes.includes(runtime.runtime));
   if (!active.length) return null;
   if (feature === 'goals') {
-    return active.some(runtime => runtime.goals) ? null : <RuntimeCapabilityNote className={className}>Unavailable on {runtimeNames(data.activeRuntimes)}. Goals need Docker with a bind-mounted workspace.</RuntimeCapabilityNote>;
+    if (!active.some(runtime => runtime.goals)) {
+      return <RuntimeCapabilityNote className={className}>Unavailable on {runtimeNames(data.activeRuntimes)}. {GOAL_RUNTIME_REQUIREMENT}</RuntimeCapabilityNote>;
+    }
+    // Remote runtimes run goals in steps, for the agents they support.
+    return <>{active.filter(runtime => runtime.goals && runtime.goalSteering === 'boundary').map(runtime => (
+      <RuntimeCapabilityNote key={runtime.runtime} className={className}>
+        {goalBoundarySteeringNote(runtime.runtime)}{runtime.goalAgentTypes?.length ? ` Supported agents: ${runtime.goalAgentTypes.map(goalAgentLabel).join(', ')}.` : ''}
+      </RuntimeCapabilityNote>
+    ))}</>;
   }
   if (feature === 'runtime-packages') {
     const unsupported = active.filter(runtime => !runtime.runtimePackages).map(runtime => runtime.runtime);

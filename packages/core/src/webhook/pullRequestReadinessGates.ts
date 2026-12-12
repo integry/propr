@@ -100,9 +100,15 @@ export interface ReviewScoreFact {
     blocker_count: number;
     head_sha: string | null;
     cycle_number?: number | null;
+    sub_pr_coverage?: string | null;
+    /** `review` for a manual `/review`, `ultrafix` for a loop's cycle; absent on older projections. */
+    source?: string | null;
+    /** When the score was recorded (ISO text). */
+    created_at?: string | Date | null;
 }
 
 export interface ReviewSummary {
+    coverage?: 'sub_pr_reviews';
     score: number;
     goal: number;
     goalReached: boolean;
@@ -125,7 +131,35 @@ export function summarizeReview(scores: readonly ReviewScoreFact[], head: string
     const goal = latest.goal ?? defaultGoal;
     const jobVerdict = latest.goal_reached === null || latest.goal_reached === undefined ? true : Boolean(latest.goal_reached);
     const goalReached = jobVerdict && round.score >= goal && round.blockerCount === 0;
-    return { score: round.score, goal, goalReached, reviewedHead: latest.head_sha, matchesCurrentHead: latest.head_sha === head };
+    return { ...(round.rows.some(row => row.sub_pr_coverage) && { coverage: 'sub_pr_reviews' as const }), score: round.score, goal, goalReached, reviewedHead: latest.head_sha, matchesCurrentHead: latest.head_sha === head };
+}
+
+/**
+ * The verdict of the newest ProPR review of `head` (its newest review round
+ * among the rows that recorded that head), by the {@link summarizeReview} rule
+ * the `ProPR review` status follows: the goal is reached only by a complete
+ * review that met its goal with no blocker; a score below the goal, a blocker
+ * or a partial review fails it. `ultrafix` tells a review an Ultrafix cycle
+ * ran from a manual `/review`. Null when no review of that head is recorded:
+ * a review of an older head never counts.
+ */
+export interface HeadReview {
+    coverage?: 'sub_pr_reviews';
+    goalReached: boolean;
+    ultrafix: boolean;
+    /** When the review was recorded (ISO), when the row says. */
+    reviewedAt: string | null;
+}
+
+export function headReviewVerdict(scores: readonly ReviewScoreFact[], head: string, defaultGoal: number): HeadReview | null {
+    const onHead = scores.filter(row => row.head_sha === head);
+    const summary = summarizeReview(onHead, head, defaultGoal);
+    if (!summary) return null;
+    const latest = onHead[onHead.length - 1];
+    const ultrafix = latest.source === 'ultrafix' || (latest.cycle_number !== null && latest.cycle_number !== undefined);
+    const reviewedAt = latest.created_at instanceof Date ? latest.created_at.toISOString()
+        : typeof latest.created_at === 'string' ? latest.created_at : null;
+    return { goalReached: summary.goalReached, ultrafix, reviewedAt, ...(summary.coverage && { coverage: summary.coverage }) };
 }
 
 /** Never blocks a PR ProPR is not reviewing: no score and no `ultrafix` label is not applicable. */
@@ -136,18 +170,23 @@ export function aiReviewGate(input: { review: ReviewSummary | null; scoresUnavai
     const scored = `Score ${review.score}/10, goal ${review.goal}.`;
     if (!review.matchesCurrentHead) return gate('ai_review', 'waiting', 'review_stale_head', `Reviewed ${review.reviewedHead ?? 'an unrecorded head'}. ${scored}`);
     if (!review.goalReached) return gate('ai_review', 'fail', 'score_below_goal', scored);
-    return gate('ai_review', 'pass', 'goal_reached', scored);
+    return gate('ai_review', 'pass', 'goal_reached', review.coverage ? scored + ' Coverage: sub_pr_reviews.' : scored);
 }
 
 export interface UltrafixFacts {
     labelPresent: boolean;
     /** The loop state; null when none is recorded, `unavailable` when it could not be read. */
-    state: { active: boolean; completionStatus: 'succeeded' | 'failed' | null; unavailable?: boolean } | null;
+    state: { active: boolean; completionStatus: 'succeeded' | 'failed' | null; completedAt?: string | null; unavailable?: boolean } | null;
+    /** A manual review of the current head reached the goal after the loop failed, so the failure no longer blocks. */
+    failureLiftedByReview?: boolean;
 }
 
-export function ultrafixGate({ labelPresent, state }: UltrafixFacts): ReadinessGate {
+export function ultrafixGate({ labelPresent, state, failureLiftedByReview }: UltrafixFacts): ReadinessGate {
     if (state?.unavailable) return gate('ultrafix', 'unknown', 'ultrafix_state_unavailable');
     if (state?.active) return gate('ultrafix', 'waiting', 'ultrafix_active');
+    if (state?.completionStatus === 'failed' && failureLiftedByReview) {
+        return gate('ultrafix', 'pass', 'ultrafix_failed_review_reached', 'The loop failed; a manual review of the current head reached the goal.');
+    }
     if (state?.completionStatus === 'failed') return gate('ultrafix', 'fail', 'ultrafix_failed');
     if (state?.completionStatus === 'succeeded') return gate('ultrafix', 'pass', 'ultrafix_succeeded');
     if (labelPresent) return gate('ultrafix', 'waiting', 'ultrafix_pending', 'The ultrafix label is present but no loop has completed.');
@@ -182,6 +221,23 @@ export function policyGate(
     if (decision.arm) return gate('policy', 'pass', decision.reason);
     const detail = decision.matchedPaths?.length ? `Protected paths: ${decision.matchedPaths.join(', ')}` : decision.detail;
     return gate('policy', UNREADABLE_POLICY_REASONS.has(decision.reason) ? 'unknown' : 'fail', decision.reason, detail);
+}
+
+/**
+ * The policy gate of a PR that requests auto-merge: a failed Ultrafix loop
+ * (`ultrafix_failed`) or a failing review of the current head (`review_failed`)
+ * refuses the merge whatever the policy says, so the gate fails with that
+ * reason; otherwise the policy decides.
+ */
+export function eligibilityPolicyGate(eligibility: { eligibility: string; reason: string }, policy: ReadinessGate): ReadinessGate {
+    if (eligibility.eligibility !== 'ineligible') return policy;
+    if (eligibility.reason === 'ultrafix_failed') {
+        return gate('policy', 'fail', 'ultrafix_failed', 'Auto-merge is refused: the Ultrafix loop failed and no manual review of the current head has reached the goal.');
+    }
+    if (eligibility.reason === 'review_failed') {
+        return gate('policy', 'fail', 'review_failed', 'Auto-merge is refused: the newest ProPR review of the current head did not reach its goal.');
+    }
+    return policy;
 }
 
 /** `merged`/`closed` from the PR state; otherwise the worst gate status wins. */

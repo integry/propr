@@ -1,13 +1,13 @@
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createDraft, generatePlan, updateDraft, uploadAttachment, type PlannerDraft } from '../../api/proprApi';
+import { createDraft, generatePlan, updateDraft, uploadAttachment, removeAttachment, type PlannerDraft } from '../../api/proprApi';
 import { useAutoDraftCreation } from './useAutoDraftCreation';
 import { useDraftCreation } from './useDraftCreation';
 import { getDraftSetupSnapshot } from './setupWizardPayloads';
 import { baseConfig, createDeferred, makeDraft } from './setupWizardHooks.testUtils';
 import type { PlannerConfig } from './setupWizardHooks';
 
-vi.mock('../../api/proprApi', () => ({ createDraft: vi.fn(), updateDraft: vi.fn(), uploadAttachment: vi.fn(), generatePlan: vi.fn() }));
+vi.mock('../../api/proprApi', () => ({ createDraft: vi.fn(), updateDraft: vi.fn(), uploadAttachment: vi.fn(), removeAttachment: vi.fn(), generatePlan: vi.fn() }));
 
 const mockCreateDraft = vi.mocked(createDraft);
 const mockUpdateDraft = vi.mocked(updateDraft);
@@ -120,6 +120,69 @@ describe('useDraftCreation', () => {
         initialDraft: expect.objectContaining({ initial_prompt: 'Test prompt, refined', context_config: getDraftSetupSnapshot(updatedConfig) }),
       }),
     }));
+  });
+
+  it('keeps failed sources on the same draft and retries only unacknowledged files', async () => {
+    mockCreateDraft.mockResolvedValue(makeDraft());
+    const first = new File(['a'], 'first.md');
+    const spec = new File(['b'], 'requirements.md');
+    mockUploadAttachment.mockResolvedValueOnce({ id: 'first', originalName: first.name, tokenEstimate: 1 })
+      .mockRejectedValueOnce(new Error('File too large'));
+    const view = renderNewPlan({ config: config(), localFiles: [first, spec] });
+
+    await act(async () => { await view.result.current.generate(); });
+    expect(mockGeneratePlan).not.toHaveBeenCalled();
+    expect(view.setError).toHaveBeenLastCalledWith(expect.stringMatching(/requirements.md.*File too large/));
+    expect(view.onDraftCreatedInPlace).not.toHaveBeenCalled();
+    expect(view.navigate).not.toHaveBeenCalled();
+
+    await act(async () => { await view.result.current.generate(); });
+    expect(mockCreateDraft).toHaveBeenCalledTimes(1);
+    expect(mockUploadAttachment.mock.calls.map(([, file]) => file)).toEqual([first, spec, spec]);
+    expect(view.onDraftCreatedInPlace).toHaveBeenCalledWith(expect.objectContaining({
+      attachments: [expect.objectContaining({ id: 'first' }), expect.objectContaining({ originalName: spec.name })],
+    }));
+    expect(mockGeneratePlan).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits for a late issue snapshot before handing off an autosaved draft and allows removal after failure', async () => {
+    const pending = createDeferred<PlannerDraft>();
+    mockCreateDraft.mockReturnValue(pending.promise);
+    const first = new File(['a'], 'first.md');
+    const issue = new File(['body'], 'github-integry@propr-issue-4179.md');
+    mockUploadAttachment.mockResolvedValueOnce({ id: 'first', originalName: first.name, tokenEstimate: 1 })
+      .mockRejectedValueOnce(new Error('Snapshot rejected'));
+    const view = renderNewPlan({ config: config(), localFiles: [first] });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    view.rerender({ config: config(), localFiles: [first, issue] });
+    await act(async () => {
+      const generation = view.result.current.generate();
+      pending.resolve(makeDraft());
+      await generation;
+    });
+    expect(mockGeneratePlan).not.toHaveBeenCalled();
+    expect(view.onDraftCreatedInPlace).not.toHaveBeenCalled();
+    expect(view.setError).toHaveBeenLastCalledWith(expect.stringContaining('Snapshot rejected'));
+    view.rerender({ config: config(), localFiles: [] });
+    await act(async () => { await view.result.current.generate(); });
+    expect(removeAttachment).toHaveBeenCalledWith('draft-1', 'first');
+    expect(mockUploadAttachment).toHaveBeenCalledTimes(2);
+    expect(mockCreateDraft).toHaveBeenCalledTimes(1);
+    expect(mockGeneratePlan).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not continue on a rejected file added after the draft was created', async () => {
+    mockCreateDraft.mockResolvedValue(makeDraft());
+    const view = renderNewPlan({ config: config(), localFiles: [] });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    mockUploadAttachment.mockRejectedValueOnce(new Error('Snapshot rejected'));
+    view.rerender({ config: config(), localFiles: [new File(['body'], 'github-integry@propr-issue-4180.md')] });
+    await act(async () => { await view.result.current.generate(); });
+    expect(view.setError).toHaveBeenLastCalledWith(expect.stringContaining('Snapshot rejected'));
+    expect(mockGeneratePlan).not.toHaveBeenCalled();
+    await act(async () => { await view.result.current.generate(); });
+    expect(mockUploadAttachment).toHaveBeenCalledTimes(2);
+    expect(mockGeneratePlan).toHaveBeenCalledTimes(1);
   });
 
   it('continues generation when persisting the setup snapshot fails after draft creation', async () => {

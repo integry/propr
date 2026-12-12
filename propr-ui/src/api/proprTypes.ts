@@ -242,6 +242,9 @@ export interface SystemSettings {
   auto_resolve_merge_conflicts?: boolean;
   /** Only users assigned to a task may start follow-up work on it. */
   followup_requires_assignment?: boolean;
+  /** Publish each review result as a `ProPR review` check run or commit status (default true). */
+  review_status_check_enabled?: boolean;
+  plan_dependency_links_readback?: boolean;
   model_reasoning_level?: string;
   pr_review_model?: string;
   pr_review_prompt?: string;
@@ -251,9 +254,16 @@ export interface SystemSettings {
   pr_review_max_context_tokens?: number;
   /** Review context budget: 10-100% of each reviewer's safe input capacity. */
   pr_review_context_budget_percent?: number;
+  /** Read-only checkout of the reviewed head for reviewers: off (default), partial or always. */
+  epic_review_sub_pr_coverage?: string;
+  pr_review_repository_access?: string;
   ultrafix_rating_goal?: number;
   ultrafix_max_cycles?: number;
   ultrafix_pause_seconds?: number;
+  /** Ultrafix reviews without a better score before the loop ends as stalled; 0 = off. */
+  ultrafix_stall_limit?: number;
+  /** When Ultrafix validates findings before a fix: off, static or on_stall. */
+  ultrafix_validation?: string;
   /** Instance default per-run spend cap in USD; 0 = no cap. */
   default_max_cost_usd?: number;
   /** Instance default plan spend ceiling in USD for plans without their own; 0 = none. */

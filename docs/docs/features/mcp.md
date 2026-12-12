@@ -48,6 +48,7 @@ Open **Connected apps** (`/mcp/apps`) to inspect grants and revoke access. The l
 | Run a saved [automation](./agents.md) and read its report | `list_automation_definitions`, `trigger_automation_run`, then `get_operation` or `get_automation_run`; `approve_automation_run`/`reject_automation_run` for runs awaiting approval (preview runs, and auto runs the cost gate paused) |
 | Find what you started and whether it finished | `list_operations`, then `get_operation` |
 | PR inventory and review fixes | `list_pull_requests`, `fix_review_findings` with `findingIds` and/or `suggestionIds` |
+| Validate findings before a fix, or record a scope decision | `validate_review_findings` (the `/validate` command), `record_scope_decision` (the `/scope` command) |
 | Whether a ProPR pull request is working, needs you, or is ready ([PR status](./pr-status.md)) | `proprStatus` on `get_pull_request`, `list_pull_requests` and `get_work_overview` |
 | Show the PR state as a leading emoji in a repository's pull request titles ([title setting](./pr-status.md#the-title-setting); controls the title only, the body status line is always written) | `update_repository_configuration` with `prTitleStatus` (default `true`); `get_repository_configuration` reads it |
 | Visual previews published for a task or PR (images; videos are metadata only) | `list_visual_previews`, `get_visual_preview` |
@@ -94,8 +95,8 @@ model posts its own independent review, exactly like several `/review <model>`
 comments. Unknown or disabled aliases (`UNKNOWN_MODEL`) and aliases that resolve
 to the same model (`DUPLICATE_MODEL`) are rejected before anything is posted,
 and the pull request's model labels never change. `get_operation` tracks each
-review. `review_pull_request`, `fix_review_findings`, `run_ultrafix` and
-`comment_on_pull_request` accept an optional `expectedHead`: without it they act
+review. `review_pull_request`, `fix_review_findings`, `validate_review_findings`,
+`record_scope_decision`, `run_ultrafix` and `comment_on_pull_request` accept an optional `expectedHead`: without it they act
 on the head at call time and report it as `resolvedHead`; with it a moved head
 fails with `STALE_HEAD`. `update_pull_request_labels` works the same way for
 plain labels; it never creates a label and leaves the managed `llm-*` and

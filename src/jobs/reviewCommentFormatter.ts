@@ -1,3 +1,4 @@
+import type { OmittedCoverage } from './epicCoverageOmissions.js';
 /**
  * Review comment formatter helpers.
  *
@@ -11,7 +12,7 @@
  */
 
 import { getModelName, type AnalysisResult } from '@propr/core';
-import { formatFixCommand } from '@propr/shared';
+import { CLAUDE_LOGIN_EXPIRED_FAILURE_SENTENCE, formatFixCommand, isClaudeLoginExpiredFailure } from '@propr/shared';
 import { stripUpstreamPageTitles } from './upstreamPageTitle.js';
 import type { ReviewAssignment } from './prReviewRunner.js';
 import { countFindingsByCategory, type ReviewFindingCategoryCounts } from './reviewFindingCategory.js';
@@ -173,6 +174,18 @@ export function effectiveReviewScore(
  *   4. A short instruction and copyable command telling the user about /fix.
  *   5. A hidden HTML marker for machine detection.
  */
+/**
+ * Whether a reviewer that `pr_review_repository_access` asked to give a
+ * read-only checkout of the reviewed head actually had one.
+ */
+export type ReviewRepositoryAccessOutcome = { status: 'granted' } | { status: 'unavailable'; reason: string };
+
+function describeRepositoryAccess(access: ReviewRepositoryAccessOutcome): string {
+    return access.status === 'granted'
+        ? 'Read-only checkout of the reviewed head; the reviewer could read files omitted from the supplied diff'
+        : `Not available for this reviewer (${access.reason}); reviewed from the supplied diff only`;
+}
+
 export function buildReviewComment(
     assignment: ReviewAssignment,
     analysisResult: AnalysisResult,
@@ -182,6 +195,7 @@ export function buildReviewComment(
         taskId?: string;
         /** Every file absent from the review diff, whatever the reason. */
         omittedDiffFiles?: string[];
+        subReviewCoverage?: OmittedCoverage;
         /** Subset GitHub returned without patch content. */
         missingPatchFiles?: string[];
         /** Subset that did not fit the reviewer's context budget. */
@@ -190,6 +204,8 @@ export function buildReviewComment(
         ioGuardOmittedFiles?: string[];
         prDiffTruncated?: boolean;
         costUsd?: number | null;
+        /** Set only when repository access was requested for this review. */
+        repositoryAccess?: ReviewRepositoryAccessOutcome;
         hasCurrentCheckFailure?: boolean;
         firstFindingNumber?: number;
         firstSuggestionNumber?: number;
@@ -234,9 +250,13 @@ export function buildReviewComment(
     if (isPartialReview) {
         comment += `* **Review scope:** Partial — ${describePartialReviewScope(omissionReasons, options.prDiffTruncated === true)}\n`;
     }
+    if (options.repositoryAccess) {
+        comment += `* **Repository access:** ${describeRepositoryAccess(options.repositoryAccess)}\n`;
+    }
     if (taskUrl) {
         comment += `\n[View Task](${taskUrl})`;
     }
+    comment += coverageLimitations(options.subReviewCoverage);
     if (omittedDiffFiles.length > 0) {
         comment += formatOmittedDiffFilesForComment(omittedDiffFiles, omissionReasons);
     }
@@ -276,9 +296,10 @@ function classifyOmittedDiffFiles(
     omittedDiffFiles: string[],
     options: { missingPatchFiles?: string[]; budgetOmittedFiles?: string[]; ioGuardOmittedFiles?: string[] },
 ): OmittedDiffFileReasons {
-    const missingPatchFiles = options.missingPatchFiles ?? [];
-    const budgetOmittedFiles = options.budgetOmittedFiles ?? [];
-    const ioGuardOmittedFiles = options.ioGuardOmittedFiles ?? [];
+    const remaining = new Set(omittedDiffFiles);
+    const missingPatchFiles = (options.missingPatchFiles ?? []).filter(file => remaining.has(file));
+    const budgetOmittedFiles = (options.budgetOmittedFiles ?? []).filter(file => remaining.has(file));
+    const ioGuardOmittedFiles = (options.ioGuardOmittedFiles ?? []).filter(file => remaining.has(file));
     const classified = new Set([...missingPatchFiles, ...budgetOmittedFiles, ...ioGuardOmittedFiles]);
     return {
         missingPatchFiles,
@@ -286,6 +307,14 @@ function classifyOmittedDiffFiles(
         ioGuardOmittedFiles,
         unclassifiedFiles: omittedDiffFiles.filter(filename => !classified.has(filename)),
     };
+}
+
+function coverageLimitations(coverage?: OmittedCoverage): string {
+    if (!coverage?.covered) return '';
+    const { covered, reviews, uncovered } = coverage;
+    const refs = reviews.map(r => `#${r.pr} (\`${r.head.slice(0, 12)}\`, ${plural(r.files, 'file', 'files')})`).join(', ');
+    return `\n\n**Review limitations: sub-PR review coverage.** ${plural(covered, 'omitted file has', 'omitted files have')} passing reviews of the exact merged heads: ${refs}. ` +
+        (uncovered.length ? 'The remaining omitted files are listed below.' : 'No omitted files remain uncovered.');
 }
 
 function plural(count: number, singular: string, pluralForm: string): string {
@@ -377,6 +406,7 @@ export function describeInvalidReviewOutput(response: string): string {
 
 /** One sentence saying why a reviewer call failed; never empty. */
 export function describeReviewFailure(errorMessage: string | undefined): string {
+    if (isClaudeLoginExpiredFailure(errorMessage)) return CLAUDE_LOGIN_EXPIRED_FAILURE_SENTENCE;
     const detail = stripUpstreamPageTitles((errorMessage ?? '').split('\n').map(line => line.trim()).find(Boolean) ?? '');
     if (!detail || /^unknown error\.?$/i.test(detail)) return 'The provider call failed without an error message.';
     const bounded = detail.length > 300 ? `${detail.slice(0, 300)}…` : detail;

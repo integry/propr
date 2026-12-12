@@ -25,6 +25,7 @@ import { HeaderScopeSlotContext } from './headerScopeSlot';
 import { SidebarNavigation, type NavigationState } from './SidebarNavigation';
 import { canManagePlugins } from '../pages/SettingsPage/settingsPermissions';
 import { useSidebarUsageFit } from './useSidebarUsageFit';
+import { useProprUpdateAvailable } from '../hooks/useProprUpdateAvailable';
 
 interface LayoutProps {
   children: React.ReactNode;
@@ -84,6 +85,8 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
     canReadMcpLog: userHasPermission(user, 'instance.manage_settings'),
     canManagePlugins: canManagePlugins(user),
   };
+  // Administrators see a badge on Settings when a newer ProPR release is out.
+  const updateAvailable = useProprUpdateAvailable(user, isDemoMode);
   const navigationState: NavigationState = {
     currentPath: location.pathname,
     desktop: Boolean(desktop),
@@ -94,6 +97,7 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
     goalCount: activeGoalCount,
     generatingPlansCount,
     unreadCount,
+    updateAvailable,
   };
 
   // Close sidebar on route change (mobile)
@@ -213,14 +217,14 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
           <SidebarNavigation state={navigationState} permissions={navigationPermissions} navRef={usageFit.navRef} dense={usageFit.compact} />
           {/* Usage and account information stay at the bottom, with metadata
               last. mt-auto absorbs the space below navigation. When the window
-              is too short for every item, Usage folds to one line first. */}
+              is too short for every item, Usage steps down to one row per provider. */}
           <div ref={usageFit.bottomRef} className="mt-auto flex flex-none flex-col">
           {(isDemoMode || canManageAgents) && (
             <div ref={usageFit.usageRef} className="flex-none">
               <AgentTankSidebar
                 allowManualRefresh={!isDemoMode}
                 scrollable={Boolean(desktop)}
-                layout={usageFit.compact ? 'line' : 'panel'}
+                layout={usageFit.usageLayout}
                 className="desktop-sidebar-usage"
               />
             </div>

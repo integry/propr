@@ -119,15 +119,19 @@ describe('review input capacity resolution', () => {
         assert.equal(astra.safeInputTokens, 200800);
         assert.equal(astra.tokenizerProfile, 'openai-o200k');
 
-        // Codex 0.171.0 bundles GPT-6.1 Terra with a 500K default window.
+        // Codex 0.177.3 bundles GPT-6.1 Terra with a 500K default window.
         const terra = resolveReviewInputCapacity({ agentType: 'codex', model: 'gpt-6.1-terra' });
         assert.equal(terra.source, 'runtime-verified');
         assert.equal(terra.contextWindow, 500000);
         assert.equal(terra.runtimeOverheadReserve, 12000 + 50000);
         assert.equal(terra.safeInputTokens, 500000 - REVIEW_OUTPUT_TOKEN_RESERVE - 62000);
 
-        // Codex 0.171.0 bundles GPT-6.2 Astra with the GPT-6 Astra window and
-        // GPT-6.2 Sol and GPT-6.1 Sol with the 500K window of GPT-6.1 Terra.
+        // Codex 0.177.3 bundles GPT-6.3 and GPT-6.2 Astra with the GPT-6 Astra
+        // window and GPT-6.2 Sol and GPT-6.1 Sol with the 500K window of GPT-6.1 Terra.
+        const astra63 = resolveReviewInputCapacity({ agentType: 'codex', model: 'gpt-6.3-astra' });
+        assert.equal(astra63.source, 'runtime-verified');
+        assert.equal(astra63.contextWindow, 272000);
+        assert.equal(astra63.safeInputTokens, astra.safeInputTokens);
         const astra62 = resolveReviewInputCapacity({ agentType: 'codex', model: 'gpt-6.2-astra' });
         assert.equal(astra62.source, 'runtime-verified');
         assert.equal(astra62.contextWindow, astra.contextWindow);
@@ -166,11 +170,14 @@ describe('review input capacity resolution', () => {
     });
 
     test('applies a larger runtime reserve to catalog windows of unverified runtimes', () => {
-        const gemini = resolveReviewInputCapacity({ agentType: 'antigravity', model: 'antigravity-gemini-3.8-flash' });
-        assert.equal(gemini.source, 'catalog');
-        assert.equal(gemini.contextWindow, 1000000);
-        assert.equal(gemini.runtimeOverheadReserve, 100000);
-        assert.equal(gemini.safeInputTokens, 1000000 - 32000 - 100000);
+        // A saved route to discontinued Gemini 3.8 Flash runs on, and is sized as, Gemini 4 Hydrogen.
+        for (const model of ['antigravity-gemini-4-hydrogen', 'antigravity-gemini-3.8-flash', 'antigravity:antigravity-gemini-3.8-flash-high']) {
+            const gemini = resolveReviewInputCapacity({ agentType: 'antigravity', model });
+            assert.equal(gemini.source, 'catalog', model);
+            assert.equal(gemini.contextWindow, 1000000);
+            assert.equal(gemini.runtimeOverheadReserve, 100000);
+            assert.equal(gemini.safeInputTokens, 1000000 - 32000 - 100000);
+        }
     });
 
     test('never reports a safe capacity that consumes the output or runtime reserves', () => {
@@ -336,5 +343,61 @@ describe('budgeting a realistic large code diff', () => {
         assert.ok(withSuffix.estimatedTokens <= 50000);
         assert.ok(withSuffix.budgetOmittedFiles.length >= withoutSuffix.budgetOmittedFiles.length);
         assert.ok(withSuffix.sectionTokens.scaffold > withoutSuffix.sectionTokens.scaffold);
+    });
+});
+
+describe('ranking files when the diff is cut', () => {
+    // Source and test files of the same size: same patch, paths padded to the same length.
+    const pad = (name: string) => `${'p'.repeat(40 - name.length)}/${name}`;
+    const sameSize = (name: string): PRFile => ({ filename: pad(name), status: 'modified', additions: 40, deletions: 0, patch: buildFixtureFile(7, 40).patch });
+    const source = ['src/plugins/catalog.ts', 'src/webhook/parser.ts', 'src/runtime/loader.ts'].map(pad);
+    const tests = ['test/catalog.test.ts', 'test/fixtures/a.json', 'src/__tests__/aa.ts'].map(pad);
+    const files = [...tests, ...source].map(name => sameSize(name.slice(name.indexOf('/') + 1)));
+    const prepared = preparePRDiff(files, 4_000_000);
+    const options = reviewOptions({ commentHistory: '' });
+    const build = (budget: number, recentFiles?: Set<string>) => buildReviewPromptWithinBudget(options, budget, ANALYSIS_SUFFIX, {
+        preparedDiff: recentFiles ? { ...prepared, recentFiles } : prepared,
+    });
+    const full = build(1_000_000);
+    const step = Math.ceil(o200k.encode(prepared.files[0].section).length / 3);
+    // Budgets from the full prompt down to one that keeps no file.
+    const budgets = Array.from({ length: 24 }, (_, index) => full.estimatedTokens - index * step);
+    const lastSource = prepared.files.map(file => file.filename).filter(name => source.includes(name)).at(-1)!;
+
+    test('keeps every runtime source file before any test file of equal size', () => {
+        assert.deepEqual(prepared.files.slice(0, source.length).map(file => file.filename).sort(), [...source].sort());
+        let sawCutBetweenTiers = false;
+        for (const budget of budgets) {
+            const { budgetOmittedFiles } = build(budget);
+            const keptTest = tests.some(name => !budgetOmittedFiles.includes(name));
+            const omittedSource = source.some(name => budgetOmittedFiles.includes(name));
+            assert.ok(!(keptTest && omittedSource), `budget ${budget}: a test file is kept while a source file is omitted`);
+            if (!omittedSource && tests.every(name => budgetOmittedFiles.includes(name))) sawCutBetweenTiers = true;
+        }
+        assert.ok(sawCutBetweenTiers, 'some budget keeps exactly the source files');
+    });
+
+    test('keeps a runtime source file changed since the previous review before one that was not', () => {
+        const recent = new Set([lastSource]);
+        let sawPreference = false;
+        let sawSizeOrderCut = false;
+        for (const budget of budgets) {
+            const plain = build(budget).budgetOmittedFiles;
+            const ranked = build(budget, recent).budgetOmittedFiles;
+            const omittedOtherSource = source.some(name => name !== lastSource && ranked.includes(name));
+            if (ranked.includes(lastSource)) assert.ok(source.every(name => ranked.includes(name)), `budget ${budget}: the recent file is cut before an unchanged one`);
+            // Tests are still cut first, recent or not.
+            if (source.some(name => !ranked.includes(name))) assert.ok(tests.every(name => ranked.includes(name)) || !source.some(name => ranked.includes(name)));
+            if (omittedOtherSource && !ranked.includes(lastSource)) sawPreference = true;
+            if (plain.includes(lastSource) && source.some(name => !plain.includes(name))) sawSizeOrderCut = true;
+        }
+        assert.ok(sawSizeOrderCut, 'by size order alone the last source file is cut first');
+        assert.ok(sawPreference, 'with recency the changed source file is kept over an unchanged one');
+    });
+
+    test('a diff that fits the budget produces the same prompt with or without recently changed files', () => {
+        const ranked = build(1_000_000, new Set([lastSource, tests[0]]));
+        assert.deepEqual(ranked.budgetOmittedFiles, []);
+        assert.equal(ranked.prompt, full.prompt);
     });
 });

@@ -76,7 +76,7 @@ function getContentControls(props: SetupWizardContentProps, promptTrimmed: strin
   const isGenerating = generationPolling.isGenerating || generationHandlers.isStartingGeneration;
   const importStarting = importing && isCreating;
   const generateDisabled = isDemoMode || (!importing && contextRefresh.preview.isLoading)
-    || (importing && fileHandling.isUploading)
+    || fileHandling.hasPendingUploads
     || computeIsGenerateDisabled({
       isNewMode,
       isCreating,
@@ -193,7 +193,7 @@ const SetupWizardContent: React.FC<SetupWizardContentProps> = (props) => {
           onRemoveFile={fileHandling.handleRemoveFile}
           onRemoveLocalFile={fileHandling.handleRemoveLocalFile}
           isUploading={fileHandling.isUploading}
-          onUploadFile={fileHandling.handleUpload}
+          onUploadFile={fileHandling.handleUpload} failedUploads={fileHandling.failedUploads} dismissUpload={fileHandling.dismissUpload}
           error={error}
           generationError={generationError}
           isGenerating={composerBusy}
@@ -204,7 +204,7 @@ const SetupWizardContent: React.FC<SetupWizardContentProps> = (props) => {
           manualFiles={config.manualFiles}
           onAddManualFile={appendConfigArrayValue(setConfig, 'manualFiles')}
           onRemoveManualFile={handleRemoveManualFile}
-          composerFooter={isMobile ? undefined : composerFooter}
+          composerFooter={isMobile ? undefined : composerFooter} prerequisites={{ draft, hidden: importing, isReadOnly: isDemoMode, busy: composerBusy, defaultModel: config.generationModel, agents }}
         />
         {!isMobile && !importing && <SetupWizardRightPane
           contextLevel={config.contextLevel}
@@ -402,7 +402,8 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({ draft, onGenerateCompl
   const refreshContext = contextRefresh.handleManualRefresh;
   const handleManualRefresh = useCallback(async () => {
     // In new mode, persist the draft first and pass its ID directly since the draftId prop has not propagated yet
-    const draftIdForPreview = isNewMode ? (await ensureDraftCreated())?.draft_id : draftId;
+    // A failed upload already raises the autosave error toast; do not preview a partial draft.
+    const draftIdForPreview = isNewMode ? (await ensureDraftCreated().catch(() => null))?.draft_id : draftId;
     if (draftIdForPreview) await refreshContext(draftIdForPreview);
   }, [isNewMode, ensureDraftCreated, draftId, refreshContext]);
   useSetupWizardEffects({ autoResize, prompt: config.prompt, mode: config.mode, generationError: generationPolling.generationError, repoLoadError: repoLoader.loadError, autoCreateError, autoCreateWarning, baseBranchPersistenceWarning: locationState?.baseBranchPersistenceWarning, addToast, setError });
