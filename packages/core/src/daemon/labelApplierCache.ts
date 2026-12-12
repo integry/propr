@@ -11,8 +11,8 @@ const LABEL_APPLIER_CACHE_MAX = 500;
 // timeline lag behind the issue's updatedAt, so it is rechecked periodically.
 const STALE_EVIDENCE_CACHE_TTL_MS = 5 * 60 * 1000;
 
-function getLabelApplierCacheKey(opts: { owner: string; repo: string; issueNumber: number; updatedAt: string; targetLabels: string[]; appliedMarkers?: string[] }): string {
-    return `${opts.owner}/${opts.repo}#${opts.issueNumber}:${opts.updatedAt}:${opts.targetLabels.join(',')}:${(opts.appliedMarkers ?? []).join(',')}`;
+function getLabelApplierCacheKey(opts: { owner: string; repo: string; issueNumber: number; updatedAt: string; targetLabels: string[]; staleMarkers: string[]; appliedMarkers?: string[] }): string {
+    return `${opts.owner}/${opts.repo}#${opts.issueNumber}:${opts.updatedAt}:${opts.targetLabels.join(',')}:${opts.staleMarkers.join(',')}:${(opts.appliedMarkers ?? []).join(',')}`;
 }
 
 export async function resolveLabelApplierCached(opts: {
@@ -48,7 +48,8 @@ export async function resolveLabelApplierCached(opts: {
             }
             labelApplierCache.set(cacheKey, {
                 evidence: result,
-                expiresAt: result.staleSinceApplied || result.orderingUnverified || result.appliedMarkerUnseen ? Date.now() + STALE_EVIDENCE_CACHE_TTL_MS : Infinity,
+                expiresAt: !result.activeApplicationId || result.staleSinceApplied || result.orderingUnverified || result.appliedMarkerUnseen
+                    ? Date.now() + STALE_EVIDENCE_CACHE_TTL_MS : Infinity,
             });
         }
         return result;

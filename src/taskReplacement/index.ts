@@ -11,6 +11,7 @@ import {
 } from '@propr/core';
 import { infraLostReplacementEnabled, resolveMaxProviderReplacements } from './policy.js';
 import { createTaskReplacementService, type TaskReplacementService } from './service.js';
+import { enqueueDurableIssueReplacement } from './durableIssueReplacement.js';
 import { createTaskReplacementStore } from './store.js';
 
 export * from './policy.js';
@@ -42,7 +43,7 @@ export function getTaskReplacementService(): TaskReplacementService {
     defaultService ??= createTaskReplacementService({
         store: createTaskReplacementStore(db),
         async enqueue(jobName, data, jobId) {
-            await issueQueue.add(jobName, data, { jobId });
+            if (!await enqueueDurableIssueReplacement(data, jobId)) await issueQueue.add(jobName, data, { jobId });
         },
         loadMaxProviderReplacements,
         infraLostEnabled: () => infraLostReplacementEnabled(),

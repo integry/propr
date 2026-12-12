@@ -331,7 +331,36 @@ export async function handleNoCodeChanges(options: {
         AI_DONE_TAG,
         correlatedLogger,
     });
-    return { success: true, pr: null, updatedLabels: [AI_DONE_TAG] };
+    return { success: true, pr: null, updatedLabels: [AI_DONE_TAG],
+        ...(issueRef.durableDispatchId !== undefined ? { noChangeAutoMerge: currentIssueData.data.labels.some(label => label.name === 'auto-merge') } : {}),
+    };
+}
+
+export function optionalDispatch(issueRef: IssueJobData): [] | [string] {
+    return issueRef.durableDispatchId === undefined ? [] : [issueRef.durableDispatchId];
+}
+
+async function planForCreatedPR(issueRef: IssueJobData, prNumber: number, correlatedLogger: Logger) {
+    const repository = `${issueRef.repoOwner}/${issueRef.repoName}`;
+    await linkPRToPlanIssue(repository, issueRef.number, prNumber, ...optionalDispatch(issueRef));
+    correlatedLogger.info({ repository, issueNumber: issueRef.number, prNumber }, 'Linked PR to plan issue');
+
+    const planIssue = await findPlanIssueByRepoAndNumber(repository, issueRef.number,
+        issueRef.durableDispatchId !== undefined ? { durableDispatchId: issueRef.durableDispatchId, throwOnError: true } : undefined);
+    // The first linked sibling owns plan-driven automation; do not arm an alternative PR as its queue head.
+    if (issueRef.durableDispatchId !== undefined && planIssue && planIssue.pr_number !== prNumber) return undefined;
+    return planIssue ?? null;
+}
+
+async function isQueuedMergeHead(draftId: string | undefined, issueNumber: number) {
+    // An active Epic queue arms each head's PR as the queue advances.
+    const epicQueue = draftId ? await getEpicExecutionQueue(draftId) : null;
+    // The sequential head is the first issue that is neither done nor skipped; a parallel execution has none.
+    // A graph execution advances through every claimed issue it has in flight.
+    const unsettled = (item: { state: string }) => item.state !== 'done' && item.state !== 'skipped';
+    return epicQueue?.status === 'active' && !epicQueue.parallel && (epicQueue.mode === 'graph'
+        ? epicQueue.items.some(item => item.issueNumber === issueNumber && unsettled(item) && item.dispatchedAt !== null)
+        : epicQueue.items.find(unsettled)?.issueNumber === issueNumber);
 }
 
 export async function handleCreatedPlanIssuePR(options: {
@@ -343,10 +372,8 @@ export async function handleCreatedPlanIssuePR(options: {
 }): Promise<void> {
     const { issueRef, currentIssueData, prNumber, correlatedLogger, taskId } = options;
     const repository = `${issueRef.repoOwner}/${issueRef.repoName}`;
-    await linkPRToPlanIssue(repository, issueRef.number, prNumber);
-    correlatedLogger.info({ repository, issueNumber: issueRef.number, prNumber }, 'Linked PR to plan issue');
-
-    const planIssue = await findPlanIssueByRepoAndNumber(repository, issueRef.number);
+    const planIssue = await planForCreatedPR(issueRef, prNumber, correlatedLogger);
+    if (planIssue === undefined) return;
     // A directly submitted task states every opt-in through the shared labels, so
     // its automation reads them as they stand now rather than as the run began.
     const sourceIssueLabels = planIssue
@@ -387,14 +414,7 @@ export async function handleCreatedPlanIssuePR(options: {
     if (!hasAutoMergeLabel) return;
 
     correlatedLogger.info({ prNumber }, 'Auto-merge label detected, evaluating the repository auto-merge policy');
-    // An active Epic queue arms each head's PR as the queue advances.
-    const epicQueue = planIssue?.draft_id ? await getEpicExecutionQueue(planIssue.draft_id) : null;
-    // The sequential head is the first issue that is neither done nor skipped; a parallel execution has none.
-    // A graph execution advances through every claimed issue it has in flight.
-    const unsettled = (item: { state: string }) => item.state !== 'done' && item.state !== 'skipped';
-    const queueHead = epicQueue?.status === 'active' && !epicQueue.parallel && (epicQueue.mode === 'graph'
-        ? epicQueue.items.some(item => item.issueNumber === issueRef.number && unsettled(item) && item.dispatchedAt !== null)
-        : epicQueue.items.find(unsettled)?.issueNumber === issueRef.number);
+    const queueHead = await isQueuedMergeHead(planIssue?.draft_id, issueRef.number);
     const gate = await gateAutoMergeArming({
         owner: issueRef.repoOwner,
         repo: issueRef.repoName,

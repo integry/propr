@@ -103,8 +103,11 @@ export async function handleIssueBlocker(options: IssueBlockerOptions): Promise<
  * completion advances the queue as usual. Best-effort: never throws.
  */
 export async function syncEpicQueueBlocker({ issueRef, blocked, correlatedLogger }: {
-    issueRef: Pick<IssueJobData, 'repoOwner' | 'repoName' | 'number'>; blocked: boolean; correlatedLogger: Logger;
+    issueRef: Pick<IssueJobData, 'repoOwner' | 'repoName' | 'number' | 'durableDispatchId'>; blocked: boolean; correlatedLogger: Logger;
 }): Promise<void> {
+    // Durable settlement holds/releases only the captured epic occurrence and
+    // only once the remaining matrix siblings (including retries) finish.
+    if (issueRef.durableDispatchId !== undefined) return;
     const repository = `${issueRef.repoOwner}/${issueRef.repoName}`;
     try {
         const planIssue = await findPlanIssueByRepoAndNumber(repository, issueRef.number);

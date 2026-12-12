@@ -2,7 +2,7 @@ import { skipAgentIntake, type AgentIntakeBlocker } from '../intake/agentIntakeR
 import { isAuthorizedIssueTriggerActor } from '../daemon/issueTriggerAuthorization.js';
 import { cancelWithdrawnIntent } from '../services/taskIntent.js';
 import { processIssueUpdate } from './issueUpdates.js';
-import { resolveIssueTriggerLabels } from './issueTriggerRestoration.js';
+import { resolveIssueTriggerLabels, shouldRecheckPausedTrigger } from './issueTriggerRestoration.js';
 import { loadPrimaryProcessingLabels } from '../config/configManager.js';
 import logger from '../utils/logger.js';
 import { handlePlanIssueStatusUpdate, handlePlanPRUpdate, handlePlanPRCommentTracking, handlePlanPRCommentActivity, type CommentEventType } from './planIssueTracking.js';
@@ -61,8 +61,8 @@ export interface DetectedIssue {
     triggeredById?: string;
     // Recovery scans resolve the actor by timeline like polling, but still receive late updates.
     source?: 'webhook' | 'webhook-recovery' | 'polling';
-    // Set only when the producer saw the trigger applied after any stale
-    // `-cancelled`/`<trigger>-processing` marker. Without it, the issue stays excluded.
+    // A possible renewed trigger, not proof: durable admission must verify
+    // the timeline orders its active application after every stale marker.
     triggerReapplied?: boolean;
     // The trigger whose verified application produced this detection. Admission
     // records it instead of the first configured trigger present, so removing
@@ -419,10 +419,7 @@ async function handlePausedIssueTrigger(payload: IssuesEvent, blocker: AgentInta
     // a follow-up, or begin a GitHub-side transition.
     if (isIssuesLabeledEvent(payload) && !payload.issue.pull_request
         && payload.issue.state !== 'closed' && isAuthorizedIssueTriggerActor(payload.sender?.login)) {
-        const triggers = await loadPrimaryProcessingLabels();
-        const labels = payload.issue.labels?.map(label => typeof label === 'string' ? label : label.name) ?? [];
-        if (triggers.some(trigger => labels.includes(trigger))
-            && !triggers.some(trigger => labels.includes(`${trigger}-done`))) {
+        if (await shouldRecheckPausedTrigger(payload)) {
             return skipAgentIntake(webhookRedisClient ?? getUltrafixStateRedis(),
                 { repository: payload.repository.full_name, number: payload.issue.number, kind: 'issue' }, blocker);
         }

@@ -10,17 +10,13 @@ import {
   TaskAssigneesQuery,
   TaskAssigneesResult,
   TaskAssigneesUpdate,
-  TaskFollowupRequest,
-  TaskFollowupResult,
-  TaskFollowupRuns,
-  TaskFollowupRunsQuery,
-  TaskReviewResult,
   TaskPage,
   TaskSubmission,
   TaskSubmissionRequest,
   TaskSubmissionExtensions,
   TaskSubmissionExtensionsQuery,
 } from './schemas.js';
+import { TaskFollowupRequest, TaskFollowupResult, TaskFollowupRuns, TaskFollowupRunsQuery, TaskReviewResult } from './schemasFollowup.js';
 import { RepositoryEventList, RepositoryEventWait, RepositoryEventsQuery, RepositoryEventsWaitQuery } from './schemasRepositoryEvents.js';
 import { TaskHistory } from './schemasTaskHistory.js';
 import type { RouteDoc } from './types.js';
@@ -140,7 +136,7 @@ export const TASK_ROUTE_DOCS: Record<string, RouteDoc> = {
     pathParams: { taskId: TASK_ID },
     requestBody: { schema: TaskFollowupRequest },
     responses: {
-      202: { description: 'The comment was posted; the outcome distinguishes queued, batched, handled, refused, failed and unknown submissions. An issue retry refuses the comment, without posting it, while it restarts an earlier retry whose start was never confirmed; `restartedRequest` reports that restart.', schema: TaskFollowupResult },
+      202: { description: 'The outcome distinguishes queued, batched, handled, refused, failed and unknown submissions. With durable dispatch, an accepted issue retry can return a dispatchId before its comment is posted. An issue retry can instead restart an earlier retry whose start was never confirmed; restartedRequest reports that restart.', schema: TaskFollowupResult },
       400: { description: 'The comment body or target is invalid, or a pull request command was sent for a task without a pull request.' },
       404: { description: 'Task not found.' },
       409: { description: 'The issue cannot be retried: the run has not failed, the issue is closed or done, a run is already queued, or an earlier retry may still start.' },
@@ -151,15 +147,15 @@ export const TASK_ROUTE_DOCS: Record<string, RouteDoc> = {
   'GET /api/tasks/:taskId/followup-runs': {
     operationId: 'getTaskFollowupRuns',
     summary: 'Read the runs an issue follow-up started',
-    description: 'Read-only. Returns the other runs of the task\'s repository and issue whose job carried the follow-up\'s own comment for the signed-in user, so the page that sent it can open the new run. Empty while the run has not started; it never posts or queues anything.',
+    description: 'Read-only. Pass exactly one identifier from the follow-up receipt. A durable dispatch ID matches the exact source task and signed-in requester. A legacy comment ID matches the task’s repository, issue, and signed-in requester. Returns no runs until the request starts them; it never posts or queues anything.',
     tags: ['Tasks'],
     pathParams: { taskId: TASK_ID },
     query: TaskFollowupRunsQuery,
     responses: {
       200: { description: 'The runs found, possibly none yet.', schema: TaskFollowupRuns },
-      400: { description: 'The task ID or comment ID is invalid.' },
+      400: { description: 'The task ID or receipt selector is invalid.' },
       401: { description: 'Authentication required.' },
-      404: { description: 'Task not found.' },
+      404: { description: 'Task or authorized receipt not found.' },
     },
   },
   'POST /api/task/:taskId/stop': {

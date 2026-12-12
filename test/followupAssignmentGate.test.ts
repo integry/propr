@@ -66,6 +66,7 @@ await mock.module('ioredis', {
 const mockQueueAdd = mock.fn(async () => {});
 await mock.module('bullmq', {
     namedExports: {
+        DelayedError: class DelayedError extends Error {},
         ErrorCode: { JobNotExist: -1, JobNotInState: -3 },
         Queue: function Queue() {
             return {

@@ -2060,3 +2060,7 @@ scope and statuses, never the token, and creates no task, branch, or push.
 `implement_plan` runs this preflight before dispatch; a failure refuses the
 start with `PLAN_AGENT_TOKEN_PREFLIGHT_FAILED` and cannot be bypassed with
 `acknowledgePreflight`. The CLI equivalent is `propr check --repo owner/name --json`.
+
+### Multiple monitored branches of one repository
+
+Repository configuration entries use the repository name and the exact, case-sensitive base branch. Create a second entry with `create_repository_configuration` and its own `baseBranch`. To get, update or remove an entry, pass `selectBranch`; `baseBranch` on update changes the selected entry’s branch. Use `:default` to select an entry without an explicit base branch. The CLI equivalents are `propr repo add owner/repo -b release`, `propr repo toggle owner/repo -b release --disable`, and `propr repo remove owner/repo -b release`. Repository-wide settings still apply to every branch.

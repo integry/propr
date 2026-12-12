@@ -14,6 +14,7 @@ import {
   triggerSummarizationReindexAll,
   isValidSettingKey,
   parseSettingValue,
+  parseStringList,
   VALID_SETTING_KEYS,
   NAMED_CONFIG_ENDPOINTS,
   SystemSettings,
@@ -91,7 +92,7 @@ function getSettingDescription(key: SettingKey): string {
     epic_review_sub_pr_coverage: "Credit independently reviewed sub-PRs when checking a complete epic: on (default) or off",
     pr_review_repository_access: "Read-only checkout of the reviewed head for reviewers: off, partial (only when files were omitted) or always",
     ultrafix_escalation_enabled: 'Enable automatic Ultrafix reasoning and model escalation (true/false)',
-    ultrafix_escalation_models: 'Ordered escalation models as a JSON array of model IDs or agent:model pairs',
+    ultrafix_escalation_models: 'Ordered escalation models as a comma-separated list or JSON array of model IDs or agent:model pairs',
     ultrafix_escalation_patience: 'Stalled reviews before each escalation step (positive integer)',
     ultrafix_escalation_max_reasoning_levels: 'Maximum reasoning increases per model (0 for direct model handoff)',
     ultrafix_rating_goal: "Target quality rating for ultrafix cycles",
@@ -155,6 +156,12 @@ const EXTRA_CONFIG_ENDPOINTS = {
     description: "Labels that enable processing on existing PRs",
     type: "array",
   },
+  "followup-ignore-keywords": {
+    endpoint: NAMED_CONFIG_ENDPOINTS.followupIgnoreKeywords,
+    field: "followup_ignore_keywords",
+    description: "Keywords that suppress PR follow-up processing",
+    type: "array",
+  },
   "followup-keywords": {
     endpoint: NAMED_CONFIG_ENDPOINTS.followupKeywords,
     field: "followup_keywords",
@@ -180,7 +187,7 @@ function formatExtraConfigKeysHelp(): string {
 export function parseExtraConfigValue(key: ExtraConfigKey, value: string): string | string[] {
   const config = EXTRA_CONFIG_ENDPOINTS[key];
   if (config.type === "array") {
-    return value.split(",").map((item) => item.trim()).filter(Boolean);
+    return parseStringList(value);
   }
   const trimmed = value.trim();
   if (!trimmed) {

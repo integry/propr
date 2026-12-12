@@ -51,6 +51,7 @@ test('a lease lasts through result retrieval and release wipes the separate tmp 
     await concurrent.wait();
     assert.equal(client.created.length, 2);
     await Promise.all([run.release!(), run.release!()]);
+    assert.equal((await run.inspect()).liveness, 'stopped', 'dispatch stop evidence survives transport release');
     assert.deepEqual(sprite.files, sprite.baseline);
     assert.deepEqual(sprite.events.slice(-4), ['launch', 'restart', 'wipe', 'restore']);
     const next = runtime.start(builder.build());

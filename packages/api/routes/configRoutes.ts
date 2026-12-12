@@ -196,7 +196,7 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
       assertConfigRevision(expectedRevision, previousRepos);
       let processedRepos: RepoToMonitor[];
       if (addOnly) {
-        processedRepos = appendMissingRepos(previousRepos, validatedRepos);
+        processedRepos = appendMissingRepos(previousRepos, validatedRepos, repos_to_monitor);
         if (processedRepos === previousRepos) return { status: 200, body: { success: true, repos_to_monitor: previousRepos } };
       } else {
         processedRepos = preserveRepoSettings(previousRepos, validatedRepos, repos_to_monitor);

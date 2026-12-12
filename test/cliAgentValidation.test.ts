@@ -139,7 +139,7 @@ test("validateAgents supports Vibe image validation with only MISTRAL_API_KEY", 
   }
 });
 
-test("validateAgents starts validation containers as root so entrypoints can drop to node", async () => {
+test("Claude validation cannot change ownership on the host credential bind", async () => {
   const logFile = join(mkdtempSync(join(tmpdir(), "propr-cli-agent-docker-log-")), "docker.log");
   const hostDir = join(mkdtempSync(join(tmpdir(), "propr-cli-agent-creds-")), "claude");
   mkdirSync(hostDir);
@@ -147,7 +147,7 @@ test("validateAgents starts validation containers as root so entrypoints can dro
   try {
     await validateAgents(fakeOrchestrator(), fakeConfig({ hostClaudeDir: hostDir }), { agents: ["claude"] });
     const logged = readFileSync(logFile, "utf8");
-    assert.match(logged, /run .*--user 0:0/);
+    assert.match(logged, /run .*--cap-drop CHOWN .*--user 1000:1000/);
   } finally {
     restore();
   }
@@ -316,11 +316,12 @@ test("planAgentLogin validates configured host paths before callers create them"
   assert.equal(error, "HOST_CLAUDE_DIR must be absolute");
 });
 
-test("planAgentLogin starts the login container as root so the entrypoint can drop to node", () => {
+test("Claude login starts unprivileged and drops CHOWN even with an older entrypoint", () => {
   const { plan, error } = planAgentLogin("claude", fakeConfig({ hostClaudeDir: "/tmp/claude" }), "/tmp/propr-login");
   assert.equal(error, undefined);
   assert.ok(plan);
-  assert.equal(plan.dockerArgs[plan.dockerArgs.indexOf("--user") + 1], "0:0");
+  assert.equal(plan.dockerArgs[plan.dockerArgs.indexOf("--user") + 1], "1000:1000");
+  assert.equal(plan.dockerArgs[plan.dockerArgs.indexOf("--cap-drop") + 1], "CHOWN");
 });
 
 test("planAgentLogin runs a headless Pi login for one provider on the mounted agent dir", () => {
