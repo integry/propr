@@ -346,6 +346,28 @@ async function restoreClaimedDeferred(
     }
 }
 
+function buildDeferredUltrafixMeta(
+    deferred: UltrafixDeferredContinuation,
+    state: UltrafixLoopState,
+    workEpoch: number | undefined,
+) {
+    return {
+        ...(deferred.ultrafixMeta ?? {
+            mode: 'ultrafix' as const,
+            goal: state.goal,
+            maxCycles: state.maxCycles,
+            pauseSeconds: state.pauseSeconds,
+            reviewModel: state.reviewModel || undefined,
+            ...(state.reviewPanelSize !== undefined && { reviewPanelSize: state.reviewPanelSize }),
+            ...(state.validationMode && { validation: state.validationMode }),
+            instructions: state.instructions ?? '',
+            sourceCommentId: state.sourceCommentId,
+            sourceCommentType: state.sourceCommentType,
+        }),
+        workEpoch,
+    };
+}
+
 async function resumeClaimedDeferredStep(
     prId: { owner: string; repo: string; pr: number },
     deferred: UltrafixDeferredContinuation,
@@ -359,20 +381,7 @@ async function resumeClaimedDeferredStep(
     }
 
     const correlationId = generateCorrelationId();
-    const ultrafixMeta = {
-        ...(deferred.ultrafixMeta ?? {
-        mode: 'ultrafix' as const,
-        goal: state.goal,
-        maxCycles: state.maxCycles,
-        pauseSeconds: state.pauseSeconds,
-        reviewModel: state.reviewModel || undefined,
-        ...(state.validationMode && { validation: state.validationMode }),
-        instructions: state.instructions ?? '',
-        sourceCommentId: state.sourceCommentId,
-        sourceCommentType: state.sourceCommentType,
-        }),
-        workEpoch,
-    };
+    const ultrafixMeta = buildDeferredUltrafixMeta(deferred, state, workEpoch);
     const params: UltrafixContinuationParams = {
         owner,
         repo,

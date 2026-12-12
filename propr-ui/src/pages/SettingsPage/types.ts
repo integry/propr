@@ -26,6 +26,9 @@ export interface Settings {
   ultrafix_escalation_models: string[];
   ultrafix_escalation_patience: number;
   ultrafix_escalation_max_reasoning_levels: number;
+  ultrafix_review_panel_size: number;
+  ultrafix_review_models: string[];
+  ultrafix_review_exclude_author: boolean;
   ultrafix_rating_goal: number;
   ultrafix_max_cycles: number;
   ultrafix_pause_seconds: number;
