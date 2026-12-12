@@ -150,7 +150,7 @@ async function resolveFollowupContext(deps: TaskFollowupDeps, input: { taskId: s
     // No PR exists, so PR-comment routing would target a nonexistent pull request.
     const outcome = await postIssueFollowup(db, deps, {
       task, owner: repoOwner, repo: repoName, issueNumber, body: input.body, userId: input.userId,
-      redis: await issueQueue.client as unknown as Redis,
+      getRedis: async () => await issueQueue.client as unknown as Redis,
     });
     res.status(outcome.status).json(outcome.body);
     return undefined;

@@ -138,7 +138,10 @@ async function answersWithoutWaiting(handler: (res: ReturnType<typeof responseSp
   return { outcome, res };
 }
 
-test('with an expired cache and a probe in flight, /usage answers at once with the last-known rows', async () => {
+test('with an expired cache and a probe in flight, /usage answers at once with the last-known rows', async t => {
+  // Advance only the cache clock. A busy runner must not expire the fresh
+  // result again while the test waits for the real, asynchronous announcement.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   process.env.DOCKER_HOST = 'unix:///var/run/docker.sock';
   process.env.PROPR_CONTAINERIZED = '0';
   process.env.AGENT_TANK_BUNDLED_CACHE_TTL_MS = '20';
@@ -152,7 +155,7 @@ test('with an expired cache and a probe in flight, /usage answers at once with t
     assert.equal(dockerRuns, 1);
 
     // The cache expires; the next probe hangs like a slow remote one.
-    await new Promise(resolve => setTimeout(resolve, 40));
+    t.mock.timers.tick(40);
     let releaseProbe!: () => void;
     dockerGate = new Promise<void>(resolve => { releaseProbe = resolve; });
     dockerOutput = claudeOutput(57);

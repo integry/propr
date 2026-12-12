@@ -143,7 +143,14 @@ export async function runPluginHandler(installation: PluginInstallationRef, hand
   try {
     const target = await loadTarget(installation, options.database, options.catalog ?? officialPluginCatalog);
     const handler = await loadHandler(target, handlerName, options.handlers ?? officialPluginHandlers, options.allowDisabled === true);
-    const built = buildPluginContext(target, options, handlerName, controller.signal);
+    // Event, webhook and slash-handler redeliveries carry a trusted stable
+    // envelope ID. Manual invocation is independent, even with identical input.
+    const deliveryScope = 'deliveryId' in input ? JSON.stringify([
+      pluginId, target.record.installedAt, handlerName, input.kind,
+      input.kind === 'webhook' ? input.webhook : input.kind === 'command' ? input.command : input.event.repository,
+      input.deliveryId,
+    ]) : undefined;
+    const built = buildPluginContext(target, { ...options, deliveryScope }, handlerName, controller.signal);
     finalLogs = built.finalLogs; redact = built.redact; clip = built.clip;
     const value = await withTimeout(() => handler(input, built.ctx), options.timeoutMs ?? PLUGIN_HANDLER_TIMEOUT_MS, controller);
     const result = resultValue(value, resultBytes(input));

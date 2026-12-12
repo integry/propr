@@ -59,6 +59,12 @@ export async function admittedSubmissionTriggers(submission: TaskSubmission, eve
   if (!submission.dispatch_complete) return events;
   const terminalTime = await terminalMillis(submission, database);
   if (terminalTime === null) return [];
+  return triggersAfterSubmissionTerminal(submission, events, terminalTime);
+}
+
+/** A terminal dispatch refusal and a terminal task use the same timeline
+ * ordering, including the ambiguity of GitHub's second-precision dates. */
+export function triggersAfterSubmissionTerminal(submission: TaskSubmission, events: TriggerLabelEvent[], terminalTime: number): TriggerLabelEvent[] {
   const consumed = submission.retry_event_id ? events.findIndex(event => String(event.id) === submission.retry_event_id) : -1;
   if (submission.retry_event_id && consumed === -1) return [];
   const unconsumed = events.slice(consumed + 1);

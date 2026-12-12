@@ -27,6 +27,8 @@ export interface HandleMergeCommandOptions {
     userId?: string;
     /** The `/merge` comment, recorded on the task so an MCP receipt can follow it. */
     commentId?: number;
+    /** Stable GitHub comment identity, including type and revision. */
+    commandIdentity?: string;
     redisClient: unknown;
     correlationId: string;
     onSubmissionAttempt?: (jobId: string) => void;
@@ -79,7 +81,7 @@ export async function handleMergeCommand(
         systemGenerated: true,
     };
 
-    const jobId = `merge-conflict-${owner}-${repoName}-${prNumber}-${Date.now()}`;
+    const jobId = `merge-conflict-${owner.toLowerCase()}-${repoName.toLowerCase()}-${prNumber}-${options.commandIdentity ?? Date.now()}`;
     const queue = await getIssueQueue();
     options.onSubmissionAttempt?.(jobId);
     await queue.add('processMergeConflict', jobData, { jobId });

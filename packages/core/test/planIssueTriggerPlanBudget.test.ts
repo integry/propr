@@ -9,6 +9,10 @@ import { beforeEach, mock, test } from 'node:test';
 const calls: string[] = [];
 const log = { info() {}, warn() {}, error() {}, debug() {}, withCorrelation: () => log };
 await mock.module('../src/utils/logger.js', { defaultExport: log });
+// These suites cover legacy finalization and labeling, not durable intake.
+await mock.module('../src/services/taskPlanning/durableEpicIssueStart.js', {
+  namedExports: { tryReserveDurableEpicIssue: async () => false },
+});
 await mock.module('../src/db/connection.js', { namedExports: { db: () => { throw new Error('Unexpected database call'); } } });
 await mock.module('../src/config/planIssueManager.js', { namedExports: {
   PlanIssueStatus: { PENDING: 'pending', PROCESSING: 'processing', UNDER_REVIEW: 'under_review',

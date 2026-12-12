@@ -16,12 +16,13 @@
 import type { Knex } from 'knex';
 import {
     AGENT_TANK_HISTORY_RETENTION_DAYS,
+    agentTankWindowKey,
     type AgentTankHistoryAgent,
     type AgentTankHistorySeries,
 } from '@propr/shared';
 import { db } from '../db/connection.js';
 import logger from '../utils/logger.js';
-import { extractAgentTankUsageMetrics } from './agentTankUsageMetrics.js';
+import { normalizeUsageWindows } from './agentTankAccountUsage.js';
 import type { AgentStatusResponse } from './agentTankTypes.js';
 
 const TABLE = 'agent_tank_usage_history';
@@ -56,6 +57,7 @@ function captureTime(status: AgentStatusResponse, now: number): number {
 }
 
 interface HistoryRow {
+    account_scope: string | null;
     agent: string;
     metric_key: string;
     metric_label: string;
@@ -72,6 +74,13 @@ interface PendingRecord {
     baselines: Map<string, LastRecorded>;
 }
 
+function isObservedCapture(status: AgentStatusResponse | undefined, now: number): status is AgentStatusResponse {
+    if (!status || status.error || (status.accountState && status.accountState !== 'fresh')) return false;
+    if (!status.accountProvider) return true;
+    const captured = Date.parse(status.lastUpdated ?? '');
+    return !!status.accountScope && Number.isFinite(captured) && captured <= now + MAX_CLOCK_SKEW_MS;
+}
+
 /**
  * Rows this snapshot adds, after per-series deduplication. Reads the
  * baselines without moving them: an insert that fails must leave the
@@ -83,11 +92,15 @@ function rowsToRecord(agents: Record<string, AgentStatusResponse>, now: number):
     for (const [key, status] of Object.entries(agents)) {
         // A failed read keeps cached usage upstream; recording it again would
         // claim a fresh observation of a value nobody re-measured.
-        if (!status || status.error) continue;
+        if (!isObservedCapture(status, now)) continue;
         const agent = status.name || key;
         const capturedAtMs = captureTime(status, now);
-        for (const metric of extractAgentTankUsageMetrics(agent, status.usage)) {
-            const seriesKey = `${agent}\u0000${metric.key}`;
+        const provider = status.accountProvider ?? agent;
+        for (const window of normalizeUsageWindows(status, provider, new Date(capturedAtMs))) {
+            if (window.used_percent === null) continue;
+            const metric = { key: agentTankWindowKey(provider, window), label: window.label, model: window.model,
+                cycle: window.type, percentUsed: Math.round(window.used_percent * 100) / 100 };
+            const seriesKey = JSON.stringify([status.accountScope ?? null, agent, metric.key]);
             const previous = baselines.get(seriesKey) ?? lastRecorded.get(seriesKey);
             if (previous) {
                 if (capturedAtMs <= previous.capturedAtMs) continue;
@@ -97,6 +110,7 @@ function rowsToRecord(agents: Record<string, AgentStatusResponse>, now: number):
             baselines.set(seriesKey, { capturedAtMs, percent: metric.percentUsed });
             rows.push({
                 agent,
+                account_scope: status.accountScope ?? null,
                 metric_key: metric.key,
                 metric_label: metric.label,
                 model: metric.model,
@@ -129,15 +143,28 @@ export async function recordAgentTankUsageHistory(
 async function recordSnapshot(agents: Record<string, AgentStatusResponse>, database: Knex, now: number): Promise<number> {
     try {
         const { rows, baselines } = rowsToRecord(agents, now);
+        let inserted = 0;
         if (rows.length > 0) {
-            await database(TABLE).insert(rows);
+            const legacy = rows.filter(row => row.account_scope === null);
+            const scoped = rows.filter(row => row.account_scope !== null);
+            if (legacy.length) {
+                await database(TABLE).insert(legacy);
+                inserted += legacy.length;
+            }
+            // Multiple API/worker processes can observe the same authoritative capture.
+            // SQLite's unique key, not the process-local heartbeat, owns its identity.
+            for (let offset = 0; offset < scoped.length; offset += 64) {
+                const written = await database(TABLE).insert(scoped.slice(offset, offset + 64))
+                    .onConflict(['account_scope', 'agent', 'metric_key', 'recorded_at_ms']).ignore().returning('id');
+                inserted += written.length;
+            }
             for (const [seriesKey, baseline] of baselines) lastRecorded.set(seriesKey, baseline);
         }
         if (now - lastPrunedAt >= PRUNE_INTERVAL_MS) {
             lastPrunedAt = now;
             await database(TABLE).where('recorded_at_ms', '<', now - AGENT_TANK_HISTORY_RETENTION_MS).delete();
         }
-        return rows.length;
+        return inserted;
     } catch (error) {
         logger.warn({ error: (error as Error).message }, 'Could not record Agent Tank usage history');
         return 0;
@@ -159,11 +186,20 @@ export interface UsageHistoryQuery {
 export async function readLocalAgentTankUsageHistory(
     query: UsageHistoryQuery,
     database: Knex = db,
+    scopes?: ReadonlyMap<string, string>,
 ): Promise<AgentTankHistoryAgent[]> {
     let builder = database(TABLE)
         .select('agent', 'metric_key', 'metric_label', 'model', 'cycle', 'percent_used', 'recorded_at')
         .where('recorded_at_ms', '>=', query.since)
         .andWhere('recorded_at_ms', '<=', query.until);
+    // Ordinary legacy reads select only unscoped rows; a current configured alias
+    // sees only its present credential/transport identity, even after reconfiguration.
+    if (scopes?.size) {
+        const requested = query.agents?.length ? query.agents : [...scopes.keys()];
+        const allowed = requested.map(alias => scopes.get(alias)).filter((v): v is string => !!v);
+        if (!allowed.length) return [];
+        builder = builder.whereIn('account_scope', allowed);
+    } else builder = builder.whereNull('account_scope');
     if (query.agents?.length) builder = builder.whereIn('agent', query.agents);
     if (query.metric) builder = builder.andWhere('metric_key', query.metric);
     const rows = await builder.orderBy([

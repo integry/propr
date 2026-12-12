@@ -73,6 +73,8 @@ export interface TaskStateReconciliationOptions {
     orphanGraceMs?: number;
     timeBudgetMs?: number;
     now?: number;
+    /** A versioned task reconciles only through its ledger-owned runner. */
+    isVersionedTask?: (taskId: string) => Promise<boolean>;
     inspectContainer?: (taskId: string) => Promise<TaskContainerLiveness>;
     backlog?: PersistedTaskStateCandidate[];
     signal?: AbortSignal;
@@ -295,6 +297,10 @@ async function reconcileCandidate(
     const { options, summary, deadline, signal, now } = context;
     const age = taskAgeMs(candidate.updatedAt, now);
     if (age === null || age < (options.staleMs ?? DEFAULT_RECONCILIATION_STALE_MS)) {
+        summary.skipped++;
+        return;
+    }
+    if (options.isVersionedTask && await runWithinRemainingBudget(() => options.isVersionedTask!(candidate.taskId), deadline, signal)) {
         summary.skipped++;
         return;
     }

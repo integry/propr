@@ -2589,7 +2589,9 @@ export interface TaskFollowupResult {
   success: boolean;
   state: "queued" | "batched" | "handled" | "refused" | "failed" | "unknown";
   posted: boolean;
-  commentId: number;
+  commentId?: number;
+  /** An issue retry accepted before its comment is posted; use this receipt to look up its runs. */
+  dispatchId?: string;
   jobId?: string;
   sourceTaskId: string;
   /** Present when a failed implementation without a pull request was retried on its issue. */
@@ -2606,10 +2608,16 @@ export interface TaskFollowupResult {
   message?: string;
 }
 
-/** The runs an issue follow-up started, for the signed-in user who posted it. */
+/** The runs an issue follow-up started, for the signed-in user who requested it. */
 export interface TaskFollowupRuns {
   sourceTaskId: string;
-  commentId: number;
+  commentId?: number;
+  /** The exact requested durable receipt, when looked up by dispatch ID. */
+  dispatchId?: string;
+  /** Whether the durable follow-up comment was confirmed on GitHub. */
+  posted?: boolean;
+  /** Whether the durable dispatch finished; no more runs will be created. */
+  settled?: boolean;
   /** Empty until the run the follow-up requested has started. */
   runs: {
     taskId: string;
@@ -2686,6 +2694,8 @@ export interface TaskReviewResult {
   state: "queued" | "batched" | "handled" | "refused" | "failed" | "unknown";
   posted?: boolean;
   commentId?: number;
+  /** An issue retry accepted before its comment is posted; use this receipt to look up its runs. */
+  dispatchId?: string;
   jobId?: string;
   sourceTaskId: string;
   /** Present when a failed implementation without a pull request was retried on its issue. */
@@ -2913,8 +2923,10 @@ export interface TaskAssigneesQuery {
 
 /** Query parameters of `getTaskFollowupRuns`. */
 export interface TaskFollowupRunsQuery {
-  /** The `commentId` the follow-up's receipt returned. */
-  commentId: string;
+  /** The comment ID from the receipt. Pass this or dispatchId, not both. */
+  commentId?: string;
+  /** The durable dispatch ID from the receipt. Pass this or commentId, not both. */
+  dispatchId?: string;
 }
 
 /** Query parameters of `getTaskSubmissionExtensions`. */

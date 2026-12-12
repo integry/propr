@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { API_BASE_URL, getDesktopConnectionScope, subscribeDesktopConnectionScope } from '../../api/apiClient';
 import { getTaskFollowupRuns, type PostFollowupResponse } from '../../api/proprApi';
+import type { FollowupRunsResponse } from '../../api/proprTypes';
 import { useCurrentUser } from '../../contexts/AuthContext';
 import { getRendererProfileStateGeneration, subscribeRendererProfileStateGeneration } from '../../desktop/rendererProfileState';
 
@@ -15,16 +16,18 @@ export interface FollowupHandoffRun {
  * accepted and waiting for that run to start, or the run(s) it started.
  */
 export type FollowupHandoff =
-  | { phase: 'starting'; issueNumber?: number }
+  | { phase: 'starting' | 'not_started'; posted: boolean; issueNumber?: number }
   | { phase: 'started'; runs: FollowupHandoffRun[]; issueNumber?: number };
 
-interface StoredHandoff {
+type Receipt = { commentId: number; dispatchId?: never } | { dispatchId: string; commentId?: never };
+type StoredHandoff = Receipt & {
   sourceTaskId: string;
-  commentId: number;
+  posted?: boolean;
+  settled?: boolean;
   issueNumber?: number;
   acceptedAt: number;
   runs?: FollowupHandoffRun[];
-}
+};
 
 const STORAGE_PREFIX = 'propr.followupHandoff.v1';
 /** A request older than this is no longer this page's to hand off. */
@@ -90,7 +93,7 @@ function readStored(key: string | null, now = Date.now()): StoredHandoff | null 
     const raw = sessionStorage.getItem(key);
     if (!raw) return null;
     const stored = JSON.parse(raw) as StoredHandoff;
-    if (typeof stored?.commentId !== 'number' || typeof stored.acceptedAt !== 'number' || isExpired(stored, now)) return null;
+    if (!stored || !lookupReceipt(stored) || typeof stored.acceptedAt !== 'number' || isExpired(stored, now)) return null;
     return stored;
   } catch {
     return null;
@@ -142,19 +145,47 @@ const subscribeStored = (listener: () => void) => {
   };
 };
 
-/** Whether the receipt confirms a fresh issue run was queued for this task, which is the only receipt handed off. */
-export const isAcceptedIssueRetry = (receipt: PostFollowupResponse, sourceTaskId: string): receipt is PostFollowupResponse & { commentId: number } =>
-  receipt.success === true && receipt.state === 'queued' && receipt.intent === 'issue' && receipt.posted === true
-  && typeof receipt.commentId === 'number' && (receipt.sourceTaskId === undefined || receipt.sourceTaskId === sourceTaskId);
+const isCommentId = (id: unknown): id is number => typeof id === 'number' && Number.isSafeInteger(id) && id > 0;
+const isDispatchId = (id: unknown): id is string =>
+  typeof id === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(id);
+
+function lookupReceipt(value: Pick<PostFollowupResponse, 'commentId' | 'dispatchId'>): Receipt | null {
+  if (value.dispatchId === undefined && isCommentId(value.commentId)) return { commentId: value.commentId };
+  if (value.commentId === undefined && isDispatchId(value.dispatchId)) return { dispatchId: value.dispatchId };
+  return null;
+}
+
+/** Accept only this task's issue receipt, not a refused retry or an unrelated PR comment. */
+function acceptedReceipt(receipt: PostFollowupResponse, sourceTaskId: string): Receipt | null {
+  if (receipt.success !== true || receipt.state !== 'queued' || receipt.intent !== 'issue') return null;
+  const lookup = lookupReceipt(receipt);
+  if (!lookup) return null;
+  if (lookup.dispatchId) return receipt.posted === false && receipt.sourceTaskId === sourceTaskId ? lookup : null;
+  return receipt.posted === true && (receipt.sourceTaskId === undefined || receipt.sourceTaskId === sourceTaskId) ? lookup : null;
+}
 
 const sameRuns = (a: FollowupHandoffRun[] | undefined, b: FollowupHandoffRun[]) =>
   a?.length === b.length && a.every((run, index) => run.taskId === b[index].taskId && run.status === b[index].status);
+
+function applyLookup(stored: StoredHandoff, result: FollowupRunsResponse): StoredHandoff | null {
+  if (result.sourceTaskId !== stored.sourceTaskId || !Array.isArray(result.runs)) return null;
+  if (stored.dispatchId ? result.dispatchId !== stored.dispatchId || result.commentId !== undefined
+    : result.commentId !== stored.commentId || result.dispatchId !== undefined) return null;
+  const found = result.runs
+    .filter(run => typeof run?.taskId === 'string' && run.taskId !== stored.sourceTaskId)
+    .map(run => ({ taskId: run.taskId, status: String(run.status ?? 'queued').toLowerCase() }));
+  const posted = stored.posted || result.posted === true;
+  const settled = stored.settled || (stored.dispatchId ? result.settled === true : undefined);
+  const runs = found.length ? found : stored.runs;
+  return Boolean(posted) !== Boolean(stored.posted) || Boolean(settled) !== Boolean(stored.settled)
+    || (runs && !sameRuns(stored.runs, runs)) ? { ...stored, posted, settled, runs } : null;
+}
 
 /**
  * Hands an accepted issue follow-up off to the run it started. The request is
  * remembered for this tab under the instance and account that sent it, so a
  * reload or reconnect keeps waiting for the same run, and only a read-only
- * lookup by the request's own comment is repeated: nothing is posted again.
+ * lookup by the request's own receipt is repeated: nothing is posted again.
  * The run is never guessed from the issue's latest task, and the page never
  * navigates on its own; it offers the run once the lookup names it.
  */
@@ -185,10 +216,11 @@ export function useFollowupHandoff(sourceTaskId: string | undefined) {
 
   const accept = useCallback((receipt: PostFollowupResponse, sent: FollowupSendScope): boolean => {
     const sentScope = sent.scope;
-    if (!sourceTaskId || !sentScope || sentScope !== scopeRef.current || !isCurrentGeneration(sent.generation)
-      || !isAcceptedIssueRetry(receipt, sourceTaskId)) return false;
+    if (!sourceTaskId || !sentScope || sentScope !== scopeRef.current || !isCurrentGeneration(sent.generation)) return false;
+    const lookup = acceptedReceipt(receipt, sourceTaskId);
+    if (!lookup) return false;
     save(followupHandoffKey(sentScope, sourceTaskId), {
-      sourceTaskId, commentId: receipt.commentId, issueNumber: receipt.issueNumber, acceptedAt: Date.now(),
+      ...lookup, sourceTaskId, posted: receipt.posted, issueNumber: receipt.issueNumber, acceptedAt: Date.now(),
     });
     return true;
   }, [sourceTaskId, save]);
@@ -198,11 +230,14 @@ export function useFollowupHandoff(sourceTaskId: string | undefined) {
   }, [save]);
 
   const runs = stored?.runs;
-  const waiting = Boolean(stored) && (!runs || runs.length === 0 || runs.some(run => !isTerminalRunStatus(run.status)));
+  const waiting = stored?.dispatchId ? !stored.settled
+    : Boolean(stored) && (!runs || runs.length === 0 || runs.some(run => !isTerminalRunStatus(run.status)));
   const [pollTick, setPollTick] = useState(0);
 
   useEffect(() => {
     if (!stored || !waiting || !key || !sourceTaskId) return;
+    const receipt = stored.dispatchId ?? stored.commentId;
+    if (receipt === undefined) return;
     const requestScope = scope;
     const requestKey = key;
     const requestGeneration = currentGeneration();
@@ -212,14 +247,13 @@ export function useFollowupHandoff(sourceTaskId: string | undefined) {
     const delay = Date.now() - stored.acceptedAt > HANDOFF_SLOW_AFTER_MS ? HANDOFF_SLOW_POLL_MS : HANDOFF_POLL_MS;
     const lookup = async () => {
       try {
-        const result = await getTaskFollowupRuns(sourceTaskId, stored.commentId, { signal: controller.signal });
+        const result = await getTaskFollowupRuns(sourceTaskId, receipt, { signal: controller.signal });
         // A response that lands after the account, instance, connection or task changed belongs to none of them.
         if (cancelled || scopeRef.current !== requestScope || keyRef.current !== requestKey || !isCurrentGeneration(requestGeneration)) return;
-        if (result.sourceTaskId !== sourceTaskId || result.commentId !== stored.commentId || !Array.isArray(result.runs)) return;
-        const found = result.runs
-          .filter(run => typeof run?.taskId === 'string' && run.taskId !== sourceTaskId)
-          .map(run => ({ taskId: run.taskId, status: String(run.status ?? 'queued').toLowerCase() }));
-        if (found.length > 0 && !sameRuns(stored.runs, found)) save(requestKey, { ...stored, runs: found });
+        const current = readStored(requestKey) ?? readHeld(requestKey);
+        if (!current || (current.dispatchId ?? current.commentId) !== receipt || current.acceptedAt !== stored.acceptedAt) return;
+        const updated = applyLookup(current, result);
+        if (updated) save(requestKey, updated);
       } catch {
         // A failed read is retried; the request itself was accepted and is never sent again.
       } finally {
@@ -250,7 +284,8 @@ export function useFollowupHandoff(sourceTaskId: string | undefined) {
     ? null
     : stored.runs && stored.runs.length > 0
       ? { phase: 'started', runs: stored.runs, issueNumber: stored.issueNumber }
-      : { phase: 'starting', issueNumber: stored.issueNumber };
+      : { phase: stored.settled ? 'not_started' : 'starting', posted: stored.dispatchId ? stored.posted === true : true,
+        issueNumber: stored.issueNumber };
 
   return { handoff, captureScope, accept, dismiss };
 }

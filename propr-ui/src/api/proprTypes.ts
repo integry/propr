@@ -351,6 +351,8 @@ export interface PostFollowupResponse {
   state?: 'queued' | 'batched' | 'handled' | 'refused' | 'failed' | 'unknown';
   posted?: boolean;
   commentId?: number;
+  /** Durable receipt for an issue retry accepted before its comment is posted. */
+  dispatchId?: string;
   jobId?: string;
   sourceTaskId?: string;
   /** Present when a failed implementation without a pull request was retried on its issue. */
@@ -361,7 +363,10 @@ export interface PostFollowupResponse {
 /** The runs an issue follow-up started, for the signed-in user who posted it; none until its run starts. */
 export interface FollowupRunsResponse {
   sourceTaskId: string;
-  commentId: number;
+  commentId?: number;
+  dispatchId?: string;
+  posted?: boolean;
+  settled?: boolean;
   runs: Array<{ taskId: string; status: string }>;
 }
 
