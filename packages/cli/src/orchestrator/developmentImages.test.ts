@@ -1,0 +1,192 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
+import { createDefaultActions } from "../commands/setup/hostActions.js";
+import { createSetupCommand } from "../commands/setupCommand.js";
+import { getHostConfig } from "./index.js";
+import { fetchDevelopmentImages, readDevelopmentImages } from "./developmentImages.js";
+
+const revision = "a".repeat(40);
+const digest = (hex: string) => "sha256:" + hex.repeat(64);
+const entry = fileURLToPath(new URL("../index.ts", import.meta.url));
+
+// Model Docker CLI output, not the implementation. All helpers run against a
+// temporary root and the executable below; no daemon, provider or registry.
+function fixture(t: TestContext) {
+  const root = mkdtempSync(join(tmpdir(), "propr-channel-"));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  for (const dir of ["data", "repos", "logs", "home"]) mkdirSync(join(root, dir));
+  const env = "AGENT_DOCKER_IMAGE=propr/agent:latest\nDOCS_ENABLED=true\n";
+  writeFileSync(join(root, ".env"), env);
+  writeFileSync(join(root, "data", "keep"), "original");
+  const docker = join(root, "docker");
+  writeFileSync(docker, `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+const root = __dirname;
+const stateFile = path.join(root, "state");
+const state = fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile)) : [];
+const save = () => fs.writeFileSync(stateFile, JSON.stringify(state));
+const defect = process.env.TEST_DEFECT;
+const revision = "${revision}";
+const sha = (key) => "sha256:" + ({app:"a",agent:"b",ui:"c",docs:"d"}[key] || "0").repeat(64);
+fs.appendFileSync(path.join(root, "calls"), JSON.stringify(args) + "\\n");
+const output = s => process.stdout.write(s + "\\n");
+if (args[0] === "info") output("linux/x86_64");
+else if (args[0] === "ps") {
+  if (args.includes("{{.ID}}")) state.forEach(s => output(s.id));
+  else if (args.includes("{{.Names}}")) {
+    const name = args.find(arg => arg.startsWith("name="));
+    state.filter(s => name === "name=^propr-" + s.service + "$").forEach(s => output("propr-" + s.service));
+  } else state.forEach(s => output("propr-" + s.service + "\\trunning\\tUp\\t"));
+} else if (args[0] === "pull") {
+  const key = args.at(-1).split("/").at(-1).split(":")[0];
+  if (defect === "missing" && key === "agent") process.exit(1);
+  output("Digest: " + sha(defect === "pointer" && args.at(-1) === "propr/app:dev" ? "ui" : key));
+} else if (args[0] === "image") {
+  const key = args.at(-1).split("/").at(-1).split(":")[0];
+  const format = args[3];
+  const expected = defect === "pointer" && args.at(-1).startsWith("propr/app:dev@") ? sha("ui") : sha(key);
+  if (format?.includes(".Config.Labels")) output(JSON.stringify(["linux", "amd64", {
+    "org.opencontainers.image.revision": defect === "mixed" && key === "ui" ? "e".repeat(40) : revision,
+    "org.opencontainers.image.source": "https://github.com/integry/propr",
+    "dev.propr.channel": "dev", "dev.propr.agent-bundle": "true",
+  }, ["other/repo@" + sha("ui"), "propr/" + key + "@" + expected]]));
+  else if (format?.includes(".RepoDigests")) output(JSON.stringify(["propr/" + key + "@" + expected]));
+  else output(expected);
+} else if (args[0] === "run") {
+  const service = args[args.indexOf("--name") + 1].slice(6);
+  if (service === "migrate") {
+    if (defect === "migration") process.exit(1);
+  } else {
+    state.push({service, id: (state.length + 1).toString(16).repeat(64)});
+    save();
+  }
+} else if (args[0] === "inspect") {
+  const s = state.find(s => s.id === args.at(-1));
+  if (!s) process.exit(1);
+  const mounts = s.service === "redis" ? [{ Type:"volume", Name:"propr-redis-data", Destination:"/data" }]
+    : ["ui","docs"].includes(s.service) ? []
+    : ["repos","data","logs",".env"].map(name => ({
+        Type:"bind", Source:path.join(defect === "foreign" ? "/foreign" : root, name), Destination:"/usr/src/app/" + name,
+      }));
+  output([s.id, "/propr-" + s.service, {"propr.stack":"propr","propr.service":s.service}, mounts].map(JSON.stringify).join("\\t"));
+} else if (args[0] === "rm") {
+  const index = state.findIndex(s => s.id === args.at(-1));
+  if (index < 0) process.exit(1);
+  state.splice(index, 1); save();
+} else if (!["network","stop","tag"].includes(args[0])) process.exit(1);
+`);
+  chmodSync(docker, 0o700);
+  const path = root + ":" + process.env.PATH;
+  const calls = (): string[][] => readFileSync(join(root, "calls"), "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
+  function start(args: string[], defect = "", ok = true) {
+    writeFileSync(join(root, "calls"), "");
+    const result = spawnSync(process.execPath, ["--import", "tsx", entry, "start", "--root", root, "--no-tui", "--restart", ...args], {
+      encoding: "utf8", timeout: 60_000, env: {
+        PATH: path, HOME: join(root, "home"), NODE_ENV: "test", TEST_DEFECT: defect, PROPR_SKIP_REMOTE_IMAGE_CHECK: "1",
+      },
+    });
+    assert.equal(result.status, ok ? 0 : 1, result.stdout + "\n" + result.stderr);
+    assert.equal(readFileSync(join(root, ".env"), "utf8"), env);
+    assert.equal(readFileSync(join(root, "data", "keep"), "utf8"), "original");
+    return { calls: calls(), output: result.stdout + result.stderr };
+  }
+  return { root, path, start, calls, pins: join(root, ".propr-dev-images.json") };
+}
+
+test("actual CLI switches stable → dev, restarts by digest, guards rollback and returns to stable", { skip: process.platform === "win32" }, async t => {
+  const f = fixture(t);
+  writeFileSync(join(f.root, "state"), JSON.stringify([{ service: "api", id: "1".repeat(64) }]));
+  for (const defect of ["missing", "pointer", "mixed", "foreign"]) {
+    const { calls } = f.start(["--channel", "dev"], defect, false);
+    assert.equal(calls.some(args => ["run", "stop", "rm", "tag"].includes(args[0])), false, defect);
+    assert.equal(existsSync(f.pins), false);
+  }
+  const { calls } = f.start(["--channel", "dev"]);
+  assert.equal(calls.filter(a => a[0] === "pull" && a[1] === "propr/app:dev").length, 1);
+  assert.ok(calls.findIndex(a => a[0] === "stop") > calls.findIndex(a => a[0] === "pull" && a[1].startsWith("propr/docs:dev-")));
+  const pin = `propr/agent:dev-${revision}@${digest("b")}`;
+  for (const service of ["worker", "daemon", "indexing-worker", "api"]) {
+    const run = calls.find(a => a[0] === "run" && a.includes("propr-" + service));
+    assert.ok(run?.includes(`PROPR_MANAGED_AGENT_IMAGE=${pin}`), service);
+    assert.ok(run?.includes(`AGENT_DOCKER_IMAGE=${pin}`));
+    assert.ok(run?.includes(`propr/app:dev-${revision}@${digest("a")}`));
+  }
+  for (const [service, hex] of [["ui", "c"], ["docs", "d"]]) {
+    assert.ok(calls.some(a => a[0] === "run" && a.includes(`propr/${service}:dev-${revision}@${digest(hex)}`)));
+  }
+  assert.equal(calls.some(a => a[0] === "tag"), false);
+  assert.equal(statSync(f.pins).mode & 0o777, 0o600);
+  const saved = readFileSync(f.pins, "utf8");
+  const restart = f.start([]).calls;
+  assert.equal(restart.some(a => a.includes("propr/app:dev") || a[0] === "tag"), false);
+  assert.ok(restart.some(a => a.includes(`PROPR_MANAGED_AGENT_IMAGE=${pin}`)));
+  assert.match(f.start(["--channel", "stable"], "", false).output, /confirm-backup/);
+  const stable = ["--channel", "stable", "--confirm-backup"];
+  assert.match(f.start(stable, "migration", false).output, /migration phase failed/);
+  assert.equal(readFileSync(f.pins, "utf8"), saved);
+  const restored = f.start(stable).calls;
+  assert.ok(restored.some(a => a[0] === "run" && a.some(arg => /^propr\/app:\d+\./.test(arg))));
+  assert.equal(restored.some(a => a.some(arg => arg.startsWith("PROPR_MANAGED_AGENT_IMAGE="))), false);
+  assert.equal(existsSync(f.pins), false);
+});
+
+test("setup selects all images at the chosen root even with no agents, preserving operator choices", { skip: process.platform === "win32" }, async t => {
+  const f = fixture(t);
+  const previous = process.env.PATH;
+  process.env.PATH = f.path;
+  t.after(() => { process.env.PATH = previous; });
+  writeFileSync(join(f.root, ".env"), "AGENT_DOCKER_IMAGE=custom/image:v7\n");
+  let setupRan = false;
+  const command = createSetupCommand({
+    offerAgentSkill: async () => [],
+    createConfig: async () => ({} as never),
+    runSequential: async options => {
+      assert.equal(options?.channel, "dev");
+      const actions = createDefaultActions(undefined, { channel: options?.channel });
+      const result = await actions.pullImages({ rootDir: f.root, agentTypes: [] });
+      assert.equal(result.pulledAgents.length, 1);
+      assert.equal(result.failedCore.length, 0);
+      setupRan = true;
+      return { completed: true } as never;
+    },
+    exit: code => assert.equal(code, 0),
+  });
+  await command.parseAsync(["node", "propr", "--no-tui", "--channel", "dev"]);
+  assert.ok(setupRan);
+  const { cfg } = await getHostConfig({ root: f.root });
+  assert.equal(cfg.managedAgent?.sourceRevision, revision);
+  assert.equal(cfg.agentDockerImageOverride, undefined);
+  assert.equal((await getHostConfig({ root: join(f.root, "home") })).cfg.managedAgent, undefined);
+  const { orch } = await getHostConfig({ root: f.root });
+  orch.tagAgentLatest("agent", cfg.images.agent);
+  assert.equal(f.calls().some(a => a[0] === "tag"), false);
+  writeFileSync(f.pins, "{}");
+  assert.throws(() => readDevelopmentImages(f.root), /Invalid development/);
+});
+
+test("unsupported engines fail before any pull", async () => {
+  const seen: string[] = [];
+  await assert.rejects(fetchDevelopmentImages({
+    dockerAsync: async args => {
+      seen.push(args[0]);
+      return { status: 0, stdout: "linux/arm64", stderr: "" };
+    },
+  }), /linux\/amd64/);
+  assert.deepEqual(seen, ["info"]);
+});
+
+
+test("ambiguous channel digests fail closed even when the Docker command succeeded", async () => {
+  await assert.rejects(fetchDevelopmentImages({
+    dockerAsync: async args => args[0] === "info"
+      ? { status: 0, stdout: "linux/amd64", stderr: "" }
+      : { status: 0, stdout: "Digest: " + digest("b"), stderr: "Digest: " + digest("a") },
+  }), /Could not pull and verify/);
+});

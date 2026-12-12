@@ -86,6 +86,58 @@ different copy of the CLI or leave root-owned files in a user-owned prefix.
 
 Over SSH or in terminals without raw-mode support, add `--no-tui` for line-by-line prompts. When stdin is a pipe or CI stream, setup cannot prompt — use the manual flow below instead.
 
+### Nightly Docker builds
+
+Stable is the default. For a **new** Linux AMD64 Docker stack, use
+`propr setup --channel dev` instead of `propr setup`. This is a development
+build of `main`, not a release. Check `propr start --help` for `--channel`
+first. If your CLI predates it, upgrade with `npm install -g propr-cli@latest`.
+Until a release includes the option, you can build the CLI from a trusted
+checkout containing the change (Node.js 22+):
+
+```bash
+npm ci
+npm run cli:pack
+npm install -g "./$(npm pack ./dist-publish/propr-cli --silent)"
+```
+
+For an **existing CLI-managed installation**, let tasks finish, [back up the
+stack](../operations/maintenance.md#backups), and run the following from the
+same account, using the existing root and profile:
+
+```bash
+propr start --root ~/propr-deploy --channel dev --restart
+```
+
+Replace the path with your installation directory. The CLI checks the app,
+agent, UI and docs images from one commit **before** replacing containers.
+It keeps the existing `.env`, mounts and Redis volume. The worker uses the
+verified development agent bundle for the default CLI versions; explicit
+custom versions can still require a derived image. The switch does not
+retag the development agent as `propr/agent:latest`.
+
+Ordinary `propr start` and `propr images pull` use the exact digests recorded
+in the stack's private `.propr-dev-images.json`. Keep that file with your
+backups and use a channel-aware CLI. To move to the next published build,
+repeat the explicit `--channel dev --restart` command. A build may not be
+published every day. If only an older app-only build exists or an image
+fails verification, the switch stops before replacing the running stack.
+
+**Returning to stable:** development builds may migrate the database.
+Install a stable CLI release that includes the development changes, verify
+database compatibility, and make a backup first. Then run:
+
+```bash
+propr start --root ~/propr-deploy --channel stable --restart --confirm-backup
+```
+
+This selects the installed CLI's release images. It does **not** make a
+backup or undo migrations. If the migration or startup fails, the development
+pin stays in place. Correct the failure and use `propr start --restart`
+with the same root to resume the pinned build. Do not delete the pin file
+to force a downgrade. Fly, Desktop and source-based Compose installations
+use separate update paths.
+
 ### Manual / Advanced Flow
 
 If you prefer to control each step yourself (for scripting, CI, or troubleshooting), run the underlying commands that `propr setup` orchestrates, in this order.

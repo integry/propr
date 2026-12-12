@@ -6,6 +6,7 @@
 
 import { Command } from "commander";
 import { createConfigManager } from "../config/index.js";
+import { isDevelopmentStack } from "../orchestrator/developmentImages.js";
 import { getHostConfig } from "../orchestrator/index.js";
 import { renderStatusTable, renderTunnelSection } from "../orchestrator/format.js";
 import { printOutput } from "../utils/index.js";
@@ -41,6 +42,7 @@ Examples:
         if (printOutput({ ...status, tunnel }, options.json ?? false)) return;
 
         console.log("");
+        if (isDevelopmentStack(cfg)) console.log(`Selected build: dev-${cfg.managedAgent?.sourceRevision}`);
         console.log(renderStatusTable(status));
         // The tunnel is an optional service most stacks never use. Only show the
         // human-readable Tunnel section when it is configured or enabled, so the

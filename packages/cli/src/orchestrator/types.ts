@@ -187,6 +187,7 @@ export interface OrchestratorModule {
   dockerAvailable(): boolean;
   inspectImageFreshness(tag: string, opts?: { skipRemoteCheck?: boolean }): ImageFreshnessResult;
   inspectImageFreshnessAsync(tag: string, opts?: { skipRemoteCheck?: boolean; signal?: AbortSignal }): Promise<ImageFreshnessResult>;
+  managedAgentImageOverride(agent: OrchestratorConfig["managedAgent"], envImage?: string): string | undefined;
   tagAgentLatest(key: string, imageTag: string): void;
   ensureNetwork(cfg: OrchestratorConfig, onLog?: (line: string) => void): void;
   ensureNetworkAsync(cfg: OrchestratorConfig, onLog?: (line: string) => void, signal?: AbortSignal): Promise<void>;

@@ -789,7 +789,9 @@ export function latestTagFor(imageTag) {
 }
 
 export function tagAgentLatest(key, imageTag) {
-    if (key !== 'agent') return;
+    // Development installs pass a verified pin directly to the worker. Never
+    // replace another stack’s local stable default with a development bundle.
+    if (key !== 'agent' || imageTag.startsWith('propr/agent:dev-')) return;
     const latestTag = latestTagFor(imageTag);
     if (!latestTag || latestTag === imageTag) return;
     const res = docker(['tag', imageTag, latestTag], { capture: true });

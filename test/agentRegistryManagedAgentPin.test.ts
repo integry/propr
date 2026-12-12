@@ -169,6 +169,26 @@ for (const owner of [true, false]) {
     });
 }
 
+test('a CLI development pin serves the default provider matrix only with verified dev labels', async () => {
+    const dev = PIN.replace('agent:', 'agent:dev-');
+    desktopRuntimeEnv(dev);
+    process.env.PROPR_MANAGED_AGENT_IMAGE = dev;
+    await configManager.saveAgents(configuredRows());
+    engine.set(dev, publishedPinImage({ 'dev.propr.channel': 'dev' }));
+    const registry = freshRegistry(true);
+    await registry.prepareImagesAndRefresh();
+    assert.deepEqual(registry.getAllAgents().map(agent => agent.config.dockerImage), [dev, dev]);
+    assert.deepEqual(await configManager.loadEffectiveAgentBaseImages(), [dev]);
+    assert.equal(builtOrPulledBundle(), 0);
+
+    engine.set(dev, publishedPinImage());
+    const unverified = freshRegistry(true);
+    await unverified.prepareImagesAndRefresh();
+    assert.match(unverified.getOperationalStatus().unifiedAgentImage.error ?? '', /not a development image/);
+    assert.equal(builtOrPulledBundle(), 0);
+    (unverified as unknown as { clearUnifiedAgentImageRetry(): void }).clearUnifiedAgentImageRetry();
+});
+
 test('a registry halted on the generated bundle by the disk guard recovers onto the cached pin inspect-only', async () => {
     desktopRuntimeEnv(PIN);
     await configManager.saveAgents(configuredRows());

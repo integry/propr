@@ -34,6 +34,7 @@ import { formatAgentSkillOperation } from "./agentSkillCommands.js";
 
 export interface SetupCommandOptions {
   root?: string;
+  channel?: "dev";
   /** Commander sets this to false for `--no-tui`. */
   tui?: boolean;
   /** Commander sets this for `--skip-remote-image-check`. */
@@ -185,6 +186,7 @@ export function createSetupCommand(dependencies: SetupCommandDependencies = {}):
   return new Command("setup")
     .description("Guided one-time setup for the local ProPR stack")
     .option("--root <dir>", "Stack root directory (where .env/data/logs/repos live)")
+    .addOption(new Option("--channel <channel>", "Install the nightly Docker build instead of stable").choices(["dev"]).conflicts("skipRemoteImageCheck"))
     .option("--no-tui", "Skip the full-screen wizard; prompt line-by-line instead")
     .addOption(
       new Option("--install-skill <targets>", "Install the ProPR Operator skill for comma-separated targets")
@@ -207,6 +209,7 @@ export function createSetupCommand(dependencies: SetupCommandDependencies = {}):
 Examples:
   $ propr setup
   $ propr setup --no-tui
+  $ propr setup --channel dev         # new linux/amd64 stack; for existing installs use propr start --channel dev --restart
   $ propr setup --root ~/propr
   $ propr setup --install-skill codex,claude
   $ propr setup --skip-remote-image-check
@@ -249,6 +252,7 @@ cannot prompt and exits with guidance — scaffold non-interactively instead wit
           const result = await renderSetupWizard({
             configManager,
             root: options.root,
+            channel: options.channel,
             skipRemoteImageCheck,
           });
           (dependencies.exit ?? process.exit)(result.completed ? 0 : 1);
@@ -258,6 +262,7 @@ cannot prompt and exits with guidance — scaffold non-interactively instead wit
         const result = await (dependencies.runSequential ?? runSequentialSetup)({
           configManager,
           root: options.root,
+          channel: options.channel,
           skipRemoteImageCheck,
         });
         (dependencies.exit ?? process.exit)(result.completed ? 0 : 1);

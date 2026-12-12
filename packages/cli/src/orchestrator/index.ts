@@ -11,6 +11,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { delimiter, dirname, join, posix, resolve, win32 } from "node:path";
 import type { OrchestratorConfig, OrchestratorModule } from "./types.js";
+import { readDevelopmentImages, withDevelopmentImages } from "./developmentImages.js";
 import type { ConfigManager } from "../config/index.js";
 
 export type {
@@ -147,6 +148,8 @@ export async function getHostConfig(opts: {
   root?: string;
   /** Explicit stack profile (`propr start --profile`); wins over PROPR_PROFILE. */
   profile?: string;
+  /** Explicit channel switches start from this CLI release’s bundled images. */
+  bundledImages?: boolean;
 }): Promise<{ orch: OrchestratorModule; cfg: OrchestratorConfig; rootDir: string }> {
   const orch = await loadOrchestrator();
   const rootDir = resolveStackRoot(opts.configManager, opts.root);
@@ -170,7 +173,8 @@ export async function getHostConfig(opts: {
   }
   if (opts.profile !== undefined) cliOverrides.profile = opts.profile;
   const cfg = orch.resolveHostConfig({ rootDir, env: process.env, manifestPath, cliOverrides });
-  return { orch, cfg, rootDir };
+  const pins = opts.bundledImages || configuredManifestPath || cfg.manifest.desktopRuntime ? undefined : readDevelopmentImages(rootDir);
+  return { orch, cfg: pins ? withDevelopmentImages(cfg, pins, orch) : cfg, rootDir };
 }
 
 export interface ConnectHostConfigSnapshotInput {
