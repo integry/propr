@@ -524,6 +524,14 @@ for (const provider of ['opencode', 'codex', 'claude']) {
   });
 }
 
+test('a remote step stopped for a model change while the goal runs queues the next attempt instead of failing the goal', async () => {
+  const { job, goal } = await continuedGoal('model-change-scheduling', { continue_requested: false });
+  let enqueued = 0;
+  const result = { success: false, error: 'The goal model changed: the next attempt resumes the session with it', goalModelChanged: true };
+  assert.deepEqual(await scheduleFurtherWork(job, goal, result as never, false, async () => { enqueued++; return true; }), { status: 'continuing' });
+  assert.equal(enqueued, 1);
+});
+
 test('pending restoration scheduling preserves successful turns, recoverable interruptions, and queued user input', async () => {
   const { job, goal } = await continuedGoal('notice-scheduling', { worktree_path: '/missing/scheduling', continue_requested: false });
   const { ops } = operations(openDraft, async () => goal.worktree_path);

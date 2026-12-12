@@ -235,7 +235,8 @@ interface StepObservation {
     output: ClaudeStepOutput;
     stopRequested: StopState | null;
     interrupted: boolean;
-    inputBoundary: boolean;
+    /** The step was stopped for a new input or another control request it did not carry. */
+    controlBoundary: boolean;
     declaration: Declaration;
     turnId: string;
     /** The saved transcript before the step ran; empty when there was none. */
@@ -249,6 +250,8 @@ export interface ClaudeRemoteGoalCompletion {
     notStarted?: boolean;
     /** The step ended on an operator question; the goal is paused until the answer arrives. */
     awaitingOperator?: boolean;
+    /** The goal's model changed: the next attempt resumes the session with it. */
+    modelChanged?: boolean;
 }
 
 export interface ClaudeRemoteGoalContext {
@@ -270,6 +273,10 @@ class ClaudeRemoteGoalProtocol {
     /** Whether a step already resumed or created the transcript this attempt. */
     private transcriptExists: boolean;
     private readonly control: GoalExecutionControl;
+    /** The model this attempt's steps run with; a different requested model is a boundary. */
+    private model = '';
+    /** The control generation the current step was built from; a newer one is a boundary. */
+    private generation = 0;
     readonly outputs: ClaudeStepOutput[] = [];
 
     constructor(
@@ -358,11 +365,18 @@ class ClaudeRemoteGoalProtocol {
         return this.goalMessage(texts, inputIds);
     }
 
-    /** Whether a pause, cancel or new input calls for a boundary; input the step already carries is not new. */
-    private async controlBoundary(carried: readonly string[]): Promise<{ stop: StopState | null; input: boolean }> {
+    /**
+     * Whether a pause, cancel, new input, model change or any other control
+     * request the step was not built from calls for a boundary; input the
+     * step already carries is not new.
+     */
+    private async controlBoundary(carried: readonly string[]): Promise<{ stop: StopState | null; control: boolean }> {
         const snapshot = await this.control.load();
         const stop = snapshot.desiredState === 'running' ? null : snapshot.desiredState;
-        return { stop, input: snapshot.pendingInputs.some(input => !carried.includes(input.id)) };
+        const control = snapshot.pendingInputs.some(input => !carried.includes(input.id))
+            || snapshot.requestedModel !== this.model
+            || snapshot.controlGeneration > this.generation;
+        return { stop, control };
     }
 
     private async runStep(message: StepMessage): Promise<StepObservation> {
@@ -375,7 +389,7 @@ class ClaudeRemoteGoalProtocol {
         this.outputs.push(output);
         let cursor = 0;
         let interrupted = false;
-        let inputBoundary = false;
+        let controlBoundary = false;
         let stopRequested: StopState | null = null;
         let declaration: Declaration = null;
         let nextControlCheck = 0;
@@ -397,8 +411,8 @@ class ClaudeRemoteGoalProtocol {
                 if (!boundary && !interrupted) {
                     const controls = await this.controlBoundary(message.inputIds);
                     stopRequested = controls.stop;
-                    inputBoundary = controls.input;
-                    boundary = Boolean(controls.stop) || controls.input;
+                    controlBoundary = controls.control;
+                    boundary = Boolean(controls.stop) || controls.control;
                 }
             }
             if (boundary && !interrupted && !output.results.length) {
@@ -410,7 +424,7 @@ class ClaudeRemoteGoalProtocol {
         await step.done;
         read();
         await this.control.setActiveTurn(null);
-        return { step, output, stopRequested, interrupted, inputBoundary, declaration, turnId, priorTranscript };
+        return { step, output, stopRequested, interrupted, controlBoundary, declaration, turnId, priorTranscript };
     }
 
     private async publish(declaration: NonNullable<Declaration>, turnId: string): Promise<string> {
@@ -469,7 +483,8 @@ class ClaudeRemoteGoalProtocol {
     }
 
     private async nextMessage(feedback: string | undefined, setGoal: boolean): Promise<StepMessage> {
-        const { pendingInputs } = await this.control.load();
+        const { pendingInputs, controlGeneration } = await this.control.load();
+        this.generation = controlGeneration;
         const texts = [feedback, ...pendingInputs.map(input => input.message)].filter((text): text is string => Boolean(text));
         const inputIds = pendingInputs.map(input => input.id);
         if (setGoal) return this.goalMessage(texts, inputIds);
@@ -493,6 +508,9 @@ class ClaudeRemoteGoalProtocol {
             this.recordGoal(snapshot.desiredState === 'cancelled' ? 'cleared' : 'paused', initial);
             return { status: 'interrupted', error: 'Goal stopped at a provider turn boundary' };
         }
+        this.model = this.options.model || snapshot.requestedModel;
+        this.generation = snapshot.controlGeneration;
+        if (snapshot.requestedModel !== this.model) return modelChangedCompletion();
         if (!this.options.continueTerminalGoal) {
             if (initial.status === 'complete') {
                 if (this.options.initialControlInputId) {
@@ -521,7 +539,7 @@ class ClaudeRemoteGoalProtocol {
     /** Decides what a step's end means: completion, stop, question, failure, or the next step. */
     // eslint-disable-next-line complexity -- each boundary kind settles differently
     private async settle(
-        { step, output, stopRequested, interrupted, inputBoundary, declaration, turnId, priorTranscript }: StepObservation,
+        { step, output, stopRequested, interrupted, controlBoundary, declaration, turnId, priorTranscript }: StepObservation,
         message: StepMessage,
         counters: { nudges: number; rejections: number },
     ): Promise<StepMessage | ClaudeRemoteGoalCompletion> {
@@ -542,7 +560,8 @@ class ClaudeRemoteGoalProtocol {
             return { status: 'failed', error: 'Could not verify the Claude native goal verdict: the session transcript is unreadable' };
         }
         const feedback = declaration ? await this.publish(declaration, turnId) : undefined;
-        const stop = stopRequested ?? (await this.control.load()).desiredState;
+        const latest = await this.control.load();
+        const stop = stopRequested ?? latest.desiredState;
         const stopState = stop === 'running' ? null : stop;
         if (state.status === 'complete' && stopState !== 'cancelled') {
             this.recordGoal('complete', state);
@@ -580,12 +599,18 @@ class ClaudeRemoteGoalProtocol {
         if (!interrupted && result?.isError) {
             return { status: 'failed', error: result.text || `Claude goal turn ended with ${result.subtype || 'an error'}` };
         }
-        counters.nudges = interrupted || feedback || inputBoundary || output.question ? 0 : counters.nudges + 1;
+        // The session is saved and its inputs settled: the next attempt resumes it with the new model.
+        if (latest.requestedModel !== this.model) return modelChangedCompletion();
+        counters.nudges = interrupted || feedback || controlBoundary || output.question ? 0 : counters.nudges + 1;
         if (counters.nudges > MAX_UNEXPLAINED_TURN_ENDS) {
             return { status: 'failed', error: 'Claude repeatedly ended its turn while the native goal remained unmet' };
         }
         return this.nextMessage(feedback, goalMissing);
     }
+}
+
+function modelChangedCompletion(): ClaudeRemoteGoalCompletion {
+    return { status: 'interrupted', modelChanged: true, error: 'The goal model changed: the next attempt resumes the session with it' };
 }
 
 export async function runClaudeRemoteGoalProtocol(
@@ -723,5 +748,6 @@ function claudeRemoteGoalResult(context: {
         terminationReason: undefined,
         error: success ? undefined : context.failure || completion.error || response.error || 'Claude native goal did not complete',
         ...(completion.notStarted && { goalStepNotStarted: true }),
+        ...(completion.modelChanged && !context.failure && { goalModelChanged: true }),
     };
 }

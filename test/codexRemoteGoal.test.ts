@@ -281,7 +281,7 @@ const threadLine = () => marker('propr/step/thread', { thread: { id: THREAD, ses
 const agentMessage = (text: string) => marker('item/completed', { turnId: 'turn-1', item: { type: 'agentMessage', text } });
 const stepEnd = (reason: string, status: string | null, extra: Record<string, unknown> = {}) => marker('propr/step/end', { reason, goal: status ? { status, objective: OBJECTIVE } : null, ...extra });
 
-function fakeRemote(storeDir: string, scripts: Script[]): { launch: CodexRemoteGoalLaunch; steps: Step[] } {
+function fakeRemote(storeDir: string, scripts: Script[], model = 'gpt-test'): { launch: CodexRemoteGoalLaunch; steps: Step[] } {
     const steps: Step[] = [];
     const sessions = new Map<AgentRunSpec, RemoteGoalSessionStage>();
     const launch: CodexRemoteGoalLaunch = {
@@ -317,7 +317,7 @@ function fakeRemote(storeDir: string, scripts: Script[]): { launch: CodexRemoteG
             sessions.set(spec, session);
             return spec;
         },
-        model: 'gpt-test', timeoutMs: 60_000, runtime: 'sprites',
+        model, timeoutMs: 60_000, runtime: 'sprites',
     };
     return { launch, steps };
 }
@@ -416,6 +416,37 @@ describe('Codex goal protocol on a remote runtime', () => {
         assert.equal(steps[1].plan.threadId, THREAD);
         assert.deepEqual(steps[1].plan.messages, ['Handle negatives too.']);
         assert.deepEqual(state.delivered, ['input-1']);
+    });
+
+    test('a model change stops the running step; the next step resumes the same thread with the new model', async () => {
+        const state = harness();
+        const store = dir('protocol-model');
+        write(path.join(store, ROLLOUT), 'before');
+        write(path.join(store, 'goals_1.sqlite'), 'goals');
+        const first = fakeRemote(store, [
+            { lines: [threadLine(), marker('propr/step/delivered', { turnId: 'turn-1' })], waitForInterrupt: true, afterInterrupt: [stepEnd('stopped', 'paused')] },
+        ]);
+        // The goal keeps running: only its requested model and control generation change.
+        setTimeout(() => { state.snapshot = { ...state.snapshot, requestedModel: 'gpt-next', controlGeneration: 2 }; }, 60);
+        const stopped = await executeCodexRemoteGoal(goalOptions(state, { resumeSessionId: THREAD, resumeConversationId: THREAD, model: 'gpt-test' }), first.launch);
+        assert.equal(stopped.success, false);
+        assert.equal(stopped.goalModelChanged, true, 'the worker queues the next attempt for the new model');
+        assert.equal(stopped.sessionId, THREAD);
+        assert.equal(first.steps.length, 1, 'no further step runs with the old model');
+        assert.equal(first.steps[0].interrupted, true, 'the model change is a boundary');
+        assert.equal(first.steps[0].plan.model, 'gpt-test');
+
+        // The next attempt runs with the goal's requested model and resumes the same thread.
+        const next = fakeRemote(store, [
+            { lines: [threadLine(), marker('propr/step/delivered', { turnId: 'turn-2' }), stepEnd('goal', 'complete')],
+                returns: { [ROLLOUT]: 'after the model change', 'goals_1.sqlite': 'goals after the model change' } },
+        ], state.snapshot.requestedModel);
+        const resumed = await executeCodexRemoteGoal(goalOptions(state, {
+            resumeSessionId: stopped.sessionId, resumeConversationId: stopped.conversationId, model: state.snapshot.requestedModel,
+        }), next.launch);
+        assert.equal(resumed.success, true, resumed.error);
+        assert.equal(next.steps[0].plan.threadId, THREAD, 'the step resumes the saved thread');
+        assert.equal(next.steps[0].plan.model, 'gpt-next');
     });
 
     test('a question ends the step and pauses the goal with the question open', async () => {

@@ -426,6 +426,12 @@ export interface AgentExecutionResult {
     goalSessionUnusable?: boolean;
     /** A goal step stopped at its boundary before its agent started: it delivered no input and changed no session. */
     goalStepNotStarted?: boolean;
+    /**
+     * A goal step on Sprites or Fly Machines stopped at its boundary because the
+     * goal's requested model changed while it kept running: the session was saved,
+     * and the next attempt resumes it with the requested model.
+     */
+    goalModelChanged?: boolean;
     commitMessage?: string | null;
     /** Set when the small summary-selection call decided the published summary. */
     summarySelection?: 'selected' | 'none';

@@ -191,6 +191,8 @@ interface Step {
     stdin: string;
     resume: boolean;
     interrupted: boolean;
+    /** The model the step's run was launched with. */
+    model?: string;
 }
 
 interface Script {
@@ -202,16 +204,17 @@ interface Script {
     stopBeforeStart?: boolean;
 }
 
-function fakeRemote(storeDir: string, scripts: Script[], runtime = 'fly-machines'): { launch: ClaudeRemoteGoalLaunch; steps: Step[] } {
+function fakeRemote(storeDir: string, scripts: Script[], runtime = 'fly-machines', model = 'claude-opus-5-5'): { launch: ClaudeRemoteGoalLaunch; steps: Step[] } {
     const steps: Step[] = [];
     const sessions = new Map<AgentRunSpec, RemoteGoalSessionStage>();
     const launch: ClaudeRemoteGoalLaunch = {
         step: {
             config: { runtime, type: 'claude' } as never, storeDir, layout: claudeGoalSessionLayout(SESSION), stagingRoot: dir('protocol-staging'),
-            runOptions: { taskId: 'task-1' },
+            runOptions: { taskId: 'task-1', model },
             run: async (_config, spec, options, hooks = {}) => {
                 const step = steps[steps.length - 1];
                 step.stdin = options.stdinData ?? '';
+                step.model = options.model;
                 const script = scripts[steps.length - 1];
                 const session = sessions.get(spec)!;
                 const stdout = new PassThrough();
@@ -249,7 +252,7 @@ function fakeRemote(storeDir: string, scripts: Script[], runtime = 'fly-machines
             sessions.set(spec, session);
             return spec;
         },
-        sessionId: SESSION, transcriptPath: path.join(storeDir, TRANSCRIPT), model: 'claude-opus-5-5', timeoutMs: 60_000, questions: true, runtime,
+        sessionId: SESSION, transcriptPath: path.join(storeDir, TRANSCRIPT), model, timeoutMs: 60_000, questions: true, runtime,
     };
     return { launch, steps };
 }
@@ -362,6 +365,51 @@ describe('Claude goal protocol on a remote runtime', () => {
         assert.equal(steps[1].resume, true);
         assert.deepEqual(messages(steps[1]), ['Also handle negatives.']);
         assert.deepEqual(state.delivered, ['input-1']);
+    });
+
+    test('a model change ends the running step; the next step resumes the same session with the new model', async () => {
+        const store = dir('protocol-model');
+        fs.writeFileSync(path.join(store, TRANSCRIPT), `${goalSet()}\n`);
+        const state = harness();
+        const first = fakeRemote(store, [
+            { lines: [init(), assistant('Working on subtract.')], waitForInterrupt: true, appends: [assistant('Working'), goalEvaluated(false)] },
+        ]);
+        // The goal keeps running: only its requested model and control generation change.
+        setTimeout(() => { state.snapshot = { ...state.snapshot, requestedModel: 'claude-sonnet-5-5', controlGeneration: 2 }; }, 60);
+        const stopped = await executeClaudeRemoteGoal(goalOptions(state, { resumeSessionId: SESSION, model: 'claude-opus-5-5' }), first.launch);
+        assert.equal(stopped.success, false);
+        assert.equal(stopped.goalModelChanged, true, 'the worker queues the next attempt for the new model');
+        assert.equal(stopped.sessionId, SESSION);
+        assert.equal(first.steps.length, 1, 'no further step runs with the old model');
+        assert.equal(first.steps[0].interrupted, true, 'the model change is a boundary');
+        assert.equal(first.steps[0].model, 'claude-opus-5-5');
+
+        // The next attempt runs with the goal's requested model and resumes the same session.
+        const next = fakeRemote(store, [{ lines: [init(), result('ok')], appends: [goalEvaluated(true, 'met')] }], 'fly-machines', state.snapshot.requestedModel);
+        const resumed = await executeClaudeRemoteGoal(goalOptions(state, {
+            resumeSessionId: stopped.sessionId, model: state.snapshot.requestedModel,
+        }), next.launch);
+        assert.equal(resumed.success, true, resumed.error);
+        assert.equal(resumed.goalModelChanged, undefined);
+        assert.equal(next.steps[0].resume, true, 'the step resumes the saved session');
+        assert.equal(next.steps[0].model, 'claude-sonnet-5-5');
+        assert.equal(resumed.sessionId, SESSION);
+    });
+
+    test('an unacknowledged control generation ends the running step; the next step continues the same session', async () => {
+        const store = dir('protocol-generation');
+        fs.writeFileSync(path.join(store, TRANSCRIPT), `${goalSet()}\n`);
+        const state = harness();
+        const { launch, steps } = fakeRemote(store, [
+            { lines: [init(), assistant('Working.')], waitForInterrupt: true, appends: [assistant('Working'), goalEvaluated(false)] },
+            { lines: [init(), result('ok')], appends: [goalEvaluated(true, 'met')] },
+        ]);
+        setTimeout(() => { state.snapshot = { ...state.snapshot, controlGeneration: 2 }; }, 60);
+        const response = await executeClaudeRemoteGoal(goalOptions(state, { resumeSessionId: SESSION, model: 'claude-opus-5-5' }), launch);
+        assert.equal(response.success, true, response.error);
+        assert.equal(steps[0].interrupted, true);
+        assert.equal(steps.length, 2, 'the step after the boundary acknowledges the generation and runs to the end');
+        assert.equal(steps[1].resume, true);
     });
 
     test('a question ends the step and pauses the goal with the question open; the answer resumes the same session', async () => {

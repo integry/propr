@@ -436,6 +436,8 @@ export interface CodexRemoteGoalCompletion {
     error?: string;
     notStarted?: boolean;
     awaitingOperator?: boolean;
+    /** The goal's model changed: the next attempt resumes the thread with it. */
+    modelChanged?: boolean;
 }
 
 interface StepMessage {
@@ -450,6 +452,10 @@ class CodexRemoteGoalProtocol {
     private identityReported = false;
     private rearmPending: boolean;
     private steps = 0;
+    /** The goal model this attempt's steps run with; a different requested model is a boundary. */
+    private requestedModel = '';
+    /** The control generation the current step was built from; a newer one is a boundary. */
+    private generation = 0;
     readonly outputs: CodexStepOutput[] = [];
 
     constructor(
@@ -482,14 +488,15 @@ class CodexRemoteGoalProtocol {
     }
 
     private async nextMessage(feedback: string | undefined): Promise<StepMessage> {
-        const { pendingInputs } = await this.control.load();
+        const { pendingInputs, controlGeneration } = await this.control.load();
+        this.generation = controlGeneration;
         return {
             texts: [feedback, ...pendingInputs.map(input => input.message)].filter((text): text is string => Boolean(text)),
             inputIds: pendingInputs.map(input => input.id),
         };
     }
 
-    private async runStep(message: StepMessage): Promise<{ step: RemoteGoalStep; output: CodexStepOutput; stop: StopState | null; inputBoundary: boolean; turnId: string }> {
+    private async runStep(message: StepMessage): Promise<{ step: RemoteGoalStep; output: CodexStepOutput; stop: StopState | null; controlBoundary: boolean; turnId: string }> {
         const step = await this.startStep({
             ...(this.threadId && { threadId: this.threadId }), objective: this.options.nativeGoalObjective!,
             ...(this.model && { model: this.model }), messages: message.texts, rearm: this.rearmPending,
@@ -502,7 +509,8 @@ class CodexRemoteGoalProtocol {
         let cursor = 0;
         let interrupted = false;
         let stop: StopState | null = null;
-        let inputBoundary = false;
+        // A new input, a model change, or any other control request the step was not built from.
+        let controlBoundary = false;
         let nextControlCheck = 0;
         const read = () => {
             for (const line of step.linesAfter(cursor)) {
@@ -519,8 +527,10 @@ class CodexRemoteGoalProtocol {
                 if (!interrupted && !output.end) {
                     const snapshot = await this.control.load();
                     stop = snapshot.desiredState === 'running' ? null : snapshot.desiredState;
-                    inputBoundary = snapshot.pendingInputs.some(input => !message.inputIds.includes(input.id));
-                    if (stop || inputBoundary) {
+                    controlBoundary = snapshot.pendingInputs.some(input => !message.inputIds.includes(input.id))
+                        || snapshot.requestedModel !== this.requestedModel
+                        || snapshot.controlGeneration > this.generation;
+                    if (stop || controlBoundary) {
                         interrupted = true;
                         step.interrupt();
                     }
@@ -531,7 +541,7 @@ class CodexRemoteGoalProtocol {
         await step.done;
         read();
         await this.control.setActiveTurn(null);
-        return { step, output, stop, inputBoundary, turnId };
+        return { step, output, stop, controlBoundary, turnId };
     }
 
     private async publish(declaration: NonNullable<Declaration>, turnId: string): Promise<string> {
@@ -578,6 +588,9 @@ class CodexRemoteGoalProtocol {
     async run(): Promise<CodexRemoteGoalCompletion> {
         const snapshot = await this.control.load();
         if (snapshot.desiredState !== 'running') return { status: 'interrupted', error: 'Goal stopped before provider turn observation' };
+        this.requestedModel = this.options.model || snapshot.requestedModel;
+        this.generation = snapshot.controlGeneration;
+        if (snapshot.requestedModel !== this.requestedModel) return modelChangedCompletion();
         let message: StepMessage | CodexRemoteGoalCompletion = this.initialMessage(snapshot.pendingInputs);
         const counters = { nudges: 0, rejections: 0 };
         while (!('status' in message)) {
@@ -588,7 +601,7 @@ class CodexRemoteGoalProtocol {
 
     // eslint-disable-next-line complexity -- each step end settles differently
     private async settle(
-        { step, output, stop: observedStop, inputBoundary, turnId }: Awaited<ReturnType<CodexRemoteGoalProtocol['runStep']>>,
+        { step, output, stop: observedStop, controlBoundary, turnId }: Awaited<ReturnType<CodexRemoteGoalProtocol['runStep']>>,
         message: StepMessage,
         counters: { nudges: number; rejections: number },
     ): Promise<StepMessage | CodexRemoteGoalCompletion> {
@@ -643,19 +656,25 @@ class CodexRemoteGoalProtocol {
         if (end.reason === 'goal' && goalStatus !== 'paused' && goalStatus !== 'active') {
             return { status: 'failed', error: goalStatus ? `Codex native goal entered ${goalStatus} status` : 'Persisted Codex thread has no native goal' };
         }
-        if (end.reason === 'turn' && !inputBoundary) {
+        if (end.reason === 'turn' && !controlBoundary) {
             return { status: 'failed', error: end.turn?.error?.message || `Codex turn ${end.turn?.status ?? 'failed'}` };
         }
         counters.rejections = declaration && 'rejected' in declaration ? counters.rejections + 1 : 0;
         if (counters.rejections > MAX_UNEXPLAINED_TURN_ENDS) {
             return { status: 'failed', error: 'Codex repeatedly declared checkpoints that ProPR rejected' };
         }
-        counters.nudges = feedback || inputBoundary || end.reason === 'question' || end.reason === 'stopped' ? 0 : counters.nudges + 1;
+        // The thread is saved and its inputs settled: the next attempt resumes it with the new model.
+        if (current.requestedModel !== this.requestedModel) return modelChangedCompletion();
+        counters.nudges = feedback || controlBoundary || end.reason === 'question' || end.reason === 'stopped' ? 0 : counters.nudges + 1;
         if (counters.nudges > MAX_UNEXPLAINED_TURN_ENDS) {
             return { status: 'failed', error: 'Codex repeatedly ended its goal step without progress' };
         }
         return this.nextMessage(feedback);
     }
+}
+
+function modelChangedCompletion(): CodexRemoteGoalCompletion {
+    return { status: 'interrupted', modelChanged: true, error: 'The goal model changed: the next attempt resumes the thread with it' };
 }
 
 export async function runCodexRemoteGoalProtocol(
@@ -761,6 +780,7 @@ function codexRemoteGoalResult(
         exitCode: success ? 0 : 1,
         ...(!success && { error: failure || completion.error || 'Codex native goal did not complete' }),
         ...(completion.notStarted && !failure && { goalStepNotStarted: true }),
+        ...(completion.modelChanged && !failure && { goalModelChanged: true }),
     };
 }
 

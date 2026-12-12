@@ -652,6 +652,12 @@ export async function scheduleFurtherWork(
     checkpointPublished = false,
     enqueue: typeof enqueueNextGoalAttempt = enqueueNextGoalAttempt,
 ): Promise<{ status: string } | null> {
+    // A remote step stopped for a model change the goal kept running through:
+    // its session is saved, and the next attempt resumes it with the new model.
+    if (result.goalModelChanged) {
+        await enqueue(latest, data);
+        return { status: 'continuing' };
+    }
     const recoverable = !result.success && isRecoverableInterruption(result)
         && Boolean(latest.session_id) && Boolean(latest.worktree_path);
     // An undelivered restoration warning must survive failure, but cannot by
