@@ -127,16 +127,6 @@ export function getCacheInvalidationReason(
 }
 
 /**
- * Calculate attachment tokens including image overhead
- */
-export function calculateAttachmentTokens(attachments: Attachment[], imageTokens: number): number {
-  // Add overhead for non-image attachments (rough estimate)
-  const nonImageAttachments = attachments.filter(a => !a.mimeType?.startsWith('image/'));
-  const nonImageTokens = nonImageAttachments.length * 100; // ~100 tokens per non-image attachment for metadata
-  return imageTokens + nonImageTokens;
-}
-
-/**
  * Estimate context gathering duration based on file count
  */
 export function estimateContextGatheringDuration(fileCount: number): number {

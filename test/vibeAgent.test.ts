@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { VibeAgent, getMistralApiKeyFromSettings, parseVibeConversationLog, parseVibeOutput, readLatestVibeSessionTokenUsage } from '../packages/core/src/agents/impl/VibeAgent.js';
 import { executeDockerCommand } from '../packages/core/src/claude/docker/dockerExecutor.js';
 import { getForwardedVibeEnvVars, isSuccessfulVibeResult, splitVibeCliArgs } from '../packages/core/src/agents/impl/utils/vibeAgentHelpers.js';
+import { buildVibeDockerEnvVars } from '../packages/core/src/agents/impl/utils/vibeDockerEnvironment.js';
 import type { AgentConfig } from '../packages/core/src/agents/types.js';
 import { closeConnection } from '../packages/core/src/db/connection.js';
 
@@ -462,6 +463,19 @@ describe('Vibe CLI args', () => {
 });
 
 describe('VibeAgent Docker args', () => {
+    test('turns off the built-in web_search tool unless the operator sets VIBE_DISABLED_TOOLS', () => {
+        const config = (envVars?: Record<string, string>): AgentConfig => ({
+            id: 'vibe-test', type: 'vibe', alias: 'vibe-test', enabled: true, dockerImage: 'propr/agent:bundle-test',
+            configPath: '/tmp/missing-vibe-config', supportedModels: ['mistral-medium-3.5'], ...(envVars && { envVars }),
+        });
+        const defaults = buildVibeDockerEnvVars(config(), { mode: 'execute', maxTurns: 5 });
+        assert.equal(defaults.filter(arg => arg.startsWith('VIBE_DISABLED_TOOLS=')).length, 1);
+        assert.ok(defaults.includes('VIBE_DISABLED_TOOLS=["web_search"]'));
+
+        const operator = buildVibeDockerEnvVars(config({ VIBE_DISABLED_TOOLS: '[]' }), { mode: 'execute', maxTurns: 5 });
+        assert.deepEqual(operator.filter(arg => arg.startsWith('VIBE_DISABLED_TOOLS=')), ['VIBE_DISABLED_TOOLS=[]']);
+    });
+
     test('resolves Mistral API key from ProPR settings when explicit env is absent', () => {
         assert.strictEqual(getMistralApiKeyFromSettings({ mistral_api_key: ' settings-mistral-key ' }), 'settings-mistral-key');
         assert.strictEqual(getMistralApiKeyFromSettings({ vibe_mistral_api_key: 'vibe-settings-key' }), 'vibe-settings-key');
@@ -490,6 +504,8 @@ describe('VibeAgent Docker args', () => {
             assert.ok(args.includes('PROPR_AGENT_TYPE=vibe'));
             // Vibe 3.2 defaults to OIDC sign-in; ProPR keeps the stored API-key flow.
             assert.ok(args.includes('VIBE_CLI_OIDC_ENABLED=0'));
+            // Vibe 3.2.3's built-in web_search stays off by default.
+            assert.ok(args.includes('VIBE_DISABLED_TOOLS=["web_search"]'));
 
             const imageIndex = args.indexOf('propr/agent:bundle-test');
             assert.deepStrictEqual(args.slice(imageIndex + 1), ['--output', 'json']);
@@ -790,7 +806,7 @@ test('GLM selection supplies a Mistral preset for execution and read-only analys
 
 // Optional contract check against the actual pinned PyPI package (no API calls).
 // PROPR_VIBE_PYTHON=/path/to/venv/bin/python npx tsx --test test/vibeAgent.test.ts
-// Install mistral-vibe==3.2.2 in that venv first.
+// Install mistral-vibe==3.2.3 in that venv first.
 test('installed Vibe resolves Docker model overrides and preserves user models', {
     skip: !process.env.PROPR_VIBE_PYTHON,
 }, () => {
@@ -817,7 +833,7 @@ import asyncio, json
 from importlib.metadata import version
 from vibe.core.config.harness_files import init_harness_files_manager
 from vibe.core.config.default_orchestrator import build_default_orchestrator
-assert version("mistral-vibe") == "3.2.2"
+assert version("mistral-vibe") == "3.2.3"
 init_harness_files_manager("user")
 async def main():
     config = (await build_default_orchestrator()).config
