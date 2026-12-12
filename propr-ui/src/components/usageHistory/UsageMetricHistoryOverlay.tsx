@@ -80,8 +80,8 @@ const OverlayBody: React.FC<{ state: UsageMetricHistoryState | null; metric: Usa
       points={points}
       since={state.since}
       until={state.until}
-      periodStart={currentPeriodStart(state, metric.resetsIn)}
-      currentPercent={metric.percent}
+      periodStart={currentPeriodStart(state, metric.resetsIn, metric.resetsAt)}
+      currentPercent={metric.stale ? undefined : metric.percent}
     />
   );
 };

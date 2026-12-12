@@ -6,7 +6,8 @@
  * boundaries and timeouts are covered with the real runner in its test suite.
  */
 
-import { beforeEach, mock, test } from 'node:test';
+import knex from 'knex';
+import { after, beforeEach, mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 
 process.env.NODE_ENV = 'test';
@@ -24,8 +25,16 @@ await mock.module('../packages/core/src/utils/logger.js', {
 
 import type { AgentStatusResponse } from '../packages/core/src/services/agentTankTypes.js';
 
+const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+await (await import('../packages/core/src/db/migrations/20261211020000_account_usage_snapshots.js')).up(db);
+after(() => db.destroy());
+await mock.module('../packages/core/src/db/connection.js', { namedExports: { db } });
+await mock.module('../packages/core/src/utils/eventPublisher.js', { namedExports: { getEventPublisher: () => ({ publishUsageUpdate: async () => true }) } });
+await mock.module('../packages/core/src/services/agentTankUsageHistory.js', { namedExports: { recordAgentTankUsageHistory: async () => 0 } });
 await mock.module('../packages/core/src/config/configManager.js', {
     namedExports: {
+        loadAgents: async () => ['claude', 'codex', 'antigravity'].flatMap(type =>
+            [type, type + '-primary', type + '-secondary'].map(alias => ({ id: alias, alias, type, enabled: true, configPath: '/fixture/' + alias }))),
         loadAgentTankSettings: async () => ({ mode: 'bundled', enabled: true, url: '' }),
     },
 });
@@ -38,6 +47,10 @@ let refreshes = 0;
 
 await mock.module('../packages/core/src/services/agentTankBundledRunner.js', {
     namedExports: {
+        probeBundledUsageAccount: async ({ alias }: {alias: string}) => {
+            refreshes++;
+            return alias === inspectedAlias ? Object.values(cachedSnapshot ?? {})[0] : undefined;
+        },
         getBundledStatusesForDelta: () => cachedSnapshot,
         getBundledStatusForAlias: (alias: string) => alias === inspectedAlias ? Object.values(cachedSnapshot ?? {})[0] : undefined,
         refreshBundledStatuses: async () => { refreshes += 1; return cachedSnapshot; },
@@ -50,6 +63,7 @@ await mock.module('../packages/core/src/services/agentTankBundledRunner.js', {
 const { executeWithUsageTracking } =
     await import('../packages/core/src/agents/impl/utils/usageTrackingWrapper.js');
 
+let origin = 0;
 function snapshot(sessionPercent: number, weeklyPercent: number, lastUpdated: string): AgentStatusResponse {
     return {
         name: 'claude',
@@ -57,7 +71,8 @@ function snapshot(sessionPercent: number, weeklyPercent: number, lastUpdated: st
             session: { percent: sessionPercent, resetsInSeconds: 764 },
             weeklyAll: { percent: weeklyPercent, resetsInSeconds: 364364 },
         },
-        lastUpdated,
+        // Relative test captures: small enough to be usable, independent of the wall-clock date.
+        lastUpdated: new Date(origin + (Date.parse(lastUpdated) - Date.parse('2026-09-27T12:00:00.000Z')) / 18).toISOString(),
     };
 }
 
@@ -67,13 +82,17 @@ function snapshot(sessionPercent: number, weeklyPercent: number, lastUpdated: st
  * The wrapper drops the measurement when the pre-call snapshot is still pending,
  * so without this the "no delta" assertions would pass for the wrong reason.
  */
+// Preload the real ledger/normalizer; this fixture tests a call that deliberately outlasts its pre-read.
+await import('../packages/core/src/services/accountUsageSources.js');
 async function shortCall<T>(value: T, onCall?: () => void): Promise<T> {
-    await new Promise(resolve => setTimeout(resolve, 20));
+    await new Promise(resolve => setTimeout(resolve, 70));
     onCall?.();
     return value;
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+    await db('account_usage_snapshots').del();
+    origin = Date.now() - 15000;
     cachedSnapshot = undefined;
     inspectedAlias = 'claude';
     scheduledRefreshes = 0;

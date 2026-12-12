@@ -148,8 +148,11 @@ export async function readAgentTankUsageHistory(query: UsageHistoryQuery): Promi
     const settings = await loadAgentTankSettings();
     if (settings.mode === 'disabled') return { enabled: false, agents: [] };
 
-    const local = await readLocalAgentTankUsageHistory(query);
-    if (settings.mode !== 'external') {
+    const { configuredUsageHistoryScopes } = await import('./accountUsageSources.js');
+    const scopes = await configuredUsageHistoryScopes(settings);
+    const local = await readLocalAgentTankUsageHistory(query, undefined, scopes);
+    const onlyScoped = !!query.agents?.length && query.agents.every(agent => scopes.has(agent));
+    if (onlyScoped || settings.mode !== 'external') {
         return {
             enabled: true,
             source: 'propr',
@@ -160,18 +163,22 @@ export async function readAgentTankUsageHistory(query: UsageHistoryQuery): Promi
 
     // The daemon is asked about every agent it currently reports plus every
     // agent ProPR has history for, so neither source can hide the other's.
+    // Scoped series must never be replaced by a global daemon series (even if
+    // the configured alias is itself a provider name). Standalone legacy rows
+    // on the same daemon retain their original history and previous fallback.
+    const unbound = scopes.size ? (await readLocalAgentTankUsageHistory(query)).filter(row => !scopes.has(row.agent)) : local;
     const requested = query.agents?.length
         ? query.agents
-        : [...new Set([...Object.keys(await getAllStatuses() ?? {}), ...local.map(entry => entry.agent)])];
+        : [...new Set([...Object.keys(await getAllStatuses() ?? {}), ...local.map(entry => entry.agent), ...unbound.map(entry => entry.agent)])];
     const answers = await Promise.all(requested.map(async agent => ({
         agent,
-        daemon: await readDaemonHistory(settings.url, agent, query),
+        daemon: scopes.has(agent) ? undefined : await readDaemonHistory(settings.url, agent, query),
     })));
-    const localByAgent = new Map(local.map(entry => [entry.agent, entry.series]));
+    const localByAgent = new Map([...unbound, ...local].map(entry => [entry.agent, entry.series]));
     let source: AgentTankHistorySource = 'propr';
     const agents: AgentTankHistoryAgent[] = [];
     for (const { agent, daemon } of answers) {
-        const proprAgent = toProprAgent(agent);
+        const proprAgent = scopes.has(agent) ? agent : toProprAgent(agent);
         if (daemon) source = 'agent-tank';
         const series = daemon ?? localByAgent.get(proprAgent);
         if (series?.length) agents.push({ agent: proprAgent, series });

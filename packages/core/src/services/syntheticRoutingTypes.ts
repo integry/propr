@@ -1,5 +1,5 @@
 import type { Knex } from 'knex';
-import type { SyntheticAgentConfig } from '@propr/shared';
+import type { SyntheticAgentConfig, SyntheticUsageLimits } from '@propr/shared';
 import type { Agent } from '../agents/types.js';
 
 export interface SyntheticUsageSnapshot {
@@ -11,8 +11,14 @@ export interface SyntheticUsageSnapshot {
   sessionResetsAt?: Date;
 }
 
+export type SubscriptionTelemetryState = 'fresh' | 'stale' | 'unknown' | 'error' | 'disabled' | 'wrong_account';
+export type SyntheticUsageReading = { state: SubscriptionTelemetryState; snapshot: SyntheticUsageSnapshot | null };
+
+export type SyntheticUsageWait = 'brief' | 'probe';
+
 export interface SyntheticUsageSnapshotProvider {
   getSnapshot(directAgentAlias: string): Promise<SyntheticUsageSnapshot | null>;
+  getReading?(directAgentAlias: string, limits?: SyntheticUsageLimits, wait?: SyntheticUsageWait): Promise<SyntheticUsageReading>;
 }
 
 export interface SyntheticMemberDiagnostic {
@@ -20,6 +26,7 @@ export interface SyntheticMemberDiagnostic {
   directAgentAlias: string;
   model: string;
   eligible: boolean;
+  telemetryState?: SubscriptionTelemetryState;
   reason: string;
 }
 
@@ -94,6 +101,18 @@ export class SyntheticPoolExhaustedError extends Error {
   providerCostUsd?: number;
   /** Physical attempts that ran in the analyze call this error ended; 0 means nothing was spent. */
   analysisAttempts?: number;
+}
+
+/**
+ * A configured pool may become usable when a telemetry sample is refreshed.
+ * Only emitted by the queue's pre-launch admission check, never after a paid
+ * invocation or PR side effects have begun.
+ */
+export class SubscriptionUsageWaitError extends Error {
+  constructor(public readonly diagnostics: SyntheticMemberDiagnostic[]) {
+    super('Waiting for fresh subscription usage: ' + [...new Set(diagnostics.map(item => item.directAgentAlias))].join(', '));
+    this.name = 'SubscriptionUsageWaitError';
+  }
 }
 
 /** A capacity wait never consumes a member: no failover, no failed attempt. */

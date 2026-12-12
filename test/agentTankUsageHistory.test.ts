@@ -5,6 +5,7 @@ import knex, { type Knex } from 'knex';
 process.env.NODE_ENV = 'test';
 
 const { up } = await import('../packages/core/src/db/migrations/20261017230000_create_agent_tank_usage_history.js');
+const { up: scopeHistory } = await import('../packages/core/src/db/migrations/20261211021000_scope_account_usage_history.js');
 const {
     AGENT_TANK_HISTORY_RETENTION_MS,
     readLocalAgentTankUsageHistory,
@@ -22,6 +23,7 @@ let database: Knex;
 beforeEach(async () => {
     database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
     await up(database);
+    await scopeHistory(database);
     resetAgentTankUsageHistoryTracking();
 });
 
@@ -202,4 +204,28 @@ test('concurrent attempts are serialized, so a failed one cannot undo a later su
     assert.equal(await recordAgentTankUsageHistory(claude(20, T0 + MINUTE), { database, now: T0 + 2 * MINUTE }), 0);
     // The failed older capture is not resurrected behind it.
     assert.equal(await recordAgentTankUsageHistory(claude(10, T0), { database, now: T0 + 2 * MINUTE }), 0);
+});
+
+test('fresh canonical-only account snapshots retain separate alias histories and omit stale or unmeasured accounts', async () => {
+    const row = { name: 'night-shift', accountScope: 'scope1', accountProvider: 'codex', accountState: 'fresh' as const, usage: {},
+        lastUpdated: new Date(T0).toISOString(),
+        windows: [{ type: 'weekly', label: 'Weekly', model: 'gpt-test', used_percent: null, remaining_percent: 67,
+            resets_at: null, resets_in_seconds: 900 }] };
+    assert.equal(await recordAgentTankUsageHistory({
+        first: row, second: { ...row, name: 'day-shift', accountScope: 'scope2' },
+        stale: { ...row, accountState: 'stale', name: 'last-good' },
+        unknown: { ...row, accountState: 'unknown', name: 'unknown' },
+        error: { ...row, accountState: 'error', name: 'failed' },
+        invalid: { ...row, lastUpdated: 'not captured', name: 'missing' },
+    }, { database, now: T0 }), 2);
+    const current = new Map([['night-shift', 'scope1'], ['day-shift', 'scope2']]);
+    // A restarted recorder / second API instance cannot duplicate the sample.
+    resetAgentTankUsageHistoryTracking();
+    assert.equal(await recordAgentTankUsageHistory({ first: row }, { database, now: T0 }), 0);
+    const replaced = new Map([['night-shift', 'replacement']]);
+    assert.deepEqual(await readLocalAgentTankUsageHistory({ since: T0, until: T0 }, database, replaced), []);
+    assert.deepEqual(await readLocalAgentTankUsageHistory({ since: T0, until: T0 }, database), []);
+    const series = await readLocalAgentTankUsageHistory({ since: T0, until: T0 }, database, current);
+    assert.deepEqual(series.map(agent => [agent.agent, agent.series[0].key, agent.series[0].points[0].percent]),
+        [['day-shift', 'gpt-test:weekly', 33], ['night-shift', 'gpt-test:weekly', 33]]);
 });

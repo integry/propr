@@ -4,6 +4,8 @@ import {
   buildAgentTankSettingsRequest,
   supportsAgentTankModes,
   type AgentTankHistoryResponse,
+  type AgentTankAccountState,
+  type AgentTankUsageWindow,
   type AgentTankMode,
 } from '@propr/shared';
 import type { FollowupRunsResponse, PostFollowupResponse, SummarizationSettings } from './proprTypes';
@@ -143,6 +145,10 @@ export interface AgentUsageMetric {
 
 export interface AgentUsageData {
   name: string;
+  accountProvider?: string;
+  accountState?: AgentTankAccountState;
+  windows?: AgentTankUsageWindow[];
+  lastUpdated?: string;
   usage: {
     session?: AgentUsageMetric;
     weeklyAll?: AgentUsageMetric;

@@ -35,7 +35,7 @@ import { collectBundledAgents, configuredBundledAccounts, resolveAgentImage, typ
 import { backendSharesHostFilesystem, buildCredentialMountArgs, missingBindSources, mountField } from './agentTankBundledMounts.js';
 
 export { missingBindSources };
-import { buildBundledAgentTankConfig, type BundledAgentTankEntry } from './agentTankBundledConfig.js';
+import { buildBundledAgentTankConfig, bundledProbeTimeoutMs, type BundledAgentTankEntry } from './agentTankBundledConfig.js';
 
 export { buildBundledAgentTankConfig, type BundledAgentTankEntry };
 import {
@@ -47,12 +47,6 @@ import {
     type BundledAgentTankAvailability,
 } from './agentTankBundledRemote.js';
 
-/**
- * A bundled refresh starts a container and drives interactive `/usage` calls
- * through a PTY, so it is slow by nature. Capacity reads use the cache; per-call
- * measurements await a bounded refresh without delaying model execution.
- */
-const DEFAULT_REFRESH_TIMEOUT_MS = 120_000;
 /**
  * Provider usage windows move on the order of minutes, so a 60s snapshot is
  * plenty fresh for a capacity gauge while keeping container churn near zero.
@@ -124,11 +118,6 @@ let lastBackgroundStartAt: number | undefined;
 let inFlightAnnounce: { wanted: boolean } | undefined;
 /** Shown with the last-known rows while a refresh is still measuring and nothing went wrong. */
 const PROBE_RUNNING_ISSUE = 'A usage probe is still running; usage updates when it finishes.';
-
-function timeoutMs(): number {
-    const parsed = Number.parseInt(process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS || '', 10);
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_REFRESH_TIMEOUT_MS;
-}
 
 function cacheTtlMs(): number {
     const parsed = Number.parseInt(process.env.AGENT_TANK_BUNDLED_CACHE_TTL_MS || '', 10);
@@ -230,7 +219,7 @@ async function refreshClaudeCredentials(
             image,
             '-e', buildClaudeRefreshScript(source.hostPath, source.entry.configPath),
         ], {
-            timeout: Math.min(timeoutMs(), HOST_REFRESH_TIMEOUT_MS), costCapExempt: true,
+            timeout: Math.min(bundledProbeTimeoutMs(), HOST_REFRESH_TIMEOUT_MS), costCapExempt: true,
             networkPolicyExempt: 'Claude credential refresh runs only ProPR code and calls the provider token endpoint',
         });
         // 125: the daemon never started the container, so no token was spent.
@@ -306,7 +295,7 @@ async function runDockerProbe(dockerSources: BundledCredentialSource[]): Promise
                 // A usage probe runs around agent calls, possibly inside a capped
                 // run, but spends nothing: a run stopped at its cap still reads usage.
             ], {
-                timeout: timeoutMs(), costCapExempt: true,
+                timeout: bundledProbeTimeoutMs(), costCapExempt: true,
                 // Read-only credential mounts and ProPR's own probe, never repository or agent code.
                 networkPolicyExempt: 'Agent Tank usage probe runs only ProPR code and reads provider usage APIs',
             });
@@ -344,6 +333,26 @@ async function runDockerProbe(dockerSources: BundledCredentialSource[]): Promise
     }
 }
 
+
+/** Probe only the explicitly selected account: provider-keyed Agent Tank never sees two
+ * credential stores for the same provider in one run. The caller owns cross-process fencing. */
+export async function probeBundledUsageAccount(agent: import('../agents/types.js').AgentConfig, operator = false): Promise<AgentStatusResponse | undefined> {
+    const sources = await collectBundledAgents([agent]), source = sources[0];
+    if (!source || source.entry.alias !== agent.alias) return;
+    const provider = source.entry.provider;
+    if (bundledDockerAvailable()) {
+        const run = await runDockerProbe(sources);
+        if (run?.aliases[provider] !== agent.alias) return;
+        return run.agents[provider];
+    }
+    const run = await runRemoteBundledProbes(sources, { operator });
+    for (const result of run.results) {
+        if (result.aliases[provider] !== agent.alias) continue;
+        const statuses = parseBundledAgentTankOutput(result.stdout);
+        await noteClaudeProbeMeasured(result.claudeLogin, statuses.claude, result.measuredAt);
+        return statuses[provider];
+    }
+}
 
 /** Run the Docker probe when there is a daemon; otherwise one remote probe per runtime the agents use. */
 async function runBundledAgentTank(options: { operator?: boolean } = {}): Promise<BundledRunOutcome> {
@@ -543,7 +552,7 @@ export async function refreshBundledStatuses(
             return await Promise.race([
                 refresh(),
                 new Promise<undefined>(resolve => {
-                    timer = setTimeout(() => { expired = true; resolve(undefined); }, timeoutMs());
+                    timer = setTimeout(() => { expired = true; resolve(undefined); }, bundledProbeTimeoutMs());
                 }),
             ]);
         } finally {
@@ -560,7 +569,7 @@ export async function refreshBundledStatuses(
     const pending = Symbol('pending');
     let timer: ReturnType<typeof setTimeout> | undefined;
     const outcome = await Promise.race([run, ...(inFlightRemote
-        ? [new Promise<typeof pending>(resolve => { timer = setTimeout(() => resolve(pending), timeoutMs()); })] : [])])
+        ? [new Promise<typeof pending>(resolve => { timer = setTimeout(() => resolve(pending), bundledProbeTimeoutMs()); })] : [])])
         .finally(() => clearTimeout(timer));
     lastRefreshDeferred = outcome === pending || outcome === SKIPPED;
     // The caller stopped waiting: the probe pushes its result when it lands.

@@ -8,7 +8,8 @@ import { loadSyntheticAgents } from '../config/configManager.js';
 import type { Agent, AgentExecutionResult, AgentTaskOptions, AnalysisResult, AnalyzeOptions } from '../agents/types.js';
 import logger from '../utils/logger.js';
 import { estimateTokens } from '../utils/tokenCalculation.js';
-import { SyntheticPoolExhaustedError, addKnownCost, analysisAttemptCost, isCapacityWaitFailure, isNonRetryableSyntheticFailure, withAnalysisSpend, type BeginSyntheticRoutingOptions, type SyntheticMemberDiagnostic, type SyntheticPhysicalSelection, type SyntheticRoutingServiceOptions, type SyntheticUsageSnapshotProvider } from './syntheticRoutingTypes.js';
+import { SyntheticPoolExhaustedError, addKnownCost, analysisAttemptCost, isCapacityWaitFailure, isNonRetryableSyntheticFailure, withAnalysisSpend, type BeginSyntheticRoutingOptions, type SubscriptionTelemetryState, type SyntheticMemberDiagnostic, type SyntheticPhysicalSelection, type SyntheticRoutingServiceOptions, type SyntheticUsageSnapshotProvider, type SyntheticUsageWait } from './syntheticRoutingTypes.js';
+import { inspectSubscriptionLimits, assertSubscriptionTelemetryReady } from './syntheticSubscriptionReadiness.js';
 import { AliasSpecificAgentTankSnapshotProvider } from './syntheticUsageSnapshotProvider.js';
 import { AgentCapacityError, agentAliasHasCapacity } from '../agents/agentCapacity.js';
 import { chooseMemberWithCapacity, type CapacityCandidate } from './syntheticCapacitySelection.js';
@@ -103,6 +104,10 @@ export class SyntheticRoutingSession {
   /** The pre-selected member to reuse, and whether a saturated agent throws AgentCapacityError; both apply to the first selection only. */
   get pinnedMember(): string | undefined { return this.pinnedMemberId; }
   get defersOnCapacity(): boolean { return this.deferOnCapacity; }
+
+  assertSubscriptionUsageAvailable(): Promise<void> {
+    return this.service.assertSubscriptionUsageAvailable(this);
+  }
 
   async select(): Promise<SyntheticPhysicalSelection> {
     if (this.current) return this.current;
@@ -263,9 +268,11 @@ export class SyntheticRoutingService {
   private async inspectMember(
     member: SyntheticModelMember,
     session: SyntheticRoutingSession,
+    usageWait: SyntheticUsageWait,
   ): Promise<{ diagnostic: SyntheticMemberDiagnostic; eligible?: EligibleMember }> {
-    const reject = (reason: string) => ({
-      diagnostic: { memberId: member.id, directAgentAlias: member.directAgentAlias, model: member.model, eligible: false, reason },
+    const reject = (reason: string, telemetryState?: SubscriptionTelemetryState) => ({
+      diagnostic: { memberId: member.id, directAgentAlias: member.directAgentAlias, model: member.model, eligible: false, reason,
+        ...(telemetryState ? { telemetryState } : {}) },
     });
     if (!member.enabled) return reject('disabled');
     if (session.attemptedMembers.has(member.id)) return reject(session.failureReason(member.id) ? `attempt failed: ${session.failureReason(member.id)}` : 'already attempted');
@@ -276,28 +283,18 @@ export class SyntheticRoutingService {
     const hardLimit = getModelHardLimit(`${member.directAgentAlias}:${member.model}`);
     if (session.requiredTokens > hardLimit) return reject(`context window ${hardLimit} is below required ${session.requiredTokens} tokens`);
 
-    let headroom = 1;
-    if (member.usageLimits) {
-      const snapshot = await this.usageProvider.getSnapshot(member.directAgentAlias);
-      if (!snapshot) return reject('fresh alias-specific usage data unavailable');
-      const headrooms: number[] = [];
-      if (member.usageLimits.sessionMaxPercent !== undefined) {
-        if (snapshot.sessionPercent === undefined) return reject('session usage is unavailable');
-        if (snapshot.sessionPercent >= member.usageLimits.sessionMaxPercent) return reject('session usage cap reached');
-        headrooms.push((member.usageLimits.sessionMaxPercent - snapshot.sessionPercent) / member.usageLimits.sessionMaxPercent);
-      }
-      if (member.usageLimits.weeklyMaxPercent !== undefined) {
-        if (snapshot.weeklyPercent === undefined) return reject('weekly usage is unavailable');
-        if (snapshot.weeklyPercent >= member.usageLimits.weeklyMaxPercent) return reject('weekly usage cap reached');
-        headrooms.push((member.usageLimits.weeklyMaxPercent - snapshot.weeklyPercent) / member.usageLimits.weeklyMaxPercent);
-      }
-      headroom = headrooms.length ? Math.min(...headrooms) : 1;
-    }
-
+    const usage = await inspectSubscriptionLimits(member, this.usageProvider, usageWait);
+    if ('refusal' in usage) return reject(usage.refusal, usage.state);
     return {
       diagnostic: { memberId: member.id, directAgentAlias: member.directAgentAlias, model: member.model, eligible: true, reason: 'eligible' },
-      eligible: { member, agent, headroom },
+      eligible: { member, agent, headroom: usage.headroom },
     };
+  }
+
+  async assertSubscriptionUsageAvailable(session: SyntheticRoutingSession): Promise<void> {
+    const synthetic = await this.loadSyntheticModel(session.requestedAgentAlias, session.requestedModel, session.callId);
+    if (!synthetic?.agent.enabled || !synthetic.model.enabled || !synthetic.model.members.some(member => member.enabled && member.usageLimits)) return;
+    assertSubscriptionTelemetryReady(await Promise.all(synthetic.model.members.map(async member => (await this.inspectMember(member, session, 'brief')).diagnostic)));
   }
 
   private async nextCursor(key: string): Promise<number> {
@@ -337,7 +334,8 @@ export class SyntheticRoutingService {
       }]);
     }
 
-    const inspected = await Promise.all(synthetic.model.members.map(member => this.inspectMember(member, session)));
+    // Unlike queue preflight, selection and mid-call failover cannot defer the job.
+    const inspected = await Promise.all(synthetic.model.members.map(member => this.inspectMember(member, session, 'probe')));
     const diagnostics = inspected.map(item => item.diagnostic);
     const eligible = inspected.flatMap(item => item.eligible ? [item.eligible] : []);
     if (eligible.length === 0) {
@@ -390,7 +388,7 @@ export class SyntheticRoutingService {
 
     if (!synthetic.agent.enabled || !synthetic.model.enabled) return false;
 
-    const inspected = await Promise.all(synthetic.model.members.map(member => this.inspectMember(member, session)));
+    const inspected = await Promise.all(synthetic.model.members.map(member => this.inspectMember(member, session, 'brief')));
     const eligible = inspected.flatMap(item => item.eligible ? [item.eligible] : []);
     const candidates = [...eligible].sort((a, b) => {
       const priority = b.member.priority - a.member.priority;

@@ -24,6 +24,9 @@ export interface RepositoryWorkflowDeferralData {
  * ceiling (`PROPR_AGENT_RUN_ALIAS_LIMITS`); cleared once the job proceeds.
  */
 export interface AgentCapacityDeferralData {
+    /** Separate from physical capacity; set only for a capped synthetic job awaiting a usage probe. */
+    subscriptionUsageDeferrals?: number;
+    subscriptionUsageRetryAt?: number;
     agentCapacityDeferrals?: number;
     /** Epoch milliseconds of the next capacity check, shared by the delayed job and the task timeline. */
     agentCapacityRetryAt?: number;
