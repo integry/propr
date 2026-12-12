@@ -12,11 +12,14 @@
 .task-query-tools .task-assignee-filter { flex: 0 1 11rem; }
 .task-assignee-filter-icon { display: none; }
 
-/* Match the ledger's table breakpoint. Card metadata never depends on which
-   columns fit a table, including when a task opens beside the list. */
+/* Use one width for the toolbar and the table: 56rem of ledger plus two
+   1.5rem gutters. A non-overlay scrollbar inside the scroller must not put
+   the table into card mode while the toolbar still offers columns. */
+.task-list-pane { container: task-list-pane / inline-size; }
 .task-column-picker { display: none; }
-@container task-filters (min-width: 56rem) {
-  .task-column-picker { display: block; }
+@container task-list-pane (min-width: 59rem) {
+  .task-column-picker, .task-list-pane .task-ledger-table { display: block; }
+  .task-list-pane .task-ledger-cards { display: none; }
 }
 
 .task-filters .task-repo-filter > button,
@@ -30,20 +33,32 @@
 
 @container task-filters (max-width: 39rem) {
   .task-list-caption { display: none; }
-  .task-query-tools { flex-wrap: wrap; gap: .5rem; }
-  .task-query-tools .task-search { flex-basis: 100%; max-width: none; }
-  .task-query-tools .task-repo-filter,
-  .task-query-tools .task-assignee-filter { flex: 1; }
+  .task-filter-layout {
+    display: grid;
+    grid-template-columns: max-content repeat(2, minmax(0, 1fr));
+    align-items: center;
+    gap: .5rem;
+  }
+  .task-filter-heading { margin: 0; }
+  .task-status-options {
+    grid-column: 1 / -1;
+    justify-content: space-between;
+    font-size: .8125rem;
+    gap: .375rem;
+  }
+  .task-query-tools { display: contents; }
+  .task-query-tools .task-search { grid-area: 1 / 2 / 2 / -1; max-width: none; }
+  .task-query-tools .task-repo-filter { grid-column: 1 / 3; }
+  .task-query-tools .task-assignee-filter { grid-column: 3 / -1; }
   /* Here the repository picker starts at the pane's left edge. */
   .task-query-tools .task-repo-filter > .absolute { left: 0; right: auto; min-width: min(20rem, 100cqi); }
   .task-repo-filter > button > [data-repo-count] { display: none; }
 }
-@container task-filters (max-width: 32rem) {
+@container task-filters (max-width: 25rem) {
   .task-status-options {
     display: grid;
     grid-template-columns: 1fr max-content 1fr;
-    column-gap: .5rem;
-    font-size: .8125rem;
+    gap: 0 .5rem;
   }
 }
 @media (max-height: 640px) {

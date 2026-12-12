@@ -182,19 +182,21 @@ export const Filters: React.FC<FiltersProps> = ({
 
   return (
     <div className="task-filters">
-      <div className="mb-2 flex items-center justify-between gap-2">
-        <div>
-          <PageHeading>Tasks</PageHeading>
-          <p className="task-list-caption mt-1 text-sm text-muted">Track runs, reviews, and pull requests.</p>
+      <div className="task-filter-layout">
+        <div className="task-filter-heading mb-2 flex items-center justify-between gap-2">
+          <div>
+            <PageHeading>Tasks</PageHeading>
+            <p className="task-list-caption mt-1 text-sm text-muted">Track runs, reviews, and pull requests.</p>
+          </div>
+          {viewAll}
         </div>
-        {viewAll}
-      </div>
-      {status}
-      <div className="task-query-tools mt-3 flex min-w-0 items-center gap-3">
-        {search}
-        {repository}
-        {assignee}
-        {columnSettings && <ColumnPicker {...columnSettings} />}
+        {status}
+        <div className="task-query-tools mt-3 flex min-w-0 items-center gap-3">
+          {search}
+          {repository}
+          {assignee}
+          {columnSettings && <ColumnPicker {...columnSettings} />}
+        </div>
       </div>
     </div>
   );

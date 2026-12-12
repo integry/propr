@@ -49,12 +49,66 @@ async function openAssigneeFilter(page: Page) {
 
 const pageFits = (page: Page) => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
 
-test('1440px the ledger shows an Assignees column between Agent and Duration', async ({ page }) => {
+const showAssignees = async (page: Page) => {
+  const columns = page.getByRole('button', { name: 'Columns' });
+  await columns.click();
+  const assignees = page.getByRole('checkbox', { name: 'Assignees' });
+  await assignees.check();
+  await assignees.press('Escape');
+  await expect(columns).toBeFocused();
+};
+
+test('status changes keep search and assignees; column preferences survive reload without refetching', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const requests = await assigneeFixture(page);
+  await page.goto('/tasks?status=implementing&search=update&assignee=octocat&page=2');
+  const table = page.getByRole('table', { name: 'Tasks' });
+  const toggle = page.getByRole('button', { name: 'Columns' });
+  const headers = table.getByRole('columnheader');
+  const defaults = ['Task / PR', 'Repository', 'Status', 'Agent', 'Duration', 'Updated', 'Score'];
+  await expect(headers).toHaveText(defaults);
+  const strip = page.getByRole('radiogroup', { name: 'Task status' });
+  const active = strip.getByRole('radio', { name: 'Active' });
+  await expect(active).toBeChecked();
+  await active.press('ArrowRight');
+  await expect(strip.getByRole('radio', { name: 'Completed' })).toBeChecked();
+  await expect.poll(() => requests.at(-1)?.searchParams.get('status')).toBe('completed');
+  const params = new URL(page.url()).searchParams;
+  expect(params.get('status')).toBe('completed');
+  expect(params.get('search')).toBe('update');
+  expect(params.get('assignee')).toBe('octocat');
+  expect(params.has('page')).toBe(false);
+  await expect(headers).toHaveText(defaults);
+  const count = requests.length;
+  const previous = page.url();
+  await showAssignees(page);
+  await toggle.click();
+  await page.getByRole('checkbox', { name: 'Agent' }).uncheck();
+  await page.getByRole('heading', { name: 'Tasks', exact: true }).click();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  const custom = ['Task / PR', 'Repository', 'Status', 'Assignees', 'Duration', 'Updated', 'Score'];
+  await expect(headers).toHaveText(custom);
+  expect(requests).toHaveLength(count);
+  expect(page.url()).toEqual(previous);
+  await page.reload();
+  await expect(headers).toHaveText(custom);
+  await toggle.click();
+  await page.getByRole('button', { name: 'Restore defaults' }).click();
+  await expect(headers).toHaveText(defaults);
+  await expect(toggle).toBeFocused();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(toggle).toBeHidden();
+  await expect(page.getByRole('combobox', { name: 'Task status' })).toHaveValue('completed');
+  await expect(page.getByRole('textbox', { name: 'Search tasks' })).toHaveValue('update');
+});
+
+test('1440px the ledger shows an Assignees column between Agent and Duration when enabled', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await assigneeFixture(page);
   await page.goto('/tasks');
   const table = page.getByRole('table', { name: 'Tasks' });
-  await expect(table.getByRole('columnheader')).toHaveText(['Task / PR', 'Repo', 'Status', 'Agent', 'Assignees', 'Duration', 'Updated', 'Score']);
+  await showAssignees(page);
+  await expect(table.getByRole('columnheader')).toHaveText(['Task / PR', 'Repository', 'Status', 'Agent', 'Assignees', 'Duration', 'Updated', 'Score']);
 
   const rows = table.getByTestId('task-row');
   const cell = (text: string) => rows.filter({ hasText: text }).getByTestId('task-assignees');
@@ -91,6 +145,7 @@ test('a PR grouped with its assigned issue shows the issue\'s assignees in the r
   await page.setViewportSize({ width: 1440, height: 900 });
   await assigneeFixture(page, { extraTasks: [linkedIssueRun] });
   await page.goto('/tasks');
+  await showAssignees(page);
   const row = page.getByRole('table', { name: 'Tasks' }).getByTestId('task-row').filter({ hasText: 'Retry webhook deliveries' });
   await expect(row.getByRole('img', { name: '3 runs' })).toBeVisible();
   await expect(row.getByTestId('task-assignees').getByLabel('Assigned to @octocat')).toBeVisible();
@@ -102,7 +157,7 @@ test('a PR grouped with its assigned issue shows the issue\'s assignees in the r
   await expect(card.getByTestId('task-card-assignees').getByRole('listitem')).toHaveCount(1);
 });
 
-test('1200px expanding a row or resizing the window never shifts the columns', async ({ page }) => {
+test('expanding a row or resizing keeps header and row columns aligned', async ({ page }) => {
   await page.setViewportSize({ width: 1200, height: 820 });
   await assigneeFixture(page);
   await page.goto('/tasks');
@@ -119,11 +174,13 @@ test('1200px expanding a row or resizing the window never shifts the columns', a
   await table.getByRole('button', { name: '7 runs' }).click();
   await expect(table.getByRole('list', { name: 'Earlier runs' })).toBeVisible();
   expect((await widths()).header).toEqual(before.header);
-  // Only STATUS and the gutters tighten below a 1100px list, so compare two widths above it.
+  // Every row stays aligned with its header as responsive columns grow.
   await page.setViewportSize({ width: 1440, height: 820 });
   const wide = await widths();
+  for (const row of wide.rows) expect(row).toEqual(wide.header);
   await page.setViewportSize({ width: 1920, height: 1080 });
-  expect((await widths()).header).toEqual(wide.header);
+  const widest = await widths();
+  for (const row of widest.rows) expect(row).toEqual(widest.header);
 });
 
 test('the assignee filter narrows the list, lives in the URL and resets to page 1', async ({ page }) => {
@@ -230,12 +287,12 @@ test('390px the card shows assignees on its meta line and the filter shares the 
 
   const card = cards.filter({ hasText: 'Stop work when an issue' });
   const meta = card.getByTestId('task-card-meta');
-  // After the work-type badge, on the same one-line meta row: the card stays three lines.
+  // The result gets its own line. The run track and assigned avatars share the metadata row.
   await expect(meta.getByTestId('task-card-assignees').getByRole('listitem')).toHaveCount(2);
   const metaLayout = await meta.evaluate(node => {
-    const badge = node.querySelector('[data-testid="work-type-badge"]')!.getBoundingClientRect();
+    const track = node.querySelector('[data-testid="run-count"]')!.getBoundingClientRect();
     const assignees = node.querySelector('[data-testid="task-card-assignees"]')!.getBoundingClientRect();
-    return { height: Math.round(node.getBoundingClientRect().height), after: assignees.left >= badge.right, sameLine: Math.abs(assignees.top - badge.top) < 6 };
+    return { height: Math.round(node.getBoundingClientRect().height), after: assignees.left >= track.right, sameLine: Math.abs(assignees.top + assignees.height / 2 - track.top - track.height / 2) < 6 };
   });
   expect(metaLayout).toEqual({ height: 20, after: true, sameLine: true });
   await expect(cards.filter({ hasText: 'Retry webhook deliveries' }).getByTestId('task-card-assignees')).toHaveCount(0);
@@ -278,6 +335,8 @@ for (const width of [768, 1440, 1920]) {
     await expect(page.getByTestId('task-split-details')).toBeVisible();
     const list = page.getByTestId('task-split-list');
     await expect(assigneeTrigger(list)).toBeVisible();
+    await expect(list.getByRole('button', { name: 'Columns' })).toBeHidden();
+    await expect(list.getByRole('table', { name: 'Tasks' })).toBeHidden();
     const fits = await list.evaluate(node => {
       const pane = node.getBoundingClientRect();
       return [...node.querySelectorAll('select, input, button, h1')].every(control => {

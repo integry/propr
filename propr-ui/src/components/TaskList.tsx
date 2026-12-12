@@ -482,8 +482,14 @@ const TaskList: React.FC<TaskListProps> = ({ limit, showViewAll = false, hideFil
       <div {...scrollRestoration} className="min-h-0 flex-1 overflow-y-auto pb-8 sm:bg-canvas sm:px-6" data-testid="task-list-scroll">
         {currentError && <div className="mb-3 max-sm:px-4"><DashboardErrorState error={currentError} /></div>}
         {visibleTasks.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-slate-300 bg-white px-6 py-16 text-center max-sm:m-4">
-            <p className="text-gray-500">No tasks found — try clearing filters, or start one by creating a plan or adding your ProPR trigger label to a GitHub issue.</p>
+          <div className="rounded-xl border border-dashed border-slate-300 bg-white px-6 py-10 text-center max-sm:m-4 sm:py-16">
+            <Inbox className="mx-auto mb-2 h-6 w-6 text-muted" aria-hidden="true" />
+            <p className="font-semibold text-ink">No tasks found</p>
+            <p className="mx-auto mt-1 max-w-md text-sm text-muted">
+              {debouncedSearch || filter !== 'all' || assigneeFilter !== 'all' || repoFilter !== 'all'
+                ? 'Try another search or clear a filter.'
+                : 'To start a task, create a plan or add your ProPR trigger label to a GitHub issue.'}
+            </p>
           </div>
         ) : (
           <TaskTableContent {...tableContentProps} columns={columnSettings.columns} />
