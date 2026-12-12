@@ -126,6 +126,24 @@ interface AgentRowProps {
   staleTitle?: string;
 }
 
+// Button semantics for a row header that toggles its accordion; a row that
+// cannot expand gets none, so it is not focusable or announced as a button.
+function rowToggleProps(expandable: boolean, expanded: boolean, onToggle: () => void): React.HTMLAttributes<HTMLDivElement> {
+  if (!expandable) return {};
+  return {
+    onClick: onToggle,
+    role: 'button',
+    tabIndex: 0,
+    'aria-expanded': expanded,
+    onKeyDown: event => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        onToggle();
+      }
+    },
+  };
+}
+
 export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, collapsible = true, staleTitle: stale }) => {
   const metrics = getAllMetrics(agent);
   const primaryMetric = getPrimaryMetric(agent);
@@ -156,16 +174,7 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, c
     >
       <div
         className={`flex min-w-0 items-center gap-1 ${expandable ? 'cursor-pointer rounded hover:bg-slate-900/5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-slate-400' : ''}`}
-        onClick={expandable ? onToggle : undefined}
-        role={expandable ? 'button' : undefined}
-        tabIndex={expandable ? 0 : undefined}
-        aria-expanded={expandable ? expanded : undefined}
-        onKeyDown={expandable ? event => {
-          if (event.key === 'Enter' || event.key === ' ') {
-            event.preventDefault();
-            onToggle();
-          }
-        } : undefined}
+        {...rowToggleProps(expandable, expanded, onToggle)}
       >
         <div className="flex min-w-0 flex-1 items-center gap-1.5 text-gray-600">
           {/* Fixed-size chevron slot keeps provider icons and labels on the same
