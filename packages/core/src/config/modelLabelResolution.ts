@@ -168,7 +168,6 @@ function resolveExplicitAgentModelLabel(label: string, agents: { config: AgentCo
 
     const explicitAlias = label.substring(0, sepIdx);
     const explicitModel = label.substring(sepIdx + 1);
-    const resolvedModel = resolveModelAlias(explicitModel);
 
     // Exact alias match first, then unambiguous prefix match for truncated aliases in dynamic labels
     let agent = agents.find(a => a.config.alias.toLowerCase() === explicitAlias.toLowerCase());
@@ -180,10 +179,12 @@ function resolveExplicitAgentModelLabel(label: string, agents: { config: AgentCo
             agent = candidates[0];
         }
     }
-    if (!agent) {
-        return null;
-    }
+    return agent ? resolveExplicitModelOnAgent(agent, explicitModel) : null;
+}
 
+function resolveExplicitModelOnAgent(agent: { config: AgentConfig }, explicitModel: string): LlmLabelResolution | null {
+    if (!explicitModel) return null;
+    const resolvedModel = resolveModelAlias(explicitModel);
     const candidateModels = agent.config.type === 'opencode'
         ? [resolvedModel, toProprOpenCodeModelId(resolvedModel), currentOpenCodeModel(toProprOpenCodeModelId(resolvedModel))]
         : agent.config.type === 'pi' ? [resolvedModel, currentPiModel(resolvedModel)] : [resolvedModel];
@@ -292,7 +293,7 @@ export class UnknownAgentAliasError extends Error {
 /**
  * Resolves an LLM label (e.g., "gemini-pro", "claude-opus", "codex") to an agent alias and model.
  *
- * Resolution order:
+ * Strict account pins (alias:model) resolve only on the named account. Otherwise:
  * 1. Check if label is an exact configured model ID, including prefixed dynamic OpenCode IDs like "opencode-openai/gpt-5.5"
  * 2. Check explicit "agentAlias:modelId" format (used by settings UI for pr_review_model)
  * 3. Check if label matches a githubLabel from modelDefinitions (exact match for labels like "gemini-g3-flash-preview")
@@ -314,8 +315,23 @@ async function resolveLlmLabel(label: string, options?: { requireConfiguredAgent
     const registry = AgentRegistry.getInstance();
     await registry.ensureInitialized();
 
-    const agents = registry.getAllAgents();
+    // A strict alias:model pin names one account, even when OpenCode would
+    // also recognize the entire label as a bare model route. A colon after
+    // a provider path (provider/model:free) is part of the model ID instead.
+    const pin = options?.requireModelMatch && /^([^:/~]+):/.exec(label);
+    if (pin) {
+        const agentAlias = pin[1];
+        const agent = registry.getAgentByAlias(agentAlias);
+        const match = agent && resolveExplicitModelOnAgent(agent, label.slice(pin[0].length));
+        // No match: keep the requested account and fail the caller's model check.
+        return match ?? { agentAlias, model: '' };
+    }
 
+    return resolveRegistryLabel(label, registry, options?.requireModelMatch);
+}
+
+function resolveRegistryLabel(label: string, registry: AgentRegistry, requireModelMatch = false): LlmLabelResolution {
+    const agents = registry.getAllAgents();
     const supportedModelMatch = resolveBySupportedModelId(label, agents);
     if (supportedModelMatch) {
         return supportedModelMatch;
@@ -343,7 +359,7 @@ async function resolveLlmLabel(label: string, options?: { requireConfiguredAgent
 
     // Check generated "agentType-modelAlias" labels even when the configured
     // agent alias is different from the built-in type name.
-    const agentTypePrefixMatch = resolveByAgentTypePrefix(label, agents, options?.requireModelMatch);
+    const agentTypePrefixMatch = resolveByAgentTypePrefix(label, agents, requireModelMatch);
     if (agentTypePrefixMatch) {
         return agentTypePrefixMatch;
     }
@@ -353,7 +369,7 @@ async function resolveLlmLabel(label: string, options?: { requireConfiguredAgent
         return agentAliasMatch;
     }
 
-    const agentPrefixMatch = resolveAgentPrefixedLabel(label, lowerLabel, agents, options?.requireModelMatch);
+    const agentPrefixMatch = resolveAgentPrefixedLabel(label, lowerLabel, agents, requireModelMatch);
     if (agentPrefixMatch) {
         return agentPrefixMatch;
     }

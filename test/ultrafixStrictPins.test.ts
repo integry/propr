@@ -90,3 +90,40 @@ test('strict startup only accepts positive reviewer and fixer model matches', as
     // Keep legacy label selection outside strict loops unchanged.
     assert.equal((await resolveLlmLabel('read-unknown')).model, 'model-r');
 });
+
+test('strict explicit pins reject renamed accounts for either role without changing legacy label routing', async t => {
+    const { AgentRegistry, resolveLlmLabel, validatePrReviewModelValue } = await import('@propr/core');
+    const agents = [
+        { config: { id: 'r', alias: 'read-backup', type: 'codex', enabled: true, supportedModels: ['model-r'] } },
+        { config: { id: 'f', alias: 'work-backup', type: 'claude', enabled: true, supportedModels: ['model-f'] } },
+    ];
+    t.mock.method(AgentRegistry, 'getInstance', () => ({
+        ensureInitialized: async () => {}, getAllAgents: () => agents, getDefaultAgent: () => agents[0],
+        getAgentByAlias: (alias: string) => agents.find(agent => agent.config.alias === alias),
+    }));
+    const log = { debug() {} } as never;
+    assert.equal((await validatePrReviewModelValue('read:model-r')).valid, false);
+    await assert.rejects(resolveLoopPins('read:model-r', 'work-backup:model-f', log), /Pinned agent unavailable: read:model-r/);
+    await assert.rejects(resolveLoopPins('read-backup:model-r', 'work:model-f', log), /Pinned agent unavailable: work:model-f/);
+    await assert.rejects(resolveLoopPins('read-backup:', 'work-backup:model-f', log), /Pinned agent unavailable/);
+    assert.equal((await resolveLlmLabel('read~model-r')).agentAlias, 'read-backup');
+    assert.equal((await resolveLlmLabel('work:model-f')).agentAlias, 'work-backup');
+});
+
+test('strict account pins take precedence over a bare OpenCode route on another account', async t => {
+    const { AgentRegistry } = await import('@propr/core');
+    const agents = [
+        { config: { id: 'a', alias: 'opencode-other', type: 'opencode', enabled: true, supportedModels: ['opencode-provider/model:free'] } },
+        { config: { id: 'b', alias: 'opencode', type: 'opencode', enabled: true, supportedModels: ['opencode-provider/model:free'] } },
+        { config: { id: 'f', alias: 'work', type: 'claude', enabled: true, supportedModels: ['model-f'] } },
+    ];
+    t.mock.method(AgentRegistry, 'getInstance', () => ({
+        ensureInitialized: async () => {}, getAllAgents: () => agents, getDefaultAgent: () => agents[0],
+        getAgentByAlias: (alias: string) => agents.find(agent => agent.config.alias === alias),
+    }));
+    const log = { debug() {} } as never;
+    assert.equal((await resolveLoopPins('opencode:provider/model:free', 'work:model-f', log)).reviewer.agentId, 'b');
+    assert.equal((await resolveLoopPins('provider/model:free', 'work:model-f', log)).reviewer.agentId, 'a');
+    agents.splice(1, 1);
+    await assert.rejects(resolveLoopPins('opencode:provider/model:free', 'work:model-f', log), /Pinned agent unavailable/);
+});
