@@ -156,7 +156,7 @@ test('clearing a saved Pi key disables its default and allows switching to a sto
 
   const configuration = await openConfiguration(page);
   await configuration.getByRole('button', { name: 'More actions for pi' }).click();
-  await configuration.getByRole('menuitem', { name: 'Edit path' }).click();
+  await configuration.getByRole('menuitem', { name: 'Edit agent' }).click();
   const editor = page.getByRole('dialog', { name: 'Edit agent' });
   const google = editor.getByRole('region', { name: 'Google Gemini' });
   await expect(google.getByRole('radio', { name: 'Set Pi Gemini 4 Argon as default' })).toBeChecked();
@@ -199,7 +199,7 @@ test('a Pi agent using existing config saves its first model with a key entered 
 
   const configuration = await openConfiguration(page);
   await configuration.getByRole('button', { name: 'More actions for pi' }).click();
-  await configuration.getByRole('menuitem', { name: 'Edit path' }).click();
+  await configuration.getByRole('menuitem', { name: 'Edit agent' }).click();
   const editor = page.getByRole('dialog', { name: 'Edit agent' });
   await expect(editor.getByText('Log in to a provider to discover its models.')).toBeVisible();
   await editor.getByRole('combobox', { name: 'Pi model provider' }).selectOption('google');
@@ -306,18 +306,21 @@ for (const [name, width] of [['desktop', 1440], ['mobile', 320]] as const) {
     await configuration.getByRole('button', { name: 'Collapse claude models' }).click();
     await expect(opusAlias).toBeHidden();
     await expect(configuration.getByRole('button', { name: 'Copy hydrogen', exact: true })).toBeVisible();
-    await configuration.getByRole('button', { name: 'More actions for antigravity' }).click();
+    const trigger = configuration.getByRole('button', { name: 'More actions for antigravity' });
+    await trigger.scrollIntoViewIfNeeded();
+    const firstModel = antigravityCard.getByRole('button', { name: 'Copy hydrogen', exact: true });
+    const before = await firstModel.boundingBox();
+    await trigger.click();
     await expect(configuration.getByRole('menuitem', { name: 'Log in' })).toBeFocused();
-    const [menu, trigger, firstModel] = await Promise.all([
-      configuration.getByRole('menu').boundingBox(),
-      configuration.getByRole('button', { name: 'More actions for antigravity' }).boundingBox(),
-      configuration.getByRole('button', { name: 'Copy hydrogen', exact: true }).locator('xpath=../..').boundingBox(),
-    ]);
-    expect(menu!.y).toBeGreaterThanOrEqual(trigger!.y + trigger!.height);
-    expect(Math.abs(menu!.x + menu!.width - trigger!.x - trigger!.width)).toBeLessThanOrEqual(1);
-    expect(firstModel!.y).toBeGreaterThanOrEqual(menu!.y + menu!.height);
+    const menu = configuration.getByRole('menu');
+    const anchor = (await trigger.boundingBox())!;
+    const overlay = (await menu.boundingBox())!;
+    expect(await firstModel.boundingBox()).toEqual(before);
+    expect(overlay.y >= anchor.y + anchor.height || overlay.y + overlay.height <= anchor.y).toBe(true);
+    expect(Math.abs(overlay.x + overlay.width - anchor.x - anchor.width)).toBeLessThanOrEqual(1);
+    await expect(menu).toBeInViewport({ ratio: 1 });
     await page.keyboard.press('ArrowDown');
-    await expect(configuration.getByRole('menuitem', { name: 'Edit path' })).toBeFocused();
+    await expect(configuration.getByRole('menuitem', { name: 'Edit agent' })).toBeFocused();
     await page.keyboard.press('Escape');
     await expect(configuration.getByRole('menu')).toHaveCount(0);
     await expect(configuration.getByRole('button', { name: 'More actions for antigravity' })).toBeFocused();

@@ -268,7 +268,7 @@ test('Sprites limits the CLI picker and Docker displays no runtime restrictions 
   } }));
   await page.goto('/ai-agents');
   await page.getByRole('button', { name: 'More actions for codex' }).click();
-  await page.getByRole('menuitem', { name: 'Edit path' }).click();
+  await page.getByRole('menuitem', { name: 'Edit agent' }).click();
   await expect(page.getByText(/Sprites uses the pinned CLI version/)).toBeVisible();
   await expect(page.getByRole('button', { name: 'NPM Tag' })).toBeDisabled();
   await expect(page.getByRole('button', { name: 'Version', exact: true })).toBeDisabled();
@@ -283,7 +283,7 @@ test('Sprites limits the CLI picker and Docker displays no runtime restrictions 
   await expect(page.getByRole('complementary', { name: 'Fly.io beta' })).toHaveCount(0);
   await expect(page.getByText('Beta', { exact: true })).toHaveCount(0);
   await page.getByRole('button', { name: 'More actions for codex' }).click();
-  await page.getByRole('menuitem', { name: 'Edit path' }).click();
+  await page.getByRole('menuitem', { name: 'Edit agent' }).click();
   await expect(page.getByRole('button', { name: 'NPM Tag' })).toBeEnabled();
   await expect(page.getByRole('button', { name: 'pi', exact: true })).toBeEnabled();
   await capture(page, 'docker-cli-version', page.getByRole('button', { name: 'NPM Tag' }));

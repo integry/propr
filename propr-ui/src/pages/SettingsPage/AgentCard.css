@@ -27,12 +27,6 @@
   justify-self: end;
 }
 
-/* Leave room below the trigger while the menu is open, including narrow
-   panes where its right rail would otherwise cover model titles and aliases. */
-.coding-agent-header-menu-open {
-  margin-bottom: 128px;
-}
-
 /* Give names, paths, status dots, and controls independent vertical rails.
    Names and paths share the available space; status and actions keep their rails. */
 @container (min-width: 460px) {
