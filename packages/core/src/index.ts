@@ -460,6 +460,16 @@ export {
 export { AgentRunnerListAdmissionError, AgentRunPlacementError, planAgentRunPlacement, type AgentRunPlacement, type AgentRunPlacementCandidate, type AgentRunPlacementRefusal } from './agents/runtime/agentRunPlacement.js';
 export { recordTaskAgentRunner, taskAgentRunner, taskAgentRunnerRuntime } from './agents/runtime/agentRunnerRecord.js';
 export { loadAgentRunnerDefinitions, readAgentRunnerDefinitions, saveAgentRunnerDefinitions } from './agents/runtime/agentRunnerStore.js';
+export {
+    RunnerProviderController, ProviderRunnerUnavailableError, providerRetryDelayMs, DESTROY_FAILURE_NOTICE_AFTER, PROVISION_MAX_ATTEMPTS,
+    type ProviderRunnerTarget, type ProviderRunnerAvailability, type RunnerProviderControllerDeps,
+} from './runners/providers/runnerProviderController.js';
+export { ProviderMachineStore, type ProviderMachine, type ProviderMachineState, type ProviderMachineDestroyReason } from './runners/providers/runnerProviderMachines.js';
+export { PLUGIN_PROVIDER_AGENT_RUNTIME, ProviderRunnerRuntime, providerRunnerCapabilities } from './runners/providers/runnerProviderRuntime.js';
+export {
+    currentRunnerProviderController, defaultRunnerProviderControllerDeps, providerInstanceUrl, providerRunnerRefusal, runnerProviderController,
+    runnerProviderPluginHealth, runnerProviderPriceSource, setRunnerProviderController, setRunnerProviderManifests, startRunnerProviders,
+} from './runners/providers/runnerProviders.js';
 export { AgentRunStoppedError, DockerRuntime, DOCKER_RUNTIME_CAPABILITIES, type AgentRunOptions } from './agents/runtime/dockerRuntime.js';
 export {
     AGENT_RUNTIME_ENV, DEFAULT_AGENT_RUNTIME, assertAgentRuntimeSupports, assertNativeGoalRuntime, closeAgentRuntimes, getAgentRuntime, registerAgentRuntime,

@@ -43,7 +43,7 @@ export const MANIFEST = {
       { kind: 'https', name: 'example-remote', url: 'https://mcp.example.com/mcp', tools: ['search', 'fetch'], capability: 'read', authentication: 'oauth', connection: 'example-account' },
       { kind: 'package', name: 'example-local', ecosystem: 'npm', package: 'propr-fixture-mcp', version: '1.0.0', tools: ['echo'], capability: 'read', secretEnv: [{ name: 'FIXTURE_TOKEN', connection: 'example-token' }] },
     ],
-    skills: ['example-notes'], automationTemplates: ['example-weekly-digest'], subscriptions: [], webhooks: [],
+    skills: ['example-notes'], automationTemplates: ['example-weekly-digest'], subscriptions: [], webhooks: [], runnerProviders: [],
     commands: [{ name: 'example-notes', description: 'Write release notes for the work so far', where: ['pull_request', 'issue'], kind: 'prompt', skills: ['example-notes'], servers: ['example-remote'], needsWrite: false, shared: false, specific: [] }],
   },
 };
@@ -70,6 +70,8 @@ export interface Health {
 export interface State {
   installed: boolean; enabled: boolean; token: boolean; oauth: boolean; repositories: string[] | null; refuseUninstall: boolean;
   settings?: Record<string, unknown>; upgrade?: boolean;
+  /** The example plugin also contributes a runner provider (and asks for runners.provision). */
+  runnerProvider?: boolean;
   activity?: { health: Health; deliveries: Delivery[] };
 }
 
@@ -102,7 +104,7 @@ export function view(state: State) {
   const active = state.enabled;
   const library = '/api/instance/extensions/v1';
   return {
-    id: 'example-pack', available: true, manifest: state.upgrade ? upgradedManifest() : MANIFEST,
+    id: 'example-pack', available: true, manifest: state.upgrade ? upgradedManifest() : state.runnerProvider ? runnerProviderManifest() : MANIFEST,
     state: !state.installed ? 'available' : state.enabled ? 'enabled' : 'installed',
     installation: state.installed ? {
       installedVersion: '0.1.0', enabled: state.enabled, settings: state.settings ?? {}, repositories: state.repositories, grantedPermissions: ['events.read', 'tasks.read'],
@@ -130,6 +132,18 @@ export function upgradedManifest() {
   const servers = MANIFEST.contributes.mcpServers.map(server => (server.kind === 'package'
     ? { ...server, version: UPGRADE.packageVersion, secretEnv: UPGRADE.secretEnv.map(name => ({ name, connection: 'example-token' })) } : server));
   return { ...MANIFEST, version: UPGRADE.version, permissions: [...MANIFEST.permissions, UPGRADE.permission], contributes: { ...MANIFEST.contributes, mcpServers: servers } };
+}
+
+/** The example plugin with a host runner provider: machines on its service that run the ProPR runner. */
+export function runnerProviderManifest() {
+  return {
+    ...MANIFEST,
+    permissions: [...MANIFEST.permissions, { name: 'runners.provision', description: 'Start billable machines, containers or sandboxes on its service; each one runs the ProPR runner and will receive repository and agent credentials for the runs placed on it' }],
+    contributes: { ...MANIFEST.contributes, runnerProviders: [{
+      id: 'vm', name: 'Example VM', mode: 'host', capabilities: { add: [], remove: [] }, priced: true,
+      settings: { type: 'object', properties: { region: { type: 'string', label: 'Region', optionsFrom: 'listRegions' }, size: { type: 'string', label: 'Machine size', default: 'standard-4' } }, required: ['region'] },
+    }] },
+  };
 }
 
 /** The extension library as Skills & MCP servers reads it: the plugin's managed items once it is installed, next to one own server. */

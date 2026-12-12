@@ -1,3 +1,5 @@
+import { PLUGIN_PROVIDER_AGENT_RUNTIME, parseProviderRunnerConfig } from './pluginRunnerProviders.js';
+
 /**
  * Runners: named instances of an agent runtime kind. An agent's `runtime`
  * value and `PROPR_AGENT_RUNTIME` name a runner. The built-in runners
@@ -176,6 +178,13 @@ export function parseAgentRunnerDefinitions(value: unknown): AgentRunnerDefiniti
         }
         const settings = parseSettings(raw.settings, label, errors);
         if (!settings) return;
+        if (kind === PLUGIN_PROVIDER_AGENT_RUNTIME) {
+            const provider = parseProviderRunnerConfig(settings);
+            if ('error' in provider) {
+                errors.push(`${label}: ${provider.error}`);
+                return;
+            }
+        }
         const { rate, error: rateError } = parseAgentRunnerRate(raw.rate, label);
         if (rateError) {
             errors.push(rateError);

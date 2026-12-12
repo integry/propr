@@ -90,6 +90,7 @@ export function describePluginContributions(manifest: PluginManifestView): strin
   const write = remote.length - read;
   const local = servers.filter(s => s.kind === 'package').length;
   const { skills, automationTemplates, commands, subscriptions, webhooks } = manifest.contributes;
+  const runnerProviders = manifest.contributes.runnerProviders ?? [];
   const lines: string[] = [];
   if (read) lines.push(`Adds ${count(read, 'MCP server', 'MCP servers')} the agent can read from`);
   if (write) lines.push(`Adds ${count(write, 'MCP server', 'MCP servers')} the agent can read from and write to`);
@@ -99,6 +100,10 @@ export function describePluginContributions(manifest: PluginManifestView): strin
   for (const command of commands) lines.push(commandLine(command));
   if (subscriptions.length) lines.push(`Receives ProPR events: ${subscriptions.join(', ')}`);
   if (webhooks.length) lines.push(`Receives ${count(webhooks.length, 'webhook', 'webhooks')} from a service`);
+  for (const provider of runnerProviders) {
+    const what = provider.mode === 'ephemeral' ? 'containers or sandboxes that each run one task' : 'machines that each run several tasks';
+    lines.push(`Adds the runner type ${provider.name}: starts billable ${what} on its service, which receive repository and agent credentials`);
+  }
   if (manifest.outboundHosts.length) lines.push(`Sends requests to ${manifest.outboundHosts.join(', ')}`);
   const urlSettings = (manifest.outboundHostsFromSettings ?? []).map(key => settingLabel(manifest, key));
   if (urlSettings.length) lines.push(`Sends requests to the hosts of the URLs you enter in ${urlSettings.join(', ')}, and nowhere else`);

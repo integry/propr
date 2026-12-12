@@ -3,6 +3,7 @@ import { PLUGIN_MANIFEST_VERSION, pluginManifestSchema } from './plugins.js';
 import * as pluginSdk from './pluginSdk.js';
 import type {
   PluginCommandInput, PluginContext, PluginEventInput, PluginInvokeInput, PluginLogger, PluginSettingOptionsInput, PluginStateStore, PluginWebhookInput,
+  PluginRunnerDestroyInput, PluginRunnerListInput, PluginRunnerPriceInput, PluginRunnerProvisionInput, PluginRunnerStatusInput,
 } from './pluginSdk.js';
 import {
   REPOSITORY_EVENT_TYPES, type EpicQueueAdvancedEventPayload, type EpicQueueBlockedEventPayload, type EpicQueueFinalizationFailedEventPayload, type EpicQueueFinalizedEventPayload, type PlanIssueStatusChangedEventPayload, type PlanLandedEventPayload, type PlanStartRefusedEventPayload, type PlanWaitingEventPayload, type PlanGenerationStartedEventPayload, type PlanGeneratedEventPayload, type PlanGenerationFailedEventPayload, type RepositoryEvent,
@@ -116,6 +117,11 @@ export const PLUGIN_SDK_INPUT_FIELDS = {
   command: ['kind', 'command', 'args', 'repository', 'number', 'target', 'actor', 'commentId', 'deliveryId', 'attempt'],
   invoke: ['kind', 'payload'],
   setting_options: ['kind', 'setting'],
+  runner_provision: ['kind', 'provider', 'mode', 'provisioningId', 'runner', 'settings', 'enrolmentToken', 'instanceUrl', 'environment', 'tags', 'attempt'],
+  runner_status: ['kind', 'provider', 'provisioningId', 'machineId', 'settings'],
+  runner_destroy: ['kind', 'provider', 'provisioningId', 'machineId', 'settings', 'attempt'],
+  runner_list: ['kind', 'provider', 'instance', 'settings'],
+  runner_price: ['kind', 'provider', 'size', 'region?'],
 } as const;
 
 // Compile-time checks: the lists above name exactly the members of the SDK and payload types.
@@ -132,6 +138,11 @@ assertExact<Exact<FieldKey<PluginWebhookInput>, typeof PLUGIN_SDK_INPUT_FIELDS.w
 assertExact<Exact<FieldKey<PluginCommandInput>, typeof PLUGIN_SDK_INPUT_FIELDS.command[number]>>();
 assertExact<Exact<FieldKey<PluginInvokeInput>, typeof PLUGIN_SDK_INPUT_FIELDS.invoke[number]>>();
 assertExact<Exact<FieldKey<PluginSettingOptionsInput>, typeof PLUGIN_SDK_INPUT_FIELDS.setting_options[number]>>();
+assertExact<Exact<FieldKey<PluginRunnerProvisionInput>, typeof PLUGIN_SDK_INPUT_FIELDS.runner_provision[number]>>();
+assertExact<Exact<FieldKey<PluginRunnerStatusInput>, typeof PLUGIN_SDK_INPUT_FIELDS.runner_status[number]>>();
+assertExact<Exact<FieldKey<PluginRunnerDestroyInput>, typeof PLUGIN_SDK_INPUT_FIELDS.runner_destroy[number]>>();
+assertExact<Exact<FieldKey<PluginRunnerListInput>, typeof PLUGIN_SDK_INPUT_FIELDS.runner_list[number]>>();
+assertExact<Exact<FieldKey<PluginRunnerPriceInput>, typeof PLUGIN_SDK_INPUT_FIELDS.runner_price[number]>>();
 assertExact<Exact<keyof RepositoryEvent, keyof typeof PLUGIN_EVENT_ENVELOPE_FIELDS>>();
 assertExact<Exact<FieldKey<ReviewScoredEventPayload>, PayloadKeys<'pull_request.review_scored'>>>();
 assertExact<Exact<FieldKey<UltrafixStartedEventPayload>, PayloadKeys<'pull_request.ultrafix_started'>>>();

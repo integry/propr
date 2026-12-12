@@ -66,6 +66,23 @@ describe('plugin page helpers', () => {
     ]);
   });
 
+  it('says a runner provider starts billable machines that receive credentials', () => {
+    const manifest = examplePlugin().manifest!;
+    const cloud = {
+      ...manifest, outboundHosts: ['api.acme.example.com'],
+      permissions: [{ name: 'runners.provision' as const, description: 'Start billable machines, containers or sandboxes on its service; each one runs the ProPR runner and will receive repository and agent credentials for the runs placed on it' }],
+      contributes: { ...manifest.contributes, mcpServers: [], skills: [], automationTemplates: [], commands: [], subscriptions: [], runnerProviders: [
+        { id: 'vm', name: 'Acme VM', mode: 'host' as const, settings: { type: 'object' as const, properties: {}, required: [] }, capabilities: { add: [], remove: [] }, priced: true },
+        { id: 'job', name: 'Acme Job', mode: 'ephemeral' as const, settings: { type: 'object' as const, properties: {}, required: [] }, capabilities: { add: [], remove: [] }, priced: false },
+      ] },
+    };
+    expect(describePluginContributions(cloud)).toEqual([
+      'Adds the runner type Acme VM: starts billable machines that each run several tasks on its service, which receive repository and agent credentials',
+      'Adds the runner type Acme Job: starts billable containers or sandboxes that each run one task on its service, which receive repository and agent credentials',
+      'Sends requests to api.acme.example.com',
+    ]);
+  });
+
   it('names the hosts the webhook URL connections accept', () => {
     const manifest = examplePlugin().manifest!;
     const chat = {

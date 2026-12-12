@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import {
   COMMAND_TARGETS, PLUGIN_AUDIT_ACTIONS, PLUGIN_CATEGORIES, PLUGIN_COMMAND_KINDS, PLUGIN_CONNECTION_TYPES, PLUGIN_DELIVERY_KINDS, PLUGIN_DELIVERY_STATUSES, PLUGIN_HEALTH_STATES, PLUGIN_PERMISSIONS, PLUGIN_WEBHOOK_SCHEMES,
+  PLUGIN_RUNNER_CAPABILITIES, PLUGIN_RUNNER_PROVIDER_MODES,
 } from '@propr/shared';
 import { component } from './schemas.js';
 
@@ -33,6 +34,13 @@ const PluginManifestSummary = z.object({
       specific: z.array(z.string()).describe('This plugin\'s own commands that stand in for a shared name.'),
     })).describe('Slash commands the plugin adds; never their prompt text.'), subscriptions: z.array(z.string()),
     webhooks: z.array(z.object({ name: z.string(), description: z.string(), scheme: z.enum(PLUGIN_WEBHOOK_SCHEMES).describe('How ProPR verifies the webhook\'s requests.') })),
+    runnerProviders: z.array(z.object({
+      id: z.string().describe('Named by a provider-backed runner definition (kind `plugin`, `settings.provider`).'), name: z.string(), description: z.string().optional(),
+      mode: z.enum(PLUGIN_RUNNER_PROVIDER_MODES).describe('host: a machine with Docker running the long-lived runner, holding several runs. ephemeral: a container or sandbox from the agent image running one run.'),
+      settings: z.object({ type: z.literal('object'), properties: z.record(z.string(), z.object({}).loose()), required: z.array(z.string()) }).describe('What an administrator fills in for a runner of this type, saved as `provider.<key>` runner settings.'),
+      capabilities: z.object({ add: z.array(z.enum(PLUGIN_RUNNER_CAPABILITIES)), remove: z.array(z.enum(PLUGIN_RUNNER_CAPABILITIES)) }).describe('Runner capabilities the provider\'s service adds or removes.'),
+      priced: z.boolean().describe('Runs on this provider\'s machines are priced through its price handler.'),
+    })).describe('Runner providers: machines the plugin can start (billable, and receiving repository and agent credentials) that run the ProPR runner.'),
   }),
 }).describe('The public projection of the plugin manifest.');
 const acknowledgement = z.object({ actor: z.string(), at: z.number(), package: z.string(), version: z.string(), secretEnv: z.array(z.string()) });

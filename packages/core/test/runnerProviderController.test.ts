@@ -1,0 +1,318 @@
+import test, { type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import knex, { type Knex } from 'knex';
+import {
+  parsePluginManifest, type AgentRunnerDefinition, type PluginHandlerInput, type PluginHandlerRun, type PluginManifest, type PluginManifestInput,
+} from '@propr/shared';
+import { createFakeRunnerProvider, createTestPluginContext, type FakeRunnerProvider } from '../../plugins/testing/index.js';
+import { up as machinesMigration } from '../src/db/migrations/20261213000000_create_runner_provider_machines.js';
+import { RunnerProviderController, DESTROY_FAILURE_NOTICE_AFTER, type EnrolledMachineRunner } from '../src/runners/providers/runnerProviderController.js';
+import type { ProviderMachine } from '../src/runners/providers/runnerProviderMachines.js';
+import { providerRunnerRefusal, runnerProviderPriceSource, setRunnerProviderController, setRunnerProviderManifests } from '../src/runners/providers/runnerProviders.js';
+import { setAgentRunnerDefinitions } from '../src/agents/runtime/runtimeSelection.js';
+import { resolveAgentRunner, resolveAgentRunnerList } from '../src/agents/runtime/registry.js';
+
+const INSTANCE_URL = 'https://propr.test.example';
+const manifestInput = (mode: 'host' | 'ephemeral'): PluginManifestInput => ({
+  manifestVersion: 1, id: 'acme-cloud', name: 'Acme Cloud', description: 'Runs ProPR runners on Acme Cloud.', version: '1.0.0',
+  category: 'other', homepage: 'https://acme.example.com', icon: 'icon.svg', permissions: ['runners.provision'], outboundHosts: ['api.acme.example.com'],
+  contributes: { runnerProviders: [{
+    id: 'vm', name: 'Acme VM', mode,
+    settings: { type: 'object', properties: { size: { type: 'string', label: 'Size', default: 'small' }, region: { type: 'string', label: 'Region' } }, required: [] },
+    handlers: { provision: 'provision', status: 'status', destroy: 'destroy', list: 'list', price: 'price' },
+    machine: { size: 'size', region: 'region' },
+  }] },
+});
+const manifestOf = (mode: 'host' | 'ephemeral'): PluginManifest => {
+  const parsed = parsePluginManifest(manifestInput(mode));
+  if (!parsed.ok) throw new Error(parsed.errors.join('\n'));
+  return parsed.manifest;
+};
+const definition = (settings: Record<string, string | number | boolean> = {}, id = 'cloud'): AgentRunnerDefinition => ({
+  id, kind: 'plugin', enabled: true,
+  settings: { plugin: 'acme-cloud', provider: 'vm', maxMachines: 2, runsPerMachine: 1, idleSeconds: 120, joinTimeoutSeconds: 300, 'provider.size': 'small', 'provider.region': 'eu', ...settings },
+});
+
+interface Harness {
+  database: Knex; fake: FakeRunnerProvider; controller: RunnerProviderController; clock: { now: number };
+  runners: Map<string, EnrolledMachineRunner>; tokens: string[]; retired: string[]; notices: ProviderMachine[];
+  health: { usable: boolean; reason?: string }; definitions: AgentRunnerDefinition[]; invocations: { handler: string; input: PluginHandlerInput; secrets: readonly string[] }[];
+  join(provisioningId?: string): Promise<void>;
+  restart(): RunnerProviderController;
+}
+
+async function harness(t: TestContext, options: { mode?: 'host' | 'ephemeral'; definitions?: AgentRunnerDefinition[]; environment?: NodeJS.ProcessEnv; database?: Knex; fake?: FakeRunnerProvider } = {}): Promise<Harness> {
+  const database = options.database ?? knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+  if (!options.database) {
+    await machinesMigration(database);
+    t.after(() => database.destroy());
+  }
+  const fake = options.fake ?? createFakeRunnerProvider();
+  const manifest = manifestOf(options.mode ?? 'host');
+  setRunnerProviderManifests([manifest]);
+  const clock = { now: Date.parse('2026-12-12T12:00:00Z') };
+  const runners = new Map<string, EnrolledMachineRunner>();
+  const tokens: string[] = []; const retired: string[] = []; const notices: ProviderMachine[] = [];
+  const invocations: Harness['invocations'] = [];
+  const health = { usable: true } as { usable: boolean; reason?: string };
+  const definitions = options.definitions ?? [definition()];
+  const build = () => new RunnerProviderController({
+    database, now: () => clock.now, instanceId: 'test-instance', instanceUrl: INSTANCE_URL, environment: options.environment ?? {},
+    definitions: () => definitions,
+    manifest: async id => (id === manifest.id ? manifest : undefined),
+    invoke: async (_plugin, handler, input, secrets = []): Promise<PluginHandlerRun> => {
+      invocations.push({ handler, input, secrets });
+      const kit = createTestPluginContext({ secretInputs: secrets });
+      try {
+        const result = await fake.handlers[handler as keyof FakeRunnerProvider['handlers']](input, kit.ctx);
+        return { outcome: 'succeeded', timedOut: false, durationMs: 1, error: null, logs: kit.logs, ...(result === undefined ? {} : { result: result as never }) };
+      } catch (error) {
+        return { outcome: 'failed', timedOut: false, durationMs: 1, error: (error as Error).message, logs: kit.logs };
+      }
+    },
+    pluginHealth: async () => ({ ...health }),
+    createMachineRunner: async ({ id }) => { runners.set(id, { state: 'pending', connected: false }); const token = `prre_${id}.${tokens.length}`; tokens.push(token); return { token }; },
+    mintMachineRunnerToken: async id => { const token = `prre_${id}.${tokens.length}`; tokens.push(token); return { token }; },
+    machineRunner: async id => runners.get(id) ?? { state: 'missing', connected: false },
+    retireMachineRunner: async id => { retired.push(id); runners.delete(id); },
+    notifyDestroyFailure: async machine => { notices.push(machine); },
+    listIntervalMs: 60 * 60_000,
+  });
+  const h: Harness = {
+    database, fake, clock, runners, tokens, retired, notices, health, definitions, invocations, controller: build(),
+    async join(provisioningId) {
+      const machines = await h.controller.store.live();
+      for (const machine of machines.filter(m => (!provisioningId || m.provisioningId === provisioningId) && m.runnerId)) runners.set(machine.runnerId!, { state: 'active', connected: true });
+      await h.controller.tick();
+    },
+    restart() { h.controller = build(); return h.controller; },
+  };
+  return h;
+}
+
+const until = async (check: () => boolean | Promise<boolean>, what: string) => {
+  for (let i = 0; i < 200; i++) { if (await check()) return; await new Promise(resolve => setTimeout(resolve, 5)); }
+  assert.fail(`timed out waiting for ${what}`);
+};
+
+test('runs waiting on a provider runner start a machine with a one-time token; the run starts once its runner joins', async t => {
+  const h = await harness(t);
+  let resolved = false;
+  const acquiring = h.controller.acquire('cloud', { pollMs: 10 }).then(value => { resolved = true; return value; });
+  await until(() => h.fake.machines.size === 1, 'the machine to be provisioned');
+  const [provision] = h.invocations.filter(i => i.handler === 'provision');
+  assert.equal(provision.input.kind, 'runner_provision');
+  const input = provision.input as Extract<PluginHandlerInput, { kind: 'runner_provision' }>;
+  assert.equal(input.enrolmentToken, h.tokens[0]);
+  assert.equal(input.instanceUrl, INSTANCE_URL);
+  assert.deepEqual(input.settings, { size: 'small', region: 'eu' });
+  assert.equal(input.environment.PROPR_RUNNER_TOKEN, h.tokens[0]);
+  assert.deepEqual([...provision.secrets], [h.tokens[0], INSTANCE_URL], 'the token and URL are secret inputs of the call');
+  assert.equal(input.tags['propr-instance'], 'test-instance');
+  // Ready when the runner joins, not when provision returns.
+  await h.controller.tick();
+  assert.equal(resolved, false);
+  assert.equal((await h.controller.store.live())[0].state, 'starting');
+  h.clock.now += 30_000;
+  await h.join();
+  const acquired = await acquiring;
+  assert.equal(acquired.machine.state, 'ready');
+  assert.ok(acquired.waitedMs >= 30_000, 'the wait is reported');
+  assert.equal(h.invocations.filter(i => i.handler === 'provision').length, 1);
+});
+
+test('a retried provision with the same provisioning id does not create a second machine', async t => {
+  const h = await harness(t);
+  h.fake.loseNextProvisionReply();
+  // The first orphan pass cannot see it either, so the retry must find it.
+  h.fake.failNext('list');
+  const acquiring = h.controller.acquire('cloud', { pollMs: 10 });
+  await until(async () => typeof (await h.controller.store.live())[0]?.lastError === 'string', 'the failed attempt');
+  assert.equal(h.fake.machines.size, 1, 'the service created the machine; only the reply was lost');
+  let [machine] = await h.controller.store.live();
+  assert.equal(machine.state, 'provisioning');
+  h.clock.now += 60_000;
+  await h.controller.tick();
+  [machine] = await h.controller.store.live();
+  assert.equal(machine.state, 'starting', 'the retry adopted the machine list reports for the provisioning id');
+  assert.equal(machine.machineId, [...h.fake.machines.keys()][0]);
+  assert.equal(h.fake.machines.size, 1);
+  assert.equal(h.invocations.filter(i => i.handler === 'provision').length, 1, 'provision was not called a second time');
+  // A provider asked again with the same id returns the same machine (the contract the fake keeps).
+  const again = await h.fake.handlers.provision({ ...(h.invocations[0].input as Extract<PluginHandlerInput, { kind: 'runner_provision' }>), attempt: 2 }, createTestPluginContext().ctx) as { machineId: string };
+  assert.equal(again.machineId, machine.machineId);
+  assert.equal(h.fake.machines.size, 1);
+  await h.join();
+  await acquiring;
+});
+
+test('a machine whose runner does not join in time is destroyed and its runner retired', async t => {
+  const h = await harness(t);
+  const controller = new AbortController();
+  const acquiring = h.controller.acquire('cloud', { pollMs: 10, signal: controller.signal }).catch(error => error);
+  await until(() => h.fake.machines.size === 1, 'the machine');
+  const [machine] = await h.controller.store.live();
+  controller.abort();
+  await acquiring;
+  h.clock.now += 301_000;
+  await h.controller.tick();
+  assert.equal(h.fake.machines.size, 0);
+  const row = await h.controller.store.get(machine.provisioningId);
+  assert.equal(row?.state, 'destroyed');
+  assert.equal(row?.destroyReason, 'join_timeout');
+  assert.equal(row?.slot, null, 'its slot is freed');
+  assert.deepEqual(h.retired, [machine.runnerId]);
+});
+
+test('an idle host machine is destroyed after the idle time, keeping minWarm machines', async t => {
+  const h = await harness(t, { definitions: [definition({ minWarm: 1, maxMachines: 3 })] });
+  // minWarm starts one machine without any run waiting.
+  await h.controller.tick();
+  assert.equal(h.fake.machines.size, 1);
+  await h.join();
+  // Two runs at once: the second needs another machine.
+  const first = await h.controller.acquire('cloud', { pollMs: 10 });
+  const second = h.controller.acquire('cloud', { pollMs: 10 });
+  await until(() => h.fake.machines.size === 2, 'a second machine');
+  await h.join();
+  const claimed = await second;
+  await h.controller.release(first.claimId);
+  await h.controller.release(claimed.claimId);
+  h.clock.now += 60_000;
+  await h.controller.tick();
+  assert.equal(h.fake.machines.size, 2, 'not idle long enough yet');
+  h.clock.now += 61_000;
+  await h.controller.tick();
+  assert.equal(h.fake.machines.size, 1, 'one idle machine destroyed, minWarm kept');
+  const destroyed = (await h.controller.store.all()).filter(m => m.state === 'destroyed');
+  assert.deepEqual(destroyed.map(m => m.destroyReason), ['idle']);
+});
+
+test('an ephemeral machine runs one run and is destroyed when it ends', async t => {
+  const h = await harness(t, { mode: 'ephemeral' });
+  const acquiring = h.controller.acquire('cloud', { pollMs: 10 });
+  await until(() => h.fake.machines.size === 1, 'the machine');
+  const machineEnvironment = [...h.fake.machines.values()][0].environment;
+  assert.equal(machineEnvironment.PROPR_RUNNER_EPHEMERAL, '1');
+  await h.join();
+  const { claimId, machine } = await acquiring;
+  // It is used once: another run gets its own machine.
+  const another = h.controller.acquire('cloud', { pollMs: 10 });
+  await until(() => h.fake.machines.size === 2, 'a second machine');
+  await h.controller.release(claimId);
+  assert.equal((await h.controller.store.get(machine.provisioningId))?.state, 'destroyed');
+  assert.equal((await h.controller.store.get(machine.provisioningId))?.destroyReason, 'run_ended');
+  await h.join();
+  await h.controller.release((await another).claimId);
+  assert.equal(h.fake.machines.size, 0);
+});
+
+test('the maximum per runner and the instance-wide maximum are never exceeded', async t => {
+  const h = await harness(t, {
+    definitions: [definition({ maxMachines: 2 }), definition({ maxMachines: 3 }, 'cloud-b')],
+    environment: { PROPR_PROVIDER_MACHINES_MAX: '3' },
+  });
+  const aborts = new AbortController();
+  const waits = [...Array(5)].map(() => h.controller.acquire('cloud', { pollMs: 10, signal: aborts.signal }).catch(() => undefined))
+    .concat([...Array(5)].map(() => h.controller.acquire('cloud-b', { pollMs: 10, signal: aborts.signal }).catch(() => undefined)));
+  await until(() => h.fake.machines.size === 3, 'three machines');
+  for (let i = 0; i < 5; i++) await h.controller.tick();
+  const live = await h.controller.store.live();
+  assert.equal(live.length, 3, 'the instance-wide maximum');
+  assert.ok(live.filter(m => m.runner === 'cloud').length <= 2, 'the runner maximum');
+  assert.equal(h.fake.machines.size, 3);
+  aborts.abort();
+  await Promise.all(waits);
+});
+
+test('a periodic list destroys machines the instance no longer tracks and never touches others', async t => {
+  const h = await harness(t);
+  h.fake.addForeignMachine({ machineId: 'other-instance', tags: { 'propr-instance': 'another-instance', 'propr-provisioning-id': 'prv-x' } });
+  h.fake.addForeignMachine({ machineId: 'untagged' });
+  h.fake.addForeignMachine({ machineId: 'orphan', tags: { 'propr-instance': 'test-instance', 'propr-provisioning-id': 'prv-forgotten' } });
+  const destroyed = await h.controller.reapOrphans();
+  assert.equal(destroyed, 1);
+  assert.deepEqual([...h.fake.machines.keys()].sort(), ['other-instance', 'untagged']);
+  // A tracked machine is kept.
+  await h.controller.store.reserve({ runner: 'cloud', pluginId: 'acme-cloud', providerId: 'vm', mode: 'host', settings: {}, maxMachines: 2, instanceMax: 10 });
+  h.fake.addForeignMachine({ machineId: 'tracked', tags: { 'propr-instance': 'test-instance', 'propr-provisioning-id': (await h.controller.store.live())[0].provisioningId } });
+  assert.equal(await h.controller.reapOrphans(), 0);
+  assert.ok(h.fake.machines.has('tracked'));
+});
+
+test('a paused plugin makes its runner unavailable to placement, so runs spill, while running machines keep working', async t => {
+  const h = await harness(t);
+  setAgentRunnerDefinitions([definition(), { id: 'backup', kind: 'docker', settings: {}, enabled: true }]);
+  setRunnerProviderController(h.controller);
+  t.after(() => { setRunnerProviderController(undefined); setAgentRunnerDefinitions([]); });
+  const acquiring = h.controller.acquire('cloud', { pollMs: 10 });
+  await until(() => h.fake.machines.size === 1, 'the machine');
+  await h.join();
+  const running = await acquiring;
+  h.health.usable = false; h.health.reason = 'plugin acme-cloud is paused';
+  await h.controller.tick();
+  assert.match(providerRunnerRefusal({ id: 'cloud', kind: 'plugin' }) ?? '', /paused/);
+  const listed = resolveAgentRunnerList({ runtime: ['cloud', 'backup'] } as never);
+  assert.match(listed[0].refusal ?? '', /unavailable: plugin acme-cloud is paused/);
+  assert.equal(resolveAgentRunner({ runtime: ['cloud', 'backup'] } as never).id, 'backup', 'runs spill to the next runner');
+  await assert.rejects(h.controller.acquire('cloud', { pollMs: 10 }), /paused/);
+  // The machine already running is not destroyed: its runs do not pass through the plugin.
+  h.clock.now += 60 * 60_000;
+  await h.controller.renew(running.claimId);
+  await h.controller.tick();
+  assert.equal((await h.controller.store.get(running.machine.provisioningId))?.state, 'ready');
+  assert.equal(h.fake.machines.size, 1);
+});
+
+test('a failed destroy is retried with backoff and surfaced to the operators', async t => {
+  const h = await harness(t);
+  const aborts = new AbortController();
+  const acquiring = h.controller.acquire('cloud', { pollMs: 10, signal: aborts.signal }).catch(() => undefined);
+  await until(() => h.fake.machines.size === 1, 'the machine');
+  aborts.abort();
+  await acquiring;
+  h.fake.fail('destroy', 'the service is down');
+  h.clock.now += 301_000;
+  await h.controller.tick();
+  let [machine] = await h.controller.store.live();
+  assert.equal(machine.state, 'destroying');
+  assert.equal(machine.lastError, 'the service is down');
+  assert.ok(machine.nextAttemptAt! > h.clock.now);
+  for (let i = 1; i < DESTROY_FAILURE_NOTICE_AFTER; i++) {
+    h.clock.now = (await h.controller.store.live())[0].nextAttemptAt! + 1;
+    await h.controller.tick();
+  }
+  [machine] = await h.controller.store.live();
+  assert.equal(machine.destroyAttempts, DESTROY_FAILURE_NOTICE_AFTER);
+  assert.equal(h.notices.length, 1, 'the operators are told');
+  h.fake.recover('destroy');
+  h.clock.now = machine.nextAttemptAt! + 1;
+  await h.controller.tick();
+  assert.equal((await h.controller.store.get(machine.provisioningId))?.state, 'destroyed');
+  assert.equal(h.fake.machines.size, 0);
+});
+
+test('provisioned machines and their state survive a worker restart', async t => {
+  const h = await harness(t);
+  const aborts = new AbortController();
+  const acquiring = h.controller.acquire('cloud', { pollMs: 10, signal: aborts.signal }).catch(() => undefined);
+  await until(() => h.fake.machines.size === 1, 'the machine');
+  aborts.abort();
+  await acquiring;
+  await h.controller.stop();
+  // A new worker over the same database picks the machine up: it joins, and a run gets it without a second provision.
+  const restarted = h.restart();
+  await h.join();
+  const { machine } = await restarted.acquire('cloud', { pollMs: 10 });
+  assert.equal(machine.state, 'ready');
+  assert.equal(h.invocations.filter(i => i.handler === 'provision').length, 1);
+});
+
+test('the price handler supplies the rate of runs on the provider runner', async t => {
+  const h = await harness(t);
+  const source = runnerProviderPriceSource(h.controller.deps.invoke);
+  const machine = source.machineOf(definition());
+  assert.deepEqual(machine, { size: 'small', region: 'eu', provider: 'acme-cloud/vm' });
+  assert.deepEqual(await source.fetchRate(machine!), { perHourUsd: 0.1 });
+  assert.deepEqual(h.invocations.at(-1)?.input, { kind: 'runner_price', provider: 'vm', size: 'small', region: 'eu' });
+});
