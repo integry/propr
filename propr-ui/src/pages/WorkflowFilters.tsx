@@ -21,7 +21,7 @@ export function WorkflowFilters({
         value={status}
         onChange={event => onStatusChange(event.target.value)}
         aria-label={`Filter ${kind} by status`}
-        className="ledger-control h-[38px] w-[120px] flex-none px-2 text-sm max-[380px]:w-[108px] sm:w-auto sm:px-3"
+        className="ledger-control h-[38px] w-[120px] flex-none px-2 text-sm max-[380px]:w-[110px] max-[380px]:px-1 sm:w-auto sm:px-3"
       >
         {children}
       </select>

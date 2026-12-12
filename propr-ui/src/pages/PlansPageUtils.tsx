@@ -155,7 +155,7 @@ export const getIssueSummaryTokens = (summary: IssueSummary | null | undefined):
 export const renderIssueSummary = (summary: IssueSummary | null | undefined): React.ReactNode => {
   const tokens = getIssueSummaryTokens(summary);
   if (tokens.length === 0) {
-    return <span className="font-mono text-xs text-slate-400">No issues</span>;
+    return <span className="text-xs text-slate-500">No issues</span>;
   }
 
   // Each count stays whole; on a narrow row the line wraps between counts instead of running off the edge.

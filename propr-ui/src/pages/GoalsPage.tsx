@@ -585,12 +585,12 @@ const queueGridColumns = 'lg:grid-cols-[minmax(0,2.45fr)_minmax(0,1.05fr)_minmax
 const queueSecondaryCell = 'min-w-0 lg:hidden xl:block xl:text-right';
 const queueCellLabel = 'mb-0.5 block text-xs font-medium text-slate-500 lg:hidden';
 
-/** The creator inside the Goal cell's truncated second line; it keeps its width and the objective truncates instead. */
+/** Bound the creator on the secondary line so a long username cannot crowd out the entire row. */
 function QueueCreator({ creator }: { creator: Goal['createdBy'] }) {
   if (!creator) return null;
   return <>
     <span aria-hidden="true" className="flex-none text-slate-300">·</span>
-    <span className="flex min-w-0 max-w-[40%]"><CreatorMarker creator={creator} /></span>
+    <span className="flex min-w-0 max-w-[35%] shrink-0"><CreatorMarker creator={creator} /></span>
   </>;
 }
 
@@ -610,14 +610,14 @@ function GoalQueueRow({ goal, goalAgents }: { goal: Goal; goalAgents: Array<{ ty
     <Link to={`/goals/${goal.id}`} className={`grid min-w-0 grid-cols-2 gap-x-4 gap-y-2.5 px-4 py-3 transition-colors hover:bg-teal-50/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-teal-600 ${queueGridColumns} lg:h-16 lg:items-center lg:gap-x-4 lg:gap-y-0 lg:py-0`}>
       <div className="col-span-2 min-w-0 lg:col-span-1">
         <div className="flex min-w-0 items-center gap-2">
-          <h3 className="min-w-0 truncate text-sm font-semibold leading-5 text-slate-900" title={goal.title}>{goal.title}</h3>
+          <h3 className="min-w-0 truncate text-sm font-semibold leading-5 text-slate-900 max-lg:line-clamp-2 max-lg:whitespace-normal max-lg:[overflow-wrap:anywhere]" title={goal.title}>{goal.title}</h3>
           <PreviewThumbnails media={goal.previewMedia} size="micro" />
         </div>
         {/* Runtime and objective share one truncated line so every row keeps the same two-line height. */}
         <p className="flex min-w-0 items-center gap-1.5 text-xs leading-5 text-slate-500">
           <ProviderLogo provider={goal.agent.type} className="h-3.5 w-3.5 flex-none" />
           <span className="sr-only">{agentLabel}</span>
-          <span className="max-w-[50%] shrink-0 truncate" title={`${agentLabel} · ${modelName}`}>{modelName}</span>
+          <span className="max-w-[45%] shrink-0 truncate" title={`${agentLabel} · ${modelName}`}>{modelName}</span>
           <QueueCreator creator={goal.createdBy} />
           <span aria-hidden="true" className="flex-none text-slate-300">·</span>
           <span className="truncate" title={goal.objective}>{goal.objective}</span>

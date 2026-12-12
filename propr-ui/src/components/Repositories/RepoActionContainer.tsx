@@ -33,7 +33,7 @@ const TabButton: React.FC<TabButtonProps> = ({ label, icon, isActive, onClick })
   <button
     onClick={onClick}
     aria-pressed={isActive}
-    className={`flex min-w-0 flex-auto flex-col items-center justify-center gap-1 whitespace-nowrap px-1 py-2.5 text-[11px] font-medium transition-colors border-b-2 focus-visible:outline-offset-[-2px] focus-visible:outline-teal-600 sm:flex-none sm:flex-row sm:gap-1.5 sm:px-3 sm:text-sm
+    className={`flex min-w-0 flex-auto flex-col items-center justify-center gap-1 whitespace-nowrap px-1 py-2.5 text-[11px] font-medium transition-colors border-b-2 focus-visible:outline-offset-[-2px] focus-visible:outline-teal-600 [@container(min-width:38rem)]:flex-none [@container(min-width:38rem)]:flex-row [@container(min-width:38rem)]:gap-1.5 [@container(min-width:38rem)]:px-3 [@container(min-width:38rem)]:text-sm [@container(max-width:19rem)]:basis-1/3
       ${isActive
         ? 'text-teal-700 border-b-teal-600'
         : 'text-slate-600 border-b-transparent hover:text-slate-900 hover:bg-slate-50'
@@ -267,12 +267,12 @@ const RepoActionContainer: React.FC<RepoActionContainerProps> = ({ selectedRepo,
 
   return (
     <div className="h-full min-w-0 flex flex-col bg-slate-50">
-      {/* Tab Header - flush against top border */}
-      <div className="flex shrink-0 items-stretch overflow-x-auto overflow-y-hidden border-b border-slate-200 bg-white scrollbar-thin">
+      {/* Size tabs against the resizable details pane, which can be phone-width even on desktop. */}
+      <div className="flex shrink-0 items-stretch overflow-x-auto overflow-y-hidden border-b border-slate-200 bg-white scrollbar-thin [container-type:inline-size]">
         {/* Compact, content-sized mobile tabs keep every full label visible in one row.
             The 1px mobile end inset absorbs WebKit's sub-pixel flex rounding, which
             otherwise pushes the last tab up to 1/32px past the viewport edge. */}
-        <div className="flex w-full min-w-0 items-stretch pr-px sm:w-auto sm:pr-0">
+        <div className="flex w-full min-w-0 items-stretch pr-px [@container(min-width:38rem)]:w-auto [@container(min-width:38rem)]:pr-0 [@container(max-width:19rem)]:flex-wrap">
           <TabButton
             label="Chat"
             icon={<MessageSquareText className="h-3 w-3" />}

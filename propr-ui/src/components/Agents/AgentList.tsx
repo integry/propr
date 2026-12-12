@@ -154,7 +154,7 @@ const AgentRow: React.FC<{ definition: AutomationDefinitionRecord; lastRunState?
         className={`grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1.5 px-4 py-3 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-teal-600 ${fullWidth ? automationColumns : ''} ${selected ? 'bg-teal-50 shadow-[inset_3px_0_0_0_theme(colors.teal.600)]' : 'hover:bg-teal-50/50'}`}
       >
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-          <span className="truncate text-sm font-semibold text-slate-900" title={definition.name}>{definition.name}</span>
+          <span className="min-w-0 text-sm font-semibold text-slate-900 max-md:line-clamp-2 max-md:[overflow-wrap:anywhere] md:truncate" title={definition.name}>{definition.name}</span>
           <span className={`flex-none rounded-full border px-1.5 py-px text-[11px] font-medium ${AUTONOMY_BADGE_CLASSES[definition.autonomyMode]}`}>
             {AUTONOMY_LABELS[definition.autonomyMode]}
           </span>

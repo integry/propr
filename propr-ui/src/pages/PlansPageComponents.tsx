@@ -120,7 +120,7 @@ export const PlansListItem: React.FC<PlansListItemProps> = ({
         <div className="mb-1 min-w-0 leading-4 md:hidden">
           <RepositoryChip repository={draft.repository} label={repoName} />
         </div>
-        <div className="mb-1 truncate text-sm font-semibold text-slate-900" title={title}>
+        <div className="mb-1 text-sm font-semibold text-slate-900 max-md:line-clamp-2 max-md:[overflow-wrap:anywhere] md:truncate" title={title}>
           {title}
         </div>
         <div className="flex flex-wrap items-center gap-1 text-xs tabular-nums">
@@ -158,12 +158,12 @@ export const PlansListItem: React.FC<PlansListItemProps> = ({
         )}
         <Link
           to={href}
-          className={`inline-flex h-10 min-w-10 items-center justify-center rounded-md border border-slate-200 bg-white px-2 text-xs font-medium text-slate-700 transition-colors hover:border-teal-300 hover:text-teal-700 focus-visible:outline-teal-600 md:h-8 md:min-w-8 ${generating ? 'md:px-1' : 'gap-1 md:w-20'}`}
+          className={`inline-flex h-10 min-w-10 items-center justify-center rounded-md border border-slate-200 bg-white px-2 text-xs font-medium text-slate-700 transition-colors hover:border-teal-300 hover:text-teal-700 focus-visible:outline-teal-600 md:h-8 md:min-w-8 ${generating ? 'md:px-1' : 'gap-1 md:w-[5.5rem]'}`}
           title={action}
           aria-label={`${action} ${title}`}
         >
           {!generating && <span>{action}</span>}
-          <ChevronRight size={14} aria-hidden="true" />
+          <ChevronRight size={14} className="shrink-0" aria-hidden="true" />
         </Link>
       </div>
     </div>

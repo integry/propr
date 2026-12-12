@@ -444,6 +444,12 @@ test('keeps navigation compact and saves settings for the selected repository', 
   await expect(settings.getByRole('textbox', { name: 'Visual preview instructions for integry/propr', exact: true })).toHaveValue('Capture separate desktop and mobile views.');
   await page.mouse.move(1400, 850);
   await capturePreview(page, 'repositories-desktop');
+
+  // A narrow split view needs the same compact tabs as a phone even though the viewport is desktop.
+  await page.setViewportSize({ width: 1024, height: 768 });
+  const tabs = page.getByRole('button', { name: 'Settings', exact: true }).locator('../..');
+  expect(await tabs.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+  await expect(page.getByRole('button', { name: 'Settings', exact: true })).toBeInViewport({ ratio: 1 });
 });
 
 test('repository controls and branch metadata fit together on a narrow phone', async ({ page }) => {
