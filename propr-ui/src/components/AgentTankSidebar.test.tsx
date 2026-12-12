@@ -126,86 +126,6 @@ describe('AgentTankSidebar Claude metrics', () => {
   });
 });
 
-// Agent Tank names Antigravity quotas after the window they cover, e.g.
-// "Gemini · Weekly Limit Remaining", and reports a countdown for the windows it
-// has started tracking (null for the rest).
-const antigravityResponse = () => ({
-  enabled: true,
-  agents: {
-    antigravity: {
-      name: 'antigravity',
-      usage: {
-        models: [
-          { model: 'Gemini · Weekly Limit Remaining', percentUsed: 12.2, resetsIn: '136h 1m' },
-          { model: 'Gemini · Five Hour Limit Remaining', percentUsed: 0.3, resetsIn: '4h 37m' },
-          { model: 'Claude and GPT · Weekly Limit Remaining', percentUsed: 0 },
-          { model: 'Claude and GPT · Five Hour Limit Remaining', percentUsed: 4.1 },
-        ],
-      },
-    },
-  },
-} satisfies AgentTankUsageResponse);
-
-describe('AgentTankSidebar Antigravity rows', () => {
-  beforeEach(() => {
-    mockGetAgentTankUsage.mockResolvedValue(antigravityResponse());
-  });
-
-  it('groups the quota windows under their pool so every row reads in full', async () => {
-    await renderSidebar();
-
-    // A lone provider opens by default.
-    expect(providerRow('Antigravity')).toHaveAttribute('aria-expanded', 'true');
-
-    expect(screen.getByText('Gemini')).toBeInTheDocument();
-    expect(screen.getByText('Claude and GPT')).toBeInTheDocument();
-    expect(screen.getAllByText('Weekly')).toHaveLength(2);
-    expect(screen.getAllByText('5h')).toHaveLength(2);
-    expect(screen.queryByText(/Remaining/)).not.toBeInTheDocument();
-    expect(screen.queryByText(/Limit/)).not.toBeInTheDocument();
-
-    // Each pool header precedes its own windows.
-    const labels = screen.getAllByText(/^(Gemini|Claude and GPT|Weekly|5h)$/).map(el => el.textContent);
-    expect(labels).toEqual(['Gemini', 'Weekly', '5h', 'Claude and GPT', 'Weekly', '5h']);
-  });
-
-  it('formats raw model IDs while preserving friendly quota pool labels', async () => {
-    const response = antigravityResponse();
-    response.agents.antigravity.usage!.models!.push({
-      model: 'claude-sonnet-9-1-20990101', percentUsed: 7,
-    });
-    mockGetAgentTankUsage.mockResolvedValue(response);
-    await renderSidebar();
-
-    expect(providerRow('Antigravity')).toHaveAttribute('aria-expanded', 'true');
-
-    expect(screen.getByText('Claude and GPT')).toBeInTheDocument();
-    expect(screen.getByText('Claude Sonnet 9.1'))
-      .toHaveAttribute('title', 'Claude Sonnet 9.1');
-    expect(screen.queryByText('claude-sonnet-9-1-20990101')).not.toBeInTheDocument();
-    expect(response.agents.antigravity.usage!.models!.at(-1)?.model)
-      .toBe('claude-sonnet-9-1-20990101');
-  });
-
-  it('keeps the full window name and reset countdown in the tooltip', async () => {
-    await renderSidebar();
-
-    expect(screen.getAllByText('Weekly')[0])
-      .toHaveAttribute('title', 'Gemini · Weekly Limit · Resets in 136h 1m');
-    expect(screen.getAllByText('5h')[0])
-      .toHaveAttribute('title', 'Gemini · Five Hour Limit · Resets in 4h 37m');
-  });
-
-  it('keeps the full window name alone when Agent Tank reports no reset window', async () => {
-    await renderSidebar();
-
-    expect(screen.getAllByText('Weekly')[1])
-      .toHaveAttribute('title', 'Claude and GPT · Weekly Limit');
-    expect(screen.getAllByText('5h')[1])
-      .toHaveAttribute('title', 'Claude and GPT · Five Hour Limit');
-  });
-});
-
 describe('AgentTankSidebar expansion persistence', () => {
   it('saves an expanded provider to localStorage', async () => {
     await renderSidebar();
@@ -315,6 +235,34 @@ describe('AgentTankSidebar expansion persistence', () => {
 
     fireEvent.click(row);
     expect(onOpenDetails).toHaveBeenCalledOnce();
+  });
+
+  it('shows one collapsed row per provider in the compact rows layout', async () => {
+    // Saved expansions are ignored while space is short, and kept for the full panel.
+    window.localStorage.setItem(EXPANDED_AGENTS_STORAGE_KEY, JSON.stringify(['claude', 'codex']));
+    mockGetAgentTankUsage.mockResolvedValue({
+      ...usageResponse(),
+      agents: {
+        ...usageResponse().agents,
+        antigravity: { name: 'antigravity', usage: null, error: 'Probe failed' },
+      },
+    });
+    render(<AgentTankSidebar layout="rows" />);
+
+    const block = await screen.findByTestId('usage-rows');
+    expect(within(block).getByText('Usage')).toBeInTheDocument();
+    expect(within(block).getByRole('button', { name: 'Refresh usage' })).toBeInTheDocument();
+    for (const name of ['Claude', 'Codex', 'Antigravity']) {
+      expect(within(block).getByTitle(name)).toBeInTheDocument();
+    }
+    // Each provider shows its primary percentage (or its error), never a single summary line.
+    expect(within(block).getAllByText(/^\d+%$/)).toHaveLength(2);
+    expect(within(block).getByText('Error')).toBeInTheDocument();
+    expect(screen.queryByTestId('usage-summary')).not.toBeInTheDocument();
+    // No metric children and no toggles: the rows stay collapsed.
+    expect(screen.queryByText('Session')).not.toBeInTheDocument();
+    expect(within(block).queryByRole('button', { name: /Claude|Codex|Antigravity/ })).not.toBeInTheDocument();
+    expect(storedExpansion()).toEqual(['claude', 'codex']);
   });
 
   it('keeps toggling when localStorage is unavailable', async () => {
@@ -446,12 +394,12 @@ describe('AgentTankSidebar when the latest probe measured nothing', () => {
     expect(screen.getByRole('button', { name: 'Refresh usage' })).toBeInTheDocument();
   });
 
-  it('says what it waits for in the one-line layout too', async () => {
+  it('says what it waits for in the compact rows layout too', async () => {
     mockGetAgentTankUsage.mockResolvedValue({ enabled: true, mode: 'bundled', error: 'bundled_run_failed' });
 
-    render(<AgentTankSidebar layout="line" />);
+    render(<AgentTankSidebar layout="rows" />);
 
-    expect(await screen.findByTestId('usage-summary')).toHaveTextContent('Usage has not been measured yet');
+    expect(await screen.findByTestId('usage-waiting')).toHaveTextContent('Usage has not been measured yet');
   });
 
   it('keeps the block with the issue when a run settled with no rows but a probe issue', async () => {

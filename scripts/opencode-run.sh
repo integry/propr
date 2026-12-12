@@ -10,8 +10,28 @@ set -euo pipefail
 
 # Standalone keeps the server lifetime and state scoped to this container.
 log_flags=(--standalone --log-level error)
-if [[ "$(opencode --version)" == 1.* ]]; then
+opencode_version="$(opencode --version)"
+if [[ "$opencode_version" == 1.* ]]; then
     log_flags=(--print-logs --log-level ERROR)
+fi
+
+# OpenCode 2 resolves an OpenCode Zen model (`opencode/...`) against its
+# models.dev catalog. The entrypoint gives each run a fresh database, and a
+# standalone run on one only knows the catalog built into the CLI: it fetches
+# the current one in the background, too late for this run. A Zen model newer
+# than the CLI (Flint 1.1 Free on 2.5.1) then fails with "Model unavailable".
+# `opencode models` waits for that fetch and caches the catalog in the
+# database, so list the models first. If models.dev cannot be reached, the run
+# falls back to the built-in catalog as before.
+run_model=""
+previous_arg=""
+for arg in "$@"; do
+    if [ "$previous_arg" = "--model" ] || [ "$previous_arg" = "-m" ]; then run_model="$arg"; fi
+    case "$arg" in --model=*) run_model="${arg#--model=}" ;; esac
+    previous_arg="$arg"
+done
+if [[ "$opencode_version" != 1.* && "$run_model" == opencode/* ]]; then
+    timeout "${OPENCODE_CATALOG_REFRESH_TIMEOUT:-30}" opencode models --standalone --log-level error >/dev/null 2>&1 0</dev/null || true
 fi
 
 prompt_file=""

@@ -137,6 +137,7 @@ export interface SystemSettings extends Partial<TokenOutlierSettings> {
   pr_review_context_budget_percent: number;
 
   /** Read-only checkout of the reviewed head for reviewers: off, partial or always. */
+  epic_review_sub_pr_coverage: "on" | "off";
   pr_review_repository_access: ReviewRepositoryAccessMode;
   pr_review_use_panel?: boolean;
 
@@ -341,6 +342,7 @@ export interface UpdateSettingsOptions extends Partial<TokenOutlierSettings> {
   pr_review_context_budget_percent?: number;
 
   /** Read-only checkout of the reviewed head for reviewers: off, partial or always. */
+  epic_review_sub_pr_coverage?: "on" | "off";
   pr_review_repository_access?: ReviewRepositoryAccessMode;
 
   /**
@@ -464,6 +466,7 @@ export const VALID_SETTING_KEYS: SettingKey[] = [
   "pr_review_context_model",
   "pr_review_max_context_tokens",
   "pr_review_context_budget_percent",
+  "epic_review_sub_pr_coverage",
   "pr_review_repository_access",
   "pr_review_use_panel",
   "ultrafix_escalation_enabled",
@@ -658,6 +661,11 @@ export function parseSettingValue(key: SettingKey, value: string): number | stri
         throw new Error(`Invalid value for ${key}: must be one of ${REVIEW_CONTEXT_BUDGET_PERCENT_OPTIONS.join(", ")}`);
       }
       return parsed;
+    }
+    case "epic_review_sub_pr_coverage": {
+      const mode = value.trim().toLowerCase();
+      if (mode !== "on" && mode !== "off") throw new Error("epic_review_sub_pr_coverage must be on or off");
+      return mode;
     }
     case "pr_review_repository_access": {
       const normalized = value.trim().toLowerCase();

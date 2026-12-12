@@ -234,6 +234,26 @@ COPY THIRD_PARTY_LICENSES.md /usr/share/licenses/propr/THIRD_PARTY_LICENSES.md
 
 ENV NODE_ENV=production
 
+# This image ships a rollback's restore-only boot
+# (dist/packages/api/services/proprUpdate/rollbackRestoreMain.js): `propr deploy fly
+# --update --rollback` reads this label (PROPR_ROLLBACK_RESTORE_LABEL in @propr/shared)
+# before rolling back from it.
+LABEL dev.propr.rollback-restore="1"
+
+# What this image was built from (#4119): the channel (`stable` for a release,
+# `dev` for the nightly build of main), the commit and the build date.
+# /health and Settings → About & updates show them (`dev @ <short sha> (<date>)`),
+# and a dev build identifies as `dev-<sha>` wherever an update compares versions
+# (proprBuildInfo in @propr/shared). Kept last so they never invalidate the cache
+# of the layers above.
+ARG PROPR_BUILD_CHANNEL=stable
+ARG PROPR_BUILD_SHA=
+ARG PROPR_BUILD_DATE=
+ENV PROPR_BUILD_CHANNEL=$PROPR_BUILD_CHANNEL \
+    PROPR_BUILD_SHA=$PROPR_BUILD_SHA \
+    PROPR_BUILD_DATE=$PROPR_BUILD_DATE
+LABEL dev.propr.channel=$PROPR_BUILD_CHANNEL
+
 # Use tini as PID 1 so SIGTERM propagates cleanly to node.
 ENTRYPOINT ["/sbin/tini", "--"]
 

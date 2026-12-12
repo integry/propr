@@ -39,7 +39,7 @@ import { buildReviewPanelOptions, resolveReviewAssignments } from './reviewModel
 import { collectFollowupRequestEvidence, formatAuthorizedFollowupRequests } from './reviewFollowupRequests.js';
 import { collectLoggedDeclinedFindings } from './reviewDeclinedFindings.js';
 import { collectLoggedAddressedFindings } from './reviewAddressedFindings.js';
-import { partialEpicCounts, resolveConsistentReviewScope, resolveReviewScope, retainReviewScope } from './epicReviewScope.js';
+import { partialEpicCounts, freshEpicDiffOrder, resolveConsistentReviewScope, resolveReviewScope, retainReviewScope } from './epicReviewScope.js';
 import { resolveReviewScopeExclusions, type IssueBodyGitHub } from './reviewScopeExclusions.js';
 
 export { resolveReviewAssignments } from './reviewModelResolution.js';
@@ -245,7 +245,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
         fastAnalysisModel,
         configuredReviewMaxContextTokens,
         reviewContextBudgetPercent,
-        reviewRepositoryAccess,
+        reviewRepositoryAccess, epicReviewSubPrCoverage,
     } = await loadReviewRuntimeSettings(correlatedLogger);
     // Route each available physical reviewer first; every routed reviewer is
     // later fitted to its own capacity from the shared, untrimmed inputs.
@@ -321,9 +321,9 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     const consistent = await resolveConsistentReviewScope({
         snapshot: { prData: prData!, reviewContext },
         resolveScope: snapshot => resolveReviewScope(snapshot.prData, {
-            repoOwner, repoName, pullRequestNumber, octokit: github, changedFiles: snapshot.reviewContext.changedFilePaths, reviewer,
+            repoOwner, repoName, pullRequestNumber, octokit: github, ...(epicReviewSubPrCoverage === 'on' && { coverageToken: githubToken.token }), changedFiles: snapshot.reviewContext.changedFilePaths, reviewer,
         }, snapshot.reviewContext.linkedIssueResult.context || snapshot.prData.data.body || '', correlatedLogger),
-        readHeadSha: async () => (await readPullRequest()).data.head.sha ?? null,
+        readRevision: async () => { const { data } = await readPullRequest(); return { head: data.head.sha ?? null, base: data.base?.sha }; },
         refreshSnapshot: async () => {
             const data = await readPullRequest();
             return { prData: data, reviewContext: await readReviewContext(data) };
@@ -341,12 +341,8 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     // from an earlier cycle is reused only at the head it was read at (see retainReviewScope).
     const { objective: originalTaskSpec, epicPlan, epicScope, epicPartialLine, epicProgress, epicCarriedFindings } = await retainReviewScope(
         job, redisClient, { repoOwner, repoName, pullRequestNumber, headSha: prData!.data.head.sha ?? null }, reviewScope);
-    // Seam and unreviewed files are known only once the scope is read, so the snapshot's patches are
-    // re-selected with them: they then outrank ordinary files of their tier under the I/O guard as well
-    // as under each reviewer's token budget.
-    if (epicPlan !== undefined && reviewScope.epicSeams?.priorityFiles.size) {
-        ({ preparedDiff, prDiff } = reviewContext.prepareDiff(reviewScope.epicSeams.priorityFiles));
-    }
+    const order = freshEpicDiffOrder(epicPlan, reviewScope);
+    if (order) ({ preparedDiff, prDiff } = reviewContext.prepareDiff(order.seams, order.provenFiles));
 
     // The scout and every reviewer run under the run's network policy, like implementation agents.
     const { octokit, startingWorkComment } = state;
@@ -407,6 +403,7 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
             epicPlan,
             // The scope and carried findings describe the same plan read as the plan section (never given without one).
             epicScope, epicPartialLine, epicCarriedFindings,
+            subReviewCoverage: order?.coverage,
             // Seams describe this head, so they are read on every cycle and never retained.
             ...(epicPlan !== undefined && reviewScope.epicSeams?.text && { epicSeams: reviewScope.epicSeams.text }),
             // The plan's merged issues are an epic review's objective, so the first linked

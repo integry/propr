@@ -167,21 +167,56 @@ const CURRENT_USER_SCOPE_GENERATION_QUERY = 'proprDesktopScopeGeneration';
 
 const isNullableString = (value: unknown): value is string | null => value === null || typeof value === 'string';
 
-export const isCurrentUserResponse = (value: unknown): value is CurrentUser => {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const user = value as Partial<CurrentUser>;
-  const permissions = new Set(['instance.manage_agents', 'instance.manage_members', 'instance.manage_runtime', 'instance.manage_settings']);
-  return typeof user.id === 'string'
+const CURRENT_USER_PERMISSIONS = new Set([
+  'instance.manage_agents', 'instance.manage_members', 'instance.manage_runtime', 'instance.manage_settings',
+]);
+
+/**
+ * Validates the authenticated instance-user contract and normalizes optional
+ * profile fields. GitHub accounts without a public profile name report a
+ * null (or missing) display name; that must not invalidate an otherwise
+ * authenticated session, so the display name falls back to the login.
+ */
+export const parseCurrentUserResponse = (value: unknown): CurrentUser | null => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const user = value as Partial<Record<keyof CurrentUser, unknown>>;
+  const optionalProfileFieldsValid = [user.displayName, user.email, user.avatarUrl]
+    .every(field => field === undefined || isNullableString(field));
+  const valid = typeof user.id === 'string'
     && typeof user.login === 'string'
     && typeof user.username === 'string'
-    && typeof user.displayName === 'string'
-    && isNullableString(user.email)
-    && isNullableString(user.avatarUrl)
+    && optionalProfileFieldsValid
     && (user.role === 'admin' || user.role === 'member')
     && Array.isArray(user.permissions)
-    && user.permissions.every(permission => permissions.has(permission))
-    && ['bootstrap', 'local', 'managed', 'implicit', 'demo'].includes(user.authorizationSource ?? '');
+    && user.permissions.every(permission => typeof permission === 'string' && CURRENT_USER_PERMISSIONS.has(permission))
+    && typeof user.authorizationSource === 'string'
+    && ['bootstrap', 'local', 'managed', 'implicit', 'demo'].includes(user.authorizationSource);
+  if (!valid) return null;
+  const parsed = value as CurrentUser;
+  const displayName = typeof user.displayName === 'string' && user.displayName.trim()
+    ? user.displayName
+    : (parsed.login || parsed.username);
+  return {
+    ...parsed,
+    displayName,
+    email: parsed.email ?? null,
+    avatarUrl: parsed.avatarUrl ?? null,
+  };
 };
+
+export const isCurrentUserResponse = (value: unknown): boolean => parseCurrentUserResponse(value) !== null;
+
+/**
+ * Raised when an authenticated current-user response does not match the
+ * expected contract. Distinct from authentication failures so callers and
+ * logs do not conflate a malformed profile with a missing session.
+ */
+export class CurrentUserResponseSchemaError extends Error {
+  constructor(message = 'Current-user response schema was invalid.') {
+    super(message);
+    this.name = 'CurrentUserResponseSchemaError';
+  }
+}
 
 const currentUserResponseClassification = async (
   response: Response,
@@ -238,16 +273,17 @@ export const getCurrentUser = async (options: CurrentUserValidationOptions = {})
         responseStatus: response.status, classification: 'invalid-schema', schemaAccepted: false,
       });
     }
-    throw new Error('Current-user response schema was invalid.');
+    throw new CurrentUserResponseSchemaError();
   }
-  if (!isCurrentUserResponse(body)) {
+  const user = parseCurrentUserResponse(body);
+  if (!user) {
     if (activeScopePresent) {
       reportPackagedAcceptanceCurrentUser({
         phase: 'parsed-user-rejected', scopeGeneration, activeScopePresent,
         responseStatus: response.status, classification: 'invalid-schema', schemaAccepted: false,
       });
     }
-    throw new Error('Current-user response schema was invalid.');
+    throw new CurrentUserResponseSchemaError();
   }
   if (activeScopePresent) {
     reportPackagedAcceptanceCurrentUser({
@@ -255,8 +291,8 @@ export const getCurrentUser = async (options: CurrentUserValidationOptions = {})
       responseStatus: response.status, classification, schemaAccepted: true,
     });
   }
-  setAuthenticatedApiReadIdentity(body.id, authenticatedReadScopeGeneration);
-  return body;
+  setAuthenticatedApiReadIdentity(user.id, authenticatedReadScopeGeneration);
+  return user;
 };
 
 export const HOSTED_LOGOUT_FAILED_MESSAGE =

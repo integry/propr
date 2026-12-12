@@ -96,7 +96,9 @@ test('env at boot matches what propr deploy fly sets for the same app', () => {
 test('the entry runs Redis with the CLI flags and starts the launch entry', () => {
     const script = read(FLY_LAUNCH_ENTRYPOINT);
     assert.ok(script.includes(`--bind 127.0.0.1 --port "$redis_port" --dir "$redis_dir" ${FLY_REDIS_PERSISTENCE_FLAGS} "$@" &`));
-    assert.match(script, /^node dist\/src\/flyLaunch\.js &$/m);
+    assert.match(script, /^\s*node dist\/src\/flyLaunch\.js &$/m);
+    // A rollback's restore-only boot (#4118) runs in place of ProPR, with Redis up, when its plan is set.
+    assert.match(script, /if \[ -n "\$\{PROPR_UPDATE_ROLLBACK:-\}" \]; then\n\s*node dist\/packages\/api\/services\/proprUpdate\/rollbackRestoreMain\.js &\nelse\n\s*node dist\/src\/flyLaunch\.js &\nfi\napp_pid=\$!/);
     for (const path of configPaths) assert.ok(read(path).includes(`  app = ${JSON.stringify(FLY_LAUNCH_PROCESS_COMMAND)}\n`), path);
     const dockerfile = read(FLY_LAUNCH_DOCKERFILE);
     assert.match(dockerfile, new RegExp(`COPY ${FLY_LAUNCH_ENTRYPOINT} \\./${FLY_LAUNCH_ENTRYPOINT}`));

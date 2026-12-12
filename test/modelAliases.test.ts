@@ -180,6 +180,27 @@ test('resolveLlmLabel - 7-step model resolution', async (t) => {
         assert.strictEqual(result.model, 'claude-opus-4-6', 'Should resolve to exact model from modelDefinitions');
     });
 
+    await t.test('the retired Claude Sonnet 4.5 label still resolves and runs on Sonnet 5.5', async () => {
+        for (const label of ['claude-sonnet45', 'llm-claude-sonnet45']) {
+            const result = await resolveLlmLabel(label);
+            assert.strictEqual(result.agentAlias, 'claude', label);
+            assert.strictEqual(result.model, 'claude-sonnet-5-5', label);
+        }
+        // Saved IDs and the explicit alias keep resolving to the retained entry
+        assert.strictEqual(resolveModelAlias('sonnet45'), 'claude-sonnet-4-5-20250929');
+        assert.strictEqual(getModelShortName('claude-sonnet-4-5-20250929'), 'Claude Sonnet 4.5');
+    });
+
+    await t.test('the retired Pi Devstral 2 label and saved ID run on Mistral Medium 3.5', async () => {
+        const medium = 'pi-openrouter/mistralai/mistral-medium-3-5';
+        for (const label of ['pi-devstral2', 'llm-pi-devstral2', 'pi-mistral-medium35']) {
+            const result = await resolveLlmLabel(label);
+            assert.strictEqual(result.agentAlias, 'pi', label);
+            assert.strictEqual(result.model, medium, label);
+        }
+        assert.strictEqual(resolveModelAlias('pi-openrouter/mistralai/devstral-2512'), medium);
+    });
+
     await t.test('Step 1: resolves exact githubLabel for antigravity models', async () => {
         // "antigravity-g3-flash-preview" should match the githubLabel "llm-antigravity-g3-flash-preview"
         const result = await resolveLlmLabel('antigravity-g3-flash-preview');

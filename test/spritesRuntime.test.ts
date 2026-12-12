@@ -1217,3 +1217,26 @@ test('a result read completing after the local lease deadline returns no data', 
     assert.equal(await read, null);
     await assert.rejects(run.release!(), /lease expired/);
 });
+
+test('a goal-boundary interrupt signals the spawned agent and returns its results; before spawn it never starts the agent', async () => {
+    const { AgentRunInterruptedBeforeStartError } = await import('../packages/core/src/agents/runtime/remoteRunStop.ts');
+    const { runtime, client, builder } = fixture();
+    client.setup = sprite => { sprite.hold = true; };
+    const running = runtime.start(builder.build());
+    while (!client.created[0]) await new Promise(resolve => setImmediate(resolve));
+    const sprite = client.created[0];
+    await sprite.launched.promise;
+    await new Promise(resolve => setImmediate(resolve));
+    running.interrupt!();
+    const result = await running.wait();
+    assert.equal(result.exitCode, 143);
+    assert.equal(result.interrupted, true);
+    await running.release!();
+
+    const launches = sprite.launches.length;
+    const early = runtime.start(builder.build());
+    early.interrupt!();
+    await assert.rejects(early.wait(), (error: Error) => error instanceof AgentRunInterruptedBeforeStartError);
+    await early.release!();
+    assert.equal(sprite.launches.length, launches, 'the interrupted run never launched the agent');
+});

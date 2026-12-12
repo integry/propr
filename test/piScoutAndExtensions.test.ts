@@ -19,7 +19,7 @@ after(async () => {
 });
 
 const FIXTURES = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures/pi');
-const MODEL = 'pi-openrouter/mistralai/devstral-2512';
+const MODEL = 'pi-openrouter/mistralai/mistral-medium-3-5';
 const PI_BUILTIN_TOOLS = ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls'];
 const TOKEN = 'tok-run-scoped-secret';
 const STDIO_SECRET = 'stdio-operator-secret';

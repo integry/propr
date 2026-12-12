@@ -296,6 +296,52 @@ test('on Sprites the probe runs on the login Sprite with the credentials copied 
     assert.deepEqual(getBundledStatusForAlias('codex'), { name: 'codex', usage: { fiveHour: { percentUsed: 3 } }, error: null });
 });
 
+test('a remote Claude measurement clears the recorded failure of the login it copied, and an error row does not', async () => {
+    const { claudeLoginFingerprint, memoryAgentAuthFailureStore, readAgentAuthFailure, recordClaudeLoginRejected, setAgentAuthFailureStore } =
+        await import('../packages/core/src/agents/credentials/agentAuthFailures.js');
+    setAgentAuthFailureStore(memoryAgentAuthFailureStore());
+    try {
+        useSprites(spriteStub());
+        const login = claudeLoginFingerprint(fs.readFileSync(path.join(claudeHome, '.credentials.json')));
+        // A run saw this login's refresh rejected; its access token is still current, so the pre-refresh does nothing.
+        assert.equal(await recordClaudeLoginRejected('claude', claudeHome, { source: 'run', login }), true);
+
+        providerAnswers.claude = { usage: {}, error: 'OAuth session expired' };
+        await refreshBundledStatuses({ force: true });
+        assert.ok(await readAgentAuthFailure('claude', login), 'an error row says nothing about the login');
+
+        delete providerAnswers.claude;
+        await refreshBundledStatuses({ force: true });
+        assert.equal(await readAgentAuthFailure('claude', login), undefined);
+    } finally {
+        setAgentAuthFailureStore(undefined);
+    }
+});
+
+test('a remote Claude measurement refused for an OAuth-expired login records the login it copied; other errors do not', async () => {
+    const { claudeLoginFingerprint, memoryAgentAuthFailureStore, readAgentAuthFailure, setAgentAuthFailureStore } =
+        await import('../packages/core/src/agents/credentials/agentAuthFailures.js');
+    setAgentAuthFailureStore(memoryAgentAuthFailureStore());
+    try {
+        useSprites(spriteStub());
+        const login = claudeLoginFingerprint(fs.readFileSync(path.join(claudeHome, '.credentials.json')))!;
+
+        providerAnswers.claude = { usage: {}, error: 'API Error: 429 rate_limit_error' };
+        await refreshBundledStatuses({ force: true });
+        providerAnswers.claude = { usage: {}, error: 'API Error: Connection error. getaddrinfo ENOTFOUND api.anthropic.com' };
+        await refreshBundledStatuses({ force: true });
+        assert.equal(await readAgentAuthFailure('claude', login), undefined);
+
+        // The access token is still current, so the pre-refresh passed; only the measurement is refused.
+        providerAnswers.claude = { usage: {}, error: 'Failed to authenticate: OAuth session expired and could not be refreshed' };
+        await refreshBundledStatuses({ force: true });
+        assert.equal((await readAgentAuthFailure('claude', login))?.source, 'probe');
+    } finally {
+        delete providerAnswers.claude;
+        setAgentAuthFailureStore(undefined);
+    }
+});
+
 /** Every file under `dir`, relative to it, with its mode and content. */
 function snapshotTree(dir: string): Record<string, { mode: number; content: string }> {
     const tree: Record<string, { mode: number; content: string }> = {};

@@ -119,14 +119,14 @@ describe('review input capacity resolution', () => {
         assert.equal(astra.safeInputTokens, 200800);
         assert.equal(astra.tokenizerProfile, 'openai-o200k');
 
-        // Codex 0.171.0 bundles GPT-6.1 Terra with a 500K default window.
+        // Codex 0.175.0 bundles GPT-6.1 Terra with a 500K default window.
         const terra = resolveReviewInputCapacity({ agentType: 'codex', model: 'gpt-6.1-terra' });
         assert.equal(terra.source, 'runtime-verified');
         assert.equal(terra.contextWindow, 500000);
         assert.equal(terra.runtimeOverheadReserve, 12000 + 50000);
         assert.equal(terra.safeInputTokens, 500000 - REVIEW_OUTPUT_TOKEN_RESERVE - 62000);
 
-        // Codex 0.171.0 bundles GPT-6.2 Astra with the GPT-6 Astra window and
+        // Codex 0.175.0 bundles GPT-6.2 Astra with the GPT-6 Astra window and
         // GPT-6.2 Sol and GPT-6.1 Sol with the 500K window of GPT-6.1 Terra.
         const astra62 = resolveReviewInputCapacity({ agentType: 'codex', model: 'gpt-6.2-astra' });
         assert.equal(astra62.source, 'runtime-verified');
@@ -166,11 +166,14 @@ describe('review input capacity resolution', () => {
     });
 
     test('applies a larger runtime reserve to catalog windows of unverified runtimes', () => {
-        const gemini = resolveReviewInputCapacity({ agentType: 'antigravity', model: 'antigravity-gemini-3.8-flash' });
-        assert.equal(gemini.source, 'catalog');
-        assert.equal(gemini.contextWindow, 1000000);
-        assert.equal(gemini.runtimeOverheadReserve, 100000);
-        assert.equal(gemini.safeInputTokens, 1000000 - 32000 - 100000);
+        // A saved route to discontinued Gemini 3.8 Flash runs on, and is sized as, Gemini 4 Hydrogen.
+        for (const model of ['antigravity-gemini-4-hydrogen', 'antigravity-gemini-3.8-flash', 'antigravity:antigravity-gemini-3.8-flash-high']) {
+            const gemini = resolveReviewInputCapacity({ agentType: 'antigravity', model });
+            assert.equal(gemini.source, 'catalog', model);
+            assert.equal(gemini.contextWindow, 1000000);
+            assert.equal(gemini.runtimeOverheadReserve, 100000);
+            assert.equal(gemini.safeInputTokens, 1000000 - 32000 - 100000);
+        }
     });
 
     test('never reports a safe capacity that consumes the output or runtime reserves', () => {

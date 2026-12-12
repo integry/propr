@@ -21,7 +21,7 @@ import { useDesktop } from '../../desktop/DesktopContext';
 import SettingsNavigation, { type SettingsNavigationSection } from './SettingsNavigation';
 import McpServerSection from './McpServerSection';
 import { useSettingsCategoryRoute } from './useSettingsCategoryRoute';
-import { agentExtensionSections, agentRuntimeSections, idleShutdownSections, maintenanceSections, settingsDataSections } from './settingsDataSections';
+import { aboutSections, agentExtensionSections, agentRuntimeSections, idleShutdownSections, maintenanceSections, settingsDataSections } from './settingsDataSections';
 import SettingsSaveStatusBar from './SettingsSaveStatusBar';
 
 const AdminSettingsPage: React.FC = () => {
@@ -120,6 +120,7 @@ const AdminSettingsPage: React.FC = () => {
             pr_review_context_model: settings.pr_review_context_model,
             pr_review_max_context_tokens: settings.pr_review_max_context_tokens,
             pr_review_context_budget_percent: settings.pr_review_context_budget_percent,
+            epic_review_sub_pr_coverage: settings.epic_review_sub_pr_coverage,
             pr_review_repository_access: settings.pr_review_repository_access
           }}
           summarizationSettings={summarizationSettings}
@@ -307,9 +308,7 @@ const AdminSettingsPage: React.FC = () => {
           settings={agentTankSettings}
           onChange={handleAgentTankChange}
           onBlur={triggerSettingsSave}
-          isAvailable={agentTankAvailable}
-          unavailableReason={agentTankUnavailableReason}
-          isCheckingStatus={agentTankCheckingStatus}
+          isAvailable={agentTankAvailable} unavailableReason={agentTankUnavailableReason} isCheckingStatus={agentTankCheckingStatus}
         />
       )
     },
@@ -346,7 +345,8 @@ const AdminSettingsPage: React.FC = () => {
       category: 'experimental',
       searchText: 'experimental features opt-in voice briefings microphone speech spoken listen briefing catch me up device account dashboard AI summary summaries activity overview summarization LLM cost enable disable desktop browser',
       content: <ExperimentalSettingsSection dashboardSummaryEnabled={settings.dashboard_summary_enabled === true} onDashboardSummaryChange={handleDashboardSummaryChange} />
-    }
+    },
+    ...aboutSections(user),
   ];
 
   return (

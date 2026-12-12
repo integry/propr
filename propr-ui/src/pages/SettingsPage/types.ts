@@ -22,6 +22,7 @@ export interface Settings {
   pr_review_max_context_tokens: number;
   pr_review_context_budget_percent: number;
   /** Read-only checkout of the reviewed head for reviewers: off, partial or always. */
+  epic_review_sub_pr_coverage: string;
   pr_review_repository_access: string;
   ultrafix_escalation_enabled: boolean;
   ultrafix_escalation_models: string[];

@@ -400,8 +400,8 @@ test('a custom App is recognised after bot-username detection fell back to the d
 
         // Once GitHub recovers, the gate retries detection instead of trusting the cached default.
         installationClient = { async request(route) {
-            assert.equal(route, 'GET /installation');
-            return { data: { app_slug: 'custom-app' } };
+            assert.equal(route, 'GET /app');
+            return { data: { slug: 'custom-app' } };
         } };
         const github = fakeGitHub({ workflowByRef: {}, files: [{ filename: '.propr/workflow.yml' }], headSha: 'h3', baseRef: 'main', headRef: 'f', autoMerge: customArmed });
         const result = await reevaluateArmedAutoMergeOnNewHead({ owner: 'acme', repo: 'repo', prNumber: 70, log }, { octokit: github.octokit, database });

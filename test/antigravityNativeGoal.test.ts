@@ -172,9 +172,10 @@ describe('Antigravity native goal protocol', () => {
             if (segments[0]?.result?.status === 'success' && ++completionLoads === 2) evidenceError = 'Conflicting Antigravity model efforts';
             return snapshot;
         };
-        state.snapshot.pendingInputs = [{ id: 'pending', message: 'follow up', createdAt: '2026-10-03T00:00:00Z' }];
         const wrapped: StartAntigravitySegment = async (message, options) => {
             const segment = await start(message, options);
+            // Queued while the invocation runs, so the goal completes before it can be delivered.
+            state.snapshot.pendingInputs = [{ id: 'pending', message: 'follow up', createdAt: '2026-10-03T00:00:00Z' }];
             Object.defineProperty(segment, 'protocolError', { get: () => evidenceError });
             return segment;
         };

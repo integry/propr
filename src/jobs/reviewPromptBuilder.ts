@@ -8,7 +8,7 @@
 
 import { ADDRESSED_FINDINGS_REVIEW_GUIDANCE, DECLINED_FINDINGS_REVIEW_GUIDANCE, DEFAULT_REVIEW_GUIDANCE, EPIC_INTEGRATION_REVIEW_GUIDANCE, formatAcceptanceCriteriaList, MAX_LINKED_ISSUES_ACCEPTANCE_CRITERIA, REPOSITORY_RELATIVE_SUMMARY_PATHS, type AcceptanceCriterion } from '@propr/shared';
 import { assemblePRDiff, type PRDiffStats, type PreparedPRDiff } from './prDiffFormatting.js';
-import { assembleChangesSinceReview, DiffSectionTrimmer, PR_DIFF_SHOWN_ELSEWHERE_MARKER, PR_DIFF_TRUNCATION_MARKER, SECTION_BOUNDARY_SLACK_TOKENS, type ChangesSinceReviewBudgetInput } from './reviewDiffSelection.js';
+import { assembleChangesSinceReview, prioritizeUnreviewedFiles, DiffSectionTrimmer, PR_DIFF_SHOWN_ELSEWHERE_MARKER, PR_DIFF_TRUNCATION_MARKER, SECTION_BOUNDARY_SLACK_TOKENS, type ChangesSinceReviewBudgetInput } from './reviewDiffSelection.js';
 import { REVIEW_FINDING_CATEGORIES } from './reviewFindingCategory.js';
 import { ReviewTokenEstimator } from './reviewTokenEstimator.js';
 import { trimReviewTextSection } from './reviewTextSectionTrim.js';
@@ -328,8 +328,8 @@ export function buildReviewPrompt(options: ReviewPromptOptions): string {
 **REQUIRED OUTPUT FORMAT (full details at the end of this prompt):**
 Your response MUST contain exactly four markdown sections, in this order:
 1. \`## Overall Evaluation\`
-2. \`## Actionable Findings\` — structured merge blockers with IDs F1, F2, ...
-3. \`## Suggestions and Follow-ups\` — non-blocking items with IDs S1, S2, ...
+2. \`## Actionable Findings\` — structured merge blockers with IDs \`### F1:\`, \`### F2:\`, ... (or the exact line \`No actionable findings.\`). Every \`### F#:\` record MUST use ONLY these exact unindented field keys: \`- **category:**\`, \`- **violatedRequirement:**\`, \`- **evidence:**\`, \`- **introducedByPR:**\` (must be \`true — <brief explanation>\`, never bare \`true\`), \`- **requiredForMerge:**\`, \`- **minimumCorrection:**\`${options.declinedFindings !== undefined ? ' (optional `- **reraises:**`)' : ''}. Never invent other keys such as \`Severity\`, \`Location\`, or \`Details\`.
+3. \`## Suggestions and Follow-ups\` — non-blocking items with IDs \`### S1:\`, \`### S2:\`, ... followed by a concise paragraph (or the exact line \`No suggestions.\`).
 4. \`## Score\` — ending with the exact line \`Score: N/10\`
 Do not omit any section; the **Score** section is mandatory. The detailed instructions for each section appear at the very end of this prompt — follow them exactly. (This format is restated here because the diff below can be long.)
 
@@ -380,7 +380,7 @@ Use sequential IDs and this exact record shape for every blocker:
 - **category:** one of ${CATEGORY_LIST}
 - **violatedRequirement:** The original requirement, acceptance criterion, or correctness/safety invariant of changed behavior that is violated
 - **evidence:** \`changed/file.ts:123\` — trigger, ordered failure sequence, observable consequence, why existing protections do not prevent it, and how it was verified
-- **introducedByPR:** true — why this PR introduced or exposed the problem
+- **introducedByPR:** true — why this PR introduced or exposed the problem (required explanation; never write bare \`true\`)
 - **requiredForMerge:** true
 - **minimumCorrection:** the smallest correction that removes the demonstrated failure
 
@@ -394,7 +394,7 @@ Use sequential IDs and this exact record shape for every blocker:
 
 For a \`requirement\`, \`tests\`, \`complexity\`, or \`style\` blocker, the demonstrated failure is that concrete gap: cite the requirement, objective text, or repository rule, cite the changed code, and state what merging it as is would leave behind. Do not invent a runtime failure sequence for it.
 
-**Field layout.** Start every field on its own unindented \`- **field:**\` line. A field may continue on the following lines when that makes it easier to read: indent every continuation line by two spaces, separate paragraphs with a blank line, and use indented numbered (\`1.\`) or bulleted (\`-\`) lists. Inline code and links are fine. Only unindented \`- **field:**\` lines, \`### F#\` headings, and \`## \` section headings are structural; indented text always belongs to the current field. Any other unindented line inside a finding — an unindented list item, heading, table, or stray paragraph — makes the whole review invalid, so never outdent continuation text. Do not add headings or tables inside a field. Keep simple fields on one line.
+**Field layout.** Start every field on its own unindented \`- **field:**\` line using ONLY the exact keys shown above (\`category\`, \`violatedRequirement\`, \`evidence\`, \`introducedByPR\`, \`requiredForMerge\`, \`minimumCorrection\`${options.declinedFindings !== undefined ? ', optional `reraises`' : ''}) — never invent extra keys such as \`Severity\`, \`Location\`, or \`Details\`, because any unknown field key rejects the entire review. A field may continue on the following lines when that makes it easier to read: indent every continuation line by two spaces, separate paragraphs with a blank line, and use indented numbered (\`1.\`) or bulleted (\`-\`) lists. Inline code and links are fine. Only unindented \`- **field:**\` lines, \`### F#\` headings, and \`## \` section headings are structural; indented text always belongs to the current field. Any other unindented line inside a finding — an unindented list item, heading, table, or stray paragraph — makes the whole review invalid, so never outdent continuation text. Do not add headings or tables inside a field. Keep simple fields on one line.
 
 **Demonstrated failure — required inside the evidence field.** Show the failure instead of naming its possibility; this is content the evidence must carry, not a per-finding checklist of headings. Start with a concise code reference — the exact changed-file path with line or symbol — then give the ordered failure sequence, then short explanatory paragraphs only where needed. The evidence field must carry: (1) the specific starting conditions or trigger that reach the changed code; (2) the ordered steps that produce the failure, grounded in this diff and the supplied context, written as an indented numbered list (\`1.\`, \`2.\`, \`3.\`) beneath the code reference; (3) the observable user impact, or the incorrect persistent or external state that remains; (4) why the protections already present — validation, locks, leases, heartbeats, transactions, retries, existing tests — do not prevent this exact sequence; and (5) verification provenance, labelled explicitly: ${executedProvenance}, \`static trace:\` for reasoning over the supplied code, \`proposed regression:\` for a scenario you propose but did not run. Executing a test is not required to establish a blocker, but never word an unexecuted scenario as though it had been run. A simple finding may need only a one-line reference, a short sequence, and one sentence; do not pad it.
 
@@ -457,6 +457,8 @@ type TrimmableKey = 'relatedContext' | 'commentHistory' | 'fileContents' | 'prDi
  * review request and operator instructions only once everything else is gone.
  * The changes since the previous review are what a re-review must judge first,
  * so they outlast the full diff, which may skip the files they show in full.
+ * A repeat epic review can reverse that order if recent, already credited
+ * code would otherwise crowd out uncovered paths (prioritizeUnreviewedFiles).
  * The epic seam lists are navigation aids for the diff and go right after them.
  * Findings carried from issue reviews are leads, not scope: they go after the
  * seams and before the objective and the epic plan. Declined findings follow
@@ -472,12 +474,13 @@ type TrimmableKey = 'relatedContext' | 'commentHistory' | 'fileContents' | 'prDi
  * outlast the original objective they amend, and are listed newest first so a
  * prefix trim keeps the latest requested behavior.
  */
-const TRIM_ORDER: ReadonlyArray<readonly [TrimmableKey, string]> = [
+const PR_DIFF = ['prDiff', 'PR diff'] as const;
+const RECENT_DIFF = ['changesSinceReview', 'changes since the previous review'] as const;
+const trimOrder = (recentFirst = false): ReadonlyArray<readonly [TrimmableKey, string]> => [
     ['relatedContext', 'related unchanged context'],
     ['commentHistory', 'comment history'],
     ['fileContents', 'changed file contents'],
-    ['prDiff', 'PR diff'],
-    ['changesSinceReview', 'changes since the previous review'],
+    ...(recentFirst ? [RECENT_DIFF, PR_DIFF] : [PR_DIFF, RECENT_DIFF]),
     ['epicSeams', 'epic seam files and unreviewed commits'],
     ['epicCarriedFindings', 'unresolved findings from issue reviews'],
     ['declinedFindings', 'declined findings'],
@@ -544,24 +547,19 @@ export interface ReviewPromptBudgetResult {
     ioGuardOmittedFiles: string[];
 }
 
-interface BudgetSelection {
+interface BudgetSelection extends Pick<ReviewPromptBudgetResult, 'trimmedSections' | 'prDiffTruncated' | 'budgetOmittedFiles' | 'sectionTokens'> {
     mutable: ReviewPromptOptions;
-    trimmedSections: ReviewPromptSectionTrim[];
-    prDiffTruncated: boolean;
-    budgetOmittedFiles: string[];
-    sectionTokens: Record<string, number>;
     trimmableRemaining: boolean;
 }
 
-interface SelectionInputs {
+interface SelectionInputs extends ReviewPromptBudgetOptions {
     options: ReviewPromptOptions;
     analysisPromptSuffix: string;
     estimator: ReviewTokenEstimator;
-    preparedDiff?: PreparedPRDiff;
-    changesSinceReview?: ChangesSinceReviewBudgetInput;
 }
 
-function selectWithinBudget(inputs: SelectionInputs, target: number): BudgetSelection {
+function selectWithinBudget(inputs: SelectionInputs, target: number, recentFirst: boolean): BudgetSelection {
+    const order = trimOrder(recentFirst);
     const { options, analysisPromptSuffix, estimator, preparedDiff } = inputs;
     // Without a previous head the section is not rendered, so its prepared diff is ignored.
     const changesSinceReview = options.changesSinceReviewHead ? inputs.changesSinceReview : undefined;
@@ -571,7 +569,7 @@ function selectWithinBudget(inputs: SelectionInputs, target: number): BudgetSele
 
     const emptied: ReviewPromptOptions = { ...mutable };
     // An absent epic plan, declined or addressed findings list stays absent: emptying it would add its fixed guidance to the scaffold.
-    for (const [key] of TRIM_ORDER) if (!PRESENCE_KEYS.has(key) || emptied[key] !== undefined) emptied[key] = '';
+    for (const [key] of order) if (!PRESENCE_KEYS.has(key) || emptied[key] !== undefined) emptied[key] = '';
     const scaffoldTokens = estimator.estimate(`${buildReviewPrompt(emptied)}${analysisPromptSuffix}`, { cache: false });
     const wrappers = new Map<TrimmableKey, number>();
     const wrapperTokens = (key: TrimmableKey): number => {
@@ -585,7 +583,7 @@ function selectWithinBudget(inputs: SelectionInputs, target: number): BudgetSele
         value ? wrapperTokens(key) + estimator.estimate(value) : 0;
 
     let total = scaffoldTokens;
-    for (const [key] of TRIM_ORDER) total += sectionCost(key, mutable[key]);
+    for (const [key] of order) total += sectionCost(key, mutable[key]);
 
     const trimmedSections: ReviewPromptSectionTrim[] = [];
     const diffTrimmer = new DiffSectionTrimmer(estimator, preparedDiff, changesSinceReview);
@@ -602,7 +600,7 @@ function selectWithinBudget(inputs: SelectionInputs, target: number): BudgetSele
         if (prDiffTrim) prDiffTrim.keptTokens = revised ? estimator.estimate(revised) : 0;
     };
 
-    for (const [key, label] of TRIM_ORDER) {
+    for (const [key, label] of order) {
         const current = mutable[key];
         if (total <= target || !current) continue;
         const currentCost = sectionCost(key, current);
@@ -621,10 +619,10 @@ function selectWithinBudget(inputs: SelectionInputs, target: number): BudgetSele
     }
 
     const sectionTokens: Record<string, number> = { scaffold: scaffoldTokens };
-    for (const [key] of TRIM_ORDER) {
+    for (const [key] of order) {
         if (mutable[key]) sectionTokens[key] = estimator.estimate(mutable[key]!);
     }
-    const trimmableRemaining = TRIM_ORDER.some(([key]) => !!mutable[key] && mutable[key] !== PR_DIFF_TRUNCATION_MARKER && mutable[key] !== PR_DIFF_SHOWN_ELSEWHERE_MARKER);
+    const trimmableRemaining = order.some(([key]) => !!mutable[key] && mutable[key] !== PR_DIFF_TRUNCATION_MARKER && mutable[key] !== PR_DIFF_SHOWN_ELSEWHERE_MARKER);
     return {
         mutable,
         trimmedSections,
@@ -671,7 +669,8 @@ export function buildReviewPromptWithinBudget(
     let estimatedTokens = 0;
 
     for (let attempt = 0; attempt < MAX_FIT_ATTEMPTS; attempt += 1) {
-        const selection = selectWithinBudget({ options, analysisPromptSuffix, estimator, preparedDiff, changesSinceReview }, target);
+        const selection = prioritizeUnreviewedFiles(preparedDiff?.subReviewFiles, options.changesSinceReviewHead ? changesSinceReview : undefined,
+            recentFirst => selectWithinBudget({ options, analysisPromptSuffix, estimator, preparedDiff, changesSinceReview }, target, recentFirst));
         const prompt = buildReviewPrompt(selection.mutable);
         estimatedTokens = estimator.estimate(`${prompt}${analysisPromptSuffix}`, { cache: false });
         if (estimatedTokens <= maxContextTokens) {
@@ -690,7 +689,7 @@ export function buildReviewPromptWithinBudget(
         // Every trimmable section is already gone: what remains is the
         // mandatory instruction scaffolding plus the runtime suffix.
         if (!selection.trimmableRemaining) break;
-        target -= estimatedTokens - maxContextTokens + SECTION_BOUNDARY_SLACK_TOKENS * TRIM_ORDER.length;
+        target -= estimatedTokens - maxContextTokens + SECTION_BOUNDARY_SLACK_TOKENS * trimOrder().length;
     }
 
     // Returning the remaining prompt would hand the reviewer an oversized

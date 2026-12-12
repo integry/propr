@@ -76,6 +76,8 @@ set -e
 [ -z "\${${WORKSPACE_TRANSPORT_TOKEN_ENV}:-}" ] || { echo "token leaked into agent" >&2; exit 42; }
 grep -rq "${TOKEN}" .git && { echo "token persisted in .git" >&2; exit 43; }
 cat > prompt.seen
+[ -z "\${AGENT_EXPECT:-}" ] || [ -f "\$AGENT_EXPECT" ] || { echo "carried work missing" >&2; exit 44; }
+[ -z "\${AGENT_DELETE:-}" ] || rm -f "\$AGENT_DELETE"
 echo changed > a.txt
 rm remove-me.txt
 echo new > new.txt
@@ -473,6 +475,38 @@ test('clone mode refuses a dirty worktree before publishing anything or minting 
     write(path.join(f.worktree, 'a.txt'), 'local edit\n');
     await assert.rejects(f.transport.prepare(runSpec(f)), /uncommitted changes/);
     assert.equal(remoteRunRefs(f), '');
+    assert.deepEqual(f.minted, []);
+});
+
+test('a goal step carries the worktree\'s uncommitted work into the clone and applies its result over it', async () => {
+    const f = fixture();
+    write(path.join(f.worktree, 'a.txt'), 'earlier step\n');
+    write(path.join(f.worktree, 'carried.txt'), 'kept by the run\n');
+    write(path.join(f.worktree, 'carried-gone.txt'), 'deleted by the run\n');
+    const spec = runSpec(f, { env: { AGENT_EXPECT: 'carried.txt', AGENT_DELETE: 'carried-gone.txt' } });
+    spec.workspace.carryUncommitted = true;
+    const runtime = localRuntime(f);
+    const result = await runWithWorkspaceTransport(runtime, spec, { stdinData: 'next step' }, { transport: f.transport });
+    assert.equal(result.exitCode, 0, result.stderr);
+    const carriedBase = runtime.started[0].spec.workspace.clone!.baseCommit;
+    assert.notEqual(carriedBase, f.base);
+    assert.equal(git(f.worktree, 'rev-parse', `${carriedBase}^`), f.base, 'the carried work sits on the worker HEAD');
+    // The worker's branch and HEAD are unchanged; the carried and new work are both uncommitted.
+    assert.equal(git(f.worktree, 'rev-parse', 'HEAD'), f.base);
+    assert.equal(fs.readFileSync(path.join(f.worktree, 'a.txt'), 'utf8'), 'changed\n');
+    assert.equal(fs.readFileSync(path.join(f.worktree, 'carried.txt'), 'utf8'), 'kept by the run\n');
+    assert.ok(!fs.existsSync(path.join(f.worktree, 'carried-gone.txt')), 'a carried file the run deleted is removed');
+    assert.deepEqual(git(f.worktree, 'status', '--porcelain').split('\n').sort(), [' D remove-me.txt', ' M a.txt', '?? carried.txt', '?? new.txt', '?? prompt.seen']);
+    assert.equal(git(f.worktree, 'diff', '--cached', '--name-only'), '', 'the index stays at HEAD');
+    assert.equal(remoteRunRefs(f), '', 'temporary refs are deleted');
+});
+
+test('uncommitted work is not carried for a run whose agent owns git', async () => {
+    const f = fixture();
+    write(path.join(f.worktree, 'a.txt'), 'local edit\n');
+    const spec = runSpec(f, { gitWritable: true });
+    spec.workspace.carryUncommitted = true;
+    await assert.rejects(f.transport.prepare(spec), /uncommitted changes/);
     assert.deepEqual(f.minted, []);
 });
 

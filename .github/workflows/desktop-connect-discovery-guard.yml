@@ -110,8 +110,18 @@ jobs:
       - name: Install native Linux package and credential tools
         if: matrix.platform == 'linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes cpio dbus-x11 fakeroot gnome-keyring libsecret-1-0 rpm zip
+          # Ubuntu ports mirrors occasionally advertise package versions whose
+          # .debs are not yet published (404 during mirror sync). Refresh the
+          # index and retry instead of failing the packaged Connect job.
+          for attempt in 1 2 3; do
+            if sudo apt-get update && \
+               sudo apt-get install --yes -o Acquire::Retries=3 cpio dbus-x11 fakeroot gnome-keyring libsecret-1-0 rpm zip; then
+              exit 0
+            fi
+            echo "apt install attempt ${attempt} failed; retrying after mirror refresh" >&2
+            sleep $((attempt * 30))
+          done
+          exit 1
 
       - name: Verify encoded Windows PowerShell ACL helper success streams
         if: matrix.platform == 'win32'

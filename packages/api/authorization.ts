@@ -130,7 +130,9 @@ export function authenticatedUserResponse(
         id: user.id,
         login: user.login,
         username: user.username,
-        displayName: user.displayName,
+        // GitHub accounts without a public profile name report no display name;
+        // fall back to the login so the field is always a usable label.
+        displayName: user.displayName || user.login || user.username,
         email: user.email,
         avatarUrl: user.avatarUrl,
         role: authorization.role,

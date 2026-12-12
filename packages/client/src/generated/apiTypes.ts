@@ -873,6 +873,153 @@ export interface ExtensionSelection {
   revision: number;
 }
 
+/** What a rollback from the running version does to the database. */
+export type FlyRollbackDatabase = {
+  kind: "compatible";
+} | {
+  kind: "restore";
+  /** When the running version copied the database, right before migrating it. */
+  snapshotTakenAt: string;
+  /** Migrations applied since, which the image rolled back to does not have. */
+  migrations: string[];
+} | {
+  kind: "unavailable";
+  migrations: string[];
+} | {
+  kind: "unknown";
+  reason: string;
+};
+
+/** A short-lived Machine on the previous image that rolls the instance back if the new image never comes up. */
+export interface FlyRollbackGuard {
+  /** The guard Machine; address it with the `fly-force-instance-id` header. */
+  machineId: string;
+  /** The app address the guard answers on (`https://<app>.fly.dev`). */
+  url: string;
+  /** One-time key for `POST <url>/api/updates/fly/guard/rollback` with body `{ key }`. Only its hash leaves this response. */
+  key: string;
+  /** When the guard stops offering the rollback. */
+  expiresAt: string;
+}
+
+/** Prepare a Fly rollback. */
+export interface FlyRollbackPrepareRequest {
+  /** Restore the database copy taken before the update when the image rolled back to cannot start on the migrated database (`fly.rollbackDatabase.kind` is `restore`). Changes made since are discarded. */
+  restoreDatabase?: boolean;
+}
+
+/** The rollback was checked and its watching guard started; nothing restarted yet. */
+export interface FlyRollbackPrepared {
+  /** Names the rollback for `POST /api/admin/updates/fly/rollback` (and `DELETE /api/admin/updates/fly/prepare`). */
+  operationId: string;
+  plan: {
+    fromImage: string;
+    toImage: string;
+    fromVersion: string | null;
+    toVersion: string | null;
+  };
+  /** The guard Machine that watches the rollback (see `FlyUpdateAccepted.guard`). Keep it before starting the rollback: the answer to the start may never arrive. Null when it could not start. */
+  guard: FlyRollbackGuard | null;
+  /** When the prepared rollback lapses unless started; its guard is then removed. */
+  expiresAt: string;
+  pinNote: string;
+}
+
+/** Roll back a Fly self-update. */
+export interface FlyRollbackRequest {
+  /** The `operationId` that `POST /api/admin/updates/fly/rollback/prepare` returned. Without it the rollback is prepared and started in this request, and its guard arrives only with an answer the restart may cut off. */
+  operationId?: string;
+  /** Restore the database copy taken before the update when the image rolled back to cannot start on the migrated database (`fly.rollbackDatabase.kind` is `restore`). Changes made since are discarded. */
+  restoreDatabase?: boolean;
+}
+
+/** Fly accepted the rollback and restarts the Machine. Poll the guard (or, without one, `GET /api/admin/updates`) until the rollback ends. */
+export interface FlyUpdateAccepted {
+  update: FlyUpdateRecord;
+  /** A guard Machine on the image rolled back from that watches the rollback: `POST <url>/api/updates/fly/guard/rollback/status` with body `{ key }` answers `{ rollback: { phase: rolling_back | rolled_back | failed, image, message? } }` from the Machines API and /health, also when the image rolled back to predates `currentVersion` and this endpoint. Null when it could not start. */
+  guard: FlyRollbackGuard | null;
+  pinNote: string;
+}
+
+/** The prepared update is gone (or was already). */
+export interface FlyUpdateCancelled {
+  prepared: boolean;
+}
+
+/** Prepare a Fly self-update. */
+export interface FlyUpdatePrepareRequest {
+  /** A stable release (`X.Y.Z`) or a development build (`dev-<full sha>`) to install; the latest of `channel` when omitted. A stable release over a stable release must be newer; any move involving a development build must contain the running commit in git history. */
+  version?: string;
+  /** `dev`: the latest nightly build of main. Default `stable`. */
+  channel?: "stable" | "dev";
+  /** The administrator confirmed installing an unreleased development build (required for one: `DEVELOPMENT_CONFIRMATION_REQUIRED` otherwise). */
+  confirmDevelopment?: boolean;
+}
+
+/** The update was checked and its rollback guard started; nothing restarted yet. */
+export interface FlyUpdatePrepared {
+  /** Names the update for `POST /api/admin/updates/fly` (and `DELETE /api/admin/updates/fly/prepare`). */
+  operationId: string;
+  plan: {
+    fromImage: string;
+    toImage: string;
+    fromVersion: string | null;
+    toVersion: string;
+  };
+  /** Keep it before starting the update: the answer to the start may never arrive (Fly stops the instance as it switches). The guard rolls the update back by itself when the new version exits 3 times or does not report healthy within 10 minutes of the switch; `POST <url>/api/updates/fly/guard/rollback/status` with body `{ key }` also answers `update: { switched, exits, autoRollback: { reason, dueInMs, close } | null, canKeepWaiting }`, and `POST <url>/api/updates/fly/guard/keep-waiting` moves the automatic rollback 10 minutes later, once. Null when the instance has no HTTP service the guard could answer on. */
+  guard: FlyRollbackGuard | null;
+  /** When the prepared update lapses unless started; its guard is then removed. */
+  expiresAt: string;
+  pinNote: string;
+}
+
+/** The last Fly self-update or rollback, kept on the data volume. */
+export interface FlyUpdateRecord {
+  /** `replaced`: a later deploy (a fly.toml pinning an older image) put the Machine back on an older image. */
+  phase: "restarting" | "completed" | "failed" | "rolling_back" | "rolled_back" | "replaced";
+  /** Whether the record is an update or a rollback. */
+  action?: "update" | "rollback";
+  fromImage: string;
+  toImage: string;
+  fromVersion: string | null;
+  toVersion: string | null;
+  startedAt: string;
+  finishedAt?: string;
+  message?: string;
+  /** Set on an update when a rollback started switching the Machine back from its image. */
+  rolledBackAt?: string;
+  /** Set when the rollback guard rolled the update back by itself. */
+  automaticRollback?: {
+    /** Why, worded to follow "because": the new version crashed N times on boot, or was not healthy within 10 minutes. */
+    reason: string;
+    at: string;
+  };
+  /** Where the database the rollback replaced (the one the new version left) is kept on the volume, when the copy from before the update was restored. */
+  keptDatabase?: string;
+  /** Administrators are still to be notified of this outcome (by the next boot that can). */
+  notifyPending?: boolean;
+}
+
+/** Start a prepared Fly self-update. */
+export interface FlyUpdateRequest {
+  /** The `operationId` that `POST /api/admin/updates/fly/prepare` returned. */
+  operationId: string;
+}
+
+/** Fly accepted the update and restarts the Machine. Poll `GET /api/admin/updates` until `currentVersion` reports the new version; if it never does, roll back through `guard`. */
+export interface FlyUpdateStarted {
+  update: FlyUpdateRecord;
+  /** The guard the prepare returned; null when the instance has no HTTP service the guard could answer on. */
+  guard: FlyRollbackGuard | null;
+  pinNote: string;
+}
+
+/** Store the token the Machine updates itself with. */
+export interface FlyUpdateTokenRequest {
+  /** App-scoped deploy token from `fly tokens create deploy -a <app>`. Checked to reach this Machine, then stored encrypted on the volume. Its scope is not verified: an organization token passes the same check. */
+  token: string;
+}
+
 export interface FollowupHandoffDetail {
   status: FollowupHandoffStatus;
 }
@@ -968,6 +1115,18 @@ export interface FollowupHandoffStatus {
 /** Liveness probe result. */
 export interface Health {
   status: "ok";
+  /** The running ProPR version (`X.Y.Z`, or `dev-<full sha>` on a nightly development build); the Fly self-update compares it after the restart. */
+  version?: string;
+  /** What the running image was built from. */
+  build?: {
+    channel: "stable" | "dev";
+    packageVersion: string;
+    sha: string | null;
+    builtAt: string | null;
+    /** `0.9.4`, or `dev @ abc1234 (2026-12-09)`. */
+    label: string;
+  };
+  [key: string]: unknown;
 }
 
 /** Idle shutdown setting and live status. */
@@ -2097,6 +2256,115 @@ export interface PluginWebhooksResponse {
   keyCreatedBy: string | null;
 }
 
+/** Running and latest ProPR version, and the Fly self-update state. */
+export interface ProprUpdateStatus {
+  /** Whether the release check runs. Off with `PROPR_UPDATE_CHECK=off` or `PROPR_AIR_GAPPED=1`. */
+  enabled: boolean;
+  disabledReason: string | null;
+  /** The running version: `X.Y.Z`, or `dev-<full sha>` on a development build. */
+  currentVersion: string;
+  /** What the running image was built from. */
+  build: {
+    channel: "stable" | "dev";
+    packageVersion: string;
+    sha: string | null;
+    builtAt: string | null;
+    /** For people: `0.9.4`, or `dev @ abc1234 (2026-12-09)`. */
+    label: string;
+  };
+  /** The development channel (nightly builds of main); null when not offered. */
+  dev: {
+    enabled: boolean;
+    /** The latest nightly build of main (what `docker.io/propr/app:dev` names); null when none was read. */
+    latest: {
+      /** `dev-<full sha>`. */
+      version: string;
+      sha: string;
+      builtAt: string | null;
+    } | null;
+    /** The move from the running build to `latest`. */
+    move: {
+      /** The version moved to: a stable `X.Y.Z` release or a development build `dev-<full sha>`. */
+      target: string;
+      /** Git ancestry allows the move: the target contains the running commit. */
+      allowed: boolean;
+      /** Why the move is refused; null when allowed. `dev_not_in_release`: the release does not contain the running dev commit, so the database may hold migrations it lacks (wait for the next release). */
+      problem: {
+        code: "same_version" | "not_a_version" | "not_descendant" | "dev_not_in_release";
+        message: string;
+      } | null;
+      /** Commits the target is ahead of the running build. */
+      aheadBy: number;
+      /** The GitHub page listing the commits between the running build and the target. */
+      compareUrl: string;
+    } | null;
+    /** On a development build: the move to the latest stable release. */
+    stableMove: {
+      /** The version moved to: a stable `X.Y.Z` release or a development build `dev-<full sha>`. */
+      target: string;
+      /** Git ancestry allows the move: the target contains the running commit. */
+      allowed: boolean;
+      /** Why the move is refused; null when allowed. `dev_not_in_release`: the release does not contain the running dev commit, so the database may hold migrations it lacks (wait for the next release). */
+      problem: {
+        code: "same_version" | "not_a_version" | "not_descendant" | "dev_not_in_release";
+        message: string;
+      } | null;
+      /** Commits the target is ahead of the running build. */
+      aheadBy: number;
+      /** The GitHub page listing the commits between the running build and the target. */
+      compareUrl: string;
+    } | null;
+    /** What an administrator confirms before moving to a development build. */
+    warning: string;
+    checkedAt: string | null;
+    error: string | null;
+  } | null;
+  /** Latest stable release on GitHub, cached for six hours. */
+  latest: {
+    /** Stable `X.Y.Z` release version. */
+    version: string;
+    releaseNotesUrl: string;
+    publishedAt: string | null;
+  } | null;
+  updateAvailable: boolean;
+  checkedAt: string | null;
+  error: string | null;
+  fly: {
+    /** One-click update is offered: the instance runs on a Fly Machine. */
+    supported: boolean;
+    reason: string | null;
+    app: string | null;
+    machineId: string | null;
+    imageRef: string | null;
+    dashboardLaunch: boolean;
+    token: {
+      configured: boolean;
+      sources: Array<"fly_secret" | "volume" | "idle_stop_token">;
+    };
+    lastUpdate: FlyUpdateRecord | null;
+    /** The image a rollback switches back to, chosen as the rollback chooses it: the previous image in the Machine metadata (written by an update from Settings or `propr deploy fly --update`), else what the last record still owes; null when none (a completed rollback consumed it). */
+    rollbackImage: string | null;
+    /** What rolling back to `rollbackImage` does to the database; null without a rollback image or when it could not be read. */
+    rollbackDatabase: FlyRollbackDatabase | null;
+    pinNote: string;
+  };
+  /** What a restart would interrupt, from the idle detector's current status, for a warning before the update; nothing waits for it or holds it back. Null when no status from the last two minutes is published. */
+  runningWork: {
+    /** Work an update or rollback restart interrupts, as the idle detector last saw it. */
+    running: {
+      signal: string;
+      detail: string;
+    }[];
+    /** Work sources the idle detector could not read. */
+    unreadable: {
+      signal: string;
+      detail: string;
+    }[];
+    /** When the idle detector looked. */
+    checkedAt: string;
+  } | null;
+}
+
 /** Read-only readiness verdict of one pull request. Evaluating it never writes to GitHub or Redis, never updates the branch or merges, and never changes auto-merge state. */
 export interface PullRequestReadiness {
   repository: string;
@@ -2544,6 +2812,12 @@ export interface UpdatePlannerDraftRequest {
   /** The settings a `generate_and_start` plan starts with; replaces the stored ones. The REST start runs an epic in sequence or as a graph: a sequential epic advances as `epicAdvanceOn` says (on any terminal outcome when omitted), a graph only on merge. `epicExecution` `parallel`, and `epicAdvanceOn` `terminal` with a graph, are refused with `PLAN_DEFERRED_GENERATION_INVALID`. */
   executionSettings?: PlanDeferredExecutionSettings;
   [key: string]: unknown;
+}
+
+/** Query parameters of `cancelFlyUpdate`. */
+export interface FlyUpdateCancelQuery {
+  /** The `operationId` the prepare returned. */
+  operationId: string;
 }
 
 /** Query parameters of `deleteTask`, `deleteTaskLegacyPath`. */

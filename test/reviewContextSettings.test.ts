@@ -75,6 +75,17 @@ describe('PR review context setting validation', () => {
         assert.equal(reviewContextBudgetSettingsResponse({ pr_review_repository_access: 'partial' }).pr_review_repository_access, 'partial');
     });
 
+    test('epic sub-review setting defaults on; invalid and legacy values cannot opt in', async () => {
+        const { reviewContextBudgetSettingsResponse: read } = await import('../packages/api/routes/configRoutesSettings.js');
+        assert.equal(read({}).epic_review_sub_pr_coverage, 'on');
+        for (const invalid of [null, true, ['on'], 'maybe']) {
+            assert.equal(read({ epic_review_sub_pr_coverage: invalid }).epic_review_sub_pr_coverage, 'off');
+            const result = await saveSettingsWithRollback({ settings: { epic_review_sub_pr_coverage: invalid }, ...unusedDependencies });
+            assert.equal(result.status, 400);
+        }
+        assert.equal(read({ epic_review_sub_pr_coverage: 'off' }).epic_review_sub_pr_coverage, 'off');
+    });
+
     test('reports context-scout model validation errors using the context setting name', async () => {
         const result = await saveSettingsWithRollback({
             settings: { pr_review_context_model: 'invalid model' },

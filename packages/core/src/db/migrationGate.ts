@@ -108,17 +108,31 @@ export class DatabaseNewerThanCodeError extends Error {
     }
 }
 
+/** The migration files `directory` ships, by name. */
+export async function listShippedMigrations(directory: string): Promise<string[]> {
+    return (await readdir(directory)).filter(name => MIGRATION_FILE.test(name)).sort();
+}
+
+/** The migrations the database records as applied, in application order; none for a blank database. */
+export async function listAppliedMigrations(
+    database: AppliedMigrationSource,
+    tableName = 'knex_migrations',
+): Promise<string[]> {
+    // A blank database has no migration table yet; knex creates it on first run.
+    if (!(await database.schema.hasTable(tableName))) return [];
+    return (await database.select('name').from(tableName)).map(row => row.name);
+}
+
 /** Applied migration names that are missing from `directory`, in application order. */
 export async function findNewerMigrations(
     database: AppliedMigrationSource,
     directory: string,
     tableName = 'knex_migrations',
 ): Promise<string[]> {
-    // A blank database has no migration table yet; knex creates it on first run.
-    if (!(await database.schema.hasTable(tableName))) return [];
-    const shipped = new Set((await readdir(directory)).filter(name => MIGRATION_FILE.test(name)));
-    const applied = await database.select('name').from(tableName);
-    return applied.map(row => row.name).filter(name => !shipped.has(name));
+    const applied = await listAppliedMigrations(database, tableName);
+    if (applied.length === 0) return [];
+    const shipped = new Set(await listShippedMigrations(directory));
+    return applied.filter(name => !shipped.has(name));
 }
 
 /** Refuse to migrate a database that a newer ProPR version already upgraded. */
@@ -129,4 +143,19 @@ export async function assertDatabaseNotNewerThanCode(
 ): Promise<void> {
     const newer = await findNewerMigrations(database, directory, tableName);
     if (newer.length > 0) throw new DatabaseNewerThanCodeError(newer);
+}
+
+/**
+ * The line printed when {@link DatabaseNewerThanCodeError} stops a boot. On
+ * Fly it names the usual cause (#4118): ProPR updated itself from Settings or
+ * `propr deploy fly --update`, then a Deploy from the Fly dashboard (or
+ * `fly deploy`) used a fly.toml that still pins the older image. The database
+ * is left untouched either way.
+ */
+export function describeDatabaseNewerThanCode(error: DatabaseNewerThanCodeError, env: NodeJS.ProcessEnv = process.env): string {
+    if (!env.FLY_APP_NAME?.trim()) return error.message;
+    const image = env.FLY_IMAGE_REF?.trim();
+    return `${error.message} On Fly this happens when a Deploy from the Fly dashboard (or fly deploy) uses a fly.toml that pins an older image${image ? ` (this Machine runs ${image})` : ''} than the one ProPR updated itself to. `
+        + `The database was not changed. Update again from the CLI with \`propr deploy fly --update --app ${env.FLY_APP_NAME.trim()}\`, `
+        + 'or redeploy from an up-to-date integry/propr `main` so fly.toml pins the newer release.';
 }

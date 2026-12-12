@@ -15,7 +15,7 @@ after(async () => {
 });
 
 // `agy --help` of the pinned CLI, recorded offline.
-const PINNED_VERSION = '1.5.15';
+const PINNED_VERSION = '1.5.28';
 const fixture = (name: string) => fs.readFileSync(new URL(`../../../test/fixtures/antigravity/agy-${PINNED_VERSION}-${name}`, import.meta.url), 'utf8');
 const help = fixture('help.txt');
 // The model IDs built into the pinned agy binary, recorded offline with
@@ -70,7 +70,8 @@ test('the recorded agy help is for the pinned Antigravity CLI and documents --mo
     assert.equal(AGENT_DEFAULT_VERSIONS.antigravity, PINNED_VERSION, 'Re-record agy --help for the new pin and recheck the --model/--effort contract');
     assert.ok(helpFlags.has('--model'));
     assert.ok(helpFlags.has('--effort'));
-    assert.deepEqual([...cliEfforts], ['low', 'medium', 'high', 'xhigh', 'max']);
+    // 1.5.27 adds `none`; ProPR never passes it (its Antigravity levels start at low).
+    assert.deepEqual([...cliEfforts], ['none', 'low', 'medium', 'high', 'xhigh', 'max']);
 });
 
 test('the recorded model catalog is from the pinned agy binary and lists its effort variants', () => {
@@ -139,17 +140,18 @@ test('saved selections of retired and effort-suffixed models launch as a model t
     }
 });
 
-test('Gemini 3.8 Flash launches as --model gemini-3.8-flash with no --effort', () => {
+test('retired Gemini 3.8 Flash selections launch as --model gemini-4-hydrogen with no --effort', () => {
     // Regressions: agy 1.5.15 rejected `--model "gemini-3.8-flash-medium" --effort ""`
     // as an unknown model, and `--model gemini-3.8-flash --effort medium` with
-    // "--effort is not supported for model".
+    // "--effort is not supported for model". Gemini 3.8 Flash is discontinued,
+    // so saved selections now run on Gemini 4 Hydrogen.
     for (const requested of [undefined, ...REASONING_LEVELS]) {
-        assert.deepEqual(antigravityCliModelArgs('antigravity-gemini-3.8-flash', requested), ['--model', 'gemini-3.8-flash'], requested ?? 'default');
+        assert.deepEqual(antigravityCliModelArgs('antigravity-gemini-3.8-flash', requested), ['--model', 'gemini-4-hydrogen'], requested ?? 'default');
     }
-    assert.deepEqual(antigravityCliModelArgs('antigravity:antigravity-gemini-3.8-flash', 'high'), ['--model', 'gemini-3.8-flash']);
-    // Retired and effort-suffixed saved selections run on the base model too.
-    assert.deepEqual(antigravityCliModelArgs('antigravity-gemini-3.7-flash-high'), ['--model', 'gemini-3.8-flash']);
-    assert.equal(antigravityRequestedCliModel('antigravity-gemini-3.8-flash', 'medium'), 'gemini-3.8-flash');
+    assert.deepEqual(antigravityCliModelArgs('antigravity:antigravity-gemini-3.8-flash', 'high'), ['--model', 'gemini-4-hydrogen']);
+    // Older retired and effort-suffixed saved selections run on the base model too.
+    assert.deepEqual(antigravityCliModelArgs('antigravity-gemini-3.7-flash-high'), ['--model', 'gemini-4-hydrogen']);
+    assert.equal(antigravityRequestedCliModel('antigravity-gemini-3.8-flash', 'medium'), 'gemini-4-hydrogen');
 });
 
 test('an effort-capable model launches as --model <base> --effort <level>', () => {
@@ -175,7 +177,7 @@ function createAgent(): AntigravityAgent {
     const config: AgentConfig = {
         id: 'antigravity-contract', type: 'antigravity', alias: 'antigravity', enabled: true,
         dockerImage: 'propr/agent:latest', configPath: '/tmp/propr-antigravity-contract-gemini',
-        supportedModels: ANTIGRAVITY_MODELS.map(model => model.id), defaultModel: 'antigravity-gemini-3.8-flash',
+        supportedModels: ANTIGRAVITY_MODELS.map(model => model.id), defaultModel: 'antigravity-gemini-4-hydrogen',
     };
     return new AntigravityAgent(config);
 }
@@ -193,15 +195,15 @@ function launchPaths(modelName: string, reasoningLevel: ModelReasoningLevel): Re
     };
 }
 
-test('every Antigravity launch path runs Gemini 3.8 Flash as --model gemini-3.8-flash with no --effort', () => {
+test('every Antigravity launch path runs a saved Gemini 3.8 Flash selection as --model gemini-4-hydrogen with no --effort', () => {
     const agent = createAgent() as unknown as RunSpecBuilder;
     for (const [name, params] of Object.entries(launchPaths('antigravity-gemini-3.8-flash', 'medium'))) {
         const args = renderDockerRunArgs(agent.buildRunSpec(params));
         const { model, effort } = assertCliContract(args, name);
         assertInCliCatalog(model ?? '', effort, name);
-        assert.equal(model, 'gemini-3.8-flash', name);
-        assert.equal(args.includes('--effort'), false, `${name}: Gemini 3.8 Flash takes no --effort`);
-        assert.equal(args.includes('gemini-3.8-flash-medium'), false, `${name}: no effort-suffixed model ID`);
+        assert.equal(model, 'gemini-4-hydrogen', name);
+        assert.equal(args.includes('--effort'), false, `${name}: Gemini 4 Hydrogen takes no --effort`);
+        assert.equal(args.some(arg => arg.startsWith('gemini-3.8-flash')), false, `${name}: the retired Gemini 3.8 Flash is never launched`);
     }
 });
 
