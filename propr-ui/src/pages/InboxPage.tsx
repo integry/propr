@@ -27,6 +27,37 @@ function inboxState(inbox: InboxNotificationsState): 'loading' | 'empty' | 'erro
 const readingPage = (inbox: InboxNotificationsState): boolean =>
   inbox.initialLoading || inbox.refreshing || inbox.loadingMore || inbox.clearing;
 
+function InboxHeader({ inbox, showShortcuts }: { inbox: InboxNotificationsState; showShortcuts: boolean }) {
+  const hasItems = inbox.notifications.length > 0;
+  return (
+    <div className="flex flex-none items-center gap-3 px-1 pb-4">
+      <div className="mr-auto flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
+        <PageHeading>Inbox</PageHeading>
+        {hasItems && inbox.unreadCount !== null && inbox.unreadCount > 0 && (
+          <span className="rounded-md bg-teal-50 px-2 py-1 text-xs font-medium tabular-nums text-teal-700">
+            {inbox.unreadCount} unread
+          </span>
+        )}
+      </div>
+      {showShortcuts && (
+        <span className="flex items-center gap-1 text-xs text-muted">
+          <kbd className="rounded border border-hairline bg-white px-1.5">j</kbd>
+          <kbd className="mr-1 rounded border border-hairline bg-white px-1.5">k</kbd>
+          Navigate
+          <kbd className="ml-2 mr-1 rounded border border-hairline bg-white px-1.5">Esc</kbd>
+          Close
+        </span>
+      )}
+      {hasItems && inbox.mutationsEnabled && (
+        <InboxClearAllButton
+          onConfirm={() => void inbox.clearAll()}
+          disabled={inbox.clearing || inbox.refreshing || inbox.loadingMore}
+        />
+      )}
+    </div>
+  );
+}
+
 const InboxPage: React.FC = () => {
   useDocumentTitle('Inbox');
   const location = useLocation();
@@ -79,8 +110,6 @@ const InboxPage: React.FC = () => {
 
   const showState = inboxState(inbox);
 
-  const canClearAll = inbox.notifications.length > 0 && inbox.mutationsEnabled;
-
   const queue = showState ? (
     <InboxState kind={showState} message={inbox.error ?? undefined} onRefresh={() => void inbox.refresh()} />
   ) : (
@@ -107,31 +136,7 @@ const InboxPage: React.FC = () => {
 
   return (
     <div className={`w-full min-w-0 bg-canvas p-3 sm:p-5 lg:p-6 ${isSplitViewport ? 'flex h-full min-h-0 flex-col' : 'min-h-full'}`}>
-      <div className="flex flex-none items-center gap-3 px-1 pb-4">
-        <div className="mr-auto flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
-          <PageHeading>Inbox</PageHeading>
-          {!showState && inbox.unreadCount !== null && inbox.unreadCount > 0 && (
-            <span className="rounded-md bg-teal-50 px-2 py-1 text-xs font-medium tabular-nums text-teal-700">
-              {inbox.unreadCount} unread
-            </span>
-          )}
-        </div>
-        {selected && (
-          <span className="flex items-center gap-1 text-xs text-muted">
-            <kbd className="rounded border border-hairline bg-white px-1.5">j</kbd>
-            <kbd className="mr-1 rounded border border-hairline bg-white px-1.5">k</kbd>
-            Navigate
-            <kbd className="ml-2 mr-1 rounded border border-hairline bg-white px-1.5">Esc</kbd>
-            Close
-          </span>
-        )}
-        {canClearAll && (
-          <InboxClearAllButton
-            onConfirm={() => void inbox.clearAll()}
-            disabled={inbox.clearing || inbox.refreshing || inbox.loadingMore}
-          />
-        )}
-      </div>
+      <InboxHeader inbox={inbox} showShortcuts={selected !== null} />
 
       <div className={`ledger-panel min-w-0 overflow-clip ${isSplitViewport ? 'flex min-h-0 flex-1 flex-col' : ''}`}>
         <InboxBanners hasNotifications={inbox.notifications.length > 0} isOnline={inbox.isOnline} error={inbox.error} />

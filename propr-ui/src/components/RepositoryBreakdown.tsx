@@ -37,8 +37,8 @@ interface RepositoryBreakdownProps {
   limit?: number;
 }
 
-const HEAD = 'whitespace-nowrap px-3 py-2 text-[11px] font-semibold uppercase tracking-wide text-muted sm:px-4';
-const CELL = 'px-3 py-2 text-sm tabular-nums sm:px-4';
+const HEAD = 'whitespace-nowrap px-3 py-2 text-[11px] font-semibold uppercase text-muted 2xl:px-4';
+const CELL = 'px-3 py-2 text-sm tabular-nums 2xl:px-4';
 /**
  * The repository column takes the width the counts leave (`w-full max-w-0`
  * lets its chip truncate in an auto-layout table); each count column is as

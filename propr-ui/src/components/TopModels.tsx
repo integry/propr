@@ -93,7 +93,7 @@ const HEAD = 'whitespace-nowrap px-3 py-2 text-[11px] font-semibold uppercase tr
  * The table lays out automatically, so the width is a floor: a figure wider
  * than it (`$2,255.86`) widens its column rather than being clipped.
  */
-const METRIC_COLUMN = 'w-16 whitespace-nowrap sm:w-20 2xl:w-28';
+const METRIC_COLUMN = 'w-16 whitespace-nowrap sm:w-[5.25rem] 2xl:w-28';
 const CELL = 'px-3 py-2 text-sm tabular-nums sm:px-4';
 const FIGURE_CELL = `${CELL} whitespace-nowrap text-right`;
 const UNKNOWN = '—';
