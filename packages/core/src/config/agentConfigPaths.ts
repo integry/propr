@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { getManagedAgentConfigRelativePath, type AgentType } from '@propr/shared';
+import { getManagedAgentConfigRelativePath, isManagedAgentConfigPath, type AgentType } from '@propr/shared';
 
 /* Pure agent credential path resolution, shared by provider launchers and
  * managed diagnostics. Deliberately free of logger and database imports so the
@@ -179,4 +179,34 @@ export function assertCodexConfigPathAvailable(configPath: string): void {
         'ensure HOST_CODEX_DIR points to an existing mounted directory and restart ProPR, ' +
         'or use a ProPR-managed Codex login'
     );
+}
+
+/** Only infer a sibling data store for OpenCode's standard config layout. */
+export function inferOpenCodeDataPath(configPath: string): string | null {
+    let end = configPath.length;
+    while (end > 0 && configPath.charCodeAt(end - 1) === 47) end--;
+    const normalized = configPath.slice(0, end);
+    if (normalized.endsWith('/.config/opencode')) {
+        return `${normalized.slice(0, -'/.config/opencode'.length)}/.local/share/opencode`;
+    }
+    return null;
+}
+
+/** The mounted credential store is also the identity of a bundled usage sample. */
+export function resolveAgentTankCredentialPath(
+    type: AgentType,
+    configPath: string,
+    environment: ConfigPathEnvironment = process.env
+): string | undefined {
+    if (type === 'codex') return resolveCodexConfigPath(configPath, environment);
+    if (type !== 'opencode') return resolveConfigPath(configPath, environment);
+
+    // OpenCode's auth.json lives in the data directory, never in the config
+    // directory. A managed login must not inherit the operator's host store.
+    const hostData = environment.HOST_OPENCODE_DATA_DIR?.trim();
+    if (hostData && !isManagedAgentConfigPath(configPath)) {
+        return validateCredentialMapping(hostData, 'HOST_OPENCODE_DATA_DIR');
+    }
+    const inferred = inferOpenCodeDataPath(resolveConfigPath(configPath, environment));
+    return inferred ? validateCredentialMapping(inferred, 'OpenCode data directory') : undefined;
 }

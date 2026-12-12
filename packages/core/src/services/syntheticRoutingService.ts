@@ -16,6 +16,7 @@ import { chooseMemberWithCapacity, type CapacityCandidate } from './syntheticCap
 
 export * from './syntheticRoutingTypes.js';
 export { AliasSpecificAgentTankSnapshotProvider } from './syntheticUsageSnapshotProvider.js';
+export { inspectSyntheticUsage } from './syntheticUsageHeadroom.js';
 
 const DEFAULT_OUTPUT_RESERVE_TOKENS = 16_000;
 

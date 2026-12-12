@@ -206,6 +206,34 @@ test('concurrent attempts are serialized, so a failed one cannot undo a later su
     assert.equal(await recordAgentTankUsageHistory(claude(10, T0), { database, now: T0 + 2 * MINUTE }), 0);
 });
 
+test('OpenCode Go windows (fiveHour, weekly, monthly) are recorded and read back with their cycles', async () => {
+    const snapshot = {
+        opencode: {
+            name: 'opencode',
+            usage: {
+                fiveHour: { percentUsed: 5 },
+                weekly: { percentUsed: 11 },
+                monthly: { percentUsed: 55 },
+            },
+            lastUpdated: new Date(T0).toISOString(),
+        },
+    };
+    const written = await recordAgentTankUsageHistory(snapshot, { database, now: T0 });
+    assert.equal(written, 3);
+
+    const history = await readLocalAgentTankUsageHistory(range, database);
+    assert.equal(history.length, 1);
+    assert.equal(history[0].agent, 'opencode');
+    assert.deepEqual(
+        history[0].series.map(s => ({ key: s.key, cycle: s.cycle, percent: s.points[0]?.percent })),
+        [
+            { key: 'fiveHour', cycle: 'five_hour', percent: 5 },
+            { key: 'monthly', cycle: 'monthly', percent: 55 },
+            { key: 'weekly', cycle: 'weekly', percent: 11 },
+        ],
+    );
+});
+
 test('fresh canonical-only account snapshots retain separate alias histories and omit stale or unmeasured accounts', async () => {
     const row = { name: 'night-shift', accountScope: 'scope1', accountProvider: 'codex', accountState: 'fresh' as const, usage: {},
         lastUpdated: new Date(T0).toISOString(),

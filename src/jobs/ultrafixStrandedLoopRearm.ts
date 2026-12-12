@@ -261,6 +261,7 @@ function buildRearmParams({ prId, ctx, snapshot }: RearmAttempt, workEpoch: numb
             pauseSeconds: state.pauseSeconds,
             reviewModel: state.reviewModel || undefined,
             ...restoredUltrafixRoles(state),
+            ...(state.reviewPanelSize !== undefined && { reviewPanelSize: state.reviewPanelSize }),
             ...(state.validationMode && { validation: state.validationMode }),
             // The deferred record that carried them is gone; the loop state keeps them.
             instructions: state.instructions ?? '',

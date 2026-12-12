@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import knex from 'knex';
-import { up } from '../packages/core/src/db/migrations/20261211020000_account_usage_snapshots.js';
+import { up } from './helpers/accountUsageSnapshots.js';
 import type { AgentConfig } from '../packages/core/src/agents/types.js';
 import { comparableUsageBefore } from '../packages/core/src/services/accountUsageDelta.js';
 
@@ -49,6 +49,12 @@ const server = createServer((req, res) => {
     res.end(JSON.stringify({ id, provider: 'antigravity', raw: { name: 'antigravity' }, last_updated: clock(),
       windows: [{ type: 'session', model: null, used_percent: id === 'agy' ? 3 : 95 }] })); return;
   }
+  if (req.url === '/status/go-work' || req.url === '/status/go-other') {
+    res.end(JSON.stringify({ id: 'go-work', provider: 'opencode', last_updated: clock(), windows: [
+      { type: 'five_hour', model: null, used_percent: 5 }, { type: 'weekly', model: null, used_percent: 8 },
+      { type: 'monthly', model: null, used_percent: 62 },
+    ] })); return;
+  }
   if (req.url === '/status/partial') {
     res.end(JSON.stringify({ id: 'partial', provider: 'codex', last_updated: clock(), windows: [
       { type: 'weekly', model: null, used_percent: 30 }, { type: 'session', model: 'one-model', used_percent: 1 },
@@ -62,6 +68,16 @@ settings.url = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
 after(async () => { await db.destroy(); await new Promise<void>(r => server.close(() => r())); });
 const { readAccountUsageForAlias, accountUsageStatus, accountDeltaStatus, configuredUsageHistoryScopes, readAccountUsageForDisplay } =
   await import('../packages/core/src/services/accountUsageSources.js');
+
+async function recordedUsage(alias: string) {
+  let captured: { percent_used: number; account_scope: string } | undefined;
+  for (let i = 0; i < 100 && !captured; i++) {
+    captured = await db('agent_tank_usage_history').where({ agent: alias }).first();
+    if (!captured) await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.ok(captured, 'the worker recorded the measured account in history');
+  return captured;
+}
 
 test('configured external accounts use exact endpoint and ID, share fresh data, reject wrong account, and recover independently', async () => {
   const unknown = await readAccountUsageForAlias('alpha', { refresh: false });
@@ -79,12 +95,7 @@ test('configured external accounts use exact endpoint and ID, share fresh data, 
   assert.equal(JSON.stringify(status).includes(a!.account.scope), false);
   assert.equal(status.name, 'alpha'); assert.equal(status.accountProvider, 'codex');
   // No UI/history read has occurred. The worker's successful probe alone records the exact capture.
-  let captured: { percent_used: number; account_scope: string } | undefined;
-  for (let i = 0; i < 100 && !captured; i++) {
-    captured = await db('agent_tank_usage_history').where({ agent: 'alpha' }).first();
-    if (!captured) await new Promise(resolve => setTimeout(resolve, 5));
-  }
-  assert.ok(captured, 'the worker recorded the measured account in history');
+  const captured = await recordedUsage('alpha');
   assert.equal(captured.percent_used, 5);
   assert.equal(captured.account_scope, a!.account.scope);
   const { AliasSpecificAgentTankSnapshotProvider } = await import('../packages/core/src/services/syntheticUsageSnapshotProvider.js');
@@ -174,6 +185,22 @@ test('missing account window gets coalesced retries before the full TTL without 
   assert.equal((await reader.getSnapshot('partial'))?.sessionPercent, 7);
 });
 
+test('external OpenCode usage requires an exact account ID even when two aliases share the provider', async t => {
+  settings.mode = 'external';
+  const work: AgentConfig = { ...agents[0], type: 'opencode', alias: 'go-work', id: 'work' };
+  const oldAgents = agents.splice(0, agents.length, work, { ...work, alias: 'go-other', id: 'other' });
+  t.after(() => { agents.splice(0, agents.length, ...oldAgents); });
+  hits.length = 0;
+  const reading = await readAccountUsageForAlias('go-work');
+  assert.equal(reading?.state, 'fresh');
+  assert.deepEqual(reading?.sample?.windows.map(w => [w.type, w.used_percent]), [['five_hour', 5], ['weekly', 8], ['monthly', 62]]);
+  assert.equal((await recordedUsage('go-work')).account_scope, reading?.account.scope);
+  const sibling = await readAccountUsageForAlias('go-other');
+  assert.equal(sibling?.state, 'error');
+  assert.equal(sibling?.sample, undefined);
+  assert.deepEqual(hits, ['POST /refresh/go-work', 'GET /status/go-work', 'POST /refresh/go-other', 'GET /status/go-other']);
+});
+
 test('external display retains failed samples without admitting them and never probes unsupported accounts', async t => {
   const unexpected = () => { throw Error('external usage must not start a bundled probe'); };
   await mock.module('../packages/core/src/services/agentTankBundledRunner.js', { namedExports: {
@@ -189,7 +216,7 @@ test('external display retains failed samples without admitting them and never p
   settings.mode = 'external';
   const display: AgentConfig = { ...agents[0], type: 'claude', id: 'display', alias: 'display' };
   const oldAgents = agents.splice(0, agents.length, display,
-    { ...display, type: 'opencode', id: 'other', alias: 'other' },
+    { ...display, type: 'pi', id: 'other', alias: 'other' },
     { ...display, type: 'vibe', id: 'spare', alias: 'spare' });
   t.after(() => {
     agents.splice(0, agents.length, ...oldAgents);

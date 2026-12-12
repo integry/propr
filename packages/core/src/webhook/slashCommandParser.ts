@@ -7,7 +7,8 @@ import { ULTRAFIX_MODEL_TOKEN, type UltrafixPins, type UltrafixRoles } from '@pr
  */
 
 import {
-    BUILT_IN_COMMAND_NAMES, isUltrafixValidationMode, ultrafixValidationModeError,
+    BUILT_IN_COMMAND_NAMES, isUltrafixValidationMode, parseUltrafixReviewPanelSize,
+    ultrafixReviewPanelSizeError, ultrafixValidationModeError,
     type BuiltInCommandName, type UltrafixValidationMode,
 } from '@propr/shared';
 
@@ -103,6 +104,8 @@ export interface UltrafixCommandMeta extends UltrafixRoles {
     pauseSeconds?: number;
     /** Model to use for review cycles (undefined = not provided, use DB default) */
     reviewModel?: string;
+    /** Number of reviewers to pick per Ultrafix review cycle (`reviewers=`; undefined = use DB default) */
+    reviewPanelSize?: number;
     /** Validation before fix runs (`validate=`; undefined = not provided, use the plan or instance value) */
     validation?: UltrafixValidationMode;
     /** Extra instructions from lines below the command */
@@ -234,7 +237,7 @@ export function buildCommandMeta(parsed: ParsedSlashCommand): CommandMeta {
     }
 }
 
-const ULTRAFIX_KNOWN_KEYS = new Set(['goal', 'max', 'pause', 'model', 'fixmodel', 'independent', 'validate']);
+const ULTRAFIX_KNOWN_KEYS = new Set(['goal', 'max', 'pause', 'model', 'fixmodel', 'independent', 'reviewers', 'panel', 'validate']);
 
 /** Parse a string as a positive integer, or return undefined. Rejects scientific notation and decimals. */
 function parsePositiveInt(value: string, allowZero = false): number | undefined {
@@ -242,6 +245,12 @@ function parsePositiveInt(value: string, allowZero = false): number | undefined 
     const n = Number(value);
     if (!Number.isSafeInteger(n)) return undefined;
     return allowZero ? (n >= 0 ? n : undefined) : (n > 0 ? n : undefined);
+}
+
+function applyUltrafixModel(meta: UltrafixCommandMeta, key: 'model' | 'fixmodel', value: string): string | undefined {
+    if (!ULTRAFIX_MODEL_TOKEN.test(value)) return meta.error = 'Expected a model identifier';
+    meta[key === 'model' ? 'reviewModel' : 'fixModel'] = normalizeModelLabel(value);
+    return undefined;
 }
 
 /** Apply a single key=value pair to the ultrafix meta object. Returns an error string if invalid, or undefined on success. */
@@ -271,9 +280,17 @@ function applyUltrafixKeyValue(meta: UltrafixCommandMeta, key: string, value: st
             return undefined;
         case 'fixmodel':
         case 'model':
-            if (!ULTRAFIX_MODEL_TOKEN.test(value)) return meta.error = 'Expected a model identifier';
-            meta[key === 'model' ? 'reviewModel' : 'fixModel'] = normalizeModelLabel(value);
+            return applyUltrafixModel(meta, key, value);
+        case 'reviewers':
+        case 'panel': {
+            const size = parseUltrafixReviewPanelSize(value);
+            if (size === null) {
+                meta.error = ultrafixReviewPanelSizeError(key, value);
+                return meta.error;
+            }
+            meta.reviewPanelSize = size;
             return undefined;
+        }
         case 'validate': {
             const mode = value.toLowerCase();
             if (!isUltrafixValidationMode(mode)) {

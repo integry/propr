@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import knex from 'knex';
-import { up } from '../packages/core/src/db/migrations/20261211020000_account_usage_snapshots.js';
+import { up } from './helpers/accountUsageSnapshots.js';
 import { AccountUsageLedger, usageAccount } from '../packages/core/src/services/accountUsageLedger.js';
 
 const sample = (measuredAt: number, pct = 0) => ({ measuredAt, windows: [{ type: 'session', label: 'Session', model: null,
@@ -113,4 +113,65 @@ test('a post-call reader may take over a joined lease that expires during its wa
   const result = await pending;
   assert.equal(result.state, 'fresh');
   assert.deepEqual(result.sample, sample(now, 31));
+});
+
+test('Retry-After survives a new ledger, sibling and failed manual probes but not successful recovery', async t => {
+  const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+  t.after(() => db.destroy());
+  await up(db);
+  let now = Date.now();
+  const api = new AccountUsageLedger(db, () => now);
+  const a = usageAccount('a', 'claude', ['one']), b = usageAccount('b', 'claude', ['two']);
+  await api.refresh(a, async () => sample(now, 17));
+  const deadline = now + 600_000;
+  const limited = await api.refresh(a, async () => ({ failure: 'rate_limit', retryAfterMs: 600_000 }), { force: true });
+  assert.equal(limited.sample?.windows[0].used_percent, 17);
+  assert.equal(limited.retryAt, deadline);
+  const worker = new AccountUsageLedger(db, () => now);
+  now += 90_000;
+  assert.equal((await worker.refresh(b, async () => sample(now))).state, 'fresh');
+  let probes = 0;
+  const good = async () => { probes++; return sample(now); };
+  assert.equal((await worker.refresh(a, good, { force: true })).failure, 'rate_limit');
+  assert.equal(probes, 0, 'non-operator force cannot bypass the provider deadline');
+  const manual = { force: true, operator: true };
+  const failed = await worker.refresh(a, async () => { probes++; return { failure: 'timeout' }; }, manual);
+  assert.equal(probes, 1);
+  assert.equal(failed.retryAt, deadline);
+  assert.equal(failed.failure, 'rate_limit');
+  now = deadline - 1;
+  await api.refresh(a, good);
+  assert.equal(probes, 1);
+  now++;
+  assert.equal((await api.refresh(a, good)).state, 'fresh');
+  assert.equal(probes, 2);
+  assert.equal((await worker.read(a)).failure, undefined);
+  await worker.refresh(a, async () => ({ failure: 'rate_limit', retryAfterMs: 300_000 }), { force: true });
+  assert.equal((await api.refresh(a, good, manual)).state, 'fresh');
+  assert.equal((await worker.read(a)).retryAt, undefined);
+  assert.equal(probes, 3);
+});
+
+test('failure classification migration preserves existing samples and round-trips without raw error storage', async t => {
+  const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+  t.after(() => db.destroy());
+  const create = await import('../packages/core/src/db/migrations/20261211020000_account_usage_snapshots.js');
+  const migration = await import('../packages/core/src/db/migrations/20261212010000_account_usage_failure_kind.js');
+  await create.up(db);
+  const now = Date.now();
+  await db('account_usage_snapshots').insert({ scope: account.scope, touched_at: now, measured_at: now,
+    windows_json: JSON.stringify(sample(now, 17).windows), outcome: 'success' });
+  await migration.up(db);
+  const ledger = new AccountUsageLedger(db, () => now);
+  assert.equal((await ledger.read(account)).sample?.windows[0].used_percent, 17);
+  const { classifyUsageFailure, describeUsageFailure } = await import('../packages/core/src/services/accountUsageFailure.js');
+  for (const [raw, kind] of [['HTTP 403 private-blob', 'auth'], ['timed out: private-blob', 'timeout'],
+    ['HTTP 429 private-blob', 'rate_limit'], ['private-blob', undefined]] as const) {
+    const failure = classifyUsageFailure(raw);
+    assert.equal(failure?.failure, kind);
+    assert.equal(describeUsageFailure(failure?.failure).includes('private-blob'), false);
+  }
+  await migration.down(db);
+  assert.equal(await db.schema.hasColumn('account_usage_snapshots', 'failure_kind'), false);
+  assert.equal((await ledger.read(account)).sample?.windows[0].used_percent, 17);
 });

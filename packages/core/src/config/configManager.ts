@@ -396,12 +396,11 @@ export async function hasValidTriggerLabel(labels: Array<{ name: string } | stri
 }
 
 export {
-    loadPrReviewModel,
-    savePrReviewModel,
-    loadUltrafixEscalationSettings,
-    type UltrafixEscalationSettings,
-    loadUltrafixRatingGoal, saveUltrafixRatingGoal,
-    loadUltrafixMaxCycles, saveUltrafixMaxCycles,
+    loadPrReviewModel, savePrReviewModel, loadPrReviewUsePanel, savePrReviewUsePanel,
+    loadUltrafixEscalationSettings, type UltrafixEscalationSettings,
+    loadUltrafixReviewPanelSize, saveUltrafixReviewPanelSize, loadUltrafixReviewModels, saveUltrafixReviewModels,
+    loadUltrafixReviewExcludeAuthor, saveUltrafixReviewExcludeAuthor, loadUltrafixReviewPanelSettings,
+    loadUltrafixRatingGoal, saveUltrafixRatingGoal, loadUltrafixMaxCycles, saveUltrafixMaxCycles,
     loadUltrafixPauseSeconds, saveUltrafixPauseSeconds,
     loadUltrafixStallLimit, saveUltrafixStallLimit, DEFAULT_ULTRAFIX_STALL_LIMIT,
     loadUltrafixValidation, saveUltrafixValidation,
@@ -409,9 +408,7 @@ export {
     loadDefaultMaxPlanCostUsd, saveDefaultMaxPlanCostUsd,
     loadPlanUnattendedMaxIssues, savePlanUnattendedMaxIssues,
     DEFAULT_PLAN_UNATTENDED_MAX_ISSUES, MAX_PLAN_UNATTENDED_MAX_ISSUES,
-    loadUltrafixCiWaitTimeoutMs,
-    saveUltrafixCiWaitTimeoutMs,
-    DEFAULT_ULTRAFIX_CI_WAIT_TIMEOUT_MS
+    loadUltrafixCiWaitTimeoutMs, saveUltrafixCiWaitTimeoutMs, DEFAULT_ULTRAFIX_CI_WAIT_TIMEOUT_MS
 } from './configManagerUltrafix.js';
 
 export {
@@ -490,11 +487,7 @@ export {
     saveAgentTankSettings
 } from './configManagerAgents.js';
 
-export {
-    SYNTHETIC_AGENTS_CONFIG_KEY,
-    loadSyntheticAgents,
-    saveSyntheticAgents
-} from './configManagerSyntheticAgents.js';
+export { SYNTHETIC_AGENTS_CONFIG_KEY, loadSyntheticAgents, saveSyntheticAgents } from './configManagerSyntheticAgents.js';
 
 // --- Auto Resolve Merge Conflicts ---
 
@@ -516,11 +509,7 @@ export async function saveAutoResolveMergeConflicts(enabled: boolean): Promise<b
     logger.info({ auto_resolve_merge_conflicts: enabled }, 'Successfully saved auto-resolve merge conflicts setting');
     return true;
 }
-export {
-    loadAgentNetworkOverrides,
-    loadInstanceNetworkPolicy,
-    saveAgentNetworkSetting,
-} from './configManagerAgentNetwork.js';
+export { loadAgentNetworkOverrides, loadInstanceNetworkPolicy, saveAgentNetworkSetting } from './configManagerAgentNetwork.js';
 
 export {
     FOLLOWUP_REQUIRES_ASSIGNMENT_CONFIG_KEY,

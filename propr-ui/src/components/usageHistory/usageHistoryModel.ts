@@ -51,6 +51,7 @@ const METRIC_LABELS: Record<string, string> = {
   weeklySonnet: 'Sonnet',
   weekly: 'Weekly',
   fiveHour: 'Session',
+  monthly: 'Monthly',
 };
 
 type SeriesNaming = Pick<AgentTankHistorySeries, 'key' | 'label' | 'model'>;

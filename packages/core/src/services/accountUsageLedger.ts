@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Knex } from 'knex';
+import type { UsageFailure, UsageFailureKind } from './accountUsageFailure.js';
 import type { AgentTankUsageWindow } from './agentTankTypes.js';
 
 export const ACCOUNT_USAGE_FRESH_MS = 5 * 60_000;
@@ -14,9 +15,14 @@ function retentionMs(): number {
 const TABLE = 'account_usage_snapshots';
 export type UsageAccount = { alias: string; provider: string; scope: string };
 export type UsageSample = { measuredAt: number; windows: AgentTankUsageWindow[] };
-export type AccountUsage = { account: UsageAccount; state: 'fresh' | 'stale' | 'unknown' | 'error'; sample?: UsageSample };
-interface RefreshPolicy { force?: boolean; retryPartial?: boolean; freshMs?: number }
+export type AccountUsage = {
+  account: UsageAccount; state: 'fresh' | 'stale' | 'unknown' | 'error'; sample?: UsageSample;
+  failure?: UsageFailureKind; retryAt?: number;
+};
+type Measure = () => Promise<UsageSample | UsageFailure | undefined>;
+interface RefreshPolicy { operator?: boolean; force?: boolean; retryPartial?: boolean; freshMs?: number }
 interface Row {
+  failure_kind: UsageFailureKind | null;
   windows_json: string | null; measured_at: number | null; outcome: 'success' | 'error' | null;
   success_started_at: number | null; success_owner: string | null;
   lease_owner: string | null; lease_until: number; retry_after: number; touched_at: number;
@@ -41,6 +47,9 @@ export class AccountUsageLedger {
       if (Array.isArray(windows) && windows.length) sample = { measuredAt: captured, windows };
     }
     const state = row?.outcome === 'error' ? 'error' : !sample ? 'unknown' : now - sample.measuredAt > freshMs ? 'stale' : 'fresh';
+    if (state === 'error' && row?.failure_kind) {
+      return { account, state, sample, failure: row.failure_kind, retryAt: row.retry_after };
+    }
     return { account, state, sample };
   }
 
@@ -49,7 +58,13 @@ export class AccountUsageLedger {
   }
 
   private eligible(account: UsageAccount, policy: RefreshPolicy, now: number) {
-    const claim = this.db(TABLE).where({ scope: account.scope }).andWhere('lease_until', '<=', now).andWhere('retry_after', '<=', now);
+    const claim = this.db(TABLE).where({ scope: account.scope }).andWhere('lease_until', '<=', now);
+    // 'force' also means a post-call accounting read. Only an explicit operator
+    // refresh may bypass the provider throttle, never another owner's lease.
+    claim.andWhere(q => {
+      q.where('retry_after', '<=', now);
+      if (policy.operator) q.orWhere('failure_kind', 'rate_limit');
+    });
     if (!policy.force) claim.andWhere(q => {
       q.whereNull('measured_at').orWhere('measured_at', '<', now - (policy.freshMs ?? ACCOUNT_USAGE_FRESH_MS))
         .orWhere('measured_at', '>', now).orWhere('outcome', 'error');
@@ -88,7 +103,7 @@ export class AccountUsageLedger {
   }
 
   /** Abandon only our own unused claim when SQLite contention consumed the remaining budget. */
-  private async startProbe(account: UsageAccount, owner: string, measure: () => Promise<UsageSample | undefined>,
+  private async startProbe(account: UsageAccount, owner: string, measure: Measure,
     timing: { started: number; deadline: number; afterCall?: boolean; onSettled?: () => Promise<void> }): Promise<void> {
     if (timing.afterCall && performance.now() >= timing.deadline) {
       await this.db(TABLE).where({ scope: account.scope, lease_owner: owner }).update({ lease_owner: null, lease_until: 0 });
@@ -112,7 +127,7 @@ export class AccountUsageLedger {
   }
 
   /** A caller can stop waiting without releasing a live probe. Dead owners expire; their late replies cannot publish. */
-  async refresh(account: UsageAccount, measure: () => Promise<UsageSample | undefined>, options: RefreshPolicy & {
+  async refresh(account: UsageAccount, measure: Measure, options: RefreshPolicy & {
     afterCall?: boolean; waitMs?: number; onSettled?: () => Promise<void>
   } = {}): Promise<AccountUsage> {
     const freshMs = options.freshMs ?? ACCOUNT_USAGE_FRESH_MS;
@@ -140,7 +155,7 @@ export class AccountUsageLedger {
     return completed?.success_owner === owner && completed.outcome === 'success' ? this.read(account, freshMs) : unavailable;
   }
 
-  private async collect(account: UsageAccount, owner: string, startedAt: number, measure: () => Promise<UsageSample | undefined>) {
+  private async collect(account: UsageAccount, owner: string, startedAt: number, measure: Measure) {
     const owned = () => this.db(TABLE).where({ scope: account.scope, lease_owner: owner }).andWhere('lease_until', '>', this.now());
     const renewUntil = this.now() + 15 * 60_000;
     const timer = setInterval(() => {
@@ -149,19 +164,26 @@ export class AccountUsageLedger {
     }, LEASE_MS / 3);
     timer.unref();
     try {
-      const sample = await measure().catch(() => undefined);
+      const result = await measure().catch(() => undefined);
+      const sample = result && 'windows' in result ? result : undefined;
       const now = this.now();
       const release = { lease_owner: null, lease_until: 0, touched_at: now };
       let changed: number;
       if (!sample || !Number.isFinite(sample.measuredAt) || sample.measuredAt > now || now - sample.measuredAt > retentionMs() || !sample.windows.length) {
-        changed = await owned().update({ ...release, outcome: 'error', retry_after: now + FAILURE_BACKOFF_MS });
+        const failure = result && 'failure' in result ? result : undefined;
+        // A failed manual retry cannot shorten a still-active Retry-After.
+        changed = await owned().update({ ...release, outcome: 'error',
+          failure_kind: this.db.raw("CASE WHEN failure_kind = 'rate_limit' AND retry_after > ? THEN failure_kind ELSE ? END",
+            [now, failure?.failure ?? null]),
+          retry_after: this.db.raw('max(retry_after, ?)', [now + (failure?.retryAfterMs ?? FAILURE_BACKOFF_MS)]),
+        });
       } else {
         changed = await owned().andWhere(q => q.whereNull('measured_at').orWhere('measured_at', '<=', sample.measuredAt))
-          .update({ ...release, outcome: 'success', success_started_at: startedAt, success_owner: owner, windows_json: JSON.stringify(sample.windows), measured_at: sample.measuredAt,
+          .update({ ...release, outcome: 'success', failure_kind: null, success_started_at: startedAt, success_owner: owner, windows_json: JSON.stringify(sample.windows), measured_at: sample.measuredAt,
             retry_after: now - sample.measuredAt > ACCOUNT_USAGE_FRESH_MS ? now + FAILURE_BACKOFF_MS : 0 });
-        if (!changed) changed = await owned().update({ ...release, retry_after: now + FAILURE_BACKOFF_MS });
+        if (!changed) changed = await owned().update({ ...release, retry_after: this.db.raw('max(retry_after, ?)', [now + FAILURE_BACKOFF_MS]) });
       }
-      await this.db(TABLE).where('touched_at', '<', now - retentionMs()).andWhere('lease_until', '<=', now).del();
+      await this.db(TABLE).where('touched_at', '<', now - retentionMs()).andWhere('lease_until', '<=', now).andWhere('retry_after', '<=', now).del();
       return changed > 0;
     } finally { clearInterval(timer); }
   }

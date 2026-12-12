@@ -63,11 +63,12 @@ async function removeIntentLabel(target: IntentTarget, label: string, mayRemove?
 }
 
 /** Webhooks and polling can restore a trigger without reviving the old attempt. */
-export async function restoreIssueTrigger(target: IntentTarget): Promise<string[] | null> {
+export async function restoreIssueTrigger(target: IntentTarget, { restoreWaiting = false } = {}): Promise<string[] | null> {
     if (target.kind !== 'issue' || !target.triggeringLabel) return null;
     const triggeringLabel = target.triggeringLabel;
     const triggers = await loadPrimaryProcessingLabels();
     const stale = [`${triggeringLabel}-processing`, ...triggers.map(trigger => `${trigger}-cancelled`)];
+    if (restoreWaiting) stale.push(`${triggeringLabel}-waiting`);
     const client = await getAuthenticatedOctokit();
     const readRestorableIntent = async () => {
         if (await hasProcessingSibling(target)) return null;
