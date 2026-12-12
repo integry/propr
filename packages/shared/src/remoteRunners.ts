@@ -87,6 +87,7 @@ export interface RemoteRunnerEnrolmentToken {
 
 /** Returned to the runner by the enrolment exchange. */
 export interface RemoteRunnerEnrolmentResult {
+    ephemeral?: boolean;
     runnerId: string;
     /** The instance host public key (Ed25519, SPKI PEM) the runner pins. */
     hostKey: string;

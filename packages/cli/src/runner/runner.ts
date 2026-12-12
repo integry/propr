@@ -448,7 +448,7 @@ export function uploadShadowingMount(spec: RunnerRunSpec, path: string): string 
 }
 
 /** Why the runner cannot execute a spec as given, or undefined. */
-export function unsupportedRunnerSpec(spec: RunnerRunSpec, restrictedNetwork = false): string | undefined {
+export function unsupportedRunnerSpec(spec: RunnerRunSpec, restrictedNetwork = false, serviceEnforcesAllowlist = false): string | undefined {
   const mode = spec.workspace.mode;
   if (mode !== "clone" && mode !== "none") {
     return `runner runs use the clone workspace transport (or none), not ${mode ?? "an unset"} workspace mode`;
@@ -466,7 +466,9 @@ export function unsupportedRunnerSpec(spec: RunnerRunSpec, restrictedNetwork = f
   }
   const policy = spec.network.policy;
   if (policy !== undefined && policy?.mode !== "restricted" && policy?.mode !== "open") return "invalid network policy";
-  if (spec.network.restriction || (policy?.mode === "restricted" && (!restrictedNetwork || !spec.workspace.clone || mode !== "clone"))) {
+  // The runner's own proxy needs the clone transport for its bridge; a service enforcing the allowlist confines any run.
+  const proxied = restrictedNetwork && !!spec.workspace.clone && mode === "clone";
+  if (!serviceEnforcesAllowlist && (spec.network.restriction || (policy?.mode === "restricted" && !proxied))) {
     return "the runner cannot confine a run's network to an allowlist; restricted-network runs are refused";
   }
   if (spec.network.mode === "named" || !["bridge", "none"].includes(spec.network.name)) {
@@ -642,6 +644,9 @@ export class ProprRunner {
     this.ownership = undefined;
   }
 
+  private consumed = false;
+  get ephemeralComplete(): boolean { return this.consumed && !this.hasOutstandingWork; }
+
   get runnerId(): string { return this.options.runnerId; }
   get runningCount(): number { return [...this.runs.values()].filter(run => run.state === "running").length; }
   get activeRunIds(): string[] { return [...this.runs.keys()]; }
@@ -660,6 +665,11 @@ export class ProprRunner {
   get connectionOpen(): boolean { return Boolean(this.channel && !this.channel.closed); }
   /** Reports of runs removed on their own that the instance has not been told about yet. */
   get pendingReapedRuns(): readonly RunnerReapedRun[] { return this.pendingReaped; }
+
+  /** Restricted runs are confined by this runner's allowlist proxy, or by the service hosting a disposable runner. */
+  private get enforcesRestrictedNetwork(): boolean {
+    return this.options.restrictedNetwork === true || this.backend.serviceEnforcesAllowlist === true;
+  }
 
   private get labels(): Record<string, string> {
     return {
@@ -824,7 +834,8 @@ export class ProprRunner {
       });
       channel.send({
         type: "hello",
-        restrictedNetwork: this.options.restrictedNetwork === true,
+        ...(this.backend.createProcess ? { ephemeral: true } : {}),
+        restrictedNetwork: this.enforcesRestrictedNetwork,
         protocolVersion: RUNNER_PROTOCOL_VERSION,
         runnerId: this.options.runnerId,
         ...(this.options.instanceHash ? { instanceHash: this.options.instanceHash } : {}),
@@ -876,7 +887,8 @@ export class ProprRunner {
       for (const forward of run.forwards.values()) forward.close();
       run.attachment?.detach();
       run.spool.close();
-      if (run.egress && run.state !== "exited") {
+      if (this.backend.createProcess) await this.backend.remove(run.container);
+      else if (run.egress && run.state !== "exited") {
         // The container outlives this process: its bind source stays for the successor, with the counts so far.
         this.persist(run);
         closing.push(this.closeEgress(run, true));
@@ -952,7 +964,12 @@ export class ProprRunner {
       case "prepare-image": return this.prepareImage(request.image);
       case "probe-image": return this.probeImage(request.image);
       case "build-runtime-image": return this.runtimeImages.build(request, line => this.log(`build ${request.packagesDigest}: ${line}`));
-      case "start": return this.startRun(request);
+      case "start":
+        if (this.backend.createProcess) {
+          if (this.consumed) return Promise.reject(new Error("Ephemeral runner already consumed its one run"));
+          this.consumed = true;
+        }
+        return this.startRun(request);
       case "renew-lease": return Promise.resolve(this.renewLease(request.runId, request.leaseMs));
       case "stop": return this.stopRun(request.runId, request.signal ?? "SIGTERM", request.timeoutMs ?? 10_000);
       case "inspect": return this.inspectRun(request.runId);
@@ -980,7 +997,8 @@ export class ProprRunner {
       },
       runningCount: this.runningCount,
       workspaceTransports: ["clone", "none"],
-      restrictedNetwork: this.options.restrictedNetwork === true,
+      restrictedNetwork: this.enforcesRestrictedNetwork,
+      ...(this.backend.createProcess ? { limit: 1 as const } : {}),
     };
     if (image) {
       // The agent image is pulled, run and built for linux/amd64 only: before it is present that platform decides.
@@ -1028,7 +1046,7 @@ export class ProprRunner {
       || this.reapObligations.has(name) || this.readers.has(name) || this.unconfirmed.has(name)) {
       throw new Error(`Run ${runId} is still being cleaned up on this runner; retry the start later`);
     }
-    const unsupported = unsupportedRunnerSpec(spec, this.options.restrictedNetwork);
+    const unsupported = unsupportedRunnerSpec(spec, this.options.restrictedNetwork === true, this.backend.serviceEnforcesAllowlist === true);
     if (unsupported) throw new Error(`Run ${runId} refused: ${unsupported}`);
     const files = request.files.map(file => ({ file, path: validateUploadPath(file) }));
     for (const { path } of files) {
@@ -1102,16 +1120,19 @@ export class ProprRunner {
       proceed();
       this.runtimeImages.touch(spec.profile.image);
       this.emit(run, { kind: "startup", step: "create", status: "started" });
-      if (spec.network.policy?.mode === "restricted") {
+      // A disposable process has its allowlist enforced by the service hosting it, not by a proxy socket.
+      if (spec.network.policy?.mode === "restricted" && !this.backend.createProcess) {
         run.egress = await openRunEgress(spec.network.policy);
         run.egressProxy = { root: run.egress.root, policy: spec.network.policy };
         this.persist(run);
         proceed();
       }
       const envFile = join(dir, "env");
-      writeFileSync(envFile, runnerEnvFileContent(spec), { mode: 0o600 });
       try {
-        const created = this.backend.create(runnerCreateArgs(spec, container, labels, envFile, run.egress?.mount));
+        if (!this.backend.createProcess) writeFileSync(envFile, runnerEnvFileContent(spec), { mode: 0o600 });
+        const created = this.backend.createProcess
+          ? this.backend.createProcess(container, labels, spec)
+          : this.backend.create(runnerCreateArgs(spec, container, labels, envFile, run.egress?.mount));
         await created.catch(() => { createFailed = true; });
         await created;
         run.containerOwned = true;
@@ -1799,7 +1820,7 @@ export class ProprRunner {
   private reapContainer(container: string): Promise<void> {
     return this.onContainer(container, async () => {
       try {
-        await this.backend.stop(container, "SIGTERM", REAP_STOP_TIMEOUT_SECONDS);
+        await this.backend.stop(container, this.backend.createProcess ? "SIGKILL" : "SIGTERM", REAP_STOP_TIMEOUT_SECONDS);
       } catch (error) {
         this.log(`Stopping ${container} failed: ${errorMessage(error)}`);
       }

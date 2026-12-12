@@ -15,7 +15,7 @@ import { DockerSimulator, type SimulatedContainer } from '../packages/cli/src/ru
 import { eventually } from '../packages/cli/src/runner/testing/testInstance.ts';
 import { RemoteRunnerRuntime, REMOTE_AGENT_RUNTIME } from '../packages/core/src/agents/runtime/remoteRunnerRuntime.ts';
 import { RemoteRunnerConnection, RemoteRunnerTransportError } from '../packages/core/src/agents/runtime/remote/runnerConnection.ts';
-import { REMOTE_RUN_PREPARATION_FAILURE_EXIT, REMOTE_RUN_STAGE } from '../packages/core/src/agents/runtime/remote/remoteRunLaunch.ts';
+import { ephemeralPackageInstall, REMOTE_RUN_PREPARATION_FAILURE_EXIT, REMOTE_RUN_STAGE } from '../packages/core/src/agents/runtime/remote/remoteRunLaunch.ts';
 import type { RemoteRunTimelineEvent } from '../packages/core/src/agents/runtime/remote/remoteRunTimeline.ts';
 import { RUNNER_MCP_FORWARD_PORT } from '../packages/core/src/agents/runtime/remote/runnerMcpForwardConfig.ts';
 import { AgentRunSpecBuilder, agentRunMcpGrant, agentRunNetwork } from '../packages/core/src/agents/runtime/agentRunSpec.ts';
@@ -57,8 +57,8 @@ interface Harness {
     drop(): void;
 }
 
-async function harness(t: TestContext, { runner: runnerOptions = {}, graceMs = 60_000, environment = {} }: {
-    runner?: Partial<ProprRunnerOptions>; graceMs?: number; environment?: NodeJS.ProcessEnv;
+async function harness(t: TestContext, { runner: runnerOptions = {}, graceMs = 60_000, environment = {}, ephemeral = false }: {
+    runner?: Partial<ProprRunnerOptions>; graceMs?: number; environment?: NodeJS.ProcessEnv; ephemeral?: boolean;
 } = {}): Promise<Harness> {
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-remote-runtime-'));
     const simulator = new DockerSimulator();
@@ -73,6 +73,7 @@ async function harness(t: TestContext, { runner: runnerOptions = {}, graceMs = 6
     const h: Harness = {
         simulator, runner, timeline, sent, offline: false, packages: [], imageStatuses: [],
         runtime: new RemoteRunnerRuntime({
+            authorizeRunnerStart: async (_id, _runId, disposable) => { assert.equal(disposable, ephemeral); },
             loadPackages: async () => h.packages,
             recordImageStatus: async (_runnerId, status) => { h.imageStatuses.push(status); },
             runnerId: 'laptop', graceMs, leaseMarginMs: 0, reconnectDelayMs: 10, maxReconnectDelayMs: 20,
@@ -86,6 +87,7 @@ async function harness(t: TestContext, { runner: runnerOptions = {}, graceMs = 6
                 const reply = pair.runner.send.bind(pair.runner);
                 pair.runner.send = message => {
                     if (h.dropOnRunnerSend?.(message)) { pair.instance.close('dropped'); return; }
+                    if (message.type === 'hello' && ephemeral) return reply({ ...message, ephemeral });
                     reply(message.type === 'hello' && h.protocolVersion !== undefined ? { ...message, protocolVersion: h.protocolVersion } : message);
                 };
                 current = pair;
@@ -503,6 +505,9 @@ for (const supported of [false, true]) test(`restricted placement uses the runne
     assert.equal((await runner.capabilities()).restrictedNetwork, supported);
     const restricted = cloneSpec({ network: { mode: 'bridge', name: 'bridge', policy: { mode: 'restricted', allow: [], privateAddressAllow: [], source: 'instance' } } });
     assert.throws(() => assertAgentRuntimeSupports(runtime, restricted), /cannot enforce the restricted network policy/);
+    const job = new RemoteRunnerRuntime({ runnerId: 'job', serviceEnforcesAllowlist: true });
+    assert.doesNotThrow(() => assertAgentRuntimeSupports(job, restricted));
+    await job.close();
     const docker = { kind: 'docker', capabilities: { supportsBindMounts: true, supportsRestrictedNetwork: true, supportsMcpPrivateNetwork: true, reattach: true, workspaceTransports: ['bind', 'clone'] as const } };
     const placement = await planAgentRunPlacement({
         listed: [{ runner: { id: 'laptop', kind: 'remote', settings: {}, enabled: true } }, { runner: { id: 'docker', kind: 'docker', settings: {}, enabled: true } }],
@@ -1085,4 +1090,39 @@ test('the connection test probes the configured image on the runner now, records
         async () => { throw new Error('The image probe on runner laptop timed out'); }));
     assert.equal(recordedOk?.ready, true);
     assert.match(recordedOk?.detail ?? '', /^Remote runner laptop \(from the probe recorded 2026-12-10.*could not be probed now: The image probe on runner laptop timed out\)$/);
+});
+
+test('ephemeral runtime packages install before launch with no inherited secrets and fail closed', t => {
+    const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'propr-job-install-'));
+    t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
+    const log = path.join(bin, 'log');
+    fs.writeFileSync(path.join(bin, 'apt-get'), `#!/bin/bash
+test -z "$PROPR_WORKSPACE_GIT_TOKEN" || exit 4
+echo "$*" >> "${log}"
+[[ "$*" != *missing* ]]
+`, { mode: 0o755 });
+    const run = (packages: string[]) => {
+        const script = ephemeralPackageInstall(packages).replace('PATH=', `PATH=${bin}:`).replace('/var/lib/apt/lists/', `${bin}/lists/`);
+        return spawnSync('/bin/bash', ['-c', script + 'echo agent'], { env: { PROPR_WORKSPACE_GIT_TOKEN: TOKEN }, encoding: 'utf8' });
+    };
+    assert.equal(run(['jq', 'curl']).stdout, 'agent\n');
+    assert.match(fs.readFileSync(log, 'utf8'), /^update\ninstall .* curl jq\n$/);
+    const failed = run(['missing']);
+    assert.equal(failed.status, REMOTE_RUN_PREPARATION_FAILURE_EXIT);
+    assert.match(failed.stderr, /failed to install runtime packages/);
+    assert.equal(failed.stdout, '');
+    assert.throws(() => ephemeralPackageInstall(['--unsafe']), /invalid package spec/);
+});
+
+test('the instance sends the accepted package install ahead of clone without preparing another image on an ephemeral runner', async t => {
+    const h = await harness(t, { ephemeral: true });
+    h.packages = ['jq'];
+    h.simulator.program = (container, docker) => docker.exit(container.name, 0);
+    const handle = h.runtime.start(cloneSpec(), { taskId: 'task-1' });
+    assert.equal((await handle.wait()).exitCode, 0);
+    await handle.release!();
+    const requests = h.sent.flatMap(message => message.type === 'request' ? [message.request] : []);
+    assert.ok(!requests.some(request => ['probe-image', 'prepare-image', 'build-runtime-image'].includes(request.op)));
+    const start = requests.find(request => request.op === 'start');
+    assert.match(start?.spec.workspace.clone?.script ?? '', /apt-get install[\s\S]*'jq'[\s\S]*propr_runner_prepare[\s\S]*echo transport/);
 });

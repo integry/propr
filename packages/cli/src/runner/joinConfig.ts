@@ -74,6 +74,12 @@ export interface RunnerKey {
   fingerprint: string;
 }
 
+/** A disposable job needs no persistent key file. */
+export function ephemeralRunnerKey(): RunnerKey {
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  return { privateKey, publicKeyPem: String(publicKey.export({ type: "spki", format: "pem" })), fingerprint: fingerprint(publicKey) };
+}
+
 /** Loads the runner key, creating it on first use. A key file others can read has its permissions narrowed. */
 export function loadOrCreateRunnerKey(configDir: string): RunnerKey & { created: boolean } {
   const path = runnerKeyPath(configDir);

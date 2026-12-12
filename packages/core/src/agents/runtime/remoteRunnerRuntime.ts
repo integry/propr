@@ -64,6 +64,9 @@ export interface RemoteRunnerRuntimeOptions {
     /** The enrolled runner this runtime drives. */
     runnerId: string;
     environment?: NodeJS.ProcessEnv;
+    /** Provider declaration for a job whose service enforces the requested allowlist. */
+    serviceEnforcesAllowlist?: boolean;
+    authorizeRunnerStart?: (runnerId: string, runId: string, ephemeral: boolean) => Promise<void>;
     /** Opens a protocol channel to the runner; defaults to its dial-out session (in-process hub, or the API's internal endpoint). */
     channel?: () => Promise<InstanceSideChannel>;
     /** Lease given to each run, and the grace window a run survives a lost connection (default 3 minutes). */
@@ -157,6 +160,7 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
     readonly unsupportedMount = unsupportedRemoteRunnerMount;
     readonly connection: RemoteRunnerConnection;
     readonly runnerId: string;
+    private readonly authorizeRunnerStart: NonNullable<RemoteRunnerRuntimeOptions['authorizeRunnerStart']>;
     private readonly environment: NodeJS.ProcessEnv;
     private readonly graceMs: number;
     private readonly timeline: RemoteRunTimelineRecorder;
@@ -186,6 +190,10 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
 
     constructor(options: RemoteRunnerRuntimeOptions) {
         this.runnerId = options.runnerId;
+        this.authorizeRunnerStart = options.authorizeRunnerStart ?? (async (id, runId, ephemeral) => {
+            const { createDefaultRemoteRunnerService } = await import('../../runners/remoteRunnerService.js');
+            await (await createDefaultRemoteRunnerService()).authorizeRunnerStart(id, runId, ephemeral);
+        });
         this.environment = options.environment ?? process.env;
         this.graceMs = options.graceMs ?? settingNumber(this.environment[REMOTE_RUNNER_GRACE_SETTING]) ?? DEFAULT_RUNNER_GRACE_MS;
         this.timeline = options.timeline ?? recordRemoteRunTimeline;
@@ -200,6 +208,7 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
         const catalogMcp = !['0', 'false', 'off', 'no'].includes(this.environment[REMOTE_RUNNER_CATALOG_MCP_SETTING]?.trim().toLowerCase() ?? '');
         this.baseCapabilities = catalogMcp ? RemoteRunnerRuntime.capabilities
             : { ...RemoteRunnerRuntime.capabilities, extensions: Object.freeze({ skills: true, remoteMcp: true, packageMcp: true, catalogMcp: false }) };
+        if (options.serviceEnforcesAllowlist) this.baseCapabilities = { ...this.baseCapabilities, supportsRestrictedNetwork: true };
         const environment = this.environment;
         this.connection = new RemoteRunnerConnection({
             runnerId: this.runnerId,
@@ -267,6 +276,7 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
         if (cached && this.connection.connected && cached.hello === this.connection.hello && Date.now() - cached.at < 60_000) return cached.capacity;
         try {
             const report = await this.connection.request<'capabilities'>({ op: 'capabilities' }, { timeoutMs: 15_000 });
+            if (report.limit === 1) return { limit: 1, source: 'ephemeral runner' };
             const inferred = dockerCapacityFromResources({ cpus: report.docker.cpus, memoryBytes: report.docker.memoryBytes }, this.environment);
             const capacity = { limit: inferred.limit, source: `runner ${this.runnerId} reports ${inferred.source.replace(/^docker info: /, '')}` };
             this.lastCapacity = { at: Date.now(), capacity, hello: this.connection.hello };
@@ -319,6 +329,7 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
         return startRemoteRun({
             kind: this.kind, runnerId: this.runnerId, connection: this.connection, leaseMs: this.graceMs, graceMs: this.graceMs,
             timeline: this.timeline, records: this.records, ...(forwardTarget ? { forwardTarget } : {}),
+            authorizeRunnerStart: this.authorizeRunnerStart, serviceEnforcesAllowlist: this.baseCapabilities.supportsRestrictedNetwork,
             agentImage: image => this.agentImage(image), loadPackages: this.loadPackages, probe: image => this.probeAgentImage(image),
             ...(extension ? { extension: { skillFiles: extension.skillFiles, secrets: extension.secrets, packageInstall: extension.packageInstall, beforeLaunch: () => extension.beforeLaunch() } } : {}),
         }, spec, options);
@@ -362,5 +373,6 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
 
 /** The runtime of a `remote` runner definition: the enrolled runner its id names, unless its settings name another. */
 export function remoteRunnerRuntimeFor(runner: Pick<AgentRunnerDefinition, 'id' | 'settings'>, environment: NodeJS.ProcessEnv): RemoteRunnerRuntime {
-    return new RemoteRunnerRuntime({ runnerId: String(runner.settings?.[REMOTE_RUNNER_ID_SETTING] ?? runner.id), definitionId: runner.id, environment });
+    return new RemoteRunnerRuntime({ runnerId: String(runner.settings?.[REMOTE_RUNNER_ID_SETTING] ?? runner.id), definitionId: runner.id, environment,
+        serviceEnforcesAllowlist: runner.settings?.PROPR_RUNNER_SERVICE_ALLOWLIST === '1' });
 }

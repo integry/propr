@@ -31,6 +31,7 @@ import {
     CredentialBroker, MAX_RETURNED_CREDENTIAL_BYTES, readRegularFileInside, type CredentialBundle, type CredentialStoreBundle, type CredentialStoreRequest, type ReturnedCredentialFile,
 } from '../../credentials/broker.js';
 import { credentialRunRoot, envFileValues } from '../../credentials/hostCredentialStaging.js';
+import { agentRuntimePackageInstallCommand, AGENT_RUNTIME_PACKAGE_INSTALL_TIMEOUT_MS } from '../agentRuntimePackageProfile.js';
 import type { AgentRunOptions } from '../dockerRuntime.js';
 import {
     isRemoteAgentType, isRemoteCredentialStoreMount, isRemotePromptMount, readRemotePromptFile, remoteRuntimeHome, unsupportedRemoteRunMount,
@@ -82,6 +83,14 @@ export interface PreparedRemoteRun {
 }
 
 const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
+
+/** Like Fly's start fallback, install only the accepted list, before any
+ * upload is installed or repository code runs, in a clean root environment. */
+export function ephemeralPackageInstall(packages: readonly string[]): string {
+    if (!packages.length) return '';
+    const argv = agentRuntimePackageInstallCommand(packages);
+    return `/usr/bin/env -i HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin timeout -k 10 ${AGENT_RUNTIME_PACKAGE_INSTALL_TIMEOUT_MS / 1000} ${argv.map(quote).join(' ')} >&2 || { echo 'ProPR runner: failed to install runtime packages' >&2; exit ${REMOTE_RUN_PREPARATION_FAILURE_EXIT}; }\n`;
+}
 
 /** The agent user owns what it must write; a store under root (Pi's source) stays root's, as its Docker bind is read by the root entrypoint. */
 const ownerOf = (target: string) => (target === '/root' || target.startsWith('/root/') ? '0:0' : 'node:node');
@@ -220,11 +229,19 @@ function assertPassable(env: Map<string, string>, files: readonly RunnerUploadFi
     }
 }
 
-function renderRunnerSpec(spec: AgentRunSpec, clone: { script: string; resultDir: string }, env: Map<string, string>, mounts: RunnerRunSpec['mounts']): RunnerRunSpec {
+function renderRunnerSpec(spec: AgentRunSpec, inputs: {
+    clone: { script: string; resultDir: string };
+    env: Map<string, string>;
+    mounts: RunnerRunSpec['mounts'];
+    serviceEnforcesAllowlist: boolean;
+}): RunnerRunSpec {
+    const { clone, env, mounts, serviceEnforcesAllowlist } = inputs;
     const policy = withAgentRunNetworkPolicy(spec).network.policy;
     const restricted = policy?.mode === 'restricted';
-    const network = restricted || spec.network.mode === 'none' ? 'none' : 'bridge';
-    if (restricted) applyRestrictedEgressEnvironment(env, spec.profile.agentType);
+    // A runner's allowlist proxy is reached over its socket alone; a service enforcing the allowlist keeps the job's own network.
+    const proxied = restricted && !serviceEnforcesAllowlist;
+    const network = proxied || spec.network.mode === 'none' ? 'none' : 'bridge';
+    if (proxied) applyRestrictedEgressEnvironment(env, spec.profile.agentType);
     return {
         profile: { image: spec.profile.image },
         name: spec.name,
@@ -250,7 +267,7 @@ function renderRunnerSpec(spec: AgentRunSpec, clone: { script: string; resultDir
 }
 
 /** Prepares `spec` for the runner: the rendered spec, its uploads and what to collect after the run. */
-export function prepareRemoteRun(spec: AgentRunSpec, options: AgentRunOptions, extension?: RemoteRunExtension): PreparedRemoteRun {
+export function prepareRemoteRun(spec: AgentRunSpec, options: AgentRunOptions, extension?: RemoteRunExtension, serviceEnforcesAllowlist = false): PreparedRemoteRun {
     const clone = validate(spec, options);
     const provider = spec.profile.agentType;
     const uploads = runUploads();
@@ -274,7 +291,10 @@ export function prepareRemoteRun(spec: AgentRunSpec, options: AgentRunOptions, e
     const secrets = redactableSecrets([transportToken, ...(extension?.secrets ?? []), ...Object.values(bundle.secretEnv), ...storeSecrets, ...credentialNames.map(name => env.get(name))]);
     assertPassable(env, files);
 
-    const runnerSpec = renderRunnerSpec(spec, { script: `${preamble}\n${clone.script}`, resultDir: clone.resultDir }, env, mounts);
+    const runnerSpec = renderRunnerSpec(spec, {
+        clone: { script: `${preamble}\n${clone.script}`, resultDir: clone.resultDir },
+        env, mounts, serviceEnforcesAllowlist,
+    });
     const stdin = spec.stdin ? Buffer.from(options.stdinData ?? '').toString('base64') : undefined;
     const collectPaths = [
         ...returning.flatMap(store => store.outputs.map(relative => path.posix.join(storePath(store), relative))),

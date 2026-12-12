@@ -334,8 +334,50 @@ RUN set -eu; \
     rm -f /tmp/propr-ffmpeg-check.mp4
 
 
+# Bundle the runner CLI from the same sources as the instance. ssh2 uses
+# its portable JS implementation without optional native bindings.
+FROM agent-base AS runner-cli
+USER root
+WORKDIR /build
+RUN npm install --ignore-scripts --no-audit --no-fund esbuild@0.27.1 commander@13.1.0 ssh2@1.17.0 ws@8.23.1
+COPY packages/cli/src/commands/runnerCommands.ts \
+    packages/cli/src/commands/runnerDialOutCommands.ts ./packages/cli/src/commands/
+COPY packages/cli/src/runner/attach.ts \
+    packages/cli/src/runner/backend.ts \
+    packages/cli/src/runner/dialOut.ts \
+    packages/cli/src/runner/dockerBackend.ts \
+    packages/cli/src/runner/egress.ts \
+    packages/cli/src/runner/forwardSidecar.ts \
+    packages/cli/src/runner/joinConfig.ts \
+    packages/cli/src/runner/processBackend.ts \
+    packages/cli/src/runner/runner.ts \
+    packages/cli/src/runner/runtimeImages.ts \
+    packages/cli/src/runner/serviceInstall.ts \
+    packages/cli/src/runner/spool.ts \
+    packages/cli/src/runner/stdioChannel.ts ./packages/cli/src/runner/
+COPY packages/cli/src/utils/positiveInteger.ts ./packages/cli/src/utils/
+COPY packages/shared/src/agentRunDocker.ts \
+    packages/shared/src/computeUsageParsers.ts \
+    packages/shared/src/egressAllowlist.ts \
+    packages/shared/src/egressBridge.ts \
+    packages/shared/src/egressConnect.ts \
+    packages/shared/src/egressProxy.ts \
+    packages/shared/src/egressStats.ts \
+    packages/shared/src/runnerEgress.ts \
+    packages/shared/src/runnerExports.ts \
+    packages/shared/src/runnerProtocol.ts \
+    packages/shared/src/runnerTransport.ts \
+    packages/shared/src/tarArchive.ts ./packages/shared/src/
+COPY packages/cli/src/agentRunner.ts ./packages/cli/src/
+RUN node_modules/.bin/esbuild packages/cli/src/agentRunner.ts --bundle --platform=node --target=node22 --format=cjs \
+    --alias:@propr/shared/dist=./packages/shared/src \
+    --alias:@propr/shared=./packages/shared/src/runnerExports.ts '--external:*.node' \
+    --banner:js='#!/usr/local/bin/node' --outfile=/usr/local/bin/propr \
+    && chmod 0755 /usr/local/bin/propr && propr runner run --help | grep -q -- --ephemeral
+
 FROM agent-base AS agent-image-build
 USER root
+COPY --from=runner-cli /usr/local/bin/propr /usr/local/bin/propr
 COPY --from=claude-cli /usr/local/lib/node_modules/@anthropic-ai /usr/local/lib/node_modules/@anthropic-ai
 COPY --from=codex-cli /usr/local/lib/node_modules/@openai /usr/local/lib/node_modules/@openai
 COPY --from=opencode-cli /opt/opencode /opt/opencode

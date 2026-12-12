@@ -58,11 +58,13 @@ const RemoteRunnerRevocation = component('RemoteRunnerRevocation', z.object({
 
 const RemoteRunnerEnrolRequest = component('RemoteRunnerEnrolRequest', z.object({
   token: z.string().describe('The one-time enrolment token.'),
+  ephemeral: z.boolean().optional().describe('Required for a runner of kind ephemeral.'),
   publicKey: z.string().describe('The runner\'s Ed25519 public key, as SPKI PEM or base64 SPKI DER.'),
 }), 'A runner\'s enrolment exchange.');
 
 const RemoteRunnerEnrolment = component('RemoteRunnerEnrolment', z.object({
   runnerId: z.string(),
+  ephemeral: z.boolean().optional(),
   hostKey: z.string().describe('The instance host key (Ed25519, SPKI PEM) the runner pins.'),
   hostKeyFingerprint: z.string().describe('`SHA256:<base64>` of the host key.'),
 }), 'The result of a runner\'s enrolment.');

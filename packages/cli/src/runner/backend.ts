@@ -1,14 +1,11 @@
 /**
  * The execution backend of `propr runner`: everything the runner does to a
- * run's sandbox goes through this interface. Docker is the only backend so
- * far ({@link DockerRunnerBackend}); tests use a lifecycle simulator.
+ * run's sandbox goes through this interface. The direct backend runs in a disposable Linux container.
  *
- * A backend uses no host facilities beyond its engine's own client: no
- * cgroup files, no systemd, nothing Linux-only, so a runner works on Linux
- * with Docker Engine and on macOS with Docker Desktop alike.
+ * Docker runners remain portable across Linux and Docker Desktop.
  */
 import type { Readable, Writable } from "node:stream";
-import type { ComputeUsageSample } from "@propr/shared";
+import type { ComputeUsageSample, RunnerRunSpec } from "@propr/shared";
 
 export interface BackendEngineInfo {
   version: string;
@@ -63,6 +60,9 @@ export interface BackendImage {
 }
 
 export interface RunnerExecutionBackend {
+  /** A disposable sandbox receives the structured spec instead of Docker flags. */
+  createProcess?(name: string, labels: Record<string, string>, spec: RunnerRunSpec): Promise<void>;
+  readonly serviceEnforcesAllowlist?: boolean;
   info(): Promise<BackendEngineInfo>;
   /** Architecture of a local image (`amd64`), or null when it is not present. */
   imageArchitecture(image: string): Promise<string | null>;

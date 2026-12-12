@@ -28,6 +28,19 @@ afterEach(async () => {
 });
 
 describe('runner enrolment', () => {
+    test('an ephemeral token cannot enrol a daemon or be reused, and only one worker can claim the runner', async () => {
+        const { enrolment: { token }, runner } = await service.provisionRunner({ name: 'Job', providerPlugin: 'jobs', kind: 'ephemeral' });
+        const { publicKey } = runnerKeys();
+        await refusedWith(service.enrol({ token, publicKey }), 'RUNNER_MODE_MISMATCH');
+        assert.equal((await service.enrol({ token, publicKey, ephemeral: true })).ephemeral, true);
+        await refusedWith(service.enrol({ token, publicKey, ephemeral: true }), 'ENROLMENT_TOKEN_INVALID');
+        assert.equal((await service.getRunner(runner.id))?.reportedCapacity?.limit, 1);
+        await refusedWith(service.authorizeRunnerStart(runner.id, 'daemon', false), 'RUNNER_MODE_MISMATCH');
+        const results = await Promise.allSettled(['first', 'second'].map(id => service.authorizeRunnerStart(runner.id, id, true)));
+        assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+        await refusedWith(service.authorizeRunnerStart(runner.id, 'third', true), 'EPHEMERAL_RUNNER_USED');
+    });
+
     test('creating a runner returns a one-time token; enrolment stores the key and returns the host key and runner id', async () => {
         const { runner, enrolment } = await service.createRunner(admin, { name: 'Build box', id: 'build-box', labels: ['gpu', 'region:eu'] });
         assert.equal(runner.state, 'pending');

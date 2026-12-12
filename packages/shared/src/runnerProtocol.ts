@@ -172,7 +172,10 @@ export interface RunnerCapabilities {
     };
     /** Workspace transports the runner accepts (never host bind mounts). */
     workspaceTransports: Array<'clone' | 'none'>;
+    /** True when the runner confines egress: its allowlist proxy, or the service hosting a disposable runner. */
     restrictedNetwork: boolean;
+    /** A disposable container accepts exactly one run. */
+    limit?: 1;
 }
 
 /**
@@ -356,6 +359,7 @@ export interface RunnerForwardMessage {
 export type RunnerToInstanceMessage =
     | {
         type: 'hello';
+        ephemeral?: boolean;
         restrictedNetwork?: boolean;
         protocolVersion: number;
         runnerId: string;
