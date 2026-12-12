@@ -20,8 +20,17 @@ test('390px the header keeps its filters on one line and card lines never cut a 
   await expect(repo.locator('.rounded-full')).toBeHidden();
   expect(await repo.evaluate(node => [...node.querySelectorAll('.truncate')].every(label => label.scrollWidth <= label.clientWidth))).toBe(true);
 
-  // A phone drops the summary from the third line: runs, agent and type only.
-  await expect(cards.getByTestId('task-card-summary').first()).toBeHidden();
+  // The outcome has its own line on a phone; it never competes for the few
+  // characters left over next to a long agent name or multiple assignees.
+  const current = cards.first();
+  await expect(current.getByTestId('task-card-summary')).toHaveText('Ultrafix cycle 3 (linting)');
+  await expect(current.getByTestId('task-card-summary')).toBeVisible();
+  await expect(current.getByTitle('Review score: 6/10')).toHaveText('6/10');
+  await expect(current.getByTitle('Run time')).toHaveText('1m 00s');
+  const summary = await current.getByTestId('task-card-summary').boundingBox();
+  const metadata = await current.getByTestId('task-card-meta').boundingBox();
+  expect(metadata!.y).toBeGreaterThanOrEqual(summary!.y + summary!.height);
+  expect(summary!.width).toBeGreaterThan(110);
   // The repository name is whole: `propr` never becomes `pr…`.
   const repoNames = await cards.evaluateAll(nodes => nodes.map(card => {
     const name = card.querySelector('[title="integry/propr"]') as HTMLElement | null;

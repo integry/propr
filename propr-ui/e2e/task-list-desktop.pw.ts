@@ -11,7 +11,7 @@ for (const platform of [undefined, 'macos', 'linux'] as const) {
       await expect(table).toBeVisible();
       // The column schema is the same at every width and in every row state.
       const headers = table.getByRole('columnheader');
-      const columns = ['Task / PR', 'Repo', 'Status', 'Agent', 'Assignees', 'Duration', 'Updated', 'Score'];
+      const columns = ['Task / PR', 'Repository', 'Status', 'Agent', 'Duration', 'Updated', 'Score'];
       await expect(headers).toHaveText(columns);
       for (const header of await headers.all()) await expect(header).toBeVisible();
 
@@ -24,28 +24,31 @@ for (const platform of [undefined, 'macos', 'linux'] as const) {
       await expect(table.locator('img, canvas, video')).toHaveCount(0);
       // SCORE is the last column: the newest review's score, never a fix's, and a dash for a task no review scored.
       const lastCell = (text: string) => rows.filter({ hasText: text }).locator('[role="row"] > [role="cell"]:last-child');
-      await expect(lastCell('Stop work when an issue or PR withdraws intent').getByTitle('Review score: 6/10')).toHaveText('[6]');
+      await expect(lastCell('Stop work when an issue or PR withdraws intent').getByTitle('Review score: 6/10')).toHaveText('6/10');
       await expect(lastCell('a-very-long-unbroken').getByLabel('No score')).toHaveText('—');
       await expect(table.getByTestId('preview-count').first()).toHaveText('2 previews');
       // The footer counts tasks, the unit the rows are: the 10 on this page, never their 32 runs.
       await expect(page.getByTestId('pagination-summary')).toHaveText('Showing 1–10 of 1,842 tasks');
       // The repository filter carries no count of its own: the footer's total is the one figure for the scope.
-      await expect(page.getByRole('button', { name: /All Repos/ })).toHaveText('All Repos');
+      await expect(page.getByRole('button', { name: /All repositories/ })).toHaveText('All repositories');
 
       // Every row is the same two lines. A single run with no summary keeps line 1 to the chip and
       // the title (cut with `…`, never wrapped), and line 2 to its type and why it failed.
       const singleRun = rows.filter({ hasText: 'a-very-long-unbroken' });
       const singleTitle = singleRun.getByRole('link', { name: /^Support configuration/ });
-      const titleLine = singleTitle.locator('xpath=..');
-      await expect(titleLine.getByTestId('work-type-badge')).toHaveCount(0);
-      const detailLine = titleLine.locator('xpath=following-sibling::div[1]');
+      await expect(singleTitle.getByTestId('work-type-badge')).toHaveCount(0);
+      const detailLine = singleRun.locator('.task-result');
       await expect(detailLine.getByTestId('work-type-badge')).toHaveText('Implement');
       await expect(detailLine).toContainText('Typecheck failed during test execution');
       expect(await singleTitle.locator('span').evaluate(node => Math.round(node.clientHeight))).toBe(20);
-      // Nothing comes between a row's chip and its title: every title starts one gap after its chip.
-      const titleGaps = await table.evaluate(element => [...element.querySelectorAll('[data-testid="task-row"] .task-title')]
-        .map(title => Math.round(title.getBoundingClientRect().left - title.previousElementSibling!.getBoundingClientRect().right)));
-      expect(new Set(titleGaps)).toEqual(new Set([8]));
+      // The reference and history share one gutter, independent of the number of digits or runs.
+      const geometry = await table.evaluate(element => [...element.querySelectorAll('[data-testid="task-row"] .task-identity')].map(cell => {
+        const gutter = cell.querySelector('.task-reference')!.getBoundingClientRect();
+        const title = cell.querySelector('.task-title')!.getBoundingClientRect();
+        const result = cell.querySelector('.task-result')!.getBoundingClientRect();
+        return [Math.round(gutter.width), Math.round(title.left - gutter.right), Math.round(result.left - title.left)];
+      }));
+      for (const shape of geometry) expect(shape).toEqual([86, 12, 0]);
       const rowHeights = await table.evaluate(element => [...element.querySelectorAll('[data-testid="task-row"] > [role="row"]')].map(row => Math.round(row.getBoundingClientRect().height)));
       expect(new Set(rowHeights).size).toBe(1);
       // The repository shows without its owner and fits whole; the tooltip keeps the full slug.
@@ -63,8 +66,7 @@ for (const platform of [undefined, 'macos', 'linux'] as const) {
       expect(layout.pageFits).toBe(true);
       for (const height of layout.heights) expect(height).toBeLessThanOrEqual(84);
       expect(await table.getByRole('link', { name: /^Stop work when/ }).evaluate(node => node.parentElement!.clientWidth)).toBeGreaterThan(200);
-      // A long unbroken path in a title wraps inside its own cell: the metadata cells of that row
-      // keep exactly their column widths, and REPO (10rem) and AGENT (190px) never shrink.
+      // No unbroken title can distort the header's responsive metadata tracks.
       const columnWidths = await table.evaluate(element => {
         const widths = (cells: Element[]) => cells.slice(1, 4).map(cell => Math.round(cell.getBoundingClientRect().width));
         const longRow = [...element.querySelectorAll('[data-testid="task-row"]')].find(row => row.textContent!.includes('a-very-long-unbroken'))!;
@@ -74,21 +76,25 @@ for (const platform of [undefined, 'macos', 'linux'] as const) {
         };
       });
       expect(columnWidths.longRow).toEqual(columnWidths.header);
-      // Every row's metadata sits on the title's first line (25px tall), however many lines the
-      // title or its rollup takes, instead of floating in the middle of a taller row.
+      // Metadata is centered beside the two-line title block.
       const offsets = await table.evaluate(element => [...element.querySelectorAll('[data-testid="task-row"] > [role="row"]')].flatMap(row => {
         const [title, ...metadata] = [...row.children];
-        const firstLine = title.firstElementChild!.getBoundingClientRect().top + 12.5;
-        return metadata.map(cell => (box => Math.abs((box.top + box.bottom) / 2 - firstLine))((cell.firstElementChild ?? cell).getBoundingClientRect()));
+        const identity = title.getBoundingClientRect();
+        return metadata.map(cell => {
+          const box = cell.getBoundingClientRect();
+          return Math.abs((box.top + box.bottom - identity.top - identity.bottom) / 2);
+        });
       }));
       for (const offset of offsets) expect(offset).toBeLessThanOrEqual(1);
-      expect(columnWidths.header).toEqual(width === 1920 ? [160, 128, 190] : [160, 112, 190]);
-      // The lead chips sit a full table inset (2rem) in from the list's left edge.
+      const available = await table.evaluate(element => element.parentElement!.clientWidth);
+      const track = (ratio: number, min: number, max: number) => Math.round(Math.min(max, Math.max(min, available * ratio)));
+      expect(columnWidths.header).toEqual([track(.12, 112, 160), track(.09, 110, 128), track(.13, 116, 192)]);
+      // 16px of table padding and the outer keyline precede the identity.
       const inset = await table.evaluate(element => {
         const chip = element.querySelector('[data-testid="task-row"] [title^="Pull request"]')!.getBoundingClientRect();
         return Math.round(chip.left - element.getBoundingClientRect().left);
       });
-      expect(inset).toBe(32);
+      expect(inset).toBe(17);
       // Titles hold to one line. The title column absorbs all the width the fixed metadata columns
       // leave, so a wide screen fits a long title whole; a laptop-width list ends it in `…` (the full
       // title stays in the tooltip).
@@ -184,15 +190,16 @@ test('1920px opens a task beside the list and steps through rows from the keyboa
   await expect(consumption).toHaveCSS('border-left-width', '0px');
   // The run line names the live run whose telemetry it shows; its state is the pill above, not repeated.
   await expect(details.getByTestId('task-header-tiers').getByRole('group', { name: 'Run', exact: true })).toHaveText('Run 8/8: Ultrafix cycle 3 (linting)');
-  // Cards select in place, so none carries a drill-in chevron; purple is Merged's alone.
+  // Cards select in place; a still clock identifies pending work independently of color.
   await expect(list.locator('[data-testid="task-card"] svg.lucide-chevron-right')).toHaveCount(0);
-  await expect(list.getByText('Pending', { exact: true }).first()).toHaveClass(/bg-slate-100/);
+  const pending = list.getByTestId('task-card-status').filter({ hasText: 'Pending' });
+  await expect(pending.locator('svg.lucide-clock-3')).toBeVisible();
   // The toolbar gives its width to search: no separate filter icon, and the repository without its owner.
   await expect(list.locator('svg.lucide-filter, svg.lucide-funnel')).toHaveCount(0);
   const repoTrigger = list.getByRole('button', { name: /propr/ });
   await expect(repoTrigger).toContainText('propr');
   await expect(repoTrigger).not.toContainText('integry/');
-  expect(await list.getByPlaceholder('Search tasks...').evaluate(node => node.getBoundingClientRect().width)).toBeGreaterThan(200);
+  expect(await list.getByRole('textbox', { name: 'Search tasks' }).evaluate(node => node.getBoundingClientRect().width)).toBeGreaterThan(200);
   // Changed files read as a file tree: a quiet folder label over borderless file rows.
   const changedFiles = details.getByRole('region', { name: 'Changed files' });
   await expect(changedFiles).toHaveCSS('border-top-width', '0px');
@@ -398,7 +405,7 @@ test('1200px a task\'s run chip opens its earlier runs as a timeline in the ledg
   const table = page.getByRole('table', { name: 'Tasks' });
   await expect(table).toBeVisible();
   const headers = table.getByRole('columnheader');
-  const columns = ['Task / PR', 'Repo', 'Status', 'Agent', 'Assignees', 'Duration', 'Updated', 'Score'];
+  const columns = ['Task / PR', 'Repository', 'Status', 'Agent', 'Duration', 'Updated', 'Score'];
   // Below the split breakpoint a click leaves the list, so the chip opens the runs in place,
   // never navigates, and a mouse click leaves no focus frame behind.
   const rollup = table.getByRole('button', { name: '7 runs' });
