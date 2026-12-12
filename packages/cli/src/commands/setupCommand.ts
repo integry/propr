@@ -19,6 +19,7 @@
 import { Command, InvalidArgumentError, Option } from "commander";
 import { createInterface } from "node:readline/promises";
 import { createConfigManager } from "../config/index.js";
+import { assertSetupChannelSupported } from "../orchestrator/index.js";
 import type { ConfigManager } from "../config/index.js";
 import { runSequentialSetup, SequentialSetupUnavailableError } from "./setup/sequential.js";
 import {
@@ -226,6 +227,7 @@ cannot prompt and exits with guidance — scaffold non-interactively instead wit
 `)
     .action(async (options: SetupCommandOptions) => {
       try {
+        if (options.channel) assertSetupChannelSupported();
         let skillReadline: ReturnType<typeof createInterface> | undefined;
         const canPromptForSkill = Boolean(process.stdin.isTTY) && Boolean(process.stdout.isTTY);
         await (dependencies.offerAgentSkill ?? offerSetupAgentSkill)({

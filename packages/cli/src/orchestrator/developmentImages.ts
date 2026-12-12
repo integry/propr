@@ -5,6 +5,20 @@ import { validateExistingPrivateFile, writePrivateFileAtomic } from "../utils/pr
 import type { OrchestratorConfig, OrchestratorModule } from "./types.js";
 
 export type ImageChannel = "stable" | "dev";
+type ChannelSource = Pick<OrchestratorConfig, "manifest" | "usesConfiguredManifest">;
+
+// A pin is safe to write only when an ordinary restart will read it. An
+// injected manifest can be an ordinary release file without desktopRuntime.
+export function supportsImageChannels(cfg: ChannelSource): boolean {
+  return !cfg.usesConfiguredManifest && !cfg.manifest.desktopRuntime;
+}
+
+export function assertImageChannelsSupported(cfg: ChannelSource): void {
+  if (!supportsImageChannels(cfg)) {
+    throw new Error("Image channels are only available for CLI-managed Docker stacks. The host controls this runtime's manifest.");
+  }
+}
+
 const components = ["app", "agent", "ui", "docs"] as const;
 type Component = typeof components[number];
 interface DevelopmentImages {
@@ -43,7 +57,7 @@ export async function saveDevelopmentImages(root: string, pins: DevelopmentImage
 export function withDevelopmentImages(
   cfg: OrchestratorConfig, pins: DevelopmentImages, orch: Pick<OrchestratorModule, "readEnvFile" | "managedAgentImageOverride">,
 ): OrchestratorConfig {
-  if (cfg.manifest.desktopRuntime) throw new Error("Development channels are only available for CLI-managed Docker stacks.");
+  assertImageChannelsSupported(cfg);
   const images = { ...cfg.images };
   for (const key of components) images[key] = `propr/${key}:dev-${pins.revision}@${pins.digests[key]}`;
   const managedAgent = { sourceRevision: pins.revision, image: images.agent };
@@ -140,12 +154,12 @@ export async function prepareChannelStart(
   root: string,
   options: { channel?: ImageChannel; pull?: boolean; confirmBackup?: boolean; restart?: boolean },
 ): Promise<OrchestratorConfig> {
+  assertImageChannelsSupported(base);
   const onLog = (line: string) => console.log(line);
   if (options.channel && options.pull === false) throw new Error("Cannot switch channels with --no-pull.");
   if (options.channel === "stable" && readDevelopmentImages(root) && !options.confirmBackup) {
     throw new Error("Development may have migrated your database. Verify compatibility and back up your data, then add --confirm-backup. Switching images does not undo migrations.");
   }
-  if (base.manifest.desktopRuntime) throw new Error("Use Desktop to change this managed runtime.");
   const pins = options.channel === "dev" ? await fetchDevelopmentImages(orch, onLog) : undefined;
   const cfg = pins ? withDevelopmentImages(base, pins, orch) : base;
   const development = isDevelopmentStack(cfg);

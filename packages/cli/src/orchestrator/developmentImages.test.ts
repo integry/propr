@@ -6,9 +6,14 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createDefaultActions } from "../commands/setup/hostActions.js";
+import { runSequentialSetup } from "../commands/setup/sequential.js";
 import { createSetupCommand } from "../commands/setupCommand.js";
-import { getHostConfig } from "./index.js";
-import { fetchDevelopmentImages, readDevelopmentImages } from "./developmentImages.js";
+import { ConfigManager } from "../config/ConfigManager.js";
+import { runStart } from "../tui/render.js";
+import {
+  assertSetupChannelSupported, configureOrchestratorAssetPath, configureOrchestratorManifestPath, getHostConfig, loadLauncherManifest,
+} from "./index.js";
+import { fetchDevelopmentImages, prepareChannelStart, readDevelopmentImages } from "./developmentImages.js";
 
 const revision = "a".repeat(40);
 const digest = (hex: string) => "sha256:" + hex.repeat(64);
@@ -154,23 +159,40 @@ test("setup selects all images at the chosen root even with no agents, preservin
   process.env.PATH = f.path;
   t.after(() => { process.env.PATH = previous; });
   writeFileSync(join(f.root, ".env"), "AGENT_DOCKER_IMAGE=custom/image:v7\n");
-  let setupRan = false;
+  // Keep the command → sequential wizard → engine → pullImages path real.
+  // Choose no agents and stub only the surrounding setup environment.
+  const answers = ["", "n", "none", "", "", "", "", "n", "n"];
+  const lines: string[] = [];
+  let startedRevision: string | undefined;
   const command = createSetupCommand({
     offerAgentSkill: async () => [],
-    createConfig: async () => ({} as never),
-    runSequential: async options => {
-      assert.equal(options?.channel, "dev");
-      const actions = createDefaultActions(undefined, { channel: options?.channel });
-      const result = await actions.pullImages({ rootDir: f.root, agentTypes: [] });
-      assert.equal(result.pulledAgents.length, 1);
-      assert.equal(result.failedCore.length, 0);
-      setupRan = true;
-      return { completed: true } as never;
-    },
-    exit: code => assert.equal(code, 0),
+    createConfig: async () => new ConfigManager(join(f.root, "home")),
+    runSequential: options => runSequentialSetup({
+      ...options,
+      io: {
+        ask: async () => { assert.ok(answers.length, "unexpected prompt"); return answers.shift()!; },
+        print: line => lines.push(line ?? ""),
+        close() {},
+      },
+      actions: {
+        runChecks: async () => ({ rootDir: f.root, results: [], anyFail: false }),
+        persistStackRoot: async () => undefined,
+        inspectDatastoreAdministrators: async () => ({ status: "has-admin" }),
+        detectGithubAuthMode: () => ({ mode: "app", warnings: [] }),
+        readEnvVars: () => ({ GITHUB_USER_WHITELIST: "alice" }),
+        applyEnvSelection: () => ({ written: [], skipped: [] }),
+        hasGithubToken: () => true,
+        isStackRunning: async () => false,
+        startStack: async ({ rootDir }) => { startedRevision = (await getHostConfig({ root: rootDir })).cfg.managedAgent?.sourceRevision; },
+        checkBackendHealth: async () => ({ healthy: true, detail: "API healthy" }),
+        configureVisualPreviewCredential: async () => ({ status: "already-configured" }),
+        openUrl: async () => assert.fail("unexpected browser launch"),
+      },
+    }),
+    exit: code => assert.equal(code, 0, lines.join("\n")),
   });
-  await command.parseAsync(["node", "propr", "--no-tui", "--channel", "dev"]);
-  assert.ok(setupRan);
+  await command.parseAsync(["node", "propr", "--no-tui", "--channel", "dev", "--root", f.root]);
+  assert.equal(startedRevision, revision);
   const { cfg } = await getHostConfig({ root: f.root });
   assert.equal(cfg.managedAgent?.sourceRevision, revision);
   assert.equal(cfg.agentDockerImageOverride, undefined);
@@ -190,6 +212,75 @@ test("setup selects all images at the chosen root even with no agents, preservin
   assert.equal(f.calls().some(a => a[0] === "tag"), false);
   writeFileSync(f.pins, "{}");
   assert.throws(() => readDevelopmentImages(f.root), /Invalid development/);
+});
+
+function configuredFixture(t: TestContext) {
+  const f = fixture(t);
+  const manifest = loadLauncherManifest();
+  const path = join(f.root, "custom.json");
+  // Even an ordinary release manifest without desktopRuntime is authoritative
+  // when supplied by the embedding host.
+  writeFileSync(path, JSON.stringify({ ...manifest, images: { ...manifest.images, app: "custom/app:v1" } }));
+  writeFileSync(join(f.root, "calls"), "");
+  const previous = process.env.PATH;
+  process.env.PATH = f.path;
+  configureOrchestratorManifestPath(path);
+  t.after(() => {
+    configureOrchestratorManifestPath(undefined);
+    process.env.PATH = previous;
+  });
+  return f;
+}
+
+test("a configured manifest refuses both start channels without touching Docker or pins", async t => {
+  const f = configuredFixture(t);
+  const { cfg, orch } = await getHostConfig({ root: f.root });
+  assert.equal(cfg.manifest.desktopRuntime, undefined);
+  assert.equal(cfg.images.app, "custom/app:v1");
+  await assert.rejects(prepareChannelStart(orch, cfg, f.root, { channel: "dev", restart: true }), /CLI-managed/);
+  assert.equal(existsSync(f.pins), false);
+  // A pin belonging to a separate CLI installation must not be read or deleted.
+  writeFileSync(f.pins, "not a valid pin", { mode: 0o600 });
+  const manager = new ConfigManager(join(f.root, "home"));
+  for (const channel of ["dev", "stable"] as const) {
+    await assert.rejects(runStart(manager, { root: f.root, channel, restart: true, confirmBackup: true }), /CLI-managed/);
+  }
+  assert.equal((await getHostConfig({ root: f.root })).cfg.images.app, "custom/app:v1");
+  assert.equal(readFileSync(f.pins, "utf8"), "not a valid pin");
+  assert.deepEqual(f.calls(), []);
+});
+
+test("setup cannot install a dev pin for an injected manifest that ignores it", async t => {
+  const f = configuredFixture(t);
+  const actions = createDefaultActions(undefined, { channel: "dev" });
+  await assert.rejects(actions.pullImages({ rootDir: f.root, agentTypes: [] }), /CLI-managed/);
+  await assert.rejects(actions.startStack({ rootDir: f.root }), /CLI-managed/);
+  await assert.rejects(actions.replaceRunningStack!({ rootDir: f.root }), /CLI-managed/);
+  assert.equal(existsSync(f.pins), false);
+  assert.deepEqual(f.calls(), []);
+  const errors: string[] = [];
+  t.mock.method(console, "error", (line: string) => errors.push(line));
+  let enteredSetup = false;
+  const command = createSetupCommand({
+    offerAgentSkill: async () => { enteredSetup = true; return []; },
+    createConfig: async () => new ConfigManager(join(f.root, "home")),
+    exit: code => assert.equal(code, 1),
+  });
+  await command.parseAsync(["node", "propr", "--no-tui", "--channel", "dev", "--root", f.root]);
+  assert.match(errors.join("\n"), /CLI-managed/);
+  assert.equal(enteredSetup, false);
+});
+
+test("setup preflight sees desktopRuntime even without a configured manifest path", t => {
+  const f = fixture(t);
+  const manifest = loadLauncherManifest();
+  const asset = join(f.root, "orchestrator.mjs");
+  writeFileSync(asset, "");
+  writeFileSync(join(f.root, "manifest.json"), JSON.stringify({ ...manifest, desktopRuntime: { distribution: "local" } }));
+  configureOrchestratorAssetPath(asset);
+  t.after(() => configureOrchestratorAssetPath(undefined));
+  assert.deepEqual(loadLauncherManifest(), manifest, "Fly still sees just the release version and images");
+  assert.throws(assertSetupChannelSupported, /CLI-managed/);
 });
 
 test("unsupported engines fail before any pull", async () => {

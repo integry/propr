@@ -11,7 +11,9 @@ import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { delimiter, dirname, join, posix, resolve, win32 } from "node:path";
 import type { OrchestratorConfig, OrchestratorModule } from "./types.js";
-import { readDevelopmentImages, withDevelopmentImages } from "./developmentImages.js";
+import {
+  assertImageChannelsSupported, readDevelopmentImages, supportsImageChannels, withDevelopmentImages, type ImageChannel,
+} from "./developmentImages.js";
 import type { ConfigManager } from "../config/index.js";
 
 export type {
@@ -92,12 +94,7 @@ function resolveManifestPath(orchestratorPath: string): string | undefined {
   return existsSync(manifest) ? manifest : undefined;
 }
 
-/**
- * The bundled launcher manifest (release version and pinned image tags), for
- * commands that deploy the published images somewhere other than the local
- * Docker stack (e.g. `propr deploy fly`).
- */
-export function loadLauncherManifest(): { version: string; images: Record<string, string> } {
+function readLauncherManifest(): OrchestratorConfig["manifest"] {
   const orchPath = cachedPath ?? resolveOrchestratorPath();
   const manifestPath = resolveManifestPath(orchPath);
   if (!manifestPath) {
@@ -107,7 +104,22 @@ export function loadLauncherManifest(): { version: string; images: Record<string
   if (typeof parsed.version !== "string" || !parsed.images || typeof parsed.images !== "object") {
     throw new Error(`${manifestPath} is not a launcher manifest (missing version or images)`);
   }
-  return { version: parsed.version, images: parsed.images as Record<string, string> };
+  return parsed as OrchestratorConfig["manifest"];
+}
+
+/**
+ * The bundled launcher manifest (release version and pinned image tags), for
+ * commands that deploy the published images somewhere other than the local
+ * Docker stack (e.g. `propr deploy fly`).
+ */
+export function loadLauncherManifest(): { version: string; images: Record<string, string> } {
+  const { version, images } = readLauncherManifest();
+  return { version, images };
+}
+
+/** Check before setup prompts, writes credentials or scaffolds a user-selected root. */
+export function assertSetupChannelSupported(): void {
+  assertImageChannelsSupported({ manifest: readLauncherManifest(), usesConfiguredManifest: Boolean(configuredManifestPath) });
 }
 
 /** Loads (and caches) the orchestrator module. */
@@ -148,8 +160,8 @@ export async function getHostConfig(opts: {
   root?: string;
   /** Explicit stack profile (`propr start --profile`); wins over PROPR_PROFILE. */
   profile?: string;
-  /** Explicit channel switches start from this CLI release’s bundled images. */
-  bundledImages?: boolean;
+  /** Explicit switches require CLI authority; stable bypasses the saved dev pin. */
+  channel?: ImageChannel;
 }): Promise<{ orch: OrchestratorModule; cfg: OrchestratorConfig; rootDir: string }> {
   const orch = await loadOrchestrator();
   const rootDir = resolveStackRoot(opts.configManager, opts.root);
@@ -172,8 +184,10 @@ export async function getHostConfig(opts: {
     }
   }
   if (opts.profile !== undefined) cliOverrides.profile = opts.profile;
-  const cfg = orch.resolveHostConfig({ rootDir, env: process.env, manifestPath, cliOverrides });
-  const pins = opts.bundledImages || configuredManifestPath || cfg.manifest.desktopRuntime ? undefined : readDevelopmentImages(rootDir);
+  const resolved = orch.resolveHostConfig({ rootDir, env: process.env, manifestPath, cliOverrides });
+  const cfg = configuredManifestPath ? Object.freeze({ ...resolved, usesConfiguredManifest: true }) : resolved;
+  if (opts.channel) assertImageChannelsSupported(cfg);
+  const pins = opts.channel === "stable" || !supportsImageChannels(cfg) ? undefined : readDevelopmentImages(rootDir);
   return { orch, cfg: pins ? withDevelopmentImages(cfg, pins, orch) : cfg, rootDir };
 }
 

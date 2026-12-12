@@ -37,7 +37,7 @@ async function confirmRestart(): Promise<boolean> {
 
 export async function runStart(configManager: ConfigManager, options: StartOptions): Promise<void> {
   const { orch, cfg: initialConfig, rootDir } = await getHostConfig({
-    configManager, root: options.root, profile: options.profile, bundledImages: options.channel === "stable",
+    configManager, root: options.root, profile: options.profile, channel: options.channel,
   });
   let cfg = initialConfig;
 

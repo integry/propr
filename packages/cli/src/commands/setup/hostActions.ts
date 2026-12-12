@@ -263,7 +263,7 @@ export function createDefaultActions(configManager?: ConfigManager, options: {
   }): Promise<void> => {
     signal?.throwIfAborted();
     const { getHostConfig } = await import("../../orchestrator/index.js");
-    let { orch, cfg } = await getHostConfig({ configManager, root: rootDir });
+    let { orch, cfg } = await getHostConfig({ configManager, root: rootDir, channel: options.channel });
     const uiEnabled = ui ?? configManager?.getUiEnabled() ?? true;
     // A free IPv4 Docker binding is insufficient: Chromium may open an
     // unrelated IPv6 listener at the advertised localhost URL after OAuth.
@@ -291,7 +291,7 @@ export function createDefaultActions(configManager?: ConfigManager, options: {
           throw new Error(`UI port ${currentPort} is occupied on loopback. Remove the process UI_PORT/FRONTEND_URL overrides so setup can choose an available port, or set them to ${binding} and ${localhostServiceUrl(binding)}.`);
         }
         applyEnvSelection(rootDir, { UI_PORT: binding, FRONTEND_URL: localhostServiceUrl(binding) }, { overwrite: true });
-        ({ orch, cfg } = await getHostConfig({ configManager, root: rootDir }));
+        ({ orch, cfg } = await getHostConfig({ configManager, root: rootDir, channel: options.channel }));
         if (cfg.uiPort !== binding || cfg.frontendUrl !== localhostServiceUrl(binding)) {
           throw new Error("UI port configuration is overridden by the process environment; update UI_PORT and FRONTEND_URL to an available localhost port and retry.");
         }
@@ -359,7 +359,7 @@ export function createDefaultActions(configManager?: ConfigManager, options: {
     async pullImages({ rootDir, agentTypes, onLog, signal }) {
       signal?.throwIfAborted();
       const { getHostConfig } = await import("../../orchestrator/index.js");
-      const { orch, cfg: initial } = await getHostConfig({ configManager, root: rootDir });
+      const { orch, cfg: initial } = await getHostConfig({ configManager, root: rootDir, channel: options.channel });
       let cfg = initial;
       if (options.channel && !isDevelopmentStack(cfg)) {
         const { status } = orch.inspectStackStatus(cfg, { timeout: 10_000 });
@@ -520,7 +520,7 @@ export function createDefaultActions(configManager?: ConfigManager, options: {
     async replaceRunningStack({ rootDir, ui, docs, onLog, signal }) {
       signal?.throwIfAborted();
       const { getHostConfig } = await import("../../orchestrator/index.js");
-      const { orch, cfg } = await getHostConfig({ configManager, root: rootDir });
+      const { orch, cfg } = await getHostConfig({ configManager, root: rootDir, channel: options.channel });
       await orch.replaceStackContainersAsync(cfg, { onLog, signal });
       signal?.throwIfAborted();
       await startConfiguredStack({ rootDir, ui, docs, onLog, signal });
