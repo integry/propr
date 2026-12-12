@@ -1,3 +1,4 @@
+import type { PaginatedOctokitInstance } from './githubAuth.js';
 import type { GitHubTokenScope } from '@propr/shared';
 import { assertGitHubRepositoryIdentity } from '../git/repositoryPaths.js';
 
@@ -9,6 +10,23 @@ export interface InstallationGrant {
     expiresAt?: string;
 }
 export type ScopeRepository = GitHubTokenScope['repositories'][number];
+
+// auth-app coalesces even refresh:true requests in the same process by
+// repository/permission scope. Launch failure, diagnostic completion and
+// clone cleanup each revoke their own token, so they must never share a mint.
+// Serialize only the matching auth calls, not inventory, probes or runs.
+const scopedMints = new Map<string, Promise<void>>();
+export async function freshScopedGrant(octokit: PaginatedOctokitInstance, scope: {
+    repositoryIds?: number[]; permissions?: Record<string, string>;
+}): Promise<InstallationGrant> {
+    const key = JSON.stringify([scope.repositoryIds?.slice().sort(), Object.entries(scope.permissions ?? {}).sort()]);
+    const previous = scopedMints.get(key) ?? Promise.resolve();
+    const mint = previous.then(() => octokit.auth({ type: 'installation', refresh: true, ...scope }) as Promise<InstallationGrant>);
+    const done = mint.then(() => undefined, () => undefined);
+    scopedMints.set(key, done);
+    try { return await mint; }
+    finally { if (scopedMints.get(key) === done) scopedMints.delete(key); }
+}
 
 export async function revokeScopedGitHubToken(token: string): Promise<void> {
     const response = await fetch('https://api.github.com/installation/token', { method: 'DELETE', redirect: 'error',

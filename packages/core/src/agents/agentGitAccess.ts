@@ -1,4 +1,4 @@
-import { scopeFromGrant, revokeScopedGitHubToken, type InstallationGrant, type MintedGitHubToken, type ScopeRepository } from '../auth/githubTokenScope.js';
+import { scopeFromGrant, revokeScopedGitHubToken, freshScopedGrant, type MintedGitHubToken, type ScopeRepository } from '../auth/githubTokenScope.js';
 import { recordGitHubTokenScope } from '../auth/githubTokenScopeStore.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -132,11 +132,10 @@ export async function mintAgentGitHubToken(octokit: PaginatedOctokitInstance, wr
     ) };
     const repositoryIds = selected?.map(repo => repo.id);
     const optionalRequested = OPTIONAL_AGENT_READ_PERMISSIONS.filter(key => key in requested);
-    const mint = () => octokit.auth({
-        type: 'installation', refresh: true,
+    const mint = () => freshScopedGrant(octokit, {
         ...(!writable ? { permissions: requested } : {}),
         ...(repositoryIds ? { repositoryIds } : {}),
-    }) as Promise<InstallationGrant>;
+    });
     let auth;
     try {
         auth = await mint();

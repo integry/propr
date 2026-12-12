@@ -201,6 +201,42 @@ for (const stage of ['inventory', 'cleanup'] as const) {
     });
 }
 
+test('overlapping App refreshes cannot revoke a sibling launch when one inventory fails', async t => {
+    // Exercise the real auth-app in-flight cache; all HTTP is synthetic.
+    const { Octokit } = await import('@octokit/core');
+    const { createAppAuth } = await import('@octokit/auth-app');
+    const { generateKeyPairSync } = await import('node:crypto');
+    const { privateKey } = generateKeyPairSync('rsa', {
+        modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+        publicKeyEncoding: { type: 'spki', format: 'pem' },
+    });
+    let count = 0;
+    const client = new Octokit({
+        authStrategy: createAppAuth, auth: { appId: 1, installationId: 2, privateKey },
+        request: { fetch: async () => Response.json({
+            token: 'synthetic-' + ++count, expires_at: new Date(Date.now() + 3600000).toISOString(),
+            permissions: AGENT_READ_PERMISSIONS,
+        }) },
+    });
+    t.mock.method(octokit, 'auth', client.auth.bind(client));
+    const revoked: string[] = [];
+    let inventory = 0;
+    t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+        if (init.method === 'DELETE') {
+            revoked.push(new Headers(init.headers).get('authorization')!);
+            return new Response(null, { status: 204 });
+        }
+        if (++inventory === 1) return new Response(null, { status: 503 });
+        return Response.json({ total_count: 1, repositories: [{ id: 1, full_name: 'owner/task' }] });
+    });
+    const [failed, launched] = await Promise.allSettled([prepareAgentGitAccess(options), prepareAgentGitAccess(options)]);
+    assert.equal(failed.status, 'rejected');
+    assert.match(failed.reason.message, /inventory \(HTTP 503\)/);
+    assert.equal(launched.status, 'fulfilled');
+    assert.equal(revoked.length, 1);
+    assert.ok(!revoked.includes('Bearer ' + launched.value.githubToken), 'sibling launch token was revoked');
+});
+
 test('a relay returning the same installation credential on refresh is safe on writable launch failure', async t => {
     const { createRelayAuth } = await import('../packages/core/src/auth/relayAuth.js');
     const auth = createRelayAuth({ relayUrl: 'https://relay.example.test', relayToken: 'relay-secret' });

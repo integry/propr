@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 import type { SimpleGit } from 'simple-git';
 import type { AgentRunHandle, AgentRunMount, AgentRunResult, AgentRunSpec, AgentRunWorkspaceClone } from '../agents/runtime/types.js';
 import { getAuthenticatedOctokit, getGitHubInstallationToken } from '../auth/githubAuth.js';
-import { revokeScopedGitHubToken, scopeFromGrant, type InstallationGrant, type MintedGitHubToken } from '../auth/githubTokenScope.js';
+import { revokeScopedGitHubToken, scopeFromGrant, freshScopedGrant, type MintedGitHubToken } from '../auth/githubTokenScope.js';
 import { recordGitHubTokenScope } from '../auth/githubTokenScopeStore.js';
 import { getExecutionAbortError } from '../claude/docker/dockerExecutionOwnership.js';
 import logger from '../utils/logger.js';
@@ -41,10 +41,10 @@ export interface CloneWorkspaceTransportDependencies {
 async function mintRepositoryToken(repository: GitHubRepository, access: 'read' | 'write'): Promise<MintedGitHubToken> {
     const octokit = await getAuthenticatedOctokit();
     const { data } = await octokit.request('GET /repos/{owner}/{repo}', { owner: repository.owner, repo: repository.repo });
-    const auth = await octokit.auth({
-        type: 'installation', refresh: true, repositoryIds: [data.id],
+    const auth = await freshScopedGrant(octokit, {
+        repositoryIds: [data.id],
         permissions: { contents: access, metadata: 'read' },
-    }) as InstallationGrant;
+    });
     try {
         const granted = auth.permissions ?? {};
         if (granted.contents !== access || Object.entries(granted).some(([key, value]) => !['contents', 'metadata'].includes(key) || (key === 'metadata' && value !== 'read'))) {
