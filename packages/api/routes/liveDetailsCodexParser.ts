@@ -1,5 +1,5 @@
 import fs from 'fs-extra';
-import { parseCodexStreamOutput } from '@propr/core';
+import { logger, parseCodexStreamOutput } from '@propr/core';
 import type { TokenUsage, ConversationResult, TodoItem, PendingSubagent } from './liveDetailsTypes.js';
 
 export type { TokenUsage, ConversationResult, TodoItem, PendingSubagent };
@@ -37,8 +37,7 @@ interface ContentBlock { type: string; text?: string; content?: unknown; }
 export type ClaudeEventSlots = WeakMap<object, number>;
 export interface ClaudeMessageContext { timestamp: string; events: Array<Record<string, unknown>>; pendingSubagents: Map<string, PendingSubagent>; setTodos: (todos: TodoItem[]) => void; eventSlots?: ClaudeEventSlots; }
 interface ClaudeParseContext { events: Array<Record<string, unknown>>; timestamp: string; pendingSubagents: Map<string, PendingSubagent>; eventSlots?: ClaudeEventSlots; }
-const MAX_MALFORMED_CLAUDE_LINE_WARNINGS = 5;
-interface ClaudeWarningState { malformedLineWarnings: number; }
+interface TranscriptDiagnostics { reportedMalformedRecord: boolean; }
 
 export function mapTodoStatus(item: { completed?: boolean; status?: string }): 'completed' | 'in_progress' | 'pending' {
   if (item.status === 'completed' || item.completed) {
@@ -311,7 +310,7 @@ function parseUserContent(contentArray: ClaudeMessageContent[], context: ClaudeP
 function parseLine(
   line: string,
   stream: Omit<ClaudeParseContext, 'timestamp'>,
-  warningState: ClaudeWarningState
+  diagnostics: TranscriptDiagnostics
 ): ParseLineResult {
   try {
     const message = JSON.parse(line) as Message;
@@ -333,10 +332,11 @@ function parseLine(
     if (usage) {
       return { tokenUsage: buildTokenUsage(usage) };
     }
-  } catch (parseError) {
-    if (warningState.malformedLineWarnings < MAX_MALFORMED_CLAUDE_LINE_WARNINGS) {
-      warningState.malformedLineWarnings += 1;
-      console.warn('[live-details] Skipping malformed Claude transcript line', parseError);
+  } catch {
+    // JSON errors can quote private stdout. Report only the first failure per projection.
+    if (!diagnostics.reportedMalformedRecord) {
+      diagnostics.reportedMalformedRecord = true;
+      logger.debug('[live-details] Skipping malformed transcript record');
     }
   }
   return {};
@@ -378,7 +378,7 @@ export function createClaudeStreamProjection({ retainEvents = true }: { retainEv
     cache_read_input_tokens: 0
   };
   const pendingSubagents: Map<string, PendingSubagent> = new Map();
-  const warningState: ClaudeWarningState = { malformedLineWarnings: 0 };
+  const diagnostics: TranscriptDiagnostics = { reportedMalformedRecord: false };
   const eventSlots: ClaudeEventSlots = new WeakMap();
   const metadata = () => {
     const hasTokens = tokenUsage.input_tokens > 0 || tokenUsage.output_tokens > 0 ||
@@ -388,9 +388,11 @@ export function createClaudeStreamProjection({ retainEvents = true }: { retainEv
 
   return {
     feed(line) {
-      if (!line.trim()) return [];
+      // Stored-output fallback probes this parser even for other providers' startup text.
+      // Only JSON object envelopes can contribute transcript events or usage.
+      if (!line.trimStart().startsWith('{')) return [];
       const before = events.length;
-      const parsed = parseLine(line, { events, pendingSubagents, eventSlots }, warningState);
+      const parsed = parseLine(line, { events, pendingSubagents, eventSlots }, diagnostics);
       if (parsed.newTodos) todos = parsed.newTodos;
       if (parsed.tokenUsage) {
         tokenUsage.input_tokens += parsed.tokenUsage.input_tokens;

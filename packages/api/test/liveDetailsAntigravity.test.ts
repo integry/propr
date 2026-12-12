@@ -24,6 +24,30 @@ test('stored output detection recognizes Antigravity stream JSON', () => {
   assert.equal(detectStoredOutputFormat(output), 'antigravity');
 });
 
+test('stored output probes do not log Codex startup lines or quote malformed records', async t => {
+  const { parseStoredOutputContent } = await import('../routes/liveDetailsRoutes.js');
+  const { logger } = await import('@propr/core');
+  const debug = t.mock.method(logger, 'debug', () => undefined);
+  const warn = t.mock.method(console, 'warn', () => undefined);
+  const startup = 'Codex config: PRIVATE_EXAMPLE\n[config] ignore';
+  const plan = JSON.stringify({
+    method: 'turn/plan/updated', params: { plan: [{ step: 'Verify', status: 'inProgress' }] },
+    emittedAtMs: Date.parse('2026-06-05T13:00:00Z'),
+  });
+
+  for (let poll = 0; poll < 2; poll++) {
+    assert.equal(parseStoredOutputContent(startup).rawFallback?.events[0].content, startup);
+    const stored = parseStoredOutputContent(`${startup}\n${plan}`);
+    assert.equal(stored.format, 'codex');
+    assert.equal(stored.parsed?.currentTask, 'Verify');
+  }
+  assert.equal(debug.mock.callCount(), 0);
+
+  parseStoredOutputContent(`${startup}\n{private-fragment\n{another-fragment`);
+  assert.deepEqual(debug.mock.calls.map(call => call.arguments), [['[live-details] Skipping malformed transcript record']]);
+  assert.equal(warn.mock.callCount(), 0);
+});
+
 test('stored output detection keeps Codex message JSONL classified as Codex', () => {
   const output = [
     JSON.stringify({ type: 'message', role: 'assistant', content: 'Codex says hi' })

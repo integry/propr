@@ -1,7 +1,7 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { closeConnection, db } from '@propr/core';
+import { closeConnection, db, logger } from '@propr/core';
 import { withConfigLock, ConfigRouteError } from '../packages/api/routes/configHelpers.ts';
 import { applyAgentsUpdate } from '../packages/api/routes/configRoutesAgents.ts';
 import { saveSettingsWithRollback } from '../packages/api/routes/configRoutesSettings.ts';
@@ -738,21 +738,25 @@ test('applyAgentsUpdate preserves unknown stored settings keys when updating def
   }
 });
 
-test('Claude malformed-line warning cap resets for each parse', () => {
-  const originalWarn = console.warn;
-  let warnings = 0;
-  console.warn = () => {
-    warnings += 1;
-  };
+test('malformed transcript objects produce one safe debug message per parse without dropping valid records', t => {
+  const warn = t.mock.method(console, 'warn', () => undefined);
+  const debug = t.mock.method(logger, 'debug', () => undefined);
+  parseClaudeOutputToConversationResult('Codex config: private-setting\n[setup] Preparing workspace');
+  assert.equal(debug.mock.callCount(), 0);
 
-  try {
-    const malformedTranscript = Array.from({ length: 6 }, () => 'not-json').join('\n');
+  const transcript = [
+    '{private-fragment',
+    '  {"type":"assistant","message":{"content":[{"type":"text","text":"Still here"}]}}',
+    '{"type":"assistant","message":{"content":[null]}}',
+    '{"usage":{"input_tokens":7}}',
+  ].join('\n');
 
-    parseClaudeOutputToConversationResult(malformedTranscript);
-    parseClaudeOutputToConversationResult(malformedTranscript);
-
-    assert.equal(warnings, 10);
-  } finally {
-    console.warn = originalWarn;
+  for (let poll = 1; poll <= 2; poll++) {
+    const result = parseClaudeOutputToConversationResult(transcript);
+    assert.deepEqual(result.events.map(event => event.content), ['Still here']);
+    assert.equal(result.tokenUsage?.input_tokens, 7);
+    assert.equal(warn.mock.callCount(), 0);
+    assert.equal(debug.mock.callCount(), poll);
+    assert.deepEqual(debug.mock.calls[poll - 1].arguments, ['[live-details] Skipping malformed transcript record']);
   }
 });
