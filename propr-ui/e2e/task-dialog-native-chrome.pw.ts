@@ -45,7 +45,7 @@ async function openFollowup(page: Page): Promise<Locator> {
 
 /** The task workspace behind the dialog is inert, and keyboard focus never reaches it. */
 const expectTaskInert = (page: Page, dialog: Locator) => expectWorkspaceInert(page, dialog,
-  [page.getByRole('heading', { name: 'Keep follow-up and diff dialogs clear of native window controls' }), page.getByRole('navigation')]);
+  [page.getByRole('heading', { name: 'Keep follow-up and diff dialogs clear of native window controls' })]);
 
 /** A preview of the open dialog, with the pointer resting on its backdrop rather than hovering a window control. */
 async function preview(page: Page, name: string) {

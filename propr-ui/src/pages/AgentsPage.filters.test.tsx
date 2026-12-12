@@ -66,7 +66,7 @@ const setViewport = (wide: boolean) => {
   }));
 };
 
-const rowNames = () => screen.queryAllByTestId('agent-row').map(row => row.querySelector('.truncate')?.textContent);
+const rowNames = () => screen.queryAllByTestId('agent-row').map(row => within(row).getByTestId('agent-name').textContent);
 const location = () => screen.getByTestId('location').textContent;
 
 describe('AgentsPage list filters', () => {

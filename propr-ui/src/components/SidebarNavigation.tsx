@@ -354,8 +354,9 @@ export function SidebarNavigation({ state, permissions, navRef, dense = false }:
         {CORE_NAVIGATION.map(item => <NavigationItem key={item.name} item={item} state={state} dense={dense} />)}
       </div>
       {/* Whitespace spacer (no divider) between the core-workflow and
-          technical-resources zones. */}
-      <div className="mt-6 flex flex-col gap-0.5">
+          technical-resources zones. On short screens, compact this alongside
+          the web rows so the last link clears Usage at 720px. */}
+      <div className={`mt-6 flex flex-col gap-0.5 ${state.desktop ? '' : 'lg:[@media(max-height:48rem)]:mt-4'}`}>
         {resources.map(entry => <NavigationEntry key={entry.name} entry={entry} state={state} dense={dense} />)}
       </div>
       {scrollableBelow && !state.desktop && (

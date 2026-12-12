@@ -67,7 +67,8 @@ test('1280px Back from a task opened beside page 2 returns to page 2 of the list
   await page.goBack();
   await expect(page).toHaveURL(/\/tasks\?page=2$/);
   await expect(page.getByTestId('task-split-details')).toHaveCount(0);
-  await expect(footer).toContainText('2/');
+  await expect(footer).toContainText(/Page 2\s*\//);
+  await expect(footer.getByTestId('pagination-summary')).toHaveText('Showing 26–35 of 1,842 tasks');
   await page.goBack();
   await expect(page).toHaveURL(/\/tasks$/);
   await page.goBack();
