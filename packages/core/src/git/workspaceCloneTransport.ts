@@ -7,6 +7,8 @@ import { promisify } from 'node:util';
 import type { SimpleGit } from 'simple-git';
 import type { AgentRunHandle, AgentRunMount, AgentRunResult, AgentRunSpec, AgentRunWorkspaceClone } from '../agents/runtime/types.js';
 import { getAuthenticatedOctokit, getGitHubInstallationToken } from '../auth/githubAuth.js';
+import { revokeScopedGitHubToken, scopeFromGrant, freshScopedGrant, type MintedGitHubToken } from '../auth/githubTokenScope.js';
+import { recordGitHubTokenScope } from '../auth/githubTokenScopeStore.js';
 import { getExecutionAbortError } from '../claude/docker/dockerExecutionOwnership.js';
 import logger from '../utils/logger.js';
 import { createHooklessGit } from './hooklessGit.js';
@@ -26,7 +28,8 @@ export interface GitHubRepository { owner: string; repo: string }
 
 export interface CloneWorkspaceTransportDependencies {
     /** A short-lived installation token scoped to this one repository. */
-    mintToken(repository: GitHubRepository, access: 'read' | 'write'): Promise<string>;
+    mintToken(repository: GitHubRepository, access: 'read' | 'write'): Promise<MintedGitHubToken>;
+    recordScope?: typeof recordGitHubTokenScope;
     revokeToken(token: string): Promise<void>;
     /** The worker's own token for publishing the base and fetching/deleting run refs; undefined for unauthenticated remotes. */
     workerToken(repository: GitHubRepository): Promise<string | undefined>;
@@ -35,33 +38,29 @@ export interface CloneWorkspaceTransportDependencies {
     createRunId(spec: AgentRunSpec): string;
 }
 
-const GITHUB_API_URL = 'https://api.github.com';
-
-async function mintRepositoryToken(repository: GitHubRepository, access: 'read' | 'write'): Promise<string> {
+async function mintRepositoryToken(repository: GitHubRepository, access: 'read' | 'write'): Promise<MintedGitHubToken> {
     const octokit = await getAuthenticatedOctokit();
     const { data } = await octokit.request('GET /repos/{owner}/{repo}', { owner: repository.owner, repo: repository.repo });
-    const auth = await octokit.auth({
-        type: 'installation', refresh: true, repositoryIds: [data.id],
+    const auth = await freshScopedGrant(octokit, {
+        repositoryIds: [data.id],
         permissions: { contents: access, metadata: 'read' },
-    }) as { token: string; permissions?: Record<string, string>; repositorySelection?: string };
-    const granted = auth.permissions ?? {};
-    if (granted.contents !== access || Object.entries(granted).some(([key, value]) => !['contents', 'metadata'].includes(key) || (key === 'metadata' && value !== 'read'))) {
-        throw new WorkspaceTransportError(`GitHub did not return a ${access} token scoped to ${repository.owner}/${repository.repo} contents; refusing to launch`);
-    }
-    return auth.token;
-}
-
-async function revokeInstallationToken(token: string): Promise<void> {
-    const response = await fetch(`${GITHUB_API_URL}/installation/token`, {
-        method: 'DELETE',
-        headers: { Authorization: `token ${token}`, Accept: 'application/vnd.github+json', 'User-Agent': 'propr-workspace-transport' },
     });
-    if (response.status !== 204 && response.status !== 401) throw new Error(`token revocation returned ${response.status}`);
+    try {
+        const granted = auth.permissions ?? {};
+        if (granted.contents !== access || Object.entries(granted).some(([key, value]) => !['contents', 'metadata'].includes(key) || (key === 'metadata' && value !== 'read'))) {
+            throw new WorkspaceTransportError(`GitHub did not return a ${access} token scoped to ${repository.owner}/${repository.repo} contents; refusing to launch`);
+        }
+        const scope = await scopeFromGrant(auth, 'clone-transport', [{ id: data.id, fullName: data.full_name }]);
+        return { token: auth.token, scope };
+    } catch (error) {
+        await revokeScopedGitHubToken(auth.token).catch(() => undefined);
+        throw error;
+    }
 }
 
 export const defaultCloneWorkspaceTransportDependencies: CloneWorkspaceTransportDependencies = {
     mintToken: mintRepositoryToken,
-    revokeToken: revokeInstallationToken,
+    revokeToken: revokeScopedGitHubToken,
     workerToken: () => getGitHubInstallationToken(),
     remoteUrl: ({ owner, repo }) => `https://github.com/${owner}/${repo}.git`,
     createRunId: spec => {
@@ -171,7 +170,7 @@ export class CloneWorkspaceTransport implements WorkspaceTransport {
         return git;
     }
 
-    async prepare(spec: AgentRunSpec): Promise<PreparedWorkspace> {
+    async prepare(spec: AgentRunSpec, taskId?: string): Promise<PreparedWorkspace> {
         // A read-only workspace is a kernel read-only mount in bind mode. A sandbox checkout
         // cannot give the same guarantee: file modes do not stop an agent that runs as root
         // (Vibe's read-only analysis config does), and an agent-owned parent directory lets the
@@ -217,7 +216,11 @@ export class CloneWorkspaceTransport implements WorkspaceTransport {
         };
         try {
             await (await this.workerGit(run)).raw(['push', '--no-verify', '--quiet', remote, `${baseCommit}:${run.clone.baseRef}`]);
-            run.token = await this.deps.mintToken(repository, 'write');
+            const minted = await this.deps.mintToken(repository, 'write');
+            run.token = minted.token;
+            await (this.deps.recordScope ?? recordGitHubTokenScope)(minted.scope, {
+                repository: `${repository.owner}/${repository.repo}`, taskId: taskId ?? spec.labels['propr.task.id'], runName: spec.name,
+            });
         } catch (error) {
             await this.cleanup(run);
             if (error instanceof WorkspaceTransportError) throw error;

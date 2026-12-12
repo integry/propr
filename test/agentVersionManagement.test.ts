@@ -104,8 +104,8 @@ describe('agent version management', () => {
         assert.ok((AGENT_TYPES as readonly string[]).includes('pi'));
         assert.strictEqual(AGENT_CLI_PACKAGES.pi, '@earendil-works/pi-coding-agent');
         assert.deepStrictEqual(AGENT_CLI_TAGS.pi, ['latest']);
-        assert.strictEqual(AGENT_DEFAULT_VERSIONS.pi, '1.9.0');
-        assert.strictEqual(getDefaultAgentCliVersionMatrix().pi, '1.9.0');
+        assert.strictEqual(AGENT_DEFAULT_VERSIONS.pi, '1.10.0');
+        assert.strictEqual(getDefaultAgentCliVersionMatrix().pi, '1.10.0');
     });
 
     test('resolves Pi versions against the scoped npm package', async () => {
@@ -114,25 +114,25 @@ describe('agent version management', () => {
             fetchedUrls.push(input.toString());
             return new Response(JSON.stringify({
                 name: '@earendil-works/pi-coding-agent',
-                'dist-tags': { latest: '1.9.1' },
+                'dist-tags': { latest: '1.10.1' },
                 versions: {
-                    '1.9.0': { name: '@earendil-works/pi-coding-agent', version: '1.9.0' },
-                    '1.9.1': { name: '@earendil-works/pi-coding-agent', version: '1.9.1' }
+                    '1.10.0': { name: '@earendil-works/pi-coding-agent', version: '1.10.0' },
+                    '1.10.1': { name: '@earendil-works/pi-coding-agent', version: '1.10.1' }
                 },
-                time: { '1.9.0': '2026-12-09T00:00:00.000Z', '1.9.1': '2026-12-12T00:00:00.000Z' }
+                time: { '1.10.0': '2026-12-11T00:00:00.000Z', '1.10.1': '2026-12-14T00:00:00.000Z' }
             }), { status: 200, headers: { 'content-type': 'application/json' } });
         }) as typeof fetch;
 
-        assert.strictEqual(await resolveVersion('pi', 'default'), '1.9.0');
-        assert.strictEqual(await resolveVersion('pi', 'tag', 'latest'), '1.9.1');
-        assert.strictEqual(await resolveVersion('pi', 'specific', '1.9.0'), '1.9.0');
+        assert.strictEqual(await resolveVersion('pi', 'default'), '1.10.0');
+        assert.strictEqual(await resolveVersion('pi', 'tag', 'latest'), '1.10.1');
+        assert.strictEqual(await resolveVersion('pi', 'specific', '1.10.0'), '1.10.0');
         assert.ok(fetchedUrls.length > 0);
         for (const url of fetchedUrls) assert.match(url, /\/@earendil-works%2Fpi-coding-agent$/);
 
         const available = await getAvailableVersions('pi');
         assert.strictEqual(available.packageName, '@earendil-works/pi-coding-agent');
-        assert.strictEqual(available.defaultVersion, '1.9.0');
-        assert.deepStrictEqual(available.availableTags, [{ tag: 'latest', version: '1.9.1' }]);
+        assert.strictEqual(available.defaultVersion, '1.10.0');
+        assert.deepStrictEqual(available.availableTags, [{ tag: 'latest', version: '1.10.1' }]);
     });
 
     test('the Pi CLI version is part of the unified bundle image tag', () => {

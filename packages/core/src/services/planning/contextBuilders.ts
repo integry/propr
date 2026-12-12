@@ -14,6 +14,8 @@ interface BuildFullContextOptions {
   /** Smart context with directory and file summaries (tiered by relevance) */
   smartSummaries?: string;
   images?: Base64Image[];
+  /** Escaped text source entries, shared with the context preview. */
+  textSourceSection?: string;
   /** Context from additional repositories (marked as example/reference only) */
   additionalContext?: string;
 }
@@ -51,11 +53,11 @@ export function buildFullContext(options: BuildFullContextOptions): string {
 
   // Build images section if images are provided
   let imagesSection = '';
-  if (images && images.length > 0) {
-    const imageEntries = images.map(img =>
+  if (options.textSourceSection || images?.length) {
+    const imageEntries = (images ?? []).map(img =>
       `    <image name="${img.name}" type="${img.mimeType}"><![CDATA[data:${img.mimeType};base64,${img.base64Data}]]></image>`
     ).join('\n');
-    imagesSection = `\n  <attachments>\n${imageEntries}\n  </attachments>`;
+    imagesSection = `\n  <attachments>\n${[options.textSourceSection, imageEntries].filter(Boolean).join('\n')}\n  </attachments>`;
   }
 
   // Build additional context section if provided (from context repositories)

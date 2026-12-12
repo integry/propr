@@ -134,6 +134,48 @@ describe('SetupWizard Generate and autosave share one draft', () => {
     expect(screen.getByTestId('generating')).toHaveTextContent('draft-1:generating');
   });
 
+  it('keeps a failed first upload in the composer for retry without creating a duplicate draft', async () => {
+    mockUploadAttachment.mockRejectedValueOnce(new Error('File too large'));
+    renderNewPlan();
+    await enterPrompt();
+    const file = new File(['notes'], 'requirements.md', { type: 'text/markdown' });
+    fireEvent.change(document.querySelector('input[type="file"]')!, { target: { files: [file] } });
+    await screen.findByText('requirements.md');
+    fireEvent.click(generateButton());
+    expect(await screen.findByText(/requirements.md: File too large/)).toBeInTheDocument();
+    expect(screen.getByText('requirements.md')).toBeInTheDocument();
+    expect(mockGeneratePlan).not.toHaveBeenCalled();
+    fireEvent.click(generateButton());
+    await screen.findByTestId('generating');
+    expect(mockUploadAttachment).toHaveBeenCalledTimes(2);
+    expect(mockGeneratePlan).toHaveBeenCalledTimes(1);
+    expect(mockCreateDraft).toHaveBeenCalledTimes(1);
+  });
+
+  it('blocks generation while an existing draft’s issue snapshot is uploading or needs retry', async () => {
+    renderNewPlan();
+    await enterPrompt('Use #4179');
+    await waitPastAutosaveDebounce();
+    let rejectUpload!: (err: Error) => void;
+    mockUploadAttachment.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectUpload = reject; }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add issue text' }));
+    fireEvent.change(screen.getByLabelText(/Paste the issue body/), { target: { value: 'Include requirements' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Attach issue text' }));
+    await waitFor(() => expect(mockUploadAttachment).toHaveBeenCalledTimes(1));
+    expect(generateButton()).toBeDisabled();
+    await act(async () => { rejectUpload(new Error('Snapshot rejected')); });
+    expect(await screen.findByText('Snapshot rejected')).toBeInTheDocument();
+    expect(generateButton()).toBeDisabled();
+    expect(mockGeneratePlan).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry upload' }));
+    await waitFor(() => expect(generateButton()).toBeEnabled());
+    expect(screen.getByText(/Issue source attached/)).toBeInTheDocument();
+    fireEvent.click(generateButton());
+    await waitFor(() => expect(mockGeneratePlan).toHaveBeenCalledTimes(1));
+    expect(mockCreateDraft).toHaveBeenCalledTimes(1);
+    expect(mockUploadAttachment).toHaveBeenCalledTimes(2);
+  });
+
   it('generates the in-place autosaved draft without creating another one', async () => {
     renderNewPlan();
     await enterPrompt();
