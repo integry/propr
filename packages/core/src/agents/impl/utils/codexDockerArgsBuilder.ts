@@ -12,6 +12,8 @@ import { applyAgentRunLaunchWrapper } from '../../../claude/docker/repoSetupWrap
 import { AgentRunSpecBuilder, agentRunMcpGrant, agentRunNetwork } from '../../runtime/agentRunSpec.js';
 import { renderDockerRunArgs } from '../../runtime/dockerRunArgs.js';
 import type { AgentRunSpec } from '../../runtime/types.js';
+import type { RemoteGoalSessionStage } from '../../runtime/goalSessionState.js';
+import { addRemoteGoalSessionMounts } from './dockerArgsBuilder.js';
 import { createContainerExecutionId } from './containerExecutionId.js';
 import {
     buildCodexRepositoryScoutArgs,
@@ -124,6 +126,12 @@ export interface CodexDockerArgsParams {
     resumeSessionId?: string;
     /** Per-run web/MCP policy; its tokens must reach the docker process through `extraEnvVars`. */
     toolPolicy?: AgentToolPolicy;
+    /**
+     * A goal step on a runtime without bind mounts (Sprites, Fly Machines): it
+     * runs with a per-run credential copy, like a task, and the goal's thread
+     * travels with it (see codexGoalSessionCarry.ts).
+     */
+    remoteGoalSession?: RemoteGoalSessionStage;
 }
 
 function resolveTaskType(params: CodexDockerArgsParams): string {
@@ -207,8 +215,10 @@ export function buildCodexRunSpec(config: AgentConfig, params: CodexDockerArgsPa
     if (!repositoryInspection) {
         builder.dockerOptions(params.gitMountArgs ?? buildAgentGitMountArgs(worktreePath, !workerOwnedGit, readOnlyWorkspace), 'git');
     }
-    // Goal runs resume their session from the store, so they keep the direct mount.
-    builder.credentialBind(configPath, CONTAINER_CONFIG_PATH, false, { provider: 'codex', store: 'config', perRun: params.executionMode !== 'goal' });
+    // Docker goal runs resume their session from the store, so they keep the direct mount.
+    const persistentState = params.executionMode === 'goal' && !params.remoteGoalSession;
+    builder.credentialBind(configPath, CONTAINER_CONFIG_PATH, false, { provider: 'codex', store: 'config', perRun: !persistentState });
+    addRemoteGoalSessionMounts(builder, params.remoteGoalSession);
     if (!repositoryInspection) builder.env('GH_TOKEN', githubToken).env('GITHUB_TOKEN', githubToken);
     if (readOnlyWorkspace) builder.env('PROPR_REPO_SETUP', '0');
     addEnvironmentVariables(builder, [config.envVars, environment], true);

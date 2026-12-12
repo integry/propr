@@ -19,6 +19,7 @@ let pullNumber = 400;
 let createdHead: unknown;
 let repairState = 'merged';
 let restorationError: Error | undefined;
+let commitNothing = false;
 const octokit = {
   auth: async () => ({ token: 'test-token' }),
   request: async (route: string, params: Record<string, unknown>) => {
@@ -66,6 +67,7 @@ await mock.module('@propr/core', { namedExports: {
   },
   // Keep Git worktree allocation real; isolate network and preview transport.
   commitChanges: async (worktree: string) => {
+    if (commitNothing) return null;
     git(worktree, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'bootstrap');
     return { commitHash: git(worktree, 'rev-parse', 'HEAD') };
   },
@@ -225,4 +227,30 @@ test('default restoration propagates transient fetch and setup failures without 
       }
     }
   } finally { restorationError = undefined; }
+});
+
+test('an agent checkpoint declared again with nothing new to commit reports the commit it already published', async () => {
+  const id = 'publication-redeclared';
+  const job: GoalJobData = { goalId: id, taskId: `task-${id}`, repoOwner: 'acme', repoName: 'repo', generation: 2, claimId: `claim-${id}` };
+  const worktree = await core.createWorktreeForIssue(repo, { issueId: 'goal-redeclar', issueTitle: 'Ship it', owner: 'acme', repoName: 'repo' }, { baseBranch: 'main' });
+  await db('goals').insert({
+    goal_id: id, owner_id: 'owner-1', owner_login: 'alice', repository: 'acme/repo', objective: 'Ship it',
+    launch_strategy: 'direct', initial_prompt: '/goal Ship it', agent_id: 'codex-agent', agent_alias: 'codex',
+    agent_type: 'codex', requested_model: 'gpt-5.6', desired_state: 'running', current_task_id: job.taskId,
+    run_generation: job.generation, run_claim: job.claimId, claimed_at: db.fn.now(), session_id: 'thread-1',
+    branch_name: worktree.branchName, worktree_path: worktree.worktreePath, base_branch: 'main',
+  });
+  try {
+    const first = await publishDirectGoalCheckpoint(job, { kind: 'agent', commitMessage: 'feat(units): add length conversions', turnId: 'step-1' });
+    assert.equal(first.rejected, undefined);
+    assert.ok(first.commitSha);
+    commitNothing = true;
+    const again = await publishDirectGoalCheckpoint(job, { kind: 'agent', commitMessage: 'feat(units): add length conversions', turnId: 'step-3' });
+    assert.equal(again.commitSha, null);
+    assert.equal(!again.rejected && again.alreadyPublishedSha, first.commitSha, 'the agent is told the checkpoint is already published');
+    const other = await publishDirectGoalCheckpoint(job, { kind: 'agent', commitMessage: 'feat(units): add mass conversions', turnId: 'step-4' });
+    assert.equal(!other.rejected && other.alreadyPublishedSha, undefined, 'a new checkpoint with nothing to commit is not mistaken for an earlier one');
+  } finally {
+    commitNothing = false;
+  }
 });
