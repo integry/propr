@@ -8,6 +8,7 @@ import {
 import type { Redis } from 'ioredis';
 import { hasUltrafixResumeCandidate } from '../jobs/ultrafixResumeClaim.js';
 import { createPollingGate } from './prCommentGate.js';
+import { verifyReceiptAuthor } from './receiptAuthor.js';
 
 type Octokit = {
     paginate: <T>(endpoint: string, options: Record<string, unknown>) => Promise<T[]>;
@@ -33,7 +34,8 @@ interface PRComment {
 
 interface PollingConfig {
     redisClient: Redis;
-    GITHUB_BOT_USERNAME?: string;
+    /** Must return the authenticated installation identity, not a display fallback. */
+    resolveReceiptAuthor: () => Promise<string>;
     PR_FOLLOWUP_TRIGGER_KEYWORDS: string[];
     MODEL_LABEL_PATTERN: string;
     readIntakeBlocker?: () => Promise<AgentIntakeBlocker | null>;
@@ -97,9 +99,12 @@ export async function pollForPullRequestComments(
             return;
         }
 
+        // One lookup per cycle, and only if a PR has history to reconcile.
+        let receiptAuthor: Promise<string> | undefined;
+        const cycleConfig = { ...config, resolveReceiptAuthor: () => receiptAuthor ??= config.resolveReceiptAuthor() };
         const repoContext = { owner, repo, repoFullName, correlationId };
         for (const pr of prs) {
-            await processPullRequestComments(octokit, pr, repoContext, config);
+            await processPullRequestComments(octokit, pr, repoContext, cycleConfig);
         }
         // After the comment pass: a resume can wait on queue scans, GitHub and
         // the label-transition lease, which must not delay comment pickup.
@@ -156,7 +161,7 @@ async function processPullRequestComments(
     config: PollingConfig
 ): Promise<void> {
     const { owner, repo, repoFullName, correlationId } = repoContext;
-    const { GITHUB_BOT_USERNAME, PR_FOLLOWUP_TRIGGER_KEYWORDS } = config;
+    const { PR_FOLLOWUP_TRIGGER_KEYWORDS } = config;
 
     const correlatedLogger = logger.withCorrelation(correlationId);
 
@@ -182,7 +187,9 @@ async function processPullRequestComments(
     ]);
 
     const allComments = [...issueComments, ...reviewComments];
-    const botUsername = GITHUB_BOT_USERNAME || 'propr-dev[bot]';
+    if (!allComments.length) return;
+    const botUsername = await verifyReceiptAuthor(config.resolveReceiptAuthor, correlatedLogger, repoFullName, pr.number);
+    if (!botUsername) return;
     const commentsByTime = allComments.sort((a, b) =>
         new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
     );
@@ -203,19 +210,6 @@ async function processPullRequestComments(
         totalComments: allComments.length,
         triggerComments: triggerComments.length
     }, `Found ${allComments.length} comments, ${triggerComments.length} potential triggers`);
-
-    if (allComments.length > 0 && triggerComments.length === 0) {
-        correlatedLogger.debug({
-            repository: repoFullName,
-            pullRequestNumber: pr.number,
-            commentBodies: commentsByTime.map(c => ({
-                id: c.id,
-                author: c.user.login,
-                type: c.pull_request_review_id ? 'review' : 'issue',
-                bodyPreview: c.body ? c.body.substring(0, 100) + (c.body.length > 100 ? '...' : '') : 'null'
-            }))
-        }, 'Comment details (no trigger keywords found)');
-    }
 
     const { unprocessedComments, selectedLlm, userId } = await collectUnprocessedComments(
         commentsByTime, pr, { owner, repo, correlationId, botUsername }, config
@@ -306,30 +300,21 @@ async function collectUnprocessedComments(
         }
 
         if (alreadyQueued) {
-            correlatedLogger.debug({
-                pullRequestNumber: pr.number,
-                commentId: comment.id,
-                commentAuthor,
-                commentType
-            }, 'PR comment already queued/processed, skipping');
+            correlatedLogger.debug({ pullRequestNumber: pr.number, commentId: comment.id, commentAuthor, commentType }, 'PR comment already queued/processed, skipping');
             continue;
         }
 
-        const commentIndex = commentsByTime.indexOf(comment);
-        const subsequentComments = commentsByTime.slice(commentIndex + 1);
-        const alreadyProcessed = subsequentComments.some(laterComment => {
-            const isBotComment = laterComment.user.login === botUsername;
-            if (!isBotComment) return false;
-            return laterComment.body?.includes(`${String(comment.id)}✓`);
-        });
+        // A receipt on the issue conversation is durable across restarts and
+        // cache expiry. GitHub timestamps have second precision; an inline
+        // request and its acknowledgement may sort in either order on a tie.
+        const checkmark = new RegExp(`(?<!\\d)${comment.id}✓`);
+        const alreadyProcessed = commentsByTime.some(receipt =>
+            !receipt.pull_request_review_id && receipt !== comment && receipt.created_at >= comment.created_at
+            && receipt.user.login.toLowerCase() === botUsername.toLowerCase() && checkmark.test(receipt.body ?? '')
+        );
 
         if (alreadyProcessed) {
-            correlatedLogger.debug({
-                pullRequestNumber: pr.number,
-                commentId: comment.id,
-                commentAuthor,
-                commentType
-            }, 'PR comment already processed by bot, skipping');
+            correlatedLogger.debug({ pullRequestNumber: pr.number, commentId: comment.id, commentAuthor, commentType }, 'PR comment already processed by bot, skipping');
             continue;
         }
 

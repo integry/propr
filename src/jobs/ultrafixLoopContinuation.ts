@@ -1,3 +1,4 @@
+import { withTerminalReviewer } from './ultrafixFinalReview.js';
 /**
  * Ultrafix Loop Continuation
  *
@@ -70,6 +71,8 @@ export interface UltrafixContinuationParams {
     currentReviewResultCount?: number;
     /** The completed step stopped on a reported blocker: the loop ends instead of recording the step. */
     blockedStep?: boolean;
+    /** Commit actually published by this fix (also supplied by publication recovery). */
+    publishedFixCommit?: string;
     /** Findings the completed fix step declined; the loop records them as `declined` and reviews next. */
     declinedFindings?: UltrafixDeclinedFinding[];
     /** Selected findings the completed fix declined without an explanation; they stay `open`. */
@@ -375,7 +378,7 @@ export async function continueUltrafixLoop(
 
     // 2. Record the completed action
     let updatedState = await recordAction(redisClient, {
-        owner, repo, pr: pullRequestNumber, action: completedAction, workEpoch,
+        owner, repo, pr: pullRequestNumber, action: completedAction, workEpoch, publishedFixCommit: params.publishedFixCommit,
         // Only a fix settles selected findings and only a validation declines open ones; a review ignores them.
         declinedFindings: params.declinedFindings,
         unresolvedFindings: params.unresolvedFindings,
@@ -449,6 +452,8 @@ export async function continueUltrafixLoop(
             stalled: decision.stalled,
         });
     }
+
+    params = withTerminalReviewer(params, updatedState);
 
     // 7. Readiness gating — verify all conditions before enqueueing
     const readiness = await evaluateReadiness(params, decision.action, getCheckRunDeps());

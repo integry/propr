@@ -1,3 +1,5 @@
+import type { EpicCoverage } from './epicCoverageGit.js';
+import { assessOmissions, type OmittedCoverage } from './epicCoverageOmissions.js';
 import type { Logger } from 'pino';
 import { buildAnalysisSafetySuffix, getAuthenticatedOctokit } from '@propr/core';
 import type { Agent, AgentRegistry, AnalysisResult, AnalyzeOptions, SyntheticRoutingSession } from '@propr/core';
@@ -44,6 +46,7 @@ export interface ReviewResult {
     suggestionCount?: number;
     /** The posted review covered only part of the diff (its comment is marked partial). */
     isPartial?: boolean;
+    subReviewCoverage?: OmittedCoverage;
     /** The review comment as posted to the pull request. */
     commentBody?: string;
     /** Set when repository access was requested for this review: whether the reviewer got it. */
@@ -73,6 +76,7 @@ export interface RunReviewsContext {
     epicSeams?: string;
     /** Epic review scope (merged and not-yet-implemented issues, issues merged since the previous review). */
     epicScope?: EpicReviewScopeText;
+    subReviewCoverage?: EpicCoverage;
     /** Required first Overall Evaluation line of a partial epic review. */
     epicPartialLine?: string;
     /** Unresolved findings carried from merged plan issues' reviews; epic reviews only. */
@@ -312,18 +316,16 @@ export async function runSingleReview(
         }
 
         const costUsd = await calculateReviewCost(analysisResult, analysisResult.modelUsed || model, correlatedLogger);
+        const { coverage, remaining, truncated, isPartial } = assessOmissions(promptResult, ctx.subReviewCoverage);
         const { reviewCommentBody, findingCount, suggestionCount } = await buildReviewCommentWithReservedRecordRanges(
             assignment, analysisResult, taskUrl, {
                 reviewedHead: ctx.reviewedHead, taskId,
-                omittedDiffFiles: [
-                    ...promptResult.missingPatchFiles,
-                    ...promptResult.ioGuardOmittedFiles,
-                    ...promptResult.budgetOmittedFiles,
-                ],
+                omittedDiffFiles: remaining,
+                subReviewCoverage: coverage,
                 missingPatchFiles: promptResult.missingPatchFiles,
                 ioGuardOmittedFiles: promptResult.ioGuardOmittedFiles,
                 budgetOmittedFiles: promptResult.budgetOmittedFiles,
-                prDiffTruncated: promptResult.prDiffTruncated,
+                prDiffTruncated: truncated,
                 costUsd,
                 repositoryAccess,
                 hasCurrentCheckFailure: ctx.hasCurrentCheckFailure,
@@ -342,8 +344,7 @@ export async function runSingleReview(
         });
 
         // Still partial with repository access: ProPR cannot know which omitted files the reviewer read.
-        const isPartial = isPartialPrompt(promptResult);
-        return { assignment, analysisResult, commentId: reviewComment.data.id, commentUrl: reviewComment.data.html_url, prompt: reviewPrompt, findingCount, suggestionCount, isPartial, commentBody: body, repositoryAccess };
+        return { assignment, analysisResult, commentId: reviewComment.data.id, commentUrl: reviewComment.data.html_url, prompt: reviewPrompt, findingCount, suggestionCount, isPartial, ...(coverage?.covered && { subReviewCoverage: coverage }), commentBody: body, repositoryAccess };
     } catch (reviewError) {
         propagatePinnedReviewError(assignment, reviewError);
         const errorMsg = (reviewError as Error).message;

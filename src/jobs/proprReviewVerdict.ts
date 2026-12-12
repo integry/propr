@@ -17,7 +17,11 @@ interface ScoredResult {
     commentId?: number;
     commentUrl?: string;
     isPartial?: boolean;
+    subReviewCoverage?: { covered: number };
 }
+
+const coverageNotes = (results: readonly ScoredResult[]) => results.some(r => r.subReviewCoverage?.covered)
+    ? ['**Coverage:** sub_pr_reviews (passing reviews of merged issue heads).'] : [];
 
 const plural = (count: number, noun: string): string => `${count} ${noun}${count === 1 ? '' : 's'}`;
 
@@ -71,6 +75,7 @@ export function buildReviewStatusVerdict(
         `**Goal:** ${goal}`,
         `**Merge blockers:** ${blockers}`,
         ...(partial ? ['**Partial review:** yes'] : []),
+        ...coverageNotes(results),
         '',
         ...(reached ? ['The review reached the goal.'] : reasons),
         ...(detailsUrl ? ['', `Review comment: ${detailsUrl}`] : []),

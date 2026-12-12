@@ -1,3 +1,4 @@
+import { afterFixDecision, terminalReviewStop, recordFinalFix, completionScore } from './ultrafixFinalReview.js';
 /**
  * Ultrafix Orchestration Service
  *
@@ -70,6 +71,8 @@ export interface UltrafixLoopState extends StoredUltrafixRoles, UltrafixLoopWait
     cycleCount: number;
     /** Number of completed review steps in this loop */
     reviewCount: number;
+    /** A published fix exhausted the review budget; exactly one read-only verification remains. */
+    terminalReviewCommit?: string;
     /** Number of completed fix steps in this loop */
     fixCount: number;
     /** Last action taken */
@@ -293,7 +296,7 @@ export function determineNextAction(
 ): NextActionDecision {
     const { reviewCount, fixCount } = getActionCounts(state);
     const reviewInput: ReviewDecisionInput = typeof review === 'boolean' ? { isPartial: review } : review;
-    const { isPartial = false } = reviewInput;
+
 
     if (!state.active) {
         return { action: null, reason: 'Loop is inactive' };
@@ -306,13 +309,13 @@ export function determineNextAction(
 
     if (state.lastAction === 'review') {
         if (reviewStatus === 'valid_clean') {
-            if (isPartial) {
+            if (reviewInput.isPartial) {
                 return {
                     action: null,
                     reason: 'Review reports no actionable findings but had partial diff coverage; stopping for manual review',
                 };
             }
-            if (hasReviewReachedGoal(reviewStatus, currentScore, state.goal, isPartial)) {
+            if (hasReviewReachedGoal(reviewStatus, currentScore, state.goal, reviewInput.isPartial)) {
                 return {
                     action: null,
                     reason: `Valid review reports no actionable findings and score ${currentScore}/10 reaches goal ${state.goal}/10`,
@@ -326,6 +329,7 @@ export function determineNextAction(
                 reason: `Valid review reports no actionable findings, but ${scoreDetail}; stopping for manual review`,
             };
         }
+        if (state.terminalReviewCommit) return terminalReviewStop(reviewStatus);
         if (reviewStatus === 'invalid') {
             if (reviewCount >= state.maxCycles) {
                 return { action: null, reason: `Invalid review output and max review attempts reached (${state.maxCycles})` };
@@ -342,11 +346,7 @@ export function determineNextAction(
 
     if (state.lastAction === 'validate') return nextActionAfterValidation(state, reviewCount, fixCount);
 
-    // lastAction === 'fix'
-    if (reviewCount >= state.maxCycles) {
-        return { action: null, reason: `Max cycles reached: ${reviewCount} ${reviewCount === 1 ? 'review step has' : 'review steps have'} completed (limit ${state.maxCycles})` };
-    }
-    return { action: 'review', reason: 'Last action was fix, next is review' };
+    return afterFixDecision(state, reviewCount);
 }
 
 // --- Redis persistence ---
@@ -427,7 +427,7 @@ export async function startLoop(redis: Redis, options: StartLoopOptions, hasPend
 // `unresolvedFindings`: findings whose decline was refused; they stay `open`, not `addressed`.
 // `validation`: what a completed validation step left; a validation is not counted as a step.
 export async function recordAction(redis: Redis, params: {
-    owner: string; repo: string; pr: number; action: UltrafixAction; workEpoch?: number;
+    owner: string; repo: string; pr: number; action: UltrafixAction; workEpoch?: number; publishedFixCommit?: string;
     declinedFindings?: readonly UltrafixDeclinedFinding[]; unresolvedFindings?: readonly UltrafixUnresolvedFinding[]; validation?: UltrafixValidationResult;
 }): Promise<UltrafixLoopState | null> {
     const { owner, repo, pr, action, workEpoch } = params;
@@ -441,6 +441,7 @@ export async function recordAction(redis: Redis, params: {
     state.reviewCount = reviewCount + (action === 'review' ? 1 : 0);
     state.fixCount = fixCount + (action === 'fix' ? 1 : 0);
     state.cycleCount = Math.min(state.reviewCount, state.fixCount);
+    recordFinalFix(state, action, params.publishedFixCommit);
 
     if (action === 'fix' && state.findingLifecycle) settleSelectedFindings(state.findingLifecycle, params.declinedFindings, params.unresolvedFindings);
     recordValidationStep(state, action, params.declinedFindings, params.validation);
@@ -554,7 +555,7 @@ export async function completeLoop(
     state.active = false;
     state.completionStatus = params.completionStatus;
     state.completionReason = params.completionReason;
-    state.finalScore = params.finalScore ?? state.lastReviewScore ?? null;
+    state.finalScore = completionScore(state, params.finalScore);
     state.finalCycle = ultrafixStepCycle({ ...getActionCounts(state), maxCycles: state.maxCycles },
         // A validation belongs to the cycle of the review it followed.
         params.endedOn ?? { action: state.lastAction === 'fix' ? 'fix' : 'review', completed: true });

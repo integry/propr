@@ -721,4 +721,5 @@ export {
 } from './mergeConflictSettings.js';
 export * from './proprChannel.js';
 
+export { normalizeEpicSubPrCoverage } from './epicReviewCoverage.js';
 export * from './ultrafixRoles.js';
