@@ -438,3 +438,20 @@ test('paused GitHub intake explains why a labeled issue was skipped', async ({ p
   await expect(panel.getByText('Skipped example/docs#12 because no usable agent runtime is configured.')).toBeVisible();
   await captureTarget(panel, 'dashboard-intake-paused');
 });
+
+test('phone summary actions stay tappable and large metrics stay inside their columns', async ({ page }) => {
+  await fixture(page, { width: 360, height: 800 });
+  await respond(page, 'stats/dashboard', {
+    period: '7d', tasks: 31000, completed: 31000, successRate: 100, recordedSpend: 1234567.89, dailyTasks: [],
+  });
+  await page.goto('/');
+  const summary = page.getByTestId('dashboard-summary');
+  await expect(summary.getByText('Live')).toBeVisible();
+  for (const button of await summary.getByRole('button').all()) {
+    const box = await button.boundingBox();
+    expect(Math.min(box!.width, box!.height)).toBeGreaterThanOrEqual(32);
+  }
+  const spend = page.getByTestId('stat-spend');
+  await expect(spend).toHaveText('$1,234,567.89');
+  expect(await spend.evaluate(cell => cell.scrollWidth <= cell.clientWidth)).toBe(true);
+});

@@ -1,6 +1,6 @@
 import { stripStatusSlot } from '@propr/shared';
 import type { Task } from './types';
-import { GitMerge } from 'lucide-react';
+import { Ban, Circle, CircleCheck, CircleX, Clock3, GitMerge, LoaderCircle } from 'lucide-react';
 
 /**
  * Checks if a task should be visually dimmed based on its plan issue status.
@@ -62,68 +62,43 @@ export const getCleanDocumentTitle = (title: string | undefined, issueNumber?: n
 export const getDisplayStatus = (task: Task): string =>
   task.status === 'completed' && (task.planIssueStatus?.toLowerCase() === 'merged' || task.prState === 'merged') ? 'merged' : task.status;
 
-export const getStatusPill = (status: string, runType?: string | null) => {
-  const baseClasses = "px-2 py-0.5 text-xs font-medium rounded-full inline-flex items-center gap-1.5";
-
+// A review with findings still completed. Its result belongs under the title;
+// this column only reports the lifecycle of the run.
+function statusPresentation(status: string, runType?: string | null) {
   switch (status) {
     case 'completed':
-      return (
-        <span className={`${baseClasses} bg-gray-100 text-gray-600 border border-gray-200`}>
-           <span className="w-1.5 h-1.5 rounded-full bg-gray-400"></span>
-           Completed
-        </span>
-      );
+      return { label: 'Completed', icon: CircleCheck, color: 'text-emerald-700' };
     case 'merged':
-      return (
-        // Success is quiet: merged is neutral grey like Completed; the merge mark tells the two apart.
-        <span className={`${baseClasses} bg-gray-100 text-gray-600 border border-gray-200`}>
-           <GitMerge data-testid="status-merged-icon" className="h-3 w-3 text-gray-500" aria-hidden="true" />
-           Merged
-        </span>
-      );
+      return { label: 'Merged', icon: GitMerge, color: 'text-teal-700' };
     case 'failed':
-      return (
-        <span className={`${baseClasses} bg-red-50 text-red-700 border border-red-200`}>
-           <span className="w-1.5 h-1.5 rounded-full bg-red-500"></span>
-           Failed
-        </span>
-      );
+      return { label: 'Failed', icon: CircleX, color: 'text-red-700' };
     case 'cancelled':
-      return (
-        <span className={`${baseClasses} bg-orange-50 text-orange-700 border border-orange-200`}>
-           <span className="w-1.5 h-1.5 rounded-full bg-orange-500"></span>
-           Cancelled
-        </span>
-      );
+      return { label: 'Cancelled', icon: Ban, color: 'text-slate-600' };
     case 'active':
     case 'implementing':
     case 'claude_execution':
     case 'processing':
     case 'post_processing':
-      return (
-        <span className={`${baseClasses} bg-teal-50 text-teal-700 border border-teal-200`}>
-           <span className="w-1.5 h-1.5 rounded-full bg-teal-500 animate-pulse"></span>
-           {runType?.toLowerCase() === 'review' ? 'Review' : 'Implementing'}
-        </span>
-      );
+      return { label: runType?.toLowerCase() === 'review' ? 'Review' : 'Implementing', icon: LoaderCircle, color: 'text-blue-700' };
     case 'waiting':
     case 'pending':
     case 'queued':
-      // Neutral slate. The hollow dot marks a run that has not started.
-      return (
-        <span className={`${baseClasses} bg-slate-100 text-slate-600 border border-slate-200`}>
-           <span className="w-1.5 h-1.5 rounded-full border border-slate-400"></span>
-           Pending
-        </span>
-      );
+      return { label: 'Pending', icon: Clock3, color: 'text-violet-700' };
     default:
-      return (
-        <span className={`${baseClasses} bg-gray-100 text-gray-700 border border-gray-200`}>
-           <span className="w-1.5 h-1.5 rounded-full bg-gray-500"></span>
-           {status}
-        </span>
-      );
+      return { label: status, icon: Circle, color: 'text-slate-600' };
   }
+}
+
+export const getStatusPill = (status: string, runType?: string | null) => {
+  const { label, icon: Icon, color } = statusPresentation(status, runType);
+  return (
+    <span className={`inline-flex max-w-full items-center gap-1.5 whitespace-nowrap text-xs font-medium ${color}`} title={label}>
+      <Icon aria-hidden="true" size={15} strokeWidth={2.2}
+        data-testid={status === 'merged' ? 'status-merged-icon' : undefined}
+        className={Icon === LoaderCircle ? 'shrink-0 motion-safe:animate-spin' : 'shrink-0'} />
+      <span className="truncate">{label}</span>
+    </span>
+  );
 };
 
 /** The shared relative age (`5m ago`, `Nov 2, 2026`); see `utils/dateFormat.ts`. */
@@ -155,4 +130,17 @@ export const formatDuration = (startTime: string | null | undefined, endTime: st
 
   const seconds = Math.floor((duration % 60000) / 1000);
   return `${totalMinutes}m ${pad(seconds)}s`;
+};
+
+// Keep text selection and nested controls independent of the row click target.
+export const openRow = (event: React.MouseEvent, taskId: string, onRowClick: (id: string) => void) => {
+  if ((event.target as Element).closest('a, button, input, select, textarea, [role="button"]')) return;
+  if (window.getSelection()?.toString()) return;
+  onRowClick(taskId);
+};
+
+export const taskDuration = (task: Task) => {
+  if (['waiting', 'pending', 'queued'].includes(task.status)) return '—';
+  if (!task.completedAt && ['completed', 'merged', 'failed', 'cancelled'].includes(task.status)) return '—';
+  return formatDuration(task.processedAt || task.createdAt, task.completedAt);
 };

@@ -1,5 +1,6 @@
 import { Link } from 'react-router-dom';
 import { ArrowLeft } from 'lucide-react';
+import { PageHeading } from '../../components/ui/PageHeading';
 import { PluginConfigureStep } from './PluginConfigureStep';
 import { PluginConnections } from './PluginConnections';
 import { PluginActivity, PluginHealthBadge } from './PluginActivity';
@@ -40,11 +41,11 @@ export function PluginDetail({ id }: { id: string }) {
       <header className="flex gap-3">
         <PluginIcon category={manifest?.category} />
         <div className="min-w-0 space-y-1">
-          <h1 className="flex flex-wrap items-center gap-2 text-xl font-semibold text-slate-900">
+          <PageHeading className="flex flex-wrap items-center gap-2">
             <span className="[overflow-wrap:anywhere]">{manifest?.name ?? view.id}</span>
             <PluginStateBadge view={view} />
             {view.installation && <PluginHealthBadge health={activity.activity?.health} />}
-          </h1>
+          </PageHeading>
           {manifest && <p className="text-sm text-slate-600 [overflow-wrap:anywhere]">{manifest.description}</p>}
           <p className="flex flex-wrap gap-x-3 text-xs text-slate-500">
             {manifest && <span>{CATEGORY_LABELS[manifest.category]}</span>}

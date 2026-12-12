@@ -910,6 +910,7 @@ scanTest('waits for a verified application even without a whitelist', async scan
     timeline.at(-1).id = 721;
     assert.equal((await scan())[0]?.status, 'accepted');
     assert.equal(jobs[0].data.legacyPollEventId, '721');
+    assert.deepEqual(jobs[0].data.legacyProcessingMarkers, ['AI-processing', 'build-processing']);
 });
 
 scanTest('a newer trigger can supersede another waiting marker, but never its live retry', async scan => {
@@ -948,6 +949,7 @@ for (const [cancelledTrigger, restoredTrigger] of [['build', 'AI'], ['AI', 'buil
         const result = await admitDetectedIssue({ ...discovered.at(-1), triggeredBy: 'propr-dev[bot]' }, 'restore', redis as never);
         assert.equal(result.status, 'accepted');
         assert.equal(jobs.at(-1).data.triggeringLabel, restoredTrigger);
+        assert.deepEqual(jobs.at(-1).data.legacyProcessingMarkers, ['AI-processing', 'build-processing']);
         assert.equal(states.get('old').terminalReason, 'cancelled_label_removed');
     });
 }

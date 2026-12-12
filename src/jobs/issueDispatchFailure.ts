@@ -15,6 +15,29 @@ export async function isDuplicatePoll(issue: IssueJobData, submission: Submissio
     return !await claimLegacyPoll(redisClient, issue);
 }
 
+/**
+ * A label delivery can wait in a separate instance's queue while the first
+ * worker starts. Check the dispatcher's fresh GET, not the intake snapshot.
+ * After the first snapshot we may be resuming a partial publication behind
+ * our own children. Explicit commands and retries have separate receipts.
+ */
+export function skipClaimedDelivery(
+    issue: IssueJobData, labels: Array<{ name: string } | string>,
+    { submission, retryRequest }: { submission: Submission; retryRequest: IssueRetryRequest | null }, log: Logger,
+): JobResult | undefined {
+    if (issue.dispatchIssueLabels || submission || retryRequest || issue.pluginCommand) return;
+    const markers = issue.durableTriggerEventId
+        ? issue.durableTriggerExclusions?.filter(label => label.endsWith('-processing'))
+        : issue.legacyProcessingMarkers;
+    if (!markers?.length) return;
+    const configured = new Set(markers.map(marker => marker.toLowerCase()));
+    const marker = labels.map(label => typeof label === 'string' ? label : label.name).find(name => configured.has(name.toLowerCase()));
+    if (!marker) return;
+    log.info({ repository: `${issue.repoOwner}/${issue.repoName}`, issue: issue.number, marker },
+        'Issue already processing before first dispatch; leaving the existing claim untouched');
+    return { status: 'skipped', reason: 'issue_already_processing', issueNumber: issue.number };
+}
+
 export async function handleDispatchFailure(
     error: unknown,
     context: { job: Job<IssueJobData>; issueRef: IssueJobData; submission: Submission; octokit?: Awaited<ReturnType<typeof getAuthenticatedOctokit>>; log: Logger },

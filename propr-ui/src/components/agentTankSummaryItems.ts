@@ -1,5 +1,5 @@
 import type { AgentUsageData } from '../api/revertApi';
-import { getPrimaryMetric, accountDisplayName } from './agentTankMetrics';
+import { formatUsagePercent, getPrimaryMetric, accountDisplayName } from './agentTankMetrics';
 import type { UsageFreshness } from './agentTankUsageFreshness';
 import { LOGIN_EXPIRED_LABEL } from './AgentTankRowStatus';
 import { currentQuotaError, quotaStateLabel, staleQuotaFailure } from './agentTankQuotaError';
@@ -33,7 +33,10 @@ export function usageSummary(agents: AgentUsageData[], freshness: UsageFreshness
 
 export function usageSummaryTitle(items: SummaryItem[], freshness: UsageFreshness): string {
   return [
-    ...items.map(item => `${item.name} ${item.stateLabel ?? (item.authError ? LOGIN_EXPIRED_LABEL : `${item.percent}%`)}`),
+    ...items.map(item => {
+      const reading = item.authError || item.percent === undefined ? LOGIN_EXPIRED_LABEL : formatUsagePercent(item.percent);
+      return `${item.name} ${item.stateLabel ?? reading}`;
+    }),
     ...(freshness.note ? [`${freshness.note}: ${freshness.issue}`] : []),
     ...(freshness.waiting ? [freshness.issue] : []),
   ].join(' · ');

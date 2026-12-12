@@ -13,6 +13,7 @@ export interface Task {
   commandMode?: string | null;
   status: string;
   createdAt: string;
+  updatedAt?: string | null;
   processedAt?: string | null;
   completedAt?: string | null;
   modelName?: string | null;

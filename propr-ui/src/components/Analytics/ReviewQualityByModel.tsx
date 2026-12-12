@@ -36,7 +36,7 @@ interface ReviewQualityByModelProps {
 }
 
 /** Headers may wrap onto two lines, so seven columns fit a desktop pane without scrolling sideways. */
-const HEAD = 'px-3 py-2 align-bottom text-[10px] font-bold uppercase leading-tight tracking-wider text-slate-500 sm:px-4';
+const HEAD = 'px-3 py-2 align-bottom text-[11px] font-semibold uppercase leading-tight tracking-wide text-muted sm:px-4';
 /** Padding and type shared by every cell; figures add `whitespace-nowrap`, the model column wraps. */
 const CELL_BASE = 'px-3 py-2 text-sm tabular-nums sm:px-4';
 const CELL = `whitespace-nowrap ${CELL_BASE}`;

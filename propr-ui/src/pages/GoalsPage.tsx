@@ -9,7 +9,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   Activity, AlertTriangle, Check, CheckCircle2, CircleDot, CirclePause, CirclePlay, CircleSlash, CircleStop,
-  Copy, ExternalLink, FileText, Filter, GitPullRequest, LoaderCircle, RotateCcw, Send,
+  Copy, ExternalLink, FileText, GitPullRequest, LoaderCircle, RotateCcw, Send,
   MoreHorizontal, Target, Terminal, Trash2,
 } from 'lucide-react';
 import { getInstanceCatalog } from '../api/proprApi';
@@ -37,6 +37,7 @@ import { ListSkeleton } from '../components/ui/Skeleton';
 import { useDocumentTitle } from '../hooks/useDocumentTitle';
 import { NOT_FOUND_TITLE, NotFound } from '../components/NotFound';
 import { isNotFoundMessage } from '../utils/notFound';
+import { WorkflowFilters } from './WorkflowFilters';
 import { ListPageHeader } from '../components/ListPageHeader';
 import { useLiveResource } from '../hooks/useLiveResource';
 import { formatAgentLabel } from '../utils/agentStatus';
@@ -568,7 +569,7 @@ const CopyIdentifierButton: React.FC<{ value: string; label: string }> = ({ valu
     onClick={() => void copy()}
     aria-label={copied ? `${label} — copied` : label}
     title={label}
-    className="flex-none rounded p-0.5 text-slate-400 opacity-0 transition hover:bg-slate-200 hover:text-slate-700 focus-visible:opacity-100 group-hover:opacity-100"
+    className="touch-hit flex-none rounded p-0.5 text-slate-500 transition hover:bg-slate-200 hover:text-slate-700 focus-visible:opacity-100 group-hover:opacity-100 [@media(hover:hover)]:opacity-0"
   >
     {copied ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
   </button>;
@@ -582,14 +583,14 @@ const queueGridColumns = 'lg:grid-cols-[minmax(0,2.45fr)_minmax(0,1.05fr)_minmax
   + 'xl:grid-cols-[minmax(0,2.45fr)_minmax(0,1.05fr)_minmax(0,1.4fr)_minmax(64px,0.7fr)_minmax(72px,0.7fr)_minmax(84px,0.7fr)]';
 // Tokens and active time are the first columns to go when the table narrows.
 const queueSecondaryCell = 'min-w-0 lg:hidden xl:block xl:text-right';
-const queueCellLabel = 'mb-1 block text-[10px] font-bold uppercase tracking-wider text-slate-400 lg:hidden';
+const queueCellLabel = 'mb-0.5 block text-xs font-medium text-slate-500 lg:hidden';
 
-/** The creator inside the Goal cell's truncated second line; it keeps its width and the objective truncates instead. */
+/** Bound the creator on the secondary line so a long username cannot crowd out the entire row. */
 function QueueCreator({ creator }: { creator: Goal['createdBy'] }) {
   if (!creator) return null;
   return <>
     <span aria-hidden="true" className="flex-none text-slate-300">·</span>
-    <span className="flex flex-none"><CreatorMarker creator={creator} /></span>
+    <span className="flex min-w-0 max-w-[35%] shrink-0"><CreatorMarker creator={creator} /></span>
   </>;
 }
 
@@ -605,29 +606,29 @@ function GoalQueueRow({ goal, goalAgents }: { goal: Goal; goalAgents: Array<{ ty
   const { issues, openIssues, pullRequests, openPullRequests } = goal.artifactStats;
   const agentLabel = formatAgentLabel(goal.agent, goalAgents);
   const modelName = getModelDisplayName(goal.requestedModel);
-  return <li className="border-b border-slate-200 last:border-b-0">
-    <Link to={`/goals/${goal.id}`} className={`grid min-w-0 grid-cols-2 gap-x-4 gap-y-3 px-4 py-3 transition-colors hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary-500 sm:px-6 ${queueGridColumns} lg:h-16 lg:items-center lg:gap-x-4 lg:gap-y-0 lg:py-0`}>
+  return <li className="border-b border-hairline last:border-b-0 sm:last:[&>a]:rounded-b-xl">
+    <Link to={`/goals/${goal.id}`} className={`grid min-w-0 grid-cols-2 gap-x-4 gap-y-2.5 px-4 py-3 transition-colors hover:bg-teal-50/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-teal-600 ${queueGridColumns} lg:h-16 lg:items-center lg:gap-x-4 lg:gap-y-0 lg:py-0`}>
       <div className="col-span-2 min-w-0 lg:col-span-1">
         <div className="flex min-w-0 items-center gap-2">
-          <h3 className="min-w-0 truncate text-sm font-semibold leading-5 text-slate-900" title={goal.title}>{goal.title}</h3>
+          <h3 className="min-w-0 truncate text-sm font-semibold leading-5 text-slate-900 max-lg:line-clamp-2 max-lg:whitespace-normal max-lg:[overflow-wrap:anywhere]" title={goal.title}>{goal.title}</h3>
           <PreviewThumbnails media={goal.previewMedia} size="micro" />
         </div>
         {/* Runtime and objective share one truncated line so every row keeps the same two-line height. */}
         <p className="flex min-w-0 items-center gap-1.5 text-xs leading-5 text-slate-500">
           <ProviderLogo provider={goal.agent.type} className="h-3.5 w-3.5 flex-none" />
           <span className="sr-only">{agentLabel}</span>
-          <span className="flex-none" title={`${agentLabel} · ${modelName}`}>{modelName}</span>
+          <span className="max-w-[45%] shrink-0 truncate" title={`${agentLabel} · ${modelName}`}>{modelName}</span>
           <QueueCreator creator={goal.createdBy} />
           <span aria-hidden="true" className="flex-none text-slate-300">·</span>
           <span className="truncate" title={goal.objective}>{goal.objective}</span>
         </p>
       </div>
       <div className="min-w-0">
-        <span className={queueCellLabel}>Repository</span>
+        <span className="sr-only lg:hidden">Repository</span>
         <RepositoryChip repository={goal.repository} />
       </div>
       <div className="min-w-0">
-        <span className={queueCellLabel}>Status</span>
+        <span className="sr-only lg:hidden">Status</span>
         <GoalState goal={goal} />
         <GoalNeedsYouBadge attention={goal.attention} />
         {/* One neutral sub-status line: the running task and its step count never push the row taller. */}
@@ -638,22 +639,25 @@ function GoalQueueRow({ goal, goalAgents }: { goal: Goal; goalAgents: Array<{ ty
           {unsettled && goal.liveSummary.todos.length > 0 && <span className="flex-none tabular-nums" title={`${openTodos} open of ${goal.liveSummary.todos.length} steps`}>{openTodos}/{goal.liveSummary.todos.length} steps</span>}
         </span>}
       </div>
-      <div className={queueSecondaryCell}>
-        <span className={queueCellLabel}>Tokens</span>
-        <span className="block truncate font-mono text-xs tabular-nums text-slate-700" title={`${tokens.toLocaleString('en-US')} tokens`}>{compactCount(tokens)}</span>
-      </div>
-      <div className={queueSecondaryCell}>
-        <span className={queueCellLabel}>Active time</span>
-        <span className="block truncate font-mono text-xs tabular-nums text-slate-700">{duration(activeMs)}</span>
-      </div>
-      <div className="min-w-0 lg:text-right">
-        <span className={queueCellLabel}>Output</span>
-        {pullRequests === 0 && issues === 0
-          ? <span className="block text-xs text-slate-400" title="No issues or pull requests yet">—</span>
-          : <>
-            <span className="block truncate text-xs tabular-nums text-slate-700" title={`${openPullRequests} of ${pullRequests} open`}>{plural(pullRequests, 'PR')}</span>
-            <span className="block truncate text-xs tabular-nums text-slate-500" title={`${openIssues} of ${issues} open`}>{plural(issues, 'issue')}</span>
-          </>}
+      {/* On a phone the three measures share a short strip; on desktop each occupies its own column. */}
+      <div className="col-span-2 grid min-w-0 grid-cols-3 gap-x-2 border-t border-slate-100 pt-2 lg:contents">
+        <div className={queueSecondaryCell}>
+          <span className={queueCellLabel}>Tokens</span>
+          <span className="block truncate font-mono text-xs tabular-nums text-slate-700" title={`${tokens.toLocaleString('en-US')} tokens`}>{compactCount(tokens)}</span>
+        </div>
+        <div className={queueSecondaryCell}>
+          <span className={queueCellLabel}>Active time</span>
+          <span className="block truncate font-mono text-xs tabular-nums text-slate-700">{duration(activeMs)}</span>
+        </div>
+        <div className="min-w-0 text-right">
+          <span className={queueCellLabel}>Output</span>
+          {pullRequests === 0 && issues === 0
+            ? <span className="block text-xs text-slate-400" title="No issues or pull requests yet">—</span>
+            : <>
+              <span className="block truncate text-xs tabular-nums text-slate-700" title={`${openPullRequests} of ${pullRequests} open`}>{plural(pullRequests, 'PR')}</span>
+              <span className="block truncate text-xs tabular-nums text-slate-500" title={`${openIssues} of ${issues} open`}>{plural(issues, 'issue')}</span>
+            </>}
+        </div>
       </div>
     </Link>
   </li>;
@@ -753,32 +757,24 @@ function GoalList() {
   const closeCreator = useCallback(() => {
     setIsCreating(false);
   }, []);
-  return <div className="flex h-full w-full min-w-0 flex-col bg-white">
+  return <div className="flex h-full w-full min-w-0 flex-col bg-canvas">
     <ListPageHeader
       title="Goals"
       titleId="goals-title"
       showControls={goals.length > 0}
       search={{ value: searchQuery, onChange: setSearchQuery, onClear: clearSearch, label: 'Search goals' }}
-      filters={<div className="flex min-w-0 items-center justify-end gap-2 sm:flex-1 sm:max-w-[480px]">
-        <Filter className="hidden h-4 w-4 flex-none text-gray-500 sm:block" aria-hidden="true" />
-        <select
-          value={statusFilter}
-          onChange={event => setStatusFilter(event.target.value)}
-          aria-label="Filter goals by status"
-          className="w-[120px] flex-none rounded-md border border-gray-300 bg-white px-2 py-1.5 text-sm text-gray-700 focus:border-teal-500 focus:outline-none focus:ring-2 focus:ring-teal-500 sm:w-auto sm:px-3 sm:py-2"
+      filters={
+        <WorkflowFilters
+          kind="goals"
+          status={statusFilter}
+          onStatusChange={setStatusFilter}
+          repository={repositoryFilter}
+          onRepositoryChange={setRepositoryFilter}
+          repositories={repositoryOptions}
         >
           {goalStatusFilters.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
-        </select>
-        <div role="group" aria-label="Filter goals by repository" className="min-w-0 max-w-[220px] flex-1 sm:max-w-[320px]">
-          <RepositorySelector
-            repos={repositoryOptions}
-            selectedRepo={repositoryFilter}
-            onRepoChange={setRepositoryFilter}
-            labelLayout="stacked"
-            className="w-full min-w-0"
-          />
-        </div>
-      </div>}
+        </WorkflowFilters>
+      }
     />
     <section aria-labelledby="goals-title" className="min-h-0 flex-1 overflow-auto pb-6">
       <ActiveRuntimeNotes feature="goals" className="mx-4 my-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 sm:mx-6" />
@@ -789,11 +785,11 @@ function GoalList() {
         : error && goals.length === 0
           ? null
           : goals.length === 0
-        ? <div className="border-y border-dashed border-slate-300 py-10 text-center"><p className="text-sm font-medium text-slate-700">No goals yet</p><p className="mt-1 text-sm text-slate-500">Start a goal to add dedicated agent work to this queue.</p></div>
+        ? <div className="ledger-panel mx-4 my-4 px-4 py-10 text-center [overflow-wrap:anywhere] sm:mx-6"><p className="text-sm font-medium text-slate-700">No goals yet</p><p className="mt-1 text-sm text-slate-500">Start a goal to add dedicated agent work to this queue.</p></div>
         : visibleGoals.length === 0
-          ? <div className="border-y border-dashed border-slate-300 py-10 text-center"><p className="text-sm font-medium text-slate-700">{queueEmptyReason}</p><button type="button" onClick={clearFilters} className="mt-2 text-sm font-medium text-primary-700 hover:underline">Show all goals</button></div>
-          : <div className="border-b border-slate-200 bg-white">
-            <div aria-hidden="true" data-testid="goal-queue-columns" className={`hidden gap-x-4 border-b border-slate-200 bg-slate-50 px-6 py-2 text-[10px] font-bold uppercase tracking-wider text-slate-500 ${queueGridColumns} lg:grid`}>
+          ? <div className="ledger-panel mx-4 my-4 px-4 py-10 text-center [overflow-wrap:anywhere] sm:mx-6"><p className="text-sm font-medium text-slate-700">{queueEmptyReason}</p><button type="button" onClick={clearFilters} className="mt-2 text-sm font-medium text-primary-700 hover:underline">Show all goals</button></div>
+          : <div className="border-b border-hairline bg-white sm:mx-6 sm:mt-4 sm:rounded-xl sm:border">
+            <div aria-hidden="true" data-testid="goal-queue-columns" className={`ledger-header sticky top-0 z-10 hidden gap-x-4 rounded-t-xl px-4 py-2.5 ${queueGridColumns} lg:grid`}>
               <span>Goal</span><span>Repository</span><span>Status</span>
               <span data-testid="goal-queue-column-tokens" className="hidden text-right xl:block">Tokens</span>
               <span data-testid="goal-queue-column-active-time" className="hidden text-right xl:block">Active time</span>
@@ -986,7 +982,7 @@ function GoalDetails({ goalId }: { goalId: string }) {
     goal.finalPr && <a key="final-pr" href={goal.finalPr.url} target="_blank" rel="noreferrer" className={`${buttonClass} bg-primary-600 text-white shadow-sm hover:bg-primary-700`}><GitPullRequest className="h-4 w-4" />{goal.launchStrategy === 'direct' ? 'Open draft PR' : 'Review final PR'} <ExternalLink className="h-3.5 w-3.5" /></a>,
   ].filter(Boolean);
   return <div className="min-h-full bg-white text-slate-900">
-    <header className="w-full border-b border-slate-200 px-4 py-3 sm:px-6 lg:px-8">
+    <header className="w-full border-b border-hairline bg-canvas px-4 py-3 sm:px-6 lg:px-8">
       <div className="mx-auto max-w-7xl">
         <div className="flex items-center gap-4">
           <Link to="/goals" className="text-sm font-medium text-slate-600 transition hover:text-primary-700">← All goals</Link>
@@ -1006,7 +1002,7 @@ function GoalDetails({ goalId }: { goalId: string }) {
           <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-2 text-sm leading-[1.375rem] text-slate-700">
             <span className="font-medium" title={`${strategyLabel} launch strategy`}>{strategyLabel}</span>
             <span aria-hidden="true" className="text-slate-300">·</span>
-            <span className="inline-flex items-baseline gap-1.5 font-medium" title={`Model: ${currentModel}`}>
+            <span className="inline-flex min-w-0 items-baseline gap-1.5 font-medium [overflow-wrap:anywhere]" title={`Model: ${currentModel}`}>
               <ProviderLogo provider={goal.agent.type} className="h-3.5 w-3.5 flex-none self-center" />
               {currentModel}
             </span>
@@ -1029,7 +1025,7 @@ function GoalDetails({ goalId }: { goalId: string }) {
             <span className="inline-flex max-w-full flex-wrap items-center justify-end gap-2">
               {headerActions[headerActions.length - 1]}
               {(!draft || !isDemoMode) && <details className="group relative">
-                <summary aria-label="More goal actions" className="flex h-9 w-9 cursor-pointer list-none items-center justify-center rounded-md border border-slate-300 text-slate-600 transition hover:bg-slate-50 [&::-webkit-details-marker]:hidden"><MoreHorizontal className="h-4 w-4" /></summary>
+                <summary aria-label="More goal actions" className="flex h-10 w-10 cursor-pointer list-none sm:h-9 sm:w-9 items-center justify-center rounded-md border border-slate-300 text-slate-600 transition hover:bg-slate-50 [&::-webkit-details-marker]:hidden"><MoreHorizontal className="h-4 w-4" /></summary>
                 <div className="absolute right-0 z-20 mt-2 w-48 overflow-hidden rounded-md border border-slate-200 bg-white py-1 shadow-lg">
                   {!draft && <Link to={`/tasks/${encodeURIComponent(goal.taskId)}`} className="block px-3 py-2 text-sm text-slate-700 hover:bg-slate-50">Open task history</Link>}
                   {!isDemoMode && <button disabled={busy} onClick={remove} className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm text-red-700 hover:bg-red-50 disabled:opacity-50"><Trash2 className="h-4 w-4" />Delete goal</button>}

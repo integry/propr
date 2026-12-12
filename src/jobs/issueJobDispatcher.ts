@@ -11,7 +11,7 @@ import {
 } from '@propr/core';
 import { resolveCurrentRun, receiptFence, recordAcceptedRun } from './issueRetryRunSelection.js';
 import { issueUpdateFields } from './issueJob/updateBoundary.js';
-import { commitMatrix, handleDispatchFailure, isDuplicatePoll } from './issueDispatchFailure.js';
+import { commitMatrix, handleDispatchFailure, isDuplicatePoll, skipClaimedDelivery } from './issueDispatchFailure.js';
 import { isReasoningLevelLabel, parseReasoningLevelFromLabels } from '@propr/shared';
 
 interface CurrentIssueData {
@@ -463,8 +463,6 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
     correlatedLogger.info({ jobId, issueRef: issueRef.number }, 'Running as matrix dispatcher...');
 
     let octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>> | undefined;
-    let currentIssueData: CurrentIssueData;
-    let repoValidation: RepoValidationResult;
 
     try {
         await settleCarriedCommand(issueRef, storedData, deps, correlatedLogger);
@@ -476,14 +474,24 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
         );
 
         const issueClient = octokit;
-        currentIssueData = await deps.withRetry(
-            () => issueClient.request('GET /repos/{owner}/{repo}/issues/{issue_number}', { owner: issueRef.repoOwner, repo: issueRef.repoName, issue_number: issueRef.number }),
+        const currentIssueData = await deps.withRetry(
+            () => issueClient.request('GET /repos/{owner}/{repo}/issues/{issue_number}', {
+                owner: issueRef.repoOwner,
+                repo: issueRef.repoName,
+                issue_number: issueRef.number,
+            }),
             { ...deps.retryConfigs.githubApi, correlationId },
             `get_issue_${issueRef.number}_dispatcher`
         ) as CurrentIssueData;
 
-        repoValidation = await deps.validateRepositoryInfo({ repoOwner: issueRef.repoOwner, repoName: issueRef.repoName, number: issueRef.number }, octokit, correlationId);
-        if (!repoValidation.isValid) throw new Error(repoValidation.error || 'Repository validation failed');
+        const skipped = skipClaimedDelivery(issueRef, currentIssueData.data.labels, selected, correlatedLogger);
+        if (skipped) return skipped;
+
+        const repoValidation = await deps.validateRepositoryInfo({ repoOwner: issueRef.repoOwner, repoName: issueRef.repoName, number: issueRef.number }, octokit, correlationId);
+        if (!repoValidation.isValid) {
+            const errorMessage = repoValidation.error || 'Repository validation failed';
+            throw new Error(errorMessage);
+        }
 
         const routing = issueRef.durableRouteLabels
             ? { data: { labels: issueRef.durableRouteLabels.map(name => ({ name })) } } : currentIssueData;

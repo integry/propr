@@ -42,8 +42,8 @@ interface AgentListProps {
   /** The new-automation form is open beside the list and offers the templates itself. */
   creating?: boolean;
   /**
-   * The list fills the page (no automation open beside it), so from `sm` up its
-   * rows take the header's inset and line up with the title and its right edge.
+   * In full-width mode, group each schedule and run state into aligned columns.
+   * Keep the compact layout inside a resizable split pane regardless of viewport.
    */
   fullWidth?: boolean;
 }
@@ -139,38 +139,44 @@ function useAutomationListFilters() {
   };
 }
 
+const automationColumns = 'md:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)_8rem] md:gap-x-4';
+
 const AgentRow: React.FC<{ definition: AutomationDefinitionRecord; lastRunState?: AutomationRunState; selected: boolean; now: number; agents: readonly InstanceCatalogAgent[]; listQuery: string; fullWidth: boolean }> = ({
   definition, lastRunState, selected, now, agents, listQuery, fullWidth,
 }) => {
   const extraRepos = definition.repositories.length - MAX_REPO_CHIPS;
   return (
-    <li>
+    <li className="border-b border-hairline last:border-b-0">
       <Link
         to={`/automations/${encodeURIComponent(definition.id)}${listQuery}`}
         aria-current={selected ? 'page' : undefined}
         data-testid="agent-row"
-        className={`block border-b border-slate-100 px-4 py-2.5 ${fullWidth ? 'sm:px-6' : ''} focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-teal-500 ${selected ? 'bg-teal-50/60 shadow-[inset_2px_0_0_0_#0d9488]' : 'hover:bg-slate-50'}`}
+        className={`grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1.5 px-4 py-3 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-teal-600 ${fullWidth ? automationColumns : ''} ${selected ? 'bg-teal-50 shadow-[inset_3px_0_0_0_theme(colors.teal.600)]' : 'hover:bg-teal-50/50'}`}
       >
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex min-w-0 items-center gap-2">
-            <span className="truncate text-sm font-medium text-slate-900">{definition.name}</span>
-            <span className={`flex-none rounded-full border px-1.5 py-px text-[10px] font-semibold uppercase tracking-wide ${AUTONOMY_BADGE_CLASSES[definition.autonomyMode]}`}>
-              {AUTONOMY_LABELS[definition.autonomyMode]}
-            </span>
-            {!definition.enabled && <span className="flex-none text-[10px] font-bold uppercase tracking-wider text-slate-400">Disabled</span>}
-          </div>
-          {lastRunState
-            ? <AgentRunStateBadge state={lastRunState} attention data-testid="agent-last-run" />
-            : <span className="flex-none text-xs text-slate-400" data-testid="agent-last-run">Never run</span>}
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+          <span data-testid="agent-name" className="min-w-0 text-sm font-semibold text-slate-900 max-md:line-clamp-2 max-md:[overflow-wrap:anywhere] md:truncate" title={definition.name}>{definition.name}</span>
+          <span className={`flex-none rounded-full border px-1.5 py-px text-[11px] font-medium ${AUTONOMY_BADGE_CLASSES[definition.autonomyMode]}`}>
+            {AUTONOMY_LABELS[definition.autonomyMode]}
+          </span>
+          {!definition.enabled && <span className="flex-none text-xs font-medium text-slate-500">Disabled</span>}
         </div>
-        <div className="mt-1 flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-slate-500">
+        <div className={`col-span-2 flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-slate-500 ${fullWidth ? 'md:col-span-1 md:col-start-1 md:row-start-2' : ''}`}>
           {definition.repositories.slice(0, MAX_REPO_CHIPS).map(repository => (
             <RepositoryChip key={repository} repository={repository} />
           ))}
           {extraRepos > 0 && <span>+{extraRepos}</span>}
           <CodeChip>{runnerLabel(definition, agents)}</CodeChip>
-          <span className="inline-flex items-center gap-1" title={scheduleTooltip(definition) ?? undefined} data-testid="agent-schedule-summary"><Clock className="h-3 w-3" aria-hidden="true" />{scheduleSummary(definition, now)}</span>
+        </div>
+        <div className={`col-span-2 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600 ${fullWidth ? 'md:col-span-1 md:col-start-2 md:row-span-2 md:row-start-1' : ''}`}>
+          <span className="inline-flex min-w-0 items-center gap-1 tabular-nums [overflow-wrap:anywhere]" title={scheduleTooltip(definition) ?? undefined} data-testid="agent-schedule-summary">
+            <Clock className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />{scheduleSummary(definition, now)}
+          </span>
           <CreatorMarker creator={definition.createdBy} />
+        </div>
+        <div className={`col-start-2 row-start-1 justify-self-end text-xs text-slate-500 ${fullWidth ? 'md:col-start-3 md:row-span-2 md:row-start-1' : ''}`}>
+          {lastRunState
+            ? <AgentRunStateBadge state={lastRunState} attention data-testid="agent-last-run" />
+            : <span data-testid="agent-last-run">Never run</span>}
         </div>
       </Link>
     </li>
@@ -225,7 +231,7 @@ export const AgentList: React.FC<AgentListProps> = ({
   );
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-white">
+    <div className={`flex h-full min-h-0 min-w-0 flex-col ${fullWidth ? 'bg-canvas' : 'bg-white'}`}>
       <ListPageHeader
         title="Automations"
         titleId="automations-title"
@@ -252,7 +258,7 @@ export const AgentList: React.FC<AgentListProps> = ({
 
       <div className="min-h-0 flex-1 overflow-y-auto">
         {error ? (
-          <p role="alert" className="px-4 py-6 text-sm text-red-700">{error}</p>
+          <p role="alert" className="px-4 py-6 text-sm text-red-700 [overflow-wrap:anywhere]">{error}</p>
         ) : definitions === null ? (
           <ListSkeleton layout="row" rows={5} label="Loading automations…" className="p-4" />
         ) : definitions.length === 0 ? (
@@ -268,25 +274,34 @@ export const AgentList: React.FC<AgentListProps> = ({
             )}
           </div>
         ) : visible.length === 0 ? (
-          <div className="border-b border-dashed border-slate-300 px-4 py-10 text-center" data-testid="agents-filtered-empty">
+          <div className="ledger-panel mx-4 my-4 px-4 py-10 text-center [overflow-wrap:anywhere]" data-testid="agents-filtered-empty">
             <p className="text-sm font-medium text-slate-700">{emptyListReason(search, repository)}</p>
             <button type="button" onClick={filters.clearFilters} className="mt-2 text-sm font-medium text-teal-700 hover:underline">Clear filters</button>
           </div>
         ) : (
-          <ul aria-label="Automations">
-            {visible.map(definition => (
-              <AgentRow
-                key={definition.id}
-                definition={definition}
-                lastRunState={lastRunStates[definition.id]}
-                selected={definition.id === selectedId}
-                now={now}
-                agents={agents}
-                listQuery={listQuery}
-                fullWidth={fullWidth}
-              />
-            ))}
-          </ul>
+          <div className={fullWidth ? 'border-b border-hairline bg-white sm:mx-6 sm:my-4 sm:rounded-xl sm:border' : ''}>
+            {fullWidth && (
+              <div aria-hidden="true" className={`ledger-header sticky top-0 z-10 hidden rounded-t-xl px-4 py-2.5 md:grid ${automationColumns}`}>
+                <span>Automation</span>
+                <span>Schedule</span>
+                <span className="text-right">Last run</span>
+              </div>
+            )}
+            <ul aria-label="Automations">
+              {visible.map(definition => (
+                <AgentRow
+                  key={definition.id}
+                  definition={definition}
+                  lastRunState={lastRunStates[definition.id]}
+                  selected={definition.id === selectedId}
+                  now={now}
+                  agents={agents}
+                  listQuery={listQuery}
+                  fullWidth={fullWidth}
+                />
+              ))}
+            </ul>
+          </div>
         )}
       </div>
     </div>

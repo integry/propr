@@ -91,3 +91,27 @@ test('explains retained trigger access for the final whitelist user', async ({ p
   await expect(page.getByRole('button', { name: 'Remove from trigger whitelist' })).toHaveCount(0);
   await capture(page, 'access-final-whitelist-user');
 });
+
+test('keeps long login names, history and role controls in the phone viewport', async ({ page }) => {
+  const login = 'w'.repeat(39);
+  await page.setViewportSize({ width: 320, height: 820 });
+  await installFixture(page, [member('3001', login, 'member')], [login]);
+  await page.route('**/api/admin/role-audit?*', route => route.fulfill({ json: { entries: [{
+    id: 'event-1', action: 'member_added', actorGithubUsername: 'preview', targetGithubUsername: login,
+    newRole: 'member', createdAt: '2026-10-01T00:00:00.000Z',
+  }] } }));
+  await page.goto('/admin/members');
+  await expect(page.getByRole('region', { name: 'Recent role changes' }).getByText('@' + login)).toBeVisible();
+  const role = page.getByRole('combobox', { name: 'Role for ' + login });
+  await expect(role).toHaveValue('member');
+  for (const section of await page.getByRole('region', { name: /Assigned instance roles|Recent role changes/ }).all()) {
+    expect(await section.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth)).toBe(true);
+  }
+  await role.evaluate(el => el.scrollIntoView({ block: 'center' }));
+  await page.getByRole('button', { name: 'Remove ' + login }).click({ trial: true });
+  await capture(page, 'access-phone');
+  await page.setViewportSize({ width: 1600, height: 900 });
+  const username = page.getByRole('textbox', { name: 'GitHub username' });
+  expect((await username.boundingBox())!.width).toBeLessThanOrEqual(600);
+  await capture(page, 'access-wide');
+});

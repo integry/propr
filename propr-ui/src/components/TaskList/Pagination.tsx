@@ -20,6 +20,9 @@ interface PaginationProps {
  * a task's runs come with it and are counted in its `N runs` chip, never here.
  */
 
+const WIDE_LABEL = 'hidden sm:inline [@container(max-width:30rem)]:hidden';
+const PAGE_BUTTON = 'ledger-control inline-flex min-h-9 min-w-9 items-center justify-center gap-1 px-2 text-sm font-medium hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60 sm:px-3 touch:min-h-11 touch:min-w-11';
+
 export const Pagination: React.FC<PaginationProps> = ({
   hideFilters,
   totalTasks,
@@ -40,31 +43,41 @@ export const Pagination: React.FC<PaginationProps> = ({
   const lastTask = Math.min(currentPage * tasksPerPage + (returnedCount ?? tasksPerPage), totalTasks);
 
   return (
-    <div className="flex items-center justify-between px-4 sm:px-6 py-2 gap-2">
-      <span data-testid="pagination-summary" className="text-xs sm:text-sm text-gray-600">
-        {totalTasks === 0 ? '0 tasks' : (
-          <><span className="hidden sm:inline">Showing </span>{formatCount(firstTask)}–{formatCount(lastTask)}<span className="hidden sm:inline"> of {formatCount(totalTasks)} tasks</span></>
+    <div className="flex items-center justify-between gap-2 px-4 py-2 [container-type:inline-size] sm:px-6">
+      <span data-testid="pagination-summary" className="text-xs tabular-nums text-muted sm:text-sm">
+        {totalTasks < 2 ? (totalTasks === 1 ? '1 task' : '0 tasks') : (
+          <>
+            <span className={WIDE_LABEL}>Showing </span>
+            {formatCount(firstTask)}–{formatCount(lastTask)} of {formatCount(totalTasks)}
+            <span className={WIDE_LABEL}> tasks</span>
+          </>
         )}
       </span>
-      <div className="flex items-center gap-1 sm:gap-2">
+      <div className="flex flex-none items-center gap-1 sm:gap-2">
         <button
+          type="button"
+          aria-label="Previous"
           onClick={() => setCurrentPage(prev => Math.max(prev - 1, 0))}
           disabled={currentPage === 0}
-          className="inline-flex items-center gap-1 px-2 sm:px-3 py-1 sm:py-1.5 text-xs sm:text-sm font-medium rounded-md border border-gray-300 bg-white text-gray-700 hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+          className={PAGE_BUTTON}
         >
-          <ChevronLeft size={14} className="sm:w-4 sm:h-4" />
-          <span className="hidden sm:inline">Previous</span>
+          <ChevronLeft size={16} aria-hidden="true" />
+          <span className={WIDE_LABEL}>Previous</span>
         </button>
-        <span className="text-xs sm:text-sm text-gray-600 px-1">
-          {formatCount(displayPage)}/{formatCount(totalPages)}
+        <span className="px-1 text-xs tabular-nums text-muted sm:text-sm">
+          <span className="sr-only">Page </span>{formatCount(displayPage)}
+          <span aria-hidden="true"> / </span>
+          <span className="sr-only"> of </span>{formatCount(totalPages)}
         </span>
         <button
+          type="button"
+          aria-label="Next"
           onClick={() => setCurrentPage(prev => (prev + 1) * tasksPerPage < totalTasks ? prev + 1 : prev)}
           disabled={(currentPage + 1) * tasksPerPage >= totalTasks}
-          className="inline-flex items-center gap-1 px-2 sm:px-3 py-1 sm:py-1.5 text-xs sm:text-sm font-medium rounded-md border border-gray-300 bg-white text-gray-700 hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+          className={PAGE_BUTTON}
         >
-          <span className="hidden sm:inline">Next</span>
-          <ChevronRight size={14} className="sm:w-4 sm:h-4" />
+          <span className={WIDE_LABEL}>Next</span>
+          <ChevronRight size={16} aria-hidden="true" />
         </button>
       </div>
     </div>

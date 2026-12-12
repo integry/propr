@@ -144,7 +144,7 @@ function EarlierUpdates({ item, title, updates, history }: {
         return (
           <li key={update.id}>
             <RowLink href={workHref(update)} className="grid min-w-0 grid-cols-[5.25rem_5rem_minmax(0,1fr)_3rem] items-center gap-x-2 rounded-sm py-0.5 text-xs leading-5 touch:min-h-8 text-slate-600 hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500">
-              <time dateTime={update.occurredAt} title={formatDateTime(update.occurredAt)} className="whitespace-nowrap font-mono text-[11px] tabular-nums text-slate-400">{formatRelativeTime(update.occurredAt)}</time>
+              <time dateTime={update.occurredAt} title={formatDateTime(update.occurredAt)} className="whitespace-nowrap font-mono text-[11px] tabular-nums text-slate-500">{formatRelativeTime(update.occurredAt)}</time>
               <WorkTypeBadge type={type} compact />
               <span className="min-w-0 truncate text-slate-700" title={delta}>{compactDelta(delta)}</span>
               <span className="w-12 text-right">
@@ -184,7 +184,7 @@ function OutcomeDetail({ item, title, earlierCount, expanded, updatesId, onToggl
           aria-expanded={expanded}
           aria-controls={updatesId}
           onClick={onToggle}
-          className="touch-hit flex-none rounded-sm hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
+          className="touch-hit flex-none rounded-sm font-medium text-teal-700 hover:text-teal-800 hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
         >
           <span aria-hidden="true">{expanded ? '▾' : '↳'} </span>
           {expanded ? 'Hide ' : ''}{earlierCount} earlier {earlierCount === 1 ? 'update' : 'updates'}
@@ -208,10 +208,10 @@ const CompletedRow: React.FC<{ item: OutcomeItem; onStale: () => void }> = ({ it
   const work = splitWorkTitle(item.title, item.taskType);
   const title = work.title || 'Untitled work';
   return (
-    <li className="py-2.5">
+    <li className="py-2.5 transition-colors hover:bg-slate-50 focus-within:bg-slate-50">
       <RowLink
         href={workHref(item)}
-        className="flex min-w-0 items-start gap-2 px-3 text-left transition-colors hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-teal-500"
+        className="flex min-w-0 items-start gap-2 px-3 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-teal-500"
       >
         <span className="min-w-0 flex-1">
           <RowMetaLines
@@ -268,7 +268,7 @@ const TitleFilter: React.FC<{ value: string; onChange: (value: string) => void }
       onChange={event => onChange(event.target.value)}
       placeholder="Filter by title"
       maxLength={200}
-      className="h-7 w-40 rounded-sm border border-slate-200 bg-white pl-6 pr-2 text-xs text-slate-800 placeholder:text-slate-400 focus:border-teal-500 focus:outline-none focus:ring-1 focus:ring-teal-500 sm:w-56"
+      className="h-8 w-40 rounded-md sm:h-7 border border-slate-200 bg-white pl-6 pr-2 text-xs text-slate-800 placeholder:text-slate-500 focus:border-teal-500 focus:outline-none focus:ring-1 focus:ring-teal-500 sm:w-56"
     />
   </label>
 );

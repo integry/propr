@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { isNavigationItemActive } from './navigationPaths';
 import {
   LayoutDashboard, ScrollText, ListTodo, BookMarked, Bot, ChartColumn, ChevronDown, ChevronRight,
   Cpu, Logs, Plug, Puzzle, Settings, ShieldCheck, Inbox, Target, TriangleAlert, Workflow,
@@ -81,23 +82,6 @@ function getResourceNavigation(
   return navigation;
 }
 
-function isNavigationItemActive(currentPath: string, itemPath: string): boolean {
-  // Dashboard should only be active on exact match.
-  if (itemPath === '/') return currentPath === '/';
-
-  // Plans also owns studio routes.
-  if (itemPath === '/plans') {
-    return currentPath === '/plans' || currentPath.startsWith('/plans/') || currentPath.startsWith('/studio');
-  }
-
-  // Repository content browsing includes summaries routes.
-  if (itemPath === '/repositories') {
-    return currentPath === '/repositories' || currentPath.startsWith('/repositories/') || currentPath.startsWith('/summaries');
-  }
-
-  return currentPath === itemPath || currentPath.startsWith(itemPath + '/');
-}
-
 // Single badge component for all nav counts: forms a circle for one digit and
 // stretches horizontally for wider content (e.g. "99+") with the same radius and padding.
 // The parent nav row is `flex items-center justify-between`, which keeps the badge on
@@ -109,7 +93,7 @@ function isNavigationItemActive(currentPath: string, itemPath: string): boolean 
 // numbers sit low in the pill.
 function NavBadge({ children }: { children: React.ReactNode }) {
   return (
-    <span className="inline-flex h-4 min-w-4 flex-none items-center justify-center rounded-full bg-primary-500 px-1 text-[10px] font-bold leading-none text-white">
+    <span className="inline-flex h-4 min-w-4 flex-none items-center justify-center rounded-full bg-teal-600 px-1 text-[10px] font-semibold leading-none tabular-nums text-white">
       {children}
     </span>
   );
@@ -176,17 +160,22 @@ export const SIDEBAR_ROW_ATTRIBUTE = 'data-sidebar-row';
 const rowAttribute = { [SIDEBAR_ROW_ATTRIBUTE]: '' };
 
 function getNavigationItemClassName(desktop: boolean, active: boolean, dense: boolean): string {
+  // Retain the native source-list geometry (including its 16px icon rail).
+  // Web rows yield space to Usage on short screens, but a drawer always
+  // offers a full touch target. Keep the two desktop densities one step apart.
   const dimensions = desktop
-    ? `mx-2 rounded-[6px] border-0 px-2 ${dense ? 'py-1' : 'py-1.5'} tracking-tight`
-    : `border-l-4 px-4 ${dense ? 'py-1.5 lg:[@media(max-height:48rem)]:py-1' : 'py-2 lg:[@media(max-height:48rem)]:py-1.5'}`;
-  if (active) {
-    return `${dimensions} ${desktop
-      ? 'bg-black/5 font-normal text-slate-900'
-      : 'bg-slate-50 font-medium text-slate-900 border-primary-600'}`;
-  }
-  return `${dimensions} ${desktop
-    ? 'font-normal text-slate-600 hover:bg-slate-900/5 hover:text-slate-900'
-    : 'font-normal text-gray-600 hover:bg-gray-50 hover:text-gray-900 border-transparent'}`;
+    ? `rounded-[6px] border-0 text-[13px] tracking-tight ${dense ? 'py-1' : 'py-1.5'}`
+    : `rounded-lg text-sm max-lg:min-h-11 ${dense
+      ? 'py-1.5 lg:[@media(max-height:48rem)]:py-1 lg:[@media(min-height:62rem)]:py-2'
+      : 'py-2 lg:[@media(max-height:48rem)]:py-1.5 lg:[@media(min-height:62rem)]:py-2.5'}`;
+  const ink = active
+    ? `font-semibold text-teal-800 ${desktop ? 'bg-black/5' : 'bg-teal-600/10'}`
+    : `font-normal hover:text-slate-900 ${desktop ? 'text-slate-600 hover:bg-slate-900/5' : 'text-slate-700 hover:bg-slate-100'}`;
+  return `mx-2 flex items-center justify-between px-2 leading-5 transition-colors duration-150 focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-600 ${dimensions} ${ink}`;
+}
+
+function navIconClassName(desktop: boolean, active: boolean): string {
+  return `${SIDEBAR_ICON_STROKE_CLASS} flex-none ${desktop ? 'mr-2.5 h-4 w-4' : 'mr-3 h-[18px] w-[18px]'} ${active ? 'text-teal-700' : 'text-slate-500'}`;
 }
 
 function NavigationItem({ item, state, dense, nested = false }: { item: NavItem; state: NavigationState; dense: boolean; nested?: boolean }) {
@@ -196,12 +185,13 @@ function NavigationItem({ item, state, dense, nested = false }: { item: NavItem;
     <Link
       to={item.href}
       {...rowAttribute}
-      className={`flex items-center justify-between text-[13px] leading-5 transition-colors duration-150 ${getNavigationItemClassName(state.desktop, active, dense)}`}
+      aria-current={active ? 'page' : undefined}
+      className={getNavigationItemClassName(state.desktop, active, dense)}
     >
       {/* A group's children indent their label, not their row: the active and
           hover ink keeps the same full-width shape as every other nav item. */}
       <span className={`flex min-w-0 items-center${nested ? ' pl-4' : ''}`}>
-        <item.icon className={`${SIDEBAR_ICON_STROKE_CLASS} mr-2.5 h-4 w-4 flex-none`} strokeWidth={SIDEBAR_ICON_STROKE_WIDTH} />
+        <item.icon aria-hidden="true" className={navIconClassName(state.desktop, active)} strokeWidth={SIDEBAR_ICON_STROKE_WIDTH} />
         <span className="truncate">{item.name}</span>
       </span>
       {/* Counts and readiness indicators share the trailing rail. */}
@@ -277,12 +267,12 @@ function NavigationGroup({ group, state, dense }: { group: NavGroup; state: Navi
         // The header carries the active treatment of its children, so a
         // collapsed group still shows that the current page is inside it.
         // Like the links, it takes its width from the column's stretch: a
-        // w-full here would add the desktop mx-2 inset to the full scrollport
+        // w-full here would add the shared mx-2 inset to the full scrollport
         // width and overflow the navigation horizontally.
-        className={`flex items-center justify-between text-left text-[13px] leading-5 transition-colors duration-150 ${getNavigationItemClassName(state.desktop, childActive, dense)}`}
+        className={getNavigationItemClassName(state.desktop, childActive, dense)}
       >
         <span className="flex min-w-0 items-center">
-          <group.icon className={`${SIDEBAR_ICON_STROKE_CLASS} mr-2.5 h-4 w-4 flex-none`} strokeWidth={SIDEBAR_ICON_STROKE_WIDTH} aria-hidden="true" />
+          <group.icon className={navIconClassName(state.desktop, childActive)} strokeWidth={SIDEBAR_ICON_STROKE_WIDTH} aria-hidden="true" />
           <span className="truncate">{group.name}</span>
         </span>
         <Chevron
@@ -364,8 +354,9 @@ export function SidebarNavigation({ state, permissions, navRef, dense = false }:
         {CORE_NAVIGATION.map(item => <NavigationItem key={item.name} item={item} state={state} dense={dense} />)}
       </div>
       {/* Whitespace spacer (no divider) between the core-workflow and
-          technical-resources zones. */}
-      <div className="mt-6 flex flex-col gap-0.5">
+          technical-resources zones. On short screens, compact this alongside
+          the web rows so the last link clears Usage at 720px. */}
+      <div className={`mt-6 flex flex-col gap-0.5 ${state.desktop ? '' : 'lg:[@media(max-height:48rem)]:mt-4'}`}>
         {resources.map(entry => <NavigationEntry key={entry.name} entry={entry} state={state} dense={dense} />)}
       </div>
       {scrollableBelow && !state.desktop && (

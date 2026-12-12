@@ -4,6 +4,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { installLaunchStubs, installPostTaskHelper } from './fixtures/entrypointSandbox.js';
 
 // Realistic OAuth expiries: n hours after a point just ahead of now, so a
 // larger n is a later expiry and every one is in the future.
@@ -19,7 +20,6 @@ const expiresAt = (n: number): number => EXPIRY_BASE + n * 3_600_000;
 // chown stubbed) against a sandbox standing in for the container filesystem.
 
 const credentialsScript = path.join(process.cwd(), 'scripts/opencode-credentials.py');
-const POST_TASK_HELPER = path.join(process.cwd(), 'scripts/privileged-post-task.sh');
 
 // Names of commands the post-task steps used to run, or might be tempted to,
 // by bare name. The task runs plant.sh, which puts a program for each in a
@@ -52,15 +52,13 @@ function makeSandbox(prefix: string): Sandbox {
     // Removes what a previous task planted and restores the root-faking stubs.
     const reset = () => {
         for (const name of PLANTED) fs.rmSync(path.join(bin, name), { force: true });
-        stub('id', 'if [ "$1" = "-u" ]; then echo 0; else exec /usr/bin/id "$@"; fi');
-        stub('su-exec', 'shift; exec "$@"');
-        stub('chown', 'exit 0');
+        installLaunchStubs(bin);
     };
     reset();
     return { dir, bin, home, stub, reset };
 }
 
-function installEntrypoint(sandbox: Sandbox, name: string, replacements: Array<[string, string]>, postTaskHelper = POST_TASK_HELPER): string {
+function installEntrypoint(sandbox: Sandbox, name: string, replacements: Array<[string, string]>, postTaskHelper: string): string {
     let script = fs.readFileSync(path.join(process.cwd(), 'scripts', name), 'utf8');
     for (const [from, to] of replacements) script = script.replaceAll(from, to);
     // Last, so the checkout path survives the /home/node replacement.
@@ -88,17 +86,13 @@ const foreignOwnerInstall = (foreign: number, hostDir: string, log: string) => [
  * The values are baked in: post-task steps run with an emptied environment.
  */
 function installForeignOwnerPostTask(sandbox: Sandbox, foreign: number, hostDir: string): string {
-    const lib = path.join(sandbox.dir, 'post-task-lib');
-    fs.mkdirSync(lib);
-    fs.copyFileSync(POST_TASK_HELPER, path.join(lib, 'privileged-post-task.sh'));
     const transfer = path.join(process.cwd(), 'scripts', 'task-file-transfer.py');
-    fs.writeFileSync(path.join(lib, 'task-file-transfer.py'), [
+    return installPostTaskHelper(sandbox.dir, [
         'import runpy, sys',
         `if sys.argv[1] == "write": ${foreignOwnerInstall(foreign, hostDir, ownerLog(sandbox))}`,
         `sys.argv[0] = ${JSON.stringify(transfer)}`,
         `runpy.run_path(${JSON.stringify(transfer)}, run_name="__main__")`,
     ].join('\n'));
-    return path.join(lib, 'privileged-post-task.sh');
 }
 
 /**
@@ -108,11 +102,8 @@ function installForeignOwnerPostTask(sandbox: Sandbox, foreign: number, hostDir:
  * that takes its write-back baseline) runs.
  */
 function installHostLoginPostTask(sandbox: Sandbox, relpath: string, hostFile: string, login: string, when: 'before' | 'after'): string {
-    const lib = path.join(sandbox.dir, 'login-post-task-lib');
-    fs.mkdirSync(lib);
-    fs.copyFileSync(POST_TASK_HELPER, path.join(lib, 'privileged-post-task.sh'));
     const transfer = path.join(process.cwd(), 'scripts', 'task-file-transfer.py');
-    fs.writeFileSync(path.join(lib, 'task-file-transfer.py'), [
+    return installPostTaskHelper(sandbox.dir, [
         'import runpy, sys',
         // The startup steps; the post-task ones are read and write.
         `startup = sys.argv[1] in ("snapshot", "digest") and sys.argv[3] == ${JSON.stringify(relpath)}`,
@@ -124,7 +115,6 @@ function installHostLoginPostTask(sandbox: Sandbox, relpath: string, hostFile: s
         'finally:',
         `    if startup and ${JSON.stringify(when)} == "after": login()`,
     ].join('\n'));
-    return path.join(lib, 'privileged-post-task.sh');
 }
 
 type RunResult ={ code: number | null; stderr: string; stopSeconds?: number; taskPid?: number };
@@ -139,13 +129,14 @@ async function runEntrypoint(entrypoint: string, args: string[], env: NodeJS.Pro
     if (!signal) return { code: await exited, stderr };
     const deadline = Date.now() + 20_000;
     while (!(fs.existsSync(ready) && fs.readFileSync(ready, 'utf8').trim())) {
+        assert.ok(child.exitCode === null && child.signalCode === null, `entrypoint exited before starting the task: ${stderr}`);
         assert.ok(Date.now() < deadline, `task never started: ${stderr}`);
         await new Promise(resolve => setTimeout(resolve, 20));
     }
     const taskPid = Number(fs.readFileSync(ready, 'utf8').trim());
     const stoppedAt = Date.now();
     child.kill(signal);
-    const code = await Promise.race([exited, new Promise<'timeout'>(resolve => setTimeout(() => resolve('timeout'), 20_000))]);
+    const code = await Promise.race([exited, new Promise<'timeout'>(resolve => setTimeout(() => resolve('timeout'), 20_000).unref())]);
     if (code === 'timeout') {
         child.kill('SIGKILL');
         assert.fail(`entrypoint did not exit after ${signal}: ${stderr}`);
@@ -230,8 +221,13 @@ describe('opencode-entrypoint.sh stop handling', () => {
                 fs.chmodSync(source, 0o700);
             }
             const postTask = options.postTask ? options.postTask(sandbox, source)
-                : options.foreignOwner ? installForeignOwnerPostTask(sandbox, options.foreignOwner, source) : POST_TASK_HELPER;
-            const entrypoint = installEntrypoint(sandbox, 'opencode-entrypoint.sh', [['/home/node', sandbox.home]], postTask);
+                : options.foreignOwner ? installForeignOwnerPostTask(sandbox, options.foreignOwner, source) : installPostTaskHelper(sandbox.dir);
+            // Root ignores PROPR_OPENCODE_CREDENTIALS_HELPER. Place the
+            // instrumented helper at the image path in the sandbox instead.
+            const entrypoint = installEntrypoint(sandbox, 'opencode-entrypoint.sh', [
+                ['/home/node', sandbox.home],
+                ['/opt/propr/opencode-credentials.py', helper],
+            ], postTask);
             const env: NodeJS.ProcessEnv = {
                 PATH: `${sandbox.bin}:${process.env.PATH}`,
                 HOME: sandbox.home,
@@ -240,7 +236,8 @@ describe('opencode-entrypoint.sh stop handling', () => {
                 XDG_STATE_HOME: path.join(sandbox.dir, 'container', 'tmp', 'propr-opencode-state'),
                 PROPR_EPHEMERAL_STATE: '1',
                 PROPR_OPENCODE_SOURCE_DATA: source,
-                PROPR_OPENCODE_CREDENTIALS_HELPER: helper,
+                // On root runners, fail if the entrypoint ever trusts an override.
+                PROPR_OPENCODE_CREDENTIALS_HELPER: process.geteuid?.() === 0 ? path.join(sandbox.dir, 'must-not-use.py') : helper,
                 PYTHONDONTWRITEBYTECODE: '1',
             };
             await body({ entrypoint, env, hostDb, ready, helperLog, plantedLog, runtimeData: path.join(env.XDG_DATA_HOME!, 'opencode'), source, sandbox });
@@ -336,15 +333,14 @@ describe('opencode-entrypoint.sh stop handling', () => {
 
     test('a stalled write-back is bounded and reported instead of outliving the stop timeout', async () => {
         await withOpenCode(async ({ entrypoint, env, ready }) => {
-            const stalled = path.join(path.dirname(ready), 'stalled-helper.py');
-            fs.writeFileSync(stalled, [
+            fs.writeFileSync(path.join(path.dirname(ready), 'opencode-credentials.py'), [
                 'import runpy, sys, time',
                 'if sys.argv[1] == "sync-from-stdin": time.sleep(30)',
                 `sys.argv[0] = ${JSON.stringify(credentialsScript)}`,
                 `runpy.run_path(${JSON.stringify(credentialsScript)}, run_name="__main__")`,
             ].join('\n'));
             const result = await runEntrypoint(entrypoint, ['fake-agent'], {
-                ...env, PROPR_TEST_HANG: ready, PROPR_OPENCODE_CREDENTIALS_HELPER: stalled, PROPR_CREDENTIAL_WRITE_BACK_TIMEOUT: '1',
+                ...env, PROPR_TEST_HANG: ready, PROPR_CREDENTIAL_WRITE_BACK_TIMEOUT: '1',
             }, ready, 'SIGTERM');
             assertStopped(result, 'SIGTERM');
             assert.match(result.stderr, /Warning: could not write refreshed OpenCode credentials back/);
@@ -669,7 +665,7 @@ describe('antigravity-entrypoint.sh stop handling', () => {
                 ['/tmp/propr-antigravity-home', runtimeHome],
                 ['/home/node', sandbox.home],
             ], options.postTask ? options.postTask(sandbox, hostToken)
-                : options.foreignOwner ? installForeignOwnerPostTask(sandbox, options.foreignOwner, source) : POST_TASK_HELPER);
+                : options.foreignOwner ? installForeignOwnerPostTask(sandbox, options.foreignOwner, source) : installPostTaskHelper(sandbox.dir));
             const env: NodeJS.ProcessEnv = {
                 PATH: `${sandbox.bin}:${process.env.PATH}`,
                 HOME: sandbox.home,

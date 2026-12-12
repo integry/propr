@@ -92,7 +92,7 @@ const AssigneePopover: React.FC<PopoverProps> = ({ id, selection, people, showMe
       role="dialog"
       aria-label="Filter by assignee"
       data-testid="task-assignee-filter-popover"
-      className="absolute right-0 top-full z-50 mt-1 flex w-64 max-w-[calc(100vw-1rem)] flex-col rounded-md border border-gray-200 bg-white text-sm shadow-lg"
+      className="absolute right-0 top-full z-50 mt-1 flex w-64 max-w-[calc(100vw-1rem)] flex-col rounded-lg border border-hairline bg-white text-sm shadow-lg"
     >
       <div role="radiogroup" aria-label="Show" className="border-b border-gray-100 p-1">
         {MODES.filter(mode => mode.value !== 'me' || showMe).map(mode => (
@@ -182,9 +182,8 @@ interface AssigneeFilterProps {
 /**
  * Whose tasks the list shows: everyone's, the signed-in user's, nobody's, or
  * those of any number of people. The trigger names what applies, including a
- * value from the URL the list does not hold. In a toolbar too narrow for it,
- * the trigger collapses to an icon, beside the repository picker collapsed the
- * same way (see `task-queue.css`).
+ * value from the URL the list does not hold. On a phone, the icon beside search
+ * is highlighted when a filter applies (see `task-filters.css`).
  */
 export const AssigneeFilter: React.FC<AssigneeFilterProps> = ({
   assigneeFilter,
@@ -234,13 +233,14 @@ export const AssigneeFilter: React.FC<AssigneeFilterProps> = ({
         ref={triggerRef}
         type="button"
         data-testid="task-assignee-filter"
+        data-filtered={active || undefined}
         aria-label={`Assignee: ${label}`}
         title={label}
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-controls={open ? popoverId : undefined}
         onClick={() => setOpen(value => !value)}
-        className={`flex min-w-0 flex-1 items-center gap-1 rounded-md border border-gray-300 bg-white px-2 py-2 text-sm text-gray-700 focus:border-teal-500 focus:outline-none focus:ring-2 focus:ring-teal-500 sm:px-3${touch ? ' h-10 text-base' : ''}`}
+        className={`ledger-control flex min-w-0 flex-1 items-center gap-1 px-2 py-2 text-sm sm:px-3${touch ? ' h-10 text-base' : ''}`}
       >
         <Users aria-hidden="true" className={`task-assignee-filter-icon h-4 w-4 flex-none ${active ? 'text-teal-600' : 'text-gray-500'}`} />
         <span className="task-assignee-filter-label min-w-0 flex-1 truncate text-left">{label}</span>

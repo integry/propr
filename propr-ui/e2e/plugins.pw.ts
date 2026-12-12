@@ -191,3 +191,22 @@ test('keeps the plugin steps usable on a phone', async ({ page }) => {
   await capture(page, 'plugins-detail-phone');
   await capture(page, 'plugins-enable-blocked-phone', step(page, 'Enable'));
 });
+
+test('uses available catalog width and stacks complete plugin cards on phones', async ({ page }) => {
+  await page.setViewportSize({ width: 1680, height: 900 });
+  await installFixture(page, { installed: true, enabled: false, token: false, oauth: false, repositories: null, refuseUninstall: false });
+  await page.goto('/plugins');
+  await expect(page.getByRole('heading', { level: 1, name: 'Plugins' })).toBeVisible();
+  const cards = page.getByTestId('plugin-card');
+  await expect(cards).toHaveCount(3);
+  const rows = () => cards.evaluateAll(items => new Set(items.map(item => item.getBoundingClientRect().top)).size);
+  expect(await rows()).toBe(1);
+  await capture(page, 'plugins-catalog-wide');
+  await page.setViewportSize({ width: 320, height: 740 });
+  expect(await rows()).toBe(3);
+  for (const card of await cards.all()) {
+    expect(await card.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth)).toBe(true);
+  }
+  await expect(cards.first().getByTestId('plugin-state')).toHaveText('Needs connection');
+  await capture(page, 'plugins-catalog-narrow');
+});

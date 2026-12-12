@@ -1,5 +1,6 @@
 import { UsageTipsSettingsSection } from './UsageTipsSettingsSection';
 import React from 'react';
+import { PageHeading } from '../../components/ui/PageHeading';
 import { useDocumentTitle } from '../../hooks/useDocumentTitle';
 import WorkflowSettingsSection from './WorkflowSettingsSection';
 import UltrafixSettingsSection from './UltrafixSettingsSection';
@@ -356,11 +357,9 @@ const AdminSettingsPage: React.FC = () => {
         isReadOnly={isDemoMode}
         header={
           <>
-            <h2 className="text-xl font-semibold text-slate-900">Settings</h2>
+            <PageHeading>Settings</PageHeading>
             {isDemoMode && (
-              <p className="mt-1 text-[12px] text-amber-700">
-                Demo mode is read-only. Settings can be inspected but not saved.
-              </p>
+              <p className="mt-1 text-sm text-amber-700">Demo mode is read-only. Settings can be inspected but not saved.</p>
             )}
           </>
         }
@@ -384,15 +383,15 @@ const SettingsPage: React.FC = () => {
 
   return (
     <div className="flex h-full flex-col bg-white">
-      <div className="flex-shrink-0 border-b border-slate-200 px-4 pb-4 pt-6">
+      <div className="flex-shrink-0 border-b border-hairline px-4 py-3 sm:py-4">
         <div className="mx-auto max-w-4xl">
-          <h2 className="text-xl font-semibold text-slate-900">Settings</h2>
-          <p className="mt-1 text-[12px] text-slate-500">Preferences for {user?.displayName || user?.username || 'your account'}.</p>
+          <PageHeading>Settings</PageHeading>
+          <p className="mt-1 text-sm text-muted [overflow-wrap:anywhere]">Preferences for {user?.displayName || user?.username || 'your account'}.</p>
         </div>
       </div>
       <fieldset
         disabled={isDemoMode}
-        className={`flex-1 overflow-y-auto ${isDemoMode ? 'opacity-70' : ''}`}
+        className={`min-w-0 flex-1 overflow-y-auto ${isDemoMode ? 'opacity-70' : ''}`}
       >
         <div className="mx-auto max-w-4xl space-y-10 px-4 py-8">
           <VoiceSettingsSection />

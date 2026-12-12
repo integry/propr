@@ -24,6 +24,19 @@ export type GoalProviderBlockerCategory = Exclude<GoalBlockerCategory, 'paused'>
 export const GOAL_BLOCKER_ACTIONS = ['send_input', 'resume', 'pause', 'cancel'] as const;
 export type GoalBlockerAction = typeof GOAL_BLOCKER_ACTIONS[number];
 
+/**
+ * Appended to a blocker's `source` when a goal step on Sprites or Fly Machines
+ * ended on the question. Such a step has no live session left to answer, so
+ * the blocker outlives its attempt: the goal pauses with the question shown
+ * under Needs you, and the operator's input resumes the session with the
+ * answer. The next attempt's claim closes it.
+ */
+export const GOAL_BOUNDARY_QUESTION_SOURCE_SUFFIX = '@boundary';
+
+export function isGoalBoundaryQuestionSource(source: string | null | undefined): boolean {
+  return Boolean(source?.endsWith(GOAL_BOUNDARY_QUESTION_SOURCE_SUFFIX));
+}
+
 /** Whether a provider's goal sessions can ask the operator a question that goal input answers. */
 export function goalProviderAnswersQuestions(provider: string | null | undefined): boolean {
   return goalBlockerSupport(provider).question === 'supported';
@@ -58,7 +71,8 @@ export const GOAL_BLOCKER_PROVIDER_SUPPORT: Readonly<Record<string, GoalBlockerP
     notes: 'Codex App Server `item/tool/requestUserInput` server requests asking one question are answered with the next goal input while no other answerable question waits; '
       + 'multi-question and secret requests are handed off; '
       + 'command, file-change and permission approval requests are reported but never approved by ProPR. '
-      + '`serverRequest/resolved` or the end of the turn resolves them.',
+      + '`serverRequest/resolved` or the end of the turn resolves them. '
+      + 'On Sprites and Fly Machines a single question ends the goal step: the goal pauses with the question open until goal input answers it in a new step.',
   },
   claude: {
     question: 'supported',
@@ -67,7 +81,8 @@ export const GOAL_BLOCKER_PROVIDER_SUPPORT: Readonly<Record<string, GoalBlockerP
     notes: 'Claude goal sessions get an injected `ask_operator` MCP tool (goal mode only): one question, optionally with 2-10 options, '
       + 'answered with the next goal input while no other question waits, and closed when answered, when it times out '
       + '(instance setting `goal_question_max_wait_ms`, default 24 hours), or when its turn or attempt ends. '
-      + 'Sessions run headless with permissions bypassed and no permission-prompt tool, so there are no approval requests.',
+      + 'Sessions run headless with permissions bypassed and no permission-prompt tool, so there are no approval requests. '
+      + 'On Sprites and Fly Machines a question ends the goal step: the goal pauses with the question open until goal input answers it in a new step.',
   },
   antigravity: {
     question: 'unavailable',
@@ -315,7 +330,10 @@ function pausedBlocker(goal: GoalBlockerGoalState): GoalBlocker {
  */
 export function isCurrentGoalBlocker(goal: GoalBlockerGoalState, row: GoalBlockerRow): boolean {
   if (row.status !== 'open' || row.goal_id !== goal.goal_id) return false;
-  if (goal.result_state || goal.desired_state !== 'running') return false;
+  if (goal.result_state) return false;
+  // A boundary question waits while its goal is paused for the answer.
+  const waitingAtBoundary = isGoalBoundaryQuestionSource(row.source) && isGoalPausedAwaitingOperator(goal);
+  if (goal.desired_state !== 'running' && !waitingAtBoundary) return false;
   if (goal.run_generation == null || Number(row.run_generation) !== Number(goal.run_generation)) return false;
   if (!goal.run_claim || row.run_claim !== goal.run_claim) return false;
   if (row.session_id && goal.session_id && row.session_id !== goal.session_id) return false;
@@ -365,13 +383,14 @@ const ATTENTION_REASON: Record<GoalBlockerCategory, GoalAttentionReason> = {
  */
 export function projectGoalAttention(goal: GoalBlockerGoalState, rows: readonly GoalBlockerRow[] = []): GoalAttention {
   const blockers: GoalBlocker[] = [];
-  if (isGoalPausedAwaitingOperator(goal)) blockers.push(pausedBlocker(goal));
   const seen = new Set<string>();
   for (const row of rows) {
     if (seen.has(row.blocker_id) || !isCurrentGoalBlocker(goal, row)) continue;
     seen.add(row.blocker_id);
     blockers.push(providerBlocker(goal, row));
   }
+  // A goal paused on a boundary question shows the question, not a bare pause.
+  if (isGoalPausedAwaitingOperator(goal) && !blockers.length) blockers.push(pausedBlocker(goal));
   // A goal input names no question, so it can answer one only while no other is waiting.
   const answerable = blockers.filter(blocker => blocker.category === 'question' && blocker.responseActions.includes('send_input'));
   if (answerable.length > 1) {

@@ -37,7 +37,7 @@ const measure = (page: Page) => page.evaluate(() => {
     ledgerCards: overflow(document.querySelector('.task-ledger-cards')!),
     cards: cards.map(card => {
       const body = card.querySelector('[data-testid="task-card-body"]')!;
-      const required = [...card.querySelectorAll('[data-testid="task-card-entity"], [data-testid="preview-count"], [data-testid="task-card-status"], [data-testid="task-card-age"] time, [data-testid="run-count"]')];
+      const required = [...card.querySelectorAll('[data-testid="task-card-entity"], [data-testid="preview-count"], [data-testid="task-card-status"], [data-testid="task-card-age"] time, [data-testid="run-count"], [data-testid="task-card-summary"], [title="Run time"]')];
       const repo = card.querySelector('[data-testid="task-card-repository"]') as HTMLElement;
       // How wide the repository's first ten characters set in its own font.
       const probe = document.createElement('span');

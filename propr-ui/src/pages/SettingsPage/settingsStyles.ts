@@ -9,25 +9,25 @@
  */
 
 /** Utility Header text: the uppercase label that titles a settings section. */
-export const SETTINGS_SECTION_TITLE = 'text-[11px] font-bold uppercase tracking-widest text-slate-500';
+export const SETTINGS_SECTION_TITLE = 'text-xs font-semibold uppercase tracking-wide text-slate-600';
 
 /** The 1px divider under a Utility Header. */
-export const SETTINGS_SECTION_DIVIDER = 'border-b border-slate-200 pb-2';
+export const SETTINGS_SECTION_DIVIDER = 'border-b border-hairline pb-2';
 
 /** Vertical rhythm and reading measure of a single setting row. */
-export const SETTINGS_FIELD = 'mb-6 max-w-2xl';
+export const SETTINGS_FIELD = 'mb-6 min-w-0 max-w-2xl';
 
 /** Label sitting above its control. */
-export const SETTINGS_LABEL = 'block text-sm font-medium text-slate-900';
+export const SETTINGS_LABEL = 'block text-sm font-medium text-ink';
 
 /** Helper text sitting below its control. */
-export const SETTINGS_HELPER = 'mt-1.5 text-[12px] leading-5 text-slate-500';
+export const SETTINGS_HELPER = 'mt-1.5 text-[13px] leading-5 text-muted [overflow-wrap:anywhere]';
 
 /** Text inputs, selects, and textareas: full width of the row container. */
-export const SETTINGS_CONTROL = 'block w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 shadow-sm focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-500';
+export const SETTINGS_CONTROL = 'ledger-control block min-h-9 w-full min-w-0 px-3 py-1.5 text-sm disabled:cursor-not-allowed touch:min-h-11';
 
 /** Checkbox sitting at the left of a toggle row, aligned to the label's cap height. */
-export const SETTINGS_CHECKBOX = 'mt-0.5 h-4 w-4 flex-shrink-0 rounded border-slate-300 text-primary-600 focus:ring-primary-500 disabled:cursor-not-allowed';
+export const SETTINGS_CHECKBOX = 'mt-0.5 h-4 w-4 flex-shrink-0 rounded border-slate-300 accent-teal-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 disabled:cursor-not-allowed';
 
 /**
  * The width every Settings band shares: page header, rail with its reading

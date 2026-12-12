@@ -33,7 +33,7 @@ export function PluginStateBadge({ view }: { view: PluginView }) {
 export function PluginStep({ number, title, done, children }: { number: number; title: string; done: boolean; children: ReactNode }) {
   const id = `plugin-step-${number}`;
   return (
-    <section aria-labelledby={id} data-testid="plugin-step" data-done={done} className="rounded-lg border border-slate-200 bg-white p-4 sm:p-5">
+    <section aria-labelledby={id} data-testid="plugin-step" data-done={done} className="ledger-panel p-4 sm:p-5">
       <h2 id={id} className="flex flex-wrap items-center gap-2 text-base font-semibold text-slate-900">
         {done ? <CircleCheck aria-hidden="true" className="h-5 w-5 text-teal-700" /> : <CircleDashed aria-hidden="true" className="h-5 w-5 text-slate-400" />}
         <span>{number}. {title}</span>

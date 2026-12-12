@@ -24,6 +24,7 @@ import { Link } from 'react-router-dom';
 import type { RepositoryStats } from '../api/taskStatsApi';
 import { CodeChip } from './ui/CodeChip';
 import { formatCount } from '../utils/dateFormat';
+import { PINNED_COLUMN } from './Analytics/pinnedColumn';
 import { DrillDownCell, DrillDownRow } from './Analytics/DrillDownRow';
 import { tasksHref } from './Analytics/drillDownLinks';
 import { SkeletonBlock, SkeletonRegion } from './ui/Skeleton';
@@ -36,14 +37,14 @@ interface RepositoryBreakdownProps {
   limit?: number;
 }
 
-const HEAD = 'whitespace-nowrap px-3 py-2 text-[10px] font-bold uppercase tracking-wider text-slate-500 sm:px-4';
-const CELL = 'px-3 py-2 text-sm tabular-nums sm:px-4';
+const HEAD = 'whitespace-nowrap px-3 py-2 text-[11px] font-semibold uppercase text-muted 2xl:px-4';
+const CELL = 'px-3 py-2 text-sm tabular-nums 2xl:px-4';
 /**
  * The repository column takes the width the counts leave (`w-full max-w-0`
  * lets its chip truncate in an auto-layout table); each count column is as
  * wide as its widest figure, so no count is ever clipped.
  */
-const NAME = 'w-full max-w-0';
+const NAME = 'w-full min-w-[7rem] max-w-0';
 const FIGURE = 'w-px whitespace-nowrap text-right';
 /** Count columns only appear once the pane is wide enough to hold them. */
 const WIDE = 'hidden sm:table-cell';
@@ -55,7 +56,7 @@ const successTone = (rate: number): string =>
 const TableHead: React.FC = () => (
   <thead>
     <tr className="border-b border-slate-200">
-      <th className={`${HEAD} ${NAME} text-left`}>Repository</th>
+      <th className={`${HEAD} ${NAME} ${PINNED_COLUMN} text-left`}>Repository</th>
       <th className={`${HEAD} ${FIGURE}`}>Tasks</th>
       <th className={`${HEAD} ${WIDE} ${FIGURE}`}>Completed</th>
       <th className={`${HEAD} ${WIDE} ${FIGURE}`}>Failed</th>

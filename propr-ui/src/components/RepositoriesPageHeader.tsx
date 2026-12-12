@@ -1,6 +1,5 @@
 import React from 'react';
-import { Panel, PanelGroup } from 'react-resizable-panels';
-import { EyeOff } from 'lucide-react';
+import { ChevronRight, EyeOff, Plus } from 'lucide-react';
 import { PageHeading } from './ui/PageHeading';
 
 interface RepositoriesPageHeaderProps {
@@ -21,84 +20,41 @@ export const RepositoriesPageHeader: React.FC<RepositoriesPageHeaderProps> = ({
   readOnlyReason,
 }) => {
   return (
-    <div className="flex-shrink-0 bg-white">
-      {/* Mobile header - simple single row */}
-      <div className="lg:hidden h-12 px-4 flex items-center justify-between border-b border-slate-200">
-        <PageHeading>Repositories</PageHeading>
-        <div className="flex items-center gap-2">
-          {hiddenCount > 0 && (
-            <label className="flex items-center gap-1.5 cursor-pointer text-xs text-slate-500 hover:text-slate-700">
-              <input
-                type="checkbox"
-                checked={showHiddenRepos}
-                onChange={onToggleShowHidden}
-                disabled={!!readOnlyReason}
-                className="w-3.5 h-3.5 rounded border-slate-300 text-teal-500 focus:ring-teal-500/20"
-              />
-              <EyeOff className="w-3 h-3" />
-              <span>Show hidden ({hiddenCount})</span>
-            </label>
-          )}
-          <button
-            onClick={onAddRepository}
-            disabled={!!readOnlyReason}
-            title={readOnlyReason ?? 'Add Repository'}
-            className="px-3 py-1.5 text-xs font-medium rounded border transition-colors border-slate-300 text-slate-700 hover:bg-slate-50 hover:border-slate-400 disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            + Add Repository
-          </button>
-        </div>
+    <header className="flex flex-none flex-wrap items-center gap-x-3 gap-y-1 border-b border-slate-200 bg-slate-50 px-4 py-2 sm:px-6 sm:py-4">
+      <div className="flex min-w-0 flex-1 items-center gap-2">
+        <PageHeading className="shrink-0">Repositories</PageHeading>
+        {selectedRepoName && (
+          <>
+            <ChevronRight className="hidden h-4 w-4 shrink-0 text-slate-400 lg:block" aria-hidden="true" />
+            <h2 className="hidden truncate text-sm font-medium text-slate-600 lg:block" title={selectedRepoName}>
+              {selectedRepoName}
+            </h2>
+          </>
+        )}
       </div>
-
-      {/* Desktop header - split panel layout */}
-      <div className="hidden lg:block">
-        {/* Unified header row with aligned baseline - same height for perfect horizon alignment */}
-        <PanelGroup direction="horizontal">
-          {/* Left Header - Repository Library */}
-          <Panel defaultSize={40} minSize={25}>
-            <div className="h-12 px-4 flex items-center justify-between">
-              <PageHeading>Repositories</PageHeading>
-              <div className="flex items-center gap-3">
-                {hiddenCount > 0 && (
-                  <label className="flex items-center gap-1.5 cursor-pointer text-xs text-slate-500 hover:text-slate-700">
-                    <input
-                      type="checkbox"
-                      checked={showHiddenRepos}
-                      onChange={onToggleShowHidden}
-                      disabled={!!readOnlyReason}
-                      className="w-3.5 h-3.5 rounded border-slate-300 text-teal-500 focus:ring-teal-500/20"
-                    />
-                    <EyeOff className="w-3 h-3" />
-                    <span>Show hidden ({hiddenCount})</span>
-                  </label>
-                )}
-                <button
-                  onClick={onAddRepository}
-                  disabled={!!readOnlyReason}
-                  title={readOnlyReason ?? 'Add Repository'}
-                  className="px-3 py-1.5 text-xs font-medium rounded border transition-colors border-slate-300 text-slate-700 hover:bg-slate-50 hover:border-slate-400 disabled:opacity-50 disabled:cursor-not-allowed"
-                >
-                  + Add Repository
-                </button>
-              </div>
-            </div>
-          </Panel>
-
-          {/* Header spacer for resize handle - same width as resize handle */}
-          <div className="w-2 bg-slate-100" />
-
-          {/* Right Header - aligned on same baseline */}
-          <Panel defaultSize={60} minSize={30}>
-            <div className="h-12 px-4 flex items-center">
-              <h2 className="text-slate-900 text-sm font-semibold leading-none">
-                {selectedRepoName || 'Details'}
-              </h2>
-            </div>
-          </Panel>
-        </PanelGroup>
-        {/* Continuous horizon line - single unbroken 1px line spanning entire width */}
-        <div className="h-px bg-slate-200" />
-      </div>
-    </div>
+      {hiddenCount > 0 && (
+        <label className="order-last flex min-h-10 basis-full cursor-pointer items-center gap-2 text-sm text-slate-600 hover:text-slate-900 sm:order-none sm:min-h-9 sm:basis-auto">
+          <input
+            type="checkbox"
+            checked={showHiddenRepos}
+            onChange={onToggleShowHidden}
+            disabled={readOnlyReason !== undefined}
+            className="h-4 w-4 rounded border-slate-300 accent-teal-600 focus-visible:outline-teal-600"
+          />
+          <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>Show hidden ({hiddenCount})</span>
+        </label>
+      )}
+      <button
+        type="button"
+        onClick={onAddRepository}
+        disabled={readOnlyReason !== undefined}
+        title={readOnlyReason ?? 'Add Repository'}
+        aria-label="+ Add Repository"
+        className="inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-md bg-teal-600 px-3 text-sm font-medium text-white transition-colors hover:bg-teal-700 focus-visible:outline-offset-2 focus-visible:outline-teal-600 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-9"
+      >
+        <Plus size={16} aria-hidden="true" />Add<span className="hidden min-[380px]:inline">Repository</span>
+      </button>
+    </header>
   );
 };

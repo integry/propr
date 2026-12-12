@@ -263,11 +263,11 @@ export const McpLogRow: React.FC<{ entry: McpAccessLogEntry }> = ({ entry }) => 
   );
 };
 
-const headerCell = 'truncate px-3 py-3 text-left text-xs font-medium uppercase tracking-wider text-gray-500';
+const headerCell = 'py-3 pl-3 text-left text-xs font-medium uppercase tracking-wider text-gray-500';
 
 /**
  * Column widths, in table order. `null` columns share the width the others
- * leave. The fixed widths add up to 400px at `lg` and 656px from `xl`, inside a
+ * leave. The fixed widths add up to 416px at `lg` and 672px from `xl`, inside a
  * 784px pane at a 1024px viewport and a 1040px pane at 1280px (sidebar 240px).
  */
 const MCP_COLUMNS: Array<{ label: string; width: string | null; xlOnly?: boolean }> = [
@@ -278,28 +278,28 @@ const MCP_COLUMNS: Array<{ label: string; width: string | null; xlOnly?: boolean
   { label: 'Connected app', width: null },
   { label: 'User', width: 'w-24', xlOnly: true },
   { label: 'Repository', width: null },
-  { label: 'Error code', width: 'w-24' },
+  { label: 'Error code', width: 'w-28' },
   { label: 'Duration', width: 'w-24' },
   { label: 'Size', width: 'w-20', xlOnly: true },
 ];
 
 export const McpLogTable: React.FC<{ entries: McpAccessLogEntry[] }> = ({ entries }) => (
   <table data-testid="mcp-log-table" className="block w-full lg:table lg:table-fixed">
-    <thead className="hidden bg-gray-50 lg:table-header-group">
+    <thead className="hidden bg-slate-50 lg:table-header-group">
       <tr className="border-b border-gray-200">
         {MCP_COLUMNS.map(column => (
           <th
             key={column.label}
             scope="col"
             title={column.label}
-            className={`${headerCell} ${column.width ?? ''} ${column.xlOnly ? 'hidden xl:table-cell' : ''}`}
+            className={`${headerCell} ${column.width ?? ''} ${column.width ? 'pr-3 whitespace-nowrap' : 'pr-1 whitespace-normal'} ${column.xlOnly ? 'hidden xl:table-cell' : ''}`}
           >
             {column.label}
           </th>
         ))}
       </tr>
     </thead>
-    <tbody className="block divide-y divide-gray-200 bg-white lg:table-row-group">
+    <tbody className="block divide-y divide-slate-200 bg-white lg:table-row-group">
       {entries.map(entry => <McpLogRow key={entry.id} entry={entry} />)}
     </tbody>
   </table>

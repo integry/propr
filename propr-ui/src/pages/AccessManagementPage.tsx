@@ -50,7 +50,7 @@ function getCollectionState(loading: boolean, itemCount: number, error: string):
   return itemCount === 0 ? 'empty' : 'ready';
 }
 
-const DemoReadOnlyNotice: React.FC = () => useDemoMode().isDemoMode ? <p className="border-b border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800 sm:px-6">Demo mode is read-only. Access can be inspected but not changed.</p> : null;
+const DemoReadOnlyNotice: React.FC = () => useDemoMode().isDemoMode ? <p className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800 sm:px-6">Demo mode is read-only. Access can be inspected but not changed.</p> : null;
 
 const AccessManagementPage: React.FC = () => {
   useDocumentTitle('Access');
@@ -218,10 +218,10 @@ const AccessManagementPage: React.FC = () => {
   const auditState = getCollectionState(auditLoading, auditEntries.length, auditError);
 
   return (
-    <div className="flex min-h-full w-full min-w-0 flex-col bg-white">
-      <header className="flex-none border-b border-slate-200 bg-slate-50 px-4 py-2 sm:px-6 sm:py-4">
+    <div className="mx-auto w-full min-w-0 max-w-5xl space-y-4 px-4 py-4 [overflow-wrap:anywhere] sm:space-y-5 sm:px-6 sm:py-6">
+      <header>
         <PageHeading>Access</PageHeading>
-        <p className="mt-1 text-sm text-slate-600">
+        <p className="mt-1 text-sm text-muted">
           Administrators manage installation settings. Members can use ProPR but cannot change the installation.
         </p>
       </header>
@@ -229,14 +229,14 @@ const AccessManagementPage: React.FC = () => {
       <DemoReadOnlyNotice />
 
       {data.bootstrapAdmins.length > 0 && (
-        <div className="border-b border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-900 sm:px-6">
+        <div className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-900 sm:px-6">
           Environment administrators: {data.bootstrapAdmins.map(name => `@${name}`).join(', ')}.
           These assignments remain authoritative while <code>PROPR_ADMIN_USERS</code> is configured.
         </div>
       )}
 
       {canStoreBootstrapRole && (
-        <div className="border-b border-amber-200 bg-amber-50 px-4 py-3 sm:px-6">
+        <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 sm:px-6">
           <h2 className="font-medium text-amber-900">Store your administrator role</h2>
           <p className="mt-1 text-sm text-amber-800">
             Your access currently comes from <code>PROPR_ADMIN_USERS</code>. Store it against your numeric
@@ -254,25 +254,25 @@ const AccessManagementPage: React.FC = () => {
       )}
 
       {error && (
-        <div role="alert" className="border-b border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 sm:px-6">
+        <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 sm:px-6">
           {error}
         </div>
       )}
 
       {whitelistNotice && (
-        <div role="status" className="border-b border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-900 sm:px-6">
+        <div role="status" className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-900 sm:px-6">
           {whitelistNotice}
         </div>
       )}
 
       {whitelistOffer && (
-        <div role="status" className="flex flex-col gap-3 border-b border-blue-200 bg-blue-50 px-4 py-3 sm:flex-row sm:items-center sm:px-6">
-          <p className="flex-1 text-sm text-blue-900">
+        <div role="status" className="flex flex-col gap-3 rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 sm:flex-row sm:items-center sm:px-6">
+          <p className="min-w-0 flex-1 text-sm text-blue-900">
             {whitelistOffer.action === 'add'
               ? <>@{whitelistOffer.username} is not on the trigger whitelist, so they cannot start ProPR tasks from GitHub. Add them to it too?</>
               : <>@{whitelistOffer.username} is still on the trigger whitelist and can start ProPR tasks from GitHub. Remove them from it too?</>}
           </p>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <button
               type="button"
               disabled={saving}
@@ -293,27 +293,27 @@ const AccessManagementPage: React.FC = () => {
         </div>
       )}
 
-      <form onSubmit={addMember} className="border-b border-slate-200 px-4 py-4 sm:px-6">
-        <h2 className="font-medium text-gray-900">Assign an instance role</h2>
-        <div className="mt-4 flex flex-col gap-3 sm:flex-row">
-          <label className="flex-1">
-            <span className="sr-only">GitHub username</span>
+      <form onSubmit={addMember} className="ledger-panel p-4 sm:p-5">
+        <h2 className="font-semibold text-ink">Assign an instance role</h2>
+        <div className="mt-4 grid max-w-3xl gap-3 sm:grid-cols-[minmax(0,1fr)_11rem_auto] sm:items-end">
+          <label className="min-w-0 text-sm font-medium text-slate-700">
+            GitHub username
             <input
               value={username}
               onChange={event => setUsername(event.target.value)}
               placeholder="GitHub username"
               disabled={isDemoMode}
               autoComplete="off"
-              className="w-full rounded-md border border-gray-300 px-3 py-2 text-sm focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
+              className="ledger-control mt-1 block h-10 w-full px-3 font-normal touch:h-11"
             />
           </label>
-          <label>
-            <span className="sr-only">Instance role</span>
+          <label className="min-w-0 text-sm font-medium text-slate-700">
+            Instance role
             <select
               value={role}
               onChange={event => setRole(event.target.value as InstanceRole)}
               disabled={isDemoMode}
-              className="rounded-md border border-gray-300 px-3 py-2 text-sm focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
+              className="ledger-control mt-1 block h-10 w-full px-3 font-normal touch:h-11"
             >
               <option value="member">Member</option>
               <option value="admin">Administrator</option>
@@ -322,22 +322,22 @@ const AccessManagementPage: React.FC = () => {
           <button
             type="submit"
             disabled={roleControlsDisabled || !username.trim()}
-            className="inline-flex items-center justify-center gap-2 rounded-md bg-primary-600 px-4 py-2 text-sm font-medium text-white hover:bg-primary-700 disabled:opacity-50"
+            className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-primary-600 px-4 text-sm font-medium text-white hover:bg-primary-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 disabled:cursor-not-allowed disabled:opacity-50 touch:h-11"
           >
             <UserPlus className="h-4 w-4" />
             Add user
           </button>
         </div>
-        <p className="mt-3 max-w-[75ch] text-xs text-gray-500">
+        <p className="mt-3 max-w-3xl text-[13px] leading-5 text-muted">
           Instance roles and the GitHub trigger whitelist are separate. After adding or removing a user, you can
           update the whitelist to match; manage it in Settings → Workflow &amp; PR rules → GitHub trigger whitelist.
         </p>
       </form>
 
-      <section aria-labelledby="access-assigned-roles" className="border-b border-slate-200">
-        <div className="border-b border-slate-200 bg-slate-50 px-4 py-3 sm:px-6">
-          <h2 id="access-assigned-roles" className="font-medium text-gray-900">Assigned instance roles</h2>
-          <p className="mt-1 text-sm text-gray-500">Roles assigned directly to users, separate from environment administrator access.</p>
+      <section aria-labelledby="access-assigned-roles" className="ledger-panel">
+        <div className="rounded-t-xl border-b border-hairline bg-slate-50 px-4 py-3 sm:px-5">
+          <h2 id="access-assigned-roles" className="font-semibold text-ink">Assigned instance roles</h2>
+          <p className="mt-1 text-sm text-muted">Roles assigned directly to users, separate from environment administrator access.</p>
         </div>
         {memberState === 'loading' ? (
           <ListSkeleton rows={3} layout="row" label="Loading access assignments…" className="px-4 py-4 sm:px-6" />
@@ -345,18 +345,18 @@ const AccessManagementPage: React.FC = () => {
         : memberState === 'empty' ? (
           <div className="p-8 text-center text-sm text-gray-500">No instance roles assigned yet.</div>
         ) : (
-          <ul className="divide-y divide-slate-200">
+          <ul className="divide-y divide-hairline">
             {data.members.map(member => {
               return (
-                <li key={member.githubUserId} className="flex flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:px-6">
+                <li key={member.githubUserId} className="flex flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:px-5">
                   <div className="min-w-0 flex-1">
-                    <div className="font-medium text-gray-900">
+                    <div className="text-sm font-semibold text-ink">
                       @{member.githubUsername}
                       {member.githubUserId === currentUser?.id && (
-                        <span className="ml-2 text-xs font-normal text-gray-500">(you)</span>
+                        <span className="ml-2 text-xs font-normal text-muted">(you)</span>
                       )}
                     </div>
-                    <div className="mt-1 text-xs text-gray-500">
+                    <div className="mt-1 text-xs leading-5 text-muted">
                       GitHub ID {member.githubUserId} · {member.source === 'managed' ? 'Managed assignment' : 'Assigned in this instance'}
                       {triggerWhitelist && triggerWhitelist.length > 0 && isLoginInWhitelist(triggerWhitelist, member.githubUsername)
                         && ' · on trigger whitelist'}
@@ -368,7 +368,7 @@ const AccessManagementPage: React.FC = () => {
                       value={member.role}
                       disabled={roleControlsDisabled}
                       onChange={event => updateRole(member, event.target.value as InstanceRole)}
-                      className="rounded-md border border-gray-300 px-3 py-2 text-sm disabled:bg-gray-100"
+                      className="ledger-control h-10 min-w-0 flex-1 px-3 text-sm sm:w-44 sm:flex-none touch:h-11"
                     >
                       <option value="member">Member</option>
                       <option value="admin">Administrator</option>
@@ -379,7 +379,7 @@ const AccessManagementPage: React.FC = () => {
                       title="Remove assigned instance role"
                       disabled={roleControlsDisabled}
                       onClick={() => void removeMember(member)}
-                      className="rounded-md p-2 text-gray-500 hover:bg-red-50 hover:text-red-600 disabled:opacity-40"
+                      className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-muted hover:bg-red-50 hover:text-red-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-red-600 disabled:opacity-40 touch:h-11 touch:w-11"
                     >
                       <Trash2 className="h-4 w-4" />
                     </button>
@@ -391,25 +391,27 @@ const AccessManagementPage: React.FC = () => {
         )}
       </section>
 
-      <section aria-labelledby="access-role-changes" className="border-b border-slate-200">
-        <div className="flex items-center gap-2 border-b border-slate-200 bg-slate-50 px-4 py-3 sm:px-6">
+      <section aria-labelledby="access-role-changes" className="ledger-panel">
+        <div className="flex items-center gap-2 rounded-t-xl border-b border-hairline bg-slate-50 px-4 py-3 sm:px-5">
           <History className="h-4 w-4 text-gray-500" aria-hidden="true" />
-          <h2 id="access-role-changes" className="font-medium text-gray-900">Recent role changes</h2>
+          <h2 id="access-role-changes" className="font-semibold text-ink">Recent role changes</h2>
         </div>
-        {auditError && <div role="alert" className="border-b border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 sm:px-6">{auditError}</div>}
+        {auditError && <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 sm:px-6">{auditError}</div>}
         {auditState === 'loading' ? (
           <ListSkeleton rows={3} layout="row" label="Loading role changes…" className="px-4 py-4 sm:px-6" />
         ) : auditState === 'error' ? null
         : auditState === 'empty' ? (
           <div className="px-4 py-6 text-sm text-gray-500 sm:px-6">No role changes recorded yet.</div>
         ) : (
-          <ul className="divide-y divide-gray-100">
+          <ul className="divide-y divide-hairline">
             {auditEntries.map(entry => (
-              <li key={entry.id} className="px-4 py-3 text-sm text-gray-700 sm:px-6">
-                <span className="font-medium">@{entry.actorGithubUsername}</span>
-                {' '}{auditDescription(entry)}{' '}
-                <span className="font-medium">@{entry.targetGithubUsername}</span>
-                <RelativeTime value={entry.createdAt} className="ml-2 text-xs text-gray-500" />
+              <li key={entry.id} className="flex flex-col gap-1 px-4 py-3 text-sm text-slate-700 sm:flex-row sm:items-baseline sm:justify-between sm:gap-4 sm:px-5">
+                <span className="min-w-0">
+                  <span className="font-medium text-ink">@{entry.actorGithubUsername}</span>
+                  {' '}{auditDescription(entry)}{' '}
+                  <span className="font-medium text-ink">@{entry.targetGithubUsername}</span>
+                </span>
+                <RelativeTime value={entry.createdAt} className="shrink-0 text-xs tabular-nums text-muted" />
               </li>
             ))}
           </ul>

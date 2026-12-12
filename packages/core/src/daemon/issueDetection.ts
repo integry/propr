@@ -205,6 +205,7 @@ async function processLegacyDetectedIssue(
         const timestamp = Date.now();
         const issueJob = {
             ...receipt,
+            legacyProcessingMarkers: primaryProcessingLabels.map(label => `${label}-processing`),
             repoOwner: issue.repoOwner,
             repoName: issue.repoName,
             number: issue.number,

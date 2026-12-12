@@ -26,7 +26,7 @@ const horizontalOverflow = (scope: Locator) => scope.evaluate(element => {
 
 async function expectReadableScope(page: Page, width: number, level: number, typed: string) {
   const estimate = page.getByTestId('context-scope-estimate');
-  const slider = page.getByRole('slider');
+  const slider = page.getByRole('slider', { name: width >= 768 ? 'Context Scope' : 'Scope', exact: true });
   const scope = width >= 768 ? page.getByTestId('setup-wizard-right-pane').locator(':scope > div').first() : page.getByTestId('setup-settings-group').locator(':scope > div', { has: slider });
   await scope.scrollIntoViewIfNeeded();
   expect(await horizontalOverflow(scope)).toEqual([]);
