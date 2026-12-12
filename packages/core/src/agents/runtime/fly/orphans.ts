@@ -1,6 +1,7 @@
 import logger from '../../../utils/logger.js';
 import type { AgentRunLiveness } from '../types.js';
 import { MachinesClient, type MachinesApi } from './api.js';
+import { deleteFlyMachine } from './capacity.js';
 import { flyConfig } from './config.js';
 import { helper } from './launch.js';
 import { POLL_FAILURE_TOLERANCE } from './startInstalls.js';
@@ -183,7 +184,7 @@ async function recover(api: MachinesApi, id: string, context: FlyOrphanContext, 
     }
     const details = { ...label, machine: id, status: inspection.state, idleMs: inspection.idleMs };
     if (!inspection.credentialPending && !inspection.workspaceRetained) {
-        try { await api.destroy(id); }
+        try { await deleteFlyMachine(api, id, details); }
         catch (error) {
             logger.warn({ ...details, err: error }, 'Could not destroy an orphaned Fly agent Machine; recovery will check it again');
             return { outcome: 'running' };
