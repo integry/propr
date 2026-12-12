@@ -55,6 +55,7 @@ function resolveAuthMode(): GithubAuthMode {
 }
 
 const authMode = resolveAuthMode();
+export const githubInstallationAuthMode = authMode;
 
 const rateMonitor = getInstallationRateMonitor(installationId);
 

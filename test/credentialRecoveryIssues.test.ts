@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { bindAccountUsageIdentity } from '../packages/core/src/services/accountUsageIdentity.js';
 import { test } from 'node:test';
 import {
     canonicalCredentialHashes, clearCredentialRecoveryIssue, listCredentialRecoveryIssues, recordCredentialRecoveryIssue,
@@ -25,6 +26,17 @@ test('Agent Tank shows a provider whose refreshed login was not written back unt
     assert.deepEqual(agents.claude.usage, usage);
     assert.equal(agents.codex.error, undefined);
     assert.match((await withCredentialRecoveryIssues({})).claude.error!, /Credentials need recovery/);
+
+    const scoped = await withCredentialRecoveryIssues({
+        main: bindAccountUsageIdentity({ name: 'main', accountProvider: 'claude', usage }, 'a', path.join(root, 'other')),
+        secondary: bindAccountUsageIdentity({ name: 'secondary', accountProvider: 'claude', usage }, 'b', root),
+        external: bindAccountUsageIdentity({ name: 'external', accountProvider: 'claude', usage }, 'c'),
+    });
+    assert.deepEqual(Object.keys(scoped).sort(), ['external', 'main', 'secondary']);
+    assert.equal(scoped.main.error, undefined);
+    assert.equal(scoped.external.error, undefined);
+    assert.match(scoped.secondary.error!, /Credentials need recovery/);
+    assert.ok(!JSON.stringify(scoped.secondary).includes('accountScope'));
 
     // A new login (or a later recovery) replaces the dead token: the issue resolves itself.
     fs.writeFileSync(path.join(root, '.credentials.json'), 'new login');

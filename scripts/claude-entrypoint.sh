@@ -26,6 +26,11 @@ if [ -d "/home/node/.claude" ]; then
         chown -R node:node /home/node/.claude 2>/dev/null || echo "Could not change ownership"
     fi
 
+    if [ "${PROPR_HOST_CLAUDE_CLI:-}" = "1" ] && { [ ! -w /home/node/.claude ] || [ ! -x /home/node/.claude ]; }; then
+        echo "HOST_CLAUDE_DIR is not accessible and writable by the agent. Configure a dedicated agent credential directory; do not change ownership of your personal Claude configuration." >&2
+        exit 73
+    fi
+
     # Ensure necessary subdirectories exist (they might not be in the mounted volume)
     for dir in todos projects shell-snapshots statsig; do
         if [ ! -d "/home/node/.claude/$dir" ]; then

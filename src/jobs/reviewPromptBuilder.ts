@@ -8,7 +8,7 @@
 
 import { ADDRESSED_FINDINGS_REVIEW_GUIDANCE, DECLINED_FINDINGS_REVIEW_GUIDANCE, DEFAULT_REVIEW_GUIDANCE, EPIC_INTEGRATION_REVIEW_GUIDANCE, formatAcceptanceCriteriaList, MAX_LINKED_ISSUES_ACCEPTANCE_CRITERIA, REPOSITORY_RELATIVE_SUMMARY_PATHS, type AcceptanceCriterion } from '@propr/shared';
 import { assemblePRDiff, type PRDiffStats, type PreparedPRDiff } from './prDiffFormatting.js';
-import { assembleChangesSinceReview, DiffSectionTrimmer, PR_DIFF_SHOWN_ELSEWHERE_MARKER, PR_DIFF_TRUNCATION_MARKER, SECTION_BOUNDARY_SLACK_TOKENS, type ChangesSinceReviewBudgetInput } from './reviewDiffSelection.js';
+import { assembleChangesSinceReview, prioritizeUnreviewedFiles, DiffSectionTrimmer, PR_DIFF_SHOWN_ELSEWHERE_MARKER, PR_DIFF_TRUNCATION_MARKER, SECTION_BOUNDARY_SLACK_TOKENS, type ChangesSinceReviewBudgetInput } from './reviewDiffSelection.js';
 import { REVIEW_FINDING_CATEGORIES } from './reviewFindingCategory.js';
 import { ReviewTokenEstimator } from './reviewTokenEstimator.js';
 import { trimReviewTextSection } from './reviewTextSectionTrim.js';
@@ -457,6 +457,8 @@ type TrimmableKey = 'relatedContext' | 'commentHistory' | 'fileContents' | 'prDi
  * review request and operator instructions only once everything else is gone.
  * The changes since the previous review are what a re-review must judge first,
  * so they outlast the full diff, which may skip the files they show in full.
+ * A repeat epic review can reverse that order if recent, already credited
+ * code would otherwise crowd out uncovered paths (prioritizeUnreviewedFiles).
  * The epic seam lists are navigation aids for the diff and go right after them.
  * Findings carried from issue reviews are leads, not scope: they go after the
  * seams and before the objective and the epic plan. Declined findings follow
@@ -472,12 +474,13 @@ type TrimmableKey = 'relatedContext' | 'commentHistory' | 'fileContents' | 'prDi
  * outlast the original objective they amend, and are listed newest first so a
  * prefix trim keeps the latest requested behavior.
  */
-const TRIM_ORDER: ReadonlyArray<readonly [TrimmableKey, string]> = [
+const PR_DIFF = ['prDiff', 'PR diff'] as const;
+const RECENT_DIFF = ['changesSinceReview', 'changes since the previous review'] as const;
+const trimOrder = (recentFirst = false): ReadonlyArray<readonly [TrimmableKey, string]> => [
     ['relatedContext', 'related unchanged context'],
     ['commentHistory', 'comment history'],
     ['fileContents', 'changed file contents'],
-    ['prDiff', 'PR diff'],
-    ['changesSinceReview', 'changes since the previous review'],
+    ...(recentFirst ? [RECENT_DIFF, PR_DIFF] : [PR_DIFF, RECENT_DIFF]),
     ['epicSeams', 'epic seam files and unreviewed commits'],
     ['epicCarriedFindings', 'unresolved findings from issue reviews'],
     ['declinedFindings', 'declined findings'],
@@ -544,24 +547,19 @@ export interface ReviewPromptBudgetResult {
     ioGuardOmittedFiles: string[];
 }
 
-interface BudgetSelection {
+interface BudgetSelection extends Pick<ReviewPromptBudgetResult, 'trimmedSections' | 'prDiffTruncated' | 'budgetOmittedFiles' | 'sectionTokens'> {
     mutable: ReviewPromptOptions;
-    trimmedSections: ReviewPromptSectionTrim[];
-    prDiffTruncated: boolean;
-    budgetOmittedFiles: string[];
-    sectionTokens: Record<string, number>;
     trimmableRemaining: boolean;
 }
 
-interface SelectionInputs {
+interface SelectionInputs extends ReviewPromptBudgetOptions {
     options: ReviewPromptOptions;
     analysisPromptSuffix: string;
     estimator: ReviewTokenEstimator;
-    preparedDiff?: PreparedPRDiff;
-    changesSinceReview?: ChangesSinceReviewBudgetInput;
 }
 
-function selectWithinBudget(inputs: SelectionInputs, target: number): BudgetSelection {
+function selectWithinBudget(inputs: SelectionInputs, target: number, recentFirst: boolean): BudgetSelection {
+    const order = trimOrder(recentFirst);
     const { options, analysisPromptSuffix, estimator, preparedDiff } = inputs;
     // Without a previous head the section is not rendered, so its prepared diff is ignored.
     const changesSinceReview = options.changesSinceReviewHead ? inputs.changesSinceReview : undefined;
@@ -571,7 +569,7 @@ function selectWithinBudget(inputs: SelectionInputs, target: number): BudgetSele
 
     const emptied: ReviewPromptOptions = { ...mutable };
     // An absent epic plan, declined or addressed findings list stays absent: emptying it would add its fixed guidance to the scaffold.
-    for (const [key] of TRIM_ORDER) if (!PRESENCE_KEYS.has(key) || emptied[key] !== undefined) emptied[key] = '';
+    for (const [key] of order) if (!PRESENCE_KEYS.has(key) || emptied[key] !== undefined) emptied[key] = '';
     const scaffoldTokens = estimator.estimate(`${buildReviewPrompt(emptied)}${analysisPromptSuffix}`, { cache: false });
     const wrappers = new Map<TrimmableKey, number>();
     const wrapperTokens = (key: TrimmableKey): number => {
@@ -585,7 +583,7 @@ function selectWithinBudget(inputs: SelectionInputs, target: number): BudgetSele
         value ? wrapperTokens(key) + estimator.estimate(value) : 0;
 
     let total = scaffoldTokens;
-    for (const [key] of TRIM_ORDER) total += sectionCost(key, mutable[key]);
+    for (const [key] of order) total += sectionCost(key, mutable[key]);
 
     const trimmedSections: ReviewPromptSectionTrim[] = [];
     const diffTrimmer = new DiffSectionTrimmer(estimator, preparedDiff, changesSinceReview);
@@ -602,7 +600,7 @@ function selectWithinBudget(inputs: SelectionInputs, target: number): BudgetSele
         if (prDiffTrim) prDiffTrim.keptTokens = revised ? estimator.estimate(revised) : 0;
     };
 
-    for (const [key, label] of TRIM_ORDER) {
+    for (const [key, label] of order) {
         const current = mutable[key];
         if (total <= target || !current) continue;
         const currentCost = sectionCost(key, current);
@@ -621,10 +619,10 @@ function selectWithinBudget(inputs: SelectionInputs, target: number): BudgetSele
     }
 
     const sectionTokens: Record<string, number> = { scaffold: scaffoldTokens };
-    for (const [key] of TRIM_ORDER) {
+    for (const [key] of order) {
         if (mutable[key]) sectionTokens[key] = estimator.estimate(mutable[key]!);
     }
-    const trimmableRemaining = TRIM_ORDER.some(([key]) => !!mutable[key] && mutable[key] !== PR_DIFF_TRUNCATION_MARKER && mutable[key] !== PR_DIFF_SHOWN_ELSEWHERE_MARKER);
+    const trimmableRemaining = order.some(([key]) => !!mutable[key] && mutable[key] !== PR_DIFF_TRUNCATION_MARKER && mutable[key] !== PR_DIFF_SHOWN_ELSEWHERE_MARKER);
     return {
         mutable,
         trimmedSections,
@@ -671,7 +669,8 @@ export function buildReviewPromptWithinBudget(
     let estimatedTokens = 0;
 
     for (let attempt = 0; attempt < MAX_FIT_ATTEMPTS; attempt += 1) {
-        const selection = selectWithinBudget({ options, analysisPromptSuffix, estimator, preparedDiff, changesSinceReview }, target);
+        const selection = prioritizeUnreviewedFiles(preparedDiff?.subReviewFiles, options.changesSinceReviewHead ? changesSinceReview : undefined,
+            recentFirst => selectWithinBudget({ options, analysisPromptSuffix, estimator, preparedDiff, changesSinceReview }, target, recentFirst));
         const prompt = buildReviewPrompt(selection.mutable);
         estimatedTokens = estimator.estimate(`${prompt}${analysisPromptSuffix}`, { cache: false });
         if (estimatedTokens <= maxContextTokens) {
@@ -690,7 +689,7 @@ export function buildReviewPromptWithinBudget(
         // Every trimmable section is already gone: what remains is the
         // mandatory instruction scaffolding plus the runtime suffix.
         if (!selection.trimmableRemaining) break;
-        target -= estimatedTokens - maxContextTokens + SECTION_BOUNDARY_SLACK_TOKENS * TRIM_ORDER.length;
+        target -= estimatedTokens - maxContextTokens + SECTION_BOUNDARY_SLACK_TOKENS * trimOrder().length;
     }
 
     // Returning the remaining prompt would hand the reviewer an oversized

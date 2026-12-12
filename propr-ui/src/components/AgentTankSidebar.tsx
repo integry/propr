@@ -6,7 +6,8 @@ import {
   getAllMetrics,
   getPrimaryMetric,
   getMetricTooltip,
-  getProviderDisplayName,
+  accountDisplayName,
+  accountStatusLabel,
   getProviderRank,
   type UsageMetric,
 } from './agentTankMetrics';
@@ -118,9 +119,9 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, c
   const fullTrack = expandable && !expanded && !agent.error && agent.authError !== 'expired';
   const children = usageTreeRows(metrics);
 
-  if (!primaryMetric && !agent.error) return null;
+  if (!primaryMetric && !agent.error && !accountStatusLabel(agent)) return null;
 
-  const displayName = getProviderDisplayName(agent.name);
+  const displayName = accountDisplayName(agent);
 
   return (
     <div
@@ -151,7 +152,7 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, c
                 : <ChevronRight className={`${SIDEBAR_ICON_STROKE_CLASS} w-3 h-3 text-slate-500`} strokeWidth={SIDEBAR_ICON_STROKE_WIDTH} />
             )}
           </span>
-          <ProviderLogo provider={agent.name} className="w-3.5 h-3.5 flex-none" />
+          <ProviderLogo provider={agent.accountProvider ?? agent.name} className="w-3.5 h-3.5 flex-none" />
           <span className="min-w-0 truncate text-xs font-medium leading-none" title={displayName}>{displayName}</span>
         </div>
         <AgentRowStatus agent={agent} primaryMetric={primaryMetric} expanded={expanded} fullWidth={fullTrack} />
@@ -234,8 +235,8 @@ function projectUsage(data: AgentTankUsageResponse | null, now: number): {
 } {
   if (!data?.enabled) return { agents: [], freshness: null };
   const agents = Object.values(data.agents ?? {})
-    .filter(a => a.usage || a.error)
-    .sort((a, b) => getProviderRank(a.name) - getProviderRank(b.name));
+    .filter(a => a.usage || a.error || a.accountState || a.windows?.length)
+    .sort((a, b) => getProviderRank(a.accountProvider ?? a.name) - getProviderRank(b.accountProvider ?? b.name));
   const freshness = describeFreshness(data, agents, now);
   return { agents, freshness: agents.length > 0 || freshness.waiting ? freshness : null };
 }

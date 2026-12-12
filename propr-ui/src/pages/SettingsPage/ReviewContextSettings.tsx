@@ -23,6 +23,7 @@ interface ReviewContextSettingsProps {
     pr_review_context_model: string;
     pr_review_max_context_tokens: number;
     pr_review_context_budget_percent: number;
+    epic_review_sub_pr_coverage: string;
     pr_review_repository_access: string;
   };
   agents: ModelSelectionAgent[];
@@ -168,13 +169,22 @@ const ReviewContextSettings: React.FC<ReviewContextSettingsProps> = ({
         )}
       </SettingsField>
 
+      <SettingsField label="Epic sub-PR review coverage" htmlFor="epic_review_sub_pr_coverage"
+        helperText="On completed plan epics, credit omitted files only when passing sub-PR reviews cover every change. Direct edits and conflict resolutions still require review.">
+        <select id="epic_review_sub_pr_coverage" name="epic_review_sub_pr_coverage"
+          value={settings.epic_review_sub_pr_coverage} onChange={onSettingChange} className={SETTINGS_CONTROL}>
+          <option value="on">On (default)</option>
+          <option value="off">Off — require the epic review to cover every file</option>
+        </select>
+      </SettingsField>
+
       <SettingsField
         label="Reviewer repository access"
         htmlFor="pr_review_repository_access"
         helperText={(
           <span id="pr_review_repository_access_help">
             Gives the reviewer a read-only checkout of the reviewed head, so it can read files left out of the diff.
-            Reviews with access take longer and cost more. A review with omitted files is still marked partial.
+            Reviews with access take longer and cost more. Repository access alone does not count omitted files as reviewed.
           </span>
         )}
       >

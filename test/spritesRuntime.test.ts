@@ -1,3 +1,4 @@
+import { mintedCloneToken } from './fixtures/mintedCloneToken.js';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -50,6 +51,7 @@ test('a lease lasts through result retrieval and release wipes the separate tmp 
     await concurrent.wait();
     assert.equal(client.created.length, 2);
     await Promise.all([run.release!(), run.release!()]);
+    assert.equal((await run.inspect()).liveness, 'stopped', 'dispatch stop evidence survives transport release');
     assert.deepEqual(sprite.files, sprite.baseline);
     assert.deepEqual(sprite.events.slice(-4), ['launch', 'restart', 'wipe', 'restore']);
     const next = runtime.start(builder.build());
@@ -655,7 +657,7 @@ for (const failure of ['read', 'verification'] as const) {
         const revoked: string[] = [];
         const transport = new CloneWorkspaceTransport({
             remoteUrl: () => remote, createRunId: () => 'test', workerToken: async () => undefined,
-            mintToken: async () => 'repo-token', revokeToken: async value => { revoked.push(value); },
+            recordScope: async () => {}, mintToken: async () => mintedCloneToken('repo-token'), revokeToken: async value => { revoked.push(value); },
         });
         const spec = builder.build();
         spec.workspace = { ...spec.workspace, hostPath: worktree };

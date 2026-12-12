@@ -85,6 +85,7 @@ export function createUploadAttachmentHandler(deps: UploadAttachmentDeps) {
 
       const attachment = await AttachmentService.processUpload(req.file as MulterFile, req.params.id, {
         tempRoot: deps.tempRoot,
+        fullTextRequired: true,
         planImport: parseExistingContextConfig(ownership.draft?.context_config as TaskDraftConfig | string | null)?.mode === 'import',
       });
       res.json(attachment);

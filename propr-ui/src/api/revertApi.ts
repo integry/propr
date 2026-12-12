@@ -4,6 +4,8 @@ import {
   buildAgentTankSettingsRequest,
   supportsAgentTankModes,
   type AgentTankHistoryResponse,
+  type AgentTankAccountState,
+  type AgentTankUsageWindow,
   type AgentTankMode,
 } from '@propr/shared';
 import type { FollowupRunsResponse, PostFollowupResponse, SummarizationSettings } from './proprTypes';
@@ -143,6 +145,10 @@ export interface AgentUsageMetric {
 
 export interface AgentUsageData {
   name: string;
+  accountProvider?: string;
+  accountState?: AgentTankAccountState;
+  windows?: AgentTankUsageWindow[];
+  lastUpdated?: string;
   usage: {
     session?: AgentUsageMetric;
     weeklyAll?: AgentUsageMetric;
@@ -253,9 +259,10 @@ export const postTaskFollowup = async (taskId: string, body: string, target?: 'p
 };
 
 export type { FollowupRunsResponse };
-/** Read-only: the runs the follow-up posted as `commentId` started, which never reposts or queues it. */
-export const getTaskFollowupRuns = async (taskId: string, commentId: number, options: { signal?: AbortSignal } = {}): Promise<FollowupRunsResponse> => {
-  const response = await apiFetch(`${API_BASE_URL}/api/tasks/${encodeURIComponent(taskId)}/followup-runs?commentId=${encodeURIComponent(String(commentId))}`, { credentials: 'include', signal: options.signal });
+/** Read-only: the runs belonging to the exact legacy comment ID or durable dispatch receipt. */
+export const getTaskFollowupRuns = async (taskId: string, receipt: number | string, options: { signal?: AbortSignal } = {}): Promise<FollowupRunsResponse> => {
+  const query = typeof receipt === 'number' ? 'commentId' : 'dispatchId';
+  const response = await apiFetch(`${API_BASE_URL}/api/tasks/${encodeURIComponent(taskId)}/followup-runs?${query}=${encodeURIComponent(String(receipt))}`, { credentials: 'include', signal: options.signal });
   await handleApiResponse(response);
   return response.json();
 };

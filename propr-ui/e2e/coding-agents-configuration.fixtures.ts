@@ -30,7 +30,7 @@ export function mockConfiguration(
   });
 }
 
-export const piAstra = 'pi-openai-codex/gpt-6.2-astra';
+export const piAstra = 'pi-openai-codex/gpt-6.3-astra';
 export const piArgon = 'pi-google/gemini-4-argon';
 
 export function piDiscoveryResponse(agent: AgentConfig) {
@@ -39,7 +39,7 @@ export function piDiscoveryResponse(agent: AgentConfig) {
     providers: ['openai-codex'],
     providerEnvKeys: {},
     models: [
-      { id: piAstra, model: 'gpt-6.2-astra', name: 'Pi GPT-6.2 Astra', shortName: 'GPT-6.2 Astra', contextWindowLabel: '1.05M', inCatalog: true },
+      { id: piAstra, model: 'gpt-6.3-astra', name: 'Pi GPT-6.3 Astra', shortName: 'GPT-6.3 Astra', contextWindowLabel: '1.05M', inCatalog: true },
       { id: 'pi-openai-codex/gpt-6-luna', model: 'gpt-6-luna', name: 'GPT-6 Luna', shortName: 'GPT-6 Luna', contextWindowLabel: '272K', inCatalog: false },
     ].map(model => ({ ...model, provider: 'openai-codex', thinking: true, images: true })),
     catalog: AGENT_MODELS.pi.map(model => ({

@@ -250,7 +250,8 @@ test('bundled output that is empty, brace-less or broken parses to an empty map'
 test('windows with a used percentage are usable even when legacy usage is empty', () => {
     const base: AgentStatusResponse = { name: 'claude', usage: {} };
     assert.equal(isUsableAgentTankStatus(base), false);
-    assert.equal(isUsableAgentTankStatus({ ...base, windows: [window({ used_percent: null })] as never }), false);
+    assert.equal(isUsableAgentTankStatus({ ...base, windows: [window({ used_percent: null, remaining_percent: null })] as never }), false);
+    assert.equal(isUsableAgentTankStatus({ ...base, windows: [window({ used_percent: null, remaining_percent: 8 })] as never }), true);
     assert.equal(isUsableAgentTankStatus({ ...base, windows: [window({ used_percent: 0 })] as never }), true);
     assert.equal(
         isUsableAgentTankStatus({ ...base, error: 'boom', windows: [window()] as never }),

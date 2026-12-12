@@ -4,6 +4,7 @@ import path from 'path';
 import { v4 as uuidv4 } from 'uuid';
 import { db } from '../db/connection.js';
 import type { Logger } from 'pino';
+import { decodeUploadedText } from './attachmentText.js';
 import { fetchRemoteImage } from './remoteImageFetch.js';
 
 type ImageOptimizationLogger = {
@@ -15,9 +16,6 @@ type ImageOptimizationLogger = {
 const STORAGE_ROOT = path.join(process.cwd(), 'storage', 'drafts');
 const TEMP_UPLOAD_ROOT = path.join(process.cwd(), 'temp_uploads');
 const UUID_PATH_SEGMENT_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const MAX_TEXT_CHARS = 100000;
-const HEAD_CHARS = 5000;
-const TAIL_CHARS = 20000;
 const MAX_IMAGE_DIMENSION = 1024;
 const IMAGE_QUALITY = 80; // WebP quality (0-100)
 const DEFAULT_MAX_OPTIMIZED_IMAGE_BYTES = 512 * 1024;
@@ -205,6 +203,8 @@ export interface MulterFile {
 
 export interface ProcessUploadOptions {
   planImport?: boolean;
+  /** Reject rather than silently truncating requirements for normal plan generation. */
+  fullTextRequired?: boolean;
   storageRoot?: string;
   tempRoot?: string;
   persistAttachment?: (draftId: string, attachment: Attachment) => Promise<void>;
@@ -286,21 +286,6 @@ async function persistAttachment(draftId: string, attachment: Attachment): Promi
   if (updated !== 1) throw new Error('Draft was removed while saving the attachment');
 }
 
-async function readTextUpload(tempPath: string, planImport = false): Promise<string> {
-  const content = await fs.readFile(tempPath, 'utf-8');
-  if (content.includes('\0')) {
-    throw new Error('Binary files are not supported. The file appears to contain binary data.');
-  }
-  if (content.length > MAX_TEXT_CHARS) {
-    if (planImport) throw new Error(`Text files over ${MAX_TEXT_CHARS} characters are not supported for plan import.`);
-    const head = content.slice(0, HEAD_CHARS);
-    const tail = content.slice(content.length - TAIL_CHARS);
-    const removed = content.length - (HEAD_CHARS + TAIL_CHARS);
-    return `${head}\n\n... [TRUNCATED BY PROPR: REMOVED ${removed} CHARS] ...\n\n${tail}`;
-  }
-  return content;
-}
-
 export class AttachmentService {
   static async removeTemporaryUpload(filePath: string, tempRoot?: string): Promise<void> {
     await fs.remove(resolveTemporaryUploadPath(filePath, tempRoot));
@@ -343,7 +328,7 @@ export class AttachmentService {
         fileSize = optimization.size;
         tokenEstimate = calculateImageTokenEstimate(fileSize);
       } else {
-        const content = await readTextUpload(tempPath, options.planImport);
+        const content = decodeUploadedText(await fs.readFile(tempPath), options);
         await fs.writeFile(finalPath, content, 'utf-8');
         const stats = await fs.stat(finalPath);
         fileSize = stats.size;

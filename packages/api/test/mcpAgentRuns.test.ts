@@ -490,3 +490,29 @@ testWithFixture('get_automation_run and list_automation_runs expose the unproduc
   const summary = (await f.call('list_automation_definitions', {})).data as { definitions: Array<Record<string, unknown>> };
   assert.equal(summary.definitions[0].pauseWhenUnproductive, true);
 });
+
+
+testWithFixture('get_agent_run returns the grants for both phases, never credentials or unrelated private names', async f => {
+  const {recordGitHubTokenScope} = await import('../../core/src/auth/githubTokenScopeStore.js');
+  const definition = await f.define(['acme/app']);
+  const receipt = (await f.call('trigger_automation_run', {definitionId: definition.id, idempotencyKey: 'grants-1'})).data as Receipt;
+  const id = receipt.result.runId;
+  await f.db('agent_runs').where({id}).update({report_task_id: 'report-id', action_task_id: 'action-id'});
+  const repositories = [{id: 14, fullName: 'acme/app'}, {id: 22, fullName: 'secret/unrelated'}];
+  const base = {authMode: 'relay' as const, permissions: {contents:'read'}, repositories,
+    repositorySelection: 'selected' as const, droppedOptionalPermissions: ['checks'], expiresAt: '2027-01-01T00:00:00.000Z',
+    token: 'synthetic-never-stored', tokenHash: 'never-stored-either'};
+  for (const [taskId, kind] of [['report-id', 'agent'], ['action-id', 'clone-transport']] as const) {
+    await f.db('tasks').insert({task_id:taskId, repository:'acme/app', task_type:'agent-run'});
+    await f.db('task_history').insert({task_id:taskId, state:'running'});
+    await recordGitHubTokenScope({...base, kind}, {repository:'acme/app', taskId}, f.db);
+    const event = await f.db('task_history').where({task_id:taskId}).orderBy('history_id','desc').first();
+    assert.equal(event.state, 'running'); assert.match(event.reason,/read-only, 2 granted repositories; checks dropped/);
+  }
+  assert.doesNotMatch(JSON.stringify(await f.db('run_github_token_scopes').select('*')), /never-stored/);
+  const scopes = ((await f.call('get_agent_run', {runId:id})).data as {run:{githubGrants:{entries:import('@propr/shared').RecordedGitHubTokenScope[]}}}).run.githubGrants;
+  assert.deepEqual(scopes.entries.map(s=>s.kind), ['clone-transport','agent']);
+  assert.deepEqual(scopes.entries[0].repositories, [repositories[0]]);
+  assert.equal(scopes.entries[0].omittedRepositories, 1);
+  assert.doesNotMatch(JSON.stringify(scopes), /secret\/unrelated|never-stored/);
+});

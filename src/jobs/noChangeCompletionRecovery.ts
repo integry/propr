@@ -35,8 +35,8 @@ async function recoverOne(
         { owner: issue.repoOwner, repo: issue.repoName, issue_number: issue.number },
     );
     const currentLabels = data.labels.map(label => typeof label === 'string' ? label : label.name ?? '');
-    // Without the done marker the completion was never published; its own run (or the TTL) owns it.
-    if (!currentLabels.includes(held.record.doneTag)) return false;
+    // Only durable records can prove SQLite generation ownership before the done marker exists.
+    if (held.record.durableDispatchId === undefined && !currentLabels.includes(held.record.doneTag)) return false;
     // The replay re-checks the request generation before every mutation, so a
     // done marker published by newer work never finishes this older completion.
     await replayNoChangeCompletion({ octokit, issueRef: issue as IssueJobData, currentLabels, held, correlatedLogger: log as Logger, store, now });

@@ -12,7 +12,7 @@ import { renderDockerRunArgs } from '../../runtime/dockerRunArgs.js';
 import { PI_CONTAINER_SOURCE_DIR } from '../../runtime/remoteRunMounts.js';
 import type { AgentRunSpec } from '../../runtime/types.js';
 import { openCodeEnvVarRejection } from '../openCodeEnvForwarding.js';
-import { toPiCliModel } from '../piModelIds.js';
+import { supportedPiThinkingLevel, toPiCliModel } from '../piModelIds.js';
 import { createContainerExecutionId } from './containerExecutionId.js';
 import { buildPiRepositoryScoutArgs, buildPiRepositoryScoutConfig, REPOSITORY_SCOUT_CONTAINER_ROOT } from './repositoryScoutMcpServer.js';
 import { PI_GOAL_SESSION_DIR_ENV, piGoalSessionCliArgs, piGoalSessionRunDir, type PiGoalSession } from './piGoalSession.js';
@@ -100,9 +100,11 @@ export function buildPiCliArgs(params: { modelName: string; thinkingLevel?: PiTh
     if (params.goalSession && params.mode !== 'execute') throw new Error('A Pi goal session requires execute mode');
     // One source of truth for the thinking level: `--thinking` only. The
     // caller's level already ranks the model id's suffix against ProPR's
-    // levels; the suffix alone applies when no level was resolved.
+    // levels; the suffix alone applies when no level was resolved. A level the
+    // model rejects (GPT-6.3 Astra: `off`, `minimal`) is raised to its lowest.
     const { model, thinking } = toPiCliModel(params.modelName);
-    const effectiveThinking = params.thinkingLevel ?? thinking;
+    const requestedThinking = params.thinkingLevel ?? thinking;
+    const effectiveThinking = requestedThinking && supportedPiThinkingLevel(params.modelName, requestedThinking);
     const args = ['pi', '-p', '--mode', 'json', '--model', model];
     if (effectiveThinking) args.push('--thinking', effectiveThinking);
     if (params.mode === 'analysis') {

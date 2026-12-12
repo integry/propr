@@ -466,11 +466,15 @@ describe('Ultrafix continuation entry point', () => {
         assert.equal(mockEnableAutoMerge.mock.callCount(), enableCalls);
     });
 
-    test('a complete epic that meets the goal still ends with goal_reached', async () => {
-        const redis = createMockRedis();
+    test('a complete epic whose omitted files have passing sub-PR reviews ends succeeded at the goal', async () => {
+        const redis = createUltrafixRedis();
+        const writes = mock.method(redis, 'eval');
         await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 48, goal: 8 }, false);
+        const { assessOmissions } = await import('../src/jobs/epicCoverageOmissions.js');
+        const { isPartial } = assessOmissions({ prDiffTruncated: true, budgetOmittedFiles: ['reviewed.ts'],
+            ioGuardOmittedFiles: [], missingPatchFiles: [] }, new Map([['reviewed.ts', [{ pr: 11, head: 'a'.repeat(40), task: 'review-11' }]]]));
         mockGetPendingReviewState.mock.mockImplementation(async () => ({
-            latestScore: 9, reviewStatus: 'valid_clean', hasPendingReview: false, unprocessedComments: [], isPartial: false,
+            latestScore: 9, reviewStatus: 'valid_clean', hasPendingReview: false, unprocessedComments: [], isPartial,
         }));
         const result = await continueUltrafixLoop({
             owner: 'acme', repo: 'web', pullRequestNumber: 48, completedAction: 'review',
@@ -479,6 +483,10 @@ describe('Ultrafix continuation entry point', () => {
             currentReviewCommentIds: [206], currentReviewResultCount: 1,
         });
         assert.equal(result.outcome, 'goal_reached');
+        // The successful handoff clears its loop state. Observe the actual epoch-fenced
+        // write before that clear, not a stale record that happened to be left behind.
+        assert.ok(writes.mock.calls.some(call => call.arguments.some(arg => typeof arg === 'string'
+            && arg.includes('"completionStatus":"succeeded"'))));
         // The epic's finalization policy decides the merge or the notification from here.
         assert.deepEqual({ pr: lastEpicFinalization()?.pullRequestNumber, outcome: lastEpicFinalization()?.outcome, score: lastEpicFinalization()?.score,
             goal: lastEpicFinalization()?.goal, currentJobId: lastEpicFinalization()?.currentJobId },

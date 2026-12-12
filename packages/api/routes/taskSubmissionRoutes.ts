@@ -1,3 +1,4 @@
+import { submissionRoutingLabels, tryReserveDurableSubmission } from './durableSubmissionStart.js';
 import { previewRuntimeNetworkMode } from './agentExecutionCapabilityRoutes.js';
 import { sealSubmissionExtensions } from '../../core/src/services/taskSubmissionService.js';
 import { reconcileSubmissionIntake, type SubmissionIntakeEvidence } from '../../core/src/services/taskSubmissionIntake.js';
@@ -20,7 +21,7 @@ import { isDemoMode } from '../demoMode.js';
 import { getLlmLabel, enqueueIssueImplementationJob } from './planIssueHelpers.js';
 import { goalAttachmentUpload } from './plannerRoutes.js';
 import { goalUploadIdentity, removeTemporaryGoalUploads } from '../services/goalAttachmentService.js';
-import { EXTENSION_OPT_OUT_LABELS, agentRuntimeSupportsExtensions, agentSupportsSavedModel, extensionRuntimesLabel, unsupportedExtensionRuntimeMessage, githubInlineEligibility, MAX_RUN_COST_CAP_USD, VISUAL_PREVIEW_CONTENT_TYPES } from '@propr/shared';
+import { agentRuntimeSupportsExtensions, agentSupportsSavedModel, extensionRuntimesLabel, unsupportedExtensionRuntimeMessage, githubInlineEligibility, MAX_RUN_COST_CAP_USD, VISUAL_PREVIEW_CONTENT_TYPES } from '@propr/shared';
 import { uploadGitHubAttachment } from '../../../src/github/visualPreviewAttachments.js';
 
 export const taskSubmissionUpload: RequestHandler = (req, res, next) => {
@@ -176,7 +177,7 @@ export function submissionIssueTitle(instruction: string): string {
   return `${shortened}...`;
 }
 
-function submissionServices(octokit: SubmissionOctokit, enqueue = enqueueIssueImplementationJob, images?: SubmissionImageUploadServices, validateExtensions?: (row: TaskSubmission) => Promise<void>) {
+function submissionServices({ database, octokit }: { database: Knex; octokit: SubmissionOctokit }, enqueue = enqueueIssueImplementationJob, images?: SubmissionImageUploadServices, validateExtensions?: (row: TaskSubmission) => Promise<void>) {
   const coordinates = (row: TaskSubmission) => { const [owner, repo] = row.repository.split('/'); return { owner, repo }; };
   return {
     async createIssue(row: TaskSubmission) {
@@ -200,8 +201,9 @@ function submissionServices(octokit: SubmissionOctokit, enqueue = enqueueIssueIm
         if (data.length < 100) return null;
       }
     },
-    async dispatch(row: TaskSubmission, recovering: boolean) {
+    async dispatch(row: TaskSubmission, recovering: boolean, claim: string) {
       const payload = JSON.parse(row.payload) as SubmissionPayload;
+      if (await tryReserveDurableSubmission(database, octokit, row, { claim, payload })) return;
       // A trigger can already have been consumed and removed by a worker. Check
       // the timeline, not just current labels, before replaying an interrupted write.
       let triggered = false;
@@ -218,9 +220,7 @@ function submissionServices(octokit: SubmissionOctokit, enqueue = enqueueIssueIm
       if (!triggered) {
         // Automation labels precede the trigger so the worker sees every opt-in
         // through the same labelling path a planned issue uses.
-        for (const label of [payload.routingLabel, ...(payload.baseBranch ? [`base-${payload.baseBranch}`] : []),
-          ...(payload.autoMerge ? ['auto-merge'] : []), ...(payload.runUltrafix ? ['ultrafix'] : []),
-          ...(payload.disableExtensions ? [EXTENSION_OPT_OUT_LABELS.all] : [])]) {
+        for (const label of submissionRoutingLabels(payload)) {
           if (!await safeAddLabel(context, label)) throw new Error('Could not apply task routing. Retry to start the existing issue.');
         }
         if (!await safeAddLabel(context, payload.trigger)) throw new Error('Could not trigger implementation. Retry to start the existing issue.');
@@ -371,7 +371,7 @@ export function createTaskSubmissionRoutes({ db, services = {} }: { db: Knex; se
     // Only pending creation needs this preflight. Reconcile an ambiguous POST
     // even if its profile subsequently changes; never discard that obligation.
     if (row && !row.issue_number && row.state === 'prepared') await validateExtensions(row);
-    const result = await resumeTaskSubmission(db, id, submissionServices(octokit, services.enqueue, services.images, validateExtensions));
+    const result = await resumeTaskSubmission(db, id, submissionServices({ database: db, octokit }, services.enqueue, services.images, validateExtensions));
     await linkSubmissionTodos(db, result, services.completeTodos);
     return result;
   };

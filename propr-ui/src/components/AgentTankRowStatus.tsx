@@ -1,6 +1,6 @@
 import React from 'react';
 import type { AgentUsageData } from '../api/revertApi';
-import { getStatusColor, getTextColor, type UsageMetric } from './agentTankMetrics';
+import { accountStatusLabel, getStatusColor, getTextColor, type UsageMetric } from './agentTankMetrics';
 
 // A row whose provider rejected the account's login: no usage can be measured until it logs in again.
 export const LOGIN_EXPIRED_LABEL = 'Login expired';
@@ -40,7 +40,9 @@ export const AgentRowStatus: React.FC<{ agent: AgentUsageData; primaryMetric?: U
       </span>
     );
   }
-  if (agent.error) {
+  const stateLabel = accountStatusLabel(agent);
+  if (stateLabel) return <span className="flex-none text-[10px] text-slate-500" title={agent.error ?? undefined}>{stateLabel}</span>;
+  if (agent.error && !primaryMetric?.stale) {
     return <span className="flex-none text-[11px] font-medium leading-none text-red-700">Error</span>;
   }
   if (!primaryMetric || expanded) return null;

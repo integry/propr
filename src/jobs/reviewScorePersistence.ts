@@ -10,6 +10,7 @@ interface ScoredReviewResult {
     analysisResult: { success: boolean; response: string; modelUsed?: string };
     commentId?: number;
     isPartial?: boolean;
+    subReviewCoverage?: ReviewScoreInput['subReviewCoverage'];
 }
 
 export interface ReviewScoreContext {
@@ -21,6 +22,7 @@ export interface ReviewScoreContext {
     hasCurrentCheckFailure?: boolean;
     changedFilePaths?: readonly string[];
     /** The Ultrafix history metadata of the cycle; absent for a plain `/review`. */
+    manualGoal?: number;
     ultrafix?: { ultrafixCycle?: unknown; ultrafixGoal?: unknown };
     /** Epic progress when the reviewed pull request is an epic PR whose plan resolved. */
     epic?: ReviewScoreEpicProgress;
@@ -75,6 +77,9 @@ export function buildReviewScoreInputs(
             cycleNumber: context.ultrafix ? positiveInteger(context.ultrafix.ultrafixCycle) : null,
             goal,
             goalReached,
+            ...(result.subReviewCoverage && { subReviewCoverage: result.subReviewCoverage }),
+            ...(!goal && context.manualGoal && !context.epic?.partial && jobReachedGoal(results, reviews, context.manualGoal) &&
+                { verifiedCompleteGoal: context.manualGoal }),
             headSha: context.headSha ?? null,
             createdAt,
             ...(context.epic && { epic: context.epic }),
@@ -86,7 +91,8 @@ export function buildReviewScoreInputs(
 export async function persistReviewScores(
     results: readonly ScoredReviewResult[], context: ReviewScoreContext, logger: Logger, database: Knex = db,
 ): Promise<number> {
-    const inputs = buildReviewScoreInputs(results, context);
+    const manualGoal = context.ultrafix ? undefined : await import('@propr/core').then(core => core.loadUltrafixRatingGoal()).catch(() => undefined);
+    const inputs = buildReviewScoreInputs(results, { ...context, manualGoal });
     if (inputs.length === 0) return 0;
     try {
         const recorded = await recordReviewScores(database, inputs);

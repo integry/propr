@@ -1,3 +1,5 @@
+import { matchesMonitoredBranch } from '@propr/shared';
+import { selectedRepository } from './repositoryBranch.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { loadAgents, loadSyntheticAgents, loadMonitoredReposRaw, AGENT_DEFAULTS, AGENT_TYPES, AgentRegistry } from '@propr/core';
@@ -104,13 +106,13 @@ export function addConfigurationTools(tools: McpTool[], deps: ToolDeps, config: 
   }, config.postAgentTankSettings, args => ({ body: { mode: args.mode, url: args.url?.replace(/\/$/, '') } }));
   for (const [name, handler] of [['get_provider_status', config.getAgentTankStatus], ['get_provider_usage', config.getAgentTankUsage], ['detect_provider_service', config.getAgentTankDetect]] as const) workflow(tools, { name, description: 'Read the existing configured Agent Tank provider service state.', scope: 'manage', permission: 'instance.manage_agents', readOnly: true, schema: z.object({}).strict() }, handler, () => ({}));
   workflow(tools, { name: 'refresh_provider_usage', description: 'Refresh usage from the existing configured Agent Tank service.', scope: 'manage', permission: 'instance.manage_agents', schema: z.object(mutationShape).strict() }, config.postAgentTankRefresh, () => ({}));
-  for (const action of ['create', 'remove'] as const) tools.push({ name: `${action}_repository_configuration`, description: `${action} a repository configuration under instance administration and explicit repository grants. Missing consent returns browser continuation without changing configuration.`, scope: 'manage', permission: 'instance.manage_settings', schema: z.object({ ...mutationShape, repository: repositorySchema, ...(action === 'create' ? { baseBranch: idSchema, enabled: z.boolean().default(true), alias: idSchema.optional() } : {}) }).strict(), run: async ({ principal, args }) => {
+  for (const action of ['create', 'remove'] as const) tools.push({ name: `${action}_repository_configuration`, description: `${action} a repository configuration under instance administration and explicit repository grants. Missing consent returns browser continuation without changing configuration.`, scope: 'manage', permission: 'instance.manage_settings', schema: z.object({ ...mutationShape, repository: repositorySchema, ...(action === 'create' ? { baseBranch: idSchema, enabled: z.boolean().default(true), alias: idSchema.optional() } : { selectBranch: idSchema.optional().describe('Existing base branch, or :default for an unspecified base branch.') }) }).strict(), run: async ({ principal, args }) => {
     if (!principal.grant.repositories.some(repo => repo.toLowerCase() === args.repository.toLowerCase())) return ok({ state: 'browser_required', changed: false, reason: 'repository_consent_expansion_required', repository: args.repository, continuation: { browserUrl: principal.grant.membershipSource === 'connect' ? 'https://connect.propr.dev/connected-apps' : `${deps.policy.config.origin}/mcp/apps`, instructions: 'Configure the repository in browser settings and reconnect with it selected. This tool cannot expand a grant.' } });
     await deps.policy.repository(principal, args.repository, true, { includeDisabled: true, allowUnconfigured: true });
     const repos = await loadMonitoredReposRaw();
-    const existing = repos.find(repo => repo.name.toLowerCase() === args.repository.toLowerCase());
+    const existing = action === 'create' ? repos.find(repo => matchesMonitoredBranch(repo, args.repository, args.baseBranch)) : selectedRepository(repos, args.repository, args.selectBranch);
     if ((action === 'create') === !!existing) throw new McpError('PRECONDITION_FAILED', 'Repository already exists or no longer exists.', 409);
-    const updated = action === 'create' ? [...repos, { id: randomUUID(), name: args.repository, baseBranch: args.baseBranch, alias: args.alias, enabled: args.enabled }] : repos.filter(repo => repo !== existing);
+    const updated = action === 'create' ? [...repos, { id: randomUUID(), name: repos.find(r => r.name.toLowerCase() === args.repository.toLowerCase())?.name ?? args.repository, baseBranch: args.baseBranch, alias: args.alias, enabled: args.enabled }] : repos.filter(repo => repo !== existing);
     await callWorkflow(config.postRepos, principal, { body: { repos_to_monitor: updated, expectedRevision: configRevision(repos) } });
     return ok({ repository: args.repository, action, changed: true });
   } });

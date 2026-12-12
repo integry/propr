@@ -31,6 +31,7 @@ interface AIModelSelectionSettings {
   pr_review_context_model: string;
   pr_review_max_context_tokens: number;
   pr_review_context_budget_percent: number;
+  epic_review_sub_pr_coverage: string;
   pr_review_repository_access: string;
 }
 

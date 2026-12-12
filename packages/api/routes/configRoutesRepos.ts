@@ -1,19 +1,40 @@
+import { matchesMonitoredBranch } from '@propr/shared';
 import type * as configManager from '@propr/core';
 import type { RepoToMonitor } from '@propr/core';
-import { withDefaultRepoOptions } from './configRepoValidation.js';
+import { preserveRepoSettings, withDefaultRepoOptions } from './configRepoValidation.js';
 
 type RepoConfigStore = Pick<typeof configManager, 'loadMonitoredReposRaw' | 'loadGitHubAttachmentCapacity'>;
 
-/** Add by repository name and preserve all existing entries, including disabled ones. */
-export function appendMissingRepos(previous: RepoToMonitor[], candidates: RepoToMonitor[]): RepoToMonitor[] {
-  const names = new Set(previous.map(repo => repo.name.toLowerCase()));
-  const additions = candidates.filter(repo => {
-    const name = repo.name.toLowerCase();
-    if (names.has(name)) return false;
-    names.add(name);
-    return true;
+/** Fields the server applies to every branch entry of a repository. */
+const REPOSITORY_WIDE_FIELDS = [
+  'notificationsEnabled', 'autoResolveMergeConflicts', 'githubPrTemplateFallback', 'autoAssignPullRequests',
+  'autoAssignDefaultAssignee', 'autoAssignRequestReview', 'prTitleStatus', 'visualPreview', 'contextRepositories',
+] as const;
+
+/**
+ * Add by repository name and preserve all existing entries, including disabled ones.
+ * Existing rows are never rewritten. A new branch entry of an already monitored
+ * repository inherits its repository-wide policy; a new repository keeps the
+ * values it was submitted with and receives the normal defaults otherwise.
+ */
+export function appendMissingRepos(previous: RepoToMonitor[], candidates: RepoToMonitor[], incoming: unknown[] = candidates): RepoToMonitor[] {
+  const additions: RepoToMonitor[] = [];
+  const incomingAdditions: Record<string, unknown>[] = [];
+  candidates.forEach((repo, index) => {
+    // Setup without a branch must not disturb a previously configured entry.
+    const exists = (entry: RepoToMonitor) => repo.baseBranch
+      ? matchesMonitoredBranch(entry, repo.name, repo.baseBranch)
+      : entry.name.toLowerCase() === repo.name.toLowerCase();
+    if (previous.some(exists) || additions.some(exists)) return;
+    const raw = { ...(incoming[index] as Record<string, unknown> | undefined) };
+    if (previous.some(entry => entry.name.toLowerCase() === repo.name.toLowerCase())) {
+      for (const field of REPOSITORY_WIDE_FIELDS) delete raw[field];
+    }
+    additions.push(repo);
+    incomingAdditions.push(raw);
   });
-  return additions.length ? [...previous, ...additions] : previous;
+  if (!additions.length) return previous;
+  return [...previous, ...preserveRepoSettings(previous, additions, incomingAdditions)];
 }
 
 export async function loadReposWithAttachmentCapacity(configStore: RepoConfigStore) {

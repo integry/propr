@@ -1,5 +1,6 @@
 // Task queue metrics helper functions
 import { Redis } from 'ioredis';
+import { DURABLE_ISSUE_JOB, type IssueDispatchEnvelope } from './issueDispatchDelivery.js';
 import type { Job } from 'bullmq';
 import type {
     IssueJobData,
@@ -10,9 +11,17 @@ import type {
     MetricsUpdateOptions,
 } from './taskQueue.types.js';
 
+/** Descriptive queue telemetry only, never dispatch or authorization input. */
+export function issueQueueTelemetryData(job: Job<JobData> | undefined | null): Partial<IssueJobData> {
+    if (!job) return {};
+    if (job.name !== DURABLE_ISSUE_JOB) return job.data as IssueJobData;
+    const payload = (job.data as IssueDispatchEnvelope).payload;
+    return payload && typeof payload === 'object' ? payload as Partial<IssueJobData> : {};
+}
+
 export function getRepoFullName(job: Job<JobData> | undefined | null): string | null {
     if (!job?.data) return null;
-    const data = job.data as IssueJobData;
+    const data = issueQueueTelemetryData(job);
     if (data.repository) return data.repository;
     if (data.repoOwner && data.repoName) return `${data.repoOwner}/${data.repoName}`;
     return null;
@@ -25,7 +34,7 @@ function extractCostFromResult(result: JobResult | undefined): number {
 }
 
 function extractModel(result: JobResult | undefined, job: Job<JobData>): string {
-    const data = job.data as IssueJobData;
+    const data = issueQueueTelemetryData(job);
     return result?.claudeResult?.model || data?.modelName || 'unknown';
 }
 
@@ -43,7 +52,7 @@ export function buildAiMetrics(
 ): AiMetrics {
     const cost = extractCostFromResult(result);
     const parsedCost = typeof cost === 'string' ? parseFloat(cost) : cost;
-    const data = job.data as IssueJobData;
+    const data = issueQueueTelemetryData(job);
 
     return {
         timestamp: job.timestamp,
@@ -94,7 +103,7 @@ export async function updateFailedMetrics(
     await metricsRedis.incr('metrics:jobs:failed');
     await metricsRedis.incr(`metrics:daily:${dateKey}:failed`);
     if (job?.timestamp) {
-        const data = job.data as IssueJobData;
+        const data = issueQueueTelemetryData(job);
         const aiMetrics: AiMetrics = {
             timestamp: job.timestamp,
             cost: 0,

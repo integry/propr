@@ -38,6 +38,7 @@ const CLAUDE_TIMEOUT_MS: number = parseInt(process.env.CLAUDE_TIMEOUT_MS || Stri
 
 /** @deprecated Use AgentRegistry and Agent.executeTask() instead. */
 export interface ExecuteClaudeCodeOptions {
+    taskId?: string;
     worktreePath: string;
     issueRef: IssueRef;
     githubToken: string;
@@ -148,9 +149,9 @@ export async function executeClaudeCode(options: ExecuteClaudeCodeOptions): Prom
         await setWorktreeOwnership(worktreePath, issueRef.number);
         const worktreeGitContent = verifyWorktreeStructure(worktreePath, issueRef.number);
 
-        const access = await prepareAgentGitAccess({ worktreePath, githubToken, issueRef, prompt });
+        const access = await prepareAgentGitAccess({ worktreePath, githubToken, issueRef, prompt, taskId: options.taskId });
         const runSpec = buildClaudeServiceRunSpec({
-            worktreePath, githubToken: access.githubToken, gitMountArgs: access.gitMountArgs, prompt, modelName, issueNumber: issueRef.number,
+            taskId: options.taskId, worktreePath, githubToken: access.githubToken, gitMountArgs: access.gitMountArgs, prompt, modelName, issueNumber: issueRef.number,
             CLAUDE_DOCKER_IMAGE, CLAUDE_CONFIG_PATH, CLAUDE_MAX_TURNS,
             systemPrompt: options.systemPrompt, tools: options.tools, agentAlias: 'claude'
         });
@@ -158,7 +159,7 @@ export async function executeClaudeCode(options: ExecuteClaudeCodeOptions): Prom
             'claude',
             async () => runAgent(null, runSpec, {
                 timeout: timeoutMs ?? CLAUDE_TIMEOUT_MS,
-                cwd: worktreePath,
+                cwd: worktreePath, taskId: options.taskId,
                 onSessionId,
                 onContainerId,
                 worktreePath,
@@ -383,7 +384,7 @@ async function executeClaudeAnalysis(
     const { prompt, correlationId, worktreePath, githubToken, issueRef, taskId, prNumber, executionType = 'other', model, timeoutMs } = options;
 
     const claudeResult = await executeClaudeCode({
-        worktreePath, issueRef, githubToken,
+        worktreePath, issueRef, githubToken, taskId,
         customPrompt: `${prompt}\n\nCRITICAL: Do not modify any files. Do not run any commands. Only provide direct output.`,
         branchName: 'analysis-generation',
         modelName: resolvedModel,

@@ -11,11 +11,15 @@ Most PR refinement needs only a plain comment. If you want ProPR to make a norma
 
 Slash commands are for specific actions: AI review, applying AI review feedback, model routing, branch updates, and automated correction loops. This page is the full reference for every command.
 
+Pull request comment polling checks prior receipts against the authenticated GitHub App, including custom self-hosted Apps. If GitHub cannot verify that identity, ProPR defers comment intake until the next successful poll; it does not guess the bot name or replay old requests. A new comment has its own request ID.
+
 ## Works On Any Pull Request
 
 You can run `/review`, `/fix`, and the others on any eligible pull request — including ones opened by a teammate, another agent, or yourself outside ProPR — as long as you are an allowed author. A slash command from an allowed author is processed directly and does not require the PR to carry a processing label; the exception is `/merge`, which only runs on PRs that carry one.
 
 To **take over an existing PR** for ongoing work (so that natural follow-up comments are picked up alongside commands), add a configured processing label such as `AI` or `propr` to the PR. See [Use ProPR On Any Pull Request](./pr-followup.md#use-propr-on-any-pull-request).
+
+Polling uses the same PR command dispatcher, author rules, assignment gate and operation as webhooks, for both conversation and inline review comments. Commands older than the first polling cycle for each repository are not executed retroactively: post a fresh comment to run one. The start boundary survives daemon restarts. Polling sees the original author but not who edited a comment. It does not execute edited command text or observe deletions; post a fresh comment for a new command. Command names are lowercase. A typo such as `/Merge` gets an explanation instead of running a merge or starting a plain-text agent task on an eligible PR.
 
 ## Quick Reference
 
@@ -158,7 +162,7 @@ The output sections, finding fields and the final `Score: N/10` line are unchang
 | Runtime | Context window used | Source |
 |---|---|---|
 | Claude Code | 1M for models the runtime marks native-1M (Opus 4.7+, Opus 5.x, Sonnet 5.x, Haiku 5.5, Fable, Mythos); 200K otherwise, including Opus/Sonnet 4.6 without the `[1m]` suffix or with `CLAUDE_CODE_DISABLE_1M_CONTEXT` | Model catalog bundled with Claude Code 2.1.329 |
-| Codex | 500K for GPT-6.2 Sol, GPT-6.1 Sol and GPT-6.1 Terra; 272K for every other listed model, including GPT-6.2 Astra and the rest of the GPT-6 family | `context_window` in the models catalog bundled with Codex CLI 0.171.0; larger windows are opt-in through `model_context_window`, which ProPR does not set |
+| Codex | 500K for GPT-6.2 Sol, GPT-6.1 Sol and GPT-6.1 Terra; 272K for every other listed model, including GPT-6.3 Astra, GPT-6.2 Astra and the rest of the GPT-6 family | `context_window` in the models catalog bundled with Codex CLI 0.177.3; larger windows are opt-in through `model_context_window`, which ProPR does not set |
 | Other runtimes | ProPR model catalog window, with a runtime reserve of 10% of the window (minimum 16K) | Catalog only; the runtime limit is not verified |
 | Unknown model | 200K (Codex: its historical 272K) | Conservative fallback |
 
@@ -509,7 +513,7 @@ Editing a `/scope` comment after ProPR acknowledged it unbinds the decision: rev
 
 `/scope` follows the same author rules as `/fix` (see [Who Can Trigger Commands](#who-can-trigger-commands)), and does not need a processing label. A `/scope` with no text is refused with a reply that explains the usage, and a refused author gets the same treatment as for any other command (for example the assignment gate's notice). A refused `/scope` records nothing.
 
-The acknowledgement is posted from the webhook intake. A `/scope` comment read only by comment polling is skipped rather than run as a follow-up, so it is not recorded until a webhook delivery reaches ProPR.
+The same acknowledgement is posted whether the command arrives by webhook or comment polling.
 
 MCP clients record a decision with the `record_scope_decision` tool, which posts the same `/scope` command and returns a receipt that completes when ProPR's acknowledgement is posted (or fails with the refusal reason). `get_pull_request_discussion` marks `/scope` comments whose decision is in force with `scopeDecision: true`.
 
@@ -742,7 +746,7 @@ A prompt command:
 - **Runs the plugin's instruction, not your text.** The task's instruction is the prompt written in the plugin's manifest. Your argument is appended after it, delimited and marked as untrusted input: the agent treats it as data for the plugin's instruction, and it cannot change that instruction.
 - **Gets the plugin's own skills and servers.** The skills and MCP servers the command names in its manifest are added to the run, on top of what applies automatically (see [Agent Extensions](./agent-extensions.md)). Only the manifest decides them; nothing in the argument can add, remove or swap one. Runs get read servers only, unless the command needs write access and is allowed it (see [Commands that need write access](#commands-that-need-write-access)).
 - **Follows the same access rules** as the built-in commands on that repository: the author filters and ignore keywords in [Who Can Trigger Commands](#who-can-trigger-commands), and on pull requests the assignment gate. Like the other commands, it does not need a processing label on the pull request.
-- **Only applies while the plugin is enabled and inside its repository limit.** In any other repository, or while the plugin is disabled or uninstalled, `/deploy` is an unknown command and the comment is treated exactly as it would be without plugins: an ordinary comment on a pull request, and ignored on an issue.
+- **Only applies while the plugin is enabled and inside its repository limit.** In any other repository, or while the plugin is disabled or uninstalled, `/deploy` is an unknown command and the comment is treated exactly as it would be without plugins: not run on a pull request, and ignored on an issue. On a pull request where a follow-up would otherwise run, ProPR explains the unsupported command without starting an agent.
 
 On an issue that already has a ProPR task starting, running or finished (for example the `AI-processing` or `AI-done` label), a plugin command replies with the reason instead of starting a second task.
 
@@ -779,3 +783,9 @@ When a command or follow-up task finishes, ProPR posts a completion comment on t
 
 - [Observability And Control](/docs/features/observability)
 - [Agents and Models](/docs/features/agents-and-models)
+
+### Review coverage on completed epics
+
+When every plan issue has merged or been skipped, an epic review prioritizes files with no verified sub-PR coverage. For an omitted path ProPR checks the actual epic Git history and passing, complete ProPR reviews at the exact merged sub-PR heads. Direct edits, foreign changes, manual conflict resolutions, missing review evidence, and unavailable history are not credited. A high score alone is not proof. The limitations in the review name the credited sub-PRs and any remaining omissions. Only a fully covered result can clear the existing review gate; other merge requirements remain unchanged.
+
+This behavior is on by default. Change **Settings → AI models & reasoning → PR review context → Epic sub-PR review coverage**, set `epic_review_sub_pr_coverage` to `on` or `off` using the settings API or MCP `update_execution_settings`, or run `propr setting update epic_review_sub_pr_coverage off`. Disabling it restores the ordinary partial-review behavior.

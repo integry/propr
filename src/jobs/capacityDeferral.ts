@@ -16,12 +16,13 @@ import * as bullmq from 'bullmq';
 import type { WorkerStateManager } from '@propr/core';
 import type { Logger } from 'pino';
 
-export type CapacityKind = 'repository' | 'agent';
+export type CapacityKind = 'repository' | 'agent' | 'subscription_usage';
 
 /** Job-data fields holding a wait's count and next retry time, per capacity kind. */
 export const CAPACITY_DEFERRAL_FIELDS = {
     repository: { deferrals: 'repositoryWorkflowDeferrals', retryAt: 'repositoryWorkflowRetryAt' },
     agent: { deferrals: 'agentCapacityDeferrals', retryAt: 'agentCapacityRetryAt' },
+    subscription_usage: { deferrals: 'subscriptionUsageDeferrals', retryAt: 'subscriptionUsageRetryAt' },
 } as const satisfies Record<CapacityKind, { deferrals: string; retryAt: string }>;
 
 const DEFERRAL_BASE_MS = 10_000;
@@ -44,6 +45,7 @@ export function capacityRefusalKind(error: unknown, isRepositoryRefusal: (error:
     if (isRepositoryRefusal(error)) return 'repository';
     const name = (error as { name?: unknown } | null)?.name;
     // By name: this module must not load `@propr/core` values (see above).
+    if (name === 'SubscriptionUsageWaitError') return 'subscription_usage';
     return name === 'AgentCapacityError' ? 'agent' : null;
 }
 

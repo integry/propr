@@ -9,7 +9,16 @@ import type { GitHubToken } from '../githubTypes.js';
 
 export type { GitHubToken };
 
+export interface IssueExecutionLifecycle {
+  bindTask(taskId: string): Promise<void>;
+  startWork(): Promise<void>;
+  finishRuntime(): Promise<void>;
+  candidateProviderRetry(error: unknown, terminationReason?: string): void;
+  waitForRateLimit(payload: IssueJobData, retryAt: number): Promise<void>;
+}
+
 export interface JobContext {
+  lifecycle?: IssueExecutionLifecycle;
   repositoryWorkflow?: import('@propr/core').ResolvedRepositoryWorkflow;
   jobId: string | undefined;
   jobName: string;
@@ -55,6 +64,7 @@ export interface LabelCheckResult {
 }
 
 export interface TaskCompletionParams {
+  dispatchManaged?: boolean;
   stateManager: WorkerStateManager;
   taskId: string;
   issueRef: IssueJobData;

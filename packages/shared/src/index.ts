@@ -606,6 +606,9 @@ export {
   AGENT_TANK_MODES,
   DEFAULT_AGENT_TANK_MODE,
   agentTankModeFromLegacyEnabled,
+  agentTankWindowKey,
+  type AgentTankAccountState,
+  type AgentTankUsageWindow,
   buildAgentTankSettingsRequest,
   isAgentTankMode,
   normalizeAgentTankMode,
@@ -720,3 +723,8 @@ export {
   isAutoResolveMergeConflictsMaxAttempts,
 } from './mergeConflictSettings.js';
 export * from './proprChannel.js';
+
+export type { GitHubTokenScope, RecordedGitHubTokenScope } from './gitHubTokenScope.js';
+export { normalizeEpicSubPrCoverage } from './epicReviewCoverage.js';
+
+export { DEFAULT_BRANCH_SELECTOR, matchesMonitoredBranch, selectMonitoredBranch } from './monitoredBranch.js';

@@ -3,10 +3,12 @@ import { up as epicQueueIssueStates } from '../src/db/migrations/20261112130000_
 import assert from 'node:assert/strict';
 import { after, beforeEach, mock, test } from 'node:test';
 import knex from 'knex';
+import type { PlanIssueScope } from '../src/config/planIssueStatusJournal.js';
 import { up } from '../src/db/migrations/20261003000000_add_epic_execution_queues.js';
 import { up as epicQueueFinalization } from '../src/db/migrations/20261003010000_add_epic_queue_finalization.js';
 import { up as epicQueueUseEpic } from '../src/db/migrations/20261003020000_add_epic_queue_use_epic.js';
 import { up as epicQueueParallel } from '../src/db/migrations/20261003030000_add_epic_queue_parallel.js';
+import { up as dispatchLedger } from '../src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
 import { up as epicQueueRecovery } from '../src/db/migrations/20261003040000_add_epic_queue_recovery_intent.js';
 
 /**
@@ -21,6 +23,10 @@ const finalizations: string[] = [];
 const log = { info() {}, warn() {}, error() {}, debug() {}, withCorrelation: () => log };
 const startIssue = async ({ issueNumber }: { issueNumber: number }) => { starts.push(issueNumber); };
 const deps = { startIssue, finalize: async (draftId: string) => { finalizations.push(draftId); return true; } };
+// These suites cover legacy finalization and labeling, not durable intake.
+await mock.module('../src/services/taskPlanning/durableEpicIssueStart.js', {
+  namedExports: { tryReserveDurableEpicIssue: async () => false },
+});
 await mock.module('../src/db/connection.js', { namedExports: { db: database } });
 await mock.module('../src/utils/logger.js', { defaultExport: log });
 await mock.module('../src/daemon/configLoader.js', { namedExports: { getPrimaryProcessingLabels: () => ['AI'] } });
@@ -33,8 +39,9 @@ await mock.module('../src/config/planIssueManager.js', { namedExports: {
     IN_REFINEMENT: 'in_refinement', REFINEMENT_PROCESSING: 'refinement_processing', MERGED: 'merged', CLOSED: 'closed' },
   getPlanIssuesByDraft: async () => [],
   // The real writer notifies the plan's queue after persisting the status.
-  updatePlanIssueStatus: async (repository: string, issueNumber: number, status: string) => {
-    await database('plan_issues').where({ repository, issue_number: issueNumber }).update({ status });
+  updatePlanIssueStatus: async (repository: string, issueNumber: number, status: string, { exact }: { exact?: PlanIssueScope } = {}) => {
+    const rows = database('plan_issues').where({ repository, issue_number: issueNumber });
+    if (!await (exact ? exact(rows) : rows).update({ status })) return false;
     const { advanceEpicQueue } = await import('../src/services/taskPlanning/epicExecutionQueue.js');
     await advanceEpicQueue({ draftId: 'draft', issueNumber, status: status as never }, deps);
     return true;
@@ -53,7 +60,7 @@ await database.schema.createTable('task_drafts', table => {
 });
 await database.schema.createTable('plan_issues', table => {
   table.increments('id'); table.string('draft_id'); table.string('repository'); table.integer('issue_number');
-  table.integer('pr_number'); table.string('status'); table.string('task_id');
+  table.integer('pr_number'); table.string('status'); table.string('task_id'); table.string('issue_dispatch_id');
 });
 await database.schema.createTable('task_history', table => {
   table.increments('history_id'); table.string('task_id'); table.string('state'); table.bigInteger('timestamp'); table.text('metadata');
@@ -65,6 +72,7 @@ await epicQueueParallel(database);
 await epicQueueRecovery(database);
 await epicQueueIssueStates(database);
 await blockedEvents(database);
+await dispatchLedger(database);
 after(async () => database.destroy());
 
 const repository = 'acme/repo';
@@ -74,6 +82,8 @@ beforeEach(async () => {
   await database('task_drafts').delete();
   await database('plan_issues').delete();
   await database('task_history').delete();
+  await database('issue_dispatch_jobs').delete();
+  await database('issue_dispatch_attempts').delete();
   await database('task_drafts').insert({ draft_id: 'draft', context_config: JSON.stringify({ epicLabel: 'base-epic' }) });
   await database('plan_issues').insert([10, 30].map(issue_number => ({ draft_id: 'draft', repository, issue_number, status: 'pending' })));
   starts.length = 0; finalizations.length = 0;
@@ -133,6 +143,50 @@ test('the stale-run reconcile still closes an ordinary finished run without a PR
   assert.equal(await planStatus(10), S.CLOSED);
   assert.equal((await getEpicExecutionQueue('draft'))?.cursor, 1);
   assert.deepEqual(starts.slice(0, 2), [10, 30]);
+});
+
+test('a completed first durable sibling cannot close the plan or advance its epic', async () => {
+  await createEpicExecutionQueue({ draftId: 'draft', repository, issues: [10, 30], advanceOn: 'terminal' });
+  await startEpicQueueHead('draft', deps);
+  await finishHeadRun(10, NO_PR_HISTORY);
+  await database('plan_issues').where({ issue_number: 10 }).update({ issue_dispatch_id: 'active-matrix-with-other-siblings' });
+  await reconcileEpicExecutionQueues({ ...deps, now: () => LATER });
+  assert.equal(await planStatus(10), S.PROCESSING);
+  assert.equal((await getEpicExecutionQueue('draft'))?.cursor, 0);
+  assert.deepEqual(starts, [10]);
+});
+
+test('a settled durable matrix that kept its first sibling task cannot be re-settled as legacy', async () => {
+  await createEpicExecutionQueue({ draftId: 'draft', repository, issues: [10, 30], advanceOn: 'terminal' });
+  await startEpicQueueHead('draft', deps);
+  await finishHeadRun(10, NO_PR_HISTORY);
+  await markEpicQueueHeadBlocked({ draftId: 'draft', issueNumber: 10 });
+  await database('issue_dispatch_attempts').insert({
+    id: 'settled-matrix', issue: 'github/issue/100', generation: 1, request_key: 'old', intent: '{}', settled_at: 20,
+  });
+  await database('issue_dispatch_jobs').insert({
+    id: 'first-child', dispatch_id: 'settled-matrix', execution_key: 'a', kind: 'execution', state: 'failed',
+    task_key: 'task-10', payload: '{}',
+  });
+  await reconcileEpicExecutionQueues({ ...deps, now: () => LATER });
+  assert.equal(await planStatus(10), S.PROCESSING);
+  assert.equal((await getEpicExecutionQueue('draft'))?.cursor, 0);
+  assert.ok(isAgentBlockedReason((await getEpicExecutionQueue('draft'))?.blockedReason));
+  assert.deepEqual(starts, [10]);
+});
+
+test('legacy history cannot close a new reservation or another draft for the same issue', async () => {
+  const { reconcileTerminalInProgressIssues } = await import('../src/webhook/planIssueTrigger.js');
+  await finishHeadRun(10, NO_PR_HISTORY);
+  const observed = await database('plan_issues').where({ issue_number: 10 }).first();
+  await database('plan_issues').insert({ draft_id: 'history', repository, issue_number: 10, status: 'processing', task_id: 'older-task' });
+  // Reservation wins after the sweep observed the legacy row but before its write.
+  await database('plan_issues').where({ id: observed.id }).update({ issue_dispatch_id: 'winning-reservation' });
+  assert.equal((await reconcileTerminalInProgressIssues(repository, [observed], log as never))[0].status, S.PROCESSING);
+  assert.deepEqual(await database('plan_issues').where({ issue_number: 10 }).orderBy('id').pluck('status'), [S.PROCESSING, S.PROCESSING]);
+  await database('plan_issues').where({ id: observed.id }).update({ issue_dispatch_id: null });
+  assert.equal((await reconcileTerminalInProgressIssues(repository, [observed], log as never))[0].status, S.CLOSED);
+  assert.deepEqual(await database('plan_issues').where({ issue_number: 10 }).orderBy('id').pluck('status'), [S.CLOSED, S.PROCESSING]);
 });
 
 test('a later run that settles normally clears the reason and the queue advances on merge', async () => {

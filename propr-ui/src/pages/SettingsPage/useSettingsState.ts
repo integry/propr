@@ -10,10 +10,10 @@ import {
   triggerReindexAll,
   AgentConfig, SummarizationSettings
 } from '../../api/proprApi';
-import { DEFAULT_MAX_PROVIDER_REPLACEMENTS, DEFAULT_REVIEW_CONTEXT_BUDGET_PERCENT, DEFAULT_REVIEW_REPOSITORY_ACCESS, type InstanceCatalogAgent } from '@propr/shared';
+import { DEFAULT_MAX_PROVIDER_REPLACEMENTS, type InstanceCatalogAgent } from '@propr/shared';
 import { getAgentTankSettings } from '../../api/revertApi';
 import { Settings, type AgentNetworkSettingName, type AgentNetworkValues, type AgentWatchdogSettingName } from './types';
-import { parseLoadedData, runLimitSettingsToSave } from './parseLoadedData';
+import { parseLoadedData, reviewSettings, runLimitSettingsToSave } from './parseLoadedData';
 import { useAgentTankSettings } from './useAgentTankSettings';
 import { useListManagement } from './useListManagement';
 import { isCommittedConfigWriteError } from '../../api/apiClient';
@@ -48,13 +48,7 @@ export function useSettingsState() {
     dashboard_summary_enabled: false,
     usage_tips_enabled: true,
     model_reasoning_level: '',
-    pr_review_model: '',
-    pr_review_prompt: '',
-    pr_review_context_enabled: true,
-    pr_review_context_model: '',
-    pr_review_max_context_tokens: 0,
-    pr_review_context_budget_percent: DEFAULT_REVIEW_CONTEXT_BUDGET_PERCENT,
-    pr_review_repository_access: DEFAULT_REVIEW_REPOSITORY_ACCESS,
+    ...reviewSettings({}),
     ultrafix_escalation_enabled: false,
     ultrafix_escalation_models: [],
     ultrafix_escalation_patience: 3,
@@ -163,6 +157,7 @@ export function useSettingsState() {
         pr_review_context_model: settingsToSave.pr_review_context_model,
         pr_review_max_context_tokens: settingsToSave.pr_review_max_context_tokens,
         pr_review_context_budget_percent: settingsToSave.pr_review_context_budget_percent,
+        epic_review_sub_pr_coverage: settingsToSave.epic_review_sub_pr_coverage,
         pr_review_repository_access: settingsToSave.pr_review_repository_access,
         ultrafix_escalation_enabled: settingsToSave.ultrafix_escalation_enabled,
         ultrafix_escalation_models: settingsToSave.ultrafix_escalation_models.filter(Boolean),
