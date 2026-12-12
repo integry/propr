@@ -98,13 +98,16 @@ type TerminalDispatchResult = { state: 'completed' | 'failed'; reason: string };
 const interruptedResult: TerminalDispatchResult = { state: 'failed', reason: 'worker_interrupted_and_reconciled' };
 type TaskPrResult = { status?: unknown; prCreated?: unknown; prNumber?: unknown; prUrl?: unknown; claudeSuccess?: unknown; terminalReason?: unknown };
 
-function readTaskPrResult(value: unknown): TaskPrResult {
+function readTaskResult(value: unknown): { pr: TaskPrResult; terminalReason?: unknown } {
     try {
-        const metadata = typeof value === 'string' ? JSON.parse(value) : value;
-        const pr = (metadata as { prResult?: unknown } | null)?.prResult;
-        return pr && typeof pr === 'object' ? pr : {};
-    } catch { return {}; }
+        const metadata = (typeof value === 'string' ? JSON.parse(value) : value) as { prResult?: unknown; terminalReason?: unknown } | null;
+        const pr = metadata?.prResult;
+        return { pr: pr && typeof pr === 'object' ? pr : {}, terminalReason: metadata?.terminalReason };
+    } catch { return { pr: {} }; }
 }
+
+const exitedWithdrawal = (row: RecoveryRow) => row.kind === 'execution' && row.task_key && row.reason === 'withdrawal_interrupted'
+    && row.claim_token === row.last_finished_claim && row.runtime_started_at === null && row.runtime_stopped_at === null;
 
 function exactPublishedPullRequest(pr: TaskPrResult, repository: string): number | null {
     if (pr.prCreated !== true || typeof pr.prNumber !== 'number' || !Number.isSafeInteger(pr.prNumber)
@@ -115,8 +118,10 @@ function exactPublishedPullRequest(pr: TaskPrResult, repository: string): number
 }
 
 function recoveredTaskResult(state: RecoveredIssueTaskEvidence['state'], metadata: unknown, repository: string): TerminalDispatchResult {
-    const pr = readTaskPrResult(metadata);
-    const number = state === 'cancelled' ? null : exactPublishedPullRequest(pr, repository);
+    const { pr, terminalReason } = readTaskResult(metadata);
+    if (state === 'cancelled') return terminalReason === 'cancelled_issue_closed'
+        ? { state: 'failed', reason: terminalReason } : interruptedResult;
+    const number = exactPublishedPullRequest(pr, repository);
     if (number) {
         if (state === 'completed' && (pr.status === 'complete_with_pr' || pr.status === 'partial_with_pr')) {
             return { state: 'completed', reason: `${pr.status}:${number}` };
@@ -166,6 +171,9 @@ async function settleInterruptedTask(db: Knex, row: RecoveryRow, taskEvidence: R
                 return 'held';
             }
         }
+        // Preserve the guard's no-launch proof for a later explicit relabel
+        // without downgrading an already recorded issue closure to a retry.
+        if (outcome.reason === 'cancelled_issue_closed' && exitedWithdrawal(row)) outcome = { state: 'failed', reason: 'preflight: cancelled_issue_closed' };
         if (outcome === interruptedResult && row.reason === 'withdrawal_interrupted') outcome = { state: 'failed', reason: row.reason };
         await exact(trx, row).update({ ...outcome, claim_token: null });
         return 'settled';
@@ -212,10 +220,7 @@ export async function recoverInterruptedIssueDispatch(
     // A guard that returned a positive exit receipt has relinquished every
     // worker write on this claim. Reconcile only the task it may have created,
     // even if the worker has since taken another job or changed namespaces.
-    if (row.kind === 'execution' && row.task_key && row.reason === 'withdrawal_interrupted'
-        && row.claim_token === row.last_finished_claim && row.runtime_started_at === null && row.runtime_stopped_at === null) {
-        return recoverChild(db, row, dependencies.prepareTask);
-    }
+    if (exitedWithdrawal(row)) return recoverChild(db, row, dependencies.prepareTask);
     const process = await (dependencies.workerStatus ?? workerStatus)(row);
     const resolution = attestedResolution(row);
     if (process === 'alive') return 'live';

@@ -138,6 +138,34 @@ test('only an exact no-launch withdrawal exit permits reconciliation while the w
     });
 });
 
+test('an interrupted guard retains a cancelled task’s exact issue-closed receipt, not just its exit', async t => {
+    const { db, dispatch, child } = await fixture(t);
+    const owner = await child();
+    await db('task_history').insert({ task_id: 'task', state: 'cancelled', metadata: JSON.stringify({ terminalReason: 'cancelled_issue_closed' }) });
+    assert.ok(await dispatch.finish(owner, 'withdrawal_interrupted', 'task'));
+    assert.equal(await recoverInterruptedIssueDispatch(db, owner, {
+        workerStatus: async () => 'alive', prepareTask: async () => assert.fail('the SQL cancellation is already durable'),
+    }), 'settled');
+    assert.deepEqual(await db('issue_dispatch_jobs').where({ id: owner.jobId }).first('state', 'reason'), {
+        state: 'failed', reason: 'preflight: cancelled_issue_closed',
+    });
+});
+
+test('restart retains a recovered issue closure only for explicit cancellation evidence', async t => {
+    for (const [label, state, terminalReason, reason] of [
+        ['closed', 'cancelled', 'cancelled_issue_closed', 'cancelled_issue_closed'],
+        ['other withdrawal', 'cancelled', 'cancelled_label_removed', 'worker_interrupted_and_reconciled'],
+        ['failed, not cancelled', 'failed', 'cancelled_issue_closed', 'worker_interrupted_and_reconciled'],
+    ] as const) await t.test(label, async subtest => {
+        const { db, child } = await fixture(subtest);
+        const owner = await child();
+        assert.equal(await recoverInterruptedIssueDispatch(db, owner, {
+            workerStatus: stopped, prepareTask: async () => ({ state, metadata: { terminalReason } }),
+        }), 'settled');
+        assert.deepEqual(await db('issue_dispatch_jobs').where({ id: owner.jobId }).first('state', 'reason'), { state: 'failed', reason });
+    });
+});
+
 test('a withdrawal checkpoint cannot be issued over a launched runtime', async t => {
     const { db, dispatch, child } = await fixture(t);
     const owner = await child();
