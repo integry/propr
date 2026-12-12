@@ -5,7 +5,7 @@ import { ManagedLogSpool, digest, type LogIdentity, type Cursor } from './manage
 import { PinnedDirectory } from './privateDirectory.js';
 import { assertProviderOwner, isProviderOwnershipError } from './providerOwnership.js';
 
-export type DiagnosticProvider = 'codex' | 'claude' | 'antigravity' | 'opencode' | 'vibe' | 'pi';
+export type DiagnosticProvider = 'codex' | 'claude' | 'antigravity' | 'opencode' | 'vibe' | 'pi' | 'grok';
 // Exact structural allowlists. No glob of an entire home; no repository paths.
 const files: Record<DiagnosticProvider, RegExp> = {
     codex: /^(?:log\/codex-tui\.log|(?:sessions|archived_sessions)\/\d{4}\/\d{2}\/\d{2}\/rollout-[\w.-]+\.jsonl)$/,
@@ -13,6 +13,7 @@ const files: Record<DiagnosticProvider, RegExp> = {
     opencode: /^log\/[\w.-]+\.log$/,
     vibe: /^logs\/session\/[\w.-]+\/messages\.jsonl$/,
     // Host-run Pi sessions only: ProPR runs keep theirs in a disposable in-container dir.
+    grok: /$a/,
     pi: /^sessions\/--[^/]+--\/[\w.-]+\.jsonl$/,
     antigravity: /^antigravity-cli\/(?:log\/[\w.-]+\.log|brain\/[\w.-]+\/\.system_generated\/logs\/transcript\.jsonl)$/,
 };
@@ -20,13 +21,14 @@ const protectedFiles: Record<DiagnosticProvider, RegExp> = {
     codex: /^(?:state_\d+|logs_\d+)\.sqlite(?:-wal|-shm)?$/,
     claude: /^history\.jsonl$/,
     opencode: /^opencode\.db(?:-wal|-shm)?$/,
-    antigravity: /$a/, vibe: /$a/, pi: /$a/,
+    grok: /\.sqlite(?:-wal|-shm)?$/, antigravity: /$a/, vibe: /$a/, pi: /$a/,
 };
 const directories: Record<DiagnosticProvider, RegExp> = {
     codex: /^(?:log|sessions|archived_sessions|(?:sessions|archived_sessions)\/\d{4}(?:\/\d{2}){0,2})$/,
     claude: /^(?:debug|projects|projects\/[^/]+|projects\/[^/]+\/[\w.-]+(?:\/subagents)?)$/,
     opencode: /^log$/,
     vibe: /^(?:logs|logs\/session|logs\/session\/[\w.-]+)$/,
+    grok: /$a/,
     pi: /^(?:sessions|sessions\/--[^/]+--)$/,
     antigravity: /^(?:antigravity-cli|antigravity-cli\/log|antigravity-cli\/brain|antigravity-cli\/brain\/[\w.-]+(?:\/\.system_generated(?:\/logs)?)?)$/,
 };

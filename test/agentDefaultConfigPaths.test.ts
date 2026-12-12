@@ -36,6 +36,7 @@ const HOST_DIRS: Record<AgentType, string> = {
     opencode: `${HOST}/.config/opencode`,
     vibe: `${HOST}/.vibe`,
     pi: `${HOST}/.pi/agent`,
+    grok: `${HOST}/.grok`,
 };
 const ENV_KEYS = [
     'HOME', 'PROPR_CONTAINERIZED', 'PROPR_MANAGED_CREDENTIALS_DIR', 'HOST_OPENCODE_DATA_DIR', 'CLAUDE_JSON_PATH',

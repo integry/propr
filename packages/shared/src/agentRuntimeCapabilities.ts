@@ -43,10 +43,11 @@ export const AGENT_RUNTIME_CAPABILITIES: Readonly<Record<AgentType, Readonly<Age
   // Vibe registers staged bundles through its own `skill` tool (VIBE_SKILL_PATHS).
   vibe: { extensions: true, proprMcp: true, skills: 'native' },
   // Pi loads each staged bundle through `--skill <path>` and a generated `mcp.json`.
+  grok: NONE,
   pi: { extensions: true, proprMcp: true, skills: 'native' },
 };
 
-const RUNTIME_LABELS: Record<AgentType, string> = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', opencode: 'OpenCode', vibe: 'Vibe', pi: 'Pi' };
+const RUNTIME_LABELS: Record<AgentType, string> = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', opencode: 'OpenCode', vibe: 'Vibe', pi: 'Pi', grok: 'Grok' };
 
 const isAgentType = (value: unknown): value is AgentType => typeof value === 'string' && Object.hasOwn(AGENT_RUNTIME_CAPABILITIES, value);
 

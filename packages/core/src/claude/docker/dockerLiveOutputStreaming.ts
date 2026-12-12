@@ -27,7 +27,7 @@ export function startLiveOutputStreaming(
     const { taskId, streamToRedis, streamStderrToRedis, streamExtraOutput, stripAnsi, onOverflow, onActivity, onTranscriptRecord } = options;
     if (!streamToRedis || !taskId) return null;
     const provider = options.agentRun?.spec.profile.agentType ?? options.diagnostics?.provider;
-    const stamp = provider === 'pi' || provider === 'claude';
+    const stamp = provider === 'pi' || provider === 'grok' || provider === 'claude';
     const log = new LiveOutputLog(taskId, { reset: true, onOverflow,
         transformRecord: stamp ? line => stampOutputReceipt(stripAnsi ? stripAnsiCodes(line) : line) : stripAnsi ? stripAnsiCodes : undefined,
     });

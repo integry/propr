@@ -6,6 +6,7 @@ import { AGENT_MODELS, getAntigravityCompatibilityRoute } from '@propr/shared';
 // Codex login accounts may not offer API-only nano models, so prefer Luna.
 const PROBE_MODELS: Record<Exclude<AgentConfig['type'], 'pi'>, string[]> = {
   claude: ['claude-haiku-5-5', 'claude-haiku-4-5-20251001', ...AGENT_MODELS.claude.map(model => model.id).filter(id => id.includes('sonnet'))],
+  grok: ['grok-4.7'],
   codex: ['gpt-6-luna', 'gpt-5.6-luna', 'gpt-5.3-codex-spark', 'gpt-5.4-mini', 'gpt-5.4-nano', 'gpt-5-nano', 'gpt-5-mini', 'gpt-6.1-sol', 'gpt-6-sol', 'gpt-5.6-sol'],
   antigravity: ['antigravity-gemini-4-hydrogen', 'antigravity-gemini-4-neon', 'antigravity-gemini-4-carbon'],
   opencode: ['opencode-deepseek-v4.1-flash-free', 'opencode-nemotron-3.5-lightning-free', 'opencode-big-pickle', ...AGENT_MODELS.opencode.map(model => model.id)],

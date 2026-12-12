@@ -117,3 +117,23 @@ test('Claude keeps account onboarding but excludes project commands and MCP sett
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).claudeApi, true);
   assert.deepEqual(JSON.parse(readFileSync(join(source, '.claude.json'), 'utf8')), profile);
 }));
+
+test('Grok copies only auth.json without copying database or config files', () => fixture(root => {
+  const source = join(root, 'grok');
+  mkdirSync(source);
+  const auth = '{"https://auth.x.ai::test":{"key":"test-key","user_id":"test-user"}}';
+  writeFileSync(join(source, 'auth.json'), auth, { mode: 0o600 });
+  writeFileSync(join(source, 'grok.db'), 'sqlite-data');
+  writeFileSync(join(source, 'config.json'), '{"theme":"dark"}');
+  const file = join(root, 'config.json');
+  writeFileSync(file, JSON.stringify({ agents: [{ provider: 'grok', configPath: source }] }));
+  prepareAgentTankRuntime(file);
+  const home = JSON.parse(readFileSync(file, 'utf8')).agents[0].configPath;
+  assert.deepEqual(readdirSync(home), ['auth.json']);
+  assert.equal(statSync(join(home, 'auth.json')).mode & 0o777, 0o600);
+  assert.equal(readFileSync(join(home, 'auth.json'), 'utf8'), auth);
+  writeFileSync(join(home, 'auth.json'), 'mutated');
+  assert.equal(readFileSync(join(source, 'auth.json'), 'utf8'), auth);
+  assert.equal(existsSync(join(home, 'grok.db')), false);
+  assert.equal(existsSync(join(home, 'config.json')), false);
+}));

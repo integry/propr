@@ -10,6 +10,7 @@ import { pathToFileURL } from 'node:url';
 export const PROVIDER_FILES = Object.freeze({
   claude: ['.credentials.json'],
   codex: ['auth.json'],
+  grok: ['auth.json'],
   agy: ['antigravity-cli/antigravity-oauth-token', 'antigravity-cli/cache/onboarding.json'],
 });
 export const CLAUDE_PROFILE_KEYS = Object.freeze(['hasCompletedOnboarding', 'lastOnboardingVersion', 'oauthAccount', 'userID']);

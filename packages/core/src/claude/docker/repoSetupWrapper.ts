@@ -14,6 +14,7 @@ const ENTRYPOINT_PATHS: Record<AgentType, string> = {
     antigravity: '/home/node/antigravity-entrypoint.sh',
     opencode: '/home/node/opencode-entrypoint.sh',
     vibe: '/home/node/vibe-entrypoint.sh',
+    grok: '/opt/propr/grok-entrypoint.sh',
     pi: '/opt/propr/pi-entrypoint.sh'
 };
 
@@ -23,6 +24,7 @@ const GIT_IDENTITIES: Record<AgentType, { name: string; email: string }> = {
     antigravity: { name: 'ProPR Antigravity Bot', email: 'antigravity-bot@propr.dev' },
     opencode: { name: 'ProPR OpenCode Bot', email: 'opencode-bot@propr.dev' },
     vibe: { name: 'ProPR Vibe Bot', email: 'vibe-bot@propr.dev' },
+    grok: { name: 'ProPR Grok Bot', email: 'grok-bot@propr.dev' },
     pi: { name: 'ProPR Pi Bot', email: 'pi-bot@propr.dev' }
 };
 

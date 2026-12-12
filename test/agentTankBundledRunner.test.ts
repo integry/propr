@@ -248,6 +248,12 @@ test('credential directories are mounted read-only at the initialized agent runt
     assert.deepEqual(command.slice(-2), ['propr-agent-tank', CONTAINER_CONFIG_FILE]);
 });
 
+test('Grok mounts the configured subscription store for bundled usage', async () => {
+    configuredAgents = [agent({ alias: 'work', type: 'grok', configPath: secondaryClaudeHome })];
+    await refreshBundledStatuses();
+    assert.ok(dockerRuns[0].includes(mountSpec(secondaryClaudeHome, '/home/node/.grok')));
+});
+
 test('unsupported providers are left out rather than failing the whole run', async () => {
     configuredAgents = [
         agent({ alias: 'opencode', type: 'opencode', configPath: claudeHome }),

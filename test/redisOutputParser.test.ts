@@ -9,6 +9,19 @@ after(async () => {
     await db.destroy();
 });
 
+test('Grok chunks, tool updates and final token usage reach the task timeline', () => {
+    const parsed = parseRedisOutput([
+        { type: 'thought', data: 'Considering feedback' },
+        { type: 'tool_call', toolCallId: 't1', toolName: 'read_file', rawInput: { path: 'main.ts' } },
+        { type: 'tool_call_update', toolCallId: 't1', status: 'completed', rawOutput: 'ok' },
+        { type: 'text', data: 'Review ' }, { type: 'text', data: 'complete.' },
+        { type: 'end', stopReason: 'end_turn', usage: { output_tokens: 7 } },
+    ].map(event => JSON.stringify(event)));
+    assert.deepEqual(parsed.events.map(event => event.type), ['thought', 'tool_use', 'tool_result', 'thought']);
+    assert.equal(parsed.events.at(-1)?.content, 'Review complete.');
+    assert.equal(parsed.tokenUsage?.output_tokens, 7);
+});
+
 test('parseRedisOutput normalizes Antigravity stream JSON events', () => {
     const parsed = parseRedisOutput([
         JSON.stringify({ type: 'init', timestamp: '2026-06-05T13:00:00.000Z', session_id: 'session-1', model: 'antigravity-gemini-3-pro-preview' }),
