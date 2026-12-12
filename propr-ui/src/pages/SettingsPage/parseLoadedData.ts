@@ -34,6 +34,7 @@ interface SettingsApiData {
   dashboard_summary_enabled?: boolean;
   model_reasoning_level?: string;
   pr_review_model?: string;
+  pr_review_use_panel?: boolean;
   pr_review_prompt?: string;
   pr_review_context_enabled?: boolean;
   pr_review_context_model?: string;
@@ -45,6 +46,9 @@ interface SettingsApiData {
   ultrafix_escalation_models?: string[];
   ultrafix_escalation_patience?: number;
   ultrafix_escalation_max_reasoning_levels?: number;
+  ultrafix_review_panel_size?: number;
+  ultrafix_review_models?: string[];
+  ultrafix_review_exclude_author?: boolean;
   ultrafix_rating_goal?: number;
   ultrafix_max_cycles?: number;
   ultrafix_pause_seconds?: number;
@@ -145,6 +149,7 @@ export function runLimitSettingsToSave(settings: Settings) {
 export function reviewSettings(settingsData: SettingsApiData) {
   return {
     pr_review_model: settingsData.pr_review_model || '',
+    pr_review_use_panel: settingsData.pr_review_use_panel === true,
     pr_review_prompt: settingsData.pr_review_prompt || '',
     pr_review_context_enabled: settingsData.pr_review_context_enabled ?? true,
     pr_review_context_model: settingsData.pr_review_context_model || '',
@@ -163,6 +168,9 @@ function ultrafixSettings(settingsData: SettingsApiData) {
     ultrafix_escalation_models: settingsData.ultrafix_escalation_models ?? [],
     ultrafix_escalation_patience: settingsData.ultrafix_escalation_patience ?? 3,
     ultrafix_escalation_max_reasoning_levels: settingsData.ultrafix_escalation_max_reasoning_levels ?? 2,
+    ultrafix_review_panel_size: settingsData.ultrafix_review_panel_size ?? 1,
+    ultrafix_review_models: settingsData.ultrafix_review_models ?? [],
+    ultrafix_review_exclude_author: settingsData.ultrafix_review_exclude_author ?? true,
     ultrafix_rating_goal: settingsData.ultrafix_rating_goal ?? 7,
     ultrafix_max_cycles: settingsData.ultrafix_max_cycles ?? 5,
     ultrafix_pause_seconds: settingsData.ultrafix_pause_seconds ?? 60,

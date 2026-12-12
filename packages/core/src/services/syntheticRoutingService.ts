@@ -10,11 +10,13 @@ import logger from '../utils/logger.js';
 import { estimateTokens } from '../utils/tokenCalculation.js';
 import { SyntheticPoolExhaustedError, addKnownCost, analysisAttemptCost, isCapacityWaitFailure, isNonRetryableSyntheticFailure, withAnalysisSpend, type BeginSyntheticRoutingOptions, type SyntheticMemberDiagnostic, type SyntheticPhysicalSelection, type SyntheticRoutingServiceOptions, type SyntheticUsageSnapshotProvider } from './syntheticRoutingTypes.js';
 import { AliasSpecificAgentTankSnapshotProvider } from './syntheticUsageSnapshotProvider.js';
+import { inspectSyntheticUsage } from './syntheticUsageHeadroom.js';
 import { AgentCapacityError, agentAliasHasCapacity } from '../agents/agentCapacity.js';
 import { chooseMemberWithCapacity, type CapacityCandidate } from './syntheticCapacitySelection.js';
 
 export * from './syntheticRoutingTypes.js';
 export { AliasSpecificAgentTankSnapshotProvider } from './syntheticUsageSnapshotProvider.js';
+export { inspectSyntheticUsage } from './syntheticUsageHeadroom.js';
 
 const DEFAULT_OUTPUT_RESERVE_TOKENS = 16_000;
 
@@ -276,23 +278,9 @@ export class SyntheticRoutingService {
     const hardLimit = getModelHardLimit(`${member.directAgentAlias}:${member.model}`);
     if (session.requiredTokens > hardLimit) return reject(`context window ${hardLimit} is below required ${session.requiredTokens} tokens`);
 
-    let headroom = 1;
-    if (member.usageLimits) {
-      const snapshot = await this.usageProvider.getSnapshot(member.directAgentAlias);
-      if (!snapshot) return reject('fresh alias-specific usage data unavailable');
-      const headrooms: number[] = [];
-      if (member.usageLimits.sessionMaxPercent !== undefined) {
-        if (snapshot.sessionPercent === undefined) return reject('session usage is unavailable');
-        if (snapshot.sessionPercent >= member.usageLimits.sessionMaxPercent) return reject('session usage cap reached');
-        headrooms.push((member.usageLimits.sessionMaxPercent - snapshot.sessionPercent) / member.usageLimits.sessionMaxPercent);
-      }
-      if (member.usageLimits.weeklyMaxPercent !== undefined) {
-        if (snapshot.weeklyPercent === undefined) return reject('weekly usage is unavailable');
-        if (snapshot.weeklyPercent >= member.usageLimits.weeklyMaxPercent) return reject('weekly usage cap reached');
-        headrooms.push((member.usageLimits.weeklyMaxPercent - snapshot.weeklyPercent) / member.usageLimits.weeklyMaxPercent);
-      }
-      headroom = headrooms.length ? Math.min(...headrooms) : 1;
-    }
+    const usage = await inspectSyntheticUsage(member, this.usageProvider);
+    if ('reason' in usage) return reject(usage.reason);
+    const { headroom } = usage;
 
     return {
       diagnostic: { memberId: member.id, directAgentAlias: member.directAgentAlias, model: member.model, eligible: true, reason: 'eligible' },
