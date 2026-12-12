@@ -151,15 +151,27 @@ test('local evidence blocks an empty queue with a stopped parent and no authorit
 const redisPort = Number(process.env.PROPR_TEST_REDIS_PORT
     ?? (process.env.PROPR_REQUIRE_REDIS_INTEGRATION === '1' ? process.env.REDIS_PORT ?? 6379 : undefined));
 const redisHost = process.env.REDIS_HOST ?? '127.0.0.1';
+async function cliDeployment(t: TestContext) {
+    const { db, filename } = await setup(t);
+    const queue = new Queue('test-dispatch-cutover-' + randomUUID(), { connection: { host: redisHost, port: redisPort } });
+    t.after(async () => { await queue.obliterate({ force: true }); await queue.close(); });
+    const env = { ...process.env, DB_FILENAME: filename, REDIS_HOST: redisHost, REDIS_PORT: String(redisPort), GITHUB_ISSUE_QUEUE_NAME: queue.name };
+    const cli = async (...args: string[]) => JSON.parse((await promisify(execFile)(process.execPath, ['--import', 'tsx',
+        new URL('../../../scripts/issue-dispatch-cutover.ts', import.meta.url).pathname, ...args], { env })).stdout);
+    const flags = ['--all-instances-stopped', '--all-executions-reconciled'];
+    return { db, queue, cli, flags };
+}
+
+async function seedHeldRefusal(db: ReturnType<typeof knex>) {
+    await db('issue_dispatch_attempts').insert({ id: 'refused', issue: 'example#1', generation: 1, request_key: 'r', intent: '{}', settled_at: 20 });
+    const report = { dispatch_id: 'refused', repository: 'owner/repo', issue_number: 1, reason: 'disk', send_claim: randomUUID() };
+    await db('issue_dispatch_refusal_reports').insert(report);
+    return report;
+}
+
 test('operator CLI describes, activates and rolls back only an isolated paused SQLite/BullMQ deployment',
     { skip: !redisPort, timeout: 30_000 }, async t => {
-        const { db, filename } = await setup(t);
-        const queue = new Queue('test-dispatch-cutover-' + randomUUID(), { connection: { host: redisHost, port: redisPort } });
-        t.after(async () => { await queue.obliterate({ force: true }); await queue.close(); });
-        const env = { ...process.env, DB_FILENAME: filename, REDIS_HOST: redisHost, REDIS_PORT: String(redisPort), GITHUB_ISSUE_QUEUE_NAME: queue.name };
-        const cli = async (...args: string[]) => JSON.parse((await promisify(execFile)(process.execPath, ['--import', 'tsx',
-            new URL('../../../scripts/issue-dispatch-cutover.ts', import.meta.url).pathname, ...args], { env })).stdout);
-        const flags = ['--all-instances-stopped', '--all-executions-reconciled'];
+        const { db, queue, cli, flags } = await cliDeployment(t);
         assert.equal((await cli()).mode, 'legacy');
         await assert.rejects(cli('activate', ...flags), /Command failed/);
         assert.equal(await readIssueDispatchMode(db), 'legacy');
@@ -188,15 +200,20 @@ test('operator CLI describes, activates and rolls back only an isolated paused S
         assert.equal((await cli('retire-parent', claim.dispatchId, claim.jobId, claim.claim, 'incident-3', ...flags)).state, 'attested');
         assert.equal((await cli('status')).heldClaims[0].attestedResolution, 'retire_parent');
         assert.equal(await recoverInterruptedIssueDispatch(db, held, { prepareTask: async () => assert.fail('parent has no task') }), 'settled');
-        const report = { dispatch_id: claim.dispatchId, repository: 'org/repo', issue_number: 12, reason: 'disk', send_claim: randomUUID() };
-        await db('issue_dispatch_refusal_reports').insert(report);
+        assert.equal(await queue.isPaused(), true, 'operator attestation never resumes application intake');
+    });
+
+test('refusal CLI requires a paused queue and the exact fingerprint from read-only status',
+    { skip: !redisPort, timeout: 30_000 }, async t => {
+        const { db, queue, cli, flags } = await cliDeployment(t);
+        await db('issue_dispatch_mode').update({ mode: 'durable' });
+        const report = await seedHeldRefusal(db);
         const [refusal] = (await cli('status')).heldRefusals;
-        assert.equal(refusal.dispatchId, claim.dispatchId);
+        assert.equal(refusal.dispatchId, report.dispatch_id);
         assert.ok(!JSON.stringify(refusal).includes(report.send_claim));
         const args = ['attest-refusal-not-sent', refusal.dispatchId, refusal.claim, 'incident-4', ...flags];
         assert.throws(() => parseCutoverArgs(args.slice(0, -1)));
         assert.throws(() => parseCutoverArgs([...args, '--force']));
-        await queue.resume();
         await assert.rejects(cli(...args), /Pause the issue queue/);
         await queue.pause();
         assert.equal((await cli(...args)).state, 'non_delivery_attested');
@@ -259,9 +276,7 @@ test('a refusal non-delivery proof permits one exact claim rotation, not automat
     const { db } = await setup(t);
     const { attestRefusalNotSent, inspectHeldRefusals, publishIssueDispatchRefusalReports } =
         await import('../src/services/issueDispatchRefusalOutbox.js');
-    await db('issue_dispatch_attempts').insert({ id: 'refused', issue: 'example#1', generation: 1, request_key: 'r', intent: '{}', settled_at: 20 });
-    const report = { dispatch_id: 'refused', repository: 'owner/repo', issue_number: 1, reason: 'disk', send_claim: randomUUID() };
-    await db('issue_dispatch_refusal_reports').insert(report);
+    const report = await seedHeldRefusal(db);
     const [held] = await inspectHeldRefusals(db);
     const input = { ...held, reference: ' incident-2 ' };
     assert.equal(await attestRefusalNotSent(db, input), false, 'legacy protocol');
