@@ -38,6 +38,12 @@ const sha = (key) => "sha256:" + ({app:"a",agent:"b",ui:"c",docs:"d"}[key] || "0
 fs.appendFileSync(path.join(root, "calls"), JSON.stringify(args) + "\\n");
 const output = s => process.stdout.write(s + "\\n");
 if (args[0] === "info") output("linux/x86_64");
+else if (args[0] === "manifest") {
+  // A platform child is not the cached manifest-list digest. No buildx fallback.
+  output(JSON.stringify([{Ref:"docker.io/propr/app@" + sha("child"), Descriptor:{
+    digest:sha("child"), platform:{os:"linux", architecture:"amd64"},
+  }}]));
+} else if (args[0] === "buildx") process.exit(1);
 else if (args[0] === "ps") {
   if (args.includes("{{.ID}}")) state.forEach(s => output(s.id));
   else if (args.includes("{{.Names}}")) {
@@ -46,6 +52,7 @@ else if (args[0] === "ps") {
   } else state.forEach(s => output("propr-" + s.service + "\\trunning\\tUp\\t"));
 } else if (args[0] === "pull") {
   const key = args.at(-1).split("/").at(-1).split(":")[0];
+  if (args.at(-1).includes("@")) process.exit(1); // registry unavailable after preflight
   if (defect === "missing" && key === "agent") process.exit(1);
   output("Digest: " + sha(defect === "pointer" && args.at(-1) === "propr/app:dev" ? "ui" : key));
 } else if (args[0] === "image") {
@@ -89,7 +96,7 @@ else if (args[0] === "ps") {
     writeFileSync(join(root, "calls"), "");
     const result = spawnSync(process.execPath, ["--import", "tsx", entry, "start", "--root", root, "--no-tui", "--restart", ...args], {
       encoding: "utf8", timeout: 60_000, env: {
-        PATH: path, HOME: join(root, "home"), NODE_ENV: "test", TEST_DEFECT: defect, PROPR_SKIP_REMOTE_IMAGE_CHECK: "1",
+        PATH: path, HOME: join(root, "home"), NODE_ENV: "test", TEST_DEFECT: defect,
       },
     });
     assert.equal(result.status, ok ? 0 : 1, result.stdout + "\n" + result.stderr);
@@ -111,6 +118,7 @@ test("actual CLI switches stable → dev, restarts by digest, guards rollback an
   const { calls } = f.start(["--channel", "dev"]);
   assert.equal(calls.filter(a => a[0] === "pull" && a[1] === "propr/app:dev").length, 1);
   assert.ok(calls.findIndex(a => a[0] === "stop") > calls.findIndex(a => a[0] === "pull" && a[1].startsWith("propr/docs:dev-")));
+  assert.equal(calls.some(a => ["manifest", "buildx"].includes(a[0]) || (a[0] === "pull" && a.at(-1)?.includes("@"))), false);
   const pin = `propr/agent:dev-${revision}@${digest("b")}`;
   for (const service of ["worker", "daemon", "indexing-worker", "api"]) {
     const run = calls.find(a => a[0] === "run" && a.includes("propr-" + service));
@@ -127,6 +135,8 @@ test("actual CLI switches stable → dev, restarts by digest, guards rollback an
   const restart = f.start([]).calls;
   assert.equal(restart.some(a => a.includes("propr/app:dev") || a[0] === "tag"), false);
   assert.ok(restart.some(a => a.includes(`PROPR_MANAGED_AGENT_IMAGE=${pin}`)));
+  const offline = f.start(["--no-pull"]).calls;
+  assert.equal(offline.some(a => ["pull", "manifest", "buildx"].includes(a[0])), false);
   assert.match(f.start(["--channel", "stable"], "", false).output, /confirm-backup/);
   const stable = ["--channel", "stable", "--confirm-backup"];
   assert.match(f.start(stable, "migration", false).output, /migration phase failed/);
@@ -134,6 +144,7 @@ test("actual CLI switches stable → dev, restarts by digest, guards rollback an
   const restored = f.start(stable).calls;
   assert.ok(restored.some(a => a[0] === "run" && a.some(arg => /^propr\/app:\d+\./.test(arg))));
   assert.equal(restored.some(a => a.some(arg => arg.startsWith("PROPR_MANAGED_AGENT_IMAGE="))), false);
+  assert.ok(restored.some(a => a[0] === "manifest" && a.at(-1)?.startsWith("propr/app:")));
   assert.equal(existsSync(f.pins), false);
 });
 
@@ -165,6 +176,16 @@ test("setup selects all images at the chosen root even with no agents, preservin
   assert.equal(cfg.agentDockerImageOverride, undefined);
   assert.equal((await getHostConfig({ root: join(f.root, "home") })).cfg.managedAgent, undefined);
   const { orch } = await getHostConfig({ root: f.root });
+  const before = f.calls().length;
+  orch.pullImages(cfg, { env: {} });
+  for (const key of ["app", "agent", "ui", "docs"]) {
+    assert.equal((await orch.inspectImageFreshnessAsync(cfg.images[key])).status, "current");
+  }
+  assert.equal(f.calls().slice(before).some(a => ["pull", "manifest", "buildx"].includes(a[0])), false);
+  // A different local digest or a mutable tag must not take the pin shortcut.
+  assert.equal(orch.inspectImageFreshness(`propr/app:dev-${revision}@${digest("f")}`).status, "stale");
+  assert.equal((await orch.inspectImageFreshnessAsync("propr/app:dev")).status, "stale");
+  assert.ok(f.calls().some(a => a[0] === "buildx"));
   orch.tagAgentLatest("agent", cfg.images.agent);
   assert.equal(f.calls().some(a => a[0] === "tag"), false);
   writeFileSync(f.pins, "{}");
