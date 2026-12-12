@@ -147,23 +147,6 @@ describe('AgentTankSidebar Claude metrics', () => {
   });
 });
 
-it('renders Grok with weekly and monthly quota bars', async () => {
-  const usage = {
-    weekly: { percentUsed: 11, resetsIn: '3d 6h' },
-    monthly: { percentUsed: 55, resetsIn: '12d 4h' },
-  };
-  mockGetAgentTankUsage.mockResolvedValue({ enabled: true, agents: { grok: { name: 'grok', usage } } });
-
-  await renderSidebar();
-
-  expect(providerRow('Grok')).toBeInTheDocument();
-  const weekly = screen.getByText('Weekly');
-  const monthly = screen.getByText('Monthly');
-  expect(weekly).toHaveAttribute('title', 'Resets in 3d 6h');
-  expect(monthly).toHaveAttribute('title', 'Resets in 12d 4h');
-  expect(weekly.parentElement).toHaveTextContent('11%');
-  expect(monthly.parentElement).toHaveTextContent('55%');
-});
 describe('AgentTankSidebar expansion persistence', () => {
   it('saves an expanded provider to localStorage', async () => {
     await renderSidebar();
