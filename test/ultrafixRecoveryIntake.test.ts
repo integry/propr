@@ -136,6 +136,7 @@ const { checkCommentIgnore } = await import('../packages/core/src/utils/commentF
 await mock.module('../src/jobs/epicPrFinalization.js', { namedExports: { finalizeEpicPullRequest: async () => null } });
 await mock.module('@propr/core', {
     namedExports: {
+        processCommentEvent: async () => ({ status: 'accepted' }),
         skipAgentIntake,
         checkCommentIgnore,
         loadFollowupIgnoreKeywords: async () => [],

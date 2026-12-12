@@ -637,6 +637,16 @@ describe('mergeConflictDetector - handleMergeCommand', () => {
         assert.equal(data.commandCommentId, 9001);
     });
 
+    test('two transports enqueue the same BullMQ ID for the same command revision', async () => {
+        routeGitHub({ 42: [{ mergeable: false, mergeableState: 'dirty' }] });
+        const command = { owner: 'test-owner', repoName: 'test-repo', prNumber: 42, commentId: 9001,
+            commandIdentity: 'issue_comment-9001-revision', redisClient: createMockRedis(), correlationId: 'cid' };
+        const first = await handleMergeCommand(command);
+        const second = await handleMergeCommand({ ...command, correlationId: 'other-transport' });
+        assert.ok(first?.jobId);
+        assert.equal(second?.jobId, first.jobId);
+    });
+
     test('a human PR is refused with not_propr_pull_request', async () => {
         routeGitHub({ 42: [{ labels: [{ name: 'bug' }] }] });
         const result = await handleMergeCommand({ owner: 'test-owner', repoName: 'test-repo', prNumber: 42, redisClient: createMockRedis(), correlationId: 'cid' });
