@@ -110,7 +110,7 @@ export async function admitDurableDetectedIssue(
     const submission = await findIssueSubmission(data, database);
     if (submission && BOT_LOGIN_PATTERN.test(actor.login)) return noWork('explicit_issue_intent_requires_own_reservation');
     const retry = submission ? await prepareDurableSubmissionRelabel(database, submission, {
-        timelineEvent, triggers, octokit,
+        issueId: issue.id, timelineEvent, triggers, octokit,
     }) : undefined;
     if (retry === null) return noWork('submission_relabel_not_fresh');
 

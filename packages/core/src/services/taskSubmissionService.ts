@@ -77,7 +77,12 @@ export async function findIssueSubmission(issue: IssueJobData, database: Knex = 
   // For a versioned child, extensions, budget and submission ownership
   // come from the row bound to this dispatch, never from historical work.
   if (issue.durableDispatchId) void match.where({ issue_dispatch_id: issue.durableDispatchId });
-  return match.first();
+  const submission = await match.first();
+  // A fresh human label is a retry, even if disk admission refused the
+  // original submission before it could bind a first task. Keep the durable
+  // receipt intact, but never lend that label the submitter's write grant.
+  return submission && issue.durableDispatchId && issue.durableTriggerEventId
+    ? { ...submission, extension_authorization: null } : submission;
 }
 
 /** Persisted only by authenticated submission handling; issue text/labels cannot create authority. */

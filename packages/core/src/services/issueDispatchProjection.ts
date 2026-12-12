@@ -17,7 +17,7 @@ export interface DispatchOccurrences {
         settings?: { agent_alias?: string; model_name?: string; run_ultrafix?: boolean; ultrafix_goal?: number | null; ultrafix_max_cycles?: number | null };
         epic?: { executionId: string; position: number; dispatchedAt: number };
     };
-    submission?: { id: string; initialClaim?: string; retryOfTask?: string };
+    submission?: { id: string; initialClaim?: string; retryOfTask?: string; retryOfRefusal?: string };
 }
 
 function matchedIssue(trx: Knex, table: string, occurrence: DispatchOccurrences) {
@@ -101,6 +101,13 @@ export function bindDispatchOccurrences(occurrence: DispatchOccurrences) {
             const base = retry
                 ? matchedIssue(trx, 'task_submissions', occurrence).where({ id: submission.id, latest_task_id: retry })
                     .whereIn('state', ['queued', 'failed']).whereNull('dispatch_claim')
+                : submission.retryOfRefusal
+                ? matchedIssue(trx, 'task_submissions', occurrence).where({ id: submission.id, state: 'failed' })
+                    .whereNull('dispatch_claim').whereNull('task_id').whereNull('latest_task_id')
+                    .whereExists(trx('issue_dispatch_attempts as prior')
+                        .join('issue_dispatch_refusal_reports as refused', 'refused.dispatch_id', 'prior.id')
+                        .where({ 'prior.id': submission.retryOfRefusal, 'prior.issue': identity.issue, 'prior.generation': identity.generation - 1 })
+                        .whereNotNull('prior.settled_at').whereNull('prior.started_at').select('prior.id'))
                 : submission.initialClaim
                 ? matchedIssue(trx, 'task_submissions', occurrence).where({
                     id: submission.id, state: 'issue_created', dispatch_complete: false, dispatch_claim: submission.initialClaim,
@@ -108,7 +115,7 @@ export function bindDispatchOccurrences(occurrence: DispatchOccurrences) {
                 : pendingSubmission(trx, occurrence, submission.id);
             const binding = {
                 issue_dispatch_id: identity.dispatch_id,
-                ...(submission.initialClaim || retry ? { state: 'queued', error: null, dispatch_claim: null } : {}),
+                ...(submission.initialClaim || retry || submission.retryOfRefusal ? { state: 'queued', error: null, dispatch_claim: null } : {}),
             };
             const bound = await base.whereNull('issue_dispatch_id').update(binding);
             if (bound !== 1) throw new Error('Submission changed before dispatch reservation');
