@@ -315,7 +315,7 @@ package versions.
 
 ### Nightly native builds
 
-The Tier 3 nightly (`.github/workflows/test-nightly.yml`, 02:00 UTC and manual dispatch) already builds and tests the
+The Tier 3 nightly (`.github/workflows/test-nightly.yml`, 02:17 UTC and manual dispatch) already builds and tests the
 unsigned Linux x64/ARM64 and macOS x64/ARM64 packages through the reusable desktop workflow. Its **Nightly desktop
 download** job turns them into one GitHub Actions artifact, kept for 14 days:
 

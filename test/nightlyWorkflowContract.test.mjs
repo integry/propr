@@ -14,11 +14,15 @@ const jobs = workflow.jobs;
 const full = jobs['full-tests'];
 const live = jobs['e2e-tests'];
 const step = (job, id) => job.steps.find(s => s.id === id);
-function assertClockDeadline(ms, before, after) {
+const clocks = [
+  { job: full, id: 'full_tests', filename: 'test_output.txt', deadline: 'PROPR_FULL_DEADLINE_SECONDS', scale: 1000, minutes: 180 },
+  { job: live, id: 'e2e_tests', filename: 'e2e_output.txt', deadline: 'PROPR_E2E_DEADLINE_EPOCH_MS', scale: 1, minutes: 110 },
+];
+function assertClockDeadline(ms, before, after, minutes) {
   // date +%s truncates a sample taken during the child process, not at before.
   assert.ok(Number.isSafeInteger(ms) && ms % 1000 === 0);
-  assert.ok(ms >= Math.floor(before / 1000) * 1000 + 110 * 60_000);
-  assert.ok(ms <= Math.floor(after / 1000) * 1000 + 110 * 60_000);
+  assert.ok(ms >= Math.floor(before / 1000) * 1000 + minutes * 60_000);
+  assert.ok(ms <= Math.floor(after / 1000) * 1000 + minutes * 60_000);
 }
 // Evaluate this workflow's actual expressions with Actions-style status functions.
 function evaluate(expression, { needs = {}, steps = {}, success = true, cancelled = false } = {}) {
@@ -65,7 +69,7 @@ test('each clock is bounded independently; pipeline failures preserve status and
   try {
     // Execute the actual steps under the explicit Actions bash shell with a fake npm.
     writeFileSync(join(root, 'npm'), '#!/bin/sh\necho "terminal TAP: failed"\nexit 7\n', { mode: 0o755 });
-    for (const [job, id, filename, deadline] of [[full, 'full_tests', 'test_output.txt', 'PROPR_FULL_DEADLINE_SECONDS'], [live, 'e2e_tests', 'e2e_output.txt', 'PROPR_E2E_DEADLINE_EPOCH_MS']]) {
+    for (const { job, id, filename, deadline, scale, minutes } of clocks) {
       const envFile = join(root, 'env');
       writeFileSync(envFile, '');
       const before = Date.now();
@@ -73,9 +77,9 @@ test('each clock is bounded independently; pipeline failures preserve status and
       const after = Date.now();
       assert.equal(clock.status, 0);
       const value = readFileSync(envFile, 'utf8').trim().split('=')[1];
-      const ms = Number(value) * (deadline.endsWith('SECONDS') ? 1000 : 1);
-      assertClockDeadline(ms, before, after);
-      assert.equal(job['timeout-minutes'], 120);
+      const ms = Number(value) * scale;
+      assertClockDeadline(ms, before, after, minutes);
+      assert.equal(job['timeout-minutes'], minutes + 10);
       const result = spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', step(job, id).run], {
         cwd: root, encoding: 'utf8', env: { ...process.env, PATH: `${root}:${process.env.PATH}`, [deadline]: value, GITHUB_OUTPUT: join(root, 'output') },
       });
@@ -93,7 +97,7 @@ test('both clock contracts accept second-boundary samples and reject out-of-brac
     // Model a spawn spanning 1000.999s to 1001.001s without wall-clock sleeps.
     const before = 1_000_999;
     const after = 1_001_001;
-    for (const [job, deadline, scale] of [[full, 'PROPR_FULL_DEADLINE_SECONDS', 1000], [live, 'PROPR_E2E_DEADLINE_EPOCH_MS', 1]]) {
+    for (const { job, deadline, scale, minutes } of clocks) {
       for (const sampleSeconds of [1000, 1001]) {
         const envFile = join(root, 'env');
         writeFileSync(envFile, '');
@@ -101,16 +105,17 @@ test('both clock contracts accept second-boundary samples and reject out-of-brac
           encoding: 'utf8', env: { ...process.env, PATH: `${root}:${process.env.PATH}`, SAMPLE_SECONDS: String(sampleSeconds), GITHUB_ENV: envFile },
         });
         assert.equal(clock.status, 0, clock.stderr);
-        const ms = (sampleSeconds + 110 * 60) * 1000;
+        const ms = (sampleSeconds + minutes * 60) * 1000;
         assert.equal(readFileSync(envFile, 'utf8').trim(), `${deadline}=${ms / scale}`);
-        assertClockDeadline(ms, before, after);
+        assertClockDeadline(ms, before, after, minutes);
         if (sampleSeconds === 1001) {
-          assert.ok(ms - before > 110 * 60_000, 'the old upper bound rejects this valid boundary sample');
+          assert.ok(ms - before > minutes * 60_000, 'the old upper bound rejects this valid boundary sample');
         }
       }
+      for (const outside of [999, 1002]) {
+        assert.throws(() => assertClockDeadline((outside + minutes * 60) * 1000, before, after, minutes), assert.AssertionError);
+      }
     }
-    assert.throws(() => assertClockDeadline((999 + 110 * 60) * 1000, before, after), assert.AssertionError);
-    assert.throws(() => assertClockDeadline((1002 + 110 * 60) * 1000, before, after), assert.AssertionError);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
