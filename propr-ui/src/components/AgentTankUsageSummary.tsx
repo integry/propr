@@ -13,7 +13,7 @@ export const UsageSummaryItems: React.FC<{ items: SummaryItem[]; waitingText?: s
           {index > 0 && <span className="text-slate-300" aria-hidden="true"> · </span>}
           <span className={item.staleTitle ? 'opacity-50 grayscale' : undefined} data-stale={item.staleTitle ? 'true' : undefined}>
             {item.name}{' '}
-            {item.authError || item.percent === undefined
+            {item.stateLabel ? <span className="text-slate-500">{item.stateLabel}</span> : item.authError || item.percent === undefined
               ? <span className="text-red-500">{LOGIN_EXPIRED_LABEL}</span>
               : <span className={getTextColor(item.percent)}>{item.percent}%</span>}
           </span>

@@ -6,6 +6,7 @@ import {
   PlanBaseBranchError,
   planBaseBranchFromConfig,
   readRepositoryDefaultBranch,
+  readVerifiedRepositoryDefaultBranch,
 } from '@propr/core';
 
 /**
@@ -20,11 +21,17 @@ export async function preparePlanStartBaseBranch(params: {
   repo: string;
   contextConfig: unknown;
   correlationId?: string;
+  /** Durable callers resolve routing only; the owned parent creates any missing ref. */
+  readOnly?: boolean;
+  frozenBranch?: string;
 }): Promise<string> {
   const { owner, repo } = params;
+  if (params.frozenBranch) return params.frozenBranch;
   const log = params.correlationId ? logger.withCorrelation(params.correlationId) : logger;
-  const octokit = await getAuthenticatedOctokit();
   const planBaseBranch = planBaseBranchFromConfig(params.contextConfig);
+  if (params.readOnly && planBaseBranch) return planBaseBranch;
+  const octokit = await getAuthenticatedOctokit();
+  if (params.readOnly) return readVerifiedRepositoryDefaultBranch(octokit, { owner, repo });
   // Without a plan base branch nothing is created; the default branch is only the target, as before.
   if (!planBaseBranch) return readRepositoryDefaultBranch(octokit, { owner, repo, log });
   // An existing branch (the default branch included) is used as is. A missing

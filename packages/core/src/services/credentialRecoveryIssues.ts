@@ -9,6 +9,8 @@
  * An issue resolves itself once the canonical token file changes (a recovery,
  * a write-back or a new login replaced the dead token), or after a day.
  */
+import path from 'node:path';
+import { bindAccountUsageIdentity, localUsageCredentialRoot } from './accountUsageIdentity.js';
 import { createHash } from 'node:crypto';
 import logger from '../utils/logger.js';
 import { failFastRedisConfig, withFailFastRedis } from '../utils/failFastRedis.js';
@@ -119,7 +121,18 @@ export async function withCredentialRecoveryIssues(agents: Record<string, AgentS
     const issues = Object.values(await listCredentialRecoveryIssues().catch(() => ({})));
     if (!issues.length) return agents;
     const marked = { ...agents };
+    const scoped = Object.values(agents).some(status => status.accountProvider);
     for (const issue of issues) {
+        if (scoped) {
+            for (const [alias, status] of Object.entries(marked)) {
+                const root = localUsageCredentialRoot(status);
+                const scope = (status as AgentStatusResponse & {accountScope?: string}).accountScope;
+                if (scope && root === path.resolve(issue.canonicalRoot) && status.accountProvider === issue.provider) {
+                    marked[alias] = bindAccountUsageIdentity({ ...status, error: credentialRecoveryMessage(issue) }, scope, root);
+                }
+            }
+            continue;
+        }
         const status = marked[issue.provider] ?? { name: issue.provider, usage: {} };
         marked[issue.provider] = { ...status, error: credentialRecoveryMessage(issue) };
     }

@@ -8,6 +8,7 @@ import { associateSubmissionTask, closeConnection, loadUltrafixRatingGoal } from
 import { up as mcpMigration } from '../../core/src/db/migrations/20260910220000_add_mcp.js';
 import { up as lifecycleMigration } from '../../core/src/db/migrations/20261001000000_add_mcp_operation_lifecycle.js';
 import { up as submissionMigration } from '../../core/src/db/migrations/20260922000000_add_task_submissions.js';
+import { up as dispatchLedgerMigration } from '../../core/src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
 import { up as identityMigration } from '../../core/src/db/migrations/20260922010000_preserve_task_submission_identity.js';
 import { createToolCatalog, executeTool, type ToolDeps } from '../mcp/tools.js';
 import { McpPolicy, type McpPrincipal } from '../mcp/policy.js';
@@ -54,6 +55,7 @@ async function fixture() {
   await lifecycleMigration(db);
   await submissionMigration(db);
   await identityMigration(db);
+  await dispatchLedgerMigration(db);
   await db.schema.createTable('tasks', table => {
     table.string('task_id').primary(); table.string('repository'); table.string('task_type');
     table.integer('pr_number'); table.string('initial_job_data'); table.text('final_result');

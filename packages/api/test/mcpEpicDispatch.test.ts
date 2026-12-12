@@ -31,7 +31,7 @@ const githubRoutes: GithubRoute[] = [
   [route => route.startsWith('GET') && route.includes('/issues/'), async number => {
     const labels = issueLabels.get(number) ?? ['llm-old', 'base-old', 'auto-merge'];
     const hook = afterIssueRead; afterIssueRead = undefined; await hook?.();
-    return { data: { labels } };
+    return { data: { id: 700000 + number, number, state: 'open', labels } };
   }],
   [route => route.startsWith('POST') && route.endsWith('/comments'), async () => ({ data: {} })],
   [route => route.startsWith('POST') && route.includes('/labels'), async (number, input) => {
@@ -58,7 +58,7 @@ const githubRoutes: GithubRoute[] = [
 ];
 // Plan starts store (or, without a spend ceiling, clear) the issue's plan budget in Redis.
 const budgetStore = await import('../../core/src/budget/runCostCapStore.js');
-await mock.module('../../core/src/budget/runCostCapStore.js', { namedExports: { ...budgetStore, storeIssuePlanBudget: async () => {} } });
+await mock.module('../../core/src/budget/runCostCapStore.js', { namedExports: { ...budgetStore, readIssueCostCapOverride: async () => undefined, storeIssuePlanBudget: async () => {} } });
 const auth = await import('../../core/src/auth/githubAuth.js');
 await mock.module('../../core/src/auth/githubAuth.js', { namedExports: { ...auth,
   getAuthenticatedOctokit: async () => {
@@ -85,6 +85,7 @@ await mock.module('@propr/core', { namedExports: { ...core,
     if (interruptHeadPersistence && input[1] === 10 && input[2].status === 'processing') throw new Error('interrupted head persistence');
     return core.updatePlanIssue(...input);
   },
+  readIssueCostCapOverride: async () => undefined,
   generateCompletionComment: async () => 'Completed.',
   loadAgents: async () => [{ enabled: true, alias: 'test', supportedModels: ['model'] }],
   loadSyntheticAgents: async () => [],
@@ -1895,6 +1896,98 @@ test('UI actions on a plan with an active epic queue cannot run it as individual
   assert.deepEqual(issueLabels.get(20)?.sort(), ['base-epic', 'llm-model']);
   const summary = (queued.body as { queue: { useEpic: boolean; autoMerge: boolean } }).queue;
   assert.deepEqual([summary.useEpic, summary.autoMerge], [true, false]);
+});
+
+for (const execution of ['sequential', 'parallel', 'graph'] as const) {
+  test(`durable MCP ${execution} reserves each scheduled occurrence; no issue-label write precedes delivery`, async t => {
+    await database('issue_dispatch_mode').where({ id: 1 }).update({ mode: 'durable' });
+    t.after(async () => { await database('issue_dispatch_mode').where({ id: 1 }).update({ mode: 'legacy' });
+      await database('issue_dispatch_jobs').delete(); await database('issue_dispatch').delete(); await database('issue_dispatch_attempts').delete(); });
+    const realHandler = createImplementIssueHandler({ verifyOwnership: async () => ({ authorized: true,
+      draft: await database('task_drafts').where({ draft_id: planId }).first() }) }, { enqueueEpics: false });
+    t.mock.method(planner, 'implementIssue', realHandler as never);
+    const result = await run({ issues: [10, 20], epicExecution: execution, maxParallel: execution === 'graph' ? 1 : undefined,
+      runUltrafix: true, ultrafixGoal: 8, ultrafixMaxCycles: 4, maxPlanCostUsd: 30 });
+    assert.equal(result.status, 202);
+    const queue = (await core.getEpicExecutionQueue(planId))!;
+    const expected = execution === 'parallel' ? [10, 20] : [10];
+    for (const number of expected) {
+      const row = await database('plan_issues').where({ draft_id: planId, issue_number: number }).first();
+      assert.equal(row.status, 'processing'); assert.equal(row.model_name, 'model'); assert.equal(row.ultrafix_goal, 8);
+      const attempt = await database('issue_dispatch_attempts').where({ id: row.issue_dispatch_id }).first();
+      const saved = JSON.parse(attempt.intent).occurrence.plan;
+      const item = queue.items.find(row => row.issueNumber === number)!;
+      assert.deepEqual(saved.epic, { executionId: queue.executionId, position: item.position, dispatchedAt: item.dispatchedAt });
+      const job = await database('issue_dispatch_jobs').where({ dispatch_id: attempt.id, kind: 'parent' }).first();
+      const payload = JSON.parse(job.payload);
+      assert.ok(payload.durableRouteLabels.includes('base-epic')); assert.ok(!payload.durableRouteLabels.includes('base-old'));
+      assert.equal(payload.durablePlanBudgetUsd, 30); assert.equal(payload.durableCostCapOverrideUsd, null);
+      assert.ok(!('maxCostUsd' in payload)); assert.ok(payload.durableLabels.remove.includes('auto-merge'));
+      assert.equal(issueLabels.get(number)?.includes('AI'), false);
+    }
+    assert.equal(labelCalls.length, 0); assert.ok(!githubCalls.some(call => call.startsWith('DELETE')));
+    if (expected.length < 2) {
+      const next = await database('plan_issues').where({ draft_id: planId, issue_number: 20 }).first();
+      assert.equal(next.status, 'pending'); assert.equal(next.model_name, null); assert.equal(next.issue_dispatch_id, null);
+      assert.equal(JSON.parse((await database('epic_execution_queue_issues').where({ draft_id: planId, issue_number: 20 }).first()).dispatch_settings).ultrafix_goal, 8);
+      await completePlanIssue(10);
+      const successor = await database('plan_issues').where({ draft_id: planId, issue_number: 20 }).first();
+      assert.equal(successor.status, 'processing'); assert.equal(successor.model_name, 'model'); assert.equal(successor.ultrafix_goal, 8);
+      assert.ok(successor.issue_dispatch_id);
+    }
+  });
+}
+
+test('durable MCP loser releases only its own receipts; cannot configure the winner or poison a later retry', async t => {
+  await database('issue_dispatch_mode').where({ id: 1 }).update({ mode: 'durable' });
+  t.after(async () => { await database('issue_dispatch_mode').where({ id: 1 }).update({ mode: 'legacy' });
+    await database('issue_dispatch_jobs').delete(); await database('issue_dispatch').delete(); await database('issue_dispatch_attempts').delete(); });
+  const won = await core.reserveIssueIngress(core.issueDispatchLedger(database), {
+    issueId: 700010, observedGeneration: 0, source: { kind: 'plugin', commandIntent: 'competing' },
+    data: { repoOwner: 'acme', repoName: 'repo', number: 10, triggeringLabel: 'AI' },
+  });
+  assert.equal(won.outcome, 'accepted');
+  const realHandler = createImplementIssueHandler({ verifyOwnership: async () => ({ authorized: true,
+    draft: await database('task_drafts').where({ draft_id: planId }).first() }) }, { enqueueEpics: false });
+  t.mock.method(planner, 'implementIssue', realHandler as never);
+  await assert.rejects(run({ issues: [10, 20], runUltrafix: true, ultrafixGoal: 8 }), /Another dispatch owns/);
+  assert.equal((await core.getEpicExecutionQueue(planId))?.status, 'cancelled');
+  assert.equal((await database('mcp_records').where({ kind: 'issue_execution' })).length, 0);
+  assert.equal((await database('issue_dispatch_jobs')).length, 1);
+  assert.equal(labelCalls.length, 0);
+  for (const number of [10, 20]) {
+    const row = await database('plan_issues').where({ draft_id: planId, issue_number: number }).first();
+    assert.equal(row.status, 'pending'); assert.equal(row.model_name, null); assert.equal(row.ultrafix_goal, null);
+  }
+});
+
+test('durable headless graph creates neither base nor epic resources before its first issue is admitted', async t => {
+  await database('issue_dispatch_mode').where({ id: 1 }).update({ mode: 'durable' });
+  t.after(async () => {
+    await database('issue_dispatch_mode').where({ id: 1 }).update({ mode: 'legacy' });
+    await database('issue_dispatch_jobs').delete(); await database('issue_dispatch').delete(); await database('issue_dispatch_attempts').delete();
+    closedOutside.clear();
+  });
+  closedOutside.clear();
+  await recordLinkSyncWithoutEpic();
+  blockedByLinks = new Map([[10, [outsideIssue(7)]]]);
+  const result = await run({ issues: [10], epicExecution: 'graph' });
+  assert.equal(result.status, 202);
+  assert.equal(await storedEpicLabel(), undefined);
+  assert.equal(await database('issue_dispatch_attempts').first(), undefined);
+  assert.equal(labelCalls.length, 0);
+  assert.equal(epicLookups, 0);
+  assert.equal((await core.getEpicExecutionQueue(planId))?.ready, true);
+  closedOutside.add('acme/infra#7');
+  await core.reconcileEpicExecutionQueues({ githubRequest: sweepRequest });
+  const job = await database('issue_dispatch_jobs').where({ kind: 'parent' }).first();
+  assert.ok(job, 'the first ready child reserves without a stored epic selector');
+  const payload = JSON.parse(job.payload);
+  const label = payload.durablePlanPreparation.epic.label;
+  assert.ok(payload.durableRouteLabels.includes(label));
+  assert.equal(payload.durablePlanPreparation.baseBranch, 'main');
+  assert.equal(await storedEpicLabel(), undefined, 'only a fenced worker will publish the epic branch');
+  assert.equal(labelCalls.length, 0);
 });
 
 test('implement_plan cannot bypass a failed agent token preflight or dispatch any issue', async () => {

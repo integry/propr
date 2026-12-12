@@ -25,7 +25,7 @@ interface CreatePROptions {
  * GitHub Free private repos where drafts are unavailable.
  */
 export async function createEpicPRWithDraftFallback(
-  octokit: OctokitLike,
+  octokit: Pick<OctokitLike, 'request'>,
   opts: CreatePROptions
 ): Promise<{ data: { number: number; html_url: string } }> {
   // Created with the working title slot (○ and the epic's merged/total) when prTitleStatus is on, so creation costs no rename.
@@ -73,6 +73,9 @@ export interface EnsureEpicPROptions {
   correlationId?: string;
   /** Issues in the plan; a new epic PR's title then starts with `○ 0/N`. */
   issueCount?: number;
+  /** A frozen durable branch is recovered by head/base before creating a PR. */
+  branchName?: string;
+  octokit?: Pick<OctokitLike, 'request'>;
 }
 
 interface ResolveEpicBaseBranchOptions {
@@ -186,6 +189,57 @@ export async function resolveEpicBaseBranch({
   return resolvePlanBaseBranch({ planBaseBranch: explicitBase, octokit, owner, repo, log: correlatedLogger });
 }
 
+type EpicRequest = Pick<OctokitLike, 'request'>;
+type EpicLog = Pick<typeof logger, 'info'>;
+
+async function resourceExists(read: () => Promise<unknown>): Promise<boolean> {
+  try { await read(); return true; }
+  catch (error) {
+    if ((error as { status?: number }).status === 404) return false;
+    throw error;
+  }
+}
+
+async function ensureEpicRef(octokit: EpicRequest, { owner, repo, baseBranch, branchName }: {
+  owner: string; repo: string; baseBranch: string; branchName: string;
+}, readBack: boolean, log: EpicLog) {
+  if (readBack && await resourceExists(() => octokit.request('GET /repos/{owner}/{repo}/git/ref/{ref}', {
+    owner, repo, ref: `heads/${branchName}`,
+  }))) return;
+  const { data: baseRef } = await octokit.request('GET /repos/{owner}/{repo}/git/ref/{ref}', { owner, repo, ref: `heads/${baseBranch}` });
+  const sha = baseRef.object.sha;
+  try {
+    await octokit.request('POST /repos/{owner}/{repo}/git/refs', { owner, repo, ref: `refs/heads/${branchName}`, sha });
+    log.info({ branchName, baseSha: sha }, 'Epic branch created');
+  } catch (error) {
+    const err = error as Error & { status?: number };
+    if (err.status !== 422 || !err.message?.includes('Reference already exists')) throw error;
+    log.info({ branchName }, 'Epic branch already exists');
+  }
+}
+
+async function ensureEpicBaseLabel(octokit: EpicRequest, { owner, repo, labelName, planName }: {
+  owner: string; repo: string; labelName: string; planName: string;
+}, readBack: boolean, log: EpicLog) {
+  if (readBack && await resourceExists(() => octokit.request('GET /repos/{owner}/{repo}/labels/{name}', { owner, repo, name: labelName }))) return;
+  try {
+    await octokit.request('POST /repos/{owner}/{repo}/labels', {
+      owner, repo, name: labelName, color: '0e8a16', description: `Base branch label for Epic: ${planName}`.slice(0, 100),
+    });
+    log.info({ labelName }, 'Epic label created');
+  } catch (error) {
+    const err = error as Error & { status?: number };
+    if (err.status !== 422 || !err.message?.includes('already_exists')) throw error;
+    log.info({ labelName }, 'Epic label already exists');
+  }
+}
+
+function detectDurableEpicPR<T extends { body?: string | null }>(pulls: T[], marker: string | null): T | undefined {
+  const match = marker ? pulls.find(pr => pr.body?.endsWith(marker)) : pulls[0];
+  if (marker && !match && pulls.length) throw new Error('The canonical epic branch already has a pull request without the plan marker');
+  return match;
+}
+
 /**
  * Ensures an Epic PR exists for a plan, creating the branch, label, and PR if needed.
  *
@@ -200,7 +254,7 @@ export async function ensureEpicPR(options: EnsureEpicPROptions): Promise<EpicPR
   const { owner, repoName, firstIssueId, planName, correlationId } = options;
   const correlatedLogger = correlationId ? logger.withCorrelation(correlationId) : logger;
 
-  const octokit = await getAuthenticatedOctokit();
+  const octokit = options.octokit ?? await getAuthenticatedOctokit();
 
   const baseBranch = await resolveEpicBaseBranch({
     octokit,
@@ -211,8 +265,9 @@ export async function ensureEpicPR(options: EnsureEpicPROptions): Promise<EpicPR
   });
 
   // Generate the Epic branch name
-  const branchName = generateEpicBranchName(firstIssueId, planName);
+  const branchName = options.branchName ?? generateEpicBranchName(firstIssueId, planName);
   const labelName = `base-${branchName}`;
+  const marker = options.branchName ? `<!-- propr-epic-setup:${branchName} -->` : null;
 
   correlatedLogger.info({
     owner,
@@ -224,53 +279,17 @@ export async function ensureEpicPR(options: EnsureEpicPROptions): Promise<EpicPR
   }, 'Ensuring Epic PR exists');
 
   try {
-    // Step 1: Get the base branch SHA
-    const baseBranchRef = await octokit.request('GET /repos/{owner}/{repo}/git/ref/{ref}', {
-      owner,
-      repo: repoName,
-      ref: `heads/${baseBranch}`
-    });
-    const baseSha = baseBranchRef.data.object.sha;
-
-    // Step 2: Create the Epic branch
-    try {
-      await octokit.request('POST /repos/{owner}/{repo}/git/refs', {
-        owner,
-        repo: repoName,
-        ref: `refs/heads/${branchName}`,
-        sha: baseSha
+    await ensureEpicRef(octokit, { owner, repo: repoName, baseBranch, branchName }, Boolean(options.branchName), correlatedLogger);
+    await ensureEpicBaseLabel(octokit, { owner, repo: repoName, labelName, planName }, Boolean(options.branchName), correlatedLogger);
+    // A replay looks for its canonical PR before retrying POST. GitHub enforces
+    // uniqueness for open PRs with this head/base, including concurrent admissions.
+    if (options.branchName) {
+      const existing = await octokit.request('GET /repos/{owner}/{repo}/pulls', {
+        owner, repo: repoName, head: `${owner}:${branchName}`, base: baseBranch, state: 'all',
       });
-      correlatedLogger.info({ branchName, baseSha }, 'Epic branch created');
-    } catch (branchError) {
-      const err = branchError as Error & { status?: number };
-      if (err.status === 422 && err.message?.includes('Reference already exists')) {
-        correlatedLogger.info({ branchName }, 'Epic branch already exists');
-      } else {
-        throw branchError;
-      }
+      const pr = detectDurableEpicPR(existing.data, marker);
+      if (pr) return { success: true, branchName, labelName, prNumber: pr.number, prUrl: pr.html_url };
     }
-
-    // Step 3: Create the base label for child PRs
-    // GitHub label descriptions have a 100 character limit
-    const labelDescription = `Base branch label for Epic: ${planName}`.slice(0, 100);
-    try {
-      await octokit.request('POST /repos/{owner}/{repo}/labels', {
-        owner,
-        repo: repoName,
-        name: labelName,
-        color: '0e8a16', // Green color for epic labels
-        description: labelDescription
-      });
-      correlatedLogger.info({ labelName }, 'Epic label created');
-    } catch (labelError) {
-      const err = labelError as Error & { status?: number };
-      if (err.status === 422 && err.message?.includes('already_exists')) {
-        correlatedLogger.info({ labelName }, 'Epic label already exists');
-      } else {
-        throw labelError;
-      }
-    }
-
     // Step 4: Create the Epic PR (draft)
     let prNumber: number;
     let prUrl: string;
@@ -284,7 +303,7 @@ export async function ensureEpicPR(options: EnsureEpicPROptions): Promise<EpicPR
         base: baseBranch,
         progress: options.issueCount ? { merged: 0, total: options.issueCount } : null,
         nextIssue: firstIssueId,
-        body: `## Epic PR\n\nThis PR aggregates all changes for: **${planName}**\n\nChild PRs should target the \`${branchName}\` branch using the \`${labelName}\` label.\n\n---\n*Created by ProPR AI Planner*`
+        body: `## Epic PR\n\nThis PR aggregates all changes for: **${planName}**\n\nChild PRs should target the \`${branchName}\` branch using the \`${labelName}\` label.\n\n---\n*Created by ProPR AI Planner*${marker ? `\n\n${marker}` : ''}`
       });
       prNumber = prResponse.data.number;
       prUrl = prResponse.data.html_url;
@@ -299,9 +318,10 @@ export async function ensureEpicPR(options: EnsureEpicPROptions): Promise<EpicPR
           head: `${owner}:${branchName}`,
           state: 'open'
         });
-        if (existingPRs.data.length > 0) {
-          prNumber = existingPRs.data[0].number;
-          prUrl = existingPRs.data[0].html_url;
+        const pr = detectDurableEpicPR(existingPRs.data, marker);
+        if (pr) {
+          prNumber = pr.number;
+          prUrl = pr.html_url;
           correlatedLogger.info({ prNumber, prUrl }, 'Found existing Epic PR');
         } else {
           throw new Error('Epic PR creation failed and no existing PR found');

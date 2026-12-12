@@ -7,6 +7,7 @@ import {
 } from '@propr/core';
 import type { Redis } from 'ioredis';
 import { hasUltrafixResumeCandidate } from '../jobs/ultrafixResumeClaim.js';
+import { interceptPolledCommand, hasReceipt, pollingCommandsSince } from './prCommandPolling.js';
 import { createPollingGate } from './prCommentGate.js';
 import { verifyReceiptAuthor } from './receiptAuthor.js';
 
@@ -80,6 +81,8 @@ export async function pollForPullRequestComments(
     }, 'Checking for PR comments in repository');
 
     try {
+        // Start tracking before the first GitHub read, even if it fails or finds no PRs.
+        const commandsSince = await pollingCommandsSince(config.redisClient, repoFullName);
         const prs = await octokit.paginate<PullRequest>('GET /repos/{owner}/{repo}/pulls', {
             owner,
             repo,
@@ -101,7 +104,7 @@ export async function pollForPullRequestComments(
 
         // One lookup per cycle, and only if a PR has history to reconcile.
         let receiptAuthor: Promise<string> | undefined;
-        const cycleConfig = { ...config, resolveReceiptAuthor: () => receiptAuthor ??= config.resolveReceiptAuthor() };
+        const cycleConfig = { ...config, commandsSince, resolveReceiptAuthor: () => receiptAuthor ??= config.resolveReceiptAuthor() };
         const repoContext = { owner, repo, repoFullName, correlationId };
         for (const pr of prs) {
             await processPullRequestComments(octokit, pr, repoContext, cycleConfig);
@@ -158,10 +161,9 @@ async function processPullRequestComments(
     octokit: Octokit,
     pr: PullRequest,
     repoContext: RepoContext,
-    config: PollingConfig
+    config: PollingConfig & { commandsSince: number },
 ): Promise<void> {
     const { owner, repo, repoFullName, correlationId } = repoContext;
-    const { PR_FOLLOWUP_TRIGGER_KEYWORDS } = config;
 
     const correlatedLogger = logger.withCorrelation(correlationId);
 
@@ -193,23 +195,6 @@ async function processPullRequestComments(
     const commentsByTime = allComments.sort((a, b) =>
         new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
     );
-
-    const triggerComments = commentsByTime.filter(c => {
-        if (!c.body) return false;
-        if (PR_FOLLOWUP_TRIGGER_KEYWORDS.length > 0) {
-            return PR_FOLLOWUP_TRIGGER_KEYWORDS.some(keyword => c.body?.includes(keyword));
-        }
-        return true;
-    });
-
-    correlatedLogger.debug({
-        repository: repoFullName,
-        pullRequestNumber: pr.number,
-        issueComments: issueComments.length,
-        reviewComments: reviewComments.length,
-        totalComments: allComments.length,
-        triggerComments: triggerComments.length
-    }, `Found ${allComments.length} comments, ${triggerComments.length} potential triggers`);
 
     const { unprocessedComments, selectedLlm, userId } = await collectUnprocessedComments(
         commentsByTime, pr, { owner, repo, correlationId, botUsername }, config
@@ -248,17 +233,11 @@ function commentAdmissionProof(comment: PRComment, context: CommentContext, numb
     };
 }
 
-/** Whether the comment is a `/scope` command, read as `parseSlashCommand` reads the first line. */
-export function isScopeCommandComment(body: string | null): boolean {
-    const firstLine = (body ?? '').split('\n', 1)[0].trim();
-    return /^\/scope(?:\s|$)/.test(firstLine);
-}
-
 async function collectUnprocessedComments(
     commentsByTime: PRComment[],
     pr: PullRequest,
     commentContext: CommentContext,
-    config: PollingConfig
+    config: PollingConfig & { commandsSince: number },
 ): Promise<CollectResult> {
     const { owner, repo, botUsername, correlationId } = commentContext;
     const { redisClient, PR_FOLLOWUP_TRIGGER_KEYWORDS, MODEL_LABEL_PATTERN } = config;
@@ -273,9 +252,8 @@ async function collectUnprocessedComments(
     const mayFollowUp = createPollingGate(pr.number, commentContext, redisClient);
 
     const ignoreKeywords = await loadFollowupIgnoreKeywords();
-    // A `/scope` decision is recorded by its acknowledgement, never by a run.
-    const readyComments = commentsByTime.filter(comment => comment.body?.trim() !== '<!-- propr-parent-execution-pending -->' && !isScopeCommandComment(comment.body));
-    for (const comment of readyComments) {
+    for (const comment of commentsByTime) {
+        if (await interceptPolledCommand(comment, { pr, commentsByTime, commentContext, config })) continue;
         const commentAuthor = comment.user.login;
         const filterResult = filterCommentByAuthor(commentAuthor, correlationId);
         if (filterResult.shouldFilter) continue;
@@ -284,8 +262,8 @@ async function collectUnprocessedComments(
         if (checkCommentIgnore(comment.body, ignoreKeywords, correlationId).shouldIgnore) continue;
 
         // Check trigger: PR must have a processing label OR comment must contain trigger keyword
-        const triggerResult = checkCommentTrigger(comment.body || '', correlationId, PR_FOLLOWUP_TRIGGER_KEYWORDS);
-        if (!hasProcessingLabel && !triggerResult.isTriggered) continue;
+        const triggerResult = checkCommentTrigger(comment.body ?? '', correlationId, PR_FOLLOWUP_TRIGGER_KEYWORDS);
+        if (!(hasProcessingLabel || triggerResult.isTriggered)) continue;
 
         const commentType = comment.pull_request_review_id ? 'review' : 'issue';
         const commentTrackingKey = `pr-comment-processed:${owner}:${repo}:${pr.number}:${comment.id}`;
@@ -304,16 +282,7 @@ async function collectUnprocessedComments(
             continue;
         }
 
-        // A receipt on the issue conversation is durable across restarts and
-        // cache expiry. GitHub timestamps have second precision; an inline
-        // request and its acknowledgement may sort in either order on a tie.
-        const checkmark = new RegExp(`(?<!\\d)${comment.id}✓`);
-        const alreadyProcessed = commentsByTime.some(receipt =>
-            !receipt.pull_request_review_id && receipt !== comment && receipt.created_at >= comment.created_at
-            && receipt.user.login.toLowerCase() === botUsername.toLowerCase() && checkmark.test(receipt.body ?? '')
-        );
-
-        if (alreadyProcessed) {
+        if (hasReceipt(commentsByTime, comment, botUsername)) {
             correlatedLogger.debug({ pullRequestNumber: pr.number, commentId: comment.id, commentAuthor, commentType }, 'PR comment already processed by bot, skipping');
             continue;
         }
@@ -321,7 +290,7 @@ async function collectUnprocessedComments(
         if (await recordPausedIntake(config, `${owner}/${repo}`, pr.number)) break;
         if (!await mayFollowUp(comment)) continue;
 
-        const llm = extractModelFromComment(comment.body || '', PR_FOLLOWUP_TRIGGER_KEYWORDS);
+        const llm = extractModelFromComment(comment.body ?? '', PR_FOLLOWUP_TRIGGER_KEYWORDS);
         if (llm) selectedLlm = llm;
 
         const enhancedCommentBody = buildEnhancedCommentBody(comment, PR_FOLLOWUP_TRIGGER_KEYWORDS);
@@ -338,10 +307,12 @@ async function collectUnprocessedComments(
         else everyRecipientKnown = false;
     }
 
-    const userId = everyRecipientKnown && recipientIds.size === 1
-        ? recipientIds.values().next().value
-        : undefined;
+    const userId = soleRecipient(everyRecipientKnown, recipientIds);
     return { unprocessedComments, selectedLlm, userId };
+}
+
+function soleRecipient(everyRecipientKnown: boolean, recipientIds: Set<string>): string | undefined {
+    return everyRecipientKnown && recipientIds.size === 1 ? recipientIds.values().next().value : undefined;
 }
 
 function extractModelFromComment(body: string, triggerKeywords: string[]): string | null {
@@ -354,7 +325,7 @@ function extractModelFromComment(body: string, triggerKeywords: string[]): strin
 }
 
 function buildEnhancedCommentBody(comment: PRComment, triggerKeywords: string[]): string {
-    let enhancedCommentBody = comment.body || '';
+    let enhancedCommentBody = comment.body ?? '';
     if (triggerKeywords.length > 0) {
         for (const keyword of triggerKeywords) {
             const escapedKeyword = keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

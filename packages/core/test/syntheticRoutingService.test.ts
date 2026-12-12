@@ -120,6 +120,71 @@ after(async () => {
 });
 
 describe('SyntheticRoutingService', () => {
+  test('subscription preflight waits for transient telemetry without choosing a member or spending', async () => {
+    const db = await database();
+    const pool = config({ usageA: { sessionMaxPercent: 80 }, usageB: { weeklyMaxPercent: 80 } });
+    const large = direct('large', 'claude-opus-4-6');
+    const small = direct('small', 'gpt-5-mini');
+    let fresh = false;
+    const provider: SyntheticUsageSnapshotProvider = {
+      getSnapshot: async () => null,
+      getReading: async alias => fresh
+        ? { state: 'fresh', snapshot: { directAgentAlias: alias, capturedAt: new Date(), sessionPercent: 40, weeklyPercent: 50 } }
+        : { state: 'stale', snapshot: null },
+    };
+    const route = () => service(db, pool, [large, small], provider).begin({ requestedAgentAlias: 'pool' });
+    await assert.rejects(route().assertSubscriptionUsageAvailable(), { name: 'SubscriptionUsageWaitError' });
+    assert.equal((await db('synthetic_routing_cursors')).length, 0);
+    assert.deepEqual(large.taskCalls, []);
+    fresh = true;
+    const session = route();
+    await session.assertSubscriptionUsageAvailable();
+    assert.equal((await db('synthetic_routing_cursors')).length, 0);
+    assert.equal((await session.select()).physicalAgentAlias, 'large');
+    assert.equal((await db('synthetic_routing_cursors')).length, 1);
+  });
+
+  test('preflight defers a missing required window, but not a measured cap refusal or eligible fallback', async () => {
+    const db = await database();
+    const pool = config({ usageA: { sessionMaxPercent: 80, weeklyMaxPercent: 80 } });
+    const large = direct('large', 'claude-opus-4-6');
+    const small = direct('small', 'gpt-5-mini');
+    let weeklyPercent: number | undefined = 30;
+    let sessionPercent: number | undefined;
+    const provider: SyntheticUsageSnapshotProvider = {
+      getSnapshot: async alias => ({ directAgentAlias: alias, capturedAt: new Date(), sessionPercent, weeklyPercent }),
+    };
+    const route = () => service(db, pool, [large, small], provider).begin({ requestedAgentAlias: 'pool' });
+    await route().assertSubscriptionUsageAvailable();
+    assert.equal((await route().select()).physicalAgentAlias, 'small');
+    pool.models[0].members[1].enabled = false;
+    await assert.rejects(route().assertSubscriptionUsageAvailable(), { name: 'SubscriptionUsageWaitError' });
+    weeklyPercent = 80;
+    await route().assertSubscriptionUsageAvailable();
+    await assert.rejects(route().select(), /weekly usage cap reached/);
+    sessionPercent = 12;
+    weeklyPercent = undefined;
+    await assert.rejects(route().assertSubscriptionUsageAvailable(), { name: 'SubscriptionUsageWaitError' });
+    weeklyPercent = 60;
+    await route().assertSubscriptionUsageAvailable();
+    assert.equal((await route().select()).physicalAgentAlias, 'large');
+  });
+
+  test('a valid uncapped fallback proceeds; wrong-account data never authorizes or masquerades as a transient wait', async () => {
+    const db = await database();
+    const large = direct('large', 'claude-opus-4-6');
+    const small = direct('small', 'gpt-5-mini');
+    const pool = config({ usageA: { sessionMaxPercent: 80 } });
+    const route = () => service(db, pool, [large, small], {
+      getSnapshot: async () => ({ directAgentAlias: 'some-other-account', capturedAt: new Date(), sessionPercent: 5 }),
+    }).begin({ requestedAgentAlias: 'pool' });
+    await route().assertSubscriptionUsageAvailable();
+    assert.equal((await route().select()).physicalAgentAlias, 'small');
+    pool.models[0].members[1].enabled = false;
+    await route().assertSubscriptionUsageAvailable();
+    await assert.rejects(route().select(), /usage data belongs to another account/);
+  });
+
   test('real account windows drive pool caps and the unattended cost gate', async () => {
     const db = await database();
     const now = new Date('2026-12-10T12:00:00Z');

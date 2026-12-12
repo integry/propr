@@ -179,6 +179,7 @@ async function startClaimedIssues(queue: EpicExecutionQueue, claimed: EpicQueueI
     try {
       // Downstream issues branch from the epic branch, so they contain their prerequisites' merged work.
       await hooks.startIssue({ draftId: queue.draftId, repository: queue.repository, issueNumber: item.issueNumber,
+        ...(item.dispatchedAt === null ? {} : { fence: { executionId: queue.executionId, position: item.position, dispatchedAt: item.dispatchedAt } }),
         epicLabel: queue.useEpic && typeof context.epicLabel === 'string' ? context.epicLabel : undefined, autoMerge: queue.autoMerge });
     } catch (error) {
       failure ??= error;

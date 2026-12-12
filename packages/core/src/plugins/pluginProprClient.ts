@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   PLUGIN_PROPR_LIMITS, PLUGIN_PROPR_OPERATIONS, PLUGIN_REPOSITORY_PATTERN, PluginSdkError, REPOSITORY_EVENT_DOMAINS,
   type PluginCreatedComment, type PluginCreatedIssue, type PluginCreatedTask, type PluginIssueSummary, type PluginListEventsInput,
@@ -19,7 +19,7 @@ export interface PluginProprBackend {
   listEvents(input: Required<Pick<PluginListEventsInput, 'repository' | 'limit'>> & PluginListEventsInput): Promise<RepositoryEvent[]>;
   createIssue(repository: string, issue: { title: string; body: string; labels: string[] }): Promise<PluginCreatedIssue>;
   /** Queue an ordinary task for an issue; `requestedBy` is recorded on the task. */
-  createTask(repository: string, issueNumber: number, attribution: { requestedBy: string }): Promise<PluginCreatedTask>;
+  createTask(repository: string, issueNumber: number, attribution: { requestedBy: string }, intent?: { id: string; callId: string }): Promise<PluginCreatedTask>;
   /** Comment on `number`, which must be of the `target` kind; otherwise throws `not_found` and posts nothing. */
   comment(repository: string, number: number, body: string, target: PluginCommentTarget): Promise<PluginCreatedComment>;
   addLabel(repository: string, number: number, label: string): Promise<void>;
@@ -51,6 +51,8 @@ export const PLUGIN_PROPR_MUTATIONS: ReadonlySet<PluginProprOperation> = new Set
 
 export interface ScopedProprOptions {
   pluginId: string;
+  /** Trusted delivery occurrence for an at-least-once handler; absent on fresh manual invocations. */
+  deliveryScope?: string;
   grantedPermissions: readonly PluginPermission[];
   /** The installation's repository limit; null for all repositories. */
   repositories: readonly string[] | null;
@@ -119,6 +121,17 @@ function eventQuery(input: PluginListEventsInput): Pick<PluginListEventsInput, '
 export function scopedProprClient(options: ScopedProprOptions): PluginProprClient {
   const { pluginId, backend } = options;
   const limit = options.repositories?.map(r => r.toLowerCase()) ?? null;
+  const taskOrdinals = new Map<string, number>();
+  const taskIntent = (repo: string, number: number): string | undefined => {
+    if (!options.deliveryScope) return undefined;
+    // Increment when the SDK call is made, not when asynchronous permission
+    // checks finish. Replaying a handler's Nth call to this target recovers
+    // just that receipt; interleaved calls for other targets cannot shift it.
+    const key = JSON.stringify([repo.toLowerCase(), number]);
+    const ordinal = (taskOrdinals.get(key) ?? 0) + 1;
+    taskOrdinals.set(key, ordinal);
+    return createHash('sha256').update(JSON.stringify([options.deliveryScope, key, ordinal])).digest('hex');
+  };
   const withMarker = (body: string) => `${body}\n\n${pluginAttributionMarker(pluginId)}`;
 
   const repository = (value: unknown): string => {
@@ -137,7 +150,7 @@ export function scopedProprClient(options: ScopedProprOptions): PluginProprClien
     }
   };
 
-  async function call<T>(operation: PluginProprOperation, target: () => Target, run: (checked: Target) => Promise<T>): Promise<T> {
+  async function call<T>(operation: PluginProprOperation, target: () => Target, run: (checked: Target, callId: string) => Promise<T>): Promise<T> {
     const permission = PLUGIN_PROPR_OPERATIONS[operation];
     const callId = randomUUID();
     let checked: Target = {};
@@ -160,7 +173,7 @@ export function scopedProprClient(options: ScopedProprOptions): PluginProprClien
         try { await options.record(entry('attempted')); } catch { throw new PluginSdkError('unavailable', `ProPR could not record ${operation}, so it was not sent`); }
         attempted = true;
       }
-      result = await run(checked);
+      result = await run(checked, callId);
     } catch (error) {
       // A backend failure reaches the handler without its details (they can name other repositories or carry tokens).
       const refused = error instanceof PluginSdkError ? error : new PluginSdkError('unavailable', `ProPR could not complete ${operation}`);
@@ -194,8 +207,14 @@ export function scopedProprClient(options: ScopedProprOptions): PluginProprClien
       body: withMarker(text(issue?.body, 'body', PLUGIN_PROPR_LIMITS.bodyChars, false)),
       labels: labels(issue?.labels),
     })),
-    createTask: (repo, issueNumber) => call('createTask', () => ({ repository: repository(repo), number: positive(issueNumber, 'issueNumber') }),
-      t => backend.createTask(t.repository!, t.number!, { requestedBy: pluginActor(pluginId) })),
+    createTask: (repo, issueNumber) => {
+      let id: string | undefined;
+      return call('createTask', () => {
+        const name = repository(repo), number = positive(issueNumber, 'issueNumber');
+        id = taskIntent(name, number);
+        return { repository: name, number };
+      }, (t, callId) => backend.createTask(t.repository!, t.number!, { requestedBy: pluginActor(pluginId) }, { id: id ?? callId, callId }));
+    },
     commentOnPullRequest: (repo, number, body) => call('commentOnPullRequest', () => ({ repository: repository(repo), number: positive(number, 'number') }),
       t => backend.comment(t.repository!, t.number!, withMarker(text(body, 'body', PLUGIN_PROPR_LIMITS.bodyChars)), 'pull_request')),
     commentOnIssue: (repo, number, body) => call('commentOnIssue', () => ({ repository: repository(repo), number: positive(number, 'number') }),

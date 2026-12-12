@@ -56,6 +56,7 @@ export interface WorkerTaskStateRecoveryOptions {
     batchSize?: number;
     timeBudgetMs?: number;
     /** Additional native-goal reconciliation under the same process-wide lease. */
+    isVersionedIssueTask?: (taskId: string) => Promise<boolean>;
     recoverGoals?: () => Promise<unknown>;
     /** Follow-up CI suspensions that outlived their task, under the same lease. */
     reconcileCiSuspensions?: () => Promise<unknown>;
@@ -194,6 +195,7 @@ async function resolveDependencies(options: WorkerTaskStateRecoveryOptions): Pro
 
 export async function startWorkerTaskStateRecovery(
     options: WorkerTaskStateRecoveryOptions = {},
+    startIndependentMaintenance?: () => () => void,
 ): Promise<WorkerTaskStateRecovery> {
     const intervalMs = options.intervalMs ?? boundedInteger(
         process.env.TASK_STATE_RECONCILIATION_INTERVAL_MS,
@@ -301,6 +303,7 @@ export async function startWorkerTaskStateRecovery(
                     batchSize,
                     timeBudgetMs: reconciliationBudgetMs,
                     signal: controller.signal,
+                    isVersionedTask: options.isVersionedIssueTask,
                     ...(options.replacement ? { replacement: options.replacement } : {}),
                 }),
                 controller.signal,
@@ -374,6 +377,8 @@ export async function startWorkerTaskStateRecovery(
         });
         return activeRun;
     };
+    // Share teardown, not the lease, timer or failure ordering.
+    const stopIndependentMaintenance = startIndependentMaintenance?.();
     const timer = setInterval(() => { void runOnce(); }, intervalMs);
     timer.unref();
     void runOnce();
@@ -383,6 +388,7 @@ export async function startWorkerTaskStateRecovery(
         async close(): Promise<void> {
             if (closed) return;
             closed = true;
+            stopIndependentMaintenance?.();
             clearInterval(timer);
             activeAbortController?.abort(new RecoveryClosedError());
             await activeRun;

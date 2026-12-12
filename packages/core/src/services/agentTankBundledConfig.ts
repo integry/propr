@@ -13,6 +13,12 @@
  * the same stores and requires the same files, modes and config.
  */
 
+/** Use the same budget for starting a bundled probe and joining it during routing. */
+export function bundledProbeTimeoutMs(): number {
+    const parsed = Number.parseInt(process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS || '', 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 120_000;
+}
+
 /** One entry of the generated Agent Tank `agents` array. */
 export interface BundledAgentTankEntry {
     /** Agent Tank provider key (`claude`, `codex`, `agy`). */
