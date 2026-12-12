@@ -41,7 +41,9 @@ const sections: ReadonlyArray<readonly [string, string, string, string | null]> 
   ['session', 'session', 'Current session', null], ['fiveHour', 'five_hour', '5h limit', null],
   ['weeklyAll', 'weekly', 'Current week (all models)', null], ['weekly', 'weekly', 'Weekly limit', null],
   ['week', 'weekly', 'Current week', null], ['weeklySonnet', 'weekly', 'Current week (Sonnet)', 'Sonnet'],
-  ['weeklyFable', 'weekly', 'Current week (Fable)', 'Fable'], ['monthly', 'monthly', 'Monthly limit', null],
+  ['weeklyFable', 'weekly', 'Current week (Fable)', 'Fable'],
+  // Grok and OpenCode Go report a monthly limit alongside their other windows.
+  ['monthly', 'monthly', 'Monthly limit', null],
 ];
 const modelCycles: Record<string, string> = { fiveHour: 'five_hour', sessionAgy: 'session' };
 

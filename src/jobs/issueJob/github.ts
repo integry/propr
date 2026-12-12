@@ -61,6 +61,9 @@ export async function ensureProcessingLabel(
  */
 export function isUnfinishedDispatchSibling(issueRef: IssueJobData, doneTag: string): boolean {
   if (!issueRef.isChildJob || !issueRef.dispatchId || !Array.isArray(issueRef.dispatchIssueLabels)) return false;
+  // A dispatch ID is also present on a one-model request. Pre-upgrade
+  // delayed jobs lack a matrix receipt; don't guess that done is a sibling's.
+  if (issueRef.hasDispatchSibling === false || (issueRef.isRetryFromRateLimit && issueRef.hasDispatchSibling !== true)) return false;
   return !issueRef.dispatchIssueLabels.includes(doneTag);
 }
 
@@ -68,10 +71,10 @@ export function isUnfinishedDispatchSibling(issueRef: IssueJobData, doneTag: str
  * @param ownTaskState - This job's task state when it started; a task that already
  * completed is a duplicate delivery even within its own dispatch.
  */
-export function checkLabelConditions(currentLabels: string[], context: JobContext, ownTaskState?: string): LabelCheckResult {
+export function checkLabelConditions(currentLabels: string[], context: JobContext, ownTaskState?: string, staleRetry = false): LabelCheckResult {
   const { jobId, issueRef, AI_PRIMARY_TAG, AI_DONE_TAG } = context;
   if (currentLabels.includes(AI_DONE_TAG)) {
-    if (ownTaskState !== 'completed' && isUnfinishedDispatchSibling(issueRef, AI_DONE_TAG)) {
+    if (!staleRetry && ownTaskState !== 'completed' && isUnfinishedDispatchSibling(issueRef, AI_DONE_TAG)) {
       logger.info({ jobId, issueNumber: issueRef.number, dispatchId: issueRef.dispatchId },
         `Issue has '${AI_DONE_TAG}' from a sibling model of the same request. Continuing.`);
       return { skip: false };

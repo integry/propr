@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { AgentTankUsageResponse, AgentUsageData } from '../api/revertApi';
+import { humanizeQuotaError } from './agentTankQuotaError';
 import { formatRelativeTime } from '../utils/dateFormat';
 
 /**
@@ -59,7 +60,7 @@ export function describeFreshness(data: AgentTankUsageResponse, agents: AgentUsa
     waitingText,
     issue: shownStale.length ? issue : data.detail ?? waitingText,
     rowTitle: agent => stale.has(agent)
-      ? `Last measured ${asOf(data.measuredAt?.[agent], now).replace(/^as of /, '')}. ${data.agents?.[agent]?.error ?? issue}`
+      ? `Last measured ${asOf(data.measuredAt?.[agent], now).replace(/^as of /, '')}. ${humanizeQuotaError(data.agents?.[agent]?.error ?? issue)}`
       : undefined,
     ...(shownStale.length > 0 ? { note: asOf(oldest, now) } : {}),
   };

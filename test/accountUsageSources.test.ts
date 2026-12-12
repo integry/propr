@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import knex from 'knex';
-import { up } from '../packages/core/src/db/migrations/20261211020000_account_usage_snapshots.js';
+import { up } from './helpers/accountUsageSnapshots.js';
 import type { AgentConfig } from '../packages/core/src/agents/types.js';
 import { comparableUsageBefore } from '../packages/core/src/services/accountUsageDelta.js';
 
@@ -52,6 +52,12 @@ const server = createServer((req, res) => {
   if (req.url === '/status/grok-work' || req.url === '/status/grok-other') {
     res.end(JSON.stringify({ id: 'grok-work', provider: 'grok', last_updated: clock(), windows: [
       { type: 'weekly', model: null, used_percent: 8 }, { type: 'monthly', model: null, used_percent: 62 },
+    ] })); return;
+  }
+  if (req.url === '/status/go-work' || req.url === '/status/go-other') {
+    res.end(JSON.stringify({ id: 'go-work', provider: 'opencode', last_updated: clock(), windows: [
+      { type: 'five_hour', model: null, used_percent: 5 }, { type: 'weekly', model: null, used_percent: 8 },
+      { type: 'monthly', model: null, used_percent: 62 },
     ] })); return;
   }
   if (req.url === '/status/partial') {
@@ -200,6 +206,22 @@ test('missing account window gets coalesced retries before the full TTL without 
   assert.equal((await reader.getSnapshot('partial'))?.sessionPercent, 7);
 });
 
+test('external OpenCode usage requires an exact account ID even when two aliases share the provider', async t => {
+  settings.mode = 'external';
+  const work: AgentConfig = { ...agents[0], type: 'opencode', alias: 'go-work', id: 'work' };
+  const oldAgents = agents.splice(0, agents.length, work, { ...work, alias: 'go-other', id: 'other' });
+  t.after(() => { agents.splice(0, agents.length, ...oldAgents); });
+  hits.length = 0;
+  const reading = await readAccountUsageForAlias('go-work');
+  assert.equal(reading?.state, 'fresh');
+  assert.deepEqual(reading?.sample?.windows.map(w => [w.type, w.used_percent]), [['five_hour', 5], ['weekly', 8], ['monthly', 62]]);
+  assert.equal((await recordedUsage('go-work')).account_scope, reading?.account.scope);
+  const sibling = await readAccountUsageForAlias('go-other');
+  assert.equal(sibling?.state, 'error');
+  assert.equal(sibling?.sample, undefined);
+  assert.deepEqual(hits, ['POST /refresh/go-work', 'GET /status/go-work', 'POST /refresh/go-other', 'GET /status/go-other']);
+});
+
 test('external display retains failed samples without admitting them and never probes unsupported accounts', async t => {
   const unexpected = () => { throw Error('external usage must not start a bundled probe'); };
   await mock.module('../packages/core/src/services/agentTankBundledRunner.js', { namedExports: {
@@ -215,7 +237,7 @@ test('external display retains failed samples without admitting them and never p
   settings.mode = 'external';
   const display: AgentConfig = { ...agents[0], type: 'claude', id: 'display', alias: 'display' };
   const oldAgents = agents.splice(0, agents.length, display,
-    { ...display, type: 'opencode', id: 'other', alias: 'other' },
+    { ...display, type: 'pi', id: 'other', alias: 'other' },
     { ...display, type: 'vibe', id: 'spare', alias: 'spare' });
   t.after(() => {
     agents.splice(0, agents.length, ...oldAgents);

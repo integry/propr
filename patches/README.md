@@ -1,6 +1,8 @@
-The Agent Tank 0.10.0 patch includes the Antigravity isolation and Claude quota
-fixes from `integry/agent-tank`, along with provider refresh throttling and
-partial-render handling.
+`agent-tank-0.10.0.patch` carries the Agent Tank provider fixes developed in
+`integry/agent-tank` until they are included in a published package version.
+It adds native Antigravity configuration isolation, current Claude quota-schema
+support, Grok and OpenCode Go usage tracking, startup/partial-render handling,
+and provider refresh throttling.
 
 The Grok provider reads the selected account's `auth.json`. It queries the
 Grok CLI billing proxy for an xAI login. For a unified `cursor::session` it

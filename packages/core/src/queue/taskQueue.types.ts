@@ -74,6 +74,8 @@ export interface IssueJobData extends RepositoryWorkflowDeferralData, AgentCapac
     modelName?: string;
     correlationId?: string;
     triggeringLabel?: string;
+    /** Deduplication only: never authorizes or restores a request. */
+    legacyPollEventId?: string;
     /** Verified timeline application that authorized this durable label intent. */
     durableTriggerEventId?: string;
     /** Configured exclusions at reservation; a new marker must fence a delayed label parent. */
@@ -105,6 +107,8 @@ export interface IssueJobData extends RepositoryWorkflowDeferralData, AgentCapac
     durableCostCapOverrideUsd?: number | null;
     /** The issue's label names when the dispatch first ran; its retries keep them. */
     dispatchIssueLabels?: string[];
+    /** At least one other distinct (agent, model, base) child in this matrix. */
+    hasDispatchSibling?: boolean;
     issuePayload?: Record<string, unknown>;
     repoPayload?: Record<string, unknown>;
     title?: string;

@@ -28,7 +28,7 @@ export function toAgentTankAgent(agent: string): string {
 
 // Account-scoped reads and bundled probes must agree: a configured account
 // map replaces the bundled aggregate, so dropping a provider here hides it.
-const USAGE_PROVIDERS = new Set(['claude', 'codex', 'grok', 'agy']);
+const USAGE_PROVIDERS = new Set(['claude', 'codex', 'grok', 'agy', 'opencode']);
 
 /** Agent Tank provider keys with a subscription usage endpoint. */
 export function supportsAgentTankUsage(provider: string): boolean {
@@ -92,10 +92,22 @@ export function hasAgentTankStatuses(agents: Record<string, AgentStatusResponse>
  * configured. A status with an error, or with no usage fields at all, cannot
  * produce a single number for the capacity gauge, so it is not usable evidence.
  */
+function hasUsableLegacyUsage(usage: Record<string, unknown> | undefined): boolean {
+    if (!usage || typeof usage !== 'object') return false;
+    for (const value of Object.values(usage)) {
+        if (typeof value === 'number' && Number.isFinite(value)) return true;
+        if (Array.isArray(value) && value.length > 0) return true;
+        if (isRecord(value) && Object.values(value).some(item => typeof item === 'number' && Number.isFinite(item))) return true;
+    }
+    return false;
+}
+
 export function isUsableAgentTankStatus(status: AgentStatusResponse | undefined): boolean {
     if (!status || status.error || (status.accountState && status.accountState !== 'fresh')) return false;
-    if (status.windows?.some(window => [window.used_percent, window.remaining_percent].some(value => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100))) return true;
-    return !!status.usage && typeof status.usage === 'object' && Object.keys(status.usage).length > 0;
+    if (Array.isArray(status.windows)) {
+        return status.windows.some(window => [window.used_percent, window.remaining_percent].some(value => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100));
+    }
+    return hasUsableLegacyUsage(status.usage);
 }
 
 /**

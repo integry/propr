@@ -16,7 +16,7 @@ import {
 import { buildReasoningLevelSelectOptions, formatReasoningLevelOption } from './reasoningLevelOptions';
 import ReviewContextSettings from './ReviewContextSettings';
 import { pathWithActiveHostedTunnelFlow } from '../../config/runtimeConfig';
-import { SettingsField, SettingsSection } from './SettingsLayout';
+import { SettingsCheckboxField, SettingsField, SettingsSection } from './SettingsLayout';
 import { SETTINGS_CONTROL } from './settingsStyles';
 
 interface AIModelSelectionSettings {
@@ -26,6 +26,8 @@ interface AIModelSelectionSettings {
   default_agent_alias: string;
   model_reasoning_level: string;
   pr_review_model: string;
+  pr_review_use_panel?: boolean;
+  ultrafix_review_panel_size?: number;
   pr_review_prompt: string;
   pr_review_context_enabled: boolean;
   pr_review_context_model: string;
@@ -289,6 +291,12 @@ const AIModelSelectionSection: React.FC<AIModelSelectionSectionProps> = ({
           )}
         </SettingsField>
 
+        <ReviewPanelToggle
+          usePanel={Boolean(settings.pr_review_use_panel)}
+          panelSize={settings.ultrafix_review_panel_size ?? 1}
+          onSettingChange={onSettingChange}
+        />
+
         <ReviewContextSettings
           settings={settings}
           agents={modelAgents}
@@ -375,6 +383,34 @@ function buildFallbackSummarizationOptions(
 function savedModelLabel(value: string): string {
   const separator = value.indexOf(':');
   return separator > 0 ? getModelLabel(value.slice(0, separator), value.slice(separator + 1)) : value;
+}
+
+function ReviewPanelToggle({
+  usePanel,
+  panelSize,
+  onSettingChange,
+}: {
+  usePanel: boolean;
+  panelSize: number;
+  onSettingChange: (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => void;
+}) {
+  return (
+    <>
+      <SettingsCheckboxField
+        id="pr_review_use_panel"
+        name="pr_review_use_panel"
+        label="Use multi-agent review panel"
+        helperText="Run plain /review commands with multiple distinct reviewers using the configured review panel (reviewer count, pool, and author exclusion)."
+        checked={usePanel}
+        onChange={onSettingChange}
+      />
+      {usePanel && panelSize < 2 && (
+        <p className="max-w-2xl text-[12px] leading-5 text-amber-700">
+          Reviewers per cycle is currently set to 1 under Ultrafix settings. Set it to 2 or more to run a multi-agent panel on /review.
+        </p>
+      )}
+    </>
+  );
 }
 
 export default AIModelSelectionSection;

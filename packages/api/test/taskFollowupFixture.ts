@@ -104,7 +104,7 @@ const add = mock.fn(async (...args: [string, CommentJobData, JobsOptions]) => {
 });
 const queue = {
   add, client: Promise.resolve(redis), toKey: (type: string) => `bull:github-issue-processor:${type}`,
-  getActive: async () => state.existingJobs, getWaiting: async () => [], getDelayed: async () => [],
+  getJobs: async () => state.existingJobs, getActive: async () => state.existingJobs, getWaiting: async () => [], getDelayed: async () => [],
 };
 // A real BullMQ queue, on a real Redis server, that replaces the simulated queue and Redis while set.
 let liveQueue: object | null = null;

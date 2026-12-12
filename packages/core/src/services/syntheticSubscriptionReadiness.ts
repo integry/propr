@@ -3,7 +3,11 @@ import { SubscriptionUsageWaitError, type SubscriptionTelemetryState, type Synth
 
 type UsageAdmission = { headroom: number } | { refusal: string; state?: SubscriptionTelemetryState };
 
-export async function inspectSubscriptionLimits(member: SyntheticModelMember, provider: SyntheticUsageSnapshotProvider, wait: SyntheticUsageWait = 'brief'): Promise<UsageAdmission> {
+export async function inspectSubscriptionLimits(
+  member: Pick<SyntheticModelMember, 'directAgentAlias' | 'usageLimits'>,
+  provider: SyntheticUsageSnapshotProvider,
+  wait: SyntheticUsageWait = 'brief',
+): Promise<UsageAdmission> {
   const limits = member.usageLimits;
   if (!limits || (limits.sessionMaxPercent === undefined && limits.weeklyMaxPercent === undefined)) return { headroom: 1 };
 

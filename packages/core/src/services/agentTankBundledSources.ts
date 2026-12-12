@@ -3,15 +3,18 @@
  * live, and which image the Docker probe runs in.
  */
 
+import { resolveAgentTankCredentialPath } from '../config/agentConfigPaths.js';
 import { readManagedAgentPin } from '../agents/managedAgentPin.js';
 import logger from '../utils/logger.js';
-import { loadAgents, resolveConfigPath, resolveCodexConfigPath } from '../config/configManager.js';
+import { loadAgents } from '../config/configManager.js';
 import { CONTAINER_CONFIG_PATHS } from '../agents/types.js';
 import type { AgentConfig } from '../agents/types.js';
 import { supportsAgentTankUsage, toAgentTankAgent } from './agentTankTypes.js';
 import { credentialSourceIsUsable } from './agentTankBundledMounts.js';
 import type { BundledAgentTankEntry } from './agentTankBundledConfig.js';
 import type { ConfiguredAccounts } from './agentTankBundledLastKnown.js';
+
+const OPENCODE_CONTAINER_DATA_PATH = '/home/node/.local/share/opencode';
 
 /** A generated config entry together with the bind source that feeds it. */
 export interface BundledCredentialSource {
@@ -26,20 +29,9 @@ export interface BundledCredentialSource {
     entry: BundledAgentTankEntry;
 }
 
-/**
- * Resolve the host path that holds this agent's credentials.
- *
- * Codex has its own resolver because its portable `~/.codex` default has to be
- * mapped through the launcher's host mapping rather than expanded against the
- * backend container's HOME. Reusing the agent runtime's own resolvers is what
- * guarantees bundled Agent Tank inspects exactly the credentials the agent
- * itself would use - not a lookalike directory.
- */
 function hostCredentialPath(agent: AgentConfig): string | undefined {
     try {
-        return agent.type === 'codex'
-            ? resolveCodexConfigPath(agent.configPath)
-            : resolveConfigPath(agent.configPath);
+        return resolveAgentTankCredentialPath(agent.type, agent.configPath);
     } catch (error) {
         logger.debug({ agentAlias: agent.alias, error: (error as Error).message },
             'Skipping agent for bundled Agent Tank: credential path is unavailable');
@@ -84,7 +76,9 @@ export async function collectBundledAgents(configured?: AgentConfig[]): Promise<
         // usage for another account of the same provider.
         if (seen.has(provider)) continue;
         const hostPath = hostCredentialPath(agent);
-        const containerConfigPath = CONTAINER_CONFIG_PATHS[agent.type];
+        const containerConfigPath = agent.type === 'opencode'
+            ? OPENCODE_CONTAINER_DATA_PATH
+            : CONTAINER_CONFIG_PATHS[agent.type];
         if (!hostPath || !containerConfigPath) continue;
         if (!credentialSourceIsUsable(agent, hostPath)) continue;
         seen.add(provider);

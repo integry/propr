@@ -21,7 +21,7 @@ export function bundledProbeTimeoutMs(): number {
 
 /** One entry of the generated Agent Tank `agents` array. */
 export interface BundledAgentTankEntry {
-    /** Agent Tank provider key (`claude`, `codex`, `grok`, `agy`). */
+    /** Agent Tank provider key (`claude`, `codex`, `grok`, `agy`, `opencode`). */
     provider: string;
     /** ProPR alias of the agent whose credentials are mounted for that provider. */
     alias: string;
@@ -39,6 +39,7 @@ export const AGENT_TANK_PROVIDER_FILES: Readonly<Record<string, readonly string[
     codex: ['auth.json'],
     grok: ['auth.json'],
     agy: ['antigravity-cli/antigravity-oauth-token', 'antigravity-cli/cache/onboarding.json'],
+    opencode: ['auth.json'],
 });
 
 /** Keys of `.claude.json` kept for Claude (`CLAUDE_PROFILE_KEYS` of `scripts/agent-tank-runtime.mjs`). */

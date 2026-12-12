@@ -1,3 +1,4 @@
+import { ultrafixRoleShape } from './ultrafix.js';
 import { z } from 'zod';
 import { applyPlanDeferredGeneration, ON_PREREQUISITES_LANDED_VALUES, PlanDeferredGenerationError, readPlanDeferredGeneration, type DeferredExecutionSettings, type OnPrerequisitesLanded } from '@propr/core';
 import { McpError } from './config.js';
@@ -20,7 +21,7 @@ export function deferredGenerationShape(idSchema: z.ZodString) {
       useEpic: z.boolean().optional(), autoMerge: z.boolean().optional(),
       epicExecution: z.enum(['sequential', 'parallel', 'graph']).optional(), maxParallel: z.number().int().min(1).max(20).optional(),
       epicAdvanceOn: z.enum(['merged', 'terminal']).optional(), epicOnComplete: z.enum(['none', 'review', 'merge']).optional(),
-      runUltrafix: z.boolean().optional(), ultrafixGoal: z.number().int().min(1).max(10).optional(), ultrafixMaxCycles: z.number().int().min(1).max(10).optional(),
+      ...ultrafixRoleShape, runUltrafix: z.boolean().optional(), ultrafixGoal: z.number().int().min(1).max(10).optional(), ultrafixMaxCycles: z.number().int().min(1).max(10).optional(),
       ultrafixValidation: z.enum(['off', 'static', 'on_stall']).optional(), maxPlanCostUsd: z.number().positive().optional(),
     }).strict().optional()
       .describe('The implement_plan settings, without issues, a generate_and_start plan starts with (every generated issue is started). Stored in the plan execution settings; a later value replaces them.'),
