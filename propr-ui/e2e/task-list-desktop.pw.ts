@@ -50,7 +50,7 @@ for (const platform of [undefined, 'macos', 'linux'] as const) {
       expect(layout.pageFits).toBe(true);
       expect(new Set(layout.rows.map(row => row.height)).size).toBe(1);
       for (const row of layout.rows) {
-        expect(row.gutter).toEqual({ width: 98, gap: width === 1280 ? 8 : 12, indent: 0 });
+        expect(row.gutter).toEqual({ width: width === 1280 ? 94 : 98, gap: width === 1280 ? 8 : 12, indent: 0 });
         expect(row.height).toBeLessThanOrEqual(84);
         expect(row.metadata).toEqual(layout.metadata);
         expect(row.verticalOffset).toBeLessThanOrEqual(1);

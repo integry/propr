@@ -170,6 +170,9 @@ test('fits the table to the pane at laptop and desktop widths', async ({ page })
     await page.goto('/mcp-logs');
     const table = page.getByTestId('mcp-log-table');
     await expect(table).toBeVisible();
+    const code = table.getByRole('columnheader', { name: 'Error code' });
+    await expect(code).toBeVisible();
+    expect(await code.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
     // Every column, the last included, is inside the pane: no scrolling sideways to reach it.
     const fit = await table.evaluate(element => {
       const pane = element.parentElement!;
