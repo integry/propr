@@ -14,7 +14,7 @@
  *   admission, so a restarted runner finds its own and reaps those whose
  *   lease lapsed while it was down.
  */
-import { openRunEgress } from "./egress.js";
+import { openRunEgress, removeRunEgressRoot, type RunEgressState } from "./egress.js";
 import { EGRESS_BRIDGE_PRELUDE } from "@propr/shared/dist/egressBridge.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -122,6 +122,8 @@ interface PersistedRun {
   resultDir?: string;
   /** The image the run's container was created from (a derived runtime image is kept while a run uses it). */
   image?: string;
+  /** A restricted run's proxy directory (the container's bind source) and policy: a restarted runner serves it again. */
+  egressProxy?: RunEgressState;
 }
 
 interface ActiveRun extends PersistedRun {
@@ -739,6 +741,7 @@ export class ProprRunner {
         if (partial) {
           partial.attachment?.detach();
           partial.spool.close();
+          void this.closeEgress(partial, true);
           this.runs.delete(runId);
         }
         this.pendingReapEntries.set(container.name, { runId, dir, leaseExpiresAt: persisted.leaseExpiresAt, whileDown: false });
@@ -752,7 +755,7 @@ export class ProprRunner {
       this.completeReap(obligation);
     }
     for (const entry of existsSync(this.runsDir) ? readdirSync(this.runsDir) : []) {
-      if (!seen.has(entry)) rmSync(join(this.runsDir, entry), { recursive: true, force: true });
+      if (!seen.has(entry)) this.removeRunDir(join(this.runsDir, entry));
     }
     // An owed removal whose container is gone is settled.
     for (const orphan of [...this.orphans]) if (!present.has(orphan)) this.orphans.delete(orphan);
@@ -873,7 +876,11 @@ export class ProprRunner {
       for (const forward of run.forwards.values()) forward.close();
       run.attachment?.detach();
       run.spool.close();
-      if (run.egress) closing.push(this.closeEgress(run));
+      if (run.egress && run.state !== "exited") {
+        // The container outlives this process: its bind source stays for the successor, with the counts so far.
+        this.persist(run);
+        closing.push(this.closeEgress(run, true));
+      }
     }
     this.runs.clear();
     await Promise.all(closing);
@@ -1033,7 +1040,7 @@ export class ProprRunner {
     if (request.stdinBase64 !== undefined && !spec.stdin) throw new Error(`Run ${runId} sends stdin but its spec does not keep stdin open`);
 
     const dir = join(this.runsDir, runId);
-    rmSync(dir, { recursive: true, force: true });
+    this.removeRunDir(dir);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const container = this.containerName(runId);
     this.settling.add(runId);
@@ -1097,6 +1104,8 @@ export class ProprRunner {
       this.emit(run, { kind: "startup", step: "create", status: "started" });
       if (spec.network.policy?.mode === "restricted") {
         run.egress = await openRunEgress(spec.network.policy);
+        run.egressProxy = { root: run.egress.root, policy: spec.network.policy };
+        this.persist(run);
         proceed();
       }
       const envFile = join(dir, "env");
@@ -1137,7 +1146,7 @@ export class ProprRunner {
     } catch (error) {
       releaseImage();
       run.attachment?.detach();
-      if (run.egress) await this.closeEgress(run);
+      await this.closeEgress(run);
       const cancelled = !this.live(run);
       if (!cancelled) {
         this.emit(run, { kind: "startup", step: "start", status: "failed", detail: errorMessage(error) });
@@ -1273,9 +1282,19 @@ export class ProprRunner {
     this.watch(run);
   }
 
-  private async closeEgress(run: ActiveRun): Promise<void> {
-    try { await run.egress?.close(); }
-    catch (error) { this.log(`Run ${run.runId}: egress cleanup failed: ${errorMessage(error)}`); }
+  /** Stops a run's proxy and removes its directory (`keep` leaves both the directory and its record for a successor). */
+  private async closeEgress(run: ActiveRun, keep = false): Promise<void> {
+    try {
+      if (run.egress) await run.egress.close(keep);
+      else if (!keep) removeRunEgressRoot(run.egressProxy?.root);
+    } catch (error) { this.log(`Run ${run.runId}: egress cleanup failed: ${errorMessage(error)}`); }
+  }
+
+  /** Removes run state an earlier process left, with the proxy directory it records. */
+  private removeRunDir(dir: string): void {
+    try { removeRunEgressRoot(readJson<PersistedRun>(join(dir, RUN_FILE))?.egressProxy?.root); }
+    catch (error) { this.log(`Egress cleanup for ${dir} failed: ${errorMessage(error)}`); }
+    rmSync(dir, { recursive: true, force: true });
   }
 
   private recordExit(run: ActiveRun, exitCode: number | null, reason?: string): void {
@@ -1283,8 +1302,10 @@ export class ProprRunner {
     this.stopSampler(run);
     for (const forward of run.forwards.values()) forward.close();
     run.forwards.clear();
-    if (run.egress) {
-      if (this.active(run)) this.emit(run, { kind: "network.egress", stats: run.egress.stats() });
+    if (run.egress || run.egressProxy) {
+      // A run that exited while the runner was down reports the counts its last proxy checkpointed.
+      const stats = run.egress?.stats() ?? run.egressProxy?.stats;
+      if (stats && this.active(run)) this.emit(run, { kind: "network.egress", stats });
       void this.closeEgress(run);
     }
     run.state = "exited";
@@ -1448,7 +1469,7 @@ export class ProprRunner {
       }
     }
     run.attachment?.detach();
-    if (run.egress) await this.closeEgress(run);
+    await this.closeEgress(run);
     this.recordExit(run, run.exitCode, "removed");
     // A run whose lapsed lease committed the runner to reaping it (a reap whose own removal failed)
     // is reaped by this removal: its report is durable before the obligation and the run's state go.
@@ -1558,7 +1579,7 @@ export class ProprRunner {
       if (!run.doomed) this.log(`Run ${run.runId}: lease lapsed; stopping and removing it`);
       run.doomed ??= { leaseExpiredAt: run.leaseExpiresAt };
       run.ending = true;
-      if (run.egress) await this.closeEgress(run);
+      await this.closeEgress(run);
       run.attachment?.detach();
       if (!run.containerOwned) {
         // Its start has not created a container yet, so nothing under the name is this run's to stop
@@ -1665,7 +1686,7 @@ export class ProprRunner {
     }
     this.dropReapObligation(obligation.container);
     // A run registered again under the id owns the directory from then on.
-    if (!this.runs.has(obligation.runId)) rmSync(join(this.runsDir, obligation.runId), { recursive: true, force: true });
+    if (!this.runs.has(obligation.runId)) this.removeRunDir(join(this.runsDir, obligation.runId));
   }
 
   /**
@@ -1726,7 +1747,7 @@ export class ProprRunner {
     if (obligation && !this.runs.has(obligation.runId)) this.completeReap(obligation);
     // Scheduled without a commitment yet (a run that could not be adopted, its lease still running):
     // nothing is owed a report, and the run's state goes with its container.
-    else if (scheduled && !obligation) rmSync(scheduled.dir, { recursive: true, force: true });
+    else if (scheduled && !obligation) this.removeRunDir(scheduled.dir);
   }
 
   /**
@@ -1844,6 +1865,7 @@ export class ProprRunner {
     this.runs.set(run.runId, run);
     this.persist(run);
     this.log(`Adopting run ${run.runId} (lease until ${new Date(run.leaseExpiresAt).toISOString()})`);
+    if (running && run.egressProxy && !await this.restoreEgress(run, run.egressProxy)) return;
     if (running) {
       this.emit(run, { kind: "startup", step: "reattach", status: "completed", detail: "runner restarted; output produced while it was down is not in this stream" });
       run.state = "running";
@@ -1867,12 +1889,35 @@ export class ProprRunner {
     }
   }
 
+  /**
+   * Serves an adopted restricted run's proxy again in the directory its container mounts. When
+   * that is impossible the container has no network left at all, so the run is ended with that
+   * reason instead of running on until it fails or times out. False when the run was ended.
+   */
+  private async restoreEgress(run: ActiveRun, state: RunEgressState): Promise<boolean> {
+    try {
+      run.egress = await openRunEgress(state.policy, { restore: state });
+      this.persist(run);
+      return true;
+    } catch (error) {
+      const reason = `the run's restricted-network proxy could not be restored after the runner restarted (${errorMessage(error)})`;
+      this.log(`Run ${run.runId}: ${reason}; stopping it`);
+      this.emit(run, { kind: "startup", step: "reattach", status: "failed", detail: reason });
+      // A failed stop leaves the run to the caller: it is reaped once its lease lapses.
+      await this.backend.stop(run.container, "SIGKILL", 0);
+      const exitCode = (await this.backend.inspect(run.container))?.exitCode ?? null;
+      this.recordExit(run, exitCode, "egress-proxy-lost");
+      return false;
+    }
+  }
+
   private persist(run: ActiveRun): void {
     if (!this.active(run)) return;
     const persisted: PersistedRun = {
       runId: run.runId, container: run.container, leaseExpiresAt: run.leaseExpiresAt, state: run.state,
       exitCode: run.exitCode, streamOffsets: run.streamOffsets, ...(run.resultDir ? { resultDir: run.resultDir } : {}),
       ...(run.image ? { image: run.image } : {}),
+      ...(run.egressProxy ? { egressProxy: { ...run.egressProxy, ...(run.egress ? { stats: run.egress.stats() } : {}) } } : {}),
     };
     writeJsonAtomic(join(run.dir, RUN_FILE), persisted);
   }

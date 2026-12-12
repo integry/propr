@@ -1,29 +1,67 @@
+import { rmSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, isAbsolute, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { RunnerEgressPolicy } from "@propr/shared";
 import { EGRESS_BRIDGE_PRELUDE, EGRESS_CONTAINER_PROXY_PORT, EGRESS_CONTAINER_SOCKET_DIR } from "@propr/shared/dist/egressBridge.js";
-import { startRunnerProxy } from "@propr/shared/dist/runnerEgress.js";
+import { mergeEgressStats, startRunnerProxy, type EgressProxyStats } from "@propr/shared/dist/runnerEgress.js";
 import type { RunnerExecutionBackend } from "./backend.js";
 
-export async function openRunEgress(policy: RunnerEgressPolicy, probe = false) {
+const ROOT_PREFIX = "propr-egress-";
+
+/**
+ * What a runner persists about a restricted run's proxy, so a successor process can serve the
+ * same bind source the container already mounts (a new path would not be visible inside it).
+ */
+export interface RunEgressState {
+  root: string;
+  policy: RunnerEgressPolicy;
+  /** Counts up to the last checkpoint; a restored proxy continues from them. */
+  stats?: EgressProxyStats;
+}
+
+/** Only a directory this module created is ever removed by a persisted path. */
+function isEgressRoot(root: string): boolean {
+  return isAbsolute(root) && basename(root).startsWith(ROOT_PREFIX);
+}
+
+export function removeRunEgressRoot(root: string | undefined): void {
+  if (root && isEgressRoot(root)) rmSync(root, { recursive: true, force: true });
+}
+
+/**
+ * Opens a run's proxy in a fresh private directory, or (with `restore`) again in the directory an
+ * earlier runner process created and a still-running container mounts. A restore whose directory
+ * is gone fails: the container's mount can no longer reach any socket the runner creates.
+ */
+export async function openRunEgress(policy: RunnerEgressPolicy, options: { probe?: boolean; restore?: Omit<RunEgressState, "policy"> } = {}) {
+  const { restore } = options;
+  if (restore && !isEgressRoot(restore.root)) throw new Error(`invalid egress socket directory ${restore.root}`);
   // Keep the host parent private and the mounted directory traversable by the agent.
-  const root = await mkdtemp(join(tmpdir(), "propr-egress-"));
+  const root = restore?.root ?? await mkdtemp(join(tmpdir(), ROOT_PREFIX));
   const directory = join(root, "socket");
   try {
-    await mkdir(directory, { mode: 0o755 });
-    const proxy = await startRunnerProxy(directory, policy, probe ? { noProxy: [] } : undefined);
+    if (restore) {
+      if (!statSync(directory, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`egress socket directory ${directory} is gone`);
+    } else {
+      await mkdir(directory, { mode: 0o755 });
+    }
+    const proxy = await startRunnerProxy(directory, policy, options.probe ? { noProxy: [] } : undefined);
+    const carried = restore?.stats;
     let closing: Promise<void> | undefined;
     return {
+      root,
       mount: `${directory}:${EGRESS_CONTAINER_SOCKET_DIR}:ro`,
-      stats: proxy.stats,
-      close: () => closing ??= proxy.close().finally(() => rm(root, { recursive: true, force: true })),
+      stats: (): EgressProxyStats => carried ? mergeEgressStats(carried, proxy.stats()) : proxy.stats(),
+      /** Stops the proxy. `keep` leaves the directory for a successor process that restores it. */
+      close: (keep = false) => closing ??= proxy.close().finally(() => keep ? undefined : rm(root, { recursive: true, force: true })),
     };
   } catch (error) {
-    await rm(root, { recursive: true, force: true });
+    // A restored directory stays: the caller ends the run, and the run's removal removes it.
+    if (!restore) await rm(root, { recursive: true, force: true });
     throw error;
   }
 }
@@ -40,7 +78,7 @@ export async function probeRestrictedNetwork(backend: RunnerExecutionBackend, im
     });
     const { port } = server.address() as AddressInfo;
     const allow = [{ host: "127.0.0.1", wildcard: false, ports: [port] }];
-    const proxy = await openRunEgress({ mode: "restricted", allow, privateAddressAllow: allow }, true);
+    const proxy = await openRunEgress({ mode: "restricted", allow, privateAddressAllow: allow }, { probe: true });
     try {
       const script = `${EGRESS_BRIDGE_PRELUDE}
 exec node -e '

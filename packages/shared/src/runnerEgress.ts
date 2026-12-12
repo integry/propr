@@ -2,7 +2,7 @@ import { isIP } from 'node:net';
 import { join } from 'node:path';
 import { compileEgressAllowlist, parseEgressAllowEntry } from './egressAllowlist.js';
 import { SOCKET_NAME } from './egressBridge.js';
-import { startEgressProxy, upstreamProxiesFromEnv } from './egressProxy.js';
+import { EgressDenialRecorder, startEgressProxy, upstreamProxiesFromEnv, type EgressProxyStats } from './egressProxy.js';
 import type { RunnerEgressPolicy, RunnerEgressRule } from './runnerProtocol.js';
 
 function entries(rules: RunnerEgressRule[], privateOnly = false) {
@@ -21,7 +21,16 @@ function entries(rules: RunnerEgressRule[], privateOnly = false) {
     });
 }
 
-/** The directory can be a runner bind source or a companion's shared volume. */
+export type { EgressProxyStats };
+
+/** Counts of several proxy lifetimes serving one run (a runner restarted in between). */
+export function mergeEgressStats(...all: EgressProxyStats[]): EgressProxyStats {
+    const recorder = new EgressDenialRecorder();
+    for (const stats of all) recorder.merge(stats);
+    return recorder.stats();
+}
+
+/** The directory is the runner's bind source for the run's container. */
 export function startRunnerProxy(directory: string, policy: RunnerEgressPolicy, upstreamProxies = upstreamProxiesFromEnv()) {
     return startEgressProxy({
         socketPath: join(directory, SOCKET_NAME),
