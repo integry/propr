@@ -12,6 +12,7 @@ import { up as createLedger } from '../src/db/migrations/20261211000000_create_i
 import { up as createParkedPlans } from '../src/db/migrations/20261211008000_remember_parked_dispatch_plans.js';
 import { up as createPlanRefreshes } from '../src/db/migrations/20261211006000_refresh_settled_dispatch_plans.js';
 import { up as createProjectedLabelReceipts } from '../src/db/migrations/20261211003000_remember_projected_issue_labels.js';
+import { up as refusalReceipts } from '../src/db/migrations/20261211009000_attest_refusal_non_delivery.js';
 import { up as linkOccurrences } from '../src/db/migrations/20261211001000_link_issue_dispatch_occurrences.js';
 import { issueDispatchLedger } from '../src/queue/issueDispatchLedger.js';
 
@@ -35,7 +36,7 @@ await database.schema.createTable('task_submissions', table => {
     table.text('state'); table.boolean('dispatch_complete'); table.text('task_id'); table.text('latest_task_id');
     table.text('dispatch_claim'); table.text('error');
 });
-for (const migration of [createPullRequestState, createReviewScores, createQueues, queueEpicMode, queueIssueStates, createEvents, blockedEvents, createLedger, linkOccurrences, createProjectedLabelReceipts, createPlanRefreshes, createParkedPlans]) await migration(database);
+for (const migration of [createPullRequestState, createReviewScores, createQueues, queueEpicMode, queueIssueStates, createEvents, blockedEvents, createLedger, linkOccurrences, refusalReceipts, createProjectedLabelReceipts, createPlanRefreshes, createParkedPlans]) await migration(database);
 
 const repository = 'org/repo';
 const issueNumber = 17;
@@ -48,7 +49,7 @@ const ledger = issueDispatchLedger(database, () => 1000);
 
 beforeEach(async () => {
     await database('issue_dispatch_mode').where({ id: 1 }).update({ mode: 'durable' });
-    for (const table of ['issue_dispatch_parked_plans', 'notification_pull_request_state', 'issue_dispatch_plan_refreshes', 'issue_dispatch_refusal_reports', 'issue_dispatch_label_receipts', 'issue_dispatch_jobs', 'issue_dispatch', 'issue_dispatch_attempts', 'epic_queue_blocked_events',
+    for (const table of ['issue_dispatch_parked_plans', 'notification_pull_request_state', 'issue_dispatch_plan_refreshes', 'issue_dispatch_refusal_receipts', 'issue_dispatch_refusal_reports', 'issue_dispatch_label_receipts', 'issue_dispatch_jobs', 'issue_dispatch', 'issue_dispatch_attempts', 'epic_queue_blocked_events',
         'epic_execution_queue_issues', 'epic_execution_queues', 'plan_issues', 'task_submissions', 'task_drafts', 'repository_events']) {
         await database(table).delete();
     }
@@ -602,4 +603,29 @@ test('completed blocked matrix journals its exact parked plan while releasing th
         dispatch_id: identity.dispatch_id, plan_issue_id: 2, draft_id: 'active', task_id: 'failed-sibling',
         revision: String(plan.updated_at), reason: 'agent_blocked',
     });
+});
+
+test('a marker overrides a refusal retry proof; unverifiable marker authorship never permits another POST', async t => {
+    const { identity, parent } = await startDispatch();
+    assert.equal(await ledger.finish(parent, 'refused', 'Available: 32 MiB; reserve: 2 GiB'), true);
+    const { reconcileIssueDispatchEffects } = await import('../src/services/issueDispatchRecovery.js');
+    const { inspectHeldRefusals, attestRefusalNotSent } = await import('../src/services/issueDispatchRefusalOutbox.js');
+    const result = await reconcileIssueDispatchEffects({ database, transport: {
+        hasMarker: async () => false, post: async () => { throw new Error('lost acknowledgement'); },
+    } });
+    assert.equal(result.reports.errors, 1);
+    const [held] = await inspectHeldRefusals(database);
+    assert.equal(await attestRefusalNotSent(database, { ...held, reference: 'incident-4' }), true);
+    let posts = 0;
+    const comment = { user: { login: 'other' }, body: 'disk refusal\r\n<!-- propr-dispatch-refusal:' + identity.dispatch_id + ' -->\r\n' };
+    t.mock.module('../src/auth/githubAuth.js', { namedExports: { getAuthenticatedOctokit: async () => ({
+        paginate: async () => [comment], request: async () => { posts++; },
+    }) } });
+    t.mock.module('../src/daemon/configLoader.js', { namedExports: { detectVerifiedBotUsername: async () => 'app[bot]' } });
+    assert.equal((await reconcileIssueDispatchEffects({ database })).reports.errors, 1);
+    assert.equal((await inspectHeldRefusals(database))[0].claim, held.claim);
+    comment.user.login = 'App[bot]';
+    assert.equal((await reconcileIssueDispatchEffects({ database })).reports.delivered, 1);
+    assert.deepEqual(await inspectHeldRefusals(database), []);
+    assert.equal(posts, 0);
 });

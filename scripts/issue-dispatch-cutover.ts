@@ -11,8 +11,9 @@ import {
     listLiveIssueDeliveries, prepareIssueDispatchCutover, readIssueDispatchMode, rollbackIssueDispatch,
 } from '../packages/core/src/queue/issueDispatchCutover.js';
 import { attestIssueDispatchRestart, inspectHeldIssueDispatches } from '../packages/core/src/queue/issueDispatchRestart.js';
+import { attestRefusalNotSent, inspectHeldRefusals } from '../packages/core/src/services/issueDispatchRefusalOutbox.js';
 
-const USAGE = 'issue-dispatch-cutover.ts [status|activate|rollback|abort|(attest|retire-parent) <dispatch> <job> <claim> <audit-reference>] [--all-instances-stopped --all-executions-reconciled]';
+const USAGE = 'issue-dispatch-cutover.ts [status|activate|rollback|abort|(attest|retire-parent) <dispatch> <job> <claim> <audit-reference>|attest-refusal-not-sent <dispatch> <claim> <audit-reference>] [--all-instances-stopped --all-executions-reconciled]';
 export function parseCutoverArgs(args: string[]) {
     const [command = 'status', ...options] = args;
     const attestation = ['attest', 'retire-parent'].includes(command) ? {
@@ -20,18 +21,23 @@ export function parseCutoverArgs(args: string[]) {
     } : undefined;
     if (attestation && (!attestation.dispatchId || !attestation.jobId || !/^[0-9a-f]{64}$/.test(attestation.claim)
         || !attestation.reference?.trim() || attestation.reference.length > 300)) throw new Error(USAGE);
-    const flags = attestation ? options.slice(4) : options;
-    if (!['status', 'activate', 'rollback', 'abort', 'attest', 'retire-parent'].includes(command)
+    const refusal = command === 'attest-refusal-not-sent' ? {
+        dispatchId: options[0], claim: options[1], reference: options[2],
+    } : undefined;
+    if (refusal && (!refusal.dispatchId || !/^[0-9a-f]{64}$/.test(refusal.claim)
+        || !refusal.reference?.trim() || refusal.reference.startsWith('--') || refusal.reference.length > 300)) throw new Error(USAGE);
+    const flags = attestation ? options.slice(4) : refusal ? options.slice(3) : options;
+    if (!['status', 'activate', 'rollback', 'abort', 'attest', 'retire-parent', 'attest-refusal-not-sent'].includes(command)
         || flags.some(flag => !['--all-instances-stopped', '--all-executions-reconciled'].includes(flag))
         || new Set(flags).size !== flags.length
         || (command === 'status' ? flags.length !== 0 : flags.length !== 2)) throw new Error(USAGE);
-    return { command, attestation, proof: {
+    return { command, attestation, refusal, proof: {
         producersStopped: flags.includes('--all-instances-stopped'), executionsReconciled: flags.includes('--all-executions-reconciled'),
     } };
 }
 
 async function main() {
-    const { command, attestation, proof } = parseCutoverArgs(process.argv.slice(2));
+    const { command, attestation, refusal, proof } = parseCutoverArgs(process.argv.slice(2));
     const { DB_FILENAME: filename, REDIS_HOST: host, REDIS_PORT, GITHUB_ISSUE_QUEUE_NAME: queueName } = process.env;
     if (!filename || !isAbsolute(filename) || !(await stat(filename)).isFile()
         || !host || !REDIS_PORT || !/^\d+$/.test(REDIS_PORT) || !queueName) {
@@ -50,13 +56,19 @@ async function main() {
                 queuePaused: await queue.isPaused(), queueSnapshot: await listLiveIssueDeliveries(queue),
                 ...await database.transaction(async trx => ({
                     durableWork: await inspectDurableDispatchWork(trx), legacyWork: await inspectLegacyDispatchWork(trx, mode === 'durable'),
-                    heldClaims: await inspectHeldIssueDispatches(trx),
+                    heldClaims: await inspectHeldIssueDispatches(trx), heldRefusals: await inspectHeldRefusals(trx),
                 })),
                 note: 'Informational only. This snapshot cannot prove that old processes or remote runners have stopped.',
             }, null, 2));
             return;
         }
         let result;
+        if (refusal) {
+            if (!await queue.isPaused()) throw new Error('Pause the issue queue and fence all publishers before attesting non-delivery.');
+            if (!await attestRefusalNotSent(database, refusal)) throw new Error('Refusal proof not recorded: stale, delivered, already attested, or not durable.');
+            console.log(JSON.stringify({ state: 'non_delivery_attested', dispatchId: refusal.dispatchId }));
+            return;
+        }
         if (attestation) {
             if (!await queue.isPaused()) throw new Error('Pause the issue queue and fence all instances before recording stop evidence.');
             if (!await attestIssueDispatchRestart(database, attestation)) throw new Error('Attestation was not recorded: claim stale, live, already attested, or not durable.');

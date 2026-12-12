@@ -151,3 +151,29 @@ and replace `attest` with `retire-parent` for the held claim. The sweeper will
 record a terminal failure for that exact parent and use the normal occurrence
 settlement path. It will not resend the request, start a child or clear any
 receipts. Choose this instead of `attest` when you do not want parent replay.
+
+## Investigating a held disk-refusal comment
+
+An unresolved comment blocks rollback even when the issue slot is free. Check
+`heldRefusals` in `status` for the repository, issue, dispatch ID and claim
+fingerprint. The normal durable sweeper can settle a lost response by finding
+the app's own `<!-- propr-dispatch-refusal:<dispatch> -->` marker. If a
+comment might have landed, leave it held and restore read access or reconcile
+the bot identity. A timeout, missing marker, stopped worker or elapsed time
+**does not prove non-delivery**.
+
+Only if independent evidence proves the exact request **never reached GitHub**
+(for example a traced crash before the request was sent), preserve that evidence
+in the incident record. Under the exclusive fence above, pause the queue, stop
+all publishers, reconcile executions and confirm no request remains in flight.
+In durable mode, use the current fingerprint and a non-secret audit reference:
+
+```sh
+./node_modules/.bin/tsx scripts/issue-dispatch-cutover.ts attest-refusal-not-sent <dispatch> <claim> <audit-reference> --all-instances-stopped --all-executions-reconciled
+```
+
+`non_delivery_attested` records proof for this claim only. It does not send,
+clear the claim, change mode or unblock rollback. Resume the compatible durable
+workers to drain. The sweeper must check GitHub again: a verified marker settles
+the report without reposting, an uncertain read leaves it held, and only a
+clean absence allows a new send. Another ambiguous send needs its own proof.

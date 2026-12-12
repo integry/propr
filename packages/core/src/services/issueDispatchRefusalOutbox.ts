@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { Knex } from 'knex';
 
 interface Report {
@@ -23,6 +23,45 @@ export interface IssueDispatchReportTransport {
 }
 
 const TABLE = 'issue_dispatch_refusal_reports';
+const RECEIPTS = 'issue_dispatch_refusal_receipts';
+
+function fingerprint(report: Report): string {
+    return createHash('sha256').update(JSON.stringify([
+        report.dispatch_id, report.repository, report.issue_number, report.send_claim,
+    ])).digest('hex');
+}
+
+async function nonDeliveryAttested(database: Knex, report: Report): Promise<boolean> {
+    const receipt = await database(RECEIPTS).where({ dispatch_id: report.dispatch_id, claim_fingerprint: fingerprint(report) })
+        .first('reference', 'recorded_at');
+    return typeof receipt?.reference === 'string' && !!receipt.reference.trim() && Number.isSafeInteger(receipt.recorded_at);
+}
+
+export async function inspectHeldRefusals(database: Knex) {
+    const held = await database<Report>(TABLE).whereNull('delivered_at').whereNotNull('send_claim');
+    return Promise.all(held.map(async report => ({
+        dispatchId: report.dispatch_id, repository: report.repository, issueNumber: report.issue_number,
+        claim: fingerprint(report), nonDeliveryAttested: await nonDeliveryAttested(database, report),
+    })));
+}
+
+/** Only after externally fencing every publisher and positively proving the
+ * request was not sent. Do not clear the claim or discharge the report here. */
+export async function attestRefusalNotSent(
+    database: Knex, input: { dispatchId: string; claim: string; reference: string },
+): Promise<boolean> {
+    if (!/^[0-9a-f]{64}$/.test(input.claim) || !input.reference.trim() || input.reference.length > 300) return false;
+    return database.transaction(async trx => {
+        // Take the SQLite writer lock before inspecting the current claim.
+        if (await trx('issue_dispatch_mode').where({ id: 1, mode: 'durable' }).update({ mode: 'durable' }) !== 1) return false;
+        const report = await trx<Report>(TABLE).where({ dispatch_id: input.dispatchId }).whereNull('delivered_at').first();
+        if (!report?.send_claim || fingerprint(report) !== input.claim || await nonDeliveryAttested(trx, report)) return false;
+        await trx(RECEIPTS).insert({
+            dispatch_id: report.dispatch_id, claim_fingerprint: input.claim, reference: input.reference.trim(), recorded_at: Date.now(),
+        });
+        return true;
+    });
+}
 
 export function formatIssueDispatchReport(report: Pick<Report, 'reason' | 'measurement' | 'started_at'>, marker: string): string {
     return [
@@ -38,7 +77,8 @@ export function formatIssueDispatchReport(report: Pick<Report, 'reason' | 'measu
 /**
  * Sweep independently of the current issue owner. An unknown POST is never
  * automatically sent again: another process can read it back by its marker.
- * A definitive GitHub rejection permits reattempt. An unresolved POST remains
+ * A definitive GitHub rejection or a fenced, exact operator proof of
+ * non-delivery permits reattempt after a fresh marker read. An unresolved POST remains
  * visible instead of falsely reporting that a comment was delivered.
  */
 export async function publishIssueDispatchRefusalReports(
@@ -50,21 +90,30 @@ export async function publishIssueDispatchRefusalReports(
         .orderBy('last_checked_at').orderBy('dispatch_id').limit(limit);
     const result = { delivered: 0, ambiguous: 0, rejected: 0, errors: 0 };
     for (const report of reports) {
-        const row = () => database<Report>(TABLE).where({ dispatch_id: report.dispatch_id }).whereNull('delivered_at');
+        const row = () => database<Report>(TABLE).where({
+            dispatch_id: report.dispatch_id, repository: report.repository, issue_number: report.issue_number,
+        }).whereNull('delivered_at');
         const target = { repository: report.repository, issueNumber: report.issue_number };
         const marker = `<!-- propr-dispatch-refusal:${report.dispatch_id} -->`;
         try {
             await row().update({ last_checked_at: now() });
-            if (await transport.hasMarker(target, marker)) {
+            // Never authorize a retry from a read that predates the operator's proof.
+            const retry = !!report.send_claim && await nonDeliveryAttested(database, report);
+            const found = await transport.hasMarker(target, marker);
+            if (found === true) {
                 result.delivered += await row().update({ delivered_at: now() });
                 continue;
             }
-            if (report.send_claim) {
+            if (found !== false || (report.send_claim !== null && !retry)) {
                 result.ambiguous++;
                 continue;
             }
             const claim = randomUUID();
-            if (!await row().whereNull('send_claim').update({ send_claim: claim })) continue;
+            // Rotate the exact claim once. Any new ambiguous failure requires
+            // independent evidence; concurrent sweepers cannot reuse this receipt.
+            const candidate = row().where({ send_claim: report.send_claim });
+            if (retry) candidate.whereExists(database('issue_dispatch_mode').where({ id: 1, mode: 'durable' }).select('id'));
+            if (!await candidate.update({ send_claim: claim })) continue;
             const status = await transport.post(target, formatIssueDispatchReport(report, marker));
             if (status === 'rejected') {
                 result.rejected += await row().where({ send_claim: claim }).update({ send_claim: null });

@@ -168,6 +168,20 @@ test('operator CLI describes, activates and rolls back only an isolated paused S
         assert.equal((await cli('retire-parent', claim.dispatchId, claim.jobId, claim.claim, 'incident-3', ...flags)).state, 'attested');
         assert.equal((await cli('status')).heldClaims[0].attestedResolution, 'retire_parent');
         assert.equal(await recoverInterruptedIssueDispatch(db, held, { prepareTask: async () => assert.fail('parent has no task') }), 'settled');
+        const report = { dispatch_id: claim.dispatchId, repository: 'org/repo', issue_number: 12, reason: 'disk', send_claim: randomUUID() };
+        await db('issue_dispatch_refusal_reports').insert(report);
+        const [refusal] = (await cli('status')).heldRefusals;
+        assert.equal(refusal.dispatchId, claim.dispatchId);
+        assert.ok(!JSON.stringify(refusal).includes(report.send_claim));
+        const args = ['attest-refusal-not-sent', refusal.dispatchId, refusal.claim, 'incident-4', ...flags];
+        assert.throws(() => parseCutoverArgs(args.slice(0, -1)));
+        assert.throws(() => parseCutoverArgs([...args, '--force']));
+        await queue.resume();
+        await assert.rejects(cli(...args), /Pause the issue queue/);
+        await queue.pause();
+        assert.equal((await cli(...args)).state, 'non_delivery_attested');
+        assert.equal((await cli('status')).heldRefusals[0].nonDeliveryAttested, true);
+        await assert.rejects(cli(...args), /already attested/);
         assert.equal(await queue.isPaused(), true, 'operator attestation never resumes application intake');
     });
 
@@ -219,4 +233,52 @@ test('owed legacy retries block both cutover checks even if no queue job was eve
     await db('issue_retry_request_states').where({ id: 21 }).update({ owed_issue: null, consumed_at: 23 });
     assert.equal((await activateIssueDispatchCutover(db, empty, proof)).state, 'activated');
     assert.ok(await db('issue_retry_request_states').where({ id: 21 }).first());
+});
+
+test('a refusal non-delivery proof permits one exact claim rotation, not automatic retry or rollback', async t => {
+    const { db } = await setup(t);
+    const { attestRefusalNotSent, inspectHeldRefusals, publishIssueDispatchRefusalReports } =
+        await import('../src/services/issueDispatchRefusalOutbox.js');
+    await db('issue_dispatch_attempts').insert({ id: 'refused', issue: 'example#1', generation: 1, request_key: 'r', intent: '{}', settled_at: 20 });
+    const report = { dispatch_id: 'refused', repository: 'owner/repo', issue_number: 1, reason: 'disk', send_claim: randomUUID() };
+    await db('issue_dispatch_refusal_reports').insert(report);
+    const [held] = await inspectHeldRefusals(db);
+    const input = { ...held, reference: ' incident-2 ' };
+    assert.equal(await attestRefusalNotSent(db, input), false, 'legacy protocol');
+    await db('issue_dispatch_mode').update({ mode: 'durable' });
+    assert.equal(await attestRefusalNotSent(db, { ...input, claim: 'a'.repeat(64) }), false);
+    assert.equal(await attestRefusalNotSent(db, { ...input, dispatchId: 'other' }), false);
+    assert.equal(await attestRefusalNotSent(db, { ...input, reference: ' ' }), false);
+    let posts = 0;
+    const transport = {
+        hasMarker: async () => false,
+        post: async () => { posts++; throw new Error('second ambiguous send'); },
+    };
+    const publish = () => publishIssueDispatchRefusalReports(db, transport);
+    assert.equal((await publish()).ambiguous, 1, 'absence alone is not proof');
+    assert.equal(await attestRefusalNotSent(db, input), true);
+    assert.equal(await attestRefusalNotSent(db, input), false);
+    assert.equal((await db('issue_dispatch_refusal_reports').first()).send_claim, report.send_claim);
+    assert.equal((await rollbackIssueDispatch(db, empty, proof, 'durable')).state, 'durable_work');
+    assert.equal((await publishIssueDispatchRefusalReports(db, {
+        ...transport, hasMarker: async () => { throw new Error('GitHub unavailable'); },
+    })).errors, 1);
+    assert.equal(posts, 0, 'must have a fresh, successful marker read');
+    await Promise.all([publish(), publish()]);
+    assert.equal(posts, 1, 'two sweepers cannot spend the same proof');
+    const [next] = await inspectHeldRefusals(db);
+    assert.notEqual(next.claim, held.claim);
+    assert.equal(next.nonDeliveryAttested, false);
+    assert.equal(await attestRefusalNotSent(db, input), false, 'no replay against another claim');
+    assert.equal((await publish()).ambiguous, 1);
+    assert.equal(posts, 1);
+    assert.equal(await attestRefusalNotSent(db, { ...next, reference: 'incident-3' }), true);
+    const delivered = await publishIssueDispatchRefusalReports(db, {
+        ...transport, post: async () => { posts++; return 'accepted'; },
+    });
+    assert.equal(delivered.delivered, 1);
+    assert.equal(posts, 2);
+    assert.equal(await attestRefusalNotSent(db, { ...next, reference: 'incident-4' }), false);
+    assert.equal((await rollbackIssueDispatch(db, empty, proof, 'durable')).state, 'legacy_restored');
+    assert.deepEqual(await db('issue_dispatch_refusal_receipts').orderBy('reference').pluck('reference'), ['incident-2', 'incident-3']);
 });
