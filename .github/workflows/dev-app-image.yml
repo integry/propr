@@ -133,6 +133,15 @@ jobs:
           IMAGES: ${{ matrix.images }}
         run: node scripts/publish-dev-images.mjs stage "$SHA" "$IMAGES"
 
+      - name: Save verified digests for the app job
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: dev-runtime-${{ github.run_id }}-${{ matrix.images }}
+          path: ${{ runner.temp }}/propr-dev-digests/*.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
       - name: Remove isolated Docker Hub credentials
         if: always()
         run: |
@@ -186,6 +195,13 @@ jobs:
           docker run --rm --network none --pull never --entrypoint node "propr/app:$SHA" -e '
             if (process.env.PROPR_BUILD_CHANNEL !== "dev" || process.env.PROPR_BUILD_SHA !== process.argv[1] || !process.env.PROPR_BUILD_DATE) process.exit(1);
           ' "$SHA"
+
+      - name: Read companion digests verified by this run
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          pattern: dev-runtime-${{ github.run_id }}-*
+          path: ${{ runner.temp }}/propr-dev-digests
+          merge-multiple: true
 
       - name: Prepare isolated Docker Hub credentials
         env:

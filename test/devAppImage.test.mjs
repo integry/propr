@@ -326,6 +326,12 @@ test('the workflow isolates agent smoke from credentials and promotes app only a
   assert.equal(app.env.GIT_SHA, build.env.GIT_SHA);
   const promotion = publish.steps.findIndex(step => step.run?.includes('publish-dev-images.mjs promote'));
   assert.ok(promotion > publish.steps.indexOf(app));
+  const upload = companions.steps.find(step => step.uses?.startsWith('actions/upload-artifact@'));
+  const download = publish.steps.find(step => step.uses?.startsWith('actions/download-artifact@'));
+  assert.ok(companions.steps.indexOf(upload) > companions.steps.findIndex(step => step.run?.includes('publish-dev-images.mjs stage')));
+  assert.ok(publish.steps.indexOf(download) < promotion);
+  assert.equal(upload.with.path, `${download.with.path}/*.json`);
+  assert.equal(download.with['merge-multiple'], true);
   assert.ok(publish.steps.findIndex(step => step.run?.includes('dev-app-image.mjs prune')) > promotion);
 });
 
@@ -380,23 +386,27 @@ function fakeRegistry() {
   return { tags, writes, labels, run };
 }
 
+function stagedReceipts(run, names = DEV_REPOSITORIES) {
+  return Object.fromEntries(names.map(name => [name, { name, sha: HEAD, digest: stageDevImage(HEAD, name, run) }]));
+}
+
 test('no moving tags change until every immutable image exists; a retry keeps the original digest', () => {
   const { run, tags, writes } = fakeRegistry();
-  for (const name of ['agent', 'ui', 'docs']) stageDevImage(HEAD, name, run);
-  assert.throws(() => promoteDevImages(HEAD, run), /will not promote a partial build/);
+  const receipts = stagedReceipts(run, ['agent', 'ui', 'docs']);
+  assert.throws(() => promoteDevImages(HEAD, receipts, run), /will not promote a partial build/);
   assert.equal(writes.length, 3);
-  stageDevImage(HEAD, 'app', run);
+  Object.assign(receipts, stagedReceipts(run, ['app']));
   const staged = [...writes];
   for (const name of DEV_REPOSITORIES) stageDevImage(HEAD, name, run);
   assert.deepEqual(writes, staged);
-  promoteDevImages(HEAD, run);
+  promoteDevImages(HEAD, receipts, run);
   assert.deepEqual(writes, [...staged, ...DEV_REPOSITORIES.map(name => devImageTags(HEAD, name)[1])]);
   assert.equal(writes.at(-1), 'docker.io/propr/app:dev');
   for (const name of DEV_REPOSITORIES) {
     const [immutable, moving] = devImageTags(HEAD, name);
     assert.equal(tags.get(moving), tags.get(immutable));
   }
-  promoteDevImages(HEAD, run);
+  promoteDevImages(HEAD, receipts, run);
   assert.equal(writes.length, 8, 'an idempotent retry leaves the entire publication untouched');
 });
 
@@ -427,15 +437,35 @@ test('a stale Hub listing cannot cause an advertised snapshot to be pruned', asy
 
 test('a failed companion promotion leaves app:dev in place and the retry completes the same snapshot', () => {
   const { run, tags } = fakeRegistry();
-  for (const name of DEV_REPOSITORIES) stageDevImage(HEAD, name, run);
+  const receipts = stagedReceipts(run);
   const [app, pointer] = devImageTags(HEAD);
   const previous = `sha256:${'c'.repeat(64)}`;
   tags.set(pointer, previous);
-  assert.throws(() => promoteDevImages(HEAD, (...args) => {
+  assert.throws(() => promoteDevImages(HEAD, receipts, (...args) => {
     if (args[2] === 'create' && args.includes('docker.io/propr/ui:dev')) throw new Error('interrupted');
     return run(...args);
   }), /interrupted/);
   assert.equal(tags.get(pointer), previous);
-  promoteDevImages(HEAD, run);
+  promoteDevImages(HEAD, receipts, run);
   assert.equal(tags.get(pointer), tags.get(app));
+});
+
+test('retagging any staged immutable image aborts before the first moving tag changes', () => {
+  for (const name of DEV_REPOSITORIES) {
+    const { run, tags, writes } = fakeRegistry();
+    const receipts = stagedReceipts(run);
+    const [immutable] = devImageTags(HEAD, name);
+    tags.set(immutable, `sha256:${'f'.repeat(64)}`);
+    assert.throws(() => promoteDevImages(HEAD, receipts, run), /missing or changed/);
+    assert.deepEqual(writes, DEV_REPOSITORIES.map(repo => devImageTags(HEAD, repo)[0]));
+  }
+});
+
+test('missing or wrong-revision receipts cannot authorize promotion', () => {
+  const { run, writes } = fakeRegistry();
+  const receipts = stagedReceipts(run);
+  for (const app of [undefined, { ...receipts.app, name: 'agent' }, { ...receipts.app, sha: sha(9) }]) {
+    assert.throws(() => promoteDevImages(HEAD, { ...receipts, app }, run), /missing or changed/);
+  }
+  assert.equal(writes.length, 4);
 });

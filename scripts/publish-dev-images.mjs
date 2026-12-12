@@ -2,6 +2,7 @@
 // Only the app's moving tag advertises a snapshot. All four immutable tags
 // must exist before promotion; clients pin the corresponding dev-<sha> set.
 import { execFileSync } from 'node:child_process';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEV_REPOSITORIES, devImageTags, devTag } from './dev-app-image.mjs';
@@ -48,24 +49,29 @@ export function stageDevImage(sha, name, run = docker) {
   const local = `propr/${name}:${sha}`;
   checkImage(run, local, sha, name);
   const existing = remoteDigest(run, target);
-  if (existing) {
-    const pinned = `docker.io/propr/${name}@${existing}`;
-    run('pull', '--platform', 'linux/amd64', pinned);
-    checkImage(run, pinned, sha, name);
-  } else {
+  if (!existing) {
     run('tag', local, target);
     run('push', target);
   }
   const digest = remoteDigest(run, target);
   if (!digest || (existing && digest !== existing)) throw new Error(`Could not verify ${target}`);
+  // Bind the receipt to the registry artifact actually inspected, including
+  // on a first push. The local builder already has the layers in that case.
+  const pinned = `docker.io/propr/${name}@${digest}`;
+  run('pull', '--platform', 'linux/amd64', pinned);
+  checkImage(run, pinned, sha, name);
   return digest;
 }
 
-export function promoteDevImages(sha, run = docker) {
+export function promoteDevImages(sha, receipts, run = docker) {
   const snapshot = DEV_REPOSITORIES.map(name => {
     const [immutable, moving] = devImageTags(sha, name);
     const digest = remoteDigest(run, immutable);
     if (!digest) throw new Error(`Missing ${immutable}; will not promote a partial build`);
+    const receipt = receipts[name];
+    if (receipt?.name !== name || receipt.sha !== sha || receipt.digest !== digest) {
+      throw new Error(`The staged digest of ${immutable} is missing or changed; refusing promotion`);
+    }
     return { name, moving, digest };
   });
   for (const { name, moving, digest } of snapshot) {
@@ -80,13 +86,19 @@ export function promoteDevImages(sha, run = docker) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [command, sha, names] = process.argv.slice(2);
   devTag(sha);
+  if (!process.env.RUNNER_TEMP) throw new Error('RUNNER_TEMP is required for dev image receipts');
+  const dir = resolve(process.env.RUNNER_TEMP, 'propr-dev-digests');
+  const file = name => resolve(dir, `${name}.json`);
   if (command === 'stage' && names) {
+    mkdirSync(dir, { recursive: true });
     for (const name of names.split(',')) {
       console.log(`Staging ${name} at ${devTag(sha)}`);
-      console.log(stageDevImage(sha, name));
+      const digest = stageDevImage(sha, name);
+      writeFileSync(file(name), JSON.stringify({ name, sha, digest }));
     }
   } else if (command === 'promote') {
-    promoteDevImages(sha);
+    const receipts = Object.fromEntries(DEV_REPOSITORIES.map(name => [name, JSON.parse(readFileSync(file(name), 'utf8'))]));
+    promoteDevImages(sha, receipts);
   } else {
     throw new Error('Expected stage <sha> <images> or promote <sha>');
   }
