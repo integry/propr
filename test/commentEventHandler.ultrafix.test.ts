@@ -209,7 +209,15 @@ const mockReserveAutomaticWork = mock.fn(async () => 1);
 const mockInvalidateAutomaticWork = mock.fn(async () => ({ workEpoch: 1, hadAutomaticWork: false }));
 const mockHasAutomaticWork = mock.fn(async () => false);
 
+const pinned = {
+    reviewer: { agentId: 'review-id', agentAlias: 'review', provider: 'codex', model: 'r' },
+    fixer: { agentId: 'fix-id', agentAlias: 'implement', provider: 'claude', model: 'f' },
+};
+const mockIndependentDefault = mock.fn(async () => false);
+const mockResolvePins = mock.fn(async (_review: string, _fix: string | null) => pinned);
 setUltrafixDeps({
+    loadIndependent: mockIndependentDefault,
+    resolvePins: mockResolvePins,
     loadUltrafixRatingGoal: mock.fn(async () => 7),
     loadUltrafixMaxCycles: mock.fn(async () => 5),
     loadUltrafixPauseSeconds: mock.fn(async () => 60),
@@ -277,6 +285,9 @@ function createPRCommentEvent(body: string, labels: Label[] = []) {
 
 describe('commentEventHandler — /ultrafix command', () => {
     beforeEach(() => {
+        mockIndependentDefault.mock.mockImplementation(async () => false);
+        mockResolvePins.mock.resetCalls();
+        mockResolvePins.mock.mockImplementation(async () => pinned);
         mockSafeUpdateLabels.mock.resetCalls();
         mockSafeUpdateLabels.mock.mockImplementation(async (_context: unknown, labelsToRemove: string[] = [], labelsToAdd: string[] = []) => ({
             success: true,
@@ -329,6 +340,30 @@ describe('commentEventHandler — /ultrafix command', () => {
             state: {},
             initialAction: (hasPendingReviews ? 'fix' : 'review') as 'review' | 'fix',
         }));
+    });
+
+    test('the slash command resolves both physical roles once and carries them into the first job and durable state', async () => {
+        const event = createPRCommentEvent('/ultrafix model=review:r fixModel=implement:f strict');
+        await processCommentEvent(event, 'issue_comment', 'corr-strict-start', createTestConfig());
+        assert.equal(mockResolvePins.mock.callCount(), 1);
+        assert.deepEqual(mockResolvePins.mock.calls[0].arguments.slice(0, 2), ['review:r', 'implement:f']);
+        const stored = mockStartLoop.mock.calls[0].arguments[1] as Record<string, unknown>;
+        const job = mockQueueAdd.mock.calls[0].arguments[1] as { ultrafixMeta: Record<string, unknown> };
+        assert.deepEqual(stored.pins, pinned);
+        assert.equal(job.ultrafixMeta.independent, true);
+        assert.deepEqual(job.ultrafixMeta.pins, stored.pins);
+    });
+    test('an unsafe default-strict start refuses before label mutation, takeover or queue; explicit false opts out', async () => {
+        mockIndependentDefault.mock.mockImplementation(async () => true);
+        mockResolvePins.mock.mockImplementation(async () => { throw new Error('same underlying model'); });
+        await processCommentEvent(createPRCommentEvent('/ultrafix'), 'issue_comment', 'corr-refused', createTestConfig());
+        assert.equal(mockReserveAutomaticWork.mock.callCount(), 0);
+        assert.equal(mockStartLoop.mock.callCount(), 0);
+        assert.equal(mockQueueAdd.mock.callCount(), 0);
+        assert.equal(mockSafeUpdateLabels.mock.callCount(), 0);
+        await processCommentEvent(createPRCommentEvent('/ultrafix independent=false'), 'issue_comment', 'corr-opt-out', createTestConfig());
+        assert.equal(mockResolvePins.mock.callCount(), 1);
+        assert.equal(mockStartLoop.mock.callCount(), 1);
     });
 
     test('the unsigned resource placeholder stays inert even on an opted-in PR', async () => {

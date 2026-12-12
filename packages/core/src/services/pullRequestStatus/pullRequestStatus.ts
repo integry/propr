@@ -66,6 +66,7 @@ export interface PullRequestStatusTask {
 }
 
 export interface PullRequestStatusUltrafix {
+    pinnedRoles?: { reviewer: string; fixer: string };
     active: boolean;
     /** Completed fix cycles. */
     cycleCount: number;
@@ -255,7 +256,7 @@ function cancelledChecks(checks: PullRequestStatusChecks): Pick<PullRequestStatu
 export interface PullRequestStatusDetail {
     activity: PullRequestActivity | null;
     /** Present while an Ultrafix loop is active. */
-    ultrafix: { cycle: number; maxCycles: number } | null;
+    ultrafix: { cycle: number; maxCycles: number; pinnedRoles?: PullRequestStatusUltrafix['pinnedRoles'] } | null;
     /** Present when an Ultrafix loop stopped without reaching its goal. */
     ultrafixStopped: { cycles: number; finalScore: number | null; reason: string | null } | null;
     reviewScore: number | null;
@@ -406,7 +407,7 @@ function computeSinglePullRequestStatus(facts: PullRequestStatusFacts, base: Pul
 function computeSingleStatusState(facts: PullRequestStatusFacts, base: PullRequestStatusDetail): PullRequestStatus {
     const detail: PullRequestStatusDetail = { ...base, checks: checkCounts(facts.checks), failedChecks: [...facts.checks.failedNames], ...cancelledChecks(facts.checks) };
     const loop = facts.ultrafix;
-    if (loop?.active) detail.ultrafix = { cycle: ultrafixActiveCycle(loop.cycleCount, loop.maxCycles), maxCycles: loop.maxCycles };
+    if (loop?.active) detail.ultrafix = { cycle: ultrafixActiveCycle(loop.cycleCount, loop.maxCycles), maxCycles: loop.maxCycles, ...(loop.pinnedRoles && { pinnedRoles: loop.pinnedRoles }) };
 
     const activity = activeProprWork(facts);
     if (activity) return { state: 'working', detail: { ...detail, activity } };
