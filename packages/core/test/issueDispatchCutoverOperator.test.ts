@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,6 +10,9 @@ import knex from 'knex';
 import { Queue } from 'bullmq';
 import { issueDispatchLedger } from '../src/queue/issueDispatchLedger.js';
 import { recoverInterruptedIssueDispatch } from '../src/queue/issueDispatchRestart.js';
+import { inspectPendingFollowups, retirePendingFollowup } from '../src/queue/issueDispatchPendingFollowup.js';
+import { currentDispatchProcessIdentity } from '../src/queue/issueDispatchProcessProof.js';
+import { publishOwnedFollowup } from '../../../src/jobs/durableIssueFollowupComment.js';
 import { activateIssueDispatchCutover, inspectDurableDispatchWork, lockIssueDispatchForCutover, prepareIssueDispatchCutover, readIssueDispatchMode,
     rollbackIssueDispatch, type ReadQueue } from '../src/queue/issueDispatchCutover.js';
 import { addCutoverLegacyFixture, dispatchMigrations } from './fixtures/issueDispatchCutover.js';
@@ -220,6 +223,102 @@ test('refusal CLI requires a paused queue and the exact fingerprint from read-on
         assert.equal((await cli('status')).heldRefusals[0].nonDeliveryAttested, true);
         await assert.rejects(cli(...args), /already attested/);
         assert.equal(await queue.isPaused(), true, 'operator attestation never resumes application intake');
+    });
+
+async function seedReadbackWait(db: ReturnType<typeof knex>) {
+    await db('issue_dispatch_mode').update({ mode: 'durable' });
+    const ledger = issueDispatchLedger(db);
+    const body = 'Private retry instructions';
+    const userId = '1234';
+    const fingerprint = createHash('sha256').update(JSON.stringify([userId, body])).digest('hex');
+    const payload = {
+        repoOwner: 'org', repoName: 'repo', number: 12, userId, triggeringLabel: 'AI', durableRouteLabels: [],
+        durableFollowup: { body }, retryRequesterId: userId, isChildJob: false,
+        durableLabels: { add: ['AI'], remove: ['AI-processing', 'AI-waiting'] },
+    };
+    const accepted = await ledger.reserve({
+        issue: 'github/issue/42', jobPrefix: 'issue-12', requestKey: `followup:task:${fingerprint}`, observedGeneration: 0,
+        parentPayload: payload, intent: { request: { kind: 'followup', sourceTask: 'task', fingerprint },
+            occurrence: { repository: 'org/repo', issueNumber: 12, submission: { id: 's', retryOfTask: 'task' } } },
+    });
+    assert.equal(accepted.outcome, 'accepted');
+    const { identity, jobId } = accepted;
+    const owner = await ledger.admit(identity, jobId, jobId);
+    assert.ok(owner && await ledger.beginEffects(owner, null));
+    const job = {
+        data: { ...payload, dispatchId: identity.dispatch_id, durableDispatchId: identity.dispatch_id, issueJobAdmitted: true },
+        updateData: async (data: unknown) => { assert.ok(await ledger.saveRuntimePayload(owner, data)); },
+    };
+    assert.equal(await publishOwnedFollowup(job as Parameters<typeof publishOwnedFollowup>[0], identity.dispatch_id, {
+        read: async () => undefined, post: async () => { throw new Error('No response'); },
+    }), false);
+    assert.ok(await ledger.allowRetry(owner, Date.now() + 60_000));
+    return { ledger, identity, jobId, body };
+}
+
+test('only an exact pending follow-up read-back can be retired; recovery never treats it as a new claim', async t => {
+    const { db } = await setup(t);
+    const { identity, jobId, ledger, body } = await seedReadbackWait(db);
+    const [item] = await inspectPendingFollowups(db);
+    assert.ok(item && !JSON.stringify(item).includes(body));
+    const input = { jobId, dispatchId: identity.dispatch_id, claim: item.checkpoint, reference: 'incident-8' };
+    const parent = () => db('issue_dispatch_jobs').where({ id: jobId });
+    const saved = await parent().first();
+    const runtime = JSON.parse(saved.runtime_payload);
+    for (const change of [{ retryCommentId: 321 }, { durableFollowup: { body } }, { durablePlanPreparation: {} },
+        { durableProjectedTriggerId: '4' }, { retryRequesterId: 'different' }, { durableDispatchId: 'other' }]) {
+        await parent().update({ runtime_payload: JSON.stringify({ ...runtime, ...change }) });
+        assert.deepEqual(await inspectPendingFollowups(db), []);
+        assert.equal(await retirePendingFollowup(db, input), false);
+    }
+    await parent().update({ runtime_payload: saved.runtime_payload, hold_until: saved.hold_until + 1 });
+    assert.equal(await retirePendingFollowup(db, input), false, 'a newer wait changed the checkpoint');
+    await parent().update({ hold_until: saved.hold_until });
+    await db('issue_dispatch_mode').update({ mode: 'legacy' });
+    assert.equal(await retirePendingFollowup(db, input), false);
+    await db('issue_dispatch_mode').update({ mode: 'durable' });
+    const live = await currentDispatchProcessIdentity();
+    if (live) {
+        await parent().update({ effects_owner: JSON.stringify(live) });
+        const [current] = await inspectPendingFollowups(db);
+        assert.equal(await retirePendingFollowup(db, { ...input, claim: current!.checkpoint }), false);
+        await parent().update({ effects_owner: null });
+    }
+    await db('issue_dispatch_jobs').insert({ id: 'child', dispatch_id: identity.dispatch_id,
+        execution_key: 'child:1', kind: 'execution', state: 'pending', payload: '{}' });
+    assert.deepEqual(await inspectPendingFollowups(db), []);
+    assert.equal(await retirePendingFollowup(db, input), false);
+    await db('issue_dispatch_jobs').where({ id: 'child' }).delete();
+    await db.raw("CREATE TRIGGER audit_fail BEFORE INSERT ON issue_dispatch_restart_receipts BEGIN SELECT RAISE(ABORT, 'no audit'); END");
+    await assert.rejects(retirePendingFollowup(db, input), /no audit/);
+    assert.equal((await parent().first()).state, 'pending');
+    await db.raw('DROP TRIGGER audit_fail');
+    assert.equal(await retirePendingFollowup(db, input), true);
+    assert.equal(await retirePendingFollowup(db, input), false);
+    assert.equal((await parent().first()).runtime_payload, saved.runtime_payload);
+    assert.equal((await db('issue_dispatch_restart_receipts').first()).claim_fingerprint, item.checkpoint);
+    assert.deepEqual(await ledger.unsettled(), [identity]);
+    assert.equal(await issueDispatchLedger(db, () => saved.hold_until + 1).claimDelivery(identity, jobId, 'parent', jobId), null);
+    assert.ok(await ledger.settle(identity, async () => {}));
+});
+
+test('CLI requires explicit comment reconciliation and a paused queue before retiring a pending follow-up',
+    { skip: !redisPort, timeout: 30_000 }, async t => {
+        const { db, queue, cli, flags } = await cliDeployment(t);
+        const { body, jobId } = await seedReadbackWait(db);
+        const status = await cli('status');
+        assert.ok(!JSON.stringify(status).includes(body));
+        const [item] = status.pendingFollowups;
+        const args = ['retire-pending-followup', item.dispatchId, jobId, item.checkpoint, 'incident-8', ...flags];
+        assert.throws(() => parseCutoverArgs(args));
+        args.push('--comment-reconciled');
+        await assert.rejects(cli(...args), /Pause the issue queue/);
+        await queue.pause();
+        assert.equal((await cli(...args)).state, 'pending_followup_retired');
+        assert.equal(await queue.isPaused(), true);
+        assert.deepEqual((await cli('status')).pendingFollowups, []);
+        assert.equal((await db('issue_dispatch_jobs').first()).reason, 'operator_retired_pending_followup');
+        assert.equal((await db('issue_dispatch_restart_receipts').first()).reference, 'incident-8');
     });
 
 test('rollback preserves an exact drained parked plan but refuses a changed occurrence or live runner', async t => {

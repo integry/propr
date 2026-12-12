@@ -157,6 +157,25 @@ record a terminal failure for that exact parent and use the normal occurrence
 settlement path. It will not resend the request, start a child or clear any
 receipts. Choose this instead of `attest` when you do not want parent replay.
 
+### A follow-up waiting for comment read-back
+
+A lost POST response can leave the parent **pending** between read-back
+attempts, with no running claim to attest. Prefer restoring GitHub read access
+so the worker can find the comment. If you choose to abandon this request,
+pause the queue and fence the fleet as above. Independently reconcile the exact
+comment and confirm no request is still in flight. A missing marker or timeout
+alone is not proof. Record the evidence in the incident log. Only for a matching
+`pendingFollowups` entry in fresh `status` output, run:
+
+```sh
+./node_modules/.bin/tsx scripts/issue-dispatch-cutover.ts retire-pending-followup <dispatch> <job> <checkpoint> <audit-reference> --comment-reconciled --all-instances-stopped --all-executions-reconciled
+```
+
+This records an audited failure for that exact pending parent. It does not
+repost or delete a comment, infer delivery, remove the queue job, or release
+the slot. Resume the compatible durable workers for ordinary settlement;
+the delayed delivery is now stale. A changed checkpoint requires a new review.
+
 ## Investigating a held disk-refusal comment
 
 An unresolved comment blocks rollback even when the issue slot is free. Check
