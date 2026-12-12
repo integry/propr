@@ -11,6 +11,7 @@ export const SPECIALIZED_SETTING_NAMES = [
   'auto_resolve_merge_conflicts',
   'auto_resolve_merge_conflicts_max_attempts',
   'dashboard_summary_enabled',
+  'ultrafix_independent',
   'followup_requires_assignment',
   'review_status_check_enabled',
   'plan_dependency_links_readback',

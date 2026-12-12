@@ -318,6 +318,7 @@ export interface AgentExecutionParams {
      * recorded runtime is always the one liveness probes must ask.
      */
     expectedRuntime?: string;
+    pinnedAgent?: import('@propr/shared').UltrafixAgentPin;
 }
 
 
@@ -325,8 +326,10 @@ export async function resolveAndExecuteAgent(params: AgentExecutionParams): Prom
     const { llm, worktreePath, branchName, prompt, pullRequestNumber, repoOwner, repoName, taskId, stateManager, correlatedLogger, githubToken, redisClient, reasoningLevel } = params;
 
     const registry = AgentRegistry.getInstance();
-    const { agentAlias, model: modelToUse } = await resolvePRCommentAgent(llm, correlatedLogger);
-    const agent = registry.getAgentByAlias(agentAlias);
+    const { agentAlias, model: modelToUse } = params.pinnedAgent ?? await resolvePRCommentAgent(llm, correlatedLogger);
+    const agent = params.pinnedAgent
+        ? (await import('./ultrafixPins.js')).requirePhysicalPin(params.pinnedAgent, registry)
+        : registry.getAgentByAlias(agentAlias);
 
     if (!agent) {
         throw new Error(`Agent not found for alias: ${agentAlias}`);
@@ -355,7 +358,9 @@ export async function resolveAndExecuteAgent(params: AgentExecutionParams): Prom
                 historyMetadata: { model: modelToUse, executionRouting: { model: modelToUse, agentAlias } },
             });
         }
-        return agent.executeTask({
+        // Workflow admission and the state write above can outlive a registry refresh.
+        const executionAgent = params.pinnedAgent ? (await import('./ultrafixPins.js')).requirePhysicalPin(params.pinnedAgent, registry) : agent;
+        return executionAgent.executeTask({
             worktreePath,
             issueRef: { number: pullRequestNumber, repoOwner, repoName },
             prompt,

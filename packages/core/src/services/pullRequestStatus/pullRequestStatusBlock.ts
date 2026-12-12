@@ -146,8 +146,9 @@ function ultrafixHeadline(status: PullRequestStatus): boolean {
     return status.state === 'working' && status.detail.activity === 'ultrafix' && status.detail.ultrafix !== null;
 }
 
-function ultrafixCycleText(ultrafix: { cycle: number; maxCycles: number }): string {
-    return `Ultrafix cycle ${ultrafix.cycle} of ${ultrafix.maxCycles}`;
+function ultrafixCycleText(ultrafix: { cycle: number; maxCycles: number; pinnedRoles?: { reviewer: string; fixer: string } }): string {
+    const roles = ultrafix.pinnedRoles;
+    return `Ultrafix cycle ${ultrafix.cycle} of ${ultrafix.maxCycles}` + (roles ? ` (pinned reviewer: ${inlineName(roles.reviewer)}, fixer: ${inlineName(roles.fixer)})` : '');
 }
 
 /** The review score part, unless the reason already states it (review_below_goal) or it describes a stopped loop. */

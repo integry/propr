@@ -726,5 +726,6 @@ export * from './proprChannel.js';
 
 export type { GitHubTokenScope, RecordedGitHubTokenScope } from './gitHubTokenScope.js';
 export { normalizeEpicSubPrCoverage } from './epicReviewCoverage.js';
+export * from './ultrafixRoles.js';
 
 export { DEFAULT_BRANCH_SELECTOR, matchesMonitoredBranch, selectMonitoredBranch } from './monitoredBranch.js';
