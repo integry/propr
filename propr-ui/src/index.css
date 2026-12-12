@@ -331,7 +331,7 @@
   background: #52525b;
 }
 
-/* Context Level Slider - Custom gradient slider styling */
+/* Planner scope rail: use the same teal accent as other workspace controls. */
 .context-slider {
   -webkit-appearance: none;
   appearance: none;
@@ -341,7 +341,7 @@
 .context-slider::-webkit-slider-runnable-track {
   height: 8px;
   border-radius: 4px;
-  background: linear-gradient(90deg, #7DD3FC 0%, #4F46E5 100%);
+  background: linear-gradient(90deg, #99f6e4 0%, #0f766e 100%);
 }
 
 .context-slider::-webkit-slider-thumb {
@@ -350,7 +350,7 @@
   width: 20px;
   height: 20px;
   background: white;
-  border: 2px solid #4F46E5;
+  border: 2px solid #0f766e;
   border-radius: 50%;
   cursor: pointer;
   margin-top: -6px;
@@ -370,14 +370,14 @@
 .context-slider::-moz-range-track {
   height: 8px;
   border-radius: 4px;
-  background: linear-gradient(90deg, #7DD3FC 0%, #4F46E5 100%);
+  background: linear-gradient(90deg, #99f6e4 0%, #0f766e 100%);
 }
 
 .context-slider::-moz-range-thumb {
   width: 20px;
   height: 20px;
   background: white;
-  border: 2px solid #4F46E5;
+  border: 2px solid #0f766e;
   border-radius: 50%;
   cursor: pointer;
   box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
@@ -389,12 +389,13 @@
   box-shadow: 0 3px 6px rgba(0, 0, 0, 0.15);
 }
 
-.context-slider:focus {
-  outline: none;
+.context-slider:focus-visible {
+  outline: 2px solid #0f766e;
+  outline-offset: 4px;
 }
 
-.context-slider:focus::-webkit-slider-thumb {
-  box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.2);
+.context-slider:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.2);
 }
 
 /* Dark themed thin scrollbar for code blocks */

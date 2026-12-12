@@ -34,10 +34,10 @@
 }
 
 /* Give names, paths, status dots, and controls independent vertical rails.
-   Paths can shrink in a resized pane; names, status, and controls stay fixed. */
-@container (min-width: 400px) {
+   Names and paths share the available space; status and actions keep their rails. */
+@container (min-width: 460px) {
   .coding-agent-header {
-    grid-template-columns: 11rem minmax(0, 8rem) 5rem minmax(4.5rem, 1fr);
+    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr) 5rem 4.75rem;
   }
 
   .coding-agent-name {

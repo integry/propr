@@ -267,7 +267,7 @@ const headerCell = 'truncate px-3 py-3 text-left text-xs font-medium uppercase t
 
 /**
  * Column widths, in table order. `null` columns share the width the others
- * leave. The fixed widths add up to 400px at `lg` and 656px from `xl`, inside a
+ * leave. The fixed widths add up to 416px at `lg` and 672px from `xl`, inside a
  * 784px pane at a 1024px viewport and a 1040px pane at 1280px (sidebar 240px).
  */
 const MCP_COLUMNS: Array<{ label: string; width: string | null; xlOnly?: boolean }> = [
@@ -278,7 +278,7 @@ const MCP_COLUMNS: Array<{ label: string; width: string | null; xlOnly?: boolean
   { label: 'Connected app', width: null },
   { label: 'User', width: 'w-24', xlOnly: true },
   { label: 'Repository', width: null },
-  { label: 'Error code', width: 'w-24' },
+  { label: 'Error code', width: 'w-28' },
   { label: 'Duration', width: 'w-24' },
   { label: 'Size', width: 'w-20', xlOnly: true },
 ];

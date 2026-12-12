@@ -325,7 +325,7 @@ const AgentCard: React.FC<AgentCardProps> = (props) => {
             ? <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
             : <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />}
           <ProviderLogo provider={agent.type} className="h-5 w-5 shrink-0 text-slate-700" />
-          <span className="min-w-0 truncate font-semibold text-slate-900" title={agent.alias}>{agent.alias}</span>
+          <span className="min-w-0 [overflow-wrap:anywhere] font-semibold text-slate-900" title={agent.alias}>{agent.alias}</span>
           <span className="shrink-0 text-[11px] text-slate-500">
             ({currentModels.length} {currentModels.length === 1 ? 'model' : 'models'})
           </span>
