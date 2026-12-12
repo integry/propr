@@ -4,6 +4,7 @@
  */
 
 import { isManagedAgentConfigPath } from '@propr/shared';
+import { inferOpenCodeDataPath } from '../config/agentConfigPaths.js';
 import { readManagedAgentPin } from '../agents/managedAgentPin.js';
 import logger from '../utils/logger.js';
 import { loadAgents, resolveConfigPath, resolveCodexConfigPath } from '../config/configManager.js';
@@ -43,16 +44,6 @@ export interface BundledCredentialSource {
  * guarantees bundled Agent Tank inspects exactly the credentials the agent
  * itself would use - not a lookalike directory.
  */
-function inferOpenCodeDataPath(configPath: string): string | null {
-    let end = configPath.length;
-    while (end > 0 && configPath.charCodeAt(end - 1) === 47) end--;
-    const normalized = configPath.slice(0, end);
-    if (normalized.endsWith('/.config/opencode')) {
-        return `${normalized.slice(0, -'/.config/opencode'.length)}/.local/share/opencode`;
-    }
-    return null;
-}
-
 function hostCredentialPath(agent: AgentConfig): string | undefined {
     try {
         if (agent.type === 'codex') {

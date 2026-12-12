@@ -180,3 +180,14 @@ export function assertCodexConfigPathAvailable(configPath: string): void {
         'or use a ProPR-managed Codex login'
     );
 }
+
+/** Only infer a sibling data store for OpenCode's standard config layout. */
+export function inferOpenCodeDataPath(configPath: string): string | null {
+    let end = configPath.length;
+    while (end > 0 && configPath.charCodeAt(end - 1) === 47) end--;
+    const normalized = configPath.slice(0, end);
+    if (normalized.endsWith('/.config/opencode')) {
+        return `${normalized.slice(0, -'/.config/opencode'.length)}/.local/share/opencode`;
+    }
+    return null;
+}

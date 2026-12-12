@@ -12,6 +12,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { getManagedAgentConfigPath } from '@propr/shared';
 import type { AgentConfig } from '../packages/core/src/agents/types.js';
 import type { ExecutionResult } from '../packages/core/src/claude/docker/dockerExecutor.js';
 
@@ -270,7 +271,7 @@ test('opencode mounts sibling .local/share/opencode at /home/node/.local/share/o
         fs.mkdirSync(openCodeConfig, { recursive: true });
         fs.mkdirSync(openCodeData, { recursive: true });
 
-        configuredAgents = [agent({ alias: 'opencode', type: 'opencode', configPath: openCodeConfig })];
+        configuredAgents = [agent({ alias: 'opencode', type: 'opencode', configPath: `${openCodeConfig}///` })];
         clearBundledAgentTankCache();
         dockerResult = {
             exitCode: 0,
@@ -292,6 +293,28 @@ test('opencode mounts sibling .local/share/opencode at /home/node/.local/share/o
         ]);
     } finally {
         fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test('managed OpenCode probes infer their own data store even with a host override', async () => {
+    const managedRoot = path.join(credentialRoot, 'managed');
+    const managedData = path.join(managedRoot, 'go-account/.local/share/opencode');
+    fs.mkdirSync(managedData, { recursive: true });
+    const previousRoot = process.env.PROPR_MANAGED_CREDENTIALS_DIR;
+    const previousData = process.env.HOST_OPENCODE_DATA_DIR;
+    process.env.PROPR_MANAGED_CREDENTIALS_DIR = managedRoot;
+    process.env.HOST_OPENCODE_DATA_DIR = path.join(credentialRoot, 'personal');
+    try {
+        configuredAgents = [agent({
+            alias: 'go-account', type: 'opencode', configPath: getManagedAgentConfigPath('go-account', 'opencode'),
+        })];
+        await refreshBundledStatuses();
+        assert.deepEqual(bindMounts(dockerRuns[0]), [mountSpec(managedData, '/home/node/.local/share/opencode')]);
+    } finally {
+        if (previousRoot === undefined) delete process.env.PROPR_MANAGED_CREDENTIALS_DIR;
+        else process.env.PROPR_MANAGED_CREDENTIALS_DIR = previousRoot;
+        if (previousData === undefined) delete process.env.HOST_OPENCODE_DATA_DIR;
+        else process.env.HOST_OPENCODE_DATA_DIR = previousData;
     }
 });
 
