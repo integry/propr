@@ -1,16 +1,9 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { Knex } from 'knex';
 import {
-    AGENT_RUNNER_ID_PATTERN,
-    REMOTE_RUNNER_IMAGE_SETTING,
-    RUNNER_ENROLMENT_TOKEN_PREFIX,
-    isDigestImageReference,
-    type RemoteRunner,
-    type RemoteRunnerAgentImageStatus,
-    type RemoteRunnerCapacity,
-    type RemoteRunnerEnrolmentResult,
-    type RemoteRunnerEnrolmentToken,
-    type RemoteRunnerState
+    AGENT_RUNNER_ID_PATTERN, REMOTE_RUNNER_IMAGE_SETTING, RUNNER_ENROLMENT_TOKEN_PREFIX, isDigestImageReference,
+    type RemoteRunner, type RemoteRunnerAgentImageStatus, type RemoteRunnerCapacity,
+    type RemoteRunnerEnrolmentResult, type RemoteRunnerEnrolmentToken, type RemoteRunnerState
 } from '@propr/shared';
 import logger from '../utils/logger.js';
 import { fenceAgentRunnerHolders } from '../agents/agentRunAdmissionRunnerFence.js';

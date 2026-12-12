@@ -19932,6 +19932,9 @@ components:
         token:
           type: string
           description: The one-time enrolment token.
+        ephemeral:
+          description: Required for a runner of kind ephemeral.
+          type: boolean
         publicKey:
           type: string
           description: The runner's Ed25519 public key, as SPKI PEM or base64 SPKI DER.
@@ -19945,6 +19948,8 @@ components:
       properties:
         runnerId:
           type: string
+        ephemeral:
+          type: boolean
         hostKey:
           type: string
           description: The instance host key (Ed25519, SPKI PEM) the runner pins.

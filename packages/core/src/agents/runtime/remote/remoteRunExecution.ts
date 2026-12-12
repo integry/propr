@@ -13,7 +13,7 @@
  * its lease lapses.
  */
 import { randomUUID } from 'node:crypto';
-import type { RunnerRunEvent } from '@propr/shared';
+import type { RunnerReapedRun, RunnerRunEvent } from '@propr/shared';
 import type { ExecutionResult } from '../../../claude/docker/dockerExecutor.js';
 import { admitCostExecution, refuseCostExecution, settleCostCapStop } from '../../../claude/docker/dockerCostCap.js';
 import { settleTimeoutStop, settleWatchdogStop } from '../../../claude/docker/dockerExecutionSettlement.js';
@@ -72,8 +72,9 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
     context.records.set(runId, record);
     const output = new LazyOutputStreams();
     const cancellation = new AbortController();
+    const admission = options.executionAdmission;
     const ownership = getExecutionOwnershipContext();
-    const external = AbortSignal.any([cancellation.signal, options.signal, ownership?.signal, options.executionAdmission?.signal].filter((s): s is AbortSignal => !!s));
+    const external = AbortSignal.any([cancellation.signal, options.signal, ownership?.signal, admission?.signal].filter((s): s is AbortSignal => !!s));
     const runOptions = { ...options, agentRun: { spec, onOutput: output.write.bind(output) } };
     const timeout = options.timeout ?? 300_000;
     const preserve = options.preserveOutputOnTimeout ?? false;
@@ -87,7 +88,6 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
     let exited = false;
     let exitCode: number | null = null;
     let exitAt: number | undefined;
-    let settled = false;
     let timedOut = false;
     let costMessage: string | undefined;
     let callbackError: unknown;
@@ -109,7 +109,8 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
     const dispatchedAt = Date.now();
     let timelineChain = Promise.resolve();
 
-    const announce = (message: string) => {
+    const announce = (message: string, diagnostic = false) => {
+        if (diagnostic) diagnostics.push(message);
         output.write('stderr', message + '\n');
         if (options.taskId && options.streamToRedis) {
             const log = new LiveOutputLog(options.taskId);
@@ -132,16 +133,14 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
     const fail = (error: RemoteRunnerTransportError) => {
         if (exited || transportError) return;
         transportError = error;
-        diagnostics.push(error.message);
-        announce(error.message);
+        announce(error.message, true);
         exit.resolve();
     };
     const stop = new RemoteRunStop({ connection, runId, runnerId, deliverable: () => !exited && acceptedAt !== undefined && !record.removed });
-    const sendStop = () => stop.send();
     const requestStop = (signal?: NodeJS.Signals, grace?: number) => !exited && stop.request(signal, grace);
     const renew = () => {
         if (!connection.connected || record.removed || released) return;
-        sendStop();
+        stop.send();
         void connection.request<'renew-lease'>({ op: 'renew-lease', runId, leaseMs }, { timeoutMs: 30_000 }).then(() => {
             record.leaseExpiresAt = Math.max(record.leaseExpiresAt, Date.now() + leaseMs);
         }, error => {
@@ -199,17 +198,21 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
             case 'truncated': return onTruncated(event);
         }
     };
+    const onReaped = (report: RunnerReapedRun) => {
+        record.removed = true;
+        fail(new RemoteRunnerTransportError(`Runner ${runnerId} removed run ${runId} after its lease lapsed at ${new Date(report.leaseExpiredAt).toISOString()}`));
+    };
     const listener: RunnerRunListener = {
         received: 0,
         onEvent,
+        onReaped,
         onDisconnected(since, reason) {
             // The runner keeps its runs for its grace window after losing the connection, past their lease.
             if (record.mayExist) record.leaseExpiresAt = Math.max(record.leaseExpiresAt, since + graceMs);
             if (exited || transportError || !record.mayExist) return;
             const at = new Date(since).toISOString();
             const message = `Runner ${runnerId} disconnected at ${at} (${reason}); the run continues on the runner for up to ${Math.round(graceMs / 1000)} s while it reconnects.`;
-            diagnostics.push(message);
-            announce(message);
+            announce(message, true);
             timeline(message, { event: 'agent.runner.connection', runner: runnerId, run: spec.name, state: 'disconnected', since: at, graceMs });
             clearTimeout(graceTimer);
             graceTimer = setTimeout(() => {
@@ -221,11 +224,7 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
         onReconnected(state, since, reaped) {
             clearTimeout(graceTimer);
             if (exited || transportError) return;
-            if (reaped) {
-                record.removed = true;
-                fail(new RemoteRunnerTransportError(`Runner ${runnerId} removed run ${runId} after its lease lapsed at ${new Date(reaped.leaseExpiredAt).toISOString()}`));
-                return;
-            }
+            if (reaped) return onReaped(reaped);
             if (start.reconciling) {
                 // The reply to the start request was lost: the runner's record decides, so the run is never started twice.
                 if (!state) {
@@ -238,21 +237,16 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
                 return;
             }
             // A stop that did not reach the runner before the drop is sent again.
-            sendStop();
+            stop.send();
             if (since === undefined) return;
             const message = `Runner ${runnerId} reconnected after ${Math.round((Date.now() - since) / 1000)} s; replaying the output missed meanwhile.`;
-            diagnostics.push(message);
-            announce(message);
+            announce(message, true);
             timeline(message, { event: 'agent.runner.connection', runner: runnerId, run: spec.name, state: 'reconnected', since: new Date(since).toISOString() });
             renew();
             // The dropped channel closed the forward listener on the runner.
             if (forward && state?.state === 'running') {
                 void forward.start().catch(error => logger.warn({ runner: runnerId, run: runId, err: (error as Error).message }, 'Could not reopen the runner forward after a reconnect'));
             }
-        },
-        onReaped(report) {
-            record.removed = true;
-            fail(new RemoteRunnerTransportError(`Runner ${runnerId} removed run ${runId} after its lease lapsed at ${new Date(report.leaseExpiredAt).toISOString()}`));
         },
     };
 
@@ -272,8 +266,8 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
         const baseImage = context.agentImage ? context.agentImage(spec.profile.image) : spec.profile.image;
         // An emulated run is slower: shown with the run, timeouts unchanged.
         return prepareRemoteRunImage({ ...context, baseImage, signal: external, step, onEmulated: (message, architecture) => {
-            diagnostics.push(emulation = message);
-            announce(message);
+            emulation = message;
+            announce(message, true);
             timeline(message, { event: 'agent.runner.emulation', runner: runnerId, run: spec.name, image: baseImage, architecture });
         } });
     };
@@ -294,8 +288,7 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
         forward = new RunnerForwardRelay({ connection, runId, target: context.forwardTarget });
         await forward.start();
         const message = `ProPR MCP transport: runner-forward (loopback listener in the run, relayed over runner ${runnerId}'s connection to the internal API)`;
-        diagnostics.push(message);
-        announce(message);
+        announce(message, true);
     };
 
     /** Starts the run on the runner and waits for it to exit (or fail). */
@@ -303,7 +296,6 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
         // The physical launch boundary: revalidates the library items and activates the run's gateway grant.
         const beforeLaunch = context.extension?.beforeLaunch;
         if (beforeLaunch) await startupStep(external, () => beforeLaunch());
-        const admission = options.executionAdmission;
         if (admission) await startupStep(external, () => admission.confirmHeld());
         external.throwIfAborted();
         if (stop.requested) throw new AgentRunStoppedError(spec.name);
@@ -321,7 +313,7 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
         record.leaseExpiresAt = Math.max(record.leaseExpiresAt, acceptedAt + leaseMs);
         external.addEventListener('abort', onAbort, { once: true });
         // A stop asked for while the start request was in flight.
-        sendStop();
+        stop.send();
         // A reconciled run may still be starting on the runner (or have exited already): the forward needs it running.
         if (state === 'exited') { await exit.promise; return; }
         // The execution timeout covers the command, not the provisioning: a run reconciled while the runner
@@ -377,7 +369,6 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
         if (refusal) return refuseCostExecution(refusal, preserve);
         const prepared = prepareRemoteRun(spec, options, context.extension, context.serviceEnforcesAllowlist);
         prepared.spec.profile.image = await connect(prepared);
-        const admission = options.executionAdmission;
         if (admission) {
             // Admission: the run id is recorded on the holder before the runner can create anything.
             await startupStep(external, () => admission.attach(runId));
@@ -405,7 +396,6 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
     };
 
     const result = execute().finally(() => {
-        settled = true;
         record.settled = true;
         clearTimeout(timeoutTimer);
         clearTimeout(graceTimer);
@@ -444,10 +434,10 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
             else { requestStop(signal, grace); cancellation.abort(new AgentRunStoppedError(spec.name)); }
             await result.catch(() => {});
         },
-        inspect: async () => ({ name: spec.name, id: runId, liveness: settled ? 'stopped' : 'running', ...(diagnostics.length ? { diagnostics: [...diagnostics] } : {}) }),
-        isAlive: async () => !settled,
+        inspect: async () => ({ name: spec.name, id: runId, liveness: record.settled ? 'stopped' : 'running', ...(diagnostics.length ? { diagnostics: [...diagnostics] } : {}) }),
+        isAlive: async () => !record.settled,
         readFile: async file => {
-            if (!settled || released || !exited || !resultDir || record.removed) return null;
+            if (!record.settled || released || !exited || !resultDir || record.removed) return null;
             if (![WORKSPACE_RESULT_STATUS_FILE, WORKSPACE_RESULT_BUNDLE_FILE].some(name => file === `${resultDir}/${name}`)) return null;
             const read = connection.request<'collect'>({ op: 'collect', runId, files: [file] }, { timeoutMs: 120_000 });
             reads.add(read);

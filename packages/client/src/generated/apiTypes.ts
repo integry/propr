@@ -2538,6 +2538,8 @@ export interface RemoteRunnerCreateRequest {
 export interface RemoteRunnerEnrolRequest {
   /** The one-time enrolment token. */
   token: string;
+  /** Required for a runner of kind ephemeral. */
+  ephemeral?: boolean;
   /** The runner's Ed25519 public key, as SPKI PEM or base64 SPKI DER. */
   publicKey: string;
 }
@@ -2545,6 +2547,7 @@ export interface RemoteRunnerEnrolRequest {
 /** The result of a runner's enrolment. */
 export interface RemoteRunnerEnrolment {
   runnerId: string;
+  ephemeral?: boolean;
   /** The instance host key (Ed25519, SPKI PEM) the runner pins. */
   hostKey: string;
   /** `SHA256:<base64>` of the host key. */
