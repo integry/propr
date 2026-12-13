@@ -344,6 +344,12 @@ and list the service's API hosts in `outboundHosts`:
 The install review tells the administrator that the plugin can start billable
 machines that will receive repository and agent credentials.
 
+Two official plugins are the reference examples:
+[Hetzner Cloud](./hetzner-cloud.md) (`packages/plugins/hetzner-cloud/`, a
+`host` provider: a cloud server with a boot script) and
+[Fly Machines](./fly-machines.md) (`packages/plugins/fly-machines/`, an
+`ephemeral` provider: a one-off container of the agent image).
+
 ### Creating a runner of a provider type
 
 A provider-backed runner is a runner definition of kind `plugin` in the
@@ -423,6 +429,20 @@ the handler's logs, errors and result, and `ctx.state` refuses any value that
 contains them. Run data, repository tokens and agent credentials never pass
 through the plugin: they travel over the runner connection.
 
+**Bootstrap handoff.** Some services can pass a new machine only a boot
+script that the guest keeps. For example, cloud-init writes its user data to
+disk and the metadata service keeps serving it. A provider for such a service
+must not put the token in the script. Put `input.bootstrap.url` and
+`input.bootstrap.code` there instead. The script's first step is
+`POST <url>` with `{"code": "<code>"}`, which answers `{"token": "<token>"}`
+once. It keeps the token in memory and passes it to `propr runner join` in that
+process's environment only. The code is a one-time secret input: the first
+redemption spends it, and it expires with the token. The instance stores the
+token sealed under a key derived from the code. The Hetzner Cloud plugin's
+`bootScript.ts` is the worked example. A container service that takes an
+environment directly (`ephemeral` mode) can pass `environment` as it is: the
+token there is a one-run enrolment token that expires.
+
 ## Delivery guarantees and limits
 
 - **At least once.** A delivery can repeat; `deliveryId` is the same on every
@@ -465,8 +485,10 @@ has the details.
 - **Never interact with a running task.** Handlers observe and create new
   work; they do not steer tasks in progress.
 - **Runner providers keep the enrolment token to the machine.** The token and
-  instance URL a `provision` call receives go to the machine's boot script or
-  environment only: never to state, a log line, a result or another host. Tag
+  instance URL a `provision` call receives go to the machine's environment
+  only, and the bootstrap code goes to a boot script the guest keeps: never to
+  state, a log line, a result or another host. A boot script never prints
+  them; the machine's console log is often readable through the service. Tag
   every machine with `input.tags`, and make `destroy` and `provision`
   idempotent by `provisioningId`.
 
@@ -494,6 +516,7 @@ so a handler that needs more fails in the test rather than in production.
 For runner providers the kit has envelope fakes (`testRunnerProvisionInput`,
 `testRunnerStatusInput`, `testRunnerDestroyInput`, `testRunnerListInput`,
 `testRunnerPriceInput`) with a fake enrolment token and instance URL; pass them
+(and `TEST_BOOTSTRAP_CODE`, the fake code of `input.bootstrap`)
 as `secretInputs` to `createTestPluginContext` to have `ctx.state` refuse them
 as the real context does. `createFakeRunnerProvider()` is an in-memory machine
 service with provider handlers over it (idempotent by provisioning id, with
@@ -923,7 +946,7 @@ Handler inputs (a `?` marks an optional field):
 | `command` | `kind`, `command`, `args`, `repository`, `number`, `target`, `actor`, `commentId`, `deliveryId`, `attempt` |
 | `invoke` | `kind`, `payload` |
 | `setting_options` | `kind`, `setting` |
-| `runner_provision` | `kind`, `provider`, `mode`, `provisioningId`, `runner`, `settings`, `enrolmentToken`, `instanceUrl`, `environment`, `tags`, `attempt` |
+| `runner_provision` | `kind`, `provider`, `mode`, `provisioningId`, `runner`, `settings`, `enrolmentToken`, `instanceUrl`, `environment`, `tags`, `attempt`, `bootstrap?` |
 | `runner_status` | `kind`, `provider`, `provisioningId`, `machineId`, `settings` |
 | `runner_destroy` | `kind`, `provider`, `provisioningId`, `machineId`, `settings`, `attempt` |
 | `runner_list` | `kind`, `provider`, `instance`, `settings` |

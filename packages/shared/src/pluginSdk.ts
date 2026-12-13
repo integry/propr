@@ -275,7 +275,19 @@ export interface PluginRunnerProvisionInput {
   /** Tags (labels, metadata) to put on the machine: `list` reports them back. */
   tags: PluginRunnerTags;
   attempt: number;
+  /**
+   * A one-time bootstrap handoff of the enrolment token, for a service that
+   * can pass a machine only a boot script the guest keeps (cloud-init user
+   * data): put `url` and `code` in the boot script instead of the token, and
+   * have it `POST {"code": "<code>"}` to `url` for `{"token": "<token>"}`,
+   * keeping the token in memory. The code works once and expires with the
+   * token. `code` is a secret input like the token. Absent when the instance
+   * offers no handoff.
+   */
+  bootstrap?: PluginRunnerBootstrap;
 }
+/** Where and with what a machine redeems its enrolment token once (`POST /api/runners/bootstrap`). */
+export interface PluginRunnerBootstrap { url: string; code: string }
 /** What identifies a machine as provisioned by this instance: the service's labels or metadata on it. */
 export interface PluginRunnerTags { [key: string]: string; 'propr-instance': string; 'propr-provisioning-id': string; 'propr-runner': string }
 /** `starting`: provisioned, the runner has not joined yet; `running`; `failed`: will not come up; `gone`: no longer exists. */

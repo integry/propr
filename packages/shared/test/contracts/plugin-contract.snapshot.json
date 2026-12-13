@@ -1602,7 +1602,8 @@
         "instanceUrl",
         "environment",
         "tags",
-        "attempt"
+        "attempt",
+        "bootstrap?"
       ],
       "runner_status": [
         "kind",
@@ -1761,6 +1762,8 @@
       "PluginPullRequestSummary.headRef": "string",
       "PluginPullRequestSummary.headSha": "string",
       "PluginPullRequestSummary.merged": "boolean",
+      "PluginRunnerBootstrap.code": "string",
+      "PluginRunnerBootstrap.url": "string",
       "PluginRunnerDestroyInput.attempt": "number",
       "PluginRunnerDestroyInput.kind": "'runner_destroy'",
       "PluginRunnerDestroyInput.machineId": "string | null",
@@ -1780,6 +1783,7 @@
       "PluginRunnerProviderInput": "PluginRunnerProvisionInput | PluginRunnerStatusInput | PluginRunnerDestroyInput | PluginRunnerListInput | PluginRunnerPriceInput",
       "PluginRunnerProviderMode": "typeof PLUGIN_RUNNER_PROVIDER_MODES[number] = \"host\" | \"ephemeral\"",
       "PluginRunnerProvisionInput.attempt": "number",
+      "PluginRunnerProvisionInput.bootstrap?": "PluginRunnerBootstrap",
       "PluginRunnerProvisionInput.enrolmentToken": "string",
       "PluginRunnerProvisionInput.environment": "Record<string, string>",
       "PluginRunnerProvisionInput.instanceUrl": "string",

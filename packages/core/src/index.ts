@@ -299,6 +299,7 @@ export * from './services/publishedVisualPreviewService.js';
 export * from './services/visualPreviewOAuthCredentialService.js';
 export * from './services/instanceAudit.js';
 export * from './runners/remoteRunnerService.js';
+export * from './runners/runnerBootstrapHandoff.js';
 export * from './runners/runnerConnections.js';
 export * from './runners/runnerHostKey.js';
 export * from './runners/runnerSessionHub.js';

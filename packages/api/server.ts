@@ -486,6 +486,8 @@ export function setupRoutes(): void {
   }));
   const runnerRoutes = createRunnerRoutes({ database: db });
   app.post('/api/runners/enrol', createDiscoveryRequestRateLimiter(), runnerRoutes.enrol);
+  // A provisioned machine's one-time bootstrap code (runner providers) is the credential: it is redeemed once for the machine's enrolment token.
+  app.post('/api/runners/bootstrap', createDiscoveryRequestRateLimiter(), runnerRoutes.bootstrap);
   // Starts plans that wait for prerequisite plans once those land.
   if (!demoMode) installPlanStartRunner();
   // Worker-only: run-scoped MCP grants for agent containers, authenticated by

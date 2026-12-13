@@ -6,6 +6,8 @@ import {
 } from '@propr/shared';
 import { createFakeRunnerProvider, createTestPluginContext, type FakeRunnerProvider } from '../../plugins/testing/index.js';
 import { up as machinesMigration } from '../src/db/migrations/20261213000000_create_runner_provider_machines.js';
+import { up as handoffsMigration } from '../src/db/migrations/20261213100000_create_runner_bootstrap_handoffs.js';
+import { RunnerBootstrapHandoffs } from '../src/runners/runnerBootstrapHandoff.js';
 import { RunnerProviderController, DESTROY_FAILURE_NOTICE_AFTER, PROVISION_MAX_ATTEMPTS, type EnrolledMachineRunner } from '../src/runners/providers/runnerProviderController.js';
 import type { ProviderMachine } from '../src/runners/providers/runnerProviderMachines.js';
 import { providerRunnerRefusal, runnerProviderPriceSource, setRunnerProviderController, setRunnerProviderManifests } from '../src/runners/providers/runnerProviders.js';
@@ -51,11 +53,13 @@ async function invokeFake(fake: FakeRunnerProvider, handler: string, input: Plug
   }
 }
 
-async function harness(t: TestContext, options: { mode?: 'host' | 'ephemeral'; definitions?: AgentRunnerDefinition[]; environment?: NodeJS.ProcessEnv; database?: Knex; fake?: FakeRunnerProvider } = {}): Promise<Harness> {
+async function harness(t: TestContext, options: { mode?: 'host' | 'ephemeral'; definitions?: AgentRunnerDefinition[]; environment?: NodeJS.ProcessEnv; database?: Knex; fake?: FakeRunnerProvider; handoffs?: boolean } = {}): Promise<Harness> {
   const database = options.database ?? knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
   if (!options.database) {
     await machinesMigration(database);
+    if (options.handoffs) await handoffsMigration(database);
   }
+  const handoffs = options.handoffs ? new RunnerBootstrapHandoffs({ database, now: () => clock.now }) : undefined;
   const fake = options.fake ?? createFakeRunnerProvider();
   const manifest = manifestOf(options.mode ?? 'host');
   setRunnerProviderManifests([manifest]);
@@ -77,7 +81,8 @@ async function harness(t: TestContext, options: { mode?: 'host' | 'ephemeral'; d
     createMachineRunner: async ({ id }) => { runners.set(id, { state: 'pending', connected: false }); const token = `prre_${id}.${tokens.length}`; tokens.push(token); return { token }; },
     mintMachineRunnerToken: async id => { const token = `prre_${id}.${tokens.length}`; tokens.push(token); return { token }; },
     machineRunner: async id => runners.get(id) ?? { state: 'missing', connected: false },
-    retireMachineRunner: async id => { retired.push(id); runners.delete(id); },
+    retireMachineRunner: async id => { retired.push(id); runners.delete(id); await handoffs?.revoke(id); },
+    ...(handoffs ? { createBootstrapHandoff: async ({ runnerId, token, ttlMs }: { runnerId: string; token: string; ttlMs: number }) => ({ code: (await handoffs.create({ runnerId, token, ttlMs })).code }) } : {}),
     notifyDestroyFailure: async machine => { notices.push(machine); },
     listIntervalMs: 60 * 60_000,
   });
@@ -123,6 +128,24 @@ test('runs waiting on a provider runner start a machine with a one-time token; t
   assert.equal(acquired.machine.state, 'ready');
   assert.ok(acquired.waitedMs >= 30_000, 'the wait is reported');
   assert.equal(h.invocations.filter(i => i.handler === 'provision').length, 1);
+});
+
+test('with a bootstrap handoff, provision also gets a one-time code that redeems the token once, and the code is a secret input', async t => {
+  const h = await harness(t, { handoffs: true });
+  void h.controller.acquire('cloud', { pollMs: 10 }).catch(() => undefined);
+  await until(() => h.fake.machines.size === 1, 'the machine to be provisioned');
+  const [provision] = h.invocations.filter(i => i.handler === 'provision');
+  const input = provision.input as Extract<PluginHandlerInput, { kind: 'runner_provision' }>;
+  assert.equal(input.bootstrap?.url, `${INSTANCE_URL}/api/runners/bootstrap`);
+  assert.match(input.bootstrap?.code ?? '', /^prbc_[A-Za-z0-9_-]{43}$/);
+  assert.deepEqual([...provision.secrets], [h.tokens[0], INSTANCE_URL, input.bootstrap!.code]);
+  const handoffs = new RunnerBootstrapHandoffs({ database: h.database, now: () => h.clock.now });
+  const rows = await h.database('runner_bootstrap_handoffs').select();
+  assert.equal(rows.length, 1);
+  assert.ok(!JSON.stringify(rows).includes(h.tokens[0]) && !JSON.stringify(rows).includes(input.bootstrap!.code), 'neither the token nor the code is stored in the clear');
+  assert.equal(await handoffs.redeem(input.bootstrap!.code), h.tokens[0]);
+  assert.equal(await handoffs.redeem(input.bootstrap!.code), null, 'a code is redeemed once');
+  await h.controller.stop();
 });
 
 test('a retried provision with the same provisioning id does not create a second machine', async t => {

@@ -1,8 +1,8 @@
 /** Types, limits and errors of the runner provider controller (see `runnerProviderController.ts`). */
 import type { EventEmitter } from 'node:events';
 import type { Knex } from 'knex';
-import { PLUGIN_HANDLER_TIMEOUT_MS } from '@propr/shared';
-import type { AgentRunnerDefinition, PluginHandlerInput, PluginHandlerRun, PluginManifest, PluginRunnerProvider, ProviderRunnerConfig } from '@propr/shared';
+import { PLUGIN_HANDLER_TIMEOUT_MS, runnerBootstrapUrl } from '@propr/shared';
+import type { AgentRunnerDefinition, PluginHandlerInput, PluginHandlerRun, PluginManifest, PluginRunnerBootstrap, PluginRunnerProvider, ProviderRunnerConfig } from '@propr/shared';
 import type { ProviderMachine } from './runnerProviderMachines.js';
 
 /** A provider-backed runner as the controller drives it. */
@@ -33,6 +33,12 @@ export interface RunnerProviderControllerDeps {
     createMachineRunner(input: { id: string; name: string; ephemeral: boolean; plugin: string; tokenTtlMs: number }): Promise<{ token: string }>;
     /** Mint a fresh one-time token for a machine runner that has not enrolled yet (a retried `provision`). */
     mintMachineRunnerToken(runnerId: string, tokenTtlMs: number): Promise<{ token: string }>;
+    /**
+     * Store a machine's enrolment token for a one-time bootstrap handoff and
+     * return the code that redeems it (see `runnerBootstrapHandoff.ts`). When
+     * set, `provision` also receives `bootstrap` (the redemption URL and code).
+     */
+    createBootstrapHandoff?(input: { runnerId: string; token: string; ttlMs: number }): Promise<{ code: string }>;
     /** Record the provider's machine id on the enrolled runner. */
     recordMachineId?(runnerId: string, machineId: string): Promise<void>;
     /** The enrolled runner's state and whether it is connected. */
@@ -76,6 +82,14 @@ export const PROVISION_LEASE_MS = 2 * PLUGIN_HANDLER_TIMEOUT_MS + 60_000;
 export const providerRetryDelayMs = (attempt: number): number => Math.min(30 * 60_000, 30_000 * 2 ** Math.max(0, attempt - 1));
 
 /** Thrown to a run waiting for a machine when its runner cannot provide one. */
+/** Store a machine's token for a bootstrap handoff, when the deps support one, and return what `provision` gets. */
+export async function createBootstrap(
+    deps: RunnerProviderControllerDeps, instanceUrl: string, input: { runnerId: string; token: string; ttlMs: number },
+): Promise<PluginRunnerBootstrap | undefined> {
+    const handoff = await deps.createBootstrapHandoff?.(input);
+    return handoff ? { url: runnerBootstrapUrl(instanceUrl), code: handoff.code } : undefined;
+}
+
 export class ProviderRunnerUnavailableError extends Error {
     constructor(runner: string, reason: string) {
         super(`Provider runner ${runner} cannot start a machine: ${reason}`);

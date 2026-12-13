@@ -125,9 +125,11 @@ export async function listInstalledPluginManifests(database?: Knex): Promise<Plu
 export async function defaultRunnerProviderControllerDeps(options: DefaultControllerOptions): Promise<RunnerProviderControllerDeps> {
     const { database } = options;
     const environment = options.environment ?? process.env;
-    const [{ runPluginHandler, officialPluginHandlers }, { officialPluginCatalog }, { RemoteRunnerService }, { INSTANCE_SYSTEM_AUDIT_ACTOR }] = await Promise.all([
+    const [{ runPluginHandler, officialPluginHandlers }, { officialPluginCatalog }, { RemoteRunnerService }, { INSTANCE_SYSTEM_AUDIT_ACTOR }, { RunnerBootstrapHandoffs }] = await Promise.all([
         import('../../plugins/pluginHandlerRunner.js'), import('../../plugins/pluginCatalog.js'), import('../remoteRunnerService.js'), import('../../services/instanceAudit.js'),
+        import('../runnerBootstrapHandoff.js'),
     ]);
+    const handoffs = new RunnerBootstrapHandoffs({ database });
     const catalog = options.catalog ?? officialPluginCatalog;
     const service = new RemoteRunnerService({ database, environment });
     return {
@@ -143,6 +145,7 @@ export async function defaultRunnerProviderControllerDeps(options: DefaultContro
             return { token: enrolment.token };
         },
         mintMachineRunnerToken: async (runnerId, tokenTtlMs) => ({ token: (await service.mintEnrolmentToken(runnerId, { tokenTtlMs })).enrolment.token }),
+        createBootstrapHandoff: async ({ runnerId, token, ttlMs }) => ({ code: (await handoffs.create({ runnerId, token, ttlMs })).code }),
         recordMachineId: async (runnerId, machineId) => { await database('runners').where({ id: runnerId }).update({ provider_machine_id: machineId }); },
         machineRunner: async runnerId => {
             const row = await database('runners').where({ id: runnerId }).first('state', 'connected_at') as { state?: string; connected_at?: unknown } | undefined;
@@ -151,6 +154,7 @@ export async function defaultRunnerProviderControllerDeps(options: DefaultContro
             return { state, connected: row.connected_at !== null && row.connected_at !== undefined };
         },
         retireMachineRunner: async runnerId => {
+            await handoffs.revoke(runnerId);
             try { await service.deleteRunner(INSTANCE_SYSTEM_AUDIT_ACTOR, runnerId); } catch (error) {
                 if ((error as { code?: string }).code !== 'RUNNER_NOT_FOUND') throw error;
             }

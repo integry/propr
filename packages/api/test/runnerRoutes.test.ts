@@ -6,6 +6,8 @@ import { closeConnection, type RemoteRunnerService } from '@propr/core';
 import { requireManageMembers, requireManageSettings } from '../permissionGuards.js';
 import { createRunnerRouteEntries } from '../runnerRouteRegistry.js';
 import { createRunnerRoutes } from '../routes/runnerRoutes.js';
+import { RunnerBootstrapHandoffs } from '@propr/core';
+import { up as handoffsMigration } from '../../core/src/db/migrations/20261213100000_create_runner_bootstrap_handoffs.js';
 import { ROUTE_DOCS } from '../openapi/routeDocs.js';
 import { listRegisteredRoutes } from '../openapi/registeredRoutes.js';
 import { INSTANCE_PERMISSIONS, requirePermission } from '../authorization.js';
@@ -87,8 +89,9 @@ describe('enrolment token minting races', () => {
 });
 
 function responseRecorder() {
-    const record: { status: number; body?: unknown; ended: boolean } = { status: 200, ended: false };
+    const record: { status: number; body?: unknown; ended: boolean; headers: Record<string, string> } = { status: 200, ended: false, headers: {} };
     const response = {
+        setHeader(name: string, value: string) { record.headers[name.toLowerCase()] = value; return response; },
         status(code: number) { record.status = code; return response; },
         json(body: unknown) { record.body = body; return response; },
         end() { record.ended = true; return response; }
@@ -129,6 +132,27 @@ describe('runner routes', () => {
         const enrol = registered.find(entry => entry.path === '/api/runners/enrol');
         assert.equal(enrol?.auth, 'public');
         assert.ok(ROUTE_DOCS['POST /api/runners/enrol']);
+        const bootstrap = registered.find(entry => entry.path === '/api/runners/bootstrap');
+        assert.equal(bootstrap?.auth, 'public');
+        assert.ok(ROUTE_DOCS['POST /api/runners/bootstrap']);
+    });
+
+    test('a provisioned machine redeems its bootstrap code for its enrolment token once, uncached', async () => {
+        await handoffsMigration(database);
+        const handoffs = new RunnerBootstrapHandoffs({ database, now: () => clock });
+        const routes = createRunnerRoutes({ database, service, handoffs });
+        const { code } = await handoffs.create({ runnerId: 'machine-1', token: 'prre_machine-1.secret', ttlMs: 60_000 });
+        const redeemed = responseRecorder();
+        await routes.bootstrap({ body: { code } } as unknown as Request, redeemed.response);
+        assert.equal(redeemed.record.status, 200);
+        assert.deepEqual(redeemed.record.body, { token: 'prre_machine-1.secret' });
+        assert.equal(redeemed.record.headers['cache-control'], 'no-store');
+        for (const body of [{ code }, { code: 'prbc_unknown' }, {}]) {
+            const refused = responseRecorder();
+            await routes.bootstrap({ body } as unknown as Request, refused.response);
+            assert.equal(refused.record.status, 401);
+            assert.equal((refused.record.body as { code: string }).code, 'BOOTSTRAP_CODE_INVALID');
+        }
     });
 
     test('a member without administrator permissions is refused', async () => {

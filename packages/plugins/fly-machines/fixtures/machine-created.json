@@ -1,0 +1,18 @@
+{
+  "id": "3d8d9ea7f19248",
+  "name": "propr-prv-00000000-0000-4000-8000-000000000001",
+  "state": "created",
+  "region": "fra",
+  "instance_id": "01JFZ8E0Q4K9S7Y5M3W1V2T6RA",
+  "private_ip": "fdaa:0:1:a7b:1::2",
+  "config": {
+    "image": "registry.example.com/propr/agent@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "guest": { "cpu_kind": "shared", "cpus": 2, "memory_mb": 4096 },
+    "restart": { "policy": "no" },
+    "auto_destroy": true,
+    "metadata": { "propr-instance": "test-instance", "propr-provisioning-id": "prv-00000000-0000-4000-8000-000000000001", "propr-runner": "cloud", "propr-plugin": "fly-machines" }
+  },
+  "image_ref": { "registry": "registry.example.com", "repository": "propr/agent", "tag": "", "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000" },
+  "created_at": "2026-12-13T10:00:00Z",
+  "updated_at": "2026-12-13T10:00:00Z"
+}

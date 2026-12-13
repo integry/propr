@@ -190,6 +190,14 @@ const RunnerConnectionTest = component('RunnerConnectionTest', z.object({
   runner: z.string(), ok: z.boolean(), detail: z.string(), testedAt: isoDateTime,
 }), 'The outcome of a runner connection test.');
 
+const RunnerBootstrapRequest = component('RunnerBootstrapRequest', z.object({
+  code: z.string().describe('The machine\'s one-time bootstrap code (`prbc_…`), from its boot script.'),
+}), 'A provisioned machine\'s bootstrap handoff.');
+
+const RunnerBootstrap = component('RunnerBootstrap', z.object({
+  token: z.string().describe('The machine runner\'s one-time enrolment token, for `propr runner join`. Answered once.'),
+}), 'The enrolment token a bootstrap code hands off.');
+
 const RUNNER_PATH_PARAMS = { runnerId: 'The runner id.' };
 const ADMIN_ONLY = 'Administrators only (`instance.manage_members`). Written to the instance audit log (`GET /api/admin/role-audit`).';
 
@@ -337,6 +345,18 @@ export const RUNNER_ROUTE_DOCS: Record<string, RouteDoc> = {
       200: { description: 'The runner is enrolled.', schema: RemoteRunnerEnrolment },
       400: { description: 'The public key is not an Ed25519 key; code `INVALID_RUNNER_PUBLIC_KEY`.' },
       401: { description: 'The token is unknown or already used (`ENROLMENT_TOKEN_INVALID`) or has expired (`ENROLMENT_TOKEN_EXPIRED`).' },
+      429: { description: 'Too many requests from this address.' },
+    },
+  },
+  'POST /api/runners/bootstrap': {
+    operationId: 'redeemRunnerBootstrap',
+    summary: 'Redeem a provisioned machine\'s one-time bootstrap code for its enrolment token',
+    description: 'Called by the boot script of a machine a runner provider plugin provisioned, when the provider\'s service can pass the machine only a boot script the guest keeps on disk (cloud-init user data): the script carries this one-time code instead of the enrolment token. The code is spent by the first redemption and expires with the token; the token is answered once, with `Cache-Control: no-store`, and neither is logged.',
+    tags: ['Administration'],
+    requestBody: { schema: RunnerBootstrapRequest },
+    responses: {
+      200: { description: 'The enrolment token.', schema: RunnerBootstrap },
+      401: { description: 'The code is unknown, already used or expired; code `BOOTSTRAP_CODE_INVALID`.' },
       429: { description: 'Too many requests from this address.' },
     },
   },
