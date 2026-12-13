@@ -58,6 +58,20 @@ describe('agent runner ordering', () => {
     expect(onSave.mock.calls[1][0].runtime).toBe('docker');
   });
 
+  it('keeps active built-in runtimes the runners status omits choosable for an admin', async () => {
+    vi.mocked(getRunnersStatus).mockResolvedValue(statusFixture);
+    const onSave = vi.fn();
+    render(<AuthProvider user={admin}><AgentConfigModal agent={agent} existingAliases={[]} onClose={vi.fn()} onSave={onSave} /></AuthProvider>);
+    await waitFor(() => expect(screen.getByText(/remote · darwin\/arm64 · Connected/)).toBeInTheDocument());
+    const picker = screen.getByTestId('agent-runner-order');
+    const options = within(picker).getAllByRole('option').map(option => option.getAttribute('value'));
+    expect(options).toEqual(expect.arrayContaining(['gpu-pool', 'sprites']));
+    fireEvent.change(within(picker).getByLabelText('Runner to add'), { target: { value: 'sprites' } });
+    fireEvent.click(within(picker).getByRole('button', { name: 'Add runner' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    expect(onSave.mock.calls[0][0].runtime).toEqual(['mac-studio', 'docker', 'sprites']);
+  });
+
   it('falls back to the execution capabilities without access to the runners status, keeping listed ids', () => {
     render(<AuthProvider user={{ ...admin, permissions: ['instance.manage_agents'] }}>
       <AgentConfigModal agent={agent} existingAliases={[]} onClose={vi.fn()} onSave={vi.fn()} />
@@ -73,5 +87,6 @@ describe('agent runner ordering', () => {
     expect(agentRuntimeValue(['docker'])).toBe('docker');
     expect(agentRuntimeValue(['a', 'b'])).toEqual(['a', 'b']);
     expect(runnerOptions(null, capabilities, ['legacy']).map(option => option.id)).toEqual(['docker', 'sprites', 'legacy']);
+    expect(runnerOptions(statusFixture.runners, capabilities, []).map(option => option.id)).toEqual(['mac-studio', 'gpu-pool', 'docker', 'sprites']);
   });
 });

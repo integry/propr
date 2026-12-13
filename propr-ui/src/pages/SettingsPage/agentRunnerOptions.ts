@@ -19,14 +19,14 @@ const describeRunner = (runner: RunnerStatus): string =>
 
 /**
  * Runner ids an agent may list: the runners status when this viewer may read
- * it, else the runtimes the execution capabilities name; ids the agent
- * already lists are always kept so saving never drops one.
+ * it, plus every runtime the execution capabilities name (the status omits
+ * unused built-in runtimes such as `sprites`, which must stay choosable); ids
+ * the agent already lists are always kept so saving never drops one.
  */
 export function runnerOptions(runners: RunnerStatus[] | null, capabilities: AgentExecutionCapabilities | undefined, selected: string[]): RunnerOption[] {
   const options = new Map<string, RunnerOption>();
-  if (runners) {
-    for (const runner of runners) options.set(runner.id, { id: runner.id, detail: describeRunner(runner) });
-  } else if (capabilities) {
+  for (const runner of runners ?? []) options.set(runner.id, { id: runner.id, detail: describeRunner(runner) });
+  if (capabilities) {
     for (const id of [capabilities.defaultRuntime, ...capabilities.activeRuntimes, ...capabilities.runtimes.map(entry => entry.runtime)]) {
       if (id && !options.has(id)) options.set(id, { id, detail: runtimeLabel(id) !== id ? runtimeLabel(id) : undefined });
     }
