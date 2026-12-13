@@ -703,7 +703,10 @@ starts waiting or ends:
 6. *Orphans.* On start and every ten minutes, `list` is called per provider
    and settings. A machine tagged with this instance whose provisioning id the
    instance does not track (or tracks as destroyed) is destroyed; a machine
-   without this instance's tag is never touched.
+   without this instance's tag is never touched. The tag is
+   `PROPR_INSTANCE_ID` when set, else an id generated once and stored in
+   `runner_provider_instance`, so it is unique to the instance and shared by
+   all its workers.
 
 **Health.** A runner is unavailable to placement while its plugin is not
 installed, disabled, not granted `runners.provision`, paused or Degraded (the

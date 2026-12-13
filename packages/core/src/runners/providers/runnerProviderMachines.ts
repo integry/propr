@@ -173,8 +173,16 @@ export class ProviderMachineStore {
             const claimId = `pc-${randomUUID()}`;
             const now = this.now();
             if (machine.mode === 'ephemeral') {
-                if (!await this.transition(machine.provisioningId, ['ready'], { run_id: claimId, idle_since: null })) continue;
-                await this.database('runner_provider_claims').insert({ claim_id: claimId, provisioning_id: machine.provisioningId, claimed_at: now, renewed_at: now });
+                // Once only: the update is conditional on no run having taken the machine since it was read,
+                // and the claim row is written with it, so no pass sees a used machine without its claim.
+                const taken = await this.database.transaction(async trx => {
+                    const updated = await trx('runner_provider_machines').where({ provisioning_id: machine.provisioningId, state: 'ready' }).whereNull('run_id')
+                        .update({ run_id: claimId, idle_since: null, updated_at: now });
+                    if (updated !== 1) return false;
+                    await trx('runner_provider_claims').insert({ claim_id: claimId, provisioning_id: machine.provisioningId, claimed_at: now, renewed_at: now });
+                    return true;
+                });
+                if (!taken) continue;
                 return { machine: { ...machine, runId: claimId }, claimId };
             }
             const claimed = await this.database.transaction(async trx => {
@@ -188,6 +196,39 @@ export class ProviderMachineStore {
             if (claimed) return { machine, claimId };
         }
         return null;
+    }
+
+    /**
+     * Mark a host machine `destroying` for being idle, only if it still is:
+     * ready, idle since at most `idleBefore` and without a live claim. A
+     * claim clears `idle_since` in the same transaction it is inserted in,
+     * so a run placed after the caller's checks makes this match no row.
+     */
+    async markIdleDestroying(provisioningId: string, idleBefore: number, lapseMs: number): Promise<boolean> {
+        const now = this.now();
+        return this.database.transaction(async trx => {
+            const count = await trx('runner_provider_claims').where({ provisioning_id: provisioningId }).where('renewed_at', '>=', now - lapseMs).count({ count: '*' }).first() as { count: number | string } | undefined;
+            if (Number(count?.count ?? 0) > 0) return false;
+            const updated = await trx('runner_provider_machines').where({ provisioning_id: provisioningId, state: 'ready' })
+                .whereNotNull('idle_since').where('idle_since', '<=', idleBefore)
+                .update({ state: 'destroying', destroy_reason: 'idle', next_attempt_at: null, updated_at: now });
+            return updated === 1;
+        });
+    }
+
+    /**
+     * Take provision attempt `attempt` of a machine still provisioning, as
+     * read (`provision_attempts` one less, `next_attempt_at` unchanged), and
+     * hold it until `leaseUntil`: another worker's pass leaves the machine
+     * alone while the call is in flight. False when another worker took it.
+     */
+    async takeProvisionAttempt(machine: Pick<ProviderMachine, 'provisioningId' | 'provisionAttempts' | 'nextAttemptAt'>, leaseUntil: number): Promise<boolean> {
+        const query = this.database('runner_provider_machines')
+            .where({ provisioning_id: machine.provisioningId, state: 'provisioning', provision_attempts: machine.provisionAttempts });
+        if (machine.nextAttemptAt === null) query.whereNull('next_attempt_at');
+        else query.where({ next_attempt_at: machine.nextAttemptAt });
+        const updated = await query.update({ provision_attempts: machine.provisionAttempts + 1, next_attempt_at: leaseUntil, updated_at: this.now() });
+        return updated === 1;
     }
 
     async renewClaim(claimId: string): Promise<void> {

@@ -55,9 +55,21 @@ export async function up(knex) {
     table.bigInteger('renewed_at').notNullable();
     table.index('provisioning_id');
   });
+
+  // The generated id this instance tags its machines with (`propr-instance`)
+  // when PROPR_INSTANCE_ID is not set: one row, created by the first worker
+  // that needs it. Orphan cleanup destroys only machines carrying this
+  // instance's tag, so two instances sharing a provider account never
+  // destroy each other's machines.
+  await knex.schema.createTable('runner_provider_instance', (table) => {
+    table.integer('singleton').primary().checkIn([1]);
+    table.text('instance_id').notNullable();
+    table.bigInteger('created_at').notNullable();
+  });
 }
 
 export async function down(knex) {
+  await knex.schema.dropTableIfExists('runner_provider_instance');
   await knex.schema.dropTableIfExists('runner_provider_claims');
   await knex.schema.dropTableIfExists('runner_provider_machines');
 }

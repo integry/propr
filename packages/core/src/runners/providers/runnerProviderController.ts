@@ -46,7 +46,7 @@ import {
     type ProviderMachine, type ProviderMachineDestroyReason,
 } from './runnerProviderMachines.js';
 import {
-    DESTROY_FAILURE_NOTICE_AFTER, PROVIDER_FAILING_AFTER, PROVIDER_FAILING_COOLDOWN_MS, PROVISION_MAX_ATTEMPTS, ProviderRunnerUnavailableError, STATUS_INTERVAL_MS,
+    DESTROY_FAILURE_NOTICE_AFTER, PROVIDER_FAILING_AFTER, PROVIDER_FAILING_COOLDOWN_MS, PROVISION_LEASE_MS, PROVISION_MAX_ATTEMPTS, ProviderRunnerUnavailableError, STATUS_INTERVAL_MS,
     TOKEN_MARGIN_MS, providerRetryDelayMs,
     type EnrolledMachineRunner, type ProviderRunnerAvailability, type ProviderRunnerTarget, type RunnerProviderControllerDeps,
 } from './runnerProviderTypes.js';
@@ -307,7 +307,10 @@ export class RunnerProviderController {
         if (machine.idleSince === null) { await this.store.transition(machine.provisioningId, ['ready'], { idle_since: now }); return; }
         if (now - machine.idleSince < target.config.idleMs) return;
         const live = (await this.store.live(machine.runner)).filter(m => m.state !== 'destroying');
-        if (live.length > target.config.minWarm) await this.destroy(machine, 'idle');
+        if (live.length <= target.config.minWarm) return;
+        // A run may have claimed it since the reads above: only a machine still idle, with no live claim, is destroyed.
+        if (!await this.store.markIdleDestroying(machine.provisioningId, now - target.config.idleMs, this.lapseMs)) return;
+        await this.destroyMarked(machine, 'idle');
     }
 
     /** Start machines for the runs waiting and to keep `minWarm` up, within both maximums. */
@@ -343,15 +346,24 @@ export class RunnerProviderController {
         const attempt = machine.provisionAttempts + 1;
         const ephemeral = target.provider.mode === 'ephemeral';
         const tokenTtlMs = Math.min(24 * 3600_000, target.config.joinTimeoutMs + TOKEN_MARGIN_MS);
+        // Take the attempt first, conditional on the row as read: a worker whose pass finds the machine while
+        // this call is in flight sees the attempt taken (and its lease in `next_attempt_at`) and leaves it alone,
+        // so it never mints a second token that would invalidate this machine's.
+        if (!await this.store.takeProvisionAttempt(machine, this.now() + PROVISION_LEASE_MS)) return;
         // A retry first looks for the machine an earlier attempt may have created.
         if (machine.provisionAttempts > 0 && await this.adoptListed(machine, target)) return;
         let runnerId = machine.runnerId;
         let token: string;
         try {
             if (!runnerId) {
-                runnerId = newMachineRunnerId();
-                ({ token } = await this.deps.createMachineRunner({ id: runnerId, name: `${target.definition.id}-${machine.provisioningId.slice(4, 16)}`, ephemeral, plugin: target.config.plugin, tokenTtlMs }));
-                await this.store.transition(machine.provisioningId, ['provisioning'], { runner_id: runnerId });
+                const created = newMachineRunnerId();
+                ({ token } = await this.deps.createMachineRunner({ id: created, name: `${target.definition.id}-${machine.provisioningId.slice(4, 16)}`, ephemeral, plugin: target.config.plugin, tokenTtlMs }));
+                if (!await this.store.transition(machine.provisioningId, ['provisioning'], { runner_id: created })) {
+                    // Destroyed meanwhile (join timeout, runner removed): no machine is started for it.
+                    await this.deps.retireMachineRunner(created).catch(() => undefined);
+                    return;
+                }
+                runnerId = created;
             } else ({ token } = await this.deps.mintMachineRunnerToken(runnerId, tokenTtlMs));
         } catch (error) {
             await this.provisionFailed(machine, attempt, `Could not mint the enrolment token: ${(error as Error).message}`);
@@ -359,7 +371,6 @@ export class RunnerProviderController {
         }
         const tags: PluginRunnerTags = { 'propr-instance': this.deps.instanceId, 'propr-provisioning-id': machine.provisioningId, 'propr-runner': target.definition.id };
         const environment: Record<string, string> = { [RUNNER_JOIN_URL_ENV]: instanceUrl, [RUNNER_JOIN_TOKEN_ENV]: token, ...(ephemeral ? { PROPR_RUNNER_EPHEMERAL: '1' } : {}) };
-        await this.store.transition(machine.provisioningId, ['provisioning'], { provision_attempts: attempt });
         const run = await this.call(target, target.provider.handlers.provision, {
             kind: 'runner_provision', provider: target.provider.id, mode: target.provider.mode, provisioningId: machine.provisioningId, runner: target.definition.id,
             settings: machine.settings, enrolmentToken: token, instanceUrl, environment, tags, attempt,
@@ -418,8 +429,16 @@ export class RunnerProviderController {
         if (machine.state !== 'destroying') {
             const from = LIVE_PROVIDER_MACHINE_STATES.filter(state => state !== 'destroying');
             if (!await this.store.transition(machine.provisioningId, from, { state: 'destroying', destroy_reason: reason, next_attempt_at: null })) return;
-            logger.info({ runner: machine.runner, provisioningId: machine.provisioningId, machineId: machine.machineId, reason, detail }, '[runner-providers] Destroying machine');
+            await this.destroyMarked(machine, reason, detail);
+            return;
         }
+        const current = await this.store.get(machine.provisioningId);
+        if (current) await this.attemptDestroy(current);
+    }
+
+    /** A machine this worker just marked `destroying`: log it and call `destroy`. */
+    private async destroyMarked(machine: ProviderMachine, reason: ProviderMachineDestroyReason, detail?: string): Promise<void> {
+        logger.info({ runner: machine.runner, provisioningId: machine.provisioningId, machineId: machine.machineId, reason, detail }, '[runner-providers] Destroying machine');
         const current = await this.store.get(machine.provisioningId);
         if (current) await this.attemptDestroy(current);
     }

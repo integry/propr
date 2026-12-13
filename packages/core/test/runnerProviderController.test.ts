@@ -207,6 +207,106 @@ test('an ephemeral machine runs one run and is destroyed when it ends', async t 
   assert.equal(h.fake.machines.size, 0);
 });
 
+test('two runs waiting when one ephemeral machine joins: only one claims it, the other keeps waiting', async t => {
+  const h = await harness(t, { mode: 'ephemeral', definitions: [definition({ maxMachines: 1 })] });
+  const aborts = new AbortController();
+  const settled: string[] = [];
+  const waits = [0, 1].map(i => h.controller.acquire('cloud', { pollMs: 10, signal: aborts.signal }).then(value => { settled.push(`run-${i}`); return value; }, () => undefined));
+  await until(() => h.fake.machines.size === 1, 'the machine');
+  // The join wakes both waiters in the same tick.
+  await h.join();
+  await until(() => settled.length >= 1, 'a run to get the machine');
+  for (let i = 0; i < 5; i++) { await h.controller.tick(); await new Promise(resolve => setTimeout(resolve, 15)); }
+  assert.equal(settled.length, 1, 'the other run still waits (the runner is at its maximum)');
+  const [machine] = (await h.controller.store.live()).filter(m => m.state === 'ready');
+  assert.equal(Number((await h.database('runner_provider_claims').where({ provisioning_id: machine.provisioningId }).count({ count: '*' }).first())?.count), 1);
+  assert.equal(h.fake.machines.size, 1, 'the machine is still up for the run that holds it');
+  aborts.abort();
+  const [first, second] = await Promise.all(waits);
+  const held = first ?? second;
+  assert.ok(held);
+  assert.equal(held.machine.provisioningId, machine.provisioningId);
+});
+
+test('an idle host machine claimed after the idle check is not destroyed', async t => {
+  const h = await harness(t);
+  const acquired = h.controller.acquire('cloud', { pollMs: 10 });
+  await until(() => h.fake.machines.size === 1, 'the machine');
+  await h.join();
+  await h.controller.release((await acquired).claimId);
+  await h.controller.tick();
+  await h.controller.stop();
+  h.clock.now += 121_000;
+  const [stale] = await h.controller.store.live();
+  assert.equal(stale.state, 'ready');
+  assert.ok(stale.idleSince !== null);
+  // A run claims the machine between the idle check's reads and its destroy.
+  const store = h.controller.store;
+  const live = store.live.bind(store);
+  let claimed: Awaited<ReturnType<typeof store.claim>> | undefined;
+  let claiming = false;
+  store.live = async runner => {
+    if (runner && !claiming) { claiming = true; claimed = await store.claim('cloud', 1, 5 * 60_000); }
+    return live(runner);
+  };
+  const [target] = (await h.controller.targets()).targets;
+  await (h.controller as unknown as { reconcileReady(machine: ProviderMachine, target: unknown): Promise<void> }).reconcileReady(stale, target);
+  store.live = live;
+  assert.ok(claimed, 'the run got the machine');
+  assert.equal((await store.get(stale.provisioningId))?.state, 'ready', 'the claimed machine is kept');
+  assert.equal(h.fake.machines.size, 1);
+  assert.equal(h.invocations.filter(i => i.handler === 'destroy').length, 0);
+});
+
+test('a second worker leaves a machine whose provision is in flight alone: no second token or provision', async t => {
+  const h = await harness(t);
+  let open!: () => void;
+  const gate = new Promise<void>(resolve => { open = resolve; });
+  const provision = h.fake.handlers.provision;
+  h.fake.handlers.provision = async (input, ctx) => { await gate; return provision(input, ctx); };
+  const first = h.controller;
+  const acquiring = first.acquire('cloud', { pollMs: 10 });
+  await until(() => h.invocations.some(i => i.handler === 'provision'), 'the provision call');
+  assert.equal(h.tokens.length, 1);
+  // Another worker's passes run while the call is in flight.
+  const second = h.restart();
+  await second.tick();
+  h.clock.now += 20_000;
+  await second.tick();
+  assert.equal(h.invocations.filter(i => i.handler === 'provision').length, 1, 'provision is not called again');
+  assert.equal(h.tokens.length, 1, 'no second token replaces the one the machine boots with');
+  open();
+  await until(async () => (await second.store.live())[0]?.state === 'starting', 'the machine to be provisioned');
+  const [machine] = await second.store.live();
+  assert.equal(machine.provisionAttempts, 1);
+  assert.equal(machine.nextAttemptAt, null, 'the attempt is released once provision returned');
+  assert.equal(h.fake.machines.size, 1);
+  await h.join();
+  await acquiring;
+  await first.stop();
+});
+
+test('a machine destroyed while its runner is created is not provisioned, and the runner is retired', async t => {
+  const h = await harness(t);
+  const create = h.controller.deps.createMachineRunner;
+  let destroyed: ProviderMachine | undefined;
+  (h.controller.deps as { createMachineRunner: typeof create }).createMachineRunner = async input => {
+    (h.controller.deps as { createMachineRunner: typeof create }).createMachineRunner = create;
+    // Another worker destroys the machine meanwhile (a removed runner definition, say).
+    [destroyed] = await h.controller.store.live();
+    await h.controller.store.transition(destroyed.provisioningId, ['provisioning'], { state: 'destroying', destroy_reason: 'runner_removed' });
+    return create(input);
+  };
+  const aborts = new AbortController();
+  const acquiring = h.controller.acquire('cloud', { pollMs: 10, signal: aborts.signal }).catch(() => undefined);
+  await until(() => h.retired.length === 1, 'the runner to be retired');
+  const provisioned = h.invocations.filter(i => i.handler === 'provision').map(i => (i.input as Extract<PluginHandlerInput, { kind: 'runner_provision' }>).provisioningId);
+  assert.ok(!provisioned.includes(destroyed!.provisioningId), 'the destroyed machine is not provisioned');
+  assert.equal((await h.controller.store.get(destroyed!.provisioningId))?.runnerId, null);
+  aborts.abort();
+  await acquiring;
+});
+
 test('the maximum per runner and the instance-wide maximum are never exceeded', async t => {
   const h = await harness(t, {
     definitions: [definition({ maxMachines: 2 }), definition({ maxMachines: 3 }, 'cloud-b')],

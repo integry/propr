@@ -391,7 +391,10 @@ Handlers keep the usual limits: 30 seconds and a 16 KiB result.
 - **Tags.** Put `input.tags` (`propr-instance`, `propr-provisioning-id`,
   `propr-runner`) on the machine as labels or metadata, and return them from
   `list`. `list` reports only machines tagged with `input.instance`; core
-  never destroys a machine whose tags do not name this instance.
+  never destroys a machine whose tags do not name this instance. The
+  `propr-instance` value is `PROPR_INSTANCE_ID` when the instance sets it,
+  else an id generated once and kept in the instance database, so two
+  instances sharing one provider account never see each other's machines.
 - **Destroy.** A failed `destroy` is retried with backoff and shown to the
   administrators after three attempts: a machine not destroyed keeps costing
   money. `machineId` is null when `provision` never returned one; find the

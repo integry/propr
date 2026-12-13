@@ -5,6 +5,7 @@
  * the remote runtimes of provisioned machines, placement availability and
  * the price source of provider-backed runners.
  */
+import { randomUUID } from 'node:crypto';
 import type { Knex } from 'knex';
 import {
     PLUGIN_PROVIDER_AGENT_RUNTIME, PROVIDER_INSTANCE_URL_ENV, parsePluginRunnerPriceResult, parseProviderRunnerConfig,
@@ -39,6 +40,24 @@ export function runnerProviderOf(plugin: string, provider: string): PluginRunner
 /** The URL machines reach this instance at: `PROPR_RUNNER_INSTANCE_URL`, else `API_PUBLIC_URL`. */
 export function providerInstanceUrl(environment: NodeJS.ProcessEnv = process.env): string | null {
     return environment[PROVIDER_INSTANCE_URL_ENV]?.trim() || environment.API_PUBLIC_URL?.trim() || null;
+}
+
+/**
+ * The `propr-instance` tag of this instance's provisioned machines:
+ * `PROPR_INSTANCE_ID` when set, else an id generated once and kept in the
+ * instance database (`runner_provider_instance`), so every worker of the
+ * instance agrees on it and no other instance has it. Orphan cleanup only
+ * destroys machines carrying this tag.
+ */
+export async function providerInstanceId(database: Knex, environment: NodeJS.ProcessEnv = process.env): Promise<string> {
+    const configured = environment.PROPR_INSTANCE_ID?.trim();
+    if (configured) return configured;
+    await database('runner_provider_instance')
+        .insert({ singleton: 1, instance_id: `propr-${randomUUID()}`, created_at: Date.now() })
+        .onConflict('singleton').ignore();
+    const row = await database('runner_provider_instance').where({ singleton: 1 }).first('instance_id') as { instance_id?: string } | undefined;
+    if (!row?.instance_id) throw new Error('Could not read the instance id of provisioned machines');
+    return row.instance_id;
 }
 
 interface InstallationHealthRow { enabled: number | boolean; granted_permissions: string | null; paused_at: number | string | null; degraded_at: number | string | null }
@@ -122,7 +141,7 @@ export async function defaultRunnerProviderControllerDeps(options: DefaultContro
             }
         },
         notifyDestroyFailure: notifyProviderDestroyFailure(database),
-        instanceId: environment.PROPR_INSTANCE_ID?.trim() || 'propr',
+        instanceId: await providerInstanceId(database, environment),
         instanceUrl: providerInstanceUrl(environment),
     };
 }

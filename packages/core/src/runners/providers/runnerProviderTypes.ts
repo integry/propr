@@ -1,5 +1,6 @@
 /** Types, limits and errors of the runner provider controller (see `runnerProviderController.ts`). */
 import type { Knex } from 'knex';
+import { PLUGIN_HANDLER_TIMEOUT_MS } from '@propr/shared';
 import type { AgentRunnerDefinition, PluginHandlerInput, PluginHandlerRun, PluginManifest, PluginRunnerProvider, ProviderRunnerConfig } from '@propr/shared';
 import type { ProviderMachine } from './runnerProviderMachines.js';
 
@@ -62,6 +63,13 @@ export const PROVIDER_FAILING_AFTER = 3;
 export const PROVIDER_FAILING_COOLDOWN_MS = 5 * 60_000;
 export const TOKEN_MARGIN_MS = 5 * 60_000;
 export const STATUS_INTERVAL_MS = 60_000;
+/**
+ * How long a provision attempt is held by the worker that took it (a `list`
+ * to adopt an earlier attempt's machine and the `provision` call, each up to
+ * the handler timeout): other workers' passes do not retry it meanwhile. A
+ * worker lost mid-attempt leaves it to be retried once the lease ran out.
+ */
+export const PROVISION_LEASE_MS = 2 * PLUGIN_HANDLER_TIMEOUT_MS + 60_000;
 
 /** Delay before retry `attempt` (1-based): 30 s doubling, at most 30 minutes. */
 export const providerRetryDelayMs = (attempt: number): number => Math.min(30 * 60_000, 30_000 * 2 ** Math.max(0, attempt - 1));
