@@ -37,9 +37,19 @@ export function sameResource(a: IntentTarget, b: IntentTarget): boolean {
 }
 
 /** Only ordinary single-model label deliveries have an unambiguous initial marker check. */
-export function checksInitialMarker(data: Record<string, unknown>): data is Record<string, unknown> & { initialProcessingMarkers: string[] } {
+function checksInitialMarker(data: Record<string, unknown>): data is Record<string, unknown> & { initialProcessingMarkers: string[] } {
     return !!data.isChildJob && data.hasDispatchSibling === false && !data.isRetryFromRateLimit && !data.replacesTaskId
         && Array.isArray(data.initialProcessingMarkers) && data.initialProcessingMarkers.length > 0;
+}
+
+// The parent only dispatches children. Even when it remains in the queue
+// beside a child, it cannot authorize that child's processing-label delete.
+function labelDispatcher(data: Record<string, unknown>): boolean {
+    return !data.isChildJob && (Array.isArray(data.legacyProcessingMarkers) || Array.isArray(data.durableTriggerExclusions));
+}
+
+export function startsWithoutClaim(data: Record<string, unknown>): boolean {
+    return labelDispatcher(data) || checksInitialMarker(data);
 }
 
 /** A new child must not start or clean up behind another worker's label.
@@ -63,7 +73,7 @@ export function taskIntentIssueRef(data: object, target: IntentTarget): IssueRef
         type: target.kind === 'pr' ? 'pr-comment' : 'issue',
         ...(target.kind === 'pr' ? { pullRequestNumber: target.number } : {}),
         // A queued or deferred task is not evidence that we added a label.
-        ...(target.kind === 'issue' && checksInitialMarker(fields) ? { processingLabelPending: true } : {}),
+        ...(target.kind === 'issue' && startsWithoutClaim(fields) ? { processingLabelPending: true } : {}),
         // Runtime recovery must match both SQLite history and the Redis task
         // state to the exact issue-dispatch occurrence, not just its issue.
         ...(target.kind === 'issue' && typeof fields.durableDispatchId === 'string'
@@ -76,7 +86,7 @@ export function taskIntentIssueRef(data: object, target: IntentTarget): IssueRef
 /** A queued child can be paired with an already confirmed worker. Prefer
  * the persisted state. When the job has never started, allow no cleanup. */
 export function withdrawalCandidate(target: IntentTarget, data: Record<string, unknown>, state: { issueRef: IssueRef } | null): IntentTarget {
-    const pending = state?.issueRef ? state.issueRef.processingLabelPending === true : checksInitialMarker(data);
+    const pending = labelDispatcher(data) || (state?.issueRef ? state.issueRef.processingLabelPending === true : checksInitialMarker(data));
     return pending ? { ...target, releaseProcessingFor: [] } : target;
 }
 

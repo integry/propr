@@ -373,7 +373,7 @@ export async function cancelWithdrawnIntent(
         const taskId = row?.task_id && candidates.has(row.task_id) ? row.task_id : intentJobTaskId(job as unknown as { id?: string; data: Record<string, unknown> });
         candidates.delete(taskId);
         const state = await manager.getTaskState(taskId);
-        candidates.set(String(job.id), { taskId, target: withdrawalCandidate(candidate, job.data as Record<string, unknown>, state) });
+        candidates.set(String(job.id), { taskId, target: withdrawalCandidate(candidate, { ...job.data }, state) });
     }
     if (candidates.size === 0) return;
     // Read after the awaited scans. Event payloads and earlier polling reads

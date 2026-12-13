@@ -1835,3 +1835,14 @@ test('deferred closure exclusion remembers that the stopped task never claimed i
     assert.ok(tracker.labels.includes('AI-processing'));
     assert.ok(tracker.labels.includes('AI-cancelled'));
 });
+
+for (const child of ['none', 'pending', 'confirmed']) {
+    test(`an ordinary dispatcher cannot authorize label cleanup (child: ${child})`, async () => {
+        addJob('dispatch', { ...target, legacyProcessingMarkers: ['AI-processing'], correlationId: 'parent' }, 'active');
+        if (child !== 'none') addJob('child', { ...target, isChildJob: true, hasDispatchSibling: false, initialProcessingMarkers: ['AI-processing'] });
+        if (child === 'confirmed') await manager.createTaskStateIfAbsent('child', { ...target, processingLabelPending: false });
+        tracker = { state: 'open', labels: ['AI-processing'] };
+        await cancelWithdrawnIntent(target, 'cancelled_label_removed', redis as never);
+        assert.equal(tracker.labels.includes('AI-processing'), child !== 'confirmed');
+    });
+}
