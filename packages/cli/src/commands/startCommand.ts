@@ -2,14 +2,16 @@
  * `propr start` — launch the local ProPR stack with a live dashboard.
  */
 
-import { Command } from "commander";
+import { Command, Option } from "commander";
 import { createConfigManager } from "../config/index.js";
-import { runStart } from "../tui/render.js";
+import { runStart, type StartOptions } from "../tui/render.js";
 
 export function createStartCommand(): Command {
   return new Command("start")
     .description("Start the local ProPR stack and show a live status dashboard")
     .option("--root <dir>", "Stack root directory (where .env/data/logs/repos live)")
+    .addOption(new Option("--channel <channel>", "Select a complete Docker image set; back up your data before switching").choices(["stable", "dev"]))
+    .option("--confirm-backup", "Confirm a backup and compatible schema when returning from dev to stable")
     .option("--no-tui", "Skip the live dashboard; start and print a status snapshot")
     .option("--no-pull", "Skip pulling images before starting")
     .option("--restart", "Recreate services if the stack is already running")
@@ -26,6 +28,8 @@ Keys (live dashboard):
 Examples:
   $ propr start
   $ propr start --restart
+  $ propr start --channel dev --restart    # install or refresh the latest nightly
+  $ propr start --channel stable --restart --confirm-backup # after checking database compatibility
   $ propr start --no-tui
   $ propr start --root ~/propr
   $ propr start --profile minimal          # small VPS / laptop footprint
@@ -33,7 +37,7 @@ Examples:
 The profile can also be set with PROPR_PROFILE in the stack .env. In the
 minimal profile PROPR_INDEXING=inline|separate|off places the indexing worker.
 `)
-    .action(async (options: { root?: string; tui?: boolean; pull?: boolean; restart?: boolean; profile?: string }) => {
+    .action(async (options: StartOptions) => {
       try {
         const configManager = await createConfigManager();
         await runStart(configManager, options);

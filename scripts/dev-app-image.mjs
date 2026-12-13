@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * The nightly development app image (#4119), for .github/workflows/dev-app-image.yml.
+ * The nightly development images (#4119), for .github/workflows/dev-app-image.yml.
  *
  *   decide  — whether to build today: no dev build was published yet today
  *             (UTC), main moved since the last dev build, and the PR's CI passed — the merged PR that produced the new head
@@ -9,9 +9,9 @@
  *   tags    — the tags a build of <sha> publishes
  *   prune   — keeps the newest KEEP (7) `dev-<sha>` tags on Docker Hub and deletes the rest
  *
- * The image itself is built by scripts/build-images.sh (the release build
- * definition), only for linux/amd64 and with PROPR_BUILD_CHANNEL=dev. There is
- * no dev agent image.
+ * Images are built by scripts/build-images.sh (the release build
+ * definition), only for linux/amd64 and with PROPR_BUILD_CHANNEL=dev. The app
+ * moving tag is the channel pointer and is promoted last.
  *
  * The decisions are pure functions (exported for test/devAppImage.test.mjs);
  * the commands only gather their inputs from the GitHub and Docker Hub APIs.
@@ -24,6 +24,7 @@ import { fileURLToPath } from 'node:url';
 /** The public Docker Hub namespace (never read from a secret: see preview-runtime-images.mjs). */
 export const DEV_NAMESPACE = 'propr';
 export const DEV_REPOSITORY = 'app';
+export const DEV_REPOSITORIES = ['agent', 'ui', 'docs', DEV_REPOSITORY];
 /** The moving tag: always the latest dev build. */
 export const DEV_MOVING_TAG = 'dev';
 /** How many `dev-<sha>` tags are kept. */
@@ -42,8 +43,9 @@ export function devTag(sha) {
 }
 
 /** The references a build of `sha` publishes: the immutable `dev-<sha>` and the moving `dev`. */
-export function devImageTags(sha, namespace = DEV_NAMESPACE) {
-  const repository = `docker.io/${namespace}/${DEV_REPOSITORY}`;
+export function devImageTags(sha, name = DEV_REPOSITORY) {
+  if (!DEV_REPOSITORIES.includes(name)) throw new Error(`Unknown dev repository: ${name}`);
+  const repository = `docker.io/${DEV_NAMESPACE}/${name}`;
   return [`${repository}:${devTag(sha)}`, `${repository}:${DEV_MOVING_TAG}`];
 }
 
@@ -131,10 +133,10 @@ function utcDay(value) {
  * {@link classifyCommitCi}, or just its state). The limits apply to scheduled
  * and manual runs alike: nothing overrides them.
  */
-export function decideDevBuild({ headSha, lastDevSha, lastBuiltAt = null, now = Date.now(), ci }) {
+export function decideDevBuild({ headSha, lastDevSha, lastBuiltAt = null, now = Date.now(), ci, incomplete = false }) {
   const { state, detail } = typeof ci === 'string' ? { state: ci, detail: null } : (ci ?? { state: 'none', detail: null });
   if (!SHA.test(headSha ?? '')) return { publish: false, reason: `main has no readable head commit (${headSha})` };
-  if (lastDevSha === headSha) return { publish: false, reason: `main is unchanged since the last dev build (${headSha.slice(0, 7)})` };
+  if (lastDevSha === headSha && !incomplete) return { publish: false, reason: `main is unchanged since the last dev build (${headSha.slice(0, 7)})` };
   const today = utcDay(now);
   if (!today) return { publish: false, reason: 'the current time cannot be read, so the daily limit cannot be checked' };
   if (lastBuiltAt && utcDay(lastBuiltAt) === today) {
@@ -145,6 +147,7 @@ export function decideDevBuild({ headSha, lastDevSha, lastBuiltAt = null, now = 
     return { publish: false, reason: `CI on ${headSha.slice(0, 7)} ${why}${detail ? `: ${detail}` : ''}` };
   }
   const passed = detail ?? 'CI green';
+  if (incomplete) return { publish: true, reason: `completing the dev image set of ${headSha.slice(0, 7)}, ${passed}` };
   return { publish: true, reason: lastDevSha ? `main moved from ${lastDevSha.slice(0, 7)} to ${headSha.slice(0, 7)}, ${passed}` : `first dev build (${headSha.slice(0, 7)}), ${passed}` };
 }
 
@@ -199,10 +202,10 @@ async function json(fetchImpl, url, init = {}) {
   return response.json();
 }
 
-/** Every tag of docker.io/<namespace>/app whose name starts with `dev` (Docker Hub's tag list, paginated). */
-export async function listDevTags({ fetchImpl = fetch, namespace = DEV_NAMESPACE, headers = {} } = {}) {
+/** Every tag of docker.io/<namespace>/<name> whose name starts with `dev` (Docker Hub's tag list, paginated). */
+export async function listDevTags({ fetchImpl = fetch, namespace = DEV_NAMESPACE, name = DEV_REPOSITORY, headers = {} } = {}) {
   const tags = [];
-  let url = `${HUB}/repositories/${namespace}/${DEV_REPOSITORY}/tags?page_size=100&name=${DEV_MOVING_TAG}`;
+  let url = `${HUB}/repositories/${namespace}/${name}/tags?page_size=100&name=${DEV_MOVING_TAG}`;
   while (url) {
     const page = await json(fetchImpl, url, { headers });
     for (const tag of page.results ?? []) {
@@ -258,7 +261,14 @@ export async function decideCommand({ fetchImpl = fetch, env = process.env, now 
     listDevTags({ fetchImpl }),
     readCommitCi({ fetchImpl, repository, sha: headSha, token: env.GITHUB_TOKEN }),
   ]);
-  const decision = decideDevBuild({ headSha, lastDevSha: lastDevBuildSha(tags), lastBuiltAt: lastDevBuildAt(tags), now: now(), ci });
+  const lastDevSha = lastDevBuildSha(tags);
+  // A pre-upgrade app-only head needs one backfill, even if main has not
+  // moved. Never bypass the UTC limit or the merged-PR checks.
+  const companions = DEV_REPOSITORIES.filter(name => name !== DEV_REPOSITORY);
+  const incomplete = lastDevSha === headSha && (await Promise.all(
+    companions.map(name => listDevTags({ fetchImpl, name })),
+  )).some(list => lastDevBuildSha(list) !== headSha);
+  const decision = decideDevBuild({ headSha, lastDevSha, lastBuiltAt: lastDevBuildAt(tags), now: now(), ci, incomplete });
   return { ...decision, sha: headSha };
 }
 
@@ -274,16 +284,34 @@ async function hubLogin(fetchImpl, username, password) {
 }
 
 /** Deletes the `dev-<sha>` tags beyond the newest {@link DEV_TAGS_KEPT}. Returns their names. */
-export async function pruneDevTags({ fetchImpl = fetch, namespace = DEV_NAMESPACE, username, password, keep = DEV_TAGS_KEPT, log = console.log } = {}) {
+export async function pruneDevTags({ fetchImpl = fetch, namespace = DEV_NAMESPACE, username, password, expectedSha, keep = DEV_TAGS_KEPT, log = console.log } = {}) {
   if (!username || !password) throw new Error('DOCKERHUB_USERNAME and DOCKERHUB_TOKEN are required to prune dev tags');
   const token = await hubLogin(fetchImpl, username, password);
   const headers = { Authorization: `Bearer ${token}` };
-  const doomed = selectDevTagsToPrune(await listDevTags({ fetchImpl, namespace, headers }), keep);
-  for (const name of doomed) {
-    if (!DEV_TAG.test(name)) throw new Error(`Refusing to delete ${name}: only dev-<sha> tags are pruned`);
-    const response = await fetchImpl(`${HUB}/repositories/${namespace}/${DEV_REPOSITORY}/tags/${name}/`, { method: 'DELETE', headers });
-    if (!response.ok && response.status !== 404) throw new Error(`Deleting ${namespace}/${DEV_REPOSITORY}:${name} returned HTTP ${response.status}`);
-    log(`deleted ${namespace}/${DEV_REPOSITORY}:${name}`);
+  // Prune app tags first. Even after an interrupted run (or out-of-order
+  // uploads), never remove a companion still named by any retained snapshot.
+  const lists = new Map(await Promise.all(
+    DEV_REPOSITORIES.map(async name => [name, await listDevTags({ fetchImpl, namespace, name, headers })]),
+  ));
+  // Hub's paginated API may lag the registry. Never treat a stale listing as
+  // permission to delete; retention can catch up on the next healthy run.
+  if (expectedSha && [...lists.values()].some(tags => lastDevBuildSha(tags) !== expectedSha)) {
+    log('Tag listings have not converged on the new snapshot; skipping pruning.');
+    return [];
+  }
+  const appTags = lists.get(DEV_REPOSITORY);
+  const dropped = new Set(selectDevTagsToPrune(appTags, keep));
+  const retained = new Set(appTags.map(tag => tag.name).filter(name => !dropped.has(name)));
+  const doomed = [];
+  for (const [repo, tags] of [...lists].reverse()) {
+    for (const name of selectDevTagsToPrune(tags, keep)) {
+      if (retained.has(name)) continue;
+      if (!DEV_TAG.test(name)) throw new Error(`Refusing to delete ${name}: only dev-<sha> tags are pruned`);
+      const response = await fetchImpl(`${HUB}/repositories/${namespace}/${repo}/tags/${name}/`, { method: 'DELETE', headers });
+      if (!response.ok && response.status !== 404) throw new Error(`Deleting ${namespace}/${repo}:${name} returned HTTP ${response.status}`);
+      log(`deleted ${namespace}/${repo}:${name}`);
+      doomed.push(`${repo}:${name}`);
+    }
   }
   return doomed;
 }
@@ -305,8 +333,8 @@ async function main(argv) {
     const tags = devImageTags(sha);
     writeOutputs({ immutable: tags[0], moving: tags[1] });
   } else if (command === 'prune') {
-    const pruned = await pruneDevTags({ username: process.env.DOCKERHUB_USERNAME, password: process.env.DOCKERHUB_TOKEN });
-    console.log(pruned.length ? `Pruned ${pruned.length} dev tag(s).` : `Nothing to prune: at most ${DEV_TAGS_KEPT} dev tags exist.`);
+    const pruned = await pruneDevTags({ username: process.env.DOCKERHUB_USERNAME, password: process.env.DOCKERHUB_TOKEN, expectedSha: process.env.HEAD_SHA });
+    console.log(pruned.length ? `Pruned ${pruned.length} dev tag(s).` : `No dev tags pruned.`);
   } else {
     throw new Error('Expected decide, tags <sha>, or prune');
   }

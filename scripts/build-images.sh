@@ -659,6 +659,12 @@ build_image() {
   )
 
   echo ""
+  # Match the app Dockerfile label on companion dev images without changing
+  # release or desktop preview metadata.
+  if [[ "$PROPR_BUILD_CHANNEL" == dev && "$name" != app ]]; then
+    build_args+=("--label" "dev.propr.channel=dev")
+  fi
+
   echo "━━━ Building: $name ━━━"
   echo "  dockerfile: $dockerfile"
   echo "  context:    $context"

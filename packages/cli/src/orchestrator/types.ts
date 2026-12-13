@@ -86,6 +86,8 @@ export interface OrchestratorConfig {
   readonly manifest: { version: string; images: Record<string, string> } & Record<string, unknown>;
   readonly images: Record<string, string>;
   readonly manifestPath: string;
+  /** CLI-only provenance: an embedding host, not the stack root, selected this manifest. */
+  readonly usesConfiguredManifest?: boolean;
   /** Published digest-pinned managed agent image bound by a Desktop runtime manifest. */
   readonly managedAgent?: { readonly image: string; readonly sourceRevision: string };
   /** Pin that replaces the legacy generated AGENT_DOCKER_IMAGE default inside app containers. */
@@ -188,6 +190,7 @@ export interface OrchestratorModule {
   dockerAvailable(): boolean;
   inspectImageFreshness(tag: string, opts?: { skipRemoteCheck?: boolean }): ImageFreshnessResult;
   inspectImageFreshnessAsync(tag: string, opts?: { skipRemoteCheck?: boolean; signal?: AbortSignal }): Promise<ImageFreshnessResult>;
+  managedAgentImageOverride(agent: OrchestratorConfig["managedAgent"], envImage?: string): string | undefined;
   tagAgentLatest(key: string, imageTag: string): void;
   ensureNetwork(cfg: OrchestratorConfig, onLog?: (line: string) => void): void;
   ensureNetworkAsync(cfg: OrchestratorConfig, onLog?: (line: string) => void, signal?: AbortSignal): Promise<void>;
