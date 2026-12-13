@@ -19,6 +19,7 @@ import type { AnalysisResult } from '@propr/core';
 import { fetchLinkedIssueContext, buildCommentHistory } from './prCommentJobHelpers.js';
 import { fetchAllComments, fetchPRFiles, fetchPRFileContents, formatFileContents } from './prCommentJobUtils.js';
 import { assemblePRDiff, preparePRDiffWithOrder } from './prDiffFormatting.js';
+import { recoverReviewPatches } from './reviewPatchRecovery.js';
 import { loadChangesSinceLastReview, type SinceReviewGitHub } from './reviewSinceLastReview.js';
 import { filesChangedSinceReview } from './reviewSinceLastReviewText.js';
 import type { PullRequestHead } from './prGitTarget.js';
@@ -155,8 +156,12 @@ export async function fetchReviewContext(
     const commentHistory = buildCommentHistory(commentsByTime, prData, correlationId);
 
     correlatedLogger.info({ pullRequestNumber }, 'Fetching PR diff for review');
-    const prFiles = await fetchPRFiles({ octokit, repoOwner, repoName, pullRequestNumber });
+    const listedFiles = await fetchPRFiles({ octokit, repoOwner, repoName, pullRequestNumber });
     const ioGuard = resolveReviewDiffIoGuard();
+    const prFiles = await recoverReviewPatches(listedFiles, {
+        octokit, owner: repoOwner, repo: repoName, baseSha: prData.data.base?.sha,
+        headSha: prData.data.head.sha, maxChars: ioGuard.maxChars,
+    });
     // Read for every pull request, epic or not; a failure only leaves the section out.
     const changesSinceReviewPromise = loadChangesSinceLastReview(octokit as unknown as SinceReviewGitHub, {
         repoOwner, repoName, pullRequestNumber, headSha: prData.data.head.sha, baseSha: prData.data.base?.sha, prFiles, ioGuardMaxChars: ioGuard.maxChars, logger: correlatedLogger,
@@ -176,9 +181,11 @@ export async function fetchReviewContext(
         return { preparedDiff: prepared, prDiff: assemblePRDiff(prepared, new Set(prepared.files.map(file => file.filename))).diff };
     };
     const { preparedDiff, prDiff } = prepareDiff();
+    const recoveredPatchFileCount = prFiles.filter((file, i) => file.patch && !listedFiles[i].patch).length;
     correlatedLogger.info({
         pullRequestNumber,
         fileCount: prFiles.length,
+        recoveredPatchFileCount,
         diffFilesWithPatch: preparedDiff.files.length,
         diffLength: prDiff.length,
         recentFileCount: recentFiles.size,
@@ -202,6 +209,9 @@ export async function fetchReviewContext(
         owner: repoOwner, repo: repoName, pull_number: pullRequestNumber,
     });
     if (currentPr.head.sha !== prData.data.head.sha) throw new Error('Pull request head changed while gathering review context; request a fresh review.');
+    if (recoveredPatchFileCount > 0 && currentPr.base?.sha !== prData.data.base?.sha) {
+        throw new Error('Pull request base changed while gathering review context; request a fresh review.');
+    }
 
     return {
         allComments,
