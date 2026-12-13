@@ -3,7 +3,7 @@ import { after, test } from 'node:test';
 import RedisMock from 'ioredis-mock';
 import { setPluginCommandResolver } from '../packages/core/src/plugins/pluginCommands.js';
 import { closeConnection } from '../packages/core/src/db/connection.js';
-import { drainIssueUpdatesToPullRequest, processIssueUpdate, readIssueUpdates, settleIssueUpdateRedirects, type IssueUpdate } from '../packages/core/src/webhook/issueUpdates.js';
+import { drainIssueUpdatesToPullRequest, ISSUE_UPDATE_DRAINS_KEY, ISSUE_UPDATE_REDIRECTS_KEY, retainIssueUpdateDrain, processIssueUpdate, readIssueUpdates, settleIssueUpdateRedirects, type IssueUpdate } from '../packages/core/src/webhook/issueUpdates.js';
 import { pollIssueUpdates, pollPublishedIssueUpdates } from '../packages/core/src/webhook/pollIssueUpdates.js';
 import { runIssueUpdateTurns } from '../src/jobs/issueJob/lateUpdates.js';
 
@@ -172,4 +172,44 @@ test('polling resolves issue commands without executing them; unrecognized slash
     assert.deepEqual(checked, ['issue:example/widgets:42:writer:/status-check', 'issue:example/widgets:42:writer:/unrecognized']);
     assert.deepEqual((await read()).map(u => u.text), ['/unrecognized', 'Plain text']);
     assert.deepEqual(await redis.keys('issue-comment-command:*'), []);
+});
+
+test('crash after publishing the watch: both branch and PR drains exclude consumed trigger context on replay', async t => {
+    const { issue, redis, options, read } = fixture();
+    await redis.flushall();
+    t.after(async () => { await redis.quit(); });
+    const drain = {
+        branch: 'issue-42', since: boundary.since, applied: [],
+        polling: { body: boundary.body, contextCommentIds: [500] },
+    };
+    await retainIssueUpdateDrain(redis, target, drain);
+    // Simulate process loss after SET of the watch and before the first
+    // journal read. A new process can only use the serialized obligations.
+    const interrupted = new Proxy(redis, {
+        get(store, property) {
+            if (property === 'zrangebyscore') return async () => { throw new Error('interrupted drain'); };
+            const value = Reflect.get(store, property);
+            return typeof value === 'function' ? value.bind(store) : value;
+        },
+    });
+    await assert.rejects(drainIssueUpdatesToPullRequest(interrupted, target, { ...drain, pr: 55 }), /interrupted drain/);
+    assert.equal(await redis.hlen(ISSUE_UPDATE_DRAINS_KEY), 2);
+    issue.body = boundary.body;
+    issue.timelineItems.nodes = [
+        { ...comment(500, 'Already in the prompt'), createdAt: new Date(boundary.since).toISOString() },
+        comment(501, 'After PR'),
+    ];
+    await pollPublishedIssueUpdates({ owner: 'example', repo: 'widgets' }, 55, options);
+    assert.deepEqual((await read()).map(u => u.commentId), [500, 501]);
+    assert.equal(await redis.hlen(ISSUE_UPDATE_REDIRECTS_KEY), 1);
+    const notices: number[] = [];
+    const sweep = () => settleIssueUpdateRedirects(redis, {
+        findPullRequest: async () => 55,
+        route: async (_ref, pr, update) => { assert.equal(pr, 55); notices.push(update.commentId!); return true; },
+    });
+    await sweep();
+    await sweep();
+    assert.deepEqual(notices, [501]);
+    assert.equal(await redis.hlen(ISSUE_UPDATE_DRAINS_KEY), 0);
+    assert.equal(await redis.hlen(ISSUE_UPDATE_REDIRECTS_KEY), 0);
 });

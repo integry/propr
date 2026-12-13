@@ -30,6 +30,16 @@ export async function recordObservation(redis: UpdateStore, target: IssueUpdateT
     return Number(await redis.eval(RECORD, 2, key(target), `${key(target)}:pr`, update.time, JSON.stringify(update), WEEK,
         observationKey(update), polling ? 'poll' : update.id));
 }
+
+/** The live poller, initial drain and interrupted drain replay must agree on
+ * ordinary context, even when its journal record only arrives after the PR. */
+export function needsIssueRedirect(appliedIds: readonly string[], contextCommentIds?: readonly number[]) {
+    const applied = new Set(appliedIds);
+    const context = new Set(contextCommentIds);
+    return (update: IssueUpdate) => !applied.has(update.id)
+        && (update.commentId === undefined || !context.has(update.commentId));
+}
+
 export function pollWatchKey(owner: string, repo: string, pr: number) {
     return `issue-updates:v1:published:${owner.toLowerCase()}/${repo.toLowerCase()}#${pr}`;
 }

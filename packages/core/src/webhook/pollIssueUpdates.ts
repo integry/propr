@@ -2,7 +2,7 @@ import { githubWritePermission, resolveCommentPluginCommand } from '../plugins/p
 import { createHash } from 'node:crypto';
 import type { PaginatedOctokitInstance } from '../auth/githubAuth.js';
 import { ISSUE_UPDATE_RETENTION_SECONDS } from './issueUpdateHandoff.js';
-import { key, pollWatchKey, publishedIssuePointer, observationKey, recordObservation } from './issueUpdateRecord.js';
+import { key, needsIssueRedirect, pollWatchKey, publishedIssuePointer, observationKey, recordObservation } from './issueUpdateRecord.js';
 import { directIssueUpdateToPullRequest, isAuthorizedIssueUpdate, normalizeIssueText, readIssueUpdates,
     type IssueUpdate, type IssueUpdateTarget } from './issueUpdates.js';
 
@@ -154,10 +154,9 @@ export async function pollPublishedIssueUpdates(repo: { owner: string; repo: str
     const target = { repoOwner: repo.owner, repoName: repo.repo, number: boundary.number };
     if (await publishedIssuePointer(redis, target) !== pr) return;
     await pollIssueUpdates(target, boundary, options);
-    const applied = new Set(boundary.applied);
-    const contextComments = new Set(boundary.contextCommentIds);
+    const needsRedirect = needsIssueRedirect(boundary.applied, boundary.contextCommentIds);
     for (const update of await readIssueUpdates(redis, target, boundary.since)) {
-        if (applied.has(update.id) || (update.commentId !== undefined && contextComments.has(update.commentId))) continue;
+        if (!needsRedirect(update)) continue;
         if (await publishedIssuePointer(redis, target) !== pr) return;
         const sent = `${key(target)}:notice:${update.id}`;
         if (!await redis.get(sent)) await directIssueUpdateToPullRequest(redis, target, { pr, update, defer: true });

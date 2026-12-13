@@ -1,4 +1,4 @@
-import { key, pollWatchKey, recordObservation, normalizeIssueText } from './issueUpdateRecord.js';
+import { key, needsIssueRedirect, pollWatchKey, recordObservation, normalizeIssueText } from './issueUpdateRecord.js';
 export { normalizeIssueText, ISSUE_UPDATE_DRAINS_KEY, ISSUE_UPDATE_PENDING_DRAIN_SECONDS };
 import { createHash, randomUUID } from 'node:crypto';
 import type { IssueCommentEvent, IssuesEvent } from '@octokit/webhooks-types';
@@ -487,9 +487,9 @@ async function publishDrain(redis: UpdateStore, target: IssueUpdateTarget, drain
             number, since: drain.since, applied: drain.applied, ...drain.polling,
         }), 'EX', WEEK);
     }
-    const applied = new Set(drain.applied);
+    const needsRedirect = needsIssueRedirect(drain.applied, drain.polling?.contextCommentIds);
     // Capture arrivals between the final agent checkpoint and PR publication.
-    const unhandled = (await readIssueUpdates(redis, target, drain.since)).filter(update => !applied.has(update.id));
+    const unhandled = (await readIssueUpdates(redis, target, drain.since)).filter(needsRedirect);
     for (const update of unhandled) if (!await retain(update)) return [];
     return unhandled;
 }
