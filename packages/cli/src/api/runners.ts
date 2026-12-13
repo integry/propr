@@ -37,8 +37,23 @@ export interface AddProviderRunnerRequest {
   limit?: number;
 }
 
+/**
+ * The enrolment record of a revoked runner (`RemoteRunner` in the API spec).
+ * It is not a `RunnerStatus`: it has no limits, counts or machines.
+ */
+export interface RevokedRunnerRecord {
+  id: string;
+  name: string;
+  kind: string;
+  state: "pending" | "active" | "revoked";
+  labels: string[];
+  lastSeenAt: string | null;
+  revokedAt?: string | null;
+}
+
+/** What `POST /api/admin/runners/:id/revoke` returns (`RemoteRunnerRevocation`). */
 export interface RevokeRunnerResponse {
-  runner: RunnerStatus | null;
+  runner: RevokedRunnerRecord;
   closedConnections: number;
   fencedHolders: number;
 }

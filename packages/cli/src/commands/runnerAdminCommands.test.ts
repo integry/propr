@@ -85,7 +85,7 @@ function respond(request: IncomingMessage, body: unknown): { status: number; bod
   }
   if (request.method === "PUT" && url.endsWith("/rate")) return { status: 200, body: { runner: runner({ id: "mac-mini" }) } };
   if (request.method === "POST" && /\/(enable|disable)$/.test(url)) return { status: 200, body: { runner: runner({ id: "mac-mini", enabled: url.endsWith("/enable") }) } };
-  if (request.method === "POST" && url.endsWith("/revoke")) return { status: 200, body: { runner: runner({ id: "mac-mini", connection: "revoked" }), closedConnections: 1, fencedHolders: 2 } };
+  if (request.method === "POST" && url.endsWith("/revoke")) return { status: 200, body: { runner: { id: "mac-mini", name: "Mac mini", kind: "remote", state: "revoked", labels: [], lastSeenAt: null, revokedAt: "2026-12-13T12:00:00.000Z" }, closedConnections: 1, fencedHolders: 2 } };
   return { status: 404, body: { error: "Not found" } };
 }
 

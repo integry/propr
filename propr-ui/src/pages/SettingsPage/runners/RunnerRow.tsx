@@ -257,7 +257,7 @@ function RunnerDetails({ runner, onChanged }: { runner: RunnerStatus; onChanged:
       {confirmRevoke && (
         <AgentConfirmDialog title={`Revoke runner ${runner.id}?`} confirmLabel={busy === 'revoke' ? 'Revoking…' : 'Revoke runner'} tone="danger"
           busy={busy === 'revoke'} onCancel={() => setConfirmRevoke(false)}
-          onConfirm={() => void run('revoke', () => revokeRunner(runner.id), result => { setConfirmRevoke(false); onChanged(result.runner); })}>
+          onConfirm={() => void run('revoke', () => revokeRunner(runner.id), () => { setConfirmRevoke(false); onChanged(null); })}>
           <p>The machine&apos;s key stops working at once: its connections close and runs it holds are fenced. To use the machine again, add it as a new remote runner.</p>
         </AgentConfirmDialog>
       )}

@@ -132,6 +132,27 @@ describe('Settings > Runners', () => {
     expect(apiFetch).toHaveBeenCalledWith('/api/admin/runners/mac-studio/limit', expect.objectContaining({ method: 'PUT', body: JSON.stringify({ limit: 1 }) }));
   });
 
+  it('revokes a runner and re-reads the status instead of showing the enrolment record', async () => {
+    renderSection();
+    fireEvent.click(await screen.findByRole('button', { name: 'Show details of mac-studio' }));
+    const revoked = { ...statusFixture, runners: statusFixture.runners.map(entry => (entry.id === 'mac-studio' ? { ...entry, connection: 'revoked' as const, running: 0, waiting: 0 } : entry)) };
+    apiFetch.mockImplementation(async (url: string) => {
+      if (url.endsWith('/revoke')) {
+        // The route answers with the enrolment record, which has no limits, wait reasons or machines.
+        return reply({ runner: { id: 'mac-studio', name: 'Mac Studio', kind: 'remote', state: 'revoked', labels: ['macos'], lastSeenAt: null, revokedAt: '2026-12-13T17:05:00.000Z' }, closedConnections: 1, fencedHolders: 2 });
+      }
+      return url.endsWith('/status') ? reply(revoked) : reply({ error: 'unexpected' }, 500);
+    });
+    const before = statusCalls();
+    fireEvent.click(within(row('mac-studio')).getByRole('button', { name: 'Revoke' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Revoke runner' }));
+    await waitFor(() => expect(within(row('mac-studio')).getByTestId('runner-connection')).toHaveTextContent(/revoked/i));
+    expect(statusCalls()).toBe(before + 1);
+    expect(within(row('mac-studio')).getByTestId('runner-counts')).toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: /Revoke runner mac-studio/ })).not.toBeInTheDocument();
+    expect(apiFetch).toHaveBeenCalledWith('/api/admin/runners/mac-studio/revoke', expect.objectContaining({ method: 'POST' }));
+  });
+
   it('adds a remote runner and shows the one-time join command', async () => {
     renderSection();
     await screen.findAllByTestId('runner-row');

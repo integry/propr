@@ -1,3 +1,4 @@
+import type { ProprApi } from '@propr/client';
 import type { PluginSettings } from '@propr/shared';
 import { API_BASE_URL, apiFetch, handleApiResponse } from './apiClient';
 
@@ -154,8 +155,14 @@ export interface RunnerConnectionTestResult {
   testedAt: string;
 }
 
+/**
+ * What `POST /api/admin/runners/:id/revoke` returns: the enrolment record of
+ * the revoked runner (`RemoteRunnerRevocation`), not its `RunnerStatus` row.
+ * It lacks limits, wait reasons, holders and machines, so callers re-read the
+ * status rather than putting `runner` into the runners list.
+ */
 export interface RevokeRunnerResponse {
-  runner: RunnerStatus | null;
+  runner: ProprApi.RemoteRunner;
   closedConnections: number;
   fencedHolders: number;
 }
