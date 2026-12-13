@@ -246,6 +246,8 @@ export interface BundledUsageView {
     measuredAt: Record<string, string>;
     /** Agents whose entry is a last known measurement rather than a current one. */
     stale: string[];
+    /** ProPR agent name -> why that specific stale account could not be measured. */
+    staleDetails?: Record<string, string>;
     /** Why nothing new was measured, when an entry is stale or there is none at all. */
     detail?: string;
 }
@@ -275,6 +277,7 @@ export async function buildBundledUsageView(
     current: Record<string, AgentStatusResponse> | undefined, issue: string | undefined, accounts?: ConfiguredAccounts,
 ): Promise<BundledUsageView> {
     const view: BundledUsageView = { agents: {}, measuredAt: {}, stale: [] };
+    const staleDetails: Record<string, string> = {};
     const reasons = new Set<string>();
     let unexplained = false;
     const problemOf: Record<string, string> = Object.fromEntries(
@@ -290,15 +293,24 @@ export async function buildBundledUsageView(
         }
         view.agents[name] = { ...entry.status, name: toProprAgent(entry.status.name || provider) };
         view.stale.push(name);
-        if (problemOf[name]) reasons.add(problemOf[name]);
-        else unexplained = true;
+        if (problemOf[name]) {
+            staleDetails[name] = problemOf[name];
+            reasons.add(problemOf[name]);
+        } else {
+            unexplained = true;
+            if (issue) staleDetails[name] = issue;
+        }
     }
     for (const [name, status] of Object.entries(current ?? {})) {
         if (view.agents[name]) continue;
         view.agents[name] = status;
         if (problemOf[name]) reasons.add(problemOf[name]);
     }
+    if (Object.keys(view.agents).length === 0) {
+        for (const problem of Object.values(problemOf)) reasons.add(problem);
+    }
     if (issue && (unexplained || Object.keys(view.agents).length === 0)) reasons.add(issue);
+    if (Object.keys(staleDetails).length > 0) view.staleDetails = staleDetails;
     const detail = joinReasons(reasons);
     if (detail) view.detail = detail;
     return view;

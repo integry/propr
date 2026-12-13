@@ -177,9 +177,9 @@ export function isBundledRefreshDeferred(): boolean {
     return lastRefreshDeferred;
 }
 
-/** Why the last bundled run produced no snapshot, or undefined after a successful one. */
+/** Why the last bundled run produced no snapshot, or outstanding per-provider issues. */
 export function getBundledAgentTankProbeIssue(): string | undefined {
-    return lastProbeIssue;
+    return lastProbeIssue ?? outstandingProbeIssue();
 }
 
 
@@ -412,7 +412,9 @@ function startBundledRun(options: { operator?: boolean } = {}): Promise<BundledR
                     return undefined;
                 });
                 await recordLastKnown(cached, accounts, now, result);
-                lastProbeIssue = outstandingProbeIssue(); // kept until the affected accounts recover
+                // The run itself completed; per-provider failures live in last-known `problems`
+                // so one provider's error never leaks onto unrelated stale rows.
+                lastProbeIssue = undefined;
                 if (announce.wanted) void announceBundledUsage();
                 return { agents: cached.agents, aliases: cached.aliases };
             }

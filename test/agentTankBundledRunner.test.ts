@@ -1406,6 +1406,59 @@ test('Claude HTTP 429 retry-after backs off non-operator probes while keeping ot
     assert.equal(manual?.claude.error, null);
 });
 
+test('a single provider error stays scoped to its staleDetails entry and never leaks onto siblings whose cache TTL expired', async (t) => {
+    let clock = 1_000_000_000_000;
+    t.mock.method(Date, 'now', () => clock);
+    await usageViewAfterRefresh();
+
+    clock += 61_000;
+    dockerResult = {
+        ...dockerResult,
+        stdout: JSON.stringify({
+            claude: { name: 'claude', usage: {}, error: 'Claude usage API rate limited (HTTP 429, retry after 900s)' },
+            codex: JSON.parse(SAMPLE_OUTPUT).codex,
+        }),
+    };
+    await refreshBundledStatuses({ force: true });
+
+    // Once the capacity cache TTL expires, `current` is undefined and both rows are shown stale.
+    // Claude keeps its own rate-limit reason in `staleDetails.claude`; Codex must not inherit it.
+    const view = await getBundledUsageView(undefined);
+    assert.deepEqual([...view.stale].sort(), ['claude', 'codex']);
+    assert.match(view.staleDetails?.claude ?? '', /Claude usage API rate limited/);
+    assert.equal(view.staleDetails?.codex, undefined);
+});
+
+test('a provider-level error does not shadow the in-flight probe reason for unrelated stale siblings', async (t) => {
+    let clock = 1_000_000_000_000;
+    t.mock.method(Date, 'now', () => clock);
+    await usageViewAfterRefresh();
+
+    clock += 61_000;
+    dockerResult = {
+        ...dockerResult,
+        stdout: JSON.stringify({
+            claude: { name: 'claude', usage: {}, error: 'Claude usage API rate limited (HTTP 429, retry after 900s)' },
+            codex: JSON.parse(SAMPLE_OUTPUT).codex,
+        }),
+    };
+    await refreshBundledStatuses({ force: true });
+
+    // Start a new probe that stays in flight while the view is read with an expired cache.
+    let release = () => {};
+    dockerGate = new Promise<void>(resolve => { release = resolve; });
+    const inFlightRefresh = refreshBundledStatuses({ force: true });
+    try {
+        const view = await getBundledUsageView(undefined);
+        assert.match(view.staleDetails?.claude ?? '', /Claude usage API rate limited/);
+        assert.match(view.staleDetails?.codex ?? '', /still running/i);
+        assert.doesNotMatch(view.staleDetails?.codex ?? '', /claude|rate.?limit/i);
+    } finally {
+        release();
+        await inFlightRefresh;
+    }
+});
+
 after(async () => {
     const { closeConnection } = await import('../packages/core/src/db/connection.js');
     await closeConnection();

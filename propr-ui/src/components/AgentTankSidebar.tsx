@@ -98,6 +98,9 @@ interface AgentRowProps {
   // Set when the row is the last known measurement rather than a current one:
   // the row is greyed and this text explains it on hover.
   staleTitle?: string;
+  // Set when this specific stale row's quota probe failed (from `UsageFreshness.rowFailure`).
+  // Pass `null` when freshness resolved no failure for this row.
+  staleFailure?: string | null;
 }
 
 function accountProvider(agent: AgentUsageData): string {
@@ -142,10 +145,12 @@ function usageTreeRows(metrics: UsageMetric[]) {
   return children;
 }
 
-export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, collapsible = true, staleTitle: stale }) => {
+export const AgentRow: React.FC<AgentRowProps> = ({
+  agent, expanded, onToggle, collapsible = true, staleTitle: stale, staleFailure,
+}) => {
   const metrics = getAllMetrics(agent);
   const primaryMetric = getPrimaryMetric(agent);
-  const quotaErrorDetail = rowQuotaErrorDetail(agent, stale);
+  const quotaErrorDetail = rowQuotaErrorDetail(agent, stale, staleFailure);
   // Every provider with usage data or a quota error is the same kind of node —
   // an accordion parent — so every one of them gets a chevron, even with a
   // single child. Clicking a failing provider reveals why its quota could not
@@ -372,6 +377,7 @@ const AgentTankSidebar: React.FC<AgentTankSidebarProps> = ({
       expanded={expandedAgents.has(agent.name)}
       onToggle={() => toggleAgent(agent.name)}
       staleTitle={freshness.rowTitle(agent.name)}
+      staleFailure={freshness.rowFailure(agent.name) ?? null}
     />
   ));
 
@@ -398,6 +404,7 @@ const AgentTankSidebar: React.FC<AgentTankSidebarProps> = ({
               onToggle={() => undefined}
               collapsible={false}
               staleTitle={freshness.rowTitle(agent.name)}
+              staleFailure={freshness.rowFailure(agent.name) ?? null}
             />
           ))}
         </UsagePanelBody>
