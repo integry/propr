@@ -46,13 +46,20 @@ export async function ensureProcessingLabel(
   addLabel: typeof safeAddLabel = safeAddLabel
 ): Promise<void> {
   if (currentLabels.includes(context.AI_PROCESSING_TAG)) return;
-  await addLabel({
+  const added = await addLabel({
     octokit,
     owner: context.issueRef.repoOwner,
     repo: context.issueRef.repoName,
     issueNumber: context.issueRef.number,
     logger: context.correlatedLogger
   }, context.AI_PROCESSING_TAG);
+  if (!context.processingLabelPending) return;
+  if (!added) throw new Error('Could not confirm the issue processing label');
+  // Do not infer ownership after an interrupted POST. A subsequent pickup
+  // seeing an ambiguous marker must leave it alone rather than delete it.
+  const stored = await context.stateManager.updateIssueRef(context.taskId, { processingLabelPending: false });
+  if (!stored) throw new Error('Could not record the issue processing label');
+  context.processingLabelPending = false;
 }
 
 /**

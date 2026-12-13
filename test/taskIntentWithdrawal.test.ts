@@ -1794,3 +1794,18 @@ test('admission ignores a renewed trigger that is no longer present or configure
     assert.equal((await admitDetectedIssue({ ...issue, labels: ['AI', 'bug'], renewedTrigger: 'bug' }, 'c2', redis as never)).status, 'accepted');
     assert.equal(jobs.at(-1).data.triggeringLabel, 'AI');
 });
+
+test('pre-claim task persisted across a delay is not ownership; a confirmed local run still resumes', async () => {
+    const job = addJob('delayed-claim', { ...target, isChildJob: true, hasDispatchSibling: false, initialProcessingMarkers: ['AI-processing'] });
+    tracker = { state: 'open', labels: ['AI', 'AI-processing'] };
+    const state = await manager.createTaskStateIfAbsent(job.id, { ...target, processingLabelPending: true });
+    const fence = mock.fn(async () => {});
+    await updateWithdrawnIssueLabels(target, ['AI'], 'cancelled_by_user', job.id);
+    assert.deepEqual(requests, []);
+    assert.equal(await preventWithdrawnJob(job, fence), 'issue_already_processing');
+    assert.equal(fence.mock.callCount(), 1);
+    assert.equal(state.terminalReason, 'skipped_issue_processing');
+    assert.deepEqual(requests.map(r => r.endpoint), ['GET /repos/{owner}/{repo}/issues/{issue_number}']);
+    states.set(job.id, { ...state, state: 'processing', issueRef: { ...target, processingLabelPending: false } });
+    assert.equal(await preventWithdrawnJob(job), null);
+});

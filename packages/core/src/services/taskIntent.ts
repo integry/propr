@@ -13,23 +13,10 @@ import { WITHDRAWAL_CLEANUP_KEY, openIssueCleanupStep, releaseWithdrawalCleanup,
 export { releaseWithdrawalCleanup } from './withdrawalCleanup.js';
 import { stopTaskExecution, type StopTaskRedisClient } from './taskCancellation.js';
 
-import { initialProcessingMarker, sameResource, taskIntentIssueRef, type IntentTarget } from './taskIntentIssueRef.js';
-export { taskIntentIssueRef, type IntentTarget } from './taskIntentIssueRef.js';
+import { initialProcessingMarker, sameResource, taskIntentIssueRef, taskIntentTarget, type IntentTarget } from './taskIntentIssueRef.js';
+export { initialProcessingMarker, taskIntentIssueRef, taskIntentTarget, type IntentTarget } from './taskIntentIssueRef.js';
 
 export type IntentCancellationReason = 'cancelled_issue_closed' | 'cancelled_label_removed' | 'cancelled_pr_closed';
-
-export function taskIntentTarget(data: Record<string, unknown>, type = typeof data.type === 'string' ? data.type : undefined): IntentTarget | null {
-    // Goals, imports and system maintenance are not issue implementations.
-    if (data.goalId || data.taskDescription || !type || !['issue', 'pr-comment', 'review', 'merge_conflict'].includes(type)) return null;
-    const repository = typeof data.repository === 'string' ? data.repository.split('/') : [];
-    const repoOwner = typeof data.repoOwner === 'string' ? data.repoOwner : repository[0];
-    const repoName = typeof data.repoName === 'string' ? data.repoName : repository[1];
-    const pr = data.pullRequestNumber ?? data.prNumber;
-    const kind = pr !== undefined || ['pr-comment', 'review', 'merge_conflict'].includes(type) ? 'pr' : 'issue';
-    const number = pr ?? data.number ?? data.issueNumber;
-    if (!repoOwner || !repoName || typeof number !== 'number' || number <= 0) return null;
-    return { repoOwner, repoName, number, kind, ...(typeof data.triggeringLabel === 'string' ? { triggeringLabel: data.triggeringLabel } : {}) };
-}
 
 async function readCurrentTaskIntent(target: IntentTarget): Promise<CurrentTaskIntent> {
     const octokit = await getAuthenticatedOctokit();
@@ -176,6 +163,7 @@ function redisAdapter(redis: Redis): StopTaskRedisClient {
 async function clearUserStoppedProcessingLabel(target: IntentTarget, taskId?: string): Promise<void> {
     // User stops own only the processing label, and only after sibling work ends.
     if (!taskId || !target.triggeringLabel) return;
+    if ((await getStateManager().getTaskState(taskId))?.issueRef?.processingLabelPending === true) return;
     await removeIntentLabel(target, `${target.triggeringLabel}-processing`, async () => !await hasProcessingSibling(target, taskId));
 }
 
@@ -454,12 +442,21 @@ export async function reconcileTaskIntents(redis: Redis, repositories: string[],
 }
 
 /** Use the same live read for both decisions, before even withdrawal cleanup. */
-async function pickupIntent(target: IntentTarget, data: Record<string, unknown>, existing: TaskStateData | null, taskId: string) {
+async function pickupIntent(
+    target: IntentTarget, data: Record<string, unknown>, existing: TaskStateData | null,
+    { taskId, beforeWithdrawal }: { taskId: string; beforeWithdrawal?: (id: string) => Promise<void> },
+) {
     const triggers = await loadPrimaryProcessingLabels();
     const current = await readCurrentTaskIntent(target);
-    const marker = !existing && target.kind === 'issue' && initialProcessingMarker(data, current.labels);
+    const marker = (!existing || existing.issueRef?.processingLabelPending === true) && target.kind === 'issue' && initialProcessingMarker(data, current.labels);
     if (marker) {
         logger.info({ target, marker }, 'Issue already processing at child pickup; leaving the existing claim untouched');
+        if (existing) {
+            // Retire a deferred pre-claim task without publishing a withdrawal.
+            await beforeWithdrawal?.(taskId);
+            const terminalReason = 'skipped_issue_processing';
+            await getStateManager().markTaskCancelled(taskId, 'system', { terminalReason, reason: formatTaskTerminalReason(terminalReason), withdrawnQueuedRetry: true });
+        }
         return 'issue_already_processing' as const;
     }
     const reason = withdrawnIntentReason(target, current, triggers);
@@ -486,7 +483,7 @@ export async function preventWithdrawnJob(
         await excludeWithdrawnIssue(target, existing.terminalReason, taskId);
         return existing.terminalReason ?? 'cancelled_by_user';
     }
-    const reason = await pickupIntent(target, data, existing, taskId);
+    const reason = await pickupIntent(target, data, existing, { taskId, beforeWithdrawal });
     if (!reason || reason === 'issue_already_processing') return reason;
     await beforeWithdrawal?.(taskId);
     await manager.createTaskStateIfAbsent(taskId, taskIntentIssueRef(data, target), typeof data.correlationId === 'string' ? data.correlationId : null, job.id ?? null);

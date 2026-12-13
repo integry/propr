@@ -18,6 +18,7 @@ export interface IssueExecutionLifecycle {
 }
 
 export interface JobContext {
+  processingLabelPending?: boolean;
   lifecycle?: IssueExecutionLifecycle;
   repositoryWorkflow?: import('@propr/core').ResolvedRepositoryWorkflow;
   jobId: string | undefined;
