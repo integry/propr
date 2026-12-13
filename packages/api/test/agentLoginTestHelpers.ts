@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import os from 'node:os';
+import type { TestContext } from 'node:test';
 import { PassThrough } from 'node:stream';
 import { execFileSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
@@ -99,4 +100,23 @@ export function runGrokLoginFixture(dir: string, args: readonly string[], manage
     gosuArgs: output.trim().split('\n'),
     chowns: fs.readFileSync(chownLog, 'utf8').trim().split('\n'),
   };
+}
+
+// Run the actual PTY wrapper with a fake CLI. A version probe must not read
+// the choice intended for the interactive login.
+export function runOpenCodeLoginFixture(t: TestContext, command: readonly string[]) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-login-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, 'opencode'), `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  read -r unexpected && exit 42
+  echo "$VERSION"
+  exit 0
+fi
+read -r input
+printf '%s:%s' "$*" "$input"
+`, { mode: 0o755 });
+  return (version: string) => execFileSync(command[0], command.slice(1), {
+    input: 'choice\n', encoding: 'utf8', env: { PATH: `${dir}:/usr/bin:/bin`, VERSION: version },
+  });
 }
