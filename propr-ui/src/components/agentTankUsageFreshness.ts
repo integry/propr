@@ -74,7 +74,9 @@ export function describeFreshness(data: AgentTankUsageResponse, agents: AgentUsa
   const rowFailure = (agent: string): string | undefined => {
     if (!stale.has(agent)) return undefined;
     if (hasPerProviderDetails) {
-      const own = data.agents?.[agent]?.error ?? data.staleDetails?.[agent];
+      const error = data.agents?.[agent]?.error;
+      if (!error && data.staleProbeOnly?.includes(agent)) return undefined;
+      const own = error ?? data.staleDetails?.[agent];
       if (!own || isCapacityOrRunningWait(own)) return undefined;
       return formatStaleTitle(agent, own);
     }

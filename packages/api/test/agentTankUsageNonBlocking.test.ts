@@ -164,11 +164,14 @@ test('with an expired cache and a probe in flight, /usage answers at once with t
 
     const usage = await answersWithoutWaiting(res => routes.getAgentTankUsage({} as never, res as never));
     assert.equal(usage.outcome, 'answered', '/usage must not wait for the probe');
-    assert.equal(usage.res.body?.enabled, true);
-    assert.equal(usage.res.body?.agents?.claude?.usage?.session?.percent, 42, 'the last-known row is returned');
-    assert.deepEqual(usage.res.body?.stale, ['claude'], 'past the cache TTL the row is marked stale');
-    assert.ok(usage.res.body?.measuredAt?.claude);
-    assert.match(String(usage.res.body?.detail), /still running/);
+    assert.ok(usage.res.body);
+    assert.equal(usage.res.body.enabled, true);
+    assert.equal(usage.res.body.agents?.claude?.usage?.session?.percent, 42, 'the last-known row is returned');
+    assert.deepEqual(usage.res.body.stale, ['claude'], 'past the cache TTL the row is marked stale');
+    assert.ok(usage.res.body.measuredAt?.claude);
+    assert.match(String(usage.res.body.detail), /still running/);
+    assert.deepEqual(usage.res.body.staleDetails, { claude: usage.res.body.detail });
+    assert.deepEqual(usage.res.body.staleProbeOnly, ['claude']);
     await eventually(() => dockerRuns >= 2);
     assert.equal(dockerRuns, 2, 'the read started a refresh in the background');
 
@@ -187,6 +190,7 @@ test('with an expired cache and a probe in flight, /usage answers at once with t
     await routes.getAgentTankUsage({} as never, fresh as never);
     assert.equal(fresh.body?.agents?.claude?.usage?.session?.percent, 57);
     assert.equal(fresh.body?.stale, undefined);
+    assert.equal(fresh.body?.staleProbeOnly, undefined);
   } finally {
     dockerGate = undefined;
     runner.clearBundledAgentTankCache();

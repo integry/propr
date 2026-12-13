@@ -28,7 +28,7 @@ import { buildBundledUsageView, describesConfiguredAccount, noteUnmeasured, outs
 export type { BundledUsageView };
 import {
     entryCapturedAt, freshEntries, retainCachedEntries, toCachedSnapshot,
-    type BundledRunResult, type CachedSnapshot, type MeasuredRun,
+    type BundledRunResult, type CachedSnapshot, type MeasuredRun, type MeasurementProblem,
 } from './agentTankBundledSnapshot.js';
 import { bundledDockerAvailable } from './agentTankBundledTransport.js';
 import { collectBundledAgents, configuredBundledAccounts, resolveAgentImage, type BundledCredentialSource } from './agentTankBundledSources.js';
@@ -190,7 +190,7 @@ async function runDockerProbe(
     let sources = dockerSources;
     // An account left out below keeps its last measurement on display, stale
     // with its reason (see `recordLastKnown`).
-    const unmeasured: Record<string, string> = {};
+    const unmeasured: Record<string, MeasurementProblem> = {};
     const backedOffStatuses: Record<string, AgentStatusResponse> = {};
     const backedOffAliases: Record<string, string> = {};
     const unmeasuredRun = (): MeasuredRun => ({
@@ -205,7 +205,9 @@ async function runDockerProbe(
             ...options,
             refreshTimeoutMs: Math.min(bundledProbeTimeoutMs(), HOST_REFRESH_TIMEOUT_MS),
         });
-        Object.assign(unmeasured, admitted.unmeasured);
+        for (const [provider, reason] of Object.entries(admitted.unmeasured)) {
+            unmeasured[provider] = { reason, scope: 'provider' };
+        }
         Object.assign(backedOffStatuses, admitted.backedOffStatuses);
         Object.assign(backedOffAliases, admitted.backedOffAliases);
         sources = admitted.probeable;
@@ -269,8 +271,10 @@ async function runDockerProbe(
                 'Bundled Agent Tank credential directories are missing on the Docker host; inspecting the remaining agents');
             for (const source of sources) {
                 if (!missing.has(source.hostPath)) continue;
-                unmeasured[source.entry.provider] =
-                    `The credential directory of ${source.entry.alias} is missing on the Docker host, so its usage was not measured this time.`;
+                unmeasured[source.entry.provider] = {
+                    scope: 'provider',
+                    reason: `The credential directory of ${source.entry.alias} is missing on the Docker host, so its usage was not measured this time.`,
+                };
             }
             if (remaining.length === 0) return unmeasuredRun();
             sources = remaining;

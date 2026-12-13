@@ -13,6 +13,8 @@ export interface AgentTankUsageResponse {
   stale?: string[];
   /** Bundled mode: agent -> why that specific stale row was not refreshed. */
   staleDetails?: Record<string, string>;
+  /** Rows whose stale detail describes a probe issue, not a provider quota failure. */
+  staleProbeOnly?: string[];
   error?: string;
   /** Why nothing new was measured (bundled mode). */
   detail?: string;
@@ -139,6 +141,7 @@ export async function readAgentTankUsageResponse(
       return { enabled: true, mode: settings.mode, error: 'bundled_run_failed', ...(detail ? { detail } : {}) };
     }
   }
+  const staleProbeOnly = (view.staleProbeOnly ?? []).filter(name => view.stale.includes(name));
   return {
     enabled: true,
     mode: settings.mode,
@@ -146,6 +149,7 @@ export async function readAgentTankUsageResponse(
     measuredAt: view.measuredAt,
     ...(view.stale.length > 0 ? { stale: view.stale } : {}),
     ...(view.staleDetails ? { staleDetails: view.staleDetails } : {}),
+    ...(staleProbeOnly.length ? { staleProbeOnly } : {}),
     ...(view.detail ? { detail: view.detail } : {}),
   };
 }

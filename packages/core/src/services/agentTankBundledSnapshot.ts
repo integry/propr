@@ -36,6 +36,12 @@ export interface RetainedEntries extends BundledRunResult {
     capturedAt: Record<string, number>;
 }
 
+export interface MeasurementProblem {
+    reason: string;
+    /** A probe can fail before Agent Tank receives any answer from the provider. */
+    scope: 'provider' | 'probe';
+}
+
 /**
  * A run's measurements, plus the entries it kept for accounts it did not measure.
  * `measuredAt` (provider -> time) records when each measurement was taken when
@@ -46,7 +52,7 @@ export type MeasuredRun = BundledRunResult & {
     retained?: RetainedEntries;
     measuredAt?: Record<string, number>;
     /** Provider -> why the run could not measure that account (its runtime skipped or failed). */
-    unmeasured?: Record<string, string>;
+    unmeasured?: Record<string, MeasurementProblem>;
 };
 
 /** When `provider`'s entry in `snapshot` was measured. */

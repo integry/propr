@@ -20,6 +20,7 @@ import { isIdleShutdownPending } from '../idle/idleShutdownListener.js';
 import logger from '../utils/logger.js';
 import { ensureFreshClaudeCredentials, type ClaudeOAuthRefreshStatus } from './agentTankClaudeOAuthRefresh.js';
 import { noteClaudeProbeRefresh, stageClaudeProbeLogin, type ClaudeProbeLogin } from './agentTankClaudeLoginOutcome.js';
+import type { MeasurementProblem } from './agentTankBundledSnapshot.js';
 import { resolveBundledTransport, type BundledAgentTankTransport } from './agentTankBundledTransport.js';
 import { runRemoteAgentTankProbe, type RemoteAgentTankBackend } from './agentTankRemoteProbe.js';
 
@@ -69,7 +70,7 @@ export interface RemoteBundledRun {
      * failed probe), for each retained account whose runtime gave a reason.
      * The Usage display marks those rows stale with this reason alongside.
      */
-    unmeasured: Record<string, string>;
+    unmeasured: Record<string, MeasurementProblem>;
     /** Why a runtime produced nothing, for Settings and `propr doctor`. */
     issue?: string;
 }
@@ -200,9 +201,9 @@ export async function runRemoteBundledProbes(
     const issues = new Set<string>();
     const run: RemoteBundledRun = { results: [], skipped: false, retained: {}, unmeasured: {} };
     /** A configured account this run cannot measure keeps its last measurement, with the reason. */
-    const leaveUnmeasured = (source: BundledRemoteSource, issue: string | undefined) => {
+    const leaveUnmeasured = (source: BundledRemoteSource, issue: string | undefined, scope: MeasurementProblem['scope']) => {
         run.retained[source.entry.provider] = source.entry.alias;
-        if (issue) run.unmeasured[source.entry.provider] = issue;
+        if (issue) run.unmeasured[source.entry.provider] = { reason: issue, scope };
     };
     for (const source of sources) {
         let transport: BundledAgentTankTransport;
@@ -217,7 +218,7 @@ export async function runRemoteBundledProbes(
             groups.set(transport.runtime, group);
         } else if (transport.kind === 'unavailable') {
             issues.add(transport.reason);
-            leaveUnmeasured(source, transport.reason);
+            leaveUnmeasured(source, transport.reason, 'probe');
         }
     }
     if (groups.size === 0) logger.warn({ reason: [...issues].join(' ') }, 'Bundled Agent Tank cannot run here');
@@ -230,12 +231,12 @@ export async function runRemoteBundledProbes(
                 const unprepared = outcome.unprepared[source.entry.provider];
                 if (unprepared?.alias !== source.entry.alias) continue;
                 issues.add(unprepared.issue);
-                leaveUnmeasured(source, unprepared.issue);
+                leaveUnmeasured(source, unprepared.issue, 'provider');
             }
         } else {
             if (outcome.status === 'skipped') run.skipped = true;
             if (outcome.issue) issues.add(outcome.issue);
-            for (const source of group.sources) leaveUnmeasured(source, outcome.issue);
+            for (const source of group.sources) leaveUnmeasured(source, outcome.issue, 'probe');
         }
     }
     if (issues.size) run.issue = [...issues].join(' ');

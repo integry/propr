@@ -167,6 +167,46 @@ describe('AgentTankSidebar when a provider quota fetch fails', () => {
     expect(summary).not.toHaveTextContent(/Claude \d+%/);
   });
 
+  it('keeps stale percentages and summary when a shared transport failure mentions a provider', async () => {
+    const reason = 'The Agent Tank container could not run: Claude and Codex transport timed out';
+    mockGetAgentTankUsage.mockResolvedValue({
+      ...claudeRateLimitResponse(),
+      detail: reason,
+      staleDetails: { claude: reason, codex: reason },
+      staleProbeOnly: ['claude', 'codex'],
+    });
+
+    await renderSidebar();
+    for (const [name, percent] of [['Claude', '17%'], ['Codex', '12%']]) {
+      const row = providerRow(name);
+      expect(within(row).getByText(percent)).toBeInTheDocument();
+      expect(row.parentElement).toHaveClass('opacity-50');
+      expect(row.parentElement?.title).toContain(reason);
+    }
+    render(<AgentTankSidebar layout="summary" onOpenDetails={vi.fn()} />);
+    const summary = await screen.findByTestId('usage-summary');
+    expect(summary).toHaveTextContent('Claude 17%');
+    expect(summary).toHaveTextContent('Codex 12%');
+  });
+
+  it('isolates a real quota failure from a different runtime failing to start', async () => {
+    const reason = 'The usage probe on fly-machines failed: machine unavailable';
+    const response = claudeRateLimitResponse();
+    mockGetAgentTankUsage.mockResolvedValue({
+      ...response,
+      detail: `${response.detail} ${reason}`,
+      staleDetails: { claude: response.detail!, codex: reason },
+      staleProbeOnly: ['codex'],
+    });
+
+    await renderSidebar();
+    expect(within(providerRow('Claude')).getByText('Rate limited')).toBeInTheDocument();
+    const codex = providerRow('Codex');
+    expect(within(codex).getByText('12%')).toBeInTheDocument();
+    expect(codex.parentElement?.title).toContain(reason);
+    expect(codex.parentElement?.title).not.toMatch(/claude|rate.?limit/i);
+  });
+
   it('isolates per-provider staleDetails so healthy stale siblings keep percentages and clean hover text', async () => {
     const measuredAt = new Date(Date.now() - 12 * 60_000).toISOString();
     mockGetAgentTankUsage.mockResolvedValue({

@@ -14,7 +14,7 @@
 
 import logger from '../utils/logger.js';
 import { failFastRedisConfig, withFailFastRedis } from '../utils/failFastRedis.js';
-import { entryCapturedAt, type CachedSnapshot } from './agentTankBundledSnapshot.js';
+import { entryCapturedAt, type CachedSnapshot, type MeasurementProblem } from './agentTankBundledSnapshot.js';
 import { isUsableAgentTankStatus, toProprAgent, type AgentStatusResponse } from './agentTankTypes.js';
 
 /** How long a measurement stays on display while no new one arrives. */
@@ -60,7 +60,7 @@ let entries: Record<string, LastKnownEntry> = {};
  * error). Cleared only once that provider is measured again; until then its
  * row is shown stale even while the capacity cache still holds it.
  */
-let problems: Record<string, string> = {};
+let problems: Record<string, MeasurementProblem> = {};
 /** Whether this process has recorded a measurement itself (it then decides which accounts exist). */
 let recordedHere = false;
 let loading: Promise<void> | undefined;
@@ -121,7 +121,7 @@ export interface ProbeOutcome {
     /** Provider -> status of each account this run measured (not entries it retained). */
     agents: Record<string, AgentStatusResponse>;
     /** Provider -> why the runtime of an account this run did not measure produced nothing. */
-    unmeasured?: Record<string, string>;
+    unmeasured?: Record<string, MeasurementProblem>;
 }
 
 function providerProblem(provider: string, status: AgentStatusResponse): string {
@@ -130,7 +130,7 @@ function providerProblem(provider: string, status: AgentStatusResponse): string 
 }
 
 /** Note accounts a run left unmeasured with a reason; their rows stay stale until they are measured. */
-export function noteUnmeasured(unmeasured: Record<string, string> | undefined): void {
+export function noteUnmeasured(unmeasured: Record<string, MeasurementProblem> | undefined): void {
     Object.assign(problems, unmeasured ?? {});
 }
 
@@ -166,12 +166,12 @@ export async function recordLastKnown(
     noteUnmeasured(outcome.unmeasured);
     for (const [provider, status] of Object.entries(outcome.agents)) {
         if (isUsableAgentTankStatus(status)) delete problems[provider];
-        else problems[provider] = providerProblem(provider, status);
+        else problems[provider] = { reason: providerProblem(provider, status), scope: 'provider' };
     }
     if (accounts) {
         for (const [provider, aliases] of Object.entries(accounts.enabled)) {
             if (accounts.selected[provider] === undefined && aliases.length > 0 && !outcome.agents[provider]) {
-                problems[provider] = unreadableCredentialsIssue(aliases);
+                problems[provider] = { reason: unreadableCredentialsIssue(aliases), scope: 'provider' };
             }
         }
         problems = Object.fromEntries(Object.entries(problems)
@@ -193,7 +193,7 @@ export async function recordLastKnown(
 
 /** The outstanding per-account issues, joined; undefined once every account is measured again. */
 export function outstandingProbeIssue(): string | undefined {
-    const issues = [...new Set(Object.values(problems))];
+    const issues = [...new Set(Object.values(problems).map(problem => problem.reason))];
     return issues.length > 0 ? issues.join(' ') : undefined;
 }
 
@@ -248,6 +248,8 @@ export interface BundledUsageView {
     stale: string[];
     /** ProPR agent name -> why that specific stale account could not be measured. */
     staleDetails?: Record<string, string>;
+    /** Stale rows whose detail describes the probe, not a provider quota failure. */
+    staleProbeOnly?: string[];
     /** Why nothing new was measured, when an entry is stale or there is none at all. */
     detail?: string;
 }
@@ -278,10 +280,25 @@ export async function buildBundledUsageView(
 ): Promise<BundledUsageView> {
     const view: BundledUsageView = { agents: {}, measuredAt: {}, stale: [] };
     const staleDetails: Record<string, string> = {};
+    const staleProbeOnly: string[] = [];
     const reasons = new Set<string>();
-    let unexplained = false;
-    const problemOf: Record<string, string> = Object.fromEntries(
+    let includeProbeIssue = false;
+    const problemOf: Record<string, MeasurementProblem> = Object.fromEntries(
         Object.entries(problems).map(([provider, problem]) => [toProprAgent(provider), problem]));
+    const noteStaleReason = (name: string) => {
+        const problem = problemOf[name];
+        if (problem) {
+            staleDetails[name] = problem.reason;
+            reasons.add(problem.reason);
+            if (problem.scope === 'probe') staleProbeOnly.push(name);
+        } else {
+            includeProbeIssue = true;
+            if (issue) {
+                staleDetails[name] = issue;
+                staleProbeOnly.push(name);
+            }
+        }
+    };
     for (const [provider, entry] of Object.entries(await readLastKnown(Date.now()))) {
         if (accounts && !describesConfiguredAccount(provider, entry.alias, accounts)) continue;
         const name = toProprAgent(provider);
@@ -293,24 +310,20 @@ export async function buildBundledUsageView(
         }
         view.agents[name] = { ...entry.status, name: toProprAgent(entry.status.name || provider) };
         view.stale.push(name);
-        if (problemOf[name]) {
-            staleDetails[name] = problemOf[name];
-            reasons.add(problemOf[name]);
-        } else {
-            unexplained = true;
-            if (issue) staleDetails[name] = issue;
-        }
+        noteStaleReason(name);
     }
     for (const [name, status] of Object.entries(current ?? {})) {
         if (view.agents[name]) continue;
         view.agents[name] = status;
-        if (problemOf[name]) reasons.add(problemOf[name]);
+        if (problemOf[name]) reasons.add(problemOf[name].reason);
     }
     if (Object.keys(view.agents).length === 0) {
-        for (const problem of Object.values(problemOf)) reasons.add(problem);
+        for (const problem of Object.values(problemOf)) reasons.add(problem.reason);
+        includeProbeIssue = true;
     }
-    if (issue && (unexplained || Object.keys(view.agents).length === 0)) reasons.add(issue);
+    if (issue && includeProbeIssue) reasons.add(issue);
     if (Object.keys(staleDetails).length > 0) view.staleDetails = staleDetails;
+    if (staleProbeOnly.length > 0) view.staleProbeOnly = staleProbeOnly;
     const detail = joinReasons(reasons);
     if (detail) view.detail = detail;
     return view;
