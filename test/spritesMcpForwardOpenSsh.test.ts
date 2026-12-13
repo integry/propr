@@ -18,14 +18,17 @@ import { generateSpritesMcpKeyPair, SpritesMcpForward } from '../packages/core/s
 import {
     SPRITES_MCP_FORWARD_PORT, SPRITES_MCP_FORWARD_SCRIPT, SPRITES_MCP_FORWARD_USER, SPRITES_MCP_SSHD_PORT, spritesMcpAuthorizedKey, spritesMcpSshdConfig,
 } from '../packages/core/src/agents/runtime/sprites/spritesMcpForwardConfig.ts';
+import { fixtureUid, fixtureGid, rootRunner, unprivileged } from './helpers/unprivilegedFixture.js';
 import { FakeSprite } from './helpers/fakeSprites.ts';
 
 const sshdPath = [process.env.PROPR_TEST_SSHD, '/usr/sbin/sshd'].find(candidate => candidate && spawnSync(candidate, ['-V']).error === undefined
     && /OpenSSH/.test(spawnSync(candidate, ['-V'], { encoding: 'utf8' }).stderr));
 const skip = !sshdPath && 'OpenSSH sshd is not installed (set PROPR_TEST_SSHD)';
-const me = os.userInfo().username;
+// PermitRootLogin stays off, including on self-hosted root runners.
+const me = rootRunner ? 'nobody' : os.userInfo().username;
 // StrictModes refuses keys below a world-writable directory such as /tmp (a Sprite uses root-owned /run).
-const root = fs.mkdtempSync(path.join(os.homedir(), '.propr-mcp-sshd-'));
+const root = fs.mkdtempSync(path.join(rootRunner && sshdPath ? '/run' : os.homedir(), '.propr-mcp-sshd-'));
+if (rootRunner && sshdPath) fs.chmodSync(root, 0o711);
 let api: http.Server;
 let apiPort = 0;
 const daemons = new Set<ChildProcess>();
@@ -52,9 +55,15 @@ async function startSshd(dir: string): Promise<ChildProcess> {
     fs.writeFileSync(configPath, fs.readFileSync(configPath, 'utf8').replace(`AllowUsers ${SPRITES_MCP_FORWARD_USER}`, `AllowUsers ${me}`));
     fs.chmodSync(path.join(dir, 'host_key'), 0o600);
     fs.chmodSync(path.join(dir, 'authorized_keys'), 0o600);
-    const check = spawnSync(sshdPath!, ['-t', '-f', configPath], { encoding: 'utf8' });
+    if (rootRunner) {
+        // Keep the directory and config owned by the parent. Only the fixture
+        // daemon needs to read its two ephemeral keys.
+        fs.chmodSync(configPath, 0o644);
+        for (const file of ['host_key', 'authorized_keys']) fs.chownSync(path.join(dir, file), fixtureUid, fixtureGid);
+    }
+    const check = spawnSync(...unprivileged(sshdPath!, '-t', '-f', configPath), { encoding: 'utf8' });
     assert.equal(check.status, 0, check.stderr);
-    const daemon = spawn(sshdPath!, ['-D', '-e', ...(process.env.PROPR_TEST_SSHD_DEBUG ? ['-d'] : []), '-f', configPath], { stdio: ['ignore', 'ignore', 'pipe'] });
+    const daemon = spawn(...unprivileged(sshdPath!, '-D', '-e', ...(process.env.PROPR_TEST_SSHD_DEBUG ? ['-d'] : []), '-f', configPath), { stdio: ['ignore', 'ignore', 'pipe'] });
     daemons.add(daemon);
     daemon.once('exit', () => daemons.delete(daemon));
     let log = '';
@@ -74,6 +83,7 @@ function stopSshd(daemon: ChildProcess) {
 function runDir(name: string) {
     const dir = path.join(root, name);
     fs.mkdirSync(dir, { mode: 0o755 });
+    if (rootRunner) fs.chmodSync(dir, 0o711);
     return dir;
 }
 
