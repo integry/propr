@@ -89,7 +89,7 @@ function isLow(budget?: GitHubRateBudget): boolean {
     return budget !== undefined && budget.remaining / budget.limit < LOW_BUDGET_RATIO;
 }
 
-function getRateLimitDeferral(error: unknown, usesAppAuth: boolean): { deadline: number; exhausted: boolean } | undefined {
+export function getRateLimitDeferral(error: unknown, usesAppAuth: boolean): { deadline: number; exhausted: boolean } | undefined {
     const failure = error as {
         status?: number;
         message?: string;

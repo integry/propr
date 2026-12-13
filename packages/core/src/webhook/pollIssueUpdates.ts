@@ -1,8 +1,9 @@
+import { githubWritePermission, resolveCommentPluginCommand } from '../plugins/pluginCommands.js';
 import { createHash } from 'node:crypto';
 import type { PaginatedOctokitInstance } from '../auth/githubAuth.js';
 import { ISSUE_UPDATE_RETENTION_SECONDS } from './issueUpdateHandoff.js';
 import { key, pollWatchKey, publishedIssuePointer, observationKey, recordObservation } from './issueUpdateRecord.js';
-import { directIssueUpdateToPullRequest, isAuthorizedIssueUpdateComment, normalizeIssueText, readIssueUpdates,
+import { directIssueUpdateToPullRequest, isAuthorizedIssueUpdate, normalizeIssueText, readIssueUpdates,
     type IssueUpdate, type IssueUpdateTarget } from './issueUpdates.js';
 
 // Only tasks with a saved boundary are queried. No synthetic webhook payloads:
@@ -34,7 +35,7 @@ type PollOptions = {
     redis: Parameters<typeof readIssueUpdates>[0];
     correlationId: string;
     report: (reason: string) => void | Promise<void>;
-    authorize?: typeof isAuthorizedIssueUpdateComment;
+    authorization?: Parameters<typeof isAuthorizedIssueUpdate>[3];
 };
 type Candidate = Omit<IssueUpdate, 'id'>;
 
@@ -83,15 +84,34 @@ async function observe(target: IssueUpdateTarget, candidate: Candidate, options:
     const update = { ...candidate, id: createHash('sha256').update(JSON.stringify(candidate)).digest('hex') };
     const identity = observationKey(update);
     if (seen.has(identity)) return;
-    const { actor, text } = update;
-    if (!await (options.authorize ?? isAuthorizedIssueUpdateComment)(target, { actor, actorType: 'User', text }, options.correlationId)) return;
+    // Match the webhook's command precedence, including while paused. Resolution
+    // alone does not deliver a handler, issue a grant or start another task.
+    if (update.kind === 'comment' && (await resolveCommentPluginCommand({ body: update.text, repository: `${target.repoOwner}/${target.repoName}`,
+        target: 'issue', author: update.actor, number: target.number })).status !== 'none') return;
+    if (!await isAuthorizedIssueUpdate(target, update, { actorType: 'User', correlationId: options.correlationId }, options.authorization)) return;
     await recordObservation(options.redis, target, update, true);
     seen.add(identity);
+}
+
+// Permission checks are shared only within this pass, never between runs,
+// repositories, permission changes or retries of an interrupted page.
+function withPermissionCache(options: PollOptions): PollOptions {
+    const lookup = options.authorization?.mayWrite ?? githubWritePermission;
+    const permissions = new Map<string, boolean>();
+    return { ...options, authorization: { ...options.authorization, mayWrite: async (repository, login) => {
+        const actor = login.toLowerCase();
+        const cached = permissions.get(actor);
+        if (cached !== undefined) return cached;
+        const allowed = await lookup(repository, login);
+        permissions.set(actor, allowed);
+        return allowed;
+    } } };
 }
 
 /** Reconcile only; no trigger parsing, task admission, lease or dispatch. */
 export async function pollIssueUpdates(target: IssueUpdateTarget, boundary: PollIssueBoundary, options: PollOptions): Promise<void> {
     const { github, redis, report } = options;
+    const pass = withPermissionCache(options);
     const stored = await readIssueUpdates(redis, target, boundary.since);
     const seen = new Set(stored.map(observationKey));
     const cursorKey = `${key(target)}:poll:${boundary.since}`;
@@ -104,11 +124,11 @@ export async function pollIssueUpdates(target: IssueUpdateTarget, boundary: Poll
         if (page === 0) {
             const edit = bodyCandidate(issue, boundary, stored);
             if (edit === null) await report('could not verify the body edit author or revision order');
-            else if (edit) await observe(target, edit, options, seen);
+            else if (edit) await observe(target, edit, pass, seen);
         }
         for (const comment of issue.timelineItems.nodes) {
             const candidate = comment && commentCandidate(comment, boundary);
-            if (candidate) await observe(target, candidate, options, seen);
+            if (candidate) await observe(target, candidate, pass, seen);
         }
         const { hasNextPage, endCursor } = issue.timelineItems.pageInfo;
         if (!hasNextPage) {
@@ -130,13 +150,14 @@ export async function pollPublishedIssueUpdates(repo: { owner: string; repo: str
     const watch = pollWatchKey(repo.owner, repo.repo, pr);
     const raw = await redis.get(watch);
     if (!raw || !await redis.set(watch + ':cooldown', '1', 'EX', 120, 'NX')) return;
-    const boundary = JSON.parse(raw) as PollIssueBoundary & { number: number; applied: string[] };
+    const boundary = JSON.parse(raw) as PollIssueBoundary & { number: number; applied: string[]; contextCommentIds?: number[] };
     const target = { repoOwner: repo.owner, repoName: repo.repo, number: boundary.number };
     if (await publishedIssuePointer(redis, target) !== pr) return;
     await pollIssueUpdates(target, boundary, options);
     const applied = new Set(boundary.applied);
+    const contextComments = new Set(boundary.contextCommentIds);
     for (const update of await readIssueUpdates(redis, target, boundary.since)) {
-        if (applied.has(update.id)) continue;
+        if (applied.has(update.id) || (update.commentId !== undefined && contextComments.has(update.commentId))) continue;
         if (await publishedIssuePointer(redis, target) !== pr) return;
         const sent = `${key(target)}:notice:${update.id}`;
         if (!await redis.get(sent)) await directIssueUpdateToPullRequest(redis, target, { pr, update, defer: true });

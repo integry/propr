@@ -43,15 +43,18 @@ const read = mock.fn(core.readIssueUpdates);
 const poll = (...[target, boundary, options]: Parameters<typeof core.pollIssueUpdates>) =>
     core.pollIssueUpdates(target, boundary, {
         ...options,
-        authorize: (ref, input, id) => core.isAuthorizedIssueUpdateComment(ref, input, id, {
+        authorization: {
             ignored: async () => [], authorAllowed: () => true, mayWrite: async (_repo, login) => login === 'maintainer',
-        }),
+        },
     });
 const retain = mock.fn(noOp);
 const direct = mock.fn(noOp);
 const postProcess = mock.fn(async (_options: { finishIssueUpdates?: (pr: number) => Promise<void> }) => ({}));
 await mock.module('@propr/core', { namedExports: {
-    ...core, pollIssueUpdates: poll, readIssueUpdates: read, retainIssueUpdateDrain: retain, releaseIssueUpdateDrain: noOp, directIssueUpdateToPullRequest: direct,
+    ...core, pollIssueUpdates: poll,
+    isAuthorizedIssueUpdateComment: (...[ref, input, id]: Parameters<typeof core.isAuthorizedIssueUpdateComment>) =>
+        core.isAuthorizedIssueUpdateComment(ref, input, id, { ignored: async () => [], authorAllowed: () => true, mayWrite: async () => true }),
+    readIssueUpdates: read, retainIssueUpdateDrain: retain, releaseIssueUpdateDrain: noOp, directIssueUpdateToPullRequest: direct,
     materializeSubmissionAttachments: noOp, pushBranch: noOp, updateFileChangesFromWorktree: noOp,
     createWorktreeForIssue: async () => ({ worktreePath: '/worktrees/fix', branchName: 'fix' }),
     loadRepositoryVisualPreviewSettings: async () => ({ enabled: false, types: [] }),
@@ -268,3 +271,50 @@ for (const pollingOnly of [true, false]) {
         assert.equal(queued.length, 0);
     });
 }
+
+test('WebSocket worker publishes before a switch to polling; only new issue comments are redirected', async t => {
+    const originalMode = process.env.GITHUB_EVENT_INTAKE_MODE;
+    t.after(() => {
+        if (originalMode === undefined) delete process.env.GITHUB_EVENT_INTAKE_MODE;
+        else process.env.GITHUB_EVENT_INTAKE_MODE = originalMode;
+    });
+    process.env.GITHUB_EVENT_INTAKE_MODE = 'routing_websocket';
+    await redis.flushall();
+    calls.length = 0;
+    const issueRef = { repoOwner: 'example', repoName: 'widgets', number: issue.number, issueUpdatesSince: trigger,
+        pollingOnly: false, issueBodySnapshot: { body: issue.body } };
+    const existing = { id: 33, user, body: 'In the initial prompt', created_at: issue.updated_at };
+    let reads = 0;
+    const graphql = async () => {
+        reads++;
+        const comments = [existing, { id: 34, user, body: 'After the switch', created_at: '2026-01-01T10:13:00Z' }];
+        return { repository: { issue: { body: issue.body, state: 'OPEN',
+            timelineItems: { pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: comments.map(c => ({ fullDatabaseId: String(c.id), author: { __typename: 'User', login: user.login },
+                    createdAt: c.created_at, body: c.body, lastEditedAt: null })) },
+        } } };
+    };
+    postProcess.mock.mockImplementationOnce(async ({ finishIssueUpdates }) => {
+        await finishIssueUpdates?.(65);
+        return { postProcessingResult: { pr: { number: 65 } } };
+    });
+    await executeWorktreeOperations({
+        job: { updateProgress: noOp, timestamp: trigger },
+        context: { issueRef, taskId: 'task-42', correlatedLogger: core.logger, correlationId: 'test', stateManager: { getTaskState: noOp } },
+        octokit: { graphql, request: async () => ({ data: [existing], headers: {} }) },
+        currentIssueData: { data: issue }, repoValidation: { isValid: true }, githubToken: { token: 'test' },
+    } as never);
+    assert.equal(reads, 0);
+    assert.deepEqual(calls[0].issueComments.map(c => c.id), [33]);
+    process.env.GITHUB_EVENT_INTAKE_MODE = 'polling';
+    await core.pollPublishedIssueUpdates({ owner: 'example', repo: 'widgets' }, 65, {
+        github: { graphql: graphql as never }, redis, correlationId: 'test', report: assert.fail,
+        authorization: { ignored: async () => [], authorAllowed: () => true, mayWrite: async () => true },
+    });
+    assert.equal(reads, 1);
+    const notices: string[] = [];
+    await core.settleIssueUpdateRedirects(redis, { route: async (_target, pr, update) => { notices.push(pr + ':' + update.text); return true; } });
+    assert.deepEqual(notices, ['65:After the switch']);
+    assert.equal(calls.length, 1);
+    assert.equal(queued.length, 0);
+});

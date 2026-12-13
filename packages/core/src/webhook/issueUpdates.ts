@@ -1,5 +1,5 @@
 import { key, pollWatchKey, recordObservation, normalizeIssueText } from './issueUpdateRecord.js';
-export { normalizeIssueText } from './issueUpdateRecord.js';
+export { normalizeIssueText, ISSUE_UPDATE_DRAINS_KEY, ISSUE_UPDATE_PENDING_DRAIN_SECONDS };
 import { createHash, randomUUID } from 'node:crypto';
 import type { IssueCommentEvent, IssuesEvent } from '@octokit/webhooks-types';
 import type { Redis } from 'ioredis';
@@ -10,7 +10,6 @@ import { githubWritePermission } from '../plugins/pluginCommands.js';
 import { checkCommentIgnore, filterCommentByAuthor } from '../utils/commentFilters.js';
 import { activeIssueForUpdates } from './issueUpdateActivity.js';
 import { ISSUE_UPDATE_DRAINS_KEY, ISSUE_UPDATE_PENDING_DRAIN_SECONDS, ISSUE_UPDATE_RETENTION_SECONDS as WEEK, pendingIssueHandoff, retainIndexedDrain } from './issueUpdateHandoff.js';
-export { ISSUE_UPDATE_DRAINS_KEY, ISSUE_UPDATE_PENDING_DRAIN_SECONDS };
 import type { DeliveryDisposition } from '../intake/routingWebSocketProtocol.js';
 
 export type IssueUpdateTarget = { repoOwner: string; repoName: string; number: number };
@@ -328,8 +327,14 @@ async function rejectUnauthorizedUpdate(update: IssueUpdate, target: IssueUpdate
 export async function isAuthorizedIssueUpdateComment(target: IssueUpdateTarget, comment: { actor: string; actorType: string; text: string },
     correlationId: string, deps: Pick<IntakeDeps, 'ignored' | 'mayWrite' | 'authorAllowed'> = {}): Promise<boolean> {
     const update: IssueUpdate = { kind: 'comment', actor: comment.actor, time: 0, text: comment.text, id: '' };
-    if (!comment.actor || !isHumanActor(update, comment.actorType) || !normalized(comment.text)) return false;
-    return !await rejectUnauthorizedUpdate(update, target, { actorType: comment.actorType, correlationId }, deps);
+    return isAuthorizedIssueUpdate(target, update, { actorType: comment.actorType, correlationId }, deps);
+}
+
+export async function isAuthorizedIssueUpdate(target: IssueUpdateTarget, update: IssueUpdate, context: { actorType: string; correlationId: string },
+    deps: Pick<IntakeDeps, 'ignored' | 'mayWrite' | 'authorAllowed'> = {}): Promise<boolean> {
+    // Deleting the entire body is a real scope change. Only comments require text.
+    if (!update.actor || !isHumanActor(update, context.actorType) || (update.kind === 'comment' && !normalized(update.text))) return false;
+    return !await rejectUnauthorizedUpdate(update, target, context, deps);
 }
 
 /** Never grant a new actor write access just because an issue already has a trigger. */
@@ -417,7 +422,7 @@ export async function directIssueUpdateToPullRequest(redis: UpdateStore, target:
     return null;
 }
 
-type PollDrain = { polling?: { body: string | null; retryCommentId?: number } };
+type PollDrain = { polling?: { body: string | null; retryCommentId?: number; contextCommentIds?: number[] } };
 type DrainObligation = PollDrain & { target: IssueUpdateTarget; pr?: number; branch?: string; since: number; applied: string[]; owedAt: number };
 const drainField = (target: IssueUpdateTarget, pr: number) => `${key(target)}|pr:${pr}`;
 const pendingDrainField = (target: IssueUpdateTarget, branch: string) => `${key(target)}|branch:${branch}`;

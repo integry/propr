@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import RedisMock from 'ioredis-mock';
+import { setPluginCommandResolver } from '../packages/core/src/plugins/pluginCommands.js';
 import { closeConnection } from '../packages/core/src/db/connection.js';
-import { drainIssueUpdatesToPullRequest, isAuthorizedIssueUpdateComment, processIssueUpdate, readIssueUpdates, settleIssueUpdateRedirects, type IssueUpdate } from '../packages/core/src/webhook/issueUpdates.js';
+import { drainIssueUpdatesToPullRequest, processIssueUpdate, readIssueUpdates, settleIssueUpdateRedirects, type IssueUpdate } from '../packages/core/src/webhook/issueUpdates.js';
 import { pollIssueUpdates, pollPublishedIssueUpdates } from '../packages/core/src/webhook/pollIssueUpdates.js';
 import { runIssueUpdateTurns } from '../src/jobs/issueJob/lateUpdates.js';
 
@@ -29,7 +30,7 @@ function fixture() {
     const options: Parameters<typeof pollIssueUpdates>[2] = {
         redis, correlationId: 'offline', report: reason => { diagnostics.push(reason); },
         github: { graphql: (async () => ({ repository: { issue } })) as never },
-        authorize: (ref, input, id) => isAuthorizedIssueUpdateComment(ref, input, id, deps),
+        authorization: deps,
     };
     const event = async (item?: typeof valid) => {
         const sender = { login: item?.author.login ?? actor.login, type: item?.author.__typename ?? 'User' };
@@ -126,4 +127,49 @@ test('restart resumes a bounded pass, retrying an incomplete page without duplic
     await pollIssueUpdates(target, boundary, { ...options });
     assert.deepEqual(cursors.slice(-2), ['4', '4']);
     assert.equal((await read()).length, 6);
+});
+
+for (const mode of ['poll', 'event']) {
+    test(mode + ': a verified body deletion removes scope; blank comments remain ignored', async t => {
+        const { issue, redis, options, event, read } = fixture();
+        await redis.flushall();
+        t.after(async () => { await redis.quit(); });
+        issue.body = '';
+        issue.timelineItems.nodes = [comment(53, '  ')];
+        if (mode === 'poll') await pollIssueUpdates(target, boundary, options);
+        else { await event(); await event(issue.timelineItems.nodes[0]); }
+        const updates = await read();
+        assert.deepEqual(updates.map(({ kind, before, text }) => ({ kind, before, text })), [
+            { kind: 'body', before: boundary.body, text: '' },
+        ]);
+        const prompts: string[] = [];
+        const { applied } = await runIssueUpdateTurns({
+            authorizedBody: boundary.body, read, canContinue: async () => true,
+            execute: async prompt => { prompts.push(prompt ?? ''); return { success: true }; },
+            record: async () => undefined,
+        });
+        assert.equal(prompts.length, 1);
+        assert.match(prompts[0], /-Initial scope/);
+        assert.equal(applied.size, 1);
+    });
+}
+
+test('polling resolves issue commands without executing them; unrecognized slash text and prose survive', async t => {
+    const { issue, redis, options, read } = fixture();
+    await redis.flushall();
+    t.after(async () => { setPluginCommandResolver(null); await redis.quit(); });
+    const checked: string[] = [];
+    setPluginCommandResolver(async request => {
+        checked.push([request.target, request.repository, request.number, request.author, request.body].join(':'));
+        if (request.body === '/status-check') return {
+            status: 'handler', delivery: { pluginId: 'example', pluginName: 'Example', command: 'status-check', handler: 'check', argument: '' },
+        };
+        return { status: 'none' };
+    });
+    issue.body = boundary.body;
+    issue.timelineItems.nodes = [comment(72, '/status-check'), comment(73, '/unrecognized'), comment(74, 'Plain text')];
+    await pollIssueUpdates(target, boundary, options);
+    assert.deepEqual(checked, ['issue:example/widgets:42:writer:/status-check', 'issue:example/widgets:42:writer:/unrecognized']);
+    assert.deepEqual((await read()).map(u => u.text), ['/unrecognized', 'Plain text']);
+    assert.deepEqual(await redis.keys('issue-comment-command:*'), []);
 });

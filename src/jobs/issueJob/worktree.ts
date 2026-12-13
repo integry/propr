@@ -24,7 +24,7 @@ function authorizedPromptIssue(currentIssueData: CurrentIssueData, authorizedBod
   return { ...currentIssueData, data: { ...currentIssueData.data, body: authorizedBody.body, body_html: undefined } } as CurrentIssueData;
 }
 
-async function routeRemainingIssueUpdates(issueRef: IssueRef, opened: { pr: number | undefined; branch: string; since: number; applied: ReadonlySet<string>; polling?: { body: string | null; retryCommentId?: number } },
+async function routeRemainingIssueUpdates(issueRef: IssueRef, opened: { pr: number | undefined; branch: string; since: number; applied: ReadonlySet<string>; polling?: { body: string | null; retryCommentId?: number; contextCommentIds?: number[] } },
   correlatedLogger: ExecuteWorktreeParams['context']['correlatedLogger']): Promise<void> {
   const { pr, branch, since, applied } = opened;
   if (!pr) {
@@ -102,7 +102,7 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
   // Resolve once so the prompt and preview publication share the run's workflow restrictions.
   const visualPreviewSettings = refineWorkflowPreviews(await loadRepositoryVisualPreviewSettings(`${issueRef.repoOwner}/${issueRef.repoName}`), context.repositoryWorkflow);
   const execution = { octokit, worktreeInfo, fileChangesBase, issueRef, githubToken, currentIssueData, visualPreviewSettings };
-  const { result: claudeResult, drain, issueUpdateCount } = await executeIssueTurns(execution, context, job.timestamp);
+  const { result: claudeResult, drain, issueUpdateCount, reconcile } = await executeIssueTurns(execution, context, job.timestamp);
 
   // Check for cancellation after agent execution and before post-processing
   const currentState = await stateManager.getTaskState(taskId);
@@ -119,7 +119,7 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
   // must use the same checkpoint and hand it off before publishing the done label.
   const finishIssueUpdates = async (pr: number | undefined) => {
     // One last checkpoint for arrivals during commit, push or PR creation.
-    if (pr && drain.polling) {
+    if (pr && reconcile) {
       await pollIssueUpdates(issueRef, { ...drain.polling, since: drain.since }, {
         github: octokit, redis: redisClient, correlationId: context.correlationId,
         report: reason => correlatedLogger.warn({ pr, reason }, 'Issue polling incomplete at publication'),
@@ -152,16 +152,16 @@ async function executeIssueTurns(execution: Omit<ExecutionParams, 'issueComments
   const reconcile = issueRef.pollingOnly || resolveGithubEventIntakeMode({
     eventIntakeMode: process.env.GITHUB_EVENT_INTAKE_MODE,
   }).mode === 'polling';
-  const polling = reconcile ? {
+  const polling = {
     body: issueRef.issueBodySnapshot ? issueRef.issueBodySnapshot.body : execution.currentIssueData.data.body ?? null,
     retryCommentId: issueRef.retryCommentId,
-  } : undefined;
+  };
   // Use the original dispatch boundary on deferred or rate-limited retries.
   // New comments are delivered only through the authorized intake path.
   const since = Math.floor((issueRef.issueUpdatesSince ?? timestamp) / 1000) * 1000;
   // A comment in the trigger's own second may postdate it; admit it only on late-update authorization terms.
   const triggerComments = await fetchIssueComments(octokit, issueRef, correlatedLogger, comments => triggerTimeComments(
-    polling ? comments.filter(comment => comment.id === issueRef.retryCommentId || (comment.created_at && Date.parse(comment.created_at) < since
+    reconcile ? comments.filter(comment => comment.id === issueRef.retryCommentId || (comment.created_at && Date.parse(comment.created_at) < since
       && (!comment.updated_at || Date.parse(comment.updated_at) < since))) : comments, {
     since, retryCommentId: issueRef.retryCommentId,
     authorize: comment => isAuthorizedIssueUpdateComment(issueRef, { actor: comment.user.login, actorType: comment.user.type ?? '', text: comment.body ?? '' }, String(context.jobId)),
@@ -198,7 +198,7 @@ async function executeIssueTurns(execution: Omit<ExecutionParams, 'issueComments
   const { result, applied, contextSettled } = await runIssueUpdateTurns({
     authorizedBody: promptIssue.data.body,
     read: async () => {
-      if (polling) {
+      if (reconcile) {
         try {
           await pollIssueUpdates(issueRef, { ...polling, since }, {
             github: octokit, redis: redisClient, correlationId: context.correlationId, report,
@@ -225,6 +225,9 @@ async function executeIssueTurns(execution: Omit<ExecutionParams, 'issueComments
       });
     },
   });
-  const drain = { polling, branch: worktreeInfo.branchName, since, applied: new Set([...applied, ...contextSettled]) };
-  return { result, issueUpdateCount: applied.size, drain };
+  // The daemon may switch to polling after an event worker publishes. Preserve
+  // its boundary and same-second comments already put in ordinary context.
+  const contextCommentIds = issueComments.filter(comment => comment.created_at && Date.parse(comment.created_at) >= since).map(comment => comment.id);
+  const drain = { polling: { ...polling, contextCommentIds }, branch: worktreeInfo.branchName, since, applied: new Set([...applied, ...contextSettled]) };
+  return { result, issueUpdateCount: applied.size, drain, reconcile };
 }
