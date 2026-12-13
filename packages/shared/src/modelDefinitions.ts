@@ -247,7 +247,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: CODEX_MODELS.map(m => m.id),
     defaultAlias: 'codex',
     npmPackage: '@openai/codex',
-    defaultCliVersion: '0.177.3'
+    defaultCliVersion: '0.177.4'
   },
   antigravity: {
     dockerImage: 'propr/agent:latest',
@@ -276,7 +276,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
   grok: {
     dockerImage: 'propr/agent:latest', configPath: '~/.grok',
     defaultModels: GROK_MODELS.map(m => m.id), defaultAlias: 'grok',
-    npmPackage: 'https://x.ai/cli/unified/install.sh', defaultCliVersion: '2.0.13'
+    npmPackage: 'https://x.ai/cli/unified/install.sh', defaultCliVersion: '2.0.21'
   },
   pi: {
     dockerImage: 'propr/agent:latest',
