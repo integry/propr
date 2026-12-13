@@ -45,14 +45,17 @@ export async function ensureProcessingLabel(
   octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>,
   addLabel: typeof safeAddLabel = safeAddLabel
 ): Promise<void | JobResult> {
-  if (currentLabels.includes(context.AI_PROCESSING_TAG)) return;
+  if (currentLabels.includes(context.AI_PROCESSING_TAG)) {
+    if (context.processingLabelPending) throw new Error('Cannot claim an existing issue processing label');
+    return;
+  }
   const added = await addLabel({
     octokit,
     owner: context.issueRef.repoOwner,
     repo: context.issueRef.repoName,
     issueNumber: context.issueRef.number,
     logger: context.correlatedLogger
-  }, context.AI_PROCESSING_TAG);
+  }, context.AI_PROCESSING_TAG, { requireSuccessfulPost: context.processingLabelPending });
   if (!context.processingLabelPending) return;
   if (!added) throw new Error('Could not confirm the issue processing label');
   // Do not infer ownership after an interrupted POST. A subsequent pickup

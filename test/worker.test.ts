@@ -190,3 +190,13 @@ test('a stop during label publication retains local cleanup authority but does n
     assert.deepEqual(decision, { status: 'cancelled', reason: 'cancelled_by_user' });
     assert.equal(context.processingLabelPending, false);
 });
+
+test('a 422 already-exists response is not a successful initial processing claim', async () => {
+    const octokit = { request: async () => { throw Object.assign(new Error('Label already exists'), { status: 422 }); } };
+    const context = { ...createJobContext(), processingLabelPending: true, correlatedLogger: { warn() {}, debug() {} } };
+    await assert.rejects(ensureProcessingLabel(['AI'], context as never, octokit as never), /confirm/);
+    await assert.rejects(ensureProcessingLabel(['AI', 'AI-processing'], context as never, octokit as never), /existing/);
+    assert.equal(context.processingLabelPending, true);
+    const { safeAddLabel } = await import('../packages/core/src/utils/github/labelOperations.js');
+    assert.equal(await safeAddLabel({ octokit, logger: context.correlatedLogger } as never, 'AI-processing'), true);
+});
