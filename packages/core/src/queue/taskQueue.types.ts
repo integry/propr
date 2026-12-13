@@ -78,6 +78,8 @@ export interface IssueJobData extends RepositoryWorkflowDeferralData, AgentCapac
     legacyPollEventId?: string;
     /** Configured markers at ordinary legacy label intake, checked again before the first matrix. */
     legacyProcessingMarkers?: string[];
+    /** First ordinary single-child delivery only. Recheck these markers before creating a task. */
+    initialProcessingMarkers?: string[];
     /** Verified timeline application that authorized this durable label intent. */
     durableTriggerEventId?: string;
     /** Configured exclusions at reservation; a new marker must fence a delayed label parent. */

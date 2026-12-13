@@ -27,6 +27,7 @@ export function guardWorkerIntake(
         // They do their own read-only source check; the old withdrawal gate
         // might mark a real task cancelled for that intentionally absent label.
         const reason = job.name === DURABLE_ISSUE_JOB ? null : await preventWithdrawnJob(job, beforeWithdrawal);
+        if (reason === 'issue_already_processing') return { status: 'skipped', reason };
         if (reason) return { status: 'cancelled', reason };
 
         // A webhook may have set the abort signal while we held the BullMQ

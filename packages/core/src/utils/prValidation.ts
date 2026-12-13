@@ -344,7 +344,9 @@ export async function validateRepositoryInfo(issueRef: IssueRef, octokit: Instan
 
     } catch (error) {
         const errorMessage = `Repository validation failed: ${(error as Error).message}`;
-        handleError(error, errorMessage, { issueRef, correlationId });
+        // Dispatch validation is read-only. Passing issueRef would tell the
+        // generic error handler to remove a label this check never acquired.
+        handleError(error, errorMessage, { correlationId });
 
         return {
             isValid: false,
