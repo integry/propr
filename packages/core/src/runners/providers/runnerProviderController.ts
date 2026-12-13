@@ -56,12 +56,6 @@ import {
     type EnrolledMachineRunner, type ProviderRunnerAvailability, type ProviderRunnerTarget, type RunnerProviderControllerDeps,
 } from './runnerProviderTypes.js';
 
-export { PROVIDER_FAILING_AFTER, PROVIDER_FAILING_COOLDOWN_MS } from './runnerProviderTypes.js';
-export {
-    DESTROY_FAILURE_NOTICE_AFTER, PROVISION_MAX_ATTEMPTS, ProviderRunnerUnavailableError, providerRetryDelayMs,
-    type EnrolledMachineRunner, type ProviderRunnerAvailability, type ProviderRunnerTarget, type RunnerProviderControllerDeps,
-};
-
 interface Waiter { runner: string; signal?: AbortSignal }
 
 // The runner name can be reused for a different service. The machine's owner cannot.

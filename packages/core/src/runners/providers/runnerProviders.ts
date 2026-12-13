@@ -16,7 +16,8 @@ import { registerComputePriceSource, type ComputeMachine, type ComputePriceSourc
 import type { ComputeRate } from '../../agents/runtime/computeUsage.js';
 import type { PluginHandlerSource } from '../../plugins/pluginHandlerRunner.js';
 import type { PluginCatalogSource } from '../../plugins/pluginCatalog.js';
-import { RunnerProviderController, type RunnerProviderControllerDeps } from './runnerProviderController.js';
+import { RunnerProviderController } from './runnerProviderController.js';
+import type { RunnerProviderControllerDeps } from './runnerProviderTypes.js';
 import type { ProviderMachine } from './runnerProviderMachines.js';
 import { ProviderRunnerRuntime, providerMachineRuntime } from './runnerProviderRuntime.js';
 import { agentRunnerEnvironment, operatorAgentRunners } from '../../agents/runtime/runtimeSelection.js';

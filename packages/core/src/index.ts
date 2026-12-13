@@ -465,10 +465,11 @@ export {
 export { AgentRunnerListAdmissionError, AgentRunPlacementError, planAgentRunPlacement, type AgentRunPlacement, type AgentRunPlacementCandidate, type AgentRunPlacementRefusal } from './agents/runtime/agentRunPlacement.js';
 export { formatSpillWait, recordTaskAgentRunner, taskAgentRunner, taskAgentRunnerRuntime } from './agents/runtime/agentRunnerRecord.js';
 export { loadAgentRunnerDefinitions, readAgentRunnerDefinitions, saveAgentRunnerDefinitions } from './agents/runtime/agentRunnerStore.js';
+export { RunnerProviderController } from './runners/providers/runnerProviderController.js';
 export {
-    RunnerProviderController, ProviderRunnerUnavailableError, providerRetryDelayMs, DESTROY_FAILURE_NOTICE_AFTER, PROVISION_MAX_ATTEMPTS,
+    ProviderRunnerUnavailableError, providerRetryDelayMs, DESTROY_FAILURE_NOTICE_AFTER, PROVISION_MAX_ATTEMPTS,
     type ProviderRunnerTarget, type ProviderRunnerAvailability, type RunnerProviderControllerDeps,
-} from './runners/providers/runnerProviderController.js';
+} from './runners/providers/runnerProviderTypes.js';
 export { ProviderMachineStore, type ProviderMachine, type ProviderMachineState, type ProviderMachineDestroyReason } from './runners/providers/runnerProviderMachines.js';
 export { PLUGIN_PROVIDER_AGENT_RUNTIME, ProviderRunnerRuntime, providerRunnerCapabilities } from './runners/providers/runnerProviderRuntime.js';
 export {
