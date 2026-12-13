@@ -217,6 +217,8 @@ export interface AdmissionOptions {
     capacityRaceWaitMs?: number;
     /** The abort reason that means the caller's own timeout expired (not a cancellation). */
     timeoutReason?: unknown;
+    /** Pause only a review analysis deadline during an authoritative alias wait. */
+    setAliasWaiting?: (waiting: boolean) => void;
     extraEnvVars?: Record<string, string>;
     cwd?: string;
     /** Infrastructure injection for real Redis tests; never sourced from request data. */
@@ -329,8 +331,9 @@ export async function prepareAdmittedAgent(args: string[], options: AdmissionOpt
         }
         checkAdmissionAbort(signal);
     };
-    const recover = async (identity: string) => {
+    const recover = async (identity: string, recovering: () => void) => {
         const expired = await call('expired', token, identity) as string[];
+        if (expired.length) recovering();
         for (let i = 0; i < expired.length; i += 2) {
             if (expired[i + 1]) await runtime.remove(expired[i + 1]);
             await release(expired[i]);
@@ -421,20 +424,25 @@ export async function prepareAdmittedAgent(args: string[], options: AdmissionOpt
             while (true) {
                 await client.zadd(waiting, Date.now() + 30_000, token);
                 await wait.joined();
-                await recover(identity);
+                await recover(identity, aliasWait.recovering);
                 await checkCancelled();
                 const result = await call('acquire', token, identity, String(config.limit));
                 const admitted = admittedReply(result, nestedLimit);
-                if (admitted) { acquired = true; nested = admitted === 'nested'; break; }
+                // Mark the lease first: even if resuming the deadline detects
+                // cancellation, cleanup still fences and releases this owner.
+                acquired = admitted !== null;
+                nested = admitted === 'nested';
+                aliasWait.observe(result);
+                if (acquired) break;
                 if (result === -1) {
                     await initialize(identity);
                     continue;
                 }
                 await wait.observe(result);
-                aliasWait.observe(result);
                 await aliasWait.pause(options.pollMs ?? 250, signal);
             }
         } catch (error) { throw aliasWait.failure(error, signal); }
+        finally { aliasWait.stop(); }
         await wait.admitted();
         await client.zrem(waiting, token);
         renew();

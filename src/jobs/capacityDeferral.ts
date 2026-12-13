@@ -82,6 +82,31 @@ export async function recordCapacityDeferral(options: {
     }
 }
 
+/**
+ * A job that has already claimed work or published a start comment must not
+ * replay it. Record the physical wait, not a fictional queue deferral. No
+ * retry time, attempts, ownership or state changes. A concurrent update wins.
+ */
+async function recordAgentAdmissionWait(taskId: string, alias: string, ceiling: number, stillWaiting: () => boolean): Promise<void> {
+    const manager = (await import('@propr/core')).getStateManager();
+    const current = await manager.getTaskState(taskId);
+    if (!current || ENDED_STATES.includes(current.state) || !stillWaiting()) return;
+    const { state, createdAt, updatedAt, correlationId, version } = current;
+    await manager.updateTaskStateIfCurrent(taskId, { state, createdAt, updatedAt, correlationId, version }, state, {
+        reason: `Waiting for agent capacity: ${alias} (limit ${ceiling})`,
+        historyMetadata: { agentCapacityAliases: [alias], agentCapacityCeilings: { [alias]: ceiling }, agentCapacityWait: 'admission' },
+    });
+}
+
+/** Only queue jobs with alias limits need the observer; never open a state client unless a wait actually occurs. */
+async function observeAgentAdmission<T>(execute: () => Promise<T>): Promise<T> {
+    if (!process.env.PROPR_AGENT_RUN_ALIAS_LIMITS?.trim()) return execute();
+    const core = await import('@propr/core');
+    return core.runWithAgentCapacityContext({
+        onAliasWait: recordAgentAdmissionWait,
+    }, execute);
+}
+
 type DeferrableJob = { moveToDelayed(timestamp: number, token?: string): Promise<void>; token?: string; data?: object };
 
 /** Delay the same job until the retry time its processor persisted for this capacity kind. */
@@ -100,7 +125,7 @@ export async function moveCapacityRefusalToDelayed(job: DeferrableJob, kind: Cap
  */
 export async function deferOnCapacityRefusal<T>(job: DeferrableJob, execute: () => Promise<T>, isRepositoryRefusal: (error: unknown) => boolean = () => false): Promise<T> {
     try {
-        return await execute();
+        return await observeAgentAdmission(execute);
     } catch (error) {
         const kind = capacityRefusalKind(error, isRepositoryRefusal);
         if (!kind) throw error;

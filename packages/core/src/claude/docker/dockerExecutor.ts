@@ -255,7 +255,7 @@ async function startDockerCommand(
                 return withWorkflowExecutionDeadline(command, executionArgs, deadline.remaining());
             },
             signal: executionSignal, taskId: options.taskId, extraEnvVars: options.extraEnvVars,
-            agentAlias: options.agentAlias, exemption: options.agentAdmissionExemption, timeoutReason: timeoutError,
+            agentAlias: options.agentAlias, exemption: options.agentAdmissionExemption, timeoutReason: timeoutError, setAliasWaiting: deadline.setAliasWaiting,
             cwd: options.cwd && fs.existsSync(options.cwd) ? options.cwd : undefined,
         })
         : null;
