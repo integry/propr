@@ -20,7 +20,7 @@ import {
   initializeJobContext, getAuthenticatedClient, checkLabelConditions,
   ensureProcessingLabel, executeWorktreeOperations, markTaskComplete
 } from './issueJob/index.js';
-import type { IssueExecutionLifecycle } from './issueJob/types.js';
+import type { FinishIssueUpdates, IssueExecutionLifecycle } from './issueJob/types.js';
 import type { GitHubToken, CurrentIssueData, JobContext } from './issueJob/index.js';
 
 import {
@@ -358,6 +358,7 @@ async function processIssueWithAdmission(
     let claudeResult: ClaudeCodeResponse | null = null;
     let postProcessingResult: PostProcessingResult | null = null;
     let commitResult: CommitResult | null = null;
+    let finishIssueUpdates: FinishIssueUpdates | undefined;
 
     try {
       // The snapshot that requested admission can be many deferrals old. Run hooks,
@@ -394,10 +395,11 @@ async function processIssueWithAdmission(
         claudeResult = worktreeResult.claudeResult;
         postProcessingResult = worktreeResult.postProcessingResult;
         commitResult = worktreeResult.commitResult;
+        finishIssueUpdates = worktreeResult.finishIssueUpdates;
 
       } finally {
         // A pull request found or recreated here decides the run's outcome.
-        postProcessingResult = await performFinalValidation({ claudeResult: claudeResult || undefined, worktreeInfo, issueRef, octokit, postProcessingResult, commitResult, repoValidation, AI_PROCESSING_TAG, AI_DONE_TAG, localRepoPath: localRepoPath || '', jobId, correlationId, correlatedLogger, taskId, stateManager, currentIssueData, PR_LABEL: context.PR_LABEL, modelName: context.modelName }) ?? postProcessingResult;
+        postProcessingResult = await performFinalValidation({ finishIssueUpdates, claudeResult: claudeResult || undefined, worktreeInfo, issueRef, octokit, postProcessingResult, commitResult, repoValidation, AI_PROCESSING_TAG, AI_DONE_TAG, localRepoPath: localRepoPath || '', jobId, correlationId, correlatedLogger, taskId, stateManager, currentIssueData, PR_LABEL: context.PR_LABEL, modelName: context.modelName }) ?? postProcessingResult;
       }
 
       await job.updateProgress(100);

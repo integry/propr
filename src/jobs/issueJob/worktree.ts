@@ -114,11 +114,14 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
   // the last checkpoint stay owed to that PR even if recording the drain later
   // fails. If this cannot be retained, no PR is opened that could lose them.
   if (drain) await retainIssueUpdateDrain(redisClient, issueRef, drain);
+  // A failed create can still be recovered by final validation. Both phases
+  // must use the same checkpoint and hand it off before publishing the done label.
+  const finishIssueUpdates = drain ? (pr: number | undefined) =>
+    routeRemainingIssueUpdates(issueRef, { ...drain, pr }, correlatedLogger) : undefined;
   const postProcessResult = await performPostProcessing({ octokit, issueRef, worktreeInfo, currentIssueData, claudeResult, modelName, repoValidation, repoUrl, githubToken, PR_LABEL, AI_PROCESSING_TAG, AI_DONE_TAG, jobId: context.jobId, correlatedLogger, taskId, stateManager, visualPreviewSettings,
-    issueUpdateCount, onBranchPushed: rememberPublishedBranch, reportsBlockers: workflowReportsBlockers(context.repositoryWorkflow), diffBase: fileChangesBase, review: context.repositoryWorkflow?.config.review });
+    issueUpdateCount, finishIssueUpdates, onBranchPushed: rememberPublishedBranch, reportsBlockers: workflowReportsBlockers(context.repositoryWorkflow), diffBase: fileChangesBase, review: context.repositoryWorkflow?.config.review });
   const commitResult = postProcessResult.commitResult;
   const postProcessingResult = postProcessResult.postProcessingResult;
-  if (drain) await routeRemainingIssueUpdates(issueRef, { ...drain, pr: postProcessingResult?.pr?.number }, correlatedLogger);
 
   // Update file changes after post-processing to capture final state
   try {
@@ -129,7 +132,7 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
 
   await job.updateProgress(95);
 
-  return { worktreeInfo, claudeResult, postProcessingResult, commitResult };
+  return { worktreeInfo, claudeResult, postProcessingResult, commitResult, finishIssueUpdates };
 }
 
 async function executeIssueTurns(execution: Omit<ExecutionParams, 'issueComments' | 'issueUpdatePrompt'>, context: JobContext, timestamp: number) {

@@ -683,13 +683,22 @@ describe('plugin prompt command on an issue', () => {
         mockQueueAdd.mock.resetCalls();
         const f = deps();
         const failing = { ...f.deps, enqueue: async () => { throw new Error('queue down'); } };
-        await assert.rejects(processIssueCommentCommand(issueComment('/example-notes cover the CLI'), 'corr-first', failing as never), /queue down/);
+        const event = issueComment('/example-notes cover the CLI');
+        event.issue.body = null;
+        event.comment.created_at = '2026-01-02T03:04:05Z';
+        await assert.rejects(processIssueCommentCommand(event, 'corr-first', failing as never), /queue down/);
         assert.ok(f.requests.some(r => r.route.endsWith('/labels')), 'the processing label was published');
 
         // The published label's webhook arrives before the command is redelivered.
-        const label = await processDetectedIssue(labelEvent(), 'corr-label', f.deps.redis as never);
+        const label = await processDetectedIssue({
+            ...labelEvent(), updatedAt: '2026-01-02T03:05:00Z', issueBodySnapshot: { body: 'Notes at label time' },
+        }, 'corr-label', f.deps.redis as never);
         assert.strictEqual(label.status, 'accepted');
         const [job] = queued();
+        const recovered = JSON.parse(JSON.stringify(job.data));
+        assert.deepStrictEqual(recovered.issueBodySnapshot, { body: null });
+        assert.strictEqual(recovered.issueUpdatesSince, Date.parse(event.comment.created_at));
+        assert.strictEqual(recovered.pollingOnly, false);
         assert.strictEqual(queued().length, 1);
         assert.strictEqual(job.name, 'processGitHubIssue');
         const data = job.data as QueuedJob & { userId?: string };

@@ -309,7 +309,7 @@ export async function processIssueCommentCommand(payload: IssueCommentEvent, cor
           : { status: 'ignored', reason: 'duplicate_delivery' };
       }
     }
-    const intentValue = pendingIssueCommandIntent({ commentId: comment.id, userId, seatConsumed, pluginCommand: run, token });
+    const intentValue = pendingIssueCommandIntent({ commentId: comment.id, userId, seatConsumed, pluginCommand: run, token, updateBoundary });
     for (let attempt = 0; ; attempt++) {
       // An earlier attempt for this comment recorded the command and stopped
       // (before or after queueing its job), or published the label and failed

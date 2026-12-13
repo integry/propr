@@ -42,7 +42,7 @@ const calls: ExecutionParams[] = [];
 const read = mock.fn(async () => []);
 const retain = mock.fn(noOp);
 const direct = mock.fn(noOp);
-const postProcess = mock.fn(async () => ({}));
+const postProcess = mock.fn(async (_options: { finishIssueUpdates?: (pr: number) => Promise<void> }) => ({}));
 await mock.module('@propr/core', { namedExports: {
     ...core, readIssueUpdates: read, retainIssueUpdateDrain: retain, releaseIssueUpdateDrain: noOp, directIssueUpdateToPullRequest: direct,
     materializeSubmissionAttachments: noOp, pushBranch: noOp, updateFileChangesFromWorktree: noOp,
@@ -177,7 +177,7 @@ for (const state of ['runtime_unavailable', 'ready'] as const) {
         const { processIssueUpdate, ISSUE_UPDATE_REDIRECTS_KEY } = await import('../packages/core/src/webhook/issueUpdates.js');
         const issueRef = { repoOwner: 'example', repoName: 'widgets', number: issue.number, issueUpdatesSince: trigger };
         await core.publishAgentIntakeReadiness(redis, 'test', 'ready');
-        postProcess.mock.mockImplementationOnce(async () => {
+        postProcess.mock.mockImplementationOnce(async ({ finishIssueUpdates }) => {
             // Intake changes after the last agent checkpoint but before the worker publishes the PR pointer.
             await core.publishAgentIntakeReadiness(redis, 'test', state);
             const payload = {
@@ -188,6 +188,7 @@ for (const state of ['runtime_unavailable', 'ready'] as const) {
             await processIssueUpdate(payload as never, 'after-checkpoint', {
                 redis, triggers: async () => ['AI'], ignored: async () => [], authorAllowed: () => true, mayWrite: async () => true,
             });
+            await finishIssueUpdates?.(65);
             return { postProcessingResult: { pr: { number: 65 } } };
         });
         await executeWorktreeOperations({

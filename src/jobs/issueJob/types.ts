@@ -87,7 +87,11 @@ export interface ExecuteWorktreeParams {
   localRepoPath: string;
 }
 
+/** Publish the PR handoff before closing intake, or release it when no PR is possible. */
+export type FinishIssueUpdates = (pr: number | undefined) => Promise<void>;
+
 export interface ExecuteWorktreeResult {
+  finishIssueUpdates?: FinishIssueUpdates;
   worktreeInfo: WorktreeInfo;
   claudeResult: ClaudeCodeResponse;
   postProcessingResult: PostProcessingResult | null;
