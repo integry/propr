@@ -7,6 +7,9 @@ import { isBinaryFile, isDocumentationFile, isGeneratedOrVendorFile, isLockfile,
 
 export interface PRFile {
     filename: string;
+    /** GitHub's blob id and original path, used to recover omitted patches. */
+    sha?: string;
+    previous_filename?: string;
     status: string;
     additions: number;
     deletions: number;
@@ -248,7 +251,12 @@ function comparePRFilesForReview(a: PRFile, b: PRFile): number {
  * lower tier even inside a test directory.
  */
 function reviewPriority(file: PRFile): number {
-    if (!file.patch || isBinaryFile(file.filename)) return 50;
+    return file.patch ? patchPriority(file) : 50;
+}
+
+/** Recovery spends its bounded reads on the same tiers as prompt selection. */
+export function patchPriority(file: PRFile): number {
+    if (isBinaryFile(file.filename)) return 50;
     if (isLockfile(file.filename)) return 40;
     if (isGeneratedOrVendorFile(file.filename)) return 35;
     if (isDocumentationFile(file.filename)) return 20;
