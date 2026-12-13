@@ -259,10 +259,7 @@ export class ClaudeAgent implements Agent {
      * the session's stream-json stdin and resumes the exact session later.
      */
     private async executeNativeGoal(options: AgentTaskOptions, model: string): Promise<AgentExecutionResult> {
-        const {
-            worktreePath, issueRef, systemPrompt, tools, environment, taskId,
-            reasoningLevel, resumeSessionId,
-        } = options;
+        const { worktreePath, issueRef, systemPrompt, tools, environment, taskId, reasoningLevel, resumeSessionId } = options;
         const startTime = Date.now();
         try {
             const { runner: admissionRunner, remote } = resolveNativeGoalLaunch(this.config);
