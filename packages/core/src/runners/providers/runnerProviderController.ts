@@ -38,9 +38,9 @@
 import { EventEmitter } from 'node:events';
 import {
     PLUGIN_PROVIDER_AGENT_RUNTIME, PROVIDER_INSTANCE_URL_ENV, RUNNER_JOIN_TOKEN_ENV, RUNNER_JOIN_URL_ENV,
-    parsePluginRunnerListResult, parsePluginRunnerProvisionResult, parseProviderRunnerConfig, providerMachinesMax, runnerBootstrapUrl,
+    parsePluginRunnerListResult, parsePluginRunnerProvisionResult, parseProviderRunnerConfig, providerMachinesMax,
     type AgentRunnerDefinition, type PluginHandlerInput, type PluginHandlerRun, type PluginRunnerListedMachine,
-    type PluginRunnerBootstrap, type PluginRunnerTags, type ProviderRunnerConfig,
+    type PluginRunnerTags, type ProviderRunnerConfig,
 } from '@propr/shared';
 import logger from '../../utils/logger.js';
 import {
@@ -51,7 +51,7 @@ import { ProviderMachineLiveness, runnerConnected } from './runnerProviderLivene
 import { ProviderCallFailures, clipError } from './runnerProviderFailures.js';
 import {
     DESTROY_FAILURE_NOTICE_AFTER, PROVISION_LEASE_MS, PROVISION_MAX_ATTEMPTS, ProviderRunnerUnavailableError,
-    TOKEN_MARGIN_MS, nextEvent, providerRetryDelayMs,
+    TOKEN_MARGIN_MS, createBootstrap, nextEvent, providerRetryDelayMs,
     type EnrolledMachineRunner, type ProviderRunnerAvailability, type ProviderRunnerTarget, type RunnerProviderControllerDeps,
 } from './runnerProviderTypes.js';
 
@@ -381,15 +381,10 @@ export class RunnerProviderController {
             await this.provisionFailed(machine, attempt, `Could not mint the enrolment token: ${(error as Error).message}`);
             return;
         }
-        let bootstrap: PluginRunnerBootstrap | undefined;
-        if (this.deps.createBootstrapHandoff) {
-            try {
-                const { code } = await this.deps.createBootstrapHandoff({ runnerId, token, ttlMs: tokenTtlMs });
-                bootstrap = { url: runnerBootstrapUrl(instanceUrl), code };
-            } catch (error) {
-                await this.provisionFailed(machine, attempt, `Could not store the bootstrap handoff: ${(error as Error).message}`);
-                return;
-            }
+        const bootstrap = await createBootstrap(this.deps, instanceUrl, { runnerId, token, ttlMs: tokenTtlMs }).catch((error: unknown) => error as Error);
+        if (bootstrap instanceof Error) {
+            await this.provisionFailed(machine, attempt, `Could not store the bootstrap handoff: ${bootstrap.message}`);
+            return;
         }
         const tags: PluginRunnerTags = { 'propr-instance': this.deps.instanceId, 'propr-provisioning-id': machine.provisioningId, 'propr-runner': target.definition.id };
         const environment: Record<string, string> = { [RUNNER_JOIN_URL_ENV]: instanceUrl, [RUNNER_JOIN_TOKEN_ENV]: token, ...(ephemeral ? { PROPR_RUNNER_EPHEMERAL: '1' } : {}) };
