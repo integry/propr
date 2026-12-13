@@ -5,7 +5,7 @@ import { formatTaskTerminalReason } from '@propr/shared';
  */
 
 import { Job } from 'bullmq';
-import { skipLateClaim } from './issueJob/lateClaim.js';
+import { preClaimScope, skipLateClaim, startIssueProcessing } from './issueJob/lateClaim.js';
 import { postCancellationNotice } from './errorHandlers.js';
 import {
   isBookkeepingCancellation, taskIntentIssueRef, isIssueClosureProtected, withdrawnIntentReason, updateWithdrawnIssueLabels, excludeWithdrawnIssue, retainClosureCleanup, releaseWithdrawalCleanup, db, associateSubmissionTask, findIssueSubmission, logger, TaskStates, ensureRepoCloned, getRepoUrl, safeAddLabel, safeRemoveLabel, ensureGitRepository,
@@ -19,13 +19,13 @@ import type { PostProcessingResult } from './issueJobHelpers.js';
 import { performFinalValidation } from './issueJobPostProcessing.js';
 import {
   initializeJobContext, getAuthenticatedClient, checkLabelConditions,
-  ensureProcessingLabel, executeWorktreeOperations, markTaskComplete
+  executeWorktreeOperations, markTaskComplete
 } from './issueJob/index.js';
 import type { FinishIssueUpdates, IssueExecutionLifecycle } from './issueJob/types.js';
 import type { GitHubToken, CurrentIssueData, JobContext } from './issueJob/index.js';
 
 import {
-  prepareRepositoryWorkflow, resolveRepositoryWorkflow, persistRepositoryWorkflowDeferral, repositoryWorkflowHistoryMetadata, CLEARED_REPOSITORY_WORKFLOW_DEFERRAL,
+  prepareRepositoryWorkflow, resolveRepositoryWorkflow, persistRepositoryWorkflowDeferral, CLEARED_REPOSITORY_WORKFLOW_DEFERRAL,
   withRepositoryWorkflowAdmission, reconcileRepositoryWorkflowAdmission, deferRepositoryWorkflowJob, RepositoryWorkflowCapacityError, isUserCancellationError, nonRetryableRepositoryWorkflowError,
 } from './repositoryWorkflow.js';
 import { redisClient } from './issueJob/config.js';
@@ -106,7 +106,7 @@ async function checkIssueCancellation(
   currentIssueData: CurrentIssueData,
 ): Promise<JobResult | null> {
   const { issueRef, stateManager, taskId, AI_PRIMARY_TAG } = context;
-  const target = { ...issueRef, kind: 'issue' as const, triggeringLabel: AI_PRIMARY_TAG };
+  const target = { ...issueRef, kind: 'issue' as const, triggeringLabel: AI_PRIMARY_TAG, ...preClaimScope(context) };
   const reason = withdrawnIntentReason(target, currentIssueData.data, [AI_PRIMARY_TAG]);
   if (reason) {
     if (reason === 'cancelled_issue_closed' && await isIssueClosureProtected(target, await stateManager.getTaskState(taskId))) return null;
@@ -261,7 +261,7 @@ async function handleIssueProcessingError(error: unknown, progress: {
     }
     if (['cancelled_issue_closed', 'cancelled_label_removed'].some(reason => reason === latest.terminalReason)) {
       // Another cleanup failure keeps a closure obligation for reconciliation.
-      await excludeWithdrawnIssue({ ...issueRef, kind: 'issue', triggeringLabel: context.AI_PRIMARY_TAG }, latest.terminalReason);
+      await excludeWithdrawnIssue({ ...issueRef, kind: 'issue', triggeringLabel: context.AI_PRIMARY_TAG, ...preClaimScope(context) }, latest.terminalReason);
     }
     return { status: 'cancelled', reason: latest.terminalReason };
   }
@@ -400,11 +400,8 @@ async function processIssueWithAdmission(
         if (!Array.isArray(check)) return check;
         currentLabels = check;
       }
-      await stateManager.updateTaskState(taskId, TaskStates.PROCESSING, {
-        reason: 'Starting issue processing', historyMetadata: repositoryWorkflowHistoryMetadata(context.repositoryWorkflow),
-      });
-
-      await ensureProcessingLabel(currentLabels, context, octokit);
+      const stopped = await startIssueProcessing(context, currentLabels, octokit);
+      if (stopped) return stopped;
 
       const updatedIssueRef: IssueJobData = { ...issueRef, title: `New Issue: ${currentIssueData.data.title}`, subtitle: `Preparing a PR for issue #${issueRef.number}` };
       await updateTaskTitleInStorage(taskId, updatedIssueRef, stateManager, correlatedLogger);

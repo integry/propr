@@ -182,3 +182,11 @@ describe('worker behavioral contracts', () => {
         assert.deepEqual(await capturedProcessor({ name: 'processSystemTask' } as never), { status: 'constructed' });
     });
 });
+
+test('a stop during label publication retains local cleanup authority but does not start work', async () => {
+    const stateManager = { updateIssueRef: async () => ({ state: 'cancelled', terminalReason: 'cancelled_by_user' }) };
+    const context = { ...createJobContext(), stateManager, processingLabelPending: true };
+    const decision = await ensureProcessingLabel(['AI'], context as never, {} as never, async () => true);
+    assert.deepEqual(decision, { status: 'cancelled', reason: 'cancelled_by_user' });
+    assert.equal(context.processingLabelPending, false);
+});

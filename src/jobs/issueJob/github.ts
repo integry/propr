@@ -4,7 +4,7 @@
 
 import type { Logger } from 'pino';
 import { logger, handleError, getAuthenticatedOctokit, withRetry, retryConfigs, filterCommentByAuthor, safeAddLabel } from '@propr/core';
-import type { IssueJobData } from '@propr/core';
+import type { IssueJobData, JobResult } from '@propr/core';
 import type { JobContext, LabelCheckResult, IssueComment } from './types.js';
 
 type AuthenticationRetry = <T>(operation: () => Promise<T>) => Promise<T>;
@@ -44,7 +44,7 @@ export async function ensureProcessingLabel(
   context: JobContext,
   octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>,
   addLabel: typeof safeAddLabel = safeAddLabel
-): Promise<void> {
+): Promise<void | JobResult> {
   if (currentLabels.includes(context.AI_PROCESSING_TAG)) return;
   const added = await addLabel({
     octokit,
@@ -60,6 +60,7 @@ export async function ensureProcessingLabel(
   const stored = await context.stateManager.updateIssueRef(context.taskId, { processingLabelPending: false });
   if (!stored) throw new Error('Could not record the issue processing label');
   context.processingLabelPending = false;
+  if (stored.state === 'cancelled') return { status: 'cancelled', reason: stored.terminalReason };
 }
 
 /**

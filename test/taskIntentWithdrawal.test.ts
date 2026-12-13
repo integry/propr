@@ -1809,3 +1809,29 @@ test('pre-claim task persisted across a delay is not ownership; a confirmed loca
     states.set(job.id, { ...state, state: 'processing', issueRef: { ...target, processingLabelPending: false } });
     assert.equal(await preventWithdrawnJob(job), null);
 });
+
+for (const reason of ['cancelled_label_removed', 'cancelled_issue_closed'] as const) {
+    for (const stage of ['queued', 'delayed', 'task only']) {
+        test(`withdrawal leaves foreign processing labels intact (${reason}, ${stage})`, async () => {
+            const id = 'pending3892';
+            if (stage !== 'task only') addJob(id, { ...target, isChildJob: true, hasDispatchSibling: false, initialProcessingMarkers: ['AI-processing'] }, 'delayed');
+            if (stage !== 'queued') await manager.createTaskStateIfAbsent(id, { ...target, processingLabelPending: true });
+            tracker = { state: reason === 'cancelled_label_removed' ? 'open' : 'closed', labels: ['AI-processing', 'AI-waiting'] };
+            await cancelWithdrawnIntent(target, reason, redis as never);
+            assert.ok(tracker.labels.includes('AI-processing'));
+            assert.ok(tracker.labels.includes('AI-cancelled'));
+            assert.ok(!tracker.labels.includes('AI-waiting'));
+            assert.equal(states.get(id)?.state, 'cancelled');
+        });
+    }
+}
+test('deferred closure exclusion remembers that the stopped task never claimed its label', async () => {
+    addJob('queuedOnly', { ...target, isChildJob: true, hasDispatchSibling: false, initialProcessingMarkers: ['AI-processing'] });
+    tracker = { state: 'closed', labels: ['AI', 'AI-processing'] };
+    await cancelWithdrawnIntent(target, 'cancelled_issue_closed', redis as never, { deferGitHubCleanup: true });
+    assert.equal(requests.filter(r => r.endpoint.startsWith('DELETE')).length, 0);
+    states.clear();
+    await reconcileTaskIntents(redis as never, ['acme/widgets']);
+    assert.ok(tracker.labels.includes('AI-processing'));
+    assert.ok(tracker.labels.includes('AI-cancelled'));
+});

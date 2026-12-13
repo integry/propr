@@ -7,6 +7,13 @@ export interface IntentTarget {
     number: number;
     kind: 'issue' | 'pr';
     triggeringLabel?: string;
+    /** A pre-claim withdrawal may release only confirmed local siblings' labels. */
+    releaseProcessingFor?: string[];
+}
+
+function retainedScope(data: Record<string, unknown>) {
+    const scope = data.processingLabelPending === true ? [] : data.releaseProcessingFor;
+    return Array.isArray(scope) ? { releaseProcessingFor: scope.filter(item => typeof item === 'string') } : {};
 }
 
 export function taskIntentTarget(data: Record<string, unknown>, type = typeof data.type === 'string' ? data.type : undefined): IntentTarget | null {
@@ -19,7 +26,8 @@ export function taskIntentTarget(data: Record<string, unknown>, type = typeof da
     const kind = pr !== undefined || ['pr-comment', 'review', 'merge_conflict'].includes(type) ? 'pr' : 'issue';
     const number = pr ?? data.number ?? data.issueNumber;
     if (!repoOwner || !repoName || typeof number !== 'number' || number <= 0) return null;
-    return { repoOwner, repoName, number, kind, ...(typeof data.triggeringLabel === 'string' ? { triggeringLabel: data.triggeringLabel } : {}) };
+    return { repoOwner, repoName, number, kind, ...retainedScope(data),
+        ...(typeof data.triggeringLabel === 'string' ? { triggeringLabel: data.triggeringLabel } : {}) };
 }
 
 export function sameResource(a: IntentTarget, b: IntentTarget): boolean {
@@ -29,7 +37,7 @@ export function sameResource(a: IntentTarget, b: IntentTarget): boolean {
 }
 
 /** Only ordinary single-model label deliveries have an unambiguous initial marker check. */
-function checksInitialMarker(data: Record<string, unknown>): data is Record<string, unknown> & { initialProcessingMarkers: string[] } {
+export function checksInitialMarker(data: Record<string, unknown>): data is Record<string, unknown> & { initialProcessingMarkers: string[] } {
     return !!data.isChildJob && data.hasDispatchSibling === false && !data.isRetryFromRateLimit && !data.replacesTaskId
         && Array.isArray(data.initialProcessingMarkers) && data.initialProcessingMarkers.length > 0;
 }
@@ -63,4 +71,25 @@ export function taskIntentIssueRef(data: object, target: IntentTarget): IssueRef
         ...Object.fromEntries(TASK_INTENT_CARRIED_FIELDS.flatMap(key =>
             typeof fields[key] === 'string' ? [[key, fields[key]]] : [])),
     };
+}
+
+/** A queued child can be paired with an already confirmed worker. Prefer
+ * the persisted state. When the job has never started, allow no cleanup. */
+export function withdrawalCandidate(target: IntentTarget, data: Record<string, unknown>, state: { issueRef: IssueRef } | null): IntentTarget {
+    const pending = state?.issueRef ? state.issueRef.processingLabelPending === true : checksInitialMarker(data);
+    return pending ? { ...target, releaseProcessingFor: [] } : target;
+}
+
+export function withdrawalScope(target: IntentTarget, candidates: Iterable<{ target: IntentTarget }>): IntentTarget {
+    const refs = Array.from(candidates, entry => entry.target);
+    if (!refs.some(ref => ref.releaseProcessingFor)) return target;
+    const owned = refs.flatMap(ref => !ref.releaseProcessingFor && ref.triggeringLabel ? [ref.triggeringLabel] : []);
+    return { ...target, releaseProcessingFor: owned };
+}
+
+export function withdrawalLabels(target: IntentTarget, triggers: string[], staleDone: string[]): string[] {
+    return [...new Set(triggers)].flatMap(trigger => [
+        ...(!target.releaseProcessingFor || target.releaseProcessingFor.includes(trigger) ? [`${trigger}-processing`] : []),
+        `${trigger}-waiting`, ...staleDone.filter(label => label === `${trigger}-done`),
+    ]);
 }

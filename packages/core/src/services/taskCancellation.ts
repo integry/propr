@@ -1,3 +1,4 @@
+import { checksInitialMarker } from './taskIntentIssueRef.js';
 import { stopDockerContainer } from '../claude/docker/dockerExecutor.js';
 import { getStateManager } from '../utils/workerStateManager.js';
 import { getIssueQueue } from '../queue/taskQueue.js';
@@ -197,7 +198,7 @@ function deriveIssueRefFromJobData(jobData: Record<string, unknown> | null): Iss
   const isPR = typeof jobData.pullRequestNumber === 'number' || typeof jobData.prNumber === 'number';
   return {
     number, repoOwner, repoName, type: isPR ? 'pr-comment' : 'issue',
-    ...(isPR ? { pullRequestNumber: number } : {}),
+    ...(isPR ? { pullRequestNumber: number } : checksInitialMarker(jobData) ? { processingLabelPending: true } : {}),
     ...Object.fromEntries(['triggeringLabel', 'modelName', 'agentAlias', 'userId'].flatMap(key =>
       typeof jobData[key] === 'string' ? [[key, jobData[key]]] : [])),
   };
