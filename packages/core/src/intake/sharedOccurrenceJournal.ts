@@ -19,7 +19,7 @@ export interface SharedOccurrence {
         | { kind: 'issue-comment'; commentId: string; revision: 'original' | { editId: string } };
 }
 
-interface Receipt {
+export interface SharedOccurrenceReceipt {
     sequence: number;
     lane: string;
     occurrence: string;
@@ -85,13 +85,13 @@ export async function createSharedOccurrenceJournal(db: Knex): Promise<void> {
  */
 export async function observeSharedOccurrence(
     db: Knex, input: SharedOccurrence,
-): Promise<{ outcome: 'recorded' | 'replay'; receipt: Receipt }> {
+): Promise<{ outcome: 'recorded' | 'replay'; receipt: SharedOccurrenceReceipt }> {
     const row = keys(input);
     // Write first. A single insert establishes order and uniqueness across
     // independent connections; gaps from ignored duplicates are harmless.
-    const [inserted] = await db<Receipt>(TABLE).insert(row).onConflict('occurrence').ignore().returning('*');
+    const [inserted] = await db<SharedOccurrenceReceipt>(TABLE).insert(row).onConflict('occurrence').ignore().returning('*');
     if (inserted) return { outcome: 'recorded', receipt: inserted };
-    const prior = await db<Receipt>(TABLE).where({ occurrence: row.occurrence }).first();
+    const prior = await db<SharedOccurrenceReceipt>(TABLE).where({ occurrence: row.occurrence }).first();
     if (!prior || prior.lane !== row.lane) throw new Error('Inconsistent shared occurrence target');
     return { outcome: 'replay', receipt: prior };
 }
