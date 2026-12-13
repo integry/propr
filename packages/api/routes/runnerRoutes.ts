@@ -1,12 +1,13 @@
 import type { Request, Response } from 'express';
 import type { Knex } from 'knex';
-import { db, RemoteRunnerError, RemoteRunnerService } from '@propr/core';
+import { db, RemoteRunnerError, RemoteRunnerService, RunnerBootstrapHandoffs } from '@propr/core';
 import type { FlatRequest } from '../requestTypes.js';
 import type { GitHubUser } from '../authTypes.js';
 
 interface RunnerRoutesDeps {
     database?: Knex;
     service?: RemoteRunnerService;
+    handoffs?: RunnerBootstrapHandoffs;
 }
 
 function requestActor(req: Request, res: Response): GitHubUser | null {
@@ -39,8 +40,9 @@ const INVALID_TTL = { error: 'expiresInSeconds must be a number of seconds', cod
  * Remote runner administration (create, list, rotate the enrolment token,
  * revoke, delete) and the runner's own enrolment exchange.
  */
-export function createRunnerRoutes({ database = db, service }: RunnerRoutesDeps = {}) {
+export function createRunnerRoutes({ database = db, service, handoffs }: RunnerRoutesDeps = {}) {
     const runners = service ?? new RemoteRunnerService({ database });
+    const bootstrapHandoffs = handoffs ?? new RunnerBootstrapHandoffs({ database });
 
     async function list(_req: Request, res: Response): Promise<void> {
         try {
@@ -119,5 +121,26 @@ export function createRunnerRoutes({ database = db, service }: RunnerRoutesDeps 
         }
     }
 
-    return { list, create, rotateEnrolmentToken, revoke, remove, enrol };
+    /**
+     * Unauthenticated: a provisioned machine's one-time bootstrap code is the
+     * credential. Answers the enrolment token once; the code is spent by it.
+     * Neither the code nor the token is logged.
+     */
+    async function bootstrap(req: Request, res: Response): Promise<void> {
+        const body = (req.body ?? {}) as Record<string, unknown>;
+        res.setHeader('Cache-Control', 'no-store');
+        try {
+            const token = await bootstrapHandoffs.redeem(body.code);
+            if (!token) {
+                res.status(401).json({ error: 'The bootstrap code is unknown, already used or expired', code: 'BOOTSTRAP_CODE_INVALID' });
+                return;
+            }
+            res.json({ token });
+        } catch {
+            console.error('Runner bootstrap handoff failed');
+            res.status(500).json({ error: 'Runner bootstrap handoff failed' });
+        }
+    }
+
+    return { list, create, rotateEnrolmentToken, revoke, remove, enrol, bootstrap };
 }

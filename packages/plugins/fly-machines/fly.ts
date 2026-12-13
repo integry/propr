@@ -1,0 +1,194 @@
+import {
+  PluginDeliveryError,
+  type PluginContext, type PluginRunnerDestroyInput, type PluginRunnerListInput, type PluginRunnerListResult, type PluginRunnerMachineState,
+  type PluginRunnerProvisionInput, type PluginRunnerProvisionResult, type PluginRunnerSettings, type PluginRunnerStatusInput, type PluginRunnerStatusResult,
+} from '@propr/shared';
+import { ProviderApiError, providerRequest, record, settingText, type ProviderService } from '../_shared/providerHttp.js';
+
+/**
+ * The Fly Machines API (https://docs.fly.io/machines/api/), through
+ * `ctx.http('api-token')`: ProPR sends the app's deploy token as a Bearer
+ * token to `api.machines.dev` only.
+ *
+ * Each run gets a one-off Machine of the agent image in the runner's
+ * dedicated app: no services (nothing public), `restart: no` and
+ * `auto_destroy`, so the Machine is destroyed once its one run ends; core
+ * still calls `destroy` and reaps orphans through `list`. The Machine's
+ * metadata carries `propr-instance`, `propr-provisioning-id`, `propr-runner`
+ * and `propr-plugin`, and its name is `propr-<provisioning id>`, so a retried
+ * `provision` finds the first attempt's Machine instead of starting another;
+ * `list` filters by the plugin and the instance, and `status` and `destroy`
+ * check the provisioning id before reporting or destroying a Machine.
+ *
+ * The Machine receives only the ephemeral runner's environment
+ * (`PROPR_RUNNER_URL`, `PROPR_RUNNER_TOKEN`, `PROPR_RUNNER_EPHEMERAL=1`): the
+ * token is a one-time enrolment token of a kind=ephemeral runner, valid for
+ * one run and expiring with the runner's join timeout. The agent image's
+ * entrypoint runs `propr runner run --ephemeral`, which removes the token from
+ * its environment once it has joined and keeps its key in a private
+ * temporary directory; no file is written with it, and nothing prints it.
+ */
+
+export const API = 'https://api.machines.dev/v1';
+export const CONNECTION = 'api-token';
+export const PLUGIN_LABEL = 'fly-machines';
+export const RUNNER_ENVIRONMENT = ['PROPR_RUNNER_URL', 'PROPR_RUNNER_TOKEN', 'PROPR_RUNNER_EPHEMERAL'] as const;
+
+const service: ProviderService = {
+  name: 'Fly Machines',
+  connection: CONNECTION,
+  notConnected: 'Fly.io is not connected yet. Set a deploy token of the runner app under Connections.',
+};
+
+interface FlyMachine { id: string; name: string; state: string; metadata: Record<string, string> }
+
+const APP = /^[a-z0-9][a-z0-9-]{1,62}$/;
+const REGION = /^[a-z]{3}$/;
+const IMAGE = /^[a-z0-9][a-z0-9._/:-]{0,254}(?:@sha256:[a-f0-9]{64})?$/;
+const MACHINE_ID = /^[a-z0-9]{1,40}$/;
+
+const asMachine = (value: unknown): FlyMachine | null => {
+  const machine = record(value);
+  if (!machine || typeof machine.id !== 'string' || typeof machine.state !== 'string') return null;
+  const metadata = Object.fromEntries(Object.entries(record(record(machine.config)?.metadata) ?? {}).filter((pair): pair is [string, string] => typeof pair[1] === 'string'));
+  return { id: machine.id, name: typeof machine.name === 'string' ? machine.name : '', state: machine.state, metadata };
+};
+
+/** A Machine's state as a runner machine's. `restart: no`: a stopped Machine never comes back. */
+export function machineState(state: string): PluginRunnerMachineState {
+  switch (state) {
+    case 'started': return 'running';
+    case 'created': case 'starting': case 'replacing': case 'updating': case 'launch_failed_retry': return 'starting';
+    case 'destroying': case 'destroyed': return 'gone';
+    default: return 'failed'; // stopping, stopped, suspended, failed
+  }
+}
+
+export const machineName = (provisioningId: string): string => `propr-${provisioningId}`.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 63);
+
+interface MachineSettings { app: string; region: string; image: string; cpuKind: 'shared' | 'performance'; cpus: number; memoryMb: number }
+
+const wholeNumber = (settings: PluginRunnerSettings, key: string, fallback: number) => {
+  const value = typeof settings[key] === 'string' && String(settings[key]).trim() ? Number(settings[key]) : settings[key];
+  return typeof value === 'number' && Number.isInteger(value) ? value : fallback;
+};
+
+export function machineSettings(settings: PluginRunnerSettings): MachineSettings {
+  const app = settingText(settings, 'app');
+  const region = settingText(settings, 'region');
+  const image = settingText(settings, 'image');
+  const cpuKind = settingText(settings, 'cpuKind', 'shared');
+  const cpus = wholeNumber(settings, 'cpus', 2);
+  const memoryMb = wholeNumber(settings, 'memoryMb', 4096);
+  if (!APP.test(app)) throw new PluginDeliveryError('Set the runner\'s Fly app (provider.app): the dedicated app the Machines run in', { permanent: true });
+  if (region && !REGION.test(region)) throw new PluginDeliveryError('The runner\'s Region (provider.region) must be a Fly region code such as fra', { permanent: true });
+  if (!IMAGE.test(image)) throw new PluginDeliveryError('Set the runner\'s Agent image (provider.image) to registry/name@sha256:<digest>', { permanent: true });
+  if (cpuKind !== 'shared' && cpuKind !== 'performance') throw new PluginDeliveryError('The runner\'s CPU kind (provider.cpuKind) is shared or performance', { permanent: true });
+  if (cpus < 1 || cpus > 16) throw new PluginDeliveryError('The runner\'s CPUs (provider.cpus) must be from 1 to 16', { permanent: true });
+  if (memoryMb < 256 || memoryMb > 131072 || memoryMb % 256 !== 0) throw new PluginDeliveryError('The runner\'s Memory (provider.memoryMb) must be a multiple of 256 MB', { permanent: true });
+  return { app, region, image, cpuKind, cpus, memoryMb };
+}
+
+const ownedBy = (machine: FlyMachine, provisioningId: string) => machine.metadata['propr-provisioning-id'] === provisioningId && machine.metadata['propr-plugin'] === PLUGIN_LABEL;
+const appUrl = (app: string) => `${API}/apps/${app}/machines`;
+
+/** The app's Machines whose metadata matches `filter`; the API filters, and so does this function. */
+async function machinesWith(ctx: PluginContext, app: string, filter: Record<string, string>): Promise<FlyMachine[]> {
+  const query = Object.entries(filter).map(([key, value]) => `metadata.${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join('&');
+  const { body } = await providerRequest<unknown[]>(ctx, service, `${appUrl(app)}?${query}`);
+  return (Array.isArray(body) ? body : []).map(asMachine)
+    .filter((machine): machine is FlyMachine => machine !== null && Object.entries(filter).every(([key, value]) => machine.metadata[key] === value));
+}
+
+async function machineById(ctx: PluginContext, app: string, machineId: string): Promise<FlyMachine | null> {
+  if (!MACHINE_ID.test(machineId)) return null;
+  const { status, body } = await providerRequest<unknown>(ctx, service, `${appUrl(app)}/${machineId}`, {}, [404]);
+  return status === 404 ? null : asMachine(body);
+}
+
+/** Start the one-off Machine (or find the one an earlier attempt started). Returns at once; the runner joins on its own. */
+export async function provisionMachine(input: PluginRunnerProvisionInput, ctx: PluginContext): Promise<PluginRunnerProvisionResult> {
+  if (input.mode !== 'ephemeral') throw new PluginDeliveryError('The Fly Machines provider runs ephemeral runners only', { permanent: true });
+  const settings = machineSettings(input.settings);
+  const metadata: Record<string, string> = {
+    'propr-instance': input.tags['propr-instance'],
+    'propr-provisioning-id': input.tags['propr-provisioning-id'],
+    'propr-runner': input.tags['propr-runner'],
+    'propr-plugin': PLUGIN_LABEL,
+  };
+  const findExisting = async () => (await machinesWith(ctx, settings.app, { 'propr-plugin': PLUGIN_LABEL, 'propr-provisioning-id': input.provisioningId }))[0];
+  if (input.attempt > 1) {
+    const existing = await findExisting();
+    if (existing) return { machineId: existing.id, state: 'starting' };
+  }
+  // Only the ephemeral runner's own variables: nothing else the core sends ends up in the Machine.
+  const env = Object.fromEntries(RUNNER_ENVIRONMENT.filter(key => input.environment[key] !== undefined).map(key => [key, input.environment[key]]));
+  if (env.PROPR_RUNNER_EPHEMERAL !== '1' || !env.PROPR_RUNNER_TOKEN) throw new PluginDeliveryError('provision was not given an ephemeral runner\'s environment', { permanent: true });
+  try {
+    const { body } = await providerRequest<unknown>(ctx, service, appUrl(settings.app), {
+      method: 'POST',
+      json: {
+        name: machineName(input.provisioningId),
+        ...(settings.region ? { region: settings.region } : {}),
+        config: {
+          image: settings.image,
+          env,
+          metadata,
+          guest: { cpu_kind: settings.cpuKind, cpus: settings.cpus, memory_mb: settings.memoryMb },
+          // One run, then gone: never restarted, destroyed by Fly when it exits.
+          restart: { policy: 'no' },
+          auto_destroy: true,
+          // The image's entrypoint starts `propr runner run --ephemeral`, which must run as uid 0.
+          processes: [{ name: 'runner', user: 'root' }],
+        },
+      },
+    });
+    const machine = asMachine(body);
+    if (!machine) throw new PluginDeliveryError('Fly Machines started no Machine');
+    return { machineId: machine.id, state: 'starting' };
+  } catch (error) {
+    // A Machine with this name exists: an earlier attempt started it, and its answer was lost.
+    if (error instanceof ProviderApiError && (error.status === 409 || error.status === 422)) {
+      const existing = await findExisting();
+      if (existing) return { machineId: existing.id, state: 'starting' };
+    }
+    throw error;
+  }
+}
+
+export async function machineStatus(input: PluginRunnerStatusInput, ctx: PluginContext): Promise<PluginRunnerStatusResult> {
+  const { app } = machineSettings(input.settings);
+  const machine = await machineById(ctx, app, input.machineId);
+  if (!machine || !ownedBy(machine, input.provisioningId)) return { state: 'gone' };
+  return { state: machineState(machine.state), detail: `Fly Machine ${machine.state}` };
+}
+
+/** Destroy the Machine (force-stopping it); done when it is already gone. A Machine of another provisioning is never destroyed. */
+export async function destroyMachine(input: PluginRunnerDestroyInput, ctx: PluginContext): Promise<void> {
+  const { app } = machineSettings(input.settings);
+  const machines = input.machineId
+    ? [await machineById(ctx, app, input.machineId)].filter((machine): machine is FlyMachine => machine !== null)
+    : await machinesWith(ctx, app, { 'propr-plugin': PLUGIN_LABEL, 'propr-provisioning-id': input.provisioningId });
+  for (const machine of machines) {
+    if (!ownedBy(machine, input.provisioningId)) {
+      ctx.log.warn('Not destroying a Machine whose metadata names another provisioning', { machineId: machine.id });
+      continue;
+    }
+    if (machine.state === 'destroyed') continue;
+    await providerRequest(ctx, service, `${appUrl(app)}/${machine.id}?force=true`, { method: 'DELETE' }, [404]);
+  }
+}
+
+const PROPR_TAGS = ['propr-instance', 'propr-provisioning-id', 'propr-runner'] as const;
+
+export async function listMachines(input: PluginRunnerListInput, ctx: PluginContext): Promise<PluginRunnerListResult> {
+  const { app } = machineSettings(input.settings);
+  const machines = await machinesWith(ctx, app, { 'propr-plugin': PLUGIN_LABEL, 'propr-instance': input.instance });
+  return {
+    machines: machines.filter(machine => machine.state !== 'destroyed').map(machine => ({
+      machineId: machine.id,
+      tags: Object.fromEntries(PROPR_TAGS.filter(key => machine.metadata[key] !== undefined).map(key => [key, machine.metadata[key]])),
+      state: machineState(machine.state),
+    })),
+  };
+}

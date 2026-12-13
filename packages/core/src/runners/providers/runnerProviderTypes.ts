@@ -33,6 +33,12 @@ export interface RunnerProviderControllerDeps {
     createMachineRunner(input: { id: string; name: string; ephemeral: boolean; plugin: string; tokenTtlMs: number }): Promise<{ token: string }>;
     /** Mint a fresh one-time token for a machine runner that has not enrolled yet (a retried `provision`). */
     mintMachineRunnerToken(runnerId: string, tokenTtlMs: number): Promise<{ token: string }>;
+    /**
+     * Store a machine's enrolment token for a one-time bootstrap handoff and
+     * return the code that redeems it (see `runnerBootstrapHandoff.ts`). When
+     * set, `provision` also receives `bootstrap` (the redemption URL and code).
+     */
+    createBootstrapHandoff?(input: { runnerId: string; token: string; ttlMs: number }): Promise<{ code: string }>;
     /** Record the provider's machine id on the enrolled runner. */
     recordMachineId?(runnerId: string, machineId: string): Promise<void>;
     /** The enrolled runner's state and whether it is connected. */

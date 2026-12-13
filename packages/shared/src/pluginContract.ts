@@ -117,7 +117,7 @@ export const PLUGIN_SDK_INPUT_FIELDS = {
   command: ['kind', 'command', 'args', 'repository', 'number', 'target', 'actor', 'commentId', 'deliveryId', 'attempt'],
   invoke: ['kind', 'payload'],
   setting_options: ['kind', 'setting'],
-  runner_provision: ['kind', 'provider', 'mode', 'provisioningId', 'runner', 'settings', 'enrolmentToken', 'instanceUrl', 'environment', 'tags', 'attempt'],
+  runner_provision: ['kind', 'provider', 'mode', 'provisioningId', 'runner', 'settings', 'enrolmentToken', 'instanceUrl', 'environment', 'tags', 'attempt', 'bootstrap?'],
   runner_status: ['kind', 'provider', 'provisioningId', 'machineId', 'settings'],
   runner_destroy: ['kind', 'provider', 'provisioningId', 'machineId', 'settings', 'attempt'],
   runner_list: ['kind', 'provider', 'instance', 'settings'],

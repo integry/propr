@@ -2685,6 +2685,18 @@ export interface RepositoryEventWait {
   timeoutSeconds: number;
 }
 
+/** The enrolment token a bootstrap code hands off. */
+export interface RunnerBootstrap {
+  /** The machine runner's one-time enrolment token, for `propr runner join`. Answered once. */
+  token: string;
+}
+
+/** A provisioned machine's bootstrap handoff. */
+export interface RunnerBootstrapRequest {
+  /** The machine's one-time bootstrap code (`prbc_…`), from its boot script. */
+  code: string;
+}
+
 /** Compute totals and idle cost of one runner. */
 export interface RunnerCostRow {
   runner: string;

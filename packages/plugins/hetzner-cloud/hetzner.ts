@@ -1,0 +1,220 @@
+import {
+  PluginDeliveryError,
+  type PluginContext, type PluginRunnerDestroyInput, type PluginRunnerListInput, type PluginRunnerListResult, type PluginRunnerMachineState,
+  type PluginRunnerPriceInput, type PluginRunnerPriceResult, type PluginRunnerProvisionInput, type PluginRunnerProvisionResult, type PluginRunnerSettings,
+  type PluginRunnerStatusInput, type PluginRunnerStatusResult, type PluginSettingOption,
+} from '@propr/shared';
+import { ProviderApiError, providerRequest, record, settingText, type ProviderService } from '../_shared/providerHttp.js';
+import { renderBootScript } from './bootScript.js';
+
+/**
+ * The Hetzner Cloud API (https://docs.hetzner.cloud/reference/cloud), through
+ * `ctx.http('api-token')`: ProPR sends the project's API token as a Bearer
+ * token to `api.hetzner.cloud` only.
+ *
+ * Every server is created with the labels `propr-instance`,
+ * `propr-provisioning-id`, `propr-runner` and `propr-plugin`, and named
+ * `propr-<provisioning id>`: Hetzner refuses a second server with the same
+ * name in a project (`uniqueness_error`), so a retried `provision` finds the
+ * first attempt's server by its label instead of creating another. `list`
+ * selects by the instance and plugin labels, and `status` and `destroy` check
+ * a server's provisioning label before reporting or deleting it, so the
+ * plugin never touches a server it did not create for this instance.
+ */
+
+export const API = 'https://api.hetzner.cloud/v1';
+export const CONNECTION = 'api-token';
+export const PLUGIN_LABEL = 'hetzner-cloud';
+export const DEFAULT_IMAGE = 'ubuntu-24.04';
+export const DEFAULT_USD_PER_EUR = 1.1;
+const PAGE_SIZE = 50;
+const MAX_PAGES = 10;
+
+const service: ProviderService = {
+  name: 'Hetzner Cloud',
+  connection: CONNECTION,
+  notConnected: 'Hetzner Cloud is not connected yet. Set a Read & Write API token of the project under Connections.',
+  reason: body => {
+    const error = record(record(body)?.error);
+    return typeof error?.code === 'string' ? error.code : null;
+  },
+};
+
+interface HetznerServer { id: number; name: string; status: string; labels: Record<string, string> }
+interface PriceEntry { location: string; price_hourly: { net: string; gross: string } }
+interface HetznerServerType { name: string; description: string; cores: number; memory: number; deprecated?: boolean | null; prices: PriceEntry[] }
+
+/** Hetzner label values: at most 63 characters, alphanumeric at both ends, `-_.` inside. */
+const LABEL_VALUE = /^(?:[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?)$/;
+const SLUG = /^[a-z0-9][a-z0-9.-]{0,62}$/;
+
+function labelValue(value: string, what: string): string {
+  if (!LABEL_VALUE.test(value)) throw new PluginDeliveryError(`The ${what} cannot be a Hetzner label value (at most 63 letters, digits, -, _ and .)`, { permanent: true });
+  return value;
+}
+
+/** The server name of a provisioning id. */
+export const serverName = (provisioningId: string): string => `propr-${provisioningId}`.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 63).replace(/-+$/, '');
+
+const asServer = (value: unknown): HetznerServer | null => {
+  const server = record(value);
+  if (!server || typeof server.id !== 'number' || typeof server.status !== 'string') return null;
+  const labels = Object.fromEntries(Object.entries(record(server.labels) ?? {}).filter((pair): pair is [string, string] => typeof pair[1] === 'string'));
+  return { id: server.id, name: typeof server.name === 'string' ? server.name : '', status: server.status, labels };
+};
+
+/** A server's state as a runner machine's. */
+export function machineState(status: string): PluginRunnerMachineState {
+  switch (status) {
+    case 'running': return 'running';
+    case 'initializing': case 'starting': case 'migrating': case 'rebuilding': case 'unknown': return 'starting';
+    case 'deleting': return 'gone';
+    default: return 'failed'; // off, stopping: a runner server is never stopped on purpose
+  }
+}
+
+/** The servers whose labels match `selector` (`key=value,…`), every page up to the limit. */
+async function serversLabelled(ctx: PluginContext, selector: Record<string, string>): Promise<HetznerServer[]> {
+  const query = Object.entries(selector).map(([key, value]) => `${key}=${value}`).join(',');
+  const servers: HetznerServer[] = [];
+  for (let page = 1; page <= MAX_PAGES; page++) {
+    const { body } = await providerRequest<{ servers?: unknown[]; meta?: { pagination?: { next_page?: number | null } } }>(
+      ctx, service, `${API}/servers?label_selector=${encodeURIComponent(query)}&per_page=${PAGE_SIZE}&page=${page}`);
+    for (const entry of body?.servers ?? []) {
+      const server = asServer(entry);
+      // Selected by Hetzner; checked again here, so a selector Hetzner ignored never widens the list.
+      if (server && Object.entries(selector).every(([key, value]) => server.labels[key] === value)) servers.push(server);
+    }
+    if (!body?.meta?.pagination?.next_page) break;
+  }
+  return servers;
+}
+
+async function serverById(ctx: PluginContext, machineId: string): Promise<HetznerServer | null> {
+  if (!/^\d{1,20}$/.test(machineId)) return null;
+  const { status, body } = await providerRequest<{ server?: unknown }>(ctx, service, `${API}/servers/${machineId}`, {}, [404]);
+  return status === 404 ? null : asServer(body?.server);
+}
+
+const ownedBy = (server: HetznerServer, provisioningId: string) => server.labels['propr-provisioning-id'] === provisioningId && server.labels['propr-plugin'] === PLUGIN_LABEL;
+
+interface ServerSettings { location: string; serverType: string; image: string; agentImage: string; cliPackage: string }
+
+export function serverSettings(settings: PluginRunnerSettings): ServerSettings {
+  const location = settingText(settings, 'location');
+  const serverType = settingText(settings, 'serverType');
+  const image = settingText(settings, 'image', DEFAULT_IMAGE);
+  const cliVersion = settingText(settings, 'cliVersion', 'latest');
+  if (!SLUG.test(location)) throw new PluginDeliveryError('Set the runner\'s Location (provider.location), such as fsn1', { permanent: true });
+  if (!SLUG.test(serverType)) throw new PluginDeliveryError('Set the runner\'s Server type (provider.serverType), such as cx32', { permanent: true });
+  if (!SLUG.test(image)) throw new PluginDeliveryError('The runner\'s Image (provider.image) must be a Hetzner image name such as ubuntu-24.04', { permanent: true });
+  if (!/^[A-Za-z0-9.+-]{1,64}$/.test(cliVersion)) throw new PluginDeliveryError('The runner\'s ProPR CLI version (provider.cliVersion) must be a version or dist-tag', { permanent: true });
+  return { location, serverType, image, agentImage: settingText(settings, 'agentImage'), cliPackage: `propr-cli@${cliVersion}` };
+}
+
+/** Create the server (or find the one an earlier attempt created). Returns at once; the server boots and joins on its own. */
+export async function provisionServer(input: PluginRunnerProvisionInput, ctx: PluginContext): Promise<PluginRunnerProvisionResult> {
+  if (input.mode !== 'host') throw new PluginDeliveryError('The Hetzner Cloud provider runs host runners only', { permanent: true });
+  if (!input.bootstrap) {
+    throw new PluginDeliveryError('This ProPR instance offers no bootstrap handoff; the Hetzner Cloud provider never puts the enrolment token in a server\'s user data. Update ProPR.', { permanent: true });
+  }
+  const settings = serverSettings(input.settings);
+  const labels: Record<string, string> = {
+    'propr-instance': labelValue(input.tags['propr-instance'], 'instance id (PROPR_INSTANCE_ID)'),
+    'propr-provisioning-id': labelValue(input.tags['propr-provisioning-id'], 'provisioning id'),
+    'propr-runner': labelValue(input.tags['propr-runner'], 'runner id'),
+    'propr-plugin': PLUGIN_LABEL,
+  };
+  const maxServers = typeof ctx.settings.maxServers === 'number' ? ctx.settings.maxServers : 0;
+  if (maxServers > 0) {
+    const servers = await serversLabelled(ctx, { 'propr-plugin': PLUGIN_LABEL, 'propr-instance': labels['propr-instance'] });
+    const existing = servers.find(server => ownedBy(server, input.provisioningId));
+    if (existing) return { machineId: String(existing.id), state: 'starting' };
+    if (servers.length >= maxServers) {
+      throw new PluginDeliveryError(`This instance already has ${servers.length} Hetzner servers, the plugin's maximum (Maximum servers); the server is not created`, { retryAfterMs: 5 * 60_000 });
+    }
+  }
+  let userData: string;
+  try {
+    userData = renderBootScript({ instanceUrl: input.instanceUrl, bootstrapUrl: input.bootstrap.url, bootstrapCode: input.bootstrap.code, agentImage: settings.agentImage, cliPackage: settings.cliPackage });
+  } catch (error) {
+    throw new PluginDeliveryError(`The boot script could not be rendered: ${(error as Error).message}. Check the runner's Agent image and the instance URL.`, { permanent: true });
+  }
+  try {
+    const { body } = await providerRequest<{ server?: unknown }>(ctx, service, `${API}/servers`, {
+      method: 'POST',
+      json: {
+        name: serverName(input.provisioningId), server_type: settings.serverType, image: settings.image, location: settings.location,
+        labels, user_data: userData, start_after_create: true, public_net: { enable_ipv4: true, enable_ipv6: true },
+      },
+    });
+    const server = asServer(body?.server);
+    if (!server) throw new PluginDeliveryError('Hetzner Cloud created no server');
+    return { machineId: String(server.id), state: 'starting' };
+  } catch (error) {
+    // A server with this name exists: an earlier attempt created it, and its answer was lost.
+    if (error instanceof ProviderApiError && error.status === 409 && error.reason === 'uniqueness_error') {
+      const [existing] = await serversLabelled(ctx, { 'propr-plugin': PLUGIN_LABEL, 'propr-provisioning-id': labels['propr-provisioning-id'] });
+      if (existing) return { machineId: String(existing.id), state: 'starting' };
+      throw new PluginDeliveryError(`A server named ${serverName(input.provisioningId)} exists in the project but was not created by this plugin; it is left alone`, { permanent: true });
+    }
+    throw error;
+  }
+}
+
+export async function serverStatus(input: PluginRunnerStatusInput, ctx: PluginContext): Promise<PluginRunnerStatusResult> {
+  const server = await serverById(ctx, input.machineId);
+  if (!server || !ownedBy(server, input.provisioningId)) return { state: 'gone' };
+  return { state: machineState(server.status), detail: `Hetzner server ${server.status}` };
+}
+
+/** Delete the server; done when it is already gone. A server whose labels name another provisioning is never deleted. */
+export async function destroyServer(input: PluginRunnerDestroyInput, ctx: PluginContext): Promise<void> {
+  const servers = input.machineId
+    ? [await serverById(ctx, input.machineId)].filter((server): server is HetznerServer => server !== null)
+    : await serversLabelled(ctx, { 'propr-plugin': PLUGIN_LABEL, 'propr-provisioning-id': input.provisioningId });
+  for (const server of servers) {
+    if (!ownedBy(server, input.provisioningId)) {
+      ctx.log.warn('Not deleting a server whose labels name another provisioning', { serverId: server.id });
+      continue;
+    }
+    await providerRequest(ctx, service, `${API}/servers/${server.id}`, { method: 'DELETE' }, [404]);
+  }
+}
+
+const PROPR_TAGS = ['propr-instance', 'propr-provisioning-id', 'propr-runner'] as const;
+
+export async function listServers(input: PluginRunnerListInput, ctx: PluginContext): Promise<PluginRunnerListResult> {
+  const servers = await serversLabelled(ctx, { 'propr-plugin': PLUGIN_LABEL, 'propr-instance': input.instance });
+  return {
+    machines: servers.map(server => ({
+      machineId: String(server.id),
+      tags: Object.fromEntries(PROPR_TAGS.filter(key => server.labels[key] !== undefined).map(key => [key, server.labels[key]])),
+      state: machineState(server.status),
+    })),
+  };
+}
+
+/** The hourly price of a server type in a location, from the API's prices (EUR, without VAT), in USD at the plugin's rate. */
+export async function serverPrice(input: PluginRunnerPriceInput, ctx: PluginContext): Promise<PluginRunnerPriceResult | null> {
+  if (!SLUG.test(input.size)) return null;
+  const { body } = await providerRequest<{ server_types?: HetznerServerType[] }>(ctx, service, `${API}/server_types?name=${encodeURIComponent(input.size)}`);
+  const type = body?.server_types?.find(entry => entry.name === input.size);
+  const price = type?.prices?.find(entry => !input.region || entry.location === input.region);
+  const net = Number(price?.price_hourly?.net);
+  if (!Number.isFinite(net) || net < 0) return null;
+  const rate = typeof ctx.settings.usdPerEur === 'number' && ctx.settings.usdPerEur > 0 ? ctx.settings.usdPerEur : DEFAULT_USD_PER_EUR;
+  return { perHourUsd: Math.round(net * rate * 1e6) / 1e6 };
+}
+
+export async function locationChoices(ctx: PluginContext): Promise<PluginSettingOption[]> {
+  const { body } = await providerRequest<{ locations?: { name?: unknown; city?: unknown; country?: unknown }[] }>(ctx, service, `${API}/locations`);
+  return (body?.locations ?? []).filter(l => typeof l.name === 'string' && SLUG.test(l.name))
+    .map(l => ({ value: String(l.name), label: `${String(l.name)}${typeof l.city === 'string' ? ` (${l.city}${typeof l.country === 'string' ? `, ${l.country}` : ''})` : ''}` }));
+}
+
+export async function serverTypeChoices(ctx: PluginContext): Promise<PluginSettingOption[]> {
+  const { body } = await providerRequest<{ server_types?: HetznerServerType[] }>(ctx, service, `${API}/server_types?per_page=50`);
+  return (body?.server_types ?? []).filter(t => typeof t.name === 'string' && SLUG.test(t.name) && !t.deprecated)
+    .map(t => ({ value: t.name, label: `${t.name}: ${t.cores} vCPU, ${t.memory} GB` }));
+}
