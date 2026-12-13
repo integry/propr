@@ -224,6 +224,26 @@ export class ProviderMachineStore {
     }
 
     /**
+     * Retire a replaced provider's machine after its last run. Lock the same row
+     * claim() updates before testing claims, so an overlapping claim either wins
+     * and drains or sees 'destroying'. A provision lease may still create a
+     * billable machine: wait for its result or expiry before invoking destroy.
+     */
+    async markReplacedDestroying(provisioningId: string, lapseMs: number): Promise<boolean> {
+        return this.database.transaction(async trx => {
+            const key = { provisioning_id: provisioningId };
+            const row = await trx<MachineRow>('runner_provider_machines').where(key).forUpdate().first('state', 'next_attempt_at');
+            if (!row || row.state === 'destroying' || row.state === 'destroyed') return false;
+            const now = this.now();
+            if (row.state === 'provisioning' && Number(row.next_attempt_at) > now) return false;
+            if (await trx('runner_provider_claims').where(key).where('renewed_at', '>=', now - lapseMs).first('claim_id')) return false;
+            const updated = await trx('runner_provider_machines').where({ ...key, state: row.state })
+                .update({ state: 'destroying', destroy_reason: 'runner_removed', next_attempt_at: null, updated_at: now });
+            return updated === 1;
+        });
+    }
+
+    /**
      * Take provision attempt `attempt` of a machine still provisioning, as
      * read (`provision_attempts` one less, `next_attempt_at` unchanged), and
      * hold it until `leaseUntil`: another worker's pass leaves the machine

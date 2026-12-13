@@ -63,6 +63,11 @@ export {
 
 interface Waiter { runner: string; signal?: AbortSignal }
 
+// The runner name can be reused for a different service. The machine's owner cannot.
+function belongsToProvider(machine: ProviderMachine, target: ProviderRunnerTarget): boolean {
+    return machine.pluginId === target.config.plugin && machine.providerId === target.provider.id;
+}
+
 export class RunnerProviderController {
     readonly store: ProviderMachineStore;
     readonly deps: RunnerProviderControllerDeps;
@@ -151,8 +156,10 @@ export class RunnerProviderController {
                 const availability = await this.refreshAvailability(target);
                 if (!availability.usable) throw new ProviderRunnerUnavailableError(runner, availability.reason ?? 'its plugin is unavailable');
                 signal?.throwIfAborted();
-                // A ready machine whose runner is not connected now cannot run anything: it is skipped.
-                const claimed = await this.store.claim(runner, target.runsPerMachine, this.lapseMs, machine => runnerConnected(this.deps, machine));
+                // A configuration change can precede the next pass: only claim connected
+                // machines of the current service, even while the old service drains.
+                const claimed = await this.store.claim(runner, target.runsPerMachine, this.lapseMs,
+                    async machine => belongsToProvider(machine, target) && runnerConnected(this.deps, machine));
                 if (claimed) return { ...claimed, waitedMs: this.now() - started };
                 this.kick();
                 // Until a machine of the runner becomes ready, the poll interval passes or the signal aborts.
@@ -202,7 +209,7 @@ export class RunnerProviderController {
         const byRunner = new Map(targets.map(target => [target.definition.id, target]));
         for (const target of targets) await this.refreshAvailability(target);
         // A missing manifest or invalid configuration blocks placement, not ownership.
-        // Destroy only when the provider runner definition itself was removed.
+        // Only a removed definition or a valid replacement retires its previous machines.
         const unavailable = new Set(invalid.map(({ definition }) => definition.id));
         const live = await this.store.live();
         this.liveness.prune(live.map(machine => machine.provisioningId));
@@ -210,6 +217,14 @@ export class RunnerProviderController {
             const target = byRunner.get(machine.runner);
             if (!target) {
                 if (machine.state !== 'destroying' && !unavailable.has(machine.runner)) await this.destroy(machine, 'runner_removed');
+                continue;
+            }
+            if (!belongsToProvider(machine, target)) {
+                // Let any run or in-flight provision finish, but never retry, inspect or place
+                // this machine through the replacement service.
+                if (machine.state !== 'destroying' && await this.store.markReplacedDestroying(machine.provisioningId, this.lapseMs)) {
+                    await this.destroyMarked(machine, 'runner_removed');
+                }
                 continue;
             }
             await this.reconcile(machine, target);
@@ -300,7 +315,7 @@ export class RunnerProviderController {
         if (now - machine.idleSince < target.config.idleMs) return;
         // `minWarm` keeps host machines only: an ephemeral machine never used goes once idle.
         if (machine.mode === 'host') {
-            const live = (await this.store.live(machine.runner)).filter(m => m.state !== 'destroying');
+            const live = (await this.store.live(machine.runner)).filter(m => m.state !== 'destroying' && belongsToProvider(m, target));
             if (live.length <= target.config.minWarm) return;
         }
         // A run may have claimed it since the reads above: only a machine still idle and unused, with no live claim, is destroyed.
@@ -312,7 +327,7 @@ export class RunnerProviderController {
     private async scale(target: ProviderRunnerTarget): Promise<void> {
         const runner = target.definition.id;
         if (!this.availabilityOf(runner).usable) return;
-        const live = (await this.store.live(runner)).filter(m => m.state !== 'destroying');
+        const live = (await this.store.live(runner)).filter(m => m.state !== 'destroying' && belongsToProvider(m, target));
         const claims = await this.store.claimCounts(live.map(m => m.provisioningId), this.lapseMs);
         // Room on machines that are up, and on those still coming up.
         const room = live.reduce((sum, machine) => {
@@ -441,9 +456,9 @@ export class RunnerProviderController {
     }
 
     private async attemptDestroy(machine: ProviderMachine): Promise<void> {
-        const { targets } = await this.targets();
         const manifest = await this.deps.manifest(machine.pluginId).catch(() => undefined);
-        const provider = targets.find(t => t.definition.id === machine.runner)?.provider ?? manifest?.contributes.runnerProviders.find(p => p.id === machine.providerId);
+        const provider = manifest?.id === machine.pluginId
+            ? manifest.contributes.runnerProviders.find(p => p.id === machine.providerId) : undefined;
         const attempt = machine.destroyAttempts + 1;
         const now = this.now();
         let error: string | null = null;
@@ -497,7 +512,7 @@ export class RunnerProviderController {
                 const provisioningId = entry.tags['propr-provisioning-id'];
                 const tracked = provisioningId ? await this.store.get(provisioningId) : null;
                 if (tracked && tracked.state !== 'destroyed') {
-                    if (tracked.state === 'provisioning' && !tracked.machineId) await this.started(tracked, entry.machineId, tracked.runnerId);
+                    if (tracked.state === 'provisioning' && !tracked.machineId && belongsToProvider(tracked, target)) await this.started(tracked, entry.machineId, tracked.runnerId);
                     continue;
                 }
                 if (entry.state === 'gone') continue;

@@ -41,11 +41,20 @@ interface Harness {
   restart(): RunnerProviderController;
 }
 
+async function invokeFake(fake: FakeRunnerProvider, handler: string, input: PluginHandlerInput, secrets: readonly string[] = []): Promise<PluginHandlerRun> {
+  const kit = createTestPluginContext({ secretInputs: secrets });
+  try {
+    const result = await fake.handlers[handler as keyof FakeRunnerProvider['handlers']](input, kit.ctx);
+    return { outcome: 'succeeded', timedOut: false, durationMs: 1, error: null, logs: kit.logs, ...(result === undefined ? {} : { result: result as never }) };
+  } catch (error) {
+    return { outcome: 'failed', timedOut: false, durationMs: 1, error: (error as Error).message, logs: kit.logs };
+  }
+}
+
 async function harness(t: TestContext, options: { mode?: 'host' | 'ephemeral'; definitions?: AgentRunnerDefinition[]; environment?: NodeJS.ProcessEnv; database?: Knex; fake?: FakeRunnerProvider } = {}): Promise<Harness> {
   const database = options.database ?? knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
   if (!options.database) {
     await machinesMigration(database);
-    t.after(() => database.destroy());
   }
   const fake = options.fake ?? createFakeRunnerProvider();
   const manifest = manifestOf(options.mode ?? 'host');
@@ -62,13 +71,7 @@ async function harness(t: TestContext, options: { mode?: 'host' | 'ephemeral'; d
     manifest: async id => (id === manifest.id ? manifest : undefined),
     invoke: async (_plugin, handler, input, secrets = []): Promise<PluginHandlerRun> => {
       invocations.push({ handler, input, secrets });
-      const kit = createTestPluginContext({ secretInputs: secrets });
-      try {
-        const result = await fake.handlers[handler as keyof FakeRunnerProvider['handlers']](input, kit.ctx);
-        return { outcome: 'succeeded', timedOut: false, durationMs: 1, error: null, logs: kit.logs, ...(result === undefined ? {} : { result: result as never }) };
-      } catch (error) {
-        return { outcome: 'failed', timedOut: false, durationMs: 1, error: (error as Error).message, logs: kit.logs };
-      }
+      return invokeFake(fake, handler, input, secrets);
     },
     pluginHealth: async () => ({ ...health }),
     createMachineRunner: async ({ id }) => { runners.set(id, { state: 'pending', connected: false }); const token = `prre_${id}.${tokens.length}`; tokens.push(token); return { token }; },
@@ -87,6 +90,7 @@ async function harness(t: TestContext, options: { mode?: 'host' | 'ephemeral'; d
     },
     restart() { h.controller = build(); return h.controller; },
   };
+  if (!options.database) t.after(async () => { await h.controller.stop(); await database.destroy(); });
   return h;
 }
 
@@ -466,6 +470,117 @@ test('a manifest outage blocks placement without retiring a claimed host; explic
   await h.controller.tick();
   assert.equal((await h.controller.store.get(machine.provisioningId))?.destroyReason, 'runner_removed');
   assert.equal(h.fake.machines.size, 0);
+});
+
+// Keep two independent machine services: an idempotent destroy on the wrong one
+// succeeds without removing the original machine.
+function replaceProvider(h: Harness, plugin = 'acme-cloud', provider = 'job') {
+  const replacement = createFakeRunnerProvider({ machineIdPrefix: 'other-' });
+  const origin = manifestOf('host');
+  const vm = origin.contributes.runnerProviders[0];
+  const next = { ...vm, id: provider, handlers: { ...vm.handlers, destroy: 'destroyReplacement' } };
+  const manifest = { ...origin, id: plugin, contributes: { ...origin.contributes, runnerProviders: plugin === origin.id ? [vm, next] : [next] } };
+  h.definitions[0] = definition({ plugin, provider, maxMachines: 1, 'provider.region': 'us' });
+  const { invoke } = h.controller.deps;
+  h.controller.deps.manifest = async id => id === plugin ? manifest : id === origin.id ? origin : undefined;
+  h.controller.deps.invoke = (id, handler, input, secrets) => {
+    if (id === plugin && 'provider' in input && input.provider === provider) {
+      return invokeFake(replacement, handler === 'destroyReplacement' ? 'destroy' : handler, input, secrets);
+    }
+    return invoke(id, handler, input, secrets);
+  };
+  return replacement;
+}
+
+test('replacing a provider destroys an idle host on its original service with its saved settings', async t => {
+  const h = await harness(t, { definitions: [definition({ minWarm: 1 })] });
+  await h.controller.tick();
+  await h.join();
+  const [machine] = await h.controller.store.live();
+  const next = replaceProvider(h);
+  h.clock.now += 121_000;
+  await h.controller.tick();
+  assert.equal(h.fake.machines.size, 0);
+  assert.deepEqual(h.fake.calls.find(c => c.role === 'destroy')?.input, {
+    kind: 'runner_destroy', provider: 'vm', provisioningId: machine.provisioningId, machineId: machine.machineId,
+    settings: { size: 'small', region: 'eu' }, attempt: 1,
+  });
+  assert.equal(next.calls.length, 0);
+  assert.equal((await h.controller.store.get(machine.provisioningId))?.state, 'destroyed');
+});
+
+test('a different plugin with the same provider id cannot service a starting machine; a missing origin retries and holds both slots', async t => {
+  const h = await harness(t, { definitions: [definition({ minWarm: 1 })] });
+  await h.controller.tick();
+  const [machine] = await h.controller.store.live();
+  const next = replaceProvider(h, 'other-cloud', 'vm');
+  const { manifest } = h.controller.deps;
+  h.controller.deps.manifest = async id => id === 'acme-cloud' ? undefined : manifest(id);
+  h.definitions[0].settings = { ...h.definitions[0].settings, minWarm: 1 };
+  await h.controller.tick();
+  const [pending] = await h.controller.store.live();
+  assert.equal(pending.state, 'destroying');
+  assert.match(pending.lastError!, /acme-cloud.*vm/);
+  assert.deepEqual([pending.slot, pending.instanceSlot], [machine.slot, machine.instanceSlot]);
+  assert.equal(next.calls.length, 0, 'no status, destroy or replacement while the only slot is occupied');
+  assert.equal(h.fake.machines.size, 1);
+  h.controller.deps.manifest = manifest;
+  h.clock.now = pending.nextAttemptAt!;
+  await h.controller.tick();
+  assert.equal(h.fake.machines.size, 0);
+  assert.equal((await h.controller.store.get(machine.provisioningId))?.state, 'destroyed');
+  assert.deepEqual(next.calls.map(c => c.role), ['provision']);
+});
+
+test('a replaced host drains live claims but accepts no new ones, even before the next pass', async t => {
+  const h = await harness(t, { definitions: [definition({ minWarm: 1, runsPerMachine: 2 })] });
+  await h.controller.tick();
+  await h.join();
+  const first = await h.controller.acquire('cloud');
+  const next = replaceProvider(h);
+  h.definitions[0].settings = { ...h.definitions[0].settings, maxMachines: 2, runsPerMachine: 2 };
+  const waiting = h.controller.acquire('cloud', { pollMs: 20, signal: AbortSignal.timeout(3_000) });
+  await until(() => next.machines.size === 1 || !h.controller.waiting('cloud'), 'the replacement');
+  assert.equal(next.machines.size, 1);
+  assert.equal(h.fake.machines.size, 1);
+  await h.join();
+  const second = await waiting;
+  assert.equal(second.machine.providerId, 'job');
+  await h.controller.release(first.claimId);
+  await h.controller.tick();
+  assert.equal(h.fake.machines.size, 0);
+  assert.equal(next.machines.size, 1);
+});
+
+test('a provider switch during a provision lease cannot lose the machine or retry it on the new service', async t => {
+  const h = await harness(t, { definitions: [definition({ minWarm: 1, maxMachines: 1 })] });
+  h.fake.loseNextProvisionReply();
+  h.fake.failNext('list');
+  let open!: () => void;
+  const gate = new Promise<void>(resolve => { open = resolve; });
+  const provision = h.fake.handlers.provision;
+  h.fake.handlers.provision = async (input, ctx) => { await gate; return provision(input, ctx); };
+  const first = h.controller.tick();
+  await until(() => h.invocations.some(i => i.handler === 'provision'), 'the in-flight call');
+  const second = h.restart();
+  const next = replaceProvider(h);
+  const [machine] = await second.store.live();
+  try {
+    await second.tick();
+    assert.equal((await second.store.get(machine.provisioningId))?.state, 'provisioning');
+    assert.equal(h.fake.calls.some(c => c.role === 'destroy'), false);
+  } finally { open(); await first; }
+  assert.equal(h.fake.machines.size, 1);
+  next.addForeignMachine({ machineId: 'unrelated', tags: { 'propr-instance': 'test-instance', 'propr-provisioning-id': machine.provisioningId } });
+  await second.reapOrphans();
+  assert.equal((await second.store.get(machine.provisioningId))?.machineId, null, 'a different service cannot supply its id');
+  h.clock.now = (await second.store.get(machine.provisioningId))!.nextAttemptAt!;
+  await second.tick();
+  assert.equal(h.fake.machines.size, 0);
+  assert.equal(next.machines.has('unrelated'), true);
+  assert.equal(next.calls.some(c => c.role !== 'list'), false);
+  assert.equal(h.tokens.length, 1);
+  assert.equal((await second.store.get(machine.provisioningId))?.state, 'destroyed');
 });
 
 test('a waiter rechecks a disabled runner when a machine joins', async t => {
