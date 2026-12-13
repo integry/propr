@@ -25,6 +25,7 @@ test('slash commands bind the current live target/labels and replay the same com
     let current = { id: 21, state: 'closed', labels: ['Build', 'base-main'] };
     const call = (commentId: number, instruction: string) => tryReservePluginCommand({
         ...target, userId: '1', triggeringLabel: 'Build', primaryLabels: ['Build'], issueId: 21, commentId,
+        issueBodySnapshot: { body: `Body authorized by ${commentId}` }, issueUpdatesSince: 1_000 * commentId,
         readIssue: async () => current, pluginCommand: { ...command, instruction },
     }, db);
     assert.equal(await call(11, 'closed'), 'busy');
@@ -37,6 +38,9 @@ test('slash commands bind the current live target/labels and replay the same com
     const data = JSON.parse((await db('issue_dispatch_jobs').first()).payload);
     assert.deepEqual(data.durableRouteLabels, ['Build', 'base-main']);
     assert.equal(data.pluginCommand.instruction, 'accepted');
+    assert.equal(data.pollingOnly, false, 'a command delivered by webhook must retain event intake');
+    assert.deepEqual(data.issueBodySnapshot, { body: 'Body authorized by 11' }, 'the delivery-time body, not one read at dispatch');
+    assert.equal(data.issueUpdatesSince, 11_000);
     assert.equal(data.userId, '1');
 });
 test('SDK dedupes the same delivery, call and issue across retries while keeping two calls or deliveries distinct', async t => {

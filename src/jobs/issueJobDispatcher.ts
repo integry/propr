@@ -10,11 +10,15 @@ import {
     type RunReceiptFence, type TriggerLabelEvent, type IssueCommandSettlement, type RepoValidationResult, type IssueJobData, type JobResult,
 } from '@propr/core';
 import { resolveCurrentRun, receiptFence, recordAcceptedRun } from './issueRetryRunSelection.js';
+import { issueUpdateFields } from './issueJob/updateBoundary.js';
 import { commitMatrix, firstDeliveryMarkers, handleDispatchFailure, isDuplicatePoll, skipClaimedDelivery } from './issueDispatchFailure.js';
 import { isReasoningLevelLabel, parseReasoningLevelFromLabels } from '@propr/shared';
 
 interface CurrentIssueData {
-    data: { labels: Array<{ name: string }> };
+    data: {
+        body?: string | null;
+        labels: Array<{ name: string }>;
+    };
 }
 
 interface BaseToProcess {
@@ -211,11 +215,7 @@ async function resolveDispatchTargets(
     for (const label of llmLabels) {
         const llmPart = label.substring('llm-'.length);
         const resolution = await deps.resolveLlmLabel(llmPart, { requireConfiguredAgent: true });
-        agentModelsToProcess.push({
-            agentAlias: resolution.agentAlias,
-            model: resolution.model,
-            label
-        });
+        agentModelsToProcess.push({ agentAlias: resolution.agentAlias, model: resolution.model, label });
         correlatedLogger.debug({
             label,
             resolvedAgent: resolution.agentAlias,
@@ -230,11 +230,7 @@ async function resolveDispatchTargets(
     for (const label of customLabelMatches) {
         const resolution = await deps.resolveCustomLabel(label);
         if (!resolution) continue;
-        agentModelsToProcess.push({
-            agentAlias: resolution.agentAlias,
-            model: resolution.model,
-            label
-        });
+        agentModelsToProcess.push({ agentAlias: resolution.agentAlias, model: resolution.model, label });
         correlatedLogger.debug({
             label,
             resolvedAgent: resolution.agentAlias,
@@ -496,7 +492,9 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
             { currentIssueData: routing, repoValidation, issueNumber: issueRef.number, repository: `${issueRef.repoOwner}/${issueRef.repoName}` }, deps, correlatedLogger,
         );
 
-        issueRef.dispatchIssueLabels = await firstDispatchLabels(job, storedData, currentIssueData, deps);
+        // Persist the same boundary before the first child, so a partially retried matrix cannot switch intake policy.
+        const updates = issueUpdateFields(issueRef, job.timestamp, currentIssueData.data.body);
+        issueRef.dispatchIssueLabels = await firstDispatchLabels(job, { ...storedData, ...updates }, currentIssueData, deps);
         const children: RetryRunChild[] = [];
         // Explicit parent link from an orchestrating goal (#3480); never inferred from timing.
         const parentLink = admissionParentLink(currentIssueData, issueRef);
@@ -513,6 +511,7 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
                     isChildJob: true,
                     // A retried dispatch keeps its job ID so re-added children remain siblings.
                     dispatchId: jobId ?? correlationId,
+                    ...updates,
                     issuePayload: currentIssueData.data as unknown as Record<string, unknown>,
                     repoPayload: repoValidation.repoData as unknown as Record<string, unknown>,
                     ...parentLink,

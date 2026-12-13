@@ -9,8 +9,12 @@ const recordPushedBranch = mock.fn(noOp);
 const log = { debug() {}, info() {}, warn() {}, error() {} };
 let branchName = 'propr/42-fix';
 
+await mock.module('../src/jobs/issueJob/config.js', { namedExports: { redisClient: {} } });
 await mock.module('@propr/core', { namedExports: {
     db: noOp,
+    readAgentIntakeSkipBlocker: async () => null, readIssueUpdates: async () => [], retainIssueUpdateDrain: noOp, releaseIssueUpdateDrain: noOp,
+    drainIssueUpdatesToPullRequest: async () => [], directIssueUpdateToPullRequest: noOp,
+    isAuthorizedIssueUpdateComment: async () => false, resolveIssueUpdateOrder: noOp,
     materializeSubmissionAttachments: noOp,
     createWorktreeForIssue: async () => ({ worktreePath: `/worktrees/${branchName}`, branchName }),
     pushBranch,

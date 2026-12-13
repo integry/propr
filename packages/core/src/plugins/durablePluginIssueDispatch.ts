@@ -6,6 +6,7 @@ import { readIssueDispatchMode } from '../queue/issueDispatchCutover.js';
 import { issueDispatchLedger } from '../queue/issueDispatchLedger.js';
 import { githubDispatchIdentity, reserveIssueIngress } from '../services/issueDispatchIngress.js';
 import type { PluginCommandRun } from './pluginCommands.js';
+import type { IssueJobData } from '../queue/taskQueue.types.js';
 
 type Coordinates = { repoOwner: string; repoName: string; number: number };
 type Issue = { id?: number; state: string; labels: string[]; pull_request?: unknown };
@@ -13,8 +14,8 @@ type Issue = { id?: number; state: string; labels: string[]; pull_request?: unkn
 class IneligibleCommand extends Error {}
 
 export async function tryReservePluginCommand({
-    issueId, commentId, userId, triggeringLabel, pluginCommand, readIssue, primaryLabels, ...target
-}: Coordinates & {
+    issueId, commentId, userId, triggeringLabel, pluginCommand, readIssue, primaryLabels, issueBodySnapshot, issueUpdatesSince, ...target
+}: Coordinates & Partial<Pick<IssueJobData, 'issueBodySnapshot' | 'issueUpdatesSince'>> & {
     issueId: number; commentId: number; userId: string; triggeringLabel: string; pluginCommand: PluginCommandRun; primaryLabels: string[]; readIssue: () => Promise<Issue>;
 }, database = db) {
     const mode = await readIssueDispatchMode(database);
@@ -27,7 +28,10 @@ export async function tryReservePluginCommand({
         || primaryLabels.some(label => ['processing', 'done', 'cancelled'].some(suffix => current.labels.includes(`${label}-${suffix}`)));
     const receipt = await reserveIssueIngress(ledger, {
         issueId, observedGeneration, source: { kind: 'plugin', commandIntent: `comment:${commentId}` },
-        data: { ...target, userId, triggeringLabel, pluginCommand, durableRouteLabels: current.labels, durableLabels: { add: [triggeringLabel] } },
+        // A comment command was delivered by event intake, even if a polling worker later runs its matrix.
+        // The body the command's delivery carried is the authorized scope, not one read at dispatch.
+        data: { ...target, userId, triggeringLabel, pluginCommand, pollingOnly: false,
+            ...(issueBodySnapshot ? { issueBodySnapshot } : {}), ...(issueUpdatesSince !== undefined ? { issueUpdatesSince } : {}), durableRouteLabels: current.labels, durableLabels: { add: [triggeringLabel] } },
         validate: async () => { if (ineligible) throw new IneligibleCommand(); },
     }).catch((error: unknown) => {
         if (error instanceof IneligibleCommand) return { outcome: 'busy' as const };
