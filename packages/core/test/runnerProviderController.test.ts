@@ -207,6 +207,110 @@ test('an ephemeral machine runs one run and is destroyed when it ends', async t 
   assert.equal(h.fake.machines.size, 0);
 });
 
+test('an ephemeral machine whose run stopped waiting before it joined is destroyed once idle', async t => {
+  const h = await harness(t, { mode: 'ephemeral' });
+  const aborts = new AbortController();
+  const acquiring = h.controller.acquire('cloud', { pollMs: 10, signal: aborts.signal }).catch(error => error);
+  await until(() => h.fake.machines.size === 1, 'the machine');
+  // The run is stopped before the machine's runner joins: nobody will claim the machine.
+  aborts.abort();
+  await acquiring;
+  await h.join();
+  const [machine] = await h.controller.store.live();
+  assert.equal(machine.state, 'ready');
+  assert.equal(machine.runId, null);
+  h.clock.now += 60_000;
+  await h.controller.tick();
+  assert.equal((await h.controller.store.get(machine.provisioningId))?.state, 'ready', 'not idle long enough yet');
+  h.clock.now += 61_000;
+  await h.controller.tick();
+  const row = await h.controller.store.get(machine.provisioningId);
+  assert.equal(row?.state, 'destroyed');
+  assert.equal(row?.destroyReason, 'idle');
+  assert.equal(row?.slot, null, 'its slots are freed');
+  assert.equal(h.fake.machines.size, 0);
+  assert.deepEqual(h.retired, [machine.runnerId]);
+});
+
+test('an unused ephemeral machine claimed after the idle check is not destroyed', async t => {
+  const h = await harness(t, { mode: 'ephemeral' });
+  const aborts = new AbortController();
+  const acquiring = h.controller.acquire('cloud', { pollMs: 10, signal: aborts.signal }).catch(error => error);
+  await until(() => h.fake.machines.size === 1, 'the machine');
+  aborts.abort();
+  await acquiring;
+  await h.join();
+  await h.controller.stop();
+  h.clock.now += 121_000;
+  const [stale] = await h.controller.store.live();
+  // A run claims the machine between the idle check's reads and its destroy.
+  const claimed = await h.controller.store.claim('cloud', 1, 5 * 60_000);
+  assert.ok(claimed);
+  const [target] = (await h.controller.targets()).targets;
+  await (h.controller as unknown as { reconcileReady(machine: ProviderMachine, target: unknown): Promise<void> }).reconcileReady(stale, target);
+  assert.equal(await h.controller.store.markIdleDestroying(stale.provisioningId, h.clock.now, 0), false, 'a used machine is never marked idle, even with its claim lapsed');
+  assert.equal((await h.controller.store.get(stale.provisioningId))?.state, 'ready', 'the claimed machine is kept for its run');
+  assert.equal(h.invocations.filter(i => i.handler === 'destroy').length, 0);
+});
+
+test('a ready machine whose runner disconnected and the service reports gone takes no runs and is replaced', async t => {
+  const h = await harness(t);
+  const first = await (async () => {
+    const acquiring = h.controller.acquire('cloud', { pollMs: 10 });
+    await until(() => h.fake.machines.size === 1, 'the machine');
+    await h.join();
+    return acquiring;
+  })();
+  await h.controller.release(first.claimId);
+  const dead = first.machine;
+  // The service lost the machine: its runner is still active but no longer connected.
+  h.runners.set(dead.runnerId!, { state: 'active', connected: false });
+  h.fake.setState(dead.machineId!, 'gone');
+  h.fake.machines.delete(dead.machineId!);
+  let resolved = false;
+  const next = h.controller.acquire('cloud', { pollMs: 10 }).then(value => { resolved = true; return value; });
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(resolved, false, 'the run is not placed on the disconnected machine');
+  h.clock.now += 61_000;
+  await h.controller.tick();
+  const row = await h.controller.store.get(dead.provisioningId);
+  assert.equal(row?.state, 'destroyed');
+  assert.equal(row?.destroyReason, 'failed');
+  assert.ok(h.retired.includes(dead.runnerId!));
+  await until(async () => (await h.controller.store.live()).some(m => m.provisioningId !== dead.provisioningId), 'a replacement machine');
+  await h.join();
+  const placed = await next;
+  assert.notEqual(placed.machine.provisioningId, dead.provisioningId, 'the waiting run gets the new machine');
+});
+
+test('a ready machine whose runner stays disconnected is skipped, replaced, and destroyed after the join timeout', async t => {
+  const h = await harness(t);
+  const acquiring = h.controller.acquire('cloud', { pollMs: 10 });
+  await until(() => h.fake.machines.size === 1, 'the machine');
+  await h.join();
+  const first = await acquiring;
+  await h.controller.release(first.claimId);
+  const stuck = first.machine;
+  // The service still reports it running, but its runner is gone.
+  h.runners.set(stuck.runnerId!, { state: 'active', connected: false });
+  await h.controller.tick();
+  assert.equal((await h.controller.store.get(stuck.provisioningId))?.state, 'ready', 'within the grace period it is kept');
+  assert.equal(await h.controller.store.claim('cloud', 1, 5 * 60_000, async () => false), null, 'claim skips a machine refused by accept');
+  const next = h.controller.acquire('cloud', { pollMs: 10 });
+  await until(() => h.fake.machines.size === 2, 'a replacement: the disconnected machine has no room');
+  // Only the new machine joins; the stuck one stays disconnected.
+  const replacement = (await h.controller.store.live()).find(m => m.provisioningId !== stuck.provisioningId)!;
+  await h.join(replacement.provisioningId);
+  const placed = await next;
+  assert.notEqual(placed.machine.provisioningId, stuck.provisioningId);
+  h.clock.now += 301_000;
+  await h.controller.tick();
+  const row = await h.controller.store.get(stuck.provisioningId);
+  assert.equal(row?.state, 'destroyed');
+  assert.equal(row?.destroyReason, 'failed');
+  assert.equal((await h.controller.store.get(placed.machine.provisioningId))?.state, 'ready', 'the connected machine running a run is kept');
+});
+
 test('two runs waiting when one ephemeral machine joins: only one claims it, the other keeps waiting', async t => {
   const h = await harness(t, { mode: 'ephemeral', definitions: [definition({ maxMachines: 1 })] });
   const aborts = new AbortController();

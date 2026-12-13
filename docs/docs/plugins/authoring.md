@@ -369,8 +369,11 @@ it is under its maximum, core mints a one-time enrolment token and calls
 `provision`. The machine is ready when its runner joins, not when the handler
 returns; until then the run waits with the startup step "Starting a machine",
 and the wait is reported as its `provisioningMs`. Core calls `destroy` when a
-host machine was idle past the limit, an ephemeral run ended, the join did not
-happen in time and when the machine's runner is revoked, and a periodic `list`
+host machine (or an ephemeral machine that never got a run) was idle past the
+limit, an ephemeral run ended, the join did not happen in time, the machine's
+runner is revoked, and when a ready machine's runner disconnected and `status`
+reports it `failed` or `gone` (or it stays disconnected past the join timeout).
+A periodic `list`
 finds machines the instance no longer tracks and destroys them.
 
 | Handler | Input `kind` | Returns |

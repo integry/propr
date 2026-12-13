@@ -162,14 +162,17 @@ export class ProviderMachineStore {
     /**
      * Claim a place on a ready machine of `runner` for one run: an ephemeral
      * machine once only (its `run_id`), a host machine while it has fewer than
-     * `runsPerMachine` live claims. Null when none has room.
+     * `runsPerMachine` live claims. Null when none has room. `accept`, when
+     * given, is asked right before each candidate is claimed: a machine it
+     * refuses (its runner disconnected) is skipped.
      */
-    async claim(runner: string, runsPerMachine: number, lapseMs: number): Promise<{ machine: ProviderMachine; claimId: string } | null> {
+    async claim(runner: string, runsPerMachine: number, lapseMs: number, accept?: (machine: ProviderMachine) => Promise<boolean>): Promise<{ machine: ProviderMachine; claimId: string } | null> {
         const ready = (await this.live(runner)).filter(machine => machine.state === 'ready' && (machine.mode === 'host' || machine.runId === null));
         const counts = await this.claimCounts(ready.map(m => m.provisioningId), lapseMs);
         // Least loaded first, so runs spread over the machines that are up.
         ready.sort((a, b) => (counts.get(a.provisioningId) ?? 0) - (counts.get(b.provisioningId) ?? 0));
         for (const machine of ready) {
+            if (accept && !await accept(machine)) continue;
             const claimId = `pc-${randomUUID()}`;
             const now = this.now();
             if (machine.mode === 'ephemeral') {
@@ -199,10 +202,12 @@ export class ProviderMachineStore {
     }
 
     /**
-     * Mark a host machine `destroying` for being idle, only if it still is:
-     * ready, idle since at most `idleBefore` and without a live claim. A
-     * claim clears `idle_since` in the same transaction it is inserted in,
-     * so a run placed after the caller's checks makes this match no row.
+     * Mark a machine `destroying` for being idle, only if it still is:
+     * ready, idle since at most `idleBefore`, never used by a run (`run_id`
+     * null: an ephemeral machine that got a run is destroyed when it ends)
+     * and without a live claim. A claim clears `idle_since` (and sets an
+     * ephemeral machine's `run_id`) in the same transaction it is inserted
+     * in, so a run placed after the caller's checks makes this match no row.
      */
     async markIdleDestroying(provisioningId: string, idleBefore: number, lapseMs: number): Promise<boolean> {
         const now = this.now();
@@ -210,7 +215,7 @@ export class ProviderMachineStore {
             const count = await trx('runner_provider_claims').where({ provisioning_id: provisioningId }).where('renewed_at', '>=', now - lapseMs).count({ count: '*' }).first() as { count: number | string } | undefined;
             if (Number(count?.count ?? 0) > 0) return false;
             const updated = await trx('runner_provider_machines').where({ provisioning_id: provisioningId, state: 'ready' })
-                .whereNotNull('idle_since').where('idle_since', '<=', idleBefore)
+                .whereNull('run_id').whereNotNull('idle_since').where('idle_since', '<=', idleBefore)
                 .update({ state: 'destroying', destroy_reason: 'idle', next_attempt_at: null, updated_at: now });
             return updated === 1;
         });

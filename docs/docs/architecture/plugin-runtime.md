@@ -693,8 +693,13 @@ starts waiting or ends:
 4. *Scale down.* A host machine with no live claim records when it became idle
    and is destroyed after `idleSeconds` while more than `minWarm` remain. An
    ephemeral machine is destroyed as soon as its run's claim is released (or
-   lapsed). A machine whose runner was revoked or deleted, or whose runner
-   definition is gone, is destroyed.
+   lapsed), and one that never got a run (the run stopped waiting before it
+   joined) is destroyed after `idleSeconds`. A machine whose runner was revoked
+   or deleted, or whose runner definition is gone, is destroyed.
+   *Lost machines.* A `ready` machine whose runner is no longer connected takes
+   no new runs and leaves no room, so waiting runs get a replacement. `status`
+   is asked at most once a minute; `failed` or `gone` destroys it, as does
+   staying disconnected longer than `joinTimeoutSeconds`.
 5. *Destroy.* The machine moves to `destroying` (no new runs) and `destroy` is
    called; on success it is `destroyed`, its slots are freed and its runner is
    revoked and deleted. A failure is retried with backoff (30 seconds doubling,

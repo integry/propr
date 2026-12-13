@@ -19,8 +19,10 @@
  *   lost, it asks `list` for a machine tagged with that id and adopts it.
  * - Destroy: when a machine's runner does not join within `joinTimeoutSeconds`,
  *   a host machine was idle for `idleSeconds` (above `minWarm`), an ephemeral
- *   machine's run ended, its runner was revoked, or the runner definition was
- *   removed. A failed `destroy` is retried with backoff and surfaced to the
+ *   machine's run ended or it was idle for `idleSeconds` without getting a
+ *   run, its runner was revoked, a ready machine's runner disconnected and
+ *   the service reports it failed or gone (or it stayed disconnected past the
+ *   join timeout), or the runner definition was removed. A failed `destroy` is retried with backoff and surfaced to the
  *   operators, since a machine not destroyed keeps costing money.
  * - Orphans: a periodic `list` finds machines tagged with this instance that
  *   it no longer tracks and destroys them. A machine whose tags do not name
@@ -36,7 +38,7 @@
 import { EventEmitter } from 'node:events';
 import {
     PLUGIN_PROVIDER_AGENT_RUNTIME, PROVIDER_INSTANCE_URL_ENV, RUNNER_JOIN_TOKEN_ENV, RUNNER_JOIN_URL_ENV,
-    parsePluginRunnerListResult, parsePluginRunnerProvisionResult, parsePluginRunnerStatusResult, parseProviderRunnerConfig, providerMachinesMax,
+    parsePluginRunnerListResult, parsePluginRunnerProvisionResult, parseProviderRunnerConfig, providerMachinesMax,
     type AgentRunnerDefinition, type PluginHandlerInput, type PluginHandlerRun, type PluginRunnerListedMachine,
     type PluginRunnerTags, type ProviderRunnerConfig,
 } from '@propr/shared';
@@ -45,8 +47,9 @@ import {
     LIVE_PROVIDER_MACHINE_STATES, ProviderMachineStore, newMachineRunnerId,
     type ProviderMachine, type ProviderMachineDestroyReason,
 } from './runnerProviderMachines.js';
+import { ProviderMachineLiveness, runnerConnected } from './runnerProviderLiveness.js';
 import {
-    DESTROY_FAILURE_NOTICE_AFTER, PROVIDER_FAILING_AFTER, PROVIDER_FAILING_COOLDOWN_MS, PROVISION_LEASE_MS, PROVISION_MAX_ATTEMPTS, ProviderRunnerUnavailableError, STATUS_INTERVAL_MS,
+    DESTROY_FAILURE_NOTICE_AFTER, PROVIDER_FAILING_AFTER, PROVIDER_FAILING_COOLDOWN_MS, PROVISION_LEASE_MS, PROVISION_MAX_ATTEMPTS, ProviderRunnerUnavailableError,
     TOKEN_MARGIN_MS, providerRetryDelayMs,
     type EnrolledMachineRunner, type ProviderRunnerAvailability, type ProviderRunnerTarget, type RunnerProviderControllerDeps,
 } from './runnerProviderTypes.js';
@@ -72,7 +75,7 @@ export class RunnerProviderController {
     /** Consecutive failed provider calls of each plugin, and when they started failing. */
     private readonly failures = new Map<string, { count: number; since: number; lastError: string }>();
     private lastList = 0;
-    private readonly statusAt = new Map<string, number>();
+    private readonly liveness: ProviderMachineLiveness;
     private ticking: Promise<void> | undefined;
     private tickAgain = false;
     private timer: NodeJS.Timeout | undefined;
@@ -84,6 +87,7 @@ export class RunnerProviderController {
         this.listIntervalMs = deps.listIntervalMs ?? 10 * 60_000;
         this.store = new ProviderMachineStore(deps.database, this.now);
         this.events.setMaxListeners(0);
+        this.liveness = new ProviderMachineLiveness(this.now, (target, handler, input) => this.call(target, handler, input));
     }
 
     /** Run `tick` every `tickIntervalMs` until `stop`. */
@@ -144,7 +148,8 @@ export class RunnerProviderController {
                 const { targets } = await this.targets();
                 const target = targets.find(t => t.definition.id === runner);
                 if (!target) throw new ProviderRunnerUnavailableError(runner, 'it is not a provider-backed runner with a known provider');
-                const claimed = await this.store.claim(runner, target.runsPerMachine, this.lapseMs);
+                // A ready machine whose runner is not connected now cannot run anything: it is skipped.
+                const claimed = await this.store.claim(runner, target.runsPerMachine, this.lapseMs, machine => runnerConnected(this.deps, machine));
                 if (claimed) return { ...claimed, waitedMs: this.now() - started };
                 const availability = await this.refreshAvailability(target);
                 if (!availability.usable) throw new ProviderRunnerUnavailableError(runner, availability.reason ?? 'its plugin is unavailable');
@@ -211,7 +216,9 @@ export class RunnerProviderController {
         const byRunner = new Map(targets.map(target => [target.definition.id, target]));
         for (const target of targets) await this.refreshAvailability(target);
         // Machines of runners that no longer exist (or no longer name a known provider) are destroyed.
-        for (const machine of await this.store.live()) {
+        const live = await this.store.live();
+        this.liveness.prune(live.map(machine => machine.provisioningId));
+        for (const machine of live) {
             const target = byRunner.get(machine.runner);
             if (!target) {
                 if (machine.state !== 'destroying') await this.destroy(machine, 'runner_removed');
@@ -265,7 +272,13 @@ export class RunnerProviderController {
         if (enrolled && (enrolled.state === 'revoked' || enrolled.state === 'missing')) await this.destroy(machine, 'revoked');
         else if (machine.state === 'provisioning') await this.reconcileProvisioning(machine, target);
         else if (machine.state === 'starting') await this.reconcileStarting(machine, target, enrolled);
-        else await this.reconcileReady(machine, target);
+        else {
+            // Ready, but its runner may be disconnected (the machine crashed, was preempted or deleted): such a machine
+            // takes no new runs and is destroyed once the service reports it failed or gone, or it stays disconnected.
+            const lost = await this.liveness.readyVerdict(machine, target, enrolled);
+            if (lost === null) await this.reconcileReady(machine, target);
+            else await this.destroy(machine, 'failed', lost);
+        }
     }
 
     /** Not provisioned yet: retried when due, destroyed once the join timeout passed. */
@@ -287,28 +300,33 @@ export class RunnerProviderController {
         }
         if (now - machine.requestedAt > target.config.joinTimeoutMs) { await this.destroy(machine, 'join_timeout'); return; }
         // The service's own view, at most once a minute per machine: a machine that failed to boot is not waited for.
-        if (!machine.machineId || now - (this.statusAt.get(machine.provisioningId) ?? 0) < STATUS_INTERVAL_MS) return;
-        this.statusAt.set(machine.provisioningId, now);
-        const run = await this.call(target, target.provider.handlers.status, { kind: 'runner_status', provider: target.provider.id, provisioningId: machine.provisioningId, machineId: machine.machineId, settings: machine.settings });
-        const status = run.outcome === 'succeeded' ? parsePluginRunnerStatusResult(run.result) : null;
+        const status = await this.liveness.status(machine, target);
         if (status && (status.state === 'failed' || status.state === 'gone')) await this.destroy(machine, 'failed', status.detail);
     }
 
-    /** Ready: an ephemeral machine goes once its run is over; a host machine once idle past the idle time, above `minWarm`. */
+    /**
+     * Ready: an ephemeral machine goes once its run is over, or once idle past
+     * the idle time without ever getting a run (the run it was started for
+     * stopped waiting); a host machine once idle past the idle time, above
+     * `minWarm`.
+     */
     private async reconcileReady(machine: ProviderMachine, target: ProviderRunnerTarget): Promise<void> {
         const now = this.now();
         const claims = (await this.store.claimCounts([machine.provisioningId], this.lapseMs)).get(machine.provisioningId) ?? 0;
-        if (machine.mode === 'ephemeral') {
-            // Used once: destroyed as soon as its run's claim is gone (released, or lapsed with a lost worker).
-            if (machine.runId && claims === 0) await this.destroy(machine, 'run_ended');
+        // Used once: destroyed as soon as its run's claim is gone (released, or lapsed with a lost worker).
+        if (machine.mode === 'ephemeral' && machine.runId) {
+            if (claims === 0) await this.destroy(machine, 'run_ended');
             return;
         }
         if (claims > 0) return;
         if (machine.idleSince === null) { await this.store.transition(machine.provisioningId, ['ready'], { idle_since: now }); return; }
         if (now - machine.idleSince < target.config.idleMs) return;
-        const live = (await this.store.live(machine.runner)).filter(m => m.state !== 'destroying');
-        if (live.length <= target.config.minWarm) return;
-        // A run may have claimed it since the reads above: only a machine still idle, with no live claim, is destroyed.
+        // `minWarm` keeps host machines only: an ephemeral machine never used goes once idle.
+        if (machine.mode === 'host') {
+            const live = (await this.store.live(machine.runner)).filter(m => m.state !== 'destroying');
+            if (live.length <= target.config.minWarm) return;
+        }
+        // A run may have claimed it since the reads above: only a machine still idle and unused, with no live claim, is destroyed.
         if (!await this.store.markIdleDestroying(machine.provisioningId, now - target.config.idleMs, this.lapseMs)) return;
         await this.destroyMarked(machine, 'idle');
     }
@@ -321,6 +339,8 @@ export class RunnerProviderController {
         const claims = await this.store.claimCounts(live.map(m => m.provisioningId), this.lapseMs);
         // Room on machines that are up, and on those still coming up.
         const room = live.reduce((sum, machine) => {
+            // A ready machine whose runner is disconnected takes no runs: a replacement is started instead.
+            if (machine.state === 'ready' && this.liveness.disconnected(machine.provisioningId)) return sum;
             if (machine.state === 'ready') return sum + (machine.mode === 'ephemeral' ? (machine.runId ? 0 : 1) : Math.max(0, target.runsPerMachine - (claims.get(machine.provisioningId) ?? 0)));
             return sum + target.runsPerMachine;
         }, 0);
