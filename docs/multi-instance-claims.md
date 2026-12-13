@@ -113,6 +113,24 @@ A candidate is not a grant. The comparison neither updates the journal nor
 runs in intake. Durable lane state, authenticated capability evidence,
 draining, handoff, leases and writer fencing are still required before rollout.
 
+### Offline lane reservation
+
+The [lane fixture](../packages/core/src/intake/shadowLanes.ts) adds a separate
+table to an explicitly provisioned shadow journal. In a single SQLite write,
+it checks the first unsettled receipt and records at most one candidate for
+that lane. The first eligible snapshot to win the insert is recorded; this
+does **not** resolve contradictory peer policy or establish trust. A retry
+returns no new reservation, including after a lost response.
+
+Committed epochs increase across the store and may have gaps. SQLite can
+reuse a rolled-back epoch, so settlement also checks a fresh random nonce
+per attempt. A returned row is provisional until commit. Only the matching
+reservation with synthetic evidence of stopped work, completed children and
+reconciled writes can settle. A one-minute fixture deadline uses database
+time and never releases the lane. There is no renewal, takeover, delivery
+ACK, dispatch, or authority to write. The app does not provision this table
+or call the fixture.
+
 ### Rollout boundary
 
 Leave single-instance repositories on today's path with no coordination call.
