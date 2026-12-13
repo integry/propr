@@ -257,3 +257,43 @@ test('an accepted renewal keeps authorized updates while its stale labels await 
     assert.deepEqual(removed, []);
     assert.ok(!(await core.readAgentIntakeSkips(redis, 'issue')).some(entry => entry.skip.number === number));
 });
+
+test('F29: updates before a reserved comment command projects its label are journaled until the dispatch settles', async () => {
+    labels = [];
+    const target = { repoOwner: 'acme', repoName: 'widgets', number };
+    const { tryReservePluginCommand } = await import(new URL('./plugins/durablePluginIssueDispatch.js', import.meta.resolve('@propr/core')).href) as
+        typeof import('../packages/core/src/plugins/durablePluginIssueDispatch.js');
+    const repository = { full_name: 'acme/widgets', name: 'widgets', owner: { login: 'acme' } };
+    const comment = (id: number, created_at: string) => core.processWebhookEvent({
+        repository, issue: issue(), action: 'created', sender: { ...alice, type: 'User' },
+        comment: { user: { ...alice, type: 'User' }, id, body: 'Include examples.', created_at },
+    }, 'issue_comment', 'update');
+    const edit = (body: string) => core.processWebhookEvent({
+        repository, issue: { ...issue(), body, updated_at: '2026-11-01T00:03:00Z' }, action: 'edited', sender: { ...alice, type: 'User' },
+        changes: { body: { from: 'Original request' } },
+    }, 'issues', 'edit');
+    assert.equal((await comment(1, '2026-11-01T00:02:00Z')).status, 'ignored', 'no reservation and no trigger label');
+    assert.equal(await tryReservePluginCommand({
+        ...target, issueId: issue().id, commentId: 99, userId: String(alice.id), triggeringLabel: 'AI', primaryLabels: ['AI', 'build'],
+        pluginCommand: { pluginId: 'p', pluginName: 'p', command: 'cmd', kind: 'prompt', instruction: 'go', extensions: { servers: [], skills: [] } },
+        issueBodySnapshot: { body: 'Original request' }, issueUpdatesSince: Date.parse('2026-11-01T00:01:00.500Z'),
+        readIssue: async () => ({ id: issue().id, state: 'open', labels }),
+    }), 'accepted');
+    assert.deepEqual(labels, [], 'the trigger label is projected only by the parent');
+    assert.equal((await comment(2, '2026-11-01T00:00:30Z')).status, 'ignored', 'older than the command boundary');
+    assert.equal((await comment(3, '2026-11-01T00:02:00Z')).status, 'accepted');
+    assert.equal((await edit('Original request\nAlso cover errors.')).status, 'accepted');
+    const [attempt] = await attempts();
+    const slot = (await ledger.unsettled()).find(item => item.dispatch_id === attempt.id);
+    assert.ok(slot);
+    const parent = await ledger.admit(slot, (await db('issue_dispatch_jobs').where({ dispatch_id: attempt.id }).first()).id, 'worker');
+    assert.ok(parent);
+    assert.equal(await ledger.completeParent(parent, [{ key: 'agent/base', payload: {} }]), true);
+    const child = await ledger.admit(slot, (await db('issue_dispatch_jobs').where({ dispatch_id: attempt.id, kind: 'execution' }).first()).id, 'child');
+    assert.ok(child);
+    await ledger.finish(child, 'completed');
+    assert.equal((await comment(4, '2026-11-01T00:04:00Z')).status, 'ignored', 'a settled command no longer owns updates');
+    const updates = await core.readIssueUpdates(redis, target, 0);
+    assert.deepEqual(updates.map(item => item.kind), ['comment', 'body']);
+    assert.equal(updates[0].commentId, 3);
+});

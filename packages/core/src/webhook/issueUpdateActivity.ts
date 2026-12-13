@@ -13,15 +13,18 @@ export async function activeIssueForUpdates({ issue, repository }: IssueCommentE
     const labels = (issue.labels ?? []).map(label => label.name);
     const present = triggers.filter(label => labels.includes(label));
     if (present.some(label => !labels.includes(`${label}-done`) && !labels.includes(`${label}-cancelled`))) return true;
-    if (!present.length || !Number.isSafeInteger(issue.id) || issue.id < 1) return false;
+    if (!Number.isSafeInteger(issue.id) || issue.id < 1) return false;
 
     const row = await currentRenewal(issue.id);
     if (!row) return false;
     const data = JSON.parse(row.payload) as IssueJobData;
-    if (!data.durableTriggerEventId || row.request_key !== `github-label:${data.durableTriggerEventId}`
-        || data.number !== issue.number || data.repoOwner.toLowerCase() !== repository.owner.login.toLowerCase()
-        || data.repoName.toLowerCase() !== repository.name.toLowerCase() || !data.triggeringLabel || !present.includes(data.triggeringLabel)
+    if (data.number !== issue.number || data.repoOwner.toLowerCase() !== repository.owner.login.toLowerCase()
+        || data.repoName.toLowerCase() !== repository.name.toLowerCase() || !data.triggeringLabel
         || data.pollingOnly || data.issueUpdatesSince === undefined || time < Math.floor(data.issueUpdatesSince / 1000) * 1000) return false;
+    // A durable comment command owns its trigger label but projects it only
+    // when its parent runs; until then its unsettled reservation is the evidence.
+    if (!present.length) return data.pollingOnly === false && row.request_key.startsWith('plugin:comment:') && !!data.pluginCommand;
+    if (!data.durableTriggerEventId || row.request_key !== `github-label:${data.durableTriggerEventId}` || !present.includes(data.triggeringLabel)) return false;
     return ownsReportedMarkers(data, labels);
 }
 
