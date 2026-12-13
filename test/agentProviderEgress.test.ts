@@ -89,9 +89,12 @@ test('every agent CLI marked supported is covered by a provider transport case',
 
 // Grok 2.0.21 maps a rejected GET /v1/api-key to the same local error as a
 // missing key or TLS failure. Never treat "Not signed in" alone as evidence.
-// Check the CLI's own proxy record before running an independent, status-only
-// request in a fresh restricted container with the same throwaway credential.
-const GROK_STATUS = `curl -q -sS --max-time 30 --output /dev/null --write-out 'grok-status=%{http_code}\\n' --header "Authorization: Bearer $XAI_API_KEY" https://api.x.ai/v1/api-key`;
+// Keep the synthetic key on the CLI. After verifying its own proxy record,
+// independently check the same endpoint's challenge in a fresh restricted
+// container. xAI documents 401 for a missing Authorization header; an incorrect
+// key can return 400, indistinguishable from a bad request by status alone.
+// https://docs.grok.com/developers/debugging (all endpoints, including GET /v1/api-key)
+const GROK_STATUS = `curl -q -sS --max-time 30 --output /dev/null --write-out 'grok-status=%{http_code}\\n' https://api.x.ai/v1/api-key`;
 
 function assertGrokTransport(output: string, allowed: number, denied: number, targets: string[]) {
     assert.match(output, /^\{"type":"error","message":"Not signed in\. To authenticate without a browser,.*XAI_API_KEY.*\}$/m);
@@ -102,11 +105,11 @@ function assertGrokTransport(output: string, allowed: number, denied: number, ta
 }
 
 function assertGrokStatus(output: string) {
-    assert.match(output, /^grok-status=(401|403)$/m, 'expected the Grok API to reject the test key');
+    assert.deepEqual(output.match(/^grok-status=.*$/gm), ['grok-status=401'], 'expected one unauthenticated Grok API challenge');
     assert.match(output, /^propr-exit=0$/m);
 }
 
-test('Grok login hints require a provider connection and a corroborated rejection', () => {
+test('Grok login hints require a provider connection and an independent authentication challenge', () => {
     const hint = '{"type":"error","message":"Not signed in. To authenticate without a browser, set XAI_API_KEY"}\npropr-exit=1';
     assertGrokTransport(hint, 1, 0, ['api.x.ai']);
     assert.throws(() => assertGrokTransport(hint, 0, 0, []));
@@ -115,8 +118,11 @@ test('Grok login hints require a provider connection and a corroborated rejectio
     assert.throws(() => assertGrokTransport(hint, 1, 1, ['api.x.ai']));
     assert.throws(() => assertGrokTransport(hint, 3, 0, ['api.x.ai', 'api.x.ai', 'api.x.ai']));
     assert.throws(() => assertGrokTransport('Not signed in', 1, 0, ['api.x.ai']));
-    for (const code of [401, 403]) assertGrokStatus(`grok-status=${code}\npropr-exit=0`);
-    for (const code of ['000', '200', '400', '429', '500']) assert.throws(() => assertGrokStatus(`grok-status=${code}\npropr-exit=0`));
+    assert.match(GROK_STATUS, /^curl -q .* https:\/\/api\.x\.ai\/v1\/api-key$/);
+    assert.doesNotMatch(GROK_STATUS, /Authorization|XAI_API_KEY|--user\b|--oauth2-bearer/i);
+    assertGrokStatus('grok-status=401\npropr-exit=0');
+    assert.throws(() => assertGrokStatus('grok-status=400\ngrok-status=401\npropr-exit=0'));
+    for (const code of ['000', '200', '400', '403', '429', '500']) assert.throws(() => assertGrokStatus(`grok-status=${code}\npropr-exit=0`));
     assert.throws(() => assertGrokStatus('grok-status=401\npropr-exit=1'));
 });
 
@@ -148,6 +154,7 @@ for (const entry of CASES) {
                 const check = await runRestricted(GROK_STATUS);
                 assert.equal(check.report.restrictedContainers, 1);
                 assert.equal(check.report.allowedConnections, 1);
+                assert.equal(check.report.deniedConnections, 0);
                 assert.equal(check.report.failedConnections, 0);
                 assertGrokStatus(check.result.stdout);
                 return;
