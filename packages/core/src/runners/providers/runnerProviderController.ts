@@ -50,7 +50,7 @@ import {
 import { ProviderMachineLiveness, runnerConnected } from './runnerProviderLiveness.js';
 import {
     DESTROY_FAILURE_NOTICE_AFTER, PROVIDER_FAILING_AFTER, PROVIDER_FAILING_COOLDOWN_MS, PROVISION_LEASE_MS, PROVISION_MAX_ATTEMPTS, ProviderRunnerUnavailableError,
-    TOKEN_MARGIN_MS, providerRetryDelayMs,
+    TOKEN_MARGIN_MS, nextEvent, providerRetryDelayMs,
     type EnrolledMachineRunner, type ProviderRunnerAvailability, type ProviderRunnerTarget, type RunnerProviderControllerDeps,
 } from './runnerProviderTypes.js';
 
@@ -154,27 +154,12 @@ export class RunnerProviderController {
                 const availability = await this.refreshAvailability(target);
                 if (!availability.usable) throw new ProviderRunnerUnavailableError(runner, availability.reason ?? 'its plugin is unavailable');
                 this.kick();
-                await this.nextChange(runner, options.pollMs ?? 2_000, signal);
+                // Until a machine of the runner becomes ready, the poll interval passes or the signal aborts.
+                await nextEvent(this.events, `ready:${runner}`, options.pollMs ?? 2_000, signal);
             }
         } finally {
             this.waiters.delete(waiter);
         }
-    }
-
-    /** Resolves when a machine of `runner` becomes ready, after `ms`, or when `signal` aborts. */
-    private nextChange(runner: string, ms: number, signal?: AbortSignal): Promise<void> {
-        return new Promise<void>(resolve => {
-            const event = `ready:${runner}`;
-            const done = () => {
-                clearTimeout(timer);
-                signal?.removeEventListener('abort', done);
-                this.events.off(event, done);
-                resolve();
-            };
-            const timer = setTimeout(done, ms);
-            signal?.addEventListener('abort', done, { once: true });
-            this.events.once(event, done);
-        });
     }
 
     /** Keep a run's claim alive. */

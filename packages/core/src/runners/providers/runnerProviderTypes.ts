@@ -1,4 +1,5 @@
 /** Types, limits and errors of the runner provider controller (see `runnerProviderController.ts`). */
+import type { EventEmitter } from 'node:events';
 import type { Knex } from 'knex';
 import { PLUGIN_HANDLER_TIMEOUT_MS } from '@propr/shared';
 import type { AgentRunnerDefinition, PluginHandlerInput, PluginHandlerRun, PluginManifest, PluginRunnerProvider, ProviderRunnerConfig } from '@propr/shared';
@@ -80,4 +81,19 @@ export class ProviderRunnerUnavailableError extends Error {
         super(`Provider runner ${runner} cannot start a machine: ${reason}`);
         this.name = 'ProviderRunnerUnavailableError';
     }
+}
+
+/** Resolves when `emitter` emits `event`, after `ms`, or when `signal` aborts, whichever comes first. */
+export function nextEvent(emitter: EventEmitter, event: string, ms: number, signal?: AbortSignal): Promise<void> {
+    return new Promise<void>(resolve => {
+        const done = () => {
+            clearTimeout(timer);
+            signal?.removeEventListener('abort', done);
+            emitter.off(event, done);
+            resolve();
+        };
+        const timer = setTimeout(done, ms);
+        signal?.addEventListener('abort', done, { once: true });
+        emitter.once(event, done);
+    });
 }
