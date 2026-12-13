@@ -668,3 +668,35 @@ test('review/scout alias waits preserve remaining budget, owner cancellation and
         });
     } finally { deadline.stop(); }
 });
+
+test('a review pays for orphan recovery between an alias refusal and the next acquire', async t => {
+    const { runWithAgentCapacityContext } = await import('../packages/core/src/agents/agentCapacity.js');
+    const { createExecutionDeadline } = await import('../packages/core/src/claude/docker/dockerExecutionDeadline.js');
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const { deadline, executionSignal, timeoutError } = createExecutionDeadline(10_000);
+    const events: string[] = [];
+    let acquires = 0;
+    const client = {
+        zadd: async () => 1, zrem: async () => 1,
+        eval: async (_script: string, keys: number, ...args: string[]) => {
+            if (keys !== 3) return 1;
+            const operation = args[keys];
+            events.push(operation);
+            if (operation === 'acquire') {
+                assert.ok(++acquires <= 2, 'must stop polling once cleanup consumes the budget');
+                return acquires === 1 ? 3 : 2;
+            }
+            if (operation === 'expired') return acquires === 1 ? ['orphan', 'container-id'] : [];
+            return 1;
+        },
+    };
+    try {
+        await assert.rejects(runWithAgentCapacityContext({ reviewAnalysis: true }, () => prepareAdmittedAgent(['run', 'agent'], {
+            client: client as never, agentAlias: 'reviewer', config: { instance: 'review-orphan', limit: 3, aliasLimits: { reviewer: 1 } },
+            docker: { ...lifecycle().runtime, remove: async id => { events.push('remove:' + id); now += 40_000; } },
+            signal: executionSignal, timeoutReason: timeoutError, setAliasWaiting: deadline.setAliasWaiting, pollMs: 1,
+        })), error => error === timeoutError);
+        assert.deepEqual(events, ['expired', 'acquire', 'expired', 'remove:container-id', 'release', 'acquire']);
+    } finally { deadline.stop(); }
+});

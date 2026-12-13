@@ -331,8 +331,9 @@ export async function prepareAdmittedAgent(args: string[], options: AdmissionOpt
         }
         checkAdmissionAbort(signal);
     };
-    const recover = async (identity: string) => {
+    const recover = async (identity: string, recovering: () => void) => {
         const expired = await call('expired', token, identity) as string[];
+        if (expired.length) recovering();
         for (let i = 0; i < expired.length; i += 2) {
             if (expired[i + 1]) await runtime.remove(expired[i + 1]);
             await release(expired[i]);
@@ -423,7 +424,7 @@ export async function prepareAdmittedAgent(args: string[], options: AdmissionOpt
             while (true) {
                 await client.zadd(waiting, Date.now() + 30_000, token);
                 await wait.joined();
-                await recover(identity);
+                await recover(identity, aliasWait.recovering);
                 await checkCancelled();
                 const result = await call('acquire', token, identity, String(config.limit));
                 const admitted = admittedReply(result, nestedLimit);

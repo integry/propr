@@ -400,6 +400,7 @@ export function agentCapacityRaceWaitMs(): number | undefined {
 export function aliasCapacityWait(alias: string, ceiling: string, options: { capacityRaceWaitMs?: number; timeoutReason?: unknown; taskId?: string; setAliasWaiting?: (waiting: boolean) => void }) {
     const raceWaitMs = options.capacityRaceWaitMs ?? agentCapacityRaceWaitMs();
     const context = jobContext.getStore();
+    const setReviewWait = context?.reviewAnalysis && raceWaitMs === undefined ? options.setAliasWaiting : undefined;
     let reported = false;
     let since: number | undefined;
     // The caller's own timeout can land anywhere in the wait loop (a Redis call,
@@ -411,10 +412,17 @@ export function aliasCapacityWait(alias: string, ceiling: string, options: { cap
     return {
         failure,
         stop() { since = undefined; },
+        recovering() {
+            // Orphan removal happens before the next acquire result. It is
+            // real work, not time blocked on the alias, even after result 3.
+            if (!setReviewWait) return;
+            since = undefined;
+            setReviewWait(false);
+        },
         observe(result: unknown) {
             // The Lua result, never a pre-check or a provider error, identifies
             // this wait. Resume the remaining budget before any container create.
-            if (context?.reviewAnalysis && raceWaitMs === undefined) options.setAliasWaiting?.(result === 3);
+            setReviewWait?.(result === 3);
             since = result === 3 ? since ?? Date.now() : undefined;
             if (since !== undefined && raceWaitMs !== undefined && Date.now() - since >= raceWaitMs) {
                 throw new AgentCapacityError([alias], { [alias]: Number(ceiling) });

@@ -28,9 +28,11 @@ export function createExecutionDeadline(timeout: number, signal?: AbortSignal, o
             return remaining;
         },
         setAliasWaiting(waiting) {
+            // Check every acquire result, even if an overdue timer has not
+            // fired yet (e.g. the preceding orphan cleanup ran over budget).
+            deadline.remaining();
             if (waiting === (pausedAt !== undefined)) return;
             if (waiting) {
-                deadline.remaining(); // Never revive an expired budget.
                 pausedAt = performance.now();
                 clearTimeout(timer);
             } else if (pausedAt !== undefined) {
