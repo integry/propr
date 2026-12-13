@@ -284,10 +284,16 @@ export async function processIssueCommentCommand(payload: IssueCommentEvent, cor
     const lifecycle = lifecycleLabels(primaryLabels);
     const busy = labels.find(label => lifecycle.includes(label));
     const userId = String(payload.sender.id);
+    // The command authorizes the body its delivery carried; later edits reach
+    // the run only through authorized intake, as for a label trigger.
+    const updateBoundary = {
+      issueBodySnapshot: { body: issue.body ?? null },
+      issueUpdatesSince: Date.parse(comment.created_at) || Date.parse(issue.updated_at) || Date.now(),
+    };
     if (!deps.enqueue) {
       const { tryReservePluginCommand } = await import('../plugins/durablePluginIssueDispatch.js');
       const result = await tryReservePluginCommand({ issueId: issue.id, repoOwner: owner, repoName: repo, number: issue.number,
-        commentId: comment.id, userId, triggeringLabel, pluginCommand: run, primaryLabels,
+        commentId: comment.id, userId, triggeringLabel, pluginCommand: run, primaryLabels, ...updateBoundary,
         readIssue: async () => {
           const { data } = await github.request('GET /repos/{owner}/{repo}/issues/{issue_number}', {
             owner, repo, issue_number: issue.number,
@@ -362,7 +368,7 @@ export async function processIssueCommentCommand(payload: IssueCommentEvent, cor
     const data: IssueJobData = {
       repoOwner: owner, repoName: repo, number: issue.number, userId, triggeringLabel,
       // This command came from an issue_comment delivery, not a polling-only API call.
-      pollingOnly: false, correlationId: generateCorrelationId(), pluginCommand: run, pluginCommandIntent: token,
+      pollingOnly: false, ...updateBoundary, correlationId: generateCorrelationId(), pluginCommand: run, pluginCommandIntent: token,
     };
     const stored = await (deps.enqueue ?? defaultEnqueue)(data, jobId);
     if (!stored) throw new Error(`The issue job ${jobId} was not found after queueing it`);

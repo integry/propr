@@ -102,9 +102,10 @@ for (const [intake, mode, events] of [
             await enqueueIssueImplementationJob({ owner: 'example', repo: 'widgets', issueNumber: issue.number,
                 userId: String(user.id), triggeringLabel: label.name });
         } else if (intake === 'webhook command') {
-            // Commands are explicitly event-bound but do not have a trigger snapshot.
+            // Commands are event-bound and carry the body and time of their issue_comment delivery.
             await queue.add('processGitHubIssue', { repoOwner: 'example', repoName: 'widgets', number: issue.number,
-                userId: String(user.id), triggeringLabel: label.name, pollingOnly: false, correlationId: 'command' });
+                userId: String(user.id), triggeringLabel: label.name, pollingOnly: false, correlationId: 'command',
+                issueBodySnapshot: { body: issue.body }, issueUpdatesSince: trigger });
         } else if (intake === 'webhook') {
             await core.processDetectedIssue({
                 id: issue.id, number: issue.number, title: issue.title, url: issue.html_url, labels: [label.name],
@@ -157,7 +158,7 @@ for (const [intake, mode, events] of [
         } as never);
         assert.equal(calls.length, 1);
         const { currentIssueData, issueComments } = calls.shift()!;
-        const boundAtDispatch = intake === 'API' || intake === 'webhook command';
+        const boundAtDispatch = intake === 'API';
         const boundaryBody = boundAtDispatch ? 'Dispatch scope' : issue.body;
         assert.deepEqual({ body: currentIssueData.data.body, html: currentIssueData.data.body_html, comments: issueComments.map(c => c.body) },
             events ? { body: boundaryBody, html: undefined, comments: ['Before'] }

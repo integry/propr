@@ -537,7 +537,8 @@ describe('plugin prompt command on an issue', () => {
 
     test('starts an implementation task: applies the processing label and queues the issue dispatch with the command', async () => {
         const f = deps();
-        const disposition = await processIssueCommentCommand(issueComment('/example-notes cover the CLI'), 'corr-issue', f.deps as never);
+        const event = issueComment('/example-notes cover the CLI');
+        const disposition = await processIssueCommentCommand(event, 'corr-issue', f.deps as never);
         assert.strictEqual(disposition.status, 'accepted');
         assert.deepStrictEqual(f.requests.map(r => [r.route, r.parameters.labels]), [['POST /repos/{owner}/{repo}/issues/{issue_number}/labels', ['AI']]]);
         assert.strictEqual(f.enqueued.length, 1);
@@ -546,6 +547,9 @@ describe('plugin prompt command on an issue', () => {
         assert.strictEqual(data.triggeringLabel, 'AI');
         assert.strictEqual(data.pollingOnly, false, 'a command delivered by webhook retains event intake');
         const run = data.pluginCommand as QueuedJob['pluginCommand'] & object;
+        // The body the command authorized is the delivery's, not one read when the queued parent dispatches.
+        assert.deepStrictEqual(data.issueBodySnapshot, { body: event.issue.body ?? null });
+        assert.strictEqual(data.issueUpdatesSince, Date.parse(event.comment.created_at));
         assert.deepStrictEqual(run.extensions, EXPECTED_EXTENSIONS);
         assert.match(run.instruction, /"cover the CLI"/);
         const prompt = pluginCommandIssuePrompt(run as never);
