@@ -11,6 +11,7 @@ import { DOCKER_RUNTIME_CAPABILITIES, DockerRuntime, type AgentRunOptions } from
 import { FlyMachinesRuntime } from './flyMachinesRuntime.js';
 import { SpritesRuntime } from './spritesRuntime.js';
 import { REMOTE_AGENT_RUNTIME, RemoteRunnerRuntime, remoteRunnerRuntimeFor } from './remoteRunnerRuntime.js';
+import { PLUGIN_PROVIDER_AGENT_RUNTIME, providerRunnerRefusal, providerRunnerRuntimeFor } from '../../runners/providers/runnerProviders.js';
 import { remoteRuntimePackageSource } from './agentRuntimeRemotePackages.js';
 import { detectSpritePackageBase } from './agentRuntimePackageBases.js';
 import { AgentRuntimeCapabilityError, runtimeAppliesAnyExtension, type AgentRuntimeCapability, type ExtensionRuntime } from './extensionCapabilities.js';
@@ -46,6 +47,8 @@ const registrations = new Map<string, { factory: AgentRuntimeFactory; capabiliti
         Object.assign(remoteRuntimePackageSource(runner.id, SPRITES_AGENT_RUNTIME), { detectBase: detectSpritePackageBase })), capabilities: SpritesRuntime.capabilities }],
     // An enrolled `propr runner`: the definition's id names it, unless its settings name another.
     [REMOTE_AGENT_RUNTIME, { factory: runner => remoteRunnerRuntimeFor(runner, agentRunnerEnvironment(runner)), capabilities: RemoteRunnerRuntime.capabilities }],
+    // A provider-backed runner: the parent of the runners its plugin's machines enrol (see `runners/providers`).
+    [PLUGIN_PROVIDER_AGENT_RUNTIME, { factory: providerRunnerRuntimeFor, capabilities: RemoteRunnerRuntime.capabilities }],
 ]);
 /** One runtime instance per runner id, with the definition it was built from. */
 const instances = new Map<string, { runtime: ProviderAgentRuntime; runner: AgentRunnerDefinition }>();
@@ -174,7 +177,9 @@ export function resolveAgentRunnerList(
         if (!registrations.has(runner.kind)) {
             throw new Error(`Agent runner "${id}" (set by ${source}) uses unknown runtime kind "${runner.kind}"; available kinds: ${registeredAgentRuntimes().join(', ')}`);
         }
-        return { runner, ...(!runner.enabled && { refusal: `Agent runner "${id}" (set by ${source}) is disabled` }) };
+        // A provider-backed runner whose plugin is paused, disabled or failing refuses too: runs spill to the next listed runner.
+        const refusal = runner.enabled ? providerRunnerRefusal(runner) : `Agent runner "${id}" (set by ${source}) is disabled`;
+        return { runner, ...(refusal && { refusal }) };
     });
 }
 

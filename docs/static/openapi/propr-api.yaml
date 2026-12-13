@@ -17695,6 +17695,7 @@ components:
                               - labels.write
                               - repositories.read
                               - notifications.send
+                              - runners.provision
                           description:
                             type: string
                         required:
@@ -17885,6 +17886,84 @@ components:
                               - description
                               - scheme
                             additionalProperties: false
+                        runnerProviders:
+                          type: array
+                          items:
+                            type: object
+                            properties:
+                              id:
+                                type: string
+                                description: Named by a provider-backed runner definition (kind `plugin`, `settings.provider`).
+                              name:
+                                type: string
+                              description:
+                                type: string
+                              mode:
+                                type: string
+                                enum:
+                                  - host
+                                  - ephemeral
+                                description: "host: a machine with Docker running the long-lived runner, holding several runs. ephemeral: a container or sandbox from the agent image running one run."
+                              settings:
+                                type: object
+                                properties:
+                                  type:
+                                    type: string
+                                    const: object
+                                  properties:
+                                    type: object
+                                    propertyNames:
+                                      type: string
+                                    additionalProperties:
+                                      type: object
+                                      properties: {}
+                                      additionalProperties: {}
+                                  required:
+                                    type: array
+                                    items:
+                                      type: string
+                                required:
+                                  - type
+                                  - properties
+                                  - required
+                                additionalProperties: false
+                                description: What an administrator fills in for a runner of this type, saved as `provider.<key>` runner settings.
+                              capabilities:
+                                type: object
+                                properties:
+                                  add:
+                                    type: array
+                                    items:
+                                      type: string
+                                      enum:
+                                        - restricted-network
+                                        - runtime-packages
+                                        - catalog-mcp
+                                  remove:
+                                    type: array
+                                    items:
+                                      type: string
+                                      enum:
+                                        - restricted-network
+                                        - runtime-packages
+                                        - catalog-mcp
+                                required:
+                                  - add
+                                  - remove
+                                additionalProperties: false
+                                description: Runner capabilities the provider's service adds or removes.
+                              priced:
+                                type: boolean
+                                description: Runs on this provider's machines are priced through its price handler.
+                            required:
+                              - id
+                              - name
+                              - mode
+                              - settings
+                              - capabilities
+                              - priced
+                            additionalProperties: false
+                          description: "Runner providers: machines the plugin can start (billable, and receiving repository and agent credentials) that run the ProPR runner."
                       required:
                         - mcpServers
                         - skills
@@ -17892,6 +17971,7 @@ components:
                         - commands
                         - subscriptions
                         - webhooks
+                        - runnerProviders
                       additionalProperties: false
                   required:
                     - id
@@ -17965,6 +18045,7 @@ components:
                           - labels.write
                           - repositories.read
                           - notifications.send
+                          - runners.provision
                     acknowledgements:
                       type: object
                       propertyNames:
@@ -18069,6 +18150,7 @@ components:
                   - labels.write
                   - repositories.read
                   - notifications.send
+                  - runners.provision
             pendingAcknowledgements:
               type: array
               items:
@@ -18592,6 +18674,7 @@ components:
                           - labels.write
                           - repositories.read
                           - notifications.send
+                          - runners.provision
                       description:
                         type: string
                     required:
@@ -18782,6 +18865,84 @@ components:
                           - description
                           - scheme
                         additionalProperties: false
+                    runnerProviders:
+                      type: array
+                      items:
+                        type: object
+                        properties:
+                          id:
+                            type: string
+                            description: Named by a provider-backed runner definition (kind `plugin`, `settings.provider`).
+                          name:
+                            type: string
+                          description:
+                            type: string
+                          mode:
+                            type: string
+                            enum:
+                              - host
+                              - ephemeral
+                            description: "host: a machine with Docker running the long-lived runner, holding several runs. ephemeral: a container or sandbox from the agent image running one run."
+                          settings:
+                            type: object
+                            properties:
+                              type:
+                                type: string
+                                const: object
+                              properties:
+                                type: object
+                                propertyNames:
+                                  type: string
+                                additionalProperties:
+                                  type: object
+                                  properties: {}
+                                  additionalProperties: {}
+                              required:
+                                type: array
+                                items:
+                                  type: string
+                            required:
+                              - type
+                              - properties
+                              - required
+                            additionalProperties: false
+                            description: What an administrator fills in for a runner of this type, saved as `provider.<key>` runner settings.
+                          capabilities:
+                            type: object
+                            properties:
+                              add:
+                                type: array
+                                items:
+                                  type: string
+                                  enum:
+                                    - restricted-network
+                                    - runtime-packages
+                                    - catalog-mcp
+                              remove:
+                                type: array
+                                items:
+                                  type: string
+                                  enum:
+                                    - restricted-network
+                                    - runtime-packages
+                                    - catalog-mcp
+                            required:
+                              - add
+                              - remove
+                            additionalProperties: false
+                            description: Runner capabilities the provider's service adds or removes.
+                          priced:
+                            type: boolean
+                            description: Runs on this provider's machines are priced through its price handler.
+                        required:
+                          - id
+                          - name
+                          - mode
+                          - settings
+                          - capabilities
+                          - priced
+                        additionalProperties: false
+                      description: "Runner providers: machines the plugin can start (billable, and receiving repository and agent credentials) that run the ProPR runner."
                   required:
                     - mcpServers
                     - skills
@@ -18789,6 +18950,7 @@ components:
                     - commands
                     - subscriptions
                     - webhooks
+                    - runnerProviders
                   additionalProperties: false
               required:
                 - id
@@ -18862,6 +19024,7 @@ components:
                       - labels.write
                       - repositories.read
                       - notifications.send
+                      - runners.provision
                 acknowledgements:
                   type: object
                   propertyNames:
@@ -18966,6 +19129,7 @@ components:
               - labels.write
               - repositories.read
               - notifications.send
+              - runners.provision
         pendingAcknowledgements:
           type: array
           items:

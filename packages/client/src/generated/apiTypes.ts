@@ -1813,7 +1813,7 @@ export interface PluginDetailResponse {
       category: "messaging" | "issue-tracking" | "observability" | "deployment" | "context" | "other";
       homepage: string;
       permissions: Array<{
-        name: "events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send";
+        name: "events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision";
         description: string;
       }>;
       connections: Array<{
@@ -1880,6 +1880,32 @@ export interface PluginDetailResponse {
           /** How ProPR verifies the webhook's requests. */
           scheme: "hmac-sha256" | "slack-v0" | "token-header";
         }>;
+        /** Runner providers: machines the plugin can start (billable, and receiving repository and agent credentials) that run the ProPR runner. */
+        runnerProviders: Array<{
+          /** Named by a provider-backed runner definition (kind `plugin`, `settings.provider`). */
+          id: string;
+          name: string;
+          description?: string;
+          /** host: a machine with Docker running the long-lived runner, holding several runs. ephemeral: a container or sandbox from the agent image running one run. */
+          mode: "host" | "ephemeral";
+          /** What an administrator fills in for a runner of this type, saved as `provider.<key>` runner settings. */
+          settings: {
+            type: "object";
+            properties: {
+              [key: string]: {
+                [key: string]: unknown;
+              };
+            };
+            required: string[];
+          };
+          /** Runner capabilities the provider's service adds or removes. */
+          capabilities: {
+            add: Array<"restricted-network" | "runtime-packages" | "catalog-mcp">;
+            remove: Array<"restricted-network" | "runtime-packages" | "catalog-mcp">;
+          };
+          /** Runs on this provider's machines are priced through its price handler. */
+          priced: boolean;
+        }>;
       };
     } | null;
     state: "available" | "installed" | "enabled";
@@ -1895,7 +1921,7 @@ export interface PluginDetailResponse {
       };
       /** Repositories (`owner/repo`) the plugin is limited to; null for all repositories. */
       repositories: string[] | null;
-      grantedPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send">;
+      grantedPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision">;
       /** Per package server: who acknowledged that its secret variables are readable inside the task container, and for which package, version and variable names. */
       acknowledgements: {
         [key: string]: {
@@ -1925,7 +1951,7 @@ export interface PluginDetailResponse {
     }>;
     /** The current manifest asks for permissions or secret acknowledgements not yet approved; the plugin keeps its old grant. */
     needsApproval: boolean;
-    pendingPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send">;
+    pendingPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision">;
     pendingAcknowledgements: {
       server: string;
       package: string;
@@ -2111,7 +2137,7 @@ export interface PluginView {
     category: "messaging" | "issue-tracking" | "observability" | "deployment" | "context" | "other";
     homepage: string;
     permissions: Array<{
-      name: "events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send";
+      name: "events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision";
       description: string;
     }>;
     connections: Array<{
@@ -2178,6 +2204,32 @@ export interface PluginView {
         /** How ProPR verifies the webhook's requests. */
         scheme: "hmac-sha256" | "slack-v0" | "token-header";
       }>;
+      /** Runner providers: machines the plugin can start (billable, and receiving repository and agent credentials) that run the ProPR runner. */
+      runnerProviders: Array<{
+        /** Named by a provider-backed runner definition (kind `plugin`, `settings.provider`). */
+        id: string;
+        name: string;
+        description?: string;
+        /** host: a machine with Docker running the long-lived runner, holding several runs. ephemeral: a container or sandbox from the agent image running one run. */
+        mode: "host" | "ephemeral";
+        /** What an administrator fills in for a runner of this type, saved as `provider.<key>` runner settings. */
+        settings: {
+          type: "object";
+          properties: {
+            [key: string]: {
+              [key: string]: unknown;
+            };
+          };
+          required: string[];
+        };
+        /** Runner capabilities the provider's service adds or removes. */
+        capabilities: {
+          add: Array<"restricted-network" | "runtime-packages" | "catalog-mcp">;
+          remove: Array<"restricted-network" | "runtime-packages" | "catalog-mcp">;
+        };
+        /** Runs on this provider's machines are priced through its price handler. */
+        priced: boolean;
+      }>;
     };
   } | null;
   state: "available" | "installed" | "enabled";
@@ -2193,7 +2245,7 @@ export interface PluginView {
     };
     /** Repositories (`owner/repo`) the plugin is limited to; null for all repositories. */
     repositories: string[] | null;
-    grantedPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send">;
+    grantedPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision">;
     /** Per package server: who acknowledged that its secret variables are readable inside the task container, and for which package, version and variable names. */
     acknowledgements: {
       [key: string]: {
@@ -2223,7 +2275,7 @@ export interface PluginView {
   }>;
   /** The current manifest asks for permissions or secret acknowledgements not yet approved; the plugin keeps its old grant. */
   needsApproval: boolean;
-  pendingPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send">;
+  pendingPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision">;
   pendingAcknowledgements: {
     server: string;
     package: string;

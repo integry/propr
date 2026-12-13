@@ -34,6 +34,8 @@ export interface ComputeMachine {
     size: string;
     /** Provider region; absent where the provider has one price everywhere. */
     region?: string;
+    /** Which provider prices it, where one runtime kind spans several (a runner provider plugin's `<plugin>/<provider>`). */
+    provider?: string;
 }
 
 export interface ComputePriceSource {
@@ -75,7 +77,7 @@ export function computePriceSourceFor(kind: string): ComputePriceSource | undefi
     return sources.get(kind.toLowerCase());
 }
 
-const cacheKey = (kind: string, machine: ComputeMachine) => `${kind.toLowerCase()}:${machine.size.toLowerCase()}:${(machine.region ?? '').toLowerCase()}`;
+const cacheKey = (kind: string, machine: ComputeMachine) => `${kind.toLowerCase()}:${machine.provider ? `${machine.provider.toLowerCase()}:` : ''}${machine.size.toLowerCase()}:${(machine.region ?? '').toLowerCase()}`;
 
 function parseCached(raw: string | null): CachedPrice | undefined {
     if (!raw) return undefined;

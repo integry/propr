@@ -31,6 +31,37 @@ export interface PluginContextDeps {
    * installation must still be the one the run started with.
    */
   allowDisabled?: boolean;
+  /**
+   * Secret inputs of this run (a runner provider's enrolment token and
+   * instance URL): redacted from its logs, errors and result like a
+   * connection credential, and refused by `ctx.state`, so they are never stored.
+   */
+  secretInputs?: readonly string[];
+}
+
+/** Spellings of a secret input a handler could store: as is, percent-escaped and in base64. */
+function secretInputSpellings(secret: string): string[] {
+  return [secret, encodeURIComponent(secret), Buffer.from(secret).toString('base64'), Buffer.from(secret).toString('base64url')];
+}
+
+/** `ctx.state` refusing any value (or key) that contains one of `secrets`. */
+export function withoutSecretInputs(state: PluginContext['state'], secrets: readonly string[]): PluginContext['state'] {
+  const spellings = secrets.filter(secret => secret.length >= 8).flatMap(secretInputSpellings);
+  if (!spellings.length) return state;
+  const refuse = (key: unknown, value: unknown) => {
+    let text: string;
+    try { text = `${String(key)}\u0000${JSON.stringify(value) ?? ''}`; } catch { return; }
+    if (spellings.some(spelling => text.includes(spelling) || text.includes(JSON.stringify(spelling).slice(1, -1)))) {
+      throw new PluginSdkError('invalid_input', 'ctx.state cannot store the enrolment token or the instance URL of a runner provider call');
+    }
+  };
+  return {
+    get: (key => state.get(key)) as PluginContext['state']['get'],
+    set: async (key, value) => { refuse(key, value); return state.set(key, value); },
+    update: (key, change) => state.update(key, current => { const next = change(current); if (next !== undefined) refuse(key, next); return next; }),
+    delete: key => state.delete(key),
+    keys: prefix => state.keys(prefix),
+  };
 }
 
 /** What building a context returns besides `ctx`: the captured log and redaction of anything returned to the caller. */
@@ -155,7 +186,9 @@ export function buildPluginContext(target: PluginInstallationTarget, deps: Plugi
   const { pluginId, manifest, record } = target;
   const now = deps.now ?? Date.now;
   const environment = deps.environment ?? process.env;
-  const credentials: string[] = [];
+  // Secret inputs are redacted from the start, like a credential already acquired.
+  const secretInputs = (deps.secretInputs ?? []).filter(secret => typeof secret === 'string' && secret.length > 0);
+  const credentials: string[] = [...secretInputs];
   // Messages are kept past their limit (`retainForRedaction`) and cut only after the final redaction: see `clip`.
   const logs: PluginLogLine[] = [];
   // The extension output redaction matches one URL-encoded spelling only; the response scrubbing also catches `%2f` and other escapes first.
@@ -249,7 +282,8 @@ export function buildPluginContext(target: PluginInstallationTarget, deps: Plugi
     })),
     http: connection => live(http(connection)),
     // State is tied to this installation: once it is uninstalled (or replaced by a reinstall) every operation is refused.
-    state: liveMethods(pluginStateStore(deps.database, pluginId, now, { installedAt: record.installedAt, signal })),
+    // Secret inputs (a runner provider's enrolment token and instance URL) are never stored.
+    state: liveMethods(withoutSecretInputs(pluginStateStore(deps.database, pluginId, now, { installedAt: record.installedAt, signal }), secretInputs)),
     log: Object.freeze(log),
     signal,
   };

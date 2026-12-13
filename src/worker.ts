@@ -422,7 +422,7 @@ async function startWorker(options: WorkerOptions = {}): Promise<StartedWorker> 
         await taskStateRecovery.close();
         // Proxies close only after running jobs (and their containers) have drained.
         await worker.close().finally(() => egressProxySweeper.close());
-        stopRunnerUptime();
+        await stopRunnerUptime();
         await closeAgentRuntimes();
         await attachedTaskStateFinalizers.close();
         await closeStateManager();

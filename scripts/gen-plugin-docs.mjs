@@ -78,6 +78,7 @@ const SECTIONS = [
   { title: 'Commands', match: p => p.startsWith('contributes.commands') },
   { title: 'Event subscriptions', match: p => p.startsWith('contributes.subscriptions') },
   { title: 'Webhooks', match: p => p.startsWith('contributes.webhooks') },
+  { title: 'Runner providers', match: p => p.startsWith('contributes.runnerProviders') },
 ];
 
 /** The description key matching `path`: the exact path, or the path with each union variant replaced by `*`. */
@@ -118,6 +119,8 @@ export function manifestReference() {
   const used = new Set();
   const sections = SECTIONS.map(section => ({ ...section, rows: [] }));
   for (const { path: fieldPath, node, required } of fields) {
+    // A runner provider's settings have the shape of the plugin's own settings, documented once under Settings.
+    if (fieldPath.startsWith('contributes.runnerProviders[].settings.')) continue;
     const description = descriptionFor(fieldPath);
     if (!description) problems.push(`manifest field ${fieldPath} has no description in scripts/plugin-manifest-descriptions.mjs`);
     else used.add(description.key);
