@@ -455,3 +455,44 @@ test('subscription telemetry delay releases the job and recovers without joining
         await queue.close();
     }
 });
+
+test('three claimed issues pass the pre-check together: the third records one physical wait without replay or deferral', integration(), async t => {
+    const core = await import('@propr/core');
+    const manager = core.getStateManager();
+    const { stateManager, tasks } = timeline();
+    t.mock.method(manager, 'getTaskState', stateManager.getTaskState);
+    t.mock.method(manager, 'updateTaskStateIfCurrent', stateManager.updateTaskStateIfCurrent);
+    const alias = 'issue-agent';
+    const old = process.env.PROPR_AGENT_RUN_ALIAS_LIMITS;
+    process.env.PROPR_AGENT_RUN_ALIAS_LIMITS = alias + '=2';
+    const config = resolveAgentRunAdmission()!;
+    const start = () => prepareAdmittedAgent(['run', 'agent'], { agentAlias: alias, client: redis!, docker: docker(), config, pollMs: 10 });
+    const job = { data: {}, updateData: async () => {}, moveToDelayed: async () => assert.fail('already claimed') };
+    const checks = await Promise.all([1, 2, 3].map(() => checkJobAgentCapacity(job, [{ agentAlias: alias }], { registry })));
+    const held = await Promise.all([start(), start()]);
+    let started = 0;
+    const pending = deferCapacityJob(job, () => core.runWithAgentCapacityContext(checks[2]!, () => {
+        started++;
+        return prepareAdmittedAgent(['run', 'agent'], { agentAlias: alias, taskId: 'issue-3', client: redis!, docker: docker(), config, pollMs: 10 });
+    }));
+    try {
+        await until(() => tasks.get('issue-3')?.history.length === 2);
+        await delay(80);
+        const history = tasks.get('issue-3')!.history;
+        assert.equal(history.length, 2);
+        assert.equal(history[1].reason, 'Waiting for agent capacity: issue-agent (limit 2)');
+        assert.equal(history[1].metadata?.agentCapacityWait, 'admission');
+        assert.equal(history[1].metadata?.agentCapacityDeferrals, undefined);
+        assert.equal(await redis!.hlen(agentAdmissionKeys(instanceId)[0]), 2);
+        await held[0]!.finish();
+        const third = await pending;
+        assert.equal(started, 1);
+        assert.equal(await redis!.hlen(agentAdmissionKeys(instanceId)[0]), 2);
+        await third!.finish();
+    } finally {
+        await Promise.all(held.map(item => item!.finish()));
+        await (await pending)?.finish();
+        process.env.PROPR_AGENT_RUN_ALIAS_LIMITS = old;
+        await core.closeStateManager();
+    }
+});

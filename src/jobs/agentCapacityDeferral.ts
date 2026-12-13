@@ -222,6 +222,15 @@ export async function runWithJobAgentCapacity<T>(context: AgentCapacityJobContex
 }
 
 /**
+ * Retry the same physical acquire without charging alias contention against
+ * the reviewer/scout timeout. Never re-run analysis, routing or publication.
+ */
+export async function runReviewAnalysis<T>(operation: () => Promise<T>): Promise<T> {
+    if (!process.env.PROPR_AGENT_RUN_ALIAS_LIMITS?.trim()) return operation();
+    return runWithJobAgentCapacity({ reviewAnalysis: true }, operation);
+}
+
+/**
  * A deferrable refusal (AgentCapacityError), by name; see the module comment.
  * An AgentCapacityWaitTimeoutError (the caller's own timeout expired while
  * waiting) is reported as a capacity wait, not deferred.
