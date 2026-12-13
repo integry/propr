@@ -1,0 +1,82 @@
+{
+  "manifestVersion": 1,
+  "id": "fly-machines",
+  "name": "Fly Machines",
+  "description": "Runs each ProPR run in a one-off Fly Machine: an ephemeral runner type whose Machines start the agent image with a one-run join token, run one run and are destroyed when it ends. Machines run in a dedicated private app with no public services; Fly's API returns no prices, so runs on it are not priced.",
+  "version": "1.0.0",
+  "category": "deployment",
+  "homepage": "https://github.com/integry/propr/tree/main/packages/plugins/fly-machines",
+  "icon": "icon.svg",
+  "permissions": ["runners.provision"],
+  "connections": [
+    {
+      "type": "token",
+      "name": "api-token",
+      "label": "Fly.io deploy token",
+      "required": true,
+      "help": "A deploy token of the dedicated app the runner Machines run in (fly tokens create deploy -a <app>), pasted as printed. It can manage that app's Machines only. ProPR sends it only to api.machines.dev, as a Bearer token; the handlers never see it.",
+      "helpUrl": "https://fly.io/docs/security/tokens/"
+    }
+  ],
+  "settings": { "type": "object", "properties": {}, "required": [] },
+  "outboundHosts": ["api.machines.dev"],
+  "contributes": {
+    "runnerProviders": [
+      {
+        "id": "machine",
+        "name": "Fly Machine",
+        "description": "A one-off Fly Machine of the agent image per run: it joins as an ephemeral runner, runs one run, exits and is destroyed.",
+        "mode": "ephemeral",
+        "settings": {
+          "type": "object",
+          "properties": {
+            "app": {
+              "type": "string",
+              "maxLength": 63,
+              "label": "Fly app",
+              "help": "The dedicated Fly app the Machines run in. Create it for ProPR's runners only (fly apps create), with no services or public IPs: the Machines dial out to the instance and take no traffic."
+            },
+            "region": {
+              "type": "string",
+              "maxLength": 3,
+              "label": "Region",
+              "help": "The Fly region code, such as fra or iad. Empty: Fly picks one."
+            },
+            "image": {
+              "type": "string",
+              "maxLength": 300,
+              "label": "Agent image",
+              "help": "The agent image the Machines start, by digest (registry/name@sha256:<digest>): the instance's PROPR_REMOTE_RUNNER_IMAGE. Fly must be able to pull it."
+            },
+            "cpuKind": {
+              "type": "string",
+              "enum": ["shared", "performance"],
+              "default": "shared",
+              "label": "CPU kind"
+            },
+            "cpus": {
+              "type": "number",
+              "integer": true,
+              "minimum": 1,
+              "maximum": 16,
+              "default": 2,
+              "label": "CPUs"
+            },
+            "memoryMb": {
+              "type": "number",
+              "integer": true,
+              "minimum": 256,
+              "maximum": 131072,
+              "default": 4096,
+              "label": "Memory (MB)",
+              "help": "A multiple of 256."
+            }
+          },
+          "required": ["app", "image"]
+        },
+        "handlers": { "provision": "provision", "status": "status", "destroy": "destroy", "list": "list" },
+        "capabilities": { "add": [], "remove": [] }
+      }
+    ]
+  }
+}

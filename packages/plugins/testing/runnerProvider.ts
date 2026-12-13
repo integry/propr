@@ -10,7 +10,7 @@ import {
  *
  * - envelope builders (`testRunnerProvisionInput` and the others) give the
  *   inputs ProPR core sends a provider's handlers, with a fake enrolment token
- *   and instance URL, so a provider plugin's handlers can be called in a unit
+ *   and instance URL (and bootstrap code), so a provider plugin's handlers can be called in a unit
  *   test with `createTestPluginContext`;
  * - `createFakeRunnerProvider` is an in-memory machine service with provider
  *   handlers over it (idempotent by provisioning id, as a real provider must
@@ -20,6 +20,8 @@ import {
 export const TEST_ENROLMENT_TOKEN = 'prre_pm-test.fake-enrolment-token-0123456789';
 export const TEST_INSTANCE_URL = 'https://propr.test.example';
 export const TEST_INSTANCE_ID = 'test-instance';
+/** The fake one-time bootstrap code of `testRunnerProvisionInput` (see `PluginRunnerProvisionInput.bootstrap`). */
+export const TEST_BOOTSTRAP_CODE = 'prbc_fake-bootstrap-code-0123456789abcdefghijklmnopq';
 
 export function testRunnerProvisionInput(overrides: Partial<PluginRunnerProvisionInput> = {}): PluginRunnerProvisionInput {
   const provisioningId = overrides.provisioningId ?? 'prv-00000000-0000-4000-8000-000000000001';
@@ -31,6 +33,7 @@ export function testRunnerProvisionInput(overrides: Partial<PluginRunnerProvisio
     kind: 'runner_provision', provider: 'test', mode, provisioningId, runner, settings: {}, enrolmentToken, instanceUrl,
     environment: { PROPR_RUNNER_URL: instanceUrl, PROPR_RUNNER_TOKEN: enrolmentToken, ...(mode === 'ephemeral' ? { PROPR_RUNNER_EPHEMERAL: '1' } : {}) },
     tags: { 'propr-instance': TEST_INSTANCE_ID, 'propr-provisioning-id': provisioningId, 'propr-runner': runner }, attempt: 1,
+    bootstrap: { url: `${instanceUrl}/api/runners/bootstrap`, code: TEST_BOOTSTRAP_CODE },
     ...overrides,
   };
 }

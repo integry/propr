@@ -51,7 +51,7 @@ import { ProviderMachineLiveness, runnerConnected } from './runnerProviderLivene
 import { ProviderCallFailures, clipError } from './runnerProviderFailures.js';
 import {
     DESTROY_FAILURE_NOTICE_AFTER, PROVISION_LEASE_MS, PROVISION_MAX_ATTEMPTS, ProviderRunnerUnavailableError,
-    TOKEN_MARGIN_MS, nextEvent, providerRetryDelayMs,
+    TOKEN_MARGIN_MS, createBootstrap, nextEvent, providerRetryDelayMs,
     type EnrolledMachineRunner, type ProviderRunnerAvailability, type ProviderRunnerTarget, type RunnerProviderControllerDeps,
 } from './runnerProviderTypes.js';
 
@@ -381,12 +381,17 @@ export class RunnerProviderController {
             await this.provisionFailed(machine, attempt, `Could not mint the enrolment token: ${(error as Error).message}`);
             return;
         }
+        const bootstrap = await createBootstrap(this.deps, instanceUrl, { runnerId, token, ttlMs: tokenTtlMs }).catch((error: unknown) => error as Error);
+        if (bootstrap instanceof Error) {
+            await this.provisionFailed(machine, attempt, `Could not store the bootstrap handoff: ${bootstrap.message}`);
+            return;
+        }
         const tags: PluginRunnerTags = { 'propr-instance': this.deps.instanceId, 'propr-provisioning-id': machine.provisioningId, 'propr-runner': target.definition.id };
         const environment: Record<string, string> = { [RUNNER_JOIN_URL_ENV]: instanceUrl, [RUNNER_JOIN_TOKEN_ENV]: token, ...(ephemeral ? { PROPR_RUNNER_EPHEMERAL: '1' } : {}) };
         const run = await this.call(target, target.provider.handlers.provision, {
             kind: 'runner_provision', provider: target.provider.id, mode: target.provider.mode, provisioningId: machine.provisioningId, runner: target.definition.id,
-            settings: machine.settings, enrolmentToken: token, instanceUrl, environment, tags, attempt,
-        }, [token, instanceUrl]);
+            settings: machine.settings, enrolmentToken: token, instanceUrl, environment, tags, attempt, ...(bootstrap ? { bootstrap } : {}),
+        }, [token, instanceUrl, ...(bootstrap ? [bootstrap.code] : [])]);
         const result = run.outcome === 'succeeded' ? parsePluginRunnerProvisionResult(run.result) : null;
         if (!result) {
             await this.provisionFailed(machine, attempt, run.outcome === 'succeeded' ? 'provision returned no machineId' : run.error ?? 'provision failed');

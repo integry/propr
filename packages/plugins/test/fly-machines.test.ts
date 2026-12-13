@@ -1,0 +1,138 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { PluginDeliveryError, parsePluginManifest, parsePluginRunnerListResult, parsePluginRunnerProvisionResult, type PluginJsonValue, type PluginManifest } from '@propr/shared';
+import {
+  TEST_BOOTSTRAP_CODE, TEST_ENROLMENT_TOKEN, TEST_INSTANCE_ID, TEST_INSTANCE_URL, createTestPluginContext,
+  testRunnerDestroyInput, testRunnerListInput, testRunnerProvisionInput, testRunnerStatusInput,
+} from '../testing/index.js';
+import * as handlers from '../fly-machines/handlers.js';
+
+const parsed = parsePluginManifest(JSON.parse(readFileSync(new URL('../fly-machines/manifest.json', import.meta.url), 'utf8')));
+if (!parsed.ok) throw new Error(parsed.errors.join('\n'));
+const manifest: PluginManifest = parsed.manifest;
+const provider = manifest.contributes.runnerProviders[0];
+const fixture = (name: string) => JSON.parse(readFileSync(new URL(`../fly-machines/fixtures/${name}.json`, import.meta.url), 'utf8')) as PluginJsonValue;
+
+const MACHINES = 'https://api.machines.dev/v1/apps/propr-runners/machines';
+const IMAGE = `registry.example.com/propr/agent@sha256:${'0'.repeat(64)}`;
+const SETTINGS = { app: 'propr-runners', region: 'fra', image: IMAGE, cpuKind: 'shared', cpus: 2, memoryMb: 4096 };
+const PROVISIONING_ID = 'prv-00000000-0000-4000-8000-000000000001';
+
+const kit = () => createTestPluginContext({
+  pluginId: manifest.id, grantedPermissions: manifest.permissions, outboundHosts: manifest.outboundHosts,
+  connections: manifest.connections.map(c => c.name), secretInputs: [TEST_ENROLMENT_TOKEN, TEST_INSTANCE_URL, TEST_BOOTSTRAP_CODE],
+});
+const provisionInput = (overrides = {}) => testRunnerProvisionInput({ provider: provider.id, mode: 'ephemeral', settings: SETTINGS, ...overrides });
+
+test('the manifest declares an ephemeral provider over the Machines API host only, without a price handler', () => {
+  assert.equal(provider.mode, 'ephemeral');
+  assert.deepEqual(manifest.outboundHosts, ['api.machines.dev']);
+  assert.deepEqual(manifest.permissions, ['runners.provision']);
+  assert.deepEqual(manifest.connections.map(c => [c.type, c.name]), [['token', 'api-token']]);
+  assert.equal(provider.handlers.price, undefined);
+  assert.equal(provider.machine, undefined);
+  for (const name of Object.values(provider.handlers)) assert.equal(typeof (handlers as Record<string, unknown>)[name], 'function', name);
+  assert.equal((handlers as Record<string, unknown>).price, undefined);
+});
+
+test('provision starts the agent image as a one-off, private Machine with the join environment and tagged metadata', async () => {
+  const { ctx, requests, logs, state, respond } = kit();
+  respond(MACHINES, { json: fixture('machine-created') });
+  const result = await handlers.provision(provisionInput(), ctx);
+  assert.deepEqual(parsePluginRunnerProvisionResult(result), { machineId: '3d8d9ea7f19248', state: 'starting' });
+  assert.equal(requests.length, 1);
+  const [request] = requests;
+  assert.equal(request.url, MACHINES);
+  assert.equal(request.init.method, 'POST');
+  assert.equal(request.connection, 'api-token');
+  const body = request.init.json as { name: string; region: string; config: Record<string, PluginJsonValue> };
+  assert.equal(body.name, `propr-${PROVISIONING_ID}`);
+  assert.equal(body.region, 'fra');
+  const { config } = body;
+  assert.equal(config.image, IMAGE);
+  assert.deepEqual(config.env, { PROPR_RUNNER_URL: TEST_INSTANCE_URL, PROPR_RUNNER_TOKEN: TEST_ENROLMENT_TOKEN, PROPR_RUNNER_EPHEMERAL: '1' });
+  assert.deepEqual(config.metadata, { 'propr-instance': TEST_INSTANCE_ID, 'propr-provisioning-id': PROVISIONING_ID, 'propr-runner': 'cloud', 'propr-plugin': 'fly-machines' });
+  assert.deepEqual(config.restart, { policy: 'no' });
+  assert.equal(config.auto_destroy, true);
+  assert.deepEqual(config.guest, { cpu_kind: 'shared', cpus: 2, memory_mb: 4096 });
+  assert.deepEqual(config.processes, [{ name: 'runner', user: 'root' }]);
+  // Nothing public, nothing written to the guest's disk: no services, no files, no mounts.
+  for (const key of ['services', 'files', 'mounts', 'checks']) assert.equal(config[key], undefined, key);
+  // The token goes only to the Machine's environment: not to metadata, state or logs.
+  assert.ok(!JSON.stringify(config.metadata).includes(TEST_ENROLMENT_TOKEN));
+  assert.equal(state.size, 0);
+  assert.doesNotMatch(JSON.stringify(logs), /fake-enrolment-token/);
+});
+
+test('a retried provision returns the Machine an earlier attempt started instead of starting another', async () => {
+  const { ctx, requests, respond } = kit();
+  respond(`${MACHINES}?`, { json: fixture('machines-list') });
+  const result = await handlers.provision(provisionInput({ attempt: 2 }), ctx);
+  assert.deepEqual(result, { machineId: '3d8d9ea7f19248', state: 'starting' });
+  assert.deepEqual(requests.map(r => r.init.method ?? 'GET'), ['GET']);
+  assert.equal(requests[0].url, `${MACHINES}?metadata.propr-plugin=fly-machines&metadata.propr-provisioning-id=${PROVISIONING_ID}`);
+});
+
+test('a name conflict on the first attempt adopts the existing Machine', async () => {
+  const { ctx, respond } = kit();
+  respond(MACHINES, (_url, init) => (init.method === 'POST' ? { status: 409, json: { error: 'machine name already taken' } } : { json: fixture('machines-list') }));
+  assert.deepEqual(await handlers.provision(provisionInput(), ctx), { machineId: '3d8d9ea7f19248', state: 'starting' });
+});
+
+test('provision refuses host mode, missing settings and an environment without the ephemeral flag, before calling Fly', async () => {
+  const { ctx, requests } = kit();
+  await assert.rejects(handlers.provision(provisionInput({ mode: 'host' }), ctx), (e: unknown) => e instanceof PluginDeliveryError && e.permanent);
+  await assert.rejects(handlers.provision(provisionInput({ settings: { image: IMAGE } }), ctx), /Fly app/);
+  await assert.rejects(handlers.provision(provisionInput({ settings: { ...SETTINGS, image: 'agent:latest; rm' } }), ctx), /Agent image/);
+  await assert.rejects(handlers.provision(provisionInput({ settings: { ...SETTINGS, memoryMb: 1000 } }), ctx), /multiple of 256/);
+  await assert.rejects(handlers.provision(provisionInput({ environment: { PROPR_RUNNER_URL: TEST_INSTANCE_URL, PROPR_RUNNER_TOKEN: TEST_ENROLMENT_TOKEN } }), ctx), /ephemeral/);
+  assert.deepEqual(requests, []);
+});
+
+test('status maps the Machine state; another provisioning\'s Machine or a missing one is gone', async () => {
+  const { ctx, respond } = kit();
+  const machines = fixture('machines-list') as PluginJsonValue[];
+  respond(`${MACHINES}/3d8d9ea7f19248`, { json: machines[0] });
+  respond(`${MACHINES}/e7843d1a2b3c4d`, { json: machines[1] });
+  respond(`${MACHINES}/1781973f2e4d89`, { json: machines[2] });
+  respond(`${MACHINES}/aaaa`, { status: 404, json: { error: 'machine not found' } });
+  assert.deepEqual(await handlers.status(testRunnerStatusInput({ machineId: '3d8d9ea7f19248', settings: SETTINGS }), ctx), { state: 'running', detail: 'Fly Machine started' });
+  assert.deepEqual(await handlers.status(testRunnerStatusInput({ machineId: 'e7843d1a2b3c4d', provisioningId: 'prv-00000000-0000-4000-8000-000000000002', settings: SETTINGS }), ctx), { state: 'failed', detail: 'Fly Machine stopped' });
+  assert.deepEqual(await handlers.status(testRunnerStatusInput({ machineId: '1781973f2e4d89', settings: SETTINGS }), ctx), { state: 'gone' });
+  assert.deepEqual(await handlers.status(testRunnerStatusInput({ machineId: 'aaaa', settings: SETTINGS }), ctx), { state: 'gone' });
+});
+
+test('destroy force-destroys only its own Machine, succeeds when it is gone and finds it by metadata without a machine id', async () => {
+  const { ctx, requests, respond } = kit();
+  const machines = fixture('machines-list') as PluginJsonValue[];
+  respond(`${MACHINES}/3d8d9ea7f19248`, (_url, init) => (init.method === 'DELETE' ? { json: { ok: true } } : { json: machines[0] }));
+  respond(`${MACHINES}/1781973f2e4d89`, { json: machines[2] });
+  respond(`${MACHINES}/aaaa`, { status: 404, json: { error: 'machine not found' } });
+  respond(`${MACHINES}?`, { json: fixture('machines-list') });
+  await handlers.destroy(testRunnerDestroyInput({ machineId: '3d8d9ea7f19248', settings: SETTINGS }), ctx);
+  await handlers.destroy(testRunnerDestroyInput({ machineId: 'aaaa', settings: SETTINGS }), ctx);
+  await handlers.destroy(testRunnerDestroyInput({ machineId: '1781973f2e4d89', settings: SETTINGS }), ctx);
+  await handlers.destroy(testRunnerDestroyInput({ machineId: null, settings: SETTINGS }), ctx);
+  assert.deepEqual(requests.filter(r => r.init.method === 'DELETE').map(r => r.url), [`${MACHINES}/3d8d9ea7f19248?force=true`, `${MACHINES}/3d8d9ea7f19248?force=true`]);
+});
+
+test('list filters by this plugin and instance, and returns only those Machines with their tags', async () => {
+  const { ctx, requests, respond } = kit();
+  respond(`${MACHINES}?`, { json: fixture('machines-list') });
+  const machines = parsePluginRunnerListResult(await handlers.list(testRunnerListInput({ settings: SETTINGS }), ctx));
+  assert.equal(requests[0].url, `${MACHINES}?metadata.propr-plugin=fly-machines&metadata.propr-instance=${TEST_INSTANCE_ID}`);
+  assert.deepEqual(machines?.map(m => [m.machineId, m.state, m.tags['propr-instance'], m.tags['propr-provisioning-id']]), [
+    ['3d8d9ea7f19248', 'running', TEST_INSTANCE_ID, PROVISIONING_ID],
+    ['e7843d1a2b3c4d', 'failed', TEST_INSTANCE_ID, 'prv-00000000-0000-4000-8000-000000000002'],
+  ]);
+  assert.ok(requests.every(r => new URL(r.url).hostname === 'api.machines.dev'));
+});
+
+test('a refused token is a permanent failure; an outage is retried', async () => {
+  const { ctx, respond } = kit();
+  respond(MACHINES, { status: 401, json: { error: 'unauthorized' } });
+  await assert.rejects(handlers.provision(provisionInput(), ctx), (e: unknown) => e instanceof PluginDeliveryError && e.permanent && /HTTP 401/.test(e.message));
+  respond(MACHINES, { status: 503, body: 'unavailable' });
+  await assert.rejects(handlers.provision(provisionInput(), ctx), (e: unknown) => e instanceof PluginDeliveryError && !e.permanent);
+});

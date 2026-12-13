@@ -1,0 +1,74 @@
+import { PluginDeliveryError, PluginSdkError, parsePluginRetryAfter, type PluginContext, type PluginHttpRequestInit, type PluginJsonValue } from '@propr/shared';
+
+/**
+ * JSON requests of the official runner provider plugins (`hetzner-cloud`,
+ * `fly-machines`) to their service's API, through `ctx.http(<token connection>)`:
+ * ProPR adds the API token, and only the hosts in the manifest's
+ * `outboundHosts` are reachable. Error messages name the service, the HTTP
+ * status and the service's coded reason only, never a request body: a
+ * `provision` request carries the machine's boot secrets.
+ */
+
+/** `ctx.http` refusals that are configuration problems: retrying cannot help. */
+const PERMANENT_SDK_CODES = new Set(['host_not_allowed', 'insecure_url', 'private_address', 'invalid_input', 'permission_denied']);
+
+export interface ProviderService {
+  /** The service's name in messages. */
+  name: string;
+  /** The token connection's name. */
+  connection: string;
+  /** What to do when the connection is not set. */
+  notConnected: string;
+  /** The service's coded reason in an error body (`error.code`), if any. */
+  reason?(body: unknown): string | null;
+}
+
+export interface ProviderResponse<T> { status: number; body: T | null }
+
+/** A refusal from the service, with its HTTP status and coded reason. */
+export class ProviderApiError extends PluginDeliveryError {
+  constructor(readonly service: string, readonly status: number, readonly reason: string | null, options: { permanent?: boolean; retryAfterMs?: number | null } = {}) {
+    super(`${service} answered HTTP ${status}${reason ? ` (${reason})` : ''}`, options);
+  }
+}
+
+const codeOf = (value: unknown): string | null => (typeof value === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(value) ? value : null);
+
+/**
+ * One request. Answers 2xx and the `accept`ed statuses (a 404 of a machine
+ * that is already gone); throws `ProviderApiError` for other answers
+ * (permanent for 4xx other than 408, 409 and 429) and `PluginDeliveryError`
+ * when the service cannot be reached or the connection is not set.
+ */
+export async function providerRequest<T>(ctx: PluginContext, service: ProviderService, url: string, init: PluginHttpRequestInit = {}, accept: readonly number[] = []): Promise<ProviderResponse<T>> {
+  let status: number; let retryAfter: string | undefined; let text: string;
+  try {
+    const response = await ctx.http(service.connection)(url, { ...init, headers: { accept: 'application/json', ...(init.json !== undefined ? { 'content-type': 'application/json' } : {}), ...init.headers } });
+    status = response.status; retryAfter = response.headers['retry-after'];
+    text = (await response.text()).slice(0, 2_000_000);
+  } catch (error) {
+    const sdk = error instanceof PluginSdkError ? error : null;
+    if (sdk?.code === 'connection_unavailable') throw new PluginDeliveryError(service.notConnected, { permanent: true });
+    if (sdk && PERMANENT_SDK_CODES.has(sdk.code)) throw new PluginDeliveryError(`The ${service.name} API request was refused: ${sdk.message}`, { permanent: true });
+    throw new PluginDeliveryError(`${service.name} could not be reached: ${sdk ? sdk.code : 'the request failed'}`);
+  }
+  let body: unknown = null;
+  if (text) {
+    try { body = JSON.parse(text); } catch { body = null; }
+  }
+  if ((status >= 200 && status < 300) || accept.includes(status)) return { status, body: body as T | null };
+  const reason = codeOf(service.reason?.(body));
+  if (status === 401 || status === 403) throw new ProviderApiError(service.name, status, reason ?? 'the API token was refused; set a token with read and write access under Connections', { permanent: true });
+  const transient = status >= 500 || status === 408 || status === 409 || status === 429;
+  throw new ProviderApiError(service.name, status, reason, { permanent: !transient, retryAfterMs: parsePluginRetryAfter(retryAfter) });
+}
+
+/** A JSON object, or null. */
+export const record = (value: unknown): Record<string, PluginJsonValue> | null =>
+  (value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, PluginJsonValue> : null);
+
+/** A runner setting as a trimmed string, or the fallback. */
+export const settingText = (settings: Record<string, string | number | boolean>, key: string, fallback = ''): string => {
+  const value = settings[key];
+  return typeof value === 'string' && value.trim() ? value.trim() : typeof value === 'number' ? String(value) : fallback;
+};

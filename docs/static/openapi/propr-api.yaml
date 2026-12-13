@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 389
-    documented: 149
+    total: 390
+    documented: 150
     undocumented: 240
 servers:
   - url: "{origin}"
@@ -10315,6 +10315,43 @@ paths:
           $ref: "#/components/responses/EnvelopeUnexpectedError"
       x-propr-query-type: RepositoryEventsWaitQuery
       x-propr-auth: member
+  /api/runners/bootstrap:
+    post:
+      operationId: redeemRunnerBootstrap
+      summary: Redeem a provisioned machine's one-time bootstrap code for its enrolment token
+      description: "Called by the boot script of a machine a runner provider plugin provisioned, when the provider's service can pass the machine only a boot script the guest keeps on disk (cloud-init user data): the script carries this one-time code instead of the enrolment token. The code is spent by the first redemption and expires with the token; the token is answered once, with `Cache-Control: no-store`, and neither is logged."
+      tags:
+        - Administration
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RunnerBootstrapRequest"
+      responses:
+        "200":
+          description: The enrolment token.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunnerBootstrap"
+        "401":
+          description: The code is unknown, already used or expired; code `BOOTSTRAP_CODE_INVALID`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "429":
+          description: Too many requests from this address.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: public
+      x-legacy-error: true
   /api/runners/enrol:
     post:
       operationId: enrolRunner
@@ -20294,6 +20331,26 @@ components:
         - timeoutSeconds
       additionalProperties: false
       description: Outcome of a bounded wait for repository change events.
+    RunnerBootstrap:
+      type: object
+      properties:
+        token:
+          type: string
+          description: The machine runner's one-time enrolment token, for `propr runner join`. Answered once.
+      required:
+        - token
+      additionalProperties: false
+      description: The enrolment token a bootstrap code hands off.
+    RunnerBootstrapRequest:
+      type: object
+      properties:
+        code:
+          type: string
+          description: The machine's one-time bootstrap code (`prbc_…`), from its boot script.
+      required:
+        - code
+      additionalProperties: false
+      description: A provisioned machine's bootstrap handoff.
     RunnerCostRow:
       type: object
       properties:

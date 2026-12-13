@@ -1,0 +1,21 @@
+{
+  "server": {
+    "id": 42,
+    "name": "propr-prv-00000000-0000-4000-8000-000000000001",
+    "status": "initializing",
+    "created": "2026-12-13T10:00:00+00:00",
+    "public_net": { "ipv4": { "ip": "203.0.113.10", "blocked": false }, "ipv6": { "ip": "2001:db8::/64", "blocked": false } },
+    "server_type": { "id": 22, "name": "cx32", "cores": 4, "memory": 8, "disk": 80 },
+    "datacenter": { "id": 4, "name": "fsn1-dc14", "location": { "id": 1, "name": "fsn1", "city": "Falkenstein", "country": "DE" } },
+    "image": { "id": 161547269, "type": "system", "name": "ubuntu-24.04" },
+    "labels": {
+      "propr-instance": "test-instance",
+      "propr-provisioning-id": "prv-00000000-0000-4000-8000-000000000001",
+      "propr-runner": "cloud",
+      "propr-plugin": "hetzner-cloud"
+    }
+  },
+  "action": { "id": 1, "command": "create_server", "status": "running", "progress": 0 },
+  "next_actions": [{ "id": 2, "command": "start_server", "status": "running", "progress": 0 }],
+  "root_password": null
+}

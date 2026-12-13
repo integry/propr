@@ -677,9 +677,18 @@ starts waiting or ends:
    slot columns are unique while the machine may exist, so two workers can
    never exceed either maximum. It creates the machine's pending runner with a
    one-time enrolment token and calls `provision` with the token, the instance
-   URL, the settings and the tags. The token and URL are the call's
-   `secretInputs`: `buildPluginContext` redacts them like credentials and wraps
-   `ctx.state` so a value containing them is refused.
+   URL, the settings and the tags. It also stores a one-time **bootstrap
+   handoff** of the token (`runner_bootstrap_handoffs`, see
+   `runners/runnerBootstrapHandoff.ts`) and passes its URL and code as
+   `bootstrap`. The table holds the token encrypted under a key derived from
+   the code and only the code's SHA-256. A machine whose boot script the guest
+   keeps on disk carries the code instead of the token. It redeems the code
+   once at `POST /api/runners/bootstrap`, which is public, rate limited and
+   answers with `no-store`. The redemption deletes the row, and the row is
+   useless after the token's expiry; retiring the machine's runner revokes it.
+   The token, URL and code are the call's `secretInputs`: `buildPluginContext`
+   redacts them like credentials and wraps `ctx.state` so a value containing
+   them is refused.
 2. *Join.* A `starting` machine is `ready` once its runner is active and
    connected; waiting runs are woken. `status` is asked at most once a minute;
    `failed` or `gone` destroys the machine. A machine not joined within
