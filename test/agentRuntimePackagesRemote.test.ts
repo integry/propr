@@ -30,8 +30,9 @@ test('Docker, Sprites and Fly Machines apply runtime packages; a runtime that ca
     assert.equal(runtimePackagesRefusal(custom, []), undefined, 'no packages configured: nothing to refuse');
     const refusal = runtimePackagesRefusal(custom, ['postgresql-client']);
     assert.match(refusal!, /"custom" cannot install the configured runtime packages \(postgresql-client\)/);
-    // Remote runners apply them in a derived image they build.
-    assert.match(refusal!, /\(docker, fly-machines, sprites, remote\)/);
+    // Remote runners apply them in a derived image they build, and so do
+    // provider-backed (plugin) runners, whose machines join as remote runners.
+    assert.match(refusal!, /\(docker, fly-machines, sprites, remote, plugin\)/);
     assert.match(refusal!, /\.propr\/setup\.sh/);
     assert.match(runtimePackagesRefusal(custom, ['a', 'b', 'c', 'd', 'e', 'f', 'g'])!, /\(a, b, c, d, e, and 2 more\)/);
 });
