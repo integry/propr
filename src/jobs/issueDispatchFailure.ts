@@ -1,6 +1,7 @@
 import { UnrecoverableError, type Job } from 'bullmq';
 import type { Logger } from 'pino';
 import { UnknownAgentAliasError, type getAuthenticatedOctokit, type IssueJobData, type IssueRetryRequest, type JobResult, type RetryRunChild } from '@propr/core';
+import { durableIssueChildKey } from './issueDispatchIdentity.js';
 import type { DispatcherDeps, Submission } from './issueJobDispatcher.js';
 import { publishRepeatedNotice } from './repeatedNoticeComment.js';
 
@@ -21,14 +22,18 @@ export async function isDuplicatePoll(issue: IssueJobData, submission: Submissio
  * After the first snapshot we may be resuming a partial publication behind
  * our own children. Explicit commands and retries have separate receipts.
  */
-export function skipClaimedDelivery(
-    issue: IssueJobData, labels: Array<{ name: string } | string>,
-    { submission, retryRequest }: { submission: Submission; retryRequest: IssueRetryRequest | null }, log: Logger,
-): JobResult | undefined {
+export function firstDeliveryMarkers(
+    issue: IssueJobData, { submission, retryRequest }: { submission: Submission; retryRequest: IssueRetryRequest | null },
+): string[] | undefined {
     if (issue.dispatchIssueLabels || submission || retryRequest || issue.pluginCommand) return;
-    const markers = issue.durableTriggerEventId
+    return issue.durableTriggerEventId
         ? issue.durableTriggerExclusions?.filter(label => label.endsWith('-processing'))
         : issue.legacyProcessingMarkers;
+}
+
+export function skipClaimedDelivery(
+    issue: IssueJobData, labels: Array<{ name: string } | string>, markers: string[] | undefined, log: Logger,
+): JobResult | undefined {
     if (!markers?.length) return;
     const configured = new Set(markers.map(marker => marker.toLowerCase()));
     const marker = labels.map(label => typeof label === 'string' ? label : label.name).find(name => configured.has(name.toLowerCase()));
@@ -64,17 +69,23 @@ export async function handleDispatchFailure(
 }
 
 export async function commitMatrix(
-    { issueRef, request, submission, receiptEventId, children }: {
+    { issueRef, request, submission, receiptEventId, children, markers }: {
         issueRef: IssueJobData; request: IssueRetryRequest | null; submission: Submission;
-        receiptEventId: string | undefined; children: RetryRunChild[];
+        receiptEventId: string | undefined; children: RetryRunChild[]; markers?: string[];
     },
     deps: DispatcherDeps,
     publishLegacy: () => Promise<boolean>,
 ): Promise<JobResult | undefined> {
-    // Count distinct queue identities, not labels: aliases may resolve to
-    // the same child. Persist the proof before publishing even the first job.
-    const hasSibling = new Set(children.map(child => child.opts.jobId)).size > 1;
-    for (const child of children) child.data.hasDispatchSibling = hasSibling;
+    // Match the publisher's deduplication identity. Separate durable routes
+    // can share a hyphen-joined legacy job ID, while aliases can be duplicates.
+    const hasSibling = new Set(children.map(child =>
+        deps.persistMatrix ? durableIssueChildKey(child.data) : child.opts.jobId,
+    )).size > 1;
+    for (const child of children) {
+        child.data.hasDispatchSibling = hasSibling;
+        // A sibling may legitimately publish the marker before this child starts.
+        if (!hasSibling && markers?.length) child.data.initialProcessingMarkers = markers;
+    }
     if (deps.persistMatrix) {
         await deps.registerRequest?.(issueRef);
         await deps.persistMatrix(children, { request, submission, triggerEventId: receiptEventId, observedEventId: submission?.retry_event_id ?? null });

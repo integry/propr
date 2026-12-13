@@ -51,8 +51,11 @@ Give independent ProPR instances separate repository lists. A queued label reque
 may outlive its original GitHub snapshot. Before creating the first set of child
 jobs, the dispatcher checks the issue again. If a configured processing label
 (such as `AI-processing`) has appeared, it logs the skip and leaves the label
-alone. A retry of a partially published matrix can still finish enqueueing its
-siblings.
+alone. For an ordinary single-child dispatch, the worker checks again on its
+first pickup, using its existing issue read before it creates a task or cleans
+up a withdrawal. The check is not applied to explicit requests, a resuming
+local task or a multi-child matrix: another child may own the label. A retry
+of a partially published matrix can still finish enqueueing its siblings.
 
 This check isn't a distributed lock: two instances can both read the issue
 before either adds its label. It doesn't coordinate PR follow-ups or transfer

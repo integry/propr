@@ -9,6 +9,23 @@ export interface IntentTarget {
     triggeringLabel?: string;
 }
 
+export function sameResource(a: IntentTarget, b: IntentTarget): boolean {
+    return a.kind === b.kind && a.number === b.number
+        && a.repoOwner.toLowerCase() === b.repoOwner.toLowerCase()
+        && a.repoName.toLowerCase() === b.repoName.toLowerCase();
+}
+
+/** A new child must not start or clean up behind another worker's label.
+ * No general ownership inference: a resumed job may see its own marker. */
+export function initialProcessingMarker(
+    data: Record<string, unknown>, labels: Array<string | { name?: string }> = [],
+): string | undefined {
+    if (!data.isChildJob || data.hasDispatchSibling !== false || data.isRetryFromRateLimit || data.replacesTaskId) return;
+    if (!Array.isArray(data.initialProcessingMarkers)) return;
+    const markers = new Set(data.initialProcessingMarkers.map((name: string) => name.toLowerCase()));
+    return labels.map(label => typeof label === 'string' ? label : label.name).find(name => name && markers.has(name.toLowerCase()));
+}
+
 /** The job data fields a task keeps in its state; `requestedBy` names a plugin that created the task. */
 export const TASK_INTENT_CARRIED_FIELDS = ['triggeringLabel', 'modelName', 'agentAlias', 'correlationId', 'requestedBy'] as const;
 

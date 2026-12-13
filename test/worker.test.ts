@@ -99,7 +99,12 @@ describe('worker behavioral contracts', () => {
                 context as never,
                 async () => { throw authError; },
                 async operation => operation(),
-                () => ({ category: 'authentication' }),
+                (_error, _context, metadata) => {
+                    // Passing issueRef to handleError starts a second authentication,
+                    // deletes the processing label and posts a failure to GitHub.
+                    assert.deepEqual(metadata, { correlationId: context.correlationId });
+                    return { category: 'authentication' };
+                },
             ),
             authError,
         );

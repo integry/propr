@@ -13,7 +13,7 @@ import { WITHDRAWAL_CLEANUP_KEY, openIssueCleanupStep, releaseWithdrawalCleanup,
 export { releaseWithdrawalCleanup } from './withdrawalCleanup.js';
 import { stopTaskExecution, type StopTaskRedisClient } from './taskCancellation.js';
 
-import { taskIntentIssueRef, type IntentTarget } from './taskIntentIssueRef.js';
+import { initialProcessingMarker, sameResource, taskIntentIssueRef, type IntentTarget } from './taskIntentIssueRef.js';
 export { taskIntentIssueRef, type IntentTarget } from './taskIntentIssueRef.js';
 
 export type IntentCancellationReason = 'cancelled_issue_closed' | 'cancelled_label_removed' | 'cancelled_pr_closed';
@@ -126,12 +126,6 @@ async function* nonTerminalTasks() {
         yield* page.tasks;
         cursor = page.nextCursor;
     } while (cursor !== '0');
-}
-
-function sameResource(a: IntentTarget, b: IntentTarget): boolean {
-    return a.kind === b.kind && a.number === b.number
-        && a.repoOwner.toLowerCase() === b.repoOwner.toLowerCase()
-        && a.repoName.toLowerCase() === b.repoName.toLowerCase();
 }
 
 async function hasProcessingSibling(target: IntentTarget, taskId?: string): Promise<boolean> {
@@ -459,6 +453,20 @@ export async function reconcileTaskIntents(redis: Redis, repositories: string[],
         (target, error) => logger.warn({ target, error }, 'Failed to publish retained cancellation exclusion; will retry next poll'));
 }
 
+/** Use the same live read for both decisions, before even withdrawal cleanup. */
+async function pickupIntent(target: IntentTarget, data: Record<string, unknown>, existing: TaskStateData | null, taskId: string) {
+    const triggers = await loadPrimaryProcessingLabels();
+    const current = await readCurrentTaskIntent(target);
+    const marker = !existing && target.kind === 'issue' && initialProcessingMarker(data, current.labels);
+    if (marker) {
+        logger.info({ target, marker }, 'Issue already processing at child pickup; leaving the existing claim untouched');
+        return 'issue_already_processing' as const;
+    }
+    const reason = withdrawnIntentReason(target, current, triggers);
+    if (reason === 'cancelled_issue_closed' && await isIssueClosureProtected(target, await getStateManager().getTaskState(taskId))) return null;
+    return reason;
+}
+
 /** Intent reads are retryable. A durable worker must still own its delivery
  * before it writes task state or publishes a withdrawal to GitHub. */
 export async function preventWithdrawnJob(
@@ -478,8 +486,8 @@ export async function preventWithdrawnJob(
         await excludeWithdrawnIssue(target, existing.terminalReason, taskId);
         return existing.terminalReason ?? 'cancelled_by_user';
     }
-    const reason = await checkCurrentTaskIntent(target);
-    if (!reason || reason === 'cancelled_issue_closed' && await isIssueClosureProtected(target, await manager.getTaskState(taskId))) return null;
+    const reason = await pickupIntent(target, data, existing, taskId);
+    if (!reason || reason === 'issue_already_processing') return reason;
     await beforeWithdrawal?.(taskId);
     await manager.createTaskStateIfAbsent(taskId, taskIntentIssueRef(data, target), typeof data.correlationId === 'string' ? data.correlationId : null, job.id ?? null);
     // Queue pickup shares the webhook/polling Redis instance.

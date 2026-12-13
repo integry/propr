@@ -11,7 +11,7 @@ type AuthenticationRetry = <T>(operation: () => Promise<T>) => Promise<T>;
 type AuthenticationErrorHandler = (
   error: unknown,
   context: string,
-  metadata: { correlationId: string; issueRef: IssueJobData }
+  metadata: { correlationId: string }
 ) => { category: string };
 
 export async function getAuthenticatedClient(
@@ -20,14 +20,16 @@ export async function getAuthenticatedClient(
   retry?: AuthenticationRetry,
   classifyError: AuthenticationErrorHandler = handleError
 ): Promise<Awaited<ReturnType<typeof getAuthenticatedOctokit>>> {
-  const { correlationId, stateManager, taskId, correlatedLogger, issueRef } = context;
+  const { correlationId, stateManager, taskId, correlatedLogger } = context;
   try {
     const operation = () => authenticate();
     return await (retry
       ? retry(operation)
       : withRetry(operation, { ...retryConfigs.githubApi, correlationId }, 'get_authenticated_octokit'));
   } catch (authError) {
-    const errorDetails = classifyError(authError, 'Worker: Failed to get authenticated Octokit instance', { correlationId, issueRef });
+    // No claim was acquired. Supplying issueRef to handleError would retry
+    // authentication just to remove a marker and report a failure on GitHub.
+    const errorDetails = classifyError(authError, 'Worker: Failed to get authenticated Octokit instance', { correlationId });
     try {
       await stateManager.markTaskFailed(taskId, authError as Error, { errorCategory: errorDetails.category });
     } catch (stateError) {
