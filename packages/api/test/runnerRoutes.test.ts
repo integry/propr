@@ -3,7 +3,7 @@ import { after, afterEach, beforeEach, describe, test } from 'node:test';
 import type { Request, Response } from 'express';
 import type { Knex } from 'knex';
 import { closeConnection, type RemoteRunnerService } from '@propr/core';
-import { requireManageMembers } from '../permissionGuards.js';
+import { requireManageMembers, requireManageSettings } from '../permissionGuards.js';
 import { createRunnerRouteEntries } from '../runnerRouteRegistry.js';
 import { createRunnerRoutes } from '../routes/runnerRoutes.js';
 import { ROUTE_DOCS } from '../openapi/routeDocs.js';
@@ -101,19 +101,30 @@ describe('runner routes', () => {
         const entries = createRunnerRouteEntries(createRunnerRoutes({ database, service }));
         assert.deepEqual(entries.map(([method, path]) => `${method.toUpperCase()} ${path}`), [
             'GET /api/admin/runners',
+            'GET /api/admin/runners/status',
+            'POST /api/admin/runners/remote',
+            'POST /api/admin/runners/provider',
+            'PUT /api/admin/runners/:runnerId/limit',
+            'PUT /api/admin/runners/:runnerId/rate',
+            'POST /api/admin/runners/:runnerId/enable',
+            'POST /api/admin/runners/:runnerId/disable',
+            'POST /api/admin/runners/:runnerId/test',
             'POST /api/admin/runners',
             'POST /api/admin/runners/:runnerId/enrolment-token',
             'POST /api/admin/runners/:runnerId/revoke',
             'DELETE /api/admin/runners/:runnerId',
         ]);
+        // Reading the runners is an instance setting; every change is runner administration.
+        const settingsRead = new Set(['GET /api/admin/runners/status']);
         for (const [method, path, guard] of entries) {
-            assert.equal(guard, requireManageMembers, `${method} ${path}`);
-            assert.ok(ROUTE_DOCS[`${method.toUpperCase()} ${path}`], `${method} ${path} is documented`);
+            const key = `${method.toUpperCase()} ${path}`;
+            assert.equal(guard, settingsRead.has(key) ? requireManageSettings : requireManageMembers, key);
+            assert.ok(ROUTE_DOCS[key], `${key} is documented`);
         }
         const registered = listRegisteredRoutes();
         for (const [method, path] of entries) {
             const route = registered.find(entry => entry.method === method && entry.path === path);
-            assert.equal(route?.permission, 'instance.manage_members');
+            assert.equal(route?.permission, settingsRead.has(`${method.toUpperCase()} ${path}`) ? 'instance.manage_settings' : 'instance.manage_members');
         }
         const enrol = registered.find(entry => entry.path === '/api/runners/enrol');
         assert.equal(enrol?.auth, 'public');

@@ -132,6 +132,27 @@ function settingNumber(value: string | undefined): number | undefined {
     return value?.trim() && Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }
 
+/**
+ * Keep the host a runner reports (operating system, architecture, engine
+ * resources) on its record for Settings and `propr runner list`, and note its
+ * resources as the denominator of its load. Best effort.
+ */
+async function recordRemoteRunnerHost(runnerId: string, report: import('@propr/shared').RunnerCapabilities): Promise<void> {
+    try {
+        const { noteRunnerResources, recordRunnerReportedHost } = await import('../../runners/runnerEvents.js');
+        noteRunnerResources(runnerId, { cpus: report.docker.cpus, memoryBytes: report.docker.memoryBytes });
+        const { db } = await import('../../db/connection.js');
+        await recordRunnerReportedHost(db, runnerId, {
+            os: report.os, arch: report.hostArchitecture, engineOs: report.docker.engineOs, engineArchitecture: report.docker.engineArchitecture,
+            ...(report.docker.operatingSystem ? { operatingSystem: report.docker.operatingSystem } : {}),
+            dockerVersion: report.docker.version, cpus: report.docker.cpus, memoryBytes: report.docker.memoryBytes,
+            restrictedNetwork: report.restrictedNetwork, workspaceTransports: report.workspaceTransports, reportedAt: new Date().toISOString(),
+        });
+    } catch (error) {
+        logger.debug({ runner: runnerId, error: (error as Error).message }, 'Could not record the host a runner reports');
+    }
+}
+
 export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, ExecutionResult> {
     readonly kind = REMOTE_AGENT_RUNTIME;
     // Skill bundles and package servers travel with the run's upload; URL MCP servers go through the extension gateway.
@@ -276,6 +297,7 @@ export class RemoteRunnerRuntime implements AgentRuntime<AgentRunOptions, Execut
         if (cached && this.connection.connected && cached.hello === this.connection.hello && Date.now() - cached.at < 60_000) return cached.capacity;
         try {
             const report = await this.connection.request<'capabilities'>({ op: 'capabilities' }, { timeoutMs: 15_000 });
+            void recordRemoteRunnerHost(this.runnerId, report);
             if (report.limit === 1) return { limit: 1, source: 'ephemeral runner' };
             const inferred = dockerCapacityFromResources({ cpus: report.docker.cpus, memoryBytes: report.docker.memoryBytes }, this.environment);
             const capacity = { limit: inferred.limit, source: `runner ${this.runnerId} reports ${inferred.source.replace(/^docker info: /, '')}` };

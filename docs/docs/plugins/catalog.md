@@ -15,10 +15,10 @@ works and [Writing a plugin](./authoring.md) to add one.
 
 | Plugin | Category | Description |
 | --- | --- | --- |
-| [Outbound webhooks](./webhooks.md) (`webhooks`) | Other | Sends ProPR events (pull requests opened, reviews scored, Ultrafix runs ended, pull requests merged or closed, task progress, epic queue blocked or completed) as signed JSON to any HTTPS endpoint. |
-| [Slack](./slack.md) (`slack`) | Messaging | Posts short ProPR notifications (pull requests opened, merged or closed, review scores, Ultrafix outcomes, failed tasks, epic queues blocked or completed) to Slack, through incoming webhooks or, with your own Slack app, in one thread per pull request. |
-| [Discord](./discord.md) (`discord`) | Messaging | Posts short ProPR notifications (pull requests opened, merged or closed, review scores, Ultrafix outcomes, failed tasks, epic queues blocked or completed) to Discord channels as embeds through channel webhooks. |
-| [Microsoft Teams](./teams.md) (`teams`) | Messaging | Posts short ProPR notifications (pull requests opened, merged or closed, review scores, Ultrafix outcomes, failed tasks, epic queues blocked or completed) to Microsoft Teams channels or chats as Adaptive Cards through a Workflows webhook. |
+| [Outbound webhooks](./webhooks.md) (`webhooks`) | Other | Sends ProPR events (pull requests opened, reviews scored, Ultrafix runs ended, pull requests merged or closed, task progress, epic queue blocked or completed, runners connected, disconnected, at their limit or failing to provision) as signed JSON to any HTTPS endpoint. |
+| [Slack](./slack.md) (`slack`) | Messaging | Posts short ProPR notifications (pull requests opened, merged or closed, review scores, Ultrafix outcomes, failed tasks, epic queues blocked or completed, runner alerts) to Slack, through incoming webhooks or, with your own Slack app, in one thread per pull request. |
+| [Discord](./discord.md) (`discord`) | Messaging | Posts short ProPR notifications (pull requests opened, merged or closed, review scores, Ultrafix outcomes, failed tasks, epic queues blocked or completed, runner alerts) to Discord channels as embeds through channel webhooks. |
+| [Microsoft Teams](./teams.md) (`teams`) | Messaging | Posts short ProPR notifications (pull requests opened, merged or closed, review scores, Ultrafix outcomes, failed tasks, epic queues blocked or completed, runner alerts) to Microsoft Teams channels or chats as Adaptive Cards through a Workflows webhook. |
 | [Linear](./linear.md) (`linear`) | Issue tracking | Hands Linear tickets to ProPR and keeps them in sync. |
 | [Jira Cloud](./jira.md) (`jira`) | Issue tracking | Hands Jira Cloud tickets to ProPR and keeps them in sync. |
 | [Sentry](./sentry.md) (`sentry`) | Observability | Turns Sentry errors into GitHub issues for ProPR. |
@@ -30,9 +30,9 @@ works and [Writing a plugin](./authoring.md) to add one.
 
 ### Messaging
 
-- [Slack](./slack.md): Posts short ProPR notifications (pull requests opened, merged or closed, review scores, Ultrafix outcomes, failed tasks, epic queues blocked or completed) to Slack, through incoming webhooks or, with your own Slack app, in one thread per pull request.
-- [Discord](./discord.md): Posts short ProPR notifications (pull requests opened, merged or closed, review scores, Ultrafix outcomes, failed tasks, epic queues blocked or completed) to Discord channels as embeds through channel webhooks.
-- [Microsoft Teams](./teams.md): Posts short ProPR notifications (pull requests opened, merged or closed, review scores, Ultrafix outcomes, failed tasks, epic queues blocked or completed) to Microsoft Teams channels or chats as Adaptive Cards through a Workflows webhook.
+- [Slack](./slack.md): Posts short ProPR notifications (pull requests opened, merged or closed, review scores, Ultrafix outcomes, failed tasks, epic queues blocked or completed, runner alerts) to Slack, through incoming webhooks or, with your own Slack app, in one thread per pull request.
+- [Discord](./discord.md): Posts short ProPR notifications (pull requests opened, merged or closed, review scores, Ultrafix outcomes, failed tasks, epic queues blocked or completed, runner alerts) to Discord channels as embeds through channel webhooks.
+- [Microsoft Teams](./teams.md): Posts short ProPR notifications (pull requests opened, merged or closed, review scores, Ultrafix outcomes, failed tasks, epic queues blocked or completed, runner alerts) to Microsoft Teams channels or chats as Adaptive Cards through a Workflows webhook.
 
 ### Issue tracking
 
@@ -54,4 +54,4 @@ works and [Writing a plugin](./authoring.md) to add one.
 
 ### Other
 
-- [Outbound webhooks](./webhooks.md): Sends ProPR events (pull requests opened, reviews scored, Ultrafix runs ended, pull requests merged or closed, task progress, epic queue blocked or completed) as signed JSON to any HTTPS endpoint.
+- [Outbound webhooks](./webhooks.md): Sends ProPR events (pull requests opened, reviews scored, Ultrafix runs ended, pull requests merged or closed, task progress, epic queue blocked or completed, runners connected, disconnected, at their limit or failing to provision) as signed JSON to any HTTPS endpoint.

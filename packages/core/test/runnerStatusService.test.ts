@@ -1,0 +1,262 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import knex, { type Knex } from 'knex';
+import { parsePluginManifest, type AgentRunnerDefinition, type PluginManifest, type RunnerUpdatePayload } from '@propr/shared';
+import { up as runnersMigration } from '../src/db/migrations/20261207000000_create_runners.js';
+import { up as connectionMigration } from '../src/db/migrations/20261210000000_add_runner_connection_state.js';
+import { up as machinesMigration } from '../src/db/migrations/20261213000000_create_runner_provider_machines.js';
+import {
+    RunnerPressureTracker, RunnerStatusService, enrolledRunnerIdOf, runnerIsFull, runnerJoinInstructions, reportSustainedRunnerPressure, type RunnerStatusDeps,
+} from '../src/runners/runnerStatusService.js';
+import { forgetRunnerRun, recordRunnerLoadSample, resetRunnerLoad, runnerLoad, setRunnerEventSinks, RUNNER_LOAD_THROTTLE_MS, noteRunnerResources } from '../src/runners/runnerEvents.js';
+import { runnerDependentsOf } from '../src/runners/runnerDependents.js';
+import { formatSpillWait } from '../src/agents/runtime/agentRunnerRecord.js';
+
+const NOW = Date.parse('2026-12-13T12:00:00Z');
+
+const manifest = (): PluginManifest => {
+    const parsed = parsePluginManifest({
+        manifestVersion: 1, id: 'acme-cloud', name: 'Acme Cloud', description: 'Runs ProPR runners on Acme Cloud.', version: '1.0.0',
+        category: 'other', homepage: 'https://acme.example.com', icon: 'icon.svg', permissions: ['runners.provision'], outboundHosts: ['api.acme.example.com'],
+        contributes: { runnerProviders: [{
+            id: 'vm', name: 'Acme VM', mode: 'host',
+            settings: { type: 'object', properties: { size: { type: 'string', label: 'Size' }, region: { type: 'string', label: 'Region' } }, required: ['size'] },
+            handlers: { provision: 'provision', status: 'status', destroy: 'destroy', list: 'list' },
+        }] },
+    });
+    if (!parsed.ok) throw new Error(parsed.errors.join('\n'));
+    return parsed.manifest;
+};
+
+const opened: Knex[] = [];
+test.after(async () => { await Promise.all(opened.map(db => db.destroy())); });
+
+async function database(): Promise<Knex> {
+    const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+    opened.push(db);
+    await runnersMigration(db);
+    await connectionMigration(db);
+    await machinesMigration(db);
+    await db.schema.alterTable('runners', table => { table.string('ephemeral_run_id', 63).nullable(); });
+    return db;
+}
+
+interface Harness { service: RunnerStatusService; stored: AgentRunnerDefinition[]; db: Knex; clock: { now: number }; deps: RunnerStatusDeps }
+
+async function harness(overrides: Partial<RunnerStatusDeps> = {}, stored: AgentRunnerDefinition[] = []): Promise<Harness> {
+    const db = await database();
+    const clock = { now: NOW };
+    const state = { stored: [...stored] };
+    const deps: RunnerStatusDeps = {
+        database: db, environment: {}, now: () => clock.now,
+        readDefinitions: async () => state.stored.map(runner => ({ ...runner, settings: { ...runner.settings } })),
+        saveDefinitions: async runners => { state.stored = runners; return runners; },
+        readAgents: async () => [{ alias: 'claude-prod', enabled: true, runtime: ['gpu-box', 'docker'] }, { alias: 'off', enabled: false, runtime: 'cloud' }],
+        readAdmission: async () => ({ runners: [] }),
+        inferLimit: async runner => ({ limit: runner.id === 'gpu-box' ? 4 : null, source: 'test' }),
+        capabilities: async () => ['restrictedNetwork'],
+        rate: async runner => runner.rate ? { rate: runner.rate, source: 'operator', hourlyUsd: runner.rate.perHourUsd ?? null } : { rate: null, source: 'none', hourlyUsd: null },
+        packages: async () => new Map(),
+        pluginManifests: async () => [manifest()],
+        connected: async id => id === 'gpu-box',
+        ...overrides,
+    };
+    const service = new RunnerStatusService(deps, new RunnerPressureTracker());
+    return { service, get stored() { return state.stored; }, db, clock, deps } as Harness;
+}
+
+async function enrol(db: Knex, id: string, extra: Record<string, unknown> = {}) {
+    await db('runners').insert({
+        id, name: `${id} machine`, kind: 'remote', state: 'active', public_key: 'pem', public_key_fingerprint: 'SHA256:abc', labels: '["gpu"]',
+        last_seen_at: new Date(NOW - 60_000).toISOString(), connected_at: new Date(NOW - 60_000).toISOString(),
+        reported_capacity: JSON.stringify({ host: { os: 'darwin', arch: 'arm64' }, agentImage: { image: 'img', execution: 'emulated', probedAt: 'x' } }),
+        created_at: new Date(NOW).toISOString(), updated_at: new Date(NOW).toISOString(), ...extra,
+    });
+}
+
+test('lists each runner with its host, connection, limits, counts, rate and dependents', async () => {
+    const h = await harness({
+        readAdmission: async () => ({ runners: [{
+            runner: 'gpu-box', limit: 2, inUse: 2, holders: { reserved: 0, running: 2, draining: 0, recovering: 0, total: 2 },
+            nested: { total: 0, chargedUnderParent: 0, countedAgainstLimit: 0 },
+            waiting: { total: 3, globalLimit: 1, agentCeiling: 0, runnerLimit: 2, recovering: 0, starting: 0 },
+        }] }),
+    }, [{ id: 'gpu-box', kind: 'remote', settings: {}, enabled: true, limit: 2, rate: { monthlyUsd: 73 } }]);
+    await enrol(h.db, 'gpu-box');
+    const runners = await h.service.list();
+    assert.deepEqual(runners.map(runner => runner.id), ['docker', 'gpu-box'], 'built-in runners nobody uses are hidden, docker always shows');
+    const gpu = runners.find(runner => runner.id === 'gpu-box')!;
+    assert.equal(gpu.os, 'darwin');
+    assert.equal(gpu.arch, 'arm64');
+    assert.equal(gpu.emulated, true);
+    assert.equal(gpu.connection, 'connected');
+    assert.equal(gpu.name, 'gpu-box machine');
+    assert.deepEqual(gpu.limits, { inferred: 4, inferredSource: 'test', operator: 2, effective: 2 });
+    assert.equal(gpu.running, 2);
+    assert.equal(gpu.waiting, 3);
+    assert.deepEqual(gpu.waitReasons, { globalLimit: 1, agentCeiling: 0, runnerLimit: 2, recovering: 0, starting: 0 });
+    assert.equal(gpu.rateSource, 'operator');
+    assert.deepEqual(gpu.rate, { monthlyUsd: 73 });
+    assert.deepEqual(gpu.usedBy, ['claude-prod']);
+    assert.deepEqual(gpu.enrolment?.labels, ['gpu']);
+    assert.equal(gpu.health, 'ok', 'full, but not yet for the alert window');
+    assert.ok(gpu.atLimitSince);
+    const docker = runners.find(runner => runner.id === 'docker')!;
+    assert.equal(docker.builtIn, true);
+    assert.equal(docker.connection, 'not_applicable');
+});
+
+test('a runner full for the alert window is at_limit, and the at_limit event is reported once per episode', async () => {
+    const admission = { full: true };
+    const h = await harness({
+        environment: { PROPR_RUNNER_AT_LIMIT_ALERT_SECONDS: '60' },
+        readAdmission: async () => ({ runners: admission.full ? [{
+            runner: 'gpu-box', limit: 2, inUse: 2, holders: { reserved: 0, running: 2, draining: 0, recovering: 0, total: 2 },
+            nested: { total: 0, chargedUnderParent: 0, countedAgainstLimit: 0 },
+            waiting: { total: 1, globalLimit: 0, agentCeiling: 0, runnerLimit: 1, recovering: 0, starting: 0 },
+        }] : [] }),
+    }, [{ id: 'gpu-box', kind: 'remote', settings: {}, enabled: true, limit: 2 }]);
+    await enrol(h.db, 'gpu-box');
+    assert.equal((await h.service.get('gpu-box'))?.health, 'ok');
+    h.clock.now += 61_000;
+    const full = await h.service.get('gpu-box');
+    assert.equal(full?.health, 'at_limit');
+    const tracker = new RunnerPressureTracker();
+    tracker.observe('gpu-box', true, NOW);
+    const journal = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+    opened.push(journal);
+    await journal.schema.createTable('repository_events', table => {
+        table.increments('seq'); table.text('repository'); table.text('domain'); table.text('type'); table.text('entity_id');
+        table.integer('pr_number'); table.integer('issue_number'); table.text('plan_id'); table.text('head_sha'); table.text('payload'); table.text('dedupe_key'); table.text('occurred_at');
+        table.unique(['repository', 'dedupe_key']);
+    });
+    assert.deepEqual(await reportSustainedRunnerPressure([full!], { tracker, now: h.clock.now, database: journal }), ['gpu-box']);
+    assert.deepEqual(await reportSustainedRunnerPressure([full!], { tracker, now: h.clock.now, database: journal }), [], 'once per episode');
+    const events = await journal('repository_events').select('*');
+    assert.equal(events.length, 1);
+    assert.equal(events[0].repository, '_instance/runners');
+    assert.equal(events[0].domain, 'runner');
+    assert.equal(events[0].type, 'at_limit');
+    assert.equal(JSON.parse(events[0].payload).limit, 2);
+    admission.full = false;
+    assert.equal((await h.service.get('gpu-box'))?.health, 'ok', 'a free slot ends the episode');
+    assert.equal(runnerIsFull(2, 2, 0), false, 'a full runner with nothing waiting is not under pressure');
+    assert.equal(runnerIsFull(null, 9, 9), false, 'an unbounded runner is never full');
+});
+
+test('a disconnected runner reports its health; pending and revoked runners say so', async () => {
+    const h = await harness({}, [{ id: 'mac-mini', kind: 'remote', settings: {}, enabled: true }]);
+    await enrol(h.db, 'mac-mini');
+    await enrol(h.db, 'new-box', { state: 'pending', public_key: null, enrolment_token_hash: 'hash', enrolment_token_expires_at: new Date(NOW + 3600_000).toISOString() });
+    const runners = await h.service.list();
+    const mac = runners.find(runner => runner.id === 'mac-mini')!;
+    assert.equal(mac.connection, 'disconnected');
+    assert.equal(mac.health, 'disconnected');
+    const pending = runners.find(runner => runner.id === 'new-box')!;
+    assert.equal(pending.connection, 'pending', 'an enrolled runner without a definition is listed');
+    assert.ok(pending.enrolment?.enrolmentTokenExpiresAt);
+});
+
+test('provider-backed runners list their machines with age and cost so far', async () => {
+    const h = await harness({}, [{
+        id: 'cloud', kind: 'plugin', enabled: true, rate: { perHourUsd: 0.5 },
+        settings: { plugin: 'acme-cloud', provider: 'vm', maxMachines: 3, 'provider.size': 'small' },
+    }]);
+    await h.db('runner_provider_machines').insert([
+        { provisioning_id: 'p1', runner: 'cloud', plugin_id: 'acme-cloud', provider_id: 'vm', mode: 'host', state: 'ready', machine_id: 'm-1', runner_id: 'cloud-m1', requested_at: NOW - 2 * 3600_000, joined_at: NOW - 2 * 3600_000 + 60_000, updated_at: NOW },
+        { provisioning_id: 'p2', runner: 'cloud', plugin_id: 'acme-cloud', provider_id: 'vm', mode: 'host', state: 'destroyed', machine_id: 'm-0', requested_at: NOW - 5 * 3600_000, destroyed_at: NOW - 4 * 3600_000, updated_at: NOW },
+    ]);
+    const cloud = await h.service.get('cloud');
+    assert.equal(cloud?.provider?.plugin, 'acme-cloud');
+    assert.equal(cloud?.provider?.maxMachines, 3);
+    assert.deepEqual(cloud?.provider?.settings, { size: 'small' });
+    assert.deepEqual(cloud?.machines.map(machine => [machine.machineId, machine.state, machine.ageSeconds, machine.costUsd]), [
+        ['m-1', 'ready', 7200, 1], ['m-0', 'destroyed', 3600, 0.5],
+    ]);
+});
+
+test('operator actions change the stored definitions; built-in runners refuse', async () => {
+    const h = await harness({}, [{ id: 'gpu-box', kind: 'remote', settings: {}, enabled: true }]);
+    await assert.rejects(h.service.setLimit('docker', 2), { code: 'RUNNER_BUILT_IN', status: 409 });
+    await assert.rejects(h.service.setLimit('gpu-box', 0), { code: 'INVALID_RUNNER_LIMIT' });
+    await assert.rejects(h.service.setLimit('missing', 2), { code: 'RUNNER_NOT_FOUND' });
+    assert.equal((await h.service.setLimit('gpu-box', 3))?.limits.operator, 3);
+    assert.equal(h.stored[0].limit, 3);
+    await h.service.setLimit('gpu-box', null);
+    assert.equal(h.stored[0].limit, undefined);
+    await assert.rejects(h.service.setRate('gpu-box', { perHourUsd: -1 }), { code: 'INVALID_RUNNER_RATE' });
+    await h.service.setRate('gpu-box', { perHourUsd: 0.25, billedWhileIdle: true });
+    assert.deepEqual(h.stored[0].rate, { perHourUsd: 0.25, billedWhileIdle: true });
+    await h.service.setRate('gpu-box', null);
+    assert.equal(h.stored[0].rate, undefined);
+    assert.equal((await h.service.setEnabled('gpu-box', false))?.health, 'disabled');
+    assert.equal(h.stored[0].enabled, false);
+});
+
+test('a provider runner is checked against the plugin manifest and defined with its scaling limits', async () => {
+    const h = await harness();
+    await assert.rejects(h.service.addProviderRunner({ id: 'cloud', plugin: 'acme-cloud', provider: 'nope', maxMachines: 2 }), { code: 'UNKNOWN_RUNNER_PROVIDER' });
+    await assert.rejects(h.service.addProviderRunner({ id: 'cloud', plugin: 'acme-cloud', provider: 'vm', maxMachines: 2, settings: {} }), /settings.size is required/);
+    await assert.rejects(h.service.addProviderRunner({ id: 'cloud', plugin: 'acme-cloud', provider: 'vm', maxMachines: 2, settings: { size: 's', colour: 'red' } }), /not a setting/);
+    const runner = await h.service.addProviderRunner({ id: 'cloud', plugin: 'acme-cloud', provider: 'vm', maxMachines: 2, minWarm: 1, settings: { size: 'small', region: 'eu' }, limit: 4 });
+    assert.equal(runner?.kind, 'plugin');
+    assert.deepEqual(h.stored[0], {
+        id: 'cloud', kind: 'plugin', enabled: true, limit: 4,
+        settings: { plugin: 'acme-cloud', provider: 'vm', maxMachines: 2, minWarm: 1, 'provider.size': 'small', 'provider.region': 'eu' },
+    });
+    await assert.rejects(h.service.addProviderRunner({ id: 'cloud', plugin: 'acme-cloud', provider: 'vm', maxMachines: 2, settings: { size: 's' } }), { code: 'RUNNER_EXISTS' });
+    const types = await h.service.providerTypes();
+    assert.deepEqual(types.map(type => [type.plugin, type.provider, type.name]), [['acme-cloud', 'vm', 'Acme VM']]);
+});
+
+test('a remote runner gets a definition once, and the connection test reports the outcome', async () => {
+    const h = await harness({ testConnection: async runner => ({ ok: runner.id === 'gpu-box', detail: 'probe' }) });
+    await h.service.defineRemoteRunner({ id: 'gpu-box', kind: 'remote' });
+    await h.service.defineRemoteRunner({ id: 'gpu-box', kind: 'remote' });
+    assert.deepEqual(h.stored, [{ id: 'gpu-box', kind: 'remote', settings: {}, enabled: true }]);
+    const result = await h.service.testConnection('gpu-box');
+    assert.equal(result.ok, true);
+    assert.equal(result.detail, 'probe');
+    await assert.rejects(h.service.testConnection('nope'), { code: 'RUNNER_NOT_FOUND' });
+    assert.equal(enrolledRunnerIdOf({ id: 'a', settings: { PROPR_REMOTE_RUNNER_ID: 'b' } }), 'b');
+});
+
+test('join instructions carry the token in the command and in the SSH form', () => {
+    const join = runnerJoinInstructions('prre_x.secret', '2026-12-13T13:00:00.000Z', 'https://propr.example.com', 'ops@build-1');
+    assert.equal(join.command, "propr runner join 'https://propr.example.com' --token 'prre_x.secret' && propr runner install");
+    assert.equal(join.sshCommand, `ssh ops@build-1 'PROPR_RUNNER_TOKEN='\\''prre_x.secret'\\'' propr runner join '\\''https://propr.example.com'\\'' && propr runner install'`);
+    assert.match(runnerJoinInstructions('t', 'e', 'https://x', 'bad target; rm').sshCommand, /^ssh <user@host> /, 'an unsafe target is not interpolated');
+});
+
+test('load samples are aggregated per runner and published at most once per throttle window', async () => {
+    resetRunnerLoad();
+    const published: RunnerUpdatePayload[] = [];
+    const restore = setRunnerEventSinks({ publish: async payload => { published.push(payload); } });
+    try {
+        noteRunnerResources('gpu-box', { cpus: 8, memoryBytes: 16 * 2 ** 30 });
+        assert.equal(recordRunnerLoadSample('gpu-box', 'run-1', { atMs: 0, cpuSeconds: 0, memoryBytes: 100 }, NOW), true);
+        assert.equal(recordRunnerLoadSample('gpu-box', 'run-1', { atMs: 2000, cpuSeconds: 3, memoryBytes: 200 }, NOW + 1000), false, 'throttled');
+        recordRunnerLoadSample('gpu-box', 'run-2', { atMs: 0, cpuSeconds: 0, memoryBytes: 50 }, NOW + 2000);
+        const load = runnerLoad('gpu-box', NOW + 2000)!;
+        assert.equal(load.cpuCores, 1.5);
+        assert.equal(load.memoryBytes, 250);
+        assert.equal(load.cpuTotal, 8);
+        assert.equal(recordRunnerLoadSample('gpu-box', 'run-1', { atMs: 4000, cpuSeconds: 5, memoryBytes: 200 }, NOW + RUNNER_LOAD_THROTTLE_MS + 1), true);
+        forgetRunnerRun('gpu-box', 'run-1', NOW + RUNNER_LOAD_THROTTLE_MS + 2);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(published.map(frame => [frame.change, frame.runnerId]), [['load', 'gpu-box'], ['load', 'gpu-box']]);
+    } finally {
+        restore();
+        resetRunnerLoad();
+    }
+});
+
+test('dependents are the enabled agents listing a runner; a spill wait reads in minutes and seconds', () => {
+    const dependents = runnerDependentsOf([
+        { alias: 'a', enabled: true, runtime: ['gpu-box', 'docker'] }, { alias: 'b', enabled: true }, { alias: 'c', enabled: false, runtime: 'gpu-box' },
+    ], {});
+    assert.deepEqual(Object.fromEntries(dependents), { 'gpu-box': ['a'], docker: ['a', 'b'] });
+    assert.equal(formatSpillWait(45_000), '45s');
+    assert.equal(formatSpillWait(90_000), '1m 30s');
+    assert.equal(formatSpillWait(2 * 3600_000 + 5 * 60_000), '2h 5m');
+});

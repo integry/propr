@@ -31,7 +31,7 @@ import {
   loadSummarizationRuntimeState
 } from '@propr/core';
 import type { Agent, AgentConfig, AgentRegistryOperationalStatus } from '@propr/core';
-import type { SyntheticAgentConfig } from '@propr/shared';
+import type { RunnerStatus, SyntheticAgentConfig } from '@propr/shared';
 import { getConnectMcpState } from '../mcp/tunnelMode.js';
 import { applyRoutingStatus, parseConnectAccountStatus, type RoutingState } from './connectAccountStatus.js';
 import { getOrCreatePublicInstanceIdentity } from '../publicInstanceIdentity.js';
@@ -59,6 +59,47 @@ interface StatusRoutesDeps {
     additionalAdministratorIds: readonly string[],
   ) => Promise<void>;
   getPublicInstanceIdentity?: () => string | Promise<string>;
+  /** The runners read model (per-runner rows and runner health warnings); omitted, the snapshot has no runner rows. */
+  readRunners?: () => Promise<RunnerStatus[]>;
+}
+
+/** One runner as `/api/status` reports it: enough for `propr status` rows and the health watcher. */
+export interface StatusRunnerRow {
+  id: string;
+  kind: string;
+  connection: RunnerStatus['connection'];
+  health: RunnerStatus['health'];
+  running: number;
+  waiting: number;
+  effectiveLimit: number | null;
+  usedBy: string[];
+  atLimitSince: string | null;
+}
+
+/**
+ * Runner rows and the warnings for runners agents depend on: disconnected, or
+ * at their limit for the alert window. A runner no enabled agent lists does
+ * not warn (an idle spare machine being offline is not an outage).
+ */
+export function runnerStatusRows(runners: readonly RunnerStatus[]): { rows: StatusRunnerRow[]; warnings: Array<{ type: string; message: string }> } {
+  const rows = runners.map(runner => ({
+    id: runner.id, kind: runner.kind, connection: runner.connection, health: runner.health, running: runner.running, waiting: runner.waiting,
+    effectiveLimit: runner.limits.effective, usedBy: [...runner.usedBy], atLimitSince: runner.atLimitSince,
+  }));
+  const warnings: Array<{ type: string; message: string }> = [];
+  for (const runner of runners) {
+    if (!runner.enabled || runner.usedBy.length === 0) continue;
+    const agents = runner.usedBy.join(', ');
+    if (runner.health === 'disconnected') {
+      warnings.push({ type: 'runner_disconnected', message: `Runner ${runner.id} is disconnected; agents ${agents} depend on it.` });
+    } else if (runner.health === 'at_limit') {
+      warnings.push({
+        type: 'runner_at_limit',
+        message: `Runner ${runner.id} has been at its limit (${runner.running}/${runner.limits.effective ?? '—'}, ${runner.waiting} waiting) since ${runner.atLimitSince}; agents ${agents} depend on it.`,
+      });
+    }
+  }
+  return { rows, warnings };
 }
 
 /** The snapshot `/api/status` answers with; every field is diagnostic. */
@@ -216,7 +257,16 @@ export function createStatusRoutes(deps: StatusRoutesDeps) {
     loadSummarizationRuntimeState: loadSummarizationRuntimeStateDep = loadSummarizationRuntimeState,
     projectSystemSnapshot,
     getPublicInstanceIdentity: loadPublicInstanceIdentity = getOrCreatePublicInstanceIdentity,
+    readRunners,
   } = deps;
+  // Runner health is read in the background and served stale-while-refresh: a
+  // slow capacity probe never holds up /api/status (the first read may lack it).
+  const runnersCache = readRunners ? createBoundedFreshCache({
+    load: () => timeApiStage('status.runners', readRunners),
+    now,
+    freshForMs: 10_000,
+    maxAgeMs: 120_000,
+  }) : undefined;
   // Unit/integration callers that replace the direct config loader predate
   // synthetic pools. Treat that fixture as an empty synthetic document unless
   // it explicitly supplies one; production still uses persisted configuration.
@@ -378,13 +428,14 @@ export function createStatusRoutes(deps: StatusRoutesDeps) {
     // MCP through ProPR Connect: registered | pending | failed:<code> | disabled.
     status.connect_mcp = getConnectMcpState();
 
-    const [agentSnapshot, indexing, cachedWarnings, intakeWarning] = await Promise.all([
+    const [agentSnapshot, indexing, cachedWarnings, intakeWarning, runners] = await Promise.all([
       timeApiStage('status.agent-health', agentStatusCache.read),
       indexingStatusCache.read(),
       systemWarningsCache.read(),
       deps.readAgentIntakeWarning
         ? withTimeout(deps.readAgentIntakeWarning().catch(() => undefined), statusDependencyTimeoutMs, undefined)
         : undefined,
+      runnersCache ? withTimeout(runnersCache.read().catch(() => undefined), statusDependencyTimeoutMs, undefined) : undefined,
     ]);
     status.agents = agentSnapshot.agents;
     status.claudeAuth = agentSnapshot.claudeAuth;
@@ -397,6 +448,11 @@ export function createStatusRoutes(deps: StatusRoutesDeps) {
     // the cached summarization warning array.
     const warnings = [...cachedWarnings];
     if (intakeWarning) warnings.push({ type: 'agent_intake_paused', message: intakeWarning });
+    if (runners) {
+      const runnerStatus = runnerStatusRows(runners);
+      status.runners = runnerStatus.rows;
+      warnings.push(...runnerStatus.warnings);
+    }
     const agentRuntime = agentRegistry.getOperationalStatus?.();
     if (agentRuntime && agentSnapshot.mayUseDocker) {
       status.agentRuntime = agentRuntime;

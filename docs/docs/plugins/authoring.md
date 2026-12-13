@@ -213,6 +213,10 @@ Generated from `PLUGIN_EVENT_PAYLOAD_FIELDS` and `PLUGIN_EVENT_ENVELOPE_FIELDS` 
 | `task.completed` | `taskId: string`, `kind: string`, `issueNumber: number \| null`, `prNumber: number \| null`, `agent: string \| null`, `model: string \| null`, `attempts: number`, `status: string`, `terminalReason: string \| null`, `durationMs: number \| null`, `pullRequest: string \| null`, `failureCategory: string \| null` |
 | `task.failed` | `taskId: string`, `kind: string`, `issueNumber: number \| null`, `prNumber: number \| null`, `agent: string \| null`, `model: string \| null`, `attempts: number`, `status: string`, `terminalReason: string \| null`, `durationMs: number \| null`, `pullRequest: string \| null`, `failureCategory: string \| null` |
 | `task.cancelled` | `taskId: string`, `kind: string`, `issueNumber: number \| null`, `prNumber: number \| null`, `agent: string \| null`, `model: string \| null`, `attempts: number`, `status: string`, `terminalReason: string \| null`, `durationMs: number \| null`, `pullRequest: string \| null`, `failureCategory: string \| null` |
+| `runner.connected` | `runner: string`, `name: string \| null`, `kind: string`, `usedBy: string[]` |
+| `runner.disconnected` | `runner: string`, `name: string \| null`, `kind: string`, `usedBy: string[]` |
+| `runner.at_limit` | `runner: string`, `kind: string`, `limit: number`, `running: number`, `waiting: number`, `since: string`, `sustainedSeconds: number`, `usedBy: string[]` |
+| `runner.provision_failed` | `runner: string`, `plugin: string`, `provider: string`, `provisioningId: string`, `attempt: number`, `retrying: boolean`, `error: string \| null` |
 
 {/* END GENERATED event-payloads: npm run plugins:docs */}
 

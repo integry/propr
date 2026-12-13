@@ -186,6 +186,7 @@ interface ConnectSeatLimitBlock {
 
 const CONNECT_SEAT_LIMIT_COMPONENT = 'propr-connect-seat-limit';
 const AGENT_AUTH_COMPONENT_PREFIX = 'agent-auth:';
+const RUNNER_COMPONENT_PREFIX = 'runner:';
 
 const SYSTEM_HEALTH_RULES: Readonly<Record<string, ReadonlySet<string>>> = {
   api: new Set(['healthy']),
@@ -885,6 +886,41 @@ export class NotificationProjectionService {
         : normalizeISO8601Timestamp(snapshot.agentAuthObservedAt);
       await this.projectAgentAuth(snapshot.agentAuth, observedAt, recipients);
     }
+    if (Array.isArray(snapshot.runners)) await this.projectRunners(snapshot.runners, snapshotAt, recipients);
+  }
+
+  /**
+   * One system alert per runner agents depend on that is disconnected or has
+   * been at its limit for the alert window; resolved when it recovers, and
+   * retired when the runner is gone or no agent lists it any more.
+   */
+  private async projectRunners(
+    runners: unknown[], snapshotAt: string, recipients: readonly NotificationRecipient[],
+  ): Promise<void> {
+    const activeComponents = new Set<string>();
+    const transitions: Omit<SystemFailureTransitionInput, 'snapshotAt'>[] = [];
+    for (const runner of runners) {
+      if (!runner || typeof runner !== 'object') continue;
+      const { id, health, usedBy, running, waiting, effectiveLimit } = runner as Record<string, unknown>;
+      if (typeof id !== 'string' || !id || !Array.isArray(usedBy) || usedBy.length === 0) continue;
+      const component = RUNNER_COMPONENT_PREFIX + stableKey('runner', id);
+      activeComponents.add(component);
+      const status = typeof health === 'string' ? health : 'unknown';
+      const agents = compactDisplayText(usedBy.filter(alias => typeof alias === 'string').join(', '), 120) ?? '';
+      const name = `Runner “${compactDisplayText(id, 48) ?? id}”`;
+      transitions.push(this.systemComponentTransition({
+        component, status, healthy: status !== 'disconnected' && status !== 'at_limit',
+        title: status === 'at_limit' ? `${name} is at its limit` : `${name} is disconnected`,
+        body: status === 'at_limit'
+          ? `${name} has been at its limit (${String(running)}/${String(effectiveLimit ?? '—')}, ${String(waiting)} waiting) for a sustained time; runs of ${agents} wait. Raise its limit or add a runner in Settings > Runners.`
+          : `${name} is disconnected; runs of ${agents} cannot use it. Check the runner machine (propr runner status) or Settings > Runners.`,
+        metadata: { componentLabel: 'Runner' },
+      }));
+    }
+    await this.notifications.reconcileSystemFailureSnapshot({
+      componentPrefix: RUNNER_COMPONENT_PREFIX, snapshotAt, activeComponents, transitions,
+      retire: component => this.systemComponentTransition({ component, status: 'not_applicable', healthy: true }),
+    }, recipients);
   }
 
   private async projectAgentAuth(

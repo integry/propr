@@ -1,4 +1,4 @@
-import { isPluginSubscriptionEvent, type PluginSettingValues, type RepositoryEvent } from '@propr/shared';
+import { isInstanceEventStream, isPluginSubscriptionEvent, type PluginSettingValues, type RepositoryEvent } from '@propr/shared';
 
 /**
  * Event selection shared by official plugins that forward ProPR events to a
@@ -9,7 +9,10 @@ import { isPluginSubscriptionEvent, type PluginSettingValues, type RepositoryEve
  * A destination's selection comes from two list settings: the event names
  * (`<domain>.<type>`, such as `pull_request.merged`) and an optional
  * repository filter (`owner/repo`, compared without letter case; an empty or
- * unset list means every repository the plugin is enabled for).
+ * unset list means every repository the plugin is enabled for). Instance-level
+ * events (runner events, whose `repository` is the reserved
+ * `_instance/runners` stream) belong to no repository: the repository filter
+ * does not apply to them.
  */
 
 /** `<domain>.<type>` of a journal event, as subscriptions and selections name it. */
@@ -35,9 +38,9 @@ export function readEventSelection(settings: PluginSettingValues, eventsKey: str
   return { events, repositories };
 }
 
-/** Whether the repository filter takes `repository` (an empty filter takes every repository). */
+/** Whether the repository filter takes `repository` (an empty filter takes every repository, and every filter the instance-level stream). */
 export function repositorySelected(repositories: readonly string[], repository: string): boolean {
-  if (!repositories.length) return true;
+  if (!repositories.length || isInstanceEventStream(repository)) return true;
   const name = repository.toLowerCase();
   return repositories.some(entry => entry.toLowerCase() === name);
 }

@@ -4,6 +4,7 @@ import type { Redis } from 'ioredis';
 import {
   RemoteRunnerService,
   RunnerSessionHub,
+  announceRunnerChange,
   closeLocalRunnerConnections,
   createRedisRunnerFenceSchedule,
   createRedisRunnerSessionDirectory,
@@ -66,11 +67,22 @@ export function startRunnerSessions(options: {
 }): { hub: RunnerSessionHub; close(): Promise<void> } {
   const environment = options.environment ?? process.env;
   const service = new RemoteRunnerService({ database: options.database, environment });
+  const announce = (change: 'connected' | 'disconnected', runner: { id: string; name: string; kind: string }) => {
+    void announceRunnerChange(change, runner, options.database).catch(error => logger.debug({ runnerId: runner.id, change, err: String(error) }, '[runners] Runner event not delivered'));
+  };
   const hub = new RunnerSessionHub({
     hostKey: async () => opensshPrivateKey(await loadRunnerHostPrivateKey(options.database, environment)),
     authenticate: attempt => service.authenticateConnection(attempt),
-    onConnected: async runnerId => { await service.recordConnected(runnerId); },
-    onDisconnected: runnerId => service.recordDisconnected(runnerId),
+    // Each recorded change is also a runner event: the journal (for plugins) and the Runners page.
+    onConnected: async runnerId => {
+      const runner = await service.recordConnected(runnerId);
+      announce('connected', runner);
+    },
+    onDisconnected: async runnerId => {
+      const runner = await service.getRunner(runnerId);
+      await service.recordDisconnected(runnerId);
+      if (runner) announce('disconnected', runner);
+    },
     fenceHolders: (runnerId, scope) => fenceAgentRunnerHolders(runnerId, { admittedUntil: scope.admittedUntil }),
     isActive: runnerId => service.isActive(runnerId),
     directory: createRedisRunnerSessionDirectory(options.redis),

@@ -259,6 +259,24 @@ Run `propr runtime packages verify` after replacing or pulling an agent base ima
 
 `propr runner join [instance-url] --token <token>` enrols this machine with an instance on first use (the URL and token can also come from `PROPR_RUNNER_URL` and `PROPR_RUNNER_TOKEN`), stores its key with owner-only permissions in `$PROPR_RUNNER_HOME` (default `~/.propr/runner`) with the pinned instance host key, and connects out over a WebSocket; it reconnects with backoff. When the instance names an agent image (`PROPR_REMOTE_RUNNER_IMAGE`), `join` pulls it by digest and starts it once: a machine whose Docker engine cannot run the linux/amd64 image is refused with how to enable emulation, and one that runs it under emulation (Apple Silicon, arm64 Linux with binfmt) is accepted with a note that its runs are slower. Running `join` again repeats the check. Once joined, `propr runner run` uses this transport and needs no token. `propr runner status` shows the identity and connection; `propr runner install` writes a systemd unit (Linux) or launchd user agent (macOS) that starts it at boot. See [Dial-out transport](../architecture/agent-runtime.md#dial-out-transport-propr-runner-join).
 
+## Managing Runners
+
+The operator subcommands of `propr runner` talk to the instance API (`/api/admin/runners`), not to a runner on this machine, and need an instance administrator, as Settings > Runners does. Each accepts `--json`.
+
+```bash
+propr runner list [--json]                         # Every runner: kind, OS/arch (emulated marked), connection, last seen, limit (inferred/operator/effective), running, waiting, rate and its source, packages, health; machines of provider-backed runners (state, age, cost so far) under their row
+propr runner add <name> [--id <id>] [--label <label>]... [--expires-in <seconds>] [--ssh <user@host>]   # Add a remote runner; prints the join command and the SSH command with the one-time token and its expiry (shown once)
+propr runner add --provider <plugin>/<provider> --id <id> --max-machines <n> [--min-warm n] [--runs-per-machine n] [--idle-seconds n] [--join-timeout-seconds n] [-l, --limit n] [--setting key=value]...   # Add a provider-backed runner; true/false and numbers in settings are coerced
+propr runner limit <id> <n|none>                   # Set the operator limit on concurrent runs, or clear it
+propr runner rate <id> [--per-hour usd] [--per-cpu-second usd] [--per-gib-hour usd] [--monthly usd] [--billed-while-idle|--no-billed-while-idle]   # Replace the operator rate
+propr runner rate <id> --clear                     # Remove it: the provider's price or PROPR_COMPUTE_RATES applies
+propr runner enable <id>
+propr runner disable <id>                          # No new runs are placed on it; runs already on it finish
+propr runner revoke <id> [--yes]                   # Close its connections and fence its admission holders; asks first unless --yes
+```
+
+`propr admission` adds a per-runner table (connection, effective limit, in use, running, waiting, waits on the runner limit and the global limit, and the reasons launches wait) after the agent table, and `propr remote-status` (`propr backend status`) lists each runner's connection, health, running/limit, waiting and the agents using it, marking disconnected runners and runners that stayed at their limit with `[!!]`.
+
 ## Plans
 
 ```bash
@@ -608,7 +626,7 @@ propr backend status    # Backend health check (daemon, workers, Redis, GitHub a
 propr backend queue     # Queue statistics; same as queue
 propr remote-status
 propr queue
-propr admission [--json]  # Agent-run admission: global limit, per-agent ceilings, running/waiting/deferred work (not subscription usage; see propr tank)
+propr admission [--json]  # Agent-run admission: global limit, per-agent ceilings, per-runner limits and waits, running/waiting/deferred work (not subscription usage; see propr tank)
 propr stats review-scores --period 30d [-p owner/repo] [--json]  # Review quality per implementer model and effort
 propr stats cost --period 30d [-p owner/repo] [--group-by day,model] [--json|--csv]  # Recorded LLM cost export
 propr pr readiness <number> [-p owner/repo] [--json]  # Read-only readiness verdict with a reason code per gate

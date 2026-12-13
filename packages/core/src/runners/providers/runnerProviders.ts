@@ -106,6 +106,21 @@ export interface DefaultControllerOptions {
     definitions?: () => AgentRunnerDefinition[];
 }
 
+/**
+ * Manifests of the installed plugins that contribute runner providers, for
+ * Settings > Runners and `propr runner add --provider`: an administrator adds
+ * a runner of one of their types.
+ */
+export async function listInstalledPluginManifests(database?: Knex): Promise<PluginManifest[]> {
+    const knex = database ?? (await import('../../db/connection.js')).db;
+    const [{ officialPluginCatalog }, rows] = await Promise.all([
+        import('../../plugins/pluginCatalog.js'),
+        knex('plugin_installations').select('plugin_id') as Promise<Array<{ plugin_id: string }>>,
+    ]);
+    const installed = new Set(rows.map(row => row.plugin_id));
+    return (await officialPluginCatalog()).filter(manifest => installed.has(manifest.id) && manifest.contributes.runnerProviders.length > 0);
+}
+
 /** The controller's dependencies over the instance database, the plugin runtime and the remote runner service. */
 export async function defaultRunnerProviderControllerDeps(options: DefaultControllerOptions): Promise<RunnerProviderControllerDeps> {
     const { database } = options;

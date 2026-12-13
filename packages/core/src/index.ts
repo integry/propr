@@ -306,6 +306,10 @@ export * from './runners/runnerSessionDirectory.js';
 export * from './runners/runnerChannelClient.js';
 export * from './runners/runnerStreamChannel.js';
 export * from './runners/runnerSshKeys.js';
+export * from './runners/runnerStatusService.js';
+export * from './runners/runnerEvents.js';
+export * from './runners/runnerDependents.js';
+export { listInstalledPluginManifests } from './runners/providers/runnerProviders.js';
 export { fenceAgentRunnerHolders } from './agents/agentRunAdmissionRunnerFence.js';
 export { parseRunnerPublicKey, verifyRunnerSignature, type RunnerPublicKey } from './runners/runnerKeys.js';
 export { PLANNER_SYSTEM_PROMPT, GRANULARITY_INSTRUCTIONS, getPlannerPrompt, REFINER_SYSTEM_PROMPT } from './claude/prompts/plannerPrompts.js';
@@ -458,7 +462,7 @@ export {
     type SelectedAgentRunner,
 } from './agents/runtime/runtimeSelection.js';
 export { AgentRunnerListAdmissionError, AgentRunPlacementError, planAgentRunPlacement, type AgentRunPlacement, type AgentRunPlacementCandidate, type AgentRunPlacementRefusal } from './agents/runtime/agentRunPlacement.js';
-export { recordTaskAgentRunner, taskAgentRunner, taskAgentRunnerRuntime } from './agents/runtime/agentRunnerRecord.js';
+export { formatSpillWait, recordTaskAgentRunner, taskAgentRunner, taskAgentRunnerRuntime } from './agents/runtime/agentRunnerRecord.js';
 export { loadAgentRunnerDefinitions, readAgentRunnerDefinitions, saveAgentRunnerDefinitions } from './agents/runtime/agentRunnerStore.js';
 export {
     RunnerProviderController, ProviderRunnerUnavailableError, providerRetryDelayMs, DESTROY_FAILURE_NOTICE_AFTER, PROVISION_MAX_ATTEMPTS,

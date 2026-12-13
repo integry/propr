@@ -7,6 +7,7 @@ import type {
 } from './pluginSdk.js';
 import {
   REPOSITORY_EVENT_TYPES, type EpicQueueAdvancedEventPayload, type EpicQueueBlockedEventPayload, type EpicQueueFinalizationFailedEventPayload, type EpicQueueFinalizedEventPayload, type PlanIssueStatusChangedEventPayload, type PlanLandedEventPayload, type PlanStartRefusedEventPayload, type PlanWaitingEventPayload, type PlanGenerationStartedEventPayload, type PlanGeneratedEventPayload, type PlanGenerationFailedEventPayload, type RepositoryEvent,
+  type RunnerAtLimitEventPayload, type RunnerConnectionEventPayload, type RunnerProvisionFailedEventPayload,
   type ReviewScoredEventPayload, type TaskEventPayload, type TaskTerminalEventPayload, type UltrafixEndedEventPayload,
   type UltrafixStartedEventPayload,
 } from './repositoryEvents.js';
@@ -91,6 +92,14 @@ export const PLUGIN_EVENT_PAYLOAD_FIELDS = {
   'task.completed': taskTerminalFields(),
   'task.failed': taskTerminalFields(),
   'task.cancelled': taskTerminalFields(),
+  'runner.connected': { runner: 'string', name: 'string | null', kind: 'string', usedBy: 'string[]' },
+  'runner.disconnected': { runner: 'string', name: 'string | null', kind: 'string', usedBy: 'string[]' },
+  'runner.at_limit': {
+    runner: 'string', kind: 'string', limit: 'number', running: 'number', waiting: 'number', since: 'string', sustainedSeconds: 'number', usedBy: 'string[]',
+  },
+  'runner.provision_failed': {
+    runner: 'string', plugin: 'string', provider: 'string', provisioningId: 'string', attempt: 'number', retrying: 'boolean', error: 'string | null',
+  },
 } as const satisfies Record<string, Record<string, string>>;
 
 function taskTerminalFields() {
@@ -158,6 +167,10 @@ assertExact<Exact<FieldKey<PlanStartRefusedEventPayload>, PayloadKeys<'plan.star
 assertExact<Exact<FieldKey<PlanGenerationStartedEventPayload>, PayloadKeys<'plan.generation_started'>>>();
 assertExact<Exact<FieldKey<PlanGeneratedEventPayload>, PayloadKeys<'plan.generated'>>>();
 assertExact<Exact<FieldKey<PlanGenerationFailedEventPayload>, PayloadKeys<'plan.generation_failed'>>>();
+assertExact<Exact<FieldKey<RunnerConnectionEventPayload>, PayloadKeys<'runner.connected'>>>();
+assertExact<Exact<FieldKey<RunnerConnectionEventPayload>, PayloadKeys<'runner.disconnected'>>>();
+assertExact<Exact<FieldKey<RunnerAtLimitEventPayload>, PayloadKeys<'runner.at_limit'>>>();
+assertExact<Exact<FieldKey<RunnerProvisionFailedEventPayload>, PayloadKeys<'runner.provision_failed'>>>();
 assertExact<Exact<FieldKey<TaskEventPayload>, PayloadKeys<'task.queued'>>>();
 assertExact<Exact<FieldKey<TaskTerminalEventPayload>, PayloadKeys<'task.completed'>>>();
 

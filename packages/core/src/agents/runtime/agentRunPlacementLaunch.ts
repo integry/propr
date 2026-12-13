@@ -81,13 +81,16 @@ export function withPlacedRunner(runner: AgentRunnerDefinition, result: Executio
  * selection already names the runner), so liveness checks never ask a runner
  * the task's latest run is not on. Best effort: never fails the run.
  */
-export async function notePlacement({ runner, spec, options, refusals, listed, candidates }: {
+export async function notePlacement({ runner, spec, options, refusals, listed, candidates, spilled }: {
     runner: AgentRunnerDefinition; spec: AgentRunSpec; options: AgentRunOptions; refusals: readonly AgentRunPlacementRefusal[]; listed: boolean;
+    /** The run waited on the preferred runner and was admitted on a later one after `afterMs`. */
+    spilled?: { from: string; afterMs: number };
     /** The capable runners in preference order, for the estimated hourly cost of each; placement order is not changed by it. */
     candidates?: readonly AgentRunnerDefinition[];
 }, record: (taskId: string, runner: string, detail: AgentRunnerPlacementDetail) => Promise<void> = recordTaskAgentRunnerLazily,
 estimate: (runner: AgentRunnerDefinition) => Promise<number | null> = estimateHourlyLazily): Promise<void> {
     if (refusals.length) logger.info({ run: spec.name, runner: runner.id, skipped: refusals.map(({ runner: id, reason }) => ({ runner: id, reason })) }, 'Agent runners skipped for this run');
+    if (spilled) logger.info({ run: spec.name, runner: runner.id, spilledFrom: spilled.from, afterMs: spilled.afterMs }, 'Agent run spilled to a later listed runner');
     const estimates = listed && candidates?.length
         ? await Promise.all(candidates.map(async candidate => ({ runner: candidate.id, hourlyUsd: await estimate(candidate).catch(() => null) })))
         : undefined;
@@ -95,7 +98,7 @@ estimate: (runner: AgentRunnerDefinition) => Promise<number | null> = estimateHo
     if (!options.taskId || options.costCapExempt) return;
     try {
         await record(options.taskId, runner.id, listed
-            ? { run: spec.name, skipped: refusals.map(({ runner: id, reason }) => ({ runner: id, reason })), ...(estimates && { estimates }) }
+            ? { run: spec.name, skipped: refusals.map(({ runner: id, reason }) => ({ runner: id, reason })), ...(estimates && { estimates }), ...(spilled && { spilled }) }
             : { run: spec.name, replaceOnly: true });
     } catch (error) {
         logger.warn({ taskId: options.taskId, runner: runner.id, error: (error as Error).message }, 'Could not record the agent runner on the task');

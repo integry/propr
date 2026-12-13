@@ -16,3 +16,7 @@ export const canManagePlugins = (user: CurrentUser | null): user is CurrentUser 
 /** The instance's agent runtime resources (Sprites cleanup). */
 export const canManageAgentRuntime = (user: CurrentUser | null): user is CurrentUser =>
   user?.role === 'admin' && userHasPermission(user, 'instance.manage_runtime');
+
+/** Runners (Settings > Runners): the runner API and its live room require `instance.manage_settings`. */
+export const canManageRunners = (user: CurrentUser | null): user is CurrentUser =>
+  userHasPermission(user, 'instance.manage_settings');

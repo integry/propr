@@ -41,10 +41,28 @@ export function formatAdmissionRows(report: AgentRunAdmissionReport): string[][]
   return rows;
 }
 
-function table(headers: string[], rows: string[][]): string[] {
+export const ADMISSION_RUNNER_HEADERS = [
+  "Runner", "Connection", "Limit", "In use", "Running", "Waiting", "Wait runner", "Wait global", "Wait reasons",
+];
+/** Text columns of the runner table, left-aligned. */
+const RUNNER_TEXT_COLUMNS = new Set([0, 1, 8]);
+
+/** One row per runner: its limit (the effective one when the server reports it), use and waits by reason. */
+export function formatAdmissionRunnerRows(report: AgentRunAdmissionReport): string[][] {
+  return (report.runners ?? []).map(runner => {
+    const limit = runner.effectiveLimit !== undefined ? runner.effectiveLimit : runner.limit;
+    return [
+      runner.runner, runner.connection ?? "—", ceilingCell(limit), String(runner.inUse), String(runner.holders.running),
+      String(runner.waiting.total), String(runner.waiting.runnerLimit ?? 0), String(runner.waiting.globalLimit),
+      runner.waitReasons?.length ? runner.waitReasons.join("; ") : "—",
+    ];
+  });
+}
+
+function table(headers: string[], rows: string[][], textColumns: Set<number> = new Set([0])): string[] {
   const all = [headers, ...rows];
   const widths = headers.map((_, column) => Math.max(...all.map(row => row[column].length)));
-  const line = (row: string[]) => row.map((cell, column) => (column === 0 ? cell.padEnd(widths[column]) : cell.padStart(widths[column]))).join("  ").trimEnd();
+  const line = (row: string[]) => row.map((cell, column) => (textColumns.has(column) ? cell.padEnd(widths[column]) : cell.padStart(widths[column]))).join("  ").trimEnd();
   return [line(headers), widths.map(width => "-".repeat(width)).join("  "), ...rows.map(line)];
 }
 
@@ -115,9 +133,13 @@ export function formatAdmissionReport(report: AgentRunAdmissionReport): string[]
     if (!admission.agentCeilingsConfigured) lines.push("No per-agent ceilings (PROPR_AGENT_RUN_ALIAS_LIMITS unset): agents share the global limit.");
     lines.push("");
     lines.push(...table(ADMISSION_HEADERS, formatAdmissionRows(report)));
+    if (report.runners?.length) {
+      lines.push("", ...table(ADMISSION_RUNNER_HEADERS, formatAdmissionRunnerRows(report), RUNNER_TEXT_COLUMNS));
+    }
     lines.push("");
     lines.push("In use: holders compared with the limit or ceiling. Nested: executions charged under a parent, shown apart from holders.");
     lines.push("Wait global / Wait ceiling: launches waiting at the boundary on the global limit or the agent's ceiling. Deferred: queue jobs delayed until the agent has capacity.");
+    if (report.runners?.length) lines.push("Runner Limit: the effective limit of the runner (— = the global limit only). Wait runner: launches waiting on the runner's limit. See 'propr runner list'.");
     if (global.unattributedHolders) lines.push(`${global.unattributedHolders} holder(s) carry no agent alias (pre-upgrade or exempt launches) and count toward the global limit only.`);
     const tasks = report.agents.flatMap(agent => agent.tasks.map(task => ({ ...task, alias: agent.alias })));
     if (tasks.length) {

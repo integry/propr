@@ -1,0 +1,172 @@
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { CurrentUser } from '../../../api/proprTypes';
+import { AuthProvider } from '../../../contexts/AuthContext';
+import { SocketContext, type SocketContextValue } from '../../../contexts/SocketContext';
+import { runnersSections } from '../settingsDataSections';
+import RunnersSection from './RunnersSection';
+import { statusFixture } from './runnersFixtures.testUtils';
+
+const apiFetch = vi.hoisted(() => vi.fn());
+vi.mock('../../../api/apiClient', () => ({
+  API_BASE_URL: '',
+  apiFetch,
+  handleApiResponse: async (response: Response) => {
+    if (!response.ok) throw new Error(((await response.clone().json()) as { error: string }).error);
+    return response;
+  },
+}));
+
+const admin = { id: 'admin', username: 'admin', role: 'admin', permissions: ['instance.manage_settings'] } as CurrentUser;
+const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+
+/** The shared socket as the section sees it: handlers by event, and what it emitted. */
+function fakeSocket() {
+  const handlers = new Map<string, Set<(payload?: unknown) => void>>();
+  const emitted: string[] = [];
+  const socket = {
+    connected: true,
+    on: (event: string, handler: (payload?: unknown) => void) => { (handlers.get(event) ?? handlers.set(event, new Set()).get(event)!).add(handler); return socket; },
+    off: (event: string, handler: (payload?: unknown) => void) => { handlers.get(event)?.delete(handler); return socket; },
+    emit: (event: string) => { emitted.push(event); return socket; },
+  };
+  return { socket, emitted, deliver: (event: string, payload: unknown) => handlers.get(event)?.forEach(handler => handler(payload)) };
+}
+
+function renderSection(user: CurrentUser = admin) {
+  const live = fakeSocket();
+  const view = render(
+    <AuthProvider user={user}>
+      <SocketContext.Provider value={{ socket: live.socket } as unknown as SocketContextValue}>
+        <RunnersSection />
+      </SocketContext.Provider>
+    </AuthProvider>,
+  );
+  return { ...live, view };
+}
+
+const statusCalls = () => apiFetch.mock.calls.filter(([url]) => String(url).endsWith('/api/admin/runners/status')).length;
+const row = (id: string) => screen.getAllByTestId('runner-row').find(element => element.dataset.runnerId === id)!;
+
+beforeEach(() => {
+  apiFetch.mockImplementation(async (url: string) => (url.endsWith('/status') ? reply(statusFixture) : reply({ error: 'unexpected' }, 500)));
+});
+afterEach(() => { cleanup(); apiFetch.mockReset(); });
+
+describe('Settings > Runners', () => {
+  it('is a Runners section only for viewers who manage instance settings', () => {
+    expect(runnersSections(admin).map(section => [section.id, section.category])).toEqual([['runners', 'runners']]);
+    expect(runnersSections({ ...admin, permissions: ['instance.manage_agents'] })).toEqual([]);
+    expect(runnersSections(null)).toEqual([]);
+  });
+
+  it('lists every runner with its state, counts, rate and load, and joins the live room', async () => {
+    const { emitted, view } = renderSection();
+    expect(await screen.findAllByTestId('runner-row')).toHaveLength(3);
+    expect(emitted).toContain('subscribe:runners');
+    const mac = row('mac-studio');
+    expect(within(mac).getByText('Mac Studio')).toBeInTheDocument();
+    expect(within(mac).getByText('darwin/arm64')).toBeInTheDocument();
+    expect(within(mac).getByText('emulated')).toBeInTheDocument();
+    expect(within(mac).getByTestId('runner-connection')).toHaveTextContent('Connected');
+    expect(within(mac).getByTestId('runner-counts')).toHaveTextContent('2 running · 1 waiting / limit 2');
+    expect(within(mac).getByTestId('runner-waiting')).toHaveAttribute('title', '1 runner limit');
+    expect(within(mac).getByText('$0.16/h · runner rate')).toBeInTheDocument();
+    expect(within(mac).getByTestId('runner-load')).toHaveTextContent('3.2 / 12 cores · 6.0 GiB / 64.0 GiB');
+    expect(within(row('docker')).getByText('built-in')).toBeInTheDocument();
+    view.unmount();
+    expect(emitted).toContain('unsubscribe:runners');
+  });
+
+  it('patches running and waiting counts from runner:update without a re-read', async () => {
+    const { deliver } = renderSection();
+    await screen.findAllByTestId('runner-row');
+    const reads = statusCalls();
+    act(() => deliver('runner:update', { eventType: 'runner:update', runnerId: 'mac-studio', change: 'counts', occurredAt: '2026-12-13T17:06:00.000Z', running: 0, waiting: 5 }));
+    expect(within(row('mac-studio')).getByTestId('runner-counts')).toHaveTextContent('0 running · 5 waiting / limit 2');
+    expect(statusCalls()).toBe(reads);
+  });
+
+  it('re-reads the status after any other change', async () => {
+    const { deliver } = renderSection();
+    await screen.findAllByTestId('runner-row');
+    const reads = statusCalls();
+    act(() => deliver('runner:update', { eventType: 'runner:update', runnerId: 'gpu-pool', change: 'machine_ready', occurredAt: '2026-12-13T17:06:00.000Z' }));
+    await waitFor(() => expect(statusCalls()).toBe(reads + 1));
+  });
+
+  it('shows a provider runner\'s machines with their age and cost', async () => {
+    renderSection();
+    fireEvent.click(await screen.findByRole('button', { name: 'Show details of gpu-pool' }));
+    const machines = within(row('gpu-pool')).getAllByTestId('runner-machine');
+    expect(machines[0]).toHaveTextContent('vm-7f3aready2h 5m$2.29');
+    expect(machines[1]).toHaveTextContent('prov-2provisioning42s—');
+  });
+
+  it('keeps built-in runners read-only and offers revoke only for enrolled runners', async () => {
+    renderSection();
+    fireEvent.click(await screen.findByRole('button', { name: 'Show details of docker' }));
+    const docker = within(row('docker')).getByRole('group', { name: 'Actions for docker' });
+    for (const name of ['Set limit', 'Set rate', 'Disable']) {
+      expect(within(docker).getByRole('button', { name })).toBeDisabled();
+      expect(within(docker).getByRole('button', { name })).toHaveAttribute('title', expect.stringMatching(/configured from the environment/));
+    }
+    expect(within(docker).queryByRole('button', { name: 'Revoke' })).not.toBeInTheDocument();
+    expect(within(docker).getByRole('button', { name: 'Test connection' })).toBeEnabled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show details of mac-studio' }));
+    const mac = within(row('mac-studio')).getByRole('group', { name: 'Actions for mac-studio' });
+    expect(within(mac).getByRole('button', { name: 'Set limit' })).toBeEnabled();
+    expect(within(mac).getByRole('button', { name: 'Revoke' })).toBeEnabled();
+  });
+
+  it('sets a runner limit and shows the answered runner', async () => {
+    renderSection();
+    fireEvent.click(await screen.findByRole('button', { name: 'Show details of mac-studio' }));
+    apiFetch.mockImplementationOnce(async () => reply({ runner: { ...statusFixture.runners[0], limits: { ...statusFixture.runners[0].limits, operator: 1, effective: 1 } } }));
+    fireEvent.click(within(row('mac-studio')).getByRole('button', { name: 'Set limit' }));
+    const form = screen.getByRole('form', { name: 'Limit of mac-studio' });
+    fireEvent.change(within(form).getByLabelText('Operator limit'), { target: { value: '1' } });
+    fireEvent.click(within(form).getByRole('button', { name: 'Save limit' }));
+    await waitFor(() => expect(within(row('mac-studio')).getByTestId('runner-counts')).toHaveTextContent('limit 1'));
+    expect(apiFetch).toHaveBeenCalledWith('/api/admin/runners/mac-studio/limit', expect.objectContaining({ method: 'PUT', body: JSON.stringify({ limit: 1 }) }));
+  });
+
+  it('adds a remote runner and shows the one-time join command', async () => {
+    renderSection();
+    await screen.findAllByTestId('runner-row');
+    apiFetch.mockImplementationOnce(async () => reply({
+      runner: null,
+      join: { token: 'prre_example.XXXX', expiresAt: '2026-12-14T17:00:00.000Z', instanceUrl: 'https://propr.example.com',
+        command: 'propr runner join https://propr.example.com --token prre_example.XXXX && propr runner install',
+        sshCommand: "ssh <user@host> 'propr runner join https://propr.example.com --token prre_example.XXXX && propr runner install'" },
+    }, 201));
+    fireEvent.click(screen.getByRole('button', { name: 'Add remote runner' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Add remote runner' });
+    fireEvent.change(within(dialog).getByLabelText('Name'), { target: { value: 'Build box' } });
+    fireEvent.change(within(dialog).getByLabelText('Labels (optional)'), { target: { value: 'linux, gpu' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add runner' }));
+    const joined = await screen.findByRole('dialog', { name: 'Join the remote runner' });
+    expect(within(joined).getByLabelText('Join command')).toHaveValue('propr runner join https://propr.example.com --token prre_example.XXXX && propr runner install');
+    expect((within(joined).getByLabelText('Over SSH') as HTMLTextAreaElement).value).toMatch(/^ssh <user@host> /);
+    expect(within(joined).getByText(/shown only once/)).toBeInTheDocument();
+    expect(apiFetch).toHaveBeenCalledWith('/api/admin/runners/remote', expect.objectContaining({ body: JSON.stringify({ name: 'Build box', labels: ['linux', 'gpu'] }) }));
+  });
+
+  it('generates the provider settings from the provider type\'s manifest schema', async () => {
+    renderSection();
+    await screen.findAllByTestId('runner-row');
+    fireEvent.click(screen.getByRole('button', { name: 'Add provider runner' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Add provider runner' });
+    const settings = within(dialog).getByTestId('provider-runner-settings');
+    expect(within(settings).getByLabelText(/Region/)).toBeInTheDocument();
+    expect(within(settings).getByLabelText(/Machine size/)).toBeInTheDocument();
+    expect(within(dialog).getByLabelText('Max machines')).toHaveValue('2');
+  });
+
+  it('shows the error when the first read fails', async () => {
+    apiFetch.mockImplementation(async () => reply({ error: 'Forbidden' }, 403));
+    renderSection();
+    expect(await screen.findByTestId('runners-error')).toHaveTextContent('Could not load runners: Forbidden');
+  });
+});

@@ -674,6 +674,7 @@ export * from './plugins.js';
 export * from './pluginInstallations.js';
 export * from './pluginSdk.js';
 export * from './pluginRunnerProviders.js';
+export * from './runnerStatus.js';
 export * from './pluginDeliveries.js';
 export * from './pluginContract.js';
 

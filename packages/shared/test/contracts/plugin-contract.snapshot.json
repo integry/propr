@@ -1292,7 +1292,7 @@
     "envelope": {
       "seq": "number",
       "repository": "string",
-      "domain": "\"epic_queue\" | \"plan\" | \"plan_issue\" | \"pull_request\" | \"task\"",
+      "domain": "\"epic_queue\" | \"plan\" | \"plan_issue\" | \"pull_request\" | \"runner\" | \"task\"",
       "type": "string",
       "entityId": "string",
       "prNumber": "number | null",
@@ -1484,6 +1484,37 @@
         "durationMs": "number | null",
         "pullRequest": "\"opened\" | \"updated\" | null",
         "failureCategory": "string | null"
+      },
+      "runner.connected": {
+        "runner": "string",
+        "name": "string | null",
+        "kind": "string",
+        "usedBy": "string[]"
+      },
+      "runner.disconnected": {
+        "runner": "string",
+        "name": "string | null",
+        "kind": "string",
+        "usedBy": "string[]"
+      },
+      "runner.at_limit": {
+        "runner": "string",
+        "kind": "string",
+        "limit": "number",
+        "running": "number",
+        "waiting": "number",
+        "since": "string",
+        "sustainedSeconds": "number",
+        "usedBy": "string[]"
+      },
+      "runner.provision_failed": {
+        "runner": "string",
+        "plugin": "string",
+        "provider": "string",
+        "provisioningId": "string",
+        "attempt": "number",
+        "retrying": "boolean",
+        "error": "string | null"
       }
     }
   },
@@ -1820,7 +1851,7 @@
       "RepositoryEvent.repository": "string",
       "RepositoryEvent.seq": "number",
       "RepositoryEvent.type": "string",
-      "RepositoryEventDomain": "(typeof REPOSITORY_EVENT_DOMAINS)[number] = \"pull_request\" | \"epic_queue\" | \"plan_issue\" | \"plan\" | \"task\"",
+      "RepositoryEventDomain": "(typeof REPOSITORY_EVENT_DOMAINS)[number] = \"pull_request\" | \"epic_queue\" | \"plan_issue\" | \"plan\" | \"task\" | \"runner\"",
       "clampPluginRetryAfter()": "(ms: number) => number",
       "definePluginHandler()": "<I extends PluginHandlerInput, R extends PluginHandlerResultValue = void>(handler: PluginHandler<I, R>) => PluginHandler<I, R>",
       "definePluginWebhookResponder()": "(responder: PluginWebhookResponder) => PluginWebhookResponder",
