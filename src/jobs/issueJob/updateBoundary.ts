@@ -10,14 +10,11 @@ type UpdateBoundary = Pick<IssueJobData, 'pollingOnly' | 'issueUpdatesSince' | '
  */
 export function issueUpdateFields(job: UpdateBoundary, timestamp: number, body: string | null | undefined): UpdateBoundary {
     const hasBoundary = job.issueUpdatesSince !== undefined || job.issueBodySnapshot !== undefined;
-    if (!hasBoundary) {
-        const pollingOnly = job.pollingOnly ?? (resolveGithubEventIntakeMode({
-            eventIntakeMode: process.env.GITHUB_EVENT_INTAKE_MODE,
-        }).mode === 'polling');
-        if (pollingOnly) return { pollingOnly: true };
-    }
+    const pollingOnly = job.pollingOnly ?? (!hasBoundary && resolveGithubEventIntakeMode({
+        eventIntakeMode: process.env.GITHUB_EVENT_INTAKE_MODE,
+    }).mode === 'polling');
     return {
-        pollingOnly: false,
+        pollingOnly,
         issueUpdatesSince: job.issueUpdatesSince ?? timestamp,
         issueBodySnapshot: job.issueBodySnapshot ?? { body: body ?? null },
     };

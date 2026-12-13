@@ -53,6 +53,7 @@ export interface IssueComment {
   id: number;
   body: string;
   created_at?: string;
+  updated_at?: string;
   body_html?: string;  // HTML with signed image URLs
   user: { login: string; type?: string };
 }

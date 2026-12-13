@@ -39,12 +39,19 @@ after(async () => {
 });
 
 const calls: ExecutionParams[] = [];
-const read = mock.fn(async () => []);
+const read = mock.fn(core.readIssueUpdates);
+const poll = (...[target, boundary, options]: Parameters<typeof core.pollIssueUpdates>) =>
+    core.pollIssueUpdates(target, boundary, {
+        ...options,
+        authorize: (ref, input, id) => core.isAuthorizedIssueUpdateComment(ref, input, id, {
+            ignored: async () => [], authorAllowed: () => true, mayWrite: async (_repo, login) => login === 'maintainer',
+        }),
+    });
 const retain = mock.fn(noOp);
 const direct = mock.fn(noOp);
 const postProcess = mock.fn(async (_options: { finishIssueUpdates?: (pr: number) => Promise<void> }) => ({}));
 await mock.module('@propr/core', { namedExports: {
-    ...core, readIssueUpdates: read, retainIssueUpdateDrain: retain, releaseIssueUpdateDrain: noOp, directIssueUpdateToPullRequest: direct,
+    ...core, pollIssueUpdates: poll, readIssueUpdates: read, retainIssueUpdateDrain: retain, releaseIssueUpdateDrain: noOp, directIssueUpdateToPullRequest: direct,
     materializeSubmissionAttachments: noOp, pushBranch: noOp, updateFileChangesFromWorktree: noOp,
     createWorktreeForIssue: async () => ({ worktreePath: '/worktrees/fix', branchName: 'fix' }),
     loadRepositoryVisualPreviewSettings: async () => ({ enabled: false, types: [] }),
@@ -82,7 +89,7 @@ for (const [intake, mode, events] of [
     ['API', undefined, true],
 ] as const) {
     const behavior = events ? 'freezes the boundary body and gates new comments on authorized intake'
-        : 'reads the edited body and allowed comments at execution, not at discovery or dispatch';
+        : 'keeps the original polling snapshot and fails closed if reconciliation is unavailable';
     test(`${intake} on ${mode ?? 'default'}: ${behavior}`, async t => {
         const originalMode = process.env.GITHUB_EVENT_INTAKE_MODE;
         t.after(() => {
@@ -161,12 +168,11 @@ for (const [intake, mode, events] of [
         const boundAtDispatch = intake === 'API';
         const boundaryBody = boundAtDispatch ? 'Dispatch scope' : issue.body;
         assert.deepEqual({ body: currentIssueData.data.body, html: currentIssueData.data.body_html, comments: issueComments.map(c => c.body) },
-            events ? { body: boundaryBody, html: undefined, comments: ['Before'] }
-                : { body: 'Live scope', html: '<p>Live scope</p>', comments: ['Before', 'While queued'] });
-        assert.equal(child.issueUpdatesSince, events ? (boundAtDispatch ? dispatch.timestamp : trigger) : undefined);
-        assert.deepEqual(child.issueBodySnapshot, events ? { body: boundaryBody } : undefined);
-        assert.equal(read.mock.callCount(), events ? 2 : 0);
-        assert.equal(retain.mock.callCount(), events ? 1 : 0);
+            { body: boundaryBody, html: undefined, comments: ['Before'] });
+        assert.equal(child.issueUpdatesSince, boundAtDispatch ? dispatch.timestamp : trigger);
+        assert.deepEqual(child.issueBodySnapshot, { body: boundaryBody });
+        assert.equal(read.mock.callCount(), 2);
+        assert.equal(retain.mock.callCount(), 1);
     });
 }
 
@@ -199,5 +205,66 @@ for (const state of ['runtime_unavailable', 'ready'] as const) {
         } as never);
         assert.equal(await redis.hlen(ISSUE_UPDATE_REDIRECTS_KEY), 1);
         assert.equal(direct.mock.callCount(), state === 'ready' ? 1 : 0);
+    });
+}
+
+for (const pollingOnly of [true, false]) {
+    test('real worker checkpoints on ' + (pollingOnly ? 'a polling job' : 'an event job resumed in polling mode'), async t => {
+        const originalMode = process.env.GITHUB_EVENT_INTAKE_MODE;
+        t.after(() => {
+            if (originalMode === undefined) delete process.env.GITHUB_EVENT_INTAKE_MODE;
+            else process.env.GITHUB_EVENT_INTAKE_MODE = originalMode;
+        });
+        process.env.GITHUB_EVENT_INTAKE_MODE = 'polling';
+        await redis.flushall();
+        calls.length = 0;
+        direct.mock.resetCalls();
+        const issueRef = { repoOwner: 'example', repoName: 'widgets', number: issue.number, issueUpdatesSince: trigger,
+            pollingOnly, issueBodySnapshot: { body: issue.body } };
+        const actor = { __typename: 'User', login: user.login };
+        const editedAt = '2026-01-01T10:11:00Z';
+        const secondEdit = '2026-01-01T10:12:00Z';
+        const revision = { editor: actor, editedAt, deletedAt: null };
+        let publishing = false;
+        const phases: string[] = [];
+        const graphql = async () => {
+            const edited = calls.length > 0;
+            const nodes = edited ? [revision, { ...revision, editedAt: secondEdit }] : [revision];
+            const comments = [
+                { fullDatabaseId: '51', body: 'During implementation', createdAt: '2026-01-01T10:13:00Z' },
+                { fullDatabaseId: '52', body: 'At publication', createdAt: '2026-01-01T10:14:00Z' },
+            ].slice(0, publishing ? 2 : calls.length >= 2 ? 1 : 0);
+            return { repository: { issue: { body: edited ? 'During planning' : 'While queued',
+                editor: actor, state: 'OPEN', lastEditedAt: edited ? secondEdit : editedAt,
+                userContentEdits: { totalCount: nodes.length, nodes },
+                timelineItems: { pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes: comments.map(comment => ({ ...comment, author: actor, lastEditedAt: null })) },
+            } } };
+        };
+        postProcess.mock.mockImplementationOnce(async ({ finishIssueUpdates }) => {
+            publishing = true;
+            await finishIssueUpdates?.(65);
+            return { postProcessingResult: { pr: { number: 65 } } };
+        });
+        await core.publishAgentIntakeReadiness(redis, 'test', 'ready');
+        await executeWorktreeOperations({
+            job: { updateProgress: noOp, timestamp: trigger },
+            context: { issueRef, taskId: 'task-42', correlatedLogger: core.logger, correlationId: 'test',
+                stateManager: { getTaskState: async () => ({ state: 'running' }),
+                    updateTaskStateIfCurrent: async (_id: string, _state: unknown, _next: string, data: { historyMetadata: { phase: string } }) =>
+                        phases.push(data.historyMetadata.phase) } },
+            octokit: { graphql, request: async () => ({ data: [], headers: {} }) },
+            currentIssueData: { data: { ...issue, body: 'Unauthorized live snapshot' } },
+            repoValidation: { isValid: true }, githubToken: { token: 'test' },
+        } as never);
+        assert.equal(calls.length, 3);
+        assert.equal(calls[0].currentIssueData.data.body, issue.body);
+        assert.match(calls[0].issueUpdatePrompt ?? '', /While queued/);
+        assert.match(calls[1].issueUpdatePrompt ?? '', /During planning/);
+        assert.match(calls[2].issueUpdatePrompt ?? '', /During implementation/);
+        assert.deepEqual(phases, ['initial_prompt', 'continuation', 'continuation']);
+        assert.equal(direct.mock.callCount(), 1);
+        assert.equal((direct.mock.calls[0].arguments as unknown as Parameters<typeof core.directIssueUpdateToPullRequest>)[2].update.text, 'At publication');
+        assert.equal(queued.length, 0);
     });
 }
