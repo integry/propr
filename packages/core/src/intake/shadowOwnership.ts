@@ -38,10 +38,30 @@ function resolved(value: string): boolean {
     return typeof value === 'string' && value.length > 0 && value.trim() === value;
 }
 
+function validReceipt(receipt: SharedOccurrenceReceipt): boolean {
+    return resolved(receipt?.lane) && resolved(receipt.occurrence)
+        && Number.isSafeInteger(receipt.sequence) && receipt.sequence > 0;
+}
+
+function validCapabilities(pairs: readonly Capability[]): boolean {
+    if (!Array.isArray(pairs)) return false;
+    // every/some skip holes, which could silently relax a matrix requirement.
+    for (const pair of pairs) {
+        if (!resolved(pair?.agent) || !resolved(pair.model)) return false;
+    }
+    return true;
+}
+
+function validPeer(peer: Peer): boolean {
+    return resolved(peer?.instance) && resolved(peer.incarnation)
+        && typeof peer.authorized === 'boolean' && typeof peer.ready === 'boolean'
+        && validCapabilities(peer.capabilities);
+}
+
 function validPolicy({ owner, pin, required }: ShadowSnapshot): boolean {
     return (pin === null || resolved(pin))
         && (owner === null || (resolved(owner?.instance) && resolved(owner?.incarnation)))
-        && required.length > 0 && required.every(pair => resolved(pair.agent) && resolved(pair.model));
+        && validCapabilities(required) && required.length > 0;
 }
 
 function eligible(peer: Peer, { owner, pin, required }: ShadowSnapshot): boolean {
@@ -61,6 +81,7 @@ export function compareShadowOwnership(
 ): Comparison {
     if (!snapshot) return { outcome: 'hold', reason: 'unavailable' };
     const { head, owner, peers } = snapshot;
+    if (!validReceipt(receipt) || !Array.isArray(peers)) return { outcome: 'hold', reason: 'ambiguous' };
     if (!head || head.lane !== receipt.lane || head.sequence !== receipt.sequence || head.occurrence !== receipt.occurrence) {
         return { outcome: 'hold', reason: 'not-head' };
     }
@@ -76,7 +97,7 @@ export function compareShadowOwnership(
     for (const peer of peers) {
         // Never break a tie between two reports for the same installation,
         // even if only one incarnation appears ready.
-        if (!resolved(peer.instance) || !resolved(peer.incarnation) || seen.has(peer.instance)) {
+        if (!validPeer(peer) || seen.has(peer.instance)) {
             return { outcome: 'hold', reason: 'ambiguous' };
         }
         seen.add(peer.instance);

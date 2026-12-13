@@ -48,3 +48,26 @@ test('no local fallback on outage, unresolved writes, expiry, or ambiguous owner
         { owner: { ...owner, incarnation: '' } }, { pin: ' ' }, { required: [] }, { required: [{ ...first, model: '' }] },
     ]) assert.deepEqual(decide(patch), { outcome: 'hold', reason: 'ambiguous' });
 });
+
+test('matching malformed receipt keys are not evidence of a pending occurrence', () => {
+    for (const change of [
+        { lane: '' }, { occurrence: ' ' }, { sequence: 0 }, { sequence: -1 }, { sequence: 1.5 }, { sequence: 2 ** 53 },
+    ]) {
+        const receipt = { ...head, ...change };
+        assert.deepEqual(compareShadowOwnership(receipt, { ...snapshot, head: receipt }), { outcome: 'hold', reason: 'ambiguous' });
+    }
+});
+
+test('sparse or malformed evidence holds the entire comparison even after a valid candidate', () => {
+    const malformed = [
+        { required: new Array(1), peers: [{ ...a, capabilities: [] }] },
+        { required: [first].concat(new Array(1), second) }, { required: [null] }, { required: null }, { required: 'one' },
+        { peers: [a].concat(new Array(1), b) }, { peers: [a, null] }, { peers: null }, { peers: {} },
+        { peers: [a, { ...b, ready: 1 }] }, { peers: [a, { ...b, authorized: 'true' }] },
+        ...[null, {}, [first].concat(new Array(1), second), [null], [first, second, { agent: 'one' }]]
+            .map(capabilities => ({ peers: [a, { ...b, capabilities }] })),
+    ];
+    for (const patch of malformed) {
+        assert.deepEqual(decide(patch as Partial<ShadowSnapshot>), { outcome: 'hold', reason: 'ambiguous' });
+    }
+});
