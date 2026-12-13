@@ -27,6 +27,7 @@ import {
   managers,
   managerWith,
   responseRecorder,
+  runGrokLoginFixture,
 } from './agentLoginTestHelpers.js';
 
 afterEach(async () => {
@@ -52,6 +53,33 @@ describe('agent login session manager', () => {
     assert.ok(args.includes('PROPR_AGENT_TYPE=codex'));
     assert.equal(args.some(value => value.includes('GH_TOKEN')), false);
     assert.equal(args.some(value => value.includes('ANTHROPIC_API_KEY')), false);
+  });
+
+  test('launches Grok device login with the selected account mounted writable', () => {
+    const config = agent({ type: 'grok', configPath: '/tmp/grok-account' });
+    const args = buildAgentLoginCreateArgs(config, AGENT_LOGIN_DESCRIPTORS.grok, resolveAgentLoginConfigPath(config), 'grok-login');
+    assert.deepEqual(args.slice(-3), ['grok', 'login', '--device-auth']);
+    assert.ok(args.includes('/tmp/grok-account:/home/node/.grok:rw'));
+    assert.ok(args.includes('PROPR_AGENT_TYPE=grok'));
+  });
+
+  test('Grok personal login uses the mounted directory owner without changing private files', t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-login-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const args = AGENT_LOGIN_DESCRIPTORS.grok.command;
+    for (const managed of [false, true]) {
+      const { runtimeDir, gosuArgs, chowns } = runGrokLoginFixture(dir, args, managed);
+      const user = managed ? 'node' : '2301:2302';
+      assert.ok(fs.statSync(runtimeDir).isDirectory());
+      assert.deepEqual(gosuArgs, [
+        user, 'env', 'HOME=/home/node', `GROK_AGENT_HOST_RUNTIME_DIR=${runtimeDir}`, ...args,
+      ]);
+      const storeChanges = managed ? [dir, path.join(dir, 'auth.json'), path.join(dir, 'config.toml')] : [];
+      assert.deepEqual(chowns, [
+        ...storeChanges.map(file => `-h node:node ${file}`),
+        `-h ${user} ${runtimeDir}`,
+      ]);
+    }
   });
 
   test('maps a ProPR-managed account to the managed host root and marks its container ownership as safe to normalize', () => {

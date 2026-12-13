@@ -23,6 +23,7 @@ const DEFAULT_CLI_VERSIONS: Record<AgentConfig['type'], string> = {
     antigravity: AGENT_DEFAULT_VERSIONS.antigravity,
     opencode: AGENT_DEFAULT_VERSIONS.opencode,
     vibe: AGENT_DEFAULT_VERSIONS.vibe,
+    grok: AGENT_DEFAULT_VERSIONS.grok,
     pi: AGENT_DEFAULT_VERSIONS.pi
 };
 
@@ -31,6 +32,7 @@ const CURRENT_DEFAULT_MODELS: Partial<Record<AgentConfig['type'], string[]>> = {
     codex: AGENT_DEFAULTS.codex.defaultModels,
     antigravity: AGENT_DEFAULTS.antigravity.defaultModels,
     opencode: AGENT_DEFAULTS.opencode.defaultModels,
+    grok: AGENT_DEFAULTS.grok.defaultModels,
     vibe: AGENT_DEFAULTS.vibe.defaultModels
     // Pi has none: its models are per provider, and the operator keeps only
     // those their credentials can reach.
