@@ -1,3 +1,6 @@
+import {
+  ensureDevelopmentImages, fetchDevelopmentImages, isDevelopmentStack, saveDevelopmentImages, withDevelopmentImages,
+} from "../../orchestrator/developmentImages.js";
 import { inspectSetupEngineArchitecture, inspectSetupImagePlatform } from "./imagePlatform.js";
 import { mkdirSync } from "node:fs";
 import { createServer } from "node:net";
@@ -93,6 +96,7 @@ async function managedUiLoopbackHosts(orch: OrchestratorModule, cfg: Orchestrato
 }
 
 export function createDefaultActions(configManager?: ConfigManager, options: {
+  channel?: "dev";
   authenticationHandoff?: AuthenticationCommandHandoff;
   capturedCommand?: CapturedCommandRunner;
   githubBrowserLogin?: (options: { signal?: AbortSignal; onLog?: (line: string) => void }) => Promise<string | GithubUserCredential>;
@@ -259,7 +263,7 @@ export function createDefaultActions(configManager?: ConfigManager, options: {
   }): Promise<void> => {
     signal?.throwIfAborted();
     const { getHostConfig } = await import("../../orchestrator/index.js");
-    let { orch, cfg } = await getHostConfig({ configManager, root: rootDir });
+    let { orch, cfg } = await getHostConfig({ configManager, root: rootDir, channel: options.channel });
     const uiEnabled = ui ?? configManager?.getUiEnabled() ?? true;
     // A free IPv4 Docker binding is insufficient: Chromium may open an
     // unrelated IPv6 listener at the advertised localhost URL after OAuth.
@@ -287,7 +291,7 @@ export function createDefaultActions(configManager?: ConfigManager, options: {
           throw new Error(`UI port ${currentPort} is occupied on loopback. Remove the process UI_PORT/FRONTEND_URL overrides so setup can choose an available port, or set them to ${binding} and ${localhostServiceUrl(binding)}.`);
         }
         applyEnvSelection(rootDir, { UI_PORT: binding, FRONTEND_URL: localhostServiceUrl(binding) }, { overwrite: true });
-        ({ orch, cfg } = await getHostConfig({ configManager, root: rootDir }));
+        ({ orch, cfg } = await getHostConfig({ configManager, root: rootDir, channel: options.channel }));
         if (cfg.uiPort !== binding || cfg.frontendUrl !== localhostServiceUrl(binding)) {
           throw new Error("UI port configuration is overridden by the process environment; update UI_PORT and FRONTEND_URL to an available localhost port and retry.");
         }
@@ -355,7 +359,19 @@ export function createDefaultActions(configManager?: ConfigManager, options: {
     async pullImages({ rootDir, agentTypes, onLog, signal }) {
       signal?.throwIfAborted();
       const { getHostConfig } = await import("../../orchestrator/index.js");
-      const { orch, cfg } = await getHostConfig({ configManager, root: rootDir });
+      const { orch, cfg: initial } = await getHostConfig({ configManager, root: rootDir, channel: options.channel });
+      let cfg = initial;
+      if (options.channel && !isDevelopmentStack(cfg)) {
+        const { status } = orch.inspectStackStatus(cfg, { timeout: 10_000 });
+        if (!status || status.services.some(service => service.exists) || orch.isStackReplacementPending(cfg)) {
+          throw new Error("For an existing Docker stack use propr start --channel dev --restart.");
+        }
+      }
+      const pins = options.channel && !isDevelopmentStack(cfg)
+        ? await fetchDevelopmentImages(orch, onLog, signal) : undefined;
+      if (pins) cfg = withDevelopmentImages(cfg, pins, orch);
+      const development = isDevelopmentStack(cfg);
+      if (development && !pins) await ensureDevelopmentImages(orch, cfg, true, signal);
       const selected = new Set(agentTypes);
       const result: PullImagesResult = { pulledCore: [], pulledAgents: [], failedCore: [], failedAgents: [] };
       const desktopRuntime = cfg.manifest.desktopRuntime as Record<string, unknown> | undefined;
@@ -368,6 +384,10 @@ export function createDefaultActions(configManager?: ConfigManager, options: {
       let architectureFailed = false;
       for (const [key, tag] of Object.entries(cfg.images)) {
         signal?.throwIfAborted();
+        if (development && ["app", "ui", "agent", "docs"].includes(key)) {
+          (key === "agent" ? result.pulledAgents : result.pulledCore).push(tag);
+          continue;
+        }
         if (key === "docs" && !cfg.docsEnabled) continue;
         const isAgent = key === "agent";
         // Pull the shared agent image when the user selected any agent; core images
@@ -476,6 +496,14 @@ export function createDefaultActions(configManager?: ConfigManager, options: {
           (isAgent ? result.failedAgents : result.failedCore).push(tag);
         }
       }
+      if (pins && !result.failedCore.length) {
+        signal?.throwIfAborted();
+        const { status } = orch.inspectStackStatus(cfg, { timeout: 10_000 });
+        if (!status || status.services.some(service => service.exists)) {
+          throw new Error("A Docker stack appeared during setup. Use propr start --channel dev --restart.");
+        }
+        await saveDevelopmentImages(rootDir, pins);
+      }
       return result;
     },
     async isStackRunning(rootDir, signal) {
@@ -492,7 +520,7 @@ export function createDefaultActions(configManager?: ConfigManager, options: {
     async replaceRunningStack({ rootDir, ui, docs, onLog, signal }) {
       signal?.throwIfAborted();
       const { getHostConfig } = await import("../../orchestrator/index.js");
-      const { orch, cfg } = await getHostConfig({ configManager, root: rootDir });
+      const { orch, cfg } = await getHostConfig({ configManager, root: rootDir, channel: options.channel });
       await orch.replaceStackContainersAsync(cfg, { onLog, signal });
       signal?.throwIfAborted();
       await startConfiguredStack({ rootDir, ui, docs, onLog, signal });

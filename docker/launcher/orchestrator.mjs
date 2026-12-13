@@ -430,6 +430,7 @@ export function resolveConfig(env = process.env, overrides = {}) {
         hostCodexDir, hostAntigravityDir,
         hostOpencodeXdgDir, hostOpencodeDataDir,
         hostVibeDir, vibePromptCacheDir, hostVibePromptCacheDir,
+        hostGrokDir: get('HOST_GROK_DIR'),
         hostPiDir,
         hostGhPrivateKey,
         // Hosted UI tunnel settings (see resolution above). Defaults keep local
@@ -567,6 +568,10 @@ export function agentCredentialArgs(cfg, { opencodeDataReadWrite = false, readOn
     if (cfg.hostVibeDir) {
         args.push('-v', `${cfg.hostVibeDir}:${cfg.hostVibeDir}${readOnly ? ':ro' : ''}`);
         args.push('-e', `VIBE_CONFIG_PATH=${cfg.hostVibeDir}`);
+    }
+    if (cfg.hostGrokDir) {
+        args.push('-v', `${cfg.hostGrokDir}:${cfg.hostGrokDir}${readOnly ? ':ro' : ''}`);
+        args.push('-e', `GROK_CONFIG_PATH=${cfg.hostGrokDir}`);
     }
     if (cfg.hostPiDir) {
         args.push('-v', `${cfg.hostPiDir}:${cfg.hostPiDir}${readOnly ? ':ro' : ''}`);
@@ -789,7 +794,9 @@ export function latestTagFor(imageTag) {
 }
 
 export function tagAgentLatest(key, imageTag) {
-    if (key !== 'agent') return;
+    // Development installs pass a verified pin directly to the worker. Never
+    // replace another stack’s local stable default with a development bundle.
+    if (key !== 'agent' || imageTag.startsWith('propr/agent:dev-')) return;
     const latestTag = latestTagFor(imageTag);
     if (!latestTag || latestTag === imageTag) return;
     const res = docker(['tag', imageTag, latestTag], { capture: true });
@@ -963,6 +970,17 @@ function classifyImageFreshness(tag, localDigests, remote) {
         : { status: 'stale', tag, localDigests, ...digestFields };
 }
 
+// A development pin already names the exact index we want. Manifest inspect
+// may return only the platform child digest, and buildx isn't always installed.
+// Comparing that child to a cached index falsely marks it stale and can trigger
+// a second registry pull *after* the old stack has been removed.
+function localDevelopmentPin(tag, localDigests) {
+    const digest = /^propr\/(?:app|agent|ui|docs):dev-[0-9a-f]{40}@(sha256:[0-9a-f]{64})$/.exec(tag)?.[1];
+    if (digest && localDigests.includes(digest)) {
+        return { status: 'current', tag, localDigests, remoteDigest: digest };
+    }
+}
+
 function skipRemoteImageCheck(env = process.env) {
     return env.PROPR_SKIP_REMOTE_IMAGE_CHECK === 'true' || env.PROPR_SKIP_REMOTE_IMAGE_CHECK === '1';
 }
@@ -990,6 +1008,9 @@ export function inspectImageFreshness(tag, { skipRemoteCheck = false } = {}) {
     if (skipRemoteCheck) {
         return { status: 'unknown', tag, localDigests, skipped: true, error: 'remote image check skipped' };
     }
+
+    const pin = localDevelopmentPin(tag, localDigests);
+    if (pin) return pin;
 
     if (localDigests.length === 0) {
         return { status: 'unknown', tag, localDigests, localOnly: true, error: 'local image has no registry digest; pull the tag to verify freshness' };
@@ -1046,6 +1067,9 @@ export async function inspectImageFreshnessAsync(tag, { skipRemoteCheck = false,
     if (skipRemoteCheck) {
         return { status: 'unknown', tag, localDigests, skipped: true, error: 'remote image check skipped' };
     }
+
+    const pin = localDevelopmentPin(tag, localDigests);
+    if (pin) return pin;
 
     if (localDigests.length === 0) {
         return { status: 'unknown', tag, localDigests, localOnly: true, error: 'local image has no registry digest; pull the tag to verify freshness' };
@@ -2484,6 +2508,7 @@ export function validateEnv(cfg) {
         ['HOST_OPENCODE_XDG_DIR', cfg.hostOpencodeXdgDir],
         ['HOST_OPENCODE_DATA_DIR', cfg.hostOpencodeDataDir],
         ['HOST_VIBE_DIR', cfg.hostVibeDir],
+        ['HOST_GROK_DIR', cfg.hostGrokDir],
         ['HOST_PI_DIR', cfg.hostPiDir],
     ];
     const invalidCredential = credentialDirs

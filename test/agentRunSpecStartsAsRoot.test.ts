@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { after, before, test } from 'node:test';
+import { after, before, mock, test } from 'node:test';
 
 import { AGENT_TYPES } from '../packages/core/src/agents/constants.ts';
 import { buildClaudeRunSpec } from '../packages/core/src/agents/impl/utils/dockerArgsBuilder.ts';
 import { buildCodexRunSpec } from '../packages/core/src/agents/impl/utils/codexDockerArgsBuilder.ts';
 import { buildOpenCodeRunSpec } from '../packages/core/src/agents/impl/openCodeUtils.ts';
 import { AntigravityAgent } from '../packages/core/src/agents/impl/AntigravityAgent.ts';
+import { GrokAgent } from '../packages/core/src/agents/impl/GrokAgent.ts';
 import { VibeAgent } from '../packages/core/src/agents/impl/VibeAgent.ts';
 import { assembleVibeRunSpec } from '../packages/core/src/agents/impl/utils/vibeRunSpec.ts';
 import { buildPiRunSpec } from '../packages/core/src/agents/impl/utils/piDockerArgsBuilder.ts';
@@ -55,7 +56,23 @@ const config = (type: AgentType): AgentConfig => ({
 const base = { worktreePath: '/tmp/starts-as-root-worktree', githubToken: 'gh-token', issueNumber: 7, taskId: 'repo-7-task-abcdef12' };
 
 /** The task (execute) spec each agent type builds; keyed by AgentType so a new agent fails to typecheck and to run here. */
-const taskSpecs: Record<AgentType, () => AgentRunSpec[]> = {
+const taskSpecs = {
+    async grok() {
+        // Grok builds its task spec inline. Stop at build() before a runtime is launched.
+        const captured = new Error('captured Grok task builder');
+        const build = mock.method(AgentRunSpecBuilder.prototype, 'build', () => { throw captured; });
+        try {
+            const agent = new GrokAgent(config('grok'));
+            await assert.rejects(agent['run']('p', 'grok-4.7', {
+                ...base, prompt: 'p', issueRef: { number: 7, repoOwner: 'owner', repoName: 'repo' }, repositoryAccess: 'none',
+            }), error => error === captured);
+        } finally {
+            build.mock.restore();
+        }
+        const builder = build.mock.calls[0].this;
+        assert.ok(builder instanceof AgentRunSpecBuilder);
+        return [builder.build()];
+    },
     claude: () => [buildClaudeRunSpec(config('claude'), 30, base), buildClaudeServiceRunSpec({
         ...base, prompt: 'p', CLAUDE_DOCKER_IMAGE: 'propr/agent', CLAUDE_CONFIG_PATH: join(root, 'claude-config'), CLAUDE_MAX_TURNS: 5, agentAlias: 'claude',
     } as Parameters<typeof buildClaudeServiceRunSpec>[0])],
@@ -66,7 +83,7 @@ const taskSpecs: Record<AgentType, () => AgentRunSpec[]> = {
         ...base, mistralApiKey: 'mistral-key', promptFilePath: join(root, 'prompt.txt'), runtimeHomePath: join(root, 'vibe-home'),
     })],
     pi: () => [buildPiRunSpec({ ...base, config: config('pi'), modelName: 'pi-anthropic/claude-sonnet-5-5' }, base.githubToken).spec],
-};
+} satisfies Record<AgentType, () => AgentRunSpec[] | Promise<AgentRunSpec[]>>;
 
 test('every agent type has a task spec case', () => {
     assert.deepEqual(Object.keys(taskSpecs).sort(), [...AGENT_TYPES].sort());
@@ -74,10 +91,12 @@ test('every agent type has a task spec case', () => {
 
 for (const type of AGENT_TYPES) {
     test(`${type}: the task spec starts as root and passes the clone workspace transport's root gate`, async () => {
-        for (const spec of taskSpecs[type]()) {
+        for (const spec of await taskSpecs[type]()) {
             assert.ok(cloneRunStartsAsRoot(spec.user), `${spec.name} starts as ${spec.user ?? 'the image user'}`);
-            // Pi retains Docker's default CHOWN capability, checked on its rendered argv below.
-            if (type !== 'pi') assert.ok(spec.security.capAdd.includes('CHOWN'), `${spec.name} cannot hand stores to the agent user`);
+            // Pi and Grok inherit Docker's default CHOWN capability.
+            if (type === 'pi' || type === 'grok') {
+                assert.ok(!spec.security.capDrop.some(cap => /^(ALL|CHOWN)$/i.test(cap)));
+            } else assert.ok(spec.security.capAdd.includes('CHOWN'), `${spec.name} cannot hand stores to the agent user`);
             // The transport's own refusal comes before any git or token work; a worktree that is
             // not a repository proves the spec got past it (the root gate would have thrown first).
             const transport = new CloneWorkspaceTransport({ ...defaultCloneWorkspaceTransportDependencies, mintToken: () => assert.fail('no token is minted') });

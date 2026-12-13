@@ -21,7 +21,7 @@ export function bundledProbeTimeoutMs(): number {
 
 /** One entry of the generated Agent Tank `agents` array. */
 export interface BundledAgentTankEntry {
-    /** Agent Tank provider key (`claude`, `codex`, `agy`, `opencode`). */
+    /** Agent Tank provider key (`claude`, `codex`, `grok`, `agy`, `opencode`). */
     provider: string;
     /** ProPR alias of the agent whose credentials are mounted for that provider. */
     alias: string;
@@ -37,6 +37,7 @@ export interface BundledAgentTankEntry {
 export const AGENT_TANK_PROVIDER_FILES: Readonly<Record<string, readonly string[]>> = Object.freeze({
     claude: ['.credentials.json'],
     codex: ['auth.json'],
+    grok: ['auth.json'],
     agy: ['antigravity-cli/antigravity-oauth-token', 'antigravity-cli/cache/onboarding.json'],
     opencode: ['auth.json'],
 });
@@ -73,7 +74,7 @@ export const AGENT_TANK_RUNTIME_ENVIRONMENT: Readonly<Record<string, string>> = 
 /**
  * ONE OF TWO PLACES that know the Agent Tank config file schema (the other is
  * `parseBundledAgentTankOutput`). Verified against integry/agent-tank
- * `src/agent-config.js`: each entry takes `provider` (claude | codex | agy), an
+ * `src/agent-config.js`: each entry takes `provider` (claude | codex | grok | agy), an
  * optional `id`, and a `configPath` that is handed to the CLI as its config
  * home (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_CLI_HOME`). If upstream
  * renames keys, change only this function.

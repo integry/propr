@@ -35,9 +35,10 @@ For virtual routing across several configured direct agents, see [Synthetic Pool
 | Antigravity (Google, multi-model) | `antigravity` | `propr/agent` | `HOST_ANTIGRAVITY_DIR` → `~/.gemini` (authenticate with `agy login`) |
 | OpenCode | `opencode` | `propr/agent` | `HOST_OPENCODE_XDG_DIR` → `~/.config/opencode` (plus data dir; see below) |
 | Mistral Vibe | `vibe` | `propr/agent` | `HOST_VIBE_DIR` → `~/.vibe` (plus `HOST_VIBE_PROMPT_CACHE_DIR`/`VIBE_PROMPT_CACHE_DIR` for the prompt cache) |
+| [Grok Build](#grok-build) | `grok` | `propr/agent` | `HOST_GROK_DIR` → `~/.grok` |
 | Pi coding agent | `pi` | `propr/agent` | `HOST_PI_DIR` → `~/.pi/agent` (or provider API keys such as `OPENROUTER_API_KEY` in the agent's environment variables) |
 
-When adding Claude, Codex, Antigravity, OpenCode, or Pi in the Web UI, choose **Log in to a new account**, **Paste a key or token** (Claude, Codex and OpenCode) or **Use existing config**. Pi also offers **API keys in env vars**. Direct login saves the agent first, starts its configured image, and writes credentials to a new directory owned by that agent. This makes it possible to attach several accounts from the same provider without sharing or overwriting their login state. The dialog displays authorization links and accepts confirmation codes or terminal-menu input. Vibe continues to use `MISTRAL_API_KEY` or a pre-populated config. A Pi login signs in to one provider at a time; see [Pi](#pi).
+When adding Claude, Codex, Antigravity, OpenCode, Grok, or Pi in the Web UI, choose **Log in to a new account**, **Paste a key or token** (Claude, Codex, Grok and OpenCode) or **Use existing config**. Pi also offers **API keys in env vars**. Direct login saves the agent first, starts its configured image, and writes credentials to a new directory owned by that agent. This makes it possible to attach several accounts from the same provider without sharing or overwriting their login state. The dialog displays authorization links and accepts confirmation codes or terminal-menu input. Vibe continues to use `MISTRAL_API_KEY` or a pre-populated config. A Pi login signs in to one provider at a time; see [Pi](#pi).
 
 ### Paste credentials instead of logging in
 
@@ -49,6 +50,7 @@ When adding Claude, Codex, Antigravity, OpenCode, or Pi in the Web UI, choose **
 | Claude Code | Subscription token | `CLAUDE_CODE_OAUTH_TOKEN` in the `env` of `settings.json` | `claude setup-token` on any machine with Claude Code ([authentication](https://code.claude.com/docs/en/iam)) |
 | Codex | OpenAI API key | `auth.json`, as `codex login --with-api-key` writes it | [OpenAI API keys](https://platform.openai.com/api-keys) |
 | Codex | ChatGPT login | the pasted `auth.json` | `~/.codex/auth.json` after `codex login` on another machine ([authentication](https://developers.openai.com/codex/auth)) |
+| Grok Build | Grok subscription login | the pasted `auth.json` | `~/.grok/auth.json` after `grok login --device-auth` |
 | OpenCode | Provider logins | the pasted `auth.json` in the OpenCode data store | `~/.local/share/opencode/auth.json` after `opencode auth login` |
 
 Storing one Claude method removes the other, so a stale key never wins over a new token. A successful Claude interactive login removes both, in a local Docker container as on Sprites or Fly Machines, because a pasted value would otherwise override the new login; a failed or cancelled login leaves them in place. Other `settings.json` keys are kept. The values are write-only: the dialog, the API (`GET /api/agents/<id>/credentials`) and the logs only ever show whether a credential is set and its last four characters. To replace a credential, paste a new value; **Remove** deletes it. Both also hold for runs already in progress: a run that started before the change does not write its refreshed copy of the old credential back over the replacement, or restore a removed one. The same applies to a new interactive login. Vibe keeps its **Mistral API Key** field, which is stored in the agent configuration and redacted from API responses.
@@ -69,6 +71,30 @@ Direct-login accounts use the portable saved path `~/.propr/agent-credentials/<a
 To reuse an account that is already authenticated on the host, select **Use existing config** and provide its config path. Launcher deployments also expose that path with the matching `HOST_*` setting. You can authenticate existing paths with a host CLI or `propr agent login <type>`; both CLI and Web login actions run the configured agent image, avoiding host/image CLI version drift. Gemini CLI was discontinued upstream; Gemini models route through Antigravity.
 
 For Antigravity, an existing `~/.gemini` works only if it contains the file token `antigravity-cli/antigravity-oauth-token`. On macOS and Linux desktops with a keyring, `agy` keeps its login in the OS keyring instead, which agent containers cannot read; ProPR then reports the agent as not ready. Sign in once with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy` (your keyring login keeps working), or use the managed login, which runs `agy` in a container with no keyring and always writes the file token. See [Antigravity troubleshooting](../architecture/agent-runtime.md#troubleshooting-run-agy-to-log-in-although-you-are-signed-in).
+
+### Grok Build
+
+In **Coding agents**, add **Grok**, choose an alias and enable the models your account can use. Use an agent image that includes the Grok CLI. Choose one credential source:
+
+- **Subscription:** choose **Log in to a new account**. ProPR runs `grok login --device-auth` in the image. Open the URL on a trusted device and complete the code prompt. To reuse a login, choose **Use existing config** and point to the directory containing `auth.json`, not the file. On a Docker host, `propr agent login grok` runs the image's login interactively. You can also use **Paste a key or token** → **Grok subscription login** with the complete `auth.json`.
+- **API key:** set `XAI_API_KEY` in the agent's environment variables for API billing, not in the subscription field. The agent setting takes precedence over the worker's environment. Use a separate config directory without a subscription login for key-only runs.
+
+For tasks and analyses, a recognized subscription in `auth.json` takes precedence: ProPR withholds the API key. This checks the credential format, not expiry or plan access. If the login expires, sign in again; ProPR does not retry the failed call with a key. Conversely, if no subscription is recognized, a configured key can be used. For subscription-only operation, leave the key unset on both the agent and the worker.
+
+**On a shared server**, prefer a separate managed login per account. For a host login, create `~/.grok` as the intended user before starting Compose. Keep the directory private (mode `0700`) and credential files owner-only (`0600`). The launcher maps `HOST_GROK_DIR` to `GROK_CONFIG_PATH`. Workers need write access to save refreshed credentials. ProPR stages only `auth.json` and `config.toml` from the store for a run. Keep credentials and device codes out of repositories, issues and logs.
+
+Add one of these labels alongside `AI` to select a model. **Grok 4.7 High** is a distinct model choice, not a `level-high` override.
+
+| Model | GitHub label |
+| --- | --- |
+| Grok 4.7 | `llm-grok-47` |
+| Grok 4.7 High | `llm-grok-47high` |
+| Grok 4.6 | `llm-grok-46` |
+| Grok 4.5 | `llm-grok-45` |
+
+**What ProPR can see.** [Bundled Agent Tank](../operations/agent-tank.md) can show weekly or monthly subscription percentages and reset times when reported. It cannot infer remaining requests, per-model limits, short-term throttling or API spend. Missing or stale data does not mean zero usage. Check the selected account and refresh the sidebar; if authentication fails, verify the mounted directory and renew the login. An available image does not prove that the account can run a given model.
+
+**What runs support.** Grok handles tasks and analysis, not goal sessions. ProPR does not inject extension-library items, skills or ProPR MCP servers into Grok runs. The CLI runs with `--permission-mode bypassPermissions`; tool restrictions expressed in the prompt are not access controls. Use the container and network policy to enforce isolation. Check task output for CLI failures: ProPR does not collect native Grok log files. Token and cost fields are available only when the CLI reports them.
 
 ### Pi
 
@@ -106,7 +132,7 @@ Keep Antigravity's mounted configuration directory across goal attempts, since i
 
 The Web UI includes a Coding agents page for configuring coding agents. Each agent entry defines:
 
-- Agent type (claude, codex, antigravity, opencode, vibe, pi)
+- Agent type (claude, codex, antigravity, opencode, vibe, grok, pi)
 - A unique alias (lowercase alphanumeric and hyphens)
 - An enable toggle
 - The Docker image (predefined per agent type)

@@ -49,6 +49,11 @@ const server = createServer((req, res) => {
     res.end(JSON.stringify({ id, provider: 'antigravity', raw: { name: 'antigravity' }, last_updated: clock(),
       windows: [{ type: 'session', model: null, used_percent: id === 'agy' ? 3 : 95 }] })); return;
   }
+  if (req.url === '/status/grok-work' || req.url === '/status/grok-other') {
+    res.end(JSON.stringify({ id: 'grok-work', provider: 'grok', last_updated: clock(), windows: [
+      { type: 'weekly', model: null, used_percent: 8 }, { type: 'monthly', model: null, used_percent: 62 },
+    ] })); return;
+  }
   if (req.url === '/status/go-work' || req.url === '/status/go-other') {
     res.end(JSON.stringify({ id: 'go-work', provider: 'opencode', last_updated: clock(), windows: [
       { type: 'five_hour', model: null, used_percent: 5 }, { type: 'weekly', model: null, used_percent: 8 },
@@ -152,6 +157,22 @@ test('exact Antigravity IDs win; a legacy agy fallback is isolated from a newly 
   exactAgy = 'wrong';
   agent.id = 'main-3';
   assert.equal(await reader.getSnapshot('antigravity'), null, 'a successful response with a sibling ID cannot authorize a run');
+});
+
+test('external Grok usage requires the exact account ID and never falls back to another login', async t => {
+  settings.mode = 'external';
+  const work: AgentConfig = { ...agents[0], type: 'grok', alias: 'grok-work', id: 'work' };
+  const oldAgents = agents.splice(0, agents.length, work, { ...work, alias: 'grok-other', id: 'other' });
+  t.after(() => { agents.splice(0, agents.length, ...oldAgents); });
+  hits.length = 0;
+  const reading = await readAccountUsageForAlias('grok-work');
+  assert.equal(reading?.state, 'fresh');
+  assert.deepEqual(reading?.sample?.windows.map(w => [w.type, w.used_percent]), [['weekly', 8], ['monthly', 62]]);
+  assert.equal((await recordedUsage('grok-work')).account_scope, reading?.account.scope);
+  const sibling = await readAccountUsageForAlias('grok-other');
+  assert.equal(sibling?.state, 'error');
+  assert.equal(sibling?.sample, undefined);
+  assert.deepEqual(hits, ['POST /refresh/grok-work', 'GET /status/grok-work', 'POST /refresh/grok-other', 'GET /status/grok-other']);
 });
 
 test('missing account window gets coalesced retries before the full TTL without invalidating weekly-only readers', async () => {

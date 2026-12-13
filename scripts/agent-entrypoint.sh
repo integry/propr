@@ -18,6 +18,7 @@ if [ -z "$agent_type" ] && [ "$#" -gt 0 ]; then
         agy|antigravity) agent_type=antigravity ;;
         opencode|opencode-run|/usr/local/bin/opencode-run) agent_type=opencode ;;
         vibe) agent_type=vibe ;;
+        grok) agent_type=grok ;;
         pi) agent_type=pi ;;
         # Agent Tank inspects every provider's credentials read-only, so it owns
         # no single agent type and must not run a per-agent entrypoint or its
@@ -35,6 +36,7 @@ if [ -z "$agent_type" ] && [ "$#" -gt 0 ]; then
 fi
 
 case "$agent_type" in
+    grok) exec /opt/propr/grok-entrypoint.sh "$@" ;;
     pi)
         exec /opt/propr/pi-entrypoint.sh "$@"
         ;;
@@ -51,7 +53,7 @@ case "$agent_type" in
         exec "$@"
         ;;
     *)
-        echo "Set PROPR_AGENT_TYPE to claude, codex, antigravity, opencode, vibe, pi, or agent-tank" >&2
+        echo "Set PROPR_AGENT_TYPE to claude, codex, antigravity, opencode, vibe, pi, grok, or agent-tank" >&2
         exit 64
         ;;
 esac

@@ -151,6 +151,7 @@ function agentCatalog(): AgentDescriptor[] {
       ],
     },
     { type: "vibe", imageKey: "agent", credentials: [{ envKey: "HOST_VIBE_DIR", defaultDir: join(home, ".vibe") }] },
+    { type: "grok", imageKey: "agent", credentials: [{ envKey: "HOST_GROK_DIR", defaultDir: join(home, ".grok") }] },
     { type: "pi", imageKey: "agent", credentials: [{ envKey: "HOST_PI_DIR", defaultDir: join(home, ".pi", "agent") }] },
   ];
 }

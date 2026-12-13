@@ -53,6 +53,7 @@ function pullPinnedImage(image: string): Promise<string | null> {
 function verificationFailure(pin: ManagedAgentPin, inspected: InspectedImage, versions: AgentCliVersionMatrix): string | null {
     const { labels } = inspected;
     if (inspected.platform !== MANAGED_AGENT_PLATFORM) return `platform ${inspected.platform || 'unknown'} is not ${MANAGED_AGENT_PLATFORM}`;
+    if (pin.image.startsWith('propr/agent:dev-') && labels['dev.propr.channel'] !== 'dev') return 'it is not a development image';
     if (labels['dev.propr.agent-bundle'] !== 'true') return 'it is not a unified agent bundle';
     if (labels['org.opencontainers.image.source'] !== IMAGE_SOURCE) return 'its source label does not name the ProPR repository';
     if (labels['org.opencontainers.image.revision'] !== pin.sourceRevision) return `its revision label does not match ${pin.sourceRevision}`;

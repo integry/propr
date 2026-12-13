@@ -271,6 +271,41 @@ test('removing only model labels preserves intent; the configured trigger is the
     assert.equal(taskIntentTarget({ ...target, type: 'goal' }, 'goal'), null);
 });
 
+test('a late single-child pickup sees the other worker’s marker before any work or cleanup', async () => {
+    const data = { ...target, isChildJob: true, hasDispatchSibling: false, initialProcessingMarkers: ['AI-processing', 'build-processing'] };
+    const first = addJob('first', data);
+    const second = addJob('second', data);
+    assert.equal(await preventWithdrawnJob(first), null, 'the first instance can start');
+    const fence = mock.fn(async () => {});
+    for (const [state, labels] of [
+        ['open', ['AI', { name: 'BUILD-Processing' }]],
+        ['open', ['AI-processing']], // removal normally triggers label cleanup
+        ['closed', ['AI', 'AI-processing']],
+    ]) {
+        tracker = { state, labels };
+        requests.length = 0;
+        assert.equal(await preventWithdrawnJob(second, fence), 'issue_already_processing');
+        assert.deepEqual(requests.map(r => r.endpoint), ['GET /repos/{owner}/{repo}/issues/{issue_number}']);
+        assert.deepEqual(tracker.labels, labels);
+    }
+    assert.equal(fence.mock.callCount(), 0, 'no withdrawal began');
+    assert.equal(states.size, 0);
+    assert.equal(redisSets.size, 0);
+});
+
+test('worker pickup distinguishes an unrelated marker, local recovery, siblings and explicit retries', async () => {
+    const data = { ...target, isChildJob: true, hasDispatchSibling: false, initialProcessingMarkers: ['AI-processing'] };
+    const job = addJob('single', data);
+    tracker = { state: 'open', labels: ['AI', 'other-processing'] };
+    assert.equal(await preventWithdrawnJob(job), null);
+    tracker.labels.push('AI-processing');
+    for (const extra of [{ hasDispatchSibling: true }, { isRetryFromRateLimit: true }, { replacesTaskId: 'original' }, { initialProcessingMarkers: undefined }]) {
+        assert.equal(await preventWithdrawnJob({ ...job, data: { ...data, ...extra } }), null);
+    }
+    addRunning(job.id);
+    assert.equal(await preventWithdrawnJob(job), null, 'an existing task may be resuming behind its own marker');
+});
+
 test('tracker failure cannot start a job or fabricate a cancellation', async () => {
     trackerError = new Error('GitHub unavailable');
     await assert.rejects(preventWithdrawnJob(addJob('prestart', target)), /GitHub unavailable/);

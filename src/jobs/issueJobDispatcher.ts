@@ -11,7 +11,7 @@ import {
 } from '@propr/core';
 import { resolveCurrentRun, receiptFence, recordAcceptedRun } from './issueRetryRunSelection.js';
 import { issueUpdateFields } from './issueJob/updateBoundary.js';
-import { commitMatrix, handleDispatchFailure, isDuplicatePoll, skipClaimedDelivery } from './issueDispatchFailure.js';
+import { commitMatrix, firstDeliveryMarkers, handleDispatchFailure, isDuplicatePoll, skipClaimedDelivery } from './issueDispatchFailure.js';
 import { isReasoningLevelLabel, parseReasoningLevelFromLabels } from '@propr/shared';
 
 interface CurrentIssueData {
@@ -476,7 +476,8 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
             `get_issue_${issueRef.number}_dispatcher`
         ) as CurrentIssueData;
 
-        const skipped = skipClaimedDelivery(issueRef, currentIssueData.data.labels, selected, correlatedLogger);
+        const markers = firstDeliveryMarkers(issueRef, selected);
+        const skipped = skipClaimedDelivery(issueRef, currentIssueData.data.labels, markers, correlatedLogger);
         if (skipped) return skipped;
 
         const repoValidation = await deps.validateRepositoryInfo({ repoOwner: issueRef.repoOwner, repoName: issueRef.repoName, number: issueRef.number }, octokit, correlationId);
@@ -530,7 +531,7 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
         }
 
         const receiptEventId = consumedTrigger(run, trigger);
-        const decision = await commitMatrix({ issueRef, request: retryRequest, submission, receiptEventId, children }, deps, async () => {
+        const decision = await commitMatrix({ issueRef, request: retryRequest, submission, receiptEventId, children, markers }, deps, async () => {
             if (await enqueueChildren(issueRef, { request: retryRequest, receiptEventId }, children, deps)) return true;
             await settleAcceptedRequest(issueRef, submission, retryRequest, deps);
             return false;

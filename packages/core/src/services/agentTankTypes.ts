@@ -28,7 +28,7 @@ export function toAgentTankAgent(agent: string): string {
 
 // Account-scoped reads and bundled probes must agree: a configured account
 // map replaces the bundled aggregate, so dropping a provider here hides it.
-const USAGE_PROVIDERS = new Set(['claude', 'codex', 'agy', 'opencode']);
+const USAGE_PROVIDERS = new Set(['claude', 'codex', 'grok', 'agy', 'opencode']);
 
 /** Agent Tank provider keys with a subscription usage endpoint. */
 export function supportsAgentTankUsage(provider: string): boolean {

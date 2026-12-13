@@ -266,7 +266,7 @@ test('refreshed credentials that cannot be collected keep the Machine and are re
     assert.equal(failure.taskId, taskId);
     assert.equal(failure.machine, id);
     assert.match(failure.location, new RegExp(`Fly app agents, Machine ${id}, /home/node/.claude`));
-    assert.match(failure.reason, /export failed/);
+    assert.equal(failure.reason, 'export failed for /home/node/.claude/.credentials.json: exec exit code 1 (no stderr)');
     assert.equal(login.records().length, 1, 'the recovery record stays for another attempt');
 
     // Reported once; a later check that can collect writes the token back, clears the report and destroys the Machine.

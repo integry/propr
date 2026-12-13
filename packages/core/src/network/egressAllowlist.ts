@@ -41,6 +41,7 @@ export const AGENT_EGRESS_BASE_HOSTS: Record<AgentType, readonly string[]> = {
     // install telemetry, model catalog, Radius) are deliberately absent; the
     // entrypoint also turns them off (PI_SKIP_VERSION_CHECK, PI_TELEMETRY=0,
     // PI_OFFLINE=1).
+    grok: ['cli-chat-proxy.grok.com', 'auth.x.ai', 'accounts.x.ai', 'api.x.ai'],
     pi: [
         'api.anthropic.com', 'platform.claude.com',
         'api.openai.com', 'auth.openai.com', 'chatgpt.com',
@@ -105,6 +106,7 @@ export const AGENT_EGRESS_PROXY_SUPPORT: Record<AgentType, { supported: boolean;
     codex: { supported: true, note: 'Codex CLI honours HTTPS_PROXY and HTTP_PROXY for API traffic.' },
     opencode: { supported: true, note: 'OpenCode runs on Bun, whose HTTP client honours HTTPS_PROXY and HTTP_PROXY.' },
     vibe: { supported: true, note: 'Vibe uses httpx, which honours HTTPS_PROXY and HTTP_PROXY.' },
+    grok: { supported: true, note: 'Grok Build uses HTTPS for account and model requests.' },
     pi: { supported: true, note: "Pi sends provider traffic through undici's EnvHttpProxyAgent, which honours HTTPS_PROXY and HTTP_PROXY." },
     antigravity: {
         supported: false,

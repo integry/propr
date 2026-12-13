@@ -7,6 +7,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import test, { mock } from 'node:test';
 import { Worker, type Queue } from 'bullmq';
 import type { IssueDispatchEnvelope, IssueJobData } from '@propr/core';
+import { setPersistedConfig } from './fixtures/persistedConfig.js';
 import { up as createDispatch } from '../packages/core/src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
 import { up as linkOccurrences } from '../packages/core/src/db/migrations/20261211001000_link_issue_dispatch_occurrences.js';
 import { up as guardEffects } from '../packages/core/src/db/migrations/20261211002000_guard_issue_dispatch_effects.js';
@@ -54,13 +55,17 @@ test('durable issue ingress, worker admission and recovery on SQLite and BullMQ'
     // All state, storage admission and transport are real. Stub the GitHub
     // boundary with one open issue that does not yet have a processing label.
     const githubReads: number[] = [];
+    const githubWrites: Array<{ route: string; issue: number; labels?: string[] }> = [];
     const githubLabels = new Set<number>();
+    const processing = new Set<number>();
     const closedIssues = new Map<number, { id: number; pull_request?: object }>();
     const github = {
-        async request(route: string, input: { issue_number: number }) {
+        async request(route: string, input: { issue_number: number; labels?: string[] }) {
+            if (!route.startsWith('GET ')) githubWrites.push({ route, issue: input.issue_number, labels: input.labels });
             if (route === 'GET /app') return { data: { slug: 'fixture' } };
             if (route === 'GET /repos/{owner}/{repo}/issues/{issue_number}') {
                 githubReads.push(input.issue_number);
+                if (processing.has(input.issue_number)) return { data: { state: 'open', labels: ['AI', 'AI-processing'] } };
                 const closed = closedIssues.get(input.issue_number);
                 if (closed) return { data: { ...closed, state: 'closed', labels: [] } };
                 return { data: { id: input.issue_number, state: 'open', labels: githubLabels.has(input.issue_number) ? [{ name: 'AI' }] : [] } };
@@ -94,9 +99,11 @@ test('durable issue ingress, worker admission and recovery on SQLite and BullMQ'
         await queue.obliterate({ force: true });
         await core.shutdownQueue();
         (await import('../src/jobs/issueJob/config.js')).redisClient.disconnect();
+        await core.closeStateManager();
         await core.closeConnection();
         await restoreEnvironment();
     });
+    await setPersistedConfig(db, 'primary_processing_labels', ['AI']);
     await db.schema.createTable('plan_issues', table => { table.increments('id'); });
     await db.schema.createTable('task_submissions', table => {
         table.text('id').primary(); table.text('repository'); table.integer('issue_number');
@@ -186,6 +193,11 @@ test('durable issue ingress, worker admission and recovery on SQLite and BullMQ'
         assert.ok(githubReads.includes(45), 'the parent must still verify that the issue is open');
         assert.equal(await state(accepted.jobId), 'failed', 'fixture declines repository validation, not the preflight');
         assert.ok(githubLabels.has(45), 'the accepted explicit parent is allowed to write its own trigger');
+        // Each delivery may project its own trigger again, but the rejected
+        // validation must not delete any marker or publish a failure.
+        for (const write of githubWrites) assert.deepEqual(write, {
+            route: 'POST /repos/{owner}/{repo}/issues/{issue_number}/labels', issue: 45, labels: ['AI'],
+        });
         const record = await db('issue_dispatch_label_receipts').where({ dispatch_id: accepted.identity.dispatch_id }).first();
         assert.equal(record?.request_key, 'github-label:700');
         assert.equal((await recoverDurableIssueDispatches()).settled, 1);
@@ -211,6 +223,29 @@ test('durable issue ingress, worker admission and recovery on SQLite and BullMQ'
             assert.equal(record.reason, reason);
             assert.equal(record.effects_started_at, null);
         }
+    });
+
+    await t.test('a newly occupied issue skips the persisted child without starting effects or holding the slot', async () => {
+        const accepted = await reserve(52, 152);
+        assert.equal(accepted.outcome, 'accepted');
+        const matrix = await ledger.claimDelivery(accepted.identity, accepted.jobId, 'parent', accepted.jobId);
+        assert.ok(matrix);
+        assert.ok(await ledger.completeParent(matrix.owner, [{ key: 'agent/model/main', payload: {
+            repoOwner: 'Owner', repoName: 'Repo', number: 52, isChildJob: true, triggeringLabel: 'AI',
+            hasDispatchSibling: false, initialProcessingMarkers: ['AI-processing'],
+        } }]));
+        await core.deliverIssueDispatches(ledger, queue);
+        const child = await db('issue_dispatch_jobs').where({ dispatch_id: accepted.identity.dispatch_id, kind: 'execution' }).first('id');
+        processing.add(52);
+        const writesBeforePickup = githubWrites.length;
+        const job = await queue.getJob(child.id);
+        assert.ok(job);
+        const guard = guardWorkerIntake(() => true, { get: async () => null }, core.preventWithdrawnJob);
+        assert.deepEqual(await processDurableIssueDispatch(job, guard), { status: 'skipped', reason: 'issue_already_processing' });
+        assert.equal(githubWrites.length, writesBeforePickup);
+        await job.remove();
+        assert.equal((await row(child.id)).effects_started_at, null);
+        assert.equal((await recoverDurableIssueDispatches()).settled, 1);
     });
 
     await t.test('transient child preflight failure retries without marking effects or quarantining the slot', async () => {

@@ -11,11 +11,12 @@ const targets: Record<string, DiagnosticProvider> = {
     '/home/node/.gemini': 'antigravity', '/home/node/.gemini-source': 'antigravity',
     '/home/node/.local/share/opencode-source': 'opencode',
     '/home/node/.local/share/opencode': 'opencode', '/home/node/.vibe': 'vibe',
+    '/home/node/.grok': 'grok',
     '/home/node/.pi/agent': 'pi', '/root/propr-pi-source': 'pi',
 };
 const suffixes: Record<DiagnosticProvider, string> = {
     codex: '.codex', claude: '.claude', antigravity: '.gemini',
-    opencode: '.local/share/opencode', vibe: '.vibe', pi: '.pi/agent',
+    opencode: '.local/share/opencode', vibe: '.vibe', pi: '.pi/agent', grok: '.grok',
 };
 
 /** Docker arguments alone do not prove ownership. No inferred personal HOME. */
@@ -33,6 +34,7 @@ function rootAgent(root: string, provider: DiagnosticProvider): string | undefin
         antigravity: [process.env.ANTIGRAVITY_CONFIG_PATH, process.env.HOST_ANTIGRAVITY_DIR],
         opencode: [process.env.HOST_OPENCODE_DATA_DIR],
         vibe: [process.env.VIBE_CONFIG_PATH, process.env.HOST_VIBE_DIR],
+        grok: [process.env.GROK_CONFIG_PATH, process.env.HOST_GROK_DIR],
         pi: [process.env.PI_CONFIG_PATH, process.env.HOST_PI_DIR],
     };
     return configured[provider].includes(root) ? `mount:${digest(root)}` : undefined;

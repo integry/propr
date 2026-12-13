@@ -100,6 +100,11 @@ const CODEX_SECTIONS: readonly WindowSection[] = [
     { key: 'weekly', label: 'Weekly limit', cycle: 'weekly' },
 ];
 
+const GROK_SECTIONS: readonly WindowSection[] = [
+    { key: 'weekly', label: 'Weekly limit', cycle: 'weekly' },
+    { key: 'monthly', label: 'Monthly limit', cycle: 'monthly' },
+];
+
 const OPENCODE_SECTIONS: readonly WindowSection[] = [
     ...CODEX_SECTIONS,
     { key: 'monthly', label: 'Monthly limit', cycle: 'monthly' },
@@ -144,6 +149,10 @@ function codexMetrics(usage: UsageRecord): AgentTankUsageMetric[] {
     return rows;
 }
 
+function grokMetrics(usage: UsageRecord): AgentTankUsageMetric[] {
+    return windowSectionMetrics(usage, null, GROK_SECTIONS);
+}
+
 function openCodeMetrics(usage: UsageRecord): AgentTankUsageMetric[] {
     return windowSectionMetrics(usage, null, OPENCODE_SECTIONS);
 }
@@ -152,6 +161,7 @@ const EXTRACTORS: Record<string, (usage: UsageRecord) => AgentTankUsageMetric[]>
     claude: claudeMetrics,
     agy: antigravityMetrics,
     codex: codexMetrics,
+    grok: grokMetrics,
     opencode: openCodeMetrics,
 };
 

@@ -1,4 +1,3 @@
-import logger from '../../utils/logger.js';
 import type { TokenUsage } from '../types.js';
 import { toProprOpenCodeModelId } from './openCodeModelIds.js';
 
@@ -64,7 +63,6 @@ export function parseOpenCodeJsonl(output: string): ParsedOpenCodeOutput {
             conversationLog.push(event);
             applyOpenCodeEvent(event, state);
         } catch {
-            logger.debug({ linePreview: line.substring(0, 100) }, 'Non-JSON line in OpenCode output');
             state.streamTextParts.push(line);
         }
     }

@@ -1,6 +1,6 @@
-import { loadUltrafixMaxCycles, loadUltrafixRatingGoal } from '@propr/core';
+import { loadUltrafixValidation, loadUltrafixMaxCycles, loadUltrafixRatingGoal } from '@propr/core';
 import { z } from 'zod';
-import { ultrafixRoleArgs, type UltrafixRoles, ULTRAFIX_MODEL_TOKEN, ULTRAFIX_VALIDATION_MODES } from '@propr/shared';
+import { ultrafixInstructionText, ultrafixRoleArgs, type UltrafixRoles, ULTRAFIX_MODEL_TOKEN, ULTRAFIX_VALIDATION_MODES } from '@propr/shared';
 
 /** Tools whose receipt follows a posted `/ultrafix` command through the review/fix loop. */
 export const ULTRAFIX_COMMAND_TOOLS: readonly string[] = ['run_ultrafix', 'start_ultrafix'];
@@ -41,3 +41,13 @@ export const ultrafixRoleShape = {
 export function ultrafixCommandLine(goal: number, maxCycles: number, validation?: string, roles: UltrafixRoles = {}): string {
   return `/ultrafix goal=${goal} max=${maxCycles}${validation ? ` validate=${validation}` : ''}${ultrafixRoleArgs(roles)}`;
 }
+
+/** Posting is asynchronous. Only an explicit work list without static pre-validation
+ * determines the first step before intake has seen the pending records. */
+export async function ultrafixStartReceipt(instructions?: string, validation?: string) {
+  const instructionsAttached = Boolean(ultrafixInstructionText(instructions));
+  const fixFirst = instructionsAttached && (validation ?? await loadUltrafixValidation()) !== 'static';
+  return { instructionsAttached, firstAction: fixFirst ? 'fix' : 'pending' };
+}
+
+export const ultrafixFirstStepHelp = ' Instructions are implementation requests for the first fix, alongside any pending blockers. Returns instructionsAttached and firstAction (pending until intake resolves outstanding findings or static validation; poll get_operation).';
