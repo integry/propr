@@ -26,8 +26,26 @@ const sshdPath = [process.env.PROPR_TEST_SSHD, '/usr/sbin/sshd'].find(candidate 
 const skip = !sshdPath && 'OpenSSH sshd is not installed (set PROPR_TEST_SSHD)';
 // PermitRootLogin stays off, including on self-hosted root runners.
 const me = rootRunner ? 'nobody' : os.userInfo().username;
-// StrictModes refuses keys below a world-writable directory such as /tmp (a Sprite uses root-owned /run).
-const root = fs.mkdtempSync(path.join(rootRunner && sshdPath ? '/run' : os.homedir(), '.propr-mcp-sshd-'));
+// StrictModes checks every ancestor of authorized_keys, not just the two
+// directories we create. Keep /run when safe; a group-writable /run (0775)
+// rejects even the correct key. Never chmod a runner directory or follow links.
+function fixtureParent(): string {
+    if (!rootRunner || !sshdPath) return os.homedir();
+    const safeDir = (dir: string) => {
+        const info = fs.lstatSync(dir, { throwIfNoEntry: false });
+        // The unprivileged daemon must also be able to traverse the path.
+        return info?.isDirectory() && info.uid === 0 && (info.mode & 0o022) === 0 && (info.mode & 0o001) !== 0;
+    };
+    if (safeDir('/')) {
+        if (safeDir('/run')) return '/run';
+        if (safeDir('/var') && safeDir('/var/cache')) {
+            process.stderr.write('sshd fixture: /run unsuitable for StrictModes; staging under /var/cache\n');
+            return '/var/cache';
+        }
+    }
+    throw new Error('sshd fixture: neither /run nor /var/cache has a safe root-owned path for StrictModes');
+}
+const root = fs.mkdtempSync(path.join(fixtureParent(), '.propr-mcp-sshd-'));
 if (rootRunner && sshdPath) fs.chmodSync(root, 0o711);
 let api: http.Server;
 let apiPort = 0;
@@ -49,6 +67,16 @@ after(() => {
     fs.rmSync(root, { recursive: true, force: true });
 });
 
+// Only report fixed categories. A normal negative-control login also produces
+// "Failed publickey", so that line alone is not evidence of a fixture problem.
+function authDiagnostic(log: string): string | undefined {
+    if (log.includes('not allowed because account is locked')) return 'fixture account is locked';
+    if (log.includes('not allowed because shell ')) return 'fixture account shell is missing or not executable';
+    if (log.includes('bad ownership or modes')) return 'StrictModes rejected key or directory ownership or permissions';
+    if (log.includes('Could not open user') && log.includes('authorized_keys')) return 'fixture authorized_keys is unreadable';
+    return undefined;
+}
+
 /** Start sshd from a run directory holding the files the forward uploads. */
 async function startSshd(dir: string): Promise<ChildProcess> {
     const configPath = path.join(dir, 'sshd_config');
@@ -63,11 +91,22 @@ async function startSshd(dir: string): Promise<ChildProcess> {
     }
     const check = spawnSync(...unprivileged(sshdPath!, '-t', '-f', configPath), { encoding: 'utf8' });
     assert.equal(check.status, 0, check.stderr);
-    const daemon = spawn(...unprivileged(sshdPath!, '-D', '-e', ...(process.env.PROPR_TEST_SSHD_DEBUG ? ['-d'] : []), '-f', configPath), { stdio: ['ignore', 'ignore', 'pipe'] });
+    // -d exits after one connection, so the first rejected key would end the test.
+    const debug = process.env.PROPR_TEST_SSHD_DEBUG;
+    const daemon = spawn(...unprivileged(sshdPath!, '-D', '-e', ...(debug ? ['-o', 'LogLevel=DEBUG1'] : []), '-f', configPath), { stdio: ['ignore', 'ignore', 'pipe'] });
     daemons.add(daemon);
     daemon.once('exit', () => daemons.delete(daemon));
     let log = '';
-    daemon.stderr!.on('data', chunk => { log += chunk; if (process.env.PROPR_TEST_SSHD_DEBUG) process.stderr.write(chunk); });
+    let reported = false;
+    daemon.stderr!.on('data', chunk => {
+        log += chunk;
+        if (debug) process.stderr.write(chunk);
+        const reason = !reported && authDiagnostic(log);
+        if (reason) {
+            reported = true;
+            process.stderr.write(`sshd fixture: ${reason}\n`);
+        }
+    });
     for (let attempt = 0; attempt < 100; attempt++) {
         if (log.includes('Server listening')) return daemon;
         if (daemon.exitCode !== null) break;
