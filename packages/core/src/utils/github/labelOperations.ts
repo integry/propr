@@ -46,7 +46,7 @@ export async function safeRemoveLabel(context: LabelContext, labelName: string):
     }
 }
 
-export async function safeAddLabel(context: LabelContext, labelName: string): Promise<boolean> {
+export async function safeAddLabel(context: LabelContext, labelName: string, { requireSuccessfulPost = false } = {}): Promise<boolean> {
     const { octokit, owner, repo, issueNumber, logger } = context;
     try {
         await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/labels', {
@@ -59,7 +59,7 @@ export async function safeAddLabel(context: LabelContext, labelName: string): Pr
         return true;
     } catch (error) {
         const err = error as Error & { status?: number; message?: string };
-        if (err.status === 422 && err.message?.includes('already exists')) {
+        if (!requireSuccessfulPost && err.status === 422 && err.message?.includes('already exists')) {
             logger.debug(`Label '${labelName}' already exists on issue #${issueNumber}`);
             return true;
         }

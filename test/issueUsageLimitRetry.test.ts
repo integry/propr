@@ -21,7 +21,7 @@ const queue = {
 const labels: unknown[][] = [];
 await mock.module('@propr/core', { namedExports: {
     isBookkeepingCancellation,
-    issueQueue: queue, safeRemoveLabel: async () => {}, safeAddLabel: async () => {},
+    issueQueue: queue, safeRemoveLabel: async (...args: unknown[]) => { labels.push(args); }, safeAddLabel: async () => {},
     formatRetryTime: () => 'later', hoursUntil: () => 1, recordLLMMetrics: async () => {},
     updateWithdrawnIssueLabels: async (...args: unknown[]) => { labels.push(args); },
     TaskStates: { CANCELLED: 'cancelled', COMPLETED: 'completed', FAILED: 'failed' },
@@ -146,3 +146,13 @@ test('cancellation while scheduling a replacement removes the new retry', async 
     await handleUsageLimitError(new Error('usage limit'), { ...source, attemptsMade: 1 } as any, data, options());
     assert.deepEqual([...jobs.keys()], [previous.id]);
 });
+
+for (const message of ['Execution aborted by user', 'workflow read failed']) {
+    test(`pre-claim failure leaves an existing processing label alone: ${message}`, async () => {
+        await handleGenericError(new Error(message), source as any, data, {
+            ...options(), octokit: { request: async () => ({}) }, claudeResult: null, AI_PROCESSING_TAG: 'AI-processing',
+            processingLabelPending: true, dispatchManaged: true,
+        });
+        assert.deepEqual(labels, []);
+    });
+}

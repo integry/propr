@@ -91,6 +91,23 @@ describe('worker behavioral contracts', () => {
         assert.equal(addLabel.mock.calls.length, 1);
     });
 
+    test('a new ordinary child records the label only after confirmation, before work begins', async () => {
+        const updateIssueRef = mock.fn(async () => ({ state: 'processing' }));
+        const context = { ...createJobContext(), stateManager: { updateIssueRef }, processingLabelPending: true };
+        await assert.rejects(ensureProcessingLabel(['AI'], context as never, {} as never, async () => false), /confirm/);
+        assert.equal(context.processingLabelPending, true);
+        assert.equal(updateIssueRef.mock.callCount(), 0);
+        await ensureProcessingLabel(['AI'], context as never, {} as never, async () => true);
+        assert.deepEqual(updateIssueRef.mock.calls[0].arguments, [context.taskId, { processingLabelPending: false }]);
+        assert.equal(context.processingLabelPending, false);
+    });
+
+    test('a crash recording the label cannot turn an uncertain write into cleanup authority', async () => {
+        const context = { ...createJobContext(), stateManager: { updateIssueRef: async () => null }, processingLabelPending: true };
+        await assert.rejects(ensureProcessingLabel(['AI'], context as never, {} as never, async () => true), /record/);
+        assert.equal(context.processingLabelPending, true);
+    });
+
     test('authentication failures mark the task failed and remain observable', async () => {
         const context = createJobContext();
         const authError = new Error('Auth failed');
@@ -164,4 +181,22 @@ describe('worker behavioral contracts', () => {
         assert.deepEqual(startupOrder, ['listeners', 'run']);
         assert.deepEqual(await capturedProcessor({ name: 'processSystemTask' } as never), { status: 'constructed' });
     });
+});
+
+test('a stop during label publication retains local cleanup authority but does not start work', async () => {
+    const stateManager = { updateIssueRef: async () => ({ state: 'cancelled', terminalReason: 'cancelled_by_user' }) };
+    const context = { ...createJobContext(), stateManager, processingLabelPending: true };
+    const decision = await ensureProcessingLabel(['AI'], context as never, {} as never, async () => true);
+    assert.deepEqual(decision, { status: 'cancelled', reason: 'cancelled_by_user' });
+    assert.equal(context.processingLabelPending, false);
+});
+
+test('a 422 already-exists response is not a successful initial processing claim', async () => {
+    const octokit = { request: async () => { throw Object.assign(new Error('Label already exists'), { status: 422 }); } };
+    const context = { ...createJobContext(), processingLabelPending: true, correlatedLogger: { warn() {}, debug() {} } };
+    await assert.rejects(ensureProcessingLabel(['AI'], context as never, octokit as never), /confirm/);
+    await assert.rejects(ensureProcessingLabel(['AI', 'AI-processing'], context as never, octokit as never), /existing/);
+    assert.equal(context.processingLabelPending, true);
+    const { safeAddLabel } = await import('../packages/core/src/utils/github/labelOperations.js');
+    assert.equal(await safeAddLabel({ octokit, logger: context.correlatedLogger } as never, 'AI-processing'), true);
 });

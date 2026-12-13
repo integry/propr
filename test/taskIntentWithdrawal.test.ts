@@ -1794,3 +1794,55 @@ test('admission ignores a renewed trigger that is no longer present or configure
     assert.equal((await admitDetectedIssue({ ...issue, labels: ['AI', 'bug'], renewedTrigger: 'bug' }, 'c2', redis as never)).status, 'accepted');
     assert.equal(jobs.at(-1).data.triggeringLabel, 'AI');
 });
+
+test('pre-claim task persisted across a delay is not ownership; a confirmed local run still resumes', async () => {
+    const job = addJob('delayed-claim', { ...target, isChildJob: true, hasDispatchSibling: false, initialProcessingMarkers: ['AI-processing'] });
+    tracker = { state: 'open', labels: ['AI', 'AI-processing'] };
+    const state = await manager.createTaskStateIfAbsent(job.id, { ...target, processingLabelPending: true });
+    const fence = mock.fn(async () => {});
+    await updateWithdrawnIssueLabels(target, ['AI'], 'cancelled_by_user', job.id);
+    assert.deepEqual(requests, []);
+    assert.equal(await preventWithdrawnJob(job, fence), 'issue_already_processing');
+    assert.equal(fence.mock.callCount(), 1);
+    assert.equal(state.terminalReason, 'skipped_issue_processing');
+    assert.deepEqual(requests.map(r => r.endpoint), ['GET /repos/{owner}/{repo}/issues/{issue_number}']);
+    states.set(job.id, { ...state, state: 'processing', issueRef: { ...target, processingLabelPending: false } });
+    assert.equal(await preventWithdrawnJob(job), null);
+});
+
+for (const reason of ['cancelled_label_removed', 'cancelled_issue_closed'] as const) {
+    for (const stage of ['queued', 'delayed', 'task only']) {
+        test(`withdrawal leaves foreign processing labels intact (${reason}, ${stage})`, async () => {
+            const id = 'pending3892';
+            if (stage !== 'task only') addJob(id, { ...target, isChildJob: true, hasDispatchSibling: false, initialProcessingMarkers: ['AI-processing'] }, 'delayed');
+            if (stage !== 'queued') await manager.createTaskStateIfAbsent(id, { ...target, processingLabelPending: true });
+            tracker = { state: reason === 'cancelled_label_removed' ? 'open' : 'closed', labels: ['AI-processing', 'AI-waiting'] };
+            await cancelWithdrawnIntent(target, reason, redis as never);
+            assert.ok(tracker.labels.includes('AI-processing'));
+            assert.ok(tracker.labels.includes('AI-cancelled'));
+            assert.ok(!tracker.labels.includes('AI-waiting'));
+            assert.equal(states.get(id)?.state, 'cancelled');
+        });
+    }
+}
+test('deferred closure exclusion remembers that the stopped task never claimed its label', async () => {
+    addJob('queuedOnly', { ...target, isChildJob: true, hasDispatchSibling: false, initialProcessingMarkers: ['AI-processing'] });
+    tracker = { state: 'closed', labels: ['AI', 'AI-processing'] };
+    await cancelWithdrawnIntent(target, 'cancelled_issue_closed', redis as never, { deferGitHubCleanup: true });
+    assert.equal(requests.filter(r => r.endpoint.startsWith('DELETE')).length, 0);
+    states.clear();
+    await reconcileTaskIntents(redis as never, ['acme/widgets']);
+    assert.ok(tracker.labels.includes('AI-processing'));
+    assert.ok(tracker.labels.includes('AI-cancelled'));
+});
+
+for (const child of ['none', 'pending', 'confirmed']) {
+    test(`an ordinary dispatcher cannot authorize label cleanup (child: ${child})`, async () => {
+        addJob('dispatch', { ...target, legacyProcessingMarkers: ['AI-processing'], correlationId: 'parent' }, 'active');
+        if (child !== 'none') addJob('child', { ...target, isChildJob: true, hasDispatchSibling: false, initialProcessingMarkers: ['AI-processing'] });
+        if (child === 'confirmed') await manager.createTaskStateIfAbsent('child', { ...target, processingLabelPending: false });
+        tracker = { state: 'open', labels: ['AI-processing'] };
+        await cancelWithdrawnIntent(target, 'cancelled_label_removed', redis as never);
+        assert.equal(tracker.labels.includes('AI-processing'), child !== 'confirmed');
+    });
+}

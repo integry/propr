@@ -12,6 +12,7 @@ interface StoredTask { state: string; terminalReason?: string; reason?: string }
 const tasks = new Map<string, StoredTask>();
 const redis = createNoChangeCompletionStoreDouble();
 let liveLabels: string[] = [];
+let beforeRead: (() => void) | undefined;
 let labelWithdrawalDetected = true;
 const ran: string[] = [];
 const nestings: Array<ReturnType<typeof core.currentAgentAdmissionNesting>> = [];
@@ -63,7 +64,10 @@ await mock.module('../src/jobs/issueJob/index.js', { namedExports: {
   }),
   getAuthenticatedClient: async () => ({
     auth: async () => ({ token: 'fixture' }),
-    request: async () => ({ data: { state: 'open', title: 'Fix dates', body: 'Fix invoice dates', labels: liveLabels.map(name => ({ name })) } }),
+    request: async () => {
+      beforeRead?.();
+      return { data: { state: 'open', title: 'Fix dates', body: 'Fix invoice dates', labels: liveLabels.map(name => ({ name })) } };
+    },
   }),
   checkLabelConditions: github.checkLabelConditions,
   ensureProcessingLabel: async () => { if (!liveLabels.includes('AI-processing')) liveLabels.push('AI-processing'); },
@@ -101,6 +105,7 @@ function childJob(modelName: string, extra: Partial<IssueJobData> = {}, dispatch
 }
 
 beforeEach(() => {
+  beforeRead = undefined;
   redis.clear();
   tasks.clear(); ran.length = 0; nestings.length = 0; liveLabels = ['AI']; labelWithdrawalDetected = true;
 });
@@ -313,3 +318,15 @@ test('the versioned matrix takes the durable publication path, never legacy queu
   assert.ok(rows.every(row => row.dispatchId === 'dispatch-durable'));
   assert.ok(rows.every(row => row.hasDispatchSibling));
 });
+
+for (const at of [1, 2]) {
+  test(`a competing marker on issue read ${at} during admission prevents launch and cleanup`, async () => {
+    let reads = 0;
+    beforeRead = () => { if (++reads === at) liveLabels.push('Build-processing'); };
+    const job = childJob('solo', { hasDispatchSibling: false, initialProcessingMarkers: ['AI-processing', 'build-processing'] });
+    assert.deepEqual(await processGitHubIssueJob(job), { status: 'skipped', reason: 'issue_already_processing', issueNumber: 7 });
+    assert.equal(tasks.get('task-solo')?.terminalReason, 'skipped_issue_processing');
+    assert.deepEqual(ran, []);
+    assert.deepEqual(liveLabels, ['AI', 'Build-processing']);
+  });
+}
