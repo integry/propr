@@ -9,7 +9,7 @@ import type { ConfigManager } from "../config/index.js";
 import { createRunnerCommand } from "./runnerCommands.js";
 import {
   RUNNER_LIST_HEADERS, addRunnerAdminCommands, buildProviderRunnerRequest, buildRunnerRate, coerceSettingValue, formatRunnerRow, formatRunnerTable,
-  parseLimitArgument, runRunnerAdd, runRunnerEnabled, runRunnerLimit, runRunnerList, runRunnerRate, runRunnerRevoke,
+  parseLimitArgument, runRunnerAdd, runRunnerEnabled, runRunnerLimit, runRunnerList, runRunnerRate, runRunnerRevoke, runRunnerToken,
 } from "./runnerAdminCommands.js";
 
 const NOW = Date.parse("2026-12-13T12:00:00.000Z");
@@ -78,6 +78,23 @@ function respond(request: IncomingMessage, body: unknown): { status: number; bod
       },
     };
   }
+  if (request.method === "POST" && url.endsWith("/enrolment-token")) {
+    if (url.includes("/mac-mini/")) return { status: 409, body: { error: "This runner is already enrolled; revoke it and create a new runner to enrol another machine", code: "RUNNER_ALREADY_ENROLLED" } };
+    const enrolment = { token: "tok-456", expiresAt: "2026-12-13T14:00:00.000Z" };
+    const record = { id: "build-box", name: "Build box", kind: "remote", state: "pending", labels: [], lastSeenAt: null };
+    if (url.includes("/no-url/")) return { status: 200, body: { runner: { ...record, id: "no-url" }, enrolment } };
+    return {
+      status: 200,
+      body: {
+        runner: record, enrolment,
+        join: {
+          ...enrolment, instanceUrl: "https://propr.example",
+          command: "propr runner join https://propr.example --token tok-456 && propr runner install",
+          sshCommand: "ssh ci@build-box 'propr runner join https://propr.example --token tok-456 && propr runner install'",
+        },
+      },
+    };
+  }
   if (request.method === "POST" && url === "/api/admin/runners/provider") return { status: 201, body: { runner: provider } };
   if (request.method === "PUT" && url.endsWith("/limit")) {
     const limit = (body as { limit: number | null }).limit;
@@ -128,7 +145,7 @@ const deps = () => ({ client, now: () => NOW });
 test("the operator subcommands join run, join, status and install without clashing", () => {
   const command = addRunnerAdminCommands(createRunnerCommand());
   const names = command.commands.map(sub => sub.name());
-  for (const name of ["run", "join", "status", "install", "list", "add", "limit", "rate", "enable", "disable", "revoke"]) assert.ok(names.includes(name), name);
+  for (const name of ["run", "join", "status", "install", "list", "add", "token", "limit", "rate", "enable", "disable", "revoke"]) assert.ok(names.includes(name), name);
   assert.equal(new Set(names).size, names.length);
   assert.ok(command.commands.find(sub => sub.name() === "revoke")!.options.some(option => option.long === "--yes"));
   // `runnerCommands.ts` stays free of the API client: the agent image bundles it alone.
@@ -177,6 +194,36 @@ test("runner add prints the join command, the SSH command and the token's expiry
   assert.match(text, /^ {2}propr runner join https:\/\/propr\.example --token tok-123 && propr runner install$/m);
   assert.match(text, /^ {2}ssh ci@build-box 'propr runner join https:\/\/propr\.example --token tok-123 && propr runner install'$/m);
   assert.match(text, /The token is shown only once/);
+  assert.match(text, /if it is lost or expires before the machine joins, run 'propr runner token build-box'/, "points at a recovery that exists");
+  assert.doesNotMatch(text, /add the runner again/, "adding it again fails: its id and name are taken");
+});
+
+test("runner token replaces a pending runner's join token and prints the join commands with it", async () => {
+  const { code, out, err } = await capture(() => runRunnerToken("build-box", { expiresIn: "7200", ssh: "ci@build-box" }, deps()));
+  assert.equal(code, 0);
+  assert.deepEqual(err, []);
+  assert.deepEqual(requests.map(r => [`${r.method} ${r.url}`, r.body]), [
+    ["POST /api/admin/runners/build-box/enrolment-token", { expiresInSeconds: 7200, sshTarget: "ci@build-box" }],
+  ]);
+  const text = out.join("\n");
+  assert.match(text, /Runner build-box: new one-time join token, expires at 2026-12-13T14:00:00\.000Z\. The previous token no longer works\./);
+  assert.match(text, /^ {2}propr runner join https:\/\/propr\.example --token tok-456 && propr runner install$/m);
+  assert.match(text, /^ {2}ssh ci@build-box 'propr runner join https:\/\/propr\.example --token tok-456 && propr runner install'$/m);
+});
+
+test("runner token without a configured instance URL prints the bare token; an enrolled runner is refused with what to do", async () => {
+  let result = await capture(() => runRunnerToken("no-url", {}, deps()));
+  assert.equal(result.code, 0);
+  assert.deepEqual(requests.map(r => r.body), [{}]);
+  assert.match(result.out.join("\n"), /^ {2}propr runner join <instance url> --token tok-456 && propr runner install$/m);
+
+  result = await capture(() => runRunnerToken("mac-mini", {}, deps()));
+  assert.equal(result.code, 1);
+  assert.match(result.err[0], /Runner mac-mini is not waiting to join .*revoke it and add a new runner/);
+
+  result = await capture(() => runRunnerToken("missing", {}, deps()));
+  assert.equal(result.code, 1);
+  assert.match(result.err[0], /No runner missing/);
 });
 
 test("runner add rejects provider-only flags without --provider and needs a name", async () => {

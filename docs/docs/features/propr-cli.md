@@ -267,6 +267,7 @@ The operator subcommands of `propr runner` talk to the instance API (`/api/admin
 propr runner list [--json]                         # Every runner: kind, OS/arch (emulated marked), connection, last seen, limit (inferred/operator/effective), running, waiting, rate and its source, packages, health; machines of provider-backed runners (state, age, cost so far) under their row
 propr runner add <name> [--id <id>] [--label <label>]... [--expires-in <seconds>] [--ssh <user@host>]   # Add a remote runner; prints the join command and the SSH command with the one-time token and its expiry (shown once)
 propr runner add --provider <plugin>/<provider> --id <id> --max-machines <n> [--min-warm n] [--runs-per-machine n] [--idle-seconds n] [--join-timeout-seconds n] [-l, --limit n] [--setting key=value]...   # Add a provider-backed runner; true/false and numbers in settings are coerced
+propr runner token <id> [--expires-in <seconds>] [--ssh <user@host>]   # A runner that has not joined yet: replace its lost or expired join token (the old one stops working) and print the join commands again
 propr runner limit <id> <n|none>                   # Set the operator limit on concurrent runs, or clear it
 propr runner rate <id> [--per-hour usd] [--per-cpu-second usd] [--per-gib-hour usd] [--monthly usd] [--billed-while-idle|--no-billed-while-idle]   # Replace the operator rate
 propr runner rate <id> --clear                     # Remove it: the provider's price or PROPR_COMPUTE_RATES applies

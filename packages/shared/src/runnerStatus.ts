@@ -1,6 +1,6 @@
 import type { AgentRunnerRate } from './agentRunners.js';
 import type { PluginRunnerProviderMode, PluginSettings, PluginRunnerCapability } from './plugins.js';
-import type { RemoteRunnerState } from './remoteRunners.js';
+import type { RemoteRunner, RemoteRunnerEnrolmentToken, RemoteRunnerState } from './remoteRunners.js';
 
 /**
  * The runners read model every operator surface shows (Settings > Runners,
@@ -179,6 +179,17 @@ export interface RunnerJoinInstructions {
 export interface AddRemoteRunnerResponse {
     runner: RunnerStatus | null;
     join: RunnerJoinInstructions;
+}
+
+/**
+ * A pending runner's replaced enrolment token (`POST /api/admin/runners/:id/enrolment-token`):
+ * how a machine joins when the first token was lost or expired. `join` is
+ * absent when no instance URL is configured.
+ */
+export interface RotateRunnerEnrolmentTokenResponse {
+    runner: RemoteRunner;
+    enrolment: RemoteRunnerEnrolmentToken;
+    join?: RunnerJoinInstructions;
 }
 
 export interface RunnerConnectionTestResult {

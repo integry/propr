@@ -207,4 +207,44 @@ describe('runner routes', () => {
         await routes.create({ user: admin, body: { name: 'TTL', expiresInSeconds: 'soon' } } as unknown as Request, invalidTtl.response);
         assert.equal(invalidTtl.record.status, 400);
     });
+
+    test('a pending runner whose join token expired joins with a new token and the join command it comes with', async () => {
+        let now = START_TIME;
+        const fixture = await openRunnerFixture(() => now);
+        try {
+            const routes = createRunnerRoutes({ database: fixture.database, service: fixture.service, environment: { API_PUBLIC_URL: 'https://propr.example' } });
+            const { enrolment } = await fixture.service.createRunner(admin, { name: 'Build box', id: 'build-box' });
+            now += 2 * 60 * 60 * 1000;
+            await refusedWith(fixture.service.enrol({ token: enrolment.token, publicKey: runnerKeys().publicKey }), 'ENROLMENT_TOKEN_EXPIRED');
+            // Adding it again is no way out: its id and name stay taken.
+            await refusedWith(fixture.service.createRunner(admin, { name: 'Build box', id: 'build-box' }), 'RUNNER_EXISTS');
+
+            const rotated = responseRecorder();
+            await routes.rotateEnrolmentToken({ user: admin, params: { runnerId: 'build-box' }, body: { sshTarget: 'ci@build-box' } } as unknown as Request<Record<string, string>>, rotated.response);
+            assert.equal(rotated.record.status, 200);
+            const body = rotated.record.body as { enrolment: { token: string; expiresAt: string }; join?: { token: string; expiresAt: string; instanceUrl: string; command: string; sshCommand: string } };
+            assert.ok(body.join, 'the join command comes with the new token');
+            assert.equal(body.join.token, body.enrolment.token);
+            assert.equal(body.join.expiresAt, body.enrolment.expiresAt);
+            assert.equal(body.join.instanceUrl, 'https://propr.example');
+            assert.equal(body.join.command, `propr runner join 'https://propr.example' --token '${body.enrolment.token}' && propr runner install`);
+            assert.match(body.join.sshCommand, /^ssh ci@build-box '/);
+
+            const enrolled = responseRecorder();
+            await routes.enrol({ body: { token: body.enrolment.token, publicKey: runnerKeys().publicKey } } as unknown as Request, enrolled.response);
+            assert.equal(enrolled.record.status, 200);
+            assert.equal((enrolled.record.body as { runnerId: string }).runnerId, 'build-box');
+
+            // Without an instance URL the token still comes back, without the command.
+            await fixture.service.createRunner(admin, { name: 'No URL', id: 'no-url' });
+            const bare = responseRecorder();
+            await createRunnerRoutes({ database: fixture.database, service: fixture.service, environment: {} })
+                .rotateEnrolmentToken({ user: admin, params: { runnerId: 'no-url' }, body: {} } as unknown as Request<Record<string, string>>, bare.response);
+            assert.equal(bare.record.status, 200);
+            assert.ok((bare.record.body as { enrolment?: { token: string } }).enrolment?.token);
+            assert.equal((bare.record.body as { join?: unknown }).join, undefined);
+        } finally {
+            await fixture.database.destroy();
+        }
+    });
 });

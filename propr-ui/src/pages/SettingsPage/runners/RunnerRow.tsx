@@ -5,9 +5,10 @@ import { CodeChip } from '../../../components/ui/CodeChip';
 import { RelativeTime } from '../../../components/ui/RelativeTime';
 import { formatCount } from '../../../utils/dateFormat';
 import {
-  revokeRunner, setRunnerEnabled, setRunnerLimit, setRunnerRate, testRunnerConnection,
-  type RunnerConnectionTestResult, type RunnerStatus,
+  revokeRunner, rotateRunnerEnrolmentToken, setRunnerEnabled, setRunnerLimit, setRunnerRate, testRunnerConnection,
+  type RotateRunnerEnrolmentTokenResponse, type RunnerConnectionTestResult, type RunnerStatus,
 } from '../../../api/runnersApi';
+import { RunnerJoinDialog } from './RunnerDialogs';
 import {
   BUILT_IN_REFUSAL, CONNECTION_CLASSES, CONNECTION_LABELS, HEALTH_CLASSES, HEALTH_LABELS, MACHINE_STATE_CLASSES, RATE_FIELDS,
   describeRate, describeWaitReasons, formatAge, formatLimit, formatLoad, formatMachineCost, formatPlatform, formatRunnerRate,
@@ -204,6 +205,40 @@ function RunnerFacts({ runner }: { runner: RunnerStatus }) {
   );
 }
 
+/**
+ * A pending runner whose join token was lost or expired joins with a new one:
+ * replace the token (the old one stops working) and show the join command again.
+ */
+function NewJoinTokenButton({ runner, enrolledRunnerId, onChanged }: {
+  runner: RunnerStatus;
+  enrolledRunnerId: string;
+  onChanged: (runner: RunnerStatus | null) => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [rotated, setRotated] = useState<RotateRunnerEnrolmentTokenResponse | null>(null);
+  const rotate = async () => {
+    setBusy(true);
+    setError(null);
+    try { setRotated(await rotateRunnerEnrolmentToken(enrolledRunnerId)); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
+    finally { setBusy(false); }
+  };
+  return (
+    <>
+      <button type="button" className={neutralSmall} disabled={busy}
+        title="Issue a new one-time join token for this runner; the previous token stops working" onClick={() => void rotate()}>
+        {busy && <Loader2 className="mr-1 inline h-3 w-3 animate-spin" aria-hidden="true" />}New join token
+      </button>
+      {error && <span role="alert" className="text-xs text-red-700 [overflow-wrap:anywhere]">{error}</span>}
+      {rotated && (
+        <RunnerJoinDialog title={`New join token for ${runner.id}`} join={rotated.join} token={rotated.enrolment}
+          onClose={() => { setRotated(null); onChanged(null); }} />
+      )}
+    </>
+  );
+}
+
 /** The runner's details and actions, in the inspector tint under its row. */
 function RunnerDetails({ runner, onChanged }: { runner: RunnerStatus; onChanged: (runner: RunnerStatus | null) => void }) {
   const [busy, setBusy] = useState<'enable' | 'test' | 'revoke' | null>(null);
@@ -242,6 +277,7 @@ function RunnerDetails({ runner, onChanged }: { runner: RunnerStatus; onChanged:
           onClick={() => void run('enable', () => setRunnerEnabled(runner.id, !runner.enabled), result => onChanged(result.runner))}>
           {busy === 'enable' && <Loader2 className="mr-1 inline h-3 w-3 animate-spin" aria-hidden="true" />}{runner.enabled ? 'Disable' : 'Enable'}
         </button>
+        {runner.enrolment?.state === 'pending' && <NewJoinTokenButton runner={runner} enrolledRunnerId={runner.enrolment.runnerId} onChanged={onChanged} />}
         {runner.enrolment && (
           <button type="button" className={`${smallButton} border-red-300 bg-white text-red-700 hover:bg-red-50`}
             disabled={busy !== null || runner.connection === 'revoked'} onClick={() => setConfirmRevoke(true)}>Revoke</button>

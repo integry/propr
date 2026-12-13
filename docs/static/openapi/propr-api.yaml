@@ -1112,7 +1112,7 @@ paths:
       operationId: rotateRunnerEnrolmentToken
       summary: Replace a pending runner's enrolment token
       description: |-
-        The previous token stops working. An enrolled runner keeps its key: revoke it and create a new runner to enrol another machine. Administrators only (`instance.manage_members`). Written to the instance audit log (`GET /api/admin/role-audit`).
+        The previous token stops working. This is how a pending runner whose join token was lost or expired joins (Settings > Runners "New join token", `propr runner token`). An enrolled runner keeps its key: revoke it and create a new runner to enrol another machine. Administrators only (`instance.manage_members`). Written to the instance audit log (`GET /api/admin/role-audit`).
 
         Requires the `instance.manage_members` instance permission.
       tags:
@@ -1136,11 +1136,11 @@ paths:
               $ref: "#/components/schemas/RemoteRunnerTokenRequest"
       responses:
         "200":
-          description: The runner and its new enrolment token.
+          description: The runner, its new enrolment token and the join command with it.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/RemoteRunnerWithToken"
+                $ref: "#/components/schemas/RotatedRunnerEnrolmentToken"
         "400":
           description: Invalid token lifetime.
           content:
@@ -20734,6 +20734,12 @@ components:
           type: integer
           minimum: 60
           maximum: 86400
+        sshTarget:
+          description: "`user@host` filled into the SSH form of the join command."
+          type: string
+        instanceUrl:
+          description: The URL the runner dials; default PROPR_RUNNER_INSTANCE_URL, else API_PUBLIC_URL.
+          type: string
       additionalProperties: false
       description: Issue a new enrolment token.
     RemoteRunnerWithToken:
@@ -20853,6 +20859,43 @@ components:
         - timeoutSeconds
       additionalProperties: false
       description: Outcome of a bounded wait for repository change events.
+    RotatedRunnerEnrolmentToken:
+      type: object
+      properties:
+        runner:
+          $ref: "#/components/schemas/RemoteRunner"
+        enrolment:
+          $ref: "#/components/schemas/RemoteRunnerEnrolmentToken"
+        join:
+          description: The join command and its SSH form with the new token; absent when no instance URL is configured.
+          type: object
+          properties:
+            token:
+              type: string
+              description: The one-time enrolment token. Shown only in this response.
+            expiresAt:
+              type: string
+              format: date-time
+            instanceUrl:
+              type: string
+            command:
+              type: string
+              description: "`propr runner join <url> --token <token> && propr runner install`, run on the machine."
+            sshCommand:
+              type: string
+              description: The same over SSH, with the token in the remote command's environment.
+          required:
+            - token
+            - expiresAt
+            - instanceUrl
+            - command
+            - sshCommand
+          additionalProperties: false
+      required:
+        - runner
+        - enrolment
+      additionalProperties: false
+      description: A pending runner, its new one-time enrolment token and how its machine joins with it.
     RunnerBootstrap:
       type: object
       properties:

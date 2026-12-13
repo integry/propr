@@ -148,6 +148,17 @@ export interface AddRemoteRunnerResponse {
   join: RunnerJoinInstructions;
 }
 
+/**
+ * What `POST /api/admin/runners/:id/enrolment-token` returns: a pending
+ * runner's new one-time token and, when the instance URL is configured, the
+ * join command with it. `runner` is the enrolment record, not a `RunnerStatus`.
+ */
+export interface RotateRunnerEnrolmentTokenResponse {
+  runner: ProprApi.RemoteRunner;
+  enrolment: { token: string; expiresAt: string };
+  join?: RunnerJoinInstructions;
+}
+
 export interface RunnerConnectionTestResult {
   runner: string;
   ok: boolean;
@@ -279,6 +290,10 @@ export const setRunnerRate = (id: string, rate: RunnerRate | null) =>
 
 export const setRunnerEnabled = (id: string, enabled: boolean) =>
   send<{ runner: RunnerStatus | null }>(runnerPath(id, enabled ? 'enable' : 'disable'), 'POST');
+
+/** Replace a pending runner's enrolment token (by its enrolled runner id): the old one stops working. */
+export const rotateRunnerEnrolmentToken = (enrolledRunnerId: string, input: { sshTarget?: string } = {}) =>
+  send<RotateRunnerEnrolmentTokenResponse>(runnerPath(enrolledRunnerId, 'enrolment-token'), 'POST', input);
 
 export const revokeRunner = (id: string) => send<RevokeRunnerResponse>(runnerPath(id, 'revoke'), 'POST');
 

@@ -67,7 +67,7 @@ export function startRunnerSessions(options: {
 }): { hub: RunnerSessionHub; close(): Promise<void> } {
   const environment = options.environment ?? process.env;
   const service = new RemoteRunnerService({ database: options.database, environment });
-  const announce = (change: 'connected' | 'disconnected', runner: { id: string; name: string; kind: string }) => {
+  const announce = (change: 'connected' | 'disconnected', runner: { id: string; name: string; kind: string; providerPlugin: string | null }) => {
     void announceRunnerChange(change, runner, options.database).catch(error => logger.debug({ runnerId: runner.id, change, err: String(error) }, '[runners] Runner event not delivered'));
   };
   const hub = new RunnerSessionHub({

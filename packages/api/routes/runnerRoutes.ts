@@ -4,7 +4,7 @@ import {
   db, providerInstanceUrl, publishRunnerUpdate, RemoteRunnerError, RemoteRunnerService, RunnerBootstrapHandoffs, runnerAtLimitAlertSeconds, runnerJoinInstructions,
   type RunnerStatusService,
 } from '@propr/core';
-import type { AddRemoteRunnerResponse, RunnersStatusResponse, RunnerUpdateChange } from '@propr/shared';
+import type { AddRemoteRunnerResponse, RotateRunnerEnrolmentTokenResponse, RunnersStatusResponse, RunnerUpdateChange } from '@propr/shared';
 import { sharedRunnerOperations } from '../services/runnerOperations.js';
 import type { FlatRequest } from '../requestTypes.js';
 import type { GitHubUser } from '../authTypes.js';
@@ -93,8 +93,16 @@ export function createRunnerRoutes({ database = db, service, operations: given, 
             res.status(400).json(INVALID_TTL);
             return;
         }
+        const body = (req.body ?? {}) as Record<string, unknown>;
         try {
-            res.json(await runners.rotateEnrolmentToken(actor, req.params.runnerId, { tokenTtlMs: ttl }));
+            const rotated = await runners.rotateEnrolmentToken(actor, req.params.runnerId, { tokenTtlMs: ttl });
+            // The recovery path for a lost or expired join token: the same join
+            // command and SSH form adding the runner printed, with the new token.
+            const instanceUrl = (typeof body.instanceUrl === 'string' && body.instanceUrl.trim()) || providerInstanceUrl(environment);
+            const response: RotateRunnerEnrolmentTokenResponse = instanceUrl
+                ? { ...rotated, join: runnerJoinInstructions(rotated.enrolment.token, rotated.enrolment.expiresAt, instanceUrl, typeof body.sshTarget === 'string' ? body.sshTarget : undefined) }
+                : rotated;
+            res.json(response);
         } catch (error) {
             sendRunnerError(error, res, 'Could not rotate the enrolment token');
         }

@@ -42,6 +42,9 @@ same kind to manage it.
   one-time enrolment token (`propr runner join <url> --token <token> && propr runner install`)
   and the same command over SSH. The token is shown once and expires
   (one hour by default).
+- **New join token** (a remote runner that has not joined yet): replaces the
+  token when it was lost or expired before the machine joined, and shows the
+  join command again. The previous token stops working.
 - **Add provider runner**: pick a runner provider of an installed plugin; its
   settings form is generated from the plugin's manifest, plus the scaling
   limits (maximum machines, warm machines, runs per machine, idle and join timeouts).
@@ -62,6 +65,7 @@ throttled to one per runner every five seconds.
 propr runner list [--json]
 propr runner add <name> [--id <id>] [--label <label>] [--ssh <user@host>]
 propr runner add <name> --provider <plugin>/<provider> --max-machines <n> [--setting key=value ...]
+propr runner token <id> [--expires-in <seconds>] [--ssh <user@host>]   # new join token for a runner not joined yet
 propr runner limit <id> <n|none>
 propr runner rate <id> --per-hour <usd> | --monthly <usd> | --clear
 propr runner enable <id>
@@ -89,6 +93,11 @@ Four events are published for plugins and MCP clients:
 | `runner.disconnected` | Its session ended (closed, keepalive timeout, revoked). |
 | `runner.at_limit` | The runner had no free slot, with launches waiting, for the alert window; once per episode. |
 | `runner.provision_failed` | A provider plugin could not provision a machine (`retrying` says whether it tries again). |
+
+The machines a provider plugin starts enrol as runners of their own, but
+agents name the provider-backed runner, not its machines: a machine's session
+opening or ending publishes no `runner.connected` / `runner.disconnected`
+(the Runners page still shows the machine starting, joining and being destroyed).
 
 **Where they are published.** The event journal is per repository; runner
 events belong to no repository. Rather than a second, instance-wide journal,

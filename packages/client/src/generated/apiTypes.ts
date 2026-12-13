@@ -2686,6 +2686,10 @@ export interface RemoteRunnerRevocation {
 export interface RemoteRunnerTokenRequest {
   /** Enrolment token lifetime in seconds; default 3600 (one hour), at most one day. */
   expiresInSeconds?: number;
+  /** `user@host` filled into the SSH form of the join command. */
+  sshTarget?: string;
+  /** The URL the runner dials; default PROPR_RUNNER_INSTANCE_URL, else API_PUBLIC_URL. */
+  instanceUrl?: string;
 }
 
 /** A pending runner and its one-time enrolment token. */
@@ -2738,6 +2742,23 @@ export interface RepositoryEventWait {
   truncated: boolean;
   waitedMs: number;
   timeoutSeconds: number;
+}
+
+/** A pending runner, its new one-time enrolment token and how its machine joins with it. */
+export interface RotatedRunnerEnrolmentToken {
+  runner: RemoteRunner;
+  enrolment: RemoteRunnerEnrolmentToken;
+  /** The join command and its SSH form with the new token; absent when no instance URL is configured. */
+  join?: {
+    /** The one-time enrolment token. Shown only in this response. */
+    token: string;
+    expiresAt: string;
+    instanceUrl: string;
+    /** `propr runner join <url> --token <token> && propr runner install`, run on the machine. */
+    command: string;
+    /** The same over SSH, with the token in the remote command's environment. */
+    sshCommand: string;
+  };
 }
 
 /** The enrolment token a bootstrap code hands off. */

@@ -49,6 +49,57 @@ export function CopyableCommand({ id, label, value }: { id: string; label: strin
   );
 }
 
+/** Where the operator gets a new token when this one is lost or expires before the machine joins. */
+export const JOIN_TOKEN_RECOVERY = 'If it is lost or expires before the machine joins, open the runner in this list and choose New join token (or run propr runner token <id>).';
+
+/**
+ * The one-time join command and its SSH form, after adding a remote runner or
+ * replacing a pending runner's token. Without join instructions (no instance
+ * URL configured) the bare token is shown.
+ */
+export function RunnerJoinDialog({ join, token, title = 'Join the remote runner', onClose }: {
+  join?: AddRemoteRunnerResponse['join'];
+  /** The bare token, when the instance could not build the join command. */
+  token?: { token: string; expiresAt: string };
+  title?: string;
+  onClose: () => void;
+}) {
+  const expiresAt = join?.expiresAt ?? token?.expiresAt;
+  return (
+    <CreationDialog title={title} icon={Server} closeLabel="Close join instructions" onClose={onClose}
+      description="Run one of these commands on the machine that will run agents.">
+      <div className={bodyClass} data-testid="runner-join-instructions">
+        <p className="flex items-start gap-2 rounded-sm border border-amber-300 bg-amber-50 px-3 py-2 text-[12px] leading-5 text-amber-900" role="note">
+          <AlertTriangle className="mt-0.5 h-4 w-4 flex-none" aria-hidden="true" />
+          <span>The enrolment token is shown only once. Copy the command now. {JOIN_TOKEN_RECOVERY}</span>
+        </p>
+        {join ? (
+          <>
+            <CopyableCommand id="runner-join-command" label="Join command" value={join.command} />
+            <CopyableCommand id="runner-join-ssh-command" label="Over SSH" value={join.sshCommand} />
+          </>
+        ) : token && (
+          <>
+            <CopyableCommand id="runner-join-token" label="Enrolment token" value={token.token} />
+            <p className="text-[12px] text-slate-600">
+              Set API_PUBLIC_URL (or PROPR_RUNNER_INSTANCE_URL) for the full command; meanwhile run <span className="font-mono">propr runner join &lt;instance url&gt; --token &lt;token&gt;</span> on the machine.
+            </p>
+          </>
+        )}
+        {expiresAt && (
+          <p className="text-[12px] text-slate-500">
+            Token expires <RelativeTime value={expiresAt} titlePrefix="Expires" className="font-medium text-slate-700" />
+            {join && <>{' '}· joins <span className="font-mono">{join.instanceUrl}</span></>}
+          </p>
+        )}
+      </div>
+      <div data-creation-actions className={actionsClass}>
+        <button type="button" className={primaryButtonClass} onClick={onClose}>Done</button>
+      </div>
+    </CreationDialog>
+  );
+}
+
 /** Name, optional id and labels of a new remote runner; on success the join instructions replace the form. */
 export function AddRemoteRunnerDialog({ existingIds, onClose, onAdded }: {
   existingIds: string[];
@@ -90,29 +141,7 @@ export function AddRemoteRunnerDialog({ existingIds, onClose, onAdded }: {
     }
   };
 
-  if (joined) {
-    const { join } = joined;
-    return (
-      <CreationDialog title="Join the remote runner" icon={Server} closeLabel="Close join instructions" onClose={onClose}
-        description="Run one of these commands on the machine that will run agents.">
-        <div className={bodyClass} data-testid="runner-join-instructions">
-          <p className="flex items-start gap-2 rounded-sm border border-amber-300 bg-amber-50 px-3 py-2 text-[12px] leading-5 text-amber-900" role="note">
-            <AlertTriangle className="mt-0.5 h-4 w-4 flex-none" aria-hidden="true" />
-            <span>The enrolment token is shown only once. Copy the command now; to join later, add the runner again for a new token.</span>
-          </p>
-          <CopyableCommand id="runner-join-command" label="Join command" value={join.command} />
-          <CopyableCommand id="runner-join-ssh-command" label="Over SSH" value={join.sshCommand} />
-          <p className="text-[12px] text-slate-500">
-            Token expires <RelativeTime value={join.expiresAt} titlePrefix="Expires" className="font-medium text-slate-700" />
-            {' '}· joins <span className="font-mono">{join.instanceUrl}</span>
-          </p>
-        </div>
-        <div data-creation-actions className={actionsClass}>
-          <button type="button" className={primaryButtonClass} onClick={onClose}>Done</button>
-        </div>
-      </CreationDialog>
-    );
-  }
+  if (joined) return <RunnerJoinDialog join={joined.join} onClose={onClose} />;
 
   return (
     <CreationDialog title="Add remote runner" icon={Server} closeLabel="Close add remote runner" onClose={onClose} busy={busy}

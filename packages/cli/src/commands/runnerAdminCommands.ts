@@ -1,6 +1,6 @@
 /**
- * Operator subcommands of `propr runner`: `list`, `add`, `limit`, `rate`,
- * `enable`, `disable` and `revoke`. Unlike `run`, `join`, `status` and
+ * Operator subcommands of `propr runner`: `list`, `add`, `token`, `limit`,
+ * `rate`, `enable`, `disable` and `revoke`. Unlike `run`, `join`, `status` and
  * `install`, which drive the runner process on this machine, these talk to
  * the instance API (`/api/admin/runners`) like the other CLI commands, and
  * need an instance administrator, as Settings > Runners does.
@@ -14,7 +14,7 @@ import type { AgentRunnerRate, RunnerMachine, RunnerStatus } from "@propr/shared
 import type { ApiClient } from "../api/client.js";
 import { ApiError } from "../api/errors.js";
 import {
-  addProviderRunner, addRemoteRunner, getRunnersStatus, revokeRunner, setRunnerEnabled, setRunnerLimit, setRunnerRate,
+  addProviderRunner, addRemoteRunner, getRunnersStatus, revokeRunner, rotateRunnerEnrolmentToken, setRunnerEnabled, setRunnerLimit, setRunnerRate,
   type AddProviderRunnerRequest, type AddRemoteRunnerRequest,
 } from "../api/runners.js";
 import { printOutput } from "../utils/index.js";
@@ -259,6 +259,18 @@ export function buildRemoteRunnerRequest(name: string | undefined, options: Runn
   };
 }
 
+/** The join command, its SSH form, and how to get a new token when this one is lost or expires. */
+function printJoinCommands(join: { command: string; sshCommand: string }, id: string): void {
+  console.log("");
+  console.log("On the machine, run:");
+  console.log(`  ${join.command}`);
+  console.log("");
+  console.log("Or over SSH:");
+  console.log(`  ${join.sshCommand}`);
+  console.log("");
+  console.log(`The token is shown only once. Copy it now; if it is lost or expires before the machine joins, run 'propr runner token ${id}' (or choose New join token on the runner in Settings > Runners).`);
+}
+
 /** Run `propr runner add`. Resolves to the exit code. */
 export async function runRunnerAdd(name: string | undefined, options: RunnerAddOptions, deps: RunnerAdminDeps = {}): Promise<number> {
   try {
@@ -274,18 +286,49 @@ export async function runRunnerAdd(name: string | undefined, options: RunnerAddO
     const result = await addRemoteRunner(body, { client: deps.client });
     if (printOutput(result, options.json ?? false)) return 0;
     const { join } = result;
-    console.log(`Runner ${result.runner?.id ?? body.id ?? body.name} added. Its one-time join token expires at ${join.expiresAt}.`);
-    console.log("");
-    console.log("On the machine, run:");
-    console.log(`  ${join.command}`);
-    console.log("");
-    console.log("Or over SSH:");
-    console.log(`  ${join.sshCommand}`);
-    console.log("");
-    console.log("The token is shown only once. Copy it now; if it is lost or expires, add the runner again or rotate its token in Settings > Runners.");
+    const id = result.runner?.id ?? body.id ?? body.name;
+    console.log(`Runner ${id} added. Its one-time join token expires at ${join.expiresAt}.`);
+    printJoinCommands(join, id);
     return 0;
   } catch (error) {
     reportError(error, undefined, "adding the runner");
+    return 1;
+  }
+}
+
+export interface RunnerTokenOptions {
+  expiresIn?: string;
+  ssh?: string;
+  json?: boolean;
+}
+
+/**
+ * Run `propr runner token <id>`: replace a pending runner's join token (the
+ * old one stops working) and print the join command with the new one.
+ * Resolves to the exit code.
+ */
+export async function runRunnerToken(id: string, options: RunnerTokenOptions, deps: RunnerAdminDeps = {}): Promise<number> {
+  try {
+    const result = await rotateRunnerEnrolmentToken(id, {
+      ...(options.expiresIn !== undefined ? { expiresInSeconds: parseInteger(options.expiresIn, "--expires-in", 1) } : {}),
+      ...(options.ssh ? { sshTarget: options.ssh } : {}),
+    }, { client: deps.client });
+    if (printOutput(result, options.json ?? false)) return 0;
+    console.log(`Runner ${id}: new one-time join token, expires at ${result.enrolment.expiresAt}. The previous token no longer works.`);
+    if (result.join) {
+      printJoinCommands(result.join, id);
+    } else {
+      console.log("");
+      console.log("On the machine, run (the instance has no public URL configured; set API_PUBLIC_URL for the full command):");
+      console.log(`  propr runner join <instance url> --token ${result.enrolment.token} && propr runner install`);
+    }
+    return 0;
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 409) {
+      console.error(`Error: Runner ${id} is not waiting to join (${error.message}). A new join token is only for a runner that has not enrolled yet; to move an enrolled runner to another machine, revoke it and add a new runner.`);
+      return 1;
+    }
+    reportError(error, id, "issuing a join token");
     return 1;
   }
 }
@@ -446,6 +489,17 @@ Examples:
   $ propr runner add --provider hetzner/cloud --id hetzner --max-machines 3 --setting serverType=cpx31 --setting location=fsn1
 `)
     .action(async (name: string | undefined, options: RunnerAddOptions) => exitWith(await runRunnerAdd(name, options, deps)));
+
+  runner.command("token <id>")
+    .description("Issue a new one-time join token for a runner that has not joined yet (the old token stops working)")
+    .option("--expires-in <seconds>", "How long the new token stays valid")
+    .option("--ssh <user@host>", "Fill in the SSH command for this host")
+    .option("-j, --json", "Output JSON")
+    .addHelpText("after", `
+Use it when the token 'propr runner add' printed was lost or expired before the
+machine joined.
+`)
+    .action(async (id: string, options: RunnerTokenOptions) => exitWith(await runRunnerToken(id, options, deps)));
 
   runner.command("limit <id> <limit>")
     .description("Set a runner's operator limit on concurrent runs, or 'none' to clear it")

@@ -174,6 +174,57 @@ describe('Settings > Runners', () => {
     expect(apiFetch).toHaveBeenCalledWith('/api/admin/runners/remote', expect.objectContaining({ body: JSON.stringify({ name: 'Build box', labels: ['linux', 'gpu'] }) }));
   });
 
+  it('issues a new join token for a pending runner and shows the join command with it', async () => {
+    const pending = {
+      ...statusFixture.runners[0], id: 'build-box', name: 'Build box', connection: 'pending' as const, running: 0, waiting: 0, lastSeenAt: null,
+      enrolment: { runnerId: 'build-box-machine', name: 'Build box', state: 'pending' as const, publicKeyFingerprint: null, enrolmentTokenExpiresAt: '2026-12-13T13:00:00.000Z', enrolledAt: null, labels: [] },
+    };
+    const status = { ...statusFixture, runners: [...statusFixture.runners, pending] };
+    apiFetch.mockImplementation(async (url: string) => {
+      if (url.endsWith('/enrolment-token')) {
+        return reply({
+          runner: { id: 'build-box-machine', name: 'Build box', kind: 'remote', state: 'pending', labels: [] },
+          enrolment: { token: 'prre_example.YYYY', expiresAt: '2026-12-13T19:00:00.000Z' },
+          join: { token: 'prre_example.YYYY', expiresAt: '2026-12-13T19:00:00.000Z', instanceUrl: 'https://propr.example.com',
+            command: 'propr runner join https://propr.example.com --token prre_example.YYYY && propr runner install',
+            sshCommand: "ssh <user@host> 'propr runner join https://propr.example.com --token prre_example.YYYY && propr runner install'" },
+        });
+      }
+      return url.endsWith('/status') ? reply(status) : reply({ error: 'unexpected' }, 500);
+    });
+    renderSection();
+    fireEvent.click(await screen.findByRole('button', { name: 'Show details of mac-studio' }));
+    expect(within(row('mac-studio')).queryByRole('button', { name: 'New join token' }), 'an enrolled runner keeps its key').not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show details of build-box' }));
+    fireEvent.click(within(row('build-box')).getByRole('button', { name: 'New join token' }));
+    const joined = await screen.findByRole('dialog', { name: 'New join token for build-box' });
+    expect(within(joined).getByLabelText('Join command')).toHaveValue('propr runner join https://propr.example.com --token prre_example.YYYY && propr runner install');
+    expect(within(joined).getByText(/choose New join token/)).toBeInTheDocument();
+    expect(apiFetch).toHaveBeenCalledWith('/api/admin/runners/build-box-machine/enrolment-token', expect.objectContaining({ method: 'POST' }));
+
+    const before = statusCalls();
+    fireEvent.click(within(joined).getByRole('button', { name: 'Done' }));
+    await waitFor(() => expect(statusCalls()).toBe(before + 1));
+  });
+
+  it('points the add dialog\'s token warning at a recovery that exists', async () => {
+    renderSection();
+    await screen.findAllByTestId('runner-row');
+    apiFetch.mockImplementationOnce(async () => reply({
+      runner: null,
+      join: { token: 'prre_example.XXXX', expiresAt: '2026-12-14T17:00:00.000Z', instanceUrl: 'https://propr.example.com', command: 'join', sshCommand: 'ssh join' },
+    }, 201));
+    fireEvent.click(screen.getByRole('button', { name: 'Add remote runner' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Add remote runner' });
+    fireEvent.change(within(dialog).getByLabelText('Name'), { target: { value: 'Build box' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add runner' }));
+    const joined = await screen.findByRole('dialog', { name: 'Join the remote runner' });
+    const note = within(joined).getByRole('note');
+    expect(note).toHaveTextContent(/New join token/);
+    expect(note).not.toHaveTextContent(/add the runner again/);
+  });
+
   it('generates the provider settings from the provider type\'s manifest schema', async () => {
     renderSection();
     await screen.findAllByTestId('runner-row');

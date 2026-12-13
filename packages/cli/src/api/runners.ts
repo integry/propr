@@ -6,7 +6,7 @@
  * needs an instance administrator, as Settings > Runners does.
  */
 
-import type { AddRemoteRunnerResponse, AgentRunnerRate, RunnerStatus, RunnersStatusResponse } from "@propr/shared";
+import type { AddRemoteRunnerResponse, AgentRunnerRate, RotateRunnerEnrolmentTokenResponse, RunnerStatus, RunnersStatusResponse } from "@propr/shared";
 import { createApiClient, type ApiClient } from "./client.js";
 
 export const RUNNERS_API_BASE = "/api/admin/runners";
@@ -98,4 +98,14 @@ export async function setRunnerEnabled(id: string, enabled: boolean, options: Ru
 /** Revoke a runner's enrolment: its connections close and its holders are fenced. */
 export async function revokeRunner(id: string, options: RunnerApiOptions = {}): Promise<RevokeRunnerResponse> {
   return (await (await clientOf(options)).post<RevokeRunnerResponse>(runnerPath(id, "revoke"), { body: {} })).data;
+}
+
+export interface RotateRunnerTokenRequest {
+  expiresInSeconds?: number;
+  sshTarget?: string;
+}
+
+/** Replace a pending runner's enrolment token: the old one stops working; returns the new token and join commands. */
+export async function rotateRunnerEnrolmentToken(id: string, body: RotateRunnerTokenRequest = {}, options: RunnerApiOptions = {}): Promise<RotateRunnerEnrolmentTokenResponse> {
+  return (await (await clientOf(options)).post<RotateRunnerEnrolmentTokenResponse>(runnerPath(id, "enrolment-token"), { body })).data;
 }

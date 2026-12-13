@@ -75,6 +75,43 @@ test('Settings > Runners lists every runner, its machines, and joins a remote ru
   await shot(joined, 'runners-join-command');
 });
 
+test('a pending runner whose join token was lost gets a new one with the join command', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 1100 });
+  await installSettingsFixture(page);
+  const pending = {
+    ...macRunner, id: 'build-box', name: 'Build box', os: null, arch: null, emulated: null, connection: 'pending' as const, lastSeenAt: null,
+    running: 0, waiting: 0, load: null, usedBy: ['claude-prod'], health: 'disconnected' as const, atLimitSince: null,
+    enrolment: { runnerId: 'build-box', name: 'Build box', state: 'pending' as const, publicKeyFingerprint: null, enrolmentTokenExpiresAt: minutesAgo(30), enrolledAt: null, labels: ['linux'] },
+  };
+  const rotated = { ...join, token: 'prre_example.YYYY', command: join.command.replace('XXXX', 'YYYY'), sshCommand: join.sshCommand.replace('XXXX', 'YYYY') };
+  const requests: string[] = [];
+  await page.route('**/api/admin/runners/**', route => {
+    const request = route.request();
+    const pathname = new URL(request.url()).pathname;
+    if (request.method() === 'GET') return route.fulfill({ json: { ...status, runners: [...status.runners, pending] } });
+    requests.push(`${request.method()} ${pathname}`);
+    if (pathname === '/api/admin/runners/build-box/enrolment-token') {
+      return route.fulfill({ json: { runner: { id: 'build-box', name: 'Build box', kind: 'remote', state: 'pending', labels: ['linux'] }, enrolment: { token: rotated.token, expiresAt: rotated.expiresAt }, join: rotated } });
+    }
+    return route.fulfill({ status: 409, json: { error: 'Unavailable in runners fixture' } });
+  });
+  await page.goto('/settings?tab=runners');
+
+  const section = page.getByRole('region', { name: 'Runners', exact: true });
+  await section.getByRole('button', { name: 'Show details of build-box' }).click();
+  const actions = section.getByRole('group', { name: 'Actions for build-box' });
+  await expect(actions.getByRole('button', { name: 'New join token' })).toBeVisible();
+  await page.mouse.move(0, 0);
+  await shot(section.getByTestId('runner-row').filter({ hasText: 'build-box' }), 'runners-pending-new-join-token');
+
+  await actions.getByRole('button', { name: 'New join token' }).click();
+  const joined = page.getByRole('dialog', { name: 'New join token for build-box' });
+  await expect(joined.getByRole('textbox', { name: 'Join command' })).toHaveValue(rotated.command);
+  await expect(joined.getByRole('note')).toContainText('choose New join token');
+  expect(requests).toEqual(['POST /api/admin/runners/build-box/enrolment-token']);
+  await shot(joined, 'runners-new-join-token-dialog');
+});
+
 test('the agent editor orders the agent\'s runners and saves the list', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 1100 });
   const agent: AgentConfig = {

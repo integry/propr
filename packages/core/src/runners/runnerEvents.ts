@@ -96,10 +96,24 @@ export async function agentsUsingRunner(runnerId: string): Promise<string[]> {
     }
 }
 
-/** A runner's session opened or ended: the journal event and the socket update. */
+/** The enrolled runner a connection change is about; `providerPlugin` is set on a provider plugin's machine. */
+export interface RunnerConnectionSubject { id: string; name?: string | null; kind?: string; providerPlugin?: string | null }
+
+/**
+ * A runner's session opened or ended: the journal event and the socket update.
+ * A provider plugin's machine enrols as its own runner row, but operators
+ * manage and agents name the provider-backed runner, never the machine: its
+ * sessions are not journalled (no `runner.connected`/`runner.disconnected`
+ * for plugins to alert on). The provisioning controller's `machine_*` socket
+ * updates and `provision_failed` event already cover the machine.
+ */
 export async function emitRunnerConnectionEvent(
-    type: 'connected' | 'disconnected', runner: { id: string; name?: string | null; kind?: string }, options: { database?: Knex } = {},
+    type: 'connected' | 'disconnected', runner: RunnerConnectionSubject, options: { database?: Knex } = {},
 ): Promise<void> {
+    if (runner.providerPlugin) {
+        await publishRunnerUpdate({ runnerId: runner.id, change: type });
+        return;
+    }
     const usedBy = await agentsUsingRunner(runner.id);
     await Promise.all([
         appendRunnerEvent(type, runner.id, { runner: runner.id, name: runner.name ?? null, kind: runner.kind ?? 'remote', usedBy }, options),
@@ -108,7 +122,7 @@ export async function emitRunnerConnectionEvent(
 }
 
 /** A runner connected, disconnected or was revoked: the journal event (connections) and the socket update. */
-export async function announceRunnerChange(change: 'connected' | 'disconnected' | 'revoked', runner: { id: string; name?: string | null; kind?: string }, database?: Knex): Promise<void> {
+export async function announceRunnerChange(change: 'connected' | 'disconnected' | 'revoked', runner: RunnerConnectionSubject, database?: Knex): Promise<void> {
     if (change === 'revoked') await publishRunnerUpdate({ runnerId: runner.id, change });
     else await emitRunnerConnectionEvent(change, runner, database ? { database } : {});
 }

@@ -48,7 +48,11 @@ const RemoteRunnerCreateRequest = component('RemoteRunnerCreateRequest', z.objec
   expiresInSeconds,
 }).strict(), 'Create a runner.');
 
-const RemoteRunnerTokenRequest = component('RemoteRunnerTokenRequest', z.object({ expiresInSeconds }).strict(), 'Issue a new enrolment token.');
+const RemoteRunnerTokenRequest = component('RemoteRunnerTokenRequest', z.object({
+  expiresInSeconds,
+  sshTarget: z.string().optional().describe('`user@host` filled into the SSH form of the join command.'),
+  instanceUrl: z.string().optional().describe('The URL the runner dials; default PROPR_RUNNER_INSTANCE_URL, else API_PUBLIC_URL.'),
+}).strict(), 'Issue a new enrolment token.');
 
 const RemoteRunnerRevocation = component('RemoteRunnerRevocation', z.object({
   runner: RemoteRunner,
@@ -159,16 +163,24 @@ const AddRemoteRunnerRequest = component('AddRemoteRunnerRequest', z.object({
   instanceUrl: z.string().optional().describe('The URL the runner dials; default PROPR_RUNNER_INSTANCE_URL, else API_PUBLIC_URL.'),
 }).strict(), 'Add a remote runner.');
 
+const runnerJoin = () => z.object({
+  token: z.string().describe('The one-time enrolment token. Shown only in this response.'),
+  expiresAt: isoDateTime,
+  instanceUrl: z.string(),
+  command: z.string().describe('`propr runner join <url> --token <token> && propr runner install`, run on the machine.'),
+  sshCommand: z.string().describe('The same over SSH, with the token in the remote command\'s environment.'),
+});
+
 const AddRemoteRunnerResponse = component('AddRemoteRunnerResponse', z.object({
   runner: RunnerStatus.nullable(),
-  join: z.object({
-    token: z.string().describe('The one-time enrolment token. Shown only in this response.'),
-    expiresAt: isoDateTime,
-    instanceUrl: z.string(),
-    command: z.string().describe('`propr runner join <url> --token <token> && propr runner install`, run on the machine.'),
-    sshCommand: z.string().describe('The same over SSH, with the token in the remote command\'s environment.'),
-  }),
+  join: runnerJoin(),
 }), 'The new runner and how its machine joins.');
+
+const RotatedRunnerEnrolmentToken = component('RotatedRunnerEnrolmentToken', z.object({
+  runner: RemoteRunner,
+  enrolment: RemoteRunnerEnrolmentToken,
+  join: runnerJoin().optional().describe('The join command and its SSH form with the new token; absent when no instance URL is configured.'),
+}), 'A pending runner, its new one-time enrolment token and how its machine joins with it.');
 
 const AddProviderRunnerRequest = component('AddProviderRunnerRequest', z.object({
   id: z.string(),
@@ -300,12 +312,12 @@ export const RUNNER_ROUTE_DOCS: Record<string, RouteDoc> = {
   'POST /api/admin/runners/:runnerId/enrolment-token': {
     operationId: 'rotateRunnerEnrolmentToken',
     summary: 'Replace a pending runner\'s enrolment token',
-    description: `The previous token stops working. An enrolled runner keeps its key: revoke it and create a new runner to enrol another machine. ${ADMIN_ONLY}`,
+    description: `The previous token stops working. This is how a pending runner whose join token was lost or expired joins (Settings > Runners "New join token", \`propr runner token\`). An enrolled runner keeps its key: revoke it and create a new runner to enrol another machine. ${ADMIN_ONLY}`,
     tags: ['Administration'],
     pathParams: RUNNER_PATH_PARAMS,
     requestBody: { schema: RemoteRunnerTokenRequest, description: 'Optional; `{}` issues a token with the default lifetime.' },
     responses: {
-      200: { description: 'The runner and its new enrolment token.', schema: RemoteRunnerWithToken },
+      200: { description: 'The runner, its new enrolment token and the join command with it.', schema: RotatedRunnerEnrolmentToken },
       400: { description: 'Invalid token lifetime.' },
       404: { description: 'No such runner; code `RUNNER_NOT_FOUND`.' },
       409: { description: 'The runner is enrolled (`RUNNER_ALREADY_ENROLLED`) or revoked (`RUNNER_REVOKED`).' },
