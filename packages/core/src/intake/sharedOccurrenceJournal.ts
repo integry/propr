@@ -49,7 +49,7 @@ function sourceParts(source: SharedOccurrence['source']): string[] {
     }
 }
 
-function keys({ host, repositoryId, number, source }: SharedOccurrence) {
+function scopeFor({ host, repositoryId }: Pick<SharedOccurrence, 'host' | 'repositoryId'>) {
     if (typeof host !== 'string' || host.length > 254 || !/^[a-zA-Z0-9.-]+$/.test(host)) {
         throw new Error('Invalid GitHub hostname');
     }
@@ -57,14 +57,22 @@ function keys({ host, repositoryId, number, source }: SharedOccurrence) {
     if (hostname.length > 253 || hostname.split('.').some(part => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(part))) {
         throw new Error('Invalid GitHub hostname');
     }
+    return ['v1', hostname, githubId(repositoryId)];
+}
+
+export function sharedLane(target: Omit<SharedOccurrence, 'source'>): string {
+    const { number } = target;
     if (!Number.isSafeInteger(number) || number < 1) throw new Error('Invalid issue or PR number');
-    const scope = ['v1', hostname, githubId(repositoryId)];
+    // Issues and PRs share one number namespace, even for issue_comment.
+    return JSON.stringify([...scopeFor(target), number]);
+}
+
+function keys(input: SharedOccurrence) {
     return {
-        // Issues and PRs share one number namespace, even for issue_comment.
-        lane: JSON.stringify([...scope, number]),
+        lane: sharedLane(input),
         // Keep the lane out of the unique key: a target mismatch must not
         // turn a replay into a second observation in a different lane.
-        occurrence: JSON.stringify([...scope, ...sourceParts(source)]),
+        occurrence: JSON.stringify([...scopeFor(input), ...sourceParts(input.source)]),
     };
 }
 
