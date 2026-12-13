@@ -93,11 +93,12 @@ test('every agent CLI marked supported is covered by a provider transport case',
 // request in a fresh restricted container with the same throwaway credential.
 const GROK_STATUS = `curl -q -sS --max-time 30 --output /dev/null --write-out 'grok-status=%{http_code}\\n' --header "Authorization: Bearer $XAI_API_KEY" https://api.x.ai/v1/api-key`;
 
-function assertGrokTransport(output: string, allowed: number, targets: string[]) {
+function assertGrokTransport(output: string, allowed: number, denied: number, targets: string[]) {
     assert.match(output, /^\{"type":"error","message":"Not signed in\. To authenticate without a browser,.*XAI_API_KEY.*\}$/m);
     assert.match(output, /^propr-exit=1$/m);
     assert.equal(allowed, 1, 'expected a single Grok key check, not retries or model discovery');
-    assert.equal(targets.filter(host => host === 'api.x.ai').length, 1, 'expected a proxy lookup for the Grok API');
+    assert.equal(denied, 0, 'the Grok API lookup must not have been denied after DNS resolution');
+    assert.deepEqual(targets, ['api.x.ai'], 'expected only the Grok API lookup');
 }
 
 function assertGrokStatus(output: string) {
@@ -107,11 +108,13 @@ function assertGrokStatus(output: string) {
 
 test('Grok login hints require a provider connection and a corroborated rejection', () => {
     const hint = '{"type":"error","message":"Not signed in. To authenticate without a browser, set XAI_API_KEY"}\npropr-exit=1';
-    assertGrokTransport(hint, 1, ['api.x.ai']);
-    assert.throws(() => assertGrokTransport(hint, 0, []));
-    assert.throws(() => assertGrokTransport(hint, 1, ['github.com']));
-    assert.throws(() => assertGrokTransport(hint, 3, ['api.x.ai', 'api.x.ai', 'api.x.ai']));
-    assert.throws(() => assertGrokTransport('Not signed in', 1, ['api.x.ai']));
+    assertGrokTransport(hint, 1, 0, ['api.x.ai']);
+    assert.throws(() => assertGrokTransport(hint, 0, 0, []));
+    assert.throws(() => assertGrokTransport(hint, 1, 0, ['github.com']));
+    assert.throws(() => assertGrokTransport(hint, 1, 0, ['github.com', 'api.x.ai']));
+    assert.throws(() => assertGrokTransport(hint, 1, 1, ['api.x.ai']));
+    assert.throws(() => assertGrokTransport(hint, 3, 0, ['api.x.ai', 'api.x.ai', 'api.x.ai']));
+    assert.throws(() => assertGrokTransport('Not signed in', 1, 0, ['api.x.ai']));
     for (const code of [401, 403]) assertGrokStatus(`grok-status=${code}\npropr-exit=0`);
     for (const code of ['000', '200', '400', '429', '500']) assert.throws(() => assertGrokStatus(`grok-status=${code}\npropr-exit=0`));
     assert.throws(() => assertGrokStatus('grok-status=401\npropr-exit=1'));
@@ -141,7 +144,7 @@ for (const entry of CASES) {
             assert.ok(report.allowedConnections >= 1, `${entry.name} opened no connection through the proxy:\n${details}`);
             assert.equal(report.failedConnections, 0, `allowed provider hosts must be reachable:\n${details}`);
             if (lookup && !PROVIDER_REJECTED.test(output)) {
-                assertGrokTransport(output, report.allowedConnections, lookup.mock.calls.map(call => call.arguments[0]));
+                assertGrokTransport(output, report.allowedConnections, report.deniedConnections, lookup.mock.calls.map(call => call.arguments[0]));
                 const check = await runRestricted(GROK_STATUS);
                 assert.equal(check.report.restrictedContainers, 1);
                 assert.equal(check.report.allowedConnections, 1);
