@@ -1,6 +1,7 @@
 import { UnrecoverableError, type Job } from 'bullmq';
 import type { Logger } from 'pino';
 import { UnknownAgentAliasError, type getAuthenticatedOctokit, type IssueJobData, type IssueRetryRequest, type JobResult, type RetryRunChild } from '@propr/core';
+import { durableIssueChildKey } from './issueDispatchIdentity.js';
 import type { DispatcherDeps, Submission } from './issueJobDispatcher.js';
 import { publishRepeatedNotice } from './repeatedNoticeComment.js';
 
@@ -75,9 +76,11 @@ export async function commitMatrix(
     deps: DispatcherDeps,
     publishLegacy: () => Promise<boolean>,
 ): Promise<JobResult | undefined> {
-    // Count distinct queue identities, not labels: aliases may resolve to
-    // the same child. Persist the proof before publishing even the first job.
-    const hasSibling = new Set(children.map(child => child.opts.jobId)).size > 1;
+    // Match the publisher's deduplication identity. Separate durable routes
+    // can share a hyphen-joined legacy job ID, while aliases can be duplicates.
+    const hasSibling = new Set(children.map(child =>
+        deps.persistMatrix ? durableIssueChildKey(child.data) : child.opts.jobId,
+    )).size > 1;
     for (const child of children) {
         child.data.hasDispatchSibling = hasSibling;
         // A sibling may legitimately publish the marker before this child starts.

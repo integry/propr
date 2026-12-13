@@ -130,6 +130,32 @@ describe('issueJobDispatcher handleDispatch', () => {
     }
   });
 
+  test('pickup fences distinguish durable route collisions from true duplicates', async () => {
+    const { commitMatrix } = await import('../src/jobs/issueDispatchFailure.ts');
+    for (const [durable, duplicate] of [[true, false], [true, true], [false, false]]) {
+      const { deps } = dispatcherFixture();
+      const issueRef = parentJob().data;
+      const first = ['build', 'pro-large'];
+      const children = [first, duplicate ? first : ['build-pro', 'large']].map(([agentAlias, modelName]) => ({
+        name: 'processGitHubIssue',
+        data: { ...issueRef, isChildJob: true, agentAlias, modelName, baseBranch: 'main' },
+        opts: { jobId: `issue-integry-propr-1701-${agentAlias}-${modelName}-main` },
+      }));
+      assert.equal(children[0].opts.jobId, children[1].opts.jobId);
+      const published: IssueJobData[] = [];
+      if (durable) deps.persistMatrix = async batch => { published.push(...batch.map(child => child.data)); };
+      await commitMatrix({ issueRef, request: null, submission: undefined, receiptEventId: undefined, children, markers }, deps, async () => {
+        published.push(...children.map(child => child.data));
+        return true;
+      });
+      assert.equal(published.length, 2);
+      for (const child of published) {
+        assert.equal(child.hasDispatchSibling, durable && !duplicate);
+        assert.deepEqual(child.initialProcessingMarkers, durable && !duplicate ? undefined : markers);
+      }
+    }
+  });
+
   test('a partially dispatched matrix can resume behind its own child’s processing marker', async () => {
     const { deps, queuedJobs } = dispatcherFixture();
     const labels = ['AI', 'team-processing', 'base-main', 'base-next'];
