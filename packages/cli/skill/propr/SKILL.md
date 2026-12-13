@@ -1,85 +1,72 @@
 ---
 name: propr
-description: Delegate software changes through ProPR's GitHub-integrated issue-to-PR orchestration. Use when asked to diagnose, implement, monitor, review, test, merge, deploy, or publish repository work through ProPR.
+description: Plan, delegate, monitor, review, and verify GitHub issue-to-PR work through ProPR. Use for plans, epics, tasks, goals, reviews, Ultrafix, and guarded merges.
 ---
 
 # ProPR Operator
 
-## Delegate implementation through ProPR
+ProPR turns GitHub issues, managed labels, pull-request comments, and slash commands into durable tasks. Agents run in isolated execution containers. ProPR owns worktrees, commits, branches, pushes, PR creation, retries, and recovery. Use this workflow for auditable issue-to-PR provenance, isolated credentials, model routing, parallel work on independent PRs, and review gates.
 
-Use ProPR as the orchestration layer between GitHub and coding agents. GitHub issues, managed labels, pull-request comments, and slash commands become durable tasks. Configured agents run in isolated execution containers and edit and validate the code; ProPR deterministically owns worktrees, commits, branches, pushes, PR creation, task evidence, retries and recovery, and status.
+## Choose a surface
 
-When a target repository is monitored, delegate implementation to ProPR instead of editing it directly. This provides auditable issue-to-PR provenance, deterministic Git operations, isolated credentials and workspaces, model routing, safe parallel work across different PRs, durable recovery and observability, and standardized independent review gates.
+Prefer the connected ProPR MCP tools. Resolve the repository and target before mutating, and use the exact revision, head, or idempotency key asked for by the tool. Use the CLI when MCP is unavailable. Use GitHub labels and comments last. Planner Studio is the web alternative for planning steps without a CLI command.
 
-## Use GitHub as the control surface
+| Operation | MCP | CLI | GitHub fallback |
+| --- | --- | --- | --- |
+| Check the instance and repo | `get_connection`, `list_repositories` | `propr status`, `propr repo list` | Inspect the repo and its managed labels |
+| Start or monitor one task | `create_task`, `get_task_submission` | `propr task list`, `propr task inspect` (read) | Create an issue and add `AI` |
+| Draft and generate a plan | `create_plan`, `generate_plan` | `propr plan create`, `propr plan generate` | None |
+| Refine, inspect, publish | `refine_plan`, `get_plan`, `publish_plan` | `propr plan get`, `propr plan finalize` (read/publish) | None |
+| Start, hold, or resume a plan | `implement_plan`, `pause_plan`, `resume_plan` | Use Planner Studio for these controls | None |
+| Skip or retry a plan issue | `skip_plan_issue`, `retry_plan_issue` | Use Planner Studio | None |
+| Review or fix | `review_pull_request`, `fix_review_findings` | No dedicated command | `/review`, `/fix` |
+| Validate or record scope | `validate_review_findings`, `record_scope_decision` | No dedicated command | `/validate`, `/scope` |
+| Start or stop Ultrafix | `start_ultrafix`, `stop_ultrafix` | No dedicated command | `/ultrafix`; remove the `ultrafix` label to stop |
+| Update a PR branch | `update_pull_request_branch`, `resolve_merge_conflicts` | No dedicated command | `/merge`, **not** a merge into base |
+| Check readiness or merge into base | `get_pull_request_readiness`, `merge_pull_request` | `propr pr readiness` (read) | Review checks and merge the verified head |
+| Watch repository changes | `wait_repository_events` | `propr events wait` | Inspect the issue, PR and checks |
 
-Treat GitHub as the primary and sufficient control surface. Through GitHub or `gh`, create or edit issues and labels, monitor the generated PR and checks, and send natural-language follow-ups or slash commands. The `propr` CLI is useful for installation, host lifecycle, and extra observability, but it is not mandatory for most orchestration.
+For host setup and diagnostics, see `propr setup`, `propr agent list` and `propr check`. Check installed help before assuming flags. For product questions, use `search_docs`, then `get_doc`; use `find_setting` for the location and meaning of a setting.
 
-Useful host checks include:
+## Submit one issue
 
-```text
-propr setup
-propr status
-propr repo list
-propr agent list
-propr check agents
-propr task list
-propr task inspect
-propr goal list --state active
-```
+1. Reuse an existing issue before creating one. Describe the outcome and observable acceptance criteria, not an implementation script. Raise an issue for one change; use a plan for dependent or separately reviewable changes.
+2. Give every issue an **Out of scope** section. Explicitly name the races and failure modes not covered by the acceptance criteria. For storage or concurrency changes, note that ProPR runs on SQLite only. Put plan-wide restrictions in the brief’s **Constraints** section so reviews and fixes can carry them forward.
+3. Confirm repository and agent access. Prefer defaults when a specific model is not required. In MCP, inspect `list_models` for configured routes. For GitHub, add `AI` alone for the default; for an intentional override, use an existing `llm-*` label from the repo and add it before `AI`. Do not invent labels or stack model overrides; `/use` selects a durable PR route for future work.
+4. Read the resulting task, exact PR diff and required checks. Keep implementation, review and any merge authorization separate.
 
-Inspect the installed CLI's current `propr --help` and subcommand `--help` before using it; do not assume unstable flags.
+## Plan, publish, and run
 
-## Run the issue-to-release flow
+- Create a draft with `create_plan`. Set a clear brief, base branch and granularity (how small each generated issue should be). Generate with `generate_plan`; use `refine_plan` with the current revision to revise the items, then inspect them with `get_plan`. Record direct dependencies between items before publishing. `publish_plan` creates GitHub issues with `propr-planned`, without starting them.
+- In the CLI, `propr plan create` creates and generates a new plan in one command. Use `propr plan generate` for an existing draft.
+- Use `dependsOnPlans` to defer a start until the prerequisite plans have landed. For a draft with a brief and no items, `onPrerequisitesLanded` can be `generate` or `generate_and_start`; the latter also requires saved execution settings. Generation uses the base branch at that time. A sequential or graph epic can start through Studio; use MCP for deferred parallel execution.
+- Confirm the base branch before starting. ProPR uses the plan’s chosen base, creating it from the repository default branch if missing. A plan lands when the changes reach that base: an epic lands on its final PR merge; other plans land after their implementation PRs merge. Open PRs are not landed. A tracking issue can group the GitHub sub-issues and show epic progress; it does not replace the plan.
+- Start published issues with `implement_plan`, specifying selected issues and model routes. Preflight refuses unsafe starts with errors; warnings do not block dispatch. Read the preflight on published plans before starting. Fix errors, or use `acknowledgePreflight` only after a deliberate decision to accept the listed risk.
+- Choose sequential for ordered dispatch, parallel for independent work, or `epicExecution: "graph"` to start dependency-ready work up to `maxParallel`. A graph follows GitHub’s edited **blocked by** links for issues not yet started when dependency readback is enabled. A blocked prerequisite holds its dependents, not unrelated work.
+- `pause_plan` holds new starts, not work already running. `resume_plan` releases eligible work. `skip_plan_issue` marks a pending or blocked issue skipped without closing it on GitHub; `retry_plan_issue` retries a blocked issue through normal dependency and admission checks.
+- `epicOnComplete`: `none` leaves the final merge to a person; `review` runs Ultrafix before handing back; `merge` runs Ultrafix and then requests the guarded merge path. Check which policy is stored, rather than assuming an epic automatically merges. Reviews on an unfinished epic cannot satisfy the final goal.
+- For a single paid run, set `create_task.maxCostUsd` on a one-off MCP task, or run `propr issue implement <draft-id>/<issue-number> --max-cost <usd>` for a published plan issue. When that run reaches its cap, ProPR stops it and can publish partial work.
+- `maxPlanCostUsd` stops new issue starts at the plan ceiling, not existing attempts or open-PR work. In Studio and `propr plan get`, inspect spend by planning, issue and epic PR; “at least” means some cost is not recorded yet. Read per-task cost in task evidence and use `get_cost_breakdown` for aggregate visibility.
 
-1. Confirm that ProPR monitors the repository and that relevant agents are available. Use GitHub state and, when useful, the optional CLI status, repository, agent, and task views.
-2. Create or reuse one narrowly scoped GitHub issue. State the desired outcome, constraints, and testable acceptance criteria.
-3. Normally add `AI` by itself. ProPR then uses the configured default agent and default model; choose this simplest route whenever no specific provider or model is required or the choice is unclear.
-4. Only when an intentional model override is useful, query the repository's labels, choose one existing managed `llm-*` label, add it before `AI`, and keep the issue scoped to one implementation route.
-5. Let ProPR execute. Inspect the task status and evidence, the exact generated PR diff, and all required checks.
-6. For ordinary refinements, leave a factual natural-language PR comment describing the observed problem, expected result, and relevant evidence. Avoid overlapping writers on the same PR.
-7. Use review commands, independently inspect the resulting diff, and validate the exact resulting head. A review score is evidence, never proof.
-8. Merge the PR only when authorized and only at the reviewed and tested head with required checks green. Keep release publication and deployment as explicit later gates with their own authorization and rollback plan.
+## Review, validate, and converge
 
-## Select a model only when needed
+- Review the exact head. `F#` records a merge blocker; `S#` is a suggestion, not a gate. Review the evidence and implementation independently; a score is not proof.
+- Use `/fix` for pending blockers or `/fix F3 F5` for named findings. Use `/validate` or `validate_review_findings` before changing code when a blocker needs evidence. Validation does not modify the branch: `confirmed` and `not_testable` leave the finding open; `not_reproduced` and `out_of_scope` decline it.
+- Use `record_scope_decision` or `/scope` to record a human decision that subsequent reviews and fixes should honor. Prefer clarifying scope to repeatedly asking the loop to fix a disputed requirement.
+- Ultrafix alternates reviews and fixes with an explicit target score and maximum fix cycles (for example `/ultrafix goal=8 max=5`). `ultrafix_validation` (or `validate=` on the command) offers `off`, `static`, and `on_stall`. At `ultrafix_stall_limit` non-improving reviews it ends `stalled`; repeated disagreements can end `findings_disputed`. Read the evidence, get a person’s decision, then re-arm only if there is a concrete change in approach.
+- A comment by a trigger-eligible account on a managed PR can start a paid follow-up. Never post informational notes there as ordinary comments. Use an authorized follow-up channel only when asking for a specific change.
 
-Managed model labels normally follow `llm-<agent-or-provider-alias>-<model-alias>`, but configured aliases and legacy labels can exist. Repository labels are authoritative: query them and use an existing label rather than inventing one.
+## Merge only the verified head
 
-```text
-gh label list --repo OWNER/REPO --search "llm-"
-```
+Read `get_pull_request_readiness` or `propr pr readiness`. Inspect open/draft state, mergeability, checks, human review, stored AI review, Ultrafix, ongoing work and auto-merge policy. Wait when the verdict is unknown or inputs are stale. A current-head review missing its goal can block auto-merge as `review_failed`; an unsuccessful loop can block it as `ultrafix_failed` until a later loop succeeds or a current-head manual review reaches the goal without blockers. ProPR evaluates these gates even on free private repositories without a published required status. When authorized, merge the verified head with `expectedHead`; never use `/merge` as a substitute.
 
-Prefer stable short-form aliases exposed by the repository, such as `llm-claude-opus`, `llm-claude-sonnet`, `llm-gemini-pro`, `llm-vibe-mistral`, or, where configured, `llm-codex-max`. Version-specific labels age quickly; use one only when exact-model qualification is intentional. If no appropriate override label exists, use `AI` alone rather than guessing.
+## Follow receipts and changes
 
-Default route:
-
-```text
-gh issue edit ISSUE --repo OWNER/REPO --add-label AI
-```
-
-Intentional override, with the model label applied before the trigger:
-
-```text
-gh issue edit ISSUE --repo OWNER/REPO --add-label llm-codex-max
-gh issue edit ISSUE --repo OWNER/REPO --add-label AI
-```
-
-Keep only one managed model label on a PR. For later model transitions, use ProPR `/use` so it converges the label instead of manually accumulating conflicting labels.
-
-## Drive pull-request follow-up
-
-Inspect the current PR help or completion-comment command reference before acting because available commands and aliases can evolve.
-
-- Natural-language comment: queue a scoped implementation or refinement follow-up.
-- `/fix` or `/fix F…`: implement all pending review blockers or the selected findings, respectively.
-- `/review [model]`: request an independent AI review, optionally from an available alternate model; independently verify its findings and score.
-- `/ultrafix goal=8 max=10`: alternate review and blocker fixes until the score goal or maximum-cycle boundary is reached, then inspect and test the final head.
-- `/use <model>`: select the durable PR route for queued and future work and converge the PR to one managed model label. Use `/switch` only if current PR help still lists it as a supported alias.
-- `/merge`: merge the base branch into the PR branch and resolve conflicts. It does not merge the PR into the base branch.
+Save mutation receipts and inspect `get_operation`; use `list_operations` to find recent handles. Queued or accepted is not done. Follow timestamps, artifacts and progress to a terminal result. Prefer `wait_repository_events` (or `propr events wait`) to repeated list calls; retain the returned cursor to resume. Use `get_work_overview` or `get_current_activity` for a broader snapshot. On failure retain the error code, stage and retryability. On `OUTCOME_UNKNOWN`, inspect the target before retrying and reuse the original key when repeating the same request.
 
 ## Run long-running goals from the CLI
 
-A goal keeps one agent session working toward a continuing objective until it delivers a validated draft PR. Use it when the objective is broader than one issue; otherwise prefer the issue flow above. The `propr goal` commands use the normal CLI login and need no MCP connection:
+Ordinary tasks are one-shot and cannot be steered after launch. A goal keeps one agent session working toward a continuing objective until it delivers a validated draft PR. Use it when the objective is broader than one issue; otherwise prefer the issue flow above. The `propr goal` commands use the normal CLI login and need no MCP connection:
 
 ```text
 propr goal capabilities
@@ -99,24 +86,6 @@ propr goal continue GOAL_ID --file next-steps.md
 - Inputs, pause, resume, cancel and model changes are accepted requests, not confirmations. Compare `lifecycle.requestedState` with `lifecycle.observedState` and `model.requested` with `model.effective`. A `delivered` input still does not prove the agent acted on it; check `goal inputs` before sending the same correction again.
 - `goal continue` reopens a failed, completed or cancelled goal on its branch, PR and agent session; the message is optional. Use it instead of creating a new goal to retry or extend one that finished.
 - `lifecycle.goalCompleted` is the goal result; `currentTask.taskCompleted` is not. Judge completion from the goal result and its final PR (`goal.finalPr`, `goal.pullRequests`), then review that PR like any other.
-
-## Receipts and errors
-
-Keep every mutation receipt and follow it with `get_operation`; use
-`list_operations` to recover recent handles when the exact ID is unavailable.
-An accepted or queued receipt confirms dispatch, not completion. Respect its
-polling hint and read the lifecycle state, timestamps, artifacts and progress.
-On failure, preserve `error.code`, `error.stage`, `error.retryable` and any
-`error.cause` in the report. `OUTCOME_UNKNOWN` means a mutation may have reached
-an external system, so inspect the named target before considering a new action.
-
-## Asking about ProPR
-
-For questions about ProPR behavior, configuration or operator procedures, use
-`search_docs` and then read the relevant result with `get_doc`. Use
-`find_setting` when the question is specifically where a setting lives or how
-it can be changed. Treat the bundled documentation as the product reference;
-do not infer current behavior from repository content or task narration alone.
 
 ## Keep the deterministic boundary
 
