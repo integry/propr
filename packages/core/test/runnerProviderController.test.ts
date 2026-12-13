@@ -444,9 +444,75 @@ test('a periodic list destroys machines the instance no longer tracks and never 
   assert.ok(h.fake.machines.has('tracked'));
 });
 
-test('a paused plugin makes its runner unavailable to placement, so runs spill, while running machines keep working', async t => {
+test('a manifest outage blocks placement without retiring a claimed host; explicit removal still cleans up', async t => {
+  const h = await harness(t, { definitions: [definition({ minWarm: 1, runsPerMachine: 2 })] });
+  await h.controller.tick();
+  await h.join();
+  const { machine, claimId } = await h.controller.acquire('cloud');
+  const { manifest } = h.controller.deps;
+  h.controller.deps.manifest = async () => { throw new Error('catalog unavailable'); };
+  await h.controller.tick();
+  assert.equal(h.controller.availabilityOf('cloud').usable, false);
+  await assert.rejects(h.controller.acquire('cloud'), /known provider/);
+  assert.equal((await h.controller.store.get(machine.provisioningId))?.state, 'ready');
+  assert.deepEqual(h.retired, []);
+  await h.controller.renew(claimId);
+  h.controller.deps.manifest = manifest;
+  await h.controller.tick();
+  const second = await h.controller.acquire('cloud', { signal: AbortSignal.timeout(1_000) });
+  assert.equal(second.machine.provisioningId, machine.provisioningId);
+  assert.equal((await h.controller.store.claimCounts([machine.provisioningId], 300_000)).get(machine.provisioningId), 2);
+  h.definitions.length = 0;
+  await h.controller.tick();
+  assert.equal((await h.controller.store.get(machine.provisioningId))?.destroyReason, 'runner_removed');
+  assert.equal(h.fake.machines.size, 0);
+});
+
+test('a waiter rechecks a disabled runner when a machine joins', async t => {
   const h = await harness(t);
-  setAgentRunnerDefinitions([definition(), { id: 'backup', kind: 'docker', settings: {}, enabled: true }]);
+  const waiting = h.controller.acquire('cloud', { pollMs: 2_000, signal: AbortSignal.timeout(3_000) });
+  await until(() => h.fake.machines.size === 1, 'a machine for the waiter');
+  h.definitions[0] = { ...h.definitions[0], enabled: false };
+  const rejected = assert.rejects(waiting, /disabled/);
+  await h.join();
+  await rejected;
+  assert.equal(h.controller.waiting('cloud'), 0);
+});
+
+test('a paused plugin cannot retry a failed provision until it recovers', async t => {
+  const h = await harness(t, { definitions: [definition({ minWarm: 1 })] });
+  h.fake.failNext('provision');
+  await h.controller.tick();
+  h.health.usable = false;
+  h.clock.now += 60_000;
+  await h.controller.tick();
+  assert.equal(h.fake.machines.size, 0);
+  assert.equal(h.tokens.length, 1);
+  h.health.usable = true;
+  await h.controller.tick();
+  assert.equal(h.fake.machines.size, 1);
+});
+
+for (const limit of ['runner', 'instance']) {
+  test(`a reduced ${limit} cap counts surviving slots above the new maximum`, async t => {
+    const h = await harness(t, { definitions: [definition({ minWarm: 2 })] });
+    await h.controller.tick();
+    const low = (await h.controller.store.live()).find(machine => machine.slot === 0)!;
+    h.definitions[0] = definition({ minWarm: 1 });
+    await h.controller.destroy(low, 'revoked');
+    await h.controller.stop();
+    const config = {
+      runner: 'cloud', pluginId: 'acme-cloud', providerId: 'vm', mode: 'host' as const, settings: {},
+      maxMachines: limit === 'runner' ? 1 : 2, instanceMax: limit === 'instance' ? 1 : 2,
+    };
+    assert.equal(await h.controller.store.reserve(config), null);
+    assert.ok(await h.controller.store.reserve({ ...config, maxMachines: 2, instanceMax: 2 }), 'capacity can be raised again');
+  });
+}
+
+test('a paused plugin makes its runner unavailable to placement, so runs spill, while running machines keep working', async t => {
+  const h = await harness(t, { definitions: [definition({ runsPerMachine: 2 })] });
+  setAgentRunnerDefinitions([h.definitions[0], { id: 'backup', kind: 'docker', settings: {}, enabled: true }]);
   setRunnerProviderController(h.controller);
   t.after(() => { setRunnerProviderController(undefined); setAgentRunnerDefinitions([]); });
   const acquiring = h.controller.acquire('cloud', { pollMs: 10 });

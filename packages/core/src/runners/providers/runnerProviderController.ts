@@ -148,11 +148,12 @@ export class RunnerProviderController {
                 const { targets } = await this.targets();
                 const target = targets.find(t => t.definition.id === runner);
                 if (!target) throw new ProviderRunnerUnavailableError(runner, 'it is not a provider-backed runner with a known provider');
+                const availability = await this.refreshAvailability(target);
+                if (!availability.usable) throw new ProviderRunnerUnavailableError(runner, availability.reason ?? 'its plugin is unavailable');
+                signal?.throwIfAborted();
                 // A ready machine whose runner is not connected now cannot run anything: it is skipped.
                 const claimed = await this.store.claim(runner, target.runsPerMachine, this.lapseMs, machine => runnerConnected(this.deps, machine));
                 if (claimed) return { ...claimed, waitedMs: this.now() - started };
-                const availability = await this.refreshAvailability(target);
-                if (!availability.usable) throw new ProviderRunnerUnavailableError(runner, availability.reason ?? 'its plugin is unavailable');
                 this.kick();
                 // Until a machine of the runner becomes ready, the poll interval passes or the signal aborts.
                 await nextEvent(this.events, `ready:${runner}`, options.pollMs ?? 2_000, signal);
@@ -200,13 +201,15 @@ export class RunnerProviderController {
         for (const { definition, reason } of invalid) this.availability.set(definition.id, { usable: false, reason });
         const byRunner = new Map(targets.map(target => [target.definition.id, target]));
         for (const target of targets) await this.refreshAvailability(target);
-        // Machines of runners that no longer exist (or no longer name a known provider) are destroyed.
+        // A missing manifest or invalid configuration blocks placement, not ownership.
+        // Destroy only when the provider runner definition itself was removed.
+        const unavailable = new Set(invalid.map(({ definition }) => definition.id));
         const live = await this.store.live();
         this.liveness.prune(live.map(machine => machine.provisioningId));
         for (const machine of live) {
             const target = byRunner.get(machine.runner);
             if (!target) {
-                if (machine.state !== 'destroying') await this.destroy(machine, 'runner_removed');
+                if (machine.state !== 'destroying' && !unavailable.has(machine.runner)) await this.destroy(machine, 'runner_removed');
                 continue;
             }
             await this.reconcile(machine, target);
@@ -336,7 +339,7 @@ export class RunnerProviderController {
     /** Call `provision` for a reserved machine (first attempt or a retry), with a fresh one-time token. */
     private async provision(machine: ProviderMachine, target: ProviderRunnerTarget): Promise<void> {
         const instanceUrl = this.deps.instanceUrl;
-        if (!instanceUrl) return;
+        if (!instanceUrl || !(await this.refreshAvailability(target)).usable) return;
         const attempt = machine.provisionAttempts + 1;
         const ephemeral = target.provider.mode === 'ephemeral';
         const tokenTtlMs = Math.min(24 * 3600_000, target.config.joinTimeoutMs + TOKEN_MARGIN_MS);

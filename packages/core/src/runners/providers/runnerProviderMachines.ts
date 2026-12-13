@@ -81,9 +81,11 @@ export const newProvisioningId = (): string => `prv-${randomUUID()}`;
 /** The id of the runner a machine enrols as (the runner id syntax: at most 32 characters). */
 export const newMachineRunnerId = (): string => `pm-${randomBytes(10).toString('hex')}`;
 
-/** Lowest number in [0, max) not in `used`, or null when all are taken. */
+/** Lowest free number in [0, max), unless the machine maximum has been reached. */
 export function freeSlot(used: Iterable<number | null>, max: number): number | null {
     const taken = new Set([...used].filter((slot): slot is number => slot !== null));
+    // After lowering a cap, live machines in higher slots still count against it.
+    if (taken.size >= max) return null;
     for (let slot = 0; slot < max; slot++) if (!taken.has(slot)) return slot;
     return null;
 }
