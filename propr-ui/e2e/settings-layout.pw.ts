@@ -44,7 +44,7 @@ test('lays settings out as a vertical rail beside one contained, single-column f
   const rail = page.getByRole('tablist', { name: 'Settings categories' });
   await expect(rail.getByRole('tab')).toHaveText([
     'AI models & reasoning', 'Workflow & PR rules', 'Ultrafix & escalation',
-    'Sandbox & network', 'Agent extensions & packages', 'Integrations & MCP', 'Notifications',
+    'Sandbox & network', 'Runners', 'Agent extensions & packages', 'Integrations & MCP', 'Notifications',
     'Maintenance', 'Experimental', 'About & updates',
   ]);
   // AI models & reasoning opens by default.
@@ -226,7 +226,7 @@ test('drills into settings on a phone instead of scrolling a tab strip', async (
 
   // Screen 1: every category is listed vertically and fully readable.
   const tabs = page.getByRole('tablist', { name: 'Settings categories' }).getByRole('tab');
-  await expect(tabs).toHaveCount(10);
+  await expect(tabs).toHaveCount(11);
   for (const tab of await tabs.all()) {
     await expect(tab).toBeInViewport({ ratio: 1 });
     expect(await tab.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
