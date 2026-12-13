@@ -2,7 +2,7 @@ import {
     checkCommentIgnore, checkCommentTrigger, COMMENT_BATCH_DELAY_MS, extractLlmFromLabels, filterCommentByAuthor,
     generateCorrelationId, getCheckRunsStatusForRepo, getCurrentPRHead, getIssueQueue, handleError,
     hasValidTriggerLabel, loadFollowupIgnoreKeywords, logger, parentScopeFromCommentJob, parentScopeFromIssueBody, resolveModelAlias,
-    skipAgentIntake, triggerUltrafixCheckRunHook, wasRefused,
+    pollPublishedIssueUpdates, skipAgentIntake, triggerUltrafixCheckRunHook, wasRefused,
     type AgentIntakeBlocker, type CommentJobData, type UnprocessedComment,
 } from '@propr/core';
 import type { Redis } from 'ioredis';
@@ -12,6 +12,7 @@ import { createPollingGate } from './prCommentGate.js';
 import { verifyReceiptAuthor } from './receiptAuthor.js';
 
 type Octokit = {
+    graphql?: Parameters<typeof pollPublishedIssueUpdates>[2]['github']['graphql'];
     paginate: <T>(endpoint: string, options: Record<string, unknown>) => Promise<T[]>;
 };
 
@@ -108,6 +109,18 @@ export async function pollForPullRequestComments(
         const repoContext = { owner, repo, repoFullName, correlationId };
         for (const pr of prs) {
             await processPullRequestComments(octokit, pr, repoContext, cycleConfig);
+        }
+        // A missing issue snapshot must not interrupt PR comment processing.
+        if (octokit.graphql) {
+            for (const pr of prs) {
+                try {
+                    await pollPublishedIssueUpdates({ owner, repo }, pr.number, {
+                        github: { graphql: octokit.graphql }, redis: config.redisClient, correlationId,
+                        report: reason => correlatedLogger.warn({ pr: pr.number, reason }, 'Could not reconcile an issue update after PR handoff'),
+                    });
+                }
+                catch { correlatedLogger.warn({ pr: pr.number }, 'Issue handoff polling failed; retrying next pass'); }
+            }
         }
         // After the comment pass: a resume can wait on queue scans, GitHub and
         // the label-transition lease, which must not delay comment pickup.

@@ -45,8 +45,11 @@ export function authorizeTrigger(issue: DetectedIssue, repository: string, log: 
 
 /** The trigger-time body and the boundary after which issue updates go through authorized intake. */
 export function issueUpdateJobFields(issue: DetectedIssue, timestamp: number): Pick<IssueJobData, 'pollingOnly' | 'issueBodySnapshot' | 'issueUpdatesSince'> {
-    if (issue.source === 'polling') return { pollingOnly: true };
-    return { ...(issue.issueBodySnapshot ? { issueBodySnapshot: issue.issueBodySnapshot } : {}), issueUpdatesSince: Date.parse(issue.updatedAt) || timestamp };
+    return {
+        ...(issue.source === 'polling' ? { pollingOnly: true } : {}),
+        ...(issue.issueBodySnapshot ? { issueBodySnapshot: issue.issueBodySnapshot } : {}),
+        issueUpdatesSince: Date.parse(issue.updatedAt) || timestamp,
+    };
 }
 
 function noWork(reason: string): DeliveryDisposition {

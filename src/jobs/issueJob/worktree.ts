@@ -2,7 +2,8 @@
  * Worktree operations for GitHub issue job.
  */
 
-import { db, materializeSubmissionAttachments, createWorktreeForIssue, TaskStates, updateFileChangesFromWorktree, loadRepositoryVisualPreviewSettings, refineWorkflowPreviews, readAgentIntakeSkipBlocker, readIssueUpdates, drainIssueUpdatesToPullRequest, directIssueUpdateToPullRequest, retainIssueUpdateDrain, releaseIssueUpdateDrain, isAuthorizedIssueUpdateComment, type IssueUpdate } from '@propr/core';
+import { db, materializeSubmissionAttachments, createWorktreeForIssue, TaskStates, updateFileChangesFromWorktree, loadRepositoryVisualPreviewSettings, refineWorkflowPreviews, readAgentIntakeSkipBlocker, readIssueUpdates, pollIssueUpdates, drainIssueUpdatesToPullRequest, directIssueUpdateToPullRequest, retainIssueUpdateDrain, releaseIssueUpdateDrain, isAuthorizedIssueUpdateComment, type IssueUpdate } from '@propr/core';
+import { resolveGithubEventIntakeMode } from '@propr/shared';
 import { recordPushedBranch } from '../../taskReplacement/store.js';
 import { simpleGit } from 'simple-git';
 import type { ExecuteWorktreeParams, ExecuteWorktreeResult, ExecutionParams, JobContext } from './types.js';
@@ -23,7 +24,7 @@ function authorizedPromptIssue(currentIssueData: CurrentIssueData, authorizedBod
   return { ...currentIssueData, data: { ...currentIssueData.data, body: authorizedBody.body, body_html: undefined } } as CurrentIssueData;
 }
 
-async function routeRemainingIssueUpdates(issueRef: IssueRef, opened: { pr: number | undefined; branch: string; since: number; applied: ReadonlySet<string> },
+async function routeRemainingIssueUpdates(issueRef: IssueRef, opened: { pr: number | undefined; branch: string; since: number; applied: ReadonlySet<string>; polling?: { body: string | null; retryCommentId?: number; contextCommentIds?: number[] } },
   correlatedLogger: ExecuteWorktreeParams['context']['correlatedLogger']): Promise<void> {
   const { pr, branch, since, applied } = opened;
   if (!pr) {
@@ -38,7 +39,7 @@ async function routeRemainingIssueUpdates(issueRef: IssueRef, opened: { pr: numb
     // The drain was retained for this branch before the PR was opened and is
     // released only once every pending update is owed a redirection, so a
     // failure here is retried by the redirect sweep rather than abandoning the updates.
-    unhandled = await drainIssueUpdatesToPullRequest(redisClient, issueRef, { pr, branch, since, applied });
+    unhandled = await drainIssueUpdatesToPullRequest(redisClient, issueRef, { pr, branch, since, applied, polling: opened.polling });
   } catch (error) {
     correlatedLogger.warn({ error: (error as Error).message }, 'Could not route remaining issue updates to the opened pull request; retrying later');
     return;
@@ -101,7 +102,7 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
   // Resolve once so the prompt and preview publication share the run's workflow restrictions.
   const visualPreviewSettings = refineWorkflowPreviews(await loadRepositoryVisualPreviewSettings(`${issueRef.repoOwner}/${issueRef.repoName}`), context.repositoryWorkflow);
   const execution = { octokit, worktreeInfo, fileChangesBase, issueRef, githubToken, currentIssueData, visualPreviewSettings };
-  const { result: claudeResult, drain, issueUpdateCount } = await executeIssueTurns(execution, context, job.timestamp);
+  const { result: claudeResult, drain, issueUpdateCount, reconcile } = await executeIssueTurns(execution, context, job.timestamp);
 
   // Check for cancellation after agent execution and before post-processing
   const currentState = await stateManager.getTaskState(taskId);
@@ -113,11 +114,19 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
   // Retain the final drain before a PR can be opened, so updates arriving after
   // the last checkpoint stay owed to that PR even if recording the drain later
   // fails. If this cannot be retained, no PR is opened that could lose them.
-  if (drain) await retainIssueUpdateDrain(redisClient, issueRef, drain);
+  await retainIssueUpdateDrain(redisClient, issueRef, drain);
   // A failed create can still be recovered by final validation. Both phases
   // must use the same checkpoint and hand it off before publishing the done label.
-  const finishIssueUpdates = drain ? (pr: number | undefined) =>
-    routeRemainingIssueUpdates(issueRef, { ...drain, pr }, correlatedLogger) : undefined;
+  const finishIssueUpdates = async (pr: number | undefined) => {
+    // One last checkpoint for arrivals during commit, push or PR creation.
+    if (pr && reconcile) {
+      await pollIssueUpdates(issueRef, { ...drain.polling, since: drain.since }, {
+        github: octokit, redis: redisClient, correlationId: context.correlationId,
+        report: reason => correlatedLogger.warn({ pr, reason }, 'Issue polling incomplete at publication'),
+      }).catch(() => correlatedLogger.warn({ pr }, 'Could not poll at publication; retrying on the PR polling pass'));
+    }
+    await routeRemainingIssueUpdates(issueRef, { ...drain, pr }, correlatedLogger);
+  };
   const postProcessResult = await performPostProcessing({ octokit, issueRef, worktreeInfo, currentIssueData, claudeResult, modelName, repoValidation, repoUrl, githubToken, PR_LABEL, AI_PROCESSING_TAG, AI_DONE_TAG, jobId: context.jobId, correlatedLogger, taskId, stateManager, visualPreviewSettings,
     issueUpdateCount, finishIssueUpdates, onBranchPushed: rememberPublishedBranch, reportsBlockers: workflowReportsBlockers(context.repositoryWorkflow), diffBase: fileChangesBase, review: context.repositoryWorkflow?.config.review });
   const commitResult = postProcessResult.commitResult;
@@ -138,19 +147,22 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
 async function executeIssueTurns(execution: Omit<ExecutionParams, 'issueComments' | 'issueUpdatePrompt'>, context: JobContext, timestamp: number) {
   const { octokit, issueRef, worktreeInfo } = execution;
   const { correlatedLogger, stateManager, taskId } = context;
-  // Without an event stream, freezing context at discovery or dispatch would
-  // silently discard changes made while waiting for the worker.
-  if (issueRef.pollingOnly) {
-    const issueComments = await fetchIssueComments(octokit, issueRef, correlatedLogger);
-    const result = await executeAgentAndRecordMetrics({ ...execution, issueComments }, context);
-    return { result, issueUpdateCount: 0, drain: undefined };
-  }
-
+  // The discovery baseline survives queue delays and retries. Older unbound
+  // jobs can only establish a baseline at their first execution.
+  const reconcile = issueRef.pollingOnly || resolveGithubEventIntakeMode({
+    eventIntakeMode: process.env.GITHUB_EVENT_INTAKE_MODE,
+  }).mode === 'polling';
+  const polling = {
+    body: issueRef.issueBodySnapshot ? issueRef.issueBodySnapshot.body : execution.currentIssueData.data.body ?? null,
+    retryCommentId: issueRef.retryCommentId,
+  };
   // Use the original dispatch boundary on deferred or rate-limited retries.
   // New comments are delivered only through the authorized intake path.
   const since = Math.floor((issueRef.issueUpdatesSince ?? timestamp) / 1000) * 1000;
   // A comment in the trigger's own second may postdate it; admit it only on late-update authorization terms.
-  const triggerComments = await fetchIssueComments(octokit, issueRef, correlatedLogger, comments => triggerTimeComments(comments, {
+  const triggerComments = await fetchIssueComments(octokit, issueRef, correlatedLogger, comments => triggerTimeComments(
+    reconcile ? comments.filter(comment => comment.id === issueRef.retryCommentId || (comment.created_at && Date.parse(comment.created_at) < since
+      && (!comment.updated_at || Date.parse(comment.updated_at) < since))) : comments, {
     since, retryCommentId: issueRef.retryCommentId,
     authorize: comment => isAuthorizedIssueUpdateComment(issueRef, { actor: comment.user.login, actorType: comment.user.type ?? '', text: comment.body ?? '' }, String(context.jobId)),
   }));
@@ -173,9 +185,30 @@ async function executeIssueTurns(execution: Omit<ExecutionParams, 'issueComments
     const state = await stateManager.getTaskState(taskId);
     return state && !terminalStates.includes(state.state) ? state : null;
   };
+  const reported = new Set<string>();
+  const report = async (reason: string) => {
+    if (reported.has(reason)) return;
+    reported.add(reason);
+    correlatedLogger.warn({ taskId, reason }, 'Issue polling could not reconcile all late updates');
+    const state = await activeState();
+    if (state) await stateManager.updateTaskStateIfCurrent(taskId, state, state.state, {
+      reason: `Issue updated while running: not applied (${reason})`,
+    });
+  };
   const { result, applied, contextSettled } = await runIssueUpdateTurns({
     authorizedBody: promptIssue.data.body,
-    read: () => readIssueUpdates(redisClient, issueRef, since),
+    read: async () => {
+      if (reconcile) {
+        try {
+          await pollIssueUpdates(issueRef, { ...polling, since }, {
+            github: octokit, redis: redisClient, correlationId: context.correlationId, report,
+          });
+        } catch {
+          await report('late issue reconciliation unavailable; retrying at the next checkpoint');
+        }
+      }
+      return readIssueUpdates(redisClient, issueRef, since);
+    },
     ordinaryContext,
     canContinue: async () => Boolean(await activeState()),
     execute: issueUpdatePrompt => executeAgentAndRecordMetrics({ ...execution, currentIssueData: promptIssue, issueComments, issueUpdatePrompt }, context),
@@ -192,6 +225,9 @@ async function executeIssueTurns(execution: Omit<ExecutionParams, 'issueComments
       });
     },
   });
-  const drain = { branch: worktreeInfo.branchName, since, applied: new Set([...applied, ...contextSettled]) };
-  return { result, issueUpdateCount: applied.size, drain };
+  // The daemon may switch to polling after an event worker publishes. Preserve
+  // its boundary and same-second comments already put in ordinary context.
+  const contextCommentIds = issueComments.filter(comment => comment.created_at && Date.parse(comment.created_at) >= since).map(comment => comment.id);
+  const drain = { polling: { ...polling, contextCommentIds }, branch: worktreeInfo.branchName, since, applied: new Set([...applied, ...contextSettled]) };
+  return { result, issueUpdateCount: applied.size, drain, reconcile };
 }

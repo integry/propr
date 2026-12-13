@@ -138,6 +138,7 @@ await mock.module('@propr/core', {
     namedExports: {
         processCommentEvent: async () => ({ status: 'accepted' }),
         skipAgentIntake,
+        pollPublishedIssueUpdates: async () => undefined,
         checkCommentIgnore,
         loadFollowupIgnoreKeywords: async () => [],
         parentScopeFromCommentJob,

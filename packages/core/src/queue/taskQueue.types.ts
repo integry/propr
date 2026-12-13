@@ -112,8 +112,8 @@ export interface IssueJobData extends RepositoryWorkflowDeferralData, AgentCapac
     /** The issue's label names when the dispatch first ran; its retries keep them. */
     dispatchIssueLabels?: string[];
     /**
-     * True reads the issue and comments at execution; false requires event intake.
-     * When omitted, a saved boundary requires events; otherwise dispatch uses the deployment mode.
+     * True reconciles late updates at turn boundaries; false uses event intake.
+     * A worker switched to polling also reconciles event jobs against their original boundary.
      */
     pollingOnly?: boolean;
     /** Original trigger-job timestamp, retained across child admission and retries. */

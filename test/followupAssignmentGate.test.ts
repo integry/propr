@@ -204,6 +204,7 @@ const { skipAgentIntake } = await import('../packages/core/src/intake/agentIntak
 await mock.module('@propr/core', {
     namedExports: {
         skipAgentIntake,
+        pollPublishedIssueUpdates: async () => undefined,
         processCommentEvent,
         parentScopeFromCommentJob,
         parentScopeFromIssueBody,

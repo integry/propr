@@ -45,12 +45,11 @@ function admissionTrigger(labels: string[], triggers: string[], renewed?: string
     return triggers.find(label => labels.includes(label));
 }
 
-// Event-intake recovery snapshots the body so late-update authorization can
-// diff against it; ordinary polling carries no snapshot.
+// Capture the original body before queueing, regardless of the transport.
 function detectedIssueSource(issue: GitHubIssue, eventIntake?: boolean): Pick<DetectedIssue, 'source' | 'issueBodySnapshot'> {
     return eventIntake
         ? { source: 'webhook-recovery', issueBodySnapshot: { body: issue.body ?? null } }
-        : { source: 'polling' };
+        : { source: 'polling', ...(issue.body !== undefined ? { issueBodySnapshot: { body: issue.body } } : {}) };
 }
 
 // A closure whose `-cancelled` marker failed to publish still withdraws intent:

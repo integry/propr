@@ -1,3 +1,4 @@
+import { getRateLimitDeferral } from '../auth/githubRateLimit.js';
 import type { Knex } from 'knex';
 import {
   COMMAND_NAME_PATTERN, isBuiltInCommandName, parseCommandLine, pluginCommandTaskInstruction, pluginSharedCommandSiblings,
@@ -181,8 +182,11 @@ export const githubWritePermission: RepositoryWritePermission = async (repositor
     const { data } = await octokit.request('GET /repos/{owner}/{repo}/collaborators/{username}/permission', { owner, repo, username: login });
     return data.permission === 'admin' || data.permission === 'write' || data.permission === 'maintain';
   } catch (error) {
-    // Not a collaborator.
-    if ((error as { status?: number }).status === 404 || (error as { status?: number }).status === 403) return false;
+    // A rate-limited permission read is not a denial: callers with a durable
+    // cursor must retry the affected page rather than skip its remaining work.
+    const failure = error as { status?: number; message?: string };
+    if (failure.status === 403 && (getRateLimitDeferral(error, false) || /rate limit/i.test(failure.message ?? ''))) throw error;
+    if (failure.status === 404 || failure.status === 403) return false;
     throw error;
   }
 };

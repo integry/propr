@@ -126,8 +126,8 @@ test('polling alone can renew a done issue and selects the applied trigger rathe
     const job = await db('issue_dispatch_jobs').where({ dispatch_id: attempt.id }).first();
     const data = JSON.parse(job.payload);
     assert.equal(data.pollingOnly, true);
-    assert.equal(data.issueBodySnapshot, undefined);
-    assert.equal(data.issueUpdatesSince, undefined);
+    assert.deepEqual(data.issueBodySnapshot, { body: issue().body });
+    assert.equal(data.issueUpdatesSince, Date.parse(issue().updated_at));
     assert.deepEqual(removed, []);
 });
 

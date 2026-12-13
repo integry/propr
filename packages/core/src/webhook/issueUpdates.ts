@@ -1,3 +1,5 @@
+import { key, needsIssueRedirect, pollWatchKey, recordObservation, normalizeIssueText } from './issueUpdateRecord.js';
+export { normalizeIssueText, ISSUE_UPDATE_DRAINS_KEY, ISSUE_UPDATE_PENDING_DRAIN_SECONDS };
 import { createHash, randomUUID } from 'node:crypto';
 import type { IssueCommentEvent, IssuesEvent } from '@octokit/webhooks-types';
 import type { Redis } from 'ioredis';
@@ -8,7 +10,6 @@ import { githubWritePermission } from '../plugins/pluginCommands.js';
 import { checkCommentIgnore, filterCommentByAuthor } from '../utils/commentFilters.js';
 import { activeIssueForUpdates } from './issueUpdateActivity.js';
 import { ISSUE_UPDATE_DRAINS_KEY, ISSUE_UPDATE_PENDING_DRAIN_SECONDS, ISSUE_UPDATE_RETENTION_SECONDS as WEEK, pendingIssueHandoff, retainIndexedDrain } from './issueUpdateHandoff.js';
-export { ISSUE_UPDATE_DRAINS_KEY, ISSUE_UPDATE_PENDING_DRAIN_SECONDS };
 import type { DeliveryDisposition } from '../intake/routingWebSocketProtocol.js';
 
 export type IssueUpdateTarget = { repoOwner: string; repoName: string; number: number };
@@ -32,13 +33,6 @@ export type IssueUpdate = {
 };
 type UpdateStore = Pick<Redis, 'eval' | 'zrangebyscore' | 'get' | 'set' | 'del' | 'hset' | 'hdel' | 'hgetall' | 'hmget'>;
 type IssueEvent = IssueCommentEvent | IssuesEvent;
-const key = (scope: IssueUpdateTarget) => `issue-updates:v1:${scope.repoOwner.toLowerCase()}/${scope.repoName.toLowerCase()}#${scope.number}`;
-// Record for every unfinished execution and atomically report any published PR.
-// A sibling's PR must not hide the update from executions still running (a
-// matrix dispatch); a worker publishes its pointer before its final drain, so
-// each update is either drained by that worker or routed by intake.
-const RECORD = `redis.call('zadd', KEYS[1], 'NX', ARGV[1], ARGV[2]); redis.call('expire', KEYS[1], ARGV[3])
-local pr = redis.call('get', KEYS[2]); if pr then return pr end; return 0`;
 const CLEAR_PR = `if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end; return 0`;
 // Pull request numbers only grow within a repository, so a retried drain for
 // an older PR never replaces the pointer a later task already published.
@@ -65,16 +59,6 @@ const SENT = 'sent';
  */
 export const ISSUE_UPDATE_NOTICE_LEASE_SECONDS = 10 * 60;
 
-// Only ignore line-ending differences and blank lines at either end. Indentation
-// and trailing spaces on content lines are Markdown (code blocks, hard breaks).
-export function normalizeIssueText(value: string): string {
-    const lines = value.replace(/\r\n?/g, '\n').split('\n');
-    const blank = (line: string) => !line.trim();
-    let start = 0, end = lines.length;
-    while (start < end && blank(lines[start])) start++;
-    while (end > start && blank(lines[end - 1])) end--;
-    return lines.slice(start, end).join('\n');
-}
 const normalized = normalizeIssueText;
 const bodyHash = (body: string) => createHash('sha256').update(normalized(body)).digest('hex');
 
@@ -343,8 +327,14 @@ async function rejectUnauthorizedUpdate(update: IssueUpdate, target: IssueUpdate
 export async function isAuthorizedIssueUpdateComment(target: IssueUpdateTarget, comment: { actor: string; actorType: string; text: string },
     correlationId: string, deps: Pick<IntakeDeps, 'ignored' | 'mayWrite' | 'authorAllowed'> = {}): Promise<boolean> {
     const update: IssueUpdate = { kind: 'comment', actor: comment.actor, time: 0, text: comment.text, id: '' };
-    if (!comment.actor || !isHumanActor(update, comment.actorType) || !normalized(comment.text)) return false;
-    return !await rejectUnauthorizedUpdate(update, target, { actorType: comment.actorType, correlationId }, deps);
+    return isAuthorizedIssueUpdate(target, update, { actorType: comment.actorType, correlationId }, deps);
+}
+
+export async function isAuthorizedIssueUpdate(target: IssueUpdateTarget, update: IssueUpdate, context: { actorType: string; correlationId: string },
+    deps: Pick<IntakeDeps, 'ignored' | 'mayWrite' | 'authorAllowed'> = {}): Promise<boolean> {
+    // Deleting the entire body is a real scope change. Only comments require text.
+    if (!update.actor || !isHumanActor(update, context.actorType) || (update.kind === 'comment' && !normalized(update.text))) return false;
+    return !await rejectUnauthorizedUpdate(update, target, context, deps);
 }
 
 /** Never grant a new actor write access just because an issue already has a trigger. */
@@ -362,7 +352,8 @@ export async function processIssueUpdate(payload: IssueEvent, correlationId: str
     const rejected = await rejectUnauthorizedUpdate(update, target, { actorType, correlationId }, deps);
     if (rejected) return rejected;
     for (let attempt = 0; attempt < 3; attempt++) {
-        const opened = Number(await deps.redis.eval(RECORD, 2, key(target), `${key(target)}:pr`, update.time, JSON.stringify(update), WEEK));
+        const opened = await recordObservation(deps.redis, target, update, false);
+        if (opened < 0) return { status: 'ignored', reason: 'duplicate_delivery' };
         if (!opened) return { status: 'accepted', billing: { seatConsumed: false } };
         const routed = await directIssueUpdateToPullRequest(deps.redis, target, {
             pr: opened, update, route: deps.routeToPullRequest, defer: deps.deferRedirect,
@@ -431,7 +422,8 @@ export async function directIssueUpdateToPullRequest(redis: UpdateStore, target:
     return null;
 }
 
-type DrainObligation = { target: IssueUpdateTarget; pr?: number; branch?: string; since: number; applied: string[]; owedAt: number };
+type PollDrain = { polling?: { body: string | null; retryCommentId?: number; contextCommentIds?: number[] } };
+type DrainObligation = PollDrain & { target: IssueUpdateTarget; pr?: number; branch?: string; since: number; applied: string[]; owedAt: number };
 const drainField = (target: IssueUpdateTarget, pr: number) => `${key(target)}|pr:${pr}`;
 const pendingDrainField = (target: IssueUpdateTarget, branch: string) => `${key(target)}|branch:${branch}`;
 
@@ -442,8 +434,8 @@ const pendingDrainField = (target: IssueUpdateTarget, branch: string) => `${key(
  * must not proceed to open a PR when this fails.
  */
 export async function retainIssueUpdateDrain(redis: UpdateStore, target: IssueUpdateTarget,
-    drain: { branch: string; since: number; applied: Iterable<string>; owedAt?: number }): Promise<void> {
-    const obligation: DrainObligation = { target, branch: drain.branch, since: drain.since, applied: [...drain.applied], owedAt: drain.owedAt ?? Date.now() };
+    drain: PollDrain & { branch: string; since: number; applied: Iterable<string>; owedAt?: number }): Promise<void> {
+    const obligation: DrainObligation = { polling: drain.polling, target, branch: drain.branch, since: drain.since, applied: [...drain.applied], owedAt: drain.owedAt ?? Date.now() };
     await retainIndexedDrain(redis, key(target), pendingDrainField(target, drain.branch), JSON.stringify(obligation));
 }
 
@@ -461,9 +453,9 @@ export async function releaseIssueUpdateDrain(redis: UpdateStore, target: IssueU
  * @returns the updates now owed a redirection to the PR.
  */
 export async function drainIssueUpdatesToPullRequest(redis: UpdateStore, target: IssueUpdateTarget,
-    drain: { pr: number; since: number; applied: Iterable<string>; branch?: string; owedAt?: number }): Promise<IssueUpdate[]> {
+    drain: PollDrain & { pr: number; since: number; applied: Iterable<string>; branch?: string; owedAt?: number }): Promise<IssueUpdate[]> {
     const field = drainField(target, drain.pr);
-    const obligation: DrainObligation = { target, pr: drain.pr, since: drain.since, applied: [...drain.applied], owedAt: drain.owedAt ?? Date.now() };
+    const obligation: DrainObligation = { polling: drain.polling, target, pr: drain.pr, since: drain.since, applied: [...drain.applied], owedAt: drain.owedAt ?? Date.now() };
     const version = JSON.stringify(obligation);
     await retainIndexedDrain(redis, key(target), field, version);
     const unhandled = await publishDrain(redis, target, { ...obligation, pr: drain.pr }, async update => {
@@ -484,12 +476,20 @@ export async function drainIssueUpdatesToPullRequest(redis: UpdateStore, target:
  * reports the drain is no longer owed.
  * @returns the updates owed a redirection; none when the drain was not owed.
  */
-async function publishDrain(redis: UpdateStore, target: IssueUpdateTarget, drain: { pr: number; since: number; applied: readonly string[] },
+async function publishDrain(redis: UpdateStore, target: IssueUpdateTarget, drain: PollDrain & { pr: number; since: number; applied: readonly string[] },
     retain: (update: IssueUpdate) => Promise<boolean>): Promise<IssueUpdate[]> {
     await redis.eval(RECORD_PR_IF_NEWER, 1, `${key(target)}:pr`, String(drain.pr));
-    const applied = new Set(drain.applied);
+    if (drain.polling) {
+        // Retain only the issue coordinates and its boundary, not the job or
+        // credentials. A replay of the retained branch drain installs this too.
+        const { repoOwner, repoName, number } = target;
+        await redis.set(pollWatchKey(repoOwner, repoName, drain.pr), JSON.stringify({
+            number, since: drain.since, applied: drain.applied, ...drain.polling,
+        }), 'EX', WEEK);
+    }
+    const needsRedirect = needsIssueRedirect(drain.applied, drain.polling?.contextCommentIds);
     // Capture arrivals between the final agent checkpoint and PR publication.
-    const unhandled = (await readIssueUpdates(redis, target, drain.since)).filter(update => !applied.has(update.id));
+    const unhandled = (await readIssueUpdates(redis, target, drain.since)).filter(needsRedirect);
     for (const update of unhandled) if (!await retain(update)) return [];
     return unhandled;
 }

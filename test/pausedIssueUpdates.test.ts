@@ -162,3 +162,30 @@ for (const source of ['published PR', 'interrupted drain'] as const) {
         assert.equal(await settleIssueUpdateRedirects(redis), 0);
     });
 }
+
+for (const [status, headers] of [[403, { 'x-ratelimit-remaining': '0' }], [403, { 'retry-after': '30' }], [429, {}]] as const) {
+    test('a throttled collaborator lookup retries the pending page: ' + JSON.stringify({ status, headers }), async () => {
+        const { pollIssueUpdates } = await import('../packages/core/src/webhook/pollIssueUpdates.js');
+        const cursors: (string | null)[] = [];
+        const graphql = async (_query: string, { cursor }: { cursor: string | null }) => {
+            cursors.push(cursor);
+            return { repository: { issue: { body: issue.body, state: 'OPEN', timelineItems: {
+                pageInfo: { hasNextPage: !cursor, endCursor: 'page2' },
+                nodes: (cursor ? [103] : [101, 102]).map(id => ({
+                    fullDatabaseId: String(id), author: { __typename: 'User', login: sender.login },
+                    body: 'Note ' + id, createdAt: issue.updated_at, lastEditedAt: null,
+                })),
+            } } } };
+        };
+        const run = () => pollIssueUpdates(target, { body: issue.body, since }, {
+            github: { graphql: graphql as never }, redis, correlationId: 'limit', report: assert.fail,
+        });
+        request.mock.mockImplementationOnce(async () => { throw Object.assign(new Error('throttled'), { status, response: { headers } }); });
+        await assert.rejects(run(), /throttled/);
+        assert.deepEqual(await read(), []);
+        await run();
+        assert.deepEqual(cursors, [null, null, 'page2']);
+        assert.deepEqual((await read()).map(u => u.commentId), [101, 102, 103]);
+        assert.equal(request.mock.callCount(), 2, 'one failure, then a single fresh permission check for all three comments');
+    });
+}
