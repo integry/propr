@@ -10,8 +10,8 @@
  */
 
 import { Command } from "commander";
-import type { AgentRunnerRate, RunnerMachine, RunnerStatus } from "@propr/shared";
-import type { ApiClient } from "../api/client.js";
+import { AGENT_RUNNER_ID_PATTERN, isBuiltInAgentRunnerId, type AgentRunnerRate, type RunnerMachine, type RunnerStatus } from "@propr/shared";
+import { createApiClient, type ApiClient } from "../api/client.js";
 import { ApiError } from "../api/errors.js";
 import {
   addProviderRunner, addRemoteRunner, getRunnersStatus, revokeRunner, rotateRunnerEnrolmentToken, setRunnerEnabled, setRunnerLimit, setRunnerRate,
@@ -128,6 +128,7 @@ export function formatRunnerTable(runners: RunnerStatus[], now = Date.now()): st
   const lines = [line(RUNNER_LIST_HEADERS)];
   runners.forEach((runner, index) => {
     lines.push(line(rows[index]));
+    if (runner.enrolment && runner.enrolment.runnerId !== runner.id) lines.push(`    enrolled machine: ${runner.enrolment.runnerId}`);
     if (runner.provider) {
       const { provider } = runner;
       const live = runner.machines.filter(machine => machine.state !== "destroyed").length;
@@ -296,6 +297,25 @@ export async function runRunnerAdd(name: string | undefined, options: RunnerAddO
   }
 }
 
+/**
+ * The CLI names the row from runner list; the admin routes take the machine id.
+ * Resolve exactly once: the machine id can itself name an unrelated definition.
+ * A missing enrolment on a listed row must never fall back to a shadowed machine.
+ */
+async function enrolmentTarget(id: string, deps: RunnerAdminDeps): Promise<{ client: ApiClient; machine: string }> {
+  const client = deps.client ?? await createApiClient();
+  const { runners } = await getRunnersStatus({ client });
+  const matches = runners.filter(runner => runner.id === id);
+  // An explicit enrolled id not used as a definition still goes to the admin route as-is.
+  const [row] = matches;
+  const machine = row ? row.enrolment?.runnerId : id;
+  if (matches.length > 1 || (row && row.kind !== "remote" && row.kind !== "ephemeral") ||
+      typeof machine !== "string" || !AGENT_RUNNER_ID_PATTERN.test(machine) || isBuiltInAgentRunnerId(machine)) {
+    throw new RunnerUsageError(`Runner ${id} has no unambiguous enrolled machine. Check 'propr runner list --json'.`);
+  }
+  return { client, machine };
+}
+
 export interface RunnerTokenOptions {
   expiresIn?: string;
   ssh?: string;
@@ -309,10 +329,12 @@ export interface RunnerTokenOptions {
  */
 export async function runRunnerToken(id: string, options: RunnerTokenOptions, deps: RunnerAdminDeps = {}): Promise<number> {
   try {
-    const result = await rotateRunnerEnrolmentToken(id, {
+    const body = {
       ...(options.expiresIn !== undefined ? { expiresInSeconds: parseInteger(options.expiresIn, "--expires-in", 1) } : {}),
       ...(options.ssh ? { sshTarget: options.ssh } : {}),
-    }, { client: deps.client });
+    };
+    const { client, machine } = await enrolmentTarget(id, deps);
+    const result = await rotateRunnerEnrolmentToken(machine, body, { client });
     if (printOutput(result, options.json ?? false)) return 0;
     console.log(`Runner ${id}: new one-time join token, expires at ${result.enrolment.expiresAt}. The previous token no longer works.`);
     if (result.join) {
@@ -431,17 +453,19 @@ async function promptConfirm(message: string): Promise<boolean> {
 /** Run `propr runner revoke <id>`. Resolves to the exit code. */
 export async function runRunnerRevoke(id: string, options: { yes?: boolean; json?: boolean }, deps: RunnerAdminDeps = {}): Promise<number> {
   try {
+    const { client, machine } = await enrolmentTarget(id, deps);
+    const target = id === machine ? id : `${id} (machine ${machine})`;
     if (!options.yes) {
-      console.log(`About to revoke runner ${id}: its connections close, its admission holders are fenced, and the machine must join again with a new token.`);
+      console.log(`About to revoke runner ${target}: its connections close, its admission holders are fenced, and the machine must join again with a new token.`);
       const confirmed = await (deps.confirm ?? promptConfirm)("Are you sure you want to revoke this runner?");
       if (!confirmed) {
         console.log("Revoke cancelled.");
         return 0;
       }
     }
-    const result = await revokeRunner(id, { client: deps.client });
+    const result = await revokeRunner(machine, { client });
     if (printOutput(result, options.json ?? false)) return 0;
-    console.log(`Runner ${id} revoked: closed ${result.closedConnections} connection(s), fenced ${result.fencedHolders} admission holder(s).`);
+    console.log(`Runner ${target} revoked: closed ${result.closedConnections} connection(s), fenced ${result.fencedHolders} admission holder(s).`);
     return 0;
   } catch (error) {
     reportError(error, id, "revoking the runner");
@@ -491,7 +515,7 @@ Examples:
     .action(async (name: string | undefined, options: RunnerAddOptions) => exitWith(await runRunnerAdd(name, options, deps)));
 
   runner.command("token <id>")
-    .description("Issue a new one-time join token for a runner that has not joined yet (the old token stops working)")
+    .description("Issue a new one-time join token for the pending machine of a listed runner (the old token stops working)")
     .option("--expires-in <seconds>", "How long the new token stays valid")
     .option("--ssh <user@host>", "Fill in the SSH command for this host")
     .option("-j, --json", "Output JSON")
@@ -529,7 +553,7 @@ machine joined.
     .action(async (id: string, options: { json?: boolean }) => exitWith(await runRunnerEnabled(id, false, options, deps)));
 
   runner.command("revoke <id>")
-    .description("Revoke a remote runner: close its connections and fence its admission holders; it must join again")
+    .description("Revoke the enrolled machine of a listed runner: close its connections and fence its admission holders")
     .option("-y, --yes", "Skip the confirmation prompt")
     .option("-j, --json", "Output JSON")
     .action(async (id: string, options: { yes?: boolean; json?: boolean }) => exitWith(await runRunnerRevoke(id, options, deps)));

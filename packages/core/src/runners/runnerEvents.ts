@@ -19,10 +19,11 @@
 import type { Knex } from 'knex';
 import {
     INSTANCE_EVENT_STREAM, REDIS_CHANNELS, RUNNER_UPDATE,
-    type RunnerAtLimitEventPayload, type RunnerConnectionEventPayload, type RunnerEventType, type RunnerLoad,
+    type AgentRunnerDefinition, type RunnerAtLimitEventPayload, type RunnerConnectionEventPayload, type RunnerEventType, type RunnerLoad,
     type RunnerProvisionFailedEventPayload, type RunnerUpdatePayload,
 } from '@propr/shared';
 import logger from '../utils/logger.js';
+import { enrolledRunnerIdOf } from './runnerStatusDefaults.js';
 
 /** One load update per runner at most this often. */
 export const RUNNER_LOAD_THROTTLE_MS = 5_000;
@@ -35,6 +36,9 @@ type RunnerJournalPayload = {
 };
 
 export interface RunnerEventSinks {
+    /** Optional configuration readers for isolated connection event tests. */
+    readDefinitions?: () => Promise<AgentRunnerDefinition[]>;
+    readDependents?: () => Promise<Map<string, string[]>>;
     /** Publishes a socket update; defaults to the Redis event publisher. */
     publish?: (payload: RunnerUpdatePayload) => Promise<unknown>;
     /** The database the journal is written to; defaults to the instance database. */
@@ -86,11 +90,18 @@ export async function appendRunnerEvent<T extends RunnerEventType>(
     }
 }
 
-/** Aliases of the enabled agents that list `runnerId`; empty when the agents cannot be read. */
+/** Connection events identify an enrolment; agents name one or more definitions driving it. */
 export async function agentsUsingRunner(runnerId: string): Promise<string[]> {
     try {
         const { runnerDependents } = await import('./runnerDependents.js');
-        return (await runnerDependents()).get(runnerId) ?? [];
+        const { readAgentRunnerDefinitions } = await import('../agents/runtime/agentRunnerStore.js');
+        const [definitions, dependents] = await Promise.all([
+            (sinks.readDefinitions ?? readAgentRunnerDefinitions)(), (sinks.readDependents ?? runnerDependents)(),
+        ]);
+        const owners = definitions.filter(def => (def.kind === 'remote' || def.kind === 'ephemeral') && enrolledRunnerIdOf(def) === runnerId);
+        // As in listDefinitions, only synthesise an unowned enrolment when no definition shadows its id.
+        if (!owners.length && !definitions.some(def => def.id === runnerId)) return dependents.get(runnerId) ?? [];
+        return [...new Set(owners.flatMap(def => dependents.get(def.id) ?? []))];
     } catch {
         return [];
     }

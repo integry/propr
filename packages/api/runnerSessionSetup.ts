@@ -83,7 +83,7 @@ export function startRunnerSessions(options: {
       await service.recordDisconnected(runnerId);
       if (runner) announce('disconnected', runner);
     },
-    fenceHolders: (runnerId, scope) => fenceAgentRunnerHolders(runnerId, { admittedUntil: scope.admittedUntil }),
+    fenceHolders: (runnerId, scope) => fenceAgentRunnerHolders(runnerId, { enrolled: true, admittedUntil: scope.admittedUntil }),
     isActive: runnerId => service.isActive(runnerId),
     directory: createRedisRunnerSessionDirectory(options.redis),
     fences: createRedisRunnerFenceSchedule(options.redis),

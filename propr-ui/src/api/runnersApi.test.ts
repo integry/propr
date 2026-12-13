@@ -39,6 +39,23 @@ describe('runner:update', () => {
     expect(applyRunnerUpdate(runners, update({ change: 'load', load }))![0].load).toEqual(load);
   });
 
+  it('fans load out by enrolled id only but keeps admission counts on the listed definition', () => {
+    const runners = [
+      { ...macRunner, id: 'gpu' }, { ...macRunner, id: 'gpu-alt' },
+      { ...macRunner, enrolment: { ...macRunner.enrolment!, runnerId: 'other' } },
+    ];
+    const load = { ...macRunner.load!, cpuCores: 7 };
+    const patched = applyRunnerUpdate(runners, update({ change: 'load', load }))!;
+    expect(patched[0].load).toEqual(load);
+    expect(patched[1].load).toEqual(load);
+    expect(patched[2]).toBe(runners[2]);
+    expect(applyRunnerUpdate(runners, update({ change: 'load', runnerId: 'gpu', load }))).toBeNull();
+    const counts = applyRunnerUpdate(runners, update({ running: 6 }))!;
+    expect(counts[0]).toBe(runners[0]);
+    expect(counts[1]).toBe(runners[1]);
+    expect(counts[2].running).toBe(6);
+  });
+
   it('asks for a re-read on any other change, or for a runner not on screen', () => {
     expect(applyRunnerUpdate([macRunner], update({ change: 'limit_changed' }))).toBeNull();
     expect(applyRunnerUpdate([macRunner], update({ change: 'machine_ready' }))).toBeNull();

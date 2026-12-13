@@ -239,12 +239,17 @@ function NewJoinTokenButton({ runner, enrolledRunnerId, onChanged }: {
   );
 }
 
+function revokeTitle(id: string, machine: string): string {
+  return id === machine ? `Revoke runner ${id}?` : `Revoke runner ${id} (machine ${machine})?`;
+}
+
 /** The runner's details and actions, in the inspector tint under its row. */
 function RunnerDetails({ runner, onChanged }: { runner: RunnerStatus; onChanged: (runner: RunnerStatus | null) => void }) {
   const [busy, setBusy] = useState<'enable' | 'test' | 'revoke' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [test, setTest] = useState<RunnerConnectionTestResult | null>(null);
-  const [confirmRevoke, setConfirmRevoke] = useState(false);
+  const [confirmRevoke, setConfirmRevoke] = useState<string | null>(null);
+  const enrolledId = runner.enrolment?.runnerId;
   const [editing, setEditing] = useState<'limit' | 'rate' | null>(null);
   const builtInTitle = runner.builtIn ? BUILT_IN_REFUSAL : undefined;
 
@@ -278,9 +283,9 @@ function RunnerDetails({ runner, onChanged }: { runner: RunnerStatus; onChanged:
           {busy === 'enable' && <Loader2 className="mr-1 inline h-3 w-3 animate-spin" aria-hidden="true" />}{runner.enabled ? 'Disable' : 'Enable'}
         </button>
         {runner.enrolment?.state === 'pending' && <NewJoinTokenButton runner={runner} enrolledRunnerId={runner.enrolment.runnerId} onChanged={onChanged} />}
-        {runner.enrolment && (
+        {enrolledId && (
           <button type="button" className={`${smallButton} border-red-300 bg-white text-red-700 hover:bg-red-50`}
-            disabled={busy !== null || runner.connection === 'revoked'} onClick={() => setConfirmRevoke(true)}>Revoke</button>
+            disabled={busy !== null || runner.connection === 'revoked'} onClick={() => setConfirmRevoke(enrolledId)}>Revoke</button>
         )}
         {test && (
           <span role="status" data-testid="runner-test-result" className={`text-xs ${test.ok ? 'text-teal-700' : 'text-red-700'}`}>
@@ -290,10 +295,10 @@ function RunnerDetails({ runner, onChanged }: { runner: RunnerStatus; onChanged:
         {error && <span role="alert" className="text-xs text-red-700 [overflow-wrap:anywhere]">{error}</span>}
       </div>
 
-      {confirmRevoke && (
-        <AgentConfirmDialog title={`Revoke runner ${runner.id}?`} confirmLabel={busy === 'revoke' ? 'Revoking…' : 'Revoke runner'} tone="danger"
-          busy={busy === 'revoke'} onCancel={() => setConfirmRevoke(false)}
-          onConfirm={() => void run('revoke', () => revokeRunner(runner.id), () => { setConfirmRevoke(false); onChanged(null); })}>
+      {confirmRevoke && confirmRevoke === enrolledId && (
+        <AgentConfirmDialog title={revokeTitle(runner.id, confirmRevoke)} confirmLabel={busy === 'revoke' ? 'Revoking…' : 'Revoke runner'} tone="danger"
+          busy={busy === 'revoke'} onCancel={() => setConfirmRevoke(null)}
+          onConfirm={() => void run('revoke', () => revokeRunner(confirmRevoke), () => { setConfirmRevoke(null); onChanged(null); })}>
           <p>The machine&apos;s key stops working at once: its connections close and runs it holds are fenced. To use the machine again, add it as a new remote runner.</p>
         </AgentConfirmDialog>
       )}

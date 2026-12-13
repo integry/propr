@@ -3,8 +3,8 @@ import { createServer } from 'node:http';
 import { after, afterEach, beforeEach, test } from 'node:test';
 import type { Knex } from 'knex';
 import type { Redis } from 'ioredis';
-import { closeConnection, setRunnerEventSinks, type RemoteRunnerService, type RunnerSessionHubOptions } from '@propr/core';
-import type { RunnerUpdatePayload } from '@propr/shared';
+import { closeConnection, emitRunnerConnectionEvent, runnerDependentsOf, setRunnerEventSinks, type RemoteRunnerService, type RunnerSessionHubOptions } from '@propr/core';
+import type { AgentRunnerDefinition, RunnerUpdatePayload } from '@propr/shared';
 import { up as createRepositoryEvents } from '../../core/src/db/migrations/20261112160000_create_repository_events.js';
 import { up as addRepositoryEventsNocaseIndex } from '../../core/src/db/migrations/20261113000000_add_repository_events_nocase_index.js';
 import { up as allowPlanRepositoryEvents } from '../../core/src/db/migrations/20261205000000_allow_plan_repository_events.js';
@@ -99,4 +99,39 @@ test('a runner operators added still journals its connection events', async () =
     { repository: '_instance/runners', domain: 'runner', type: 'connected', entity_id: 'build-box' },
     { repository: '_instance/runners', domain: 'runner', type: 'disconnected', entity_id: 'build-box' },
   ]);
+});
+
+test('connection events name every affected alias once and never borrow a colliding definition', async () => {
+  const restore = setRunnerEventSinks({
+    database, publish: async payload => { published.push(payload); },
+    readDefinitions: async (): Promise<AgentRunnerDefinition[]> => [
+      { id: 'gpu', enabled: true, kind: 'remote', settings: { PROPR_REMOTE_RUNNER_ID: 'mac-1' } },
+      { id: 'gpu-alt', enabled: true, kind: 'ephemeral', settings: { PROPR_REMOTE_RUNNER_ID: 'mac-1' } },
+      { id: 'mac-1', enabled: true, kind: 'remote', settings: { PROPR_REMOTE_RUNNER_ID: 'other' } },
+      { id: 'local', enabled: true, kind: 'docker', settings: { PROPR_REMOTE_RUNNER_ID: 'mac-1' } },
+      { id: 'direct', enabled: true, kind: 'remote', settings: {} },
+    ],
+    readDependents: async () => runnerDependentsOf([
+      { alias: 'claude', enabled: true, runtime: ['gpu', 'gpu-alt'] },
+      { alias: 'codex', enabled: true, runtime: 'gpu-alt' },
+      { alias: 'off', enabled: false, runtime: 'gpu' },
+      { alias: 'other', enabled: true, runtime: ['mac-1', 'local'] },
+      { alias: 'explicit', enabled: true, runtime: ['direct', 'raw'] },
+    ], {}),
+  });
+  try {
+    await emitRunnerConnectionEvent('connected', { id: 'mac-1' });
+    await emitRunnerConnectionEvent('disconnected', { id: 'mac-1' });
+    await emitRunnerConnectionEvent('connected', { id: 'gpu' });
+    await emitRunnerConnectionEvent('connected', { id: 'direct' });
+    await emitRunnerConnectionEvent('connected', { id: 'raw' });
+    await emitRunnerConnectionEvent('connected', { id: 'mac-1', providerPlugin: 'test-provider' });
+    const rows: Array<{ entity_id: string; type: string; payload: string }> = await database('repository_events')
+      .select('entity_id', 'type', 'payload').orderBy('seq', 'asc');
+    assert.deepEqual(rows.map(row => [row.entity_id, row.type, JSON.parse(row.payload).usedBy]), [
+      ['mac-1', 'connected', ['claude', 'codex']], ['mac-1', 'disconnected', ['claude', 'codex']],
+      ['gpu', 'connected', []], ['direct', 'connected', ['explicit']], ['raw', 'connected', ['explicit']],
+    ]);
+    assert.deepEqual(published.map(frame => frame.runnerId), ['mac-1', 'mac-1', 'gpu', 'direct', 'raw', 'mac-1']);
+  } finally { restore(); }
 });

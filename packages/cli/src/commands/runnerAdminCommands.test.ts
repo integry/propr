@@ -29,6 +29,7 @@ function runner(overrides: Partial<RunnerStatus> = {}): RunnerStatus {
 const remote = runner({
   id: "mac-mini", kind: "remote", builtIn: false, name: "mac-mini", os: "darwin", arch: "arm64", emulated: true,
   connection: "connected", lastSeenAt: "2026-12-13T11:55:00.000Z",
+  enrolment: { runnerId: "mac-mini", name: "mac-mini", state: "active", labels: [], enrolledAt: null, publicKeyFingerprint: null, enrolmentTokenExpiresAt: null },
   limits: { inferred: 3, inferredSource: "memory", operator: 2, effective: 2 }, running: 2, waiting: 1,
   rate: { monthlyUsd: 60 }, rateSource: "operator", hourlyUsd: 0.0822,
   packages: { status: "ready", activePackages: ["jq", "ripgrep"] }, health: "at_limit", atLimitSince: "2026-12-13T11:50:00.000Z",
@@ -55,6 +56,7 @@ const provider = runner({
 
 const statusResponse: RunnersStatusResponse = { asOf: "2026-12-13T12:00:00.000Z", runners: [runner(), remote, provider], providerTypes: [], atLimitAlertSeconds: 300 };
 
+let listed = statusResponse.runners;
 interface Recorded { method: string; url: string; body: unknown }
 const requests: Recorded[] = [];
 let server: Server;
@@ -64,7 +66,7 @@ function respond(request: IncomingMessage, body: unknown): { status: number; bod
   if (request.headers.authorization !== "Bearer admin-token") return { status: 403, body: { error: "Forbidden" } };
   const url = request.url ?? "";
   if (url.includes("/missing/")) return { status: 404, body: { error: "Unknown runner" } };
-  if (request.method === "GET" && url === "/api/admin/runners/status") return { status: 200, body: statusResponse };
+  if (request.method === "GET" && url === "/api/admin/runners/status") return { status: 200, body: { ...statusResponse, runners: listed } };
   if (request.method === "POST" && url === "/api/admin/runners/remote") {
     return {
       status: 201,
@@ -121,7 +123,7 @@ before(async () => {
   client = clientWith("admin-token");
 });
 after(() => new Promise<void>(resolve => server.close(() => resolve())));
-beforeEach(() => { requests.length = 0; });
+beforeEach(() => { requests.length = 0; listed = statusResponse.runners; });
 
 function clientWith(token: string): ApiClient {
   const { port } = server.address() as AddressInfo;
@@ -203,6 +205,7 @@ test("runner token replaces a pending runner's join token and prints the join co
   assert.equal(code, 0);
   assert.deepEqual(err, []);
   assert.deepEqual(requests.map(r => [`${r.method} ${r.url}`, r.body]), [
+    ["GET /api/admin/runners/status", undefined],
     ["POST /api/admin/runners/build-box/enrolment-token", { expiresInSeconds: 7200, sshTarget: "ci@build-box" }],
   ]);
   const text = out.join("\n");
@@ -214,7 +217,7 @@ test("runner token replaces a pending runner's join token and prints the join co
 test("runner token without a configured instance URL prints the bare token; an enrolled runner is refused with what to do", async () => {
   let result = await capture(() => runRunnerToken("no-url", {}, deps()));
   assert.equal(result.code, 0);
-  assert.deepEqual(requests.map(r => r.body), [{}]);
+  assert.deepEqual(requests.map(r => r.body), [undefined, {}]);
   assert.match(result.out.join("\n"), /^ {2}propr runner join <instance url> --token tok-456 && propr runner install$/m);
 
   result = await capture(() => runRunnerToken("mac-mini", {}, deps()));
@@ -329,10 +332,50 @@ test("runner revoke asks first unless --yes, and reports what it closed", async 
   assert.equal(result.code, 0);
   assert.equal(asked, 1);
   assert.match(result.out.at(-1)!, /Revoke cancelled\./);
-  assert.equal(requests.length, 0);
+  assert.deepEqual(requests.map(r => [r.method, r.url]), [["GET", "/api/admin/runners/status"]], "cancelling never mutates the machine");
+  requests.length = 0;
   result = await capture(() => runRunnerRevoke("mac-mini", { yes: true }, { ...deps(), confirm: () => { asked++; return Promise.resolve(true); } }));
   assert.equal(result.code, 0);
   assert.equal(asked, 1, "--yes does not ask");
   assert.equal(result.out[0], "Runner mac-mini revoked: closed 1 connection(s), fenced 2 admission holder(s).");
-  assert.deepEqual(requests.map(r => `${r.method} ${r.url}`), ["POST /api/admin/runners/mac-mini/revoke"]);
+  assert.deepEqual(requests.map(r => `${r.method} ${r.url}`), ["GET /api/admin/runners/status", "POST /api/admin/runners/mac-mini/revoke"]);
+});
+
+test("token and revoke follow the listed definition exactly once, even across colliding ids", async () => {
+  const alias = (id: string, machine: string) => runner({ ...remote, id, enrolment: { ...remote.enrolment!, runnerId: machine } });
+  listed = [alias("build-box", "gpu"), alias("gpu", "build-box"), alias("gpu-alt", "build-box")];
+  assert.ok(formatRunnerTable(listed).includes("    enrolled machine: build-box"));
+  assert.equal((await capture(() => runRunnerToken("gpu", { expiresIn: "300" }, deps()))).code, 0);
+  const result = await capture(() => runRunnerRevoke("gpu", {}, { ...deps(), confirm: async () => {
+    listed = [alias("gpu", "replacement")];
+    return true;
+  } }));
+  assert.equal(result.code, 0);
+  assert.match(result.out[0], /About to revoke runner gpu \(machine build-box\)/);
+  assert.equal((await capture(() => runRunnerRevoke("raw-machine", { yes: true }, deps()))).code, 0);
+  assert.deepEqual(requests.filter(r => r.method === "POST").map(r => [r.url, r.body]), [
+    ["/api/admin/runners/build-box/enrolment-token", { expiresInSeconds: 300 }],
+    ["/api/admin/runners/build-box/revoke", {}],
+    ["/api/admin/runners/raw-machine/revoke", {}],
+  ]);
+});
+
+test("no mutation for a shadowed, invalid, ambiguous or unreadable enrolment", async () => {
+  const row = runner({ ...remote, id: "gpu" });
+  for (const rows of [
+    [runner({ ...row, enrolment: null }), runner({ ...remote, enrolment: { ...remote.enrolment!, runnerId: "gpu" } })],
+    [runner({ ...row, enrolment: { ...remote.enrolment!, runnerId: "" } })],
+    [runner({ ...row, kind: "docker" })],
+    [row, runner({ ...row, enrolment: { ...remote.enrolment!, runnerId: "other" } })],
+  ]) {
+    listed = rows;
+    for (const result of [await capture(() => runRunnerToken("gpu", {}, deps())), await capture(() => runRunnerRevoke("gpu", { yes: true }, deps()))]) {
+      assert.equal(result.code, 1);
+      assert.match(result.err[0], /no unambiguous enrolled machine/);
+    }
+  }
+  const member = { client: clientWith("member-token") };
+  assert.equal((await capture(() => runRunnerRevoke("gpu", { yes: true }, member))).code, 1);
+  assert.equal((await capture(() => runRunnerToken("gpu", {}, member))).code, 1);
+  assert.ok(requests.every(r => r.method === "GET"));
 });

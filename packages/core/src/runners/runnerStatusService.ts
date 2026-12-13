@@ -25,7 +25,7 @@ import {
 import type { AgentRunAdmissionSnapshot, AgentAdmissionRunnerReport } from '../agents/agentRunAdmissionSnapshot.js';
 import type { AgentConfig } from '../agents/types.js';
 import logger from '../utils/logger.js';
-import { RemoteRunnerError } from './remoteRunnerInput.js';
+import { normalizeId, RemoteRunnerError } from './remoteRunnerInput.js';
 import { runnerDependentsOf } from './runnerDependents.js';
 import {
     admissionCounts, effectiveLimitOf, enrolmentOf, fallbackRate, healthOf, hostOf, iso, optionalLimit, processRunnerPressure, providerOf,
@@ -225,7 +225,7 @@ export class RunnerStatusService {
             limits: { inferred: inferred.limit, inferredSource: inferred.source, operator, effective },
             ...counts,
             rate: rate.rate, rateSource: rate.source, hourlyUsd: rate.hourlyUsd, packages: context.packages,
-            load: this.deps.load?.(enrolled?.id ?? def.id) ?? null,
+            load: enrolled ? this.deps.load?.(enrolled.id) ?? null : null,
             enrolment: enrolled ? enrolmentOf(enrolled) : null,
             provider: providerOf(def, machines), machines, usedBy: context.usedBy, health,
             atLimitSince: since !== null ? new Date(since).toISOString() : null,
@@ -336,6 +336,16 @@ export class RunnerStatusService {
         list.push({ id, kind: PLUGIN_PROVIDER_AGENT_RUNTIME, settings, enabled: true, ...(limit !== undefined && { limit }) });
         await this.saveDefinitions(list);
         return this.get(id);
+    }
+
+    /** Reject a hidden machine before minting a token: recovery by this id would select a different definition. */
+    async idForRemoteAdd(input: unknown): Promise<string> {
+        const id = normalizeId(input);
+        const existing = (await this.definitions()).find(def => def.id === id);
+        if (existing && (!REMOTE_KINDS.has(existing.kind) || enrolledRunnerIdOf(existing) !== id)) {
+            throw new RemoteRunnerError(`Runner definition "${id}" already names a different target; choose another id`, 409, 'RUNNER_EXISTS');
+        }
+        return id;
     }
 
     /** Define a `remote` runner driving the enrolled runner `runner` (just created), unless a definition names it already. */

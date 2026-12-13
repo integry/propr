@@ -22,7 +22,7 @@
  * `depth`, `shared` (charged under the parent's slot of the same alias),
  * `runnerShared` (charged under the parent's slot of the same runner) and
  * `scope` (the scope this holder registered).
- * Revoking a runner fences every holder whose `runner` is its id.
+ * A revocation matches the enrolled machine via each definition's recorded admission identity.
  *
  * Acquire with several candidate runners (ARGV[15..] adds one id, limit,
  * identity triple per further candidate, KEYS[6..] their usage sets) admits on
@@ -226,7 +226,7 @@ if op == 'expired' then
   for _,v in ipairs(last) do table.insert(first, v) end
   return first
 end
-if op == 'fence-runner' then
+if op == 'fence-runner' or op == 'fence-enrolment' then
   local runner = ARGV[4] or ''
   if runner == '' then return redis.error_reply('A runner id is required') end
   local cutoff = tonumber(ARGV[5] or '')
@@ -234,7 +234,15 @@ if op == 'fence-runner' then
   local fenced, count = {}, 0
   for _,e in ipairs(list) do
     local r = e[2]
-    if r.runner == runner and (not cutoff or not r.admitted or r.admitted <= cutoff) then fenced[e[1]] = true end
+    -- A session belongs to an enrolled machine, not a definition. Use the
+    -- identity pinned at admission, even if an operator has edited the alias.
+    -- Only legacy holders without a recorded identity use the direct id.
+    local matches = r.runner == runner
+    if op == 'fence-enrolment' and r.runner then
+      local identity = redis.call('HGET', KEYS[4], r.runner)
+      if identity then matches = identity == 'remote:' .. runner end
+    end
+    if matches and (not cutoff or not r.admitted or r.admitted <= cutoff) then fenced[e[1]] = true end
   end
   -- A nested execution never outlives the fencing of its parent, on any runner.
   local changed = true

@@ -51,6 +51,7 @@ function fakeOperations(calls: unknown[][]): RunnerStatusService {
     setRate: async (id: string, rate: unknown) => { calls.push(['rate', id, rate]); return runner({ id }); },
     setEnabled: async (id: string, enabled: boolean) => { calls.push(['enabled', id, enabled]); return runner({ id, enabled }); },
     addProviderRunner: async (input: unknown) => { calls.push(['provider', input]); return runner({ id: 'cloud', kind: 'plugin' }); },
+    idForRemoteAdd: async (id: string) => id,
     defineRemoteRunner: async (created: { id: string }) => { calls.push(['define', created.id]); },
     testConnection: async (id: string) => ({ runner: id, ok: true, detail: 'connected', testedAt: 'now' }),
   } as unknown as RunnerStatusService;

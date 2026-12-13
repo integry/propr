@@ -12,8 +12,9 @@ const REMOTE_KINDS = new Set(['remote', 'ephemeral']);
 
 /** The enrolled runner a `remote`/`ephemeral` definition drives: its `PROPR_REMOTE_RUNNER_ID` setting, else its own id. */
 export function enrolledRunnerIdOf(runner: Pick<AgentRunnerDefinition, 'id' | 'settings'>): string {
-    const configured = runner.settings?.PROPR_REMOTE_RUNNER_ID;
-    return typeof configured === 'string' && configured.trim() ? configured.trim() : runner.id;
+    // Match remoteRunnerRuntimeFor exactly. A present blank, padded or non-string
+    // setting must not silently select a different, same-named enrolment.
+    return String(runner.settings?.PROPR_REMOTE_RUNNER_ID ?? runner.id);
 }
 
 export async function defaultInferLimit(runner: AgentRunnerDefinition): Promise<RunnerInferredLimit> {

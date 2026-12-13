@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { after, afterEach, beforeEach, describe, test } from 'node:test';
 import type { Request, Response } from 'express';
 import type { Knex } from 'knex';
-import { closeConnection, type RemoteRunnerService } from '@propr/core';
+import { closeConnection, RunnerStatusService, type RemoteRunnerService } from '@propr/core';
 import { requireManageMembers, requireManageSettings } from '../permissionGuards.js';
 import { createRunnerRouteEntries } from '../runnerRouteRegistry.js';
 import { createRunnerRoutes } from '../routes/runnerRoutes.js';
@@ -166,6 +166,29 @@ describe('runner routes', () => {
         await guard({ user: admin, authorization: { role: 'admin', permissions: [...INSTANCE_PERMISSIONS], source: 'local' } } as unknown as Request, adminResponse, () => { reached = true; });
         assert.equal(reached, true);
         assert.equal(adminRecord.status, 200);
+    });
+
+    test('addRemote refuses a shadowed id before minting a token, without rejecting direct definitions', async () => {
+        const operations = new RunnerStatusService({
+            database,
+            readDefinitions: async () => [
+                { id: 'gpu', kind: 'remote', enabled: true, settings: { PROPR_REMOTE_RUNNER_ID: 'mac-1' } },
+                { id: 'local', kind: 'docker', enabled: true, settings: { PROPR_REMOTE_RUNNER_ID: 'local' } },
+                { id: 'direct', kind: 'remote', enabled: true, settings: { PROPR_REMOTE_RUNNER_ID: 'direct' } },
+            ],
+        });
+        const routes = createRunnerRoutes({ service, operations, environment: { API_PUBLIC_URL: 'https://propr.example.com' } });
+        for (const id of [' GPU ', 'local']) {
+            const refused = responseRecorder();
+            await routes.addRemote({ user: admin, body: { name: 'Test', id } } as unknown as Request, refused.response);
+            assert.equal(refused.record.status, 409);
+            assert.equal((refused.record.body as { code: string }).code, 'RUNNER_EXISTS');
+        }
+        assert.deepEqual(await service.listRunners(), []);
+        assert.deepEqual(await auditActions(), []);
+        assert.equal(await operations.idForRemoteAdd('direct'), 'direct');
+        assert.equal(await operations.idForRemoteAdd('mac-1'), 'mac-1');
+        assert.match(await operations.idForRemoteAdd(undefined), /^runner-[a-f0-9]{8}$/);
     });
 
     test('create, list, rotate, enrol, revoke and delete through the handlers', async () => {

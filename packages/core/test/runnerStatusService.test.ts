@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import knex, { type Knex } from 'knex';
-import { parsePluginManifest, type AgentRunnerDefinition, type PluginManifest, type RunnerUpdatePayload } from '@propr/shared';
+import { parseAgentRunnerDefinitions, parsePluginManifest, type AgentRunnerDefinition, type PluginManifest, type RunnerUpdatePayload } from '@propr/shared';
 import { up as runnersMigration } from '../src/db/migrations/20261207000000_create_runners.js';
 import { up as connectionMigration } from '../src/db/migrations/20261210000000_add_runner_connection_state.js';
 import { up as machinesMigration } from '../src/db/migrations/20261213000000_create_runner_provider_machines.js';
@@ -10,6 +10,7 @@ import {
 } from '../src/runners/runnerStatusService.js';
 import { forgetRunnerRun, recordRunnerLoadSample, resetRunnerLoad, runnerLoad, setRunnerEventSinks, RUNNER_LOAD_THROTTLE_MS, noteRunnerResources } from '../src/runners/runnerEvents.js';
 import { runnerDependentsOf } from '../src/runners/runnerDependents.js';
+import { remoteRunnerRuntimeFor } from '../src/agents/runtime/remoteRunnerRuntime.js';
 import { formatSpillWait } from '../src/agents/runtime/agentRunnerRecord.js';
 
 const NOW = Date.parse('2026-12-13T12:00:00Z');
@@ -104,6 +105,39 @@ test('lists each runner with its host, connection, limits, counts, rate and depe
     const docker = runners.find(runner => runner.id === 'docker')!;
     assert.equal(docker.builtIn, true);
     assert.equal(docker.connection, 'not_applicable');
+});
+
+test('status and the runtime agree on the machine, even for non-string, empty and padded settings', async () => {
+    const ids = ['gpu', 'mac-1', 'true', 'false'];
+    for (const value of [true, false, 1, '', ' mac-1 ', 'mac-1', undefined]) {
+        const { runners, errors } = parseAgentRunnerDefinitions([{
+            id: 'gpu', kind: 'remote', settings: value === undefined ? {} : { PROPR_REMOTE_RUNNER_ID: value },
+        }]);
+        assert.deepEqual(errors, []);
+        const runtime = remoteRunnerRuntimeFor(runners[0], {});
+        try {
+            const id = enrolledRunnerIdOf(runners[0]);
+            assert.equal(await runtime.admission.identity(), 'remote:' + id);
+            const h = await harness({}, runners);
+            for (const machine of ids) await enrol(h.db, machine);
+            assert.equal((await h.service.get('gpu'))?.enrolment?.runnerId, ids.includes(id) ? id : undefined);
+        } finally { await runtime.close(); }
+    }
+});
+
+test('load follows only the enrolled machine, never a colliding or unbound definition', async () => {
+    const h = await harness({
+        load: id => ({ cpuCores: id === 'mac-1' ? 2 : 9, cpuTotal: 12, memoryBytes: null, memoryTotalBytes: null, sampledAt: new Date(NOW).toISOString() }),
+    }, [
+        { id: 'gpu', kind: 'remote', enabled: true, settings: { PROPR_REMOTE_RUNNER_ID: 'mac-1' } },
+        { id: 'mac-1', kind: 'remote', enabled: true, settings: { PROPR_REMOTE_RUNNER_ID: 'missing' } },
+    ]);
+    await enrol(h.db, 'mac-1');
+    await enrol(h.db, 'gpu');
+    const listed = await h.service.list();
+    assert.deepEqual(listed.map(row => [row.id, row.enrolment?.runnerId, row.load?.cpuCores]), [
+        ['docker', undefined, undefined], ['gpu', 'mac-1', 2], ['mac-1', undefined, undefined],
+    ]);
 });
 
 test('a runner full for the alert window is at_limit, and the at_limit event is reported once per episode', async () => {

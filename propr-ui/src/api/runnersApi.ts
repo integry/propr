@@ -237,22 +237,20 @@ export function isRunnerUpdatePayload(value: unknown): value is RunnerUpdatePayl
  * status. An update for a runner not on screen also asks for a re-read.
  */
 export function applyRunnerUpdate(runners: RunnerStatus[], update: RunnerUpdatePayload): RunnerStatus[] | null {
-  if (update.change !== 'counts' && update.change !== 'load') return null;
-  const index = runners.findIndex(runner => runner.id === update.runnerId);
-  if (index < 0) return null;
-  const current = runners[index];
-  let next: RunnerStatus;
-  if (update.change === 'counts') {
-    next = {
-      ...current,
-      ...(typeof update.running === 'number' ? { running: update.running } : {}),
-      ...(typeof update.waiting === 'number' ? { waiting: update.waiting } : {}),
-    };
-  } else {
-    if (!update.load) return runners;
-    next = { ...current, load: update.load };
+  // Counts belong to a definition. Load belongs to the enrolled machine,
+  // which may back multiple definitions or share an id with an unrelated one.
+  if (update.change === 'load') {
+    const matches = (runner: RunnerStatus) => runner.enrolment?.runnerId === update.runnerId;
+    if (!runners.some(matches)) return null;
+    const load = update.load;
+    return load ? runners.map(runner => matches(runner) ? { ...runner, load } : runner) : runners;
   }
-  return runners.map((runner, position) => (position === index ? next : runner));
+  if (update.change !== 'counts' || !runners.some(runner => runner.id === update.runnerId)) return null;
+  return runners.map(runner => runner.id === update.runnerId ? {
+    ...runner,
+    ...(typeof update.running === 'number' ? { running: update.running } : {}),
+    ...(typeof update.waiting === 'number' ? { waiting: update.waiting } : {}),
+  } : runner);
 }
 
 const BASE = () => `${API_BASE_URL}/api/admin/runners`;

@@ -5,7 +5,7 @@ import { AuthProvider } from '../../../contexts/AuthContext';
 import { SocketContext, type SocketContextValue } from '../../../contexts/SocketContext';
 import { runnersSections } from '../settingsDataSections';
 import RunnersSection from './RunnersSection';
-import { statusFixture } from './runnersFixtures.testUtils';
+import { macRunner, statusFixture } from './runnersFixtures.testUtils';
 
 const apiFetch = vi.hoisted(() => vi.fn());
 vi.mock('../../../api/apiClient', () => ({
@@ -151,6 +151,36 @@ describe('Settings > Runners', () => {
     expect(within(row('mac-studio')).getByTestId('runner-counts')).toBeInTheDocument();
     expect(screen.queryByRole('dialog', { name: /Revoke runner mac-studio/ })).not.toBeInTheDocument();
     expect(apiFetch).toHaveBeenCalledWith('/api/admin/runners/mac-studio/revoke', expect.objectContaining({ method: 'POST' }));
+  });
+
+  it('revokes the enrolled machine shown, not the definition id or an alias of the machine id', async () => {
+    const status = { ...statusFixture, runners: [
+      { ...macRunner, id: 'gpu' },
+      { ...macRunner, enrolment: { ...macRunner.enrolment!, runnerId: 'gpu' } },
+    ] };
+    apiFetch.mockImplementation(async (url: string) => url.endsWith('/status') ? reply(status) : reply({ closedConnections: 1, fencedHolders: 2 }));
+    renderSection();
+    fireEvent.click(await screen.findByRole('button', { name: 'Show details of gpu' }));
+    fireEvent.click(within(row('gpu')).getByRole('button', { name: 'Revoke' }));
+    expect(await screen.findByRole('dialog', { name: /Revoke runner gpu .*machine mac-studio/ })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Revoke runner' }));
+    await waitFor(() => expect(statusCalls()).toBe(2));
+    expect(apiFetch.mock.calls.filter(([url]) => url.endsWith('/revoke')).map(([url]) => url)).toEqual(['/api/admin/runners/mac-studio/revoke']);
+    expect(apiFetch).toHaveBeenCalledWith('/api/admin/runners/mac-studio/revoke', expect.objectContaining({ method: 'POST' }));
+  });
+
+  it('drops the open confirmation if a status refresh changes its enrolled machine', async () => {
+    const { deliver } = renderSection();
+    fireEvent.click(await screen.findByRole('button', { name: 'Show details of mac-studio' }));
+    fireEvent.click(within(row('mac-studio')).getByRole('button', { name: 'Revoke' }));
+    expect(await screen.findByRole('dialog', { name: /Revoke runner/ })).toBeInTheDocument();
+    apiFetch.mockImplementationOnce(async () => reply({ ...statusFixture, runners: [
+      { ...macRunner, enrolment: { ...macRunner.enrolment!, runnerId: 'replacement' } },
+    ] }));
+    act(() => deliver('runner:update', { eventType: 'runner:update', runnerId: 'replacement', change: 'connected', occurredAt: '2026-12-13T17:06:00.000Z' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: /Revoke runner/ })).not.toBeInTheDocument());
+    expect(within(row('mac-studio')).getByText('replacement')).toBeInTheDocument();
+    expect(apiFetch.mock.calls.some(([url]) => url.endsWith('/revoke'))).toBe(false);
   });
 
   it('adds a remote runner and shows the one-time join command', async () => {

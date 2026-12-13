@@ -173,7 +173,7 @@ export function createRunnerRoutes({ database = db, service, operations: given, 
         try {
             const created = await runners.createRunner(actor, {
                 name: typeof body.name === 'string' ? body.name : '',
-                id: body.id as string | undefined,
+                id: await operations().idForRemoteAdd(body.id),
                 kind: body.kind === 'ephemeral' ? 'ephemeral' : 'remote',
                 labels: body.labels as string[] | undefined,
                 tokenTtlMs: ttl,

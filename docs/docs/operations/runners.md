@@ -73,6 +73,13 @@ propr runner disable <id>
 propr runner revoke <id> [--yes]
 ```
 
+Use the first column of `propr runner list` for `<id>`. If the definition
+`gpu` points to `mac-1`, `token gpu` and `revoke gpu` act on the enrolled
+machine `mac-1`, affecting every alias of that machine. The listed definition
+takes precedence over a same-named machine. An enrolled id that is not a
+definition id still works directly. Limit, rate, enable and disable apply to
+the definition itself.
+
 `propr admission` adds a per-runner table; `propr status` (when the local stack
 is running) and `propr remote-status` add one row per runner with its health.
 
