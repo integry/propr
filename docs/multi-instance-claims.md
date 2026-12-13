@@ -127,9 +127,35 @@ reuse a rolled-back epoch, so settlement also checks a fresh random nonce
 per attempt. A returned row is provisional until commit. Only the matching
 reservation with synthetic evidence of stopped work, completed children and
 reconciled writes can settle. A one-minute fixture deadline uses database
-time and never releases the lane. There is no renewal, takeover, delivery
-ACK, dispatch, or authority to write. The app does not provision this table
+time and never releases the lane on its own. There is no renewal, delivery
+ACK, dispatch, or authority to write. The app does not provision these tables
 or call the fixture.
+
+### PR affinity and interrupted follow-ups in the fixture
+
+Use a fresh shadow store. Call `bindShadowPR` with the exact active, unexpired
+origin reservation and the resolved issue and PR numbers in the same repository.
+Use `reserveShadowFollowup` for PR comments, including ones observed before
+binding: an unknown origin holds the comment. The general lane API cannot
+infer that an unbound issue comment belongs to a PR. If an observer already
+reserved that lane, binding fails rather than silently adopting it. A committed
+binding outlives origin settlement. Even the general reservation insert now
+checks that the selected instance and boot match any durable binding.
+
+`recoverShadowPR` models a **mid-follow-up** crash only. The store must confirm
+expiry and the exact unsettled reservation. A synthetic snapshot must confirm
+the owner, reconciled writes and eligible successor; the fixture must separately
+attest that the runtime and children stopped and the owed work was recovered.
+In one transaction, retire the old attempt, move the binding, and reserve the
+same receipt with a new epoch and nonce. Keep retired attempts for fencing;
+a stopped incarnation cannot take back this lane. SQLite writer contention
+can return a hold. Re-read state before retrying. Normal settlement may still
+win first, in which case recovery cannot restart the command.
+
+This does not recover real GitHub state or authenticate evidence. Idle-owner
+handoff, lease renewal, publication through a fenced writer, takeover notices
+and live intake remain out of scope. Never use these records to decide who
+may run a task or remove a processing label.
 
 ### Rollout boundary
 
