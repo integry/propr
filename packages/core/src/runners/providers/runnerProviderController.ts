@@ -48,20 +48,20 @@ import {
     type ProviderMachine, type ProviderMachineDestroyReason,
 } from './runnerProviderMachines.js';
 import { ProviderMachineLiveness, runnerConnected } from './runnerProviderLiveness.js';
+import { ProviderCallFailures, clipError } from './runnerProviderFailures.js';
 import {
-    DESTROY_FAILURE_NOTICE_AFTER, PROVIDER_FAILING_AFTER, PROVIDER_FAILING_COOLDOWN_MS, PROVISION_LEASE_MS, PROVISION_MAX_ATTEMPTS, ProviderRunnerUnavailableError,
+    DESTROY_FAILURE_NOTICE_AFTER, PROVISION_LEASE_MS, PROVISION_MAX_ATTEMPTS, ProviderRunnerUnavailableError,
     TOKEN_MARGIN_MS, nextEvent, providerRetryDelayMs,
     type EnrolledMachineRunner, type ProviderRunnerAvailability, type ProviderRunnerTarget, type RunnerProviderControllerDeps,
 } from './runnerProviderTypes.js';
 
+export { PROVIDER_FAILING_AFTER, PROVIDER_FAILING_COOLDOWN_MS } from './runnerProviderTypes.js';
 export {
-    DESTROY_FAILURE_NOTICE_AFTER, PROVIDER_FAILING_AFTER, PROVIDER_FAILING_COOLDOWN_MS, PROVISION_MAX_ATTEMPTS, ProviderRunnerUnavailableError, providerRetryDelayMs,
+    DESTROY_FAILURE_NOTICE_AFTER, PROVISION_MAX_ATTEMPTS, ProviderRunnerUnavailableError, providerRetryDelayMs,
     type EnrolledMachineRunner, type ProviderRunnerAvailability, type ProviderRunnerTarget, type RunnerProviderControllerDeps,
 };
 
 interface Waiter { runner: string; signal?: AbortSignal }
-
-const clipError = (text: string | null | undefined) => (text ? text.slice(0, 1000) : null);
 
 export class RunnerProviderController {
     readonly store: ProviderMachineStore;
@@ -72,8 +72,7 @@ export class RunnerProviderController {
     private readonly events = new EventEmitter();
     private readonly waiters = new Set<Waiter>();
     private readonly availability = new Map<string, ProviderRunnerAvailability>();
-    /** Consecutive failed provider calls of each plugin, and when they started failing. */
-    private readonly failures = new Map<string, { count: number; since: number; lastError: string }>();
+    private readonly failures: ProviderCallFailures;
     private lastList = 0;
     private readonly liveness: ProviderMachineLiveness;
     private ticking: Promise<void> | undefined;
@@ -87,6 +86,7 @@ export class RunnerProviderController {
         this.listIntervalMs = deps.listIntervalMs ?? 10 * 60_000;
         this.store = new ProviderMachineStore(deps.database, this.now);
         this.events.setMaxListeners(0);
+        this.failures = new ProviderCallFailures(this.now);
         this.liveness = new ProviderMachineLiveness(this.now, (target, handler, input) => this.call(target, handler, input));
     }
 
@@ -225,28 +225,17 @@ export class RunnerProviderController {
         if (!target.definition.enabled) availability = { usable: false, reason: 'the runner is disabled' };
         else {
             availability = await this.deps.pluginHealth(plugin).catch(error => ({ usable: false, reason: (error as Error).message }));
-            const failing = this.failures.get(plugin);
-            if (availability.usable && failing && failing.count >= PROVIDER_FAILING_AFTER && this.now() - failing.since < PROVIDER_FAILING_COOLDOWN_MS) {
-                availability = { usable: false, reason: `its provider calls are failing (${failing.lastError})` };
-            }
+            const failing = availability.usable ? this.failures.failingReason(plugin) : null;
+            if (failing) availability = { usable: false, reason: failing };
             if (availability.usable && !this.deps.instanceUrl) availability = { usable: false, reason: `no instance URL for machines to join (${PROVIDER_INSTANCE_URL_ENV})` };
         }
         this.availability.set(target.definition.id, availability);
         return availability;
     }
 
-    private noteCall(plugin: string, run: PluginHandlerRun): void {
-        if (run.outcome === 'succeeded') { this.failures.delete(plugin); return; }
-        const current = this.failures.get(plugin);
-        const count = (current?.count ?? 0) + 1;
-        // A cooldown that ran out starts a fresh window: one more failure makes it unavailable again.
-        const since = current && this.now() - current.since < PROVIDER_FAILING_COOLDOWN_MS ? current.since : this.now();
-        this.failures.set(plugin, { count, since, lastError: clipError(run.error) ?? 'failed' });
-    }
-
     private async call(target: Pick<ProviderRunnerTarget, 'config'>, handler: string, input: PluginHandlerInput, secrets?: readonly string[]): Promise<PluginHandlerRun> {
         const run = await this.deps.invoke(target.config.plugin, handler, input, secrets);
-        this.noteCall(target.config.plugin, run);
+        this.failures.note(target.config.plugin, run);
         return run;
     }
 
