@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import knex, { type Knex } from 'knex';
 import { createSharedOccurrenceJournal, observeSharedOccurrence, type SharedOccurrenceReceipt } from '../src/intake/sharedOccurrenceJournal.js';
-import { createShadowLanes, reserveShadowLane, settleShadowLane } from '../src/intake/shadowLanes.js';
+import { createShadowLanes, reserveShadowLane, settleShadowLane, type ShadowReservation } from '../src/intake/shadowLanes.js';
 import type { ShadowSnapshot } from '../src/intake/shadowOwnership.js';
 
 const complete = { stopped: true, writesReconciled: true, allChildrenSettled: true };
@@ -95,13 +95,23 @@ test('unrecorded, inconsistent, or unsafe requests leave storage untouched', asy
     assert.deepEqual(await first('shadow_reservations'), []);
 });
 
-test('rolled-back reservation leaves the journal head available to another client', async t => {
+test('a rolled-back token cannot settle a same-owner retry reusing the epoch', async t => {
     const { first, second, observe } = await fixture(t);
     const head = await observe('1');
+    const escaped: ShadowReservation[] = [];
     await assert.rejects(first.transaction(async trx => {
-        assert.ok(await reserveShadowLane(trx, head, snapshot(head)));
+        const attempt = await reserveShadowLane(trx, head, snapshot(head));
+        assert.ok(attempt);
+        escaped.push(attempt);
         throw new Error('simulated interruption');
     }), /simulated interruption/);
-    const winner = await reserveShadowLane(second, head, snapshot(head, 'B'));
-    assert.equal(winner?.instance, 'B');
+    const winner = await reserveShadowLane(second, head, snapshot(head));
+    assert.ok(winner);
+    const [stale] = escaped;
+    assert.equal(winner.epoch, stale.epoch);
+    assert.notEqual(winner.nonce, stale.nonce);
+    assert.equal(await settleShadowLane(first, stale, complete), false);
+    // Force identical clocks even if the two inserts crossed a second boundary.
+    assert.equal(await settleShadowLane(first, { ...stale, expires: winner.expires }, complete), false);
+    assert.equal(await settleShadowLane(second, winner, complete), true);
 });

@@ -122,7 +122,9 @@ that lane. The first eligible snapshot to win the insert is recorded; this
 does **not** resolve contradictory peer policy or establish trust. A retry
 returns no new reservation, including after a lost response.
 
-Epochs increase across the store and may have gaps. Only the matching
+Committed epochs increase across the store and may have gaps. SQLite can
+reuse a rolled-back epoch, so settlement also checks a fresh random nonce
+per attempt. A returned row is provisional until commit. Only the matching
 reservation with synthetic evidence of stopped work, completed children and
 reconciled writes can settle. A one-minute fixture deadline uses database
 time and never releases the lane. There is no renewal, takeover, delivery

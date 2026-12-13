@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { Knex } from 'knex';
 import { compareShadowOwnership, type ShadowSnapshot } from './shadowOwnership.js';
 import type { SharedOccurrenceReceipt } from './sharedOccurrenceJournal.js';
@@ -6,6 +7,8 @@ const TABLE = 'shadow_reservations';
 
 export interface ShadowReservation extends SharedOccurrenceReceipt {
     epoch: number;
+    /** A transaction may roll back after RETURNING; SQLite can reuse that epoch. */
+    nonce: string;
     instance: string;
     incarnation: string;
     /** SQLite clock, Unix seconds. Diagnostic only; never proof of a stop. */
@@ -17,6 +20,7 @@ export async function createShadowLanes(db: Knex): Promise<void> {
     await db.schema.createTable(TABLE, table => {
         table.increments('epoch');
         table.check('epoch BETWEEN 1 AND 9007199254740991');
+        table.text('nonce').notNullable().unique();
         table.integer('sequence').notNullable().unique().references('sequence').inTable('shared_occurrences');
         table.text('lane').notNullable();
         table.text('occurrence').notNullable();
@@ -46,8 +50,8 @@ export async function reserveShadowLane(
     // Recheck the fixture's proposed head against durable journal order.
     // An unsettled reservation remains at the front even after expiry.
     const [row] = await db.raw<ShadowReservation[]>(`
-        INSERT INTO shadow_reservations (sequence, lane, occurrence, instance, incarnation, expires)
-        SELECT sequence, lane, occurrence, ?, ?, unixepoch() + 60
+        INSERT INTO shadow_reservations (sequence, lane, occurrence, instance, incarnation, nonce, expires)
+        SELECT sequence, lane, occurrence, ?, ?, ?, unixepoch() + 60
         FROM (
             SELECT j.sequence, j.lane, j.occurrence
             FROM shared_occurrences j
@@ -57,8 +61,8 @@ export async function reserveShadowLane(
         )
         WHERE sequence = ? AND occurrence = ?
         ON CONFLICT DO NOTHING
-        RETURNING sequence, lane, occurrence, instance, incarnation, epoch, expires
-    `, [instance, incarnation, receipt.lane, receipt.sequence, receipt.occurrence]);
+        RETURNING sequence, lane, occurrence, instance, incarnation, nonce, epoch, expires
+    `, [instance, incarnation, randomUUID(), receipt.lane, receipt.sequence, receipt.occurrence]);
     return row ?? null;
 }
 
@@ -68,10 +72,11 @@ export async function settleShadowLane(
     evidence: { stopped: boolean; writesReconciled: boolean; allChildrenSettled: boolean },
 ): Promise<boolean> {
     if (evidence.stopped !== true || evidence.writesReconciled !== true || evidence.allChildrenSettled !== true) return false;
-    const { epoch, sequence, lane, occurrence, instance, incarnation, expires } = reservation;
+    const { nonce, epoch, sequence, lane, occurrence, instance, incarnation, expires } = reservation;
+    if (typeof nonce !== 'string' || nonce.length !== 36) return false;
     if (!Number.isSafeInteger(epoch) || !Number.isSafeInteger(sequence) || !Number.isSafeInteger(expires)) return false;
     const changed = await db(TABLE)
-        .where({ epoch, sequence, lane, occurrence, instance, incarnation, expires, settled: false })
+        .where({ nonce, epoch, sequence, lane, occurrence, instance, incarnation, expires, settled: false })
         .update({ settled: true });
     return changed === 1;
 }
