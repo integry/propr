@@ -14,7 +14,7 @@ await mock.module('@propr/core', { namedExports: {
     db: noOp,
     readAgentIntakeSkipBlocker: async () => null, readIssueUpdates: async () => [], retainIssueUpdateDrain: noOp, releaseIssueUpdateDrain: noOp,
     drainIssueUpdatesToPullRequest: async () => [], directIssueUpdateToPullRequest: noOp,
-    isAuthorizedIssueUpdateComment: async () => false, resolveIssueUpdateOrder: noOp,
+    isAuthorizedIssueUpdateComment: async () => false, resolveIssueUpdateOrder: noOp, pollIssueUpdates: noOp,
     materializeSubmissionAttachments: noOp,
     createWorktreeForIssue: async () => ({ worktreePath: `/worktrees/${branchName}`, branchName }),
     pushBranch,

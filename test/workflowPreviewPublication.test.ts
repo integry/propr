@@ -63,7 +63,7 @@ await mock.module('@propr/core', {
         db: noOp,
         readAgentIntakeSkipBlocker: async () => null, readIssueUpdates: async () => [], retainIssueUpdateDrain: noOp, releaseIssueUpdateDrain: noOp,
         drainIssueUpdatesToPullRequest: async () => [], directIssueUpdateToPullRequest: noOp,
-        isAuthorizedIssueUpdateComment: async () => false, resolveIssueUpdateOrder: noOp,
+        isAuthorizedIssueUpdateComment: async () => false, resolveIssueUpdateOrder: noOp, pollIssueUpdates: noOp,
         AI_COMMIT_AUTHOR: { name: 'ProPR AI', email: 'ai@propr.dev' },
         TaskStates: { CANCELLED: 'cancelled', COMPLETED: 'completed' },
         VISUAL_PREVIEW_SLOT: '<!-- slot -->',
