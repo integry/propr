@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { UltrafixOutcome } from '@propr/shared';
+import { ultrafixInstructionText, type UltrafixOutcome } from '@propr/shared';
 import {
     generateCorrelationId,
     parentScopeFromIssueBody,
@@ -218,11 +218,12 @@ function ultrafixAdmissionParent(params: UltrafixContinuationParams): string | u
 async function mustImplementJobData(
     params: UltrafixContinuationParams,
     nextAction: UltrafixAction,
-): Promise<{ ultrafixMustImplementFindings?: Array<{ sourceCommentId: number; id: string }> }> {
+): Promise<{ ultrafixInstructionFix?: true; ultrafixMustImplementFindings?: Array<{ sourceCommentId: number; id: string }> }> {
     if (nextAction !== 'fix' && nextAction !== 'validate') return {};
     const state = await loadState(params.redisClient, params.owner, params.repo, params.pullRequestNumber);
     const required = mustImplementFindings(state?.findingLifecycle);
-    return required.length > 0 ? { ultrafixMustImplementFindings: required } : {};
+    const instructionFix = nextAction === 'fix' && state?.pendingInstructionFix && state.workEpoch === (params.ultrafixMeta?.workEpoch ?? 0);
+    return { ...(required.length > 0 && { ultrafixMustImplementFindings: required }), ...(instructionFix && { ultrafixInstructionFix: true }) };
 }
 
 /**
@@ -280,7 +281,7 @@ export async function enqueueNextStep(
             repoName: repo,
             correlationId: nextCorrelationId,
             commandMode,
-            commandInstructions: ultrafixMeta?.instructions || '',
+            commandInstructions: ultrafixInstructionText(ultrafixMeta?.instructions),
             ultrafixMeta,
             comments: [{
                 id: 0,

@@ -1,4 +1,4 @@
-import { optionalUltrafixRoles } from '@propr/shared';
+import { EPIC_PR_ULTRAFIX_REASON, optionalUltrafixRoles } from '@propr/shared';
 import type { Logger } from 'pino';
 import type { Redis } from 'ioredis';
 // Core is loaded lazily: this module is wired in through `createUltrafixDeps`, which every
@@ -7,10 +7,7 @@ import type { DeliveryDisposition, EpicPRUltrafixOutcome, EpicPRUltrafixRequest 
 import { epicPRUltrafixCommandKey, epicPRUltrafixMarker } from '@propr/shared';
 import { loadState } from './ultrafixOrchestrationService.js';
 
-export { epicPRUltrafixMarker };
-
-/** The line under the posted `/ultrafix` command. */
-export const EPIC_PR_ULTRAFIX_REASON = "Triggered automatically by the plan's finalization policy.";
+export { epicPRUltrafixMarker, EPIC_PR_ULTRAFIX_REASON };
 
 /** How long a start holds its claim; the dispatched record is the durable evidence afterwards. */
 const START_CLAIM_TTL_SECONDS = 10 * 60;

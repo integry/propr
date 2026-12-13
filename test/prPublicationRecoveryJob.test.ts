@@ -303,6 +303,8 @@ const modules: Record<string, Record<string, unknown>> = {
         retainOriginalScope: noOp, stopLoop: async () => { events.push('stop'); },
         saveDeferredContinuation: async (_redis: unknown, deferred: typeof deferredReviews[number]) => { deferredReviews.push(deferred); },
     },
+    // Ultrafix startup selection is covered by test/ultrafixInstructionFix.test.ts.
+    ultrafixStartup: { waitingForUltrafixPredecessor: async () => false, reselectUltrafixStartup: async () => true },
     ultrafixJobHelpers: { resolveUltrafixHistoryMeta: async () => ({}), handleUltrafixContinuation: noOp, markSelectedUltrafixFindings: noOp, restorePendingCommentsIfUltrafixJobSuperseded: async () => false },
     prCommentNoAuthorizedFindings: { handleNoAuthorizedFindings: noOp },
     prTaskTitleHelpers: Object.fromEntries(['buildDeterministicPrTaskSubtitle', 'buildPrTaskTitle', 'buildPrTaskTitleContext', 'buildPrTaskTitleContextHistoryMetadata', 'getPrTaskWorkflowLabel', 'resolvePrTaskWorkflow'].map(name => [name, noOp])),

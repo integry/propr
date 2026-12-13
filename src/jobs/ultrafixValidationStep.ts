@@ -135,11 +135,11 @@ function maxCyclesReached(count: number, kind: 'review' | 'fix', maxCycles: numb
  * validation leaves the count unknown, and the fix takes all selected findings.
  */
 export function nextActionAfterValidation(
-    state: Pick<UltrafixLoopState, 'lastValidation' | 'maxCycles'>,
+    state: Pick<UltrafixLoopState, 'lastValidation' | 'maxCycles' | 'pendingInstructionFix'>,
     reviewCount: number,
     fixCount: number,
 ): NextActionDecision {
-    if (state.lastValidation?.remaining === 0) {
+    if (!state.pendingInstructionFix && state.lastValidation?.remaining === 0) {
         if (reviewCount >= state.maxCycles) return maxCyclesReached(reviewCount, 'review', state.maxCycles);
         return { action: 'review', reason: 'Validation declined every selected finding, next is review' };
     }

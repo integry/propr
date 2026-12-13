@@ -22,7 +22,7 @@ import { commitStartedLoopState } from './ultrafixDeferredContinuationStore.js';
 import { recordStallReview, reviewStallStop, type UltrafixStallFields } from './ultrafixStall.js';
 import { initialUltrafixAction, nextActionAfterValidation, recordValidationStep, type UltrafixInitialAction, type UltrafixValidationCandidateComment as PendingReviewComment,
     type UltrafixValidationFields, type UltrafixValidationResult } from './ultrafixValidationStep.js';
-import { type StoredUltrafixRoles, getActionCounts, ultrafixStepCycle, type UltrafixOutcome, type UltrafixValidationMode } from '@propr/shared';
+import { ultrafixInstructionText, type StoredUltrafixRoles, getActionCounts, ultrafixStepCycle, type UltrafixOutcome, type UltrafixValidationMode } from '@propr/shared';
 export { getActionCounts } from '@propr/shared';
 import { ultrafixEndedEvent, ultrafixOutcomeFromCompletion, ultrafixStartedEvent, writeUltrafixJournalEvent as journal } from './ultrafixJournal.js';
 export {
@@ -88,6 +88,8 @@ export interface UltrafixLoopState extends StoredUltrafixRoles, UltrafixLoopWait
     sourceCommentType?: 'issue' | 'review';
     /** Lines written beneath `/ultrafix`; applied to every review and fix cycle. */
     instructions?: string;
+    /** Explicit work still owed until this loop completes its first fix. */
+    pendingInstructionFix?: true;
     /** GitHub user who started the loop, for attribution of its later steps. */
     userId?: string;
     /** Terminal result once the loop has stopped. */
@@ -169,12 +171,8 @@ export interface ReviewDecisionInput {
 }
 
 export interface StartLoopOptions extends StoredUltrafixRoles {
-    owner: string;
-    repo: string;
-    pr: number;
-    goal?: number;
-    maxCycles?: number;
-    pauseSeconds?: number;
+    owner: string; repo: string; pr: number;
+    goal?: number; maxCycles?: number; pauseSeconds?: number;
     reviewModel?: string; reviewPanelSize?: number;
     /** Validation before fixes; absent: `off`. */
     validation?: UltrafixValidationMode;
@@ -403,7 +401,8 @@ export async function saveOwnedState(redis: Redis, state: UltrafixLoopState, wor
 export async function startLoop(redis: Redis, options: StartLoopOptions, hasPendingReviews: boolean,
     pendingReviewComments?: readonly PendingReviewComment[]): Promise<{ state: UltrafixLoopState; initialAction: UltrafixInitialAction }> {
     const state = createDefaultState(options);
-    const initialAction = initialUltrafixAction(hasPendingReviews, state.validationMode, pendingReviewComments);
+    if (ultrafixInstructionText(options.instructions)) state.pendingInstructionFix = true;
+    const initialAction = initialUltrafixAction(hasPendingReviews || !!state.pendingInstructionFix, state.validationMode, pendingReviewComments);
     state.lastAction = initialAction;
     state.lastActionTimestamp = new Date().toISOString();
     const saved = options.workEpoch === undefined
@@ -439,6 +438,7 @@ export async function recordAction(redis: Redis, params: {
     state.lastActionTimestamp = new Date().toISOString();
 
     state.reviewCount = reviewCount + (action === 'review' ? 1 : 0);
+    if (action === 'fix') delete state.pendingInstructionFix;
     state.fixCount = fixCount + (action === 'fix' ? 1 : 0);
     state.cycleCount = Math.min(state.reviewCount, state.fixCount);
     recordFinalFix(state, action, params.publishedFixCommit);

@@ -173,6 +173,23 @@ describe('Ultrafix continuation entry point', () => {
         });
     });
 
+    test('an initial validation cannot discard the pending instruction fix or pass a hidden proof as work', async () => {
+        const redis = createUltrafixRedis();
+        const instructions = '1. fix A\n2. fix B\n<!-- propr-mcp:receipt; head:abc -->';
+        const start = await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 91, goal: 8, instructions, validation: 'static' }, true,
+            [{ id: 22, actionableFindings: [{ id: 'F1', evidence: 'static trace' }] }]);
+        assert.equal(start.initialAction, 'validate');
+        const result = await continueUltrafixLoop({
+            owner: 'acme', repo: 'web', pullRequestNumber: 91, completedAction: 'validate',
+            validationResult: { remaining: 0, declined: 1 }, ultrafixMeta: { mode: 'ultrafix', goal: 8, instructions },
+            redisClient: redis as never, correlatedLogger: logger as never, correlationId: 'instructions',
+        });
+        assert.equal(result.nextAction, 'fix');
+        const data = mockQueueAdd.mock.calls[0].arguments[1] as unknown as Record<string, unknown>;
+        assert.equal(data.ultrafixInstructionFix, true);
+        assert.equal(data.commandInstructions, '1. fix A\n2. fix B');
+    });
+
     test('a completed review enqueues the concrete fix action without consulting red CI', async () => {
         const redis = createMockRedis();
         await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: 42, goal: 8 }, false);

@@ -21,7 +21,7 @@ import { handleMergeCommand } from './mergeConflictDetector.js';
 import { parseSlashCommand, buildCommandMeta } from './slashCommandParser.js';
 import { handleScopeCommand } from './scopeCommand.js';
 import type { CommandMeta, UltrafixCommandMeta } from './slashCommandParser.js';
-import { prCommandAttemptName, DEFAULT_ULTRAFIX_VALIDATION_MODE, ULTRAFIX_VALIDATION_MODES, type UltrafixValidationMode } from '@propr/shared';
+import { ultrafixInstructionSource, ultrafixInstructionCount, ultrafixInstructionText, prCommandAttemptName, DEFAULT_ULTRAFIX_VALIDATION_MODE, ULTRAFIX_VALIDATION_MODES, type UltrafixValidationMode } from '@propr/shared';
 import { safeUpdateLabels } from '../utils/github/labelOperations.js';
 import { resolveModelAlias } from '../config/modelAliases.js';
 import { MODEL_INFO_MAP } from '../config/modelDefinitions.js';
@@ -115,7 +115,7 @@ interface PRJobData extends CommentJobData {
 
 interface CommentContext { eventType: CommentEventType; prNumber: number; owner: string; repo: string }
 interface StoreCommentConfig { redisClient: Redis; PR_FOLLOWUP_TRIGGER_KEYWORDS: string[]; onSubmissionAttempt?: (jobId?: string) => void; correlationId?: string }
-interface EnqueueCommentOptions { onSubmissionAttempt?: (jobId?: string) => void; payload: IssueCommentEvent | PullRequestReviewCommentEvent; redisClient: Redis; PR_FOLLOWUP_TRIGGER_KEYWORDS: string[]; MODEL_LABEL_PATTERN?: string; correlationId: string; commandMeta?: CommandMeta; prefetchedPRData?: PRBranchAndLabels; ultrafixMeta?: UltrafixCommandMeta; commentRevisionIdentity?: string; jobId?: string; pluginCommand?: PluginCommandRun }
+interface EnqueueCommentOptions { startup?: Pick<CommentJobData, 'ultrafixPredecessorIds' | 'ultrafixInstructionFix'>; onSubmissionAttempt?: (jobId?: string) => void; payload: IssueCommentEvent | PullRequestReviewCommentEvent; redisClient: Redis; PR_FOLLOWUP_TRIGGER_KEYWORDS: string[]; MODEL_LABEL_PATTERN?: string; correlationId: string; commandMeta?: CommandMeta; prefetchedPRData?: PRBranchAndLabels; ultrafixMeta?: UltrafixCommandMeta; commentRevisionIdentity?: string; jobId?: string; pluginCommand?: PluginCommandRun }
 interface RepoContext { owner: string; repo: string; prNumber: number }
 interface PRBranchAndLabels { branchName: string; prLabels: Label[] }
 type BatchComment = Pick<UnprocessedComment, 'id' | 'body' | 'commandMeta' | 'commandMode' | 'requestedModels' | 'commandInstructions' | 'llmOverride' | 'ultrafixMeta'> & { created_at: string; path?: string; line?: number | null; diff_hunk?: string; pull_request_review_id?: number };
@@ -573,6 +573,21 @@ async function strictLoopMeta(opts: UltrafixCommandOptions, deps: UltrafixDeps, 
     return { ...commandMeta, independent: true, pins, reviewModel: `${pins.reviewer.agentAlias}:${pins.reviewer.model}`, fixModel: `${pins.fixer.agentAlias}:${pins.fixer.model}` };
 }
 
+function describeFirstStep(loopMeta: UltrafixCommandMeta, initialAction: UltrafixInitialAction, predecessorIds: string[] | undefined, commentId: number) {
+    const instructions = ultrafixInstructionText(loopMeta.instructions);
+    const firstStep = predecessorIds ? 'First action: pending. Rechecking outstanding findings after earlier PR work settles.'
+        : `First action: \`/${initialAction}\``;
+    const count = ultrafixInstructionCount(instructions);
+    const instructionNote = instructions
+        ? `\n\nMaintainer instructions: [${count} item${count === 1 ? '' : 's'}](#${loopMeta.sourceCommentType === 'review' ? 'discussion_r' : 'issuecomment-'}${commentId}) · SHA-256 \`${createHash('sha256').update(instructions).digest('hex').slice(0, 12)}\`` : '';
+
+    return firstStep + instructionNote;
+}
+
+function startupFields(predecessors: string[] | undefined, mode: UltrafixInitialAction, instructions: string) {
+    return { ultrafixPredecessorIds: predecessors, ...(mode === 'fix' && instructions && { ultrafixInstructionFix: true as const }) };
+}
+
 async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<CommentDispatchOutcome> {
     const { commandMeta, comment, commentAuthor, eventContext, payload, config, correlationId, correlatedLogger } = opts;
     const { prNumber, owner, repo } = eventContext;
@@ -587,18 +602,24 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
     const { effectiveGoal, effectiveMaxCycles, effectivePauseSeconds, effectiveReviewModel, effectiveValidation } =
         await resolveUltrafixSettings(deps, commandMeta);
 
-    // A fresh loop must not be reinterpreted as an ordinary follow-up by the
-    // worker that owns older PR work. When work is already in flight, queue a
-    // conservative review behind it instead of duplicating a possibly active fix.
-    const strippedComment = { ...comment, body: commandMeta.instructions || '' };
-    const existingJob = await checkExistingJob(prNumber, owner, repo);
+    // Keep signed admission proofs in the original body, not in the agent request.
+    const instructions = ultrafixInstructionText(commandMeta.instructions);
+    const strippedComment = { ...comment, body: ultrafixInstructionSource(commandMeta.instructions) };
+    const predecessors = await getExistingPRCommentJobs(prNumber, owner, repo);
+    let predecessorIds: string[] | undefined;
 
     const octokit = await getAuthenticatedOctokit();
     let hasPendingReview = false;
     let pendingReviewComments: UltrafixPendingReviewComment[] = [];
-    if (!existingJob) {
+    if (!predecessors.length) {
         const prComments = await withRetry(
-            () => octokit.paginate('GET /repos/{owner}/{repo}/issues/{issue_number}/comments', { owner, repo, issue_number: prNumber, per_page: 100 }),
+            async () => {
+                const [discussion, inline] = await Promise.all([
+                    octokit.paginate('GET /repos/{owner}/{repo}/issues/{issue_number}/comments', { owner, repo, issue_number: prNumber, per_page: 100 }),
+                    octokit.paginate('GET /repos/{owner}/{repo}/pulls/{pull_number}/comments', { owner, repo, pull_number: prNumber, per_page: 100 }),
+                ]);
+                return [...discussion, ...inline];
+            },
             { maxAttempts: 3, baseDelay: 2000, maxDelay: 10000, exponentialBase: 2 },
             `get_pr_comments_${owner}_${repo}_${prNumber}`
         ) as Array<{ id: number; body: string | null; user: { login: string; type?: string }; created_at: string }>;
@@ -640,11 +661,12 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
             // Snapshot live or deferred work before reservation invalidates it.
             const hadAutomaticWork = await deps.hasAutomaticWork(redisClient, owner, repo, prNumber);
             workEpoch = await deps.reserveAutomaticWork(redisClient, owner, repo, prNumber);
-            loopMeta = { ...loopMeta, validation: effectiveValidation, workEpoch, sourceCommentId: comment.id, sourceCommentType: isReviewComment(comment, eventContext.eventType) ? 'review' : 'issue' };
-            // Close the gap between the first queue snapshot and reservation. Work
-            // that appeared in that interval must settle before this loop reviews it.
-            olderPrWorkExists = Boolean(hadAutomaticWork || existingJob || await checkExistingJob(prNumber, owner, repo));
-            const startWithPendingReview = !olderPrWorkExists && hasPendingReview;
+            loopMeta = { ...loopMeta, instructions: strippedComment.body, validation: effectiveValidation, workEpoch, sourceCommentId: comment.id, sourceCommentType: isReviewComment(comment, eventContext.eventType) ? 'review' : 'issue' };
+            // Older jobs may publish or consume records. The first worker reselects under
+            // the PR lease; do not make a stale snapshot a permanent review decision.
+            predecessors.push(...await getExistingPRCommentJobs(prNumber, owner, repo));
+            olderPrWorkExists = hadAutomaticWork || predecessors.length > 0;
+            if (olderPrWorkExists) predecessorIds = [...new Set(predecessors.flatMap(job => job.id ? [job.id] : []))];
 
             // Publish the circuit breaker before the active state. Terminal label
             // removal uses this same transition lock, so no stale teardown can
@@ -673,9 +695,9 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
                 workEpoch,
                 sourceCommentId: comment.id,
                 sourceCommentType: isReviewComment(comment, eventContext.eventType) ? 'review' : 'issue',
-                instructions: commandMeta.instructions,
+                instructions: loopMeta.instructions,
                 ...(payload.sender?.id === undefined ? {} : { userId: String(payload.sender.id) }),
-            }, startWithPendingReview, startWithPendingReview ? pendingReviewComments : []));
+            }, hasPendingReview, pendingReviewComments));
         });
 
         if (pinRefusal !== undefined) return rejectUltrafixCommand(opts, pinRefusal);
@@ -686,12 +708,12 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
 
         // 7. Build a command meta for the first action (review or fix), carrying ultrafix metadata
         const firstActionMeta: CommandMeta = initialAction === 'review'
-            ? { mode: 'review', models: loopMeta.reviewModel ? [loopMeta.reviewModel] : effectiveReviewModel ? [effectiveReviewModel] : [], instructions: commandMeta.instructions }
+            ? { mode: 'review', models: loopMeta.reviewModel ? [loopMeta.reviewModel] : effectiveReviewModel ? [effectiveReviewModel] : [], instructions }
             // No command line: an ultrafix loop selects blockers itself, so none of
             // its instruction prose may ever be read as a record selection.
             : initialAction === 'validate'
-                ? { mode: 'validate', commandLine: '', instructions: commandMeta.instructions }
-                : { mode: 'fix', commandLine: '', bodyInstructions: commandMeta.instructions, instructions: commandMeta.instructions };
+                ? { mode: 'validate', commandLine: '', instructions }
+                : { mode: 'fix', commandLine: '', bodyInstructions: instructions, instructions };
 
         // 8. Enqueue the first step with ultrafix metadata
         enqueueAttempted = true;
@@ -703,6 +725,7 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
             MODEL_LABEL_PATTERN: config.MODEL_LABEL_PATTERN,
             correlationId,
             commandMeta: firstActionMeta,
+            startup: startupFields(predecessorIds, initialAction, instructions),
             prefetchedPRData: prData,
             ultrafixMeta: loopMeta,
         });
@@ -746,6 +769,8 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
         throw error;
     }
 
+    const firstStep = describeFirstStep(loopMeta, initialAction, predecessorIds, comment.id);
+
     // 9. Post the circuit-breaker comment. State and job are already committed,
     //    so treat a comment-post failure as non-fatal — the loop will proceed
     //    regardless and the user can still stop it by removing the label.
@@ -755,7 +780,7 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
                 owner,
                 repo,
                 issue_number: prNumber,
-                body: `🔄 **Ultrafix loop started** (goal: ${effectiveGoal}/10, max cycles: ${effectiveMaxCycles}${ultrafixValidationNote(effectiveValidation)})${loopMeta.pins ? `\n\nPinned reviewer: \`${loopMeta.reviewModel}\`; pinned fixer: \`${loopMeta.fixModel}\`.` : ''}\n\nFirst action: \`/${initialAction}\`\n\n> 💡 **Tip:** Remove the \`ultrafix\` label from this PR to stop further ultrafix cycles.`,
+                body: `🔄 **Ultrafix loop started** (goal: ${effectiveGoal}/10, max cycles: ${effectiveMaxCycles}${ultrafixValidationNote(effectiveValidation)})${loopMeta.pins ? `\n\nPinned reviewer: \`${loopMeta.reviewModel}\`; pinned fixer: \`${loopMeta.fixModel}\`.` : ''}\n\n${firstStep}\n\n> 💡 **Tip:** Remove the \`ultrafix\` label from this PR to stop further ultrafix cycles.`,
             }),
             { maxAttempts: 3, baseDelay: 2000, maxDelay: 10000, exponentialBase: 2 },
             `post_ultrafix_comment_${owner}_${repo}_${prNumber}`
@@ -1465,6 +1490,7 @@ async function enqueueNewCommentJob(comment: { id: number; created_at: string; u
         } : {}),
         ...(llmOverride ? { llmOverride } : {}),
         ...(ultrafixMeta ? { ultrafixMeta } : {}),
+        ...options.startup,
         ...(pluginCommand ? { pluginCommand } : {}),
     };
     jobData.agentAdmissionParent = parentScopeFromCommentJob(jobData, jobData.comments);

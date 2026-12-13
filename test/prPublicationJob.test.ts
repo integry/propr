@@ -249,6 +249,8 @@ const modules: Record<string, Record<string, unknown>> = {
     },
     ultrafixOrchestrationService: { retainOriginalScope: noOp, stopLoop: async () => { events.push('stop'); } },
     ultrafixJobHelpers: { handleUltrafixContinuation: noOp, markSelectedUltrafixFindings: noOp, restorePendingCommentsIfUltrafixJobSuperseded: async () => false },
+    // Ultrafix startup selection is covered by test/ultrafixInstructionFix.test.ts.
+    ultrafixStartup: { waitingForUltrafixPredecessor: async () => false, reselectUltrafixStartup: async () => true },
     ultrafixReviewExecutionGate: {
         shouldDeferUltrafixReview: async () => { events.push('check-gate'); return null; },
         ultrafixReviewDeferralUpdate: () => ({ reason: 'deferred', historyMetadata: {} }),
