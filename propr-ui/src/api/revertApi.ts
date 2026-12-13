@@ -175,6 +175,10 @@ export interface AgentTankUsageResponse {
   measuredAt?: Record<string, string>;
   /** Bundled mode: agents shown from their last measurement because the latest probe measured nothing. */
   stale?: string[];
+  /** Bundled mode: agent -> why that specific stale row was not refreshed. */
+  staleDetails?: Record<string, string>;
+  /** Rows whose stale detail describes a probe issue, not a provider quota failure. */
+  staleProbeOnly?: string[];
   error?: string;
   /** Why the latest probe measured nothing (bundled mode). */
   detail?: string;

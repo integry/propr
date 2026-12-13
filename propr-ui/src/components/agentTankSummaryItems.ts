@@ -2,7 +2,7 @@ import type { AgentUsageData } from '../api/revertApi';
 import { formatUsagePercent, getPrimaryMetric, accountDisplayName } from './agentTankMetrics';
 import type { UsageFreshness } from './agentTankUsageFreshness';
 import { LOGIN_EXPIRED_LABEL } from './AgentTankRowStatus';
-import { currentQuotaError, quotaStateLabel, staleQuotaFailure } from './agentTankQuotaError';
+import { currentQuotaError, quotaStateLabel } from './agentTankQuotaError';
 
 export interface SummaryItem {
   name: string;
@@ -21,7 +21,7 @@ export function usageSummary(agents: AgentUsageData[], freshness: UsageFreshness
     const stateLabel = quotaStateLabel(agent);
     if (stateLabel) return [{ name: accountDisplayName(agent), stateLabel }];
     const staleTitle = freshness.rowTitle(agent.name);
-    if (currentQuotaError(agent) || (!agent.accountState && staleQuotaFailure(agent.name, staleTitle))) return [];
+    if (currentQuotaError(agent) || (!agent.accountState && freshness.rowFailure(agent.name))) return [];
     const metric = getPrimaryMetric(agent);
     return metric ? [{
       name: accountDisplayName(agent),
