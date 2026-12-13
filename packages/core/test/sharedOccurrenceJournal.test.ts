@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import knex from 'knex';
+import { compareShadowOwnership, type ShadowSnapshot } from '../src/intake/shadowOwnership.js';
 import {
     createSharedOccurrenceJournal, observeSharedOccurrence, type SharedOccurrence,
 } from '../src/intake/sharedOccurrenceJournal.js';
@@ -104,4 +105,28 @@ test('a failed transaction leaves no observation to suppress a retry', async t =
         throw new Error('injected rollback');
     }), /injected rollback/);
     assert.equal((await observeSharedOccurrence(second, comment())).outcome, 'recorded');
+});
+
+test('two observers compare the same pending occurrence without admitting or consuming it', async t => {
+    const { first, second } = await fixture(t);
+    const [poll, hook] = await Promise.all([observeSharedOccurrence(first, comment()), observeSharedOccurrence(second, comment())]);
+    const next = await observeSharedOccurrence(second, comment('18'));
+    const request = { agent: 'agent-a', model: 'm1' };
+    const a = { instance: 'A', incarnation: '1', ready: true, authorized: true, capabilities: [request] };
+    const b = { ...a, instance: 'B' };
+    const snapshot: ShadowSnapshot = {
+        state: 'idle', writesReconciled: true, head: poll.receipt, owner: null, pin: null, required: [request], peers: [a, b],
+    };
+    const candidate = { outcome: 'candidate', instance: 'A', incarnation: '1' };
+    assert.deepEqual(compareShadowOwnership(poll.receipt, snapshot), candidate);
+    assert.deepEqual(compareShadowOwnership(hook.receipt, { ...snapshot, peers: [b, a] }), candidate);
+    const held = { outcome: 'hold', reason: 'not-head' };
+    assert.deepEqual(compareShadowOwnership(next.receipt, snapshot), held);
+    const advanced = { ...snapshot, head: next.receipt };
+    assert.deepEqual(compareShadowOwnership(poll.receipt, advanced), held);
+    assert.deepEqual(compareShadowOwnership(next.receipt, advanced), candidate);
+    for (const patch of [{ lane: 'different' }, { occurrence: 'different' }, { sequence: 999 }]) {
+        assert.deepEqual(compareShadowOwnership({ ...poll.receipt, ...patch }, snapshot), held);
+    }
+    assert.deepEqual(await first('shared_occurrences').orderBy('sequence'), [poll.receipt, next.receipt]);
 });

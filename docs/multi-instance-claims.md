@@ -92,6 +92,27 @@ This module is not connected to intake. It stores identifiers only, not the
 evidence needed to recover an action. A receipt must **not** acknowledge
 delivery, suppress a task, or authorize a launch or GitHub mutation.
 
+### Shadow ownership comparison
+
+The [offline comparison](../packages/core/src/intake/shadowOwnership.ts)
+takes a receipt and a synthetic snapshot for its lane. Only a matching first
+unsettled receipt in an idle lane with reconciled writes can produce a
+candidate. The journal cannot determine settlement, so the fixture supplies
+the head explicitly. Replaying a receipt after the head advances cannot
+nominate a peer for the newer command.
+
+One ready, authorized instance must cover every requested agent/model pair.
+A pin narrows that set. An existing PR binding requires the exact owner
+incarnation, even when another instance is capable. A restart, partition,
+pin change or missing model cannot establish a safe handoff. No owner means
+**known unbound**; use an unknown lane state when evidence is missing.
+For unbound ties, instance ID order makes comparisons reproducible, not fair.
+
+These facts are test inputs, not peer claims or a new trust protocol.
+A candidate is not a grant. The comparison neither updates the journal nor
+runs in intake. Durable lane state, authenticated capability evidence,
+draining, handoff, leases and writer fencing are still required before rollout.
+
 ### Rollout boundary
 
 Leave single-instance repositories on today's path with no coordination call.
