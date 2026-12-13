@@ -4,6 +4,7 @@
  * pending, and the completion comment states the blocker instead of the
  * no-change text. Loaded lazily, only for runs whose workflow enables the option.
  */
+import { fixInstructions } from './ultrafixInstructionReport.js';
 import type { Logger } from 'pino';
 import { detectBlockerReport, TaskStates, type BlockerReport, type ClaudeCodeResponse, type CommentJobData, type UnprocessedComment, type WorkerStateManager } from '@propr/core';
 import type { ReviewFeedbackSelection } from '@propr/shared';
@@ -115,7 +116,7 @@ export async function settleBlockedFollowUp(input: BlockedFollowUpInput): Promis
     const outcome = await blockedRunOutcome(report, worktreePath, correlatedLogger);
     correlatedLogger.warn({ pullRequestNumber: ref.pullRequestNumber, uncommittedFiles: outcome.uncommittedFiles.length }, 'Agent reported a blocker; nothing will be committed or pushed');
 
-    const body = await buildBlockedCompletionComment(unprocessedComments, outcome, { llm, authorsText, taskUrl, addressedFeedback: requestedFeedback }, claudeResult);
+    const body = await buildBlockedCompletionComment(unprocessedComments, outcome, { llm, authorsText, taskUrl, addressedFeedback: requestedFeedback, instructions: fixInstructions(jobData) }, claudeResult);
     const { comment, delivery } = await deliverBlockerComment(input, body);
     if (input.handoffOwnershipLost()) throw new Error('Follow-up publication handoff ownership was lost before the blocked outcome was recorded');
     const recap = blockedRunRecap(outcome);

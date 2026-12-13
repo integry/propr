@@ -15,6 +15,8 @@
 # For Vibe support, also create:
 #   mkdir -p ~/.vibe
 #
+# For Grok Build support, create ~/.grok or run grok login --device-auth first.
+#
 # For Pi support, also create (or log in with `pi auth login <provider>` first):
 #   mkdir -p ~/.pi/agent
 #
@@ -102,12 +104,13 @@ services:
       # Mount agent credentials at the same path on both sides so the worker
       # can pass host-valid paths when spawning sibling agent containers.
       # IMPORTANT: Create any missing directories before starting:
-      #   mkdir -p ~/.claude ~/.codex ~/.gemini ~/.vibe ~/.pi/agent
+      #   mkdir -p ~/.claude ~/.codex ~/.gemini ~/.vibe ~/.grok ~/.pi/agent
       # Docker will create them as root-owned if they do not exist.
       - ${HOME:?HOME must be set}/.claude:${HOME:?HOME must be set}/.claude
       - ${HOME:?HOME must be set}/.gemini:${HOME:?HOME must be set}/.gemini
       - ${HOME:?HOME must be set}/.codex:${HOME:?HOME must be set}/.codex
       - ${HOME:?HOME must be set}/.vibe:${HOME:?HOME must be set}/.vibe:ro
+      - ${HOME:?HOME must be set}/.grok:${HOME:?HOME must be set}/.grok:rw
       # Pi agent dir: agent containers mount it writable through the host
       # daemon for OAuth refresh write-back; the app only needs to see it.
       - ${HOME:?HOME must be set}/.pi/agent:${HOME:?HOME must be set}/.pi/agent:ro
@@ -137,6 +140,7 @@ services:
       # Requires docker-compose.opencode.yml to mount this host path for OpenCode.
       - OPENCODE_CONFIG_PATH=${HOME:?HOME must be set}/.config/opencode
       - VIBE_CONFIG_PATH=${HOME:?HOME must be set}/.vibe
+      - GROK_CONFIG_PATH=${HOME:?HOME must be set}/.grok
       - PI_CONFIG_PATH=${HOME:?HOME must be set}/.pi/agent
       - PROPR_MANAGED_CREDENTIALS_DIR=${HOME:?HOME must be set}/.propr/agent-credentials
       # Optional override for the encrypted OAuth credential collected through
@@ -169,6 +173,7 @@ services:
       - ${HOME:?HOME must be set}/.gemini:${HOME:?HOME must be set}/.gemini
       - ${HOME:?HOME must be set}/.codex:${HOME:?HOME must be set}/.codex
       - ${HOME:?HOME must be set}/.vibe:${HOME:?HOME must be set}/.vibe:ro
+      - ${HOME:?HOME must be set}/.grok:${HOME:?HOME must be set}/.grok:rw
       # Pi agent dir: agent containers mount it writable through the host
       # daemon for OAuth refresh write-back; the app only needs to see it.
       - ${HOME:?HOME must be set}/.pi/agent:${HOME:?HOME must be set}/.pi/agent:ro
@@ -197,6 +202,7 @@ services:
       # Requires docker-compose.opencode.yml to mount this host path for OpenCode.
       - OPENCODE_CONFIG_PATH=${HOME:?HOME must be set}/.config/opencode
       - VIBE_CONFIG_PATH=${HOME:?HOME must be set}/.vibe
+      - GROK_CONFIG_PATH=${HOME:?HOME must be set}/.grok
       - PI_CONFIG_PATH=${HOME:?HOME must be set}/.pi/agent
       - PROPR_MANAGED_CREDENTIALS_DIR=${HOME:?HOME must be set}/.propr/agent-credentials
       - PROPR_CONTAINERIZED=1
@@ -265,6 +271,7 @@ services:
       - ${HOME:?HOME must be set}/.gemini:${HOME:?HOME must be set}/.gemini:ro
       - ${HOME:?HOME must be set}/.codex:${HOME:?HOME must be set}/.codex:ro
       - ${HOME:?HOME must be set}/.vibe:${HOME:?HOME must be set}/.vibe:ro
+      - ${HOME:?HOME must be set}/.grok:${HOME:?HOME must be set}/.grok:ro
       # Pi agent dir: agent containers mount it writable through the host
       # daemon for OAuth refresh write-back; the app only needs to see it.
       - ${HOME:?HOME must be set}/.pi/agent:${HOME:?HOME must be set}/.pi/agent:ro
@@ -296,6 +303,7 @@ services:
       # Requires docker-compose.opencode.yml to mount this host path for OpenCode.
       - OPENCODE_CONFIG_PATH=${HOME:?HOME must be set}/.config/opencode
       - VIBE_CONFIG_PATH=${HOME:?HOME must be set}/.vibe
+      - GROK_CONFIG_PATH=${HOME:?HOME must be set}/.grok
       - PI_CONFIG_PATH=${HOME:?HOME must be set}/.pi/agent
       - PROPR_MANAGED_CREDENTIALS_DIR=${HOME:?HOME must be set}/.propr/agent-credentials
       - PROPR_CONTAINERIZED=1

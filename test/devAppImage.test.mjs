@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import { parse } from 'yaml';
+import { promoteDevImages, stageDevImage } from '../scripts/publish-dev-images.mjs';
 import {
+  DEV_REPOSITORIES,
   DEV_TAGS_KEPT,
   DEV_WORKFLOW_NAME,
   classifyCommitCi,
@@ -200,9 +202,31 @@ test('the decide job can read the PR and its check runs', () => {
   assert.doesNotMatch(read('.github/workflows/dev-app-image.yml'), /After the nightly test suite/);
 });
 
-test('a build publishes dev-<full sha> and the moving dev tag of propr/app only', () => {
-  assert.deepEqual(devImageTags(HEAD), [`docker.io/propr/app:dev-${HEAD}`, 'docker.io/propr/app:dev']);
+test('a previous app-only publication is backfilled once without bypassing daily or CI gates', async () => {
+  const snapshot = [{ name: 'dev', digest: 'abc', tag_last_pushed: '2026-12-10T01:00:00Z' },
+    { name: `dev-${HEAD}`, digest: 'abc' }];
+  async function checkBackfill({ complete = false, day = 11, pulls } = {}) {
+    const github = decideFetch({ pulls });
+    const fetchImpl = async url => {
+      if (!url.startsWith('https://hub.docker.com/')) return github.fetchImpl(url);
+      const missing = !complete && url.includes('/agent/');
+      return Response.json({ results: missing ? [] : snapshot });
+    };
+    return decideCommand({ fetchImpl, env: decideEnv, now: () => Date.UTC(2026, 11, day, 12) });
+  }
+  assert.equal((await checkBackfill()).publish, true);
+  assert.equal((await checkBackfill({ day: 10 })).publish, false);
+  assert.equal((await checkBackfill({ pulls: [] })).publish, false);
+  assert.equal((await checkBackfill({ complete: true })).publish, false);
+});
+
+test('the only publication targets are dev-<full sha> and dev in the four Docker runtime repositories', () => {
+  assert.deepEqual(DEV_REPOSITORIES, ['agent', 'ui', 'docs', 'app']);
+  for (const name of DEV_REPOSITORIES) {
+    assert.deepEqual(devImageTags(HEAD, name), [`docker.io/propr/${name}:dev-${HEAD}`, `docker.io/propr/${name}:dev`]);
+  }
   assert.throws(() => devImageTags('abc1234'), /full lowercase 40-character/);
+  assert.throws(() => devImageTags(HEAD, 'launcher'), /Unknown dev repository/);
 });
 
 test('the last dev build is the dev-<sha> tag that shares the moving tag\'s digest', () => {
@@ -240,14 +264,16 @@ test('prune deletes only the selected dev-<sha> tags through the Docker Hub API'
     if (url.endsWith('/users/login')) return Response.json({ token: 'jwt' });
     if (init.method === 'DELETE') {
       assert.equal(init.headers.Authorization, 'Bearer jwt');
-      deleted.push(url.split('/tags/')[1].replace(/\/$/, ''));
+      const [, repo, tag] = /propr\/(\w+)\/tags\/([^/]+)\//.exec(url);
+      deleted.push(`${repo}:${tag}`);
       return new Response(null, { status: 204 });
     }
     return Response.json({ results: [...tenTags(), { name: '0.9.4' }, { name: 'latest' }], next: null });
   };
   const pruned = await pruneDevTags({ fetchImpl, username: 'u', password: 'p', log: () => undefined });
   assert.deepEqual(deleted, pruned);
-  assert.equal(pruned.length, 3);
+  assert.equal(pruned.length, 12);
+  assert.ok(pruned.slice(0, 3).every(name => name.startsWith('app:')));
   await assert.rejects(pruneDevTags({ fetchImpl }), /DOCKERHUB_USERNAME/);
 });
 
@@ -264,17 +290,49 @@ test('the workflow runs nightly and on dispatch, and publishes only after decide
   assert.ok(workflow.jobs.decide.steps.some(step => /dev-app-image\.mjs decide/.test(step.run ?? '')));
 });
 
-test('the workflow reuses the release build for the app image only, on linux/amd64, then prunes', () => {
-  const steps = workflow.jobs.publish.steps;
-  const build = steps.find(step => step.id === 'build');
-  assert.match(build.run, /\.\/scripts\/build-images\.sh --sha-only --only app --platform linux\/amd64/);
+test('an interrupted run cannot prune an agent still referenced by a retained app', async () => {
+  const deleted = [];
+  const fetchImpl = async (url, init = {}) => {
+    if (url.endsWith('/users/login')) return Response.json({ token: 'jwt' });
+    if (init.method === 'DELETE') {
+      deleted.push(url);
+      return new Response(null, { status: 204 });
+    }
+    const results = tenTags();
+    if (url.includes('/agent/')) results[9].last_updated = '2026-11-01T00:00:00Z';
+    return Response.json({ results });
+  };
+  await pruneDevTags({ fetchImpl, username: 'u', password: 'p', log: () => undefined });
+  assert.ok(deleted.some(url => url.includes('/agent/')));
+  assert.ok(!deleted.some(url => url.includes(`dev-${sha(9)}`)));
+});
+
+test('the workflow isolates agent smoke from credentials and promotes app only after its companions', () => {
+  const { companions, publish } = workflow.jobs;
+  assert.equal(companions.needs, 'decide');
+  assert.equal(companions.if, publish.if);
+  assert.deepEqual(companions.strategy.matrix.images, ['agent', 'ui,docs']);
+  assert.deepEqual(publish.needs, ['decide', 'companions']);
+  const build = companions.steps.find(step => step.env?.IMAGES && step.env.GIT_SHA);
+  assert.match(build.run, /--sha-only --only "\$IMAGES" --platform linux\/amd64/);
   assert.equal(build.env.PROPR_BUILD_CHANNEL, 'dev');
-  assert.match(build.run, /BUILD_DATE=/);
-  const text = read('.github/workflows/dev-app-image.yml');
-  assert.doesNotMatch(text, /--only [^\n]*agent|propr\/agent/);
-  const push = steps.find(step => /docker push/.test(step.run ?? ''));
-  assert.ok(push.run.indexOf('docker push "$IMMUTABLE"') < push.run.indexOf('docker push "$MOVING"'), 'dev-<sha> is pushed before dev moves');
-  assert.ok(steps.findIndex(step => /dev-app-image\.mjs prune/.test(step.run ?? '')) > steps.indexOf(push));
+  const smoke = companions.steps.findIndex(step => step.run?.includes('smoke-test-preview-agent-image.sh'));
+  assert.ok(smoke > companions.steps.indexOf(build));
+  assert.equal(companions.steps[smoke].if, "matrix.images == 'agent'");
+  assert.ok(smoke < companions.steps.findIndex(step => step.env?.DOCKERHUB_TOKEN));
+  const app = publish.steps.find(step => step.id === 'build');
+  assert.match(app.run, /--sha-only --only app --platform linux\/amd64/);
+  assert.equal(app.env.PROPR_BUILD_CHANNEL, 'dev');
+  assert.equal(app.env.GIT_SHA, build.env.GIT_SHA);
+  const promotion = publish.steps.findIndex(step => step.run?.includes('publish-dev-images.mjs promote'));
+  assert.ok(promotion > publish.steps.indexOf(app));
+  const upload = companions.steps.find(step => step.uses?.startsWith('actions/upload-artifact@'));
+  const download = publish.steps.find(step => step.uses?.startsWith('actions/download-artifact@'));
+  assert.ok(companions.steps.indexOf(upload) > companions.steps.findIndex(step => step.run?.includes('publish-dev-images.mjs stage')));
+  assert.ok(publish.steps.indexOf(download) < promotion);
+  assert.equal(upload.with.path, `${download.with.path}/*.json`);
+  assert.equal(download.with['merge-multiple'], true);
+  assert.ok(publish.steps.findIndex(step => step.run?.includes('dev-app-image.mjs prune')) > promotion);
 });
 
 test('the app image records the build channel, commit and date', () => {
@@ -288,4 +346,126 @@ test('the app image records the build channel, commit and date', () => {
   assert.match(script, /"--build-arg" "PROPR_BUILD_CHANNEL=\$PROPR_BUILD_CHANNEL"/);
   assert.match(script, /"--build-arg" "PROPR_BUILD_SHA=\$GIT_SHA"/);
   assert.match(script, /"--build-arg" "PROPR_BUILD_DATE=\$BUILD_DATE"/);
+});
+
+function fakeRegistry() {
+  const tags = new Map();
+  const writes = [];
+  const labels = {
+    'org.opencontainers.image.source': 'https://github.com/integry/propr',
+    'org.opencontainers.image.revision': HEAD,
+    'dev.propr.agent-bundle': 'true', 'dev.propr.channel': 'dev',
+  };
+  function run(...args) {
+    if (args[0] === 'image' && args[1] === 'inspect') {
+      const name = /propr\/(\w+)[:@]/.exec(args.at(-1))[1];
+      const titles = { app: 'ProPR App', ui: 'ProPR Web UI', docs: 'ProPR Docs', agent: 'ProPR Agent Runtime' };
+      return JSON.stringify({ Os: 'linux', Architecture: 'amd64',
+        Config: { Labels: { 'org.opencontainers.image.title': titles[name], ...labels } } });
+    }
+    if (args[0] === 'buildx' && args[2] === 'inspect') {
+      const ref = args[3];
+      if (!tags.has(ref)) throw Object.assign(new Error('missing'), { stderr: `ERROR: ${ref}: not found` });
+      return tags.get(ref);
+    }
+    if (args[0] === 'tag' || args[0] === 'pull') return '';
+    if (args[0] === 'push') {
+      writes.push(args[1]);
+      tags.set(args[1], `sha256:${String(writes.length).repeat(64)}`);
+      return '';
+    }
+    if (args[0] === 'buildx' && args[2] === 'create') {
+      const target = args[args.indexOf('--tag') + 1];
+      assert.ok(args.includes('--prefer-index=false'));
+      writes.push(target);
+      tags.set(target, args.at(-1).split('@')[1]);
+      return '';
+    }
+    throw new Error(`Unexpected docker ${args}`);
+  }
+  return { tags, writes, labels, run };
+}
+
+function stagedReceipts(run, names = DEV_REPOSITORIES) {
+  return Object.fromEntries(names.map(name => [name, { name, sha: HEAD, digest: stageDevImage(HEAD, name, run) }]));
+}
+
+test('no moving tags change until every immutable image exists; a retry keeps the original digest', () => {
+  const { run, tags, writes } = fakeRegistry();
+  const receipts = stagedReceipts(run, ['agent', 'ui', 'docs']);
+  assert.throws(() => promoteDevImages(HEAD, receipts, run), /will not promote a partial build/);
+  assert.equal(writes.length, 3);
+  Object.assign(receipts, stagedReceipts(run, ['app']));
+  const staged = [...writes];
+  for (const name of DEV_REPOSITORIES) stageDevImage(HEAD, name, run);
+  assert.deepEqual(writes, staged);
+  promoteDevImages(HEAD, receipts, run);
+  assert.deepEqual(writes, [...staged, ...DEV_REPOSITORIES.map(name => devImageTags(HEAD, name)[1])]);
+  assert.equal(writes.at(-1), 'docker.io/propr/app:dev');
+  for (const name of DEV_REPOSITORIES) {
+    const [immutable, moving] = devImageTags(HEAD, name);
+    assert.equal(tags.get(moving), tags.get(immutable));
+  }
+  promoteDevImages(HEAD, receipts, run);
+  assert.equal(writes.length, 8, 'an idempotent retry leaves the entire publication untouched');
+});
+
+test('a mismatched source/channel or a registry authorization error never triggers a push', () => {
+  const { run, labels, writes } = fakeRegistry();
+  for (const key of Object.keys(labels)) {
+    const valid = labels[key];
+    labels[key] = 'wrong';
+    assert.throws(() => stageDevImage(HEAD, 'agent', run), /Not the expected/);
+    labels[key] = valid;
+  }
+  assert.throws(() => stageDevImage(HEAD, 'agent', (...args) => {
+    if (args[0] === 'buildx') throw Object.assign(new Error('denied'), { stderr: 'unauthorized: manifest unknown' });
+    return run(...args);
+  }), /denied/);
+  assert.deepEqual(writes, []);
+});
+
+test('a stale Hub listing cannot cause an advertised snapshot to be pruned', async () => {
+  const fetchImpl = async (url, init = {}) => {
+    if (url.endsWith('/users/login')) return Response.json({ token: 'jwt' });
+    assert.notEqual(init.method, 'DELETE');
+    return Response.json({ results: url.includes('/agent/') ? [] : tenTags() });
+  };
+  assert.deepEqual(await pruneDevTags({ fetchImpl, username: 'u', password: 'p',
+    expectedSha: sha(10), log: () => undefined }), []);
+});
+
+test('a failed companion promotion leaves app:dev in place and the retry completes the same snapshot', () => {
+  const { run, tags } = fakeRegistry();
+  const receipts = stagedReceipts(run);
+  const [app, pointer] = devImageTags(HEAD);
+  const previous = `sha256:${'c'.repeat(64)}`;
+  tags.set(pointer, previous);
+  assert.throws(() => promoteDevImages(HEAD, receipts, (...args) => {
+    if (args[2] === 'create' && args.includes('docker.io/propr/ui:dev')) throw new Error('interrupted');
+    return run(...args);
+  }), /interrupted/);
+  assert.equal(tags.get(pointer), previous);
+  promoteDevImages(HEAD, receipts, run);
+  assert.equal(tags.get(pointer), tags.get(app));
+});
+
+test('retagging any staged immutable image aborts before the first moving tag changes', () => {
+  for (const name of DEV_REPOSITORIES) {
+    const { run, tags, writes } = fakeRegistry();
+    const receipts = stagedReceipts(run);
+    const [immutable] = devImageTags(HEAD, name);
+    tags.set(immutable, `sha256:${'f'.repeat(64)}`);
+    assert.throws(() => promoteDevImages(HEAD, receipts, run), /missing or changed/);
+    assert.deepEqual(writes, DEV_REPOSITORIES.map(repo => devImageTags(HEAD, repo)[0]));
+  }
+});
+
+test('missing or wrong-revision receipts cannot authorize promotion', () => {
+  const { run, writes } = fakeRegistry();
+  const receipts = stagedReceipts(run);
+  for (const app of [undefined, { ...receipts.app, name: 'agent' }, { ...receipts.app, sha: sha(9) }]) {
+    assert.throws(() => promoteDevImages(HEAD, { ...receipts, app }, run), /missing or changed/);
+  }
+  assert.equal(writes.length, 4);
 });

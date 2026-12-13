@@ -70,6 +70,12 @@ export const SETTINGS_CATALOG: SettingEntry[] = [
     description: 'Maximum automatic merge-conflict resolution attempts per pull request in a rolling 24-hour window (1-50, default 3). Explicit /merge comments are unaffected.',
   },
   {
+    ...execution('automation.ultrafix_independent', 'Pin independent reviewer and fixer models for Ultrafix', '', ['ultrafix_independent', 'review', 'fix', 'pin', 'strict']),
+    ui: undefined,
+    reason: NOT_IN_SETTINGS_UI,
+    description: 'Resolve independent physical reviewer and fixer models at loop start; stop rather than substituting a model.',
+  },
+  {
     ...execution('automation.followup_requires_assignment', 'Follow-ups only from assigned users', 'Settings → Workflow & PR rules → Repository defaults', ['followup_requires_assignment', 'assignment', 'assignee', 'follow-up']),
     description: 'When on, only users assigned to a task may start follow-up work on it by commenting. Has no effect on a task nobody is assigned to.',
   },
@@ -83,6 +89,9 @@ export const SETTINGS_CATALOG: SettingEntry[] = [
     reason: 'Experimental; off by default. Each summary update is an LLM call on the summarization model.' },
   execution('models.model_reasoning_level', 'Model reasoning level', 'Settings → AI models & reasoning → Model selection', ['model_reasoning_level']),
   execution('review.model', 'Pull request review model', 'Settings → AI models & reasoning → PR review', ['pr_review_model']),
+  { ...execution('review.use_panel', 'Use multi-agent review panel for /review', 'Settings → AI models & reasoning → PR review', ['pr_review_use_panel', 'multi-agent review', 'review panel']),
+    description: 'When true, plain /review commands use the configured multi-agent review panel (ultrafix_review_panel_size, ultrafix_review_models / Synthetic pool, and ultrafix_review_exclude_author) instead of a single reviewer.',
+    reason: 'Boolean, default false.' },
   execution('review.prompt', 'Pull request review prompt', 'Settings → AI models & reasoning → PR review', ['pr_review_prompt', 'review prompt', 'review guidance']),
   execution('review.context_enabled', 'Pull request review context', 'Settings → AI models & reasoning → PR review context', ['pr_review_context_enabled']),
   execution('review.context_model', 'Pull request review context model', 'Settings → AI models & reasoning → PR review context', ['pr_review_context_model']),

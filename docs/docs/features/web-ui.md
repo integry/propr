@@ -45,7 +45,9 @@ Planner Studio is covered step by step in the [Planner Studio tutorial](../tutor
 
 ## Tasks
 
-**Tasks** (`/tasks`) is a triage console with status, repository and search filters and live updates. Each row is one task (a PR or an issue) with its repository, status, agent, duration, last update and review score; the newest run's type and outcome sit under the title, and a run-count chip summarizes earlier runs. A task whose PR merged shows **Merged**. Twenty-five tasks fit on a page.
+**Tasks** (`/tasks`) is a live triage console. Use the status views to move between all tasks, work that needs attention, active work, completed runs, failures, and waiting work. Search by task title or use the repository and assignee filters. On a wide list, **Columns** lets you choose which metadata to show; enable **Assignees** to add it to the table. On phones, task cards keep the status, latest outcome, and key metadata together without a wide table.
+
+Each row is one task (a PR or an issue). The newest run’s type and outcome appear below the title, and the short run history near the reference shows earlier outcomes. **Completed** means the run finished; a completed review can still report blockers. A task whose PR merged shows **Merged**. Twenty-five tasks fit on a page.
 
 On screens 1280px and wider, selecting a task opens its details in a right-hand pane and adds `?task=<id>` to the URL, so a reload keeps both the task and the filters. `j`/`k` or the arrow keys move between rows; `Esc` or **Close** closes the pane, and **Open full page** opens `/tasks/:id`. On narrower screens a click opens the full page directly. Titles are real links, so Ctrl/Cmd-click opens a task in a new tab.
 

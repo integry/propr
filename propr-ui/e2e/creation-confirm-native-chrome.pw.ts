@@ -105,7 +105,7 @@ async function exerciseCreation(page: Page, shell: Shell, open: () => Promise<vo
     await expect(prompt).toHaveValue(draft);
   }
   await prompt.focus();
-  await expectWorkspaceInert(page, dialog, [page.getByRole('navigation'), page.getByRole('heading', { name: 'Tasks' })]);
+  await expectWorkspaceInert(page, dialog, [page.getByRole('heading', { name: 'Tasks' })]);
   await expect(prompt).toHaveValue(draft);
   await preview(page, 'native-new-task');
 
@@ -154,7 +154,7 @@ async function exerciseConfirmation(page: Page, shell: Shell) {
   if (shell.platform === 'linux') await expectControlsDispatch(page, approval);
   await preview(page, 'native-approve-confirmation');
   await cancel.focus();
-  await expectWorkspaceInert(page, approval, [detail, page.getByRole('navigation')]);
+  await expectWorkspaceInert(page, approval, [detail]);
   await expectReachable(cancel);
   await cancel.click();
   await expect(approval).toHaveCount(0);

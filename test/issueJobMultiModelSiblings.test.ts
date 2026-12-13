@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { after, beforeEach, mock, test } from 'node:test';
 import type { Job } from 'bullmq';
 import type { IssueJobData } from '@propr/core';
+import { createNoChangeCompletionStoreDouble } from './fixtures/noChangeCompletionStoreDouble.js';
 
 process.env.PROPR_DEMO_MODE = 'true';
 const core = await import('@propr/core');
@@ -9,6 +10,7 @@ const log = { info() {}, debug() {}, warn() {}, error() {} };
 
 interface StoredTask { state: string; terminalReason?: string; reason?: string }
 const tasks = new Map<string, StoredTask>();
+const redis = createNoChangeCompletionStoreDouble();
 let liveLabels: string[] = [];
 let labelWithdrawalDetected = true;
 const ran: string[] = [];
@@ -77,7 +79,7 @@ await mock.module('../src/jobs/issueJob/index.js', { namedExports: {
 const workflowJobs = await import('../src/jobs/repositoryWorkflow.js');
 await mock.module('../src/jobs/repositoryWorkflow.js', { namedExports: { ...workflowJobs, prepareRepositoryWorkflow: async () => undefined } });
 await mock.module('../src/jobs/issueJob/config.js', { namedExports: {
-  redisClient: { eval: async () => 1, get: async () => null, set: async () => 'OK', hgetall: async () => ({}) },
+  redisClient: redis,
   DEFAULT_MODEL_NAME: 'model', getPrimaryProcessingLabels: async () => ['AI'], getPrLabel: async () => 'PR',
 } });
 const { processGitHubIssueJob } = await import('../src/jobs/processGitHubIssueJob.js');
@@ -99,7 +101,29 @@ function childJob(modelName: string, extra: Partial<IssueJobData> = {}, dispatch
 }
 
 beforeEach(() => {
+  redis.clear();
   tasks.clear(); ran.length = 0; nestings.length = 0; liveLabels = ['AI']; labelWithdrawalDetected = true;
+});
+
+test('a single-model rate-limit retry cannot use the sibling exception after done, including pre-upgrade jobs', async () => {
+  liveLabels = ['AI-done'];
+  for (const [model, extra] of [['legacy', {}], ['single', { hasDispatchSibling: false }]] as const) {
+    const result = await processGitHubIssueJob(childJob(model, { isRetryFromRateLimit: true, ...extra }));
+    assert.equal(result.status, 'skipped');
+    assert.equal(tasks.get('task-' + model)?.terminalReason, 'skipped_issue_done');
+  }
+  assert.deepEqual(ran, []);
+});
+
+test('a delayed model may resume after completion by its own request but not by a later one', async () => {
+  const first = childJob('model-a', { hasDispatchSibling: true, triggeringLabel: 'AI' });
+  assert.equal((await processGitHubIssueJob(first)).status, 'processed');
+  const retry = (name: string) => childJob(name, { hasDispatchSibling: true, triggeringLabel: 'AI', isRetryFromRateLimit: true });
+  assert.equal((await processGitHubIssueJob(retry('model-b'))).status, 'processed');
+  liveLabels = ['AI'];
+  assert.equal((await processGitHubIssueJob(childJob('next', { correlationId: 'newer', triggeringLabel: 'AI' }))).status, 'processed');
+  assert.equal((await processGitHubIssueJob(retry('model-c'))).status, 'skipped');
+  assert.deepEqual(ran, ['model-a', 'model-b', 'next']);
 });
 
 test('with concurrency 1, models of one request still run after the first labels the issue done', async () => {
@@ -183,6 +207,7 @@ test('a retried dispatch whose first child already finished the issue still runs
   failNextAdd = true;
   await assert.rejects(handleDispatchWithDeps(dispatcherAttempt(), deps), /redis connection lost/);
   assert.deepEqual([...queued.keys()], ['issue-o-r-7-claude-model-a-main'], 'only the first child was accepted');
+  assert.equal(queued.values().next().value?.data.hasDispatchSibling, true);
   // The accepted child finishes and labels the issue done before the dispatcher retries.
   assert.equal((await runChild('issue-o-r-7-claude-model-a-main')).status, 'processed');
   assert.ok(liveLabels.includes('AI-done'));
@@ -223,6 +248,7 @@ test('an issue created by an orchestrating goal carries its parent link from the
   const dispatcher = { id: 'dispatch-goal', name: 'processGitHubIssue', data: { repoOwner: 'o', repoName: 'r', number: 7, correlationId: 'submission' }, updateData: async () => undefined } as unknown as Job<IssueJobData>;
   await handleDispatchWithDeps(dispatcher, deps);
   const [child] = [...queued.values()];
+  assert.equal(child.hasDispatchSibling, false);
   assert.equal(child.agentAdmissionParent, core.goalParentScope(nonce));
   assert.equal((await processGitHubIssueJob({ id: 'child', data: child, updateData: async () => undefined, updateProgress: async () => undefined } as unknown as Job<IssueJobData>)).status, 'processed');
   assert.deepEqual(nestings, [{ parent: core.goalParentScope(nonce) }], 'the task runs on behalf of the goal session');
@@ -285,4 +311,5 @@ test('the versioned matrix takes the durable publication path, never legacy queu
   assert.deepEqual(await handleDispatchWithDeps(dispatcher, deps), { status: 'dispatched', jobsEnqueued: 2, issueNumber: 7 });
   assert.deepEqual(rows.map(row => row.modelName).sort(), ['model-a', 'model-b']);
   assert.ok(rows.every(row => row.dispatchId === 'dispatch-durable'));
+  assert.ok(rows.every(row => row.hasDispatchSibling));
 });

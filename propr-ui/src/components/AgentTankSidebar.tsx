@@ -9,8 +9,6 @@ import {
   accountDisplayName,
   accountStatusLabel,
   getProviderRank,
-  getStatusColor,
-  getTextColor,
   type UsageMetric,
 } from './agentTankMetrics';
 import { SIDEBAR_ICON_STROKE_WIDTH, SIDEBAR_ICON_STROKE_CLASS } from './icons/sidebarIconStroke';
@@ -20,7 +18,8 @@ import { noteAgentTankUsageEnabled } from './usageHistory/useUsageMetricHistory'
 import { describeFreshness, useMinuteClock, type UsageFreshness } from './agentTankUsageFreshness';
 import { UsageLoadingPlaceholder } from './AgentTankUsagePlaceholder';
 import { useRememberUsageShown } from './agentTankUsageShown';
-import { AgentRowStatus } from './AgentTankRowStatus';
+import { AgentRowStatus, UsageGauge } from './AgentTankRowStatus';
+import { rowQuotaErrorDetail } from './agentTankQuotaError';
 import { usageSummary, usageSummaryTitle } from './agentTankSummaryItems';
 import { UsageSummaryItems } from './AgentTankUsageSummary';
 
@@ -65,41 +64,29 @@ function defaultExpansion(agents: AgentUsageData[], expandAll: boolean): Set<str
     : new Set();
 }
 
-interface MetricRowProps {
-  metric: UsageMetric;
-  compact?: boolean;
-}
-
-// Compact rows (the expanded tree children) use a fixed 20px height rather
-// than padding so every child of the threading rail has a known center line.
-//
-// Capacity tracks are a shared w-14 (56px) everywhere so equal percentages
-// paint equal pixels across rows. The fill's width is pure math from the
-// datum (`${percent}%` of the track); only the track's outer pill is rounded —
-// the fill itself is a clipped rectangle, because rounding a few-px-wide fill
-// into its own pill would erase the visible difference between single-digit
-// values (at 56px, 8% / 12% / 17% must resolve as 4.5 / 6.7 / 9.5px).
-const MetricRow: React.FC<MetricRowProps> = ({ metric, compact = false }) => (
-  <div className={`flex min-w-0 items-center gap-2 ${compact ? 'h-5' : 'py-1'}`}>
+const MetricRow: React.FC<{ metric: UsageMetric }> = ({ metric }) => (
+  <div className="flex min-h-5 min-w-0 items-center gap-1.5 touch:min-h-11">
     <span
-      className="min-w-0 max-w-[100px] flex-1 truncate text-[10px] text-gray-500"
+      className="min-w-0 flex-1 text-[11px] leading-snug text-slate-600 [overflow-wrap:anywhere]"
       title={getMetricTooltip(metric)}
     >
       {metric.displayLabel ?? metric.label}
     </span>
-    <div className="flex flex-none items-center gap-1">
-      <div className="h-1.5 w-14 flex-none overflow-hidden rounded-full bg-gray-200">
-        <div
-          className={`h-full ${getStatusColor(metric.percent)}`}
-          style={{ width: `${Math.min(100, metric.percent)}%` }}
-        />
-      </div>
-      <span className={`text-[10px] font-medium leading-none w-7 text-right ${getTextColor(metric.percent)}`}>
-        {metric.percent}%
-      </span>
-    </div>
+    <UsageGauge percent={metric.percent} />
   </div>
 );
+
+const RowChevron: React.FC<{ expanded: boolean }> = ({ expanded }) => {
+  const Icon = expanded ? ChevronDown : ChevronRight;
+  return <Icon className={`${SIDEBAR_ICON_STROKE_CLASS} w-3 h-3 text-slate-500`} strokeWidth={SIDEBAR_ICON_STROKE_WIDTH} />;
+};
+
+// Why an expanded row's quota could not be fetched.
+const RowQuotaError: React.FC<{ expanded: boolean; detail?: string }> = ({ expanded, detail }) => expanded && detail ? (
+  <p className="mt-1 pl-[22px] text-[10px] leading-snug text-red-600/90" data-testid="usage-row-error">
+    {detail}
+  </p>
+) : null;
 
 interface AgentRowProps {
   agent: AgentUsageData;
@@ -113,15 +100,36 @@ interface AgentRowProps {
   staleTitle?: string;
 }
 
-export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, collapsible = true, staleTitle: stale }) => {
-  const metrics = getAllMetrics(agent);
-  const primaryMetric = getPrimaryMetric(agent);
-  // Every provider with usage data is the same kind of node — an accordion
-  // parent whose children are its metric rows — so every one of them gets a
-  // chevron, even with a single child. A provider must never look like a
-  // parent yet lack the parent's affordance. Only error-only rows (which
-  // render a status instead of data) are inert.
-  const expandable = collapsible && metrics.length > 0;
+function accountProvider(agent: AgentUsageData): string {
+  return agent.accountProvider ?? agent.name;
+}
+
+function providerHeaderClass(expandable: boolean, fullTrack: boolean): string {
+  const base = 'relative flex min-w-0 items-center gap-1';
+  if (!expandable) return base;
+  const interaction = 'cursor-pointer rounded touch:min-h-11 hover:bg-slate-900/5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-slate-400';
+  return `${base} ${interaction}${fullTrack ? ' pb-3' : ''}`;
+}
+
+// Button semantics for a row header that toggles its accordion; a row that
+// cannot expand gets none, so it is not focusable or announced as a button.
+function rowToggleProps(expandable: boolean, expanded: boolean, onToggle: () => void): React.HTMLAttributes<HTMLDivElement> {
+  if (!expandable) return {};
+  return {
+    onClick: onToggle,
+    role: 'button',
+    tabIndex: 0,
+    'aria-expanded': expanded,
+    onKeyDown: event => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        onToggle();
+      }
+    },
+  };
+}
+
+function usageTreeRows(metrics: UsageMetric[]) {
   // Grouped metrics get a sub-header row each time their pool changes; their
   // rows are indented one step under it.
   const children: Array<{ group?: string; metric?: UsageMetric }> = [];
@@ -131,48 +139,56 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, c
     }
     children.push({ metric });
   });
+  return children;
+}
+
+export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, collapsible = true, staleTitle: stale }) => {
+  const metrics = getAllMetrics(agent);
+  const primaryMetric = getPrimaryMetric(agent);
+  const quotaErrorDetail = rowQuotaErrorDetail(agent, stale);
+  // Every provider with usage data or a quota error is the same kind of node —
+  // an accordion parent — so every one of them gets a chevron, even with a
+  // single child. Clicking a failing provider reveals why its quota could not
+  // be fetched. A provider must never look like a parent yet lack the parent's
+  // affordance.
+  const expandable = collapsible && (metrics.length > 0 || Boolean(quotaErrorDetail));
+  const fullTrack = expandable && !expanded && !agent.error && !quotaErrorDetail && agent.authError !== 'expired';
+  const children = usageTreeRows(metrics);
 
   if (!primaryMetric && !agent.error && !accountStatusLabel(agent)) return null;
 
   const displayName = accountDisplayName(agent);
+  const rowTitle = quotaErrorDetail ?? stale;
 
   return (
     <div
-      className={`min-w-0 py-1 ${stale ? 'opacity-50 grayscale' : ''}`}
+      className={`min-w-0 py-1 ${stale && !quotaErrorDetail ? 'opacity-50 grayscale' : ''}`}
       data-stale={stale ? 'true' : undefined}
-      title={stale}
+      title={rowTitle}
     >
       <div
-        className={`flex min-w-0 items-center gap-1 ${expandable ? 'cursor-pointer rounded hover:bg-slate-900/5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-slate-400' : ''}`}
-        onClick={expandable ? onToggle : undefined}
-        role={expandable ? 'button' : undefined}
-        tabIndex={expandable ? 0 : undefined}
-        aria-expanded={expandable ? expanded : undefined}
-        onKeyDown={expandable ? event => {
-          if (event.key === 'Enter' || event.key === ' ') {
-            event.preventDefault();
-            onToggle();
-          }
-        } : undefined}
+        className={providerHeaderClass(expandable, fullTrack)}
+        {...rowToggleProps(expandable, expanded, onToggle)}
       >
-        <div className="flex min-w-0 flex-1 items-center gap-1.5 text-gray-600">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 text-slate-800">
           {/* Fixed-size chevron slot keeps provider icons and labels on the same
-              vertical axis; error-only rows leave the slot empty. */}
+              vertical axis. */}
           <span className="flex h-3.5 w-3.5 flex-none items-center justify-center">
-            {expandable && (
-              expanded
-                ? <ChevronDown className={`${SIDEBAR_ICON_STROKE_CLASS} w-3 h-3 text-gray-400`} strokeWidth={SIDEBAR_ICON_STROKE_WIDTH} />
-                : <ChevronRight className={`${SIDEBAR_ICON_STROKE_CLASS} w-3 h-3 text-gray-400`} strokeWidth={SIDEBAR_ICON_STROKE_WIDTH} />
-            )}
+            {expandable && <RowChevron expanded={expanded} />}
           </span>
-          <ProviderLogo provider={agent.accountProvider ?? agent.name} className="w-3.5 h-3.5 flex-none" />
-          <span className="min-w-0 truncate text-xs leading-none" title={displayName}>{displayName}</span>
+          <ProviderLogo provider={accountProvider(agent)} className="w-3.5 h-3.5 flex-none" />
+          <span className="min-w-0 truncate text-xs font-medium leading-none" title={displayName}>{displayName}</span>
         </div>
-        {/* leading-none keeps the right-hand text boxes shorter than the 14px icon
-            slot on the left, so the row height stays an even 14px and the chevron,
-            provider icon, and label center on whole pixels. */}
-        <AgentRowStatus agent={agent} primaryMetric={primaryMetric} expanded={expanded} />
+        <AgentRowStatus
+          agent={agent}
+          primaryMetric={primaryMetric}
+          expanded={expanded}
+          fullWidth={fullTrack}
+          quotaErrorDetail={quotaErrorDetail}
+        />
       </div>
+
+      <RowQuotaError expanded={expanded} detail={quotaErrorDetail} />
 
       {/* Expanded details. The threading rail is drawn as one segment per
           child, each anchored to its own relative row: full-height (top-0
@@ -185,7 +201,7 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, c
           text is padded to 33px so it lands on the 40px axis of the parent
           label (chevron 14 + gap 6 + icon 14 + gap 6), matching standard
           tree-view text-under-text alignment. */}
-      {expanded && metrics.length > 0 && (
+      {expanded && metrics.length > 0 && !quotaErrorDetail && (
         <div className="ml-[7px] mt-0.5 min-w-0">
           {children.map((child, idx) => (
             <div key={idx} className={`relative min-w-0 ${child.metric?.group ? 'pl-[41px]' : 'pl-[33px]'}`}>
@@ -198,11 +214,11 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, c
               {child.metric ? (
                 // Hovering or tapping a metric opens its last two periods of history.
                 <UsageMetricHistoryTrigger agent={agent.name} metric={child.metric}>
-                  <MetricRow metric={child.metric} compact />
+                  <MetricRow metric={child.metric} />
                 </UsageMetricHistoryTrigger>
               ) : (
-                <div className="flex h-5 min-w-0 items-center">
-                  <span className="min-w-0 truncate text-[10px] font-medium text-gray-600" title={child.group}>
+                <div className="flex min-h-5 min-w-0 items-center">
+                  <span className="min-w-0 text-[11px] font-medium text-slate-700 [overflow-wrap:anywhere]" title={child.group}>
                     {child.group}
                   </span>
                 </div>
@@ -218,7 +234,7 @@ export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, c
 // "as of 12m ago" beside the heading while a row is a last known measurement.
 const StaleNote: React.FC<{ freshness: UsageFreshness }> = ({ freshness }) => freshness.note ? (
   <span
-    className="min-w-0 truncate text-[10px] font-normal normal-case tracking-normal text-slate-400"
+    className="min-w-0 truncate text-[11px] font-normal normal-case tracking-normal text-slate-500"
     title={freshness.issue}
     data-testid="usage-stale-note"
   >
@@ -230,7 +246,7 @@ const StaleNote: React.FC<{ freshness: UsageFreshness }> = ({ freshness }) => fr
 const UsagePanelBody: React.FC<{ freshness: UsageFreshness; scrollable: boolean; children: React.ReactNode }> = ({
   freshness, scrollable, children,
 }) => freshness.waiting ? (
-  <p className="text-[11px] leading-snug text-slate-400" title={freshness.issue} data-testid="usage-waiting">
+  <p className="text-[11px] leading-snug text-slate-500" title={freshness.issue} data-testid="usage-waiting">
     {freshness.waitingText}
   </p>
 ) : (
@@ -252,7 +268,7 @@ function projectUsage(data: AgentTankUsageResponse | null, now: number): {
   if (!data?.enabled) return { agents: [], freshness: null };
   const agents = Object.values(data.agents ?? {})
     .filter(a => a.usage || a.error || a.accountState || a.windows?.length)
-    .sort((a, b) => getProviderRank(a.accountProvider ?? a.name) - getProviderRank(b.accountProvider ?? b.name));
+    .sort((a, b) => getProviderRank(accountProvider(a)) - getProviderRank(accountProvider(b)));
   const freshness = describeFreshness(data, agents, now);
   return { agents, freshness: agents.length > 0 || freshness.waiting ? freshness : null };
 }
@@ -342,7 +358,7 @@ const AgentTankSidebar: React.FC<AgentTankSidebarProps> = ({
       type="button"
       onClick={() => { void handleManualRefresh(); }}
       disabled={refreshing}
-      className="-my-1 -mr-1 rounded p-1 text-slate-400 hover:text-slate-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-slate-400 disabled:opacity-50"
+      className="-my-1 -mr-1 flex items-center justify-center rounded-md p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800 touch:h-11 touch:w-11 focus-visible:outline focus-visible:outline-2 focus-visible:outline-slate-400 disabled:opacity-50"
       title="Refresh usage"
       aria-label="Refresh usage"
     >
@@ -368,7 +384,7 @@ const AgentTankSidebar: React.FC<AgentTankSidebarProps> = ({
       <div className={`px-4 pt-2 pb-1 ${className}`} data-testid="usage-rows">
         <div className="mb-1 flex items-center justify-between gap-2">
           <span className="flex min-w-0 items-baseline gap-1.5">
-            <span className="flex-none text-[11px] uppercase font-bold tracking-wider text-slate-400">Usage</span>
+            <span className="flex-none text-xs font-semibold text-slate-800">Usage</span>
             <StaleNote freshness={freshness} />
           </span>
           {refreshButton}
@@ -408,14 +424,11 @@ const AgentTankSidebar: React.FC<AgentTankSidebarProps> = ({
   }
 
   return (
-    // In the sidebar, zone boundaries are whitespace, not rules: the utility
-    // group's mt-auto (in Layout) absorbs the flexible space above, so the
-    // widget draws no divider of its own. Surfaces that still want a rule
-    // (e.g. the mobile sheet) pass border classes via className.
-    <div className={`px-4 pt-4 pb-3 ${className}`}>
+    // Layout supplies the sidebar divider; the sheet already has its own.
+    <div className={`px-4 pt-3 pb-2 ${className}`}>
       <div className="mb-2 flex items-center justify-between gap-2">
         <span className="flex min-w-0 items-baseline gap-1.5">
-          <span className="flex-none text-[11px] uppercase font-bold tracking-wider text-slate-400">
+          <span className="flex-none text-xs font-semibold text-slate-800">
             Usage
           </span>
           <StaleNote freshness={freshness} />

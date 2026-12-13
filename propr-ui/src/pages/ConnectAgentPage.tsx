@@ -6,6 +6,7 @@ import type { McpSetup } from '../api/mcpSetupApi';
 import { useCurrentUser, userHasPermission } from '../contexts/AuthContext';
 import { useDocumentTitle } from '../hooks/useDocumentTitle';
 import { useMcpSetup } from '../hooks/useMcpSetup';
+import { PageHeading } from '../components/ui/PageHeading';
 import { formatDateTime, formatRelativeTime } from '../utils/dateFormat';
 import { mcpClients } from './mcpClientSetup';
 
@@ -24,7 +25,7 @@ function CopyText({ value, label }: { value: string; label: string }) {
     <div className="min-w-0 overflow-hidden rounded-lg border border-slate-200 bg-slate-50">
       <div className="flex items-center justify-between gap-3 border-b border-slate-200 px-4 py-1.5">
         <span className="min-w-0 break-all font-mono text-xs font-medium text-slate-600">{label}</span>
-        <button type="button" aria-label={`Copy ${label}`} className="touch-hit inline-flex shrink-0 items-center gap-1.5 rounded px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-200" onClick={async () => {
+        <button type="button" aria-label={`Copy ${label}`} className="ledger-control touch-hit inline-flex shrink-0 items-center gap-1.5 px-2 py-1 text-xs font-medium" onClick={async () => {
           try {
             await navigator.clipboard.writeText(value);
             setFeedback('Copied');
@@ -71,13 +72,13 @@ function ConnectedApps({ setup }: { setup?: McpSetup }) {
       </div>
       {setup?.managedByConnect ? <p className="mt-2 text-sm text-slate-600">View your apps, their activity, and revoke access in ProPR Connect.</p>
         : !!setup?.apps.length ? (
-          <ul className="mt-2 divide-y divide-slate-100 border-y border-slate-100">
+          <ul className="ledger-panel mt-2 divide-y divide-hairline">
             {setup.apps.map(app => (
-              <li key={app.id} className="flex items-center gap-2.5 py-3 text-sm">
-                <Bot className="h-4 w-4 shrink-0 text-slate-500" aria-hidden="true" />
-                <div className="min-w-0">
-                  <p className="break-words font-medium text-slate-900">{app.name}</p>
-                  <p className="text-xs text-slate-500">
+              <li key={app.id} className="flex items-start gap-2.5 px-3 py-2.5 text-sm">
+                <Bot className="mt-0.5 h-4 w-4 shrink-0 text-slate-500" aria-hidden="true" />
+                <div className="flex min-w-0 flex-1 flex-wrap items-baseline justify-between gap-x-4 gap-y-0.5">
+                  <p className="min-w-0 flex-[1_1_7rem] [overflow-wrap:anywhere] font-medium text-ink">{app.name}</p>
+                  <p className="text-xs tabular-nums text-slate-600">
                     {app.lastUsedAt ? <>Last used <time dateTime={app.lastUsedAt} title={formatDateTime(app.lastUsedAt)}>{formatRelativeTime(app.lastUsedAt)}</time></>
                       : app.lastUsedAt === null ? 'No recorded activity' : 'Activity unavailable'}
                   </p>
@@ -119,7 +120,7 @@ export default function ConnectAgentPage() {
         <header className="flex items-start gap-3">
           <span className="grid h-10 w-10 shrink-0 place-items-center rounded-lg bg-primary-50 text-primary-700"><Plug className="h-5 w-5" aria-hidden="true" /></span>
           <div>
-            <h1 className="text-2xl font-semibold tracking-tight text-slate-950">Connect a coding agent</h1>
+            <PageHeading>Connect a coding agent</PageHeading>
             <p className="mt-1 text-sm leading-6 text-slate-600">Create tasks and plans, watch progress, and review or merge pull requests from your coding agent.</p>
           </div>
         </header>
@@ -129,7 +130,7 @@ export default function ConnectAgentPage() {
           : result ? <p role="alert" className="text-sm text-slate-600">Couldn’t load the MCP status or connected apps.</p>
             : <p role="status" className="text-sm text-slate-600">Loading MCP status…</p>}
 
-        <section aria-label="Client setup" className="overflow-hidden rounded-xl border border-slate-200">
+        <section aria-label="Client setup" className="ledger-panel overflow-hidden">
           <div ref={tabList} role="tablist" aria-label="Coding clients" onKeyDown={onTabKeyDown} className="flex flex-wrap gap-x-4 border-b border-slate-200 bg-slate-50 px-4 sm:px-5">
             {mcpClients.map((item, index) => (
               <button key={item.id} id={`client-${item.id}`} type="button" role="tab" aria-selected={index === activeIndex} aria-controls="client-setup" tabIndex={index === activeIndex ? 0 : -1} onClick={() => setActiveIndex(index)} className={`border-b-2 py-3 text-sm font-medium ${index === activeIndex ? 'border-primary-600 text-primary-700' : 'border-transparent text-slate-600 hover:text-slate-950'}`}>
@@ -154,7 +155,7 @@ export default function ConnectAgentPage() {
               {prompts.map(prompt => <li key={prompt} className="flex items-center gap-2.5 py-2.5 text-sm text-slate-700"><Terminal className="h-4 w-4 shrink-0 text-primary-700" aria-hidden="true" />{prompt}</li>)}
             </ul>
           </section>
-          <div className="space-y-5">
+          <div className="min-w-0 space-y-5">
             <section aria-labelledby="sign-in-heading">
               <h2 id="sign-in-heading" className="text-base font-semibold text-slate-900">Sign-in and permissions</h2>
               <p className="mt-1 text-sm leading-6 text-slate-600">Sign in with GitHub in your browser using OAuth. On the consent screen, choose the permissions and repositories the client can use. Revoke access any time under Connected apps.</p>

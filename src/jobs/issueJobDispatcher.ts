@@ -10,7 +10,7 @@ import {
     type RunReceiptFence, type TriggerLabelEvent, type IssueCommandSettlement, type RepoValidationResult, type IssueJobData, type JobResult,
 } from '@propr/core';
 import { resolveCurrentRun, receiptFence, recordAcceptedRun } from './issueRetryRunSelection.js';
-import { commitMatrix, handleDispatchFailure } from './issueDispatchFailure.js';
+import { commitMatrix, handleDispatchFailure, isDuplicatePoll, skipClaimedDelivery } from './issueDispatchFailure.js';
 import { isReasoningLevelLabel, parseReasoningLevelFromLabels } from '@propr/shared';
 
 interface CurrentIssueData {
@@ -91,6 +91,7 @@ export interface DispatcherDeps {
      * so a child that runs after a later request's children is still known to be older.
      */
     registerRequest?: (issueRef: IssueJobData) => Promise<void>;
+    claimPoll?: (issueRef: IssueJobData) => Promise<boolean>;
     /**
      * Marks the issue's plugin command intent this job names (`pluginCommandIntent`)
      * as carried, before any child is added: the intake's own settlement of it may
@@ -460,11 +461,10 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
     correlatedLogger.info({ jobId, issueRef: issueRef.number }, 'Running as matrix dispatcher...');
 
     let octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>> | undefined;
-    let currentIssueData: CurrentIssueData;
-    let repoValidation: RepoValidationResult;
 
     try {
         await settleCarriedCommand(issueRef, storedData, deps, correlatedLogger);
+        if (await isDuplicatePoll(issueRef, submission, retryRequest, deps)) return { status: 'skipped', reason: 'duplicate_delivery', issueNumber: issueRef.number };
         octokit = await deps.withRetry(
             () => deps.getAuthenticatedOctokit(),
             { ...deps.retryConfigs.githubApi, correlationId },
@@ -472,7 +472,7 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
         );
 
         const issueClient = octokit;
-        currentIssueData = await deps.withRetry(
+        const currentIssueData = await deps.withRetry(
             () => issueClient.request('GET /repos/{owner}/{repo}/issues/{issue_number}', {
                 owner: issueRef.repoOwner,
                 repo: issueRef.repoName,
@@ -482,7 +482,10 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
             `get_issue_${issueRef.number}_dispatcher`
         ) as CurrentIssueData;
 
-        repoValidation = await deps.validateRepositoryInfo({ repoOwner: issueRef.repoOwner, repoName: issueRef.repoName, number: issueRef.number }, octokit, correlationId);
+        const skipped = skipClaimedDelivery(issueRef, currentIssueData.data.labels, selected, correlatedLogger);
+        if (skipped) return skipped;
+
+        const repoValidation = await deps.validateRepositoryInfo({ repoOwner: issueRef.repoOwner, repoName: issueRef.repoName, number: issueRef.number }, octokit, correlationId);
         if (!repoValidation.isValid) {
             const errorMessage = repoValidation.error || 'Repository validation failed';
             throw new Error(errorMessage);

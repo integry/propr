@@ -37,7 +37,7 @@ for (const width of [1333, 1584]) {
     await expect(page.locator('#execution-event-log-content')).toHaveCSS('background-color', 'rgb(9, 9, 11)');
     await capture(page, `master-detail-terminal-${width}`);
     await page.goto(`/tasks?task=${selectedRun}`);
-    await expect(list.locator('.task-repo-filter > button')).toContainText('All Repos');
+    await expect(list.locator('.task-repo-filter > button')).toContainText('All repositories');
     await expect(list.locator('.task-assignee-filter-label')).toBeVisible();
     await expect(list.locator('.task-assignee-filter-icon')).toBeHidden();
     await expect(list.locator('.task-assignee-filter-label')).toHaveText('All assignees');

@@ -44,6 +44,7 @@ export {
 } from './goals.js';
 export { removePiGoalSessions, piGoalSessionsRoot } from './agents/impl/utils/piGoalSession.js';
 export { removeAntigravityGoalStore, antigravityGoalStoresRoot } from './agents/impl/utils/antigravityGoalStore.js';
+export { removeCodexGoalStore, codexGoalStoresRoot } from './agents/impl/utils/codexGoalSessionCarry.js';
 export type { GoalJobData } from './queue/taskQueue.types.js';
 export {
     MAX_GOAL_TITLE_LENGTH,

@@ -74,6 +74,10 @@ export interface IssueJobData extends RepositoryWorkflowDeferralData, AgentCapac
     modelName?: string;
     correlationId?: string;
     triggeringLabel?: string;
+    /** Deduplication only: never authorizes or restores a request. */
+    legacyPollEventId?: string;
+    /** Configured markers at ordinary legacy label intake, checked again before the first matrix. */
+    legacyProcessingMarkers?: string[];
     /** Verified timeline application that authorized this durable label intent. */
     durableTriggerEventId?: string;
     /** Configured exclusions at reservation; a new marker must fence a delayed label parent. */
@@ -105,6 +109,8 @@ export interface IssueJobData extends RepositoryWorkflowDeferralData, AgentCapac
     durableCostCapOverrideUsd?: number | null;
     /** The issue's label names when the dispatch first ran; its retries keep them. */
     dispatchIssueLabels?: string[];
+    /** At least one other distinct (agent, model, base) child in this matrix. */
+    hasDispatchSibling?: boolean;
     issuePayload?: Record<string, unknown>;
     repoPayload?: Record<string, unknown>;
     title?: string;
@@ -192,6 +198,10 @@ export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCap
     ultrafixMeta?: UltrafixCommandMeta;
     /** The plugin `prompt` command this one-shot follow-up carries out; its instruction replaces the comment text. */
     pluginCommand?: PluginCommandRun;
+    /** Initial step only: reselect after the jobs seen at intake settle under the PR lease. */
+    ultrafixPredecessorIds?: string[];
+    /** Only the first fix may implement explicit Ultrafix instructions as independent work. */
+    ultrafixInstructionFix?: true;
     /** Ultrafix fix step: findings raised again after a decline, which this run may not decline again. */
     ultrafixMustImplementFindings?: Array<{ sourceCommentId: number; id: string }>;
     /** Reasoning level override resolved from PR or linked issue level-* labels. */

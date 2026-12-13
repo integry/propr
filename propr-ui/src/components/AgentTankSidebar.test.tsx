@@ -68,14 +68,10 @@ const usageResponse = (): AgentTankUsageResponse => ({
 });
 
 // The widget holds its place with a placeholder until the first fetch resolves.
-async function renderSidebarWith(element: React.ReactElement): Promise<HTMLElement> {
+async function renderSidebar(element = <AgentTankSidebar />): Promise<void> {
   render(element);
   await waitFor(() => expect(screen.queryByTestId('usage-loading')).not.toBeInTheDocument());
-  return (await screen.findByText('Usage')).closest('div')!.parentElement!;
-}
-
-async function renderSidebar(): Promise<HTMLElement> {
-  return renderSidebarWith(<AgentTankSidebar />);
+  await screen.findByText('Usage');
 }
 
 function providerRow(name: string): HTMLElement {
@@ -230,7 +226,7 @@ describe('AgentTankSidebar expansion persistence', () => {
   });
 
   it('opens every provider with expandAll until a preference is saved', async () => {
-    await renderSidebarWith(<AgentTankSidebar expandAll />);
+    await renderSidebar(<AgentTankSidebar expandAll />);
 
     expect(providerRow('Claude')).toHaveAttribute('aria-expanded', 'true');
     expect(providerRow('Codex')).toHaveAttribute('aria-expanded', 'true');
@@ -242,7 +238,7 @@ describe('AgentTankSidebar expansion persistence', () => {
   it('follows the saved sidebar preference with expandAll', async () => {
     window.localStorage.setItem(EXPANDED_AGENTS_STORAGE_KEY, JSON.stringify(['codex']));
 
-    await renderSidebarWith(<AgentTankSidebar expandAll />);
+    await renderSidebar(<AgentTankSidebar expandAll />);
 
     expect(providerRow('Claude')).toHaveAttribute('aria-expanded', 'false');
     expect(providerRow('Codex')).toHaveAttribute('aria-expanded', 'true');
@@ -282,7 +278,7 @@ describe('AgentTankSidebar expansion persistence', () => {
     }
     // Each provider shows its primary percentage (or its error), never a single summary line.
     expect(within(block).getAllByText(/^\d+%$/)).toHaveLength(2);
-    expect(within(block).getByText('Error')).toBeInTheDocument();
+    expect(within(block).getByText('Quota unavailable')).toBeInTheDocument();
     expect(screen.queryByTestId('usage-summary')).not.toBeInTheDocument();
     // No metric children and no toggles: the rows stay collapsed.
     expect(screen.queryByText('Session')).not.toBeInTheDocument();
@@ -471,6 +467,7 @@ describe('AgentTankSidebar when the latest probe measured nothing', () => {
     await act(async () => { await Promise.resolve(); });
     expect(container).toBeEmptyDOMElement();
   });
+
 });
 
 describe('AgentTankSidebar first read', () => {

@@ -4,6 +4,40 @@ import { UnknownAgentAliasError, type getAuthenticatedOctokit, type IssueJobData
 import type { DispatcherDeps, Submission } from './issueJobDispatcher.js';
 import { publishRepeatedNotice } from './repeatedNoticeComment.js';
 
+// Only ordinary selected polls are consumed. Deferred deliveries, retries
+// and submissions must still reconcile their own receipts. A dispatch attempt
+// may fail before the first GitHub read, let alone publishing a marker.
+export async function isDuplicatePoll(issue: IssueJobData, submission: Submission, request: IssueRetryRequest | null, deps: DispatcherDeps): Promise<boolean> {
+    if (!issue.legacyPollEventId || deps.persistMatrix || submission || request || issue.pluginCommand) return false;
+    if (deps.claimPoll) return !await deps.claimPoll(issue);
+    const { redisClient } = await import('./issueJob/config.js');
+    const { claimLegacyPoll } = await import('@propr/core');
+    return !await claimLegacyPoll(redisClient, issue);
+}
+
+/**
+ * A label delivery can wait in a separate instance's queue while the first
+ * worker starts. Check the dispatcher's fresh GET, not the intake snapshot.
+ * After the first snapshot we may be resuming a partial publication behind
+ * our own children. Explicit commands and retries have separate receipts.
+ */
+export function skipClaimedDelivery(
+    issue: IssueJobData, labels: Array<{ name: string } | string>,
+    { submission, retryRequest }: { submission: Submission; retryRequest: IssueRetryRequest | null }, log: Logger,
+): JobResult | undefined {
+    if (issue.dispatchIssueLabels || submission || retryRequest || issue.pluginCommand) return;
+    const markers = issue.durableTriggerEventId
+        ? issue.durableTriggerExclusions?.filter(label => label.endsWith('-processing'))
+        : issue.legacyProcessingMarkers;
+    if (!markers?.length) return;
+    const configured = new Set(markers.map(marker => marker.toLowerCase()));
+    const marker = labels.map(label => typeof label === 'string' ? label : label.name).find(name => configured.has(name.toLowerCase()));
+    if (!marker) return;
+    log.info({ repository: `${issue.repoOwner}/${issue.repoName}`, issue: issue.number, marker },
+        'Issue already processing before first dispatch; leaving the existing claim untouched');
+    return { status: 'skipped', reason: 'issue_already_processing', issueNumber: issue.number };
+}
+
 export async function handleDispatchFailure(
     error: unknown,
     context: { job: Job<IssueJobData>; issueRef: IssueJobData; submission: Submission; octokit?: Awaited<ReturnType<typeof getAuthenticatedOctokit>>; log: Logger },
@@ -37,6 +71,10 @@ export async function commitMatrix(
     deps: DispatcherDeps,
     publishLegacy: () => Promise<boolean>,
 ): Promise<JobResult | undefined> {
+    // Count distinct queue identities, not labels: aliases may resolve to
+    // the same child. Persist the proof before publishing even the first job.
+    const hasSibling = new Set(children.map(child => child.opts.jobId)).size > 1;
+    for (const child of children) child.data.hasDispatchSibling = hasSibling;
     if (deps.persistMatrix) {
         await deps.registerRequest?.(issueRef);
         await deps.persistMatrix(children, { request, submission, triggerEventId: receiptEventId, observedEventId: submission?.retry_event_id ?? null });

@@ -1,6 +1,6 @@
 import { test, mock, after } from 'node:test';
 import assert from 'node:assert/strict';
-import type { SyntheticAgentConfig } from '@propr/shared';
+import type { SyntheticAgentConfig, SyntheticUsageLimits } from '@propr/shared';
 
 const logger = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} };
 
@@ -84,15 +84,31 @@ test('panel expansion respects member usage caps and unavailable snapshots befor
     t.after(() => { for (const member of members) delete member.usageLimits; });
     members[0].usageLimits = { sessionMaxPercent: 50 };
     members[1].usageLimits = { weeklyMaxPercent: 80 };
-    t.mock.method(actualCore.AliasSpecificAgentTankSnapshotProvider.prototype, 'getSnapshot',
-        async (alias: string) => alias === 'antigravity' ? null
-            : { directAgentAlias: alias, capturedAt: new Date(), sessionPercent: 95, weeklyPercent: 79 });
+    t.mock.method(actualCore.AliasSpecificAgentTankSnapshotProvider.prototype, 'getReading',
+        async (alias: string, limits?: SyntheticUsageLimits, wait?: string) => {
+            assert.equal(wait, 'probe');
+            assert.deepEqual(limits, members.find(member => member.directAgentAlias === alias)?.usageLimits);
+            if (alias === 'antigravity') return { state: 'unknown', snapshot: null };
+            return { state: 'fresh', snapshot: { directAgentAlias: alias, capturedAt: new Date(), sessionPercent: 95, weeklyPercent: 79 } };
+        });
     const assignments = await resolveReviewAssignments(undefined, null, logger as any, { ultrafixPanel: panel });
     assert.deepEqual(assignments.map(a => a.agentAlias), ['codex', 'antigravity']);
     members[1].usageLimits = { weeklyMaxPercent: 79 };
     members[2].usageLimits = { sessionMaxPercent: 75 };
     await assert.rejects(resolveReviewAssignments(['claude:claude-opus-5-5'], null, logger as any, { ultrafixPanel: panel }),
         /no eligible reviewers/i, 'a completely capped panel must not fall through to a direct model');
+});
+
+test('panel selection rejects a below-cap reading for a sibling account', async t => {
+    configuredModels = ['herc:reviewer'];
+    const member = SYNTHETIC_AGENTS[0].models[0].members[0];
+    member.usageLimits = { sessionMaxPercent: 50 };
+    t.after(() => { delete member.usageLimits; });
+    t.mock.method(actualCore.AliasSpecificAgentTankSnapshotProvider.prototype, 'getReading', async () => ({
+        state: 'fresh', snapshot: { directAgentAlias: 'other-claude', capturedAt: new Date(), sessionPercent: 5 },
+    }));
+    const assignments = await resolveReviewAssignments(undefined, null, logger as any, { ultrafixPanel: panel });
+    assert.deepEqual(assignments.map(a => a.agentAlias), ['codex', 'antigravity']);
 });
 
 after(async () => {

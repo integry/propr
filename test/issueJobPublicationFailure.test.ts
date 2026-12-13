@@ -7,6 +7,7 @@ import * as pushSalvageExports from '../packages/core/src/git/pushSalvage.js';
 
 const COMMIT = { commitHash: 'c1e1862e3c7a007cb38c7931e7ae15273ad14ec8', commitMessage: 'Fix it', filesChanged: ['src/a.ts'] };
 const commitChanges = mock.fn(async (): Promise<typeof COMMIT | null> => COMMIT);
+const onBranchPushed = mock.fn(async () => undefined);
 const pushBranch = mock.fn(async () => undefined);
 const safeUpdateLabels = mock.fn(async () => ({ success: true, removed: ['AI-processing'], added: [], errors: [] }));
 const generateCompletionComment = mock.fn(async () => 'Generated report.');
@@ -64,12 +65,13 @@ function successfulAgentResult() {
 }
 
 function reset() {
-    for (const fn of [commitChanges, pushBranch, safeUpdateLabels, generateCompletionComment, createPullRequest, handleNoCodeChanges, validatePRCreation, retryPRCreationViaAPI]) fn.mock.resetCalls();
+    for (const fn of [commitChanges, pushBranch, onBranchPushed, safeUpdateLabels, generateCompletionComment, createPullRequest, handleNoCodeChanges, validatePRCreation, retryPRCreationViaAPI]) fn.mock.resetCalls();
     commitChanges.mock.mockImplementation(async () => COMMIT);
 }
 
 function run(request: ReturnType<typeof mock.fn>) {
     return performPostProcessing({
+        onBranchPushed,
         octokit: { request, auth: async () => ({ token: 'github-token' }) } as never,
         issueRef,
         worktreeInfo,
@@ -102,6 +104,7 @@ test('committed and pushed work whose pull request creation fails ends with the 
     const { commitResult, postProcessingResult } = await run(request);
 
     assert.equal(pushBranch.mock.callCount(), 1, 'the branch was pushed before the pull request was attempted');
+    assert.equal(onBranchPushed.mock.callCount(), 1, 'the branch is reusable even if PR creation fails');
     assert.equal(commitResult?.commitHash, COMMIT.commitHash);
     assert.equal(postProcessingResult?.pr, null);
     assert.equal(postProcessingResult?.failedStep, 'pull_request');
@@ -137,6 +140,7 @@ test('a commit failure names the commit step', async () => {
 
     assert.equal(commitResult, null);
     assert.equal(pushBranch.mock.callCount(), 0);
+    assert.equal(onBranchPushed.mock.callCount(), 0);
     assert.equal(postProcessingResult?.failedStep, 'commit');
     assert.match(commentBodies(request)[0], /Committing the changes failed\.\*\* The changes were not committed/);
 });
@@ -162,10 +166,19 @@ test('a run with no changes takes the no-change path and never attempts a pull r
 
     assert.equal(commitResult, null);
     assert.equal(pushBranch.mock.callCount(), 0);
+    assert.equal(onBranchPushed.mock.callCount(), 0);
     assert.equal(createPullRequest.mock.callCount(), 0);
     assert.equal(handleNoCodeChanges.mock.callCount(), 1);
     assert.equal(postProcessingResult?.failedStep, undefined);
     assert.deepEqual(commentBodies(request), [], 'the no-change handler owns the comment');
+});
+
+test('a rejected push is not recorded for branch reuse', async () => {
+    reset();
+    pushBranch.mock.mockImplementationOnce(async () => { throw new Error('push rejected'); });
+    const { postProcessingResult } = await run(mock.fn(async () => ({ data: {} })));
+    assert.equal(postProcessingResult?.failedStep, 'push');
+    assert.equal(onBranchPushed.mock.callCount(), 0);
 });
 
 test('a successful pull request carries no failed step', async () => {

@@ -1,5 +1,6 @@
 import { UsageTipsSettingsSection } from './UsageTipsSettingsSection';
 import React from 'react';
+import { PageHeading } from '../../components/ui/PageHeading';
 import { useDocumentTitle } from '../../hooks/useDocumentTitle';
 import WorkflowSettingsSection from './WorkflowSettingsSection';
 import UltrafixSettingsSection from './UltrafixSettingsSection';
@@ -83,7 +84,7 @@ const AdminSettingsPage: React.FC = () => {
       const parsed = Number(raw);
       if (!Number.isSafeInteger(parsed)) return;
       value = parsed;
-    } else if (settingName === 'ultrafix_escalation_enabled' || settingName === 'ultrafix_review_exclude_author' || settingName === 'auto_resolve_merge_conflicts' || settingName === 'followup_requires_assignment' || settingName === 'review_status_check_enabled' || settingName === 'plan_dependency_links_readback' || settingName === 'epic_tracking_issue_enabled' || settingName === 'usage_tips_enabled') {
+    } else if (settingName === 'pr_review_use_panel' || settingName === 'ultrafix_escalation_enabled' || settingName === 'ultrafix_review_exclude_author' || settingName === 'auto_resolve_merge_conflicts' || settingName === 'followup_requires_assignment' || settingName === 'review_status_check_enabled' || settingName === 'plan_dependency_links_readback' || settingName === 'epic_tracking_issue_enabled' || settingName === 'usage_tips_enabled') {
       value = (event.target as HTMLInputElement).checked;
     } else {
       value = event.target.value;
@@ -113,6 +114,8 @@ const AdminSettingsPage: React.FC = () => {
             default_agent_alias: settings.default_agent_alias,
             model_reasoning_level: settings.model_reasoning_level,
             pr_review_model: settings.pr_review_model,
+            pr_review_use_panel: settings.pr_review_use_panel,
+            ultrafix_review_panel_size: settings.ultrafix_review_panel_size,
             pr_review_prompt: settings.pr_review_prompt,
             pr_review_context_enabled: settings.pr_review_context_enabled,
             pr_review_context_model: settings.pr_review_context_model,
@@ -354,11 +357,9 @@ const AdminSettingsPage: React.FC = () => {
         isReadOnly={isDemoMode}
         header={
           <>
-            <h2 className="text-xl font-semibold text-slate-900">Settings</h2>
+            <PageHeading>Settings</PageHeading>
             {isDemoMode && (
-              <p className="mt-1 text-[12px] text-amber-700">
-                Demo mode is read-only. Settings can be inspected but not saved.
-              </p>
+              <p className="mt-1 text-sm text-amber-700">Demo mode is read-only. Settings can be inspected but not saved.</p>
             )}
           </>
         }
@@ -382,15 +383,15 @@ const SettingsPage: React.FC = () => {
 
   return (
     <div className="flex h-full flex-col bg-white">
-      <div className="flex-shrink-0 border-b border-slate-200 px-4 pb-4 pt-6">
+      <div className="flex-shrink-0 border-b border-hairline px-4 py-3 sm:py-4">
         <div className="mx-auto max-w-4xl">
-          <h2 className="text-xl font-semibold text-slate-900">Settings</h2>
-          <p className="mt-1 text-[12px] text-slate-500">Preferences for {user?.displayName || user?.username || 'your account'}.</p>
+          <PageHeading>Settings</PageHeading>
+          <p className="mt-1 text-sm text-muted [overflow-wrap:anywhere]">Preferences for {user?.displayName || user?.username || 'your account'}.</p>
         </div>
       </div>
       <fieldset
         disabled={isDemoMode}
-        className={`flex-1 overflow-y-auto ${isDemoMode ? 'opacity-70' : ''}`}
+        className={`min-w-0 flex-1 overflow-y-auto ${isDemoMode ? 'opacity-70' : ''}`}
       >
         <div className="mx-auto max-w-4xl space-y-10 px-4 py-8">
           <VoiceSettingsSection />

@@ -2,6 +2,7 @@ import {
     AgentRegistry,
     db,
     loadPrReviewModel,
+    loadPrReviewUsePanel,
     loadSyntheticAgents,
     loadUltrafixReviewPanelSettings,
     resolveLlmLabel,
@@ -9,6 +10,7 @@ import {
     withRetry,
     type getAuthenticatedOctokit,
 } from '@propr/core';
+import type { UltrafixPins } from '@propr/shared';
 import type { Logger } from 'pino';
 import { resolveDefaultAgentAndModel } from './prCommentAgentUtils.js';
 import type { ReviewAssignment } from './prReviewRunner.js';
@@ -43,26 +45,29 @@ export interface UltrafixReviewPanelContext {
 }
 
 export interface ResolveReviewAssignmentsOptions {
+    pins?: UltrafixPins;
     ultrafixPanel?: UltrafixReviewPanelContext;
+    /** Enables panel selection for plain `/review` when `pr_review_use_panel` is true. */
+    reviewPanel?: UltrafixReviewPanelContext;
 }
 
 /**
- * Builds the Ultrafix panel context for a review job. The `ProPR-Agent:` trailer
+ * Builds panel options for plain and Ultrafix review jobs. The `ProPR-Agent:` trailer
  * on the head commit is the first author source; it is read lazily, only when a
  * panel actually excludes the author.
  */
-export function buildUltrafixReviewPanelContext(params: {
+export function buildReviewPanelOptions(params: {
     octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>;
     repoOwner: string;
     repoName: string;
     pullRequestNumber: number;
     headSha: string | null | undefined;
-    panelSizeOverride?: number;
+    ultrafixMeta?: { reviewPanelSize?: number; pins?: UltrafixPins };
     correlationId?: string;
-}): UltrafixReviewPanelContext {
-    const { octokit, repoOwner, repoName, pullRequestNumber, headSha, panelSizeOverride, correlationId } = params;
-    return {
-        panelSizeOverride, repoOwner, repoName, pullRequestNumber,
+}): ResolveReviewAssignmentsOptions {
+    const { octokit, repoOwner, repoName, pullRequestNumber, headSha, ultrafixMeta, correlationId } = params;
+    const panel: UltrafixReviewPanelContext = {
+        repoOwner, repoName, pullRequestNumber,
         loadHeadCommitMessage: async () => {
             if (!headSha) return null;
             const commit = await withRetry(
@@ -72,6 +77,9 @@ export function buildUltrafixReviewPanelContext(params: {
             return (commit as { data?: { message?: string } }).data?.message ?? null;
         },
     };
+    return ultrafixMeta
+        ? { ...(ultrafixMeta.pins && { pins: ultrafixMeta.pins }), ultrafixPanel: { ...panel, panelSizeOverride: ultrafixMeta.reviewPanelSize } }
+        : { reviewPanel: panel };
 }
 
 async function resolveAuthorFromLatestTask(
@@ -214,11 +222,12 @@ async function tryResolveUltrafixReviewPanel(
         requestedModels: string[] | undefined;
         llm: string | null | undefined;
         ctx: UltrafixReviewPanelContext;
+        plainReview: boolean;
     },
     registry: AgentRegistry,
     correlatedLogger: Logger,
 ): Promise<ReviewAssignment[] | null> {
-    const { requestedModels, llm, ctx } = input;
+    const { requestedModels, llm, ctx, plainReview } = input;
     // Explicit multi-model commands (e.g. `/review modelA modelB`) keep their exact list.
     if (requestedModels && requestedModels.length > 1) return null;
 
@@ -240,11 +249,10 @@ async function tryResolveUltrafixReviewPanel(
         correlatedLogger.debug({ error: (err as Error).message }, 'Failed to load synthetic agents for review panel');
     }
 
-    // A configured `ultrafix_review_models` list always defines the reviewer pool.
-    // Synthetic pool expansion (the single requested review model, or
-    // `pr_review_model`) is only the fallback when that list is empty.
+    // Explicit plain /review requests win. Ultrafix also passes its default
+    // model as a request, so its configured reviewer list must take precedence.
     let candidates: ReviewPanelCandidate[] = [];
-    if (panelSettings.models.length > 0) {
+    if (panelSettings.models.length > 0 && !(plainReview && requestedModels?.length === 1)) {
         candidates = await resolveCandidatesFromModelList(panelSettings.models, syntheticAgents, registry, correlatedLogger);
     } else if (requestedModels && requestedModels.length === 1) {
         candidates = expandSyntheticPoolCandidates(requestedModels[0], syntheticAgents, registry) ?? [];
@@ -283,18 +291,47 @@ async function tryResolveUltrafixReviewPanel(
     return selected;
 }
 
-export async function resolveReviewAssignments(
+async function resolveEffectivePanelContext(
+    options: ResolveReviewAssignmentsOptions | undefined,
+    correlatedLogger: Logger,
+): Promise<UltrafixReviewPanelContext | undefined> {
+    if (options?.ultrafixPanel) return options.ultrafixPanel;
+    if (!options?.reviewPanel) return undefined;
+    try {
+        return (await loadPrReviewUsePanel()) ? options.reviewPanel : undefined;
+    } catch (err) {
+        correlatedLogger.debug({ error: (err as Error).message }, 'Failed to load pr_review_use_panel setting');
+        return undefined;
+    }
+}
+
+export function resolveReviewAssignments(
     requestedModels: string[] | undefined,
     llm: string | null | undefined,
-    correlatedLogger: Logger,
+    log: Logger,
+    options?: ResolveReviewAssignmentsOptions,
+): Promise<ReviewAssignment[]> {
+    const pin = options?.pins?.reviewer;
+    return pin ? Promise.resolve([{ agentAlias: pin.agentAlias, model: pin.model, label: pin.model, pin }])
+        : resolveUnpinnedReviewAssignments(requestedModels, llm, log, options);
+}
+
+async function resolveUnpinnedReviewAssignments(
+    requestedModels: string[] | undefined, llm: string | null | undefined, correlatedLogger: Logger,
     options?: ResolveReviewAssignmentsOptions,
 ): Promise<ReviewAssignment[]> {
     const registry = AgentRegistry.getInstance();
     await registry.ensureInitialized();
 
-    if (options?.ultrafixPanel) {
+    const panelContext = await resolveEffectivePanelContext(options, correlatedLogger);
+    if (panelContext) {
         const panelAssignments = await tryResolveUltrafixReviewPanel(
-            { requestedModels, llm, ctx: options.ultrafixPanel },
+            {
+                requestedModels,
+                llm,
+                ctx: panelContext,
+                plainReview: !options?.ultrafixPanel,
+            },
             registry,
             correlatedLogger,
         );

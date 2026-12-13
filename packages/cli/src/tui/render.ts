@@ -7,6 +7,7 @@
  */
 
 import type { ConfigManager } from "../config/index.js";
+import { isDevelopmentStack, prepareChannelStart, saveDevelopmentImages, type ImageChannel } from "../orchestrator/developmentImages.js";
 import { getHostConfig } from "../orchestrator/index.js";
 import { renderStatusTable, renderTunnelEndpointSummary } from "../orchestrator/format.js";
 import { ensureVibePromptCacheDir } from "../commands/initStack.js";
@@ -17,6 +18,8 @@ export interface StartOptions {
   tui?: boolean; // commander sets this false for --no-tui
   pull?: boolean; // commander sets this false for --no-pull
   restart?: boolean;
+  channel?: ImageChannel;
+  confirmBackup?: boolean;
   /** `full` (default) or `minimal` (redis + all-in-one); overrides PROPR_PROFILE. */
   profile?: string;
 }
@@ -33,7 +36,10 @@ async function confirmRestart(): Promise<boolean> {
 }
 
 export async function runStart(configManager: ConfigManager, options: StartOptions): Promise<void> {
-  const { orch, cfg, rootDir } = await getHostConfig({ configManager, root: options.root, profile: options.profile });
+  const { orch, cfg: initialConfig, rootDir } = await getHostConfig({
+    configManager, root: options.root, profile: options.profile, channel: options.channel,
+  });
+  let cfg = initialConfig;
 
   if (!orch.dockerAvailable()) {
     console.error("Error: cannot reach the Docker daemon. Run 'propr check' for diagnostics.");
@@ -65,18 +71,21 @@ export async function runStart(configManager: ConfigManager, options: StartOptio
   }
 
   const running = orch.isStackRunning(cfg);
-  if (running) {
-    if (!options.restart && !(await confirmRestart())) {
-      console.error("\nStack is already running. Use `propr start --restart` to recreate all services.");
-      process.exit(1);
-    }
+  if (running && !options.restart && !(await confirmRestart())) {
+    console.error("\nStack is already running. Use `propr start --restart` to recreate all services.");
+    process.exit(1);
+  }
+  const channelStart = Boolean(options.channel) || isDevelopmentStack(cfg);
+  if (channelStart) {
+    cfg = await prepareChannelStart(orch, cfg, rootDir, { ...options, restart: running || options.restart });
+  } else if (running) {
     console.log("\nRestarting all services…");
     orch.stopStack(cfg, { remove: true, onLog: (l) => console.log(l) });
   } else {
     console.log("\nStarting containers…");
   }
 
-  if (options.pull !== false) {
+  if (!channelStart && options.pull !== false) {
     const { failedAgentImages } = orch.pullImages(cfg, { onLog: (l) => console.log(l) });
     if (failedAgentImages.length > 0) {
       console.warn(`\nwarning: ${failedAgentImages.length} agent image(s) could not be pulled:`);
@@ -94,6 +103,14 @@ export async function runStart(configManager: ConfigManager, options: StartOptio
 
   orch.ensureNetwork(cfg, (l) => console.log(l));
   const status = orch.startStack(cfg, { ui, docs, tunnel, onLog: (l) => console.log(l) });
+
+  if (channelStart) {
+    const expected = orch.stackServicesToStart(cfg, { ui, docs, tunnel });
+    if (expected.some(service => !status.services.some(s => s.service === service && s.running))) {
+      throw new Error("Stack startup is incomplete; any development pin was retained. Check propr status and logs.");
+    }
+    if (options.channel === "stable") await saveDevelopmentImages(rootDir, undefined);
+  }
 
   // When the tunnel is on, surface the concrete routed endpoints (not the base
   // URL as a health target) so the operator can see where the hosted UI reaches

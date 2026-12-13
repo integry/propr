@@ -10,6 +10,7 @@ import { buildAntigravityConversationLog } from '../packages/core/src/agents/imp
 import type { AntigravityOutputEvent } from '../packages/core/src/agents/impl/utils/antigravityOutputParser.js';
 import { ANTIGRAVITY_CONTAINER_TRANSCRIPT_DIR } from '../packages/core/src/agents/impl/utils/antigravityTranscriptPaths.js';
 import type { AgentConfig, AgentExecutionResult } from '../packages/core/src/agents/types.js';
+import { installLaunchStubs, installPostTaskHelper } from './fixtures/entrypointSandbox.js';
 
 process.env.NODE_ENV = 'test';
 
@@ -139,16 +140,14 @@ describe('Antigravity task transcript export', () => {
             const script = fs.readFileSync(path.join(process.cwd(), 'scripts/antigravity-entrypoint.sh'), 'utf8')
                 .replaceAll('/tmp/propr-antigravity-home', `${container}/tmp/propr-antigravity-home`)
                 .replaceAll('/home/node', `${container}/home/node`)
-                .replaceAll('/opt/propr/privileged-post-task.sh', path.join(process.cwd(), 'scripts/privileged-post-task.sh'));
+                .replaceAll('/opt/propr/privileged-post-task.sh', installPostTaskHelper(sandbox));
             const entrypoint = path.join(sandbox, 'antigravity-entrypoint.sh');
             fs.writeFileSync(entrypoint, script, { mode: 0o755 });
 
             const bin = path.join(sandbox, 'bin');
             fs.mkdirSync(bin);
             const stub = (name: string, body: string) => fs.writeFileSync(path.join(bin, name), `#!/bin/bash\n${body}\n`, { mode: 0o755 });
-            stub('id', 'if [ "$1" = "-u" ]; then echo 0; else exec /usr/bin/id "$@"; fi');
-            stub('su-exec', 'shift; exec "$@"');
-            stub('chown', 'exit 0');
+            installLaunchStubs(bin);
             fs.writeFileSync(path.join(sandbox, 'fixture.jsonl'), FIXTURE);
             stub('agy', [
                 'cat >/dev/null',

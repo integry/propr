@@ -1,3 +1,4 @@
+import { restoredUltrafixRoles } from '@propr/shared';
 /**
  * Ultrafix Deferred Resume
  *
@@ -358,6 +359,7 @@ function buildDeferredUltrafixMeta(
             maxCycles: state.maxCycles,
             pauseSeconds: state.pauseSeconds,
             reviewModel: state.reviewModel || undefined,
+            ...restoredUltrafixRoles(state),
             ...(state.reviewPanelSize !== undefined && { reviewPanelSize: state.reviewPanelSize }),
             ...(state.validationMode && { validation: state.validationMode }),
             instructions: state.instructions ?? '',

@@ -74,6 +74,7 @@ export const GOAL_CAPABILITY_COMMANDS: Partial<Record<AgentType, string>> = {
     claude: 'claude',
     codex: 'codex',
     antigravity: 'agy',
+    grok: 'grok',
     pi: 'pi',
 };
 

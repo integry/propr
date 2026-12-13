@@ -605,6 +605,18 @@ Or configure the loop:
 
 `/ultrafix` alternates review and fix cycles until the latest review score reaches the goal or the maximum cycle count is exhausted.
 
+Put maintainer findings **below** the command to start with a fix instead of paying for a new review:
+
+```text
+/ultrafix goal=8 max=5
+1. Keep the existing API compatible.
+2. Add a regression test for older clients.
+```
+
+The first fix takes these items alongside unprocessed blockers (the same selection as a bare `/fix`), not suggestions. If another job is still running, the loop checks again after it settles. Without either instructions or pending blockers, the loop starts with a review. Static validation can still run before a fix; declining every review finding does not discard the instructions. Later fixes use the instructions as context, not a new independent assignment.
+
+The start comment links to the original instructions and gives a short SHA-256 fingerprint. Fix summaries match items in source order to the agent’s reported status and reason. Missing or conflicting reports are marked explicitly, not assumed complete. MCP `run_ultrafix` and `start_ultrafix` both accept `instructions` and return `instructionsAttached` and `firstAction`; when intake needs to decide, `firstAction` is `pending` until `get_operation` sees the resolved step.
+
 A fix cycle may [decline](#declining-a-finding) findings instead of implementing them. Declines are handled like this:
 
 - A fix cycle that declines some or all of its findings is always followed by a review cycle, even when it declined everything and committed nothing. A decline is neither a stall nor progress for [automatic escalation](#automatic-escalation).

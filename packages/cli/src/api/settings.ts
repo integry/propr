@@ -95,6 +95,7 @@ export interface SystemSettings extends Partial<TokenOutlierSettings> {
   /** Maximum automatic merge-conflict resolution attempts per PR within a rolling 24h window (1-50, default 3). */
   auto_resolve_merge_conflicts_max_attempts?: number;
   dashboard_summary_enabled: boolean;
+  ultrafix_independent?: boolean;
   followup_requires_assignment: boolean;
   /** Publish each review result as a `ProPR review` check run or commit status (default true). */
   review_status_check_enabled?: boolean;
@@ -139,6 +140,7 @@ export interface SystemSettings extends Partial<TokenOutlierSettings> {
   /** Read-only checkout of the reviewed head for reviewers: off, partial or always. */
   epic_review_sub_pr_coverage: "on" | "off";
   pr_review_repository_access: ReviewRepositoryAccessMode;
+  pr_review_use_panel?: boolean;
 
   /**
    * Target quality rating (1-10) that ultrafix cycles aim to reach.
@@ -305,6 +307,7 @@ export interface UpdateSettingsOptions extends Partial<TokenOutlierSettings> {
   auto_resolve_merge_conflicts?: boolean;
   auto_resolve_merge_conflicts_max_attempts?: number;
   dashboard_summary_enabled?: boolean;
+  ultrafix_independent?: boolean;
   followup_requires_assignment?: boolean;
   review_status_check_enabled?: boolean;
   /** Graph epics read the GitHub "blocked by" links of unstarted issues back (default true). */
@@ -356,6 +359,7 @@ export interface UpdateSettingsOptions extends Partial<TokenOutlierSettings> {
   ultrafix_review_panel_size?: number;
   ultrafix_review_models?: string[];
   ultrafix_review_exclude_author?: boolean;
+  pr_review_use_panel?: boolean;
   ultrafix_rating_goal?: number;
 
   /**
@@ -455,6 +459,7 @@ export const VALID_SETTING_KEYS: SettingKey[] = [
   "auto_resolve_merge_conflicts",
   "auto_resolve_merge_conflicts_max_attempts",
   "dashboard_summary_enabled",
+  "ultrafix_independent",
   "followup_requires_assignment",
   "review_status_check_enabled",
   "plan_dependency_links_readback",
@@ -468,6 +473,7 @@ export const VALID_SETTING_KEYS: SettingKey[] = [
   "pr_review_context_budget_percent",
   "epic_review_sub_pr_coverage",
   "pr_review_repository_access",
+  "pr_review_use_panel",
   "ultrafix_escalation_enabled",
   "ultrafix_escalation_models",
   "ultrafix_escalation_patience",
@@ -692,10 +698,12 @@ export function parseSettingValue(key: SettingKey, value: string): number | stri
     case "ultrafix_review_models":
     case "ultrafix_escalation_models":
       return parseStringList(value);
+    case "pr_review_use_panel":
     case "ultrafix_review_exclude_author":
     case "ultrafix_escalation_enabled":
     case "usage_tips_enabled":
     case "dashboard_summary_enabled":
+    case "ultrafix_independent":
     case "followup_requires_assignment":
     case "review_status_check_enabled":
     case "plan_dependency_links_readback":

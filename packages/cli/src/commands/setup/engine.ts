@@ -27,12 +27,13 @@ export interface SetupActions extends LocalSetupActions {
 export interface RunSetupOptions extends Omit<LocalRunSetupOptions, "actions" | "root"> {
   configManager?: ConfigManager;
   root?: string;
+  channel?: "dev";
   actions?: Partial<SetupActions>;
 }
 
-export function createDefaultActions(configManager?: ConfigManager): SetupActions {
+export function createDefaultActions(configManager?: ConfigManager, channel?: "dev"): SetupActions {
   return {
-    ...createHostActions(configManager),
+    ...createHostActions(configManager, { channel }),
     async configureVisualPreviewCredential(rootDir) {
       const token = configManager?.getGithubToken()?.trim();
       if (!token) return { status: "missing" };
@@ -79,8 +80,9 @@ function createSetupActions(
   configManager: ConfigManager | undefined,
   overrides: Partial<SetupActions> | undefined,
   reporter: SetupReporter,
+  channel?: "dev",
 ): SetupActions {
-  const actions = { ...createDefaultActions(configManager), ...overrides } as SetupActions;
+  const actions = { ...createDefaultActions(configManager, channel), ...overrides } as SetupActions;
   const checkBackendHealth = actions.checkBackendHealth;
   let previewCredentialAttempted = false;
 
@@ -105,9 +107,9 @@ function createSetupActions(
 }
 
 export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRunResult> {
-  const { configManager, actions: overrides, root, ...portable } = options;
+  const { configManager, actions: overrides, root, channel, ...portable } = options;
   const reporter = portable.reporter ?? {};
-  const actions = createSetupActions(configManager, overrides, reporter);
+  const actions = createSetupActions(configManager, overrides, reporter, channel);
   return runLocalSetup({
     ...portable,
     root: resolveSetupRoot(configManager, root),
@@ -116,8 +118,8 @@ export async function runSetup(options: RunSetupOptions = {}): Promise<SetupRunR
 }
 
 export function retrySetup(previous: SetupRunResult, options: Omit<RunSetupOptions, "root"> = {}): Promise<SetupRunResult> {
-  const { configManager, actions: overrides, ...portable } = options;
+  const { configManager, actions: overrides, channel, ...portable } = options;
   const reporter = portable.reporter ?? {};
-  const actions = createSetupActions(configManager, overrides, reporter);
+  const actions = createSetupActions(configManager, overrides, reporter, channel);
   return retryLocalSetup(previous, { ...portable, actions });
 }

@@ -11,6 +11,7 @@ export {
   CLAUDE_RETAINED_MODELS,
   OPENCODE_MODELS,
   VIBE_MODELS,
+  GROK_MODELS,
   PI_MODELS,
   ALL_MODELS,
   AGENT_MODELS,
@@ -702,6 +703,7 @@ export * from './prTitleStatusSlot.js';
 export * from './repositoryEvents.js';
 export * from './epicOnComplete.js';
 export * from './ultrafixCycle.js';
+export * from './ultrafixInstructions.js';
 export * from './proprReviewCheck.js';
 export * from './ultrafixValidation.js';
 export * from './ultrafixReviewPanel.js';
@@ -727,5 +729,6 @@ export * from './proprChannel.js';
 
 export type { GitHubTokenScope, RecordedGitHubTokenScope } from './gitHubTokenScope.js';
 export { normalizeEpicSubPrCoverage } from './epicReviewCoverage.js';
+export * from './ultrafixRoles.js';
 
 export { DEFAULT_BRANCH_SELECTOR, matchesMonitoredBranch, selectMonitoredBranch } from './monitoredBranch.js';

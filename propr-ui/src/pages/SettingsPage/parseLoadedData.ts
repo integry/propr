@@ -34,6 +34,7 @@ interface SettingsApiData {
   dashboard_summary_enabled?: boolean;
   model_reasoning_level?: string;
   pr_review_model?: string;
+  pr_review_use_panel?: boolean;
   pr_review_prompt?: string;
   pr_review_context_enabled?: boolean;
   pr_review_context_model?: string;
@@ -148,6 +149,7 @@ export function runLimitSettingsToSave(settings: Settings) {
 export function reviewSettings(settingsData: SettingsApiData) {
   return {
     pr_review_model: settingsData.pr_review_model || '',
+    pr_review_use_panel: settingsData.pr_review_use_panel === true,
     pr_review_prompt: settingsData.pr_review_prompt || '',
     pr_review_context_enabled: settingsData.pr_review_context_enabled ?? true,
     pr_review_context_model: settingsData.pr_review_context_model || '',

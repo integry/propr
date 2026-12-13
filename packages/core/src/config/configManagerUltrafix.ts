@@ -3,6 +3,7 @@ import { getConfig, saveConfig } from './configManager.js';
 import { validatePrReviewModelValue } from './prReviewModelValidator.js';
 import { MAX_RUN_COST_CAP_USD, parseCostCapUsd } from '../budget/runCostCap.js';
 import {
+    DEFAULT_PR_REVIEW_USE_PANEL,
     DEFAULT_ULTRAFIX_REVIEW_EXCLUDE_AUTHOR, DEFAULT_ULTRAFIX_REVIEW_PANEL_SIZE,
     DEFAULT_ULTRAFIX_VALIDATION_MODE, isUltrafixReviewPanelSize, isUltrafixValidationMode,
     ultrafixReviewPanelSizeError, ultrafixValidationModeError,
@@ -349,4 +350,23 @@ export async function loadUltrafixReviewPanelSettings(): Promise<UltrafixReviewP
         loadUltrafixReviewExcludeAuthor(),
     ]);
     return { panelSize, models, excludeAuthor };
+}
+
+/** Whether plain `/review` commands also use the multi-agent review panel settings. */
+export async function loadPrReviewUsePanel(): Promise<boolean> {
+    const stored = await getConfig<unknown>('pr_review_use_panel', DEFAULT_PR_REVIEW_USE_PANEL);
+    if (typeof stored !== 'boolean') {
+        logger.warn({ stored_value: stored }, 'Invalid pr_review_use_panel in DB, using default');
+        return DEFAULT_PR_REVIEW_USE_PANEL;
+    }
+    return stored;
+}
+
+export async function savePrReviewUsePanel(enabled: boolean): Promise<boolean> {
+    if (typeof enabled !== 'boolean') {
+        throw new Error('pr_review_use_panel must be a boolean');
+    }
+    await saveConfig('pr_review_use_panel', enabled);
+    logger.info({ pr_review_use_panel: enabled }, 'Successfully saved pr_review_use_panel setting');
+    return true;
 }

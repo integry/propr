@@ -267,14 +267,23 @@ for (const width of [320, 390]) {
 test('desktop keeps search inline beside the filters, with no phone row', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await stub(page);
-  for (const [path, label, filter] of [['/tasks', 'Search tasks', 'Task status'], ['/plans', 'Search plans', null], ['/goals', 'Search goals', 'Filter goals by status']] as const) {
+  for (const [path, label, filter] of [['/tasks', 'Search tasks', null], ['/plans', 'Search plans', null], ['/goals', 'Search goals', 'Filter goals by status']] as const) {
     await page.goto(path);
     const search = page.getByRole('textbox', { name: label });
     await expect(search).toHaveCount(1);
     await expect(search).toBeVisible();
-    // Same line as the page title.
+    // Tasks has a status strip above the search and repository row.
     const [title, field] = await Promise.all([page.getByRole('heading', { level: 1 }).first().boundingBox(), search.boundingBox()]);
-    expect(Math.abs(title!.y + title!.height / 2 - (field!.y + field!.height / 2))).toBeLessThan(6);
+    if (path === '/tasks') {
+      const strip = await page.getByRole('radiogroup', { name: 'Task status' }).boundingBox();
+      const repo = await page.getByRole('button', { name: 'All repositories' }).boundingBox();
+      expect(strip!.y).toBeGreaterThanOrEqual(title!.y + title!.height);
+      expect(field!.y).toBeGreaterThanOrEqual(strip!.y + strip!.height);
+      expect(Math.abs(field!.y - repo!.y)).toBeLessThan(4);
+      expect(field!.x + field!.width).toBeLessThanOrEqual(repo!.x);
+    } else {
+      expect(Math.abs(title!.y + title!.height / 2 - (field!.y + field!.height / 2))).toBeLessThan(6);
+    }
     if (filter) {
       const select = await page.getByRole('combobox', { name: filter }).boundingBox();
       expect(field!.x + field!.width).toBeLessThanOrEqual(select!.x);

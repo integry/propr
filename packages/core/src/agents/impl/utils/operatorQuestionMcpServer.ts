@@ -89,9 +89,28 @@ export function operatorQuestionToolDescription(maxWaitMs: number): string {
     ].join(' ');
 }
 
+/** The tool's description in a goal step on Sprites or Fly Machines. */
+export function operatorQuestionBoundaryToolDescription(): string {
+    return [
+        'Ask the ProPR operator one question.',
+        'Use it only for a decision you cannot resolve from the goal, the repository, or a sensible default;',
+        'otherwise decide yourself and state the assumption. Ask one question at a time.',
+        'Asking ends the current goal step: ProPR shows the question to the operator, and their answer arrives as your next message when the goal resumes.',
+        'Never ask for credentials, tokens, passwords, keys or any other secret: answers are stored as ordinary goal input.',
+    ].join(' ');
+}
+
 /** Guidance sent with the delivery context of a goal session that has the tool. */
 export const CLAUDE_OPERATOR_QUESTION_POLICY = [
     `Operator questions: the ${OPERATOR_QUESTION_MCP_TOOL} tool asks the ProPR operator a question and waits for the answer.`,
+    'Use it only for a decision you cannot resolve from the goal, the repository or a sensible default; otherwise decide, state the assumption, and continue.',
+    'Never ask for credentials or other secrets.',
+].join(' ');
+
+/** The same guidance for a goal stepped at boundaries (Sprites, Fly Machines). */
+export const CLAUDE_BOUNDARY_OPERATOR_QUESTION_POLICY = [
+    `Operator questions: the ${OPERATOR_QUESTION_MCP_TOOL} tool asks the ProPR operator a question.`,
+    'Asking ends the current goal step; the answer arrives as your next message when the goal resumes.',
     'Use it only for a decision you cannot resolve from the goal, the repository or a sensible default; otherwise decide, state the assumption, and continue.',
     'Never ask for credentials or other secrets.',
 ].join(' ');
@@ -115,6 +134,7 @@ const graceMs = Number(process.env.PROPR_OPERATOR_GRACE_MS) || 0;
 const description = process.env.PROPR_OPERATOR_TOOL_DESCRIPTION || 'Ask the ProPR operator a question.';
 const waitLabel = process.env.PROPR_OPERATOR_WAIT_LABEL || 'the maximum wait';
 const closeAt = Number(process.env.PROPR_OPERATOR_CLOSE_AT) || Infinity;
+const boundary = process.env.PROPR_OPERATOR_BOUNDARY === '1';
 const minRemainingMs = ${OPERATOR_QUESTION_MIN_REMAINING_MS};
 const questionLimit = ${GOAL_BLOCKER_QUESTION_LIMIT};
 const optionLimit = ${GOAL_BLOCKER_OPTION_LIMIT};
@@ -231,7 +251,29 @@ function noAnswer(reason) {
     return text((reason || 'No answer from the operator within ' + waitLabel) + '. Continue with a clearly stated assumption, or stop if the decision cannot be made safely.');
 }
 
+/**
+ * Boundary mode (goal steps on Sprites and Fly Machines): there is no shared
+ * exchange directory. The call only waits; the worker reads the question from
+ * the session's own tool call, ends the step there and resumes the session
+ * with the operator's answer in a later step.
+ */
+async function askAtBoundary(requestId, args) {
+    validate(args);
+    const wait = { boundary: true, cancelled: false };
+    waits.set(requestId, wait);
+    try {
+        const deadline = Date.now() + maxWaitMs;
+        while (!wait.cancelled && Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, pollMs));
+        }
+        return wait.cancelled ? text('The question was cancelled.', true) : noAnswer('');
+    } finally {
+        waits.delete(requestId);
+    }
+}
+
 async function ask(requestId, args) {
+    if (boundary) return askAtBoundary(requestId, args);
     const { question, options } = validate(args);
     if (closeAt - Date.now() < minRemainingMs) return noAnswer(tooLate);
     const id = crypto.randomUUID();
@@ -299,7 +341,7 @@ async function handleRequest(request) {
     throw new Error('Method not found.');
 }
 
-if (!exchange || !fs.existsSync(exchange) || !Number.isFinite(maxWaitMs) || maxWaitMs <= 0) {
+if (!boundary && (!exchange || !fs.existsSync(exchange) || !Number.isFinite(maxWaitMs) || maxWaitMs <= 0)) {
     process.stderr.write('propr-operator: exchange directory or maximum wait is not configured\n');
 }
 
@@ -310,6 +352,10 @@ input.on('line', async line => {
         request = JSON.parse(line);
         if (request.method === 'notifications/cancelled') {
             const wait = waits.get(request.params && request.params.requestId);
+            if (wait && wait.boundary) {
+                wait.cancelled = true;
+                return;
+            }
             if (wait && !wait.cancelling) {
                 wait.cancelling = true;
                 // Losing the claim to the worker's answer keeps the call waiting for that answer.
@@ -384,6 +430,38 @@ export function buildOperatorQuestionMcpConfig(launch: OperatorQuestionLaunch): 
                     ...(launch.closeAt !== undefined ? { PROPR_OPERATOR_CLOSE_AT: String(launch.closeAt) } : {}),
                 },
                 timeout: operatorQuestionToolTimeoutMs(launch.maxWaitMs),
+            },
+        },
+    });
+}
+
+/**
+ * How long a boundary-mode question call may wait before it gives up: the
+ * worker ends the step as soon as it sees the question, so this only covers a
+ * step whose worker is gone.
+ */
+export const OPERATOR_QUESTION_BOUNDARY_WAIT_MS = 30 * 60 * 1000;
+
+/**
+ * The `ask_operator` server of a goal step on Sprites or Fly Machines (see
+ * {@link operatorQuestionBoundaryToolDescription}): it needs no exchange
+ * directory, because the worker reads each question from the session's tool
+ * call and answers it in the next step.
+ */
+export function buildBoundaryOperatorQuestionMcpConfig(): string {
+    return JSON.stringify({
+        mcpServers: {
+            [OPERATOR_QUESTION_SERVER_NAME]: {
+                type: 'stdio',
+                command: 'node',
+                args: ['-e', OPERATOR_QUESTION_MCP_SERVER_SOURCE],
+                env: {
+                    PROPR_OPERATOR_BOUNDARY: '1',
+                    PROPR_OPERATOR_MAX_WAIT_MS: String(OPERATOR_QUESTION_BOUNDARY_WAIT_MS),
+                    PROPR_OPERATOR_TOOL_DESCRIPTION: operatorQuestionBoundaryToolDescription(),
+                    PROPR_OPERATOR_WAIT_LABEL: formatQuestionWait(OPERATOR_QUESTION_BOUNDARY_WAIT_MS),
+                },
+                timeout: operatorQuestionToolTimeoutMs(OPERATOR_QUESTION_BOUNDARY_WAIT_MS),
             },
         },
     });

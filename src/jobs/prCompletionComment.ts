@@ -1,3 +1,4 @@
+import { instructionReportSection, stripInstructionReports } from './ultrafixInstructionReport.js';
 import type { ClaudeCodeResponse } from '@propr/core';
 import type { UnprocessedComment } from '@propr/core';
 import {
@@ -41,6 +42,7 @@ function buildCompletionFooter(comments: UnprocessedComment[], options: { partia
 }
 
 export interface CommentContext {
+    instructions?: string;
     changesSummary: string;
     commitMessage: string;
     llm: string | null | undefined;
@@ -267,6 +269,12 @@ function buildCommittedFilesSection(files: readonly string[]): string {
     return list ? `## Committed Changes\n\n${list}\n\n` : '';
 }
 
+function instructionCoverage(instructions: string | undefined, result: ClaudeCodeResponse, summary: string, unconfirmed: boolean): string {
+    if (!instructions) return '';
+    const report = sanitizeAgentReport(redactSecrets(result.finalResult?.result || result.summary || summary));
+    return instructionReportSection(instructions, report, unconfirmed);
+}
+
 export async function buildCompletionComment(
     commitResult: CommitResult | null,
     unprocessedComments: UnprocessedComment[],
@@ -280,7 +288,9 @@ export async function buildCompletionComment(
     const declinedSection = buildDeclinedFindingsSection(declined, redactSecrets) + buildUnresolvedDeclinesSection(unresolved);
     const { terminationReason, partial, unfinished, unfinishedWarning, noChangeWarning, unconfirmed } = describeRunOutcome(claudeResult);
 
-    const cleanBody = (text: string) => rewriteWorkspaceLinks(cleanCompletionReport(text), commentContext.workspaceLinks);
+    const { instructions } = commentContext;
+    const coverage = instructionCoverage(instructions, claudeResult, changesSummary, unconfirmed);
+    const cleanBody = (text: string) => rewriteWorkspaceLinks(cleanCompletionReport(instructions ? stripInstructionReports(text) : text), commentContext.workspaceLinks);
 
     if (commitResult) {
         let prCommentBody = buildCommittedHeadline(commitResult.commitHash.substring(0, 7), { terminationReason, partial, unfinishedWarning });
@@ -304,7 +314,7 @@ export async function buildCompletionComment(
         } else if (partial && claudeResult.modifiedFiles.length > 0) {
             prCommentBody += `## Work Completed Before Interruption\n\n${claudeResult.modifiedFiles.slice(0, 20).map(file => `- \`${file}\``).join('\n')}\n\n`;
         }
-        prCommentBody += declinedSection;
+        prCommentBody += coverage + declinedSection;
         prCommentBody += unfinished ? buildCommittedFilesSection(claudeResult.modifiedFiles) : '';
 
         prCommentBody += buildDigestAndRemainingWork(rewriteWorkspaceLinks(commentContext.reviewDigestSection ?? '', commentContext.workspaceLinks), partial);
@@ -341,7 +351,7 @@ export async function buildCompletionComment(
         if (changesSummary) {
             noChangesBody += `## Analysis Summary\n\n${cleanBody(changesSummary)}\n\n`;
         }
-        noChangesBody += declinedSection;
+        noChangesBody += coverage + declinedSection;
 
         noChangesBody += buildNoChangeStatement(unfinished, visualPreviewSection);
         noChangesBody += buildRepositoryValidationSection(claudeResult.repositoryValidation, claudeResult.extensionNotice);
@@ -369,7 +379,7 @@ export async function buildCompletionComment(
 export async function buildBlockedCompletionComment(
     unprocessedComments: UnprocessedComment[],
     blocked: { explanation: string; uncommittedFiles: readonly string[] },
-    commentContext: Pick<CommentContext, 'llm' | 'authorsText' | 'taskUrl' | 'addressedFeedback' | 'pluginCommands'>,
+    commentContext: Pick<CommentContext, 'llm' | 'authorsText' | 'taskUrl' | 'addressedFeedback' | 'pluginCommands' | 'instructions'>,
     claudeResult: ClaudeCodeResponse,
 ): Promise<string> {
     const { llm, authorsText, taskUrl, addressedFeedback } = commentContext;
@@ -378,8 +388,9 @@ export async function buildBlockedCompletionComment(
     const uncommitted = describeUncommittedFiles(blocked.uncommittedFiles);
     let body = `🛑 **Stopped on a blocker** while handling the follow-up request by ${authorsText}\n\n`;
     body += requested;
+    body += instructionCoverage(commentContext.instructions, claudeResult, blocked.explanation, true);
     body += 'The agent could not complete this request as specified and reported a blocker instead of delivering a reduced version. Nothing was committed or pushed.\n\n';
-    body += `## What Blocked the Run\n\n${quoteBlockerExplanation(blocked.explanation)}\n\n`;
+    body += `## What Blocked the Run\n\n${quoteBlockerExplanation(commentContext.instructions ? stripInstructionReports(blocked.explanation) : blocked.explanation)}\n\n`;
     if (uncommitted) body += `${uncommitted}\n\n`;
     body += 'Resolve the blocker, then reply with updated instructions to try again.\n\n';
     body += await buildMetricsSection(claudeResult, llm, authorsText, true);

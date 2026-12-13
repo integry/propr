@@ -208,14 +208,14 @@ describe('AgentCard', () => {
     const login = screen.getByRole('menuitem', { name: 'Log in' });
     expect(login).toHaveFocus();
     fireEvent.keyDown(login, { key: 'ArrowDown' });
-    expect(screen.getByRole('menuitem', { name: 'Edit path' })).toHaveFocus();
+    expect(screen.getByRole('menuitem', { name: 'Edit agent' })).toHaveFocus();
     fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
     expect(screen.queryByRole('menu')).not.toBeInTheDocument();
     expect(trigger).toHaveFocus();
 
     for (const [label, callback] of [
       ['Log in', callbacks.onLogin],
-      ['Edit path', callbacks.onEdit],
+      ['Edit agent', callbacks.onEdit],
       ['Delete provider', callbacks.onDelete],
     ] as const) {
       fireEvent.click(trigger);
@@ -242,6 +242,6 @@ describe('AgentCard', () => {
     renderCard({ agent: { ...agent, type: 'vibe', alias: 'vibe' } });
     fireEvent.click(screen.getByRole('button', { name: 'More actions for vibe' }));
     expect(screen.queryByRole('menuitem', { name: 'Log in' })).not.toBeInTheDocument();
-    expect(screen.getByRole('menuitem', { name: 'Edit path' })).toBeEnabled();
+    expect(screen.getByRole('menuitem', { name: 'Edit agent' })).toBeEnabled();
   });
 });

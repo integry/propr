@@ -1,5 +1,5 @@
 /** The `/tasks` ledger and details pane data for `task-list-desktop.pw.ts`. */
-import type { Page } from '@playwright/test';
+import type { Locator, Page } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -70,8 +70,8 @@ export const tasks = [
   ]),
   ...pullRequest(2647, 2645, [{ title: `Review PR #2647: ${tag(2645)} Add keyboard shortcuts to the plan editor`, subtitle: 'Shortcuts do not clash with browser defaults', minutes: 270, took: 5, score: 8 }]),
   {
-    id: 'long-title', repository: 'integry/desktop-workspaces', repositoryOwner: 'integry', repositoryName: 'desktop-workspaces', issueNumber: 86,
-    title: `New Issue: ${tag(86)} Support configuration/desktop/workspaces/a-very-long-unbroken-configuration-filename.json in the task history`,
+    id: 'long-title', repository: 'integry/desktop-workspaces', repositoryOwner: 'integry', repositoryName: 'desktop-workspaces', issueNumber: 4041,
+    title: `New Issue: ${tag(4041)} Support configuration/desktop/workspaces/a-very-long-unbroken-configuration-filename.json in the task history`,
     status: 'failed', failedReason: 'Typecheck failed during test execution', createdAt: ago(300), processedAt: ago(300), completedAt: ago(262),
     llmProvider: 'claude', model: 'a-long-model-identifier-for-desktop-layout-verification', critiqueScore: 4,
   },
@@ -198,3 +198,28 @@ export const capture = async (page: Page, name: string) => {
   await mkdir(directory, { recursive: true });
   await page.screenshot({ animations: 'disabled', path: path.join(directory, `${name}.png`) });
 };
+
+/** Compare the same physical tracks in the header and every body row, in CSS pixels. */
+export const ledgerGeometry = (table: Locator) => table.evaluate(element => {
+  const box = (node: Element) => node.getBoundingClientRect();
+  const widths = (cells: Element[]) => cells.map(cell => Math.round(box(cell).width));
+  return {
+    available: element.parentElement!.clientWidth,
+    fits: box(element).right <= window.innerWidth && element.scrollWidth <= element.clientWidth,
+    pageFits: document.documentElement.scrollWidth <= window.innerWidth,
+    metadata: widths([...element.querySelectorAll('[role="columnheader"]')].slice(1)),
+    rows: [...element.querySelectorAll('[data-testid="task-row"] > [role="row"]')].map(row => {
+      const [identity, ...metadata] = [...row.children];
+      const reference = box(identity.querySelector('.task-reference')!);
+      const title = box(identity.querySelector('.task-title')!);
+      const result = box(identity.querySelector('.task-result')!);
+      const center = (node: Element) => (box(node).top + box(node).bottom) / 2;
+      return {
+        height: Math.round(box(row).height),
+        metadata: widths(metadata),
+        verticalOffset: Math.max(...metadata.map(cell => Math.abs(center(cell) - center(identity)))),
+        gutter: { width: Math.round(reference.width), gap: Math.round(title.left - reference.right), indent: Math.round(result.left - title.left) },
+      };
+    }),
+  };
+});

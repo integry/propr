@@ -36,7 +36,7 @@ import {
 import type { Redis } from 'ioredis';
 import { buildWorkEvidenceMarker, filterRealComments } from '../shared/workEvidenceMarker.js';
 import { buildReviewNotificationRecap, buildReviewNotificationSummary } from './notificationRecap.js';
-import { buildUltrafixReviewPanelContext, resolveReviewAssignments } from './reviewModelResolution.js';
+import { buildReviewPanelOptions, resolveReviewAssignments } from './reviewModelResolution.js';
 import { collectFollowupRequestEvidence, formatAuthorizedFollowupRequests } from './reviewFollowupRequests.js';
 import { collectLoggedDeclinedFindings } from './reviewDeclinedFindings.js';
 import { collectLoggedAddressedFindings } from './reviewAddressedFindings.js';
@@ -233,10 +233,10 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
         historyMetadata: { commandMode: 'review' }
     });
 
-    const assignments = await resolveReviewAssignments(job.data.requestedModels, llm, correlatedLogger, job.data.ultrafixMeta ? {
-        ultrafixPanel: buildUltrafixReviewPanelContext({ octokit: state.octokit, repoOwner, repoName, pullRequestNumber,
-            headSha: prData!.data.head.sha, panelSizeOverride: job.data.ultrafixMeta.reviewPanelSize, correlationId }),
-    } : undefined);
+    const assignments = await resolveReviewAssignments(job.data.requestedModels, llm, correlatedLogger, buildReviewPanelOptions({
+        octokit: state.octokit, repoOwner, repoName, pullRequestNumber, headSha: prData!.data.head.sha,
+        ultrafixMeta: job.data.ultrafixMeta, correlationId,
+    }));
     correlatedLogger.info({ pullRequestNumber, assignmentCount: assignments.length, models: assignments.map(a => a.model) }, 'Resolved review assignments');
 
     const {

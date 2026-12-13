@@ -44,6 +44,8 @@ const isOutsideViewport = (rect: DOMRect) => rect.bottom < 0 || rect.top > windo
 export interface AnchoredPopoverOptions {
   /** Moves focus into the popover when it opens (dialogs); menus that focus their own items leave this off. */
   focusOnOpen?: boolean;
+  /** Menus can dismiss on touch or pen contact, before a synthetic mouse event. */
+  outsideEvent?: 'mousedown' | 'pointerdown';
 }
 
 export interface ClosePopoverOptions {
@@ -57,7 +59,7 @@ export interface ClosePopoverOptions {
  * the popover anchored to it, and only closes it once the trigger has scrolled out of view.
  */
 export function useAnchoredPopover<TContainer extends HTMLElement = HTMLDivElement>(options: AnchoredPopoverOptions = {}) {
-  const { focusOnOpen = false } = options;
+  const { focusOnOpen = false, outsideEvent = 'mousedown' } = options;
   const [position, setPosition] = useState<PopoverPosition | null>(null);
   const open = position !== null;
   const containerRef = useRef<TContainer>(null);
@@ -126,17 +128,17 @@ export function useAnchoredPopover<TContainer extends HTMLElement = HTMLDivEleme
       if (isOutsideViewport(trigger.getBoundingClientRect())) { close(); return; }
       reposition();
     };
-    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener(outsideEvent, handlePointerDown);
     document.addEventListener('keydown', handleKeyDown);
     window.addEventListener('resize', handleResize);
     window.addEventListener('scroll', handleScroll, true);
     return () => {
       window.removeEventListener('scroll', handleScroll, true);
-      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener(outsideEvent, handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('resize', handleResize);
     };
-  }, [close, open, reposition]);
+  }, [close, open, outsideEvent, reposition]);
 
   return { open, position, toggle, close, containerRef, popoverRef };
 }

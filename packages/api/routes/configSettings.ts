@@ -7,12 +7,14 @@ interface SettingFields extends Partial<Record<TokenOutlierSettingName, unknown>
   auto_resolve_merge_conflicts?: unknown;
   auto_resolve_merge_conflicts_max_attempts?: unknown;
   dashboard_summary_enabled?: unknown;
+  ultrafix_independent?: unknown;
   followup_requires_assignment?: unknown;
   review_status_check_enabled?: unknown;
   plan_dependency_links_readback?: unknown;
   epic_tracking_issue_enabled?: unknown;
   model_reasoning_level?: unknown;
   pr_review_model?: unknown;
+  pr_review_use_panel?: unknown;
   ultrafix_escalation_enabled?: unknown;
   ultrafix_escalation_models?: unknown;
   ultrafix_escalation_patience?: unknown;
@@ -47,12 +49,14 @@ export type SettingSaveName =
   | 'auto_resolve_merge_conflicts'
   | 'auto_resolve_merge_conflicts_max_attempts'
   | 'dashboard_summary_enabled'
+  | 'ultrafix_independent'
   | 'followup_requires_assignment'
   | 'review_status_check_enabled'
   | 'plan_dependency_links_readback'
   | 'epic_tracking_issue_enabled'
   | 'model_reasoning_level'
   | 'pr_review_model'
+  | 'pr_review_use_panel'
   | 'ultrafix_escalation_enabled'
   | 'ultrafix_escalation_models'
   | 'ultrafix_escalation_patience'
@@ -142,7 +146,7 @@ export async function extractSettingSaves(fields: SettingFields): Promise<Settin
     saves.push({ name: 'auto_followup_score_threshold' });
   }
 
-  for (const name of ['auto_resolve_merge_conflicts', 'dashboard_summary_enabled', 'followup_requires_assignment', 'review_status_check_enabled',
+  for (const name of ['auto_resolve_merge_conflicts', 'dashboard_summary_enabled', 'ultrafix_independent', 'followup_requires_assignment', 'review_status_check_enabled',
     'plan_dependency_links_readback', 'epic_tracking_issue_enabled'] as const) {
     const value = fields[name];
     if (value === undefined) continue;
@@ -333,6 +337,11 @@ async function extractEscalationSettingSaves(fields: SettingFields, result: Sett
 
 async function extractReviewPanelSettingSaves(fields: SettingFields, result: SettingSavesResult): Promise<SettingSavesResult> {
   const { saves, normalized } = result;
+  if (fields.pr_review_use_panel !== undefined) {
+    if (typeof fields.pr_review_use_panel !== 'boolean') return { error: 'pr_review_use_panel must be a boolean', saves: [], normalized };
+    normalized.pr_review_use_panel = fields.pr_review_use_panel;
+    saves.push({ name: 'pr_review_use_panel' });
+  }
   if (fields.ultrafix_review_panel_size !== undefined) {
     const size = validateStrictInt(fields.ultrafix_review_panel_size, ULTRAFIX_REVIEW_PANEL_SIZE_MIN, ULTRAFIX_REVIEW_PANEL_SIZE_MAX);
     if (size === null) return { error: ultrafixReviewPanelSizeError('ultrafix_review_panel_size', fields.ultrafix_review_panel_size), saves: [], normalized };

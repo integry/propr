@@ -20,6 +20,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes, scryptSync } from 'node:crypto';
 import logger from '../utils/logger.js';
+import { guardMountedClaudeRefresh } from './agentTankClaudeMountedToken.js';
 import { claudeTokenFingerprint, noteClaudeRefreshRejection, resetClaudeRefreshRejections } from './agentTankClaudeRefreshRejection.js';
 
 export { claudeAcceptedRefreshLogin, claudeRejectedRefreshLogin, claudeTokenFingerprint } from './agentTankClaudeRefreshRejection.js';
@@ -46,6 +47,7 @@ const LOCK_WAIT_MS = 20_000;
 const LOCK_POLL_MS = 250;
 
 /**
+ * - `pasted`: a long-lived token in the daemon store supersedes file OAuth.
  * - `unavailable`: no credential file exists at this path in this filesystem.
  * - `inaccessible`: the file or its directory cannot be read from here.
  * - `unwritable`: expired, but a replacement could not be persisted from here.
@@ -57,7 +59,7 @@ const LOCK_POLL_MS = 250;
  */
 const REFRESH_STATUSES = [
     'unavailable', 'inaccessible', 'unwritable', 'unrefreshable',
-    'fresh', 'refreshed', 'cooldown', 'failed',
+    'fresh', 'refreshed', 'cooldown', 'failed', 'pasted',
 ] as const;
 export type ClaudeOAuthRefreshStatus = typeof REFRESH_STATUSES[number];
 
@@ -521,9 +523,7 @@ export function buildClaudeRefreshScript(
         failureCooldowns.get(path.join(hostConfigPath, '.credentials.json')),
         endpoint,
     );
-    return [
-        // Development transpilers wrap named functions in this helper.
-        'const __name = fn => fn;',
+    return guardMountedClaudeRefresh(path.posix.join(containerConfigPath, 'settings.json'), [
         `(${refreshCredentialsFile.toString()})(${JSON.stringify(request)}, {`,
         '  fs: require("node:fs"), path: require("node:path"),',
         '  randomBytes: require("node:crypto").randomBytes, scryptSync: require("node:crypto").scryptSync,',
@@ -533,7 +533,7 @@ export function buildClaudeRefreshScript(
         '  outcome => console.log(JSON.stringify(outcome)),',
         '  error => console.log(JSON.stringify({ status: "failed", mtimeMs: null, detail: String(error && error.name) })),',
         ');',
-    ].join('\n');
+    ].join('\n'));
 }
 
 /**

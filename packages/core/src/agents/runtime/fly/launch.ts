@@ -13,6 +13,7 @@ import type { AgentRunMount, AgentRunSpec } from '../types.js';
 import { AGENT_WORKSPACE_PATH } from '../agentRunSpec.js';
 import type { MachineLaunch, MachinesApi } from './api.js';
 import type { FlyConfig } from './config.js';
+import { readFlyExport } from './credentialDiagnostics.js';
 import type { FlyCredentialRecoveryStore } from './credentialRecovery.js';
 import { RUN, AGENT, WRAPPER, PACKAGE_SERVERS, GUEST_ORPHAN_TIMEOUT_MS, wrapper } from './wrapper.js';
 import { PACKAGE_SERVER_INSTALLER, packageServerInstallSpec, type RemotePackageInstall } from '../../../extensions/remotePackageServers.js';
@@ -267,7 +268,6 @@ export function prepareLaunch(spec: AgentRunSpec, options: AgentRunOptions, conf
             for (const store of returning) {
                 for (const relative of store.outputs) {
                     const exported = await exportMachineFile(api, id, path.join(storePath(store), relative));
-                    if (exported === 'failed') throw new Error('Unable to export Fly Machine credentials');
                     if (exported) returned.push({ storeId: store.id, path: relative, ...exported });
                 }
             }
@@ -279,7 +279,6 @@ export function prepareLaunch(spec: AgentRunSpec, options: AgentRunOptions, conf
                 for (const relative of home.returnFiles) {
                     try {
                         const exported = await exportMachineFile(api, id, path.posix.join(home.target, relative));
-                        if (exported === 'failed') throw new Error('export failed');
                         if (exported) writeReturnedRuntimeFile(home, relative, exported.content);
                     } catch (error) {
                         logger.warn({ run: spec.name, file: path.posix.join(home.target, relative), err: error }, 'Could not collect a Fly run file');
@@ -290,13 +289,6 @@ export function prepareLaunch(spec: AgentRunSpec, options: AgentRunOptions, conf
 }
 
 /** A file read by the node user in the Machine without following links (see the wrapper's export), or null when absent. */
-export async function exportMachineFile(api: MachinesApi, id: string, file: string): Promise<{ mtimeMs: number; content: Buffer } | null | 'failed'> {
-    const res = await api.exec(id, ['su-exec', 'node', ...helper, 'export', file]);
-    if (res.exit_code !== 0) return 'failed';
-    const exported = JSON.parse(res.stdout);
-    if (exported === null) return null;
-    const [mtimeMs, encoded] = exported;
-    const content = Buffer.from(encoded, 'base64');
-    if (!Number.isFinite(mtimeMs) || content.length > MAX_RETURNED_CREDENTIAL_BYTES || content.toString('base64') !== encoded) throw new Error('Invalid Fly credential export');
-    return { mtimeMs, content };
+export function exportMachineFile(api: MachinesApi, id: string, file: string) {
+    return readFlyExport(file, () => api.exec(id, ['su-exec', 'node', ...helper, 'export', file]));
 }

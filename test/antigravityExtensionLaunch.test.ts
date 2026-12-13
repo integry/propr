@@ -6,6 +6,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { installLaunchStubs, installPostTaskHelper } from './fixtures/entrypointSandbox.js';
 
 import { antigravityMcpConfigTemplate, antigravityToolPolicyArgs, antigravityToolPolicyEnvironment, MCP_LAUNCH_BUILDERS } from '../packages/core/src/agents/mcpLaunch/index.ts';
 import { buildAntigravityDockerArgs } from '../packages/core/src/agents/impl/utils/antigravityDockerArgsBuilder.ts';
@@ -108,9 +109,15 @@ describe('Antigravity entrypoint with run MCP servers and skills', { skip: proce
         });
         await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
         root = mkdtempSync(join(tmpdir(), 'propr-antigravity-extensions-'));
-        // The gh wrapper links into the real /home/node/bin; this suite is not about it.
-        writeFileSync(join(root, 'entrypoint.sh'), readFileSync(ENTRYPOINT, 'utf8').replaceAll('/usr/local/bin/gh-wrapper', join(root, 'no-gh-wrapper'))
-            .replaceAll('/opt/propr/privileged-post-task.sh', resolve('scripts/privileged-post-task.sh')));
+        const bin = join(root, 'bin');
+        mkdirSync(bin);
+        installLaunchStubs(bin);
+        const nodeHome = join(root, 'home', 'node');
+        mkdirSync(join(nodeHome, 'workspace'), { recursive: true });
+        writeFileSync(join(root, 'entrypoint.sh'), readFileSync(ENTRYPOINT, 'utf8')
+            .replaceAll('/usr/local/bin/gh-wrapper', join(root, 'no-gh-wrapper'))
+            .replaceAll('/home/node', nodeHome)
+            .replaceAll('/opt/propr/privileged-post-task.sh', installPostTaskHelper(root)));
     });
     after(() => { server?.close(); if (root) rmSync(root, { recursive: true, force: true }); });
 
@@ -155,7 +162,7 @@ setTimeout(() => { console.error('stub agy timed out'); process.exit(9); }, 8000
         });
         const env = {
             ...containerEnvironment(args, antigravityToolPolicyArgs(run).env),
-            PATH: process.env.PATH ?? '', HOME: join(base, 'process-home'),
+            PATH: `${join(root, 'bin')}:${process.env.PATH}`, HOME: join(base, 'process-home'),
             PROPR_ANTIGRAVITY_SOURCE_CONFIG: source, PROPR_ANTIGRAVITY_RUNTIME_HOME: home, PROPR_EXTENSION_SKILLS_ROOT: skills,
         };
         mkdirSync(env.HOME, { recursive: true });

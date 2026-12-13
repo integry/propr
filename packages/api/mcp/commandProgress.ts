@@ -42,6 +42,7 @@ export interface UltrafixCycleProgress {
 
 export interface UltrafixProgress {
   kind: 'ultrafix';
+  firstAction?: 'review' | 'fix' | 'validate';
   goal: number;
   maxCycles: number;
   cycle: number;
@@ -208,6 +209,13 @@ export async function ultrafixProgress(db: Knex, input: {
     historiesByTask.set(history.task_id, list);
   }
 
+  // A queued startup can be provisional until its predecessor releases the PR.
+  for (const task of tasks) {
+    if (!Array.isArray(task.data.ultrafixPredecessorIds)) continue;
+    const recorded = historiesByTask.get(task.task_id)?.map(item => stepPhase(jsonRecord(item.metadata))).find(Boolean);
+    task.data.commandMode = recorded;
+  }
+  const firstAction = tasks.length && tasks.length < 200 ? stepPhase(tasks[0].data) : undefined;
   let outcome: UltrafixOutcome | null = null;
   let lastScore: number | null = null;
   let failingTaskId: string | undefined;
@@ -259,7 +267,7 @@ export async function ultrafixProgress(db: Knex, input: {
   const boundedCycles = [...cycles.values()].sort((a, b) => a.cycle - b.cycle).slice(-10);
   const deferral = phase === 'waiting_for_ci' ? deferralFrom(latestMetadata) : undefined;
   return {
-    kind: 'ultrafix', goal: input.goal, maxCycles: input.maxCycles,
+    kind: 'ultrafix', ...(firstAction && { firstAction }), goal: input.goal, maxCycles: input.maxCycles,
     cycle: terminalCycle ?? boundedCycles.at(-1)?.cycle ?? 0,
     lastScore, phase, outcome, cycles: boundedCycles,
     ...(latestTask ? { latestTaskId: latestTask.task_id } : {}),

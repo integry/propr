@@ -24,16 +24,16 @@ export const UsageLoadingPlaceholder: React.FC<{ layout: 'panel' | 'summary' | '
     return (
       <div className={`px-4 pt-2 pb-1 ${className}`} data-testid="usage-loading" aria-busy="true">
         <div className="mb-1 flex min-w-0 items-center gap-2">
-          <span className="flex-none text-[11px] uppercase font-bold tracking-wider text-slate-400">Usage</span>
+          <span className="flex-none text-xs font-semibold text-slate-800">Usage</span>
           <span className="ml-auto"><PlaceholderBar /></span>
         </div>
       </div>
     );
   }
   return (
-    <div className={`px-4 pt-4 pb-3 ${className}`} data-testid="usage-loading" aria-busy="true">
+    <div className={`px-4 pt-3 pb-2 ${className}`} data-testid="usage-loading" aria-busy="true">
       <div className="mb-2 flex items-center">
-        <span className="text-[11px] uppercase font-bold tracking-wider text-slate-400">Usage</span>
+        <span className="text-xs font-semibold text-slate-800">Usage</span>
       </div>
       <div className="space-y-2 py-1" aria-hidden="true">
         {[0, 1].map(row => (

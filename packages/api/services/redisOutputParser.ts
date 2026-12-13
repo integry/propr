@@ -1,6 +1,7 @@
 /* eslint-disable max-lines */
 import type { ConversationEvent, TodoItem, TokenUsageInfo } from '@propr/shared';
 import {
+  grokStreamEvent,
   isOpenCodeJsonlEvent,
   normalizeOpenCodeTimestamp,
   normalizeOpenCodeUsage,
@@ -812,6 +813,27 @@ function getEventTimestamp(
     : timestamp || getNextSyntheticTimestamp(state);
 }
 
+function processGrokRecord(record: unknown, timestamp: string, state: ParseState): boolean {
+  const event = grokStreamEvent(record);
+  if (!event) return false;
+  if (event.type === 'chunk') {
+    if (state.pendingAssistantInternalReasoning !== event.thinking) flushPendingMessage(state, timestamp);
+    state.pendingAssistantMessage += event.text;
+    state.pendingAssistantTimestamp ??= timestamp;
+    state.pendingAssistantInternalReasoning = event.thinking;
+    return true;
+  }
+  flushPendingMessage(state, timestamp);
+  if (event.type === 'tool_use') {
+    state.events.push({ type: 'tool_use', id: event.id, toolName: event.name, input: event.input, timestamp });
+  } else if (event.type === 'tool_result') {
+    state.events.push({ type: 'tool_result', id: event.id, result: event.result, isError: event.failed, timestamp });
+  } else if (event.usage) {
+    Object.assign(state.tokenUsage, event.usage);
+  }
+  return true;
+}
+
 /**
  * Parse a single line of Redis output
  */
@@ -831,6 +853,7 @@ function parseLine(line: string, state: ParseState): void {
 
     // Pi records key on `type` alone, and its assistant `message_end` would
     // otherwise pass for an OpenCode message.
+    if (processGrokRecord(event, timestamp, state)) return;
     if (processPiRecord(event, timestamp, state)) return;
 
     if (processCodexAppServerEvent(event, timestamp, state)) return;

@@ -36,8 +36,13 @@ await mock.module('../packages/core/src/services/syntheticUsageSnapshotProvider.
 } });
 const { resolveUltrafixFixExecution, recordUltrafixEscalationReview } = await import('../src/jobs/ultrafixEscalation.js');
 
-function fixture() {
-    let raw = JSON.stringify(createDefaultState({ owner: 'o', repo: 'r', pr: 1 }));
+function fixture(strict = false) {
+    let raw = JSON.stringify(createDefaultState({ owner: 'o', repo: 'r', pr: 1,
+        ...(strict && { fixModel: 'codex:base', pins: {
+            reviewer: { agentId: 'claude', agentAlias: 'claude', provider: 'claude', model: 'stronger' },
+            fixer: { agentId: 'codex', agentAlias: 'codex', provider: 'codex', model: 'base' },
+        } }),
+    }));
     let acceptSave = true;
     const redis = {
         get: async () => raw,
@@ -45,6 +50,16 @@ function fixture() {
     };
     return { redis: redis as never, read: () => JSON.parse(raw), rejectSaves: () => { acceptSave = false; } };
 }
+
+test('strict pins suppress enabled escalation despite a stale PR label and plateau', async () => {
+    enabled = true;
+    const f = fixture(true);
+    const initial = f.read();
+    const settings = { redis: f.redis, owner: 'o', repo: 'r', pr: 1, workEpoch: 0, model: 'other:wrong', effort: 'high' as const };
+    assert.deepEqual(await resolveUltrafixFixExecution(settings), { model: 'codex:base', effort: 'high' });
+    await recordUltrafixEscalationReview(f.redis, initial, 1);
+    assert.deepEqual(f.read(), initial);
+});
 
 test('off retains model, effort, and exact serialized loop state', async () => {
     enabled = false;

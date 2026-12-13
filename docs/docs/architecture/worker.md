@@ -45,6 +45,19 @@ The worker prepares a clean execution environment before the agent runs:
 
 This phase prevents timing problems around branch creation and keeps the agent focused on implementation rather than repository plumbing.
 
+### Multiple instances on one GitHub installation
+
+Give independent ProPR instances separate repository lists. A queued label request
+may outlive its original GitHub snapshot. Before creating the first set of child
+jobs, the dispatcher checks the issue again. If a configured processing label
+(such as `AI-processing`) has appeared, it logs the skip and leaves the label
+alone. A retry of a partially published matrix can still finish enqueueing its
+siblings.
+
+This check isn't a distributed lock: two instances can both read the issue
+before either adds its label. It doesn't coordinate PR follow-ups or transfer
+ownership when an instance goes offline.
+
 ## Phase 2: Agent Implementation
 
 The worker builds an implementation prompt and starts the selected agent in the prepared workspace.
