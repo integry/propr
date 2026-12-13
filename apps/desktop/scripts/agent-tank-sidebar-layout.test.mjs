@@ -80,7 +80,7 @@ it('keeps collapsed and expanded desktop usage rows inside a classic-scrollbar s
               <SocketContext.Provider value={socket}>
                 <div className="desktop-app desktop-platform-linux" style={{ zoom }}>
                   <aside className="desktop-sidebar bg-white" style={{ width }}>
-                    <AgentTankSidebar key={renderKey} scrollable />
+                    <AgentTankSidebar key={renderKey} scrollable className="desktop-sidebar-usage" />
                   </aside>
                 </div>
               </SocketContext.Provider>
@@ -103,6 +103,7 @@ it('keeps collapsed and expanded desktop usage rows inside a classic-scrollbar s
             loader: 'js',
             contents: `
               export const getAgentTankUsage = async () => window.agentTankUsage;
+              export const getAgentTankHistory = async () => ({ enabled: true, agents: [] });
               export const refreshAgentTank = async () => {
                 window.agentTankRefreshes += 1;
                 return { success: true };
@@ -148,9 +149,12 @@ it('keeps collapsed and expanded desktop usage rows inside a classic-scrollbar s
 
     for (const layoutCase of layoutCases) {
       await unlessRendererCrashed(page.evaluate(state => window.renderUsage(state), layoutCase));
-      const widget = page.getByText('Usage', { exact: true }).locator('..').locator('..');
+      const widget = page.locator('.desktop-sidebar-usage');
+      await expect(widget.getByText('Usage', { exact: true })).toBeVisible();
       const scrollport = widget.locator('.agent-tank-scrollport');
-      const providerRows = scrollport.locator('[role="button"][aria-expanded]');
+      // A metric's history trigger can also have aria-expanded; it opens
+      // a dialog rather than toggling the provider's nested rows.
+      const providerRows = scrollport.locator('[role="button"][aria-expanded]:not([aria-haspopup])');
       await unlessRendererCrashed(expect(providerRows).toHaveCount(3));
       await expect(providerRows.nth(0)).toContainText('Claude');
       await expect(providerRows.nth(1)).toContainText('Codex');
@@ -161,7 +165,7 @@ it('keeps collapsed and expanded desktop usage rows inside a classic-scrollbar s
           const bounds = element.getBoundingClientRect();
           const renderedScale = bounds.width / element.offsetWidth;
           const contentRight = bounds.left + (element.clientWidth * renderedScale);
-          const providerRows = [...element.querySelectorAll('[role="button"][aria-expanded]')];
+          const providerRows = [...element.querySelectorAll('[role="button"][aria-expanded]:not([aria-haspopup])')];
           const percentages = [...element.querySelectorAll('span')]
             .filter(node => /^\d+%$/.test(node.textContent?.trim() || ''));
           const bars = percentages.map(node => node.previousElementSibling);
@@ -204,6 +208,13 @@ it('keeps collapsed and expanded desktop usage rows inside a classic-scrollbar s
       };
 
       const collapsed = await assertHorizontalFit(`${layoutCase.label}, collapsed`);
+      const tracksFit = await providerRows.evaluateAll(rows => rows.every(row => {
+        const label = row.querySelector('span[title]').getBoundingClientRect();
+        const value = row.lastElementChild.lastElementChild.getBoundingClientRect();
+        const track = row.lastElementChild.firstElementChild.getBoundingClientRect();
+        return track.width >= row.clientWidth - 1 && track.top >= Math.max(label.bottom, value.bottom);
+      }));
+      assert.ok(tracksFit, 'Each collapsed provider gets a full-width track below its name and percentage');
       assert.equal(collapsed.scrollHeight, collapsed.clientHeight, 'Collapsed providers do not need vertical scrolling');
 
       const antigravityRow = providerRows.nth(2);

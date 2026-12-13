@@ -38,7 +38,12 @@ export function takeFlyMachineSlot(config: Pick<FlyConfig, 'app' | 'maxMachines'
 }
 
 /** Per-app FIFO limit of one worker process, used while agent-run admission is off. */
-interface Slots { active: number; waiting: Array<{ grant(): void }> }
+interface Slots {
+    active: number;
+    waiting: Array<{ grant(): void }>;
+    /** Only Machines handed to cleanup or recovery, never a pending create or a running agent. */
+    cleanup: Map<string, () => void>;
+}
 
 const apps = new Map<string, Slots>();
 
@@ -60,7 +65,7 @@ export async function acquireFlyMachineSlot(app: string, max: number | undefined
     if (max === undefined) return () => {};
     signal.throwIfAborted();
     let slots = apps.get(app);
-    if (!slots) apps.set(app, slots = { active: 0, waiting: [] });
+    if (!slots) apps.set(app, slots = { active: 0, waiting: [], cleanup: new Map() });
     const state = slots;
     let held = false;
     const release = () => {
@@ -105,20 +110,31 @@ export const retainedMachineChecks = { intervalMs: 30_000, maxIntervalMs: 300_00
  * Keeps a run's slot until `confirmGone` resolves true, meaning the Machine no longer exists at Fly
  * (a Machine kept for recovery, or one a lost create may have launched). The first check runs after
  * `afterMs`, the guest's recovery window; later checks back off to one every five minutes and continue
- * until absence is confirmed. A failed check is not evidence of absence. Timers do not hold the worker open.
+ * until absence is confirmed. A deletion by this worker (including a sweep with a different API client)
+ * ends the hold immediately. A failed check is not evidence of absence. Timers do not hold the worker open.
  */
-export function releaseSlotWhenGone(release: () => void, confirmGone: () => Promise<boolean>, afterMs: number, context: Record<string, unknown>) {
+export function releaseSlotWhenGone(release: () => void, confirmGone: () => Promise<boolean>, afterMs: number, context: { app: string; machine?: string; run: string }) {
+    const { app, machine } = context;
+    const cleanup = apps.get(app)?.cleanup;
+    let timer: NodeJS.Timeout;
+    let released = false;
+    const finish = () => {
+        if (released) return;
+        released = true;
+        clearTimeout(timer);
+        if (machine && cleanup?.get(machine) === finish) cleanup.delete(machine);
+        logger.info(context, 'Fly Machine kept past its run is gone; capacity slot freed');
+        release();
+    };
+    if (machine) cleanup?.set(machine, finish);
     let interval = retainedMachineChecks.intervalMs;
-    const schedule = (ms: number) => { setTimeout(() => void check(), ms).unref(); };
+    const schedule = (ms: number) => { timer = setTimeout(() => void check(), ms).unref(); };
     const check = async () => {
         let gone = false;
         try { gone = await confirmGone(); }
         catch (err) { logger.debug({ ...context, err }, 'Fly Machine existence check failed; keeping its capacity slot'); }
-        if (gone) {
-            logger.info(context, 'Fly Machine kept past its run is gone; capacity slot freed');
-            release();
-            return;
-        }
+        if (released) return; // A sweep may have deleted the Machine during the lookup.
+        if (gone) return finish();
         schedule(interval);
         interval = Math.min(interval * 2, retainedMachineChecks.maxIntervalMs);
     };
@@ -149,6 +165,12 @@ export async function deleteFlyMachine(api: MachinesApi, machine: string, contex
         const gone = await api.gone(machine).catch(() => false);
         if (!gone) throw error;
         logger.info({ ...context, machine, err: error }, 'Fly Machine deletion failed but the Machine is gone; capacity slot freed');
+    }
+    if (typeof context.app === 'string') {
+        const cleanup = apps.get(context.app)?.cleanup;
+        const finish = cleanup?.get(machine);
+        cleanup?.delete(machine);
+        finish?.();
     }
 }
 
@@ -325,18 +347,25 @@ export class FlyMachineSlot {
 
     /** Deletes the Machine, then frees the slot; see `deleteFlyMachine` for when a failed deletion counts. */
     async destroy(machine: string) {
-        try { await deleteFlyMachine(this.api, machine, { app: this.config.app, run: this.run }); }
+        const release = this.release;
+        if (!release) return; // A sweep already completed a background retry's cleanup.
+        const { app, maxMachines } = this.config;
+        // A sweep can finish a failed destroy after this method returns. Never
+        // release a newer slot if a concurrent cleanup already finished this one.
+        const finish = () => { if (this.release === release) this.releaseUnused(); };
+        if (maxMachines !== undefined && !this.config.usage) apps.get(app)?.cleanup.set(machine, finish);
+        try { await deleteFlyMachine(this.api, machine, { app, run: this.run }); }
         catch (error) {
-            // A deletion retried after the run settled must keep counting once the holder is released. Without its
-            // entry, the run's settlement retries the handoff and keeps the holder charged if it fails again.
-            if (this.underHolder && this.release && !this.counted) {
-                const handoff = async () => { if (this.release && !this.counted) await this.countPastHolder(machine); };
+            // Preserve a shared usage charge past the admission holder until
+            // deletion is confirmed, even when the immediate handoff fails.
+            if (this.underHolder && this.release === release && !this.counted) {
+                const handoff = async () => { if (this.release === release && !this.counted) await this.countPastHolder(machine); };
                 try { await handoff(); }
                 catch { this.deferHandoff(handoff); }
             }
             throw error;
         }
-        this.releaseUnused();
+        finish();
     }
 
     /**

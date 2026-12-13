@@ -1,3 +1,4 @@
+import { runReviewAnalysis } from './agentCapacityDeferral.js';
 import {
     ensureGitRepository,
     resolveLlmLabel,
@@ -232,9 +233,9 @@ export async function gatherReviewContext(options: GatherReviewContextOptions): 
         readOnlyWorkspacePath: options.worktreePath,
         allowReadOnlyCommands: true,
     };
-    const analysisResult = options.routingSession
-        ? await options.routingSession.analyze(prompt, analyzeOptions)
-        : await options.agent.analyze(prompt, analyzeOptions);
+    const analysisResult = await runReviewAnalysis(() => options.routingSession
+        ? options.routingSession.analyze(prompt, analyzeOptions)
+        : options.agent.analyze(prompt, analyzeOptions));
     if (!analysisResult.success) {
         throw new Error(analysisResult.error || 'Context scout analysis failed');
     }

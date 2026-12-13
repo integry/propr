@@ -275,3 +275,25 @@ test("propr check does not report an Antigravity file token it cannot inspect as
     chmodSync(tokenDir, 0o755);
   }
 });
+
+test("check --repo calls the backend only and prints the report as JSON", async t => {
+  const calls: string[] = [];
+  const output = captureLogs(t);
+  const report = { repository: "owner/name", ok: true, scope: null, probes: {} };
+  const command = createCheckCommand(undefined, async repository => { calls.push(repository); return report; });
+  await command.parseAsync(["--repo", report.repository, "--json"], { from: "user" });
+  assert.deepEqual(calls, [report.repository]);
+  assert.deepEqual(JSON.parse(output.join("\n")), report);
+});
+
+test("check --repo reports a failed probe as a nonzero exit with structured evidence", async t => {
+  const output = captureLogs(t);
+  const original = process.exitCode;
+  t.after(() => { process.exitCode = original; });
+  const report = { repository: "owner/name", ok: false, scope: null,
+    probes: { revoke: { status: "failed", detail: "Could not revoke the diagnostic token." } } };
+  const command = createCheckCommand(undefined, async () => report);
+  await command.parseAsync(["--repo", report.repository, "--json"], { from: "user" });
+  assert.equal(process.exitCode, 1);
+  assert.deepEqual(JSON.parse(output.join("\n")), report);
+});

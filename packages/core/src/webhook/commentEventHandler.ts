@@ -21,7 +21,7 @@ import { handleMergeCommand } from './mergeConflictDetector.js';
 import { parseSlashCommand, buildCommandMeta } from './slashCommandParser.js';
 import { handleScopeCommand } from './scopeCommand.js';
 import type { CommandMeta, UltrafixCommandMeta } from './slashCommandParser.js';
-import { DEFAULT_ULTRAFIX_VALIDATION_MODE, ULTRAFIX_VALIDATION_MODES, type UltrafixValidationMode } from '@propr/shared';
+import { ultrafixInstructionSource, ultrafixInstructionCount, ultrafixInstructionText, prCommandAttemptName, DEFAULT_ULTRAFIX_VALIDATION_MODE, ULTRAFIX_VALIDATION_MODES, type UltrafixValidationMode } from '@propr/shared';
 import { safeUpdateLabels } from '../utils/github/labelOperations.js';
 import { resolveModelAlias } from '../config/modelAliases.js';
 import { MODEL_INFO_MAP } from '../config/modelDefinitions.js';
@@ -35,13 +35,16 @@ import { ensurePendingCommentDrain, pendingCommentsRetainedUntil } from './pendi
 import { isRegisteredEpicPRUltrafixCommand } from '../services/epicPRUltrafix.js';
 
 export interface UltrafixDeps {
+    loadIndependent?: () => Promise<boolean>;
+    resolvePins?: (reviewModel: string, fixModel: string | null, log: ReturnType<typeof logger.withCorrelation>) => Promise<NonNullable<UltrafixCommandMeta['pins']>>;
     loadUltrafixRatingGoal: () => Promise<number>;
     loadUltrafixMaxCycles: () => Promise<number>;
     loadUltrafixPauseSeconds: () => Promise<number>;
     /** Instance `ultrafix_validation`; absent: the default mode. */
     loadUltrafixValidation?: () => Promise<UltrafixValidationMode>;
+    loadStrictReviewModel?: () => Promise<string>;
     loadPrReviewModel: () => Promise<string>;
-    startLoop: (redis: Redis, options: { owner: string; repo: string; pr: number; goal?: number; maxCycles?: number; pauseSeconds?: number; reviewModel?: string; validation?: UltrafixValidationMode; workEpoch?: number; sourceCommentId?: number; sourceCommentType?: 'issue' | 'review'; instructions?: string; userId?: string }, hasPendingReviews: boolean, pendingReviewComments?: readonly UltrafixPendingReviewComment[]) => Promise<{ state: unknown; initialAction: UltrafixInitialAction }>;
+    startLoop: (redis: Redis, options: { owner: string; repo: string; pr: number; goal?: number; maxCycles?: number; pauseSeconds?: number; reviewModel?: string; reviewPanelSize?: number; fixModel?: string; pins?: UltrafixCommandMeta['pins']; validation?: UltrafixValidationMode; workEpoch?: number; sourceCommentId?: number; sourceCommentType?: 'issue' | 'review'; instructions?: string; userId?: string }, hasPendingReviews: boolean, pendingReviewComments?: readonly UltrafixPendingReviewComment[]) => Promise<{ state: unknown; initialAction: UltrafixInitialAction }>;
     clearStateIfCurrent: (redis: Redis, identity: { owner: string; repo: string; pr: number }, workEpoch: number) => Promise<boolean>;
     hasAutomaticWork: (redis: Redis, owner: string, repo: string, pr: number) => Promise<boolean>;
     reserveAutomaticWork: (redis: Redis, owner: string, repo: string, pr: number) => Promise<number>;
@@ -112,7 +115,7 @@ interface PRJobData extends CommentJobData {
 
 interface CommentContext { eventType: CommentEventType; prNumber: number; owner: string; repo: string }
 interface StoreCommentConfig { redisClient: Redis; PR_FOLLOWUP_TRIGGER_KEYWORDS: string[]; onSubmissionAttempt?: (jobId?: string) => void; correlationId?: string }
-interface EnqueueCommentOptions { onSubmissionAttempt?: (jobId?: string) => void; payload: IssueCommentEvent | PullRequestReviewCommentEvent; redisClient: Redis; PR_FOLLOWUP_TRIGGER_KEYWORDS: string[]; MODEL_LABEL_PATTERN?: string; correlationId: string; commandMeta?: CommandMeta; prefetchedPRData?: PRBranchAndLabels; ultrafixMeta?: UltrafixCommandMeta; commentRevisionIdentity?: string; jobId?: string; pluginCommand?: PluginCommandRun }
+interface EnqueueCommentOptions { startup?: Pick<CommentJobData, 'ultrafixPredecessorIds' | 'ultrafixInstructionFix'>; onSubmissionAttempt?: (jobId?: string) => void; payload: IssueCommentEvent | PullRequestReviewCommentEvent; redisClient: Redis; PR_FOLLOWUP_TRIGGER_KEYWORDS: string[]; MODEL_LABEL_PATTERN?: string; correlationId: string; commandMeta?: CommandMeta; prefetchedPRData?: PRBranchAndLabels; ultrafixMeta?: UltrafixCommandMeta; commentRevisionIdentity?: string; jobId?: string; pluginCommand?: PluginCommandRun }
 interface RepoContext { owner: string; repo: string; prNumber: number }
 interface PRBranchAndLabels { branchName: string; prLabels: Label[] }
 type BatchComment = Pick<UnprocessedComment, 'id' | 'body' | 'commandMeta' | 'commandMode' | 'requestedModels' | 'commandInstructions' | 'llmOverride' | 'ultrafixMeta'> & { created_at: string; path?: string; line?: number | null; diff_hunk?: string; pull_request_review_id?: number };
@@ -128,6 +131,21 @@ type ManualCommandTakeover = { workEpoch: number; hadAutomaticWork: boolean; com
 export function getCommentRevisionIdentity(comment: Pick<PRComment, 'body'> & { updated_at?: string | null }, eventType: CommentEventType): string {
     const contentDigest = createHash('sha256').update(`${eventType}\0${comment.body}`).digest('hex').slice(0, 12);
     return comment.updated_at ? `${comment.updated_at}:${contentDigest}` : contentDigest;
+}
+
+function commandReceiptKey(context: RepoContext, eventType: CommentEventType, comment: Pick<PRComment, 'id' | 'body' | 'updated_at'>): string {
+    return `pr-command-processed:${context.owner.toLowerCase()}:${context.repo.toLowerCase()}:${context.prNumber}:${eventType}:${comment.id}:${getCommentRevisionIdentity(comment, eventType)}`;
+}
+
+// A poll can use a different spelling of the repository than its webhook.
+// Share the NX claim before either transport can dispatch or issue a write grant.
+// Keep the original issue-create key for in-flight API/legacy deliveries, but
+// never let an inline comment or an edit take that original comment's slot.
+function commandClaimKey(context: RepoContext, eventType: CommentEventType, comment: Pick<PRComment, 'id' | 'body' | 'updated_at'>, action?: string): string {
+    if (eventType === 'issue_comment' && action !== 'edited') {
+        return `pr-comment-processed:${context.owner.toLowerCase()}:${context.repo.toLowerCase()}:${context.prNumber}:${comment.id}`;
+    }
+    return `${commandReceiptKey(context, eventType, comment)}:claim`;
 }
 
 const COMMENT_PROCESSED_TTL_SECONDS = 86400;
@@ -316,10 +334,17 @@ async function handleSlashCommand(opts: SlashCommandHandlerOptions): Promise<Com
 
     // A scope decision is recorded by its acknowledgement alone: no job, no fence.
     if (commandMeta.mode === 'scope') {
-        return handleScopeCommand(
+        const result = await handleScopeCommand(
             { owner, repo, prNumber, comment, commentAuthor, text: commandMeta.text, edited: (payload as { action?: string }).action === 'edited' },
             { redisClient, correlatedLogger },
         );
+        // A refusal has no GitHub work-evidence footer to reconcile on the next scan.
+        // Mark only replies that actually posted, and only for this exact revision.
+        if (result.state === 'refused' && result.replyPosted) {
+            await redisClient.set(commandReceiptKey(eventContext, eventContext.eventType, comment), '1');
+            return { state: 'refused', message: result.message };
+        }
+        return result;
     }
 
     if (commandMeta.mode === 'ultrafix') {
@@ -398,6 +423,8 @@ async function handleMergeSlashCommand(opts: MergeCommandOptions): Promise<Comme
             repoName: repo,
             prNumber,
             ...(payload.sender?.id === undefined ? {} : { userId: String(payload.sender.id) }),
+            // BullMQ also deduplicates a retry after ambiguous queue acceptance.
+            commandIdentity: `${eventContext.eventType}-${comment.id}-${getCommentRevisionIdentity(comment, eventContext.eventType).replace(/[^a-zA-Z0-9_-]/g, '-')}`,
             // Only issue comments share the id space MCP command receipts follow.
             ...(eventContext.eventType === 'issue_comment' ? { commentId: comment.id } : {}),
             redisClient,
@@ -508,7 +535,7 @@ async function rejectUltrafixCommand(opts: UltrafixCommandOptions, error: string
     await withRetry(
         () => octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
             owner, repo, issue_number: prNumber,
-            body: `❌ **Ultrafix loop not started.** ${error}.\n\nValid \`validate=\` values: ${ULTRAFIX_VALIDATION_MODES.map(mode => `\`${mode}\``).join(', ')}.`,
+            body: `❌ **Ultrafix loop not started.** ${error}.` + (error.toLowerCase().includes('validat') ? `\n\nValid \`validate=\` values: ${ULTRAFIX_VALIDATION_MODES.map(mode => `\`${mode}\``).join(', ')}.` : ''),
         }),
         { maxAttempts: 3, baseDelay: 2000, maxDelay: 10000, exponentialBase: 2 },
         `post_ultrafix_rejection_${owner}_${repo}_${prNumber}`,
@@ -537,6 +564,30 @@ async function resolveUltrafixSettings(deps: UltrafixDeps, commandMeta: Ultrafix
     };
 }
 
+async function strictLoopMeta(opts: UltrafixCommandOptions, deps: UltrafixDeps, pr: PRBranchAndLabels, effectiveReviewer: string): Promise<UltrafixCommandMeta> {
+    const { commandMeta, eventContext: { prNumber }, config, correlatedLogger } = opts;
+    const prModel = extractLlmFromLabels(pr.prLabels, config.MODEL_LABEL_PATTERN ?? '^llm-(.+)$', prNumber, correlatedLogger);
+    if (!deps.resolvePins) throw new Error('Strict Ultrafix resolver is not available');
+    const reviewer = commandMeta.reviewModel ?? await deps.loadStrictReviewModel?.() ?? effectiveReviewer;
+    const pins = await deps.resolvePins(reviewer || prModel || 'default', commandMeta.fixModel ?? prModel, correlatedLogger);
+    return { ...commandMeta, independent: true, pins, reviewModel: `${pins.reviewer.agentAlias}:${pins.reviewer.model}`, fixModel: `${pins.fixer.agentAlias}:${pins.fixer.model}` };
+}
+
+function describeFirstStep(loopMeta: UltrafixCommandMeta, initialAction: UltrafixInitialAction, predecessorIds: string[] | undefined, commentId: number) {
+    const instructions = ultrafixInstructionText(loopMeta.instructions);
+    const firstStep = predecessorIds ? 'First action: pending. Rechecking outstanding findings after earlier PR work settles.'
+        : `First action: \`/${initialAction}\``;
+    const count = ultrafixInstructionCount(instructions);
+    const instructionNote = instructions
+        ? `\n\nMaintainer instructions: [${count} item${count === 1 ? '' : 's'}](#${loopMeta.sourceCommentType === 'review' ? 'discussion_r' : 'issuecomment-'}${commentId}) · SHA-256 \`${createHash('sha256').update(instructions).digest('hex').slice(0, 12)}\`` : '';
+
+    return firstStep + instructionNote;
+}
+
+function startupFields(predecessors: string[] | undefined, mode: UltrafixInitialAction, instructions: string) {
+    return { ultrafixPredecessorIds: predecessors, ...(mode === 'fix' && instructions && { ultrafixInstructionFix: true as const }) };
+}
+
 async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<CommentDispatchOutcome> {
     const { commandMeta, comment, commentAuthor, eventContext, payload, config, correlationId, correlatedLogger } = opts;
     const { prNumber, owner, repo } = eventContext;
@@ -551,18 +602,24 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
     const { effectiveGoal, effectiveMaxCycles, effectivePauseSeconds, effectiveReviewModel, effectiveValidation } =
         await resolveUltrafixSettings(deps, commandMeta);
 
-    // A fresh loop must not be reinterpreted as an ordinary follow-up by the
-    // worker that owns older PR work. When work is already in flight, queue a
-    // conservative review behind it instead of duplicating a possibly active fix.
-    const strippedComment = { ...comment, body: commandMeta.instructions || '' };
-    const existingJob = await checkExistingJob(prNumber, owner, repo);
+    // Keep signed admission proofs in the original body, not in the agent request.
+    const instructions = ultrafixInstructionText(commandMeta.instructions);
+    const strippedComment = { ...comment, body: ultrafixInstructionSource(commandMeta.instructions) };
+    const predecessors = await getExistingPRCommentJobs(prNumber, owner, repo);
+    let predecessorIds: string[] | undefined;
 
     const octokit = await getAuthenticatedOctokit();
     let hasPendingReview = false;
     let pendingReviewComments: UltrafixPendingReviewComment[] = [];
-    if (!existingJob) {
+    if (!predecessors.length) {
         const prComments = await withRetry(
-            () => octokit.paginate('GET /repos/{owner}/{repo}/issues/{issue_number}/comments', { owner, repo, issue_number: prNumber, per_page: 100 }),
+            async () => {
+                const [discussion, inline] = await Promise.all([
+                    octokit.paginate('GET /repos/{owner}/{repo}/issues/{issue_number}/comments', { owner, repo, issue_number: prNumber, per_page: 100 }),
+                    octokit.paginate('GET /repos/{owner}/{repo}/pulls/{pull_number}/comments', { owner, repo, pull_number: prNumber, per_page: 100 }),
+                ]);
+                return [...discussion, ...inline];
+            },
             { maxAttempts: 3, baseDelay: 2000, maxDelay: 10000, exponentialBase: 2 },
             `get_pr_comments_${owner}_${repo}_${prNumber}`
         ) as Array<{ id: number; body: string | null; user: { login: string; type?: string }; created_at: string }>;
@@ -576,6 +633,8 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
     let prData: PRBranchAndLabels | undefined;
     let workEpoch: number | undefined;
     let loopMeta: UltrafixCommandMeta = commandMeta;
+    const independent = commandMeta.independent ?? await deps.loadIndependent?.() ?? false;
+    let pinRefusal: string | undefined;
     let initialAction: UltrafixInitialAction = 'review';
     let labelIntroduced = false;
     let outcome: CommentDispatchOutcome;
@@ -590,15 +649,24 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
             // cleanup so rollback can distinguish an inherited circuit breaker
             // from one introduced by this startup.
             prData = await getLivePRBranchAndLabels({ owner, repo, prNumber });
+            if (independent) {
+                try {
+                    loopMeta = await strictLoopMeta(opts, deps, prData, effectiveReviewModel);
+                } catch (error) {
+                    pinRefusal = (error as Error).message;
+                    return;
+                }
+            }
             const labelWasPresent = prData.prLabels.some(label => label.name === 'ultrafix');
             // Snapshot live or deferred work before reservation invalidates it.
             const hadAutomaticWork = await deps.hasAutomaticWork(redisClient, owner, repo, prNumber);
             workEpoch = await deps.reserveAutomaticWork(redisClient, owner, repo, prNumber);
-            loopMeta = { ...commandMeta, validation: effectiveValidation, workEpoch, sourceCommentId: comment.id, sourceCommentType: isReviewComment(comment, eventContext.eventType) ? 'review' : 'issue' };
-            // Close the gap between the first queue snapshot and reservation. Work
-            // that appeared in that interval must settle before this loop reviews it.
-            olderPrWorkExists = Boolean(hadAutomaticWork || existingJob || await checkExistingJob(prNumber, owner, repo));
-            const startWithPendingReview = !olderPrWorkExists && hasPendingReview;
+            loopMeta = { ...loopMeta, instructions: strippedComment.body, validation: effectiveValidation, workEpoch, sourceCommentId: comment.id, sourceCommentType: isReviewComment(comment, eventContext.eventType) ? 'review' : 'issue' };
+            // Older jobs may publish or consume records. The first worker reselects under
+            // the PR lease; do not make a stale snapshot a permanent review decision.
+            predecessors.push(...await getExistingPRCommentJobs(prNumber, owner, repo));
+            olderPrWorkExists = hadAutomaticWork || predecessors.length > 0;
+            if (olderPrWorkExists) predecessorIds = [...new Set(predecessors.flatMap(job => job.id ? [job.id] : []))];
 
             // Publish the circuit breaker before the active state. Terminal label
             // removal uses this same transition lock, so no stale teardown can
@@ -620,16 +688,19 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
                 goal: effectiveGoal,
                 maxCycles: effectiveMaxCycles,
                 pauseSeconds: effectivePauseSeconds,
-                reviewModel: effectiveReviewModel,
+                reviewModel: loopMeta.reviewModel ?? effectiveReviewModel,
+                ...(loopMeta.fixModel && { fixModel: loopMeta.fixModel }), ...(loopMeta.pins && { pins: loopMeta.pins }),
+                ...(commandMeta.reviewPanelSize !== undefined ? { reviewPanelSize: commandMeta.reviewPanelSize } : {}),
                 validation: effectiveValidation,
                 workEpoch,
                 sourceCommentId: comment.id,
                 sourceCommentType: isReviewComment(comment, eventContext.eventType) ? 'review' : 'issue',
-                instructions: commandMeta.instructions,
+                instructions: loopMeta.instructions,
                 ...(payload.sender?.id === undefined ? {} : { userId: String(payload.sender.id) }),
-            }, startWithPendingReview, startWithPendingReview ? pendingReviewComments : []));
+            }, hasPendingReview, pendingReviewComments));
         });
 
+        if (pinRefusal !== undefined) return rejectUltrafixCommand(opts, pinRefusal);
         correlatedLogger.info(
             { pullRequestNumber: prNumber, initialAction, olderPrWorkExists, workEpoch, effectiveGoal, effectiveMaxCycles, effectivePauseSeconds, effectiveReviewModel, effectiveValidation },
             `/ultrafix initialized, first action: ${initialAction}`,
@@ -637,12 +708,12 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
 
         // 7. Build a command meta for the first action (review or fix), carrying ultrafix metadata
         const firstActionMeta: CommandMeta = initialAction === 'review'
-            ? { mode: 'review', models: effectiveReviewModel ? [effectiveReviewModel] : [], instructions: commandMeta.instructions }
+            ? { mode: 'review', models: loopMeta.reviewModel ? [loopMeta.reviewModel] : effectiveReviewModel ? [effectiveReviewModel] : [], instructions }
             // No command line: an ultrafix loop selects blockers itself, so none of
             // its instruction prose may ever be read as a record selection.
             : initialAction === 'validate'
-                ? { mode: 'validate', commandLine: '', instructions: commandMeta.instructions }
-                : { mode: 'fix', commandLine: '', bodyInstructions: commandMeta.instructions, instructions: commandMeta.instructions };
+                ? { mode: 'validate', commandLine: '', instructions }
+                : { mode: 'fix', commandLine: '', bodyInstructions: instructions, instructions };
 
         // 8. Enqueue the first step with ultrafix metadata
         enqueueAttempted = true;
@@ -654,6 +725,7 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
             MODEL_LABEL_PATTERN: config.MODEL_LABEL_PATTERN,
             correlationId,
             commandMeta: firstActionMeta,
+            startup: startupFields(predecessorIds, initialAction, instructions),
             prefetchedPRData: prData,
             ultrafixMeta: loopMeta,
         });
@@ -697,6 +769,8 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
         throw error;
     }
 
+    const firstStep = describeFirstStep(loopMeta, initialAction, predecessorIds, comment.id);
+
     // 9. Post the circuit-breaker comment. State and job are already committed,
     //    so treat a comment-post failure as non-fatal — the loop will proceed
     //    regardless and the user can still stop it by removing the label.
@@ -706,7 +780,7 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
                 owner,
                 repo,
                 issue_number: prNumber,
-                body: `🔄 **Ultrafix loop started** (goal: ${effectiveGoal}/10, max cycles: ${effectiveMaxCycles}${ultrafixValidationNote(effectiveValidation)})\n\nFirst action: \`/${initialAction}\`\n\n> 💡 **Tip:** Remove the \`ultrafix\` label from this PR to stop further ultrafix cycles.`,
+                body: `🔄 **Ultrafix loop started** (goal: ${effectiveGoal}/10, max cycles: ${effectiveMaxCycles}${ultrafixValidationNote(effectiveValidation)})${loopMeta.pins ? `\n\nPinned reviewer: \`${loopMeta.reviewModel}\`; pinned fixer: \`${loopMeta.fixModel}\`.` : ''}\n\n${firstStep}\n\n> 💡 **Tip:** Remove the \`ultrafix\` label from this PR to stop further ultrafix cycles.`,
             }),
             { maxAttempts: 3, baseDelay: 2000, maxDelay: 10000, exponentialBase: 2 },
             `post_ultrafix_comment_${owner}_${repo}_${prNumber}`
@@ -821,7 +895,7 @@ async function processSlashCommandComment(opts: SlashCommentOptions): Promise<De
     // delivers the real issue_comment.created webhook for the same comment.
     // Claiming first also keeps a redelivery of a handled command from paying
     // for the assignment gate's GitHub read again.
-    const slashCommentTrackingKey = `pr-comment-processed:${owner}:${repo}:${prNumber}:${comment.id}`;
+    const slashCommentTrackingKey = commandClaimKey(gateCheck.repoContext, eventType, comment, payload.action);
     const isScope = parsedCommand.command === 'scope';
     const claimed = await claimCommentForProcessing(redisClient, slashCommentTrackingKey, isScope ? SCOPE_ATTEMPT_CLAIM_TTL_SECONDS : COMMENT_PROCESSED_TTL_SECONDS);
     if (!claimed) {
@@ -853,7 +927,8 @@ async function processSlashCommandComment(opts: SlashCommentOptions): Promise<De
             }
         }
 
-        await handleSlashCommand({ parsedCommand, comment, commentAuthor, eventContext: { eventType, prNumber, owner, repo }, payload, config, correlationId, correlatedLogger, prefetchedPRData });
+        const outcome = await handleSlashCommand({ parsedCommand, comment, commentAuthor, eventContext: { eventType, prNumber, owner, repo }, payload, config, correlationId, correlatedLogger, prefetchedPRData });
+        if (outcome.state === 'failed' || outcome.state === 'unknown') throw new Error(outcome.message);
         // The attempt completed: keep the claim like any processed command.
         if (isScope) await redisClient.set(slashCommentTrackingKey, Date.now().toString(), 'EX', COMMENT_PROCESSED_TTL_SECONDS);
     } catch (error) {
@@ -870,7 +945,7 @@ function pluginCommandCommentJobId(
     context: { owner: string; repo: string; prNumber: number }, comment: Pick<PRComment, 'id' | 'body' | 'updated_at'>, eventType: CommentEventType, commentRevisionIdentity?: string,
 ): string {
     const slug = (commentRevisionIdentity ?? getCommentRevisionIdentity(comment, eventType)).replace(/[^a-zA-Z0-9_-]/g, '-');
-    return `pr-plugin-command-${context.owner}-${context.repo}-${context.prNumber}-${comment.id}-${slug}`;
+    return `pr-plugin-command-${context.owner.toLowerCase()}-${context.repo.toLowerCase()}-${context.prNumber}-${comment.id}-${slug}`;
 }
 
 /**
@@ -907,7 +982,7 @@ async function processPluginCommandComment(opts: PluginCommandCommentOptions): P
     const { comment, commentAuthor, eventType, payload, config, correlationId, correlatedLogger, configuredBotUsernames, gateCheck } = opts;
     const { redisClient } = config;
     const { owner, repo, prNumber } = gateCheck.repoContext;
-    const trackingKey = `pr-comment-processed:${owner}:${repo}:${prNumber}:${comment.id}`;
+    const trackingKey = commandClaimKey(gateCheck.repoContext, eventType, comment, payload.action);
     if (!await claimCommentForProcessing(redisClient, trackingKey)) {
         correlatedLogger.debug({ repository: `${owner}/${repo}`, pullRequestNumber: prNumber, commentId: comment.id }, 'Plugin command comment already processed, skipping redelivery');
         return { status: 'ignored', reason: 'duplicate_delivery' };
@@ -1014,21 +1089,92 @@ export async function dispatchPostedFollowup(
     config: CommentEventConfig,
 ): Promise<CommentDispatchOutcome> {
     const { owner, repo, prNumber, comment, userId, branchName } = input;
-    const claimed = await claimCommentForProcessing(config.redisClient, `pr-comment-processed:${owner}:${repo}:${prNumber}:${comment.id}`);
+    const parsedCommand = parseSlashCommand(comment.body);
+    const claimKey = parsedCommand ? commandClaimKey(input, 'issue_comment', comment) : `pr-comment-processed:${owner}:${repo}:${prNumber}:${comment.id}`;
+    const claimed = await claimCommentForProcessing(config.redisClient, claimKey);
     if (!claimed) return { state: 'unknown', message: 'This comment is already claimed. Inspect it before retrying.' };
     // The PR identity is in eventContext; issue-comment handlers only read the sender.
     const payload = { sender: { id: userId } } as unknown as IssueCommentEvent;
     const eventContext: CommentContext = { owner, repo, prNumber, eventType: 'issue_comment' };
-    const parsedCommand = parseSlashCommand(comment.body);
     if (parsedCommand) {
-        return handleSlashCommand({ parsedCommand, comment, commentAuthor: comment.user.login,
+        const result = await handleSlashCommand({ parsedCommand, comment, commentAuthor: comment.user.login,
             eventContext, payload, config, correlationId, correlatedLogger: logger.withCorrelation(correlationId) });
+        if (parsedCommand.command !== 'scope' && result.state !== 'failed' && result.state !== 'unknown') await config.redisClient.set(commandReceiptKey({ owner, repo, prNumber }, eventContext.eventType, comment), '1');
+        return result;
     }
     // Explicit prose submissions preserve their existing direct-queue behavior.
     return enqueueNewCommentJob(comment, comment.user.login, eventContext, {
         payload, redisClient: config.redisClient, correlationId, jobId: config.jobId, onSubmissionAttempt: config.onSubmissionAttempt,
         PR_FOLLOWUP_TRIGGER_KEYWORDS: [], prefetchedPRData: { branchName: branchName ?? '', prLabels: [] },
     });
+}
+
+async function rememberCommandDisposition(redisClient: Redis, receiptKey: string | undefined, result: DeliveryDisposition): Promise<DeliveryDisposition> {
+    if (receiptKey && (result.status === 'accepted' || result.reason === 'plugin_command_refused' || result.reason === 'no_trigger_label')) {
+        await redisClient.set(receiptKey, '1');
+    }
+    return result;
+}
+
+async function explainUnsupportedCommand({ owner, repo, prNumber }: RepoContext, commandName: string, receiptKey: string, redisClient: Redis): Promise<DeliveryDisposition> {
+    // Only explain unknown commands to an author who could otherwise start
+    // a follow-up here. Never charge for, or forward, the unsupported text.
+    if (!await claimCommentForProcessing(redisClient, receiptKey, SCOPE_ATTEMPT_CLAIM_TTL_SECONDS)) {
+        return { status: 'ignored', reason: 'duplicate_delivery' };
+    }
+    try {
+        const octokit = await getAuthenticatedOctokit();
+        await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
+            owner, repo, issue_number: prNumber,
+            body: `ProPR did not start a run: \`/${commandName}\` is not a built-in or enabled plugin command for this pull request. Post a new comment without the slash command to request a normal follow-up.`,
+        });
+    } catch (error) {
+        await redisClient.del(receiptKey);
+        throw error;
+    }
+    await redisClient.set(receiptKey, '1');
+    return { status: 'ignored', reason: 'unsupported_pr_command' };
+}
+
+async function processPrCommand(opts: Omit<SlashCommentOptions, 'parsedCommand'> & { parsedCommand: ReturnType<typeof parseSlashCommand> },
+    skipIfPaused: () => Promise<DeliveryDisposition | null>): Promise<DeliveryDisposition | null> {
+    const { parsedCommand, comment, commentAuthor, eventType, payload, config, correlationId, correlatedLogger, configuredBotUsernames, gateCheck } = opts;
+    const { owner, repo, prNumber } = gateCheck.repoContext;
+    const { redisClient } = config;
+    const repoFullName = `${owner}/${repo}`;
+    const commandName = prCommandAttemptName(comment.body);
+    // Unlike the short in-flight claim, a completed command must survive the
+    // next scan of this PR's entire history. Keep revisions and GitHub's two
+    // comment ID namespaces separate; only command-shaped comments allocate keys.
+    if (!commandName) return null;
+    const key = commandReceiptKey({ owner, repo, prNumber }, eventType, comment);
+    if (await redisClient.get(key)) return { status: 'ignored', reason: 'duplicate_delivery' };
+    // /scope handles refusal receipts itself; decisions still reconcile against GitHub.
+    const receiptKey = commandName !== 'scope' ? key : undefined;
+    if (parsedCommand) {
+        const skipped = await skipIfPaused();
+        if (skipped) return skipped;
+        return rememberCommandDisposition(redisClient, receiptKey, await processSlashCommandComment({ parsedCommand, comment, commentAuthor, eventType, payload, config, correlationId, correlatedLogger, configuredBotUsernames, gateCheck }));
+    }
+
+    // Enabled plugin commands use the same path for both transports as well.
+    const pluginCommand = await resolveCommentPluginCommand({ body: comment.body, repository: repoFullName, target: 'pull_request', author: commentAuthor, number: prNumber });
+    if (pluginCommand.status !== 'none') {
+        const skipped = await skipIfPaused();
+        if (skipped) return skipped;
+        return rememberCommandDisposition(redisClient, receiptKey, await processPluginCommandComment({ resolution: pluginCommand, comment, commentAuthor, eventType, payload, config, correlationId, correlatedLogger, configuredBotUsernames, gateCheck }));
+    }
+
+    if (receiptKey) {
+        const { prLabels } = await getPRBranchAndLabels(eventType, payload, { owner, repo, prNumber });
+        const triggered = checkCommentTrigger(comment.body, correlationId, config.PR_FOLLOWUP_TRIGGER_KEYWORDS).isTriggered;
+        if (!await prHasProcessingLabel(prLabels) && !triggered) return { status: 'ignored', reason: 'no_comment_trigger' };
+        const skipped = await skipIfPaused() ?? await checkFollowupAssignmentGate(gateCheck);
+        if (skipped) return skipped;
+        return explainUnsupportedCommand({ owner, repo, prNumber }, commandName, receiptKey, redisClient);
+    }
+
+    return null;
 }
 
 export async function processCommentEvent(payload: IssueCommentEvent | PullRequestReviewCommentEvent, eventType: CommentEventType, correlationId: string, config: CommentEventConfig): Promise<DeliveryDisposition> {
@@ -1100,17 +1246,11 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
         return blocker ? skipAgentIntake(redisClient, { repository: repoFullName, number: prNumber, kind: 'pr' }, blocker) : null;
     };
 
-    // Parse slash commands (/review, /fix, /validate, /merge, /switch, /use, /ultrafix, /scope) before generic follow-up logic
-    if (parsedCommand) {
-        return await skipIfPaused() ?? processSlashCommandComment({ parsedCommand, comment, commentAuthor, eventType, payload, config, correlationId, correlatedLogger, configuredBotUsernames, gateCheck });
-    }
-
-    // After the built-ins: a command an enabled plugin contributes for this repository.
-    // Anything else, a disabled plugin's command included, stays an ordinary comment.
-    const pluginCommand = await resolveCommentPluginCommand({ body: comment.body, repository: repoFullName, target: 'pull_request', author: commentAuthor, number: prNumber });
-    if (pluginCommand.status !== 'none') {
-        return processPluginCommandComment({ resolution: pluginCommand, comment, commentAuthor, eventType, payload, config, correlationId, correlatedLogger, configuredBotUsernames, gateCheck });
-    }
+    const command = await processPrCommand({
+        parsedCommand, comment, commentAuthor, eventType, payload, config, correlationId,
+        correlatedLogger, configuredBotUsernames, gateCheck,
+    }, skipIfPaused);
+    if (command) return command;
 
     // Fetch PR labels early to check for processing label
     const { prLabels } = await getPRBranchAndLabels(eventType, payload, { owner, repo, prNumber });
@@ -1318,6 +1458,14 @@ function isManualCommand(commandMeta: CommandMeta | undefined): boolean {
     return commandMeta !== undefined && MANUAL_COMMAND_MODES.has(commandMeta.mode);
 }
 
+// Refresh the exact claim, using the original command before instruction stripping.
+function queuedCommentTrackingKey(context: CommentContext, options: EnqueueCommentOptions, comment: Pick<PRComment, 'id' | 'body' | 'updated_at'>): string {
+    if (options.commandMeta || options.pluginCommand) {
+        return commandClaimKey(context, context.eventType, options.payload.comment ?? comment, options.payload.action);
+    }
+    return `pr-comment-processed:${context.owner}:${context.repo}:${context.prNumber}:${comment.id}`;
+}
+
 async function enqueueNewCommentJob(comment: { id: number; created_at: string; updated_at: string; body: string; path?: string; line?: number | null; diff_hunk?: string; pull_request_review_id?: number }, commentAuthor: string, eventContext: CommentContext, options: EnqueueCommentOptions): Promise<CommentDispatchOutcome> {
     const { eventType, prNumber, owner, repo } = eventContext;
     const { payload, redisClient, PR_FOLLOWUP_TRIGGER_KEYWORDS, correlationId, MODEL_LABEL_PATTERN = '^llm-(.+)$', commandMeta, prefetchedPRData, ultrafixMeta, commentRevisionIdentity, pluginCommand } = options;
@@ -1342,6 +1490,7 @@ async function enqueueNewCommentJob(comment: { id: number; created_at: string; u
         } : {}),
         ...(llmOverride ? { llmOverride } : {}),
         ...(ultrafixMeta ? { ultrafixMeta } : {}),
+        ...options.startup,
         ...(pluginCommand ? { pluginCommand } : {}),
     };
     jobData.agentAdmissionParent = parentScopeFromCommentJob(jobData, jobData.comments);
@@ -1350,9 +1499,9 @@ async function enqueueNewCommentJob(comment: { id: number; created_at: string; u
     const jobId = options.jobId ?? (pluginCommand
         ? pluginCommandCommentJobId({ owner, repo, prNumber }, comment, eventType, commentRevisionIdentity)
         : manualCommand
-        ? `pr-comments-batch-${owner}-${repo}-${prNumber}-${comment.id}-${commentRevisionSlug}`
+        ? `pr-comments-batch-${owner.toLowerCase()}-${repo.toLowerCase()}-${prNumber}-${comment.id}-${commentRevisionSlug}`
         : `pr-comments-batch-${owner}-${repo}-${prNumber}-${Date.now()}`);
-    const commentTrackingKey = `pr-comment-processed:${owner}:${repo}:${prNumber}:${comment.id}`;
+    const commentTrackingKey = queuedCommentTrackingKey(eventContext, options, comment);
 
     try {
         const queue = await getIssueQueue();

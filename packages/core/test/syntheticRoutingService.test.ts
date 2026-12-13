@@ -18,6 +18,10 @@ import type {
 import { db as globalDatabase } from '../src/db/connection.js';
 import { up as createSyntheticRoutingCursors } from '../src/db/migrations/20260830000000_create_synthetic_routing_cursors.js';
 
+import { AliasSpecificAgentTankSnapshotProvider } from '../src/services/syntheticUsageSnapshotProvider.js';
+import { evaluateProviderCapacity } from '../src/services/agents/agentRunCostGate.js';
+import { parseAgentTankStatus, type AgentStatusResponse } from '../src/services/agentTankTypes.js';
+
 const MEMBER_A = '11111111-1111-4111-8111-111111111111';
 const MEMBER_B = '22222222-2222-4222-8222-222222222222';
 
@@ -116,6 +120,141 @@ after(async () => {
 });
 
 describe('SyntheticRoutingService', () => {
+  test('subscription preflight waits for transient telemetry without choosing a member or spending', async () => {
+    const db = await database();
+    const pool = config({ usageA: { sessionMaxPercent: 80 }, usageB: { weeklyMaxPercent: 80 } });
+    const large = direct('large', 'claude-opus-4-6');
+    const small = direct('small', 'gpt-5-mini');
+    let fresh = false;
+    const provider: SyntheticUsageSnapshotProvider = {
+      getSnapshot: async () => null,
+      getReading: async alias => fresh
+        ? { state: 'fresh', snapshot: { directAgentAlias: alias, capturedAt: new Date(), sessionPercent: 40, weeklyPercent: 50 } }
+        : { state: 'stale', snapshot: null },
+    };
+    const route = () => service(db, pool, [large, small], provider).begin({ requestedAgentAlias: 'pool' });
+    await assert.rejects(route().assertSubscriptionUsageAvailable(), { name: 'SubscriptionUsageWaitError' });
+    assert.equal((await db('synthetic_routing_cursors')).length, 0);
+    assert.deepEqual(large.taskCalls, []);
+    fresh = true;
+    const session = route();
+    await session.assertSubscriptionUsageAvailable();
+    assert.equal((await db('synthetic_routing_cursors')).length, 0);
+    assert.equal((await session.select()).physicalAgentAlias, 'large');
+    assert.equal((await db('synthetic_routing_cursors')).length, 1);
+  });
+
+  test('preflight defers a missing required window, but not a measured cap refusal or eligible fallback', async () => {
+    const db = await database();
+    const pool = config({ usageA: { sessionMaxPercent: 80, weeklyMaxPercent: 80 } });
+    const large = direct('large', 'claude-opus-4-6');
+    const small = direct('small', 'gpt-5-mini');
+    let weeklyPercent: number | undefined = 30;
+    let sessionPercent: number | undefined;
+    const provider: SyntheticUsageSnapshotProvider = {
+      getSnapshot: async alias => ({ directAgentAlias: alias, capturedAt: new Date(), sessionPercent, weeklyPercent }),
+    };
+    const route = () => service(db, pool, [large, small], provider).begin({ requestedAgentAlias: 'pool' });
+    await route().assertSubscriptionUsageAvailable();
+    assert.equal((await route().select()).physicalAgentAlias, 'small');
+    pool.models[0].members[1].enabled = false;
+    await assert.rejects(route().assertSubscriptionUsageAvailable(), { name: 'SubscriptionUsageWaitError' });
+    weeklyPercent = 80;
+    await route().assertSubscriptionUsageAvailable();
+    await assert.rejects(route().select(), /weekly usage cap reached/);
+    sessionPercent = 12;
+    weeklyPercent = undefined;
+    await assert.rejects(route().assertSubscriptionUsageAvailable(), { name: 'SubscriptionUsageWaitError' });
+    weeklyPercent = 60;
+    await route().assertSubscriptionUsageAvailable();
+    assert.equal((await route().select()).physicalAgentAlias, 'large');
+  });
+
+  test('a valid uncapped fallback proceeds; wrong-account data never authorizes or masquerades as a transient wait', async () => {
+    const db = await database();
+    const large = direct('large', 'claude-opus-4-6');
+    const small = direct('small', 'gpt-5-mini');
+    const pool = config({ usageA: { sessionMaxPercent: 80 } });
+    const route = () => service(db, pool, [large, small], {
+      getSnapshot: async () => ({ directAgentAlias: 'some-other-account', capturedAt: new Date(), sessionPercent: 5 }),
+    }).begin({ requestedAgentAlias: 'pool' });
+    await route().assertSubscriptionUsageAvailable();
+    assert.equal((await route().select()).physicalAgentAlias, 'small');
+    pool.models[0].members[1].enabled = false;
+    await route().assertSubscriptionUsageAvailable();
+    await assert.rejects(route().select(), /usage data belongs to another account/);
+  });
+
+  test('real account windows drive pool caps and the unattended cost gate', async () => {
+    const db = await database();
+    const now = new Date('2026-12-10T12:00:00Z');
+    const codex = direct('codex-primary', 'gpt-5-mini');
+    const captured = { name: codex.config.alias, lastUpdated: now.toISOString() };
+    let status: AgentStatusResponse = { ...captured, usage: { fiveHour: { percentUsed: 5, resetsInSeconds: 3600 }, weekly: { percentUsed: 10 } } };
+    const provider = new AliasSpecificAgentTankSnapshotProvider(() => now, 300_000, async () => status, async () => ({ enabled: true }));
+    async function select(limits: { sessionMaxPercent?: number; weeklyMaxPercent?: number }) {
+      const pool = config();
+      pool.models[0].members = [{ ...pool.models[0].members[1], directAgentAlias: codex.config.alias, usageLimits: limits }];
+      return service(db, pool, [codex], provider).begin({ requestedAgentAlias: 'pool' }).select();
+    }
+    for (const limits of [{ sessionMaxPercent: 80 }, { weeklyMaxPercent: 80 }, { sessionMaxPercent: 80, weeklyMaxPercent: 80 }]) {
+      assert.equal((await select(limits)).physicalAgent, codex);
+    }
+    await assert.rejects(select({ sessionMaxPercent: 5 }), /session usage cap reached/);
+    await assert.rejects(select({ weeklyMaxPercent: 10 }), /weekly usage cap reached/);
+    const capacity = await evaluateProviderCapacity(codex.config.alias, 5, {
+      now: () => now.getTime(), snapshotProvider: provider, loadAgents: async () => [codex.config],
+    });
+    assert.deepEqual(capacity, { status: 'near_limit', provider: 'codex', sessionPercent: 5, weeklyPercent: 10, resetsInMs: 3600_000 });
+
+    status = { ...captured, usage: { session: { percent: 0, resetsInSeconds: 90 }, weeklyAll: { percent: 12 } } };
+    assert.deepEqual(await provider.getSnapshot(codex.config.alias), {
+      directAgentAlias: codex.config.alias, capturedAt: now, sessionPercent: 0, weeklyPercent: 12, sessionResetsAt: new Date(+now + 90_000),
+    });
+
+    status = parseAgentTankStatus({ id: codex.config.alias, provider: 'codex', last_updated: now.toISOString(), windows: [
+      { type: 'five_hour', model: 'gpt-only', used_percent: 100 },
+      { type: 'five_hour', model: null, used_percent: 0, resets_at: '2026-12-10T13:00:00Z' },
+      { type: 'weekly', model: null, remaining_percent: 90 },
+    ] })!;
+    assert.equal((await select({ sessionMaxPercent: 1, weeklyMaxPercent: 11 })).physicalAgent, codex);
+    assert.equal((await provider.getSnapshot(codex.config.alias))?.sessionResetsAt?.getTime(), +now + 3600_000);
+    status.windows = status.windows?.slice(0, 1);
+    await assert.rejects(select({ sessionMaxPercent: 80 }), /session usage is unavailable/);
+    status = { ...captured, usage: { weekly: { percentUsed: 0 }, fiveHour: { percentUsed: -1 } } };
+    assert.equal((await select({ weeklyMaxPercent: 1 })).physicalAgent, codex);
+    await assert.rejects(select({ sessionMaxPercent: 80 }), /session usage is unavailable/);
+    for (const override of [{ name: 'other' }, { lastUpdated: new Date(+now - 300_001).toISOString() }, { isRefreshing: true }, { error: 'failed' }]) {
+      status = { ...captured, usage: { fiveHour: { percentUsed: 0 } }, ...override };
+      await assert.rejects(select({ sessionMaxPercent: 1 }), /fresh alias-specific usage data unavailable/);
+    }
+  });
+
+  test('legacy Codex percentLeft supplies validated usage and same-window resets to both gates', async () => {
+    const db = await database();
+    const now = new Date('2026-12-10T12:00:00Z');
+    const codex = direct('small', 'gpt-5-mini');
+    const pool = config({ usageB: { sessionMaxPercent: 23 } });
+    const fiveHour: Record<string, unknown> = { percentLeft: 78, resetsInSeconds: 120 };
+    const status = { name: 'small', lastUpdated: now.toISOString(), usage: { fiveHour, weekly: { percentLeft: 90 } } };
+    const provider = new AliasSpecificAgentTankSnapshotProvider(() => now, 300_000, async () => status, async () => ({ enabled: true }));
+    const route = () => service(db, pool, [codex], provider).begin({ requestedAgentAlias: 'pool' }).select();
+    assert.equal((await route()).physicalAgent, codex);
+    assert.deepEqual(await evaluateProviderCapacity('small', 22, {
+      now: () => now.getTime(), snapshotProvider: provider, loadAgents: async () => [codex.config],
+    }), { status: 'near_limit', provider: 'codex', sessionPercent: 22, weeklyPercent: 10, resetsInMs: 120_000 });
+    for (const invalid of [-1, 101, NaN, Infinity, '78', null]) {
+      fiveHour.percentLeft = invalid;
+      await assert.rejects(route(), /session usage is unavailable/);
+    }
+    fiveHour.percentLeft = 0;
+    await assert.rejects(route(), /session usage cap reached/);
+    fiveHour.percentLeft = 100;
+    assert.equal((await provider.getSnapshot('small'))?.sessionPercent, 0);
+    fiveHour.percentUsed = 87;
+    await assert.rejects(route(), /session usage cap reached/);
+  });
+
   test('retained Antigravity member routes use base-model eligibility and context capacity', async () => {
     const db = await database();
     const base = 'antigravity-gemini-4-carbon';

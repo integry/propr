@@ -11,6 +11,7 @@ export {
   CLAUDE_RETAINED_MODELS,
   OPENCODE_MODELS,
   VIBE_MODELS,
+  GROK_MODELS,
   PI_MODELS,
   ALL_MODELS,
   AGENT_MODELS,
@@ -606,6 +607,9 @@ export {
   AGENT_TANK_MODES,
   DEFAULT_AGENT_TANK_MODE,
   agentTankModeFromLegacyEnabled,
+  agentTankWindowKey,
+  type AgentTankAccountState,
+  type AgentTankUsageWindow,
   buildAgentTankSettingsRequest,
   isAgentTankMode,
   normalizeAgentTankMode,
@@ -703,8 +707,10 @@ export * from './prTitleStatusSlot.js';
 export * from './repositoryEvents.js';
 export * from './epicOnComplete.js';
 export * from './ultrafixCycle.js';
+export * from './ultrafixInstructions.js';
 export * from './proprReviewCheck.js';
 export * from './ultrafixValidation.js';
+export * from './ultrafixReviewPanel.js';
 // Reading and waiting on the repository change-event journal: cursor codec, limits and errors.
 export * from './repositoryEventWait.js';
 // Opt-in control-plane idle shutdown: settings, Redis keys and wake hint shapes.
@@ -731,3 +737,9 @@ export * from './computeUsageParsers.js';
 export * from './runnerProtocol.js';
 export * from './runnerTransport.js';
 export * from './proprChannel.js';
+
+export type { GitHubTokenScope, RecordedGitHubTokenScope } from './gitHubTokenScope.js';
+export { normalizeEpicSubPrCoverage } from './epicReviewCoverage.js';
+export * from './ultrafixRoles.js';
+
+export { DEFAULT_BRANCH_SELECTOR, matchesMonitoredBranch, selectMonitoredBranch } from './monitoredBranch.js';

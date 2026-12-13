@@ -32,8 +32,19 @@ function renderCard(overrides: Partial<React.ComponentProps<typeof AgentCard>> =
 afterEach(() => vi.unstubAllGlobals());
 
 describe('AgentCard', () => {
+  it('folds the legacy Pi GPT-6.2 Astra preset below Pi GPT-6.3 Astra', () => {
+    const astra63 = 'pi-openai-codex/gpt-6.3-astra';
+    const astra62 = 'pi-openai-codex/gpt-6.2-astra';
+    renderCard({ agent: { ...agent, type: 'pi', alias: 'pi', defaultModel: astra63, supportedModels: [astra63, astra62] } });
+    fireEvent.click(screen.getByRole('button', { name: 'Expand pi models' }));
+    expect(screen.getByRole('button', { name: /^Select Pi GPT-6\.3 Astra from pi/ })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Select Pi GPT-6\.2 Astra from pi/ })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Show 1 legacy model' }));
+    expect(screen.getByRole('button', { name: /^Select Pi GPT-6\.2 Astra from pi/ })).toBeInTheDocument();
+  });
+
   it.each(['not_ready', 'invalid'] as const)('leaves Pi models selectable when only the store reports %s', status => {
-    const defaultModel = 'pi-openai-codex/gpt-6.2-astra';
+    const defaultModel = 'pi-openai-codex/gpt-6.3-astra';
     const customModel = 'pi-custom/local-model';
     const { onSelectModel } = renderCard({
       agent: { ...agent, type: 'pi', alias: 'pi', defaultModel, supportedModels: [defaultModel, customModel] },
@@ -197,14 +208,14 @@ describe('AgentCard', () => {
     const login = screen.getByRole('menuitem', { name: 'Log in' });
     expect(login).toHaveFocus();
     fireEvent.keyDown(login, { key: 'ArrowDown' });
-    expect(screen.getByRole('menuitem', { name: 'Edit path' })).toHaveFocus();
+    expect(screen.getByRole('menuitem', { name: 'Edit agent' })).toHaveFocus();
     fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
     expect(screen.queryByRole('menu')).not.toBeInTheDocument();
     expect(trigger).toHaveFocus();
 
     for (const [label, callback] of [
       ['Log in', callbacks.onLogin],
-      ['Edit path', callbacks.onEdit],
+      ['Edit agent', callbacks.onEdit],
       ['Delete provider', callbacks.onDelete],
     ] as const) {
       fireEvent.click(trigger);
@@ -231,6 +242,6 @@ describe('AgentCard', () => {
     renderCard({ agent: { ...agent, type: 'vibe', alias: 'vibe' } });
     fireEvent.click(screen.getByRole('button', { name: 'More actions for vibe' }));
     expect(screen.queryByRole('menuitem', { name: 'Log in' })).not.toBeInTheDocument();
-    expect(screen.getByRole('menuitem', { name: 'Edit path' })).toBeEnabled();
+    expect(screen.getByRole('menuitem', { name: 'Edit agent' })).toBeEnabled();
   });
 });

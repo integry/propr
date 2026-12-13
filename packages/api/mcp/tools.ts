@@ -11,7 +11,7 @@ import {
   MAX_GOAL_PARALLEL_TASKS, MIN_GOAL_CHECKPOINT_INTERVAL_MINUTES, MIN_GOAL_PARALLEL_TASKS, validateGoalCheckpointInterval,
 } from '@propr/shared';
 import type { AgentRunAdmissionSnapshot, AgentRuntimeCapabilityReport, FileChangesData, RunnerStatusService } from '@propr/core';
-import { type EpicExternalBlocker, loadAgents, loadSyntheticAgents, loadMonitoredReposRaw, readBackPlanDependencyLinks, createEpicExecutionQueue, getEpicExecutionQueue, summarizeEpicQueue, readyEpicExecutionQueue, cancelEpicExecutionQueue, cancelUnstartedEpicExecutionQueue, withdrawUnstartedEpicExecutionQueue, gateWaitingPlanStart } from '@propr/core';
+import { readGitHubTokenScopes, type EpicExternalBlocker, type EpicExecutionQueue, readIssueDispatchMode, loadAgents, loadSyntheticAgents, loadMonitoredReposRaw, readBackPlanDependencyLinks, createEpicExecutionQueue, getEpicExecutionQueue, summarizeEpicQueue, readyEpicExecutionQueue, cancelEpicExecutionQueue, cancelUnstartedEpicExecutionQueue, withdrawUnstartedEpicExecutionQueue, gateWaitingPlanStart } from '@propr/core';
 import { createPlannerRoutes } from '../routes/plannerRoutes.js';
 import { parseExistingExecutionConfig, persistDraftExecutionSettings } from '../routes/plannerExecutionSettings.js';
 import { establishPlanEpic } from '../routes/planIssueEpicQueue.js';
@@ -36,8 +36,11 @@ import { callWorkflow, type WorkflowHandler } from './adapter.js';
 import { addTaskSubmissionTools, trackTaskSubmission } from './toolsTaskSubmissions.js';
 import { addPlanningTools } from './toolsPlanning.js';
 import { planEpicDispatch, type EpicDispatch } from './epicDispatchPolicy.js';
+import type { checkScopedAgentToken } from '../services/scopedTokenPreflight.js';
+import { requirePlanScopedToken, addScopedTokenPreflightTool } from './scopedTokenPreflight.js';
 import { implementPlanPreflight } from './implementPlanPreflight.js';
 import { implementPlanSpendCeiling, maxPlanCostUsdSchema } from './implementPlanSpendCeiling.js';
+import { clearUnstartedReceipts, claimSelectedIssues, releaseRefusedDurableClaims } from './implementPlanDispatchReceipts.js';
 import { implementPlanBaseBranch } from './implementPlanBaseBranch.js';
 import { describeLinkedPlans, visiblePrerequisites } from './planPrerequisiteVisibility.js';
 import type { PlanPreflightOutcome } from '../routes/planPreflightGate.js';
@@ -68,7 +71,8 @@ import { queryTaskSummaries } from './taskListing.js';
 import { taskLineage } from '../routes/taskAttemptLineage.js';
 import { resolveAssigneeSelection, selectsNothing } from '../routes/taskAssignees.js';
 import { addVisualPreviewTools, type VisualPreviewToolServices } from './toolsPreviews.js';
-import { resolveUltrafixGoal, ultrafixGoalSchema, ultrafixValidationSchema } from './ultrafix.js';
+import { ultrafixRoleOptions } from '@propr/shared';
+import { ultrafixRoleShape, resolveUltrafixGoal, ultrafixGoalSchema, ultrafixValidationSchema } from './ultrafix.js';
 import { addImprovementTools, expireStaleImprovements, type RepoImprovementsToolServices } from './toolsImprovements.js';
 import { addAutomationRunTools, trackAutomationRunOperation, type AutomationRunToolServices } from './toolsAutomations.js';
 
@@ -120,7 +124,7 @@ export interface McpTool {
   authorize?: (context: Pick<ToolContext, 'principal' | 'args'>) => Promise<void>;
   run:  (context: ToolContext) => Promise<OperationResult>;
 }
-export interface ToolDeps { db: Knex; taskQueue: Queue; redisClient: RedisClientType; runtimeBuildQueue: Queue; policy: McpPolicy; /** Follow-up handoff recovery entry points; the real worker module unless a test injects stubs. */ followupHandoffs?: FollowupHandoffRouteDeps; taskSubmissionServices?: Parameters<typeof createTaskSubmissionRoutes>[0]['services']; goalServices?: Omit<Parameters<typeof createGoalRoutes>[0], 'db' | 'taskQueue' | 'redisClient'>; visualPreviews?: VisualPreviewToolServices; repoImprovements?: RepoImprovementsToolServices; automationRuns?: AutomationRunToolServices; /** @deprecated Use automationRuns. */ agentRuns?: AutomationRunToolServices; /** Readiness evaluator; core's evaluatePullRequestReadiness unless a test injects one. */ pullRequestReadiness?: ReadinessEvaluator ; /** Test hook for get_agent_run_admission; the core snapshot otherwise. */ agentRunAdmissionSnapshot?: () => Promise<AgentRunAdmissionSnapshot>; /** Test hook for the admission report's runtime section; the core capability report otherwise. */ agentRuntimeCapabilityReport?: () => Promise<AgentRuntimeCapabilityReport>; /** Test hook for the runner tools and the admission report's runner rows; this process's shared runner read model otherwise. */ runnerOperations?: RunnerStatusService }
+export interface ToolDeps { db: Knex; taskQueue: Queue; redisClient: RedisClientType; runtimeBuildQueue: Queue; policy: McpPolicy; scopedTokenPreflight?: typeof checkScopedAgentToken; /** Follow-up handoff recovery entry points; the real worker module unless a test injects stubs. */ followupHandoffs?: FollowupHandoffRouteDeps; taskSubmissionServices?: Parameters<typeof createTaskSubmissionRoutes>[0]['services']; goalServices?: Omit<Parameters<typeof createGoalRoutes>[0], 'db' | 'taskQueue' | 'redisClient'>; visualPreviews?: VisualPreviewToolServices; repoImprovements?: RepoImprovementsToolServices; automationRuns?: AutomationRunToolServices; /** @deprecated Use automationRuns. */ agentRuns?: AutomationRunToolServices; /** Readiness evaluator; core's evaluatePullRequestReadiness unless a test injects one. */ pullRequestReadiness?: ReadinessEvaluator ; /** Test hook for get_agent_run_admission; the core snapshot otherwise. */ agentRunAdmissionSnapshot?: () => Promise<AgentRunAdmissionSnapshot>; /** Test hook for the admission report's runtime section; the core capability report otherwise. */ agentRuntimeCapabilityReport?: () => Promise<AgentRuntimeCapabilityReport>; /** Test hook for the runner tools and the admission report's runner rows; this process's shared runner read model otherwise. */ runnerOperations?: RunnerStatusService }
 export const ok = (data: unknown): OperationResult => ({ status: 200, data });
 
 export { markMergedPullRequests, markMergedListPullRequests };
@@ -214,6 +218,7 @@ export function createToolCatalog(deps: ToolDeps): McpTool[] {
   addActivityTools(tools, deps);
   addAdmissionTools(tools, deps);
   addRunnerTools(tools, deps);
+  addScopedTokenPreflightTool(tools, deps);
   addWorkOverviewTools(tools, deps, listScope);
   addStatsTools(tools, deps, listScope);
   addDocsTools(tools, deps);
@@ -261,7 +266,7 @@ export function createToolCatalog(deps: ToolDeps): McpTool[] {
   } });
   workflow(tools, { name: 'create_goal', description: `Create a goal and explicitly START autonomous work; the agent runs without further confirmation and delivers a draft pull request. Requires an agent and model reported by get_goal_capabilities, which also returns this creation contract. maxParallelTasks is ${MIN_GOAL_PARALLEL_TASKS}–${MAX_GOAL_PARALLEL_TASKS} (default 1). checkpointIntervalMinutes is ${MIN_GOAL_CHECKPOINT_INTERVAL_MINUTES}–${MAX_GOAL_CHECKPOINT_INTERVAL_MINUTES} (default ${DEFAULT_GOAL_CHECKPOINT_INTERVAL_MINUTES}) and only valid for direct goals. ultrafix: true asks the agent to run Ultrafix before delivery; it never merges or grants merge authority.`, scope: 'execute', schema: createGoalSchema }, goals.create, args => ({ body: args, idempotencyKey: args.idempotencyKey }));
   for (const action of ['pause', 'resume', 'cancel'] as const) workflow(tools, { name: `${action}_goal`, description: `${action} your goal. Cancellation acceptance does not mean execution has stopped.`, scope: 'execute', schema: z.object({ ...goalShape, ...mutationShape }).strict(), target: goalTarget }, goals[action], args => ({ params: { goalId: args.goalId }, idempotencyKey: args.idempotencyKey }));
-  workflow(tools, { name: 'send_goal_input', description: 'Deliver a correction or question to your running goal. This instance persists exactly one operator input kind, so instruction and question produce the same durable input and differ only on this receipt; state your intent in the message itself. Acceptance means the input was queued for the next provider boundary, not that the agent has read or acted on it — confirm with get_goal or list_goal_inputs.', scope: 'execute', schema: z.object({ ...goalShape, ...mutationShape, message: textSchema, kind: z.enum(['instruction', 'question']).optional().describe('Omit for an instruction. Recorded on the mutation receipt. Both kinds map to the same durable goal input this backend supports.') }).strict(), target: goalTarget }, goals.input, args => ({ params: { goalId: args.goalId }, body: { message: args.message }, idempotencyKey: args.idempotencyKey }));
+  workflow(tools, { name: 'send_goal_input', description: 'Deliver a correction or question to your running goal. This instance persists exactly one operator input kind, so instruction and question produce the same durable input and differ only on this receipt; state your intent in the message itself. Acceptance means the input was queued for the next provider boundary, not that the agent has read or acted on it — confirm with get_goal or list_goal_inputs. On Docker, Claude Code and Codex goals receive corrections live in the running turn; on Sprites and Fly Machines every goal runs in steps and a correction applies at the next step boundary. A goal paused on an agent question (see goal.attention) resumes with the input as the answer.', scope: 'execute', schema: z.object({ ...goalShape, ...mutationShape, message: textSchema, kind: z.enum(['instruction', 'question']).optional().describe('Omit for an instruction. Recorded on the mutation receipt. Both kinds map to the same durable goal input this backend supports.') }).strict(), target: goalTarget }, goals.input, args => ({ params: { goalId: args.goalId }, body: { message: args.message }, idempotencyKey: args.idempotencyKey }));
   workflow(tools, { name: 'continue_goal', description: 'Continue your goal after it failed, completed or was cancelled, optionally with more instructions. The goal reopens on the same branch, pull request and agent session, and the agent is told why it stopped. A merged pull request continues on a fresh branch and new draft PR; a closed one gets a new draft PR. Use send_goal_input for a goal that is still running, and resume_goal for a paused one.', scope: 'execute', schema: z.object({ ...goalShape, ...mutationShape, model: z.string().min(1).optional().describe('Model for the continued run.'), message: textSchema.optional().describe('Optional instructions or context for the continued run.') }).strict(), target: goalTarget }, goals.continueGoal, args => ({ params: { goalId: args.goalId }, body: { ...(args.message ? { message: args.message } : {}), ...(args.model ? { model: args.model } : {}) }, idempotencyKey: args.idempotencyKey }));
   workflow(tools, { name: 'set_goal_model', description: 'Request a supported model change for your goal.', scope: 'execute', schema: z.object({ ...goalShape, ...mutationShape, model: idSchema }).strict(), target: goalTarget }, goals.requestModel, args => ({ params: { goalId: args.goalId }, body: { model: args.model }, idempotencyKey: args.idempotencyKey }));
   workflow(tools, { name: 'get_goal_capabilities', description: 'Get current native goal support for configured agents, plus the goal creation contract (launch strategies, maxParallelTasks and checkpoint bounds, Ultrafix support) shared by the API, MCP, UI and CLI.', scope: 'read', readOnly: true, schema: z.object({}).strict() }, goals.capabilities, () => ({}));
@@ -287,6 +292,7 @@ export function createToolCatalog(deps: ToolDeps): McpTool[] {
     latestEvent: await db('task_history').where({ task_id: args.taskId }).orderBy('history_id', 'desc').first('state', 'reason', 'timestamp'),
     ...await taskDetail({ db, redisClient }, { repository: args.repository, taskId: args.taskId }, principal.user.id,
       (repository, items, fields) => markMergedPullRequests(db, repository, items, fields)),
+    githubGrants: await readGitHubTokenScopes(db, [args.taskId], [args.repository], { limit: 6, maxRepositories: 12 }),
     lineage: await taskLineage(db, args.taskId),
   }) });
   tools.push({
@@ -712,8 +718,9 @@ async function reportCycleBeforeDispatchRefusal(args: Args, cycle: readonly numb
  * dispatches no head: the epic branch is established here instead (the queue's dispatches target it), and a failed
  * setup withdraws the execution, which never dispatched, so the start can be requested again.
  */
-async function configureQueuedIssues({ args, dispatch, executionId }: { args: Args; dispatch: EpicDispatch; executionId?: string },
+async function configureQueuedIssues({ args, dispatch, executionId, durable }: { args: Args; dispatch: EpicDispatch; executionId?: string; durable: boolean },
   configure: (number: number) => Promise<void>): Promise<void> {
+  if (durable) return;
   const headless = !dispatch.dispatchNow.length;
   try {
     if (headless) await establishPlanEpic(args.planId, args.repository, dispatch.queued[0]);
@@ -770,6 +777,13 @@ function storedPlanStart(principal: McpPrincipal, args: Args) {
     requestedBy: { userId: principal.user.id, login: principal.user.login || null, grantId: principal.grant.id, grant: principal.grant } };
 }
 
+async function planDispatchMode(db: ToolDeps['db'], operationId: string | undefined) {
+  const mode = await readIssueDispatchMode(db);
+  if (mode === 'transition') throw new McpError('PRECONDITION_FAILED', 'Issue dispatch is paused for cutover.', 503);
+  if (mode === 'durable' && !operationId) throw new McpError('PRECONDITION_FAILED', 'The plan start has no durable operation ID.', 409);
+  return mode;
+}
+
 /** The waiting answer; prerequisites outside the grant's repositories are counted but not described. */
 function waitingImplementationResponse(args: Args, gate: Extract<Awaited<ReturnType<typeof gateWaitingPlanStart>>, { waiting: true }>, principal: McpPrincipal): OperationResult {
   const names = describeLinkedPlans(principal, gate.waitingFor);
@@ -784,13 +798,15 @@ export function addPlanImplementationTool(
 ): void {
   const { db, policy } = deps;
   tools.push({ name: 'implement_plan', description: 'Start selected published plan issues. Epics default to sequential execution in publication order with one model, advancing on merge; epicExecution: parallel restores fan-out and epicAdvanceOn: terminal advances on closure too. epicExecution: graph (epics only, one model, advances on merge) starts each issue once every plan dependsOn prerequisite is merged into the epic branch, at most maxParallel (1-20, default unbounded) at once, in publication order; maxParallel is valid only with graph. A graph start first reads the GitHub "blocked by" links of the selected issues (instance setting plan_dependency_links_readback, on by default, only for plans whose links were all written at publish): links between plan issues replace their stored prerequisites, and an open issue outside the plan holds its dependant until it closes. Paused plans hold the next issue. epicOnComplete (epics only) sets what happens to the epic pull request when the epic completes: none (default) leaves it a draft, review and merge mark it ready for review and start Ultrafix on it once; when Ultrafix reaches its goal, merge merges it through auto-merge and review notifies that it is ready to merge, and any other loop end notifies that it needs attention. Ultrafix is bounded to 10 cycles; an omitted ultrafixGoal defaults to the instance ultrafix rating goal. With useEpic or autoMerge a deterministic preflight runs first: errors (more issues than plan_unattended_max_issues, an issue without parseable acceptance criteria, a dependency neither selected nor merged, GitHub "blocked by" links that form a cycle) refuse the start with PREFLIGHT_FAILED and details.preflight, unless acknowledgePreflight: true; warnings are returned as preflight on success. maxPlanCostUsd stores a plan spend ceiling: a plan whose spend already reached its ceiling is refused with PLAN_SPEND_CEILING_REACHED, and once spend reaches it the plan pauses (pause_reason spend_ceiling, one Inbox notification) instead of starting its next issue. The response names baseBranch, the branch the plan\'s work targets (the plan\'s base branch, else the repository default branch); a plan base branch that does not exist is created from the default branch head, and one that cannot be created refuses the start with PLAN_BASE_BRANCH_UNAVAILABLE before anything is dispatched. A plan with a dependsOnPlans prerequisite that has not landed starts nothing: the request is stored and the answer is status waiting with waitingFor; a later implement_plan replaces it, cancel_plan_start cancels it, and when the last prerequisite lands the stored call runs again as if made then (refused: one Inbox notification and a plan start_refused event).', scope: 'execute', target,
-    schema: z.object({ ...mutationShape, ...planShape, issues: z.array(z.number().int().positive()).min(1).max(50), models: z.array(z.object({ agent_alias: idSchema, model_name: idSchema }).strict()).min(1).max(4), useEpic: z.boolean().default(false), epicExecution: z.enum(['sequential', 'parallel', 'graph']).optional(), maxParallel: z.number().int().min(1).max(20).optional(), epicAdvanceOn: z.enum(['merged', 'terminal']).optional(), autoMerge: z.boolean().default(false), epicOnComplete: z.enum(EPIC_ON_COMPLETE_VALUES).optional().describe('What happens to the epic pull request when the epic completes: none (default, it stays a draft), review (marked ready for review, Ultrafix runs, then a ready-to-merge notification) or merge (the same, but merged through auto-merge once Ultrafix reaches its goal). Epics only.'), runUltrafix: z.boolean().default(false), ultrafixGoal: ultrafixGoalSchema, ultrafixMaxCycles: z.number().int().min(1).max(10).default(3), ultrafixValidation: ultrafixValidationSchema.describe('Plan setting: when the Ultrafix loops of this plan\'s pull requests validate findings before a fix (off, static, on_stall); passed to their automatic /ultrafix as validate=. Omitted: the stored plan setting, else the instance ultrafix_validation.'), acknowledgePreflight: z.boolean().optional().describe('Start despite preflight errors; the acknowledgement is recorded in the plan history.'), maxPlanCostUsd: maxPlanCostUsdSchema }).strict(), run: async ({ principal, args, operationId }) => {
+    schema: z.object({ ...mutationShape, ...planShape, issues: z.array(z.number().int().positive()).min(1).max(50), models: z.array(z.object({ agent_alias: idSchema, model_name: idSchema }).strict()).min(1).max(4), useEpic: z.boolean().default(false), epicExecution: z.enum(['sequential', 'parallel', 'graph']).optional(), maxParallel: z.number().int().min(1).max(20).optional(), epicAdvanceOn: z.enum(['merged', 'terminal']).optional(), autoMerge: z.boolean().default(false), epicOnComplete: z.enum(EPIC_ON_COMPLETE_VALUES).optional().describe('What happens to the epic pull request when the epic completes: none (default, it stays a draft), review (marked ready for review, Ultrafix runs, then a ready-to-merge notification) or merge (the same, but merged through auto-merge once Ultrafix reaches its goal). Epics only.'), ...ultrafixRoleShape, runUltrafix: z.boolean().default(false), ultrafixGoal: ultrafixGoalSchema, ultrafixMaxCycles: z.number().int().min(1).max(10).default(3), ultrafixValidation: ultrafixValidationSchema.describe('Plan setting: when the Ultrafix loops of this plan\'s pull requests validate findings before a fix (off, static, on_stall); passed to their automatic /ultrafix as validate=. Omitted: the stored plan setting, else the instance ultrafix_validation.'), acknowledgePreflight: z.boolean().optional().describe('Start despite preflight errors; the acknowledgement is recorded in the plan history.'), maxPlanCostUsd: maxPlanCostUsdSchema }).strict(), run: async ({ principal, args, operationId }) => {
       const available = await validatePlanImplementation(principal, args, deps);
       // The waiting branch: while a prerequisite plan has not landed nothing is dispatched; the request is stored and
       // started from here, through this same tool, once the last prerequisite lands.
       const gate = await gateWaitingPlanStart(args.planId, storedPlanStart(principal, args));
       if (gate.waiting) return waitingImplementationResponse(args, gate, principal);
       const startAdmitted = async () => {
+        const mode = await planDispatchMode(db, operationId);
+        const durable = mode === 'durable';
         const readback = await readBackGraphStartLinks(principal, args);
         const graphInput = await planGraphInput(db, args);
         const dispatch = await reportCycleBeforeDispatchRefusal(args, readback.cycle, () => planEpicDispatch({ issues: args.issues,
@@ -801,41 +817,25 @@ export function addPlanImplementationTool(
         await implementPlanSpendCeiling(args);
         // Refuses before any claim, queue row or dispatch.
         const preflight = await implementPlanPreflight(args, dispatch, { dependencyCycle: readback.cycle });
-        // The plan's base branch exists before any claim or dispatch: a missing one is created from the default branch head.
-        const baseBranch = await implementPlanBaseBranch(db, args);
+        await requirePlanScopedToken(args.repository, deps.scopedTokenPreflight);
+        // Legacy creates the branch before starting; durable mode only freezes the selection.
+        const baseBranch = await implementPlanBaseBranch(db, args, durable);
         // A chain and a graph dispatch only their head now; the queue starts the rest.
         const queuedMode = dispatch.mode === 'sequential' || dispatch.mode === 'graph';
         const queued = new Set(dispatch.queued);
         const { ultrafixGoal, ultrafixMaxCycles } = await implementationUltrafix(args);
-        const claimed = await db.transaction(async (tx): Promise<{ executionId?: string; parallelExecutionId?: string }> => {
+        const requestedUltrafix = { run_ultrafix: args.runUltrafix, ultrafix_goal: ultrafixGoal, ultrafix_max_cycles: ultrafixMaxCycles };
+        const claimed = await db.transaction(async (tx): Promise<{ executionId?: string; parallelExecutionId?: string; queue?: EpicExecutionQueue }> => {
+          if (await readIssueDispatchMode(tx) !== mode) throw new McpError('PRECONDITION_FAILED', 'Issue dispatch mode changed.', 503);
           const previous = await getEpicExecutionQueue(args.planId, { database: tx });
-          if (previous?.unstarted) {
-            const records = await tx('mcp_records').where({ kind: 'issue_execution' })
-              .whereIn('id', previous.issues.map(number => `${args.planId}:${number}`));
-            for (const record of records) {
-              const claim = policy.oauth.store.unseal<{ executionId?: string }>(record.value);
-              if (claim.executionId === previous.executionId) await tx('mcp_records')
-                .where({ kind: 'issue_execution', id: record.id, value: record.value }).delete();
-            }
-          }
-          for (const number of args.issues) {
-            const id = `${args.planId}:${number}`;
-            const inserted = await tx('mcp_records').insert({ kind: 'issue_execution', id, owner_id: principal.user.id,
-              value: policy.oauth.store.seal({ operationId, ownerId: principal.user.id }), expires_at: null }).onConflict(['kind', 'id']).ignore().returning('id');
-            if (!inserted.length) throw new McpError('IMPLEMENTATION_ALREADY_REQUESTED', 'An implementation receipt already owns a selected issue. Inspect the plan and prior operation before recovery.', 409);
-            await tx('plan_issues').where({ draft_id: args.planId, issue_number: number }).update({
-              // The head keeps its prior selection until its handler replaces that model label.
-              ...(queued.has(number) ? args.models[0] : {}),
-              run_ultrafix: args.runUltrafix, ultrafix_goal: ultrafixGoal,
-              ultrafix_max_cycles: ultrafixMaxCycles,
-            });
-          }
+          await clearUnstartedReceipts(tx, policy, previous);
+          await claimSelectedIssues(tx, { args, policy, operationId, userId: principal.user.id, durable, queued, ultrafix: requestedUltrafix });
           // A plan holds one execution queue: a chain or graph cannot start beside a running one. Checked after
           // the claims, so an issue that queue already owns is refused as already requested; this transaction rolls back.
           if (queuedMode && previous?.status === 'active') throw activeEpicQueueRefusal(previous);
           // Planner Studio reads these from the draft; record what this start runs with, committed with the start itself.
           await persistDraftExecutionSettings(tx, args.planId, { useEpic: args.useEpic, autoMerge: args.autoMerge,
-            epicOnComplete: args.epicOnComplete, runUltrafix: args.runUltrafix, ultrafixGoal, ultrafixMaxCycles, ...(args.ultrafixValidation && { ultrafixValidation: args.ultrafixValidation }) });
+            ...ultrafixRoleOptions(args), epicOnComplete: args.epicOnComplete, runUltrafix: args.runUltrafix, ultrafixGoal, ultrafixMaxCycles, ...(args.ultrafixValidation && { ultrafixValidation: args.ultrafixValidation }) });
           if (queuedMode) {
             const queue = await createEpicExecutionQueue({ draftId: args.planId, repository: args.repository,
               issues: [...dispatch.dispatchNow, ...dispatch.queued], advanceOn: dispatch.advanceOn,
@@ -845,17 +845,22 @@ export function addPlanImplementationTool(
             await tx('mcp_records').where({ kind: 'issue_execution' })
               .whereIn('id', args.issues.map((number: number) => `${args.planId}:${number}`))
               .update({ value: policy.oauth.store.seal({ operationId, ownerId: principal.user.id, executionId: queue.executionId }) });
-            return { executionId: queue.executionId };
+            if (durable) await tx('epic_execution_queue_issues').where({ draft_id: args.planId, execution_id: queue.executionId })
+              .update({ dispatch_settings: JSON.stringify({ models: args.models, ...requestedUltrafix }) });
+            return { executionId: queue.executionId, queue };
           }
           if (args.useEpic) {
             // An active epic execution's finalization stays owed until the whole plan is done, so it also
             // covers these children, including a non-epic queue that inherited that obligation.
             const active = await getEpicExecutionQueue(args.planId, { database: tx });
             if (active?.status === 'active' && !active.owesEpicFinalization) throw new McpError('PRECONDITION_FAILED', 'A non-epic execution queue is running for this plan. Wait for it to finish before starting a parallel epic.', 409);
+            if (durable && active?.status === 'active') throw activeEpicQueueRefusal(active);
             if (active?.status !== 'active') {
               const queue = await createEpicExecutionQueue({ draftId: args.planId, repository: args.repository, issues: dispatch.dispatchNow,
                 advanceOn: dispatch.advanceOn, autoMerge: args.autoMerge, parallel: true }, { database: tx });
-              return { parallelExecutionId: queue.executionId };
+              if (durable) await tx('epic_execution_queue_issues').where({ draft_id: args.planId, execution_id: queue.executionId })
+                .update({ dispatch_settings: JSON.stringify({ models: args.models, ...requestedUltrafix }) });
+              return { parallelExecutionId: queue.executionId, queue };
             }
           }
           return {};
@@ -865,7 +870,7 @@ export function addPlanImplementationTool(
         const results = [];
         const prepareIssue = async (number: number) => {
           await policy.repository(principal, args.repository, true);
-          if (!args.autoMerge) {
+          if (!durable && !args.autoMerge) {
             const [owner, repo] = args.repository.split('/');
             try { await principal.github.request('DELETE /repos/{owner}/{repo}/issues/{issue_number}/labels/{name}', { owner, repo, issue_number: number, name: 'auto-merge' }); }
             catch (error) { if ((error as { status?: number }).status !== 404) throw error; }
@@ -877,9 +882,13 @@ export function addPlanImplementationTool(
             await prepareIssue(number);
             // Once entered, a failed workflow may still have started external work.
             attempted.add(number);
-            results.push((await callWorkflow(planner.implementIssue, principal, { params: { id: args.planId, issueNumber: String(number) }, body: { repository: args.repository, models: args.models, useEpic: args.useEpic, autoMerge: args.autoMerge } })).data);
+            results.push((await callWorkflow(planner.implementIssue, principal, { planStart: { expectedMode: mode, operationId, ...(durable && { baseBranch, queue: claimed.queue, ultrafix: requestedUltrafix }) }, params: { id: args.planId, issueNumber: String(number) }, body: { repository: args.repository, models: args.models, useEpic: args.useEpic, autoMerge: args.autoMerge } })).data);
           }
         } catch (error) {
+          if (durable) {
+            await releaseRefusedDurableClaims(db, { planId: args.planId, numbers: args.issues, operationId, queue: claimed.queue, policy });
+            throw error;
+          }
           if (dispatch.mode === 'parallel') {
             // Handler entry makes the outcome uncertain. Preparation alone does not dispatch.
             for (const number of dispatch.dispatchNow.filter(number => !attempted.has(number))) {
@@ -900,7 +909,7 @@ export function addPlanImplementationTool(
           throw error;
         }
         if (queuedMode) {
-          await configureQueuedIssues({ args, dispatch, executionId }, async number => {
+          await configureQueuedIssues({ args, dispatch, executionId, durable }, async number => {
             await prepareIssue(number);
             await callWorkflow(planner.updateIssue, principal, { params: { id: args.planId, issueNumber: String(number) },
               body: { agent_alias: args.models[0].agent_alias, model_name: args.models[0].model_name, syncEpicLabels: true } });

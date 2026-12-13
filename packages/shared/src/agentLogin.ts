@@ -17,6 +17,7 @@ const MANAGED_CONFIG_SUFFIXES = {
   codex: '.codex',
   antigravity: '.gemini',
   opencode: '.config/opencode',
+  grok: '.grok',
   pi: '.pi/agent',
 } as const satisfies Record<LoginableAgentType, string>;
 
@@ -79,6 +80,18 @@ if ! token_changed; then
 fi
 `;
 
+// OpenCode 2's background service writes service.json in the config bind,
+// which need not be writable by the login user. A private server keeps the
+// selected XDG data store for credentials without needing that service file.
+// Probe inside the image (1.x has no --standalone), never reading the PTY.
+const OPENCODE_LOGIN_COMMAND = `
+version="$(opencode --version </dev/null)" || exit $?
+case "$version" in
+  1.*|"opencode v1."*) exec opencode auth login ;;
+  *) exec opencode auth login --standalone ;;
+esac
+`;
+
 export const AGENT_LOGIN_DESCRIPTORS = {
   claude: {
     type: 'claude',
@@ -111,9 +124,10 @@ export const AGENT_LOGIN_DESCRIPTORS = {
   opencode: {
     type: 'opencode',
     containerConfigPath: '/home/node/.config/opencode',
-    command: ['opencode', 'auth', 'login'],
+    command: ['/bin/sh', '-c', OPENCODE_LOGIN_COMMAND],
     additionalCredentialStore: 'opencode-data',
   },
+  grok: { type: 'grok', containerConfigPath: '/home/node/.grok', command: ['grok', 'login', '--device-auth'] },
   pi: {
     type: 'pi',
     containerConfigPath: '/home/node/.pi/agent',

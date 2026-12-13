@@ -1,19 +1,20 @@
 name: Dev App Image
 
-# The nightly development build of main (#4119): docker.io/propr/app:dev-<full sha>
-# and the moving docker.io/propr/app:dev, linux/amd64 only, so a Fly instance can
-# move to a recent main build from Settings → About & updates (Development
-# channel) without waiting for a release. At most one build a UTC day (scheduled
+# The nightly development build of main (#4119): docker.io/propr/{app,agent,ui,docs}
+# as dev-<full sha> and dev, linux/amd64 only, for the Docker CLI and the
+# existing Fly app updates channel. At most one build a UTC day (scheduled
 # or manual: the last dev tag's push date), and only
-# when main moved since the last one and the PR's CI passed: the merged pull
+# when main moved (or needs companions) and the PR's CI passed: the merged pull
 # request that produced the new head passed every check on its final head
 # (main is squash-merged, and the tests run on pull_request, not on push), and
 # no push run on the head itself (CodeQL, docs) failed. A direct push with no
 # merged PR is skipped. The Nightly Test Suite is not the gate. Otherwise
-# nothing happens. App image only: there is no dev agent image.
+# nothing happens. Also backfill an old app-only build under the same gates.
+# Clients resolve app:dev and use dev-<sha> for the whole stack, never a mix
+# of the four moving tags. app:dev is always promoted last.
 #
 # The decisions (and the tag pruning) live in scripts/dev-app-image.mjs,
-# tested by test/devAppImage.test.mjs. The image is built by
+# tested by test/devAppImage.test.mjs. All images are built by
 # scripts/build-images.sh, the release build definition.
 
 on:
@@ -21,7 +22,7 @@ on:
     # Once a day, well after the last merges' push runs (CodeQL, docs) on main have finished.
     - cron: '30 5 * * *'
   # A manual run follows the same rules: at most one dev build a UTC day, and
-  # only when main moved and the PR's CI passed. Nothing overrides them.
+  # only for a new/incomplete dev image set with passing PR checks.
   workflow_dispatch:
 
 permissions:
@@ -52,7 +53,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Skip unless no dev build was published today, main moved and the PR's CI passed
+      - name: Apply dev snapshot, daily and merged-PR gates
         id: decide
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -65,12 +66,18 @@ jobs:
             grep '^reason=' "$GITHUB_OUTPUT" | tail -1 | cut -d= -f2-
           } >> "$GITHUB_STEP_SUMMARY"
 
-  publish:
-    name: Dev app image - build and publish
+  # Give the large agent build its own hosted runner and disk budget. Only
+  # publish the app after both companion jobs finish staging immutable tags.
+  companions:
+    name: Stage dev images (${{ matrix.images }})
     needs: decide
     if: needs.decide.outputs.publish == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        images: [agent, 'ui,docs']
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     permissions:
       contents: read
     steps:
@@ -87,8 +94,87 @@ jobs:
           package-manager-cache: false
 
       - name: Install the pinned root dependency tree for bundled notices
-        # build-images.sh regenerates THIRD_PARTY_LICENSES.md from root
-        # node_modules and bakes it into the app image. No lifecycle scripts run.
+        run: node apps/desktop/scripts/retry-transient-download.mjs -- npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Build companion images for linux/amd64
+        env:
+          DOCKERHUB_NS: propr
+          GIT_SHA: ${{ needs.decide.outputs.sha }}
+          PROPR_BUILD_CHANNEL: dev
+          IMAGES: ${{ matrix.images }}
+        run: ./scripts/build-images.sh --sha-only --only "$IMAGES" --platform linux/amd64
+
+      - name: Smoke-test the packaged agent offline before Docker Hub login
+        if: matrix.images == 'agent'
+        env:
+          AGENT_IMAGE: propr/agent:${{ needs.decide.outputs.sha }}
+          SOURCE_REVISION: ${{ needs.decide.outputs.sha }}
+          SMOKE_EVIDENCE: ${{ runner.temp }}/propr-dev-agent-smoke.json
+        run: ./scripts/smoke-test-preview-agent-image.sh
+
+      - name: Prepare isolated Docker Hub credentials
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$RUNNER_TEMP/propr-dev-image-docker-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          echo "DOCKER_CONFIG=$DOCKER_CONFIG" >> "$GITHUB_ENV"
+          install -d -m 700 "$DOCKER_CONFIG"
+          test -n "$DOCKERHUB_USERNAME" && test -n "$DOCKERHUB_TOKEN" || {
+            echo 'Docker Hub credentials are required.' >&2
+            exit 1
+          }
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login docker.io --username "$DOCKERHUB_USERNAME" --password-stdin
+
+      - name: Stage immutable companion tags
+        env:
+          SHA: ${{ needs.decide.outputs.sha }}
+          IMAGES: ${{ matrix.images }}
+        run: node scripts/publish-dev-images.mjs stage "$SHA" "$IMAGES"
+
+      - name: Save verified digests for the app job
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: dev-runtime-${{ github.run_id }}-${{ matrix.images }}
+          path: ${{ runner.temp }}/propr-dev-digests/*.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+      - name: Remove isolated Docker Hub credentials
+        if: always()
+        run: |
+          if [ -z "${DOCKER_CONFIG:-}" ]; then
+            exit 0
+          fi
+          if [ -z "${RUNNER_TEMP:-}" ] || [[ "$DOCKER_CONFIG" != "$RUNNER_TEMP"/propr-dev-image-docker-* ]]; then
+            echo "Refusing to clean unexpected Docker config path: $DOCKER_CONFIG" >&2
+            exit 1
+          fi
+          docker logout docker.io >/dev/null 2>&1 || true
+          rm -rf -- "$DOCKER_CONFIG"
+
+  publish:
+    name: Dev app image - build and publish
+    needs: [decide, companions]
+    if: needs.decide.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the exact commit with no persisted credential
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.decide.outputs.sha }}
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: '.nvmrc'
+          package-manager-cache: false
+      - name: Install the pinned root dependency tree for bundled notices
         run: node apps/desktop/scripts/retry-transient-download.mjs -- npm ci --ignore-scripts --no-audit --no-fund
 
       - name: Build the app image for linux/amd64 with dev build metadata
@@ -101,72 +187,68 @@ jobs:
           BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           export BUILD_DATE
           ./scripts/build-images.sh --sha-only --only app --platform linux/amd64
-          node scripts/dev-app-image.mjs tags "$GIT_SHA"
 
-      - name: Check the image says what it was built from
+      - name: Check the app build metadata
         env:
           SHA: ${{ needs.decide.outputs.sha }}
         run: |
-          set -euo pipefail
-          labels="$(docker image inspect "propr/app:$SHA" --format '{{json .Config.Labels}}')"
-          node -e '
-            const labels = JSON.parse(process.argv[1]);
-            const sha = process.argv[2];
-            if (labels["dev.propr.channel"] !== "dev") throw new Error(`dev.propr.channel is ${labels["dev.propr.channel"]}, not dev`);
-            if (labels["org.opencontainers.image.revision"] !== sha) throw new Error("the image names another revision");
-          ' "$labels" "$SHA"
-          docker run --rm --entrypoint node "propr/app:$SHA" -e '
+          docker run --rm --network none --pull never --entrypoint node "propr/app:$SHA" -e '
             if (process.env.PROPR_BUILD_CHANNEL !== "dev" || process.env.PROPR_BUILD_SHA !== process.argv[1] || !process.env.PROPR_BUILD_DATE) process.exit(1);
           ' "$SHA"
 
-      - name: Prepare isolated Docker Hub credentials
-        run: |
-          docker_config="$RUNNER_TEMP/propr-dev-image-docker-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          echo "DOCKER_CONFIG_DIR=$docker_config" >> "$GITHUB_ENV"
-          install -d -m 700 "$docker_config"
+      - name: Read companion digests verified by this run
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          pattern: dev-runtime-${{ github.run_id }}-*
+          path: ${{ runner.temp }}/propr-dev-digests
+          merge-multiple: true
 
-      - name: Push dev-<sha> and move dev to it
+      - name: Prepare isolated Docker Hub credentials
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-          SHA: ${{ needs.decide.outputs.sha }}
-          IMMUTABLE: ${{ steps.build.outputs.immutable }}
-          MOVING: ${{ steps.build.outputs.moving }}
         run: |
           set -euo pipefail
+          export DOCKER_CONFIG="$RUNNER_TEMP/propr-dev-image-docker-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          echo "DOCKER_CONFIG=$DOCKER_CONFIG" >> "$GITHUB_ENV"
+          install -d -m 700 "$DOCKER_CONFIG"
           test -n "$DOCKERHUB_USERNAME" && test -n "$DOCKERHUB_TOKEN" || {
             echo 'Docker Hub credentials are required.' >&2
             exit 1
           }
-          export DOCKER_CONFIG="$DOCKER_CONFIG_DIR"
           printf '%s' "$DOCKERHUB_TOKEN" | docker login docker.io --username "$DOCKERHUB_USERNAME" --password-stdin
-          docker tag "propr/app:$SHA" "$IMMUTABLE"
-          docker tag "propr/app:$SHA" "$MOVING"
-          # The immutable tag first: dev never names a build that is not published under its own tag.
-          docker push "$IMMUTABLE"
-          docker push "$MOVING"
+
+      - name: Verify the full immutable set, then move dev (app last)
+        env:
+          SHA: ${{ needs.decide.outputs.sha }}
+        run: |
+          set -euo pipefail
+          node scripts/publish-dev-images.mjs stage "$SHA" app
+          node scripts/publish-dev-images.mjs promote "$SHA"
           {
-            echo '### Dev app image published'
+            echo '### Dev images published'
             echo
-            echo "- \`$IMMUTABLE\`"
-            echo "- \`$MOVING\`"
+            for image in agent ui docs app; do
+              echo "- docker.io/propr/$image:dev-$SHA and :dev"
+            done
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Keep the last 7 dev-<sha> tags
+      - name: Keep the last 7 dev snapshots
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          HEAD_SHA: ${{ needs.decide.outputs.sha }}
         run: node scripts/dev-app-image.mjs prune
 
       - name: Remove isolated Docker Hub credentials
         if: always()
         run: |
-          if [ -z "${DOCKER_CONFIG_DIR:-}" ]; then
+          if [ -z "${DOCKER_CONFIG:-}" ]; then
             exit 0
           fi
-          if [ -z "${RUNNER_TEMP:-}" ] || [[ "$DOCKER_CONFIG_DIR" != "$RUNNER_TEMP"/propr-dev-image-docker-* ]]; then
-            echo "Refusing to clean unexpected Docker config path: $DOCKER_CONFIG_DIR" >&2
+          if [ -z "${RUNNER_TEMP:-}" ] || [[ "$DOCKER_CONFIG" != "$RUNNER_TEMP"/propr-dev-image-docker-* ]]; then
+            echo "Refusing to clean unexpected Docker config path: $DOCKER_CONFIG" >&2
             exit 1
           fi
-          DOCKER_CONFIG="$DOCKER_CONFIG_DIR" docker logout docker.io >/dev/null 2>&1 || true
-          rm -rf -- "$DOCKER_CONFIG_DIR"
+          docker logout docker.io >/dev/null 2>&1 || true
+          rm -rf -- "$DOCKER_CONFIG"

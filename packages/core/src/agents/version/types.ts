@@ -18,6 +18,7 @@ export const AGENT_CLI_PACKAGES: Record<AgentType, string> = {
     antigravity: 'https://antigravity.google/cli/install.sh',
     opencode: '@opencode/cli',
     vibe: 'mistral-vibe',
+    grok: 'https://x.ai/cli/unified/install.sh',
     pi: '@earendil-works/pi-coding-agent'
 } as const;
 
@@ -31,6 +32,7 @@ export const AGENT_CLI_TAGS: Record<AgentType, string[]> = {
     antigravity: ['latest'],
     opencode: ['latest', 'beta', 'dev'],
     vibe: ['latest'],
+    grok: ['latest'],
     pi: ['latest']
 };
 
@@ -40,11 +42,12 @@ export const AGENT_CLI_TAGS: Record<AgentType, string[]> = {
  */
 export const AGENT_DEFAULT_VERSIONS: Record<AgentType, string> = {
     claude: '2.1.332',
-    codex: '0.175.0',
-    antigravity: '1.5.28',
+    codex: '0.177.4',
+    antigravity: '1.5.30',
     opencode: '2.5.1',
-    vibe: '3.2.2',
-    pi: '1.9.0'
+    vibe: '3.2.3',
+    grok: '2.0.21',
+    pi: '1.10.0'
 };
 
 /** The single repository used for every managed agent execution. */
@@ -99,6 +102,7 @@ export const AGENT_BUNDLE_CONTENT_FILES = [
     'scripts/opencode-run.sh',
     'scripts/vibe-entrypoint.sh',
     'scripts/vibe-prompt-file-runner.py',
+    'scripts/grok-entrypoint.sh',
     'scripts/pi-entrypoint.sh',
     'scripts/pi-credentials.py',
     'scripts/gh-wrapper.sh',

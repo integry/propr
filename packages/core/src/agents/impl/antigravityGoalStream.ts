@@ -1,6 +1,7 @@
 import { antigravityModelIdsMatch, antigravityReportedIdentity } from './antigravityModelIds.js';
 import type { ChildProcess } from 'node:child_process';
 import readline from 'node:readline';
+import type { Readable } from 'node:stream';
 import type { TokenUsage } from '../types.js';
 import { boundedProviderDiagnostic } from './utils/boundedProviderOutput.js';
 import { stripWorkflowAgentStderrPrefix } from '../../workflow/workflowExecution.js';
@@ -60,6 +61,35 @@ export function sumAntigravityStepUsage(stepUsage: Iterable<StreamUsage>): Token
     return total;
 }
 
+/** Whether a usage's cache breakdown is known: it reported one, or it carried no prompt to break down. */
+function cacheKnown(usage: TokenUsage): boolean {
+    return usage.cache_read_input_tokens !== undefined || !(usage.input_tokens ?? 0);
+}
+
+function addTokenUsage(total: TokenUsage, usage: TokenUsage): TokenUsage {
+    const sum: TokenUsage = { ...total };
+    for (const key of ['input_tokens', 'output_tokens', 'reasoning_output_tokens'] as const) {
+        sum[key] = (sum[key] ?? 0) + (usage[key] ?? 0);
+    }
+    // A cached subtotal either side counted keeps its discount, so the counts add whenever one
+    // exists. The sum measures the whole prompt only when every prompt-bearing segment reported
+    // one; otherwise it is marked incomplete so it is priced as cached but stays out of the hit rate.
+    if (total.cache_read_input_tokens !== undefined || usage.cache_read_input_tokens !== undefined) {
+        sum.cache_read_input_tokens = (total.cache_read_input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0);
+        if (total.cache_usage_incomplete || usage.cache_usage_incomplete || !cacheKnown(total) || !cacheKnown(usage)) {
+            sum.cache_usage_incomplete = true;
+        }
+    }
+    return sum;
+}
+
+/** The whole goal's usage: every segment's prompt and output, with a cache count marked complete only when every segment measured one. */
+export function sumAntigravitySegmentUsage(segments: ReadonlyArray<{ readonly tokenUsage: TokenUsage }>): TokenUsage {
+    return segments.reduce<TokenUsage>((total, segment) => addTokenUsage(total, segment.tokenUsage), {
+        input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0,
+    });
+}
+
 /** The provider surface one goal invocation exposes; tests substitute a scripted segment. */
 export interface AntigravityGoalSegment {
     readonly conversationId?: string;
@@ -70,6 +100,18 @@ export interface AntigravityGoalSegment {
     readonly stepCompleted: boolean;
     readonly result?: AntigravitySegmentResult;
     readonly exited: boolean;
+    /**
+     * Set when the conversation state the invocation records is saved only
+     * once it has ended (a remote run returns its conversation store then):
+     * the input it carries is delivered only if that state was saved.
+     */
+    readonly savesStateOnExit?: boolean;
+    /**
+     * Set once a remote invocation has ended without `agy` starting: it was
+     * interrupted while its run was prepared, and its conversation state is
+     * unchanged, so the goal resumes from the saved state.
+     */
+    readonly notStarted?: boolean;
     readonly errorText?: string;
     readonly protocolError?: string;
     readonly tokenUsage: TokenUsage;
@@ -79,6 +121,28 @@ export interface AntigravityGoalSegment {
     waitForActivity(timeoutMs: number): Promise<void>;
     waitForExit(): Promise<void>;
 }
+
+/**
+ * An invocation that is not a local child process: a run on a remote runtime
+ * (see antigravityRemoteGoal.ts).
+ */
+export interface AntigravityInvocation {
+    readonly stdout: Readable;
+    readonly stderr?: Readable | null;
+    /** Settles once the invocation has ended and all of its output was delivered. */
+    readonly done: Promise<void>;
+    /** Ends the running turn as Ctrl+C does. */
+    interrupt(): void;
+    /**
+     * Why the invocation's run failed or its conversation state did not come
+     * back, once it has ended. The conversation cannot be resumed after either.
+     */
+    failure?(): string | undefined;
+    /** Whether it was interrupted before `agy` started, once it has ended. */
+    notStarted?(): boolean;
+}
+
+const isInvocation = (source: ChildProcess | AntigravityInvocation): source is AntigravityInvocation => 'done' in source;
 
 /** One `agy --print` invocation of a goal conversation, observed line by line. */
 export class AntigravityGoalStream implements AntigravityGoalSegment {
@@ -96,7 +160,7 @@ export class AntigravityGoalStream implements AntigravityGoalSegment {
     result?: AntigravitySegmentResult;
     exited = false;
 
-    constructor(private readonly child: ChildProcess, private readonly output: LiveAgentOutput, private readonly requestedCliModel?: string) {
+    constructor(private readonly child: ChildProcess | AntigravityInvocation, private readonly output: LiveAgentOutput, private readonly requestedCliModel?: string) {
         child.stderr?.on('data', chunk => {
             this.stderr = boundedProviderDiagnostic(this.stderr + chunk.toString());
         });
@@ -107,16 +171,42 @@ export class AntigravityGoalStream implements AntigravityGoalSegment {
                 this.notify();
                 resolve();
             };
+            if (isInvocation(child)) {
+                void child.done.then(done, error => {
+                    this.stderr = boundedProviderDiagnostic(`${this.stderr}\n${(error as Error).message}`);
+                    done();
+                });
+                return;
+            }
             child.once('close', done);
             child.once('error', error => {
                 this.stderr = boundedProviderDiagnostic(`${this.stderr}\n${error.message}`);
                 done();
             });
         });
-        child.stdin?.on('error', () => undefined);
+        if (!isInvocation(child)) child.stdin?.on('error', () => undefined);
     }
 
-    get protocolError(): string | undefined { return this.identityError; }
+    get savesStateOnExit(): boolean {
+        return isInvocation(this.child);
+    }
+
+    get notStarted(): boolean {
+        return this.exited && isInvocation(this.child) && Boolean(this.child.notStarted?.());
+    }
+
+    /** The invocation's own failure, known once it has ended. */
+    private get invocationFailure(): string | undefined {
+        return this.exited && isInvocation(this.child) ? this.child.failure?.() : undefined;
+    }
+
+    /**
+     * A model identity conflict, or (for a remote invocation) a conversation
+     * store that did not come back: the goal cannot safely go on either way.
+     */
+    get protocolError(): string | undefined {
+        return this.identityError ?? this.invocationFailure;
+    }
 
     get textCursor(): number { return this.texts.length; }
     get tokenUsage(): TokenUsage { return sumAntigravityStepUsage(this.stepUsage.values()); }
@@ -128,7 +218,8 @@ export class AntigravityGoalStream implements AntigravityGoalSegment {
         if (printTimeout) return printTimeout.message;
         // A repository workflow wrapper labels agent stderr lines; match the CLI's own text.
         const lines = this.stderr.split('\n').map(line => stripWorkflowAgentStderrPrefix(line.trim()).trim()).filter(Boolean);
-        return lines.filter(line => /^(?:error:|AGY_ERROR)/.test(line)).pop() ?? lines.pop();
+        // The CLI's own failure explains more than a run or store failure it caused.
+        return lines.filter(line => /^(?:error:|AGY_ERROR)/.test(line)).pop() ?? this.invocationFailure ?? lines.pop();
     }
 
     textsAfter(cursor: number): string[] {
@@ -192,7 +283,8 @@ export class AntigravityGoalStream implements AntigravityGoalSegment {
 
     /** Ctrl+C: the CLI ends the turn, persists the conversation, and exits. */
     interrupt(): void {
-        this.child.kill('SIGINT');
+        if (isInvocation(this.child)) this.child.interrupt();
+        else this.child.kill('SIGINT');
     }
 
     waitForActivity(timeoutMs: number): Promise<void> {

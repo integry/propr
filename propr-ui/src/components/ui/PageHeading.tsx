@@ -6,7 +6,7 @@ import React from 'react';
  * Repositories, Access, the logs) and a goal's own page use it, so moving
  * between them never changes the title's size, weight or colour.
  */
-export const PAGE_HEADING_CLASSES = 'min-w-0 text-lg font-bold text-gray-800 sm:text-2xl';
+export const PAGE_HEADING_CLASSES = 'min-w-0 text-lg font-bold tracking-tight text-ink sm:text-2xl';
 
 interface PageHeadingProps {
   children: React.ReactNode;

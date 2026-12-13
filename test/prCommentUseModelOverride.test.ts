@@ -183,7 +183,7 @@ function configuredAgent(alias: string, type: string, model: string) {
 }
 const agents = [
     configuredAgent('claude', 'claude', 'claude-opus-5-5'),
-    configuredAgent('codex', 'codex', 'gpt-6.2-astra'),
+    configuredAgent('codex', 'codex', 'gpt-6.3-astra'),
     configuredAgent('antigravity', 'antigravity', 'antigravity-gemini-3.8-flash'),
 ];
 const registry = core.AgentRegistry.getInstance();
@@ -195,7 +195,7 @@ mock.method(registry, 'getDefaultAgent', () => agents[0]);
 const launched = () => launches.map(({ agent, model }) => ({ agent, model }));
 const CLAUDE = { agent: 'claude', model: 'claude-opus-5-5' };
 const ANTIGRAVITY = { agent: 'antigravity', model: 'antigravity-gemini-3.8-flash' };
-const CODEX = { agent: 'codex', model: 'gpt-6.2-astra' };
+const CODEX = { agent: 'codex', model: 'gpt-6.3-astra' };
 /** The model each completion receipt reported under Implementation Details. */
 let reportedModels: Array<string | null | undefined> = [];
 /** The model the agent result carried into the completion receipt. */
@@ -405,7 +405,7 @@ describe('/use on a pull request labelled with another model (#4147)', () => {
         assert.deepEqual(launched(), [ANTIGRAVITY, CODEX]);
         assert.deepEqual(startedRequests(), [[first.id, plain.id], [second.id]]);
         assert.deepEqual(reportedModels, ['antigravity-flash38', 'codex-astra']);
-        assert.deepEqual(executedModels, ['antigravity-gemini-3.8-flash', 'gpt-6.2-astra']);
+        assert.deepEqual(executedModels, ['antigravity-gemini-3.8-flash', 'gpt-6.3-astra']);
     });
 
     test('a deleted /use comment batched with a plain follow-up no longer chooses the model', async () => {

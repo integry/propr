@@ -1,4 +1,5 @@
 import type { Logger } from 'pino';
+import type { FinishIssueUpdates } from './issueJob/types.js';
 import { setTimeout } from 'timers/promises';
 import type { ClaudeCodeResponse, WorktreeInfo, CommitResult, WorkerStateManager, VisualPreviewSettings, ReviewConfig } from '@propr/core';
 import {
@@ -113,6 +114,7 @@ type Octokit = {
 };
 
 export interface PostProcessOptions {
+    finishIssueUpdates?: FinishIssueUpdates;
     octokit: Octokit & Pick<Awaited<ReturnType<typeof getAuthenticatedOctokit>>, 'auth'>;
     issueRef: IssueJobData;
     worktreeInfo: WorktreeInfo;
@@ -132,6 +134,9 @@ export interface PostProcessOptions {
     visualPreviewSettings: VisualPreviewSettings; // Already restricted by the run's workflow snapshot.
     /** `on_blocker: report` in the run's workflow snapshot: a reported blocker ends the run without publishing. */
     reportsBlockers?: boolean;
+    issueUpdateCount?: number;
+    /** Records a successfully published work branch for replacement attempts. */
+    onBranchPushed?: () => Promise<void>;
     /** The task's starting commit, for the review digest. */
     diffBase?: string;
     /** `review` from the run's workflow snapshot. */
@@ -207,11 +212,17 @@ async function openPullRequest(
             diffBase: options.diffBase,
             review: options.review,
             issueBody: currentIssueData.data.body,
+            issueUpdateCount: options.issueUpdateCount,
         }
     );
     // Committed and pushed work without a pull request must never reach the success path.
     if (!result.pr) throw new Error(result.error || 'GitHub did not return the created pull request');
     return result as PostProcessingResult & { pr: NonNullable<PostProcessingResult['pr']> };
+}
+
+/** A missing PR is not final until validation has had a chance to find or recreate it. */
+async function handoffIssueUpdates(options: { finishIssueUpdates?: FinishIssueUpdates }, pr?: { number: number } | null) {
+    if (pr?.number) await options.finishIssueUpdates?.(pr.number);
 }
 
 export async function performPostProcessing(options: PostProcessOptions): Promise<PostProcessResult> {
@@ -262,6 +273,7 @@ export async function performPostProcessing(options: PostProcessOptions): Promis
 
         step = 'push';
         const pushed = await pushImplementationBranch(options);
+        await options.onBranchPushed?.();
         if (pushed?.commitHash) commitResult.commitHash = pushed.commitHash;
         step = 'pull_request';
 
@@ -272,6 +284,8 @@ export async function performPostProcessing(options: PostProcessOptions): Promis
         postProcessingResult = openedPullRequest;
         step = undefined;
 
+        // Publish the redirect before the done marker closes trigger-based intake.
+        await handoffIssueUpdates(options, openedPullRequest.pr);
         // Update plan issue status to 'under_review' now the PR exists
         await handleCreatedPlanIssuePR({ issueRef, currentIssueData, prNumber: openedPullRequest.pr.number, correlatedLogger, taskId });
 
@@ -296,6 +310,7 @@ export async function performPostProcessing(options: PostProcessOptions): Promis
 }
 
 export interface PRValidationOptions {
+    finishIssueUpdates?: FinishIssueUpdates;
     claudeResult: ClaudeCodeResponse | null;
     worktreeInfo: WorktreeInfo | undefined;
     issueRef: IssueJobData;
@@ -331,6 +346,7 @@ async function recreatePullRequest(
 ): Promise<PostProcessingResult | null> {
     const { issueRef, octokit, repoValidation, AI_PROCESSING_TAG, AI_DONE_TAG, correlatedLogger, postProcessingResult } = options;
     const recoveredPr = await retryPRCreationViaAPI({ worktreeInfo, issueRef, repoValidation, correlatedLogger, labels: await recoveredPullRequestLabels(options) });
+    await handoffIssueUpdates(options, recoveredPr);
     await autoAssignCompletedPullRequest(assignmentContext, { pr: recoveredPr });
     if (!recoveredPr) return null;
     await completeIssueLabelsBestEffort({ octokit, issueRef, AI_PROCESSING_TAG, AI_DONE_TAG, correlatedLogger });
@@ -354,6 +370,7 @@ export async function handlePRValidation(options: PRValidationOptions): Promise<
     });
 
     if (finalPRValidation.isValid && !postProcessingResult?.pr) {
+        await handoffIssueUpdates(options, finalPRValidation.pr);
         // The pull request exists: a label failure is logged, never fatal to linking and assignment.
         await completeIssueLabelsBestEffort({ octokit, issueRef, AI_PROCESSING_TAG, AI_DONE_TAG, correlatedLogger });
 
@@ -361,7 +378,7 @@ export async function handlePRValidation(options: PRValidationOptions): Promise<
         if (finalPRValidation.pr?.number) {
             await addPullRequestProcessingLabels(octokit, { repoOwner: issueRef.repoOwner, repoName: issueRef.repoName, prNumber: finalPRValidation.pr.number }, await recoveredPullRequestLabels(options), { correlatedLogger, presentLabels: finalPRValidation.pr.labels });
             const repository = `${issueRef.repoOwner}/${issueRef.repoName}`;
-            await linkPRToPlanIssue(repository, issueRef.number, finalPRValidation.pr.number);
+            await linkPRToPlanIssue(repository, issueRef.number, finalPRValidation.pr.number, ...(issueRef.durableDispatchId === undefined ? [] as const : [issueRef.durableDispatchId] as const));
             correlatedLogger.info({ repository, issueNumber: issueRef.number, prNumber: finalPRValidation.pr.number }, 'Linked PR to plan issue (found during validation)');
         }
         // Post-processing never saw this pull request, so it was not assigned there.
@@ -406,6 +423,7 @@ export async function cleanupWorktreeIfExists(options: CleanupOptions): Promise<
 }
 
 export interface FinalValidationOptions {
+    finishIssueUpdates?: FinishIssueUpdates;
     claudeResult: ClaudeCodeResponse | undefined;
     worktreeInfo: WorktreeInfo | undefined;
     issueRef: IssueJobData;
@@ -428,18 +446,23 @@ export interface FinalValidationOptions {
 
 /** Returns the run's post-processing outcome, including a pull request final validation found or recreated. */
 export async function performFinalValidation(options: FinalValidationOptions): Promise<PostProcessingResult | null> {
-    const { claudeResult, worktreeInfo, issueRef, octokit, postProcessingResult, commitResult, repoValidation, AI_PROCESSING_TAG, AI_DONE_TAG, localRepoPath, jobId, correlationId, correlatedLogger, taskId, stateManager, currentIssueData, PR_LABEL, modelName } = options;
+    const { claudeResult, worktreeInfo, issueRef, postProcessingResult, commitResult, localRepoPath, jobId, correlatedLogger } = options;
     let resolvedPostProcessingResult = postProcessingResult;
 
     // A blocked run deliberately published nothing, so there is no pull request to find or recreate.
     if (claudeResult?.success && worktreeInfo?.branchName && !postProcessingResult?.blocked) {
         try {
-            resolvedPostProcessingResult = await handlePRValidation({ claudeResult, worktreeInfo, issueRef, octokit, postProcessingResult, commitResult, repoValidation, AI_PROCESSING_TAG, AI_DONE_TAG, correlationId, correlatedLogger, jobId, taskId, stateManager, currentIssueData, PR_LABEL, modelName });
+            resolvedPostProcessingResult = await handlePRValidation({ ...options, claudeResult });
         } catch (validationError) {
             correlatedLogger.error({ jobId, issueNumber: issueRef.number, error: (validationError as Error).message }, 'Final PR validation failed');
         }
     }
 
+    // A create whose response was lost may still appear on the published branch.
+    // Keep that drain for the sweep. Release only when there was no publication.
+    if (!resolvedPostProcessingResult?.pr && (!commitResult || postProcessingResult?.pushFailure || postProcessingResult?.failedStep === 'push')) {
+        await options.finishIssueUpdates?.(undefined);
+    }
     await cleanupWorktreeIfExists({ worktreeInfo, localRepoPath, claudeResult, postProcessingResult: resolvedPostProcessingResult, jobId, issueRef, correlatedLogger });
     return resolvedPostProcessingResult;
 }

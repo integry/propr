@@ -18,8 +18,8 @@ export const METRIC_KEY_LABELS: Record<string, string> = {
 };
 
 // Agent Tank reports Antigravity quotas as "<group> · <window> Limit Remaining".
-// Every usage figure already reads as remaining capacity, so the trailing word
-// is noise that pushes the informative part out of a truncated label.
+// The suffix describes the upstream field, not the display: a view may
+// convert the remaining capacity to used percentage before presenting it.
 export function stripRemainingSuffix(name: string): string {
   return name.replace(/\s+Remaining$/i, '').trim();
 }

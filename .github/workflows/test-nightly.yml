@@ -2,8 +2,8 @@ name: Nightly Test Suite (Tier 3)
 
 on:
   schedule:
-    # Run nightly at 2:00 AM UTC
-    - cron: '0 2 * * *'
+    # Avoid the top-of-hour GitHub Actions scheduling peak (02:17 UTC).
+    - cron: '17 2 * * *'
   workflow_dispatch:
     # Allow manual trigger for testing
 
@@ -18,16 +18,17 @@ jobs:
   full-tests:
     name: Run Full Test Suite
     runs-on: [self-hosted, linux, x64, propr]
-    timeout-minutes: 120
+    timeout-minutes: 190
     permissions:
       contents: read
     outputs:
       full_tests: ${{ steps.full_tests.outcome }}
 
     steps:
-      # Bound full-suite work independently and leave diagnostic upload headroom.
+      # The serial suite projects to ~144 minutes including preparation. Keep
+      # one Redis owner, allow 180 minutes of work and reserve 10 for cleanup.
       - name: Record full suite deadline
-        run: echo "PROPR_FULL_DEADLINE_SECONDS=$(( $(date +%s) + 110 * 60 ))" >> "$GITHUB_ENV"
+        run: echo "PROPR_FULL_DEADLINE_SECONDS=$(( $(date +%s) + 180 * 60 ))" >> "$GITHUB_ENV"
 
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

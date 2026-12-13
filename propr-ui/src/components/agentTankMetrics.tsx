@@ -1,19 +1,34 @@
 import React from 'react';
+import { agentTankWindowKey, type AgentTankUsageWindow } from '@propr/shared';
 import type { AgentUsageData } from '../api/revertApi';
+import { formatDateTime } from '../utils/dateFormat';
 import { getModelDisplayName } from '../utils/modelDisplay';
 import { stripRemainingSuffix } from '../utils/usageMetricLabels';
 
 // Visible provider labels keyed by ProPR-facing provider key.
 const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   antigravity: 'Antigravity',
+  claude: 'Claude', codex: 'Codex', gemini: 'Gemini', grok: 'Grok',
+  opencode: 'OpenCode',
 };
 
 // Order providers appear in the status list. Codex must appear before Antigravity.
 // Unknown providers retain their original relative order after these.
-const PROVIDER_ORDER = ['claude', 'gemini', 'codex', 'antigravity'];
+const PROVIDER_ORDER = ['claude', 'gemini', 'codex', 'antigravity', 'grok', 'opencode'];
 
 export function getProviderDisplayName(name: string): string {
-  return PROVIDER_DISPLAY_NAMES[name.toLowerCase()] ?? (name.charAt(0).toUpperCase() + name.slice(1));
+  const label = PROVIDER_DISPLAY_NAMES[name.toLowerCase()];
+  return typeof label === 'string' ? label : name.charAt(0).toUpperCase() + name.slice(1);
+}
+
+export function accountDisplayName(agent: AgentUsageData): string {
+  return agent.accountProvider && agent.accountProvider !== agent.name ? agent.name : getProviderDisplayName(agent.name);
+}
+
+export function accountStatusLabel(agent: AgentUsageData): string | undefined {
+  if (agent.accountState === 'unknown') return 'Not measured';
+  if (agent.accountState === 'error' && !agent.windows?.length) return 'Unavailable';
+  return undefined;
 }
 
 export function getProviderRank(name: string): number {
@@ -77,22 +92,30 @@ function formatAntigravityModelLabel(fullName: string): { display: React.ReactNo
 const USAGE_WARNING_PERCENT = 50;
 const USAGE_CRITICAL_PERCENT = 80;
 
-// Capacity bars stay neutral for light usage; past the thresholds they take on
-// pastel orange then pastel red. The tints are deliberately soft — the sidebar
-// reports a level, it does not raise an alarm — but still separate clearly from
-// the gray-200 track behind them.
+// Normal consumption uses the workspace accent; warning and critical
+// thresholds remain distinct even in the folded sidebar.
 export function getStatusColor(percent: number): string {
   if (percent > USAGE_CRITICAL_PERCENT) return 'bg-red-400';
   if (percent > USAGE_WARNING_PERCENT) return 'bg-orange-300';
-  return 'bg-slate-400';
+  return 'bg-teal-600';
 }
 
 // Text follows the same thresholds as the bar, but at a darker step: these are
-// 10px numerals, so they need readable contrast rather than the bar's pastel.
+// small numerals, so they need readable contrast rather than the bar's pastel.
 export function getTextColor(percent: number): string {
   if (percent > USAGE_CRITICAL_PERCENT) return 'text-red-600';
-  if (percent > USAGE_WARNING_PERCENT) return 'text-orange-600';
-  return 'text-gray-500';
+  if (percent > USAGE_WARNING_PERCENT) return 'text-orange-700';
+  return 'text-slate-600';
+}
+
+// Only round the readout: the bar, warning thresholds and history use the
+// measured value. Subtracting a remaining quota from 100 can otherwise expose
+// binary floating-point tails (e.g. 10.980000000000004%).
+export function formatUsagePercent(percent: number): string {
+  const rounded = Math.round(percent * 100) / 100;
+  if (rounded === 0 && percent > 0) return '<0.01%';
+  if (rounded === 100 && percent < 100) return '>99.99%';
+  return `${rounded}%`;
 }
 
 export interface UsageMetric {
@@ -106,6 +129,8 @@ export interface UsageMetric {
   group?: string;
   percent: number;
   resetsIn?: string;
+  resetsAt?: string;
+  stale?: boolean;
   // Agent Tank history series key (`session`, `weeklyAll`, `fiveHour`,
   // `model:<quota>`), so the row can look up its own usage line.
   historyKey?: string;
@@ -147,8 +172,68 @@ function groupedAntigravityQuota(
   return null;
 }
 
+// Canonical windows carry verbose provider labels, even when the pool is
+// already a heading. Shorten recognized cycles only; custom quotas with the
+// same cycle can have different meanings. Keep the original label for history,
+// accessibility and the reset tooltip.
+function windowDisplayLabel(label: string, group?: string): string | undefined {
+  let name = stripRemainingSuffix(label);
+  if (group && name.toLowerCase().startsWith(group.toLowerCase())) {
+    name = name.slice(group.length).replace(/^\s*·?\s*/, '');
+  }
+  if (/^current session$/i.test(name)) return 'Session';
+  if (/^(5h|five hour)( limit)?$/i.test(name)) return '5h';
+  if (/^(weekly( limit)?|current week)$/i.test(name)
+    || name.toLowerCase() === `current week (${group ?? 'all models'})`.toLowerCase()) return 'Weekly';
+  return undefined;
+}
+
+function windowPresentation(provider: string, window: AgentTankUsageWindow, label: string) {
+  const group = window.model && window.model !== label
+    ? window.model
+    : parseAntigravityQuotaWindow(stripRemainingSuffix(label))?.group;
+  const displayLabel = windowDisplayLabel(label, group);
+  // Claude's Fable allowance is a peer of Weekly, not a pool of windows.
+  // Keep the full label and series identity for resets, history and accessibility.
+  if (provider === 'claude' && window.type === 'weekly'
+    && window.model?.toLowerCase() === 'fable' && displayLabel === 'Weekly') {
+    return { group: undefined, displayLabel: 'Fable' };
+  }
+  return { group, displayLabel };
+}
+
+function canonicalMetrics(agent: AgentUsageData): UsageMetric[] {
+  const metrics: UsageMetric[] = [];
+  if (agent.windows?.length) {
+    const provider = agent.accountProvider ?? agent.name;
+    for (const window of agent.windows) {
+      const percent = window.used_percent ?? (window.remaining_percent === null ? null : 100 - window.remaining_percent);
+      if (typeof percent !== 'number' || !Number.isFinite(percent) || percent < 0 || percent > 100) continue;
+      const label = window.label || window.type;
+      const resetTime = formatDateTime(window.resets_at);
+      metrics.push({
+        label, ...windowPresentation(provider, window, label),
+        percent, cycle: window.type, historyKey: agentTankWindowKey(provider, window),
+        ...(agent.accountState === 'stale' || agent.accountState === 'error' ? { stale: true } : {}),
+        ...(window.resets_at && resetTime ? { resetsAt: window.resets_at, title: `${stripRemainingSuffix(label)} · Resets at ${resetTime}` } : {}),
+      });
+    }
+  }
+  return metrics;
+}
+
 // Extract all usage metrics from agent data
 export function getAllMetrics(agent: AgentUsageData): UsageMetric[] {
+  const metrics: UsageMetric[] = [];
+  if (accountStatusLabel(agent)) return metrics;
+  if (agent.windows?.length) {
+    const canonical = canonicalMetrics(agent);
+    if (canonical.length || agent.accountProvider) return canonical;
+  }
+  return legacyMetrics(agent);
+}
+
+function legacyMetrics(agent: AgentUsageData): UsageMetric[] {
   const metrics: UsageMetric[] = [];
   if (!agent.usage) return metrics;
 
@@ -191,7 +276,7 @@ export function getAllMetrics(agent: AgentUsageData): UsageMetric[] {
   }
   // Gemini / Antigravity models
   if (agent.usage.models) {
-    const isAntigravity = agent.name.toLowerCase() === 'antigravity';
+    const isAntigravity = ['antigravity', 'agy'].includes((agent.accountProvider ?? agent.name).toLowerCase());
     for (const model of agent.usage.models) {
       const history = {
         historyKey: `model:${model.model}`,
@@ -258,6 +343,17 @@ export function getAllMetrics(agent: AgentUsageData): UsageMetric[] {
     });
   }
 
+  // Grok and OpenCode Go monthly quota
+  if (agent.usage.monthly) {
+    metrics.push({
+      label: 'Monthly',
+      percent: agent.usage.monthly.percentUsed,
+      resetsIn: agent.usage.monthly.resetsIn,
+      historyKey: 'monthly',
+      cycle: 'monthly'
+    });
+  }
+
   return metrics;
 }
 
@@ -274,5 +370,6 @@ export function getPrimaryMetric(agent: AgentUsageData): UsageMetric | null {
 export function getMetricTooltip(metric: UsageMetric): string {
   const resets = metric.resetsIn ? `Resets in ${metric.resetsIn}` : null;
   if (metric.title) return resets ? `${metric.title} · ${resets}` : metric.title;
-  return resets ?? metric.label;
+  const label = stripRemainingSuffix(metric.label);
+  return metric.displayLabel && resets ? `${label} · ${resets}` : resets ?? label;
 }

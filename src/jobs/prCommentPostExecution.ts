@@ -27,6 +27,8 @@ import type {
     WorkerStateManager,
     WorktreeInfo,
 } from '@propr/core';
+import { verifyPublishedIntegration } from './followupBaseIntegration.js';
+import { fixInstructions } from './ultrafixInstructionReport.js';
 import { buildCompletionComment } from './prCompletionComment.js';
 import { enabledPluginCommandHelp } from '../shared/pluginCommandHelp.js';
 import { AI_COMMIT_AUTHOR } from './commitAuthor.js';
@@ -199,6 +201,7 @@ export function getPostExecutionDisposition(result: ClaudeCodeResponse): 'comple
 }
 
 interface CompletionCommentPublicationOptions {
+    instructions: string;
     state: ReadyPostExecutionState;
     context: PostExecutionContext;
     commitResult: Awaited<ReturnType<typeof commitChanges>>;
@@ -250,6 +253,7 @@ async function publishCompletionComment(options: CompletionCommentPublicationOpt
     // re-reads the discussion still names exactly the work this run did.
     const addressedFeedback = selectedReviewFeedbackIds(unprocessedReviewComments);
     const completionBody = await buildCompletionComment(commitResult, state.unprocessedComments, {
+        instructions: options.instructions,
         changesSummary,
         commitMessage,
         llm,
@@ -282,9 +286,7 @@ async function publishCompletionComment(options: CompletionCommentPublicationOpt
     if (!state.worktreeInfo) throw new Error('Cannot publish visual previews without a worktree');
     try {
         const published = await publishPullRequestCommentVisualPreviews({
-            owner: repoOwner,
-            repo: repoName,
-            pullRequestNumber,
+            owner: repoOwner, repo: repoName, pullRequestNumber,
             body: prCommentTemplate,
             evidence: visualPreviewEvidence,
             worktreePath: state.worktreeInfo.worktreePath,
@@ -388,19 +390,15 @@ async function publishPostExecution(params: PostExecutionParams, taskUrl: string
             unprocessedComments: state.unprocessedComments, startingWorkComment: state.startingWorkComment,
             unprocessedReviewComments, llm, taskUrl, linkedIssue: params.linkedIssue,
         });
+        await verifyPublishedIntegration(state, context, commitResult);
         requirePartialExecutionChanges(partial, commitResult, terminationReason);
         const { declined: declinedFindings, unresolved: unresolvedDeclines } = resolveDeclineReports(state.claudeResult.declinedFindings, unprocessedReviewComments, correlatedLogger);
         if (commitResult?.filesChanged?.length) state.claudeResult.modifiedFiles = commitResult.filesChanged;
 
         const completionComment = await publishCompletionComment({
-            state,
-            context,
-            commitResult,
-            changesSummary,
-            commitMessage,
-            llm,
-            taskUrl,
-            unprocessedReviewComments,
+            instructions: fixInstructions(job.data),
+            state, context, commitResult, changesSummary, commitMessage,
+            llm, taskUrl, unprocessedReviewComments,
             visualPreviewEvidence: preparedVisualPreview?.evidence,
             reviewDigestSection,
             declinedFindings,

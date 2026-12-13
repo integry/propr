@@ -1,4 +1,6 @@
 import { once } from 'node:events';
+import { createScopedTokenPreflightRoute } from './routes/scopedTokenPreflightRoutes.js';
+import { checkScopedAgentToken } from './services/scopedTokenPreflight.js';
 import { createExtensionLibraryRoutes } from './routes/extensionProfileRoutes.js';
 import { startConfiguredFleetData, refusePublicFleetData } from './fleetDataListener.js';
 import { createStorageRouteEntries } from './instanceStorageRouteRegistry.js';
@@ -98,6 +100,7 @@ import {
   generateCorrelationId,
   processWebhookEvent,
   initializeWebhookHandler,
+  installIssueDispatchPublication,
   registerEpicTrackingIssueLandingSubscriber,
   enablePullRequestStatusSync,
   enableConfigReadCache,
@@ -473,7 +476,7 @@ export function setupRoutes(): void {
   // only ProPR's name and this instance's redirect URI.
   app.get('/api/instance/extensions/v1/oauth/client-metadata.json', extensionRoutes.clientMetadata);
   // MCP authenticates its own bearer tokens before the shared API guard.
-  mountMcp(app, { db, taskQueue, redisClient, runtimeBuildQueue });
+  mountMcp(app, { db, taskQueue, redisClient, runtimeBuildQueue, scopedTokenPreflight: checkScopedAgentToken });
   // INTENTIONALLY UNAUTHENTICATED: a runner's enrolment exchange. The
   // one-time, short-lived enrolment token an administrator issued is the
   // credential; it is compared in constant time and consumed on success.
@@ -654,6 +657,7 @@ export function setupRoutes(): void {
     ...createProprUpdateRouteEntries(proprUpdateRoutes),
     ...createInstanceSpritesRouteEntries(instanceSpritesRoutes),
     ...createRunnerRouteEntries(runnerRoutes),
+    createScopedTokenPreflightRoute(createOperatorRequestRateLimiter()),
     ...createManagementRouteEntries({
       adminRoutes,
       adminMcpRoutes,
@@ -855,8 +859,10 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
     if (demoMode) console.log('Demo mode enabled: API uses a synthetic user, rejects mutating requests, and skips execution processors');
     await assertInstanceAdministratorConfigured();
     await initRedis();
+    let stopIssueDispatchPublication: (() => void) | undefined;
     enableConfigReadCache();
     if (!demoMode) {
+      stopIssueDispatchPublication = installIssueDispatchPublication();
       // Inbound plugin webhooks run in this process; their requests are held in memory only.
       const runner = new PluginWebhookRunner({ database: db });
       await runner.recover().catch(error => console.warn('Could not close webhook deliveries left by a stopped API process:', (error as Error).message));
@@ -1009,6 +1015,7 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
     console.log(`Dashboard API server running at ${HOST}:${PORT}${demoMode ? '' : ' (with WebSocket support)'}`);
 
     const close = async (): Promise<void> => {
+      stopIssueDispatchPublication?.();
       // Stop admissions and drain Fleet handlers before their dependencies close.
       await (await fleetDataListener)?.shutdown().catch(error => {
         console.warn('Fleet listener socket cleanup refused:', error);

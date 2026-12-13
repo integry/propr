@@ -414,6 +414,33 @@ describe('Pi agent type wiring', () => {
         assert.equal(resolvePiThinkingLevel({ modelId: 'not-a-pi-model', globalDefault: 'max' }), 'max');
     });
 
+    test('GPT-6.3 Astra never gets the off or minimal thinking level; it runs at low instead', () => {
+        const astra63 = 'pi-openai-codex/gpt-6.3-astra';
+        for (const level of ['off', 'minimal'] as const) {
+            assert.equal(resolvePiThinkingLevel({ modelId: astra63, explicit: level }), 'low', level);
+            assert.equal(resolvePiThinkingLevel({ modelId: astra63, agentModel: level }), 'low', level);
+            assert.equal(resolvePiThinkingLevel({ modelId: astra63, globalDefault: level }), 'low', level);
+            assert.equal(resolvePiThinkingLevel({ modelId: `${astra63}:${level}` }), 'low', level);
+            assert.equal(resolvePiThinkingLevel({ modelId: `pi:${astra63.toUpperCase()}:${level}` }), 'low', level);
+            // The CLI args clamp too, whatever level the caller passes or the ID carries.
+            for (const args of [
+                buildPiCliArgs({ modelName: astra63, thinkingLevel: level, mode: 'execute' }),
+                buildPiCliArgs({ modelName: `${astra63}:${level}`, mode: 'analysis' }),
+            ]) {
+                assert.equal(args[args.indexOf('--thinking') + 1], 'low', level);
+            }
+        }
+        // Supported levels pass through, and no level still leaves the model default.
+        for (const level of ['low', 'medium', 'high', 'xhigh', 'max'] as const) {
+            assert.equal(resolvePiThinkingLevel({ modelId: astra63, explicit: level }), level);
+        }
+        assert.equal(resolvePiThinkingLevel({ modelId: astra63 }), null);
+        assert.equal(buildPiCliArgs({ modelName: astra63, mode: 'execute' }).includes('--thinking'), false);
+        // Other models keep off and minimal.
+        assert.equal(resolvePiThinkingLevel({ modelId: 'pi-openai-codex/gpt-6.2-astra', explicit: 'minimal' }), 'minimal');
+        assert.equal(resolvePiThinkingLevel({ modelId: 'pi-anthropic/claude-opus-5-5', explicit: 'off' }), 'off');
+    });
+
     test('ProPR reasoning levels map to Pi thinking levels', () => {
         assert.equal(resolvePiReasoningLevel(''), null);
         assert.equal(resolvePiReasoningLevel('auto'), null);

@@ -1,5 +1,4 @@
 import type { TokenUsage } from '../../types.js';
-import logger from '../../../utils/logger.js';
 import { ANTIGRAVITY_MODEL_LABELS, antigravityReportedIdentity } from '../antigravityModelIds.js';
 
 export { ANTIGRAVITY_MODEL_LABELS };
@@ -331,7 +330,6 @@ export function parseAntigravityJsonl(output: string): AntigravityParsedOutput {
         try { parsedLines.push({ line, value: JSON.parse(line) as unknown }); }
         catch {
             parsedLines.push({ line });
-            logger.debug({ linePreview: line.substring(0, 100) }, 'Non-JSON line in Antigravity output');
         }
     }
     const hasProtocolContext = parsedLines.some(({ value }) => isAntigravityFramingEvent(value));

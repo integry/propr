@@ -1,4 +1,4 @@
-import { isOpenCodeJsonlEvent, parseAntigravityJsonl } from '@propr/core';
+import { grokStreamEvent, isOpenCodeJsonlEvent, parseAntigravityJsonl } from '@propr/core';
 import { isPiJsonLine, isPiRecord } from '../services/redisOutputParserPi.js';
 
 interface StoredExecutionOutputLine {
@@ -22,7 +22,7 @@ interface StoredExecutionOutputLine {
   source?: string;
 }
 
-export type StoredOutputFormat = 'claude' | 'codex' | 'antigravity' | 'opencode' | 'vibe' | 'pi' | 'unknown';
+export type StoredOutputFormat = 'claude' | 'codex' | 'antigravity' | 'opencode' | 'vibe' | 'pi' | 'grok' | 'unknown';
 
 const CODEX_STORED_OUTPUT_TYPES = new Set([
   'message',
@@ -115,6 +115,7 @@ function parseStoredOutputLine(line: string): StoredExecutionOutputLine | null {
 function getImmediateStoredOutputFormat(parsed: StoredExecutionOutputLine): StoredOutputFormat | null {
   // The live parser's discriminator: a record missing what Pi always writes (a
   // tool record's toolCallId, a message record's message) is not Pi's.
+  if (grokStreamEvent(parsed)) return 'grok';
   if (isPiRecord(parsed)) return 'pi';
   if (isClaudeStoredOutputLine(parsed)) return 'claude';
   return isStrongOpenCodeStoredOutputLine(parsed) && !isCodexStoredOutputLine(parsed) ? 'opencode' : null;

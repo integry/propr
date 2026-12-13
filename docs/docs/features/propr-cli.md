@@ -66,6 +66,7 @@ The full-screen wizard requires an interactive terminal. Over SSH or in shells w
 
 - `propr init stack [--root <dir>]` creates `data/`, `logs/`, `repos/`, writes `.env` from the bundled template, and auto-detects agent credential directories on the host (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.config/opencode`, `~/.vibe`, `~/.pi/agent`).
 - `propr check` reports the detected [GitHub auth mode](../operations/github-auth.md) (own App, relay, or demo) and flags missing or placeholder configuration before anything starts. `--verify` additionally verifies GitHub App access (minting an installation token) and runs an image/CLI smoke test per agent. GitHub transport failures are warnings.
+- For a Linux AMD64 [nightly Docker build](../tutorials/setup-local.md#nightly-docker-builds), use `propr setup --channel dev` on a new stack or `propr start --channel dev --restart` to switch an existing stack or advance its pin. Back up first: switching images does not reverse database migrations.
 - `propr start --no-tui` starts without the interactive dashboard (for scripts/CI); `--no-pull` skips image pulls; `--restart` recreates running services.
 - `propr start --profile minimal` starts the slim control plane — Redis plus one all-in-one container whose API also serves the Web UI — instead of the default multi-container `full` profile. `PROPR_PROFILE` in the stack `.env` sets the same choice persistently. See [Control-plane footprint](../tutorials/setup.md#control-plane-footprint).
 - `propr tank [bundled|external|off] [--url <url>]` configures [Agent Tank](../operations/agent-tank.md) LLM usage tracking on a running stack (omit the mode to print the current one). `bundled` runs Agent Tank inside the agent image with nothing to install; `external` needs `--url` pointing at a daemon you run. `on` remains a deprecated alias for `external`.
@@ -662,6 +663,7 @@ Settings keys:
 | `pr_review_context_model` | Model for read-only PR review context scouting |
 | `pr_review_max_context_tokens` | Legacy absolute PR review input token cap (0 = none) |
 | `pr_review_context_budget_percent` | Review context budget as % of each reviewer's safe input capacity (10–100, steps of 10) |
+| `epic_review_sub_pr_coverage` | On completed plan epics, credit omitted files proven by passing ProPR reviews at the exact merged sub-PR heads: `on` (default) or `off` |
 | `pr_review_repository_access` | Read-only checkout of the reviewed head for reviewers: `off` (default), `partial` (only when files were omitted from the diff) or `always`; reviews with access take longer and cost more |
 | `ultrafix_rating_goal` | Target quality rating for ultrafix cycles |
 | `ultrafix_max_cycles` | Maximum number of ultrafix cycles |

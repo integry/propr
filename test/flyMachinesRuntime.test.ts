@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import { text } from 'node:stream/consumers';
+import logger from '../packages/core/src/utils/logger.ts';
+import { MachinesHttpError } from '../packages/core/src/agents/runtime/fly/api.ts';
 import { FlyMachinesRuntime } from '../packages/core/src/agents/runtime/flyMachinesRuntime.ts';
 import { AgentRunSpecBuilder, agentRunNetwork } from '../packages/core/src/agents/runtime/agentRunSpec.ts';
 import { configuredExtensionRefusal, getAgentRuntime } from '../packages/core/src/agents/runtime/registry.ts';
@@ -109,6 +111,7 @@ test('only capture files feed the result, the Fly credential stays off the guest
     for (const file of api.launch!.config.files) assert.ok(!Buffer.from(file.raw_value, 'base64').includes(token));
     assert.deepEqual(await run.readFile!(RESULT + '/result.bundle'), Buffer.from([0, 255, 42]));
     await Promise.all([run.release!(), run.release!()]);
+    assert.equal((await run.inspect()).liveness, 'stopped', 'dispatch stop evidence survives transport release');
     assert.equal(await run.readFile!(RESULT + '/status'), null);
     assert.equal(api.destroyed, 1);
 });
@@ -585,7 +588,19 @@ test('cancellation between wait and workspace return keeps the collected bundle'
 });
 
 test('credential export and canonical write failures retain the Machine through concurrent cleanup', async t => {
-    for (const failure of ['export', 'invalid response', 'commit']) {
+    const warnings: Record<string, unknown>[] = [];
+    t.mock.method(logger, 'warn', (fields: Record<string, unknown>, message?: string) => {
+        if (message === 'Fly credential write-back failed') warnings.push(fields);
+    });
+    const secret = 'synthetic-new-token-unknown-at-launch';
+    const file = '/home/node/.claude/.credentials.json';
+    for (const [failure, reason] of [
+        ['export', 'export failed for ' + file + ': exec request failed: MachinesHttpError: HTTP 503'],
+        ['exit', 'export failed for ' + file + ': exec exit code 1 (ValueError: Incomplete credential file)'],
+        ['invalid response', 'export failed for ' + file + ': SyntaxError: invalid export JSON'],
+        ['invalid payload', 'export failed for ' + file + ': invalid base64 export'],
+        ['commit', 'broker write-back failed: Error: EISDIR'],
+    ]) {
         const { runtime, builder, api } = fixture();
         const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fly-credential-test-'));
         t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -595,16 +610,20 @@ test('credential export and canonical write failures retain the Machine through 
         api.files.set(RUN + '/workspace/status', Buffer.from('pushed commit'));
         api.files.delete(RUN + '/workspace/result.bundle');
         let acknowledged = false;
+        let attempts = 0;
         const exporting = Promise.withResolvers<void>();
         const proceed = Promise.withResolvers<void>();
         const exec = api.exec.bind(api);
         api.exec = async (id, args) => {
             if (args[0] === '/bin/rm') acknowledged = true;
             if (args[0] !== 'su-exec') return exec(id, args);
+            attempts++;
             exporting.resolve();
             await proceed.promise;
-            if (failure === 'export') throw new Error('API unavailable');
-            if (failure === 'invalid response') return { exit_code: 0, stdout: '' };
+            if (failure === 'export') throw new MachinesHttpError('POST', 503, secret);
+            if (failure === 'exit') return { exit_code: 1, stdout: secret, stderr: secret + '\nValueError: Incomplete credential file\n' };
+            if (failure === 'invalid response') return { exit_code: 0, stdout: secret };
+            if (failure === 'invalid payload') return { exit_code: 0, stdout: JSON.stringify([1, secret]) };
             fs.rmSync(path.join(root, name));
             fs.mkdirSync(path.join(root, name));
             return { exit_code: 0, stdout: JSON.stringify([Date.now(), Buffer.from('updated').toString('base64')]) };
@@ -613,8 +632,12 @@ test('credential export and canonical write failures retain the Machine through 
         await exporting.promise;
         const cleanup = Promise.all([run.stop(), run.release!()]);
         proceed.resolve();
-        assert.match((await run.wait()).outputIncomplete!, /credential write-back failed.*Fly app agents, Machine machine, \/home\/node\/\.claude/);
+        const incomplete = (await run.wait()).outputIncomplete!;
+        assert.ok(incomplete.includes('Fly credential write-back failed: ' + reason + '. Recover credentials from Fly app agents, Machine machine, /home/node/.claude'), incomplete);
+        assert.ok(!incomplete.includes(secret) && !incomplete.includes(root));
+        assert.deepEqual(warnings.splice(0), [{ machine: 'machine', reason }]);
         await cleanup;
+        assert.equal(attempts, 1);
         assert.equal(acknowledged, false);
         assert.equal(api.destroyed, 0);
     }

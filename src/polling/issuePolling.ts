@@ -25,6 +25,7 @@ interface GitHubLabel {
 }
 
 interface GitHubIssue {
+    body?: string | null;
     id: number;
     number: number;
     title: string;
@@ -40,6 +41,7 @@ export interface TargetConfig {
 }
 
 export interface DetectedIssue {
+    issueBodySnapshot?: { body: string | null };
     id: number;
     number: number;
     title: string;
@@ -183,6 +185,7 @@ export async function fetchIssuesForRepo(
                 repoName: repo,
                 labels: issue.labels.map(l => l.name),
                 targetConfigs,
+                issueBodySnapshot: { body: issue.body ?? null },
                 createdAt: issue.created_at,
                 updatedAt: issue.updated_at
             };
@@ -211,6 +214,9 @@ async function enqueueIssueForModel(
     // This legacy poller does not resolve the label-applier's stable GitHub ID.
     // Leave userId absent so user-scoped queue views exclude the unowned job.
     const issueJob: IssueJobData = {
+        pollingOnly: true,
+        issueBodySnapshot: issue.issueBodySnapshot,
+        issueUpdatesSince: Date.parse(issue.updatedAt) || Date.now(),
         repoOwner: issue.repoOwner,
         repoName: issue.repoName,
         number: issue.number,

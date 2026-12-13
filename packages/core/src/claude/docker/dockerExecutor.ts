@@ -271,6 +271,7 @@ async function startDockerCommand(
             signal: executionSignal, taskId: options.taskId, extraEnvVars: options.extraEnvVars,
             agentAlias: options.agentAlias, exemption: options.agentAdmissionExemption, runner: options.agentRunner, timeoutReason: timeoutError,
             hold: options.placedAdmission?.take(),
+            setAliasWaiting: deadline.setAliasWaiting,
             cwd: options.cwd && fs.existsSync(options.cwd) ? options.cwd : undefined,
         })
         : null;

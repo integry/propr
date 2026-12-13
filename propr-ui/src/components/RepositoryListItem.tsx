@@ -1,6 +1,6 @@
 import { formatDateTime, formatRelativeTime } from '../utils/dateFormat';
 import React from 'react';
-import { Github } from 'lucide-react';
+import { GitBranch, Github } from 'lucide-react';
 import { RepositoryIndexingStatus, MonitoredRepo } from '../api/proprApi';
 import { getRepoStatusKey } from '../api/repoIndexingApi';
 import { RepositoryIcon } from './RepositoryIcon';
@@ -56,18 +56,18 @@ const getStatusInfo = (status: RepositoryIndexingStatus | undefined): {
 };
 
 const getRepositoryListItemClassName = (isSelected: boolean) => (
-  `border-b border-b-slate-100 border-l-2 cursor-pointer transition-colors relative group ${isSelected ? 'border-teal-600 bg-slate-50' : 'border-l-transparent hover:bg-slate-50/50'}`
+  `cursor-pointer border-b border-slate-200 transition-colors ${isSelected ? 'bg-teal-50 shadow-[inset_3px_0_0_0_theme(colors.teal.600)]' : 'hover:bg-slate-50'}`
 );
 
 const getStatusTextClassName = (statusType: RepoStatusType) => {
   const colorClass = {
-    indexed: 'text-slate-500',
+    indexed: 'text-teal-700',
     indexing: 'text-blue-600',
     failed: 'text-red-600',
     idle: 'text-slate-500'
   };
 
-  return `inline-flex items-center gap-1.5 ${colorClass[statusType]}`;
+  return `inline-flex shrink-0 items-center gap-1.5 ${colorClass[statusType]}`;
 };
 
 interface RepositoryListItemProps {
@@ -94,35 +94,18 @@ export const RepositoryListItem: React.FC<RepositoryListItemProps> = ({
       className={itemClassName}
       onClick={() => onSelect?.(repo.id)}
     >
-      <div className={`space-y-1 px-4 py-2 ${repo.enabled ? 'opacity-100' : 'opacity-50'}`}>
-        <div className="flex items-center gap-2 text-xs min-h-5">
-          <span className={statusClassName} title={statusText}>
-            <StatusDot status={!repo.enabled || repo.hidden ? 'idle' : statusType} />
-            <span className={statusType === 'indexed' ? 'sr-only' : undefined}>{statusText}</span>
-            {progressText && <span className="text-blue-500">({progressText})</span>}
-          </span>
-          {repoStatus?.last_indexed_hash && (
-            <span className="bg-slate-100 border border-slate-200 text-slate-800 rounded-sm px-1.5 py-0.5 font-mono" title={repoStatus.last_indexed_hash}>
-              {repoStatus.last_indexed_hash.slice(0, 7)}
-            </span>
-          )}
-          {repoStatus?.last_indexed_at && (
-            <time dateTime={repoStatus.last_indexed_at} title={`Last indexed: ${formatDateTime(repoStatus.last_indexed_at)}`} className="ml-auto shrink-0 text-slate-500">
-              {formatRelativeTime(repoStatus.last_indexed_at)}
-            </time>
-          )}
-        </div>
-        <div className="flex items-center gap-2 min-w-0">
+      <div className="space-y-1 px-4 py-2.5 sm:px-6">
+        <div className="flex min-w-0 items-center gap-2">
           <RepositoryIcon
             repository={repo.name}
             iconPath={repoStatus?.icon_path}
             revision={repoStatus?.last_indexed_hash || repo.baseBranch || 'HEAD'}
-            className="w-5 h-5"
+            className="h-5 w-5 shrink-0"
             fallbackClassName="text-slate-400"
           />
           <button
             type="button"
-            className="touch-hit min-w-0 flex-1 text-left font-semibold text-slate-800 rounded focus-visible:outline-teal-500"
+            className="touch-hit min-w-0 flex-1 text-left text-sm font-semibold text-slate-900 rounded focus-visible:outline-teal-500"
             title={repo.alias ? `${repo.alias} (${repo.name})` : repo.name}
             aria-label={`Select ${repo.name}`}
             aria-pressed={isSelected}
@@ -130,17 +113,41 @@ export const RepositoryListItem: React.FC<RepositoryListItemProps> = ({
             {/* The label truncates, not the button: overflow on the button would clip its touch hit box. */}
             <span className="block truncate">{repo.alias || repo.name}</span>
           </button>
+          {!repo.enabled && <span className="shrink-0 text-xs text-slate-500">Disabled</span>}
           <a
             href={`https://github.com/${repo.name}`}
             target="_blank"
             rel="noopener noreferrer"
-            className="touch-hit p-0.5 text-slate-400 hover:text-slate-700 shrink-0"
+            className="touch-hit flex h-6 w-6 shrink-0 items-center justify-center rounded text-slate-500 hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-teal-600"
             title="View on GitHub"
             aria-label={`View ${repo.name} on GitHub`}
             onClick={(e) => e.stopPropagation()}
           >
-            <Github className="w-3 h-3" />
+            <Github className="h-4 w-4" />
           </a>
+        </div>
+        <div className="flex min-h-5 flex-wrap items-center gap-x-2 gap-y-1 pl-7 text-xs tabular-nums text-slate-500">
+          <span className={statusClassName} title={statusText}>
+            <StatusDot status={!repo.enabled || repo.hidden ? 'idle' : statusType} />
+            {statusText}
+            {progressText && <span>({progressText})</span>}
+          </span>
+          {repo.baseBranch && (
+            <span className="inline-flex min-w-0 max-w-[40%] items-center gap-1" title={repo.baseBranch}>
+              <GitBranch className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span className="truncate">{repo.baseBranch}</span>
+            </span>
+          )}
+          {repoStatus?.last_indexed_hash && (
+            <code className="text-slate-600" title={repoStatus.last_indexed_hash}>
+              {repoStatus.last_indexed_hash.slice(0, 7)}
+            </code>
+          )}
+          {repoStatus?.last_indexed_at && (
+            <time dateTime={repoStatus.last_indexed_at} title={`Last indexed: ${formatDateTime(repoStatus.last_indexed_at)}`} className="ml-auto">
+              {formatRelativeTime(repoStatus.last_indexed_at)}
+            </time>
+          )}
         </div>
       </div>
     </div>

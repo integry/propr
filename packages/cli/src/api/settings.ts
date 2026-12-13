@@ -1,4 +1,4 @@
-import { AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MAX, AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MIN, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MAX, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MIN, MAX_PROVIDER_REPLACEMENTS_LIMIT, TOKEN_OUTLIER_SETTING_NAMES, describeTokenOutlierSettingRange, isTokenOutlierSettingName, parseMaxProviderReplacements, parseTokenOutlierSetting, isUltrafixValidationMode, ULTRAFIX_VALIDATION_MODES, type TokenOutlierSettings, type UltrafixValidationMode } from '@propr/shared';
+import { AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MAX, AUTOMATION_UNPRODUCTIVE_RUN_THRESHOLD_MIN, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MAX, AUTO_RESOLVE_MERGE_CONFLICTS_MAX_ATTEMPTS_MIN, MAX_PROVIDER_REPLACEMENTS_LIMIT, TOKEN_OUTLIER_SETTING_NAMES, ULTRAFIX_REVIEW_PANEL_SIZE_MAX, ULTRAFIX_REVIEW_PANEL_SIZE_MIN, describeTokenOutlierSettingRange, isTokenOutlierSettingName, parseMaxProviderReplacements, parseTokenOutlierSetting, parseUltrafixReviewPanelSize, isUltrafixValidationMode, ULTRAFIX_VALIDATION_MODES, type TokenOutlierSettings, type UltrafixValidationMode } from '@propr/shared';
 /**
  * System Settings API
  *
@@ -95,6 +95,7 @@ export interface SystemSettings extends Partial<TokenOutlierSettings> {
   /** Maximum automatic merge-conflict resolution attempts per PR within a rolling 24h window (1-50, default 3). */
   auto_resolve_merge_conflicts_max_attempts?: number;
   dashboard_summary_enabled: boolean;
+  ultrafix_independent?: boolean;
   followup_requires_assignment: boolean;
   /** Publish each review result as a `ProPR review` check run or commit status (default true). */
   review_status_check_enabled?: boolean;
@@ -137,7 +138,9 @@ export interface SystemSettings extends Partial<TokenOutlierSettings> {
   pr_review_context_budget_percent: number;
 
   /** Read-only checkout of the reviewed head for reviewers: off, partial or always. */
+  epic_review_sub_pr_coverage: "on" | "off";
   pr_review_repository_access: ReviewRepositoryAccessMode;
+  pr_review_use_panel?: boolean;
 
   /**
    * Target quality rating (1-10) that ultrafix cycles aim to reach.
@@ -146,6 +149,9 @@ export interface SystemSettings extends Partial<TokenOutlierSettings> {
   ultrafix_escalation_models: string[];
   ultrafix_escalation_patience: number;
   ultrafix_escalation_max_reasoning_levels: number;
+  ultrafix_review_panel_size?: number;
+  ultrafix_review_models?: string[];
+  ultrafix_review_exclude_author?: boolean;
   ultrafix_rating_goal: number;
 
   /**
@@ -219,6 +225,7 @@ export const NAMED_CONFIG_ENDPOINTS = {
   aiPrimaryTag: "/api/config/ai-primary-tag",
   primaryProcessingLabels: "/api/config/primary-processing-labels",
   followupKeywords: "/api/config/followup-keywords",
+  followupIgnoreKeywords: "/api/config/followup-ignore-keywords",
 } as const;
 
 export type NamedConfigEndpoint =
@@ -229,6 +236,7 @@ export interface NamedConfigValueByEndpoint {
   "/api/config/ai-primary-tag": { ai_primary_tag: string };
   "/api/config/primary-processing-labels": { primary_processing_labels: string[] };
   "/api/config/followup-keywords": { followup_keywords: string[] };
+  "/api/config/followup-ignore-keywords": { followup_ignore_keywords: string[] };
 }
 
 export interface ReindexAllResponse {
@@ -299,6 +307,7 @@ export interface UpdateSettingsOptions extends Partial<TokenOutlierSettings> {
   auto_resolve_merge_conflicts?: boolean;
   auto_resolve_merge_conflicts_max_attempts?: number;
   dashboard_summary_enabled?: boolean;
+  ultrafix_independent?: boolean;
   followup_requires_assignment?: boolean;
   review_status_check_enabled?: boolean;
   /** Graph epics read the GitHub "blocked by" links of unstarted issues back (default true). */
@@ -337,6 +346,7 @@ export interface UpdateSettingsOptions extends Partial<TokenOutlierSettings> {
   pr_review_context_budget_percent?: number;
 
   /** Read-only checkout of the reviewed head for reviewers: off, partial or always. */
+  epic_review_sub_pr_coverage?: "on" | "off";
   pr_review_repository_access?: ReviewRepositoryAccessMode;
 
   /**
@@ -346,6 +356,10 @@ export interface UpdateSettingsOptions extends Partial<TokenOutlierSettings> {
   ultrafix_escalation_models?: string[];
   ultrafix_escalation_patience?: number;
   ultrafix_escalation_max_reasoning_levels?: number;
+  ultrafix_review_panel_size?: number;
+  ultrafix_review_models?: string[];
+  ultrafix_review_exclude_author?: boolean;
+  pr_review_use_panel?: boolean;
   ultrafix_rating_goal?: number;
 
   /**
@@ -445,6 +459,7 @@ export const VALID_SETTING_KEYS: SettingKey[] = [
   "auto_resolve_merge_conflicts",
   "auto_resolve_merge_conflicts_max_attempts",
   "dashboard_summary_enabled",
+  "ultrafix_independent",
   "followup_requires_assignment",
   "review_status_check_enabled",
   "plan_dependency_links_readback",
@@ -456,11 +471,16 @@ export const VALID_SETTING_KEYS: SettingKey[] = [
   "pr_review_context_model",
   "pr_review_max_context_tokens",
   "pr_review_context_budget_percent",
+  "epic_review_sub_pr_coverage",
   "pr_review_repository_access",
+  "pr_review_use_panel",
   "ultrafix_escalation_enabled",
   "ultrafix_escalation_models",
   "ultrafix_escalation_patience",
   "ultrafix_escalation_max_reasoning_levels",
+  "ultrafix_review_panel_size",
+  "ultrafix_review_models",
+  "ultrafix_review_exclude_author",
   "ultrafix_rating_goal",
   "ultrafix_max_cycles",
   "ultrafix_pause_seconds",
@@ -509,6 +529,15 @@ export function isValidSettingKey(key: string): key is SettingKey {
  * @returns The parsed value.
  * @throws Error if the value cannot be parsed for the given key.
  */
+export function parseStringList(value: string): string[] {
+  if (!value.trimStart().startsWith('[')) return value.split(',').map(s => s.trim()).filter(Boolean);
+  const items: unknown = JSON.parse(value);
+  if (!Array.isArray(items) || items.some((v: unknown) => typeof v !== 'string' || !v.trim())) {
+    throw new Error('Expected a JSON array of nonempty strings or a comma-separated list');
+  }
+  return (items as string[]).map(s => s.trim());
+}
+
 export function parseSettingValue(key: SettingKey, value: string): number | string | string[] | boolean | null {
   if (isTokenOutlierSettingName(key)) {
     const parsed = parseTokenOutlierSetting(key, value.trim());
@@ -647,6 +676,11 @@ export function parseSettingValue(key: SettingKey, value: string): number | stri
       }
       return parsed;
     }
+    case "epic_review_sub_pr_coverage": {
+      const mode = value.trim().toLowerCase();
+      if (mode !== "on" && mode !== "off") throw new Error("epic_review_sub_pr_coverage must be on or off");
+      return mode;
+    }
     case "pr_review_repository_access": {
       const normalized = value.trim().toLowerCase();
       if (!isValidReviewRepositoryAccess(normalized)) {
@@ -654,16 +688,22 @@ export function parseSettingValue(key: SettingKey, value: string): number | stri
       }
       return normalized;
     }
-    case "ultrafix_escalation_models": {
-      const parsed: unknown = JSON.parse(value);
-      if (!Array.isArray(parsed) || parsed.some(m => typeof m !== 'string' || !m.trim())) {
-        throw new Error('Escalation models must be a JSON array of nonempty model names');
+    case "ultrafix_review_panel_size": {
+      const parsed = parseUltrafixReviewPanelSize(value);
+      if (parsed === null) {
+        throw new Error(`Invalid value for ${key}: must be an integer from ${ULTRAFIX_REVIEW_PANEL_SIZE_MIN} to ${ULTRAFIX_REVIEW_PANEL_SIZE_MAX}`);
       }
-      return parsed.map(m => m.trim());
+      return parsed;
     }
+    case "ultrafix_review_models":
+    case "ultrafix_escalation_models":
+      return parseStringList(value);
+    case "pr_review_use_panel":
+    case "ultrafix_review_exclude_author":
     case "ultrafix_escalation_enabled":
     case "usage_tips_enabled":
     case "dashboard_summary_enabled":
+    case "ultrafix_independent":
     case "followup_requires_assignment":
     case "review_status_check_enabled":
     case "plan_dependency_links_readback":
@@ -695,7 +735,7 @@ export function parseSettingValue(key: SettingKey, value: string): number | stri
     }
     case "github_user_whitelist":
       // Parse comma-separated list
-      return value.split(",").map((s) => s.trim()).filter((s) => s.length > 0);
+      return parseStringList(value);
     case "analysis_model_fast":
     case "default_agent_alias":
     case "planner_context_model":

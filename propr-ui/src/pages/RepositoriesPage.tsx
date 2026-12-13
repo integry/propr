@@ -24,7 +24,10 @@ const RepositoriesPage: React.FC = () => {
   const { '*': repositorySplat } = useParams();
   const { isDemoMode } = useDemoMode();
   const currentUser = useCurrentUser();
-  const isReadOnly = isDemoMode || !userHasPermission(currentUser, 'instance.manage_settings');
+  const readOnlyReason = isDemoMode ? 'Demo mode is read-only'
+    : !currentUser ? 'Sign in to manage repositories'
+    : !userHasPermission(currentUser, 'instance.manage_settings') ? 'Administrator access required' : undefined;
+  const isReadOnly = readOnlyReason !== undefined;
 
   const {
     repos, loading, error, availableRepos, indexingStatuses, saveStatus, showHiddenRepos,
@@ -124,14 +127,14 @@ const RepositoriesPage: React.FC = () => {
   ) : null;
 
   return (
-    <div className="h-full flex flex-col overflow-hidden">
+    <div className="flex h-full min-w-0 flex-col overflow-hidden bg-slate-50">
       <RepositoriesPageHeader
         selectedRepoName={selectedRepo?.alias || selectedRepo?.name}
         onAddRepository={handleOpenModal}
         showHiddenRepos={showHiddenRepos}
         onToggleShowHidden={handleToggleShowHidden}
         hiddenCount={hiddenCount}
-        isReadOnly={isReadOnly}
+        readOnlyReason={readOnlyReason}
       />
 
       {/* One layout for every width, so the action panel is a single live instance:
@@ -162,12 +165,12 @@ const RepositoriesPage: React.FC = () => {
           </PanelResizeHandle>
 
           <Panel defaultSize={60} minSize={30} className={selectedRepo ? undefined : 'max-lg:hidden'}>
-            <div className="h-full bg-[#F8FAFC] flex flex-col">
+            <div className="flex h-full min-w-0 flex-col bg-slate-50">
               {selectedRepo && (
-                <div className="flex items-center gap-2 px-4 py-3 border-b border-slate-200 bg-white lg:hidden">
+                <div className="flex items-center gap-2 px-4 py-1 border-b border-slate-200 bg-white lg:hidden">
                   <button
                     onClick={() => navigate(REPOSITORIES_PATH)}
-                    className="p-1.5 -ml-1.5 text-slate-500 hover:text-slate-700 hover:bg-slate-100 rounded transition-colors"
+                    className="-ml-2.5 rounded-md p-2.5 text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-teal-600"
                     title="Back to repositories"
                   >
                     <ArrowLeft className="w-5 h-5" />

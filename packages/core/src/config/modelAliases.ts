@@ -362,6 +362,7 @@ function getDefaultModel(): ModelId | null {
 function getAgentTypeFromModel(modelId: string): AgentType {
     const lowerModel = modelId.toLowerCase();
     if (isOpenCodeModelId(lowerModel)) return 'opencode';
+    if (lowerModel.startsWith('grok-')) return 'grok';
     if (isPiModelId(lowerModel)) return 'pi';
     if (lowerModel.startsWith('antigravity')) return 'antigravity';
     if (lowerModel.startsWith('claude')) return 'claude';
@@ -383,7 +384,7 @@ function findAntigravityCompatibilityModel(lowerShort: string, config: AgentConf
     return isCompatibility && antigravitySupportedModel(config, compatibility) ? compatibility : null;
 }
 
-function findMatchingModel(shortName: string, config: AgentConfig): string | null {
+function findMatchingModel(shortName: string, config: AgentConfig, exactOnly = false): string | null {
     const lowerShort = shortName.toLowerCase();
     if (config.type === 'antigravity') {
         const compatibility = findAntigravityCompatibilityModel(lowerShort, config);
@@ -422,6 +423,8 @@ function findMatchingModel(shortName: string, config: AgentConfig): string | nul
             return model;
         }
     }
+
+    if (exactOnly) return null;
 
     // Try partial match (model ID contains the short name)
     for (const model of config.supportedModels) {

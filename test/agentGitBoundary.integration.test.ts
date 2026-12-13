@@ -81,14 +81,15 @@ if (process.env.SCOPED === '1') {
     try {
         const ids = await Promise.all([task, related].map(async name => {
             const [owner, repo] = name.split('/');
-            return (await octokit.request('GET /repos/{owner}/{repo}', { owner, repo })).data.id;
+            const { data } = await octokit.request('GET /repos/{owner}/{repo}', { owner, repo });
+            return { id: data.id, fullName: data.full_name };
         }));
         const [owner, repo] = excluded.split('/');
         assert.equal((await octokit.request('GET /repos/{owner}/{repo}', { owner, repo })).data.private, true);
         const grants = (await octokit.auth({ type: 'installation' }) as { permissions?: Record<string, string> }).permissions;
         const hasCiReads = ['checks', 'actions', 'statuses'].every(key => ['read', 'write'].includes(grants?.[key] ?? ''));
         for (const scoped of [false, true]) {
-            const token = await mintAgentGitHubToken(octokit, false, scoped ? ids : undefined);
+            const { token } = await mintAgentGitHubToken(octokit, false, scoped ? ids : undefined);
             await exec('docker', ['run', '--rm', '--entrypoint', 'node',
                 '-v', `${workspace}:/home/node/workspace:rw`, ...buildAgentGitMountArgs(workspace),
                 ...buildAgentGitCredentialArgs(), ...['GH_TOKEN', 'TASK', 'RELATED', 'EXCLUDED', 'ISSUE', 'PR', 'SIBLING', 'SCOPED', 'HAS_CI_READS'].flatMap(name => ['-e', name]),

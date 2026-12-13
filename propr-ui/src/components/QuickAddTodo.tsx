@@ -213,9 +213,9 @@ const QuickAddTodo: React.FC<QuickAddTodoProps> = ({ externalOpen, onExternalOpe
         title={disabled ? 'Demo mode is read-only' : triggerLabel}
         className={layout === 'inline'
           ? 'flex min-h-12 w-full items-center gap-3 px-4 py-3 text-left text-sm text-slate-700 transition-colors hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary-500 disabled:opacity-50 disabled:cursor-not-allowed'
-          : 'flex items-center gap-1.5 whitespace-nowrap px-3 py-1.5 text-sm font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-50 transition-colors disabled:opacity-50 disabled:cursor-not-allowed'}
+          : 'flex h-10 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 text-sm font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors disabled:opacity-50 disabled:cursor-not-allowed touch:h-11 touch:min-w-11'}
         aria-label={triggerLabel}
-        aria-expanded={layout === 'inline' ? isOpen : undefined}
+        aria-expanded={isOpen}
       >
         {layout === 'inline' ? (
           // Matches the Create sheet's list rows: icon tile, label, chevron.
@@ -229,7 +229,7 @@ const QuickAddTodo: React.FC<QuickAddTodoProps> = ({ externalOpen, onExternalOpe
         ) : (
           <>
             <ListPlus className="w-4 h-4" />
-            <span className="hidden lg:inline">To-Do</span>
+            <span className="hidden xl:inline">To-Do</span>
           </>
         )}
       </button>
@@ -239,7 +239,7 @@ const QuickAddTodo: React.FC<QuickAddTodoProps> = ({ externalOpen, onExternalOpe
         <div
           className={layout === 'inline'
             ? 'border-t border-slate-100 bg-slate-50'
-            : 'desktop-toolbar-popover absolute right-0 top-full z-50 mt-1 w-[320px] min-w-[320px] border border-slate-200 bg-white shadow-xl'}
+            : 'desktop-toolbar-popover absolute right-0 top-full z-50 mt-1.5 w-80 rounded-lg border border-slate-200 bg-white shadow-lg'}
         >
           {showSuccess ? (
             /* Success State */

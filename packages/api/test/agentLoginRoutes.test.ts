@@ -27,6 +27,8 @@ import {
   managers,
   managerWith,
   responseRecorder,
+  runGrokLoginFixture,
+  runOpenCodeLoginFixture,
 } from './agentLoginTestHelpers.js';
 
 afterEach(async () => {
@@ -52,6 +54,33 @@ describe('agent login session manager', () => {
     assert.ok(args.includes('PROPR_AGENT_TYPE=codex'));
     assert.equal(args.some(value => value.includes('GH_TOKEN')), false);
     assert.equal(args.some(value => value.includes('ANTHROPIC_API_KEY')), false);
+  });
+
+  test('launches Grok device login with the selected account mounted writable', () => {
+    const config = agent({ type: 'grok', configPath: '/tmp/grok-account' });
+    const args = buildAgentLoginCreateArgs(config, AGENT_LOGIN_DESCRIPTORS.grok, resolveAgentLoginConfigPath(config), 'grok-login');
+    assert.deepEqual(args.slice(-3), ['grok', 'login', '--device-auth']);
+    assert.ok(args.includes('/tmp/grok-account:/home/node/.grok:rw'));
+    assert.ok(args.includes('PROPR_AGENT_TYPE=grok'));
+  });
+
+  test('Grok personal login uses the mounted directory owner without changing private files', t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-login-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const args = AGENT_LOGIN_DESCRIPTORS.grok.command;
+    for (const managed of [false, true]) {
+      const { runtimeDir, gosuArgs, chowns } = runGrokLoginFixture(dir, args, managed);
+      const user = managed ? 'node' : '2301:2302';
+      assert.ok(fs.statSync(runtimeDir).isDirectory());
+      assert.deepEqual(gosuArgs, [
+        user, 'env', 'HOME=/home/node', `GROK_AGENT_HOST_RUNTIME_DIR=${runtimeDir}`, ...args,
+      ]);
+      const storeChanges = managed ? [dir, path.join(dir, 'auth.json'), path.join(dir, 'config.toml')] : [];
+      assert.deepEqual(chowns, [
+        ...storeChanges.map(file => `-h node:node ${file}`),
+        `-h ${user} ${runtimeDir}`,
+      ]);
+    }
   });
 
   test('maps a ProPR-managed account to the managed host root and marks its container ownership as safe to normalize', () => {
@@ -220,13 +249,23 @@ describe('agent login session manager', () => {
     assert.equal(manager.get(started.id, 'owner').status, 'succeeded');
   });
 
+  test('OpenCode login uses a private v2 server without changing the selected account or swallowing input', t => {
+    const config = agent({ type: 'opencode', configPath: getManagedAgentConfigPath('account-a', 'opencode') });
+    const mount = '/managed/account-a/.config/opencode';
+    const args = buildAgentLoginCreateArgs(config, AGENT_LOGIN_DESCRIPTORS.opencode, mount, 'opencode-login');
+    assert.ok(args.includes('/managed/account-a/.local/share/opencode:/home/node/.local/share/opencode:rw'));
+    const run = runOpenCodeLoginFixture(t, args.slice(args.indexOf(config.dockerImage!) + 1));
+    assert.equal(run('opencode v2.5.1'), 'auth login --standalone:choice');
+    assert.equal(run('1.14.0'), 'auth login:choice');
+  });
+
   test('sizes the OpenCode container PTY and forwards raw-mode Enter', async () => {
     const child = fakeChild();
     const dockerCalls: string[][] = [];
     const manager = managerWith(child, dockerCalls);
     const started = await manager.start(agent({ type: 'opencode', configPath: '/tmp/propr-test-opencode' }), 'owner');
     assert.deepEqual(dockerCalls[1].slice(-7), [
-      '/bin/sh', '-c', 'stty cols 1000 rows 40 2>/dev/null; exec "$@"', 'sh', 'opencode', 'auth', 'login',
+      '/bin/sh', '-c', 'stty cols 1000 rows 40 2>/dev/null; exec "$@"', 'sh', ...AGENT_LOGIN_DESCRIPTORS.opencode.command,
     ]);
     const input: string[] = [];
     child.stdin.on('data', chunk => input.push(chunk.toString()));

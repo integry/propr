@@ -114,6 +114,8 @@ export interface AdmissionOptions {
     capacityRaceWaitMs?: number;
     /** The abort reason that means the caller's own timeout expired (not a cancellation). */
     timeoutReason?: unknown;
+    /** Pause only a review analysis deadline during an authoritative alias wait. */
+    setAliasWaiting?: (waiting: boolean) => void;
     extraEnvVars?: Record<string, string>;
     cwd?: string;
     /** Infrastructure injection for real Redis tests; never sourced from request data. */
@@ -328,8 +330,9 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
         }
         checkAdmissionAbort(signal);
     };
-    const recover = async (identity: string) => {
+    const recover = async (identity: string, recovering: () => void) => {
         const expired = await call('expired', token, identity) as string[];
+        if (expired.length) recovering();
         for (let i = 0; i < expired.length; i += 3) {
             if (await removeOn(expired[i + 2], expired[i + 1])) await release(expired[i]);
         }
@@ -480,25 +483,30 @@ export async function admitAgentExecution(options: AgentExecutionAdmissionOption
             while (true) {
                 await client.zadd(waiting, Date.now() + 30_000, token);
                 await wait.joined();
-                await recover(identity);
+                await recover(identity, aliasWait.recovering);
                 const among = [...candidates.keys()].slice(0, eligibleAdmissionCandidates(candidates.length, waitingSince, options.spillAfterMs));
                 for (const index of among) await limits[index].refresh();
                 await checkCancelled();
                 const [result, candidate] = acquireReply(await evalAmong(among, ['acquire', token, identity, String(config.limit)]), among);
                 const admitted = admittedReply(result, nestedLimit);
+                // Record the admitting runner and lease before resuming the deadline:
+                // cleanup must fence the correct holder even if the resume throws.
                 if (admitted) {
                     choose(candidate);
-                    acquired = true; nested = admitted !== 'top'; runnerShared = admitted === 'runner-shared';
-                    break;
+                    acquired = true;
+                    nested = admitted !== 'top';
+                    runnerShared = admitted === 'runner-shared';
                 }
+                aliasWait.observe(result);
+                if (acquired) break;
                 if (result === -1) { await initialize(identity); continue; }
                 if (result === -2) { await registerRunner(candidate); continue; }
                 waitingSince ??= Date.now();
                 await wait.observe(result);
-                aliasWait.observe(result);
                 await aliasWait.pause(options.pollMs ?? 250, signal);
             }
         } catch (error) { throw aliasWait.failure(error, signal); }
+        finally { aliasWait.stop(); }
         await wait.admitted();
         await client.zrem(waiting, token);
         renew();

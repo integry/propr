@@ -31,19 +31,20 @@ describe('Claude model recommendations', () => {
     }
   });
 
-  it('recommends GPT-6.2 Astra instead of the legacy GPT-6 Astra for planning and review', () => {
+  it('recommends GPT-6.3 Astra instead of the legacy GPT-6.2 and GPT-6 Astra for planning and review', () => {
     const agents = [{
       alias: 'codex',
       enabled: true,
-      supportedModels: ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.2-sol', 'gpt-6.2-astra'],
+      supportedModels: ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.3-astra'],
     }];
 
     for (const options of [buildPlanGenerationOptions(agents), buildPrReviewOptions(agents)]) {
-      expect(options.find(option => option.value === 'codex:gpt-6.2-astra')?.isRecommended).toBe(true);
+      expect(options.find(option => option.value === 'codex:gpt-6.3-astra')?.isRecommended).toBe(true);
+      expect(options.find(option => option.value === 'codex:gpt-6.2-astra')?.isRecommended).toBe(false);
       expect(options.find(option => option.value === 'codex:gpt-6-astra')?.isRecommended).toBe(false);
       expect(options.find(option => option.value === 'codex:gpt-6.2-sol')?.isRecommended).toBe(false);
       expect(options.find(option => option.value === 'codex:gpt-6.1-sol')?.isRecommended).toBe(false);
-      expect(options[0]?.value).toBe('codex:gpt-6.2-astra');
+      expect(options[0]?.value).toBe('codex:gpt-6.3-astra');
     }
   });
 

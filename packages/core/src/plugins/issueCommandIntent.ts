@@ -1,6 +1,7 @@
 import type { Redis } from 'ioredis';
 import type { Logger } from 'pino';
 import type { PluginCommandRun } from './pluginCommands.js';
+import type { IssueJobData } from '../queue/taskQueue.types.js';
 
 /**
  * A plugin command accepted on an issue, kept until a job carrying it is
@@ -63,6 +64,8 @@ export interface IssueCommandIntent {
    * Absent in records written before it was recorded.
    */
   seatConsumed?: boolean;
+  /** Absent on older records. A recovering label may be newer than the command. */
+  updateBoundary?: Required<Pick<IssueJobData, 'issueBodySnapshot' | 'issueUpdatesSince'>>;
   pluginCommand: PluginCommandRun;
   /** Distinguishes this attempt's record from a later one for the same issue. */
   token: string;
@@ -358,8 +361,18 @@ export async function claimPendingIssueCommand(
 }
 
 /** The job fields that make a label-triggered issue job carry the claimed command. */
-export function issueCommandJobFields(claimed: ClaimedIssueCommand | null): { userId?: string; pluginCommand?: PluginCommandRun; pluginCommandIntent?: string } {
-  return claimed ? { userId: claimed.intent.userId, pluginCommand: claimed.intent.pluginCommand, pluginCommandIntent: claimed.intent.token } : {};
+export function issueCommandJobFields(claimed: ClaimedIssueCommand | null): Pick<IssueJobData,
+  'userId' | 'pluginCommand' | 'pluginCommandIntent' | 'pollingOnly' | 'issueBodySnapshot' | 'issueUpdatesSince'
+> {
+  if (!claimed) return {};
+  const { userId, pluginCommand, token, updateBoundary } = claimed.intent;
+  const command = { userId, pluginCommand, pluginCommandIntent: token };
+  if (updateBoundary === undefined) return command;
+  const { issueBodySnapshot, issueUpdatesSince } = updateBoundary;
+  if (!Number.isFinite(issueUpdatesSince) || !(issueBodySnapshot?.body === null || typeof issueBodySnapshot?.body === 'string')) {
+    throw new Error('Invalid issue command update boundary');
+  }
+  return { ...command, pollingOnly: false, issueBodySnapshot, issueUpdatesSince };
 }
 
 /** The dispatcher's verdict on the command its job carries. */

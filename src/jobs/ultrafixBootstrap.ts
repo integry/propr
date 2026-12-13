@@ -20,6 +20,9 @@ export function createUltrafixDeps(): UltrafixDeps {
     installUltrafixCoreJournal();
     installEpicPRUltrafixTrigger();
     return {
+        loadIndependent: async () => (await import('@propr/core')).getConfigStrict('ultrafix_independent', false),
+        loadStrictReviewModel: async () => (await import('@propr/core')).getConfigStrict('pr_review_model', ''),
+        resolvePins: async (...args) => (await import('./ultrafixPins.js')).resolveLoopPins(...args),
         loadUltrafixRatingGoal,
         loadUltrafixMaxCycles,
         loadUltrafixPauseSeconds,

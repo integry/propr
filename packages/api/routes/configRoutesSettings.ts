@@ -11,31 +11,12 @@ import {
   isValidReviewContextBudgetPercent,
   isValidReviewRepositoryAccess,
   MAX_PROVIDER_REPLACEMENTS_LIMIT,
-  normalizeLegacyReviewMaxContextTokens,
-  normalizeReviewContextBudgetPercent,
-  normalizeReviewRepositoryAccess,
   REVIEW_REPOSITORY_ACCESS_MODES,
-  type ReviewRepositoryAccessMode,
   TOKEN_OUTLIER_SETTING_NAMES,
 } from '@propr/shared';
 
-/**
- * Review context budget fields for the settings response. A missing or legacy
- * `0` percentage reads as automatic (100%); a retained legacy absolute cap is
- * returned unchanged so clients can explain it (the lower of the two applies).
- */
-export function reviewContextBudgetSettingsResponse(settings: Record<string, unknown>): {
-  pr_review_max_context_tokens: number;
-  pr_review_context_budget_percent: number;
-  pr_review_repository_access: ReviewRepositoryAccessMode;
-} {
-  return {
-    pr_review_max_context_tokens: normalizeLegacyReviewMaxContextTokens(settings.pr_review_max_context_tokens),
-    pr_review_context_budget_percent: normalizeReviewContextBudgetPercent(settings.pr_review_context_budget_percent),
-    // Missing or unreadable reads as `off`: one prompt, no repository checkout.
-    pr_review_repository_access: normalizeReviewRepositoryAccess(settings.pr_review_repository_access),
-  };
-}
+import { validateEpicCoverageSetting } from './epicReviewSettings.js';
+export { reviewContextBudgetSettingsResponse } from './epicReviewSettings.js';
 
 /** Unreadable or non-boolean stored values read as disabled. */
 export async function followupRequiresAssignmentResponse(configStore: typeof configManager): Promise<boolean> {
@@ -268,6 +249,7 @@ async function normalizePrReviewContextSettings(settings: Record<string, unknown
       error: `pr_review_context_budget_percent must be one of ${REVIEW_CONTEXT_BUDGET_PERCENT_OPTIONS.join(', ')}`,
     });
   }
+  validateEpicCoverageSetting(settings);
   if ('pr_review_repository_access' in settings && !isValidReviewRepositoryAccess(settings.pr_review_repository_access)) {
     throw new ConfigRouteError(400, {
       error: `pr_review_repository_access must be one of ${REVIEW_REPOSITORY_ACCESS_MODES.join(', ')}`,
@@ -288,17 +270,21 @@ async function saveNormalizedSettingsWithRollback({
     auto_resolve_merge_conflicts,
     auto_resolve_merge_conflicts_max_attempts,
     dashboard_summary_enabled,
-    followup_requires_assignment,
+    ultrafix_independent, followup_requires_assignment,
     review_status_check_enabled,
     plan_dependency_links_readback,
     epic_tracking_issue_enabled,
     usage_tips_enabled,
     model_reasoning_level,
     pr_review_model,
+    pr_review_use_panel,
     ultrafix_escalation_enabled,
     ultrafix_escalation_models,
     ultrafix_escalation_patience,
     ultrafix_escalation_max_reasoning_levels,
+    ultrafix_review_panel_size,
+    ultrafix_review_models,
+    ultrafix_review_exclude_author,
     ultrafix_rating_goal,
     ultrafix_max_cycles,
     ultrafix_pause_seconds,
@@ -327,17 +313,21 @@ async function saveNormalizedSettingsWithRollback({
     auto_resolve_merge_conflicts,
     auto_resolve_merge_conflicts_max_attempts,
     dashboard_summary_enabled,
-    followup_requires_assignment,
+    ultrafix_independent, followup_requires_assignment,
     review_status_check_enabled,
     plan_dependency_links_readback,
     epic_tracking_issue_enabled,
     usage_tips_enabled,
     model_reasoning_level,
     pr_review_model,
+    pr_review_use_panel,
     ultrafix_escalation_enabled,
     ultrafix_escalation_models,
     ultrafix_escalation_patience,
     ultrafix_escalation_max_reasoning_levels,
+    ultrafix_review_panel_size,
+    ultrafix_review_models,
+    ultrafix_review_exclude_author,
     ultrafix_rating_goal,
     ultrafix_max_cycles,
     ultrafix_pause_seconds,
@@ -360,47 +350,27 @@ async function saveNormalizedSettingsWithRollback({
     ...tokenOutlierFields
   });
 
-  if (extracted.error) {
-    return { status: 400, body: { error: extracted.error } };
-  }
+  if (extracted.error) return { status: 400, body: { error: extracted.error } };
 
   try {
     await persistSettingsAtomically({
-      configStore,
-      otherSettings,
-      normalizedSpecializedSettings: extracted.normalized,
-      specializedNames: extracted.saves.map(({ name }) => name),
-      database,
-      lock
+      configStore, otherSettings, normalizedSpecializedSettings: extracted.normalized,
+      specializedNames: extracted.saves.map(({ name }) => name), database, lock
     });
   } catch (error) {
-    if (error instanceof ConfigRouteError) {
-      return { status: error.status, body: error.body };
-    }
-    if (lock?.hasLockBeenLost()) {
-      throw error;
-    }
+    if (error instanceof ConfigRouteError) return { status: error.status, body: error.body };
+    if (lock?.hasLockBeenLost()) throw error;
     console.error('Settings save failed before commit:', error);
-    return {
-      status: 500,
-      body: { error: 'Failed to save settings. No settings were committed. Please retry or check system logs.' }
-    };
+    return { status: 500, body: { error: 'Failed to save settings. No settings were committed. Please retry or check system logs.' } };
   }
 
   try {
     await applyCommittedSettingsUpdate({ configStore, publishConfigUpdate });
   } catch (error) {
-    if (error instanceof ConfigRouteError) {
-      return { status: error.status, body: error.body };
-    }
-    if (lock?.hasLockBeenLost()) {
-      throw error;
-    }
+    if (error instanceof ConfigRouteError) return { status: error.status, body: error.body };
+    if (lock?.hasLockBeenLost()) throw error;
     console.error('Settings save failed after commit:', error);
-    return {
-      status: 500,
-      body: { error: 'Settings were saved, but post-commit processing failed. Persisted settings may require a follow-up check.', committed: true }
-    };
+    return { status: 500, body: { error: 'Settings were saved, but post-commit processing failed. Persisted settings may require a follow-up check.', committed: true } };
   }
 
   let warnings: string[] = [];

@@ -16,12 +16,13 @@ import * as bullmq from 'bullmq';
 import type { WorkerStateManager } from '@propr/core';
 import type { Logger } from 'pino';
 
-export type CapacityKind = 'repository' | 'agent';
+export type CapacityKind = 'repository' | 'agent' | 'subscription_usage';
 
 /** Job-data fields holding a wait's count and next retry time, per capacity kind. */
 export const CAPACITY_DEFERRAL_FIELDS = {
     repository: { deferrals: 'repositoryWorkflowDeferrals', retryAt: 'repositoryWorkflowRetryAt' },
     agent: { deferrals: 'agentCapacityDeferrals', retryAt: 'agentCapacityRetryAt' },
+    subscription_usage: { deferrals: 'subscriptionUsageDeferrals', retryAt: 'subscriptionUsageRetryAt' },
 } as const satisfies Record<CapacityKind, { deferrals: string; retryAt: string }>;
 
 const DEFERRAL_BASE_MS = 10_000;
@@ -44,6 +45,7 @@ export function capacityRefusalKind(error: unknown, isRepositoryRefusal: (error:
     if (isRepositoryRefusal(error)) return 'repository';
     const name = (error as { name?: unknown } | null)?.name;
     // By name: this module must not load `@propr/core` values (see above).
+    if (name === 'SubscriptionUsageWaitError') return 'subscription_usage';
     return name === 'AgentCapacityError' ? 'agent' : null;
 }
 
@@ -80,6 +82,31 @@ export async function recordCapacityDeferral(options: {
     }
 }
 
+/**
+ * A job that has already claimed work or published a start comment must not
+ * replay it. Record the physical wait, not a fictional queue deferral. No
+ * retry time, attempts, ownership or state changes. A concurrent update wins.
+ */
+async function recordAgentAdmissionWait(taskId: string, alias: string, ceiling: number, stillWaiting: () => boolean): Promise<void> {
+    const manager = (await import('@propr/core')).getStateManager();
+    const current = await manager.getTaskState(taskId);
+    if (!current || ENDED_STATES.includes(current.state) || !stillWaiting()) return;
+    const { state, createdAt, updatedAt, correlationId, version } = current;
+    await manager.updateTaskStateIfCurrent(taskId, { state, createdAt, updatedAt, correlationId, version }, state, {
+        reason: `Waiting for agent capacity: ${alias} (limit ${ceiling})`,
+        historyMetadata: { agentCapacityAliases: [alias], agentCapacityCeilings: { [alias]: ceiling }, agentCapacityWait: 'admission' },
+    });
+}
+
+/** Only queue jobs with alias limits need the observer; never open a state client unless a wait actually occurs. */
+async function observeAgentAdmission<T>(execute: () => Promise<T>): Promise<T> {
+    if (!process.env.PROPR_AGENT_RUN_ALIAS_LIMITS?.trim()) return execute();
+    const core = await import('@propr/core');
+    return core.runWithAgentCapacityContext({
+        onAliasWait: recordAgentAdmissionWait,
+    }, execute);
+}
+
 type DeferrableJob = { moveToDelayed(timestamp: number, token?: string): Promise<void>; token?: string; data?: object };
 
 /** Delay the same job until the retry time its processor persisted for this capacity kind. */
@@ -98,7 +125,7 @@ export async function moveCapacityRefusalToDelayed(job: DeferrableJob, kind: Cap
  */
 export async function deferOnCapacityRefusal<T>(job: DeferrableJob, execute: () => Promise<T>, isRepositoryRefusal: (error: unknown) => boolean = () => false): Promise<T> {
     try {
-        return await execute();
+        return await observeAgentAdmission(execute);
     } catch (error) {
         const kind = capacityRefusalKind(error, isRepositoryRefusal);
         if (!kind) throw error;

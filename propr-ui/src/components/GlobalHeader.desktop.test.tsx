@@ -106,8 +106,8 @@ describe('GlobalHeader desktop toolbar', () => {
   };
 
   it.each([
-    ['/', 'New task', '/tasks/new', 'lucide-zap', ['New plan', 'New goal', 'New automation']],
-    ['/tasks/task-1', 'New task', '/tasks/new', 'lucide-zap', ['New plan', 'New goal', 'New automation']],
+    ['/', 'New task', '/tasks/new', 'lucide-plus', ['New plan', 'New goal', 'New automation']],
+    ['/tasks/task-1', 'New task', '/tasks/new', 'lucide-plus', ['New plan', 'New goal', 'New automation']],
     ['/plans', 'New plan', '/studio/new', 'lucide-scroll-text', ['New task', 'New goal', 'New automation']],
     ['/studio/draft-1', 'New plan', '/studio/new', 'lucide-scroll-text', ['New task', 'New goal', 'New automation']],
     ['/goals', 'New goal', '/goals?new=1', 'lucide-target', ['New task', 'New plan', 'New automation']],
@@ -125,7 +125,7 @@ describe('GlobalHeader desktop toolbar', () => {
       'New task': '/tasks/new', 'New plan': '/studio/new', 'New goal': '/goals?new=1', 'New automation': '/automations/new',
     };
     const icons: Record<string, string> = {
-      'New task': 'lucide-zap', 'New plan': 'lucide-scroll-text', 'New goal': 'lucide-target', 'New automation': 'lucide-workflow',
+      'New task': 'lucide-plus', 'New plan': 'lucide-scroll-text', 'New goal': 'lucide-target', 'New automation': 'lucide-workflow',
     };
     for (const option of options) {
       fireEvent.click(screen.getByRole('button', { name: 'More creation options' }));
@@ -182,7 +182,9 @@ describe('GlobalHeader desktop toolbar', () => {
     expect(within(toolbar).queryByRole('button', { name: '1 Task' })).not.toBeInTheDocument();
 
     // Search is the primary input, so it leads the bar from the left.
-    expect(within(left).getByRole('combobox', { name: 'Search' })).toHaveClass('border-0', 'bg-slate-100');
+    const search = within(left).getByRole('combobox', { name: 'Search' });
+    expect(search).toHaveAttribute('placeholder', 'Search workspace…');
+    expect(search).toHaveClass('border', 'bg-white');
     expect(within(left).getByText(`${getShortcutModifierLabel()}K`)).toBeInTheDocument();
 
     // The menu toggle stays available as the drawer trigger below `lg`.
@@ -194,6 +196,7 @@ describe('GlobalHeader desktop toolbar', () => {
     // to nothing on pages that have no repository scope to offer.
     const searchWrapper = within(left).getByTestId('header-search');
     const scopeSlot = within(left).getByTestId('header-scope-slot');
+    expect(searchWrapper).toHaveClass('min-w-0', 'flex-1');
     expect(scopeSlot.previousElementSibling).toBe(searchWrapper);
     expect(left.lastElementChild).toBe(scopeSlot);
     expect(scopeSlot).toBeEmptyDOMElement();

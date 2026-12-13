@@ -3,6 +3,7 @@
  * `agentRunPlacement.ts` for which runners can take a run): the one atomic
  * acquire over the capable runners, and recording where the run went.
  */
+import { createExecutionDeadline } from '../../claude/docker/dockerExecutionDeadline.js';
 import type { ExecutionResult } from '../../claude/docker/dockerExecutor.js';
 import { getExecutionOwnershipContext } from '../../claude/docker/dockerExecutionOwnership.js';
 import logger from '../../utils/logger.js';
@@ -33,17 +34,18 @@ export function admissionHooksOf(admission: AgentRuntimeAdmission): AdmissionRun
 }
 
 /** Runs an admission wait bounded by the run's timeout, its own signal and its execution owner's. */
-export async function withAdmissionDeadline<T>(options: Pick<AgentRunOptions, 'timeout' | 'signal'>, admit: (bounds: { signal: AbortSignal; timeoutReason: Error }) => Promise<T>): Promise<T> {
+export async function withAdmissionDeadline<T>(options: Pick<AgentRunOptions, 'timeout' | 'signal'>, admit: (bounds: { signal: AbortSignal; timeoutReason: Error; setAliasWaiting: (waiting: boolean) => void }) => Promise<T>): Promise<T> {
     const timeoutMs = options.timeout ?? 300_000;
     const timeoutReason = new Error(`Timed out waiting for agent-run admission after ${timeoutMs}ms`);
-    const deadline = new AbortController();
-    const timer = setTimeout(() => deadline.abort(timeoutReason), timeoutMs);
-    timer.unref?.();
-    const signals = [options.signal, getExecutionOwnershipContext()?.signal, deadline.signal].filter((signal): signal is AbortSignal => !!signal);
+    // The ledger pauses this admission budget only for confirmed review/scout
+    // alias waits. The selected runtime still starts its own execution budget.
+    const { deadline, executionSignal } = createExecutionDeadline(timeoutMs, options.signal, getExecutionOwnershipContext()?.signal, {
+        timeoutError: timeoutReason, unref: true,
+    });
     try {
-        return await admit({ signal: AbortSignal.any(signals), timeoutReason });
+        return await admit({ signal: executionSignal, timeoutReason, setAliasWaiting: deadline.setAliasWaiting });
     } finally {
-        clearTimeout(timer);
+        deadline.stop();
     }
 }
 
@@ -56,8 +58,8 @@ export async function withAdmissionDeadline<T>(options: Pick<AgentRunOptions, 't
 export async function admitPlacedRun(
     candidates: readonly AdmissionCandidate[], { config, admit }: Awaited<ReturnType<typeof loadAdmission>>, spec: AgentRunSpec, options: AgentRunOptions,
 ): Promise<AgentExecutionHold> {
-    const hold = config && await withAdmissionDeadline(options, ({ signal, timeoutReason }) => admit({
-        config, timeoutReason, signal, taskId: options.taskId, agentAlias: options.agentAlias ?? spec.profile.alias, exemption: options.agentAdmissionExemption,
+    const hold = config && await withAdmissionDeadline(options, bounds => admit({
+        config, ...bounds, taskId: options.taskId, agentAlias: options.agentAlias ?? spec.profile.alias, exemption: options.agentAdmissionExemption,
         runner: candidates[0].runner, hooks: candidates[0].hooks, candidates, spillAfterMs: agentRunnerSpillAfterMs(),
     }));
     if (!hold) throw new Error(`Agent-run admission is not configured; ${spec.name} cannot be placed`);

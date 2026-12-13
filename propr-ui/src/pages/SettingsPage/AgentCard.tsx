@@ -6,6 +6,7 @@ import { ChevronDown, ChevronRight, ChevronUp, LogIn, MoreHorizontal, Pencil, Tr
 import type { AgentCliVersionState, AgentConfig } from '../../api/proprApi';
 import { type AgentType, MODEL_INFO_MAP } from '../../config/modelDefinitions';
 import { ProviderLogo } from '../../components/ui/ProviderLogo';
+import { useAnchoredPopover } from '../../components/TaskPlanner/useAnchoredPopover';
 import './AgentCard.css';
 import type { AgentHealthState } from './useAgentHealth';
 import AgentHealthFeedback from './AgentHealthFeedback';
@@ -56,10 +57,11 @@ const LEGACY_MODEL_IDS: Partial<Record<AgentType, ReadonlySet<string>>> = {
     'claude-opus-4-5-20251101', 'claude-sonnet-4-5-20250929', 'claude-haiku-4-5-20251001',
   ]),
   codex: new Set([
-    'gpt-6-astra', 'gpt-6.1-sol',
+    'gpt-6.2-astra', 'gpt-6-astra', 'gpt-6.1-sol',
     'gpt-5.5', 'gpt-5.5-pro', 'gpt-5.4', 'gpt-5.4-pro', 'gpt-5.4-mini', 'gpt-5.4-nano',
     'gpt-5.3-codex', 'gpt-5.3-codex-spark', 'gpt-5.2', 'gpt-5-mini', 'gpt-5-nano',
   ]),
+  pi: new Set(['pi-openai-codex/gpt-6.2-astra']),
 };
 
 const isLegacyModel = (agentType: AgentType, modelId: string) =>
@@ -183,7 +185,7 @@ function getAgentActions({ agent, health, onLogin, onEdit, onEditModels, onDisco
   const menuActions = [
     ...(showLogin ? [login] : []),
     ...modelActions,
-    { label: 'Edit path', run: onEdit, icon: Pencil },
+    { label: 'Edit agent', run: onEdit, icon: Pencil },
     { label: 'Delete provider', run: onDelete, icon: Trash2, destructive: true },
   ];
   const quickActions = modelActions.length && !agent.supportedModels.length ? [login, ...modelActions] : modelActions;
@@ -231,40 +233,33 @@ const AgentCard: React.FC<AgentCardProps> = (props) => {
   const { menuActions, quickActions } = getAgentActions(props);
   const [expanded, setExpanded] = useState(agent.type === 'claude' || agent.type === 'codex');
   const [showLegacyModels, setShowLegacyModels] = useState(false);
-  const [menuOpen, setMenuOpen] = useState(false);
+  const { open: menuOpen, position, toggle, close, containerRef, popoverRef } = useAnchoredPopover({ outsideEvent: 'pointerdown' });
   const modelsId = useId();
   const menuId = useId();
-  const menuRef = useRef<HTMLDivElement>(null);
   const menuButtonRef = useRef<HTMLButtonElement>(null);
 
+  // The top layer escapes the scrolling pane while preserving the trigger's
+  // DOM tab order and blur boundary. Reveal before the hook measures the menu.
+  const attachMenu = React.useCallback((menu: HTMLDivElement | null) => {
+    popoverRef.current = menu;
+    if (menu && typeof menu.showPopover === 'function') {
+      menu.popover = 'manual';
+      menu.showPopover();
+    }
+  }, [popoverRef]);
+
   useEffect(() => {
-    if (!menuOpen) return;
-    menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')?.focus();
-    const closeOutside = (event: PointerEvent) => {
-      if (!menuRef.current?.contains(event.target as Node)) setMenuOpen(false);
-    };
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setMenuOpen(false);
-        menuButtonRef.current?.focus();
-      }
-    };
-    document.addEventListener('pointerdown', closeOutside);
-    document.addEventListener('keydown', closeOnEscape);
-    return () => {
-      document.removeEventListener('pointerdown', closeOutside);
-      document.removeEventListener('keydown', closeOnEscape);
-    };
-  }, [menuOpen]);
+    if (menuOpen) popoverRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')?.focus({ preventScroll: true });
+  }, [menuOpen, popoverRef]);
 
   const runAction = (action: () => void) => {
-    setMenuOpen(false);
+    close();
     menuButtonRef.current?.focus();
     action();
   };
 
   const handleMenuKeyDown = (event: React.KeyboardEvent) => {
-    const items = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? []);
+    const items = Array.from(popoverRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? []);
     if (!items.length) return;
     const index = items.indexOf(document.activeElement as HTMLButtonElement);
     let nextIndex: number;
@@ -310,8 +305,8 @@ const AgentCard: React.FC<AgentCardProps> = (props) => {
   };
 
   return (
-    <div className={`coding-agent-card relative border-b border-slate-100 py-4 first:pt-0 ${menuOpen ? 'z-30' : ''}`}>
-      <div className={`coding-agent-header grid items-center gap-x-2 gap-y-1 ${menuOpen ? 'coding-agent-header-menu-open' : ''}`}>
+    <div className="coding-agent-card relative border-b border-slate-100 py-4 first:pt-0">
+      <div className="coding-agent-header grid items-center gap-x-2 gap-y-1">
         <button
           type="button"
           onClick={() => setExpanded(current => !current)}
@@ -324,7 +319,7 @@ const AgentCard: React.FC<AgentCardProps> = (props) => {
             ? <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
             : <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />}
           <ProviderLogo provider={agent.type} className="h-5 w-5 shrink-0 text-slate-700" />
-          <span className="min-w-0 truncate font-semibold text-slate-900" title={agent.alias}>{agent.alias}</span>
+          <span className="min-w-0 [overflow-wrap:anywhere] font-semibold text-slate-900" title={agent.alias}>{agent.alias}</span>
           <span className="shrink-0 text-[11px] text-slate-500">
             ({currentModels.length} {currentModels.length === 1 ? 'model' : 'models'})
           </span>
@@ -344,16 +339,16 @@ const AgentCard: React.FC<AgentCardProps> = (props) => {
           </label>
 
           <div
-            ref={menuRef}
+            ref={containerRef}
             className="relative"
             onBlur={event => {
-              if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setMenuOpen(false);
+              if (!event.currentTarget.contains(event.relatedTarget as Node | null)) close();
             }}
           >
             <button
               ref={menuButtonRef}
               type="button"
-              onClick={() => setMenuOpen(current => !current)}
+              onClick={toggle}
               aria-label={`More actions for ${agent.alias}`}
               aria-haspopup="menu"
               aria-expanded={menuOpen}
@@ -362,13 +357,15 @@ const AgentCard: React.FC<AgentCardProps> = (props) => {
             >
               <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
             </button>
-            {menuOpen && (
+            {position && (
               <div
+                ref={attachMenu}
+                style={position}
                 id={menuId}
                 role="menu"
                 aria-label={`Actions for ${agent.alias}`}
                 onKeyDown={handleMenuKeyDown}
-                className="absolute right-0 top-full z-20 mt-1 w-44 rounded-md border border-slate-200 bg-white p-1 shadow-lg"
+                className="fixed inset-auto z-50 m-0 w-44 overflow-y-auto rounded-md border border-slate-200 bg-white p-1 shadow-lg"
               >
                 {menuActions.map(({ label, run, icon: Icon, destructive }) => (
                   <button key={label} type="button" role="menuitem" disabled={readOnly} onClick={() => runAction(run)} className={`flex min-h-9 w-full items-center gap-2 rounded px-2 text-left text-xs focus:bg-slate-50 focus:outline-none disabled:cursor-not-allowed disabled:text-slate-300 ${destructive ? 'text-red-600 hover:bg-red-50' : 'text-slate-700 hover:bg-slate-50'}`}>

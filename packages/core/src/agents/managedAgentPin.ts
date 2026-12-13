@@ -18,8 +18,8 @@ export interface ManagedAgentPin {
     sourceRevision: string;
 }
 
-/** Mirrors the launcher's MANAGED_AGENT_IMAGE: propr/agent:<source SHA>@sha256:<digest>. */
-const MANAGED_AGENT_IMAGE = /^propr\/agent:([0-9a-f]{40})@sha256:[0-9a-f]{64}$/;
+/** Published Desktop pins use a raw SHA; the Docker CLI uses dev-<SHA>. Both require the exact digest. */
+const MANAGED_AGENT_IMAGE = /^propr\/agent:(?:dev-)?([0-9a-f]{40})@sha256:[0-9a-f]{64}$/;
 
 export function readManagedAgentPin(env: NodeJS.ProcessEnv = process.env): ManagedAgentPin | null {
     const image = env.PROPR_MANAGED_AGENT_IMAGE?.trim();

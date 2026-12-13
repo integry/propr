@@ -72,6 +72,7 @@ for (const migration of [
     '20261111000000_add_reasoning_level_columns.js',
     '20261112000000_add_review_score_blocker_categories.js',
     '20261204000000_add_review_score_epic_progress.js',
+    '20261211010000_record_epic_review_coverage.js',
 ]) {
     await (await import(`../packages/core/src/db/migrations/${migration}`)).up(database);
 }
@@ -273,4 +274,14 @@ test('a review of the head that cannot be read keeps a labelled PR from merging 
     redis.store.clear();
     github.issueLabels = [];
     assert.deepEqual(await evaluateWith(await getPRAutoMergeInfo(OWNER, REPO, PR)), { eligibility: 'ineligible', reason: 'no_auto_merge_label' });
+});
+
+test('auto-merge reports sub-PR coverage only for a passing stored round; it never waives a failed review', async () => {
+    github.prLabels = ['auto-merge'];
+    await reviewed({ head: HEAD, score: 9, source: 'ultrafix', goalReached: true });
+    const row = database('review_scores').where({ head_sha: HEAD });
+    await row.clone().update({ sub_pr_coverage: JSON.stringify({ covered: 1, reviews: [{ pr: 11 }], uncovered: [] }) });
+    assert.deepEqual(await evaluate(), { eligibility: 'eligible', reason: 'pr_label', coverage: 'sub_pr_reviews' });
+    await row.clone().update({ goal_reached: 0 });
+    assert.deepEqual(await evaluate(), { eligibility: 'ineligible', reason: 'review_failed' });
 });

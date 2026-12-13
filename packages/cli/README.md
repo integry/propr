@@ -20,6 +20,15 @@ a single-task evaluation; 8 GB RAM or more is recommended for normal or
 concurrent use. `propr check` validates Docker access before startup. See the
 full [system requirements](https://docs.propr.dev/docs/tutorials/setup#system-requirements).
 
+### Local Docker development channel
+
+On a Linux AMD64 Docker engine, start a new stack with `propr setup --channel dev`.
+To switch or refresh an existing CLI-managed stack, let tasks finish, make a
+backup and run `propr start --channel dev --restart` with the same stack root.
+Ordinary restarts stay pinned. Only after installing a compatible stable CLI
+and verifying your backup, use `propr start --channel stable --restart --confirm-backup`.
+Switching images does not roll back database migrations. See the [nightly Docker guide](https://docs.propr.dev/docs/tutorials/setup-local#nightly-docker-builds).
+
 ## Quick Start
 
 ```bash

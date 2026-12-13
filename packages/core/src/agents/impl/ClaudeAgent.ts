@@ -13,7 +13,7 @@ import {
     AnalysisResult,
     AnalyzeOptions
 } from '../types.js';
-import { assertNativeGoalRuntime, runAgent } from '../runtime/registry.js';
+import { assertNativeGoalRuntime, resolveNativeGoalLaunch, runAgent } from '../runtime/registry.js';
 import { agentDockerImageExists } from '../../claude/docker/dockerImagePresence.js';
 import {
     verifyWorktreeStructure,
@@ -49,6 +49,7 @@ import {
     executeClaudeNativeGoal,
 } from './claudeNativeGoal.js';
 import { createOperatorQuestionExchange, removeOperatorQuestionExchange } from './claudeOperatorQuestions.js';
+import { runClaudeRemoteGoalAttempt } from './claudeRemoteGoalAttempt.js';
 import { boundGoalQuestionMaxWaitMs, loadGoalQuestionMaxWaitMs } from '../../config/goalQuestionSettings.js';
 import type { OperatorQuestionLaunch } from './utils/operatorQuestionMcpServer.js';
 
@@ -264,7 +265,8 @@ export class ClaudeAgent implements Agent {
         } = options;
         const startTime = Date.now();
         try {
-            const admissionRunner = assertNativeGoalRuntime(this.config);
+            const { runner: admissionRunner, remote } = resolveNativeGoalLaunch(this.config);
+            const goalConfig = { ...this.config, runtime: admissionRunner.id };
             await setWorktreeOwnership(worktreePath, issueRef.number, {
                 protectGitMetadata: environment?.PROPR_GOAL_LAUNCH_STRATEGY === 'direct',
             });
@@ -275,10 +277,11 @@ export class ClaudeAgent implements Agent {
             // An identity persisted before the provider wrote its first
             // transcript record has nothing to resume; start it under that id.
             const resumable = Boolean(resumeSessionId) && await claudeSessionTranscriptExists(transcriptPath);
+            if (remote) return await runClaudeRemoteGoalAttempt(options, { config: goalConfig, maxTurns: this.maxTurns, timeoutMs: this.timeoutMs, model, sessionId, transcriptPath, resumable, effectiveReasoningLevel, worktreeGitContent });
             const operatorQuestions = await this.prepareOperatorQuestions(options);
             // The attempt binds the question launch to its own deadline before building the container.
             const buildGoalDockerArgs = async (boundQuestions?: OperatorQuestionLaunch) => {
-                assertNativeGoalRuntime(this.config);
+                assertNativeGoalRuntime(goalConfig);
                 const { githubToken, gitMountArgs } = await prepareAgentGitAccess(options);
                 return buildDockerArgs(this.config, this.maxTurns, {
                     worktreePath, githubToken, gitMountArgs, modelName: model, issueNumber: issueRef.number,

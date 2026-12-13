@@ -85,7 +85,14 @@ the review/fix loop on the resulting pull request as soon as it opens, bounded b
 `ultrafixMaxCycles` (1-10, default 3); both bounds apply only when `runUltrafix`
 is true. An omitted `ultrafixGoal` is resolved from the instance setting when
 the call is made, so it always matches what the Settings page shows; the same
-holds for `implement_plan`, `run_ultrafix` (`goal`) and `start_ultrafix`. `run_ultrafix` (`validation`),
+holds for all Ultrafix starts. To select roles, pass `reviewModel`, `fixModel` and
+`independent: true` to `implement_plan`, `run_ultrafix` or `start_ultrafix`; e.g.
+`/ultrafix model=codex:gpt-5.3-codex fixModel=claude:claude-sonnet-4-6 independent=true`.
+Strict starts resolve both roles into distinct physical models before taking over a loop.
+Later steps keep those pins across retries and escalation; a missing or disabled pin
+stops the loop instead of substituting an agent. The instance default
+`ultrafix_independent` is off; explicitly pass `independent=false` to override it.
+Goal resolution also applies to `implement_plan`, `run_ultrafix` (`goal`) and `start_ultrafix`. `run_ultrafix` (`validation`),
 `start_ultrafix` (`ultrafixValidation`) and `implement_plan` (`ultrafixValidation`, stored as the plan's
 setting) accept `off`, `static` or `on_stall` to choose when the loop validates findings before a fix;
 omitted, the plan's setting and then the instance `ultrafix_validation` apply. `autoMerge` (merge scope) merges
@@ -130,7 +137,11 @@ their reason kinds and `maxRunsPerIssue`, the loop bound of 3 runs per issue of 
 example daily issue triage) and those of enabled plugins, marked with the plugin's id and
 name. A template creates nothing; it is a starting point for a new automation.
 `list_automation_runs` lists a definition's runs newest first without report bodies,
-and `get_automation_run` returns one run with its report. A run started by an event has
+and `get_automation_run` (legacy alias `get_agent_run`) returns one run with its report.
+Its `githubGrants` field shows effective agent and clone-transport GitHub access for the
+linked tasks: grant mode, permissions, repository IDs/names, optional reads lost and
+expiry. Hidden or truncated repository names are counted, never disclosed. Older runs
+without recorded grants return an empty list; this does not assert that they had no access. A run started by an event has
 `trigger: "event"` and `triggerEvent`: the repository, plan, execution, issue number,
 reason kind and text, and links to the plan and the issue. A report over 200 KB is
 truncated with `reportTruncated: true`; the full report is at the run's `url`.
@@ -2057,3 +2068,20 @@ from launching an already requested issue again. Following an uncertain
 partial publication/implementation, an operator must reconcile the receipt,
 GitHub markers, issue labels and queue state before explicitly recovering it.
 No deployment, auto-merge activation or production migration was performed.
+
+### Scoped GitHub token preflight
+
+With execute scope and instance runtime-management permission, call
+`check_scoped_agent_token` with an enabled `repository`. The backend mints the same
+GitHub agent grant as a launch, verifies repository read access and dry-run push
+denial, and revokes the diagnostic credential. A separately known private
+repository outside the grant is checked when available; the result says
+`not_applicable` if there is no real negative control. The report contains the
+scope and statuses, never the token, and creates no task, branch, or push.
+`implement_plan` runs this preflight before dispatch; a failure refuses the
+start with `PLAN_AGENT_TOKEN_PREFLIGHT_FAILED` and cannot be bypassed with
+`acknowledgePreflight`. The CLI equivalent is `propr check --repo owner/name --json`.
+
+### Multiple monitored branches of one repository
+
+Repository configuration entries use the repository name and the exact, case-sensitive base branch. Create a second entry with `create_repository_configuration` and its own `baseBranch`. To get, update or remove an entry, pass `selectBranch`; `baseBranch` on update changes the selected entry’s branch. Use `:default` to select an entry without an explicit base branch. The CLI equivalents are `propr repo add owner/repo -b release`, `propr repo toggle owner/repo -b release --disable`, and `propr repo remove owner/repo -b release`. Repository-wide settings still apply to every branch.

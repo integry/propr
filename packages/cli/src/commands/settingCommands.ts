@@ -14,6 +14,7 @@ import {
   triggerSummarizationReindexAll,
   isValidSettingKey,
   parseSettingValue,
+  parseStringList,
   VALID_SETTING_KEYS,
   NAMED_CONFIG_ENDPOINTS,
   SystemSettings,
@@ -77,22 +78,28 @@ function getSettingDescription(key: SettingKey): string {
     auto_resolve_merge_conflicts: "Automatically resolve merge conflicts",
     auto_resolve_merge_conflicts_max_attempts: "Maximum automatic merge-conflict resolution attempts per PR in 24h (1-50, default 3)",
     dashboard_summary_enabled: "Experimental: enable AI-generated dashboard activity summaries (off by default)",
+    ultrafix_independent: "Pin independent reviewer and fixer models for Ultrafix by default",
     followup_requires_assignment: "Only users assigned to a task may start follow-ups on it (no effect on unassigned tasks)",
     review_status_check_enabled: "Publish each review result as a `ProPR review` check run or commit status on the reviewed commit (on by default)",
     epic_tracking_issue_enabled: "Starting an epic plan creates a GitHub tracking issue whose sub-issues are the plan's issues; closed when the plan lands (off by default)",
     plan_dependency_links_readback: "Graph epics read the GitHub \"blocked by\" links of unstarted issues at start, resume and retry, and schedule by them (on by default)",
     model_reasoning_level: "Reasoning level for GPT and Claude agents (empty = agent default)",
     pr_review_model: "Model for full PR reviews",
+    pr_review_use_panel: "Use the configured multi-agent review panel for plain /review commands (true/false, default false)",
     pr_review_prompt: "Override for the PR review prompt guidance (empty = built-in default)",
     pr_review_context_enabled: "Gather related unchanged code before PR reviews",
     pr_review_context_model: "Model for read-only PR review context scouting",
     pr_review_max_context_tokens: "Legacy absolute PR review input token cap (0 = none; lower of cap and budget applies)",
     pr_review_context_budget_percent: "Review context budget: % of each reviewer's safe input capacity (10-100, steps of 10)",
+    epic_review_sub_pr_coverage: "Credit independently reviewed sub-PRs when checking a complete epic: on (default) or off",
     pr_review_repository_access: "Read-only checkout of the reviewed head for reviewers: off, partial (only when files were omitted) or always",
     ultrafix_escalation_enabled: 'Enable automatic Ultrafix reasoning and model escalation (true/false)',
-    ultrafix_escalation_models: 'Ordered escalation models as a JSON array of model IDs or agent:model pairs',
+    ultrafix_escalation_models: 'Ordered escalation models as a comma-separated list or JSON array of model IDs or agent:model pairs',
     ultrafix_escalation_patience: 'Stalled reviews before each escalation step (positive integer)',
     ultrafix_escalation_max_reasoning_levels: 'Maximum reasoning increases per model (0 for direct model handoff)',
+    ultrafix_review_panel_size: 'Distinct reviewers per Ultrafix review cycle (1-5, default 1)',
+    ultrafix_review_models: 'Optional reviewer pool as a JSON array of model IDs or agent:model pairs (empty expands pr_review_model Synthetic pool)',
+    ultrafix_review_exclude_author: 'Exclude the PR authoring model/provider when picking multi-agent Ultrafix reviewers (true/false, default true)',
     ultrafix_rating_goal: "Target quality rating for ultrafix cycles",
     ultrafix_max_cycles: "Maximum number of ultrafix cycles",
     ultrafix_pause_seconds: "Pause duration between ultrafix cycles",
@@ -154,6 +161,12 @@ const EXTRA_CONFIG_ENDPOINTS = {
     description: "Labels that enable processing on existing PRs",
     type: "array",
   },
+  "followup-ignore-keywords": {
+    endpoint: NAMED_CONFIG_ENDPOINTS.followupIgnoreKeywords,
+    field: "followup_ignore_keywords",
+    description: "Keywords that suppress PR follow-up processing",
+    type: "array",
+  },
   "followup-keywords": {
     endpoint: NAMED_CONFIG_ENDPOINTS.followupKeywords,
     field: "followup_keywords",
@@ -179,7 +192,7 @@ function formatExtraConfigKeysHelp(): string {
 export function parseExtraConfigValue(key: ExtraConfigKey, value: string): string | string[] {
   const config = EXTRA_CONFIG_ENDPOINTS[key];
   if (config.type === "array") {
-    return value.split(",").map((item) => item.trim()).filter(Boolean);
+    return parseStringList(value);
   }
   const trimmed = value.trim();
   if (!trimmed) {

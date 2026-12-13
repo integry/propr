@@ -57,7 +57,7 @@ describe('Pi model discovery service', () => {
     const astra = result.models.find(model => model.model === 'gpt-6.2-astra')!;
     assert.equal(astra.inCatalog, true);
     assert.equal(astra.contextWindowLabel, '1.05M', 'the catalog keeps its own context window');
-    assert.equal(astra.githubLabel, 'llm-pi-astra');
+    assert.equal(astra.githubLabel, 'llm-pi-gpt62-astra');
     const long = result.models.find(model => model.provider === 'openrouter')!;
     assert.ok(long.githubLabel.length <= 50);
     assert.match(long.githubLabel, /^llm-pi~.+-[0-9a-z]+$/);
@@ -179,7 +179,7 @@ describe('Pi model discovery service', () => {
     const h = harness({ agents });
     const first = (await h.discovery('pi-1'))!;
     assert.equal(first.models.find(model => model.model === 'gpt-6-luna')!.githubLabel, 'llm-pi~pi-openai-codex/gpt-6-luna');
-    assert.equal(first.models.find(model => model.model === 'gpt-6.2-astra')!.githubLabel, 'llm-pi-astra');
+    assert.equal(first.models.find(model => model.model === 'gpt-6.2-astra')!.githubLabel, 'llm-pi-gpt62-astra');
     assert.ok(!first.catalog.some(entry => entry.id === 'pi-mistral/devstral-medium'));
 
     agents[0] = { ...pi, alias: 'research', supportedModels: [...pi.supportedModels, 'pi-mistral/devstral-medium'] };
@@ -187,7 +187,7 @@ describe('Pi model discovery service', () => {
     assert.equal(renamed.cached, true, 'alias and model edits do not re-run Pi');
     assert.equal(h.runs(), 1);
     assert.equal(renamed.models.find(model => model.model === 'gpt-6-luna')!.githubLabel, 'llm-research~pi-openai-codex/gpt-6-luna');
-    assert.equal(renamed.models.find(model => model.model === 'gpt-6.2-astra')!.githubLabel, 'llm-research-astra');
+    assert.equal(renamed.models.find(model => model.model === 'gpt-6.2-astra')!.githubLabel, 'llm-research-gpt62-astra');
     assert.deepEqual(renamed.catalog.find(entry => entry.id === 'pi-mistral/devstral-medium'), { id: 'pi-mistral/devstral-medium', provider: 'mistral', credentialed: false });
     assert.equal(renamed.discoveredAt, first.discoveredAt);
   });

@@ -1,7 +1,7 @@
 import type { Response } from 'express';
 import type { FlatRequest } from '../requestTypes.js';
 import {
-  db,
+  db, readIssueDispatchMode,
   getPlanIssuesByDraftPaginated,
   getPlanIssue,
   updatePlanIssue,
@@ -42,6 +42,7 @@ import type { OwnershipResult } from './plannerHelpers/index.js';
 import { restStartPreflight, sendPlanPreflightError } from './planPreflightGate.js';
 import { applyRequestPlanSpendCeiling, sendPlanSpendCeilingError } from './planSpendCeilingGate.js';
 import { preparePlanStartBaseBranch, sendPlanBaseBranchError, withBaseBranch } from './planBaseBranchGate.js';
+import { buildEffectivePlanIssue, tryReserveDurablePlanIssue, type PlanStartContext } from './durablePlanIssueStart.js';
 import { NO_START_ADMISSION, sendWaitingImplementStart } from './planWaitingStartGate.js';
 export interface PlanIssueDeps {
   verifyOwnership: (draftId: string, userId: string, fields?: string[]) => Promise<OwnershipResult>;
@@ -188,14 +189,6 @@ function validateRequestedRepository(requestedRepository: unknown, repository: s
     ? null
     : `Issue belongs to ${repository}, not ${trimmedRepository}`;
 }
-function buildEffectivePlanIssue(issue: PlanIssue, body: ImplementIssueBody): PlanIssue {
-  if (!body.agent_alias && !body.model_name) return issue;
-  return {
-    ...issue,
-    agent_alias: body.agent_alias ?? issue.agent_alias,
-    model_name: body.model_name ?? issue.model_name
-  };
-}
 async function runIssueImplementation(params: ImplementIssueContext & {
   draftId: string;
   planIssue: PlanIssue;
@@ -273,9 +266,13 @@ async function implementLoadedIssue(params: {
   planIssue: PlanIssue;
   /** What is left of the plan spend ceiling, or null without one. */
   planBudgetUsd: number | null;
+  baseBranch: string; start?: PlanStartContext;
 }): Promise<unknown> {
   const { draftId, issueNumber, userId, owner, repo, draft, contextConfig, implementationSettings, body, models, planIssue } = params;
   const maxCostUsd = parseImplementationCostCap(body.max_cost_usd, message => new ImplementationRequestError(400, message));
+  const durable = await tryReserveDurablePlanIssue({ owner, repo, userId, planIssue, selection: buildEffectivePlanIssue(planIssue, body),
+    maxCostUsd, planBudgetUsd: params.planBudgetUsd, models, baseBranch: params.baseBranch, start: params.start, contextConfig, settings: resolveImplementationSettings(implementationSettings, contextConfig) });
+  if (durable) return durable;
   const [issueForImplementation] = await persistEffectiveUltrafixSettings({ draftId, issues: [planIssue], contextConfig });
   const processingLabels = await loadPrimaryProcessingLabels();
   const implementLabel = processingLabels[0] || 'AI';
@@ -297,18 +294,14 @@ async function implementLoadedIssue(params: {
   await storeIssuePlanBudget(`${owner}/${repo}`, issueNumber, params.planBudgetUsd);
   return runIssueImplementation({ ...context, draftId, planIssue: effectivePlanIssue, models });
 }
-function parseIssueNumberParam(req: FlatRequest, res: Response): number | null {
-  const issueNumber = parseInt(req.params.issueNumber, 10);
-  if (isNaN(issueNumber)) {
-    res.status(400).json({ error: 'Invalid issue number' });
-    return null;
-  }
-  return issueNumber;
-}
 export function sendImplementIssueError(res: Response, error: unknown): void {
   if (error instanceof ContextConfigParseError) { res.status(409).json({ error: error.message }); return; }
   if (sendPlanSpendCeilingError(res, error) || sendPlanPreflightError(res, error) || sendPlanBaseBranchError(res, error)) return;
   if (error instanceof ImplementationRequestError || error instanceof EpicQueueRequestError) {
+    res.status(error.status).json({ error: error.message });
+    return;
+  }
+  if (error instanceof Error && 'status' in error && typeof error.status === 'number' && error.name === 'DurablePlanIssueError') {
     res.status(error.status).json({ error: error.message });
     return;
   }
@@ -330,15 +323,19 @@ async function recordStartedImplementationSettings(draftId: string, overrides: I
   }
 }
 
+const planStartContext = (req: FlatRequest): PlanStartContext => (req as FlatRequest & { planStart?: PlanStartContext }).planStart ?? {};
+
 export function createImplementIssueHandler(deps: PlanIssueDeps, { enqueueEpics = true }: { enqueueEpics?: boolean } = {}) {
   return async function implementIssue(req: FlatRequest, res: Response): Promise<void> {
     const draftId = req.params.id;
-    const issueNumber = parseIssueNumberParam(req, res);
-    if (issueNumber === null) return;
+    const issueNumber = parseInt(req.params.issueNumber, 10);
+    if (Number.isNaN(issueNumber)) { res.status(400).json({ error: 'Invalid issue number' }); return; }
     // The admission of a start the waiting branch let through; a refused start gives it up.
     let admission = NO_START_ADMISSION;
     try {
       const target = await loadImplementationTarget({ deps, req, draftId, issueNumber });
+      const expectedMode = await readIssueDispatchMode(db);
+      if (expectedMode === 'transition') throw new ImplementationRequestError(503, 'Issue dispatch is paused for cutover');
       // The waiting branch (the public route only; MCP checked its own start): while a prerequisite plan has not
       // landed nothing starts, and the request is stored and replayed through this route when the last one lands.
       admission = enqueueEpics ? await sendWaitingImplementStart(req, res, draftId, issueNumber) : NO_START_ADMISSION;
@@ -346,11 +343,14 @@ export function createImplementIssueHandler(deps: PlanIssueDeps, { enqueueEpics 
       const { useEpic, autoMerge } = resolveImplementationSettings(target.implementationSettings, target.contextConfig);
       // A finalization policy belongs to an epic: refused before anything starts on a plan without one.
       if (epicOnCompleteRequiresEpic(target.implementationSettings.epicOnComplete, useEpic)) throw new ImplementationRequestError(400, EPIC_ON_COMPLETE_REQUIRES_EPIC);
-      // The plan's base branch must exist before anything is dispatched; a missing one is created from the default branch.
-      const baseBranch = await preparePlanStartBaseBranch({ owner: target.owner, repo: target.repo, contextConfig: target.contextConfig, correlationId: `implement-${draftId}-${issueNumber}` });
+      const internal = planStartContext(req);
+      // In durable mode this is a read-only routing snapshot; only the accepted parent may create the ref.
+      const baseBranch = await preparePlanStartBaseBranch({ owner: target.owner, repo: target.repo, contextConfig: target.contextConfig,
+        correlationId: `implement-${draftId}-${issueNumber}`, readOnly: expectedMode === 'durable', frozenBranch: internal.baseBranch });
       // The plan spend ceiling: stored when given, then checked once before anything is dispatched.
       const ceiling = await applyRequestPlanSpendCeiling(draftId, target.body.maxPlanCostUsd);
-      const implement = () => implementLoadedIssue({ ...target, draftId, issueNumber, planBudgetUsd: ceiling?.remainingUsd ?? null });
+      const implement = (queue?: PlanStartContext['queue']) => implementLoadedIssue({ ...target, draftId, issueNumber, baseBranch,
+        start: { expectedMode, ...internal, ...(queue && { queue }) }, planBudgetUsd: ceiling?.remainingUsd ?? null });
       const selectedHead = target.models?.[0] ?? buildEffectivePlanIssue(target.planIssue, target.body);
       // epicExecution: sequential (default) or graph; maxParallel: a graph's in-flight limit.
       const scheduling = parseEpicScheduling(target.body as Record<string, unknown>, Boolean(useEpic), target.models?.length ?? 0);

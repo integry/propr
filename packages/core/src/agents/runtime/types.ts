@@ -73,6 +73,12 @@ export interface AgentRunWorkspace {
     mode?: WorkspaceTransportMode | 'none';
     /** Set by the clone transport: what the run clones and where it returns the result. */
     clone?: AgentRunWorkspaceClone;
+    /**
+     * Clone mode only: a worktree with uncommitted changes (earlier goal steps'
+     * work) is cloned from a commit carrying them instead of being refused. The
+     * result is applied over them as usual. Ignored when the agent owns git.
+     */
+    carryUncommitted?: boolean;
 }
 
 export interface AgentRunWorkspaceClone {
@@ -379,7 +385,9 @@ export interface AgentRunHandle<Result extends AgentRunResult = AgentRunResult> 
      * Keeps what the runtime kept of the run until {@link AgentRunHandle.release} is
      * called explicitly, cancelling any automatic removal of an unreleased run. A
      * runtime that removes unreleased runs on its own must offer this, so a caller
-     * holding the only copy of a result there can keep it. Idempotent.
+     * holding the only copy of a result there can keep it. Idempotent. A runtime
+     * whose kept run holds shared capacity (a pooled Sprite and its lease) may
+     * still give it back after a longer bound instead of keeping it indefinitely.
      */
     retain?(): void;
     /** Location of the retained sandbox result when the runtime uses a generated machine name. */

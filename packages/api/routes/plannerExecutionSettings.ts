@@ -11,12 +11,12 @@ import {
   validateUltrafixValue
 } from './planIssueRouteUtils.js';
 import { parseMaxPlanCostUsd, PlanSpendCeilingValidationError } from './planSpendCeilingGate.js';
-import { isUltrafixValidationMode, ultrafixValidationModeError, type UltrafixValidationMode } from '@propr/shared';
+import { ultrafixRoleOptions, type UltrafixRoles, isUltrafixValidationMode, ultrafixValidationModeError, type UltrafixValidationMode } from '@propr/shared';
 
 export class ExecutionSettingsValidationError extends Error {}
 export class ExecutionSettingsContextConfigError extends Error {}
 
-export type DraftExecutionConfig = Partial<TaskDraftConfig> & {
+export type DraftExecutionConfig = Partial<TaskDraftConfig> & UltrafixRoles & {
   useEpic?: boolean;
   autoMerge?: boolean;
   /** What happens to the epic PR when the epic completes: `none` (default), `review` or `merge`. */
@@ -158,9 +158,12 @@ export function buildUpdatedExecutionConfig(
     throw new ExecutionSettingsValidationError('runUltrafix must be true when ultrafixGoal or ultrafixMaxCycles is set');
   }
 
+  let roles: UltrafixRoles;
+  try { roles = ultrafixRoleOptions(body); } catch (error) { throw new ExecutionSettingsValidationError((error as Error).message); }
   return applyEpicOnComplete(applyOptionalExecutionBooleans({
     ...existingConfig,
     ...nextUltrafixConfig,
+    ...roles,
     ...resolveNextUltrafixValidation(existingConfig, body),
     ...resolveNextSpendCeiling(existingConfig, body)
   }, existingConfig, useEpic, autoMerge), epicOnComplete);
@@ -219,7 +222,7 @@ export function parseExistingExecutionConfig(contextConfig: unknown): DraftExecu
 export async function persistDraftExecutionSettings(
   database: Knex | Knex.Transaction,
   draftId: string,
-  settings: Pick<DraftExecutionConfig, 'useEpic' | 'autoMerge' | 'epicOnComplete' | 'runUltrafix' | 'ultrafixGoal' | 'ultrafixMaxCycles' | 'ultrafixValidation'>
+  settings: Pick<DraftExecutionConfig, 'useEpic' | 'autoMerge' | 'epicOnComplete' | 'runUltrafix' | 'ultrafixGoal' | 'ultrafixMaxCycles' | 'ultrafixValidation' | keyof UltrafixRoles>
 ): Promise<DraftExecutionConfig | null> {
   const body = Object.fromEntries(Object.entries(settings).filter(([, value]) => value !== undefined));
   if (!Object.keys(body).length) return null;

@@ -406,3 +406,93 @@ test('with no per-agent policy no job is checked, deferred or modified', async (
         if (saved !== undefined) process.env.PROPR_AGENT_RUN_ALIAS_LIMITS = saved;
     }
 });
+
+test('subscription telemetry delay releases the job and recovers without joining physical capacity waiters', integration(), async () => {
+    const { checkQueuedSubscriptionUsage } = await import('../src/jobs/subscriptionUsageDeferral.js');
+    const name = 'subscription-telemetry-' + run;
+    queues.push(name);
+    const queue = new Queue(name, { connection: redis! });
+    const workerConnection = redis!.duplicate();
+    let ready = false;
+    let launches = 0;
+    const { tasks, stateManager } = timeline();
+    const worker = new Worker(name, job => deferCapacityJob(job, async () => {
+        try {
+            await checkQueuedSubscriptionUsage(job, [{ agentAlias: 'usage-pool' }], {
+                loadConfigs: async () => [{ alias: 'usage-pool', enabled: true, models: [{ enabled: true,
+                    members: [{ enabled: true, usageLimits: { sessionMaxPercent: 80 } }] }] }] as never,
+                getRegistry: async () => ({ beginRoutingSession: () => ({
+                    assertSubscriptionUsageAvailable: async () => {
+                        if (!ready) throw Object.assign(new Error('Waiting for fresh subscription usage'), { name: 'SubscriptionUsageWaitError' });
+                    },
+                }) }) as never,
+            });
+            await admitAgentCapacity(job);
+            launches += 1;
+        } catch (error) {
+            assert.ok(isAgentCapacityRefusal(error));
+            await persistAgentCapacityDeferral({ job, error, stateManager: stateManager as never, taskId: job.id!, correlatedLogger: log });
+            throw error;
+        }
+    }), { connection: workerConnection });
+    try {
+        const job = await queue.add('job', {}, { jobId: 'subscription-sample-wait', attempts: 1 });
+        await until(async () => await job.getState() === 'delayed');
+        const delayed = (await queue.getJob(job.id!))!;
+        assert.equal(delayed.attemptsMade, 0);
+        assert.equal(delayed.data.subscriptionUsageDeferrals, 1);
+        assert.equal(delayed.data.agentCapacityAliases, undefined);
+        assert.equal(launches, 0);
+        assert.match(tasks.get(job.id!)!.history.at(-1)!.reason!, /subscription usage/);
+        ready = true;
+        await delayed.promote();
+        await until(async () => await job.getState() === 'completed');
+        assert.equal((await queue.getJob(job.id!))!.data.subscriptionUsageDeferrals, undefined);
+        assert.equal(launches, 1);
+    } finally {
+        await worker.close();
+        workerConnection.disconnect();
+        await queue.close();
+    }
+});
+
+test('three claimed issues pass the pre-check together: the third records one physical wait without replay or deferral', integration(), async t => {
+    const core = await import('@propr/core');
+    const manager = core.getStateManager();
+    const { stateManager, tasks } = timeline();
+    t.mock.method(manager, 'getTaskState', stateManager.getTaskState);
+    t.mock.method(manager, 'updateTaskStateIfCurrent', stateManager.updateTaskStateIfCurrent);
+    const alias = 'issue-agent';
+    const old = process.env.PROPR_AGENT_RUN_ALIAS_LIMITS;
+    process.env.PROPR_AGENT_RUN_ALIAS_LIMITS = alias + '=2';
+    const config = resolveAgentRunAdmission()!;
+    const start = () => prepareAdmittedAgent(['run', 'agent'], { agentAlias: alias, client: redis!, docker: docker(), config, pollMs: 10 });
+    const job = { data: {}, updateData: async () => {}, moveToDelayed: async () => assert.fail('already claimed') };
+    const checks = await Promise.all([1, 2, 3].map(() => checkJobAgentCapacity(job, [{ agentAlias: alias }], { registry })));
+    const held = await Promise.all([start(), start()]);
+    let started = 0;
+    const pending = deferCapacityJob(job, () => core.runWithAgentCapacityContext(checks[2]!, () => {
+        started++;
+        return prepareAdmittedAgent(['run', 'agent'], { agentAlias: alias, taskId: 'issue-3', client: redis!, docker: docker(), config, pollMs: 10 });
+    }));
+    try {
+        await until(() => tasks.get('issue-3')?.history.length === 2);
+        await delay(80);
+        const history = tasks.get('issue-3')!.history;
+        assert.equal(history.length, 2);
+        assert.equal(history[1].reason, 'Waiting for agent capacity: issue-agent (limit 2)');
+        assert.equal(history[1].metadata?.agentCapacityWait, 'admission');
+        assert.equal(history[1].metadata?.agentCapacityDeferrals, undefined);
+        assert.equal(await redis!.hlen(agentAdmissionKeys(instanceId)[0]), 2);
+        await held[0]!.finish();
+        const third = await pending;
+        assert.equal(started, 1);
+        assert.equal(await redis!.hlen(agentAdmissionKeys(instanceId)[0]), 2);
+        await third!.finish();
+    } finally {
+        await Promise.all(held.map(item => item!.finish()));
+        await (await pending)?.finish();
+        process.env.PROPR_AGENT_RUN_ALIAS_LIMITS = old;
+        await core.closeStateManager();
+    }
+});

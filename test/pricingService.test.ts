@@ -159,6 +159,15 @@ describe('provider API pricing', () => {
     assert.ok(Math.abs(cost - 0.00072) < 1e-12);
   });
 
+  test('prices GPT-6.3 Astra at the GPT-6.2 Astra rates', () => {
+    assert.deepStrictEqual(getOfficialModelPricing('openai/gpt-6.3-astra'), {
+      prompt: 8 / 1_000_000,
+      completion: 40 / 1_000_000,
+      cacheCreation: 10 / 1_000_000,
+      cacheRead: 0.4 / 1_000_000,
+    });
+  });
+
   test('uses the OpenRouter list rates for GPT-6.2 Astra and GPT-6.2 Sol', () => {
     assert.deepStrictEqual(getOfficialModelPricing('openai/gpt-6.2-astra'), {
       prompt: 8 / 1_000_000,

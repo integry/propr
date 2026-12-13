@@ -46,7 +46,7 @@ export interface PreparedWorkspace {
  */
 export interface WorkspaceTransport {
     readonly mode: WorkspaceTransportMode;
-    prepare(spec: AgentRunSpec): Promise<PreparedWorkspace>;
+    prepare(spec: AgentRunSpec, taskId?: string): Promise<PreparedWorkspace>;
 }
 
 export class WorkspaceTransportError extends Error {
@@ -99,7 +99,7 @@ export async function createWorkspaceTransport(mode: WorkspaceTransportMode): Pr
     return new CloneWorkspaceTransport();
 }
 
-type LaunchOptions = { extraEnvVars?: Record<string, string>; signal?: AbortSignal };
+type LaunchOptions = { taskId?: string; extraEnvVars?: Record<string, string>; signal?: AbortSignal };
 
 /** The run's cancellation: the caller's signal and the protected execution's ownership, as the Docker runtime honours them. */
 function runCancellation(options: LaunchOptions): AbortSignal | undefined {
@@ -120,20 +120,22 @@ export async function runWithWorkspaceTransport<Options extends LaunchOptions, R
     runtime: AgentRuntime<Options, Result>,
     spec: AgentRunSpec,
     options: Options,
-    { transport, assertSupported = () => undefined, onStart }: {
+    { transport, assertSupported = () => undefined, onStart, beforeStart }: {
         transport: WorkspaceTransport; assertSupported?: (spec: AgentRunSpec) => void;
+        beforeStart?: () => void;
         /** Receives the run's handle as soon as it is started (e.g. to watch for stop requests). */
         onStart?: (handle: AgentRunHandle<Result>) => void;
     },
 ): Promise<Result> {
     const signal = runCancellation(options);
-    const prepared = await transport.prepare(spec);
+    const prepared = await transport.prepare(spec, options.taskId);
     let handle: AgentRunHandle<Result> | undefined;
     try {
         assertSupported(prepared.spec);
         const launchEnvironment = Object.keys(prepared.launchEnvironment).length > 0
             ? { extraEnvVars: { ...options.extraEnvVars, ...prepared.launchEnvironment } }
             : {};
+        beforeStart?.();
         handle = runtime.start(prepared.spec, { ...options, ...launchEnvironment });
         onStart?.(handle);
         const result = await handle.wait();

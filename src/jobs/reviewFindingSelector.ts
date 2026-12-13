@@ -1,3 +1,4 @@
+import { ultrafixInstructionText } from '@propr/shared';
 import type { Job } from 'bullmq';
 import type { Logger } from 'pino';
 import type { Redis } from 'ioredis';
@@ -361,7 +362,7 @@ export async function prepareFixReviewFeedback(params: {
     // optional work is acted on solely because a human requested it.
     const commandMeta = job.data.commandMeta;
     const fixSelection = job.data.ultrafixMeta
-        ? { ...emptySelection, instructions: job.data.commandInstructions || '' }
+        ? { ...emptySelection, instructions: ultrafixInstructionText(job.data.commandInstructions) }
         // Selectors come from the command line intake preserved, so a `/fix`
         // whose instructions merely begin with `S3 is already done` selects
         // nothing. Falling back to the joined text keeps a job queued by an

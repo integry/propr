@@ -162,18 +162,19 @@ export class PiAgent implements Agent {
         try {
             if (!effectiveModel) throw new NoDefaultModelConfiguredError();
             assertToolPolicySupported(options);
-            if (goalMode) assertNativeGoalRuntime(this.config);
+            const goalRunner = goalMode ? assertNativeGoalRuntime(this.config) : undefined;
+            const runConfig = goalRunner ? { ...this.config, runtime: goalRunner.id } : this.config;
             // Goal input is delivered verbatim (goal mode has no tool policy or retry context).
             // Pi has no native web switch: the restriction is best effort through the prompt.
             prompt = goalMode ? customPrompt : buildPromptWithRetryContext(withPromptOnlyToolPolicy(customPrompt, options.toolPolicy), isRetry, retryReason);
             const thinkingLevel = await this.resolveThinkingLevel(options.reasoningLevel, effectiveModel);
             await setWorktreeOwnership(worktreePath, issueRef.number, { protectGitMetadata: goalMode && environment?.PROPR_GOAL_LAUNCH_STRATEGY === 'direct' });
             const worktreeGitContent = verifyWorktreeStructure(worktreePath, issueRef.number);
-            goalSession = goalMode ? this.prepareGoalSession(options) : undefined;
+            goalSession = goalMode ? this.prepareGoalSession(options, runConfig) : undefined;
             const { githubToken, gitMountArgs } = await prepareAgentGitAccess(options);
             const invocation = this.buildRunSpec({ worktreePath, gitMountArgs, modelName: effectiveModel, thinkingLevel, issueNumber: issueRef.number, taskId, toolPolicy: options.toolPolicy, goalSession, environment }, githubToken);
             const sessionReporter = createSessionReporter(onSessionId, goalSession);
-            const { result, usageMetrics } = await executeWithUsageTracking('pi', async () => runAgent(this.config, invocation.spec, {
+            const { result, usageMetrics } = await executeWithUsageTracking('pi', async () => runAgent(runConfig, invocation.spec, {
                 agentAlias: this.config.alias, extensionAgentLaunch: isExtensionAgentLaunch(options), diagnostics: this.diagnosticContext(invocation),
                 timeout: this.timeoutMs, cwd: worktreePath, ...sessionReporter.streamOptions, onContainerId, worktreePath, taskId,
                 stdinData: prompt, extraEnvVars: { ...invocation.configEnv, ...invocation.secretEnv },
@@ -222,10 +223,10 @@ export class PiAgent implements Agent {
      * the goal has one. On a runtime without bind mounts the store is staged to
      * travel with the run (see goalSessionState.ts).
      */
-    private prepareGoalSession(options: AgentTaskOptions): PiGoalSession {
+    private prepareGoalSession(options: AgentTaskOptions, config: AgentConfig): PiGoalSession {
         if (!options.goalId) throw new Error('Pi goal runs need the goal identity to keep their session');
         const session = preparePiGoalSession(options.goalId, options.resumeSessionId || options.resumeConversationId);
-        const runtime = getAgentRuntime(this.config);
+        const runtime = getAgentRuntime(config);
         if (!runtime.capabilities.supportsBindMounts) session.remote = stageRemoteGoalSession(session.hostDir);
         logger.info({ agentAlias: this.config.alias, goalId: options.goalId, sessionId: session.sessionId, resume: !!session.resumeFile, runtime: runtime.kind }, session.resumeFile ? 'Resuming Pi goal session' : 'Starting Pi goal session');
         return session;

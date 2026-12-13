@@ -1,3 +1,4 @@
+import { ultrafixPinLabels } from '@propr/shared';
 import { getIssueQueue, getIndexingQueue } from '@propr/core';
 import type { ToolDeps } from './tools.js';
 import type { Operation } from './operations.js';
@@ -5,9 +6,7 @@ import type { McpPrincipal } from './policy.js';
 import { McpError } from './config.js';
 import { redactDetails } from './errorEnvelope.js';
 import {
-  COMMAND_NOT_PICKED_UP_FAILURE,
-  COMMAND_RECEIPT_TOOLS,
-  PICKUP_DEADLINE_MS,
+  COMMAND_NOT_PICKED_UP_FAILURE, COMMAND_RECEIPT_TOOLS, PICKUP_DEADLINE_MS,
   detectPickup,
   ultrafixProgress,
   type UltrafixProgress,
@@ -258,7 +257,7 @@ interface ExecutionResult {
   reviews?: ReviewReceipt[];
   jobId?: string; commentId?: number; pullRequest?: number;
   submissionId?: string; taskId?: string; progress?: SubmissionProgress;
-  goal?: number; maxCycles?: number;
+  goal?: number; maxCycles?: number; firstAction?: string;
   continuation?: { taskId?: string; jobId?: string; sourceTaskId?: string };
   targetState?: Record<string, unknown>;
   reviewResults?: Array<{ success: boolean; commentId?: number; commentUrl?: string }>;
@@ -331,7 +330,7 @@ function queueReceiptState(state: string | undefined, indexing: boolean): string
 async function trackUltrafix(deps: ToolDeps, row: Operation, context: TrackingContext): Promise<void> {
   const { task, result, receipt } = context;
   if (!result.pullRequest) { receipt.state = 'unknown'; return; }
-  const jobData = typeof task.initial_job_data === 'string' ? JSON.parse(task.initial_job_data) : task.initial_job_data as { ultrafixMeta?: { workEpoch?: number; goal?: number; maxCycles?: number } } | null;
+  const jobData = typeof task.initial_job_data === 'string' ? JSON.parse(task.initial_job_data) : task.initial_job_data as { ultrafixMeta?: { workEpoch?: number; goal?: number; maxCycles?: number; pins?: unknown } } | null;
   const epoch = jobData?.ultrafixMeta?.workEpoch;
   if (!Number.isSafeInteger(epoch) || Number(epoch) < 0 || !row.repository) {
     receipt.state = 'unknown';
@@ -371,8 +370,9 @@ async function trackUltrafix(deps: ToolDeps, row: Operation, context: TrackingCo
         completionStatus: loop.completionStatus, completionReason: loop.completionReason, finalScore: loop.finalScore };
     } catch { /* Durable task history remains authoritative when Redis is unavailable. */ }
   }
+  if (progress.firstAction) result.firstAction = progress.firstAction;
   result.ultrafixProgress = progress;
-  result.loop = { ...result.loop, workEpoch: epoch,
+  result.loop = { ...result.loop, ...(jobData?.ultrafixMeta?.pins && { pinnedRoles: ultrafixPinLabels(jobData.ultrafixMeta.pins) }), workEpoch: epoch,
     tasks: progress.cycles.flatMap(cycle => [cycle.reviewTaskId, cycle.fixTaskId].filter(Boolean)),
     completionStatus: result.loop?.completionStatus ?? progress.outcome };
   result.continuation = { ...result.continuation, sourceTaskId: task.task_id,
@@ -423,7 +423,7 @@ async function trackUnpickedUltrafix(deps: ToolDeps, row: Operation, result: Exe
       if (loop.completionStatus !== 'failed' || !(completedAt >= createdAt)) return false;
       const progress: UltrafixProgress = { ...base, phase: 'done', outcome: 'failed' };
       result.ultrafixProgress = progress;
-      result.loop = { workEpoch: loop.workEpoch, active: false, completionStatus: 'failed', completionReason: loop.completionReason };
+      result.loop = { ...(ultrafixPinLabels(loop.pins) && { pinnedRoles: ultrafixPinLabels(loop.pins) }), workEpoch: loop.workEpoch, active: false, completionStatus: 'failed', completionReason: loop.completionReason };
       receipt.lifecycleProgress = progress;
       receipt.state = 'failed';
       receipt.targetState = { state: 'failed', reason: loop.completionReason, workEpoch: loop.workEpoch };

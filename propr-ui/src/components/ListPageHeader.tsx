@@ -49,7 +49,7 @@ export const ListPageHeader: React.FC<ListPageHeaderProps> = ({
   // A phone has its own layout below, so the narrow-pane wrap only applies from `sm` up.
   const narrow = (classes: string) => (isMobile ? '' : classes);
   return (
-    <header data-testid={testId} className="flex-none border-b border-gray-200 bg-slate-50 px-4 py-2 [container-type:inline-size] sm:px-6 sm:py-4">
+    <header data-testid={testId} className="min-w-0 flex-none border-b border-hairline bg-slate-50 px-4 py-2 [container-type:inline-size] sm:px-6 sm:py-4">
       <div className={`flex items-center justify-between gap-2 sm:gap-4 ${narrow(NARROW_ROW)}`}>
         <PageHeading id={titleId} className="flex-none">{title}</PageHeading>
         {showControls && (search || filters) && (

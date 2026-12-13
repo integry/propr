@@ -123,7 +123,7 @@ export async function handleUltrafixContinuation(
     action: UltrafixAction,
     params: { job: Job<CommentJobData>; stateManager: WorkerStateManager; taskId: string; redisClient: Redis; repoOwner: string; repoName: string; pullRequestNumber: number; correlatedLogger: Logger; correlationId: string;
         /** The fix step's agent reported a blocker (`on_blocker: report`); the loop stops instead of counting a fix. */
-        blocked?: boolean;
+        blocked?: boolean; publishedFixCommit?: string;
         /** Findings the fix step declined; the loop records them as declined and reviews next. */
         declinedFindings?: UltrafixDeclinedFinding[];
         /** Selected findings whose decline was refused; the loop keeps them open instead of addressed. */
@@ -140,7 +140,7 @@ export async function handleUltrafixContinuation(
             userId: job.data.userId,
             ultrafixMeta: job.data.ultrafixMeta!, redisClient, correlatedLogger, correlationId,
             currentJobId: job.id,
-            blockedStep: params.blocked,
+            blockedStep: params.blocked, publishedFixCommit: params.publishedFixCommit,
             ...(params.declinedFindings?.length && { declinedFindings: params.declinedFindings }),
             ...(params.unresolvedFindings?.length && { unresolvedFindings: params.unresolvedFindings }),
             ...(params.validationResult && { validationResult: params.validationResult }),

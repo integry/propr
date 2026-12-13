@@ -1,6 +1,7 @@
 import React from 'react';
 import { BookOpen, ExternalLink } from 'lucide-react';
 import type { SettingsCategoryId } from './SettingsNavigation';
+import { SETTINGS_SECTION_TITLE } from './settingsStyles';
 import { SETTINGS_CATEGORY_GUIDES } from './settingsCategoryGuides';
 
 /**
@@ -16,14 +17,14 @@ const SettingsInspector: React.FC<{ categoryId: SettingsCategoryId; label: strin
       className="sticky top-0 hidden w-64 flex-shrink-0 pb-8 pt-2 2xl:block"
     >
       <div className="border-l border-slate-200 pl-6">
-        <h3 className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-widest text-slate-500">
+        <h3 className={`flex items-center gap-2 ${SETTINGS_SECTION_TITLE}`}>
           <BookOpen aria-hidden="true" className="h-3.5 w-3.5" />
           How it works
         </h3>
         <p className="mt-3 text-[13px] leading-5 text-slate-700">{guide.summary}</p>
         <ul className="mt-4 space-y-3">
           {guide.notes.map(note => (
-            <li key={note} className="text-[12px] leading-5 text-slate-500">{note}</li>
+            <li key={note} className="text-[13px] leading-5 text-muted">{note}</li>
           ))}
         </ul>
         <div className="mt-5 flex flex-col items-start gap-1.5 border-t border-slate-100 pt-4">
@@ -33,7 +34,7 @@ const SettingsInspector: React.FC<{ categoryId: SettingsCategoryId; label: strin
               href={link.href}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 text-[12px] font-medium text-teal-700 hover:text-teal-800 hover:underline"
+              className="inline-flex items-center gap-1 rounded text-[13px] font-medium text-teal-700 hover:text-teal-800 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-700"
             >
               {link.label}
               <ExternalLink aria-hidden="true" className="h-3 w-3" />

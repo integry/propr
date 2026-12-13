@@ -5,10 +5,11 @@ import { formatTaskTerminalReason } from '@propr/shared';
  */
 
 import { Job } from 'bullmq';
+import { preClaimScope, skipLateClaim, startIssueProcessing } from './issueJob/lateClaim.js';
 import { postCancellationNotice } from './errorHandlers.js';
 import {
   isBookkeepingCancellation, taskIntentIssueRef, isIssueClosureProtected, withdrawnIntentReason, updateWithdrawnIssueLabels, excludeWithdrawnIssue, retainClosureCleanup, releaseWithdrawalCleanup, db, associateSubmissionTask, findIssueSubmission, logger, TaskStates, ensureRepoCloned, getRepoUrl, safeAddLabel, safeRemoveLabel, ensureGitRepository,
-  UsageLimitError, validateRepositoryInfo, addModelSpecificDelay, withRetry, retryConfigs, updatePlanIssueTaskId, runWithAgentAdmissionParent, parentScopeFromIssueBody
+  UsageLimitError, resolveAgentTerminationReason, validateRepositoryInfo, addModelSpecificDelay, withRetry, retryConfigs, updatePlanIssueTaskId, runWithAgentAdmissionParent, parentScopeFromIssueBody
 } from '@propr/core';
 import type { TaskStateData, TaskTerminalReason, IssueJobData, JobResult, WorktreeInfo, ClaudeCodeResponse, CommitResult, RepoValidationResult, RunCostGuard } from '@propr/core';
 import { issueRunCostCapDeps, issueRunCostCapTarget, withRunCostCap, type CommentOctokit } from './runCostCap.js';
@@ -18,18 +19,20 @@ import type { PostProcessingResult } from './issueJobHelpers.js';
 import { performFinalValidation } from './issueJobPostProcessing.js';
 import {
   initializeJobContext, getAuthenticatedClient, checkLabelConditions,
-  ensureProcessingLabel, executeWorktreeOperations, markTaskComplete
+  executeWorktreeOperations, markTaskComplete
 } from './issueJob/index.js';
+import type { FinishIssueUpdates, IssueExecutionLifecycle } from './issueJob/types.js';
 import type { GitHubToken, CurrentIssueData, JobContext } from './issueJob/index.js';
 
 import {
-  prepareRepositoryWorkflow, resolveRepositoryWorkflow, persistRepositoryWorkflowDeferral, repositoryWorkflowHistoryMetadata, CLEARED_REPOSITORY_WORKFLOW_DEFERRAL,
+  prepareRepositoryWorkflow, resolveRepositoryWorkflow, persistRepositoryWorkflowDeferral, CLEARED_REPOSITORY_WORKFLOW_DEFERRAL,
   withRepositoryWorkflowAdmission, reconcileRepositoryWorkflowAdmission, deferRepositoryWorkflowJob, RepositoryWorkflowCapacityError, isUserCancellationError, nonRetryableRepositoryWorkflowError,
 } from './repositoryWorkflow.js';
 import { redisClient } from './issueJob/config.js';
 import { admitAgentCapacity, checkJobAgentCapacity, isAgentCapacityRefusal, persistAgentCapacityDeferral, runWithJobAgentCapacity } from './agentCapacityDeferral.js';
+import { isAgentExecutionFailure } from './providerReplacement.js';
 import { recordReplayableIssueTask } from '../taskReplacement/store.js';
-import { admitNoChangeRequest, noChangeRequestId, readNoChangeCompletions } from './noChangeCompletionObligation.js';
+import { admitNoChangeRequest, noChangeRequestId, ownsAdmittedIssueRequest, readNoChangeCompletions } from './noChangeCompletionObligation.js';
 
 const TERMINAL_TASK_STATES = new Set<string>([TaskStates.COMPLETED, TaskStates.FAILED, TaskStates.CANCELLED]);
 
@@ -48,13 +51,17 @@ async function prepareIssueJob(job: Job<IssueJobData>, context: Awaited<ReturnTy
   }
   await addModelSpecificDelay(modelName);
 
+  const reference = taskIntentIssueRef({ ...issueRef, modelName }, { ...issueRef, kind: 'issue' });
+  context.processingLabelPending = reference.processingLabelPending === true;
   try {
     const initialState = await stateManager.createTaskStateIfAbsent(
       taskId,
-      taskIntentIssueRef({ ...issueRef, modelName }, { ...issueRef, kind: 'issue' }),
+      reference,
       correlationId,
       jobId === undefined ? null : String(jobId),
     );
+    // Pre-upgrade tasks lack this flag and may already have published their label.
+    if (initialState?.issueRef) context.processingLabelPending = initialState.issueRef.processingLabelPending === true;
     if (isStoppedTask(initialState)) return { cancelled: { status: 'cancelled', reason: initialState.terminalReason } };
     if (initialState && (initialState.state === TaskStates.FAILED || isBookkeepingCancellation(initialState))) {
       await stateManager.updateTaskState(taskId, TaskStates.PROCESSING, { isRetry: true, reason: 'Resuming issue task' });
@@ -74,16 +81,18 @@ async function prepareIssueJob(job: Job<IssueJobData>, context: Awaited<ReturnTy
     // must now observe the retry job while preserving the task's parent link.
     await db('tasks').where({ task_id: taskId }).update({ job_id: String(jobId) });
   }
-  const submission = await findIssueSubmission(issueRef);
-  if (submission) await associateSubmissionTask(db, submission.id, taskId);
+  if (!context.lifecycle) {
+    const submission = await findIssueSubmission(issueRef);
+    if (submission) await associateSubmissionTask(db, submission.id, taskId);
 
-  // Update plan issue with task_id for progress tracking
-  const repository = `${issueRef.repoOwner}/${issueRef.repoName}`;
-  try {
-    await updatePlanIssueTaskId(repository, issueRef.number, taskId);
-    correlatedLogger.debug({ repository, issueNumber: issueRef.number, taskId }, 'Updated plan issue with task_id');
-  } catch (planIssueError) {
-    correlatedLogger.debug({ taskId, error: (planIssueError as Error).message }, 'Could not update plan issue task_id (may not be a plan issue)');
+    // Update plan issue with task_id for progress tracking
+    const repository = `${issueRef.repoOwner}/${issueRef.repoName}`;
+    try {
+      await updatePlanIssueTaskId(repository, issueRef.number, taskId);
+      correlatedLogger.debug({ repository, issueNumber: issueRef.number, taskId }, 'Updated plan issue with task_id');
+    } catch (planIssueError) {
+      correlatedLogger.debug({ taskId, error: (planIssueError as Error).message }, 'Could not update plan issue task_id (may not be a plan issue)');
+    }
   }
 
   correlatedLogger.info({ jobId, taskId, issueNumber: issueRef.number, repo: `${issueRef.repoOwner}/${issueRef.repoName}` }, 'Processing job started');
@@ -97,7 +106,7 @@ async function checkIssueCancellation(
   currentIssueData: CurrentIssueData,
 ): Promise<JobResult | null> {
   const { issueRef, stateManager, taskId, AI_PRIMARY_TAG } = context;
-  const target = { ...issueRef, kind: 'issue' as const, triggeringLabel: AI_PRIMARY_TAG };
+  const target = { ...issueRef, kind: 'issue' as const, triggeringLabel: AI_PRIMARY_TAG, ...preClaimScope(context) };
   const reason = withdrawnIntentReason(target, currentIssueData.data, [AI_PRIMARY_TAG]);
   if (reason) {
     if (reason === 'cancelled_issue_closed' && await isIssueClosureProtected(target, await stateManager.getTaskState(taskId))) return null;
@@ -131,10 +140,31 @@ async function terminalizeSkippedTask(context: JobContext, task: TaskStateData |
   }
 }
 
+async function refreshBeforeProcessing(
+  context: JobContext, octokit: Awaited<ReturnType<typeof getAuthenticatedClient>>,
+): Promise<string[] | JobResult> {
+  const { issueRef, AI_DONE_TAG, stateManager, taskId } = context;
+  // Workflow and capacity admission can outlive the earlier issue read.
+  const latest = await octokit.request('GET /repos/{owner}/{repo}/issues/{issue_number}', {
+    owner: issueRef.repoOwner, repo: issueRef.repoName, issue_number: issueRef.number,
+  }) as unknown as CurrentIssueData;
+  const claimed = await skipLateClaim(context, latest);
+  if (claimed) return claimed;
+  const cancellation = await checkIssueCancellation(context, latest);
+  if (cancellation) return cancellation;
+  const currentLabels = latest.data.labels.map(label => label.name);
+  if (currentLabels.includes(AI_DONE_TAG)) {
+    await terminalizeSkippedTask(context, await stateManager.getTaskState(taskId), 'skipped_issue_done');
+    return { status: 'skipped', reason: 'Already done', issueNumber: issueRef.number };
+  }
+  return currentLabels;
+}
+
 async function cleanupUserStoppedIssue(
   context: Awaited<ReturnType<typeof initializeJobContext>>,
   reason?: unknown,
 ): Promise<void> {
+  if (context.processingLabelPending) return;
   const { stateManager, taskId, issueRef, AI_PRIMARY_TAG, correlatedLogger } = context;
   try {
     const terminalReason = reason ?? (await stateManager.getTaskState(taskId))?.terminalReason;
@@ -155,12 +185,12 @@ function prepareIssueRepositoryWorkflow(octokit: Awaited<ReturnType<typeof getAu
   });
 }
 
-export function processGitHubIssueJob(job: Job<IssueJobData>): Promise<JobResult> {
+export function processGitHubIssueJob(job: Job<IssueJobData>, lifecycle?: IssueExecutionLifecycle): Promise<JobResult> {
   // A task started by an orchestrating goal is charged under the goal session while it runs (#3480).
-  return runWithAgentAdmissionParent(parentScopeFromIssueBody(job.data.issuePayload?.body, job.data), () => deferRepositoryWorkflowJob(job, () => processAdmittedIssueJob(job)));
+  return runWithAgentAdmissionParent(parentScopeFromIssueBody(job.data.issuePayload?.body, job.data), () => deferRepositoryWorkflowJob(job, () => processAdmittedIssueJob(job, lifecycle)));
 }
 
-async function processAdmittedIssueJob(job: Job<IssueJobData>): Promise<JobResult> {
+async function processAdmittedIssueJob(job: Job<IssueJobData>, lifecycle?: IssueExecutionLifecycle): Promise<JobResult> {
   logger.debug({ jobId: job.id, isChildJob: job.data.isChildJob, hasModelName: !!job.data.modelName }, 'Checking if job should be dispatched');
 
   if (!job.data.isChildJob) {
@@ -169,6 +199,10 @@ async function processAdmittedIssueJob(job: Job<IssueJobData>): Promise<JobResul
   }
 
   const context = await initializeJobContext(job);
+  if (lifecycle) {
+    await lifecycle.bindTask(context.taskId);
+    context.lifecycle = lifecycle;
+  }
   const { issueRef, correlatedLogger, stateManager, taskId, AI_PROCESSING_TAG } = context;
 
   const prepared = await prepareIssueJob(job, context);
@@ -178,6 +212,10 @@ async function processAdmittedIssueJob(job: Job<IssueJobData>): Promise<JobResul
   }
   const { octokit } = prepared;
 
+  const reportAdmissionError = (error: Error) => handleGenericError(error, job, issueRef, {
+    octokit, claudeResult: null, worktreeInfo: undefined, correlatedLogger, stateManager, taskId, AI_PROCESSING_TAG,
+    dispatchManaged: !!context.lifecycle, processingLabelPending: context.processingLabelPending,
+  });
   let policyReadThisAttempt = false;
   try {
     context.repositoryWorkflow = await resolveRepositoryWorkflow(job.data, issueRef.baseBranch, () => {
@@ -185,9 +223,7 @@ async function processAdmittedIssueJob(job: Job<IssueJobData>): Promise<JobResul
       return prepareIssueRepositoryWorkflow(octokit, issueRef);
     });
   } catch (error) {
-    await handleGenericError(error as Error, job, issueRef, {
-      octokit, claudeResult: null, worktreeInfo: undefined, correlatedLogger, stateManager, taskId, AI_PROCESSING_TAG,
-    });
+    await reportAdmissionError(error as Error);
     throw nonRetryableRepositoryWorkflowError(error);
   }
   try {
@@ -197,17 +233,13 @@ async function processAdmittedIssueJob(job: Job<IssueJobData>): Promise<JobResul
       await persistRepositoryWorkflowDeferral({
         job, workflow: context.repositoryWorkflow, baseBranch: issueRef.baseBranch, extraData: { repositoryWorkflowDeferred: true },
         stateManager, taskId, correlatedLogger,
-        onPersistFailure: persistError => handleGenericError(persistError, job, issueRef, {
-          octokit, claudeResult: null, worktreeInfo: undefined, correlatedLogger, stateManager, taskId, AI_PROCESSING_TAG,
-        }),
+        onPersistFailure: reportAdmissionError,
       });
     } else if (isAgentCapacityRefusal(error)) {
       // Deferred before the start comment, worktree and branch push: nothing user-visible to undo.
       await persistAgentCapacityDeferral({
         job, error, stateManager, taskId, correlatedLogger,
-        onPersistFailure: persistError => handleGenericError(persistError, job, issueRef, {
-          octokit, claudeResult: null, worktreeInfo: undefined, correlatedLogger, stateManager, taskId, AI_PROCESSING_TAG,
-        }),
+        onPersistFailure: reportAdmissionError,
       });
     }
     throw error;
@@ -225,29 +257,38 @@ async function handleIssueProcessingError(error: unknown, progress: {
   const latest = await stateManager.getTaskState(taskId);
   if (isStoppedTask(latest)) {
     if (latest.terminalReason === 'cancelled_by_user') {
-      await postCancellationNotice(issueRef, { octokit, claudeResult, worktreeInfo, correlatedLogger, stateManager, taskId, AI_PROCESSING_TAG });
+      await postCancellationNotice(issueRef, { octokit, claudeResult, worktreeInfo, correlatedLogger, stateManager, taskId, AI_PROCESSING_TAG, dispatchManaged: !!context.lifecycle, processingLabelPending: context.processingLabelPending });
     }
     if (['cancelled_issue_closed', 'cancelled_label_removed'].some(reason => reason === latest.terminalReason)) {
       // Another cleanup failure keeps a closure obligation for reconciliation.
-      await excludeWithdrawnIssue({ ...issueRef, kind: 'issue', triggeringLabel: context.AI_PRIMARY_TAG }, latest.terminalReason);
+      await excludeWithdrawnIssue({ ...issueRef, kind: 'issue', triggeringLabel: context.AI_PRIMARY_TAG, ...preClaimScope(context) }, latest.terminalReason);
     }
     return { status: 'cancelled', reason: latest.terminalReason };
   }
   if (error instanceof UsageLimitError) {
     await handleUsageLimitError(error, job, issueRef, {
       octokit, correlatedLogger, stateManager, taskId,
-      AI_PROCESSING_TAG, AI_WAITING_TAG
+      AI_PROCESSING_TAG: context.processingLabelPending ? undefined : AI_PROCESSING_TAG, AI_WAITING_TAG, waitForRateLimit: context.lifecycle?.waitForRateLimit
     });
     const afterRetry = await stateManager.getTaskState(taskId);
     if (isStoppedTask(afterRetry)) return { status: 'cancelled', reason: afterRetry.terminalReason };
     return { status: 'requeued', reason: 'rate_limit' };
   } else {
-    await handleGenericError(error as Error, job, issueRef, { octokit, claudeResult, worktreeInfo, correlatedLogger, stateManager, taskId, AI_PROCESSING_TAG });
+    await handleGenericError(error as Error, job, issueRef, { octokit, claudeResult, worktreeInfo, correlatedLogger, stateManager, taskId, AI_PROCESSING_TAG, dispatchManaged: !!context.lifecycle, processingLabelPending: context.processingLabelPending });
+    if (isAgentExecutionFailure(error)) context.lifecycle?.candidateProviderRetry(error);
     const isUserCancelled = isUserCancellationError(error);
     if (isUserCancelled) {
       return { status: 'cancelled', reason: 'user_request' };
     }
     throw nonRetryableRepositoryWorkflowError(error);
+  }
+}
+
+function noteProviderFailure(
+  lifecycle: IssueExecutionLifecycle | undefined, outcome: ClaudeCodeResponse | null, published: PostProcessingResult | null,
+) {
+  if (outcome && !outcome.success && !published?.pr) {
+    lifecycle?.candidateProviderRetry(outcome.error, resolveAgentTerminationReason(outcome));
   }
 }
 
@@ -267,6 +308,8 @@ async function processIssueWithAdmission(
       mediaType: { format: 'full' }
     }), { ...retryConfigs.githubApi, correlationId }, `get_issue_${issueRef.number}`) as unknown as CurrentIssueData;
 
+    const claimed = await skipLateClaim(context, currentIssueData);
+    if (claimed) return claimed;
     const cancellation = await checkIssueCancellation(context, currentIssueData);
     if (cancellation) return cancellation;
     currentLabels = currentIssueData.data.labels.map(label => label.name);
@@ -279,7 +322,12 @@ async function processIssueWithAdmission(
       }
     }
     const ownTask = await stateManager.getTaskState(taskId);
-    const labelCheck = checkLabelConditions(currentLabels, context, ownTask?.state);
+    // Durable jobs already hold an exact generation claim; their models
+    // intentionally have different correlation IDs. Legacy delays need proof
+    // that a sibling's completion still belongs to this request.
+    const staleRetry = currentLabels.includes(AI_DONE_TAG) && issueRef.isRetryFromRateLimit && issueRef.hasDispatchSibling
+      && !context.lifecycle && !await ownsAdmittedIssueRequest(issueRef, AI_PRIMARY_TAG);
+    const labelCheck = checkLabelConditions(currentLabels, context, ownTask?.state, staleRetry);
     if (labelCheck.skip) {
       await terminalizeSkippedTask(context, ownTask, labelCheck.terminalReason ?? 'skipped_issue_done');
       return { status: 'skipped', reason: labelCheck.reason, issueNumber: issueRef.number };
@@ -336,6 +384,7 @@ async function processIssueWithAdmission(
     let claudeResult: ClaudeCodeResponse | null = null;
     let postProcessingResult: PostProcessingResult | null = null;
     let commitResult: CommitResult | null = null;
+    let finishIssueUpdates: FinishIssueUpdates | undefined;
 
     try {
       // The snapshot that requested admission can be many deferrals old. Run hooks,
@@ -346,11 +395,13 @@ async function processIssueWithAdmission(
         await reconcileRepositoryWorkflowAdmission(context.repositoryWorkflow);
         await costGuard.setWorkflowCap(context.repositoryWorkflow?.config.limits?.max_cost_usd);
       }
-      await stateManager.updateTaskState(taskId, TaskStates.PROCESSING, {
-        reason: 'Starting issue processing', historyMetadata: repositoryWorkflowHistoryMetadata(context.repositoryWorkflow),
-      });
-
-      await ensureProcessingLabel(currentLabels, context, octokit);
+      if (context.processingLabelPending) {
+        const check = await refreshBeforeProcessing(context, octokit);
+        if (!Array.isArray(check)) return check;
+        currentLabels = check;
+      }
+      const stopped = await startIssueProcessing(context, currentLabels, octokit);
+      if (stopped) return stopped;
 
       const updatedIssueRef: IssueJobData = { ...issueRef, title: `New Issue: ${currentIssueData.data.title}`, subtitle: `Preparing a PR for issue #${issueRef.number}` };
       await updateTaskTitleInStorage(taskId, updatedIssueRef, stateManager, correlatedLogger);
@@ -372,14 +423,16 @@ async function processIssueWithAdmission(
         claudeResult = worktreeResult.claudeResult;
         postProcessingResult = worktreeResult.postProcessingResult;
         commitResult = worktreeResult.commitResult;
+        finishIssueUpdates = worktreeResult.finishIssueUpdates;
 
       } finally {
         // A pull request found or recreated here decides the run's outcome.
-        postProcessingResult = await performFinalValidation({ claudeResult: claudeResult || undefined, worktreeInfo, issueRef, octokit, postProcessingResult, commitResult, repoValidation, AI_PROCESSING_TAG, AI_DONE_TAG, localRepoPath: localRepoPath || '', jobId, correlationId, correlatedLogger, taskId, stateManager, currentIssueData, PR_LABEL: context.PR_LABEL, modelName: context.modelName }) ?? postProcessingResult;
+        postProcessingResult = await performFinalValidation({ finishIssueUpdates, claudeResult: claudeResult || undefined, worktreeInfo, issueRef, octokit, postProcessingResult, commitResult, repoValidation, AI_PROCESSING_TAG, AI_DONE_TAG, localRepoPath: localRepoPath || '', jobId, correlationId, correlatedLogger, taskId, stateManager, currentIssueData, PR_LABEL: context.PR_LABEL, modelName: context.modelName }) ?? postProcessingResult;
       }
 
       await job.updateProgress(100);
       await markTaskComplete({
+        dispatchManaged: !!context.lifecycle,
         stateManager,
         taskId,
         issueRef,
@@ -389,6 +442,7 @@ async function processIssueWithAdmission(
         commitResult,
         correlatedLogger
       });
+      noteProviderFailure(context.lifecycle, claudeResult, postProcessingResult);
       return buildFinalResult(issueRef, localRepoPath || '', { worktreeInfo, claudeResult, postProcessingResult, commitResult });
 
     } catch (error) {

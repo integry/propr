@@ -37,7 +37,7 @@ export const ListSearchInput: React.FC<ListSearchInputProps> = ({
   };
   return (
     <div className={`relative ${className}`}>
-      <Search size={16} aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
+      <Search size={16} aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted" />
       <input
         ref={inputRef}
         type="text"
@@ -50,13 +50,13 @@ export const ListSearchInput: React.FC<ListSearchInputProps> = ({
         onKeyDown={(e) => { if (touch && e.key === 'Enter') e.currentTarget.blur(); }}
         aria-label={label}
         placeholder={`${label}...`}
-        className={`pl-9 w-full border border-gray-300 rounded-md bg-white text-gray-700 focus:outline-none focus:ring-2 focus:ring-teal-500 focus:border-teal-500 ${touch ? 'h-10 pr-10 text-base' : 'pr-8 py-2 text-sm'} ${inputClassName}`}
+        className={`ledger-control w-full min-w-0 pl-9 placeholder:text-muted ${touch ? 'h-10 pr-10 text-base' : 'pr-9 py-2 text-sm'} ${inputClassName}`}
       />
       {value && (
         <button
           type="button"
           onClick={clear}
-          className={`absolute top-1/2 -translate-y-1/2 flex items-center justify-center rounded-md text-gray-400 hover:text-gray-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 ${touch ? 'right-0 h-10 w-10' : 'right-2'}`}
+          className={`absolute top-1/2 -translate-y-1/2 flex items-center justify-center rounded-md text-muted hover:bg-slate-100 hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-teal-600 ${touch ? 'right-0 h-10 w-10' : 'right-1 h-7 w-7'}`}
           title="Clear search"
           aria-label="Clear search"
         >

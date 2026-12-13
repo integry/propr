@@ -1087,12 +1087,16 @@ test('a row a partial refresh left unmeasured is stale with its runtime\'s issue
     const failed = await usageView();
     assert.deepEqual(failed.stale, ['codex']);
     assert.match(failed.detail ?? '', /usage probe on fly-machines failed/);
+    assert.deepEqual(failed.staleProbeOnly, ['codex']);
+    assert.match(failed.staleDetails?.codex ?? '', /usage probe on fly-machines failed/);
+    assert.equal(failed.staleDetails?.claude, undefined);
 
     // Codex is measured again: current, and the issue is gone.
     api.create = create;
     clock += 61_000;
     const recovered = await usageView();
     assert.deepEqual(recovered.stale, []);
+    assert.equal(recovered.staleProbeOnly, undefined);
     assert.equal(recovered.detail, undefined);
     assert.equal(getBundledAgentTankProbeIssue(), undefined);
 });

@@ -101,6 +101,7 @@ export type AutoMergeEligibilityReason =
     | 'no_auto_merge_label';
 
 export interface AutoMergeEligibilityResult {
+    coverage?: 'sub_pr_reviews';
     eligibility: AutoMergeEligibility;
     reason: AutoMergeEligibilityReason;
 }
@@ -146,7 +147,7 @@ export async function evaluateAutoMergeEligibilityWithReason(ctx: AutoMergeEligi
             log.warn({ owner, repoName, prNumber, headSha: prInfo.headSha }, 'The review of the PR head could not be read, skipping auto-merge for now');
             return result('transient', 'review_unavailable');
         }
-        if (review === null || review.goalReached) return eligible;
+        if (review === null || review.goalReached) return review?.coverage ? { ...eligible, coverage: review.coverage } : eligible;
         log.info({ owner, repoName, prNumber, headSha: prInfo.headSha }, 'The review of the PR head did not reach its goal, keeping auto-merge blocked');
         return result('ineligible', 'review_failed');
     };

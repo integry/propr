@@ -192,7 +192,8 @@ export function evaluateStrandedLoopRearm(state: UltrafixLoopState | null): Stra
     const budgetSpent = wait
         ? (wait.action === 'fix' ? fixCount : reviewCount) >= state.maxCycles
         : reviewCount >= state.maxCycles || (state.lastAction !== 'fix' && fixCount >= state.maxCycles);
-    if (budgetSpent) {
+    const owesTerminalReview = state.terminalReviewCommit && state.lastAction === 'fix' && (!wait || wait.action === 'review');
+    if (budgetSpent && !owesTerminalReview) {
         return {
             action: 'complete',
             completionStatus: 'failed',

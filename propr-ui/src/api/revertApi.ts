@@ -4,6 +4,8 @@ import {
   buildAgentTankSettingsRequest,
   supportsAgentTankModes,
   type AgentTankHistoryResponse,
+  type AgentTankAccountState,
+  type AgentTankUsageWindow,
   type AgentTankMode,
 } from '@propr/shared';
 import type { FollowupRunsResponse, PostFollowupResponse, SummarizationSettings } from './proprTypes';
@@ -143,16 +145,21 @@ export interface AgentUsageMetric {
 
 export interface AgentUsageData {
   name: string;
+  accountProvider?: string;
+  accountState?: AgentTankAccountState;
+  windows?: AgentTankUsageWindow[];
+  lastUpdated?: string;
   usage: {
     session?: AgentUsageMetric;
     weeklyAll?: AgentUsageMetric;
     weeklySonnet?: AgentUsageMetric;
     weeklyFable?: AgentUsageMetric;
-    weekly?: AgentUsageMetric;
+    weekly?: AgentUsageMetric | { percentUsed: number; resetsIn?: string };
     // `group`/`cycle` arrive from Agent Tank 0.9.9+ for grouped Antigravity
     // pools, including the separately tracked Gemini 4 Argon quota.
     models?: Array<{ model: string; percentUsed: number; resetsIn?: string; group?: string; cycle?: string }>;
     fiveHour?: { percentUsed: number; resetsIn?: string };
+    monthly?: { percentUsed: number; resetsIn?: string };
   } | null;
   error?: string | null;
   /** Set when the row carries no usage because the provider rejected the account's login. */
@@ -168,6 +175,10 @@ export interface AgentTankUsageResponse {
   measuredAt?: Record<string, string>;
   /** Bundled mode: agents shown from their last measurement because the latest probe measured nothing. */
   stale?: string[];
+  /** Bundled mode: agent -> why that specific stale row was not refreshed. */
+  staleDetails?: Record<string, string>;
+  /** Rows whose stale detail describes a probe issue, not a provider quota failure. */
+  staleProbeOnly?: string[];
   error?: string;
   /** Why the latest probe measured nothing (bundled mode). */
   detail?: string;
@@ -253,9 +264,10 @@ export const postTaskFollowup = async (taskId: string, body: string, target?: 'p
 };
 
 export type { FollowupRunsResponse };
-/** Read-only: the runs the follow-up posted as `commentId` started, which never reposts or queues it. */
-export const getTaskFollowupRuns = async (taskId: string, commentId: number, options: { signal?: AbortSignal } = {}): Promise<FollowupRunsResponse> => {
-  const response = await apiFetch(`${API_BASE_URL}/api/tasks/${encodeURIComponent(taskId)}/followup-runs?commentId=${encodeURIComponent(String(commentId))}`, { credentials: 'include', signal: options.signal });
+/** Read-only: the runs belonging to the exact legacy comment ID or durable dispatch receipt. */
+export const getTaskFollowupRuns = async (taskId: string, receipt: number | string, options: { signal?: AbortSignal } = {}): Promise<FollowupRunsResponse> => {
+  const query = typeof receipt === 'number' ? 'commentId' : 'dispatchId';
+  const response = await apiFetch(`${API_BASE_URL}/api/tasks/${encodeURIComponent(taskId)}/followup-runs?${query}=${encodeURIComponent(String(receipt))}`, { credentials: 'include', signal: options.signal });
   await handleApiResponse(response);
   return response.json();
 };

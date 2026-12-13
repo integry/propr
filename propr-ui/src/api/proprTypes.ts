@@ -16,7 +16,7 @@ export type {
 
 export interface SystemAgentStatus {
   id: string;
-  type: 'claude' | 'codex' | 'antigravity' | 'vibe' | 'pi' | string;
+  type: 'claude' | 'codex' | 'antigravity' | 'vibe' | 'grok' | 'pi' | string;
   alias: string;
   status: string;
 }
@@ -207,7 +207,7 @@ export interface DeleteTaskResponse {
 
 export interface AgentConfig {
   id: string;
-  type: 'claude' | 'codex' | 'antigravity' | 'opencode' | 'vibe' | 'pi';
+  type: 'claude' | 'codex' | 'antigravity' | 'opencode' | 'vibe' | 'grok' | 'pi';
   alias: string;
   enabled: boolean;
   dockerImage: string;
@@ -248,6 +248,8 @@ export interface SystemSettings {
   plan_dependency_links_readback?: boolean;
   model_reasoning_level?: string;
   pr_review_model?: string;
+  /** When true, plain `/review` commands also use the configured multi-agent review panel (default false). */
+  pr_review_use_panel?: boolean;
   pr_review_prompt?: string;
   pr_review_context_enabled?: boolean;
   pr_review_context_model?: string;
@@ -256,10 +258,17 @@ export interface SystemSettings {
   /** Review context budget: 10-100% of each reviewer's safe input capacity. */
   pr_review_context_budget_percent?: number;
   /** Read-only checkout of the reviewed head for reviewers: off (default), partial or always. */
+  epic_review_sub_pr_coverage?: string;
   pr_review_repository_access?: string;
   ultrafix_rating_goal?: number;
   ultrafix_max_cycles?: number;
   ultrafix_pause_seconds?: number;
+  /** Distinct reviewers per Ultrafix review cycle (1-5, default 1). */
+  ultrafix_review_panel_size?: number;
+  /** Optional reviewer pool models for multi-agent Ultrafix cycles. */
+  ultrafix_review_models?: string[];
+  /** Prefer reviewer pool members from a different provider/model than the PR author (default true). */
+  ultrafix_review_exclude_author?: boolean;
   /** Ultrafix reviews without a better score before the loop ends as stalled; 0 = off. */
   ultrafix_stall_limit?: number;
   /** When Ultrafix validates findings before a fix: off, static or on_stall. */
@@ -351,6 +360,8 @@ export interface PostFollowupResponse {
   state?: 'queued' | 'batched' | 'handled' | 'refused' | 'failed' | 'unknown';
   posted?: boolean;
   commentId?: number;
+  /** Durable receipt for an issue retry accepted before its comment is posted. */
+  dispatchId?: string;
   jobId?: string;
   sourceTaskId?: string;
   /** Present when a failed implementation without a pull request was retried on its issue. */
@@ -361,7 +372,10 @@ export interface PostFollowupResponse {
 /** The runs an issue follow-up started, for the signed-in user who posted it; none until its run starts. */
 export interface FollowupRunsResponse {
   sourceTaskId: string;
-  commentId: number;
+  commentId?: number;
+  dispatchId?: string;
+  posted?: boolean;
+  settled?: boolean;
   runs: Array<{ taskId: string; status: string }>;
 }
 

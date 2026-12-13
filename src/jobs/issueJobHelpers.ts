@@ -39,6 +39,8 @@ export const REQUEUE_JITTER_MS = parseInt(process.env.REQUEUE_JITTER_MS || Strin
 export { getModelShortName };
 
 export interface PostProcessingResult {
+    /** A durable no-change completion; final plan effects wait for the other children. */
+    noChangeAutoMerge?: boolean;
     success: boolean;
     pr: {
         number: number;
@@ -80,6 +82,7 @@ interface CreatePROptions {
     review?: ReviewConfig;
     /** The issue body; its acceptance criteria become the digest checklist. */
     issueBody?: string | null;
+    issueUpdateCount?: number;
 }
 
 export function buildIssueReference(
@@ -232,6 +235,11 @@ function pullRequestLabelsFor(issueRef: Pick<IssueJobData, 'agentAlias' | 'model
     return modelLabel ? [prLabel, modelLabel] : [prLabel];
 }
 
+function withIssueUpdateSummary(body: string, count = 0): string {
+    if (count <= 0) return body;
+    return `${body}\n\n## Issue updates\n\nApplied ${count} maintainer update${count === 1 ? '' : 's'} received after this task was queued.`;
+}
+
 export async function createPullRequest(
     octokit: Octokit,
     issueRef: IssueJobData,
@@ -257,7 +265,7 @@ export async function createPullRequest(
         }, {})
         : '';
     const statusBlock = await initialPullRequestStatusBlock(`${issueRef.repoOwner}/${issueRef.repoName}`);
-    const { title: prTitle, body: basePrBody } = await describePullRequest({
+    const { title: prTitle, body: renderedBody } = await describePullRequest({
         pieces: buildIssuePullRequestBodyPieces({ issueRef, worktreeInfo, commitResult, claudeResult, completion }),
         defaultTitle: '[' + issueRef.number + ' by ' + modelShortName + '] ' + issueTitle,
         values: buildPrTemplateValues({
@@ -274,6 +282,7 @@ export async function createPullRequest(
         onError: message => recordPullRequestTemplateError({ stateManager: options.stateManager, taskId: options.taskId, message, correlatedLogger }),
         context: { jobId, issueNumber: issueRef.number },
     });
+    const basePrBody = withIssueUpdateSummary(renderedBody, options.issueUpdateCount);
     const prBody = withPullRequestStatusBlock(appendVisualPreviewSection(basePrBody, visualPreviewSection), statusBlock);
     const createdTitle = await initialPullRequestTitle(`${issueRef.repoOwner}/${issueRef.repoName}`, prTitle);
 
@@ -437,8 +446,18 @@ function buildPostProcessingSection(postProcessingResult: PostProcessingResult |
 
 export function buildFinalResult(issueRef: IssueJobData, localRepoPath: string, results: FinalResultResults): JobResult {
     const { worktreeInfo, claudeResult, postProcessingResult, commitResult } = results;
+    const legacyStatus = determineResultStatus(claudeResult, postProcessingResult, commitResult);
+    const pr = postProcessingResult?.pr;
+    const durable = issueRef.durableDispatchId !== undefined;
+    const status = durable && pr && legacyStatus === 'claude_processing_failed' ? 'partial_with_pr' : legacyStatus;
+    // The PR number and no-change opt-in survive loss of a best-effort projection
+    // write. Keep legacy JobResults byte-for-byte unchanged.
+    const reason = status === 'claude_success_no_changes' && postProcessingResult?.noChangeAutoMerge !== undefined
+        ? (postProcessingResult.noChangeAutoMerge ? 'no_change_auto_merge' : 'no_change_completed')
+        : pr && ['complete_with_pr', 'partial_with_pr'].includes(status) ? `${status}:${pr.number}` : undefined;
     return {
-        status: determineResultStatus(claudeResult, postProcessingResult, commitResult),
+        status,
+        ...(durable && reason ? { reason } : {}),
         issueNumber: issueRef.number,
         repository: `${issueRef.repoOwner}/${issueRef.repoName}`,
         gitSetup: { localRepoPath, worktreeCreated: !!worktreeInfo, branchName: worktreeInfo?.branchName },

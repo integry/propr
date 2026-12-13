@@ -4,14 +4,14 @@
 
 import type { Logger } from 'pino';
 import { logger, handleError, getAuthenticatedOctokit, withRetry, retryConfigs, filterCommentByAuthor, safeAddLabel } from '@propr/core';
-import type { IssueJobData } from '@propr/core';
+import type { IssueJobData, JobResult } from '@propr/core';
 import type { JobContext, LabelCheckResult, IssueComment } from './types.js';
 
 type AuthenticationRetry = <T>(operation: () => Promise<T>) => Promise<T>;
 type AuthenticationErrorHandler = (
   error: unknown,
   context: string,
-  metadata: { correlationId: string; issueRef: IssueJobData }
+  metadata: { correlationId: string }
 ) => { category: string };
 
 export async function getAuthenticatedClient(
@@ -20,14 +20,16 @@ export async function getAuthenticatedClient(
   retry?: AuthenticationRetry,
   classifyError: AuthenticationErrorHandler = handleError
 ): Promise<Awaited<ReturnType<typeof getAuthenticatedOctokit>>> {
-  const { correlationId, stateManager, taskId, correlatedLogger, issueRef } = context;
+  const { correlationId, stateManager, taskId, correlatedLogger } = context;
   try {
     const operation = () => authenticate();
     return await (retry
       ? retry(operation)
       : withRetry(operation, { ...retryConfigs.githubApi, correlationId }, 'get_authenticated_octokit'));
   } catch (authError) {
-    const errorDetails = classifyError(authError, 'Worker: Failed to get authenticated Octokit instance', { correlationId, issueRef });
+    // No claim was acquired. Supplying issueRef to handleError would retry
+    // authentication just to remove a marker and report a failure on GitHub.
+    const errorDetails = classifyError(authError, 'Worker: Failed to get authenticated Octokit instance', { correlationId });
     try {
       await stateManager.markTaskFailed(taskId, authError as Error, { errorCategory: errorDetails.category });
     } catch (stateError) {
@@ -42,15 +44,26 @@ export async function ensureProcessingLabel(
   context: JobContext,
   octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>,
   addLabel: typeof safeAddLabel = safeAddLabel
-): Promise<void> {
-  if (currentLabels.includes(context.AI_PROCESSING_TAG)) return;
-  await addLabel({
+): Promise<void | JobResult> {
+  if (currentLabels.includes(context.AI_PROCESSING_TAG)) {
+    if (context.processingLabelPending) throw new Error('Cannot claim an existing issue processing label');
+    return;
+  }
+  const added = await addLabel({
     octokit,
     owner: context.issueRef.repoOwner,
     repo: context.issueRef.repoName,
     issueNumber: context.issueRef.number,
     logger: context.correlatedLogger
-  }, context.AI_PROCESSING_TAG);
+  }, context.AI_PROCESSING_TAG, { requireSuccessfulPost: context.processingLabelPending });
+  if (!context.processingLabelPending) return;
+  if (!added) throw new Error('Could not confirm the issue processing label');
+  // Do not infer ownership after an interrupted POST. A subsequent pickup
+  // seeing an ambiguous marker must leave it alone rather than delete it.
+  const stored = await context.stateManager.updateIssueRef(context.taskId, { processingLabelPending: false });
+  if (!stored) throw new Error('Could not record the issue processing label');
+  context.processingLabelPending = false;
+  if (stored.state === 'cancelled') return { status: 'cancelled', reason: stored.terminalReason };
 }
 
 /**
@@ -61,6 +74,9 @@ export async function ensureProcessingLabel(
  */
 export function isUnfinishedDispatchSibling(issueRef: IssueJobData, doneTag: string): boolean {
   if (!issueRef.isChildJob || !issueRef.dispatchId || !Array.isArray(issueRef.dispatchIssueLabels)) return false;
+  // A dispatch ID is also present on a one-model request. Pre-upgrade
+  // delayed jobs lack a matrix receipt; don't guess that done is a sibling's.
+  if (issueRef.hasDispatchSibling === false || (issueRef.isRetryFromRateLimit && issueRef.hasDispatchSibling !== true)) return false;
   return !issueRef.dispatchIssueLabels.includes(doneTag);
 }
 
@@ -68,10 +84,10 @@ export function isUnfinishedDispatchSibling(issueRef: IssueJobData, doneTag: str
  * @param ownTaskState - This job's task state when it started; a task that already
  * completed is a duplicate delivery even within its own dispatch.
  */
-export function checkLabelConditions(currentLabels: string[], context: JobContext, ownTaskState?: string): LabelCheckResult {
+export function checkLabelConditions(currentLabels: string[], context: JobContext, ownTaskState?: string, staleRetry = false): LabelCheckResult {
   const { jobId, issueRef, AI_PRIMARY_TAG, AI_DONE_TAG } = context;
   if (currentLabels.includes(AI_DONE_TAG)) {
-    if (ownTaskState !== 'completed' && isUnfinishedDispatchSibling(issueRef, AI_DONE_TAG)) {
+    if (!staleRetry && ownTaskState !== 'completed' && isUnfinishedDispatchSibling(issueRef, AI_DONE_TAG)) {
       logger.info({ jobId, issueNumber: issueRef.number, dispatchId: issueRef.dispatchId },
         `Issue has '${AI_DONE_TAG}' from a sibling model of the same request. Continuing.`);
       return { skip: false };
@@ -89,7 +105,9 @@ export function checkLabelConditions(currentLabels: string[], context: JobContex
 export async function fetchIssueComments(
   octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>,
   issueRef: IssueJobData,
-  correlatedLogger: Logger
+  correlatedLogger: Logger,
+  /** Selects from every comment, before author filtering. */
+  select: (comments: IssueComment[]) => IssueComment[] | Promise<IssueComment[]> = comments => comments
 ): Promise<IssueComment[]> {
   try {
     // Fetch ALL comments with pagination to handle issues with 100+ comments
@@ -111,7 +129,7 @@ export async function fetchIssueComments(
       page++;
     }
 
-    return allComments.filter(comment => {
+    return (await select(allComments)).filter(comment => {
       // A requested retry's instructions are posted with the app's credentials.
       if (issueRef.retryCommentId !== undefined && comment.id === issueRef.retryCommentId) return true;
       const filterResult = filterCommentByAuthor(comment.user.login, comment.user.type);

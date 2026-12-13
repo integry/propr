@@ -18,7 +18,7 @@ await mock.module('../packages/core/src/claude/docker/dockerExecutor.js', {
 const { closeConnection } = await import('../packages/core/src/db/connection.ts');
 const {
     AGENT_RUNTIME_ENV, assertAgentRuntimeSupports, assertNativeGoalRuntime, assertRuntimePackagesSupported, registerAgentRuntime, resolveAgentRunner,
-    resolveAgentRunnerList, runAgent,
+    resolveAgentRunnerList, resolveNativeGoalLaunch, runAgent,
 } = await import('../packages/core/src/agents/runtime/registry.ts');
 const { DockerRuntime, DOCKER_RUNTIME_CAPABILITIES } = await import('../packages/core/src/agents/runtime/dockerRuntime.ts');
 const { AgentRunPlacementError, planAgentRunPlacement } = await import('../packages/core/src/agents/runtime/agentRunPlacement.ts');
@@ -333,13 +333,24 @@ test('runAgent launches on the first capable listed runner and records it in the
     assert.equal(calls.length, 0);
 });
 
-test('native goal sessions ignore the runner order and run only on the listed Docker runner', () => {
+test('native Docker goals and supported remote goals select the appropriate listed runner', () => {
     assert.equal(assertNativeGoalRuntime({ runtime: ['sprites', 'docker'] }, {}).id, 'docker');
     assert.equal(assertNativeGoalRuntime({ runtime: 'docker' }, {}).id, 'docker');
-    assert.throws(() => assertNativeGoalRuntime({ runtime: ['sprites', 'fly-machines'] }, {}), /Goals on Sprites run only for Pi; the agent type was not given/);
+    assert.throws(() => assertNativeGoalRuntime({ runtime: ['sprites', 'fly-machines'] }, {}), /Goals on Sprites run only for Pi, Antigravity CLI; the agent type was not given/);
     assert.throws(() => assertNativeGoalRuntime({ runtime: ['sprites', 'fly-machines'], type: 'claude' }, {}), /Claude Code goals are not available on Sprites/);
     // Pi goals run as boundary steps on the first runner listed.
     assert.equal(assertNativeGoalRuntime({ runtime: ['sprites', 'docker'], type: 'pi' }, { PROPR_SPRITES_TOKEN: 'token' }).id, 'sprites');
+    assert.equal(assertNativeGoalRuntime({ runtime: ['sprites', 'docker'], type: 'antigravity' }, { PROPR_SPRITES_TOKEN: 'token' }).id, 'sprites');
+    assert.equal(assertNativeGoalRuntime({ runtime: ['docker', 'sprites'], type: 'antigravity' }, { PROPR_SPRITES_TOKEN: 'token' }).id, 'docker');
+    for (const type of ['claude', 'codex'] as const) {
+        const config = { runtime: ['sprites', 'docker'], type };
+        const local = resolveNativeGoalLaunch(config, { PROPR_SPRITES_TOKEN: 'token' });
+        assert.equal(local.remote, false);
+        assert.equal(local.runner.id, 'docker');
+        const verifiedRemote = resolveNativeGoalLaunch(config, { PROPR_SPRITES_TOKEN: 'token', PROPR_REMOTE_GOAL_VERIFY_AGENTS: type });
+        assert.equal(verifiedRemote.remote, true);
+        assert.equal(verifiedRemote.runner.id, 'sprites');
+    }
 });
 
 test('compute usage keeps the runner a run was placed on', () => {

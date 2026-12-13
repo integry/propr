@@ -14,11 +14,12 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
-import { getProviderDisplayName, getTextColor, type UsageMetric } from '../agentTankMetrics';
+import { formatUsagePercent, getProviderDisplayName, getTextColor, type UsageMetric } from '../agentTankMetrics';
 import { SkeletonBlock } from '../ui/Skeleton';
 import UsageMetricHistoryChart from './UsageMetricHistoryChart';
 import { currentPeriodStart, twoPeriodWindow } from './usageHistoryModel';
 import { useDemoMode } from '../../contexts/DemoModeContext';
+import { stripRemainingSuffix } from '../../utils/usageMetricLabels';
 import { useUsageHistoryDisabled, useUsageMetricHistory, type UsageMetricHistoryState } from './useUsageMetricHistory';
 
 export const HOVER_OPEN_DELAY_MS = 250;
@@ -80,8 +81,8 @@ const OverlayBody: React.FC<{ state: UsageMetricHistoryState | null; metric: Usa
       points={points}
       since={state.since}
       until={state.until}
-      periodStart={currentPeriodStart(state, metric.resetsIn)}
-      currentPercent={metric.percent}
+      periodStart={currentPeriodStart(state, metric.resetsIn, metric.resetsAt)}
+      currentPercent={metric.stale ? undefined : metric.percent}
     />
   );
 };
@@ -125,7 +126,7 @@ const OverlayPanel = React.forwardRef<HTMLDivElement, OverlayPanelProps>(({
         </div>
       </div>
       <div className="flex flex-none items-center gap-1">
-        <span className={`text-sm font-semibold ${getTextColor(metric.percent)}`}>{metric.percent}%</span>
+        <span className={`text-sm font-semibold ${getTextColor(metric.percent)}`}>{formatUsagePercent(metric.percent)}</span>
         {pinned && (
           <button
             type="button"
@@ -240,7 +241,8 @@ export const UsageMetricHistoryTrigger: React.FC<UsageMetricHistoryTriggerProps>
     setPinned(true);
   };
 
-  const title = `${getProviderDisplayName(agent)} · ${metric.title ?? metric.label}`;
+  const label = stripRemainingSuffix(metric.label);
+  const title = `${getProviderDisplayName(agent)} · ${metric.title ?? label}`;
 
   return (
     <>
@@ -251,8 +253,8 @@ export const UsageMetricHistoryTrigger: React.FC<UsageMetricHistoryTriggerProps>
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-controls={open ? dialogId : undefined}
-        // The row's own text ("Session 17%") names the button; the popup
-        // relationship says it opens the history.
+        // Compact cycle names can repeat under several different pools.
+        aria-label={metric.displayLabel ? `${label} ${formatUsagePercent(metric.percent)} used` : undefined}
         aria-description="Show usage history"
         className={`cursor-pointer rounded hover:bg-slate-900/5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-slate-400 ${className}`}
         onPointerEnter={hoverIn}

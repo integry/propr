@@ -37,7 +37,7 @@ interface MachineRecord {
 
 export interface MachinesApi {
     create(launch: MachineLaunch, onBootStart?: (timestamp: number) => void): Promise<string>;
-    exec(id: string, args: string[], signal?: AbortSignal): Promise<{ stdout: string; exit_code: number }>;
+    exec(id: string, args: string[], signal?: AbortSignal): Promise<{ stdout: string; stderr?: string; exit_code: number }>;
     signal(id: string, signal: NodeJS.Signals): Promise<void>;
     destroy(id: string): Promise<void>;
     /** True once Fly reports the Machine destroyed or unknown; a failed lookup throws and is not evidence of absence. */
@@ -66,6 +66,16 @@ interface RequestOptions {
 
 const ERROR_BODY_LIMIT = 64 * 1024;
 export const ERROR_DETAIL_LIMIT = 300;
+
+export class MachinesExecResponseError extends Error {
+    readonly signal?: number;
+    readonly exitCode?: number;
+    constructor(signal?: number, exitCode?: number) {
+        super('Invalid Fly exec response');
+        if (signal && Number.isInteger(signal) && signal > 0 && signal <= 127) this.signal = signal;
+        if (exitCode && Number.isInteger(exitCode) && exitCode > 0 && exitCode <= 255) this.exitCode = exitCode;
+    }
+}
 
 export class MachinesHttpError extends Error {
     constructor(readonly method: string, readonly status: number, detail?: string) {
@@ -252,8 +262,10 @@ export class MachinesClient implements MachinesApi {
 
     async exec(id: string, command: string[], signal?: AbortSignal) {
         const response = await this.request('POST', this.url + '/' + id + '/exec', { body: { command, timeout: 20 }, signal });
-        const result = await response.json() as { stdout: string; exit_code: number; exit_signal?: number };
-        if (typeof result.stdout !== 'string' || !Number.isInteger(result.exit_code) || result.exit_signal) throw new Error('Invalid Fly exec response');
+        const result = await response.json() as { stdout: string; stderr?: string; exit_code: number; exit_signal?: number };
+        if (typeof result?.stdout !== 'string' || !Number.isInteger(result.exit_code) || result.exit_signal) {
+            throw new MachinesExecResponseError(result?.exit_signal, result?.exit_code);
+        }
         return result;
     }
 

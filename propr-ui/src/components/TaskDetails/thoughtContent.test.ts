@@ -37,6 +37,11 @@ describe('readableThoughtContent', () => {
     expect(readableThoughtContent('Result: the experiment was inconclusive.')).toBe('the experiment was inconclusive.');
   });
 
+  it('drops the Antigravity goal-complete marker', () => {
+    expect(readableThoughtContent('All three steps are done.\n\n<!-- GOAL_COMPLETE -->\n')).toBe('All three steps are done.');
+    expect(readableThoughtContent('<!-- GOAL_COMPLETE -->')).toBeNull();
+  });
+
   it('only rewrites thoughts', () => {
     const tool = { type: 'tool_result' as const, content: '[local preview omitted]' };
     const thought = { type: 'thought' as const, content: 'Plain' };

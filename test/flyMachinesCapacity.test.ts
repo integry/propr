@@ -3,7 +3,8 @@ import { after, test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { FlyMachinesRuntime } from '../packages/core/src/agents/runtime/flyMachinesRuntime.ts';
 import { AgentRunSpecBuilder, agentRunNetwork } from '../packages/core/src/agents/runtime/agentRunSpec.ts';
-import { acquireFlyMachineSlot, flyMachinesMax, retainedMachineChecks } from '../packages/core/src/agents/runtime/fly/capacity.ts';
+import { acquireFlyMachineSlot, deleteFlyMachine, FlyMachineSlot, flyMachinesMax, retainedMachineChecks } from '../packages/core/src/agents/runtime/fly/capacity.ts';
+import { sweepOrphanedFlyAgentMachines } from '../packages/core/src/agents/runtime/fly/orphans.ts';
 import { flyConfig } from '../packages/core/src/agents/runtime/fly/config.ts';
 import { MachineCreateUnconfirmedError, MachineNotFoundAfterCreateError, MachinesClient, MachinesHttpError, type MachineLaunch, type MachinesApi } from '../packages/core/src/agents/runtime/fly/api.ts';
 import { machineLimitRetry } from '../packages/core/src/agents/runtime/fly/machineLimit.ts';
@@ -215,6 +216,100 @@ test('a Machine kept for recovery holds its slot until Fly confirms it is gone',
     api.destroys.shift()!();
     assert.equal((await queued.wait()).exitCode, 0);
     await Promise.all([kept, queued].map(run => run.release!().catch(() => {})));
+});
+
+test('a sweep that destroys a retained Machine immediately hands its slot to one queued run', async () => {
+    const app = 'swept';
+    const api = new KeptForRecovery();
+    const runtime = new FlyMachinesRuntime(api, { ...base, PROPR_FLY_APP: app, PROPR_FLY_MACHINES_MAX: '1' }, async () => []);
+    const kept = runtime.start(spec('kept'));
+    const outcome = await kept.wait().then(result => result.outputIncomplete ?? '', (error: Error) => error.message);
+    assert.match(outcome, /Fly workspace result retrieval failed/);
+    const queued = runtime.start(spec('queued'));
+    const last = runtime.start(spec('last'));
+    // A separate recovery client sees the orphan, first with a kept result, then ready to delete.
+    let workspace = 1;
+    let fail = true;
+    const recovery: MachinesApi = Object.assign(new Machines(), {
+        list: async () => [{ id: 'm0', name: 'propr-00000000-0000-0000-0000-000000000001', state: 'started' }],
+        exec: async () => ({ stdout: 'exited 0\n600\n0\n' + workspace, exit_code: 0 }),
+        destroy: async () => { if (fail) throw new Error('HTTP 503'); },
+    });
+    await sweepOrphanedFlyAgentMachines(recovery, app);
+    workspace = 0;
+    await sweepOrphanedFlyAgentMachines(recovery, app);
+    fail = false;
+    await sweepOrphanedFlyAgentMachines(recovery, 'another-app');
+    await delay(20);
+    assert.deepEqual(api.created, ['m0'], 'a kept result, failed delete or same ID in a different app cannot free the slot');
+    api.live--;
+    await sweepOrphanedFlyAgentMachines(recovery, app);
+    await until('the queued run is deleting its Machine before the retained check', () => api.destroys.length === 1);
+    await sweepOrphanedFlyAgentMachines(recovery, app);
+    await delay(20);
+    assert.deepEqual(api.created, ['m0', 'm1'], 'duplicate deletion cannot free a second slot');
+    assert.deepEqual(api.goneChecks, []);
+    api.destroys.shift()!();
+    await until('the last run is deleting its Machine', () => api.destroys.length === 1);
+    api.destroys.shift()!();
+    assert.equal((await queued.wait()).exitCode, 0);
+    assert.equal((await last.wait()).exitCode, 0);
+    assert.equal(api.peak, 1);
+    await Promise.all([kept, queued, last].map(run => run.release!().catch(() => {})));
+});
+
+test('confirmed deletion ends a retained check even when a stale lookup is in flight', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const app = 'retained-race';
+    const signal = new AbortController().signal;
+    const api = new Machines();
+    const lookup = Promise.withResolvers<boolean>();
+    let checks = 0;
+    api.gone = () => { checks++; return lookup.promise; };
+    const slot = new FlyMachineSlot(api, { app, maxMachines: 1, credentialRetention: 1 }, 'launch', 'run');
+    await slot.acquire(signal);
+    slot.releaseUndeleted('held');
+    t.mock.timers.tick(1000);
+    assert.equal(checks, 1);
+    const recovery = new Machines();
+    recovery.destroy = async () => { throw new Error('lost response'); };
+    recovery.vanished.add('held');
+    await deleteFlyMachine(recovery, 'held', { app });
+    let granted = false;
+    const next = acquireFlyMachineSlot(app, 1, signal).then(release => { granted = true; return release; });
+    await Promise.resolve();
+    assert.ok(granted, 'a failed DELETE with confirmed absence is enough');
+    lookup.resolve(false);
+    await Promise.resolve();
+    t.mock.timers.tick(retainedMachineChecks.maxIntervalMs);
+    assert.equal(checks, 1, 'a late negative check must not start another timer');
+    (await next)();
+});
+
+test('a concurrent cleanup can finish a failed deletion without freeing a new reservation', async () => {
+    const app = 'delete-race';
+    const signal = new AbortController().signal;
+    const api = new FailingFirstDestroy();
+    const slot = new FlyMachineSlot(api, { app, maxMachines: 1, credentialRetention: 900 }, 'launch', 'run');
+    await slot.acquire(signal);
+    await assert.rejects(slot.destroy('old'), /503/);
+    let admitted = false;
+    const next = acquireFlyMachineSlot(app, 1, signal).then(release => { admitted = true; return release; });
+    await Promise.resolve();
+    assert.equal(admitted, false);
+    const retry = slot.destroy('old');
+    await deleteFlyMachine(Object.assign(new Machines(), { destroy: async () => {} }), 'old', { app });
+    await until('a successful cleanup admits the next run before the pending retry', () => admitted);
+    (await next)();
+    await slot.acquire(signal);
+    api.destroys.shift()!();
+    await retry;
+    const cancel = new AbortController();
+    const blocked = acquireFlyMachineSlot(app, 1, cancel.signal);
+    await Promise.resolve();
+    cancel.abort();
+    await assert.rejects(blocked, { name: 'AbortError' });
+    slot.releaseUnused();
 });
 
 /** The first create's response and lookup are lost, but Fly did launch m0 under the run's name. */

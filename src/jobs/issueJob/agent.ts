@@ -2,6 +2,7 @@
  * Agent execution for GitHub issue job.
  */
 
+import { observeIssueAgentInvocation } from '@propr/core';
 import { randomUUID } from 'node:crypto';
 import {
   TaskStates, AgentRegistry, findIssueSubmission, submissionExtensionsForRun, generateClaudePrompt, updateFileChangesFromWorktree, recordLLMMetrics,
@@ -76,7 +77,7 @@ export function agentResultToClaudeResponse(result: AgentExecutionResult): Claud
 }
 
 export async function executeAgentAndRecordMetrics(executionParams: ExecutionParams, context: JobContext): Promise<ClaudeCodeResponse> {
-  const { worktreeInfo, fileChangesBase, issueRef, githubToken, currentIssueData, issueComments, visualPreviewSettings } = executionParams;
+  const { worktreeInfo, fileChangesBase, issueRef, githubToken, currentIssueData, issueComments, issueUpdatePrompt, visualPreviewSettings } = executionParams;
   const { taskId, agentAlias, modelName, stateManager, correlatedLogger, correlationId } = context;
 
   // Get the agent from registry
@@ -160,11 +161,16 @@ export async function executeAgentAndRecordMetrics(executionParams: ExecutionPar
     agentResult = await runRepositoryWorkflow({
       workflow: repositoryWorkflow, repoOwner: issueRef.repoOwner, repoName: issueRef.repoName,
       redisClient, taskId, stateManager, correlatedLogger,
-    }, () => agent.executeTask({
+    }, async () => {
+      if (context.lifecycle) {
+        await context.lifecycle.startWork();
+        observeIssueAgentInvocation(taskId, worktreeInfo.worktreePath);
+      }
+      return agent.executeTask({
       ...extensions,
       worktreePath: worktreeInfo.worktreePath,
       issueRef: agentIssueRef,
-      prompt: [prompt, commandPrompt, workflowPrompt].filter(Boolean).join('\n\n'),
+      prompt: [prompt, commandPrompt, workflowPrompt, issueUpdatePrompt].filter(Boolean).join('\n\n'),
       model: modelName,
       githubToken: githubToken.token,
       branchName: worktreeInfo.branchName,
@@ -172,9 +178,11 @@ export async function executeAgentAndRecordMetrics(executionParams: ExecutionPar
       onSessionId: createSessionIdCallback(taskId, issueRef, { modelName, stateManager, correlatedLogger, redisClient }),
       onContainerId: createContainerIdCallback(taskId, stateManager, correlatedLogger, worktreeInfo.worktreePath),
       taskId
-    }).catch(error => { throw markAgentExecutionFailure(error); }));
+      }).catch(error => { throw markAgentExecutionFailure(error); });
+    });
   } finally {
     clearInterval(fileChangesInterval);
+    await context.lifecycle?.finishRuntime();
   }
 
   // One id for this execution, so recording it here and again in the job's

@@ -1,0 +1,299 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test, { after, beforeEach, mock } from 'node:test';
+import type { IssueJobData } from '@propr/core';
+import RedisMock from 'ioredis-mock';
+import { setPersistedConfig } from './fixtures/persistedConfig.js';
+
+const dir = await mkdtemp(join(tmpdir(), 'propr-durable-renewal-'));
+Object.assign(process.env, { NODE_ENV: 'test', DATA_DIR: dir, DB_FILENAME: join(dir, 'renewal.sqlite'), PROPR_DEMO_MODE: 'true' });
+const alice = { id: 21, login: 'alice' };
+const bot = { id: 45, login: 'propr-dev[bot]' };
+const event = (id: number, name: string, actor = bot, created_at?: string) => ({ id, event: 'labeled', label: { name }, actor, created_at });
+let labels: string[];
+let events: ReturnType<typeof event>[];
+let pages: number;
+let number = 0;
+const removed: string[] = [];
+const issue = () => ({
+    id: 1000 + number, number, title: 'Renew me', body: 'Original request', state: 'open', html_url: 'https://github.com/acme/widgets/issues/' + number,
+    labels: labels.map(name => ({ name })), created_at: '2026-01-01T00:00:00Z', updated_at: '2026-11-01T00:00:00Z',
+});
+const github = {
+    paginate: async () => [issue()],
+    async request(route: string, input: { page: number; name: string }) {
+        if (route === 'GET /repos/{owner}/{repo}/issues/{issue_number}') return { data: issue() };
+        if (route.endsWith('/permission')) return { data: { permission: 'write' } };
+        if (route.endsWith('/timeline')) {
+            if (pages === 1) return { data: events, headers: {} };
+            return { data: input.page === 1 ? events : [], headers: { link: '<https://api.github.com/x?page=' + pages + '>; rel="last"' } };
+        }
+        if (route === 'DELETE /repos/{owner}/{repo}/issues/{issue_number}/labels/{name}') {
+            removed.push(input.name);
+            labels = labels.filter(label => label !== input.name);
+            return { data: [] };
+        }
+        throw new Error('Unexpected GitHub request: ' + route);
+    },
+};
+const auth = mock.module(new URL('./auth/githubAuth.js', import.meta.resolve('@propr/core')), { namedExports: {
+    getAuthenticatedOctokit: async () => github,
+    validateGithubIntakePrerequisites: () => undefined,
+    getGitHubInstallationToken: async () => 'no-real-token',
+} });
+const core = await import('@propr/core');
+const { publishOwnedLabels } = await import('../src/jobs/durableIssueLabelProjection.js');
+const { db } = core;
+const ledger = core.issueDispatchLedger(db);
+const redis = new RedisMock();
+let paused = false;
+after(async () => { auth.restore(); await redis.quit(); await core.closeConnection(); await rm(dir, { recursive: true, force: true }); });
+await db.migrate.latest();
+await setPersistedConfig(db, 'settings', { github_user_whitelist: ['alice'] });
+await setPersistedConfig(db, 'primary_processing_labels', ['AI', 'build']);
+await core.loadSettingsFromConfig();
+await core.loadPrimaryProcessingLabelsFromConfig();
+await core.initializeWebhookHandler({
+    redisClient: redis, readIntakeBlocker: async () => paused ? 'runtime_unavailable' : null,
+    issueProcessor: (detected, correlationId) => core.processDetectedIssue(detected, correlationId, redis),
+    commentProcessor: async () => {}, commentDeletedHandler: async () => {}, commentEditedHandler: async () => {},
+    repositoryFilter: repo => repo === 'acme/widgets',
+});
+
+const deliver = (name = 'AI', sender = alice) => core.processWebhookEvent({
+    repository: { full_name: 'acme/widgets', name: 'widgets', owner: { login: 'acme' } },
+    action: 'labeled', label: { name }, sender, issue: issue(),
+}, 'issues', 'renewal');
+const poll = () => core.fetchIssuesForRepo(github as never, 'acme/widgets', 'poll');
+const attempts = () => db('issue_dispatch_attempts').where({ issue: core.githubDispatchIdentity(issue().id) }).orderBy('generation');
+beforeEach(async () => {
+    number++;
+    paused = false;
+    await db('issue_dispatch_mode').where({ id: 1 }).update({ mode: 'durable' });
+    labels = ['AI', 'AI-done'];
+    events = [event(1, 'AI-done'), event(2, 'AI', alice)];
+    pages = 1;
+    removed.length = 0;
+});
+
+test('a human re-trigger after done, cancellation or processing gets one owned dispatch, never a producer-side restore', async () => {
+    const markers = ['AI-done', 'build-processing', 'AI-cancelled'];
+    labels = ['AI', ...markers, 'llm-codex', 'third-party-done', 'base-main'];
+    events = [...markers.map((label, i) => event(i + 1, label)), event(4, 'AI', alice)];
+    assert.equal((await deliver()).status, 'accepted');
+    assert.deepEqual(await deliver(), { status: 'ignored', reason: 'dispatch_replay' });
+    const [polled] = await poll();
+    assert.ok(polled?.triggerReapplied);
+    assert.deepEqual(await core.processDetectedIssue(polled, 'poll', redis), { status: 'ignored', reason: 'dispatch_replay' });
+    assert.equal((await attempts()).length, 1);
+    assert.deepEqual(removed, []);
+
+    const slot = (await ledger.unsettled()).find(item => item.issue === core.githubDispatchIdentity(issue().id));
+    assert.ok(slot);
+    const job = await db('issue_dispatch_jobs').where({ dispatch_id: slot.dispatch_id }).first();
+    const claimed = await ledger.claimDelivery(slot, job.id, 'parent', 'worker');
+    assert.ok(claimed);
+    const data = claimed.payload as IssueJobData;
+    assert.equal(data.durableTriggerEventId, '4');
+    // Polling saw the same label after the webhook. The first reservation owns the boundary.
+    assert.deepEqual(data.issueBodySnapshot, { body: issue().body });
+    assert.equal(data.issueUpdatesSince, Date.parse(issue().updated_at));
+    assert.deepEqual(data.durableRouteLabels, ['AI', 'llm-codex', 'third-party-done', 'base-main']);
+    assert.equal(await core.isDurableIssueTriggerStillCurrent(data), true);
+    assert.equal(await ledger.beginEffects(claimed.owner), true);
+    assert.equal(await publishOwnedLabels(data, async () => assert.fail('must not adopt the human receipt')), true);
+    assert.deepEqual(removed.sort(), markers.sort());
+    assert.deepEqual(labels, data.durableRouteLabels);
+    await ledger.finish(claimed.owner, 'completed');
+    assert.equal(await core.settleProjectedDispatch(ledger, slot), true);
+    assert.equal((await deliver()).reason, 'dispatch_replay');
+    labels.push('AI-done');
+    events.push(event(5, 'AI-done'), { ...event(6, 'AI', alice), event: 'unlabeled' }, event(7, 'AI', alice));
+    assert.equal((await deliver()).status, 'accepted');
+    assert.deepEqual((await attempts()).map(a => a.request_key), ['github-label:4', 'github-label:7']);
+});
+
+test('polling alone can renew a done issue and selects the applied trigger rather than the first configured one', async () => {
+    labels = ['AI', 'AI-done', 'build'];
+    events = [event(1, 'AI', alice), event(2, 'AI-done'), event(3, 'build', alice)];
+    const [polled] = await poll();
+    assert.equal(polled?.renewedTrigger, 'build');
+    assert.equal((await core.processDetectedIssue(polled, 'poll', redis)).status, 'accepted');
+    assert.equal((await deliver('build')).reason, 'dispatch_replay');
+    const [attempt] = await attempts();
+    const job = await db('issue_dispatch_jobs').where({ dispatch_id: attempt.id }).first();
+    const data = JSON.parse(job.payload);
+    assert.equal(data.pollingOnly, true);
+    assert.deepEqual(data.issueBodySnapshot, { body: issue().body });
+    assert.equal(data.issueUpdatesSince, Date.parse(issue().updated_at));
+    assert.deepEqual(removed, []);
+});
+
+test('a delayed same-actor application before a marker, unrelated events and wrong senders cannot revive old intent', async () => {
+    events = [event(1, 'AI', alice), event(2, 'AI-done')];
+    assert.equal((await deliver()).reason, 'intent_not_current');
+    assert.deepEqual(await poll(), []);
+    events.push(event(3, 'AI', alice));
+    assert.equal((await deliver('llm-codex')).reason, 'intent_not_current');
+    assert.equal((await deliver('AI', { ...alice, id: 99 })).reason, 'intent_not_current');
+    assert.equal((await deliver('AI', { login: 'mallory', id: 99 })).reason, 'user_not_allowed');
+    assert.deepEqual(await attempts(), []);
+    assert.deepEqual(removed, []);
+});
+
+test('a missing marker, a gap in history or a withdrawn receipt fails closed until GitHub exposes the application', async () => {
+    events = [event(1, 'AI-done')];
+    await assert.rejects(deliver(), /timeline/);
+    events = [event(2, 'AI', alice)];
+    await assert.rejects(deliver(), /timeline/);
+    events.unshift(event(1, 'AI-done'));
+    pages = 8;
+    await assert.rejects(deliver(), /timeline/);
+    pages = 1;
+    events.push({ ...event(3, 'AI', alice), event: 'unlabeled' });
+    await assert.rejects(deliver(), /timeline/);
+    assert.deepEqual(await poll(), []);
+    assert.deepEqual(await attempts(), []);
+    assert.deepEqual(removed, []);
+    events.push(event(4, 'AI', alice));
+    assert.equal((await deliver()).status, 'accepted');
+});
+
+test('a later webhook observed before the new application reaches the timeline is retryable, never authorized by time', async () => {
+    events = [event(1, 'AI', alice), event(2, 'AI-done', bot, '2026-10-31T23:59:59Z')];
+    await assert.rejects(deliver(), /timeline/);
+    assert.deepEqual(await attempts(), []);
+    events.push(event(3, 'AI', alice));
+    assert.equal((await deliver()).status, 'accepted');
+});
+
+test('a paused webhook records a done-issue re-trigger for recheck, not an unrelated label', async () => {
+    paused = true;
+    await deliver('llm-codex');
+    assert.deepEqual(await core.readAgentIntakeSkips(redis, 'issue'), []);
+    assert.equal((await deliver()).reason, 'runtime_unavailable');
+    const [skipped] = await core.readAgentIntakeSkips(redis, 'issue');
+    assert.equal(skipped.skip.number, number);
+    assert.deepEqual(await attempts(), []);
+    assert.deepEqual(removed, []);
+    paused = false;
+    const [recovered] = await core.fetchIssuesForRepo(github as never, 'acme/widgets', 'resume', {
+        issueNumbers: new Set([number]), eventIntake: true, onNoLongerEligible: async () => {},
+    });
+    assert.equal((await core.processDetectedIssue(recovered, 'resume', redis)).status, 'accepted');
+    const [attempt] = await attempts();
+    const job = await db('issue_dispatch_jobs').where({ dispatch_id: attempt.id }).first();
+    const data = JSON.parse(job.payload);
+    assert.deepEqual(data.issueBodySnapshot, { body: issue().body });
+    assert.equal(data.issueUpdatesSince, Date.parse(issue().updated_at));
+});
+
+test('a different receipt cannot replace an occupied slot; the old parent is fenced from the new trigger', async () => {
+    assert.equal((await deliver()).status, 'accepted');
+    const [attempt] = await attempts();
+    const job = await db('issue_dispatch_jobs').where({ dispatch_id: attempt.id }).first();
+    events.push({ ...event(3, 'AI', alice), event: 'unlabeled' }, event(4, 'AI', alice));
+    assert.equal((await deliver()).reason, 'dispatch_busy');
+    assert.equal(await core.isDurableIssueTriggerStillCurrent(JSON.parse(job.payload)), false);
+    assert.equal((await attempts()).length, 1);
+    assert.deepEqual(removed, []);
+});
+
+test('a replacement marker after reservation must not be erased by the old parent', async () => {
+    assert.equal((await deliver()).status, 'accepted');
+    const [attempt] = await attempts();
+    const job = await db('issue_dispatch_jobs').where({ dispatch_id: attempt.id }).first();
+    labels.push('build-cancelled');
+    assert.equal(await core.isDurableIssueTriggerStillCurrent(JSON.parse(job.payload)), false);
+    labels.pop();
+    events.push({ ...event(3, 'AI-done'), event: 'unlabeled' }, event(4, 'AI-done'));
+    assert.equal(await core.isDurableIssueTriggerStillCurrent(JSON.parse(job.payload)), false);
+    assert.deepEqual(removed, []);
+});
+
+test('legacy done exclusion remains in force, and cutover never accepts a trigger', async () => {
+    await db('issue_dispatch_mode').where({ id: 1 }).update({ mode: 'legacy' });
+    assert.equal((await deliver()).reason, 'issue_has_terminal_label');
+    assert.deepEqual(await poll(), []);
+    await db('issue_dispatch_mode').where({ id: 1 }).update({ mode: 'transition' });
+    await assert.rejects(deliver(), /paused for cutover/);
+    assert.deepEqual(await attempts(), []);
+    assert.deepEqual(removed, []);
+});
+
+test('an accepted renewal keeps authorized updates while its stale labels await the worker, not before or after', async () => {
+    const target = { repoOwner: 'acme', repoName: 'widgets', number };
+    const update = (id: number, actor = alice, item = issue()) => core.processWebhookEvent({
+        repository: { full_name: 'acme/widgets', name: 'widgets', owner: { login: 'acme' } },
+        issue: item, action: 'created', sender: { ...actor, type: 'User' },
+        comment: { user: { ...actor, type: 'User' }, id, body: 'Include examples.', created_at: '2026-11-01T00:01:00Z' },
+    }, 'issue_comment', 'update');
+    assert.equal((await update(1)).status, 'ignored');
+    assert.equal((await deliver()).status, 'accepted');
+    paused = true;
+    assert.equal((await update(2)).status, 'accepted');
+    assert.equal((await update(3, { login: 'unlisted', id: 32 })).status, 'ignored');
+    assert.equal((await update(4, alice, { ...issue(), id: 2000 + number })).status, 'ignored');
+    labels.push('AI-cancelled');
+    assert.equal((await update(5)).status, 'ignored');
+    labels.pop();
+    const [attempt] = await attempts();
+    const job = await db('issue_dispatch_jobs').where({ dispatch_id: attempt.id }).first();
+    const slot = (await ledger.unsettled()).find(item => item.dispatch_id === attempt.id);
+    assert.ok(slot);
+    const parent = await ledger.admit(slot, job.id, 'worker');
+    assert.ok(parent);
+    assert.equal(await ledger.completeParent(parent, [{ key: 'agent/base', payload: {} }]), true);
+    // A delayed delivery can still carry the stale labels after matrix handoff.
+    assert.equal((await update(6)).status, 'accepted');
+    const childJob = await db('issue_dispatch_jobs').where({ dispatch_id: attempt.id, kind: 'execution' }).first();
+    const child = await ledger.admit(slot, childJob.id, 'child');
+    assert.ok(child);
+    await ledger.finish(child, 'completed');
+    assert.equal((await update(7)).status, 'ignored');
+    assert.deepEqual((await core.readIssueUpdates(redis, target, 0)).map(item => item.commentId), [2, 6]);
+    assert.deepEqual(removed, []);
+    assert.ok(!(await core.readAgentIntakeSkips(redis, 'issue')).some(entry => entry.skip.number === number));
+});
+
+test('F29: updates before a reserved comment command projects its label are journaled until the dispatch settles', async () => {
+    labels = [];
+    const target = { repoOwner: 'acme', repoName: 'widgets', number };
+    const { tryReservePluginCommand } = await import(new URL('./plugins/durablePluginIssueDispatch.js', import.meta.resolve('@propr/core')).href) as
+        typeof import('../packages/core/src/plugins/durablePluginIssueDispatch.js');
+    const repository = { full_name: 'acme/widgets', name: 'widgets', owner: { login: 'acme' } };
+    const comment = (id: number, created_at: string) => core.processWebhookEvent({
+        repository, issue: issue(), action: 'created', sender: { ...alice, type: 'User' },
+        comment: { user: { ...alice, type: 'User' }, id, body: 'Include examples.', created_at },
+    }, 'issue_comment', 'update');
+    const edit = (body: string) => core.processWebhookEvent({
+        repository, issue: { ...issue(), body, updated_at: '2026-11-01T00:03:00Z' }, action: 'edited', sender: { ...alice, type: 'User' },
+        changes: { body: { from: 'Original request' } },
+    }, 'issues', 'edit');
+    assert.equal((await comment(1, '2026-11-01T00:02:00Z')).status, 'ignored', 'no reservation and no trigger label');
+    assert.equal(await tryReservePluginCommand({
+        ...target, issueId: issue().id, commentId: 99, userId: String(alice.id), triggeringLabel: 'AI', primaryLabels: ['AI', 'build'],
+        pluginCommand: { pluginId: 'p', pluginName: 'p', command: 'cmd', kind: 'prompt', instruction: 'go', extensions: { servers: [], skills: [] } },
+        issueBodySnapshot: { body: 'Original request' }, issueUpdatesSince: Date.parse('2026-11-01T00:01:00.500Z'),
+        readIssue: async () => ({ id: issue().id, state: 'open', labels }),
+    }), 'accepted');
+    assert.deepEqual(labels, [], 'the trigger label is projected only by the parent');
+    assert.equal((await comment(2, '2026-11-01T00:00:30Z')).status, 'ignored', 'older than the command boundary');
+    assert.equal((await comment(3, '2026-11-01T00:02:00Z')).status, 'accepted');
+    assert.equal((await edit('Original request\nAlso cover errors.')).status, 'accepted');
+    const [attempt] = await attempts();
+    const slot = (await ledger.unsettled()).find(item => item.dispatch_id === attempt.id);
+    assert.ok(slot);
+    const parent = await ledger.admit(slot, (await db('issue_dispatch_jobs').where({ dispatch_id: attempt.id }).first()).id, 'worker');
+    assert.ok(parent);
+    assert.equal(await ledger.completeParent(parent, [{ key: 'agent/base', payload: {} }]), true);
+    const child = await ledger.admit(slot, (await db('issue_dispatch_jobs').where({ dispatch_id: attempt.id, kind: 'execution' }).first()).id, 'child');
+    assert.ok(child);
+    await ledger.finish(child, 'completed');
+    assert.equal((await comment(4, '2026-11-01T00:04:00Z')).status, 'ignored', 'a settled command no longer owns updates');
+    const updates = await core.readIssueUpdates(redis, target, 0);
+    assert.deepEqual(updates.map(item => item.kind), ['comment', 'body']);
+    assert.equal(updates[0].commentId, 3);
+});

@@ -10,10 +10,10 @@ import {
   triggerReindexAll,
   AgentConfig, SummarizationSettings
 } from '../../api/proprApi';
-import { DEFAULT_MAX_PROVIDER_REPLACEMENTS, DEFAULT_REVIEW_CONTEXT_BUDGET_PERCENT, DEFAULT_REVIEW_REPOSITORY_ACCESS, type InstanceCatalogAgent } from '@propr/shared';
+import { DEFAULT_MAX_PROVIDER_REPLACEMENTS, type InstanceCatalogAgent } from '@propr/shared';
 import { getAgentTankSettings } from '../../api/revertApi';
 import { Settings, type AgentNetworkSettingName, type AgentNetworkValues, type AgentWatchdogSettingName } from './types';
-import { parseLoadedData, runLimitSettingsToSave } from './parseLoadedData';
+import { parseLoadedData, reviewSettings, runLimitSettingsToSave } from './parseLoadedData';
 import { useAgentTankSettings } from './useAgentTankSettings';
 import { useListManagement } from './useListManagement';
 import { isCommittedConfigWriteError } from '../../api/apiClient';
@@ -48,20 +48,11 @@ export function useSettingsState() {
     dashboard_summary_enabled: false,
     usage_tips_enabled: true,
     model_reasoning_level: '',
-    pr_review_model: '',
-    pr_review_prompt: '',
-    pr_review_context_enabled: true,
-    pr_review_context_model: '',
-    pr_review_max_context_tokens: 0,
-    pr_review_context_budget_percent: DEFAULT_REVIEW_CONTEXT_BUDGET_PERCENT,
-    pr_review_repository_access: DEFAULT_REVIEW_REPOSITORY_ACCESS,
+    ...reviewSettings({}),
     ultrafix_escalation_enabled: false,
-    ultrafix_escalation_models: [],
-    ultrafix_escalation_patience: 3,
-    ultrafix_escalation_max_reasoning_levels: 2,
-    ultrafix_rating_goal: 7,
-    ultrafix_max_cycles: 5,
-    ultrafix_pause_seconds: 60,
+    ultrafix_escalation_models: [], ultrafix_escalation_patience: 3, ultrafix_escalation_max_reasoning_levels: 2,
+    ultrafix_review_panel_size: 1, ultrafix_review_models: [], ultrafix_review_exclude_author: true,
+    ultrafix_rating_goal: 7, ultrafix_max_cycles: 5, ultrafix_pause_seconds: 60,
     ultrafix_stall_limit: 4,
     ultrafix_validation: 'on_stall',
     default_max_cost_usd: '',
@@ -158,19 +149,22 @@ export function useSettingsState() {
         usage_tips_enabled: settingsToSave.usage_tips_enabled ?? true,
         model_reasoning_level: settingsToSave.model_reasoning_level,
         pr_review_model: settingsToSave.pr_review_model,
+        pr_review_use_panel: settingsToSave.pr_review_use_panel,
         pr_review_prompt: settingsToSave.pr_review_prompt,
         pr_review_context_enabled: settingsToSave.pr_review_context_enabled,
         pr_review_context_model: settingsToSave.pr_review_context_model,
         pr_review_max_context_tokens: settingsToSave.pr_review_max_context_tokens,
         pr_review_context_budget_percent: settingsToSave.pr_review_context_budget_percent,
+        epic_review_sub_pr_coverage: settingsToSave.epic_review_sub_pr_coverage,
         pr_review_repository_access: settingsToSave.pr_review_repository_access,
         ultrafix_escalation_enabled: settingsToSave.ultrafix_escalation_enabled,
         ultrafix_escalation_models: settingsToSave.ultrafix_escalation_models.filter(Boolean),
         ultrafix_escalation_patience: settingsToSave.ultrafix_escalation_patience,
         ultrafix_escalation_max_reasoning_levels: settingsToSave.ultrafix_escalation_max_reasoning_levels,
-        ultrafix_rating_goal: settingsToSave.ultrafix_rating_goal,
-        ultrafix_max_cycles: settingsToSave.ultrafix_max_cycles,
-        ultrafix_pause_seconds: settingsToSave.ultrafix_pause_seconds,
+        ultrafix_review_panel_size: settingsToSave.ultrafix_review_panel_size,
+        ultrafix_review_models: settingsToSave.ultrafix_review_models.filter(Boolean),
+        ultrafix_review_exclude_author: settingsToSave.ultrafix_review_exclude_author,
+        ultrafix_rating_goal: settingsToSave.ultrafix_rating_goal, ultrafix_max_cycles: settingsToSave.ultrafix_max_cycles, ultrafix_pause_seconds: settingsToSave.ultrafix_pause_seconds,
         ultrafix_stall_limit: settingsToSave.ultrafix_stall_limit,
         ultrafix_validation: settingsToSave.ultrafix_validation,
         ...runLimitSettingsToSave(settingsToSave)
@@ -314,11 +308,8 @@ export function useSettingsState() {
     saveSettingsOnly(newSettings);
   }, [settings, saveSettingsOnly]);
 
-  const handleEscalationModelsChange = useCallback((models: string[]) => {
-    const newSettings = { ...settings, ultrafix_escalation_models: models };
-    setSettings(newSettings);
-    saveSettingsOnly(newSettings);
-  }, [settings, saveSettingsOnly]);
+  const handleEscalationModelsChange = useCallback((models: string[]) => { const next = { ...settings, ultrafix_escalation_models: models }; setSettings(next); saveSettingsOnly(next); }, [settings, saveSettingsOnly]);
+  const handleReviewPanelModelsChange = useCallback((models: string[]) => { const next = { ...settings, ultrafix_review_models: models }; setSettings(next); saveSettingsOnly(next); }, [settings, saveSettingsOnly]);
 
   // Saves one agent run override (watchdog or network) immediately.
   const handleAgentRunSettingChange = useCallback((name: AgentWatchdogSettingName | AgentNetworkSettingName, value: number | null | AgentNetworkValues[AgentNetworkSettingName]) => {
@@ -435,7 +426,7 @@ export function useSettingsState() {
     summarizationSettings, isReindexing, agentTankSettings,
     agentTankAvailable, agentTankUnavailableReason, agentTankCheckingStatus,
     setSettings, setPrLabel,
-    triggerSettingsSave, handleModelSelectionChange, handleEscalationModelsChange, handleAgentRunSettingChange, handleReviewContextEnabledChange,
+    triggerSettingsSave, handleModelSelectionChange, handleEscalationModelsChange, handleReviewPanelModelsChange, handleAgentRunSettingChange, handleReviewContextEnabledChange,
     handleReviewContextBudgetPercentCommit, handleRemoveLegacyReviewCap,
     handleSummarizationChange, handleSummarizationModelChange,
     handleSummarizationFallbackModelChange,

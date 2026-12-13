@@ -590,7 +590,8 @@ describe('Ultrafix recovery after a CI failure', () => {
 
         assert.equal(result.reason, 'stranded_loop_rearmed');
         const [review] = reviewJobs(111);
-        assert.equal(review.data.commandInstructions, instructions);
+        // The agent gets the text, not the signed proof retained in loop metadata.
+        assert.equal(review.data.commandInstructions, 'Keep the public API stable.');
         assert.equal(review.data.ultrafixMeta.instructions, instructions);
         assert.equal(parentScopeFromCommentJob(review.data, review.data.comments), `goal:${'b'.repeat(40)}`);
         assert.equal(review.data.ultrafixMeta.sourceCommentId, 901);
@@ -610,7 +611,8 @@ describe('Ultrafix recovery after a CI failure', () => {
         });
         assert.equal(next.nextAction, 'fix');
         const fix = [...queuedJobs.values()].find(job => job.data.pullRequestNumber === 111 && job.data.commandMode === 'fix');
-        assert.equal(fix?.data.commandInstructions, instructions);
+        assert.equal(fix?.data.commandInstructions, 'Keep the public API stable.');
+        assert.equal(fix?.data.ultrafixMeta.instructions, instructions);
         assert.equal(fix?.data.agentAdmissionParent, `goal:${'b'.repeat(40)}`);
         assert.equal(fix?.data.userId, '4242');
     });

@@ -1,0 +1,183 @@
+# Sharing a repository across instances
+
+Design proposal for #3918, not a supported failover mode. For now, keep repository
+lists disjoint. The [local dispatch ledger](issue-dispatch-design.md) serializes
+workers sharing one database, not two installations with separate stores. The
+[worker's marker checks](docs/architecture/worker.md#multiple-instances-on-one-github-installation)
+reduce overlap but neither identify the owner nor make a read and write atomic.
+
+## Which system can arbitrate?
+
+| Option | What it can do | Failure boundary |
+| --- | --- | --- |
+| [GitHub labels](https://docs.github.com/en/rest/issues/labels) and [comments](https://docs.github.com/en/rest/issues/comments) | Show progress and a stable, opaque claim ID. A late reader can stand down. | Two readers can both see no marker. Adding the same label doesn't identify the winner; deleting by name cannot require the original owner. Ordering comments after the fact cannot undo an agent launch. |
+| [Git reference per event](https://docs.github.com/en/rest/git/refs#create-a-reference) | One deterministic ref name, with an owner-specific commit, gives a create-if-absent candidate even for direct webhooks. Read back the exact ref after an ambiguous response; a 422 alone isn't proof of contention. | Requires Contents write and leaves visible repository state. Ref deletion has no expected-old-SHA parameter. Even conditional ref updates cannot fence label writes or stop an old runner. |
+| Connect with a durable claim service | Choose one capable instance, store its lease and generation in one transaction, and serialize writes through the same authority. | Single delivery alone loses work after an ACK followed by a crash. Polling, direct webhooks and local schedulers must also participate. On coordinator outage, pause shared work, never fall back to competing local execution. |
+
+## Decision: one opt-in coordinator, not one webhook destination
+
+Use a durable coordinator alongside Connect and a **single fenced writer**
+for shared repositories. A direct GitHub App, poller or scheduler must use
+the same coordination domain even when it bypasses Connect delivery. Without
+that service, use disjoint repository lists. A GitHub ref alone cannot retire
+a previous owner's permissions. This is a new protocol, not a feature of the
+current relay.
+
+[Connect acknowledgements](docs/operations/propr-connect.md#delivery-decisions-and-acknowledgements)
+are terminal, even `ignored` and `blocked`. Delivery interest filters events;
+it does not authorize an actor or reserve capacity. Keep local policy checks.
+In coordinated mode persist the occurrence and enough evidence to reconstruct
+it **before** acknowledging delivery. Losing a client's response must not
+lose the receipt or count acceptance twice. A peer declining a model is not a
+terminal decision for the group. Negotiate these semantics explicitly; never
+interpret an old client's ACK as a lease.
+
+### One occurrence, one resource lane
+
+- Deduplicate across delivery paths by GitHub host, immutable repository ID
+  and logical occurrence, not installation, instance or webhook delivery ID.
+  Use the label application event, comment ID and actionable revision, review
+  ID, CI run/attempt and head, Ultrafix cycle/step or shared automation ID and
+  scheduled occurrence. Resolve a poll and webhook to the same event; if a
+  reapplication cannot be distinguished from replay, reconcile before acting.
+- Serialize distinct commands in durable admission order per issue or PR.
+  A matrix is one occurrence with multiple children. Bind a new PR to the
+  originating owner before releasing its pending follow-ups. Keep completed
+  receipts across lane reuse so a late retry returns its original result.
+- Only authorized, ready peers supporting the requested agent/model can win.
+  Prefer the PR owner. An unavailable model does not permit taking a live
+  owner's lane: arrange a drained handoff first. With no candidate, retain
+  pending work. Repositories shows peers, owner, lease health and wait reason;
+  a pin restricts candidates, and an operator handoff uses the same drain.
+
+### State transitions and crash boundaries
+
+| Transition | Durable rule |
+| --- | --- |
+| Pending → leased | In one coordinator transaction reserve the idle lane, record the occurrence, owner incarnation, increasing epoch and deadline. Concurrent losers neither enqueue nor mutate GitHub. |
+| Leased → admitted | Bind the grant to the local dispatch and persist a replayable receipt before launch. Retry interrupted admission with the same occurrence key. Renew only before expiry against the exact owner and epoch using coordinator time. |
+| Admitted → settled | Account for every child, register publication intents and reconcile their results before reopening the lane. Record terminal refusal or cancellation too; a replay cannot resurrect it. |
+| Expiry or handoff → draining | Refuse further launch permits, renewals and writes from the old epoch. Drain in-flight operations and establish that the old runtime stopped or is fenced. Expiry alone is not stop evidence. |
+| Draining → reassigned or held | Reconstruct the branch, head, comments and owed operations from GitHub and durable checkpoints. Advance the epoch atomically for a capable successor; log and publish one takeover notice. Hold for operator attention if evidence or unique local edits are missing. |
+
+The [SQLite reservation](../packages/core/src/queue/issueDispatchLedger.ts)
+and [Redis PR lease](../src/jobs/prProcessingLock.ts) remain local guards,
+not shared epochs. Persist the grant alongside the local dispatch identity
+or PR handoff. No network call belongs inside a SQLite transaction. Recheck
+authority at worker admission, including delayed retries and recovery. If
+the coordinator is unreachable, pause shared work, never run it locally by
+default. Keep credentials, worktrees, prompts and logs local; share opaque
+identifiers, checkpoints and outcome references, not private workspace data.
+
+A lease check followed by a direct GitHub write still races takeover. Route
+branch updates, PR creation, labels, status comments and cleanup through the
+writer, which accepts only the current grant and serializes by resource.
+Give each effect a stable key across epochs. After a lost response, reconcile
+against the expected head, existing PR or opaque comment marker; do not
+blindly repeat a POST or remove a label of uncertain ownership. An unresolved
+request blocks handoff. One live claim does **not** guarantee exactly-once
+external effects.
+
+### Passive occurrence journal
+
+The [shadow journal](../packages/core/src/intake/sharedOccurrenceJournal.ts)
+records resolved label applications and issue comments (including PR
+conversation comments) in a separately provisioned SQLite store. It orders
+observations, not work: replay returns the first receipt, and a conflicting
+target requires reconciliation. Both observers must use the same store and
+canonical GitHub web hostname. An edit needs a stable edit identity; neither
+a timestamp nor a hash of the current text proves which edit occurred.
+
+This module is not connected to intake. It stores identifiers only, not the
+evidence needed to recover an action. A receipt must **not** acknowledge
+delivery, suppress a task, or authorize a launch or GitHub mutation.
+
+### Shadow ownership comparison
+
+The [offline comparison](../packages/core/src/intake/shadowOwnership.ts)
+takes a receipt and a synthetic snapshot for its lane. Only a matching first
+unsettled receipt in an idle lane with reconciled writes can produce a
+candidate. The journal cannot determine settlement, so the fixture supplies
+the head explicitly. Replaying a receipt after the head advances cannot
+nominate a peer for the newer command.
+
+One ready, authorized instance must cover every requested agent/model pair.
+A pin narrows that set. An existing PR binding requires the exact owner
+incarnation, even when another instance is capable. A restart, partition,
+pin change or missing model cannot establish a safe handoff. No owner means
+**known unbound**; use an unknown lane state when evidence is missing.
+For unbound ties, instance ID order makes comparisons reproducible, not fair.
+
+These facts are test inputs, not peer claims or a new trust protocol.
+A candidate is not a grant. The comparison neither updates the journal nor
+runs in intake. Durable lane state, authenticated capability evidence,
+draining, handoff, leases and writer fencing are still required before rollout.
+
+### Offline lane reservation
+
+The [lane fixture](../packages/core/src/intake/shadowLanes.ts) adds a separate
+table to an explicitly provisioned shadow journal. In a single SQLite write,
+it checks the first unsettled receipt and records at most one candidate for
+that lane. The first eligible snapshot to win the insert is recorded; this
+does **not** resolve contradictory peer policy or establish trust. A retry
+returns no new reservation, including after a lost response.
+
+Committed epochs increase across the store and may have gaps. SQLite can
+reuse a rolled-back epoch, so settlement also checks a fresh random nonce
+per attempt. A returned row is provisional until commit. Only the matching
+reservation with synthetic evidence of stopped work, completed children and
+reconciled writes can settle. A one-minute fixture deadline uses database
+time and never releases the lane on its own. There is no renewal, delivery
+ACK, dispatch, or authority to write. The app does not provision these tables
+or call the fixture.
+
+### PR affinity and interrupted follow-ups in the fixture
+
+Use a fresh shadow store. Call `bindShadowPR` with the exact active, unexpired
+origin reservation and the resolved issue and PR numbers in the same repository.
+Use `reserveShadowFollowup` for PR comments, including ones observed before
+binding: an unknown origin holds the comment. The general lane API cannot
+infer that an unbound issue comment belongs to a PR. If an observer already
+reserved that lane, binding fails rather than silently adopting it. A committed
+binding outlives origin settlement. Even the general reservation insert now
+checks that the selected instance and boot match any durable binding.
+
+`recoverShadowPR` models a **mid-follow-up** crash only. The store must confirm
+expiry and the exact unsettled reservation. A synthetic snapshot must confirm
+the owner, reconciled writes and eligible successor; the fixture must separately
+attest that the runtime and children stopped and the owed work was recovered.
+In one transaction, retire the old attempt, move the binding, and reserve the
+same receipt with a new epoch and nonce. Keep retired attempts for fencing;
+a stopped incarnation cannot take back this lane. SQLite writer contention
+can return a hold. Re-read state before retrying. Normal settlement may still
+win first, in which case recovery cannot restart the command.
+
+This does not recover real GitHub state or authenticate evidence. Idle-owner
+handoff, lease renewal, publication through a fenced writer, takeover notices
+and live intake remain out of scope. Never use these records to decide who
+may run a task or remove a processing label.
+
+### Rollout boundary
+
+Leave single-instance repositories on today's path with no coordination call.
+Start with shadow comparisons, then pause intake, reconcile existing work,
+and require all writers to support the protocol before switching the repository.
+A worker retaining independent write access defeats fencing. Do not enable
+shared mode for such an installation, even if it advertises delivery interest.
+Roll back only after draining all shared grants and restoring a single writer.
+
+## Acceptance tests before rollout
+
+Use two independent databases and queues against one fake GitHub repository
+and a controllable coordinator clock. Race a poll against the same label webhook;
+deliver the same PR comment concurrently, then a different comment; withhold the
+requested model on one instance; stop the owner before and after launch. Verify
+one eligible owner, no premature takeover, no stale cleanup after handoff,
+recovery after a lost write response, and no work lost when the service restarts.
+Exercise direct and Connect intake together and verify zero coordinator calls
+in single-instance mode. Crash between grant and local reservation, and between
+local commit and admission receipt. Replay an old comment after a newer one,
+deliver a genuine relabel, partition a still-running owner, and attempt a pin
+change during a pending write. Assert the writer's actual calls and task starts,
+not just the final labels. An ambiguous stop must hold the lane; a verified stop
+must resume the owed operation without replaying completed work.

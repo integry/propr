@@ -11,11 +11,15 @@ Most PR refinement needs only a plain comment. If you want ProPR to make a norma
 
 Slash commands are for specific actions: AI review, applying AI review feedback, model routing, branch updates, and automated correction loops. This page is the full reference for every command.
 
+Pull request comment polling checks prior receipts against the authenticated GitHub App, including custom self-hosted Apps. If GitHub cannot verify that identity, ProPR defers comment intake until the next successful poll; it does not guess the bot name or replay old requests. A new comment has its own request ID.
+
 ## Works On Any Pull Request
 
 You can run `/review`, `/fix`, and the others on any eligible pull request — including ones opened by a teammate, another agent, or yourself outside ProPR — as long as you are an allowed author. A slash command from an allowed author is processed directly and does not require the PR to carry a processing label; the exception is `/merge`, which only runs on PRs that carry one.
 
 To **take over an existing PR** for ongoing work (so that natural follow-up comments are picked up alongside commands), add a configured processing label such as `AI` or `propr` to the PR. See [Use ProPR On Any Pull Request](./pr-followup.md#use-propr-on-any-pull-request).
+
+Polling uses the same PR command dispatcher, author rules, assignment gate and operation as webhooks, for both conversation and inline review comments. Commands older than the first polling cycle for each repository are not executed retroactively: post a fresh comment to run one. The start boundary survives daemon restarts. Polling sees the original author but not who edited a comment. It does not execute edited command text or observe deletions; post a fresh comment for a new command. Command names are lowercase. A typo such as `/Merge` gets an explanation instead of running a merge or starting a plain-text agent task on an eligible PR.
 
 ## Quick Reference
 
@@ -158,7 +162,7 @@ The output sections, finding fields and the final `Score: N/10` line are unchang
 | Runtime | Context window used | Source |
 |---|---|---|
 | Claude Code | 1M for models the runtime marks native-1M (Opus 4.7+, Opus 5.x, Sonnet 5.x, Haiku 5.5, Fable, Mythos); 200K otherwise, including Opus/Sonnet 4.6 without the `[1m]` suffix or with `CLAUDE_CODE_DISABLE_1M_CONTEXT` | Model catalog bundled with Claude Code 2.1.329 |
-| Codex | 500K for GPT-6.2 Sol, GPT-6.1 Sol and GPT-6.1 Terra; 272K for every other listed model, including GPT-6.2 Astra and the rest of the GPT-6 family | `context_window` in the models catalog bundled with Codex CLI 0.171.0; larger windows are opt-in through `model_context_window`, which ProPR does not set |
+| Codex | 500K for GPT-6.2 Sol, GPT-6.1 Sol and GPT-6.1 Terra; 272K for every other listed model, including GPT-6.3 Astra, GPT-6.2 Astra and the rest of the GPT-6 family | `context_window` in the models catalog bundled with Codex CLI 0.177.3; larger windows are opt-in through `model_context_window`, which ProPR does not set |
 | Other runtimes | ProPR model catalog window, with a runtime reserve of 10% of the window (minimum 16K) | Catalog only; the runtime limit is not verified |
 | Unknown model | 200K (Codex: its historical 272K) | Conservative fallback |
 
@@ -172,7 +176,9 @@ When a review does not fit, sections are trimmed in this order: related unchange
 - A positive `pr_review_max_context_tokens` is kept as a *legacy absolute cap*. Each review uses the lower of the cap and the percentage allowance, so neither a model change nor the percentage can raise it. Settings shows the cap with a **Remove legacy cap** action; the slider never clears it silently.
 - `PR_REVIEW_DIFF_MAX_CHARS` is a memory/I/O guard for the fetched diff (default 4,000,000 characters, clamped to 100,000–16,000,000). It applies before any per-reviewer budget and is logged separately from context limits.
 
-A review whose diff is incomplete is marked partial (`partial="true"`), and the comment separates the reasons. **No patch content from GitHub** means GitHub did not return a patch for the file, and a larger budget cannot recover it. The other reasons are **did not fit the review context budget** and **exceeded the diff size safety guard**. Worker logs record the routed model and runtime, capacity source, window, reserves, percentage, effective ceiling, estimated tokens, per-section token sizes and trim reasons. Prompt text is never logged.
+When GitHub omits a large text patch, ProPR tries to reconstruct it from the changed Git blob and the pull request's merge base, without checking out or running repository code. Recovery is limited to eight files, 4 MiB per blob, 32 requests and 32 MiB of responses per review, with a 20-second deadline. ProPR verifies blob identities and changed-line counts before applying the usual diff size and reviewer budgets.
+
+A review whose diff is incomplete is marked partial (`partial="true"`), and the comment separates the reasons. **No patch content from GitHub** means GitHub did not return a patch and ProPR could not recover it, so a larger reviewer budget cannot help. The other reasons are **did not fit the review context budget** and **exceeded the diff size safety guard**. Worker logs record the routed model and runtime, capacity source, window, reserves, percentage, effective ceiling, estimated tokens, per-section token sizes and trim reasons. Prompt text is never logged.
 
 The same setting is available as `propr setting update pr_review_context_budget_percent 60` and through the MCP `update_execution_settings` tool.
 
@@ -509,7 +515,7 @@ Editing a `/scope` comment after ProPR acknowledged it unbinds the decision: rev
 
 `/scope` follows the same author rules as `/fix` (see [Who Can Trigger Commands](#who-can-trigger-commands)), and does not need a processing label. A `/scope` with no text is refused with a reply that explains the usage, and a refused author gets the same treatment as for any other command (for example the assignment gate's notice). A refused `/scope` records nothing.
 
-The acknowledgement is posted from the webhook intake. A `/scope` comment read only by comment polling is skipped rather than run as a follow-up, so it is not recorded until a webhook delivery reaches ProPR.
+The same acknowledgement is posted whether the command arrives by webhook or comment polling.
 
 MCP clients record a decision with the `record_scope_decision` tool, which posts the same `/scope` command and returns a receipt that completes when ProPR's acknowledgement is posted (or fails with the refusal reason). `get_pull_request_discussion` marks `/scope` comments whose decision is in force with `scopeDecision: true`.
 
@@ -600,6 +606,18 @@ Or configure the loop:
 ```
 
 `/ultrafix` alternates review and fix cycles until the latest review score reaches the goal or the maximum cycle count is exhausted.
+
+Put maintainer findings **below** the command to start with a fix instead of paying for a new review:
+
+```text
+/ultrafix goal=8 max=5
+1. Keep the existing API compatible.
+2. Add a regression test for older clients.
+```
+
+The first fix takes these items alongside unprocessed blockers (the same selection as a bare `/fix`), not suggestions. If another job is still running, the loop checks again after it settles. Without either instructions or pending blockers, the loop starts with a review. Static validation can still run before a fix; declining every review finding does not discard the instructions. Later fixes use the instructions as context, not a new independent assignment.
+
+The start comment links to the original instructions and gives a short SHA-256 fingerprint. Fix summaries match items in source order to the agent’s reported status and reason. Missing or conflicting reports are marked explicitly, not assumed complete. MCP `run_ultrafix` and `start_ultrafix` both accept `instructions` and return `instructionsAttached` and `firstAction`; when intake needs to decide, `firstAction` is `pending` until `get_operation` sees the resolved step.
 
 A fix cycle may [decline](#declining-a-finding) findings instead of implementing them. Declines are handled like this:
 
@@ -701,7 +719,7 @@ If scheduling a deferred step fails, for example because the queue is briefly un
 
 The usual protections still apply when the loop is woken:
 
-- **Max cycles.** A recovered loop always restarts with a review, because new commits have landed since its last one. It uses the same budget as the normal flow. If the loop was stranded after a fix, the review runs unless the review limit is already reached. That includes the verifying review after the final permitted fix. If it was stranded after a review and the fix limit is reached, the next step would have been a fix, so the loop finishes. When the budget is used up, the loop finishes as failed and posts the usual "stopped before reaching its goal" comment, and no review is scheduled. So a loop stranded right after its final review stops here instead of running the final fix that the normal flow would still have allowed. A deferred final fix that was never dropped resumes as usual.
+- **Max cycles.** If the last permitted fix publishes a commit after all budgeted reviews have run, Ultrafix runs one final review outside the budget. It uses the loop’s reviewer and normal CI checks. This review can reach the goal, but never starts another fix or retries invalid output. A no-change fix does not earn an extra review. Recovery preserves a pending final verification, including after a worker restart. A loop stranded after a review with no remaining budget stops instead; an already deferred final fix resumes as usual.
 - **Goal reached.** A loop whose review meets the goal finishes immediately, so it is never left waiting. As a safeguard, a waiting loop whose state already records a final score at or above the goal finishes as succeeded and no review is scheduled.
 - **Label removed.** If the `ultrafix` label was removed while the loop waited for CI, its state is cleared and nothing is scheduled. If GitHub cannot be asked about the label, for example during an outage or rate limiting, the loop is kept and a retry is recorded instead.
 - **Repeated step failures.** If Ultrafix step jobs keep failing after all their attempts, the loop is recovered at most twice. On the third failure in a row it finishes as failed and posts the usual "stopped before reaching its goal" comment, which names the repeated failures as the reason. A step that completes in between resets the count. Only steps that actually failed are counted.
@@ -742,7 +760,7 @@ A prompt command:
 - **Runs the plugin's instruction, not your text.** The task's instruction is the prompt written in the plugin's manifest. Your argument is appended after it, delimited and marked as untrusted input: the agent treats it as data for the plugin's instruction, and it cannot change that instruction.
 - **Gets the plugin's own skills and servers.** The skills and MCP servers the command names in its manifest are added to the run, on top of what applies automatically (see [Agent Extensions](./agent-extensions.md)). Only the manifest decides them; nothing in the argument can add, remove or swap one. Runs get read servers only, unless the command needs write access and is allowed it (see [Commands that need write access](#commands-that-need-write-access)).
 - **Follows the same access rules** as the built-in commands on that repository: the author filters and ignore keywords in [Who Can Trigger Commands](#who-can-trigger-commands), and on pull requests the assignment gate. Like the other commands, it does not need a processing label on the pull request.
-- **Only applies while the plugin is enabled and inside its repository limit.** In any other repository, or while the plugin is disabled or uninstalled, `/deploy` is an unknown command and the comment is treated exactly as it would be without plugins: an ordinary comment on a pull request, and ignored on an issue.
+- **Only applies while the plugin is enabled and inside its repository limit.** In any other repository, or while the plugin is disabled or uninstalled, `/deploy` is an unknown command and the comment is treated exactly as it would be without plugins: not run on a pull request, and ignored on an issue. On a pull request where a follow-up would otherwise run, ProPR explains the unsupported command without starting an agent.
 
 On an issue that already has a ProPR task starting, running or finished (for example the `AI-processing` or `AI-done` label), a plugin command replies with the reason instead of starting a second task.
 
@@ -779,3 +797,9 @@ When a command or follow-up task finishes, ProPR posts a completion comment on t
 
 - [Observability And Control](/docs/features/observability)
 - [Agents and Models](/docs/features/agents-and-models)
+
+### Review coverage on completed epics
+
+When every plan issue has merged or been skipped, an epic review prioritizes files with no verified sub-PR coverage. For an omitted path ProPR checks the actual epic Git history and passing, complete ProPR reviews at the exact merged sub-PR heads. Direct edits, foreign changes, manual conflict resolutions, missing review evidence, and unavailable history are not credited. A high score alone is not proof. The limitations in the review name the credited sub-PRs and any remaining omissions. Only a fully covered result can clear the existing review gate; other merge requirements remain unchanged.
+
+This behavior is on by default. Change **Settings → AI models & reasoning → PR review context → Epic sub-PR review coverage**, set `epic_review_sub_pr_coverage` to `on` or `off` using the settings API or MCP `update_execution_settings`, or run `propr setting update epic_review_sub_pr_coverage off`. Disabling it restores the ordinary partial-review behavior.

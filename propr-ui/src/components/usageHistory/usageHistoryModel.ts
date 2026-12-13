@@ -51,6 +51,7 @@ const METRIC_LABELS: Record<string, string> = {
   weeklySonnet: 'Sonnet',
   weekly: 'Weekly',
   fiveHour: 'Session',
+  monthly: 'Monthly',
 };
 
 type SeriesNaming = Pick<AgentTankHistorySeries, 'key' | 'label' | 'model'>;
@@ -148,7 +149,12 @@ export function parseResetCountdown(text: string | undefined): number | null {
 export function currentPeriodStart(
   window: { until: number; periodMs: number },
   resetsIn?: string,
+  resetsAt?: string,
 ): number {
+  const absolute = resetsAt ? Date.parse(resetsAt) : Number.NaN;
+  if (Number.isFinite(absolute) && absolute >= window.until && absolute - window.until <= window.periodMs) {
+    return absolute - window.periodMs;
+  }
   const seconds = parseResetCountdown(resetsIn);
   if (seconds === null || seconds * 1000 > window.periodMs) return window.until - window.periodMs;
   return window.until + seconds * 1000 - window.periodMs;
@@ -190,7 +196,7 @@ export function toChartPoints(
   points: AgentTankHistoryPoint[],
   since: number,
   until: number,
-  currentPercent: number,
+  currentPercent?: number,
 ): ChartPoint[] {
   const plotted = points
     .map(point => ({ t: Date.parse(point.t), percent: point.percent }))
@@ -199,6 +205,6 @@ export function toChartPoints(
     .sort((a, b) => a.t - b.t);
   // Extend to now with the live value, so the line ends where the row's bar is.
   const last = plotted[plotted.length - 1];
-  if (!last || last.t < until) plotted.push({ t: until, percent: currentPercent });
+  if (currentPercent !== undefined && (!last || last.t < until)) plotted.push({ t: until, percent: currentPercent });
   return plotted;
 }

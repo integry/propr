@@ -30,7 +30,9 @@ export { estimateTokens, countTokens, getUsageStats, getDetailedUsageStats, getC
 export type { DetailedUsageStats, CachePricingMultipliers } from './utils/tokenCalculation.js';
 export { buildAnalysisSafetySuffix } from './agents/impl/utils/analysisPromptSafety.js';
 export { sanitizeAgentReport } from './agents/agentReportSanitizer.js';
-export { resolveEffectiveContextRepositories } from './agents/agentGitAccess.js';
+export type { GitHubTokenScope, RecordedGitHubTokenScope } from '@propr/shared';
+export { readGitHubTokenScopes } from './auth/githubTokenScopeStore.js';
+export { resolveEffectiveContextRepositories, mintEffectiveAgentToken } from './agents/agentGitAccess.js';
 export { formatResetTime, addModelSpecificDelay, parseResetTimeFromMessage, calculateNextRoundHourPlus2Minutes, formatRetryTime, hoursUntil } from './utils/scheduling.js';
 export { isGithubUserWhitelisted } from './utils/userWhitelist.js';
 export { filterCommentByAuthor, checkCommentTrigger, checkCommentIgnore } from './utils/commentFilters.js';
@@ -102,7 +104,7 @@ export type { PlanIssueSelectionAgent } from './config/planIssueDefaultSelection
 export { resolveConfiguredModel } from './config/configuredModel.js';
 export { resolveModelAlias, getDefaultModel, getPreferredModelForAgent, getModelShortName, getModelName, MODEL_ALIASES, MODEL_SHORT_NAMES, resolveLlmLabel, getOpenRouterId, getAgentTypeFromModel, resolveCustomLabel, getAllCustomLabels, findMatchingModel, resolveReviewModels, ReviewModelResolutionError, NoDefaultModelConfiguredError, UnknownAgentAliasError } from './config/modelAliases.js';
 export type { LlmLabelResolution, ReviewAssignment } from './config/modelAliases.js';
-export { CLAUDE_MODELS, CODEX_MODELS, ANTIGRAVITY_MODELS, OPENCODE_MODELS, VIBE_MODELS, PI_MODELS, ALL_MODELS, AGENT_MODELS, AGENT_DISPLAY, AGENT_DISPLAY_ORDER, MODEL_INFO_MAP, AGENT_DEFAULTS, typeBadgeColors } from './config/modelDefinitions.js';
+export { CLAUDE_MODELS, CODEX_MODELS, ANTIGRAVITY_MODELS, OPENCODE_MODELS, VIBE_MODELS, PI_MODELS, GROK_MODELS, ALL_MODELS, AGENT_MODELS, AGENT_DISPLAY, AGENT_DISPLAY_ORDER, MODEL_INFO_MAP, AGENT_DEFAULTS, typeBadgeColors } from './config/modelDefinitions.js';
 export type { AgentType as ModelAgentType, AgentDisplayInfo, ModelInfo } from './config/modelDefinitions.js';
 export { getEffectiveTokenLimit, getModelHardLimit, DEFAULT_CONTEXT_LEVEL, MIN_CONTEXT_LEVEL, MAX_CONTEXT_LEVEL, EFFECTIVE_MAX_RATIO, MODEL_LIMITS } from './config/modelLimits.js';
 export type { ContextLevel } from './config/modelLimits.js';
@@ -153,8 +155,21 @@ export {
     createWorker,
     shutdownQueue
 } from './queue/taskQueue.js';
+export { repositoryStorageLifecycle } from './storage/lifecycle.js';
+export { isDurableIssueTriggerStillCurrent, readDurableIssueTriggerWithdrawal } from './daemon/durableIssueDetection.js';
+export { guardIssueQueueMode, readIssueDispatchMode } from './queue/issueDispatchCutover.js';
+export { issueDispatchLedger, type DispatchOwnership } from './queue/issueDispatchLedger.js';
+export { currentDispatchProcessIdentity } from './queue/issueDispatchProcessProof.js';
+export { recoverInterruptedIssueDispatch, INTERRUPTED_ISSUE_TASK, type RecoveredIssueTaskEvidence } from './queue/issueDispatchRestart.js';
+export { installIssueDispatchPublication, kickIssueDispatchPublication } from './queue/issueDispatchPublication.js';
+export { consumeIssueDispatch, deliverIssueDispatches, DURABLE_ISSUE_JOB, type IssueDispatchEnvelope } from './queue/issueDispatchDelivery.js';
+export { githubDispatchIdentity, reserveIssueIngress } from './services/issueDispatchIngress.js';
+export { bindProjectedDispatchTask, reserveProjectedDispatch, settleProjectedDispatch } from './services/issueDispatchProjection.js';
+export { reconcileIssueDispatchEffects } from './services/issueDispatchRecovery.js';
 export {
     decideIssueDiskPressure,
+    deferIssueJobOnDiskPressure,
+    endIssueDiskPressureWait,
     issueDiskPressureMaxWaitMs,
     ISSUE_DISK_PRESSURE_RETRY_DELAYS_MS,
     type IssueDiskPressureWaitData,
@@ -555,6 +570,7 @@ export {
     getUserWhitelist,
     getBotUsername,
     detectBotUsername,
+    detectVerifiedBotUsername,
     loadReposFromConfig,
     loadSettingsFromConfig,
     loadAiPrimaryTagFromConfig,
@@ -563,6 +579,7 @@ export {
     reloadConfigs
 } from './daemon/configLoader.js';
 export { processDetectedIssue, fetchIssuesForRepo } from './daemon/issueDetection.js';
+export { claimLegacyPoll } from './daemon/pollingTriggerEvidence.js';
 
 // Agent abstraction exports
 export { AgentRegistry, getAgentRegistry, type AgentRegistryOperationalStatus } from './agents/AgentRegistry.js';
@@ -662,6 +679,8 @@ export { bundledProbeAgent } from './services/agentTankBundledSources.js';
 export { setLastKnownStore as setBundledLastKnownStore, type LastKnownStore as BundledLastKnownStore } from './services/agentTankBundledLastKnown.js';
 export type { BuildOpenCodePromptOptions, OpenCodeDockerArgsParams, OpenCodeEvent, ParsedOpenCodeOutput } from './agents/impl/openCodeUtils.js';
 export { VibeAgent, parseVibeConversationLog, parseVibeOutput } from './agents/impl/VibeAgent.js';
+export { grokStreamEvent } from './agents/impl/utils/grokOutput.js';
+export { GrokAgent } from './agents/impl/GrokAgent.js';
 export { PiAgent, parsePiConversationLog, parsePiOutput, isSuccessfulPiResult } from './agents/impl/PiAgent.js';
 export { buildPiCliArgs, buildPiDockerArgs } from './agents/impl/utils/piDockerArgsBuilder.js';
 export { buildPiAuthCheckDockerArgs, parsePiAuthCheckOutput } from './agents/impl/utils/piAuthCheck.js';
@@ -958,3 +977,15 @@ export {
     skipAgentIntake, readAgentIntakeSkips, clearAgentIntakeIssueSkips,
     type AgentIntakeBlocker, type AgentIntakeReadiness,
 } from './intake/agentIntakeReadiness.js';
+
+export { readTriggerApplicationEvidence } from './daemon/triggerApplicationEvidence.js';
+export { issueExecutionKnownStopped, observeIssueAgentInvocation, withIssueExecutionEvidence, type IssueExecutionEvidence } from './agents/runtime/issueExecutionEvidence.js';
+
+export { durablePlanSelectors } from './services/taskPlanning/durablePlanSelectors.js';
+export { prepareDurablePlan, publishDurablePlanPreparation, type DurablePlanPreparation } from './services/taskPlanning/durablePlanPreparation.js';
+
+export { checkPlannerTextSources } from './services/planning/plannerTextSources.js';
+export { PlannerTextSourceError } from './services/planning/planningErrors.js';
+
+export { pollIssueUpdates, pollPublishedIssueUpdates, type PollIssueBoundary } from './webhook/pollIssueUpdates.js';
+export { readIssueUpdates, orderIssueUpdates, resolveIssueUpdateOrder, isAuthorizedIssueUpdateComment, type IssueUpdateOrder, recordIssueUpdatePullRequest, directIssueUpdateToPullRequest, postIssueUpdateNotice, issueUpdateNoticeMarker, drainIssueUpdatesToPullRequest, retainIssueUpdateDrain, releaseIssueUpdateDrain, settleIssueUpdateRedirects, type IssueUpdate } from './webhook/issueUpdates.js';

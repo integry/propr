@@ -100,8 +100,8 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
   const inputRef = useRef<HTMLInputElement>(null);
   const { id: sessionId, status: sessionStatus, output, error: sessionError } = session ?? {};
   const loginError = requestError || sessionError;
-  // Antigravity's raw terminal treats LF as Ctrl+J and expects CR for Enter.
-  const enterKey = agent.type === 'antigravity' ? '\r' : '\n';
+  // Antigravity and Grok raw terminals treat LF as Ctrl+J and expect CR for Enter.
+  const enterKey = agent.type === 'antigravity' || agent.type === 'grok' ? '\r' : '\n';
 
   // Terminal output accumulates, so an earlier menu stays visible after the OAuth link arrives.
   const terminalKeysHint = agent.type === 'antigravity' && sessionStatus === 'running' && output
@@ -321,7 +321,7 @@ const AgentLoginSessionModal: React.FC<AgentLoginSessionModalProps> = ({ agent, 
               </p>
             </div>
           </div>
-          <span className={`ml-3 rounded-full border px-2.5 py-1 text-xs font-medium ${status.classes}`}>
+          <span className={`ml-3 shrink-0 whitespace-nowrap rounded-full border px-2.5 py-1 text-xs font-medium ${status.classes}`}>
             {status.label}
           </span>
         </div>

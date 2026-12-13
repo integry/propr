@@ -43,7 +43,8 @@ describe('agent bundle content files', () => {
                     ANTIGRAVITY_CLI_VERSION: AGENT_DEFAULT_VERSIONS.antigravity,
                     OPENCODE_CLI_VERSION: AGENT_DEFAULT_VERSIONS.opencode,
                     VIBE_CLI_VERSION: AGENT_DEFAULT_VERSIONS.vibe,
-                    PI_CLI_VERSION: AGENT_DEFAULT_VERSIONS.pi
+                    PI_CLI_VERSION: AGENT_DEFAULT_VERSIONS.pi,
+                    GROK_CLI_VERSION: AGENT_DEFAULT_VERSIONS.grok
                 }
             }
         ).trim();

@@ -104,7 +104,7 @@ const add = mock.fn(async (...args: [string, CommentJobData, JobsOptions]) => {
 });
 const queue = {
   add, client: Promise.resolve(redis), toKey: (type: string) => `bull:github-issue-processor:${type}`,
-  getActive: async () => state.existingJobs, getWaiting: async () => [], getDelayed: async () => [],
+  getJobs: async () => state.existingJobs, getActive: async () => state.existingJobs, getWaiting: async () => [], getDelayed: async () => [],
 };
 // A real BullMQ queue, on a real Redis server, that replaces the simulated queue and Redis while set.
 let liveQueue: object | null = null;
@@ -144,7 +144,7 @@ const request = mock.fn(async (route: string, options: { body?: string; issue_nu
   if (route.startsWith('GET') && route.includes('/pulls/')) return { data: { state: state.prState, head: { ref: 'acceptance' }, labels: [] } };
   if (route === 'GET /repos/{owner}/{repo}/issues/{issue_number}') {
     await state.onIssueRead?.();
-    return { data: { state: state.issueState, labels: state.issueLabels.map(name => ({ name })) } };
+    return { data: { id: 1014, state: state.issueState, labels: state.issueLabels.map(name => ({ name })) } };
   }
   if (route.includes('/labels')) return { data: await labelRequest(route, options as { name?: string; labels?: string[] }) };
   if (route.endsWith('/timeline')) {
@@ -236,7 +236,7 @@ beforeEach(async () => {
   for (const fn of [add, request, invalidate, startLoop, clearState, updateLabels, redis.rpush]) fn.mock.resetCalls();
 });
 
-const { closeConnection } = await import('@propr/core');
+const { closeConnection, db: daemonDb } = await import('@propr/core');
 const { up: submissionsTable } = await import('../../core/src/db/migrations/20260922000000_add_task_submissions.js');
 const { up: submissionIdentity } = await import('../../core/src/db/migrations/20260922010000_preserve_task_submission_identity.js');
 const { up: retryRequestStates } = await import('../../core/src/db/migrations/20261015080000_create_issue_retry_request_states.js');
@@ -246,6 +246,7 @@ const { createTaskRoutes, resolveFollowupThread } = await import('../routes/task
 const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
 await database.schema.createTable('tasks', table => {
   table.text('task_id').primary();
+  table.timestamp('created_at').defaultTo(database.fn.now());
   table.text('repository').notNullable();
   table.integer('issue_number').nullable();
   table.integer('pr_number').nullable();
@@ -258,6 +259,9 @@ await database.schema.createTable('task_history', table => {
   table.text('state').notNullable();
   table.text('timestamp').nullable();
 });
+const { up: dispatchSchema } = await import('../../core/src/db/migrations/20261211000000_create_issue_dispatch_ledger.js');
+await dispatchSchema(database);
+await dispatchSchema(daemonDb);
 await submissionsTable(database);
 await submissionIdentity(database);
 await retryRequestStates(database);

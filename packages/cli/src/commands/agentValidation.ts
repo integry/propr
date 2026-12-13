@@ -355,6 +355,10 @@ function evaluatePiAuthCheck(run: ExecResult, { piProvider }: { piProvider: stri
   };
 }
 
+// Never let an image entrypoint chown the operator's HOST_CLAUDE_DIR.
+// Starting unprivileged also protects users of older agent images.
+const CLAUDE_HOST_CONFIG_USER = ["--user", "1000:1000", "-e", "HOME=/home/node", "-e", "PROPR_HOST_CLAUDE_CLI=1"];
+
 /** Shared `docker run` prefix (ends with the image). */
 function baseArgs(
   image: string,
@@ -366,12 +370,12 @@ function baseArgs(
   return [
     "run", "--rm", "-i",
     "--security-opt", "no-new-privileges",
-    "--cap-add", "CHOWN",
+    ...(opts.agentType === "claude" ? ["--cap-drop", "CHOWN"] : ["--cap-add", "CHOWN"]),
     "--network", "bridge",
     // Start as root so the image entrypoints can chown the mounts and drop to
     // the node user — matching how @propr/core actually runs these images.
     // Running as the host user breaks sudo/chown/mkdir inside the containers.
-    "--user", "0:0",
+    ...(opts.agentType === "claude" ? CLAUDE_HOST_CONFIG_USER : ["--user", "0:0"]),
     "-v", `${workspaceDir}:${WORKSPACE}:rw`,
     "-v", `${hostDir}:${containerConfigPath}:${opts.configMode ?? "rw"}`,
     "-e", "GH_TOKEN",
@@ -519,6 +523,21 @@ const DESCRIPTORS: AgentValidationDescriptor[] = [
     containerConfigPath: "/home/node/.vibe",
     // Vibe has no interactive login flow here — it uses MISTRAL_API_KEY or a
     // pre-populated ~/.vibe — so loginArgs is intentionally omitted.
+  },
+  {
+    type: "grok",
+    imageKey: "agent",
+    hostDirKey: "hostGrokDir",
+    envKey: "HOST_GROK_DIR",
+    defaultHostDir: join(home, ".grok"),
+    hostBin: "grok",
+    hostInvocation: ({ prompt }) => ({ args: ["-p", prompt] }),
+    imageInvocation: ({ image, hostDir, workspaceDir }) => ({
+      args: [...baseArgs(image, hostDir, "/home/node/.grok", workspaceDir, { agentType: "grok" }), "grok", "-p", VALIDATION_PROMPT],
+    }),
+    versionArgs: ["grok", "--version"],
+    containerConfigPath: AGENT_LOGIN_DESCRIPTORS.grok.containerConfigPath,
+    loginArgs: [...AGENT_LOGIN_DESCRIPTORS.grok.command],
   },
   {
     type: "pi",
@@ -978,9 +997,9 @@ export function planAgentLogin(
   const dockerArgs = [
     "run", "--rm", "-it",
     "--security-opt", "no-new-privileges",
-    "--cap-add", "CHOWN",
+    ...(d.type === "claude" ? ["--cap-drop", "CHOWN"] : ["--cap-add", "CHOWN"]),
     "--network", "bridge",
-    "--user", "0:0",
+    ...(d.type === "claude" ? CLAUDE_HOST_CONFIG_USER : ["--user", "0:0"]),
     "-v", `${workspaceDir}:${WORKSPACE}:rw`,
     "-v", `${hostDir}:${d.containerConfigPath}:rw`,
     "-e", "GH_TOKEN",

@@ -9,6 +9,7 @@ import {
   type PendingSubagent,
   type TodoItem
 } from './liveDetailsCodexParser.js';
+import { isAntigravityStreamEnvelope } from '../services/redisOutputParserAntigravity.js';
 
 export interface ExecutionDetailRow { event_type: string; event_timestamp: string; content: string | null; is_error: number | boolean | null; tool_name: string | null; tool_input: string | null; metadata: string | null; }
 interface RawExecutionEvent {
@@ -110,6 +111,7 @@ function appendEventFromMetadata(row: ExecutionDetailRow, context: ClaudeMessage
     const rawEvent = JSON.parse(row.metadata) as RawExecutionEvent;
     if (appendModelSourceEvent(rawEvent, context)) return true;
     if (rawEvent.source === 'USER_EXPLICIT' || rawEvent.source === 'SYSTEM') return true;
+    if (appendAntigravityStreamEnvelope(rawEvent, context)) return true;
     if (appendMetadataMessageEvent(rawEvent, context)) return true;
     if (appendRawEventByType(rawEvent, row, context)) return true;
     if (appendCodexLifecycleEvent(rawEvent, context, pendingCommandStarts)) return true;
@@ -117,6 +119,21 @@ function appendEventFromMetadata(row: ExecutionDetailRow, context: ClaudeMessage
     console.error('[live-details] Failed to parse execution detail metadata:', error);
   }
   return false;
+}
+
+/**
+ * A raw agy stream-json envelope, as Antigravity goal attempts persisted their
+ * trace before it was stored Claude-shaped: the narration of an `agent_response`
+ * step and a result's response are text; every other envelope shows nothing.
+ */
+function appendAntigravityStreamEnvelope(rawEvent: unknown, context: ClaudeMessageContext): boolean {
+  if (!isAntigravityStreamEnvelope(rawEvent)) return false;
+  const update = rawEvent.event === 'step_update' ? rawEvent.step_update : undefined;
+  const text = update
+    ? (String(update.step_type).toUpperCase() === 'AGENT_RESPONSE' ? update.text_delta : undefined)
+    : rawEvent.event === 'result' ? rawEvent.result?.response : undefined;
+  if (typeof text === 'string' && text.trim()) context.events.push({ type: 'thought', content: text, timestamp: context.timestamp });
+  return true;
 }
 
 function appendMetadataMessageEvent(rawEvent: RawExecutionEvent, context: ClaudeMessageContext): boolean {
