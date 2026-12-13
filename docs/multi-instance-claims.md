@@ -78,6 +78,20 @@ blindly repeat a POST or remove a label of uncertain ownership. An unresolved
 request blocks handoff. One live claim does **not** guarantee exactly-once
 external effects.
 
+### Passive occurrence journal
+
+The [shadow journal](../packages/core/src/intake/sharedOccurrenceJournal.ts)
+records resolved label applications and issue comments (including PR
+conversation comments) in a separately provisioned SQLite store. It orders
+observations, not work: replay returns the first receipt, and a conflicting
+target requires reconciliation. Both observers must use the same store and
+canonical GitHub web hostname. An edit needs a stable edit identity; neither
+a timestamp nor a hash of the current text proves which edit occurred.
+
+This module is not connected to intake. It stores identifiers only, not the
+evidence needed to recover an action. A receipt must **not** acknowledge
+delivery, suppress a task, or authorize a launch or GitHub mutation.
+
 ### Rollout boundary
 
 Leave single-instance repositories on today's path with no coordination call.
