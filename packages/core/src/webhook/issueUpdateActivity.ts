@@ -9,10 +9,13 @@ import { githubDispatchIdentity } from '../services/issueDispatchIngress.js';
  * exact active receipt that owns those markers. This cannot start work or
  * restore labels; the worker independently verifies the timeline before both.
  */
-export async function activeIssueForUpdates({ issue, repository }: IssueCommentEvent | IssuesEvent, triggers: string[], time: number): Promise<boolean> {
+export async function activeIssueForUpdates({ issue, repository }: IssueCommentEvent | IssuesEvent, triggers: string[], time: number,
+    pendingHandoff: () => Promise<boolean>): Promise<boolean> {
     const labels = (issue.labels ?? []).map(label => label.name);
     const present = triggers.filter(label => labels.includes(label));
     if (present.some(label => !labels.includes(`${label}-done`) && !labels.includes(`${label}-cancelled`))) return true;
+    // A retained drain may bridge completion, not a removed or cancelled trigger.
+    if (await hasCompletionHandoff(triggers, labels, pendingHandoff)) return true;
     if (!Number.isSafeInteger(issue.id) || issue.id < 1) return false;
 
     const row = await currentRenewal(issue.id);
@@ -26,6 +29,10 @@ export async function activeIssueForUpdates({ issue, repository }: IssueCommentE
     if (!present.length) return data.pollingOnly === false && row.request_key.startsWith('plugin:comment:') && !!data.pluginCommand;
     if (!data.durableTriggerEventId || row.request_key !== `github-label:${data.durableTriggerEventId}` || !present.includes(data.triggeringLabel)) return false;
     return ownsReportedMarkers(data, labels);
+}
+
+async function hasCompletionHandoff(triggers: string[], labels: (string | undefined)[], pendingHandoff: () => Promise<boolean>) {
+    return triggers.some(label => labels.includes(`${label}-done`) && !labels.includes(`${label}-cancelled`)) && await pendingHandoff();
 }
 
 function ownsReportedMarkers(data: IssueJobData, labels: (string | undefined)[]): boolean {

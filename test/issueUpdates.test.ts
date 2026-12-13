@@ -31,6 +31,7 @@ function fixture() {
     const events = new Map<string, IssueUpdate>();
     const strings = new Map<string, string>();
     const hashes = new Map<string, Map<string, string>>();
+    const indexes = new Map<string, Map<string, number>>();
     const expiries = new Map<string, number>();
     const redirected: Array<[number, string]> = [];
     const clock = { now: Date.parse('2026-12-06T00:10:00Z') };
@@ -50,7 +51,7 @@ function fixture() {
         },
         async del(key: string) { expiries.delete(key); return Number(strings.delete(key)); },
         async eval(script: string, _keyCount: number, first: string, second: string, _score: number, value: string, ...rest: string[]) {
-            fail('eval');
+            if (!script.includes('zremrangebyscore')) fail('eval');
             if (script.includes('hsetnx')) {
                 // Snapshot retention: the drain hash and field must still hold the read version.
                 if (hashes.get(first)?.get(String(_score)) !== value) return -1;
@@ -59,6 +60,13 @@ function fixture() {
                 const [field, version] = rest;
                 if (map.has(field)) return 0;
                 map.set(field, version);
+                return 1;
+            }
+            if (script.includes('zremrangebyscore')) {
+                const index = indexes.get(first) ?? new Map<string, number>();
+                indexes.set(first, index);
+                for (const [field, expires] of index) if (expires <= Number(second)) index.delete(field);
+                index.set(value, Number(_score));
                 return 1;
             }
             if (script.includes('zadd')) {
@@ -83,8 +91,10 @@ function fixture() {
         async hset(hash: string, field: string, value: string) { fail('hset'); const map = hashes.get(hash) ?? new Map(); hashes.set(hash, map); map.set(field, value); return 1; },
         async hdel(hash: string, field: string) { return Number(hashes.get(hash)?.delete(field) ?? false); },
         async hgetall(hash: string) { return Object.fromEntries(hashes.get(hash) ?? []); },
+        async hmget(hash: string, ...fields: string[]) { return fields.map(field => hashes.get(hash)?.get(field) ?? null); },
         async zrangebyscore(_key: string, min: number) {
             fail('zrangebyscore');
+            if (_key.endsWith(':draining')) return [...(indexes.get(_key) ?? [])].filter(([, expires]) => expires >= min).map(([field]) => field);
             return [...events.values()].filter(update => update.time >= min).sort((a, b) => a.time - b.time).map(update => JSON.stringify(update));
         },
     } as unknown as Parameters<typeof readIssueUpdates>[0];
@@ -134,6 +144,44 @@ test('bots, formatting-only edits, ignored markers and users without write right
     assert.equal((await processIssueUpdate(comment(sender, 'NO-RUN ignore this'), 'ignore', deps) as { reason: string }).reason, 'ignore_keyword');
     assert.equal((await processIssueUpdate(comment({ login: 'visitor', type: 'User' }), 'visitor', deps) as { reason: string }).reason, 'filtered_author');
     assert.equal((await readIssueUpdates(redis, target, since)).length, 0);
+});
+
+test('only live drains for this completed issue and update boundary bridge a missing pointer', async () => {
+    const { redis, deps } = fixture();
+    const done = comment(sender, 'Add a usage example.', ['AI-done']);
+    const after = Date.parse(done.comment.created_at) + 1000;
+    await retainIssueUpdateDrain(redis, { ...target, number: 73 }, { branch: 'other', since, applied: [] });
+    await retainIssueUpdateDrain(redis, target, { branch: 'later', since: after, applied: [] });
+    await retainIssueUpdateDrain(redis, target, { branch: 'expired', since, applied: [], owedAt: Date.now() - 86_401_000 });
+    assert.equal(await processIssueUpdate(done, 'not-covered', deps), null);
+    await retainIssueUpdateDrain(redis, target, { branch: 'live', since, applied: [] });
+    for (const labels of [[], ['AI-cancelled'], ['AI-done', 'AI-cancelled']]) {
+        assert.equal(await processIssueUpdate(comment(sender, 'Documentation', labels), 'inactive', deps), null);
+    }
+    assert.equal((await processIssueUpdate(done, 'no-write', { ...deps, mayWrite: async () => false }))?.status, 'ignored');
+    assert.equal((await processIssueUpdate(done, 'filtered', { ...deps, authorAllowed: () => false }))?.status, 'ignored');
+    assert.equal((await processIssueUpdate(comment(sender, 'NO-RUN', ['AI-done']), 'ignored', deps))?.status, 'ignored');
+    assert.deepEqual(await readIssueUpdates(redis, target, since), []);
+    assert.equal((await processIssueUpdate(done, 'covered', deps))?.status, 'accepted');
+    await releaseIssueUpdateDrain(redis, target, 'live');
+    assert.equal(await processIssueUpdate(edit(['AI-done']), 'released', deps), null, 'the index alone is not evidence');
+    assert.equal((await readIssueUpdates(redis, target, since)).length, 1);
+});
+
+test('intake rechecks the PR when the sweep publishes and releases during a completed issue lookup', async () => {
+    const { redis, deps, redirected } = fixture();
+    const done = edit(['AI-done']);
+    await retainIssueUpdateDrain(redis, target, { branch: 'docs', since, applied: [] });
+    const read = redis.hmget.bind(redis);
+    const racingRedis = {
+        ...redis,
+        async hmget(...args: Parameters<typeof redis.hmget>) {
+            await settleIssueUpdateRedirects(redis, { findPullRequest: async () => 85, route: deps.routeToPullRequest });
+            return read(...args);
+        },
+    } as typeof redis;
+    assert.equal((await processIssueUpdate(done, 'concurrent', { ...deps, redis: racingRedis }))?.status, 'accepted');
+    assert.deepEqual(redirected, [[85, identifyIssueUpdate(done)?.id]]);
 });
 
 test('a later issue comment goes to the existing PR rather than starting another task', async () => {

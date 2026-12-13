@@ -7,6 +7,8 @@ import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import { githubWritePermission } from '../plugins/pluginCommands.js';
 import { checkCommentIgnore, filterCommentByAuthor } from '../utils/commentFilters.js';
 import { activeIssueForUpdates } from './issueUpdateActivity.js';
+import { ISSUE_UPDATE_DRAINS_KEY, ISSUE_UPDATE_PENDING_DRAIN_SECONDS, ISSUE_UPDATE_RETENTION_SECONDS as WEEK, pendingIssueHandoff, retainIndexedDrain } from './issueUpdateHandoff.js';
+export { ISSUE_UPDATE_DRAINS_KEY, ISSUE_UPDATE_PENDING_DRAIN_SECONDS };
 import type { DeliveryDisposition } from '../intake/routingWebSocketProtocol.js';
 
 export type IssueUpdateTarget = { repoOwner: string; repoName: string; number: number };
@@ -28,9 +30,8 @@ export type IssueUpdate = {
      */
     deliveryId?: string;
 };
-type UpdateStore = Pick<Redis, 'eval' | 'zrangebyscore' | 'get' | 'set' | 'del' | 'hset' | 'hdel' | 'hgetall'>;
+type UpdateStore = Pick<Redis, 'eval' | 'zrangebyscore' | 'get' | 'set' | 'del' | 'hset' | 'hdel' | 'hgetall' | 'hmget'>;
 type IssueEvent = IssueCommentEvent | IssuesEvent;
-const WEEK = 7 * 24 * 60 * 60;
 const key = (scope: IssueUpdateTarget) => `issue-updates:v1:${scope.repoOwner.toLowerCase()}/${scope.repoName.toLowerCase()}#${scope.number}`;
 // Record for every unfinished execution and atomically report any published PR.
 // A sibling's PR must not hide the update from executions still running (a
@@ -56,8 +57,6 @@ return redis.call('hsetnx', KEYS[2], ARGV[3], ARGV[4])`;
 
 /** Redirections owed to an opened PR, retried by the sweep until routing settles. */
 export const ISSUE_UPDATE_REDIRECTS_KEY = 'issue-updates:v1:redirects';
-/** Final drains whose PR pointer or pending updates have not yet been durably handed to the redirect sweep. */
-export const ISSUE_UPDATE_DRAINS_KEY = 'issue-updates:v1:drains';
 const SENT = 'sent';
 /**
  * How long a router may hold a notice claim. It covers two GitHub requests and
@@ -357,7 +356,8 @@ export async function processIssueUpdate(payload: IssueEvent, correlationId: str
     const actorType = sender?.type ?? '';
     if (!isHumanActor(update, actorType)) return null;
     const pr = Number(await deps.redis.get(`${key(target)}:pr`));
-    const active = async () => activeIssueForUpdates(payload, await (deps.triggers ?? loadPrimaryProcessingLabels)(), update.time);
+    const active = async () => activeIssueForUpdates(payload, await (deps.triggers ?? loadPrimaryProcessingLabels)(), update.time,
+        () => pendingIssueHandoff(deps.redis, key(target), update.time));
     if (!pr && !await active()) return null;
     const rejected = await rejectUnauthorizedUpdate(update, target, { actorType, correlationId }, deps);
     if (rejected) return rejected;
@@ -434,11 +434,6 @@ export async function directIssueUpdateToPullRequest(redis: UpdateStore, target:
 type DrainObligation = { target: IssueUpdateTarget; pr?: number; branch?: string; since: number; applied: string[]; owedAt: number };
 const drainField = (target: IssueUpdateTarget, pr: number) => `${key(target)}|pr:${pr}`;
 const pendingDrainField = (target: IssueUpdateTarget, branch: string) => `${key(target)}|branch:${branch}`;
-/**
- * How long a drain retained before its PR was opened waits for a PR to appear
- * on its branch. It outlasts post-processing; afterwards no PR is expected.
- */
-export const ISSUE_UPDATE_PENDING_DRAIN_SECONDS = 24 * 60 * 60;
 
 /**
  * Retains the final drain before post-processing can open a PR for `branch`,
@@ -449,7 +444,7 @@ export const ISSUE_UPDATE_PENDING_DRAIN_SECONDS = 24 * 60 * 60;
 export async function retainIssueUpdateDrain(redis: UpdateStore, target: IssueUpdateTarget,
     drain: { branch: string; since: number; applied: Iterable<string>; owedAt?: number }): Promise<void> {
     const obligation: DrainObligation = { target, branch: drain.branch, since: drain.since, applied: [...drain.applied], owedAt: drain.owedAt ?? Date.now() };
-    await redis.hset(ISSUE_UPDATE_DRAINS_KEY, pendingDrainField(target, drain.branch), JSON.stringify(obligation));
+    await retainIndexedDrain(redis, key(target), pendingDrainField(target, drain.branch), JSON.stringify(obligation));
 }
 
 /** Releases a drain retained for a branch on which no PR was opened. */
@@ -470,7 +465,7 @@ export async function drainIssueUpdatesToPullRequest(redis: UpdateStore, target:
     const field = drainField(target, drain.pr);
     const obligation: DrainObligation = { target, pr: drain.pr, since: drain.since, applied: [...drain.applied], owedAt: drain.owedAt ?? Date.now() };
     const version = JSON.stringify(obligation);
-    await redis.hset(ISSUE_UPDATE_DRAINS_KEY, field, version);
+    await retainIndexedDrain(redis, key(target), field, version);
     const unhandled = await publishDrain(redis, target, { ...obligation, pr: drain.pr }, async update => {
         await redis.hset(ISSUE_UPDATE_REDIRECTS_KEY, obligationField(target, update, drain.pr),
             JSON.stringify({ target, pr: drain.pr, update, owedAt: obligation.owedAt } satisfies RedirectObligation));

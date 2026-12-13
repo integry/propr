@@ -93,32 +93,59 @@ const { executeWorktreeOperations } = await import('../src/jobs/issueJob/worktre
 const { performFinalValidation } = await import('../src/jobs/issueJobPostProcessing.js');
 
 for (const scenario of ['normal', 'found', 'recreated', 'uncertain'] as const) {
-    test(`late updates reach the published pull request exactly once: ${scenario}`, async () => {
-        outcome = scenario;
-        await redis.flushall();
-        labels = ['AI', 'AI-processing'];
-        arrivals.length = notices.length = 0;
-        const result = await executeWorktreeOperations({
-            job: { updateProgress: noOp, timestamp: issueRef.issueUpdatesSince }, context, octokit, currentIssueData,
-            repoValidation: { isValid: true }, githubToken: { token: 'fixture' },
-        } as never);
-        if (scenario !== 'normal') assert.equal(await redis.hlen(journal.ISSUE_UPDATE_DRAINS_KEY), 1, 'validation still owns the branch drain');
-        const final = await performFinalValidation({ ...context, ...result, octokit, repoValidation: { isValid: true }, currentIssueData } as never);
-        const pr = scenario === 'normal' ? 88 : 89;
-        const ids = scenario === 'normal' ? [77, 78, 79] : scenario === 'uncertain' ? [77] : [77, 78];
-        assert.deepEqual(arrivals, ids.map(() => 'accepted'));
-        if (scenario !== 'uncertain') {
-            assert.equal(final?.pr?.number, pr);
-            assert.deepEqual(labels, ['AI-done']);
+    for (const fault of ['none', 'pointer', 'retention'] as const) {
+        if (scenario === 'uncertain' && fault !== 'none') continue;
+        test(`late updates reach the published pull request exactly once: ${scenario}, fault=${fault}`, async t => {
+            let interrupted = false;
+            const evalRedis = redis.eval.bind(redis);
+            const hset = redis.hset.bind(redis);
+            // Keep the write unavailable until after AI-done and assignment, not just for one retry.
+            if (fault === 'pointer') t.mock.method(redis, 'eval', async (...args: Parameters<typeof redis.eval>) => {
+                if (args[2] === 'issue-updates:v1:example/widgets#42:pr') {
+                    interrupted = true;
+                    throw new Error('simulated pointer interruption');
+                }
+                return evalRedis(...args);
+            });
+            if (fault === 'retention') t.mock.method(redis, 'hset', async (...args: Parameters<typeof redis.hset>) => {
+                if (args[0] === journal.ISSUE_UPDATE_DRAINS_KEY && String(args[1]).includes('|pr:')) {
+                    interrupted = true;
+                    throw new Error('simulated PR drain interruption');
+                }
+                return hset(...args);
+            });
+            outcome = scenario;
+            await redis.flushall();
+            labels = ['AI', 'AI-processing'];
+            arrivals.length = notices.length = 0;
+            const result = await executeWorktreeOperations({
+                job: { updateProgress: noOp, timestamp: issueRef.issueUpdatesSince }, context, octokit, currentIssueData,
+                repoValidation: { isValid: true }, githubToken: { token: 'fixture' },
+            } as never);
+            if (scenario !== 'normal') assert.equal(await redis.hlen(journal.ISSUE_UPDATE_DRAINS_KEY), 1, 'validation still owns the branch drain');
+            const final = await performFinalValidation({ ...context, ...result, octokit, repoValidation: { isValid: true }, currentIssueData } as never);
+            const pr = scenario === 'normal' ? 88 : 89;
+            const ids = scenario === 'normal' ? [77, 78, 79] : scenario === 'uncertain' ? [77] : [77, 78];
+            assert.deepEqual(arrivals, ids.map(() => 'accepted'));
+            if (scenario !== 'uncertain') {
+                assert.equal(final?.pr?.number, pr);
+                assert.deepEqual(labels, ['AI-done']);
+                if (fault === 'none') assert.equal(await redis.hlen(journal.ISSUE_UPDATE_DRAINS_KEY), 0);
+                else {
+                    assert.ok(interrupted);
+                    assert.equal(await redis.get('issue-updates:v1:example/widgets#42:pr'), null);
+                    assert.ok(await redis.hlen(journal.ISSUE_UPDATE_DRAINS_KEY));
+                }
+            }
+            t.mock.restoreAll();
+            // A missing response to the retry can leave the PR visible to the sweep only.
+            for (let run = 0; run < 2; run++) {
+                await journal.settleIssueUpdateRedirects(redis, { findPullRequest: async () => pr, route });
+            }
+            assert.equal(await redis.get('issue-updates:v1:example/widgets#42:pr'), String(pr));
+            assert.deepEqual(notices, ids.map(id => [pr, id]));
             assert.equal(await redis.hlen(journal.ISSUE_UPDATE_DRAINS_KEY), 0);
-        }
-        // A missing response to the retry can leave the PR visible to the sweep only.
-        for (let run = 0; run < 2; run++) {
-            await journal.settleIssueUpdateRedirects(redis, { findPullRequest: async () => pr, route });
-        }
-        assert.equal(await redis.get('issue-updates:v1:example/widgets#42:pr'), String(pr));
-        assert.deepEqual(notices, ids.map(id => [pr, id]));
-        assert.equal(await redis.hlen(journal.ISSUE_UPDATE_DRAINS_KEY), 0);
-        assert.equal(await redis.hlen(journal.ISSUE_UPDATE_REDIRECTS_KEY), 0);
-    });
+            assert.equal(await redis.hlen(journal.ISSUE_UPDATE_REDIRECTS_KEY), 0);
+        });
+    }
 }
