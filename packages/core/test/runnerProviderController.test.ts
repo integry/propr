@@ -6,7 +6,7 @@ import {
 } from '@propr/shared';
 import { createFakeRunnerProvider, createTestPluginContext, type FakeRunnerProvider } from '../../plugins/testing/index.js';
 import { up as machinesMigration } from '../src/db/migrations/20261213000000_create_runner_provider_machines.js';
-import { RunnerProviderController, DESTROY_FAILURE_NOTICE_AFTER, type EnrolledMachineRunner } from '../src/runners/providers/runnerProviderController.js';
+import { RunnerProviderController, DESTROY_FAILURE_NOTICE_AFTER, PROVISION_MAX_ATTEMPTS, type EnrolledMachineRunner } from '../src/runners/providers/runnerProviderController.js';
 import type { ProviderMachine } from '../src/runners/providers/runnerProviderMachines.js';
 import { providerRunnerRefusal, runnerProviderPriceSource, setRunnerProviderController, setRunnerProviderManifests } from '../src/runners/providers/runnerProviders.js';
 import { setAgentRunnerDefinitions } from '../src/agents/runtime/runtimeSelection.js';
@@ -581,6 +581,94 @@ test('a provider switch during a provision lease cannot lose the machine or retr
   assert.equal(next.calls.some(c => c.role !== 'list'), false);
   assert.equal(h.tokens.length, 1);
   assert.equal((await second.store.get(machine.provisioningId))?.state, 'destroyed');
+});
+
+for (const outcome of ['success', 'lost reply'] as const) {
+  test(`removing a runner while provision is in flight keeps both slots through cleanup (${outcome})`, async t => {
+    const h = await harness(t, { definitions: [definition({ minWarm: 1, maxMachines: 1 })] });
+    let open!: () => void;
+    const gate = new Promise<void>(resolve => { open = resolve; });
+    if (outcome === 'lost reply') {
+      h.fake.loseNextProvisionReply();
+      h.fake.failNext('list'); // The original worker cannot recover the id on its last list.
+    }
+    const provision = h.fake.handlers.provision;
+    h.fake.handlers.provision = async (input, ctx) => { await gate; return provision(input, ctx); };
+    const first = h.controller.tick();
+    await until(() => h.invocations.some(i => i.handler === 'provision'), 'the in-flight call');
+    h.definitions.length = 0;
+    const second = h.restart();
+    const [machine] = await second.store.live();
+    try {
+      await second.tick();
+      const pending = await second.store.get(machine.provisioningId);
+      assert.equal(pending?.state, 'provisioning');
+      assert.deepEqual([pending.slot, pending.instanceSlot, pending.nextAttemptAt], [0, 0, machine.nextAttemptAt]);
+      assert.equal(h.fake.calls.some(c => c.role === 'destroy'), false);
+      assert.deepEqual(h.retired, []);
+    } finally { open(); await first; }
+
+    const [machineId] = h.fake.machines.keys();
+    assert.ok(machineId);
+    const settled = await second.store.get(machine.provisioningId);
+    assert.equal(settled?.machineId, outcome === 'success' ? machineId : null);
+    if (settled?.nextAttemptAt) h.clock.now = settled.nextAttemptAt;
+    h.fake.failNext('destroy');
+    await second.tick();
+    const [retry] = await second.store.live();
+    assert.equal(retry.state, 'destroying');
+    assert.equal(retry.destroyReason, 'runner_removed');
+    assert.deepEqual([retry.slot, retry.instanceSlot], [0, 0]);
+    assert.deepEqual(h.retired, []);
+    assert.deepEqual(h.fake.calls.find(c => c.role === 'destroy')?.input, {
+      kind: 'runner_destroy', provider: 'vm', provisioningId: machine.provisioningId,
+      machineId: settled!.machineId, settings: { size: 'small', region: 'eu' }, attempt: 1,
+    });
+    h.clock.now = retry.nextAttemptAt!;
+    await h.restart().tick();
+    assert.equal(h.fake.machines.size, 0);
+    assert.equal(h.tokens.length, 1);
+    assert.deepEqual(h.retired, [machine.runnerId]);
+    const done = await h.controller.store.get(machine.provisioningId);
+    assert.deepEqual([done?.state, done?.slot, done?.instanceSlot], ['destroyed', null, null]);
+  });
+}
+
+test('a stale destroy cannot beat a new provision lease, but removal cleans up after a lost worker', async t => {
+  const h = await harness(t, { definitions: [] });
+  const machine = await h.controller.store.reserve({
+    runner: 'cloud', pluginId: 'acme-cloud', providerId: 'vm', mode: 'host', settings: {}, maxMachines: 1, instanceMax: 1,
+  });
+  assert.ok(machine);
+  const deadline = h.clock.now + 120_000;
+  assert.ok(await h.controller.store.takeProvisionAttempt(machine, deadline));
+  // Each decision was made from the same pre-lease snapshot on another worker.
+  for (const reason of ['join_timeout', 'revoked', 'runner_removed'] as const) await h.controller.destroy(machine, reason);
+  h.clock.now = deadline - 1;
+  await h.restart().tick();
+  assert.equal(h.invocations.length, 0);
+  assert.equal((await h.controller.store.get(machine.provisioningId))?.state, 'provisioning');
+  h.clock.now = deadline;
+  await h.controller.tick();
+  assert.equal((await h.controller.store.get(machine.provisioningId))?.state, 'destroyed');
+  assert.equal(h.fake.calls.filter(c => c.role === 'destroy').length, 1);
+});
+
+test('a final failed provision retires immediately without waiting for another provision lease', async t => {
+  const h = await harness(t, { definitions: [definition({ minWarm: 1, maxMachines: 1 })] });
+  h.fake.fail('provision');
+  await h.controller.tick();
+  const [machine] = await h.controller.store.live();
+  for (let attempt = 2; attempt <= PROVISION_MAX_ATTEMPTS; attempt++) {
+    h.clock.now = (await h.controller.store.get(machine.provisioningId))!.nextAttemptAt!;
+    if (attempt === PROVISION_MAX_ATTEMPTS) h.definitions[0] = definition();
+    await h.controller.tick();
+  }
+  const done = await h.controller.store.get(machine.provisioningId);
+  assert.equal(done?.state, 'destroyed');
+  assert.equal(done.destroyReason, 'provision_failed');
+  assert.equal(done.provisionAttempts, PROVISION_MAX_ATTEMPTS);
+  assert.deepEqual(h.retired, [machine.runnerId]);
 });
 
 test('a waiter rechecks a disabled runner when a machine joins', async t => {

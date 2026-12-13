@@ -44,7 +44,7 @@ import {
 } from '@propr/shared';
 import logger from '../../utils/logger.js';
 import {
-    LIVE_PROVIDER_MACHINE_STATES, ProviderMachineStore, newMachineRunnerId,
+    ProviderMachineStore, newMachineRunnerId,
     type ProviderMachine, type ProviderMachineDestroyReason,
 } from './runnerProviderMachines.js';
 import { ProviderMachineLiveness, runnerConnected } from './runnerProviderLiveness.js';
@@ -222,7 +222,7 @@ export class RunnerProviderController {
             if (!belongsToProvider(machine, target)) {
                 // Let any run or in-flight provision finish, but never retry, inspect or place
                 // this machine through the replacement service.
-                if (machine.state !== 'destroying' && await this.store.markReplacedDestroying(machine.provisioningId, this.lapseMs)) {
+                if (machine.state !== 'destroying' && await this.store.markDestroying(machine.provisioningId, 'runner_removed', this.lapseMs)) {
                     await this.destroyMarked(machine, 'runner_removed');
                 }
                 continue;
@@ -405,11 +405,9 @@ export class RunnerProviderController {
     private async provisionFailed(machine: ProviderMachine, attempt: number, error: string): Promise<void> {
         const now = this.now();
         logger.warn({ runner: machine.runner, provisioningId: machine.provisioningId, attempt, error }, '[runner-providers] Provision failed');
-        await this.store.transition(machine.provisioningId, ['provisioning'], { last_error: clipError(error), last_error_at: now, next_attempt_at: now + providerRetryDelayMs(attempt) });
-        if (attempt >= PROVISION_MAX_ATTEMPTS) {
-            const current = await this.store.get(machine.provisioningId);
-            if (current) await this.destroy(current, 'provision_failed', error);
-        }
+        const retryAt = attempt >= PROVISION_MAX_ATTEMPTS ? null : now + providerRetryDelayMs(attempt);
+        const updated = await this.store.failProvisionAttempt(machine.provisioningId, attempt, clipError(error), retryAt);
+        if (updated && retryAt === null) await this.destroyMarked(machine, 'provision_failed', error);
     }
 
     /** Adopt the machine `list` reports for this provisioning id (an earlier attempt's lost result). */
@@ -439,8 +437,7 @@ export class RunnerProviderController {
     async destroy(machine: ProviderMachine, reason: ProviderMachineDestroyReason, detail?: string): Promise<void> {
         if (machine.state === 'destroyed') return;
         if (machine.state !== 'destroying') {
-            const from = LIVE_PROVIDER_MACHINE_STATES.filter(state => state !== 'destroying');
-            if (!await this.store.transition(machine.provisioningId, from, { state: 'destroying', destroy_reason: reason, next_attempt_at: null })) return;
+            if (!await this.store.markDestroying(machine.provisioningId, reason)) return;
             await this.destroyMarked(machine, reason, detail);
             return;
         }

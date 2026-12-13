@@ -224,23 +224,35 @@ export class ProviderMachineStore {
     }
 
     /**
-     * Retire a replaced provider's machine after its last run. Lock the same row
-     * claim() updates before testing claims, so an overlapping claim either wins
-     * and drains or sees 'destroying'. A provision lease may still create a
-     * billable machine: wait for its result or expiry before invoking destroy.
+     * A provision lease can still create a billable machine. Check the current
+     * row under lock, not the caller's snapshot, before any worker can destroy
+     * by provisioning id and release the slots. A replacement additionally
+     * drains claims under the same lock as claim(); explicit removal does not.
      */
-    async markReplacedDestroying(provisioningId: string, lapseMs: number): Promise<boolean> {
+    async markDestroying(provisioningId: string, reason: ProviderMachineDestroyReason, drainClaimsMs?: number): Promise<boolean> {
         return this.database.transaction(async trx => {
             const key = { provisioning_id: provisioningId };
             const row = await trx<MachineRow>('runner_provider_machines').where(key).forUpdate().first('state', 'next_attempt_at');
             if (!row || row.state === 'destroying' || row.state === 'destroyed') return false;
             const now = this.now();
             if (row.state === 'provisioning' && Number(row.next_attempt_at) > now) return false;
-            if (await trx('runner_provider_claims').where(key).where('renewed_at', '>=', now - lapseMs).first('claim_id')) return false;
+            if (drainClaimsMs !== undefined && await trx('runner_provider_claims').where(key).where('renewed_at', '>=', now - drainClaimsMs).first('claim_id')) return false;
             const updated = await trx('runner_provider_machines').where({ ...key, state: row.state })
-                .update({ state: 'destroying', destroy_reason: 'runner_removed', next_attempt_at: null, updated_at: now });
+                .update({ state: 'destroying', destroy_reason: reason, next_attempt_at: null, updated_at: now });
             return updated === 1;
         });
+    }
+
+    /** Only the current attempt may release its lease, handing a final failure straight to destroy. */
+    async failProvisionAttempt(provisioningId: string, attempt: number, error: string | null, retryAt: number | null): Promise<boolean> {
+        const now = this.now();
+        const updated = await this.database('runner_provider_machines')
+            .where({ provisioning_id: provisioningId, state: 'provisioning', provision_attempts: attempt })
+            .update({
+                last_error: error, last_error_at: now, updated_at: now, next_attempt_at: retryAt,
+                ...(retryAt === null ? { state: 'destroying', destroy_reason: 'provision_failed' } : {}),
+            });
+        return updated === 1;
     }
 
     /**
