@@ -244,3 +244,45 @@ test('another recovery cannot revive a stopped incarnation, but can elect its ca
     assert.equal(await settleShadowLane(first, expired, complete), false);
     assert.equal(await settleShadowLane(second, fresh, complete), true);
 });
+
+test('a concurrent reader blocking commit cannot leak uncommitted ownership into the pool', async t => {
+    const { first, second, prior, facts } = await inFlight(t);
+    await Promise.all([first, second].map(db => db.raw('PRAGMA busy_timeout = 0')));
+    await second.transaction(async reader => {
+        await reader('shadow_pr_owners').select('*');
+        assert.equal(await recoverShadowPR(first, prior, facts, recovery), null);
+    });
+    for (const db of [first, second]) {
+        assert.equal((await db('shadow_pr_owners').first()).instance, prior.instance);
+    }
+    assert.ok(await recoverShadowPR(first, prior, facts, recovery));
+});
+
+test('outer rollback leaves the old attempt current and fences a provisional replacement', async t => {
+    const { first, second, prior, facts } = await inFlight(t);
+    const escaped: ShadowReservation[] = [];
+    await assert.rejects(first.transaction(async trx => {
+        const attempt = await recoverShadowPR(trx, prior, facts, recovery);
+        assert.ok(attempt);
+        escaped.push(attempt);
+        throw new Error('simulated crash');
+    }), /simulated crash/);
+    const current = await recoverShadowPR(second, prior, facts, recovery);
+    assert.ok(current);
+    assert.equal(current.epoch, escaped[0].epoch);
+    assert.notEqual(current.nonce, escaped[0].nonce);
+    assert.equal(await settleShadowLane(first, { ...escaped[0], expires: current.expires }, complete), false);
+    assert.equal(await settleShadowLane(second, current, complete), true);
+});
+
+test('a stale report for a retired peer cannot starve the next eligible successor', async t => {
+    const { first, second, prior, facts, head } = await inFlight(t);
+    const winner = await recoverShadowPR(first, prior, facts, recovery);
+    assert.ok(winner);
+    await first('shadow_reservations').where({ epoch: winner.epoch }).update({ expires: 2 });
+    const after = await recoverShadowPR(second, { ...winner, expires: 2 }, {
+        ...facts, owner: { instance: winner.instance, incarnation: winner.incarnation },
+        peers: [...facts.peers, ...snapshot(head, 'C').peers],
+    }, recovery);
+    assert.equal(after?.instance, 'C');
+});

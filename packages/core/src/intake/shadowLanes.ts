@@ -148,11 +148,18 @@ export async function recoverShadowPR(
     // excluding the failed incarnation from selection.
     const policy = { ...structuredClone(snapshot), owner: null, state: 'idle' as const };
     if (compareShadowOwnership(active, policy).outcome !== 'candidate') return null;
-    policy.peers = policy.peers.filter(p => p.instance !== active.instance || p.incarnation !== active.incarnation);
+    // A stale peer list can still include stopped incarnations. Skip them
+    // before comparing candidates; the write also rechecks the winner.
+    const stopped = await db(TABLE).where({ lane: active.lane, superseded: true })
+        .select('instance', 'incarnation');
+    stopped.push(active);
+    policy.peers = policy.peers.filter(p => !stopped.some(
+        old => old.instance === p.instance && old.incarnation === p.incarnation,
+    ));
     const next = compareShadowOwnership(active, policy);
     if (next.outcome !== 'candidate' || !validIdentity(next)) return null;
 
-    return db.transaction(async trx => {
+    return recoveryTransaction(db, async trx => {
         // Write first: settlement or another recovery may have won the race.
         const retired = await trx(TABLE).where(active).whereRaw('expires <= unixepoch()')
             .whereExists(trx('shadow_pr_owners').where({
@@ -169,10 +176,35 @@ export async function recoverShadowPR(
         const replacement = await reserveShadowLane(trx, active, policy);
         if (!replacement) throw new Error('Failed to re-reserve shadow PR occurrence');
         return replacement;
-    }).catch((error: unknown) => {
-        // Two synchronous SQLite connections on the same event loop cannot
-        // wait on one another. Contention is a hold, never a second winner.
+    });
+}
+
+/**
+ * A reader can block SQLite COMMIT even after all writes succeeded. Knex
+ * rejects the transaction in that case, but SQLite keeps it open. Pin the
+ * connection until rollback so no later observer sees uncommitted ownership.
+ */
+async function recoveryTransaction(
+    db: Knex, run: (trx: Knex.Transaction) => Promise<ShadowReservation | null>,
+): Promise<ShadowReservation | null> {
+    // An outer transaction owns its own commit. Only use a savepoint there.
+    if (db.isTransaction) return db.transaction(run);
+    const connection = await db.client.acquireConnection();
+    try {
+        return await db.transaction(run, { connection });
+    } catch (error) {
+        if (connection.inTransaction) {
+            try {
+                connection.exec('ROLLBACK');
+            } catch (rollbackError) {
+                // Knex discards this connection rather than lending it again.
+                connection.__knex__disposed = rollbackError;
+                throw rollbackError;
+            }
+        }
         if (error instanceof Error && 'code' in error && error.code === 'SQLITE_BUSY') return null;
         throw error;
-    });
+    } finally {
+        await db.client.releaseConnection(connection);
+    }
 }
