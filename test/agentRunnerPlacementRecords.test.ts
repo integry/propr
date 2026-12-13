@@ -116,3 +116,22 @@ test('a launch on a single runner replaces a runner an earlier listed placement 
         await database.destroy();
     }
 });
+
+test('a run that spilled records the runner it waited on and for how long', async () => {
+    const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+    try {
+        await database.schema.createTable('tasks', table => { table.string('task_id').primary(); });
+        await database.schema.createTable('llm_executions', table => { table.increments('id'); });
+        await database.schema.createTable('task_history', table => {
+            table.increments('history_id'); table.string('task_id'); table.string('state'); table.string('timestamp'); table.text('reason'); table.text('metadata');
+        });
+        await addAgentRunnerColumns(database);
+        await database('tasks').insert({ task_id: 'task-2' });
+        await recordTaskAgentRunner('task-2', 'sprites', { run: 'r', skipped: [], spilled: { from: 'gpu-box', afterMs: 90_400 } }, database);
+        const [event] = await database('task_history').where({ task_id: 'task-2' });
+        assert.equal(event.reason, 'Agent run placed on runner sprites; spilled from gpu-box after waiting 1m 30s');
+        assert.deepEqual(JSON.parse(event.metadata).agentRunner.spilled, { from: 'gpu-box', afterMs: 90_400 });
+    } finally {
+        await database.destroy();
+    }
+});

@@ -166,7 +166,7 @@ export class RemoteRunnerService {
         this.database = deps.database;
         this.environment = deps.environment ?? process.env;
         this.now = deps.now ?? Date.now;
-        this.fenceHolders = deps.fenceHolders ?? (runnerId => fenceAgentRunnerHolders(runnerId));
+        this.fenceHolders = deps.fenceHolders ?? (runnerId => fenceAgentRunnerHolders(runnerId, { enrolled: true }));
         this.closeConnections = deps.closeConnections ?? closeRunnerConnections;
     }
 

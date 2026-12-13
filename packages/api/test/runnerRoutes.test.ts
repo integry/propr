@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { after, afterEach, beforeEach, describe, test } from 'node:test';
 import type { Request, Response } from 'express';
 import type { Knex } from 'knex';
-import { closeConnection, type RemoteRunnerService } from '@propr/core';
-import { requireManageMembers } from '../permissionGuards.js';
+import { closeConnection, RunnerStatusService, type RemoteRunnerService } from '@propr/core';
+import { requireManageMembers, requireManageSettings } from '../permissionGuards.js';
 import { createRunnerRouteEntries } from '../runnerRouteRegistry.js';
 import { createRunnerRoutes } from '../routes/runnerRoutes.js';
 import { RunnerBootstrapHandoffs } from '@propr/core';
@@ -104,19 +104,30 @@ describe('runner routes', () => {
         const entries = createRunnerRouteEntries(createRunnerRoutes({ database, service }));
         assert.deepEqual(entries.map(([method, path]) => `${method.toUpperCase()} ${path}`), [
             'GET /api/admin/runners',
+            'GET /api/admin/runners/status',
+            'POST /api/admin/runners/remote',
+            'POST /api/admin/runners/provider',
+            'PUT /api/admin/runners/:runnerId/limit',
+            'PUT /api/admin/runners/:runnerId/rate',
+            'POST /api/admin/runners/:runnerId/enable',
+            'POST /api/admin/runners/:runnerId/disable',
+            'POST /api/admin/runners/:runnerId/test',
             'POST /api/admin/runners',
             'POST /api/admin/runners/:runnerId/enrolment-token',
             'POST /api/admin/runners/:runnerId/revoke',
             'DELETE /api/admin/runners/:runnerId',
         ]);
+        // Reading the runners is an instance setting; every change is runner administration.
+        const settingsRead = new Set(['GET /api/admin/runners/status']);
         for (const [method, path, guard] of entries) {
-            assert.equal(guard, requireManageMembers, `${method} ${path}`);
-            assert.ok(ROUTE_DOCS[`${method.toUpperCase()} ${path}`], `${method} ${path} is documented`);
+            const key = `${method.toUpperCase()} ${path}`;
+            assert.equal(guard, settingsRead.has(key) ? requireManageSettings : requireManageMembers, key);
+            assert.ok(ROUTE_DOCS[key], `${key} is documented`);
         }
         const registered = listRegisteredRoutes();
         for (const [method, path] of entries) {
             const route = registered.find(entry => entry.method === method && entry.path === path);
-            assert.equal(route?.permission, 'instance.manage_members');
+            assert.equal(route?.permission, settingsRead.has(`${method.toUpperCase()} ${path}`) ? 'instance.manage_settings' : 'instance.manage_members');
         }
         const enrol = registered.find(entry => entry.path === '/api/runners/enrol');
         assert.equal(enrol?.auth, 'public');
@@ -157,6 +168,29 @@ describe('runner routes', () => {
         assert.equal(adminRecord.status, 200);
     });
 
+    test('addRemote refuses a shadowed id before minting a token, without rejecting direct definitions', async () => {
+        const operations = new RunnerStatusService({
+            database,
+            readDefinitions: async () => [
+                { id: 'gpu', kind: 'remote', enabled: true, settings: { PROPR_REMOTE_RUNNER_ID: 'mac-1' } },
+                { id: 'local', kind: 'docker', enabled: true, settings: { PROPR_REMOTE_RUNNER_ID: 'local' } },
+                { id: 'direct', kind: 'remote', enabled: true, settings: { PROPR_REMOTE_RUNNER_ID: 'direct' } },
+            ],
+        });
+        const routes = createRunnerRoutes({ service, operations, environment: { API_PUBLIC_URL: 'https://propr.example.com' } });
+        for (const id of [' GPU ', 'local']) {
+            const refused = responseRecorder();
+            await routes.addRemote({ user: admin, body: { name: 'Test', id } } as unknown as Request, refused.response);
+            assert.equal(refused.record.status, 409);
+            assert.equal((refused.record.body as { code: string }).code, 'RUNNER_EXISTS');
+        }
+        assert.deepEqual(await service.listRunners(), []);
+        assert.deepEqual(await auditActions(), []);
+        assert.equal(await operations.idForRemoteAdd('direct'), 'direct');
+        assert.equal(await operations.idForRemoteAdd('mac-1'), 'mac-1');
+        assert.match(await operations.idForRemoteAdd(undefined), /^runner-[a-f0-9]{8}$/);
+    });
+
     test('create, list, rotate, enrol, revoke and delete through the handlers', async () => {
         const routes = createRunnerRoutes({ database, service });
         const created = responseRecorder();
@@ -195,5 +229,45 @@ describe('runner routes', () => {
         const invalidTtl = responseRecorder();
         await routes.create({ user: admin, body: { name: 'TTL', expiresInSeconds: 'soon' } } as unknown as Request, invalidTtl.response);
         assert.equal(invalidTtl.record.status, 400);
+    });
+
+    test('a pending runner whose join token expired joins with a new token and the join command it comes with', async () => {
+        let now = START_TIME;
+        const fixture = await openRunnerFixture(() => now);
+        try {
+            const routes = createRunnerRoutes({ database: fixture.database, service: fixture.service, environment: { API_PUBLIC_URL: 'https://propr.example' } });
+            const { enrolment } = await fixture.service.createRunner(admin, { name: 'Build box', id: 'build-box' });
+            now += 2 * 60 * 60 * 1000;
+            await refusedWith(fixture.service.enrol({ token: enrolment.token, publicKey: runnerKeys().publicKey }), 'ENROLMENT_TOKEN_EXPIRED');
+            // Adding it again is no way out: its id and name stay taken.
+            await refusedWith(fixture.service.createRunner(admin, { name: 'Build box', id: 'build-box' }), 'RUNNER_EXISTS');
+
+            const rotated = responseRecorder();
+            await routes.rotateEnrolmentToken({ user: admin, params: { runnerId: 'build-box' }, body: { sshTarget: 'ci@build-box' } } as unknown as Request<Record<string, string>>, rotated.response);
+            assert.equal(rotated.record.status, 200);
+            const body = rotated.record.body as { enrolment: { token: string; expiresAt: string }; join?: { token: string; expiresAt: string; instanceUrl: string; command: string; sshCommand: string } };
+            assert.ok(body.join, 'the join command comes with the new token');
+            assert.equal(body.join.token, body.enrolment.token);
+            assert.equal(body.join.expiresAt, body.enrolment.expiresAt);
+            assert.equal(body.join.instanceUrl, 'https://propr.example');
+            assert.equal(body.join.command, `propr runner join 'https://propr.example' --token '${body.enrolment.token}' && propr runner install`);
+            assert.match(body.join.sshCommand, /^ssh ci@build-box '/);
+
+            const enrolled = responseRecorder();
+            await routes.enrol({ body: { token: body.enrolment.token, publicKey: runnerKeys().publicKey } } as unknown as Request, enrolled.response);
+            assert.equal(enrolled.record.status, 200);
+            assert.equal((enrolled.record.body as { runnerId: string }).runnerId, 'build-box');
+
+            // Without an instance URL the token still comes back, without the command.
+            await fixture.service.createRunner(admin, { name: 'No URL', id: 'no-url' });
+            const bare = responseRecorder();
+            await createRunnerRoutes({ database: fixture.database, service: fixture.service, environment: {} })
+                .rotateEnrolmentToken({ user: admin, params: { runnerId: 'no-url' }, body: {} } as unknown as Request<Record<string, string>>, bare.response);
+            assert.equal(bare.record.status, 200);
+            assert.ok((bare.record.body as { enrolment?: { token: string } }).enrolment?.token);
+            assert.equal((bare.record.body as { join?: unknown }).join, undefined);
+        } finally {
+            await fixture.database.destroy();
+        }
     });
 });

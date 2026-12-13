@@ -21,7 +21,7 @@ import { useDesktop } from '../../desktop/DesktopContext';
 import SettingsNavigation, { type SettingsNavigationSection } from './SettingsNavigation';
 import McpServerSection from './McpServerSection';
 import { useSettingsCategoryRoute } from './useSettingsCategoryRoute';
-import { aboutSections, agentExtensionSections, agentRuntimeSections, idleShutdownSections, maintenanceSections, settingsDataSections } from './settingsDataSections';
+import { aboutSections, agentExtensionSections, agentRuntimeSections, idleShutdownSections, maintenanceSections, runnersSections, settingsDataSections } from './settingsDataSections';
 import SettingsSaveStatusBar from './SettingsSaveStatusBar';
 
 const AdminSettingsPage: React.FC = () => {
@@ -303,6 +303,7 @@ const AdminSettingsPage: React.FC = () => {
         />
       )
     },
+    ...runnersSections(user),
     ...agentExtensionSections(),
     {
       id: 'agent-tank',

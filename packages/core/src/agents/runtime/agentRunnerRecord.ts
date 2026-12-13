@@ -24,10 +24,30 @@ export interface AgentRunnerPlacementDetail {
      * usage not yet measured). Shown with the decision; it does not reorder runners.
      */
     estimates?: ReadonlyArray<{ runner: string; hourlyUsd: number | null }>;
+    /** The run waited on the preferred runner `from` for `afterMs` and spilled to this one. */
+    spilled?: { from: string; afterMs: number };
+}
+
+/** `1m 30s`, `45s`, `2h 5m`: how long a run waited before it spilled. */
+export function formatSpillWait(ms: number): string {
+    const seconds = Math.round(Math.max(0, ms) / 1000);
+    if (seconds < 60) return `${seconds}s`;
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60) return seconds % 60 ? `${minutes}m ${seconds % 60}s` : `${minutes}m`;
+    return minutes % 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${Math.floor(minutes / 60)}h`;
 }
 
 async function database(given?: Knex): Promise<Knex> {
     return given ?? (await import('../../db/connection.js')).db;
+}
+
+/** The timeline line of a placement: the runner, where it spilled from and after how long, and the runners skipped. */
+function placementReason(runner: string, detail: AgentRunnerPlacementDetail): string {
+    const spill = detail.spilled ? `; spilled from ${detail.spilled.from} after waiting ${formatSpillWait(detail.spilled.afterMs)}` : '';
+    const skipped = detail.skipped ?? [];
+    return skipped.length
+        ? `Agent run placed on runner ${runner}${spill}; skipped ${skipped.map(entry => `${entry.runner} (${entry.reason})`).join(', ')}`
+        : `Agent run placed on runner ${runner}${spill}`;
 }
 
 /**
@@ -42,13 +62,11 @@ export async function recordTaskAgentRunner(taskId: string, runner: string, deta
     if (!row || (detail.replaceOnly && !row.agent_runner)) return;
     const changed = row.agent_runner !== runner;
     if (changed) await knex('tasks').where({ task_id: taskId }).update({ agent_runner: runner });
-    if (!changed && !detail.skipped?.length) return;
+    if (!changed && !detail.skipped?.length && !detail.spilled) return;
     const estimates = detail.estimates?.filter(entry => entry.hourlyUsd !== null) ?? [];
     const latest = await knex('task_history').where({ task_id: taskId }).orderBy('timestamp', 'desc').orderBy('history_id', 'desc').first('state') as { state?: string } | undefined;
     const skipped = detail.skipped ?? [];
-    const reason = skipped.length
-        ? `Agent run placed on runner ${runner}; skipped ${skipped.map(entry => `${entry.runner} (${entry.reason})`).join(', ')}`
-        : `Agent run placed on runner ${runner}`;
+    const reason = placementReason(runner, detail);
     await knex('task_history').insert({
         task_id: taskId,
         // Written as the run starts; it must not read as a lifecycle change.
@@ -58,6 +76,7 @@ export async function recordTaskAgentRunner(taskId: string, runner: string, deta
         metadata: JSON.stringify({ event: 'agent.runner', agentRunner: {
             runner, ...(detail.run ? { run: detail.run } : {}), ...(skipped.length ? { skipped } : {}),
             ...(estimates.length ? { estimates: detail.estimates } : {}),
+            ...(detail.spilled ? { spilled: { from: detail.spilled.from, afterMs: Math.round(detail.spilled.afterMs) } } : {}),
         } }),
     });
 }

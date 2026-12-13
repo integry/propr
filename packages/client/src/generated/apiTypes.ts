@@ -7,6 +7,53 @@
  */
 /* eslint-disable */
 
+/** Add a runner of an installed provider plugin's type. */
+export interface AddProviderRunnerRequest {
+  id: string;
+  plugin: string;
+  provider: string;
+  /** The provider's settings, keys as in its manifest. */
+  settings?: {
+    [key: string]: string | number | boolean;
+  };
+  maxMachines: number;
+  minWarm?: number;
+  runsPerMachine?: number;
+  idleSeconds?: number;
+  joinTimeoutSeconds?: number;
+  limit?: number;
+}
+
+/** Add a remote runner. */
+export interface AddRemoteRunnerRequest {
+  name: string;
+  /** Runner id; generated when omitted. */
+  id?: string;
+  kind?: "remote" | "ephemeral";
+  labels?: string[];
+  /** Enrolment token lifetime in seconds; default 3600 (one hour), at most one day. */
+  expiresInSeconds?: number;
+  /** `user@host` filled into the SSH form of the join command. */
+  sshTarget?: string;
+  /** The URL the runner dials; default PROPR_RUNNER_INSTANCE_URL, else API_PUBLIC_URL. */
+  instanceUrl?: string;
+}
+
+/** The new runner and how its machine joins. */
+export interface AddRemoteRunnerResponse {
+  runner: RunnerStatus | null;
+  join: {
+    /** The one-time enrolment token. Shown only in this response. */
+    token: string;
+    expiresAt: string;
+    instanceUrl: string;
+    /** `propr runner join <url> --token <token> && propr runner install`, run on the machine. */
+    command: string;
+    /** The same over SSH, with the token in the remote command's environment. */
+    sshCommand: string;
+  };
+}
+
 /** Registered execution runtime capabilities, active runtime selections, and Fly.io beta notice state for the caller. */
 export interface AgentExecutionCapabilitySummary {
   defaultRuntime: string;
@@ -164,6 +211,14 @@ export interface AgentRunAdmissionRunner {
     countedAgainstLimit: number;
   };
   waiting: AgentRunAdmissionWaitingCounts;
+  /** The runner's connection (remote runners); absent when the runners could not be read. */
+  connection?: "connected" | "disconnected" | "pending" | "revoked" | "not_applicable";
+  /** The lower of the inferred and the operator limit; null when neither bounds the runner. */
+  effectiveLimit?: number | null;
+  /** Why launches wait on this runner, one sentence per reason with its count. */
+  waitReasons: string[];
+  /** Tasks running or waiting on this runner that the caller may see. */
+  tasks: AgentRunAdmissionTask[];
 }
 
 /** What the default agent runtime can enforce. Admission refuses a run whose spec needs a capability its runtime lacks. */
@@ -2631,6 +2686,10 @@ export interface RemoteRunnerRevocation {
 export interface RemoteRunnerTokenRequest {
   /** Enrolment token lifetime in seconds; default 3600 (one hour), at most one day. */
   expiresInSeconds?: number;
+  /** `user@host` filled into the SSH form of the join command. */
+  sshTarget?: string;
+  /** The URL the runner dials; default PROPR_RUNNER_INSTANCE_URL, else API_PUBLIC_URL. */
+  instanceUrl?: string;
 }
 
 /** A pending runner and its one-time enrolment token. */
@@ -2643,7 +2702,7 @@ export interface RemoteRunnerWithToken {
 export interface RepositoryEvent {
   /** Resumes immediately after this event. */
   cursor: string;
-  domain: "pull_request" | "epic_queue" | "plan_issue" | "plan" | "task";
+  domain: "pull_request" | "epic_queue" | "plan_issue" | "plan" | "task" | "runner";
   /** Event type within the domain, for example `head_changed`, `review_scored`, `merged`, `advanced`, `status_changed` or `queued`. */
   type: string;
   repository: string;
@@ -2685,6 +2744,23 @@ export interface RepositoryEventWait {
   timeoutSeconds: number;
 }
 
+/** A pending runner, its new one-time enrolment token and how its machine joins with it. */
+export interface RotatedRunnerEnrolmentToken {
+  runner: RemoteRunner;
+  enrolment: RemoteRunnerEnrolmentToken;
+  /** The join command and its SSH form with the new token; absent when no instance URL is configured. */
+  join?: {
+    /** The one-time enrolment token. Shown only in this response. */
+    token: string;
+    expiresAt: string;
+    instanceUrl: string;
+    /** `propr runner join <url> --token <token> && propr runner install`, run on the machine. */
+    command: string;
+    /** The same over SSH, with the token in the remote command's environment. */
+    sshCommand: string;
+  };
+}
+
 /** The enrolment token a bootstrap code hands off. */
 export interface RunnerBootstrap {
   /** The machine runner's one-time enrolment token, for `propr runner join`. Answered once. */
@@ -2695,6 +2771,14 @@ export interface RunnerBootstrap {
 export interface RunnerBootstrapRequest {
   /** The machine's one-time bootstrap code (`prbc_…`), from its boot script. */
   code: string;
+}
+
+/** The outcome of a runner connection test. */
+export interface RunnerConnectionTest {
+  runner: string;
+  ok: boolean;
+  detail: string;
+  testedAt: string;
 }
 
 /** Compute totals and idle cost of one runner. */
@@ -2714,6 +2798,149 @@ export interface RunnerCostRow {
   rate_source: string | null;
   /** Uptime priced at the hourly rate minus what runs were charged, per day; null when not billed while idle, the rate is unknown, or the export is repository-scoped. Never attributed to a task. */
   idle_cost_usd: number | null;
+}
+
+/** Set (or clear, with null) the operator limit. */
+export interface RunnerLimitRequest {
+  limit: number | null;
+}
+
+/** A machine a provider plugin provisioned for a provider-backed runner. */
+export interface RunnerMachine {
+  provisioningId: string;
+  machineId: string | null;
+  /** The enrolled runner on the machine, once it joined. */
+  runnerId: string | null;
+  mode: "host" | "ephemeral";
+  state: "provisioning" | "starting" | "ready" | "destroying" | "destroyed";
+  requestedAt: string;
+  joinedAt: string | null;
+  destroyedAt: string | null;
+  ageSeconds: number;
+  /** List-price cost so far at the runner's hourly rate; null when no rate is known. */
+  costUsd: number | null;
+  lastError: string | null;
+}
+
+/** An installed plugin's runner provider an administrator can add a runner of. */
+export interface RunnerProviderType {
+  plugin: string;
+  pluginName: string;
+  provider: string;
+  name: string;
+  description?: string;
+  mode: "host" | "ephemeral";
+  /** The manifest's settings schema for a runner of this type. */
+  settings: {
+    [key: string]: unknown;
+  };
+  capabilities: {
+    add: string[];
+    remove: string[];
+  };
+  priced: boolean;
+}
+
+/** A runner's own compute rate. */
+export interface RunnerRate {
+  perHourUsd?: number;
+  perCpuSecondUsd?: number;
+  perGiBHourUsd?: number;
+  monthlyUsd?: number;
+  billedWhileIdle?: boolean;
+}
+
+/** Set (or clear, with null) the runner's own rate. */
+export interface RunnerRateRequest {
+  rate: RunnerRate | null;
+}
+
+/** The runner after the change. */
+export interface RunnerResult {
+  runner: RunnerStatus | null;
+}
+
+/** A runner with its state, limits, admission counts, rate, packages, load and (provider-backed) machines. */
+export interface RunnerStatus {
+  /** The runner id agents name. */
+  id: string;
+  kind: string;
+  builtIn: boolean;
+  enabled: boolean;
+  name: string | null;
+  os: string | null;
+  arch: string | null;
+  /** Runs execute the amd64 agent image under emulation; null when unknown. */
+  emulated: boolean | null;
+  connection: "connected" | "disconnected" | "pending" | "revoked" | "not_applicable";
+  lastSeenAt: string | null;
+  capabilities: string[];
+  limits: {
+    inferred: number | null;
+    inferredSource: string | null;
+    operator: number | null;
+    effective: number | null;
+  };
+  running: number;
+  waiting: number;
+  waitReasons: {
+    globalLimit: number;
+    agentCeiling: number;
+    runnerLimit: number;
+    recovering: number;
+    starting: number;
+  };
+  rate: RunnerRate | null;
+  rateSource: "operator" | "provider" | "rate_table" | "none";
+  hourlyUsd: number | null;
+  packages: {
+    status: "disabled" | "pending" | "building" | "ready" | "failed";
+    activePackages: string[];
+    error?: string;
+  } | null;
+  load: {
+    cpuCores: number | null;
+    cpuTotal: number | null;
+    memoryBytes: number | null;
+    memoryTotalBytes: number | null;
+    sampledAt: string;
+  } | null;
+  enrolment: {
+    runnerId: string;
+    name: string;
+    state: "pending" | "active" | "revoked";
+    publicKeyFingerprint: string | null;
+    enrolmentTokenExpiresAt: string | null;
+    enrolledAt: string | null;
+    labels: string[];
+  } | null;
+  provider: {
+    plugin: string;
+    provider: string;
+    mode: "host" | "ephemeral" | null;
+    maxMachines: number;
+    minWarm: number;
+    runsPerMachine: number;
+    idleSeconds: number;
+    joinTimeoutSeconds: number;
+    settings: {
+      [key: string]: string | number | boolean;
+    };
+  } | null;
+  machines: RunnerMachine[];
+  /** Aliases of the enabled agents that list this runner. */
+  usedBy: string[];
+  health: "ok" | "disabled" | "disconnected" | "at_limit";
+  atLimitSince: string | null;
+}
+
+/** Every runner and the provider types an administrator can add. */
+export interface RunnersStatus {
+  asOf: string;
+  runners: RunnerStatus[];
+  providerTypes: RunnerProviderType[];
+  /** Seconds a runner must stay full before it reports `at_limit` (PROPR_RUNNER_AT_LIMIT_ALERT_SECONDS). */
+  atLimitAlertSeconds: number;
 }
 
 /** Sprites available for tasks and the job concurrency per worker. One additional Sprite is reserved for interactive login. */
@@ -3146,9 +3373,9 @@ export interface RepositoryEventsQuery {
   afterCursor?: string;
   /** Without `afterCursor`: `true` starts at the oldest retained event. By default a call without a cursor starts at the current end of the journal and returns no history. */
   fromStart?: "true" | "false";
-  /** Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`, `plan`, `task`. */
+  /** Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`, `plan`, `task`, `runner`. */
   domains?: string;
-  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `landed`, `waiting`, `start_refused`, `generation_started`, `generated`, `generation_failed`, `queued`, `failed`, `cancelled`. */
+  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `landed`, `waiting`, `start_refused`, `generation_started`, `generated`, `generation_failed`, `queued`, `failed`, `cancelled`, `connected`, `disconnected`, `at_limit`, `provision_failed`. */
   types?: string;
   /** Only events of this pull request number. */
   pullRequest?: number;
@@ -3189,9 +3416,9 @@ export interface RepositoryEventsWaitQuery {
   afterCursor?: string;
   /** Without `afterCursor`: `true` starts at the oldest retained event. By default a call without a cursor starts at the current end of the journal and returns no history. */
   fromStart?: "true" | "false";
-  /** Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`, `plan`, `task`. */
+  /** Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`, `plan`, `task`, `runner`. */
   domains?: string;
-  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `landed`, `waiting`, `start_refused`, `generation_started`, `generated`, `generation_failed`, `queued`, `failed`, `cancelled`. */
+  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `landed`, `waiting`, `start_refused`, `generation_started`, `generated`, `generation_failed`, `queued`, `failed`, `cancelled`, `connected`, `disconnected`, `at_limit`, `provision_failed`. */
   types?: string;
   /** Only events of this pull request number. */
   pullRequest?: number;

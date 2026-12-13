@@ -45,3 +45,15 @@ export const ComputeUsageChip: React.FC<{ computeUsage?: ComputeUsage }> = ({ co
     </span>
   );
 };
+
+/** The runner the latest run executed on: `Runner gpu-box`. */
+export const RunnerChip: React.FC<{ runner?: string; compact?: boolean }> = ({ runner, compact }) => {
+  if (!runner) return null;
+  return (
+    <span className={`inline-flex min-w-0 items-center gap-1 text-xs text-slate-500${compact ? ' shrink-0' : ''}`}
+      title={`The latest run executed on runner ${runner}`} data-testid="task-runner-chip">
+      Runner
+      <span className="rounded-sm border border-slate-200 bg-slate-100 px-1.5 py-0.5 font-mono text-slate-800">{runner}</span>
+    </span>
+  );
+};

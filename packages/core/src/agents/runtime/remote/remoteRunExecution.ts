@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- one remote run's lifecycle: start, events, reconnects, load samples and settlement */
 /**
  * One agent run on a remote runner, as an {@link AgentRunHandle}.
  *
@@ -36,6 +37,7 @@ import { RemoteRunStart } from './remoteRunStart.js';
 import { RemoteRunStop } from './remoteRunStop.js';
 import { RunnerForwardRelay } from './runnerForwardRelay.js';
 import type { RunnerMcpForwardTarget } from './runnerMcpForwardConfig.js';
+import { forgetRunnerRun, recordRunnerLoadSample } from '../../../runners/runnerEvents.js';
 
 /** What the runtime keeps of each execution, for admission removal and liveness. */
 export interface RemoteExecutionRecord {
@@ -166,6 +168,8 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
         clockSkew ??= event.atMs - Date.now();
         usage ??= new ComputeUsageAccumulator((startedAt ?? acceptedAt ?? dispatchedAt) + clockSkew);
         usage.record({ atMs: event.atMs, ...(event.cpuSeconds !== undefined && { cpuSeconds: event.cpuSeconds }), ...(event.memoryBytes !== undefined && { memoryBytes: event.memoryBytes }) });
+        // The runner's load on the Runners page (throttled per runner).
+        recordRunnerLoadSample(runnerId, runId, { atMs: event.atMs, ...(event.cpuSeconds !== undefined && { cpuSeconds: event.cpuSeconds }), ...(event.memoryBytes !== undefined && { memoryBytes: event.memoryBytes }) });
     };
     const onStartup = (event: Extract<RunnerRunEvent, { kind: 'startup' }>) => {
         step(event.step, event.status, event.detail);
@@ -179,6 +183,7 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
         } else if (event.state === 'exited' && !exited) {
             exited = true;
             exitAt = Date.now();
+            forgetRunnerRun(runnerId, runId);
             exitCode = event.exitCode ?? null;
             exit.resolve();
         } else if (event.state === 'removed') {
@@ -398,6 +403,7 @@ export function startRemoteRun(context: RemoteRunContext, spec: AgentRunSpec, op
 
     const result = executeWithAgentRunNetworkRestriction(spec.network.restriction, spec.name, execute).finally(() => {
         record.settled = true;
+        forgetRunnerRun(runnerId, runId);
         clearTimeout(timeoutTimer);
         clearTimeout(graceTimer);
         output.end();

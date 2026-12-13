@@ -119,3 +119,32 @@ test('a runner fence with an admission cutoff leaves holders admitted after it a
     assert.equal(await state('after'), 'recovering');
     redis.disconnect();
 });
+
+test('an enrolled-machine fence covers every alias but not a same-named definition for another machine', async () => {
+    const redis = new RedisMock();
+    await redis.flushall();
+    const original = redis.eval.bind(redis) as (...args: unknown[]) => Promise<unknown>;
+    const lua = { eval: (script: string, ...args: unknown[]) => original(CJSON_STAND_IN + script, ...args) };
+    const config = { instance: 'fence-alias', limit: 6 };
+    const [holders, configKey, , parents] = agentAdmissionKeys(config.instance);
+    const runners = agentAdmissionRunnersKey(config.instance);
+    await redis.set(configKey, 'config-identity');
+    const state = async (token: string) => (JSON.parse(await redis.hget(holders, token) as string) as { state: string }).state;
+    try {
+        for (const [definition, machine] of [['gpu', 'mac-1'], ['gpu-backup', 'mac-1'], ['mac-1', 'other'], ['direct', 'direct']]) {
+            const identity = 'remote:' + machine;
+            await redis.hset(runners, definition, identity);
+            assert.equal(Number(await lua.eval(ADMISSION_SCRIPT, 4, holders, configKey, parents, runners,
+                'acquire', definition, '60000', 'config-identity', '6', '', '', '', '', '3', '2', definition, '', identity)), 1);
+        }
+        const scope = { client: lua as never, config, enrolled: true };
+        assert.equal(await fenceAgentRunnerHolders('mac-1', { ...scope, admittedUntil: 0 }), 0, 'later admissions survive a disconnect');
+        assert.equal(await fenceAgentRunnerHolders('mac-1', scope), 2);
+        assert.equal(await state('gpu'), 'recovering');
+        assert.equal(await state('gpu-backup'), 'recovering');
+        assert.equal(await state('mac-1'), 'reserved');
+        assert.equal(await state('direct'), 'reserved');
+        assert.equal(await fenceAgentRunnerHolders('direct', scope), 1);
+        assert.equal(await state('direct'), 'recovering');
+    } finally { redis.disconnect(); }
+});

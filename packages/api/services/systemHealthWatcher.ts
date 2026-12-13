@@ -87,6 +87,22 @@ function workerFingerprint(workers: unknown): unknown {
     .sort((left, right) => String(left).localeCompare(String(right)));
 }
 
+/**
+ * Runner health the surfaces show: a runner agents depend on going
+ * disconnected or staying at its limit is an alert (its warning), and its
+ * health and connection move the fingerprint. Counts are not health: they
+ * reach the Runners page as `runner:update` frames instead.
+ */
+function runnerFingerprint(runners: unknown): unknown {
+  if (!Array.isArray(runners)) return runners ?? null;
+  return runners
+    .map(runner => {
+      const record = (runner ?? {}) as Record<string, unknown>;
+      return [record.id ?? '', record.health ?? '', record.connection ?? ''];
+    })
+    .sort((left, right) => String(left).localeCompare(String(right)));
+}
+
 function warningFingerprint(warnings: unknown): unknown {
   if (!Array.isArray(warnings)) return warnings ?? null;
   return warnings
@@ -104,6 +120,7 @@ export function healthFingerprint(snapshot: StatusSnapshot): string {
     workers: workerFingerprint(snapshot.workers),
     agents: agentFingerprint(snapshot.agents),
     warnings: warningFingerprint(snapshot.warnings),
+    runners: runnerFingerprint(snapshot.runners),
     sharedGitHubInstances: (snapshot.connectAccount as { activeInstances?: number } | undefined)?.activeInstances ?? null,
   });
 }

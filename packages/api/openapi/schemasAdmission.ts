@@ -57,6 +57,10 @@ export const AgentRunAdmissionRunner = component('AgentRunAdmissionRunner', z.ob
   holders: AgentRunAdmissionStateCounts,
   nested: z.object({ total: count, chargedUnderParent: count, countedAgainstLimit: count }),
   waiting: AgentRunAdmissionWaitingCounts,
+  connection: z.enum(['connected', 'disconnected', 'pending', 'revoked', 'not_applicable']).optional().describe('The runner\'s connection (remote runners); absent when the runners could not be read.'),
+  effectiveLimit: z.number().int().min(0).nullable().optional().describe('The lower of the inferred and the operator limit; null when neither bounds the runner.'),
+  waitReasons: z.array(z.string()).describe('Why launches wait on this runner, one sentence per reason with its count.'),
+  tasks: z.array(AgentRunAdmissionTask).describe('Tasks running or waiting on this runner that the caller may see.'),
 }), 'Admission state of one runner. Every runner shares the one global limit and the agent ceilings.');
 
 export const AgentRunAdmissionConfiguration = component('AgentRunAdmissionConfiguration', z.object({

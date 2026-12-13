@@ -50,6 +50,7 @@ import {
   createRelayCommand,
   createRuntimeCommand,
   createRunnerCommand,
+  addRunnerAdminCommands,
   createDeployCommand,
   createHandoffsCommand,
   createPluginCommand,
@@ -431,7 +432,8 @@ program.addCommand(createConnectCommand());
 program.addCommand(createTankCommand());
 program.addCommand(createRelayCommand());
 program.addCommand(createRuntimeCommand());
-program.addCommand(createRunnerCommand());
+// The operator subcommands live apart: the agent image bundles runnerCommands.ts on its own.
+program.addCommand(addRunnerAdminCommands(createRunnerCommand()));
 program.addCommand(createDeployCommand());
 program.addCommand(createHandoffsCommand());
 program.addCommand(createConfigCommand());

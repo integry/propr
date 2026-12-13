@@ -49,17 +49,12 @@ import {
 } from './runnerProviderMachines.js';
 import { ProviderMachineLiveness, runnerConnected } from './runnerProviderLiveness.js';
 import { ProviderCallFailures, clipError } from './runnerProviderFailures.js';
+import { announceMachine, announceProvisionFailure } from './runnerProviderEvents.js';
 import {
     DESTROY_FAILURE_NOTICE_AFTER, PROVISION_LEASE_MS, PROVISION_MAX_ATTEMPTS, ProviderRunnerUnavailableError,
     TOKEN_MARGIN_MS, createBootstrap, nextEvent, providerRetryDelayMs,
     type EnrolledMachineRunner, type ProviderRunnerAvailability, type ProviderRunnerTarget, type RunnerProviderControllerDeps,
 } from './runnerProviderTypes.js';
-
-export { PROVIDER_FAILING_AFTER, PROVIDER_FAILING_COOLDOWN_MS } from './runnerProviderTypes.js';
-export {
-    DESTROY_FAILURE_NOTICE_AFTER, PROVISION_MAX_ATTEMPTS, ProviderRunnerUnavailableError, providerRetryDelayMs,
-    type EnrolledMachineRunner, type ProviderRunnerAvailability, type ProviderRunnerTarget, type RunnerProviderControllerDeps,
-};
 
 interface Waiter { runner: string; signal?: AbortSignal }
 
@@ -286,6 +281,7 @@ export class RunnerProviderController {
         if (enrolled?.state === 'active' && enrolled.connected) {
             if (await this.store.transition(machine.provisioningId, ['starting'], { state: 'ready', joined_at: now, idle_since: now })) {
                 logger.info({ runner: machine.runner, provisioningId: machine.provisioningId, machineId: machine.machineId, joinMs: now - machine.requestedAt }, '[runner-providers] Machine joined');
+                announceMachine(machine, 'machine_ready', 'ready');
                 this.events.emit(`ready:${machine.runner}`);
             }
             return;
@@ -403,6 +399,7 @@ export class RunnerProviderController {
     private async started(machine: ProviderMachine, machineId: string, runnerId: string | null): Promise<void> {
         if (await this.store.transition(machine.provisioningId, ['provisioning'], { state: 'starting', machine_id: machineId, last_error: null, next_attempt_at: null })) {
             logger.info({ runner: machine.runner, provisioningId: machine.provisioningId, machineId }, '[runner-providers] Machine provisioned; waiting for its runner to join');
+            announceMachine(machine, 'machine_starting', 'starting', machineId);
             if (runnerId) await this.deps.recordMachineId?.(runnerId, machineId).catch(() => undefined);
         }
     }
@@ -412,6 +409,7 @@ export class RunnerProviderController {
         logger.warn({ runner: machine.runner, provisioningId: machine.provisioningId, attempt, error }, '[runner-providers] Provision failed');
         const retryAt = attempt >= PROVISION_MAX_ATTEMPTS ? null : now + providerRetryDelayMs(attempt);
         const updated = await this.store.failProvisionAttempt(machine.provisioningId, attempt, clipError(error), retryAt);
+        if (updated) announceProvisionFailure(this.deps.database, machine, { attempt, retrying: retryAt !== null, error: clipError(error) });
         if (updated && retryAt === null) await this.destroyMarked(machine, 'provision_failed', error);
     }
 
@@ -474,6 +472,7 @@ export class RunnerProviderController {
         if (error === null) {
             if (await this.store.transition(machine.provisioningId, ['destroying'], { state: 'destroyed', slot: null, instance_slot: null, destroyed_at: now, destroy_attempts: attempt, next_attempt_at: null })) {
                 logger.info({ runner: machine.runner, provisioningId: machine.provisioningId, machineId: machine.machineId, reason: machine.destroyReason }, '[runner-providers] Machine destroyed');
+                announceMachine(machine, 'machine_destroyed', 'destroyed');
             }
             if (machine.runnerId) await this.deps.retireMachineRunner(machine.runnerId).catch(failure => logger.warn({ runnerId: machine.runnerId, error: (failure as Error).message }, '[runner-providers] Could not retire the runner of a destroyed machine'));
             this.kick();

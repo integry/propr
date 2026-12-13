@@ -528,11 +528,24 @@ propr log list --page 2 -l 100      # Pagination
 propr backend status     # Remote backend health (API, Redis, daemon, worker); same as remote-status
 propr backend queue      # Queue statistics; same as queue
 propr queue --json       # JSON output
-propr admission [-j]     # Agent-run admission: global limit, per-agent ceilings, running/waiting/deferred work
+propr admission [-j]     # Agent-run admission: global limit, per-agent ceilings, per-runner limits and waits, running/waiting/deferred work
 propr status             # Local Docker stack status, not the backend
 ```
 
 `propr admission` is not subscription usage; see `propr tank` for provider quota.
+
+### Runners (administrators)
+
+```bash
+propr runner list [-j]                     # Runners: connection, limits (inferred/operator/effective), running, waiting, rate, packages, health; provider machines
+propr runner add build-box --ssh ci@build-box   # Remote runner: prints the one-time join and SSH commands
+propr runner add --provider hetzner/cloud --id hetzner --max-machines 3 --setting serverType=cpx31
+propr runner limit <id> <n|none>
+propr runner rate <id> --per-hour 0.12     # Or --per-cpu-second, --per-gib-hour, --monthly, --[no-]billed-while-idle, --clear
+propr runner enable <id>
+propr runner disable <id>
+propr runner revoke <id> [--yes]
+```
 
 ---
 

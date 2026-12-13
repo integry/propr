@@ -48,7 +48,11 @@ const RemoteRunnerCreateRequest = component('RemoteRunnerCreateRequest', z.objec
   expiresInSeconds,
 }).strict(), 'Create a runner.');
 
-const RemoteRunnerTokenRequest = component('RemoteRunnerTokenRequest', z.object({ expiresInSeconds }).strict(), 'Issue a new enrolment token.');
+const RemoteRunnerTokenRequest = component('RemoteRunnerTokenRequest', z.object({
+  expiresInSeconds,
+  sshTarget: z.string().optional().describe('`user@host` filled into the SSH form of the join command.'),
+  instanceUrl: z.string().optional().describe('The URL the runner dials; default PROPR_RUNNER_INSTANCE_URL, else API_PUBLIC_URL.'),
+}).strict(), 'Issue a new enrolment token.');
 
 const RemoteRunnerRevocation = component('RemoteRunnerRevocation', z.object({
   runner: RemoteRunner,
@@ -68,6 +72,135 @@ const RemoteRunnerEnrolment = component('RemoteRunnerEnrolment', z.object({
   hostKey: z.string().describe('The instance host key (Ed25519, SPKI PEM) the runner pins.'),
   hostKeyFingerprint: z.string().describe('`SHA256:<base64>` of the host key.'),
 }), 'The result of a runner\'s enrolment.');
+
+const count = z.number().int().min(0);
+
+const RunnerMachine = component('RunnerMachine', z.object({
+  provisioningId: z.string(),
+  machineId: z.string().nullable(),
+  runnerId: z.string().nullable().describe('The enrolled runner on the machine, once it joined.'),
+  mode: z.enum(['host', 'ephemeral']),
+  state: z.enum(['provisioning', 'starting', 'ready', 'destroying', 'destroyed']),
+  requestedAt: isoDateTime,
+  joinedAt: isoDateTime.nullable(),
+  destroyedAt: isoDateTime.nullable(),
+  ageSeconds: count,
+  costUsd: z.number().nullable().describe('List-price cost so far at the runner\'s hourly rate; null when no rate is known.'),
+  lastError: z.string().nullable(),
+}), 'A machine a provider plugin provisioned for a provider-backed runner.');
+
+const RunnerRate = component('RunnerRate', z.object({
+  perHourUsd: z.number().min(0).optional(),
+  perCpuSecondUsd: z.number().min(0).optional(),
+  perGiBHourUsd: z.number().min(0).optional(),
+  monthlyUsd: z.number().min(0).optional(),
+  billedWhileIdle: z.boolean().optional(),
+}).strict(), 'A runner\'s own compute rate.');
+
+const RunnerStatus = component('RunnerStatus', z.object({
+  id: z.string().describe('The runner id agents name.'),
+  kind: z.string(),
+  builtIn: z.boolean(),
+  enabled: z.boolean(),
+  name: z.string().nullable(),
+  os: z.string().nullable(),
+  arch: z.string().nullable(),
+  emulated: z.boolean().nullable().describe('Runs execute the amd64 agent image under emulation; null when unknown.'),
+  connection: z.enum(['connected', 'disconnected', 'pending', 'revoked', 'not_applicable']),
+  lastSeenAt: isoDateTime.nullable(),
+  capabilities: z.array(z.string()),
+  limits: z.object({
+    inferred: count.nullable(), inferredSource: z.string().nullable(), operator: z.number().int().positive().nullable(), effective: count.nullable(),
+  }),
+  running: count,
+  waiting: count,
+  waitReasons: z.object({ globalLimit: count, agentCeiling: count, runnerLimit: count, recovering: count, starting: count }),
+  rate: RunnerRate.nullable(),
+  rateSource: z.enum(['operator', 'provider', 'rate_table', 'none']),
+  hourlyUsd: z.number().nullable(),
+  packages: z.object({ status: z.enum(['disabled', 'pending', 'building', 'ready', 'failed']), activePackages: z.array(z.string()), error: z.string().optional() }).nullable(),
+  load: z.object({
+    cpuCores: z.number().nullable(), cpuTotal: z.number().nullable(), memoryBytes: z.number().nullable(), memoryTotalBytes: z.number().nullable(), sampledAt: isoDateTime,
+  }).nullable(),
+  enrolment: z.object({
+    runnerId: z.string(), name: z.string(), state: z.enum(['pending', 'active', 'revoked']), publicKeyFingerprint: z.string().nullable(),
+    enrolmentTokenExpiresAt: isoDateTime.nullable(), enrolledAt: isoDateTime.nullable(), labels: z.array(z.string()),
+  }).nullable(),
+  provider: z.object({
+    plugin: z.string(), provider: z.string(), mode: z.enum(['host', 'ephemeral']).nullable(), maxMachines: count, minWarm: count, runsPerMachine: count,
+    idleSeconds: count, joinTimeoutSeconds: count, settings: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])),
+  }).nullable(),
+  machines: z.array(RunnerMachine),
+  usedBy: z.array(z.string()).describe('Aliases of the enabled agents that list this runner.'),
+  health: z.enum(['ok', 'disabled', 'disconnected', 'at_limit']),
+  atLimitSince: isoDateTime.nullable(),
+}), 'A runner with its state, limits, admission counts, rate, packages, load and (provider-backed) machines.');
+
+const RunnerProviderType = component('RunnerProviderType', z.object({
+  plugin: z.string(), pluginName: z.string(), provider: z.string(), name: z.string(), description: z.string().optional(),
+  mode: z.enum(['host', 'ephemeral']),
+  settings: z.record(z.string(), z.unknown()).describe('The manifest\'s settings schema for a runner of this type.'),
+  capabilities: z.object({ add: z.array(z.string()), remove: z.array(z.string()) }),
+  priced: z.boolean(),
+}), 'An installed plugin\'s runner provider an administrator can add a runner of.');
+
+const RunnersStatus = component('RunnersStatus', z.object({
+  asOf: isoDateTime,
+  runners: z.array(RunnerStatus),
+  providerTypes: z.array(RunnerProviderType),
+  atLimitAlertSeconds: count.describe('Seconds a runner must stay full before it reports `at_limit` (PROPR_RUNNER_AT_LIMIT_ALERT_SECONDS).'),
+}), 'Every runner and the provider types an administrator can add.');
+
+const RunnerResult = component('RunnerResult', z.object({ runner: RunnerStatus.nullable() }), 'The runner after the change.');
+
+const AddRemoteRunnerRequest = component('AddRemoteRunnerRequest', z.object({
+  name: z.string().min(1).max(80),
+  id: z.string().optional().describe('Runner id; generated when omitted.'),
+  kind: z.enum(['remote', 'ephemeral']).optional(),
+  labels: z.array(z.string()).max(32).optional(),
+  expiresInSeconds,
+  sshTarget: z.string().optional().describe('`user@host` filled into the SSH form of the join command.'),
+  instanceUrl: z.string().optional().describe('The URL the runner dials; default PROPR_RUNNER_INSTANCE_URL, else API_PUBLIC_URL.'),
+}).strict(), 'Add a remote runner.');
+
+const runnerJoin = () => z.object({
+  token: z.string().describe('The one-time enrolment token. Shown only in this response.'),
+  expiresAt: isoDateTime,
+  instanceUrl: z.string(),
+  command: z.string().describe('`propr runner join <url> --token <token> && propr runner install`, run on the machine.'),
+  sshCommand: z.string().describe('The same over SSH, with the token in the remote command\'s environment.'),
+});
+
+const AddRemoteRunnerResponse = component('AddRemoteRunnerResponse', z.object({
+  runner: RunnerStatus.nullable(),
+  join: runnerJoin(),
+}), 'The new runner and how its machine joins.');
+
+const RotatedRunnerEnrolmentToken = component('RotatedRunnerEnrolmentToken', z.object({
+  runner: RemoteRunner,
+  enrolment: RemoteRunnerEnrolmentToken,
+  join: runnerJoin().optional().describe('The join command and its SSH form with the new token; absent when no instance URL is configured.'),
+}), 'A pending runner, its new one-time enrolment token and how its machine joins with it.');
+
+const AddProviderRunnerRequest = component('AddProviderRunnerRequest', z.object({
+  id: z.string(),
+  plugin: z.string(),
+  provider: z.string(),
+  settings: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional().describe('The provider\'s settings, keys as in its manifest.'),
+  maxMachines: z.number().int().min(1),
+  minWarm: z.number().int().min(0).optional(),
+  runsPerMachine: z.number().int().min(1).optional(),
+  idleSeconds: z.number().int().optional(),
+  joinTimeoutSeconds: z.number().int().optional(),
+  limit: z.number().int().positive().optional(),
+}).strict(), 'Add a runner of an installed provider plugin\'s type.');
+
+const RunnerLimitRequest = component('RunnerLimitRequest', z.object({ limit: z.number().int().positive().nullable() }).strict(), 'Set (or clear, with null) the operator limit.');
+const RunnerRateRequest = component('RunnerRateRequest', z.object({ rate: RunnerRate.nullable() }).strict(), 'Set (or clear, with null) the runner\'s own rate.');
+
+const RunnerConnectionTest = component('RunnerConnectionTest', z.object({
+  runner: z.string(), ok: z.boolean(), detail: z.string(), testedAt: isoDateTime,
+}), 'The outcome of a runner connection test.');
 
 const RunnerBootstrapRequest = component('RunnerBootstrapRequest', z.object({
   code: z.string().describe('The machine\'s one-time bootstrap code (`prbc_…`), from its boot script.'),
@@ -103,15 +236,88 @@ export const RUNNER_ROUTE_DOCS: Record<string, RouteDoc> = {
       409: { description: 'A runner with this id or name exists; code `RUNNER_EXISTS`.' },
     },
   },
+  'GET /api/admin/runners/status': {
+    operationId: 'getRunnersStatus',
+    summary: 'Runners with their state, limits and counts',
+    description: 'Every runner (built-in, operator-defined, remote and provider-backed) with its kind, operating system and architecture, emulation, connection state, last seen, capabilities, inferred, operator-set and effective limit, running and waiting counts, rate and its source, package status, load, provider machines and health; and the runner provider types of installed plugins. Roles that may see instance settings (`instance.manage_settings`). Live changes arrive on the socket as `runner:update` after `subscribe:runners`.',
+    tags: ['Administration'],
+    responses: { 200: { description: 'The runners.', schema: RunnersStatus } },
+  },
+  'POST /api/admin/runners/remote': {
+    operationId: 'addRemoteRunner',
+    summary: 'Add a remote runner and get its join command',
+    description: `Creates the pending runner and the runner definition agents name it by, and returns the one-time enrolment token with the join command and its SSH form. ${ADMIN_ONLY}`,
+    tags: ['Administration'],
+    requestBody: { schema: AddRemoteRunnerRequest },
+    responses: {
+      201: { description: 'The runner and its join instructions.', schema: AddRemoteRunnerResponse },
+      400: { description: 'Invalid name, id, labels or token lifetime.' },
+      409: { description: 'A runner with this id or name exists (`RUNNER_EXISTS`), or no instance URL is configured (`RUNNER_INSTANCE_URL_UNSET`).' },
+    },
+  },
+  'POST /api/admin/runners/provider': {
+    operationId: 'addProviderRunner',
+    summary: 'Add a runner of an installed provider plugin\'s type',
+    description: 'Defines a provider-backed runner (kind `plugin`) with the provider\'s settings and its scaling limits; the worker provisions its machines on demand. Administrators only (`instance.manage_members`).',
+    tags: ['Administration'],
+    requestBody: { schema: AddProviderRunnerRequest },
+    responses: {
+      201: { description: 'The runner.', schema: RunnerResult },
+      400: { description: 'Unknown provider or invalid settings.' },
+      409: { description: 'A runner with this id exists; code `RUNNER_EXISTS`.' },
+    },
+  },
+  'PUT /api/admin/runners/:runnerId/limit': {
+    operationId: 'setRunnerLimit',
+    summary: 'Set a runner\'s operator limit',
+    description: 'The effective limit is the lower of this and what the runner infers; it applies to waiting launches at once, and lowering it stops no running run. Built-in runners are configured from the environment (409 `RUNNER_BUILT_IN`). Administrators only (`instance.manage_members`).',
+    tags: ['Administration'],
+    pathParams: RUNNER_PATH_PARAMS,
+    requestBody: { schema: RunnerLimitRequest },
+    responses: { 200: { description: 'The runner.', schema: RunnerResult }, 400: { description: 'Invalid limit.' }, 404: { description: 'No such runner.' }, 409: { description: 'A built-in runner.' } },
+  },
+  'PUT /api/admin/runners/:runnerId/rate': {
+    operationId: 'setRunnerRate',
+    summary: 'Set a runner\'s compute rate',
+    description: 'The runner\'s own rate takes precedence over its provider\'s price and `PROPR_COMPUTE_RATES`. Administrators only (`instance.manage_members`).',
+    tags: ['Administration'],
+    pathParams: RUNNER_PATH_PARAMS,
+    requestBody: { schema: RunnerRateRequest },
+    responses: { 200: { description: 'The runner.', schema: RunnerResult }, 400: { description: 'Invalid rate.' }, 404: { description: 'No such runner.' }, 409: { description: 'A built-in runner.' } },
+  },
+  'POST /api/admin/runners/:runnerId/enable': {
+    operationId: 'enableRunner',
+    summary: 'Enable a runner',
+    description: 'Administrators only (`instance.manage_members`).',
+    tags: ['Administration'],
+    pathParams: RUNNER_PATH_PARAMS,
+    responses: { 200: { description: 'The runner.', schema: RunnerResult }, 404: { description: 'No such runner.' }, 409: { description: 'A built-in runner.' } },
+  },
+  'POST /api/admin/runners/:runnerId/disable': {
+    operationId: 'disableRunner',
+    summary: 'Disable a runner',
+    description: 'A disabled runner refuses new launches; runs of agents that list another runner spill to it. Administrators only (`instance.manage_members`).',
+    tags: ['Administration'],
+    pathParams: RUNNER_PATH_PARAMS,
+    responses: { 200: { description: 'The runner.', schema: RunnerResult }, 404: { description: 'No such runner.' }, 409: { description: 'A built-in runner.' } },
+  },
+  'POST /api/admin/runners/:runnerId/test': {
+    operationId: 'testRunnerConnection',
+    summary: 'Test a runner\'s connection',
+    description: 'Checks that the runner is connected (remote runners) and reports its capacity. Administrators only (`instance.manage_members`).',
+    tags: ['Administration'],
+    pathParams: RUNNER_PATH_PARAMS,
+    responses: { 200: { description: 'The outcome.', schema: RunnerConnectionTest }, 404: { description: 'No such runner.' } },
+  },
   'POST /api/admin/runners/:runnerId/enrolment-token': {
     operationId: 'rotateRunnerEnrolmentToken',
     summary: 'Replace a pending runner\'s enrolment token',
-    description: `The previous token stops working. An enrolled runner keeps its key: revoke it and create a new runner to enrol another machine. ${ADMIN_ONLY}`,
+    description: `The previous token stops working. This is how a pending runner whose join token was lost or expired joins (Settings > Runners "New join token", \`propr runner token\`). An enrolled runner keeps its key: revoke it and create a new runner to enrol another machine. ${ADMIN_ONLY}`,
     tags: ['Administration'],
     pathParams: RUNNER_PATH_PARAMS,
     requestBody: { schema: RemoteRunnerTokenRequest, description: 'Optional; `{}` issues a token with the default lifetime.' },
     responses: {
-      200: { description: 'The runner and its new enrolment token.', schema: RemoteRunnerWithToken },
+      200: { description: 'The runner, its new enrolment token and the join command with it.', schema: RotatedRunnerEnrolmentToken },
       400: { description: 'Invalid token lifetime.' },
       404: { description: 'No such runner; code `RUNNER_NOT_FOUND`.' },
       409: { description: 'The runner is enrolled (`RUNNER_ALREADY_ENROLLED`) or revoked (`RUNNER_REVOKED`).' },

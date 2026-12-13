@@ -66,6 +66,20 @@ export const SETTINGS_CATEGORY_GUIDES: Record<SettingsCategoryId, SettingsCatego
       { label: 'Agent watchdog', href: `${DOCS}/architecture/worker#stall-and-degenerate-output-watchdog` },
     ],
   },
+  runners: {
+    summary: 'Every runner agents can run on, with its connection, limits, waiting launches, rate and live load.',
+    notes: [
+      'An agent lists runners in order of preference. A run goes to the first listed runner with a free slot and spills to the next one when it waits too long.',
+      'A runner\'s effective limit is the lower of what it infers from its own resources and the operator limit set here; the global limit still applies.',
+      'Built-in runners (docker, sprites, fly-machines) are configured from the environment, so their limit, rate and state cannot be changed here.',
+      'A remote runner\'s enrolment token is shown once. Revoking a runner closes its connections and fences runs it holds.',
+    ],
+    links: [
+      { label: 'Runner preference lists', href: `${DOCS}/architecture/agent-runtime#runner-preference-lists` },
+      { label: 'Remote runners', href: `${DOCS}/architecture/agent-runtime#remote-runners-as-an-agent-runtime-kind-remote` },
+      { label: 'Per-runner limits', href: `${DOCS}/operations/agent-run-capacity#per-runner-limits` },
+    ],
+  },
   'agent-extensions': {
     summary: 'What agents can use inside their containers beyond the repository: MCP tools, skills and extra system packages.',
     notes: [

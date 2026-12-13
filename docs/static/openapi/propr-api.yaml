@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 390
-    documented: 150
+    total: 398
+    documented: 158
     undocumented: 240
 servers:
   - url: "{origin}"
@@ -844,6 +844,129 @@ paths:
       x-propr-auth: member
       x-propr-permission: instance.manage_members
       x-legacy-error: true
+  /api/admin/runners/provider:
+    post:
+      operationId: addProviderRunner
+      summary: Add a runner of an installed provider plugin's type
+      description: |-
+        Defines a provider-backed runner (kind `plugin`) with the provider's settings and its scaling limits; the worker provisions its machines on demand. Administrators only (`instance.manage_members`).
+
+        Requires the `instance.manage_members` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AddProviderRunnerRequest"
+      responses:
+        "201":
+          description: The runner.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunnerResult"
+        "400":
+          description: Unknown provider or invalid settings.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "409":
+          description: A runner with this id exists; code `RUNNER_EXISTS`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_members
+      x-legacy-error: true
+  /api/admin/runners/remote:
+    post:
+      operationId: addRemoteRunner
+      summary: Add a remote runner and get its join command
+      description: |-
+        Creates the pending runner and the runner definition agents name it by, and returns the one-time enrolment token with the join command and its SSH form. Administrators only (`instance.manage_members`). Written to the instance audit log (`GET /api/admin/role-audit`).
+
+        Requires the `instance.manage_members` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AddRemoteRunnerRequest"
+      responses:
+        "201":
+          description: The runner and its join instructions.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AddRemoteRunnerResponse"
+        "400":
+          description: Invalid name, id, labels or token lifetime.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "409":
+          description: A runner with this id or name exists (`RUNNER_EXISTS`), or no instance URL is configured (`RUNNER_INSTANCE_URL_UNSET`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_members
+      x-legacy-error: true
+  /api/admin/runners/status:
+    get:
+      operationId: getRunnersStatus
+      summary: Runners with their state, limits and counts
+      description: |-
+        Every runner (built-in, operator-defined, remote and provider-backed) with its kind, operating system and architecture, emulation, connection state, last seen, capabilities, inferred, operator-set and effective limit, running and waiting counts, rate and its source, package status, load, provider machines and health; and the runner provider types of installed plugins. Roles that may see instance settings (`instance.manage_settings`). Live changes arrive on the socket as `runner:update` after `subscribe:runners`.
+
+        Requires the `instance.manage_settings` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The runners.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunnersStatus"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_settings
+      x-legacy-error: true
   /api/admin/runners/{runnerId}:
     delete:
       operationId: deleteRunner
@@ -888,12 +1011,108 @@ paths:
       x-propr-auth: member
       x-propr-permission: instance.manage_members
       x-legacy-error: true
+  /api/admin/runners/{runnerId}/disable:
+    post:
+      operationId: disableRunner
+      summary: Disable a runner
+      description: |-
+        A disabled runner refuses new launches; runs of agents that list another runner spill to it. Administrators only (`instance.manage_members`).
+
+        Requires the `instance.manage_members` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: runnerId
+          in: path
+          required: true
+          description: The runner id.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The runner.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunnerResult"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "404":
+          description: No such runner.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "409":
+          description: A built-in runner.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_members
+      x-legacy-error: true
+  /api/admin/runners/{runnerId}/enable:
+    post:
+      operationId: enableRunner
+      summary: Enable a runner
+      description: |-
+        Administrators only (`instance.manage_members`).
+
+        Requires the `instance.manage_members` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: runnerId
+          in: path
+          required: true
+          description: The runner id.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The runner.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunnerResult"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "404":
+          description: No such runner.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "409":
+          description: A built-in runner.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_members
+      x-legacy-error: true
   /api/admin/runners/{runnerId}/enrolment-token:
     post:
       operationId: rotateRunnerEnrolmentToken
       summary: Replace a pending runner's enrolment token
       description: |-
-        The previous token stops working. An enrolled runner keeps its key: revoke it and create a new runner to enrol another machine. Administrators only (`instance.manage_members`). Written to the instance audit log (`GET /api/admin/role-audit`).
+        The previous token stops working. This is how a pending runner whose join token was lost or expired joins (Settings > Runners "New join token", `propr runner token`). An enrolled runner keeps its key: revoke it and create a new runner to enrol another machine. Administrators only (`instance.manage_members`). Written to the instance audit log (`GET /api/admin/role-audit`).
 
         Requires the `instance.manage_members` instance permission.
       tags:
@@ -917,11 +1136,11 @@ paths:
               $ref: "#/components/schemas/RemoteRunnerTokenRequest"
       responses:
         "200":
-          description: The runner and its new enrolment token.
+          description: The runner, its new enrolment token and the join command with it.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/RemoteRunnerWithToken"
+                $ref: "#/components/schemas/RotatedRunnerEnrolmentToken"
         "400":
           description: Invalid token lifetime.
           content:
@@ -940,6 +1159,126 @@ paths:
                 $ref: "#/components/schemas/LegacyError"
         "409":
           description: The runner is enrolled (`RUNNER_ALREADY_ENROLLED`) or revoked (`RUNNER_REVOKED`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_members
+      x-legacy-error: true
+  /api/admin/runners/{runnerId}/limit:
+    put:
+      operationId: setRunnerLimit
+      summary: Set a runner's operator limit
+      description: |-
+        The effective limit is the lower of this and what the runner infers; it applies to waiting launches at once, and lowering it stops no running run. Built-in runners are configured from the environment (409 `RUNNER_BUILT_IN`). Administrators only (`instance.manage_members`).
+
+        Requires the `instance.manage_members` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: runnerId
+          in: path
+          required: true
+          description: The runner id.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RunnerLimitRequest"
+      responses:
+        "200":
+          description: The runner.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunnerResult"
+        "400":
+          description: Invalid limit.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "404":
+          description: No such runner.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "409":
+          description: A built-in runner.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_members
+      x-legacy-error: true
+  /api/admin/runners/{runnerId}/rate:
+    put:
+      operationId: setRunnerRate
+      summary: Set a runner's compute rate
+      description: |-
+        The runner's own rate takes precedence over its provider's price and `PROPR_COMPUTE_RATES`. Administrators only (`instance.manage_members`).
+
+        Requires the `instance.manage_members` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: runnerId
+          in: path
+          required: true
+          description: The runner id.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RunnerRateRequest"
+      responses:
+        "200":
+          description: The runner.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunnerResult"
+        "400":
+          description: Invalid rate.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "404":
+          description: No such runner.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        "409":
+          description: A built-in runner.
           content:
             application/json:
               schema:
@@ -988,6 +1327,48 @@ paths:
                 $ref: "#/components/schemas/LegacyError"
         "503":
           description: The runner is revoked, but its admission holders could not be fenced; code `RUNNER_FENCE_FAILED`. Revoke again to retry.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-propr-permission: instance.manage_members
+      x-legacy-error: true
+  /api/admin/runners/{runnerId}/test:
+    post:
+      operationId: testRunnerConnection
+      summary: Test a runner's connection
+      description: |-
+        Checks that the runner is connected (remote runners) and reports its capacity. Administrators only (`instance.manage_members`).
+
+        Requires the `instance.manage_members` instance permission.
+      tags:
+        - Administration
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: runnerId
+          in: path
+          required: true
+          description: The runner id.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The outcome.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunnerConnectionTest"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "403":
+          $ref: "#/components/responses/LegacyForbidden"
+        "404":
+          description: No such runner.
           content:
             application/json:
               schema:
@@ -10141,13 +10522,13 @@ paths:
         - name: domains
           in: query
           required: false
-          description: "Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`, `plan`, `task`."
+          description: "Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`, `plan`, `task`, `runner`."
           schema:
             type: string
         - name: types
           in: query
           required: false
-          description: "Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `landed`, `waiting`, `start_refused`, `generation_started`, `generated`, `generation_failed`, `queued`, `failed`, `cancelled`."
+          description: "Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `landed`, `waiting`, `start_refused`, `generation_started`, `generated`, `generation_failed`, `queued`, `failed`, `cancelled`, `connected`, `disconnected`, `at_limit`, `provision_failed`."
           schema:
             type: string
         - name: pullRequest
@@ -10239,13 +10620,13 @@ paths:
         - name: domains
           in: query
           required: false
-          description: "Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`, `plan`, `task`."
+          description: "Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`, `plan`, `task`, `runner`."
           schema:
             type: string
         - name: types
           in: query
           required: false
-          description: "Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `landed`, `waiting`, `start_refused`, `generation_started`, `generated`, `generation_failed`, `queued`, `failed`, `cancelled`."
+          description: "Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `landed`, `waiting`, `start_refused`, `generation_started`, `generated`, `generation_failed`, `queued`, `failed`, `cancelled`, `connected`, `disconnected`, `at_limit`, `provision_failed`."
           schema:
             type: string
         - name: pullRequest
@@ -12408,6 +12789,119 @@ paths:
       x-legacy-error: true
 components:
   schemas:
+    AddProviderRunnerRequest:
+      type: object
+      properties:
+        id:
+          type: string
+        plugin:
+          type: string
+        provider:
+          type: string
+        settings:
+          description: The provider's settings, keys as in its manifest.
+          type: object
+          propertyNames:
+            type: string
+          additionalProperties:
+            type:
+              - string
+              - number
+              - boolean
+        maxMachines:
+          type: integer
+          minimum: 1
+        minWarm:
+          type: integer
+          minimum: 0
+        runsPerMachine:
+          type: integer
+          minimum: 1
+        idleSeconds:
+          type: integer
+        joinTimeoutSeconds:
+          type: integer
+        limit:
+          type: integer
+          exclusiveMinimum: 0
+      required:
+        - id
+        - plugin
+        - provider
+        - maxMachines
+      additionalProperties: false
+      description: Add a runner of an installed provider plugin's type.
+    AddRemoteRunnerRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 80
+        id:
+          description: Runner id; generated when omitted.
+          type: string
+        kind:
+          type: string
+          enum:
+            - remote
+            - ephemeral
+        labels:
+          maxItems: 32
+          type: array
+          items:
+            type: string
+        expiresInSeconds:
+          description: Enrolment token lifetime in seconds; default 3600 (one hour), at most one day.
+          type: integer
+          minimum: 60
+          maximum: 86400
+        sshTarget:
+          description: "`user@host` filled into the SSH form of the join command."
+          type: string
+        instanceUrl:
+          description: The URL the runner dials; default PROPR_RUNNER_INSTANCE_URL, else API_PUBLIC_URL.
+          type: string
+      required:
+        - name
+      additionalProperties: false
+      description: Add a remote runner.
+    AddRemoteRunnerResponse:
+      type: object
+      properties:
+        runner:
+          anyOf:
+            - $ref: "#/components/schemas/RunnerStatus"
+            - type: "null"
+        join:
+          type: object
+          properties:
+            token:
+              type: string
+              description: The one-time enrolment token. Shown only in this response.
+            expiresAt:
+              type: string
+              format: date-time
+            instanceUrl:
+              type: string
+            command:
+              type: string
+              description: "`propr runner join <url> --token <token> && propr runner install`, run on the machine."
+            sshCommand:
+              type: string
+              description: The same over SSH, with the token in the remote command's environment.
+          required:
+            - token
+            - expiresAt
+            - instanceUrl
+            - command
+            - sshCommand
+          additionalProperties: false
+      required:
+        - runner
+        - join
+      additionalProperties: false
+      description: The new runner and how its machine joins.
     AgentExecutionCapabilitySummary:
       type: object
       properties:
@@ -12885,6 +13379,31 @@ components:
           additionalProperties: false
         waiting:
           $ref: "#/components/schemas/AgentRunAdmissionWaitingCounts"
+        connection:
+          description: The runner's connection (remote runners); absent when the runners could not be read.
+          type: string
+          enum:
+            - connected
+            - disconnected
+            - pending
+            - revoked
+            - not_applicable
+        effectiveLimit:
+          description: The lower of the inferred and the operator limit; null when neither bounds the runner.
+          anyOf:
+            - type: integer
+              minimum: 0
+            - type: "null"
+        waitReasons:
+          type: array
+          items:
+            type: string
+          description: Why launches wait on this runner, one sentence per reason with its count.
+        tasks:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentRunAdmissionTask"
+          description: Tasks running or waiting on this runner that the caller may see.
       required:
         - runner
         - limit
@@ -12892,6 +13411,8 @@ components:
         - holders
         - nested
         - waiting
+        - waitReasons
+        - tasks
       additionalProperties: false
       description: Admission state of one runner. Every runner shares the one global limit and the agent ceilings.
     AgentRunAdmissionRuntime:
@@ -20213,6 +20734,12 @@ components:
           type: integer
           minimum: 60
           maximum: 86400
+        sshTarget:
+          description: "`user@host` filled into the SSH form of the join command."
+          type: string
+        instanceUrl:
+          description: The URL the runner dials; default PROPR_RUNNER_INSTANCE_URL, else API_PUBLIC_URL.
+          type: string
       additionalProperties: false
       description: Issue a new enrolment token.
     RemoteRunnerWithToken:
@@ -20241,6 +20768,7 @@ components:
             - plan_issue
             - plan
             - task
+            - runner
         type:
           type: string
           description: Event type within the domain, for example `head_changed`, `review_scored`, `merged`, `advanced`, `status_changed` or `queued`.
@@ -20331,6 +20859,43 @@ components:
         - timeoutSeconds
       additionalProperties: false
       description: Outcome of a bounded wait for repository change events.
+    RotatedRunnerEnrolmentToken:
+      type: object
+      properties:
+        runner:
+          $ref: "#/components/schemas/RemoteRunner"
+        enrolment:
+          $ref: "#/components/schemas/RemoteRunnerEnrolmentToken"
+        join:
+          description: The join command and its SSH form with the new token; absent when no instance URL is configured.
+          type: object
+          properties:
+            token:
+              type: string
+              description: The one-time enrolment token. Shown only in this response.
+            expiresAt:
+              type: string
+              format: date-time
+            instanceUrl:
+              type: string
+            command:
+              type: string
+              description: "`propr runner join <url> --token <token> && propr runner install`, run on the machine."
+            sshCommand:
+              type: string
+              description: The same over SSH, with the token in the remote command's environment.
+          required:
+            - token
+            - expiresAt
+            - instanceUrl
+            - command
+            - sshCommand
+          additionalProperties: false
+      required:
+        - runner
+        - enrolment
+      additionalProperties: false
+      description: A pending runner, its new one-time enrolment token and how its machine joins with it.
     RunnerBootstrap:
       type: object
       properties:
@@ -20351,6 +20916,25 @@ components:
         - code
       additionalProperties: false
       description: A provisioned machine's bootstrap handoff.
+    RunnerConnectionTest:
+      type: object
+      properties:
+        runner:
+          type: string
+        ok:
+          type: boolean
+        detail:
+          type: string
+        testedAt:
+          type: string
+          format: date-time
+      required:
+        - runner
+        - ok
+        - detail
+        - testedAt
+      additionalProperties: false
+      description: The outcome of a runner connection test.
     RunnerCostRow:
       type: object
       properties:
@@ -20406,6 +20990,519 @@ components:
         - idle_cost_usd
       additionalProperties: false
       description: Compute totals and idle cost of one runner.
+    RunnerLimitRequest:
+      type: object
+      properties:
+        limit:
+          anyOf:
+            - type: integer
+              exclusiveMinimum: 0
+            - type: "null"
+      required:
+        - limit
+      additionalProperties: false
+      description: Set (or clear, with null) the operator limit.
+    RunnerMachine:
+      type: object
+      properties:
+        provisioningId:
+          type: string
+        machineId:
+          type:
+            - string
+            - "null"
+        runnerId:
+          description: The enrolled runner on the machine, once it joined.
+          type:
+            - string
+            - "null"
+        mode:
+          type: string
+          enum:
+            - host
+            - ephemeral
+        state:
+          type: string
+          enum:
+            - provisioning
+            - starting
+            - ready
+            - destroying
+            - destroyed
+        requestedAt:
+          type: string
+          format: date-time
+        joinedAt:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+        destroyedAt:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+        ageSeconds:
+          type: integer
+          minimum: 0
+        costUsd:
+          description: List-price cost so far at the runner's hourly rate; null when no rate is known.
+          type:
+            - number
+            - "null"
+        lastError:
+          type:
+            - string
+            - "null"
+      required:
+        - provisioningId
+        - machineId
+        - runnerId
+        - mode
+        - state
+        - requestedAt
+        - joinedAt
+        - destroyedAt
+        - ageSeconds
+        - costUsd
+        - lastError
+      additionalProperties: false
+      description: A machine a provider plugin provisioned for a provider-backed runner.
+    RunnerProviderType:
+      type: object
+      properties:
+        plugin:
+          type: string
+        pluginName:
+          type: string
+        provider:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+        mode:
+          type: string
+          enum:
+            - host
+            - ephemeral
+        settings:
+          type: object
+          propertyNames:
+            type: string
+          additionalProperties: {}
+          description: The manifest's settings schema for a runner of this type.
+        capabilities:
+          type: object
+          properties:
+            add:
+              type: array
+              items:
+                type: string
+            remove:
+              type: array
+              items:
+                type: string
+          required:
+            - add
+            - remove
+          additionalProperties: false
+        priced:
+          type: boolean
+      required:
+        - plugin
+        - pluginName
+        - provider
+        - name
+        - mode
+        - settings
+        - capabilities
+        - priced
+      additionalProperties: false
+      description: An installed plugin's runner provider an administrator can add a runner of.
+    RunnerRate:
+      type: object
+      properties:
+        perHourUsd:
+          type: number
+          minimum: 0
+        perCpuSecondUsd:
+          type: number
+          minimum: 0
+        perGiBHourUsd:
+          type: number
+          minimum: 0
+        monthlyUsd:
+          type: number
+          minimum: 0
+        billedWhileIdle:
+          type: boolean
+      additionalProperties: false
+      description: A runner's own compute rate.
+    RunnerRateRequest:
+      type: object
+      properties:
+        rate:
+          anyOf:
+            - $ref: "#/components/schemas/RunnerRate"
+            - type: "null"
+      required:
+        - rate
+      additionalProperties: false
+      description: Set (or clear, with null) the runner's own rate.
+    RunnerResult:
+      type: object
+      properties:
+        runner:
+          anyOf:
+            - $ref: "#/components/schemas/RunnerStatus"
+            - type: "null"
+      required:
+        - runner
+      additionalProperties: false
+      description: The runner after the change.
+    RunnerStatus:
+      type: object
+      properties:
+        id:
+          type: string
+          description: The runner id agents name.
+        kind:
+          type: string
+        builtIn:
+          type: boolean
+        enabled:
+          type: boolean
+        name:
+          type:
+            - string
+            - "null"
+        os:
+          type:
+            - string
+            - "null"
+        arch:
+          type:
+            - string
+            - "null"
+        emulated:
+          description: Runs execute the amd64 agent image under emulation; null when unknown.
+          type:
+            - boolean
+            - "null"
+        connection:
+          type: string
+          enum:
+            - connected
+            - disconnected
+            - pending
+            - revoked
+            - not_applicable
+        lastSeenAt:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+        capabilities:
+          type: array
+          items:
+            type: string
+        limits:
+          type: object
+          properties:
+            inferred:
+              anyOf:
+                - type: integer
+                  minimum: 0
+                - type: "null"
+            inferredSource:
+              type:
+                - string
+                - "null"
+            operator:
+              anyOf:
+                - type: integer
+                  exclusiveMinimum: 0
+                - type: "null"
+            effective:
+              anyOf:
+                - type: integer
+                  minimum: 0
+                - type: "null"
+          required:
+            - inferred
+            - inferredSource
+            - operator
+            - effective
+          additionalProperties: false
+        running:
+          type: integer
+          minimum: 0
+        waiting:
+          type: integer
+          minimum: 0
+        waitReasons:
+          type: object
+          properties:
+            globalLimit:
+              type: integer
+              minimum: 0
+            agentCeiling:
+              type: integer
+              minimum: 0
+            runnerLimit:
+              type: integer
+              minimum: 0
+            recovering:
+              type: integer
+              minimum: 0
+            starting:
+              type: integer
+              minimum: 0
+          required:
+            - globalLimit
+            - agentCeiling
+            - runnerLimit
+            - recovering
+            - starting
+          additionalProperties: false
+        rate:
+          anyOf:
+            - $ref: "#/components/schemas/RunnerRate"
+            - type: "null"
+        rateSource:
+          type: string
+          enum:
+            - operator
+            - provider
+            - rate_table
+            - none
+        hourlyUsd:
+          type:
+            - number
+            - "null"
+        packages:
+          anyOf:
+            - type: object
+              properties:
+                status:
+                  type: string
+                  enum:
+                    - disabled
+                    - pending
+                    - building
+                    - ready
+                    - failed
+                activePackages:
+                  type: array
+                  items:
+                    type: string
+                error:
+                  type: string
+              required:
+                - status
+                - activePackages
+              additionalProperties: false
+            - type: "null"
+        load:
+          anyOf:
+            - type: object
+              properties:
+                cpuCores:
+                  type:
+                    - number
+                    - "null"
+                cpuTotal:
+                  type:
+                    - number
+                    - "null"
+                memoryBytes:
+                  type:
+                    - number
+                    - "null"
+                memoryTotalBytes:
+                  type:
+                    - number
+                    - "null"
+                sampledAt:
+                  type: string
+                  format: date-time
+              required:
+                - cpuCores
+                - cpuTotal
+                - memoryBytes
+                - memoryTotalBytes
+                - sampledAt
+              additionalProperties: false
+            - type: "null"
+        enrolment:
+          anyOf:
+            - type: object
+              properties:
+                runnerId:
+                  type: string
+                name:
+                  type: string
+                state:
+                  type: string
+                  enum:
+                    - pending
+                    - active
+                    - revoked
+                publicKeyFingerprint:
+                  type:
+                    - string
+                    - "null"
+                enrolmentTokenExpiresAt:
+                  anyOf:
+                    - type: string
+                      format: date-time
+                    - type: "null"
+                enrolledAt:
+                  anyOf:
+                    - type: string
+                      format: date-time
+                    - type: "null"
+                labels:
+                  type: array
+                  items:
+                    type: string
+              required:
+                - runnerId
+                - name
+                - state
+                - publicKeyFingerprint
+                - enrolmentTokenExpiresAt
+                - enrolledAt
+                - labels
+              additionalProperties: false
+            - type: "null"
+        provider:
+          anyOf:
+            - type: object
+              properties:
+                plugin:
+                  type: string
+                provider:
+                  type: string
+                mode:
+                  anyOf:
+                    - type: string
+                      enum:
+                        - host
+                        - ephemeral
+                    - type: "null"
+                maxMachines:
+                  type: integer
+                  minimum: 0
+                minWarm:
+                  type: integer
+                  minimum: 0
+                runsPerMachine:
+                  type: integer
+                  minimum: 0
+                idleSeconds:
+                  type: integer
+                  minimum: 0
+                joinTimeoutSeconds:
+                  type: integer
+                  minimum: 0
+                settings:
+                  type: object
+                  propertyNames:
+                    type: string
+                  additionalProperties:
+                    type:
+                      - string
+                      - number
+                      - boolean
+              required:
+                - plugin
+                - provider
+                - mode
+                - maxMachines
+                - minWarm
+                - runsPerMachine
+                - idleSeconds
+                - joinTimeoutSeconds
+                - settings
+              additionalProperties: false
+            - type: "null"
+        machines:
+          type: array
+          items:
+            $ref: "#/components/schemas/RunnerMachine"
+        usedBy:
+          type: array
+          items:
+            type: string
+          description: Aliases of the enabled agents that list this runner.
+        health:
+          type: string
+          enum:
+            - ok
+            - disabled
+            - disconnected
+            - at_limit
+        atLimitSince:
+          anyOf:
+            - type: string
+              format: date-time
+            - type: "null"
+      required:
+        - id
+        - kind
+        - builtIn
+        - enabled
+        - name
+        - os
+        - arch
+        - emulated
+        - connection
+        - lastSeenAt
+        - capabilities
+        - limits
+        - running
+        - waiting
+        - waitReasons
+        - rate
+        - rateSource
+        - hourlyUsd
+        - packages
+        - load
+        - enrolment
+        - provider
+        - machines
+        - usedBy
+        - health
+        - atLimitSince
+      additionalProperties: false
+      description: A runner with its state, limits, admission counts, rate, packages, load and (provider-backed) machines.
+    RunnersStatus:
+      type: object
+      properties:
+        asOf:
+          type: string
+          format: date-time
+        runners:
+          type: array
+          items:
+            $ref: "#/components/schemas/RunnerStatus"
+        providerTypes:
+          type: array
+          items:
+            $ref: "#/components/schemas/RunnerProviderType"
+        atLimitAlertSeconds:
+          type: integer
+          minimum: 0
+          description: Seconds a runner must stay full before it reports `at_limit` (PROPR_RUNNER_AT_LIMIT_ALERT_SECONDS).
+      required:
+        - asOf
+        - runners
+        - providerTypes
+        - atLimitAlertSeconds
+      additionalProperties: false
+      description: Every runner and the provider types an administrator can add.
     SpriteCapacity:
       type: object
       properties:

@@ -194,11 +194,11 @@ test('a stored configuration admission refuses is reported as refusing, in REST 
 
   const pending = enabledSnapshot();
   pending.global = { ...pending.global!, generation: 1, configuration: { status: 'pending_generation', admitting: true, stored: { limit: 2, generation: 0 } } };
-  addAdmissionTools(tools, { db, taskQueue, redisClient, policy: { repository: async () => undefined }, agentRunAdmissionSnapshot: async () => pending } as unknown as ToolDeps);
+  addAdmissionTools(tools, { db, taskQueue, redisClient, policy: { repository: async () => undefined }, agentRunAdmissionSnapshot: async () => pending, runnerOperations: { list: async () => [] } } as unknown as ToolDeps);
   const pendingTool = tools.at(-1)!;
   const pendingSummary = presentResult(pendingTool, {}, (await pendingTool.run({ principal, args: {} } as never)).data as never, config).summary;
   assert.match(pendingSummary, /^Agent runs 2\/2 in use, .*generation 1 pending: the next admission fences every older reservation first/);
-  assert.match(pendingSummary, /; runner sprites 1\/1 \(1 waiting\)\.$/, 'a runner with an operator limit is summarised like an agent ceiling');
+  assert.match(pendingSummary, /; runner sprites 1\/1 \(1 waiting: 1 waiting on the runner's limit\)\.$/, 'a runner with an operator limit is summarised like an agent ceiling, with why launches wait');
 });
 
 test('admission contract qualifies generation recovery by protocol compatibility', () => {
@@ -284,4 +284,32 @@ test('an unresolvable runtime selection is reported without failing the report; 
     readRuntime: async () => { throw new Error('redis://secret@host'); } })
     .getAgentRunAdmission(member, opaque.response);
   assert.equal((opaque.record.body as Report).runtimeUnavailable, 'The agent runtime capabilities could not be read.');
+});
+
+test('each runner row carries its connection, effective limit, wait reasons and the visible tasks on it', async () => {
+  const snapshot = enabledSnapshot();
+  snapshot.agents[0].tasks = [
+    { taskId: 'public-task', alias: 'local', runner: 'sprites', state: 'running', nested: false },
+    { taskId: 'private-task', alias: 'local', runner: 'sprites', state: 'waiting', waitReason: 'runner_limit', nested: false },
+  ];
+  const sprites = {
+    id: 'sprites', kind: 'sprites', enabled: true, connection: 'not_applicable', limits: { inferred: 3, inferredSource: null, operator: 1, effective: 1 },
+  };
+  const remote = {
+    id: 'docker', kind: 'docker', enabled: true, connection: 'disconnected', limits: { inferred: null, inferredSource: null, operator: null, effective: null },
+  };
+  const routes = createAgentRunAdmissionRoutes({
+    db, taskQueue, redisClient, readSnapshot: async () => snapshot, readRunners: async () => [sprites, remote] as never,
+  });
+  const { record, response } = recorder();
+  await routes.getAgentRunAdmission(member, response);
+  const body = AgentRunAdmissionReport.parse(record.body) as Report;
+  const row = body.runners.find(runner => runner.runner === 'sprites')!;
+  assert.equal(row.connection, 'not_applicable');
+  assert.equal(row.effectiveLimit, 1);
+  assert.deepEqual(row.waitReasons, ["1 waiting on the runner's limit (1)"]);
+  assert.deepEqual(row.tasks.map(task => [task.taskId, task.state]), [['public-task', 'running'], ['private-task', 'waiting']]);
+  const docker = body.runners.find(runner => runner.runner === 'docker')!;
+  assert.equal(docker.connection, 'disconnected');
+  assert.deepEqual(docker.waitReasons, [], 'nothing waits on docker');
 });

@@ -30,6 +30,27 @@ export interface AdmissionAgent {
   tasks: Array<{ taskId: string; alias: string | null; state: string; waitReason?: string; nested: boolean; since?: string }>;
 }
 
+/** Where a runner's connection stands; built-in runners of the worker host are `not_applicable`. */
+export type AdmissionRunnerConnection = "connected" | "disconnected" | "pending" | "revoked" | "not_applicable";
+
+/** Admission state of one runner. Every runner shares the one global limit and the agent ceilings. */
+export interface AdmissionRunner {
+  runner: string;
+  /** The runner's operator limit; null = global limit only. */
+  limit: number | null;
+  inUse: number;
+  holders: AdmissionStateCounts;
+  nested: { total: number; chargedUnderParent: number; countedAgainstLimit: number };
+  waiting: AdmissionWaitingCounts;
+  /** Absent from servers before the runners read model. */
+  connection?: AdmissionRunnerConnection;
+  /** The lower of the inferred and operator limits; null when neither bounds the runner. */
+  effectiveLimit?: number | null;
+  /** Human-readable reasons launches wait, e.g. "2 waiting on the runner limit". */
+  waitReasons?: string[];
+  tasks?: Array<{ taskId: string; alias?: string | null; state: string; waitReason?: string; nested?: boolean; since?: string }>;
+}
+
 export interface AgentRunAdmissionReport {
   asOf: string;
   admission: {
@@ -52,6 +73,8 @@ export interface AgentRunAdmissionReport {
     unavailable?: string;
   };
   agents: AdmissionAgent[];
+  /** Absent from servers before per-runner limits. */
+  runners?: AdmissionRunner[];
   queueWorkers: { label: string; inUse: number | null; total: number | null; workers: number | null };
   repositoryWorkflowSlots: { label: string; repositories: Array<{ repository: string; inUse: number; limit: number; waiting: number }>; unavailable?: string };
   /** Absent from servers older than the runtime capability report. */

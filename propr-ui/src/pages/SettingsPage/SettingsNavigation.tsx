@@ -9,6 +9,7 @@ import {
   Puzzle,
   RefreshCcw,
   Search,
+  Server,
   ShieldCheck,
   FlaskConical,
   Info,
@@ -25,6 +26,7 @@ export type SettingsCategoryId =
   | 'workflow'
   | 'ultrafix'
   | 'sandbox'
+  | 'runners'
   | 'agent-extensions'
   | 'integrations'
   | 'notifications'
@@ -69,6 +71,13 @@ export const SETTINGS_CATEGORIES: SettingsCategory[] = [
     label: 'Sandbox & network',
     description: 'Network access and run watchdogs for agent containers.',
     icon: ShieldCheck
+  },
+  {
+    id: 'runners',
+    label: 'Runners',
+    description: 'Machines agent runs execute on: built-in, remote and provider-backed runners, their limits and rates.',
+    icon: Server,
+    hideWhenEmpty: true
   },
   {
     id: 'agent-extensions',

@@ -8,7 +8,8 @@ import { createFakeRunnerProvider, createTestPluginContext, type FakeRunnerProvi
 import { up as machinesMigration } from '../src/db/migrations/20261213000000_create_runner_provider_machines.js';
 import { up as handoffsMigration } from '../src/db/migrations/20261213100000_create_runner_bootstrap_handoffs.js';
 import { RunnerBootstrapHandoffs } from '../src/runners/runnerBootstrapHandoff.js';
-import { RunnerProviderController, DESTROY_FAILURE_NOTICE_AFTER, PROVISION_MAX_ATTEMPTS, type EnrolledMachineRunner } from '../src/runners/providers/runnerProviderController.js';
+import { RunnerProviderController } from '../src/runners/providers/runnerProviderController.js';
+import { DESTROY_FAILURE_NOTICE_AFTER, PROVISION_MAX_ATTEMPTS, type EnrolledMachineRunner } from '../src/runners/providers/runnerProviderTypes.js';
 import type { ProviderMachine } from '../src/runners/providers/runnerProviderMachines.js';
 import { providerRunnerRefusal, runnerProviderPriceSource, setRunnerProviderController, setRunnerProviderManifests } from '../src/runners/providers/runnerProviders.js';
 import { setAgentRunnerDefinitions } from '../src/agents/runtime/runtimeSelection.js';

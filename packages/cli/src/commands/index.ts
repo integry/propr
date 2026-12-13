@@ -37,5 +37,6 @@ export { createTankCommand } from "./tankCommands.js";
 export { createRelayCommand } from "./relayCommands.js";
 export { createRuntimeCommand } from "./runtimeCommands.js";
 export { createRunnerCommand } from "./runnerCommands.js";
+export { addRunnerAdminCommands } from "./runnerAdminCommands.js";
 export { createHandoffsCommand } from "./handoffCommands.js";
 export { createDeployCommand } from "./deployFly.js";

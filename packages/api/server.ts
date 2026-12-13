@@ -162,6 +162,7 @@ import { createInstanceSpritesRouteEntries } from './instanceSpritesRouteRegistr
 import { createInstanceSpritesRoutes } from './routes/instanceSpritesRoutes.js';
 import { createRunnerRouteEntries } from './runnerRouteRegistry.js';
 import { createRunnerRoutes } from './routes/runnerRoutes.js';
+import { CONFIG_EVENT_CHANNEL as RUNNER_CONFIG_EVENT_CHANNEL, createRunnerOperations, setSharedRunnerOperations, sharedRunnerOperations } from './services/runnerOperations.js';
 import { createIdleActivityMiddleware, createWakeHandler, startApiIdleShutdown } from './idleShutdownIntegration.js';
 import { startRunnerSessions } from './runnerSessionSetup.js';
 import { registerDesktopApiBoundary } from './desktopApiBoundary.js';
@@ -426,6 +427,7 @@ let readSystemStatus: (() => Promise<Record<string, unknown>>) | undefined;
 export function setupRoutes(): void {
   const statusRoutes = createStatusRoutes({
     redisClient,
+    ...(demoMode ? {} : { readRunners: () => sharedRunnerOperations(db).list() }),
     readAgentIntakeWarning: demoMode ? undefined : async () => {
       const blocker = await readIntakeBlocker();
       return blocker ? agentIntakePausedMessage(blocker) : undefined;
@@ -475,6 +477,13 @@ export function setupRoutes(): void {
   // INTENTIONALLY UNAUTHENTICATED: a runner's enrolment exchange. The
   // one-time, short-lived enrolment token an administrator issued is the
   // credential; it is compared in constant time and consumed on success.
+  // One runner read model per process: routes, MCP and the status snapshot share its caches and at-limit tracking.
+  setSharedRunnerOperations(createRunnerOperations({
+    database: db,
+    publishConfigUpdate: async () => {
+      await redisClient.publish(RUNNER_CONFIG_EVENT_CHANNEL, JSON.stringify({ type: 'config_update', subtype: 'settings_update', timestamp: Date.now() }));
+    },
+  }));
   const runnerRoutes = createRunnerRoutes({ database: db });
   app.post('/api/runners/enrol', createDiscoveryRequestRateLimiter(), runnerRoutes.enrol);
   // A provisioned machine's one-time bootstrap code (runner providers) is the credential: it is redeemed once for the machine's enrolment token.
@@ -596,7 +605,7 @@ export function setupRoutes(): void {
 
   const operationalRoutes = createOperationalRouteEntries({
     activeWorkRoutes,
-    agentRunAdmissionRoutes: createAgentRunAdmissionRoutes({ db, taskQueue, redisClient }),
+    agentRunAdmissionRoutes: createAgentRunAdmissionRoutes({ db, taskQueue, redisClient, ...(demoMode ? {} : { readRunners: () => sharedRunnerOperations(db).list() }) }),
     automationDefinitionRoutes,
     dashboardRoutes,
     dockerRoutes,

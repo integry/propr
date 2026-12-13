@@ -128,7 +128,16 @@ const ACTIVITY_SUMMARIES: Record<string, (result: Args) => string> = {
     .join(', ')}.${notScannedNote(result)}`,
   get_recent_activity: result => `${countOf(result.events.length, 'event')} between ${result.window.since} and ${result.window.until}.${notScannedNote(result)}`,
   get_agent_run_admission: admissionSummary,
+  list_runners: runnersSummary,
 };
+
+/** One line for the runner list: how many, and the ones that need attention. */
+function runnersSummary(result: Args): string {
+  const runners = (Array.isArray(result.runners) ? result.runners : []) as Args[];
+  const attention = runners.filter(runner => runner.health === 'disconnected' || runner.health === 'at_limit')
+    .map(runner => `${runner.id} ${runner.health === 'at_limit' ? `at its limit (${runner.running}/${runner.limits?.effective ?? '—'}, ${runner.waiting} waiting)` : 'disconnected'}`);
+  return `${countOf(runners.length, 'runner')}${attention.length ? `; needs attention: ${attention.join('; ')}` : ''}.`;
+}
 
 /** One line per limit the report labels; admission first, then each capped agent. */
 function admissionSummary(result: Args): string {
@@ -166,8 +175,13 @@ function admissionLimitSummary(result: Args): string {
   const { global } = admission;
   const capped = (agents as Args[]).filter(agent => agent.ceiling !== null)
     .map(agent => `${agent.alias} ${agent.inUse}/${agent.ceiling} (${agent.waiting.agentCeiling} waiting, ${agent.deferred} deferred)`);
-  const limitedRunners = (runners as Args[]).filter(runner => runner.limit !== null)
-    .map(runner => `runner ${runner.runner} ${runner.inUse}/${runner.limit} (${runner.waiting.runnerLimit} waiting)`);
+  const limitedRunners = (runners as Args[]).filter(runner => runner.limit !== null || (runner.effectiveLimit ?? null) !== null || runner.waiting?.total)
+    .map(runner => {
+      const limit = runner.effectiveLimit ?? runner.limit;
+      const reasons = Array.isArray(runner.waitReasons) && runner.waitReasons.length ? `: ${runner.waitReasons.join(', ')}` : '';
+      const connection = runner.connection === 'disconnected' ? ', disconnected' : '';
+      return `runner ${runner.runner} ${runner.inUse}/${limit ?? '—'} (${runner.waiting.total ?? runner.waiting.runnerLimit} waiting${connection}${reasons})`;
+    });
   const { configuration } = global;
   if (configuration && !configuration.admitting) {
     return `Agent-run admission refuses every launch: stored configuration ${configuration.status}${configuration.stored ? ` (limit ${configuration.stored.limit}, generation ${configuration.stored.generation})` : ''} vs configured limit ${global.limit}, generation ${global.generation}; ${global.inUse} holding, ${global.waiting.total} waiting, ${global.deferred} deferred.`;

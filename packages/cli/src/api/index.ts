@@ -267,6 +267,7 @@ export {
 
 export type {
   SystemStatus,
+  SystemStatusRunner,
   RoutingState,
   QueueStats,
 } from "./system.js";
@@ -318,4 +319,18 @@ export type {
 } from "./goals.js";
 
 export { getAgentRunAdmission } from './admission.js';
-export type { AgentRunAdmissionReport, AdmissionAgent } from './admission.js';
+export type { AgentRunAdmissionReport, AdmissionAgent, AdmissionRunner } from './admission.js';
+
+// Runner administration API
+export {
+  RUNNERS_API_BASE,
+  runnerPath,
+  getRunnersStatus,
+  addRemoteRunner,
+  addProviderRunner,
+  setRunnerLimit,
+  setRunnerRate,
+  setRunnerEnabled,
+  revokeRunner,
+} from './runners.js';
+export type { AddRemoteRunnerRequest, AddProviderRunnerRequest, RevokeRunnerResponse, RunnerApiOptions } from './runners.js';

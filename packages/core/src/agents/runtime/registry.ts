@@ -351,6 +351,7 @@ export async function runAgent(
         }
     }
     // Several capable runners: placement and slot taking in one atomic acquire.
+    const waitStartedAt = Date.now();
     const hold = await admitPlacedRun(placement.candidates.map(({ runner, runtime }) => ({
         runner: effectiveAdmissionRunnerRef(runner, runtime), hooks: admissionHooksOf(runtime.admission!),
         // Docker removes its container itself; dispatched runtimes confirm their executions gone.
@@ -358,7 +359,10 @@ export async function runAgent(
     })), admission, spec, options);
     const candidate = placement.candidates.find(item => item.runner.id === hold.runner) ?? placement.candidates[0];
     const { runner, runtime, mode } = candidate;
-    await notePlacement({ runner, spec, options, refusals: placement.refusals, listed: true, candidates: placement.candidates.map(item => item.runner) });
+    // Admitted on a later candidate than the preferred one: the run spilled after waiting this long.
+    const preferred = placement.candidates[0].runner.id;
+    const spilled = runner.id !== preferred ? { from: preferred, afterMs: Math.max(0, Date.now() - waitStartedAt) } : undefined;
+    await notePlacement({ runner, spec, options, refusals: placement.refusals, listed: true, candidates: placement.candidates.map(item => item.runner), ...(spilled && { spilled }) });
     const dispatched = runtime.admission?.boundary !== 'launch';
     try {
         const launchOptions: AgentRunOptions = dispatched

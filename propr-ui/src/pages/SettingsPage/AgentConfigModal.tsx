@@ -26,7 +26,9 @@ import {
   type AgentFormData,
   type CredentialSetup,
 } from './agentCredentialSetupUtils';
-import AgentTypeSelector, { AgentRuntimeSelector } from './AgentTypeSelector';
+import AgentTypeSelector from './AgentTypeSelector';
+import { AgentRunnerOrderPicker } from './AgentRunnerOrderPicker';
+import { agentRuntimeValue } from './agentRunnerOptions';
 import CliVersionSelector from './CliVersionSelector';
 import ModelSelector, { type ModelSelectorProps } from './ModelSelector';
 import { PiModelEditor } from './PiModelDiscovery';
@@ -70,8 +72,8 @@ function editAgentFormData(agent: AgentConfig): AgentFormData {
   const cliVersionType = getCliVersionType(agent);
   return {
     ...config,
-    // A runner list is edited as its comma-separated ids; the API stores it as an ordered list again.
-    ...(runtime && { runtime: agentRuntimeIds(runtime).join(',') }),
+    // One runner id, or the ordered list of runner ids the picker edits.
+    ...(runtime && { runtime: agentRuntimeValue(agentRuntimeIds(runtime)) }),
     defaultModel: agent.type === 'pi' ? agent.defaultModel : agent.defaultModel || agent.supportedModels[0],
     modelCustomLabels: agent.modelCustomLabels || {},
     modelReasoningLevels: agent.modelReasoningLevels || {},
@@ -325,8 +327,8 @@ const AgentConfigModal: React.FC<AgentConfigModalProps> = ({
 
         <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto p-4 space-y-3">
           {!modelsOnly && <>
-            <AgentRuntimeSelector data={runtimeData} value={agentRuntimeIds(formData.runtime).join(',') || undefined}
-              onChange={runtime => setFormData(current => ({ ...current, runtime }))} />
+            <AgentRunnerOrderPicker capabilities={runtimeData} value={agentRuntimeIds(formData.runtime)}
+              onChange={ids => setFormData(current => ({ ...current, runtime: agentRuntimeValue(ids) }))} />
             <AgentTypeSelector value={formData.type} onChange={handleTypeChange} runtime={runtime} />
 
             <CliVersionSelector

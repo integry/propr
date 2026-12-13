@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Knex } from 'knex';
 import {
+  isInstanceEventStream,
   PLUGIN_DEGRADED_AFTER_FAILURES, PLUGIN_DELIVERY_RETRY_DELAYS_MS,
   type PluginHandlerRun, type PluginManifest, type PluginSubscription, type RepositoryEvent,
 } from '@propr/shared';
@@ -94,7 +95,9 @@ class Blocked extends Error {}
 class Stopped extends Error {}
 
 const UNFINISHED = ['pending', 'running', 'retrying'] as const;
-const inScope = (repositories: readonly string[] | null | undefined, repository: string) => !repositories || repositories.map(lower).includes(lower(repository));
+/** The instance stream (runner events) belongs to no repository, so a repository limit does not hold it back. */
+const inScope = (repositories: readonly string[] | null | undefined, repository: string) => !repositories || isInstanceEventStream(repository)
+  || repositories.map(lower).includes(lower(repository));
 const deliversEvents = (target: PluginInstallationTarget) => target.record.enabled && effectivePluginPermissions(target.manifest, target.record).includes('events.read');
 
 export class PluginDispatcher {

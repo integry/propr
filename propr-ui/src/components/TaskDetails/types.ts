@@ -1,3 +1,4 @@
+import type { AgentRunnerPlacement } from './agentRunner';
 import type { LiveOutputPosition, PublishedVisualPreview } from '@propr/shared';
 
 export interface TokenUsage {
@@ -97,6 +98,8 @@ export interface HistoryItemMetadata {
   networkEgress?: NetworkEgressSummary;
   /** `agent.runtime`: the agent CLI version and image a run used. */
   agentRuntime?: AgentRuntimeSummary;
+  /** `agent.runner`: the runner a run was placed on, the runners skipped and any spill. */
+  agentRunner?: AgentRunnerPlacement;
   pushFailure?: PushFailure;
   pushSalvage?: PushSalvageEvent;
   model?: string;

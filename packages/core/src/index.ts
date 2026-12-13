@@ -307,6 +307,10 @@ export * from './runners/runnerSessionDirectory.js';
 export * from './runners/runnerChannelClient.js';
 export * from './runners/runnerStreamChannel.js';
 export * from './runners/runnerSshKeys.js';
+export * from './runners/runnerStatusService.js';
+export * from './runners/runnerEvents.js';
+export * from './runners/runnerDependents.js';
+export { listInstalledPluginManifests } from './runners/providers/runnerProviders.js';
 export { fenceAgentRunnerHolders } from './agents/agentRunAdmissionRunnerFence.js';
 export { parseRunnerPublicKey, verifyRunnerSignature, type RunnerPublicKey } from './runners/runnerKeys.js';
 export { PLANNER_SYSTEM_PROMPT, GRANULARITY_INSTRUCTIONS, getPlannerPrompt, REFINER_SYSTEM_PROMPT } from './claude/prompts/plannerPrompts.js';
@@ -459,12 +463,13 @@ export {
     type SelectedAgentRunner,
 } from './agents/runtime/runtimeSelection.js';
 export { AgentRunnerListAdmissionError, AgentRunPlacementError, planAgentRunPlacement, type AgentRunPlacement, type AgentRunPlacementCandidate, type AgentRunPlacementRefusal } from './agents/runtime/agentRunPlacement.js';
-export { recordTaskAgentRunner, taskAgentRunner, taskAgentRunnerRuntime } from './agents/runtime/agentRunnerRecord.js';
+export { formatSpillWait, recordTaskAgentRunner, taskAgentRunner, taskAgentRunnerRuntime } from './agents/runtime/agentRunnerRecord.js';
 export { loadAgentRunnerDefinitions, readAgentRunnerDefinitions, saveAgentRunnerDefinitions } from './agents/runtime/agentRunnerStore.js';
+export { RunnerProviderController } from './runners/providers/runnerProviderController.js';
 export {
-    RunnerProviderController, ProviderRunnerUnavailableError, providerRetryDelayMs, DESTROY_FAILURE_NOTICE_AFTER, PROVISION_MAX_ATTEMPTS,
+    ProviderRunnerUnavailableError, providerRetryDelayMs, DESTROY_FAILURE_NOTICE_AFTER, PROVISION_MAX_ATTEMPTS,
     type ProviderRunnerTarget, type ProviderRunnerAvailability, type RunnerProviderControllerDeps,
-} from './runners/providers/runnerProviderController.js';
+} from './runners/providers/runnerProviderTypes.js';
 export { ProviderMachineStore, type ProviderMachine, type ProviderMachineState, type ProviderMachineDestroyReason } from './runners/providers/runnerProviderMachines.js';
 export { PLUGIN_PROVIDER_AGENT_RUNTIME, ProviderRunnerRuntime, providerRunnerCapabilities } from './runners/providers/runnerProviderRuntime.js';
 export {
