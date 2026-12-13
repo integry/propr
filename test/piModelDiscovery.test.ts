@@ -1,3 +1,4 @@
+import { piFixture } from './helpers/unprivilegedFixture.js';
 import { after, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -187,16 +188,17 @@ cat "$PROPR_TEST_FIXTURE"
             fs.writeFileSync(path.join(bin, 'pi'), fakePi, { mode: 0o755 });
             fs.writeFileSync(path.join(dir, 'fixture.txt'), fixture);
             let stderr = '';
+            const pi = piFixture(dir);
             const run = async (args: string[], secretEnv: Record<string, string>) => {
                 // The container environment: the `-e NAME=VALUE` pairs from argv and the secrets by name.
                 const containerEnv = Object.fromEntries(args.flatMap((arg, index) => args[index - 1] === '-e' && arg.includes('=') ? [arg.split(/=(.*)/s).slice(0, 2)] : []));
-                const result = spawnSync('bash', [path.join(process.cwd(), 'scripts/pi-entrypoint.sh'), ...args.slice(args.lastIndexOf('pi'))], {
+                const result = spawnSync(...pi.command(...args.slice(args.lastIndexOf('pi'))), {
                     encoding: 'utf8',
                     env: {
                         PATH: `${bin}:${process.env.PATH}`, HOME: path.join(dir, 'home'), PYTHONDONTWRITEBYTECODE: '1',
                         ...containerEnv, ...secretEnv,
                         PROPR_PI_SOURCE_DIR: source, PROPR_PI_RUNTIME_HOME: path.join(dir, 'runtime'),
-                        PROPR_PI_CREDENTIALS_HELPER: path.join(process.cwd(), 'scripts/pi-credentials.py'),
+                        PROPR_PI_CREDENTIALS_HELPER: pi.credentials,
                         PROPR_TEST_FIXTURE: path.join(dir, 'fixture.txt'),
                     },
                 });
