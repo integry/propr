@@ -52,7 +52,7 @@ describe('ThinkingLog summary', () => {
     const { result } = renderHook(() => useThinkingLog(live, [{ state: 'COMPLETED' }], true));
     expect(result.current.extractedSummary).toBe(events[3].content);
     expect(result.current.thinkingLogWithTimestamps).toHaveLength(3);
-    render(<ThinkingLog events={result.current.thinkingLogWithTimestamps} summaryLifted />);
+    render(<ThinkingLog events={result.current.thinkingLogWithTimestamps} disableSummaryInference />);
     expect(screen.queryByText('SUMMARY')).not.toBeInTheDocument();
     expect(live.events).toHaveLength(4);
   });
@@ -66,6 +66,24 @@ describe('ThinkingLog summary', () => {
     expect(result.current.task.extractedSummary).toBe('Done.');
     expect(result.current.task.thinkingLogWithTimestamps[0].content).toBe('Applied the edits.');
     expect(result.current.other.thinkingLogWithTimestamps[0].content).toBe(live.events[0].content);
+  });
+
+  it('keeps provider reasoning, fallback output and subagent summaries in the trace', () => {
+    const final = { type: 'thought' as const, content: 'The requested checks passed.' };
+    const diagnostics = [
+      { type: 'thought' as const, content: 'Later reasoning.', internalReasoning: true },
+      { type: 'thought' as const, content: '## Summary of Changes\nProvider fallback.', rawFallback: true },
+      { type: 'thought' as const, content: '## Summary of Changes\nSubagent report.', isSubagentSummary: true },
+    ];
+    const { result } = renderHook(() => ({
+      completed: useThinkingLog({ events: [final, ...diagnostics], todos: [], currentTask: null }, [{ state: 'COMPLETED' }], true),
+      onlyDiagnostics: useThinkingLog({ events: diagnostics, todos: [], currentTask: null }, [{ state: 'COMPLETED' }], true),
+    }));
+    expect(result.current.completed.extractedSummary).toBe(final.content);
+    expect(result.current.completed.thinkingLogWithTimestamps).toEqual(diagnostics);
+    expect(result.current.onlyDiagnostics.extractedSummary).toBeNull();
+    render(<ThinkingLog events={result.current.onlyDiagnostics.thinkingLogWithTimestamps} disableSummaryInference />);
+    expect(screen.queryByText('SUMMARY')).not.toBeInTheDocument();
   });
 
   it('names no summary while the run is still streaming', () => {

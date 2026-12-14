@@ -10,10 +10,14 @@ interface ThinkingLogEvent extends LiveEvent {
   relativeTime?: string | null;
 }
 
+const isSummaryCandidate = (event: LiveEvent) =>
+  !event.isSubagentSummary && !event.internalReasoning && !event.rawFallback;
+
 // Lift only the most recent summary, not the action text above it or the raw log.
 const splitRunSummary = (events: LiveEvent[], lift: boolean, completed: boolean): { summary: string | null; trace: LiveEvent[] } => {
   for (let index = events.length - 1; index >= 0; index--) {
     const event = events[index];
+    if (lift && !isSummaryCandidate(event)) continue;
     const content = event.content ?? '';
     const heading = /(?:^|\n)(?:#{1,3}\s*Summary of Changes|<h2[^>]*>Summary of Changes<\/h2>)/i.exec(content);
     if (!heading) continue;
@@ -30,7 +34,7 @@ const splitRunSummary = (events: LiveEvent[], lift: boolean, completed: boolean)
     for (let index = prepared.length - 1; index >= 0; index--) {
       const event = prepared[index];
       const summary = event.content?.trim();
-      if (!event.checkpoint && !event.isSubagentSummary && summary && !formatReviewPromptOverview(summary)) return {
+      if (!event.checkpoint && isSummaryCandidate(event) && summary && !formatReviewPromptOverview(summary)) return {
         summary,
         trace: [...events.slice(0, index), ...events.slice(index + 1)],
       };

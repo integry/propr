@@ -60,8 +60,8 @@ interface ThinkingLogProps {
   checkpointOutcome?: CheckpointOutcome | null;
   /** Shown when the run recorded no steps; without it, an empty log renders nothing. */
   emptyMessage?: string;
-  /** The selected run already renders its summary above this trace. */
-  summaryLifted?: boolean;
+  /** This view resolves run summaries outside the trace rather than inferring them here. */
+  disableSummaryInference?: boolean;
 }
 
 // Get category display info for gutter-style output
@@ -333,11 +333,11 @@ const ThinkingLog: React.FC<ThinkingLogProps> = ({
   historyTruncated = false,
   checkpointOutcome,
   emptyMessage,
-  summaryLifted = false,
+  disableSummaryInference = false,
 }) => {
   const preparedEvents = useMemo(() => {
-    return markFinalStep(prepareCheckpointEvents(readableThoughts(events), checkpointOutcome), streaming || summaryLifted);
-  }, [checkpointOutcome, events, streaming, summaryLifted]);
+    return markFinalStep(prepareCheckpointEvents(readableThoughts(events), checkpointOutcome), streaming || disableSummaryInference);
+  }, [checkpointOutcome, events, streaming, disableSummaryInference]);
 
   // Group events by todo items if available
   const groupedEvents = useMemo(() => {

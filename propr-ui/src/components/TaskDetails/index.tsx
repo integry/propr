@@ -417,7 +417,7 @@ const TaskDetails: React.FC<TaskDetailsProps> = ({ taskId: taskIdProp, embedded 
                   highlightedTodoId={highlightedTodoId}
                   streaming={derivedData.isTaskActive}
                   historyTruncated={taskData.liveDetails.historyTruncated}
-                  summaryLifted={Boolean(thinkingLog.extractedSummary)}
+                  disableSummaryInference
                   emptyMessage={getEmptyTraceMessage(derivedData.isTaskActive, derivedData.currentStatus, isAutomationReportTask(taskData.taskInfo), Boolean(thinkingLog.extractedSummary))}
                 />
               </div>
