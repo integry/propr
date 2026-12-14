@@ -1,3 +1,4 @@
+import { mintedCloneToken } from './fixtures/mintedCloneToken.js';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -790,7 +791,7 @@ test('an agent whose runner list names a remote runner completes a task: clone, 
     git(clone, 'worktree', 'add', '-q', '-b', 'task-1', worktree, 'origin/main');
     const revoked: string[] = [];
     const transport = new CloneWorkspaceTransport({
-        mintToken: async () => TOKEN, revokeToken: async token => { revoked.push(token); }, workerToken: async () => undefined,
+        recordScope: async () => {}, mintToken: async () => mintedCloneToken(TOKEN), revokeToken: async token => { revoked.push(token); }, workerToken: async () => undefined,
         remoteUrl: () => remote, createRunId: () => 'run-1',
     });
     // The container's identities, simulated as in the workspace transport tests: no real root here.
