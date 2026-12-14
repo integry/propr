@@ -127,9 +127,25 @@ reuse a rolled-back epoch, so settlement also checks a fresh random nonce
 per attempt. A returned row is provisional until commit. Only the matching
 reservation with synthetic evidence of stopped work, completed children and
 reconciled writes can settle. A one-minute fixture deadline uses database
-time and never releases the lane on its own. There is no renewal, delivery
+time and never releases the lane on its own. There is no delivery
 ACK, dispatch, or authority to write. The app does not provision these tables
 or call the fixture.
+
+### Offline heartbeats
+
+For long-running fixture work, `renewShadowLane` compares the busy snapshot
+against the exact incumbent, including boot identity, required capabilities,
+pin and journal head. Missing or draining evidence holds. One conditional
+update checks the attempt and previous deadline while it is still live, and
+sets a new deadline one minute from SQLite time, not one minute from the old
+deadline. Two callers using the same previous deadline cannot both extend it.
+A heartbeat in the same clock tick that would not extend the deadline is a
+no-op. Use the committed result for binding, settlement or recovery.
+
+On a lost response, `readShadowAttempt` reads back only that same unsettled
+attempt, never a successor. It can return an expired row for reconciliation;
+it cannot make it live. Neither operation grants launch or write authority.
+Draining is a fixture input, not a durable runtime transition.
 
 ### PR affinity and interrupted follow-ups in the fixture
 
@@ -153,7 +169,7 @@ can return a hold. Re-read state before retrying. Normal settlement may still
 win first, in which case recovery cannot restart the command.
 
 This does not recover real GitHub state or authenticate evidence. Idle-owner
-handoff, lease renewal, publication through a fenced writer, takeover notices
+handoff, publication through a fenced writer, takeover notices
 and live intake remain out of scope. Never use these records to decide who
 may run a task or remove a processing label.
 
