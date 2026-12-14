@@ -2,7 +2,7 @@ import { expect, test, type Locator } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 
-import { events, history, startedAt, stubTaskDetailsApis, taskId, todos } from './task-details-responsive.fixture';
+import { events, history, startedAt, stubTaskDetailsApis, taskId } from './task-details-responsive.fixture';
 
 async function scrollRegionMetrics(locator: Locator) {
   return locator.evaluate(element => {

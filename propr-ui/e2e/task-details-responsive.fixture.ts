@@ -31,7 +31,7 @@ export const history = [
   },
 ];
 
-export const todos = Array.from({ length: 24 }, (_, index) => ({
+const todos = Array.from({ length: 24 }, (_, index) => ({
   id: `todo-${index + 1}`,
   content: index === 23 ? 'Final execution rail checkpoint' : `Responsive task step ${index + 1}`,
   status: 'completed',
