@@ -31,8 +31,14 @@ export const PROVIDER_INSTANCE_URL_ENV = 'PROPR_RUNNER_INSTANCE_URL';
 
 /** Where, under the instance URL, a provisioned machine redeems its one-time bootstrap code for its enrolment token. */
 export const RUNNER_BOOTSTRAP_PATH = '/api/runners/bootstrap';
+/** `value` without its trailing slashes (a linear scan: no backtracking regular expression on configured URLs). */
+export function trimTrailingSlashes(value: string): string {
+    let end = value.length;
+    while (end > 0 && value.charCodeAt(end - 1) === 47 /* '/' */) end--;
+    return value.slice(0, end);
+}
 /** The bootstrap redemption URL of an instance URL. */
-export const runnerBootstrapUrl = (instanceUrl: string): string => `${instanceUrl.replace(/\/+$/, '')}${RUNNER_BOOTSTRAP_PATH}`;
+export const runnerBootstrapUrl = (instanceUrl: string): string => `${trimTrailingSlashes(instanceUrl)}${RUNNER_BOOTSTRAP_PATH}`;
 
 export const DEFAULT_PROVIDER_IDLE_SECONDS = 600;
 export const DEFAULT_RUNS_PER_HOST_MACHINE = 2;

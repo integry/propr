@@ -421,7 +421,10 @@ test('credentials are uploaded per run and refreshed files are written back thro
 });
 
 test('ProPR MCP in a restricted run reaches the internal API through the forward on the runner connection', async t => {
-    const api = http.createServer((request, response) => { response.end(`mcp ${request.method} ${request.url}`); });
+    const api = http.createServer((request, response) => {
+        response.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        response.end(`mcp ${request.method} ${request.url}`);
+    });
     await new Promise<void>(resolve => api.listen(0, '127.0.0.1', resolve));
     t.after(() => api.close());
     const port = (api.address() as net.AddressInfo).port;
@@ -962,7 +965,7 @@ test('runtime packages run from a derived image the runner builds once per list,
     const first = await run();
     assert.match(first, /^propr\/runner-runtime:a{16}-[0-9a-f]{16}$/);
     assert.equal(h.simulator.builds.length, 1);
-    assert.match(h.simulator.builds[0].dockerfile, new RegExp(`^FROM ${IMAGE.replace(/[.]/g, '\\.')}\\nLABEL dev\\.propr\\.agent-runtime="true"\\nUSER root\\nRUN apt-get update`));
+    assert.match(h.simulator.builds[0].dockerfile, new RegExp(`^FROM ${IMAGE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\nLABEL dev\\.propr\\.agent-runtime="true"\\nUSER root\\nRUN apt-get update`));
     assert.match(h.simulator.builds[0].dockerfile, /\n {8}jq \\\n/);
     assert.match(h.simulator.builds[0].dockerfile, /USER node\n$/);
     assert.ok(h.timeline.some(entry => entry.event === 'agent.runner.startup' && entry.step === 'runtime-image' && entry.status === 'completed' && /built/.test(entry.detail ?? '')));

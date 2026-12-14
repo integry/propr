@@ -7,6 +7,7 @@ import {
     runnerChannelSignaturePayload,
     runnerInternalChannelPath,
     runnerInternalProbePath,
+    trimTrailingSlashes,
     type InstanceSideChannel,
     type RunnerImageProbe,
 } from '@propr/shared';
@@ -66,7 +67,7 @@ export interface OpenRunnerChannelOptions {
 
 /** The internal API URL the worker reaches (`PROPR_INTERNAL_API_URL`). */
 function internalApiUrl(environment: NodeJS.ProcessEnv): string {
-    return (environment.PROPR_INTERNAL_API_URL || 'http://api:4000').replace(/\/+$/, '');
+    return trimTrailingSlashes(environment.PROPR_INTERNAL_API_URL || 'http://api:4000');
 }
 
 function webSocketUrl(base: string, path: string): string {
