@@ -158,7 +158,7 @@ test('1920px opens a task beside the list and steps through rows from the keyboa
   await expect(selectedTitle).toHaveCSS('text-decoration-line', 'none');
   await expect(selectedTitle).toHaveCSS('font-weight', '600');
   // The details heading is sanitized the same way as the row: no workflow verb, PR number or model tag.
-  await expect(details.locator('h2:visible')).toHaveText('Stop work when an issue or PR withdraws intent');
+  await expect(details.getByRole('heading', { name: 'Stop work when an issue or PR withdraws intent', exact: true })).toBeVisible();
   // Consumption stays on the context line after the runtime: arrows for tokens, the quota in parentheses, no dots.
   const consumption = details.getByRole('group', { name: 'Consumption' });
   await expect(consumption).toHaveText('↑3.9M↓30k(0.4% quota)');

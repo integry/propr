@@ -183,6 +183,10 @@ const observeTimeline = (node: HTMLDivElement | null) => {
   };
 };
 
+/** Short workspaces reserve their initial viewport for the timeline. */
+const placeResultOverview = (overview: React.ReactNode, short: boolean) =>
+  short ? [null, overview] : [overview, null];
+
 const TaskDetails: React.FC<TaskDetailsProps> = ({ taskId: taskIdProp, embedded = false, onDeleted, runs, revealHistory, onSelectRun, paneControls }) => {
   const params = useParams();
   const taskId = taskIdProp ?? params.taskId;
@@ -295,6 +299,19 @@ const TaskDetails: React.FC<TaskDetailsProps> = ({ taskId: taskIdProp, embedded 
     liveRun,
   };
 
+  const overview = (
+    <ResultOverview
+      extractedSummary={thinkingLog.extractedSummary}
+      renderMarkdown={renderMarkdown}
+      run={headerRun}
+      state={{ ...runState, commandMode: taskLabelMode(taskData.taskInfo) }}
+      warning={runLogs.warning}
+      className={wideOnly(embedded, '[@container_task-workspace_(min-width:960px)]:col-span-2')}
+    />
+  );
+
+  const [overviewBeforeTimeline, overviewInResults] = placeResultOverview(overview, shortWorkspace.short);
+
   return (
     // Too short for the workspace under the header, the task scrolls as one page (as on a phone) above the pinned log bar.
     <div
@@ -357,14 +374,7 @@ const TaskDetails: React.FC<TaskDetailsProps> = ({ taskId: taskIdProp, embedded 
           data-testid="task-workspace-scroll"
           className={`scrollbar-stealth flex flex-col min-w-0 sm:min-h-0 sm:flex-1 sm:overflow-y-auto sm:overscroll-contain ${SHORT_UNBOUNDED}${wideOnly(embedded, '[@container_task-workspace_(min-width:960px)]:grid [@container_task-workspace_(min-width:960px)]:grid-cols-[max(30%,576px)_minmax(0,1fr)]')}`}
         >
-          <ResultOverview
-            extractedSummary={thinkingLog.extractedSummary}
-            renderMarkdown={renderMarkdown}
-            run={headerRun}
-            state={{ ...runState, commandMode: taskLabelMode(taskData.taskInfo) }}
-            warning={runLogs.warning}
-            className={wideOnly(embedded, '[@container_task-workspace_(min-width:960px)]:col-span-2')}
-          />
+          {overviewBeforeTimeline}
           {/* Keep 528px for step columns after pane padding, scrollbar and border. */}
           <div
             ref={observeTimeline} data-testid="task-timeline-scroll"
@@ -396,6 +406,8 @@ const TaskDetails: React.FC<TaskDetailsProps> = ({ taskId: taskIdProp, embedded 
 
           {/* RIGHT PANE: the run's deliverables first, then the trace of how it got there. */}
           <div data-testid="task-result-pane" className={`flex flex-col min-w-0 border-gray-200${wideOnly(embedded, '[@container_task-workspace_(min-width:960px)]:border-l')}`}>
+            {/* Keep the timeline within reach in landscape and other short windows. */}
+            {overviewInResults}
             <div
               data-testid="task-output-scroll"
               role="region"
