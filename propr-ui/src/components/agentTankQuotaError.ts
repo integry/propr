@@ -35,17 +35,36 @@ function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function mentionsProvider(text: string, provider: string): boolean {
+  const names = new Set([provider, getProviderDisplayName(provider)].filter(Boolean));
+  return [...names].some(name => new RegExp(`\\b${escapeRegExp(name)}\\b`, 'i').test(text));
+}
+
+/**
+ * True when a shared backend detail explicitly blames another provider (or an
+ * unreadable provider not present in the row list) and does not mention `agent`.
+ * Used as a fallback for legacy payloads that omit per-provider `staleDetails`.
+ */
+export function detailNamesOnlyOtherProvider(
+  agent: string,
+  detail: string,
+  knownProviders: readonly string[],
+): boolean {
+  if (mentionsProvider(detail, agent)) return false;
+  if (knownProviders.some(other => other !== agent && mentionsProvider(detail, other))) return true;
+  const unreadable = /\bAgent Tank could not read\s+([a-z0-9_-]+)\s+usage\b/i.exec(detail);
+  return unreadable !== null && !mentionsProvider(unreadable[1], agent);
+}
+
 /**
  * The stale hover text when it reports this provider's own quota fetch failing,
- * else undefined. The backend sends one `detail` for every stale row, so a
- * Claude rate limit must not turn a Codex row that merely aged past its TTL
- * into a failure: only text naming the provider counts as its failure.
+ * else undefined. Used as a fallback when per-provider `staleDetails` is absent:
+ * a Claude rate limit must not turn a Codex row that merely aged past its TTL
+ * into a failure.
  */
 export function staleQuotaFailure(provider: string, staleTitle: string | undefined): string | undefined {
   if (!staleTitle || isCapacityOrRunningWait(staleTitle)) return undefined;
-  const names = new Set([provider, getProviderDisplayName(provider)].filter(Boolean));
-  const named = [...names].some(name => new RegExp(`\\b${escapeRegExp(name)}\\b`, 'i').test(staleTitle));
-  return named ? staleTitle : undefined;
+  return mentionsProvider(staleTitle, provider) ? staleTitle : undefined;
 }
 
 /** Keep unknown/empty states, but do not hide an actionable reason behind "Unavailable". */
@@ -63,8 +82,15 @@ export function currentQuotaError(agent: AgentUsageData): string | undefined {
   return agent.error && !getPrimaryMetric(agent)?.stale ? agent.error : undefined;
 }
 
-export function rowQuotaErrorDetail(agent: AgentUsageData, staleTitle: string | undefined): string | undefined {
+export function rowQuotaErrorDetail(
+  agent: AgentUsageData,
+  staleTitle: string | undefined,
+  staleFailure?: string | null,
+): string | undefined {
   if (agent.authError === 'expired' || (agent.accountState && getPrimaryMetric(agent)?.stale)) return undefined;
-  const raw = currentQuotaError(agent) || staleQuotaFailure(agent.name, staleTitle);
+  const staleError = staleFailure === undefined
+    ? staleQuotaFailure(agent.name, staleTitle)
+    : (staleFailure ?? undefined);
+  const raw = currentQuotaError(agent) || staleError;
   return raw ? humanizeQuotaError(raw) : undefined;
 }

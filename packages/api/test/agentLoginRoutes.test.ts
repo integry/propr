@@ -28,6 +28,7 @@ import {
   managerWith,
   responseRecorder,
   runGrokLoginFixture,
+  runOpenCodeLoginFixture,
 } from './agentLoginTestHelpers.js';
 
 afterEach(async () => {
@@ -248,13 +249,23 @@ describe('agent login session manager', () => {
     assert.equal(manager.get(started.id, 'owner').status, 'succeeded');
   });
 
+  test('OpenCode login uses a private v2 server without changing the selected account or swallowing input', t => {
+    const config = agent({ type: 'opencode', configPath: getManagedAgentConfigPath('account-a', 'opencode') });
+    const mount = '/managed/account-a/.config/opencode';
+    const args = buildAgentLoginCreateArgs(config, AGENT_LOGIN_DESCRIPTORS.opencode, mount, 'opencode-login');
+    assert.ok(args.includes('/managed/account-a/.local/share/opencode:/home/node/.local/share/opencode:rw'));
+    const run = runOpenCodeLoginFixture(t, args.slice(args.indexOf(config.dockerImage!) + 1));
+    assert.equal(run('opencode v2.5.1'), 'auth login --standalone:choice');
+    assert.equal(run('1.14.0'), 'auth login:choice');
+  });
+
   test('sizes the OpenCode container PTY and forwards raw-mode Enter', async () => {
     const child = fakeChild();
     const dockerCalls: string[][] = [];
     const manager = managerWith(child, dockerCalls);
     const started = await manager.start(agent({ type: 'opencode', configPath: '/tmp/propr-test-opencode' }), 'owner');
     assert.deepEqual(dockerCalls[1].slice(-7), [
-      '/bin/sh', '-c', 'stty cols 1000 rows 40 2>/dev/null; exec "$@"', 'sh', 'opencode', 'auth', 'login',
+      '/bin/sh', '-c', 'stty cols 1000 rows 40 2>/dev/null; exec "$@"', 'sh', ...AGENT_LOGIN_DESCRIPTORS.opencode.command,
     ]);
     const input: string[] = [];
     child.stdin.on('data', chunk => input.push(chunk.toString()));

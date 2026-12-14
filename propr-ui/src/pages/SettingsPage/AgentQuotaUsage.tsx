@@ -30,7 +30,7 @@ export default function AgentQuotaUsage({ agent, id }: { agent: AgentConfig; id:
       {!data && !error && <p role="status">Loading usage…</p>}
       {error && <p role="status">{error}</p>}
       {data && (data.enabled && usage && (usage.usage || usage.error)
-        ? <AgentRow agent={usage} expanded={expanded} staleTitle={freshness?.rowTitle(usage.name)} onToggle={() => setExpanded(current => !current)} />
+        ? <AgentRow agent={usage} expanded={expanded} staleTitle={freshness?.rowTitle(usage.name)} staleFailure={freshness ? (freshness.rowFailure(usage.name) ?? null) : undefined} onToggle={() => setExpanded(current => !current)} />
         : <p>{data.error || (data.enabled ? 'No usage data available for this account yet.' : 'Usage tracking is disabled. Enable LLM Usage Tracking in Settings → Integrations & MCP to view quota and reset times.')}</p>)}
     </section>
   );

@@ -4,6 +4,7 @@ import type { Redis } from 'ioredis';
 import logger, { generateCorrelationId } from '../utils/logger.js';
 import { filterCommentByAuthor, checkCommentIgnore } from '../utils/commentFilters.js';
 import { commentSeatConsumed } from './followupAssignmentGate.js';
+import type { AgentIntakeBlocker } from '../intake/agentIntakeReadiness.js';
 import type { DeliveryDisposition } from '../intake/routingWebSocketProtocol.js';
 import type { IssueJobData } from '../queue/taskQueue.types.js';
 import { authorizeCommentPluginCommand, discardCommentPluginCommandWriteGrant, resolveCommentPluginCommand, type PluginCommandDelivery, type PluginCommandRun } from '../plugins/pluginCommands.js';
@@ -51,6 +52,8 @@ import {
  * process stopped is recovered without any new event.
  */
 export interface IssueCommandDependencies {
+  /** Match only while paused: commands must not run or become ordinary issue updates. */
+  blocker?: AgentIntakeBlocker;
   /** Whether the issue is an epic tracking issue, which no command acts on (default: the plan lookup). */
   isTrackingIssue?: (repository: string, issueNumber: number) => Promise<boolean>;
   redis: Pick<Redis, 'get' | 'set' | 'eval'>;
@@ -168,6 +171,7 @@ export async function processIssueCommentCommand(payload: IssueCommentEvent, cor
   const author = comment.user.login;
   const matched = await resolveCommentPluginCommand({ body: comment.body, repository, target: 'issue', author, number: issue.number });
   if (matched.status === 'none') return IGNORED;
+  if (deps.blocker) return { status: 'ignored', reason: deps.blocker };
   // An epic's tracking issue is never work: no command on it starts anything. An undecidable lookup throws (retried), it is not ignored.
   if (await (deps.isTrackingIssue ?? isEpicTrackingIssue)(repository, issue.number)) return { status: 'ignored', reason: 'epic_tracking_issue' };
 
@@ -280,10 +284,16 @@ export async function processIssueCommentCommand(payload: IssueCommentEvent, cor
     const lifecycle = lifecycleLabels(primaryLabels);
     const busy = labels.find(label => lifecycle.includes(label));
     const userId = String(payload.sender.id);
+    // The command authorizes the body its delivery carried; later edits reach
+    // the run only through authorized intake, as for a label trigger.
+    const updateBoundary = {
+      issueBodySnapshot: { body: issue.body ?? null },
+      issueUpdatesSince: Date.parse(comment.created_at) || Date.parse(issue.updated_at) || Date.now(),
+    };
     if (!deps.enqueue) {
       const { tryReservePluginCommand } = await import('../plugins/durablePluginIssueDispatch.js');
       const result = await tryReservePluginCommand({ issueId: issue.id, repoOwner: owner, repoName: repo, number: issue.number,
-        commentId: comment.id, userId, triggeringLabel, pluginCommand: run, primaryLabels,
+        commentId: comment.id, userId, triggeringLabel, pluginCommand: run, primaryLabels, ...updateBoundary,
         readIssue: async () => {
           const { data } = await github.request('GET /repos/{owner}/{repo}/issues/{issue_number}', {
             owner, repo, issue_number: issue.number,
@@ -299,7 +309,7 @@ export async function processIssueCommentCommand(payload: IssueCommentEvent, cor
           : { status: 'ignored', reason: 'duplicate_delivery' };
       }
     }
-    const intentValue = pendingIssueCommandIntent({ commentId: comment.id, userId, seatConsumed, pluginCommand: run, token });
+    const intentValue = pendingIssueCommandIntent({ commentId: comment.id, userId, seatConsumed, pluginCommand: run, token, updateBoundary });
     for (let attempt = 0; ; attempt++) {
       // An earlier attempt for this comment recorded the command and stopped
       // (before or after queueing its job), or published the label and failed
@@ -357,7 +367,8 @@ export async function processIssueCommentCommand(payload: IssueCommentEvent, cor
     }
     const data: IssueJobData = {
       repoOwner: owner, repoName: repo, number: issue.number, userId, triggeringLabel,
-      correlationId: generateCorrelationId(), pluginCommand: run, pluginCommandIntent: token,
+      // This command came from an issue_comment delivery, not a polling-only API call.
+      pollingOnly: false, ...updateBoundary, correlationId: generateCorrelationId(), pluginCommand: run, pluginCommandIntent: token,
     };
     const stored = await (deps.enqueue ?? defaultEnqueue)(data, jobId);
     if (!stored) throw new Error(`The issue job ${jobId} was not found after queueing it`);

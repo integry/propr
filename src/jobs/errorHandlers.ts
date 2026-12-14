@@ -40,6 +40,7 @@ export interface GenericErrorOptions extends UsageLimitErrorOptions {
     worktreeInfo: WorktreeInfo | undefined;
     AI_PROCESSING_TAG: string;
     dispatchManaged?: boolean;
+    processingLabelPending?: boolean;
 }
 
 interface PostErrorCommentOptions {
@@ -52,6 +53,7 @@ interface PostErrorCommentOptions {
     AI_PROCESSING_TAG: string;
     correlatedLogger: Logger;
     dispatchManaged?: boolean;
+    processingLabelPending?: boolean;
 }
 
 function toClaudeResult(response: ClaudeCodeResponse): ClaudeResult {
@@ -273,6 +275,7 @@ export async function postCancellationNotice(
     issueRef: IssueJobData,
     options: GenericErrorOptions,
 ): Promise<void> {
+    if (options.processingLabelPending) return;
     const { octokit, correlatedLogger } = options;
     try {
         // Every handler and sibling run that observes one stop shares one notice.
@@ -289,6 +292,19 @@ function completeLegacyProviderReplacement(options: GenericErrorOptions, error: 
     return options.dispatchManaged ? Promise.resolve() : completeProviderReplacement({
         taskId: options.taskId, error, fromAgentExecution, correlatedLogger: options.correlatedLogger,
     });
+}
+
+async function cleanupUserAbort(issueRef: IssueJobData, options: GenericErrorOptions): Promise<void> {
+    if (options.processingLabelPending) return;
+    const { taskId, AI_PROCESSING_TAG, correlatedLogger } = options;
+    try {
+        await updateWithdrawnIssueLabels(
+            { ...issueRef, kind: 'issue', triggeringLabel: AI_PROCESSING_TAG.replace(/-processing$/, '') },
+            [], 'cancelled_by_user', taskId,
+        );
+    } catch (cleanupError) {
+        correlatedLogger.warn({ error: (cleanupError as Error).message }, 'Failed to clean up user-stopped issue');
+    }
 }
 
 export async function handleGenericError(
@@ -338,17 +354,10 @@ export async function handleGenericError(
     const fromAgentExecution = isAgentExecutionFailure(error);
     const replacementSection = isUserCancelled || options.dispatchManaged ? '' : await prepareProviderReplacement({ taskId, error, fromAgentExecution, correlatedLogger });
     if (octokit && !isUserCancelled) {
-        await postErrorComment(issueRef, error, { octokit, errorCategory, claudeResult, worktreeInfo, AI_PROCESSING_TAG, correlatedLogger, replacementSection, dispatchManaged: options.dispatchManaged });
+        await postErrorComment(issueRef, error, { octokit, errorCategory, claudeResult, worktreeInfo, AI_PROCESSING_TAG, correlatedLogger, replacementSection, dispatchManaged: options.dispatchManaged, processingLabelPending: options.processingLabelPending });
     } else if (octokit && isUserCancelled) {
         await postCancellationNotice(issueRef, options);
-        try {
-            await updateWithdrawnIssueLabels(
-                { ...issueRef, kind: 'issue', triggeringLabel: AI_PROCESSING_TAG.replace(/-processing$/, '') },
-                [], 'cancelled_by_user', taskId,
-            );
-        } catch (cleanupError) {
-            correlatedLogger.warn({ error: (cleanupError as Error).message }, 'Failed to clean up user-stopped issue');
-        }
+        await cleanupUserAbort(issueRef, options);
     }
 
     try {
@@ -394,7 +403,7 @@ async function postErrorComment(issueRef: IssueJobData, error: Error, options: P
         } else {
             await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', { owner: issueRef.repoOwner, repo: issueRef.repoName, issue_number: issueRef.number, body: errorMessage });
         }
-        await safeRemoveLabel({ octokit, owner: issueRef.repoOwner, repo: issueRef.repoName, issueNumber: issueRef.number, logger: correlatedLogger }, AI_PROCESSING_TAG);
+        if (!options.processingLabelPending) await safeRemoveLabel({ octokit, owner: issueRef.repoOwner, repo: issueRef.repoName, issueNumber: issueRef.number, logger: correlatedLogger }, AI_PROCESSING_TAG);
     } catch (commentError) {
         correlatedLogger.error({ error: (commentError as Error).message, issueNumber: issueRef.number }, 'Failed to post error comment to GitHub issue');
     }

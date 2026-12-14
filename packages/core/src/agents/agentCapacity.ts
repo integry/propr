@@ -355,12 +355,18 @@ export interface AgentCapacityJobContext {
      * AgentCapacityError so the job can defer. Unset: the launch keeps waiting.
      */
     raceWaitMs?: number;
+    /** Already-claimed queue jobs cannot safely replay their starting effects. */
+    onAliasWait?: (taskId: string, alias: string, ceiling: number, stillWaiting: () => boolean) => Promise<void>;
+    /** A PR reviewer/scout retries admission in place, not the whole review panel. */
+    reviewAnalysis?: boolean;
 }
 
 const jobContext = new AsyncLocalStorage<AgentCapacityJobContext>();
 
 export function runWithAgentCapacityContext<T>(context: AgentCapacityJobContext, operation: () => Promise<T>): Promise<T> {
-    return jobContext.run(context, operation);
+    // Keep the outer queue's timeline observer when routing installs its pins.
+    const onAliasWait = context.onAliasWait ?? jobContext.getStore()?.onAliasWait;
+    return jobContext.run({ ...context, onAliasWait }, operation);
 }
 
 export function agentCapacityPinKey(alias: string, model: string | undefined): string {
@@ -391,8 +397,11 @@ export function agentCapacityRaceWaitMs(): number | undefined {
  * it can give its worker back; when the caller's own timeout ends such a wait,
  * the launch reports a capacity wait instead of a provider timeout.
  */
-export function aliasCapacityWait(alias: string, ceiling: string, options: { capacityRaceWaitMs?: number; timeoutReason?: unknown }) {
+export function aliasCapacityWait(alias: string, ceiling: string, options: { capacityRaceWaitMs?: number; timeoutReason?: unknown; taskId?: string; setAliasWaiting?: (waiting: boolean) => void }) {
     const raceWaitMs = options.capacityRaceWaitMs ?? agentCapacityRaceWaitMs();
+    const context = jobContext.getStore();
+    const setReviewWait = context?.reviewAnalysis && raceWaitMs === undefined ? options.setAliasWaiting : undefined;
+    let reported = false;
     let since: number | undefined;
     // The caller's own timeout can land anywhere in the wait loop (a Redis call,
     // the cancellation check, the pause): while waiting on the ceiling, it is a capacity wait.
@@ -402,10 +411,29 @@ export function aliasCapacityWait(alias: string, ceiling: string, options: { cap
             : error;
     return {
         failure,
+        stop() { since = undefined; },
+        recovering() {
+            // Orphan removal happens before the next acquire result. It is
+            // real work, not time blocked on the alias, even after result 3.
+            if (!setReviewWait) return;
+            since = undefined;
+            setReviewWait(false);
+        },
         observe(result: unknown) {
+            // The Lua result, never a pre-check or a provider error, identifies
+            // this wait. Resume the remaining budget before any container create.
+            setReviewWait?.(result === 3);
             since = result === 3 ? since ?? Date.now() : undefined;
             if (since !== undefined && raceWaitMs !== undefined && Date.now() - since >= raceWaitMs) {
                 throw new AgentCapacityError([alias], { [alias]: Number(ceiling) });
+            }
+            if (since !== undefined && !reported && raceWaitMs === undefined && options.taskId && context?.onAliasWait) {
+                reported = true;
+                // Never let an unavailable task store block admission or cancellation.
+                const { onAliasWait } = context;
+                const taskId = options.taskId;
+                void Promise.resolve().then(() => onAliasWait(taskId, alias, Number(ceiling), () => since !== undefined))
+                    .catch(error => logger.warn({ error: String(error), alias }, 'Could not record agent capacity wait'));
             }
         },
         async pause(ms: number, signal: AbortSignal) {

@@ -1,3 +1,4 @@
+import { piFixture } from './helpers/unprivilegedFixture.js';
 import { after, describe, mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -266,13 +267,14 @@ exit 1
             fs.mkdirSync(path.join(dir, 'home'));
             if (store !== null) fs.writeFileSync(path.join(source, 'auth.json'), store, { mode: 0o600 });
             fs.writeFileSync(path.join(bin, 'pi'), fakePi, { mode: 0o755 });
+            const pi = piFixture(dir);
             const run = async (args: string[]) => {
-                const result = spawnSync('bash', [path.join(process.cwd(), 'scripts/pi-entrypoint.sh'), ...args.slice(args.indexOf('pi'))], {
+                const result = spawnSync(...pi.command(...args.slice(args.indexOf('pi'))), {
                     encoding: 'utf8',
                     env: {
                         PATH: `${bin}:${process.env.PATH}`, HOME: path.join(dir, 'home'), PYTHONDONTWRITEBYTECODE: '1',
                         PROPR_PI_SOURCE_DIR: source, PROPR_PI_RUNTIME_HOME: path.join(dir, 'runtime'),
-                        PROPR_PI_CREDENTIALS_HELPER: path.join(process.cwd(), 'scripts/pi-credentials.py'), ...env,
+                        PROPR_PI_CREDENTIALS_HELPER: pi.credentials, ...env,
                     },
                 });
                 return { stdout: result.stdout, stderr: result.stderr, exitCode: result.status };

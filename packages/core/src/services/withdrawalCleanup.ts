@@ -5,7 +5,7 @@ import { lastPageFromLinkHeader, staleTriggerMarkers } from '../daemon/triggerAp
 import { withRetry, retryConfigs } from '../utils/retryHandler.js';
 
 /** Issue coordinates the obligation is retained for. */
-interface CleanupTarget { repoOwner: string; repoName: string; number: number; kind: 'issue' | 'pr'; triggeringLabel?: string }
+interface CleanupTarget { repoOwner: string; repoName: string; number: number; kind: 'issue' | 'pr'; triggeringLabel?: string; releaseProcessingFor?: string[] }
 
 // Closure cancellations whose `-cancelled` exclusion is not yet on GitHub. A
 // queued request has no `-processing` label, so until the marker is published
@@ -18,6 +18,7 @@ export async function retainWithdrawalCleanup(redis: CleanupRedis, target: Clean
     if (target.kind !== 'issue' || reason !== 'cancelled_issue_closed') return undefined;
     // Unique per cancellation, so a concurrent no-op cannot release another's obligation.
     const member = JSON.stringify({ repoOwner: target.repoOwner, repoName: target.repoName, number: target.number,
+        ...(target.releaseProcessingFor ? { releaseProcessingFor: target.releaseProcessingFor } : {}),
         ...(target.triggeringLabel ? { triggeringLabel: target.triggeringLabel } : {}), id: randomUUID() });
     await redis.sadd(WITHDRAWAL_CLEANUP_KEY, member);
     return { redis, member };

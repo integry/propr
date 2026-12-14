@@ -116,6 +116,46 @@ describe('issueJobDispatcher handleDispatch', () => {
     });
   }
 
+  test('only ordinary single-child deliveries carry a pickup fence through queue serialization', async () => {
+    for (const payload of [
+      { legacyProcessingMarkers: markers },
+      { durableTriggerEventId: '37', durableTriggerExclusions: [...markers, 'AI-done', 'AI-cancelled'] },
+    ]) {
+      const { deps, queuedJobs } = dispatcherFixture();
+      const saved: IssueJobData[] = [];
+      if (payload.durableTriggerEventId) deps.persistMatrix = async children => { saved.push(...children.map(c => c.data)); };
+      await handleDispatchWithDeps(parentJob(payload), deps);
+      const child = JSON.parse(JSON.stringify(saved[0] ?? queuedJobs[0].jobData));
+      assert.deepEqual(child.initialProcessingMarkers, markers);
+    }
+  });
+
+  test('pickup fences distinguish durable route collisions from true duplicates', async () => {
+    const { commitMatrix } = await import('../src/jobs/issueDispatchFailure.ts');
+    for (const [durable, duplicate] of [[true, false], [true, true], [false, false]]) {
+      const { deps } = dispatcherFixture();
+      const issueRef = parentJob().data;
+      const first = ['build', 'pro-large'];
+      const children = [first, duplicate ? first : ['build-pro', 'large']].map(([agentAlias, modelName]) => ({
+        name: 'processGitHubIssue',
+        data: { ...issueRef, isChildJob: true, agentAlias, modelName, baseBranch: 'main' },
+        opts: { jobId: `issue-integry-propr-1701-${agentAlias}-${modelName}-main` },
+      }));
+      assert.equal(children[0].opts.jobId, children[1].opts.jobId);
+      const published: IssueJobData[] = [];
+      if (durable) deps.persistMatrix = async batch => { published.push(...batch.map(child => child.data)); };
+      await commitMatrix({ issueRef, request: null, submission: undefined, receiptEventId: undefined, children, markers }, deps, async () => {
+        published.push(...children.map(child => child.data));
+        return true;
+      });
+      assert.equal(published.length, 2);
+      for (const child of published) {
+        assert.equal(child.hasDispatchSibling, durable && !duplicate);
+        assert.deepEqual(child.initialProcessingMarkers, durable && !duplicate ? undefined : markers);
+      }
+    }
+  });
+
   test('a partially dispatched matrix can resume behind its own child’s processing marker', async () => {
     const { deps, queuedJobs } = dispatcherFixture();
     const labels = ['AI', 'team-processing', 'base-main', 'base-next'];
@@ -133,6 +173,7 @@ describe('issueJobDispatcher handleDispatch', () => {
     }) as typeof add;
     await assert.rejects(handleDispatchWithDeps(job, deps), /partial publication/);
     assert.equal(queuedJobs.length, 1, 'an unrelated processing suffix did not block the first child');
+    assert.equal(queuedJobs[0].jobData.initialProcessingMarkers, undefined, 'the first sibling must not fence another');
     labels.push('AI-processing');
     assert.equal((await handleDispatchWithDeps(job, deps)).status, 'dispatched');
     assert.equal(queuedJobs.at(-1)?.jobData.baseBranch, 'next');
@@ -230,6 +271,7 @@ describe('issueJobDispatcher handleDispatch', () => {
     assert.equal(settled[0].pluginCommandIntent, 'intent-token');
     assert.deepEqual(order, ['settle:intent-token', 'register:test-correlation', 'enqueue:test-correlation']);
     assert.deepEqual(queuedJobs[0].jobData.pluginCommand, pluginCommand);
+    assert.equal(queuedJobs[0].jobData.initialProcessingMarkers, undefined, 'explicit commands settle their own receipt');
   });
 
   test('an intent that cannot be settled fails the attempt before any child is queued; a job without one settles nothing', async () => {

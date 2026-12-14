@@ -1,3 +1,4 @@
+import { runReviewAnalysis } from './agentCapacityDeferral.js';
 import type { EpicCoverage } from './epicCoverageGit.js';
 import { assessOmissions, type OmittedCoverage } from './epicCoverageOmissions.js';
 import type { Logger } from 'pino';
@@ -301,7 +302,7 @@ export async function runSingleReview(
             // The scout's sandbox: a read-only mount and read-only repository tools only.
             ...(repositoryWorkspace && { readOnlyWorkspacePath: repositoryWorkspace.path, allowReadOnlyCommands: true }),
         };
-        const analysisResult = await analyzeAsAssigned({ assignment, registry, agent }, reviewPrompt, analyzeOptions);
+        const analysisResult = await runReviewAnalysis(() => analyzeAsAssigned({ assignment, registry, agent }, reviewPrompt, analyzeOptions));
         // The reviewer is done with the checkout; `finally` covers a failed or timed-out analysis.
         await releaseRepositoryWorkspace();
         correlatedLogger.info({

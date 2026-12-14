@@ -18,6 +18,7 @@ export interface IssueExecutionLifecycle {
 }
 
 export interface JobContext {
+  processingLabelPending?: boolean;
   lifecycle?: IssueExecutionLifecycle;
   repositoryWorkflow?: import('@propr/core').ResolvedRepositoryWorkflow;
   jobId: string | undefined;
@@ -52,6 +53,8 @@ export interface CurrentIssueData {
 export interface IssueComment {
   id: number;
   body: string;
+  created_at?: string;
+  updated_at?: string;
   body_html?: string;  // HTML with signed image URLs
   user: { login: string; type?: string };
 }
@@ -86,7 +89,11 @@ export interface ExecuteWorktreeParams {
   localRepoPath: string;
 }
 
+/** Publish the PR handoff before closing intake, or release it when no PR is possible. */
+export type FinishIssueUpdates = (pr: number | undefined) => Promise<void>;
+
 export interface ExecuteWorktreeResult {
+  finishIssueUpdates?: FinishIssueUpdates;
   worktreeInfo: WorktreeInfo;
   claudeResult: ClaudeCodeResponse;
   postProcessingResult: PostProcessingResult | null;
@@ -101,6 +108,7 @@ export interface ExecutionParams {
   githubToken: GitHubToken;
   currentIssueData: CurrentIssueData;
   issueComments: IssueComment[];
+  issueUpdatePrompt?: string;
   /** Effective preview settings for the whole run, shared by the prompt and post-processing. */
   visualPreviewSettings: import('@propr/core').VisualPreviewSettings;
 }

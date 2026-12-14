@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import dns from 'node:dns/promises';
 import { after, test } from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -86,8 +87,47 @@ test('every agent CLI marked supported is covered by a provider transport case',
     assert.deepEqual([...new Set(CASES.map(entry => entry.agent))].sort(), supported);
 });
 
+// Grok 2.0.21 maps a rejected GET /v1/api-key to the same local error as a
+// missing key or TLS failure. Never treat "Not signed in" alone as evidence.
+// Keep the synthetic key on the CLI. After verifying its own proxy record,
+// independently check the same endpoint's challenge in a fresh restricted
+// container. xAI documents 401 for a missing Authorization header; an incorrect
+// key can return 400, indistinguishable from a bad request by status alone.
+// https://docs.grok.com/developers/debugging (all endpoints, including GET /v1/api-key)
+const GROK_STATUS = `curl -q -sS --max-time 30 --output /dev/null --write-out 'grok-status=%{http_code}\\n' https://api.x.ai/v1/api-key`;
+
+function assertGrokTransport(output: string, allowed: number, denied: number, targets: string[]) {
+    assert.match(output, /^\{"type":"error","message":"Not signed in\. To authenticate without a browser,.*XAI_API_KEY.*\}$/m);
+    assert.match(output, /^propr-exit=1$/m);
+    assert.equal(allowed, 1, 'expected a single Grok key check, not retries or model discovery');
+    assert.equal(denied, 0, 'the Grok API lookup must not have been denied after DNS resolution');
+    assert.deepEqual(targets, ['api.x.ai'], 'expected only the Grok API lookup');
+}
+
+function assertGrokStatus(output: string) {
+    assert.deepEqual(output.match(/^grok-status=.*$/gm), ['grok-status=401'], 'expected one unauthenticated Grok API challenge');
+    assert.match(output, /^propr-exit=0$/m);
+}
+
+test('Grok login hints require a provider connection and an independent authentication challenge', () => {
+    const hint = '{"type":"error","message":"Not signed in. To authenticate without a browser, set XAI_API_KEY"}\npropr-exit=1';
+    assertGrokTransport(hint, 1, 0, ['api.x.ai']);
+    assert.throws(() => assertGrokTransport(hint, 0, 0, []));
+    assert.throws(() => assertGrokTransport(hint, 1, 0, ['github.com']));
+    assert.throws(() => assertGrokTransport(hint, 1, 0, ['github.com', 'api.x.ai']));
+    assert.throws(() => assertGrokTransport(hint, 1, 1, ['api.x.ai']));
+    assert.throws(() => assertGrokTransport(hint, 3, 0, ['api.x.ai', 'api.x.ai', 'api.x.ai']));
+    assert.throws(() => assertGrokTransport('Not signed in', 1, 0, ['api.x.ai']));
+    assert.match(GROK_STATUS, /^curl -q .* https:\/\/api\.x\.ai\/v1\/api-key$/);
+    assert.doesNotMatch(GROK_STATUS, /Authorization|XAI_API_KEY|--user\b|--oauth2-bearer/i);
+    assertGrokStatus('grok-status=401\npropr-exit=0');
+    assert.throws(() => assertGrokStatus('grok-status=400\ngrok-status=401\npropr-exit=0'));
+    for (const code of ['000', '200', '400', '403', '429', '500']) assert.throws(() => assertGrokStatus(`grok-status=${code}\npropr-exit=0`));
+    assert.throws(() => assertGrokStatus('grok-status=401\npropr-exit=1'));
+});
+
 for (const entry of CASES) {
-    test(`${entry.name} reaches its provider only through the restricted proxy`, { skip, timeout: 300_000 }, async () => {
+    test(`${entry.name} reaches its provider only through the restricted proxy`, { skip, timeout: 300_000 }, async t => {
         assert.ok(!missing, missing);
         const socketRoot = await mkdtemp(path.join(tmpdir(), 'propr-provider-egress-'));
         const previous = process.env.PROPR_EGRESS_SOCKET_DIR;
@@ -96,10 +136,12 @@ for (const entry of CASES) {
             const args = wrapDockerRunArgsWithRepoSetup([
                 'run', '--rm', '--network', 'bridge', '--user', '0:0', ...entry.env.flatMap(value => ['-e', value]), image!,
             ], image!, entry.agent);
-            const { result, report } = await executeWithNetworkPolicy(
+            const lookup = entry.agent === 'grok' ? t.mock.method(dns, 'lookup') : undefined;
+            const runRestricted = (command: string) => executeWithNetworkPolicy(
                 { mode: 'restricted', source: 'workflow', allow: [] },
-                () => executeDockerCommand('docker', [...args, '/bin/bash', '-c', `${entry.setup ? `${entry.setup} && ` : ''}timeout 150 ${entry.command} 2>&1; echo "propr-exit=$?"`], { timeout: 240_000 }),
+                () => executeDockerCommand('docker', [...args, '/bin/bash', '-c', `${entry.setup ? `${entry.setup} && ` : ''}timeout 150 ${command} 2>&1; echo "propr-exit=$?"`], { timeout: 240_000 }),
             );
+            const { result, report } = await runRestricted(entry.command);
             const output = `${result.stdout}\n${result.stderr}`;
             const details = `${output.slice(-4000)}\nproxy report: ${JSON.stringify(report)}`;
             assert.equal(report.restrictedContainers, 1);
@@ -107,6 +149,16 @@ for (const entry of CASES) {
             assert.doesNotMatch(output, BYPASSED_PROXY, `${entry.name} tried to reach the network without the proxy:\n${details}`);
             assert.ok(report.allowedConnections >= 1, `${entry.name} opened no connection through the proxy:\n${details}`);
             assert.equal(report.failedConnections, 0, `allowed provider hosts must be reachable:\n${details}`);
+            if (lookup && !PROVIDER_REJECTED.test(output)) {
+                assertGrokTransport(output, report.allowedConnections, report.deniedConnections, lookup.mock.calls.map(call => call.arguments[0]));
+                const check = await runRestricted(GROK_STATUS);
+                assert.equal(check.report.restrictedContainers, 1);
+                assert.equal(check.report.allowedConnections, 1);
+                assert.equal(check.report.deniedConnections, 0);
+                assert.equal(check.report.failedConnections, 0);
+                assertGrokStatus(check.result.stdout);
+                return;
+            }
             assert.match(output, PROVIDER_REJECTED, `${entry.name} got no answer from its provider:\n${details}`);
         } finally {
             if (previous === undefined) delete process.env.PROPR_EGRESS_SOCKET_DIR; else process.env.PROPR_EGRESS_SOCKET_DIR = previous;

@@ -293,9 +293,8 @@ test('clone mode falls back to a bundle read through the runtime file API when t
     const f = fixture();
     const runtime = localRuntime(f);
     const prepared = await f.transport.prepare(runSpec(f));
-    // The remote refuses the result ref (its ref directory is not writable).
-    const runRefs = path.join(f.remote, 'refs/propr/runs/run-1');
-    fs.chmodSync(runRefs, 0o555);
+    // Refuse only result pushes, even for root (which can write through chmod 0555).
+    git(f.remote, 'config', 'receive.hideRefs', 'refs/propr/runs/run-1/result');
     const handle = runtime.start(prepared.spec, { extraEnvVars: { ...prepared.launchEnvironment } });
     const result = await handle.wait();
     assert.equal(result.exitCode, 0, result.stderr);
@@ -304,7 +303,6 @@ test('clone mode falls back to a bundle read through the runtime file API when t
     assert.equal(outcome.applied, true);
     assert.equal(outcome.via, 'bundle');
     assert.equal(fs.readFileSync(path.join(f.worktree, 'new.txt'), 'utf8'), 'new\n');
-    fs.chmodSync(runRefs, 0o755);
     await prepared.cleanup(handle);
     assert.equal(remoteRunRefs(f), '');
     assert.deepEqual(f.revoked, [TOKEN]);
@@ -813,11 +811,10 @@ test('a bundle result whose retrieval fails keeps the run retained and unrelease
     const f = fixture();
     const runtime = localRuntime(f);
     const prepared = await f.transport.prepare(runSpec(f));
-    const runRefs = path.join(f.remote, 'refs/propr/runs/run-1');
-    fs.chmodSync(runRefs, 0o555);
+    // Refuse only result pushes, even for root (which can write through chmod 0555).
+    git(f.remote, 'config', 'receive.hideRefs', 'refs/propr/runs/run-1/result');
     const handle = runtime.start(prepared.spec, { extraEnvVars: { ...prepared.launchEnvironment } });
     const result = await handle.wait();
-    fs.chmodSync(runRefs, 0o755);
     assert.equal(result.exitCode, 0, result.stderr);
     assert.match(fs.readFileSync(path.join(f.resultDir, 'status'), 'utf8'), /^bundle [0-9a-f]{40}\n$/, 'the bundle in the run is the only copy');
     // `docker cp` of the bundle fails (the status file was readable).

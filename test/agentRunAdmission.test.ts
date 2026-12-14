@@ -598,3 +598,105 @@ for (const createElapsed of [0, 5000]) test(`saturated workflow transfers remain
         Object.assign(process.env, saved);
     }
 });
+
+test('review analysis retries the same alias acquire past its deadline, then enforces the remaining runtime once', integration, async () => {
+    const { executeDockerCommand } = await import('../packages/core/src/claude/docker/dockerExecutor.js');
+    const { runReviewAnalysis } = await import('../src/jobs/agentCapacityDeferral.js');
+    const instance = 'review-alias-race';
+    const directory = path.join(root, instance); await mkdir(directory);
+    const saved = { ...process.env };
+    Object.assign(process.env, {
+        PROPR_INSTANCE_ID: instance, PROPR_AGENT_RUN_LIMIT: '3', PROPR_AGENT_RUN_ALIAS_LIMITS: 'reviewer=1',
+        PROPR_TEST_ADMISSION_DOCKER: directory,
+    });
+    const { runtime } = lifecycle();
+    const holder = await prepareAdmittedAgent(['run', 'agent'], {
+        agentAlias: 'reviewer', client: redis, docker: { ...runtime, daemon: async () => 'test-daemon' }, config: resolveAgentRunAdmission()!,
+    });
+    let calls = 0;
+    const request = runReviewAnalysis(() => {
+        calls++;
+        return executeDockerCommand('docker', ['run', '--rm', 'fixture-agent'], { agentAlias: 'reviewer', timeout: 1000, preserveOutputOnTimeout: true, signal: AbortSignal.timeout(15_000) });
+    });
+    const settled = request.then(value => ({ value }), error => ({ error }));
+    try {
+        await until(async () => (await agentAdmissionMetrics(redis, instance)).waiting === 1);
+        await delay(1250);
+        assert.equal((await agentAdmissionMetrics(redis, instance)).waiting, 1);
+        assert.equal((await readRecords(directory)).length, 0);
+        await holder!.finish();
+        const result = await settled;
+        if ('error' in result) throw result.error;
+        assert.equal(result.value.timedOut, true, 'the simulator runs until stopped; the execution timer must resume');
+        assert.equal(calls, 1);
+        assert.equal((await readFile(path.join(directory, 'starts'), 'utf8')).trim().split('\n').length, 1);
+        assert.equal(await redis.hlen(agentAdmissionKeys(instance)[0]), 0);
+    } finally {
+        await holder!.finish();
+        await settled;
+        for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+        Object.assign(process.env, saved);
+    }
+});
+
+test('review/scout alias waits preserve remaining budget, owner cancellation and global/recovery deadlines', async t => {
+    const { createExecutionDeadline } = await import('../packages/core/src/claude/docker/dockerExecutionDeadline.js');
+    const { runWithAgentCapacityContext, aliasCapacityWait } = await import('../packages/core/src/agents/agentCapacity.js');
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const owner = new AbortController();
+    const { deadline, executionSignal } = createExecutionDeadline(30_000, undefined, owner.signal);
+    try {
+        await runWithAgentCapacityContext({ reviewAnalysis: true }, async () => {
+            const wait = aliasCapacityWait('local', '1', { setAliasWaiting: deadline.setAliasWaiting });
+            now += 5_000;
+            wait.observe(3);
+            now += 60_000;
+            wait.observe(3);
+            now += 60_000;
+            wait.observe(2); // global limit
+            assert.equal(deadline.remaining(), 25_000);
+            now += 2_000;
+            wait.observe(0); // recovery
+            now += 2_000;
+            assert.equal(deadline.remaining(), 21_000);
+            wait.observe(3);
+            const reason = new Error('ownership lost');
+            owner.abort(reason);
+            await assert.rejects(wait.pause(10_000, executionSignal), error => (error as Error).cause === reason);
+            assert.throws(() => deadline.remaining(), error => error === reason);
+        });
+    } finally { deadline.stop(); }
+});
+
+test('a review pays for orphan recovery between an alias refusal and the next acquire', async t => {
+    const { runWithAgentCapacityContext } = await import('../packages/core/src/agents/agentCapacity.js');
+    const { createExecutionDeadline } = await import('../packages/core/src/claude/docker/dockerExecutionDeadline.js');
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const { deadline, executionSignal, timeoutError } = createExecutionDeadline(10_000);
+    const events: string[] = [];
+    let acquires = 0;
+    const client = {
+        zadd: async () => 1, zrem: async () => 1,
+        eval: async (_script: string, keys: number, ...args: string[]) => {
+            if (keys !== 3) return 1;
+            const operation = args[keys];
+            events.push(operation);
+            if (operation === 'acquire') {
+                assert.ok(++acquires <= 2, 'must stop polling once cleanup consumes the budget');
+                return acquires === 1 ? 3 : 2;
+            }
+            if (operation === 'expired') return acquires === 1 ? ['orphan', 'container-id'] : [];
+            return 1;
+        },
+    };
+    try {
+        await assert.rejects(runWithAgentCapacityContext({ reviewAnalysis: true }, () => prepareAdmittedAgent(['run', 'agent'], {
+            client: client as never, agentAlias: 'reviewer', config: { instance: 'review-orphan', limit: 3, aliasLimits: { reviewer: 1 } },
+            docker: { ...lifecycle().runtime, remove: async id => { events.push('remove:' + id); now += 40_000; } },
+            signal: executionSignal, timeoutReason: timeoutError, setAliasWaiting: deadline.setAliasWaiting, pollMs: 1,
+        })), error => error === timeoutError);
+        assert.deepEqual(events, ['expired', 'acquire', 'expired', 'remove:container-id', 'release', 'acquire']);
+    } finally { deadline.stop(); }
+});

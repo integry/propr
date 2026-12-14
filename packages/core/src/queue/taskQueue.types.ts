@@ -78,6 +78,8 @@ export interface IssueJobData extends RepositoryWorkflowDeferralData, AgentCapac
     legacyPollEventId?: string;
     /** Configured markers at ordinary legacy label intake, checked again before the first matrix. */
     legacyProcessingMarkers?: string[];
+    /** First ordinary single-child delivery only. Recheck these markers before creating a task. */
+    initialProcessingMarkers?: string[];
     /** Verified timeline application that authorized this durable label intent. */
     durableTriggerEventId?: string;
     /** Configured exclusions at reservation; a new marker must fence a delayed label parent. */
@@ -109,6 +111,15 @@ export interface IssueJobData extends RepositoryWorkflowDeferralData, AgentCapac
     durableCostCapOverrideUsd?: number | null;
     /** The issue's label names when the dispatch first ran; its retries keep them. */
     dispatchIssueLabels?: string[];
+    /**
+     * True reconciles late updates at turn boundaries; false uses event intake.
+     * A worker switched to polling also reconciles event jobs against their original boundary.
+     */
+    pollingOnly?: boolean;
+    /** Original trigger-job timestamp, retained across child admission and retries. */
+    issueUpdatesSince?: number;
+    /** Original trigger-body snapshot; only separately authorized changes may extend it. */
+    issueBodySnapshot?: { body: string | null };
     /** At least one other distinct (agent, model, base) child in this matrix. */
     hasDispatchSibling?: boolean;
     issuePayload?: Record<string, unknown>;

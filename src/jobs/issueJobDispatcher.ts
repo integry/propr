@@ -10,11 +10,13 @@ import {
     type RunReceiptFence, type TriggerLabelEvent, type IssueCommandSettlement, type RepoValidationResult, type IssueJobData, type JobResult,
 } from '@propr/core';
 import { resolveCurrentRun, receiptFence, recordAcceptedRun } from './issueRetryRunSelection.js';
-import { commitMatrix, handleDispatchFailure, isDuplicatePoll, skipClaimedDelivery } from './issueDispatchFailure.js';
+import { issueUpdateFields } from './issueJob/updateBoundary.js';
+import { commitMatrix, firstDeliveryMarkers, handleDispatchFailure, isDuplicatePoll, skipClaimedDelivery } from './issueDispatchFailure.js';
 import { isReasoningLevelLabel, parseReasoningLevelFromLabels } from '@propr/shared';
 
 interface CurrentIssueData {
     data: {
+        body?: string | null;
         labels: Array<{ name: string }>;
     };
 }
@@ -213,11 +215,7 @@ async function resolveDispatchTargets(
     for (const label of llmLabels) {
         const llmPart = label.substring('llm-'.length);
         const resolution = await deps.resolveLlmLabel(llmPart, { requireConfiguredAgent: true });
-        agentModelsToProcess.push({
-            agentAlias: resolution.agentAlias,
-            model: resolution.model,
-            label
-        });
+        agentModelsToProcess.push({ agentAlias: resolution.agentAlias, model: resolution.model, label });
         correlatedLogger.debug({
             label,
             resolvedAgent: resolution.agentAlias,
@@ -232,11 +230,7 @@ async function resolveDispatchTargets(
     for (const label of customLabelMatches) {
         const resolution = await deps.resolveCustomLabel(label);
         if (!resolution) continue;
-        agentModelsToProcess.push({
-            agentAlias: resolution.agentAlias,
-            model: resolution.model,
-            label
-        });
+        agentModelsToProcess.push({ agentAlias: resolution.agentAlias, model: resolution.model, label });
         correlatedLogger.debug({
             label,
             resolvedAgent: resolution.agentAlias,
@@ -482,7 +476,8 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
             `get_issue_${issueRef.number}_dispatcher`
         ) as CurrentIssueData;
 
-        const skipped = skipClaimedDelivery(issueRef, currentIssueData.data.labels, selected, correlatedLogger);
+        const markers = firstDeliveryMarkers(issueRef, selected);
+        const skipped = skipClaimedDelivery(issueRef, currentIssueData.data.labels, markers, correlatedLogger);
         if (skipped) return skipped;
 
         const repoValidation = await deps.validateRepositoryInfo({ repoOwner: issueRef.repoOwner, repoName: issueRef.repoName, number: issueRef.number }, octokit, correlationId);
@@ -497,7 +492,9 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
             { currentIssueData: routing, repoValidation, issueNumber: issueRef.number, repository: `${issueRef.repoOwner}/${issueRef.repoName}` }, deps, correlatedLogger,
         );
 
-        issueRef.dispatchIssueLabels = await firstDispatchLabels(job, storedData, currentIssueData, deps);
+        // Persist the same boundary before the first child, so a partially retried matrix cannot switch intake policy.
+        const updates = issueUpdateFields(issueRef, job.timestamp, currentIssueData.data.body);
+        issueRef.dispatchIssueLabels = await firstDispatchLabels(job, { ...storedData, ...updates }, currentIssueData, deps);
         const children: RetryRunChild[] = [];
         // Explicit parent link from an orchestrating goal (#3480); never inferred from timing.
         const parentLink = admissionParentLink(currentIssueData, issueRef);
@@ -514,6 +511,7 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
                     isChildJob: true,
                     // A retried dispatch keeps its job ID so re-added children remain siblings.
                     dispatchId: jobId ?? correlationId,
+                    ...updates,
                     issuePayload: currentIssueData.data as unknown as Record<string, unknown>,
                     repoPayload: repoValidation.repoData as unknown as Record<string, unknown>,
                     ...parentLink,
@@ -533,7 +531,7 @@ export async function handleDispatchWithDeps(job: Job<IssueJobData>, deps: Dispa
         }
 
         const receiptEventId = consumedTrigger(run, trigger);
-        const decision = await commitMatrix({ issueRef, request: retryRequest, submission, receiptEventId, children }, deps, async () => {
+        const decision = await commitMatrix({ issueRef, request: retryRequest, submission, receiptEventId, children, markers }, deps, async () => {
             if (await enqueueChildren(issueRef, { request: retryRequest, receiptEventId }, children, deps)) return true;
             await settleAcceptedRequest(issueRef, submission, retryRequest, deps);
             return false;

@@ -4,7 +4,7 @@ import type { PaginatedOctokitInstance } from '../auth/githubAuth.js';
 import logger, { generateCorrelationId } from '../utils/logger.js';
 import { handleError } from '../utils/errorHandler.js';
 import { withRetry, retryConfigs } from '../utils/retryHandler.js';
-import { admitDurableDetectedIssue, authorizeTrigger, queuedSeatConsumed } from './durableIssueDetection.js';
+import { admitDurableDetectedIssue, authorizeTrigger, issueUpdateJobFields, queuedSeatConsumed } from './durableIssueDetection.js';
 import { db } from '../db/connection.js';
 import { readIssueDispatchMode } from '../queue/issueDispatchCutover.js';
 import { getIssueQueue } from '../queue/taskQueue.js';
@@ -13,7 +13,8 @@ import { getGithubUserWhitelist } from '../utils/userWhitelist.js';
 import type { DetectedIssue } from '../webhook/webhookHandler.js';
 import { restoreIssueTrigger, settleWithdrawalCleanups } from '../services/taskIntent.js';
 import type { CleanupVerdict } from '../services/withdrawalCleanup.js';
-import { excludeLabelsFor, hasStaleTriggerLabels, readTriggerApplicationEvidence, type TriggerEvidence } from './triggerApplicationEvidence.js';
+import { excludeLabelsFor, hasStaleTriggerLabels } from './triggerApplicationEvidence.js';
+import { resolveLabelApplierCached } from './labelApplierCache.js';
 import { pollingTriggerEvidence, waitingForRetry, hasLiveIssueJob, pollReceipt } from './pollingTriggerEvidence.js';
 import { skipAgentIntake, type AgentIntakeBlocker } from '../intake/agentIntakeReadiness.js';
 import type { DeliveryDisposition } from '../intake/routingWebSocketProtocol.js';
@@ -22,20 +23,8 @@ import { claimPendingIssueCommand, issueCommandJobFields, carryClaimedIssueComma
 
 export type { DetectedIssue };
 
-// Cache resolved label-applier per issue to avoid N+1 timeline API calls on
-// every poll cycle. Keyed by "owner/repo#number:updatedAt:labels" so the entry
-// is invalidated whenever the issue changes.
-const labelApplierCache = new Map<string, { evidence: TriggerEvidence; expiresAt: number }>();
-const LABEL_APPLIER_CACHE_MAX = 500;
-// Stale evidence (no reapplication after the stale marker) may only reflect
-// timeline lag behind the issue's updatedAt, so it is rechecked periodically.
-const STALE_EVIDENCE_CACHE_TTL_MS = 5 * 60 * 1000;
-
-function getLabelApplierCacheKey(opts: { owner: string; repo: string; issueNumber: number; updatedAt: string; targetLabels: string[]; staleMarkers: string[]; appliedMarkers?: string[] }): string {
-    return `${opts.owner}/${opts.repo}#${opts.issueNumber}:${opts.updatedAt}:${opts.targetLabels.join(',')}:${opts.staleMarkers.join(',')}:${(opts.appliedMarkers ?? []).join(',')}`;
-}
-
 interface GitHubIssue {
+    body?: string | null;
     id: number;
     number: number;
     title: string;
@@ -47,56 +36,6 @@ interface GitHubIssue {
     user?: { id: number; login: string } | null;
 }
 
-async function resolveLabelApplierCached(opts: {
-    octokit: PaginatedOctokitInstance;
-    owner: string;
-    repo: string;
-    issueNumber: number;
-    updatedAt: string;
-    targetLabels: string[];
-    staleMarkers: string[];
-    appliedMarkers?: string[];
-    log?: Logger;
-}): Promise<TriggerEvidence | null> {
-    const cacheKey = getLabelApplierCacheKey(opts);
-    const cached = labelApplierCache.get(cacheKey);
-    if (cached !== undefined && cached.expiresAt > Date.now()) return cached.evidence;
-
-    try {
-        // Let API errors propagate to here. Errors must NOT be cached because
-        // the cache key only rotates when the issue's updatedAt changes, which
-        // would stall the issue indefinitely after a transient failure.
-        const result = await readTriggerApplicationEvidence(opts);
-        // Only cache resolved actors. A missing actor from a successful timeline
-        // lookup means the labeled event isn't visible yet (GitHub timeline
-        // eventual consistency). Caching it would stall the issue until
-        // updatedAt changes, since that's the only thing that rotates the cache key.
-        if (result.actor !== null) {
-            // FIFO eviction — oldest-inserted key is dropped (not LRU).
-            labelApplierCache.delete(cacheKey);
-            if (labelApplierCache.size >= LABEL_APPLIER_CACHE_MAX) {
-                const first = labelApplierCache.keys().next().value;
-                if (first !== undefined) labelApplierCache.delete(first);
-            }
-            labelApplierCache.set(cacheKey, {
-                evidence: result,
-                expiresAt: !result.activeApplicationId || result.staleSinceApplied || result.orderingUnverified || result.appliedMarkerUnseen
-                    ? Date.now() + STALE_EVIDENCE_CACHE_TTL_MS : Infinity,
-            });
-        }
-        return result;
-    } catch (err) {
-        // Transient API error (rate limit, network blip). Return null but do NOT
-        // cache so the issue is retried on the next poll cycle. The caller fails
-        // closed when actor identity is required for whitelist authorization.
-        opts.log?.warn(
-            { owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber, error: (err as Error).message },
-            'Timeline API lookup failed — actor unknown. Will retry on next poll.'
-        );
-        return null;
-    }
-}
-
 // The trigger admission selects; restoration evidence must be for this trigger.
 // A producer's verified renewed trigger wins while it is still configured and
 // present, so the job records the trigger that requested it; otherwise the
@@ -104,6 +43,13 @@ async function resolveLabelApplierCached(opts: {
 function admissionTrigger(labels: string[], triggers: string[], renewed?: string): string | undefined {
     if (renewed && triggers.includes(renewed) && labels.includes(renewed)) return renewed;
     return triggers.find(label => labels.includes(label));
+}
+
+// Capture the original body before queueing, regardless of the transport.
+function detectedIssueSource(issue: GitHubIssue, eventIntake?: boolean): Pick<DetectedIssue, 'source' | 'issueBodySnapshot'> {
+    return eventIntake
+        ? { source: 'webhook-recovery', issueBodySnapshot: { body: issue.body ?? null } }
+        : { source: 'polling', ...(issue.body !== undefined ? { issueBodySnapshot: { body: issue.body } } : {}) };
 }
 
 // A closure whose `-cancelled` marker failed to publish still withdraws intent:
@@ -139,12 +85,8 @@ export async function processDetectedIssue(
     const triggeringLabel = admissionTrigger(issue.labels, primaryProcessingLabels, issue.renewedTrigger);
 
     if (!triggeringLabel) {
-        correlatedLogger.info({
-            issueNumber: issue.number,
-            repository: repoFullName,
-            issueLabels: issue.labels,
-            expectedLabels: primaryProcessingLabels
-        }, 'Issue does not have any primary processing label, skipping');
+        correlatedLogger.info({ issueNumber: issue.number, repository: repoFullName, issueLabels: issue.labels, expectedLabels: primaryProcessingLabels },
+            'Issue does not have any primary processing label, skipping');
         return { status: 'ignored', reason: 'no_processing_label' };
     }
 
@@ -209,11 +151,7 @@ async function processLegacyDetectedIssue(
     const acquired = await redisClient.set(dedupeKey, correlationId, 'EX', dedupeTTL, 'NX');
 
     if (!acquired) {
-        correlatedLogger.debug({
-            issueNumber: issue.number,
-            repository: repoFullName,
-            dedupeKey
-        }, 'Issue processing already triggered recently, skipping duplicate');
+        correlatedLogger.debug({ issueNumber: issue.number, repository: repoFullName, dedupeKey }, 'Issue processing already triggered recently, skipping duplicate');
         return { status: 'ignored', reason: 'duplicate_delivery' };
     }
 
@@ -233,12 +171,7 @@ async function processLegacyDetectedIssue(
         return { status: 'ignored', reason: 'job_already_queued' };
     }
 
-    correlatedLogger.info({
-        issueId: issue.id,
-        issueNumber: issue.number,
-        repository: repoFullName,
-        triggeringLabel
-    }, 'Enqueueing parent job for matrix dispatch');
+    correlatedLogger.info({ issueId: issue.id, issueNumber: issue.number, repository: repoFullName, triggeringLabel }, 'Enqueueing parent job for matrix dispatch');
 
     // Use consistent jobId without timestamp for deduplication - BullMQ will reject duplicates
     const jobId = `issue-${issue.repoOwner}-${issue.repoName}-${issue.number}`;
@@ -275,6 +208,7 @@ async function processLegacyDetectedIssue(
             repoOwner: issue.repoOwner,
             repoName: issue.repoName,
             number: issue.number,
+            ...issueUpdateJobFields(issue, timestamp),
             ...(issue.triggeredById ? { userId: issue.triggeredById } : {}),
             triggeringLabel,
             correlationId: generateCorrelationId(),
@@ -314,12 +248,8 @@ async function processLegacyDetectedIssue(
             correlatedLogger.warn({ error: err.message }, 'Failed to log activity');
         }
 
-        correlatedLogger.info({
-            jobId,
-            issueNumber: issue.number,
-            repository: repoFullName,
-            issueCorrelationId: issueJob.correlationId
-        }, 'Successfully added parent job to processing queue');
+        correlatedLogger.info({ jobId, issueNumber: issue.number, repository: repoFullName, issueCorrelationId: issueJob.correlationId },
+            'Successfully added parent job to processing queue');
         return { status: 'accepted', billing: { seatConsumed: queuedSeatConsumed(issue, pendingCommand, carried) } };
 
     } catch (error) {
@@ -330,7 +260,7 @@ async function processLegacyDetectedIssue(
 
 export async function fetchIssuesForRepo(
     octokit: PaginatedOctokitInstance, repoFullName: string, correlationId: string,
-    recovery?: { issueNumbers: ReadonlySet<number>; includeOtherIssues?: boolean; onNoLongerEligible: (numbers: number[]) => Promise<void> },
+    recovery?: { issueNumbers: ReadonlySet<number>; includeOtherIssues?: boolean; eventIntake?: boolean; onNoLongerEligible: (numbers: number[]) => Promise<void> },
 ): Promise<DetectedIssue[]> {
     const correlatedLogger: Logger = logger.withCorrelation(correlationId);
     const [owner, repo] = repoFullName.split('/');
@@ -401,10 +331,7 @@ export async function fetchIssuesForRepo(
         const durable = await readIssueDispatchMode(db) === 'durable';
         const items = await fetchWithRetry(durable);
 
-        correlatedLogger.info({
-            repo: repoFullName,
-            count: items.length
-        }, `Found ${items.length} matching issues.`);
+        correlatedLogger.info({ repo: repoFullName, count: items.length }, `Found ${items.length} matching issues.`);
 
         const detected: DetectedIssue[] = [];
         const hasWhitelist = getGithubUserWhitelist().length > 0;
@@ -459,9 +386,9 @@ export async function fetchIssuesForRepo(
                     labels,
                     createdAt: issue.created_at,
                     updatedAt: issue.updated_at,
+                    ...detectedIssueSource(issue, recovery?.eventIntake),
                     ...(triggeredBy ? { triggeredBy } : {}),
                     ...(labelApplier ? { triggeredById: labelApplier.userId } : {}),
-                    source: 'polling' as const,
                     ...(!durable ? { legacyPollEventId: evidence?.activeApplicationId ?? null } : {}),
                     // The stale-marker gate above already required newer trigger evidence.
                     ...(stale ? { triggerReapplied: true } : {}),

@@ -43,6 +43,15 @@ export function authorizeTrigger(issue: DetectedIssue, repository: string, log: 
     return false;
 }
 
+/** The trigger-time body and the boundary after which issue updates go through authorized intake. */
+export function issueUpdateJobFields(issue: DetectedIssue, timestamp: number): Pick<IssueJobData, 'pollingOnly' | 'issueBodySnapshot' | 'issueUpdatesSince'> {
+    return {
+        ...(issue.source === 'polling' ? { pollingOnly: true } : {}),
+        ...(issue.issueBodySnapshot ? { issueBodySnapshot: issue.issueBodySnapshot } : {}),
+        issueUpdatesSince: Date.parse(issue.updatedAt) || timestamp,
+    };
+}
+
 function noWork(reason: string): DeliveryDisposition {
     return { status: 'ignored', reason };
 }
@@ -122,7 +131,7 @@ export async function admitDurableDetectedIssue(
             issueId: issue.id, observedGeneration, ...retry, ...plan,
             source: { kind: 'label', timelineEvent },
             data: {
-                ...data, userId: actor.userId, durableTriggerEventId: timelineEvent,
+                ...data, ...issueUpdateJobFields(issue, Date.now()), userId: actor.userId, durableTriggerEventId: timelineEvent,
                 durableTriggerExclusions: exclusions,
                 durableRouteLabels: current.labels.filter(label => !markers.includes(label)),
                 ...(markers.length ? { durableLabels: { add: [], remove: markers } } : {}),

@@ -31,6 +31,7 @@ export function formatTaskTerminalReason(reason: string): string {
     case 'degenerate_output': return 'The agent produced only whitespace output; the watchdog stopped the run.';
     case 'blocked': return 'The agent stopped and reported a blocker; nothing was committed.';
     case 'pr_merged': return 'The pull request was merged.';
+    case 'skipped_issue_processing': return 'Skipped because another worker is already processing the issue.';
     case 'skipped_issue_done': return 'Skipped because the issue was already completed by another run.';
     default: return 'The task ended.';
   }

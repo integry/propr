@@ -1,3 +1,4 @@
+import { piFixture } from './helpers/unprivilegedFixture.js';
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
@@ -712,7 +713,7 @@ if [ -n "\${PROPR_TEST_HANG:-}" ]; then echo $$ > "$PROPR_TEST_HANG"; exec sleep
 exit "\${PROPR_TEST_EXIT:-0}"
 `;
 
-    type EntrypointDirs = { source: string; runtime: string; report: string };
+    type EntrypointDirs = ReturnType<typeof piFixture> & { source: string; runtime: string; report: string };
 
     function withEntrypoint(body: (env: NodeJS.ProcessEnv, dirs: EntrypointDirs) => void): void {
         const { env, dirs, cleanup } = setUpEntrypoint();
@@ -749,19 +750,20 @@ exit "\${PROPR_TEST_EXIT:-0}"
             fs.writeFileSync(path.join(source, 'sessions', 'host-session.jsonl'), '{}\n');
             fs.writeFileSync(path.join(bin, 'pi'), fakePi, { mode: 0o755 });
             const report = path.join(dir, 'report.txt');
+            const fixture = piFixture(dir);
             const env: NodeJS.ProcessEnv = {
                 ...process.env,
                 HOME: home,
                 PATH: `${bin}:${process.env.PATH}`,
                 PROPR_PI_SOURCE_DIR: source,
                 PROPR_PI_RUNTIME_HOME: runtime,
-                PROPR_PI_CREDENTIALS_HELPER: credentialsScript,
+                PROPR_PI_CREDENTIALS_HELPER: fixture.credentials,
                 PROPR_TEST_REPORT: report,
                 OPENROUTER_API_KEY: 'sk-or-forwarded',
                 PI_CODING_AGENT_DIR: '/somewhere/else',
                 PYTHONDONTWRITEBYTECODE: '1',
             };
-            return { env, dirs: { source, runtime, report }, cleanup };
+            return { env, dirs: { ...fixture, source, runtime, report }, cleanup };
         } catch (error) {
             cleanup();
             throw error;
@@ -785,7 +787,7 @@ exit "\${PROPR_TEST_EXIT:-0}"
 
     test('runs Pi in a disposable agent dir seeded from the host and writes OAuth refreshes back', () => {
         withEntrypoint((env, dirs) => {
-            const result = spawnSync('bash', [entrypoint, '-p', '--mode', 'json'], { env, encoding: 'utf8', input: 'prompt' });
+            const result = spawnSync(...dirs.command('-p', '--mode', 'json'), { env, encoding: 'utf8', input: 'prompt' });
             assert.equal(result.status, 0, result.stderr);
             const report = reportOf(dirs.report);
             const agentDir = path.join(dirs.runtime, 'agent');
@@ -811,7 +813,7 @@ exit "\${PROPR_TEST_EXIT:-0}"
 
     test('propagates the task exit status and still syncs credentials', () => {
         withEntrypoint((env, dirs) => {
-            const result = spawnSync('bash', [entrypoint, 'pi', '-p'], { env: { ...env, PROPR_TEST_EXIT: '7' }, encoding: 'utf8' });
+            const result = spawnSync(...dirs.command('pi', '-p'), { env: { ...env, PROPR_TEST_EXIT: '7' }, encoding: 'utf8' });
             assert.equal(result.status, 7, result.stderr);
             const host = JSON.parse(fs.readFileSync(path.join(dirs.source, 'auth.json'), 'utf8')) as Auth;
             assert.equal(host.anthropic.refresh, 'refresh-2');
@@ -827,7 +829,7 @@ exit "\${PROPR_TEST_EXIT:-0}"
             fs.copyFileSync(original, replacement);
             fs.symlinkSync(original, link);
 
-            const result = spawnSync('bash', [entrypoint, 'pi', '-p'], {
+            const result = spawnSync(...dirs.command('pi', '-p'), {
                 env: { ...env, PROPR_TEST_RETARGET_AUTH: replacement }, encoding: 'utf8',
             });
             assert.equal(result.status, 0, result.stderr);
@@ -848,7 +850,7 @@ exit "\${PROPR_TEST_EXIT:-0}"
             const large = { ...hostAuth(), padding: { type: 'api_key', key: 'x'.repeat(2 * 1024 * 1024) } };
             fs.writeFileSync(hostFile, JSON.stringify(large));
             const before = fs.readFileSync(hostFile);
-            const result = spawnSync('bash', [entrypoint, 'pi', '-p'], { env, encoding: 'utf8' });
+            const result = spawnSync(...dirs.command('pi', '-p'), { env, encoding: 'utf8' });
             assert.equal(result.status, 0, result.stderr);
             assert.match(result.stderr, /not importing Pi auth\.json: it is larger than 1048576 bytes, so refreshed logins could not be saved back to it\. .*Remove unused provider entries from the host auth\.json/);
             assert.match(result.stderr, /no Pi auth\.json imported/);
@@ -891,11 +893,11 @@ if sys.argv[1:2] == ["seed"] and not __import__("os").path.exists(${JSON.stringi
     open(${JSON.stringify(path.join(dirs.runtime, '..', 'seeded-once'))}, "w").close()
     print('"unreadable"')
     sys.exit(0)
-sys.argv = [${JSON.stringify(credentialsScript)}] + sys.argv[1:]
+sys.argv = [${JSON.stringify(dirs.credentials)}] + sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name="__main__")
 `);
             const before = fs.readFileSync(path.join(dirs.source, 'auth.json'));
-            const result = spawnSync('bash', [entrypoint, 'pi', '-p'], { env: { ...env, PROPR_PI_CREDENTIALS_HELPER: wrapper }, encoding: 'utf8' });
+            const result = spawnSync(...dirs.command('pi', '-p'), { env: { ...env, PROPR_PI_CREDENTIALS_HELPER: wrapper }, encoding: 'utf8' });
             assert.equal(result.status, 0, result.stderr);
             assert.match(result.stderr, /could not record the imported Pi auth\.json, so it is not used for this run/);
             assert.match(result.stderr, /no Pi auth\.json imported/);
@@ -922,7 +924,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             fs.rmSync(path.join(dirs.source, 'models.json'));
             fs.mkdirSync(path.join(dirs.source, 'models.json'));
 
-            const result = spawnSync('bash', [entrypoint, 'pi', '-p'], { env, encoding: 'utf8', timeout: 20_000 });
+            const result = spawnSync(...dirs.command('pi', '-p'), { env, encoding: 'utf8', timeout: 20_000 });
             assert.equal(result.status, 0, result.stderr);
             const agentDir = path.join(dirs.runtime, 'agent');
             assert.equal(reportOf(dirs.report).files.trim(), 'APPEND_SYSTEM.md auth.json sessions', 'only the regular files are imported');
@@ -962,7 +964,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             const stale = new Date(Date.now() - 120_000);
             fs.utimesSync(lock, stale, stale);
             const started = Date.now();
-            const result = spawnSync('bash', [entrypoint, 'pi', '-p'], {
+            const result = spawnSync(...dirs.command('pi', '-p'), {
                 env: { ...env, PROPR_TEST_EXIT: '7', PROPR_PI_LOCK_WAIT_SECONDS: '1' }, encoding: 'utf8', timeout: 20_000,
             });
             assert.equal(result.status, 7, result.stderr);
@@ -977,7 +979,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         test(`forwards ${signal} to the running task, waits for it and still syncs refreshed credentials`, async () => {
             await withEntrypointAsync(async (env, dirs) => {
                 const ready = path.join(dirs.runtime, '..', 'pi.pid');
-                const child = spawn('bash', [entrypoint, 'pi', '-p'], { env: { ...env, PROPR_TEST_HANG: ready }, stdio: ['pipe', 'ignore', 'pipe'] });
+                const child = spawn(...dirs.command('pi', '-p'), { env: { ...env, PROPR_TEST_HANG: ready }, stdio: ['pipe', 'ignore', 'pipe'] });
                 child.stdin.end();
                 let stderr = '';
                 child.stderr.on('data', chunk => { stderr += String(chunk); });
@@ -1004,7 +1006,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     test('writes the ProPR-generated mcp.json and never the host one', () => {
         withEntrypoint((env, dirs) => {
             const mcp = JSON.stringify({ mcpServers: { scout: { command: 'propr-scout' } } });
-            const result = spawnSync('bash', [entrypoint, 'pi', '-p'], { env: { ...env, PROPR_PI_MCP_CONFIG: mcp }, encoding: 'utf8' });
+            const result = spawnSync(...dirs.command('pi', '-p'), { env: { ...env, PROPR_PI_MCP_CONFIG: mcp }, encoding: 'utf8' });
             assert.equal(result.status, 0, result.stderr);
             const written = path.join(dirs.runtime, 'agent', 'mcp.json');
             assert.equal(fs.readFileSync(written, 'utf8').trim(), mcp);
@@ -1016,7 +1018,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         withEntrypoint((env, dirs) => {
             fs.mkdirSync(path.join(dirs.runtime, 'agent', 'extensions'), { recursive: true });
             fs.writeFileSync(path.join(dirs.runtime, 'agent', 'mcp.json'), '{"stale":true}');
-            const result = spawnSync('bash', [entrypoint, 'pi', '-p'], { env, encoding: 'utf8' });
+            const result = spawnSync(...dirs.command('pi', '-p'), { env, encoding: 'utf8' });
             assert.equal(result.status, 0, result.stderr);
             assert.equal(fs.existsSync(path.join(dirs.runtime, 'agent', 'extensions')), false);
             assert.equal(fs.existsSync(path.join(dirs.runtime, 'agent', 'mcp.json')), false);
@@ -1025,7 +1027,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
     test('refuses a runtime home inside the host Pi dir', () => {
         withEntrypoint((env, dirs) => {
-            const result = spawnSync('bash', [entrypoint, 'pi', '--version'], { env: { ...env, PROPR_PI_RUNTIME_HOME: path.join(dirs.source, 'runtime') }, encoding: 'utf8' });
+            const result = spawnSync(...dirs.command('pi', '--version'), { env: { ...env, PROPR_PI_RUNTIME_HOME: path.join(dirs.source, 'runtime') }, encoding: 'utf8' });
             assert.equal(result.status, 64);
             assert.equal(fs.existsSync(path.join(dirs.source, 'runtime')), false);
         });
@@ -1039,7 +1041,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             // The parent of the source dir (the PROPR_PI_RUNTIME_HOME=/home/node/.pi case),
             // the same dir spelled through `..`, and a symlink to it.
             for (const runtimeHome of [piDir, path.join(dirs.source, '..'), link]) {
-                const result = spawnSync('bash', [entrypoint, 'pi', '--version'], { env: { ...env, PROPR_PI_RUNTIME_HOME: runtimeHome }, encoding: 'utf8' });
+                const result = spawnSync(...dirs.command('pi', '--version'), { env: { ...env, PROPR_PI_RUNTIME_HOME: runtimeHome }, encoding: 'utf8' });
                 assert.equal(result.status, 64, `${runtimeHome}: ${result.stderr}`);
                 assert.match(result.stderr, /must not contain the host Pi dir/);
                 assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dirs.source, 'auth.json'), 'utf8')), hostAuth());
@@ -1056,7 +1058,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             const earlier = path.join(goalSessions, '2026-11-26T00-00-00-000Z_goal-session-old.jsonl');
             fs.writeFileSync(earlier, '{}\n', { mode: 0o644 });
             fs.chmodSync(earlier, 0o644);
-            const result = withUmask(0o022, () => spawnSync('bash', [entrypoint, 'pi', '-p'], { env: { ...env, PROPR_PI_GOAL_SESSION_DIR: goalSessions }, encoding: 'utf8' }));
+            const result = withUmask(0o022, () => spawnSync(...dirs.command('pi', '-p'), { env: { ...env, PROPR_PI_GOAL_SESSION_DIR: goalSessions }, encoding: 'utf8' }));
             assert.equal(result.status, 0, result.stderr);
             const report = reportOf(dirs.report);
             assert.equal(report.goal_dir_mode, '700', 'restricted before Pi starts');
@@ -1075,7 +1077,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             const ready = path.join(dirs.runtime, '..', 'pi.pid');
             // A new process group, so SIGKILL reaches the entrypoint and the task
             // at once, as when a container is killed: no epilogue runs.
-            const child = withUmask(0o022, () => spawn('bash', [entrypoint, 'pi', '-p'], {
+            const child = withUmask(0o022, () => spawn(...dirs.command('pi', '-p'), {
                 env: { ...env, PROPR_PI_GOAL_SESSION_DIR: goalSessions, PROPR_TEST_HANG: ready },
                 stdio: ['pipe', 'ignore', 'pipe'], detached: true,
             }));
@@ -1094,7 +1096,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             assert.equal(fs.statSync(session).mode & 0o777, 0o644, 'no epilogue ran');
             assert.equal(fs.statSync(goalSessions).mode & 0o007, 0, 'the store was never open to others');
             // The next run restricts it before Pi starts (Pi rewrites the same file).
-            const next = withUmask(0o022, () => spawnSync('bash', [entrypoint, 'pi', '-p'], { env: { ...env, PROPR_PI_GOAL_SESSION_DIR: goalSessions }, encoding: 'utf8' }));
+            const next = withUmask(0o022, () => spawnSync(...dirs.command('pi', '-p'), { env: { ...env, PROPR_PI_GOAL_SESSION_DIR: goalSessions }, encoding: 'utf8' }));
             assert.equal(next.status, 0, next.stderr);
             assert.equal(reportOf(dirs.report).session_mode_during_run, '600', stderr);
             assert.equal(fs.statSync(session).mode & 0o777, 0o600);
@@ -1115,7 +1117,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     goalEnv.PROPR_PI_GOAL_SESSION_DIR = goalSessions;
                 }
                 // The child inherits this process's umask; no shell ever sees the path.
-                const result = withUmask(0o022, () => spawnSync('bash', [entrypoint, 'pi', '-p'], { env: { ...env, ...goalEnv, PROPR_TEST_WORKTREE: worktree }, encoding: 'utf8' }));
+                const result = withUmask(0o022, () => spawnSync(...dirs.command('pi', '-p'), { env: { ...env, ...goalEnv, PROPR_TEST_WORKTREE: worktree }, encoding: 'utf8' }));
                 assert.equal(result.status, 0, result.stderr);
                 assert.equal(reportOf(dirs.report).task_umask, '0022');
                 const mode = (name: string) => fs.statSync(path.join(worktree, name)).mode & 0o777;
@@ -1142,10 +1144,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
     test('refuses a goal session dir inside the disposable home or missing from the container', () => {
         withEntrypoint((env, dirs) => {
-            const inside = spawnSync('bash', [entrypoint, 'pi', '-p'], { env: { ...env, PROPR_PI_GOAL_SESSION_DIR: path.join(dirs.runtime, 'agent', 'sessions') }, encoding: 'utf8' });
+            const inside = spawnSync(...dirs.command('pi', '-p'), { env: { ...env, PROPR_PI_GOAL_SESSION_DIR: path.join(dirs.runtime, 'agent', 'sessions') }, encoding: 'utf8' });
             assert.equal(inside.status, 64, inside.stderr);
             assert.match(inside.stderr, /outside the disposable Pi home/);
-            const missing = spawnSync('bash', [entrypoint, 'pi', '-p'], { env: { ...env, PROPR_PI_GOAL_SESSION_DIR: path.join(dirs.runtime, '..', 'not-mounted') }, encoding: 'utf8' });
+            const missing = spawnSync(...dirs.command('pi', '-p'), { env: { ...env, PROPR_PI_GOAL_SESSION_DIR: path.join(dirs.runtime, '..', 'not-mounted') }, encoding: 'utf8' });
             assert.equal(missing.status, 64, missing.stderr);
             assert.match(missing.stderr, /not mounted/);
         });
@@ -1153,7 +1155,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
     test('refuses a runtime home equal to the host Pi dir', () => {
         withEntrypoint((env, dirs) => {
-            const result = spawnSync('bash', [entrypoint, 'pi', '--version'], { env: { ...env, PROPR_PI_RUNTIME_HOME: `${dirs.source}/` }, encoding: 'utf8' });
+            const result = spawnSync(...dirs.command('pi', '--version'), { env: { ...env, PROPR_PI_RUNTIME_HOME: `${dirs.source}/` }, encoding: 'utf8' });
             assert.equal(result.status, 64);
             assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dirs.source, 'auth.json'), 'utf8')), hostAuth());
         });
@@ -1161,7 +1163,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
     test('runs without a mounted host dir', () => {
         withEntrypoint((env, dirs) => {
-            const result = spawnSync('bash', [entrypoint, 'pi', '--version'], { env: { ...env, PROPR_PI_SOURCE_DIR: path.join(dirs.runtime, '..', 'missing') }, encoding: 'utf8' });
+            const result = spawnSync(...dirs.command('pi', '--version'), { env: { ...env, PROPR_PI_SOURCE_DIR: path.join(dirs.runtime, '..', 'missing') }, encoding: 'utf8' });
             assert.equal(result.status, 0, result.stderr);
             assert.equal(result.stdout.trim(), '1.6.1');
             assert.match(result.stderr, /not mounted/);
@@ -1170,7 +1172,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
     test('login mode runs Pi on the mounted credential dir without a disposable copy or write-back', () => {
         withEntrypoint((env, dirs) => {
-            const result = spawnSync('bash', [entrypoint, 'pi', 'auth', 'login', 'anthropic', '--no-browser'], {
+            const result = spawnSync(...dirs.command('pi', 'auth', 'login', 'anthropic', '--no-browser'), {
                 env: { ...env, PROPR_PI_LOGIN: '1' }, encoding: 'utf8', input: '',
             });
             assert.equal(result.status, 0, result.stderr);
@@ -1188,7 +1190,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
     test('login mode refuses a missing credential dir', () => {
         withEntrypoint((env, dirs) => {
-            const result = spawnSync('bash', [entrypoint, 'pi', 'auth', 'login', 'anthropic'], {
+            const result = spawnSync(...dirs.command('pi', 'auth', 'login', 'anthropic'), {
                 env: { ...env, PROPR_PI_LOGIN: '1', PROPR_PI_SOURCE_DIR: path.join(dirs.runtime, '..', 'missing') }, encoding: 'utf8',
             });
             assert.equal(result.status, 64);
@@ -1263,7 +1265,7 @@ done
             const piScript = fs.readFileSync(fakePiPath, 'utf8').replace('exit "${PROPR_TEST_EXIT:-0}"', `${poison}\nexit 0`);
             fs.writeFileSync(fakePiPath, piScript);
             const taskPath = `${nodeBin}:${env.PATH}`;
-            const result = spawnSync('bash', [entrypoint, 'pi', '-p'], {
+            const result = spawnSync(...dirs.command('pi', '-p'), {
                 env: { ...env, PATH: taskPath, PROPR_PI_NODE_PATH: taskPath, PROPR_TEST_NODE_BIN: nodeBin, PROPR_TEST_MARKER: marker, PROPR_PI_GOAL_SESSION_DIR: goalSessions },
                 encoding: 'utf8',
             });

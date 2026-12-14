@@ -14,6 +14,7 @@ import { publishOwnedFollowup } from './durableIssueFollowupComment.js';
 import { publishOwnedLabels } from './durableIssueLabelProjection.js';
 import { prepareInterruptedIssueTask } from './durableIssueDispatchRecovery.js';
 import { createIssueDispatchTerminalReceipts } from './durableIssueDispatchTerminalReceipt.js';
+import { durableIssueChildKey } from './issueDispatchIdentity.js';
 import { handleDispatch } from './issueJobDispatcher.js';
 import { processGitHubIssueJob } from './processGitHubIssueJob.js';
 import type { IssueExecutionLifecycle } from './issueJob/types.js';
@@ -65,7 +66,7 @@ const delayed = (error: unknown) => error instanceof DelayedError || (error as {
 async function runMatrix(job: Job<IssueJobData>, ledger: Ledger, owner: DispatchOwnership): Promise<JobResult> {
     return handleDispatch(job, async (children, receipt) => {
         const entries = children.map(child => {
-            const key = JSON.stringify([child.data.agentAlias, child.data.modelName, child.data.baseBranch]);
+            const key = durableIssueChildKey(child.data);
             const suffix = createHash('sha256').update(key).digest('hex').slice(0, 12);
             return {
                 key,

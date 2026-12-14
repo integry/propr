@@ -18,13 +18,14 @@ let pages: number;
 let number = 0;
 const removed: string[] = [];
 const issue = () => ({
-    id: 1000 + number, number, title: 'Renew me', state: 'open', html_url: 'https://github.com/acme/widgets/issues/' + number,
+    id: 1000 + number, number, title: 'Renew me', body: 'Original request', state: 'open', html_url: 'https://github.com/acme/widgets/issues/' + number,
     labels: labels.map(name => ({ name })), created_at: '2026-01-01T00:00:00Z', updated_at: '2026-11-01T00:00:00Z',
 });
 const github = {
     paginate: async () => [issue()],
     async request(route: string, input: { page: number; name: string }) {
         if (route === 'GET /repos/{owner}/{repo}/issues/{issue_number}') return { data: issue() };
+        if (route.endsWith('/permission')) return { data: { permission: 'write' } };
         if (route.endsWith('/timeline')) {
             if (pages === 1) return { data: events, headers: {} };
             return { data: input.page === 1 ? events : [], headers: { link: '<https://api.github.com/x?page=' + pages + '>; rel="last"' } };
@@ -96,6 +97,9 @@ test('a human re-trigger after done, cancellation or processing gets one owned d
     assert.ok(claimed);
     const data = claimed.payload as IssueJobData;
     assert.equal(data.durableTriggerEventId, '4');
+    // Polling saw the same label after the webhook. The first reservation owns the boundary.
+    assert.deepEqual(data.issueBodySnapshot, { body: issue().body });
+    assert.equal(data.issueUpdatesSince, Date.parse(issue().updated_at));
     assert.deepEqual(data.durableRouteLabels, ['AI', 'llm-codex', 'third-party-done', 'base-main']);
     assert.equal(await core.isDurableIssueTriggerStillCurrent(data), true);
     assert.equal(await ledger.beginEffects(claimed.owner), true);
@@ -118,6 +122,12 @@ test('polling alone can renew a done issue and selects the applied trigger rathe
     assert.equal(polled?.renewedTrigger, 'build');
     assert.equal((await core.processDetectedIssue(polled, 'poll', redis)).status, 'accepted');
     assert.equal((await deliver('build')).reason, 'dispatch_replay');
+    const [attempt] = await attempts();
+    const job = await db('issue_dispatch_jobs').where({ dispatch_id: attempt.id }).first();
+    const data = JSON.parse(job.payload);
+    assert.equal(data.pollingOnly, true);
+    assert.deepEqual(data.issueBodySnapshot, { body: issue().body });
+    assert.equal(data.issueUpdatesSince, Date.parse(issue().updated_at));
     assert.deepEqual(removed, []);
 });
 
@@ -169,8 +179,15 @@ test('a paused webhook records a done-issue re-trigger for recheck, not an unrel
     assert.deepEqual(await attempts(), []);
     assert.deepEqual(removed, []);
     paused = false;
-    const [polled] = await poll();
-    assert.equal((await core.processDetectedIssue(polled, 'resume', redis)).status, 'accepted');
+    const [recovered] = await core.fetchIssuesForRepo(github as never, 'acme/widgets', 'resume', {
+        issueNumbers: new Set([number]), eventIntake: true, onNoLongerEligible: async () => {},
+    });
+    assert.equal((await core.processDetectedIssue(recovered, 'resume', redis)).status, 'accepted');
+    const [attempt] = await attempts();
+    const job = await db('issue_dispatch_jobs').where({ dispatch_id: attempt.id }).first();
+    const data = JSON.parse(job.payload);
+    assert.deepEqual(data.issueBodySnapshot, { body: issue().body });
+    assert.equal(data.issueUpdatesSince, Date.parse(issue().updated_at));
 });
 
 test('a different receipt cannot replace an occupied slot; the old parent is fenced from the new trigger', async () => {
@@ -204,4 +221,79 @@ test('legacy done exclusion remains in force, and cutover never accepts a trigge
     await assert.rejects(deliver(), /paused for cutover/);
     assert.deepEqual(await attempts(), []);
     assert.deepEqual(removed, []);
+});
+
+test('an accepted renewal keeps authorized updates while its stale labels await the worker, not before or after', async () => {
+    const target = { repoOwner: 'acme', repoName: 'widgets', number };
+    const update = (id: number, actor = alice, item = issue()) => core.processWebhookEvent({
+        repository: { full_name: 'acme/widgets', name: 'widgets', owner: { login: 'acme' } },
+        issue: item, action: 'created', sender: { ...actor, type: 'User' },
+        comment: { user: { ...actor, type: 'User' }, id, body: 'Include examples.', created_at: '2026-11-01T00:01:00Z' },
+    }, 'issue_comment', 'update');
+    assert.equal((await update(1)).status, 'ignored');
+    assert.equal((await deliver()).status, 'accepted');
+    paused = true;
+    assert.equal((await update(2)).status, 'accepted');
+    assert.equal((await update(3, { login: 'unlisted', id: 32 })).status, 'ignored');
+    assert.equal((await update(4, alice, { ...issue(), id: 2000 + number })).status, 'ignored');
+    labels.push('AI-cancelled');
+    assert.equal((await update(5)).status, 'ignored');
+    labels.pop();
+    const [attempt] = await attempts();
+    const job = await db('issue_dispatch_jobs').where({ dispatch_id: attempt.id }).first();
+    const slot = (await ledger.unsettled()).find(item => item.dispatch_id === attempt.id);
+    assert.ok(slot);
+    const parent = await ledger.admit(slot, job.id, 'worker');
+    assert.ok(parent);
+    assert.equal(await ledger.completeParent(parent, [{ key: 'agent/base', payload: {} }]), true);
+    // A delayed delivery can still carry the stale labels after matrix handoff.
+    assert.equal((await update(6)).status, 'accepted');
+    const childJob = await db('issue_dispatch_jobs').where({ dispatch_id: attempt.id, kind: 'execution' }).first();
+    const child = await ledger.admit(slot, childJob.id, 'child');
+    assert.ok(child);
+    await ledger.finish(child, 'completed');
+    assert.equal((await update(7)).status, 'ignored');
+    assert.deepEqual((await core.readIssueUpdates(redis, target, 0)).map(item => item.commentId), [2, 6]);
+    assert.deepEqual(removed, []);
+    assert.ok(!(await core.readAgentIntakeSkips(redis, 'issue')).some(entry => entry.skip.number === number));
+});
+
+test('F29: updates before a reserved comment command projects its label are journaled until the dispatch settles', async () => {
+    labels = [];
+    const target = { repoOwner: 'acme', repoName: 'widgets', number };
+    const { tryReservePluginCommand } = await import(new URL('./plugins/durablePluginIssueDispatch.js', import.meta.resolve('@propr/core')).href) as
+        typeof import('../packages/core/src/plugins/durablePluginIssueDispatch.js');
+    const repository = { full_name: 'acme/widgets', name: 'widgets', owner: { login: 'acme' } };
+    const comment = (id: number, created_at: string) => core.processWebhookEvent({
+        repository, issue: issue(), action: 'created', sender: { ...alice, type: 'User' },
+        comment: { user: { ...alice, type: 'User' }, id, body: 'Include examples.', created_at },
+    }, 'issue_comment', 'update');
+    const edit = (body: string) => core.processWebhookEvent({
+        repository, issue: { ...issue(), body, updated_at: '2026-11-01T00:03:00Z' }, action: 'edited', sender: { ...alice, type: 'User' },
+        changes: { body: { from: 'Original request' } },
+    }, 'issues', 'edit');
+    assert.equal((await comment(1, '2026-11-01T00:02:00Z')).status, 'ignored', 'no reservation and no trigger label');
+    assert.equal(await tryReservePluginCommand({
+        ...target, issueId: issue().id, commentId: 99, userId: String(alice.id), triggeringLabel: 'AI', primaryLabels: ['AI', 'build'],
+        pluginCommand: { pluginId: 'p', pluginName: 'p', command: 'cmd', kind: 'prompt', instruction: 'go', extensions: { servers: [], skills: [] } },
+        issueBodySnapshot: { body: 'Original request' }, issueUpdatesSince: Date.parse('2026-11-01T00:01:00.500Z'),
+        readIssue: async () => ({ id: issue().id, state: 'open', labels }),
+    }), 'accepted');
+    assert.deepEqual(labels, [], 'the trigger label is projected only by the parent');
+    assert.equal((await comment(2, '2026-11-01T00:00:30Z')).status, 'ignored', 'older than the command boundary');
+    assert.equal((await comment(3, '2026-11-01T00:02:00Z')).status, 'accepted');
+    assert.equal((await edit('Original request\nAlso cover errors.')).status, 'accepted');
+    const [attempt] = await attempts();
+    const slot = (await ledger.unsettled()).find(item => item.dispatch_id === attempt.id);
+    assert.ok(slot);
+    const parent = await ledger.admit(slot, (await db('issue_dispatch_jobs').where({ dispatch_id: attempt.id }).first()).id, 'worker');
+    assert.ok(parent);
+    assert.equal(await ledger.completeParent(parent, [{ key: 'agent/base', payload: {} }]), true);
+    const child = await ledger.admit(slot, (await db('issue_dispatch_jobs').where({ dispatch_id: attempt.id, kind: 'execution' }).first()).id, 'child');
+    assert.ok(child);
+    await ledger.finish(child, 'completed');
+    assert.equal((await comment(4, '2026-11-01T00:04:00Z')).status, 'ignored', 'a settled command no longer owns updates');
+    const updates = await core.readIssueUpdates(redis, target, 0);
+    assert.deepEqual(updates.map(item => item.kind), ['comment', 'body']);
+    assert.equal(updates[0].commentId, 3);
 });

@@ -1,6 +1,11 @@
 import { useEffect, useState } from 'react';
 import type { AgentTankUsageResponse, AgentUsageData } from '../api/revertApi';
-import { humanizeQuotaError } from './agentTankQuotaError';
+import {
+  detailNamesOnlyOtherProvider,
+  humanizeQuotaError,
+  isCapacityOrRunningWait,
+  staleQuotaFailure,
+} from './agentTankQuotaError';
 import { formatRelativeTime } from '../utils/dateFormat';
 
 /**
@@ -38,6 +43,8 @@ export interface UsageFreshness {
   issue: string;
   /** Hover text for a stale row; undefined for a current one. */
   rowTitle(agent: string): string | undefined;
+  /** Why this stale row's quota probe failed; undefined when it merely aged or waits on a probe. */
+  rowFailure(agent: string): string | undefined;
   /** "as of …" for the oldest stale row shown; undefined when every row is current. */
   note?: string;
 }
@@ -52,6 +59,29 @@ export function describeFreshness(data: AgentTankUsageResponse, agents: AgentUsa
     .filter((value): value is string => !!value)
     .sort()[0];
   const waitingText = waitingMessage(data.detail);
+  const hasPerProviderDetails = data.staleDetails !== undefined;
+  const knownProviders = [...new Set([...agents.map(agent => agent.name), ...Object.keys(data.agents ?? {}), ...stale])];
+  const formatStaleTitle = (agent: string, reason: string): string =>
+    `Last measured ${asOf(data.measuredAt?.[agent], now).replace(/^as of /, '')}. ${humanizeQuotaError(reason)}`;
+  const rowTitle = (agent: string): string | undefined => {
+    if (!stale.has(agent)) return undefined;
+    const own = data.agents?.[agent]?.error ?? data.staleDetails?.[agent];
+    if (own) return formatStaleTitle(agent, own);
+    if (hasPerProviderDetails) return formatStaleTitle(agent, NOTHING_NEW);
+    const shared = detailNamesOnlyOtherProvider(agent, issue, knownProviders) ? NOTHING_NEW : issue;
+    return formatStaleTitle(agent, shared);
+  };
+  const rowFailure = (agent: string): string | undefined => {
+    if (!stale.has(agent)) return undefined;
+    if (hasPerProviderDetails) {
+      const error = data.agents?.[agent]?.error;
+      if (!error && data.staleProbeOnly?.includes(agent)) return undefined;
+      const own = error ?? data.staleDetails?.[agent];
+      if (!own || isCapacityOrRunningWait(own)) return undefined;
+      return formatStaleTitle(agent, own);
+    }
+    return staleQuotaFailure(agent, rowTitle(agent));
+  };
   return {
     // Never measured: the run failed, or (bundled mode) it settled with no rows
     // but a probe issue, such as a failed Claude pre-refresh before any success.
@@ -59,9 +89,8 @@ export function describeFreshness(data: AgentTankUsageResponse, agents: AgentUsa
       && (data.error === 'bundled_run_failed' || (data.mode === 'bundled' && !!data.detail)),
     waitingText,
     issue: shownStale.length ? issue : data.detail ?? waitingText,
-    rowTitle: agent => stale.has(agent)
-      ? `Last measured ${asOf(data.measuredAt?.[agent], now).replace(/^as of /, '')}. ${humanizeQuotaError(data.agents?.[agent]?.error ?? issue)}`
-      : undefined,
+    rowTitle,
+    rowFailure,
     ...(shownStale.length > 0 ? { note: asOf(oldest, now) } : {}),
   };
 }

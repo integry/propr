@@ -94,9 +94,10 @@ await mock.module('../packages/core/src/auth/githubAuth.js', { namedExports: { g
     }
     return { data: tracker };
 } }) } });
-await mock.module('../packages/core/src/config/configManager.js', { namedExports: { loadPrimaryProcessingLabels: async () => ['AI', 'build'] } });
+await mock.module('../packages/core/src/config/configManager.js', { namedExports: { loadPrimaryProcessingLabels: async () => ['AI', 'build'], loadFollowupIgnoreKeywords: async () => [] } });
 await mock.module('../packages/core/src/daemon/configLoader.js', { namedExports: {
     getBotUsername: () => undefined,
+    getFollowupKeywords: () => [],
     getUserWhitelist: () => [],
     getPrimaryProcessingLabels: () => ['AI', 'build'],
     loadPrimaryProcessingLabelsFromConfig: async () => {},
@@ -268,6 +269,41 @@ test('removing only model labels preserves intent; the configured trigger is the
     assert.equal(withdrawnIntentReason(target, { state: 'open', labels: ['build'] }, ['AI', 'build']), 'cancelled_label_removed');
     assert.equal(withdrawnIntentReason({ ...target, kind: 'pr' }, { state: 'closed', merged: true }, ['AI']), null);
     assert.equal(taskIntentTarget({ ...target, type: 'goal' }, 'goal'), null);
+});
+
+test('a late single-child pickup sees the other worker’s marker before any work or cleanup', async () => {
+    const data = { ...target, isChildJob: true, hasDispatchSibling: false, initialProcessingMarkers: ['AI-processing', 'build-processing'] };
+    const first = addJob('first', data);
+    const second = addJob('second', data);
+    assert.equal(await preventWithdrawnJob(first), null, 'the first instance can start');
+    const fence = mock.fn(async () => {});
+    for (const [state, labels] of [
+        ['open', ['AI', { name: 'BUILD-Processing' }]],
+        ['open', ['AI-processing']], // removal normally triggers label cleanup
+        ['closed', ['AI', 'AI-processing']],
+    ]) {
+        tracker = { state, labels };
+        requests.length = 0;
+        assert.equal(await preventWithdrawnJob(second, fence), 'issue_already_processing');
+        assert.deepEqual(requests.map(r => r.endpoint), ['GET /repos/{owner}/{repo}/issues/{issue_number}']);
+        assert.deepEqual(tracker.labels, labels);
+    }
+    assert.equal(fence.mock.callCount(), 0, 'no withdrawal began');
+    assert.equal(states.size, 0);
+    assert.equal(redisSets.size, 0);
+});
+
+test('worker pickup distinguishes an unrelated marker, local recovery, siblings and explicit retries', async () => {
+    const data = { ...target, isChildJob: true, hasDispatchSibling: false, initialProcessingMarkers: ['AI-processing'] };
+    const job = addJob('single', data);
+    tracker = { state: 'open', labels: ['AI', 'other-processing'] };
+    assert.equal(await preventWithdrawnJob(job), null);
+    tracker.labels.push('AI-processing');
+    for (const extra of [{ hasDispatchSibling: true }, { isRetryFromRateLimit: true }, { replacesTaskId: 'original' }, { initialProcessingMarkers: undefined }]) {
+        assert.equal(await preventWithdrawnJob({ ...job, data: { ...data, ...extra } }), null);
+    }
+    addRunning(job.id);
+    assert.equal(await preventWithdrawnJob(job), null, 'an existing task may be resuming behind its own marker');
 });
 
 test('tracker failure cannot start a job or fabricate a cancellation', async () => {
@@ -838,8 +874,10 @@ const pollingOctokit = {
 };
 // Multi-page timeline for polling; when set, it replaces `timeline`.
 let pollingTimelinePages: any[][] | undefined;
-async function pollRestoredIssues() {
-    const issues = await fetchIssuesForRepo(pollingOctokit as never, 'acme/widgets', 'poll-restore');
+async function pollRestoredIssues(eventIntake = false) {
+    const issues = await fetchIssuesForRepo(pollingOctokit as never, 'acme/widgets', 'poll-restore', eventIntake ? {
+        issueNumbers: new Set([42]), includeOtherIssues: false, eventIntake, onNoLongerEligible: async () => {},
+    } : undefined);
     const results = [];
     for (const issue of issues) results.push(await admitDetectedIssue(issue, 'poll-restore', redis as never));
     return results;
@@ -861,69 +899,76 @@ test('polling does not renew a failed attempt when its processing marker is remo
     assert.equal(jobs.length, 1);
 });
 
-test('the same poll receipt cannot dispatch twice while marker history lags; a new application can', async () => {
+function scanTest(name: string, run: (scan: () => ReturnType<typeof pollRestoredIssues>) => Promise<void>) {
+    for (const eventIntake of [false, true]) {
+        const mode = eventIntake ? 'webhook recovery' : 'polling';
+        test(`${mode}: ${name}`, () => run(() => pollRestoredIssues(eventIntake)));
+    }
+}
+
+scanTest('the same scan receipt cannot dispatch twice while marker history lags; a new application can', async scan => {
     const { claimLegacyPoll } = await import('../packages/core/src/daemon/pollingTriggerEvidence.js');
     tracker = { state: 'open', labels: ['AI'] };
     timeline[0].id = 701;
-    assert.equal((await pollRestoredIssues())[0]?.status, 'accepted');
+    assert.equal((await scan())[0]?.status, 'accepted');
     const parent = jobs.pop().data;
     assert.equal(parent.legacyPollEventId, '701');
     await claimLegacyPoll(redis as never, parent);
     redisValues.delete('issue:dedup:acme:widgets:42');
-    assert.deepEqual(await pollRestoredIssues(), [{ status: 'ignored', reason: 'duplicate_delivery' }]);
+    assert.deepEqual(await scan(), [{ status: 'ignored', reason: 'duplicate_delivery' }]);
     assert.deepEqual(jobs, []);
     recordLabeled('AI');
     timeline.at(-1).id = 702;
-    assert.equal((await pollRestoredIssues())[0]?.status, 'accepted');
+    assert.equal((await scan())[0]?.status, 'accepted');
     assert.equal(jobs[0].data.legacyPollEventId, '702');
 });
 
-test('polling waits for the delayed child, even if publishing the waiting marker failed', async () => {
+scanTest('waits for the delayed child, even if publishing the waiting marker failed', async scan => {
     tracker = { state: 'open', labels: ['AI', 'AI-waiting'] };
     const child = addJob('retry', { ...target, isChildJob: true, isRetryFromRateLimit: true }, 'delayed');
-    assert.deepEqual(await pollRestoredIssues(), [], 'current waiting marker is sufficient even with a lagging timeline');
+    assert.deepEqual(await scan(), [], 'current waiting marker is sufficient even with a lagging timeline');
     tracker.labels = ['AI'];
-    assert.deepEqual(await pollRestoredIssues(), [{ status: 'ignored', reason: 'job_already_queued' }]);
+    assert.deepEqual(await scan(), [{ status: 'ignored', reason: 'job_already_queued' }]);
     assert.deepEqual(jobs, [child]);
     child.data = { ...child.data, repoName: 'different' };
-    assert.equal((await pollRestoredIssues())[0]?.status, 'accepted', 'different repository is independent');
+    assert.equal((await scan())[0]?.status, 'accepted', 'different repository is independent');
 });
 
-test('a new ordinary poll waits for a verified application even without a whitelist', async () => {
+scanTest('waits for a verified application even without a whitelist', async scan => {
     tracker = { state: 'open', labels: ['AI'] };
     timeline.length = 0;
     timelineRevision++;
-    assert.equal((await pollRestoredIssues())[0]?.status, 'ignored');
+    assert.equal((await scan())[0]?.status, 'ignored');
     assert.equal(jobs.length, 0, 'a lagging timeline cannot start an unreceipted parent');
     redisValues.clear();
     recordLabeled('AI');
     timeline.at(-1).id = 721;
-    assert.equal((await pollRestoredIssues())[0]?.status, 'accepted');
+    assert.equal((await scan())[0]?.status, 'accepted');
     assert.equal(jobs[0].data.legacyPollEventId, '721');
     assert.deepEqual(jobs[0].data.legacyProcessingMarkers, ['AI-processing', 'build-processing']);
 });
 
-test('a newer trigger can supersede another waiting marker, but never its live retry', async () => {
+scanTest('a newer trigger can supersede another waiting marker, but never its live retry', async scan => {
     tracker = { state: 'open', labels: ['AI', 'build-waiting'] };
     recordLabeled('build-waiting', 'AI');
     const child = addJob('retry', { ...target, triggeringLabel: 'build', isChildJob: true, isRetryFromRateLimit: true }, 'delayed');
-    assert.deepEqual(await pollRestoredIssues(), [{ status: 'ignored', reason: 'job_already_queued' }]);
+    assert.deepEqual(await scan(), [{ status: 'ignored', reason: 'job_already_queued' }]);
     assert.deepEqual(tracker.labels, ['AI', 'build-waiting']);
     await child.remove();
     redisValues.clear();
-    assert.equal((await pollRestoredIssues())[0]?.status, 'accepted');
+    assert.equal((await scan())[0]?.status, 'accepted');
     assert.equal(jobs[0].data.triggeringLabel, 'AI');
     assert.deepEqual(tracker.labels, ['AI', 'build-waiting'], 'the new trigger does not own the other trigger’s label');
 });
 
-test('a stale waiting marker is restorable only after an explicit renewal and after the retry is gone', async () => {
+scanTest('a stale waiting marker is restorable only after an explicit renewal and after the retry is gone', async scan => {
     tracker = { state: 'open', labels: ['AI', 'AI-waiting'] };
     recordLabeled('AI-waiting', 'AI');
     const child = addJob('retry', { ...target, isChildJob: true, isRetryFromRateLimit: true }, 'delayed');
-    assert.equal((await pollRestoredIssues())[0]?.status, 'ignored');
+    assert.equal((await scan())[0]?.status, 'ignored');
     assert.deepEqual(tracker.labels, ['AI', 'AI-waiting']);
     await child.remove();
-    assert.equal((await pollRestoredIssues())[0]?.status, 'accepted');
+    assert.equal((await scan())[0]?.status, 'accepted');
     assert.deepEqual(tracker.labels, ['AI']);
 });
 
@@ -1749,3 +1794,55 @@ test('admission ignores a renewed trigger that is no longer present or configure
     assert.equal((await admitDetectedIssue({ ...issue, labels: ['AI', 'bug'], renewedTrigger: 'bug' }, 'c2', redis as never)).status, 'accepted');
     assert.equal(jobs.at(-1).data.triggeringLabel, 'AI');
 });
+
+test('pre-claim task persisted across a delay is not ownership; a confirmed local run still resumes', async () => {
+    const job = addJob('delayed-claim', { ...target, isChildJob: true, hasDispatchSibling: false, initialProcessingMarkers: ['AI-processing'] });
+    tracker = { state: 'open', labels: ['AI', 'AI-processing'] };
+    const state = await manager.createTaskStateIfAbsent(job.id, { ...target, processingLabelPending: true });
+    const fence = mock.fn(async () => {});
+    await updateWithdrawnIssueLabels(target, ['AI'], 'cancelled_by_user', job.id);
+    assert.deepEqual(requests, []);
+    assert.equal(await preventWithdrawnJob(job, fence), 'issue_already_processing');
+    assert.equal(fence.mock.callCount(), 1);
+    assert.equal(state.terminalReason, 'skipped_issue_processing');
+    assert.deepEqual(requests.map(r => r.endpoint), ['GET /repos/{owner}/{repo}/issues/{issue_number}']);
+    states.set(job.id, { ...state, state: 'processing', issueRef: { ...target, processingLabelPending: false } });
+    assert.equal(await preventWithdrawnJob(job), null);
+});
+
+for (const reason of ['cancelled_label_removed', 'cancelled_issue_closed'] as const) {
+    for (const stage of ['queued', 'delayed', 'task only']) {
+        test(`withdrawal leaves foreign processing labels intact (${reason}, ${stage})`, async () => {
+            const id = 'pending3892';
+            if (stage !== 'task only') addJob(id, { ...target, isChildJob: true, hasDispatchSibling: false, initialProcessingMarkers: ['AI-processing'] }, 'delayed');
+            if (stage !== 'queued') await manager.createTaskStateIfAbsent(id, { ...target, processingLabelPending: true });
+            tracker = { state: reason === 'cancelled_label_removed' ? 'open' : 'closed', labels: ['AI-processing', 'AI-waiting'] };
+            await cancelWithdrawnIntent(target, reason, redis as never);
+            assert.ok(tracker.labels.includes('AI-processing'));
+            assert.ok(tracker.labels.includes('AI-cancelled'));
+            assert.ok(!tracker.labels.includes('AI-waiting'));
+            assert.equal(states.get(id)?.state, 'cancelled');
+        });
+    }
+}
+test('deferred closure exclusion remembers that the stopped task never claimed its label', async () => {
+    addJob('queuedOnly', { ...target, isChildJob: true, hasDispatchSibling: false, initialProcessingMarkers: ['AI-processing'] });
+    tracker = { state: 'closed', labels: ['AI', 'AI-processing'] };
+    await cancelWithdrawnIntent(target, 'cancelled_issue_closed', redis as never, { deferGitHubCleanup: true });
+    assert.equal(requests.filter(r => r.endpoint.startsWith('DELETE')).length, 0);
+    states.clear();
+    await reconcileTaskIntents(redis as never, ['acme/widgets']);
+    assert.ok(tracker.labels.includes('AI-processing'));
+    assert.ok(tracker.labels.includes('AI-cancelled'));
+});
+
+for (const child of ['none', 'pending', 'confirmed']) {
+    test(`an ordinary dispatcher cannot authorize label cleanup (child: ${child})`, async () => {
+        addJob('dispatch', { ...target, legacyProcessingMarkers: ['AI-processing'], correlationId: 'parent' }, 'active');
+        if (child !== 'none') addJob('child', { ...target, isChildJob: true, hasDispatchSibling: false, initialProcessingMarkers: ['AI-processing'] });
+        if (child === 'confirmed') await manager.createTaskStateIfAbsent('child', { ...target, processingLabelPending: false });
+        tracker = { state: 'open', labels: ['AI-processing'] };
+        await cancelWithdrawnIntent(target, 'cancelled_label_removed', redis as never);
+        assert.equal(tracker.labels.includes('AI-processing'), child !== 'confirmed');
+    });
+}
