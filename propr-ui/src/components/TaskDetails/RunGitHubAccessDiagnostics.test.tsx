@@ -44,6 +44,16 @@ describe('RunGitHubAccessDiagnostics', () => {
     expect(container).not.toHaveTextContent('not-for-display');
   });
 
+  it('uses response-local groups to deduplicate partial grants without guessing at hidden repositories', () => {
+    const partial = { ...grant, omittedRepositories: 212 };
+    render(<RunGitHubAccessDiagnostics defaultOpen scopes={{ entries: [
+      { ...partial, grantGroup: 1 }, { ...partial, grantGroup: 1 }, { ...partial, grantGroup: 2 },
+    ], hasMore: false }} />);
+    expect(screen.getAllByText(/Agent · relay · 214 repositories/)).toHaveLength(2);
+    expect(screen.getByText('Agent · relay · 214 repositories · 2 grants')).toBeInTheDocument();
+    expect(screen.getAllByText('Granted repositories · 212 not shown')).toHaveLength(2);
+  });
+
   it('keeps distinct and partially visible repository sets separate and forwards the disclosure ref', () => {
     const entries: RecordedGitHubTokenScope[] = [
       grant, { ...grant, kind: 'clone-transport' }, { ...grant, authMode: 'app' },

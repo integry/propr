@@ -9,9 +9,11 @@ interface DiagnosticsProps {
 function groupGrants(entries: RecordedGitHubTokenScope[]) {
   const groups = new Map<string, RecordedGitHubTokenScope[]>();
   entries.forEach((scope, index) => {
-    // When repositories are hidden or truncated, even matching counts and
-    // visible names can't establish that two grants cover the same set.
-    const key = scope.omittedRepositories > 0 ? `partial:${index}` : JSON.stringify([
+    // Newer task detail responses compare complete grants before filtering.
+    // With legacy responses, matching visible names and counts are not enough
+    // to show that two partial grants cover the same set.
+    const key = scope.grantGroup !== undefined ? `server:${scope.grantGroup}`
+      : scope.omittedRepositories > 0 ? `partial:${index}` : JSON.stringify([
       scope.kind, scope.authMode, scope.repositorySelection,
       Object.keys(scope.permissions).sort().map(name => [name, scope.permissions[name]]),
       [...scope.droppedOptionalPermissions].sort(),
