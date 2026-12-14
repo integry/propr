@@ -12,7 +12,8 @@ interface ActionBarProps {
   deletingTask?: boolean;
   onStopExecution: () => void;
   onViewPrompt: (promptPath: string) => void;
-  onViewLogs: (logsPath: string) => void;
+  onViewLogs: (logsPath?: string) => void;
+  hasRunDiagnostics?: boolean;
   onDeleteTask?: () => void;
   onFollowUp?: () => void;
   /**
@@ -216,13 +217,14 @@ const CompactActions: React.FC<{
   onFollowUp?: () => void;
   historyItemWithPaths?: HistoryItem;
   onViewPrompt: (promptPath: string) => void;
-  onViewLogs: (logsPath: string) => void;
-}> = ({ summary, followupCommands, stopButtons, deletion, onFollowUp, historyItemWithPaths, onViewPrompt, onViewLogs }) => {
+  onViewLogs: (logsPath?: string) => void;
+  hasRunDiagnostics?: boolean;
+}> = ({ summary, followupCommands, stopButtons, deletion, onFollowUp, historyItemWithPaths, onViewPrompt, onViewLogs, hasRunDiagnostics }) => {
   const { promptPath, logsPath } = historyItemWithPaths ?? {};
   const items: OverflowMenuItem[] = [];
   if (onFollowUp && !summary) items.push({ label: 'Follow Up', title: 'Follow Up - Post a follow-up comment', icon: <MessageSquarePlus size={18} />, onSelect: onFollowUp });
   if (promptPath) items.push({ label: 'Prompt', title: 'View Prompt', icon: <FileText size={18} />, onSelect: () => onViewPrompt(promptPath) });
-  if (logsPath) items.push({ label: 'Logs', title: 'View Logs', icon: <Terminal size={18} />, onSelect: () => onViewLogs(logsPath) });
+  if (logsPath || hasRunDiagnostics) items.push({ label: 'Logs', title: 'View Logs', icon: <Terminal size={18} />, onSelect: () => onViewLogs(logsPath) });
   // Stop is a safety control, so it never folds into the sheet.
   return (
     // In the expanded summary the actions keep to the right, wrapping rather than overflowing a narrow line.
@@ -251,6 +253,7 @@ const ActionBar: React.FC<ActionBarProps> = ({
   onStopExecution,
   onViewPrompt,
   onViewLogs,
+  hasRunDiagnostics,
   onDeleteTask,
   onFollowUp,
   liveRun,
@@ -282,6 +285,7 @@ const ActionBar: React.FC<ActionBarProps> = ({
         historyItemWithPaths={historyItemWithPaths}
         onViewPrompt={onViewPrompt}
         onViewLogs={onViewLogs}
+        hasRunDiagnostics={hasRunDiagnostics}
       />
     );
   }
@@ -305,9 +309,9 @@ const ActionBar: React.FC<ActionBarProps> = ({
       )}
 
       {/* View Logs Button - Ghost style */}
-      {historyItemWithPaths?.logsPath && (
+      {(historyItemWithPaths?.logsPath || hasRunDiagnostics) && (
         <button
-          onClick={() => onViewLogs(historyItemWithPaths.logsPath!)}
+          onClick={() => onViewLogs(historyItemWithPaths?.logsPath)}
           title="View Logs"
           className={ghostButtonClass}
         >
@@ -329,7 +333,7 @@ const ActionBar: React.FC<ActionBarProps> = ({
       )}
 
       {/* Divider before destructive actions, only when it divides them from something */}
-      {taskBusy && (historyItemWithPaths?.promptPath || historyItemWithPaths?.logsPath) && (
+      {taskBusy && (historyItemWithPaths?.promptPath || historyItemWithPaths?.logsPath || hasRunDiagnostics) && (
         <div aria-hidden="true" className="h-4 w-px bg-slate-200 mx-1" />
       )}
 

@@ -10,6 +10,8 @@ import ExecutionEventLog from './ExecutionEventLog';
 import ResultOverview from './ResultOverview';
 import PromptModal from './PromptModal';
 import LogFilesModal from './LogFilesModal';
+import { RunGitHubAccessDiagnostics } from './RunGitHubAccessDiagnostics';
+import { diagnosticEvents, RunProgressDiagnostics } from './RunProgressDiagnostics';
 import FollowupModal from './FollowupModal';
 import { ConsumptionGroup, MobileGitContext, MobilePeopleRuntime } from './ContextStrip';
 import ActionBar from './ActionBar';
@@ -186,6 +188,16 @@ const TaskDetails: React.FC<TaskDetailsProps> = ({ taskId: taskIdProp, embedded 
     : rawTaskData, [rawTaskData, commandMode]);
   const promptData = usePromptData();
   const logFilesData = useLogFilesData();
+  const [logViewer, setLogViewer] = useState<{ taskId: string | undefined; showGitHub: boolean } | null>(null);
+  useEffect(() => { setLogViewer(null); }, [taskId]);
+  const viewerOpen = logViewer !== null && logViewer.taskId === taskId;
+  const closeLogs = () => { setLogViewer(null); logFilesData.closeLogFiles(); };
+  const openLogs = (logsPath?: string, showGitHub = false) => {
+    promptData.closePrompt();
+    logFilesData.closeLogFiles();
+    setLogViewer({ taskId, showGitHub });
+    if (logsPath) void logFilesData.fetchLogFilesData(logsPath);
+  };
   const thinkingLog = useThinkingLog(taskData.liveDetails, taskData.history);
 
   const handleDeleteTask = useCallback(async () => {
@@ -265,6 +277,21 @@ const TaskDetails: React.FC<TaskDetailsProps> = ({ taskId: taskIdProp, embedded 
     inspection: inspectionContext,
     stepCount: thinkingLog.thinkingLogWithTimestamps.length,
   };
+  // The API gives this task ID's receipts, not the newest run's header data.
+  const scopes = taskData.taskInfo?.githubGrants;
+  const hasGrants = Boolean(scopes?.entries.length);
+  const progressEvents = diagnosticEvents(taskData.history, hasGrants);
+  const authRejected = taskData.history.some(item => item.metadata?.pushFailure?.diagnosis.classification === 'auth');
+  const scopeLimited = scopes?.entries.some(scope => scope.droppedOptionalPermissions.length > 0) ?? false;
+  const hasRunDiagnostics = hasGrants || progressEvents.length > 0 || authRejected;
+  const accessWarning = (authRejected || scopeLimited) && (
+    <div className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-1 text-xs text-amber-900">
+      <span>{authRejected ? 'GitHub rejected the push because of authentication or permissions.' : 'Some optional GitHub permissions were unavailable for this run.'}</span>
+      <button type="button" className="min-h-8 rounded px-1 font-medium underline underline-offset-2 focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500" onClick={() => openLogs(derivedData.historyItemWithPaths?.logsPath, true)}>
+        View GitHub access
+      </button>
+    </div>
+  );
   const actionBarProps = {
     currentStatus: derivedData.currentStatus,
     historyItemWithPaths: derivedData.historyItemWithPaths,
@@ -273,8 +300,9 @@ const TaskDetails: React.FC<TaskDetailsProps> = ({ taskId: taskIdProp, embedded 
     deletingTask: taskData.deletingTask,
     onStopExecution: taskData.handleStopExecution,
     // One viewer at a time: opening either closes the other and abandons its pending request.
-    onViewPrompt: (promptPath: string) => { logFilesData.closeLogFiles(); void promptData.fetchPrompt(promptPath); },
-    onViewLogs: (logsPath: string) => { promptData.closePrompt(); void logFilesData.fetchLogFilesData(logsPath); },
+    onViewPrompt: (promptPath: string) => { closeLogs(); void promptData.fetchPrompt(promptPath); },
+    onViewLogs: (logsPath?: string) => openLogs(logsPath),
+    hasRunDiagnostics,
     onDeleteTask: handleDeleteTask,
     // A merged pull request takes no more follow-ups, so none are offered until the PR is known to be unmerged.
     // A task with no issue or pull request (an automation run's) has no thread to comment on.
@@ -344,6 +372,14 @@ const TaskDetails: React.FC<TaskDetailsProps> = ({ taskId: taskIdProp, embedded 
           data-testid="task-workspace-scroll"
           className={`scrollbar-stealth flex flex-col min-w-0 sm:min-h-0 sm:flex-1 sm:overflow-y-auto sm:overscroll-contain ${SHORT_UNBOUNDED}${wideOnly(embedded, '[@container_task-workspace_(min-width:960px)]:grid [@container_task-workspace_(min-width:960px)]:grid-cols-[max(30%,576px)_minmax(0,1fr)]')}`}
         >
+          <ResultOverview
+            extractedSummary={thinkingLog.extractedSummary}
+            renderMarkdown={renderMarkdown}
+            run={headerRun}
+            state={{ ...runState, commandMode: taskLabelMode(taskData.taskInfo) }}
+            warning={accessWarning}
+            className={wideOnly(embedded, '[@container_task-workspace_(min-width:960px)]:col-span-2')}
+          />
           {/* Keep 528px for step columns after pane padding, scrollbar and border. */}
           <div
             ref={observeTimeline} data-testid="task-timeline-scroll"
@@ -388,7 +424,6 @@ const TaskDetails: React.FC<TaskDetailsProps> = ({ taskId: taskIdProp, embedded 
                 {...logHeaderProps}
                 className={`z-[1] flex ${PANE_HEADER_HEIGHT} flex-shrink-0 items-center gap-3 border-b border-slate-200 bg-white px-4 sm:sticky sm:top-0`}
               />
-              <ResultOverview extractedSummary={thinkingLog.extractedSummary} renderMarkdown={renderMarkdown} />
 
               <div className={`p-3 min-w-0 overflow-hidden${wideOnly(embedded, 'lg:p-4')}`}>
                 <ThinkingLog
@@ -430,20 +465,29 @@ const TaskDetails: React.FC<TaskDetailsProps> = ({ taskId: taskIdProp, embedded 
         onClose={promptData.closePrompt}
       />
 
-      <LogFilesModal
+      {viewerOpen && <LogFilesModal
         logFiles={logFilesData.logFiles}
+        showWithoutFiles
+        runNumber={headerRun?.number}
+        diagnostics={hasRunDiagnostics ? (
+          <section aria-label="Run diagnostics" className="space-y-2">
+            {authRejected && <p className="rounded border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">GitHub rejected the final push because of authentication or permissions.</p>}
+            <RunGitHubAccessDiagnostics scopes={scopes} defaultOpen={logViewer?.showGitHub} />
+            <RunProgressDiagnostics events={progressEvents} taskInfo={taskData.taskInfo} />
+          </section>
+        ) : undefined}
         selectedLogFile={logFilesData.selectedLogFile}
         loadingLogFile={logFilesData.loadingLogFile}
         searchQuery={logFilesData.searchQuery}
         searchMatches={logFilesData.searchMatches}
         currentMatchIndex={logFilesData.currentMatchIndex}
-        onClose={logFilesData.closeLogFiles}
+        onClose={closeLogs}
         onSelectFile={logFilesData.fetchLogFile}
         onSearchChange={logFilesData.setSearchQuery}
         onPrevMatch={() => logFilesData.setCurrentMatchIndex((prev) => (prev - 1 + logFilesData.searchMatches.length) % logFilesData.searchMatches.length)}
         onNextMatch={() => logFilesData.setCurrentMatchIndex((prev) => (prev + 1) % logFilesData.searchMatches.length)}
         logContentRef={logFilesData.logContentRef}
-      />
+      />}
 
       <FollowupModal
         isOpen={followupModalOpen}

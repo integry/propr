@@ -1,36 +1,31 @@
 import React from 'react';
-
-const SummaryOfChanges: React.FC<{
-  summaryContent?: string;
-  renderMarkdown: (text: string) => React.ReactNode;
-}> = ({ summaryContent, renderMarkdown }) => {
-  if (!summaryContent) return null;
-
-  return (
-    <div className="bg-slate-50 border-l-4 border-teal-600 px-4 py-3 overflow-hidden">
-      <div className="text-[11px] uppercase font-bold text-teal-700 tracking-widest mb-2">
-        Summary of Changes
-      </div>
-      <div className="text-[13px] text-gray-700 leading-relaxed prose prose-sm max-w-none break-words overflow-hidden prose-li:marker:text-teal-600">
-        {renderMarkdown(summaryContent)}
-      </div>
-    </div>
-  );
-};
+import { RunStateLabel } from './TaskHeader';
 
 interface ResultOverviewProps {
   extractedSummary?: string | null;
   renderMarkdown: (text: string) => React.ReactNode;
+  run?: { number: number; count: number };
+  state: React.ComponentProps<typeof RunStateLabel>;
+  warning?: React.ReactNode;
+  className?: string;
 }
 
-const ResultOverview: React.FC<ResultOverviewProps> = ({ extractedSummary, renderMarkdown }) => {
-  if (!extractedSummary) return null;
+/** Start with the selected run's outcome. History and the detailed trace follow. */
+const ResultOverview: React.FC<ResultOverviewProps> = ({ extractedSummary, renderMarkdown, run, state, warning, className }) => {
+  if (!extractedSummary && !warning) return null;
   return (
-    <div data-testid="task-summary" className="bg-white border-b border-slate-200 min-w-0 overflow-hidden">
-      <div className="p-4 min-w-0">
-        <SummaryOfChanges summaryContent={extractedSummary} renderMarkdown={renderMarkdown} />
+    <section aria-label="Selected run overview" className={`min-w-0 border-b border-slate-200 bg-slate-50/60 px-4 py-3 ${className ?? ''}`}>
+      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+        <h2 className="text-sm font-semibold text-slate-900">{run ? `Run ${run.number} of ${run.count}` : 'Run overview'}</h2>
+        <span className="text-xs text-slate-600"><RunStateLabel {...state} /></span>
       </div>
-    </div>
+      {extractedSummary && (
+        <div data-testid="task-summary" className="prose prose-sm mt-2 max-w-[90ch] break-words text-slate-700">
+          {renderMarkdown(extractedSummary)}
+        </div>
+      )}
+      {warning}
+    </section>
   );
 };
 
