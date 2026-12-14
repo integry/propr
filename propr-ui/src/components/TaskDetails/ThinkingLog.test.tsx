@@ -47,6 +47,27 @@ describe('ThinkingLog summary', () => {
     expect(screen.getByRole('button', { name: /3 analysis steps/ })).toHaveAttribute('aria-expanded', 'false');
   });
 
+  it('lifts the completed assistant closing message without promoting the prior action', () => {
+    const live = { events, todos: [], currentTask: null };
+    const { result } = renderHook(() => useThinkingLog(live, [{ state: 'COMPLETED' }], true));
+    expect(result.current.extractedSummary).toBe(events[3].content);
+    expect(result.current.thinkingLogWithTimestamps).toHaveLength(3);
+    render(<ThinkingLog events={result.current.thinkingLogWithTimestamps} summaryLifted />);
+    expect(screen.queryByText('SUMMARY')).not.toBeInTheDocument();
+    expect(live.events).toHaveLength(4);
+  });
+
+  it('preserves the action before an explicit heading and leaves the original hook behavior for other screens', () => {
+    const live = { events: [{ type: 'thought' as const, content: 'Applied the edits.\n## Summary of Changes\nDone.', timestamp: '2026-10-05T10:00:00Z' }], todos: [], currentTask: null };
+    const { result } = renderHook(() => ({
+      task: useThinkingLog(live, [{ state: 'COMPLETED' }], true),
+      other: useThinkingLog(live, [{ state: 'COMPLETED' }]),
+    }));
+    expect(result.current.task.extractedSummary).toBe('Done.');
+    expect(result.current.task.thinkingLogWithTimestamps[0].content).toBe('Applied the edits.');
+    expect(result.current.other.thinkingLogWithTimestamps[0].content).toBe(live.events[0].content);
+  });
+
   it('names no summary while the run is still streaming', () => {
     render(<ThinkingLog events={events} streaming />);
     expect(screen.queryByText('SUMMARY')).not.toBeInTheDocument();

@@ -3,13 +3,15 @@ import { LiveDetails, LiveEvent, HistoryItem } from './types';
 import { formatRelativeTime } from './utils';
 import { readableThoughtContent, readableThoughts } from './thoughtContent';
 import { executionStarts } from './executionHistory';
+import { prepareCheckpointEvents } from './checkpointLog';
+import { formatReviewPromptOverview } from './reviewPromptOverview';
 
 interface ThinkingLogEvent extends LiveEvent {
   relativeTime?: string | null;
 }
 
 // Lift only the most recent summary, not the action text above it or the raw log.
-const splitRunSummary = (events: LiveEvent[]): { summary: string | null; trace: LiveEvent[] } => {
+const splitRunSummary = (events: LiveEvent[], lift: boolean, completed: boolean): { summary: string | null; trace: LiveEvent[] } => {
   for (let index = events.length - 1; index >= 0; index--) {
     const event = events[index];
     const content = event.content ?? '';
@@ -20,19 +22,32 @@ const splitRunSummary = (events: LiveEvent[]): { summary: string | null; trace: 
     const lead = content.slice(0, heading.index).trimEnd();
     return {
       summary,
-      trace: [...events.slice(0, index), ...(lead ? [{ ...event, content: lead }] : []), ...events.slice(index + 1)],
+      trace: lift ? [...events.slice(0, index), ...(lead ? [{ ...event, content: lead }] : []), ...events.slice(index + 1)] : events,
     };
+  }
+  if (lift && completed) {
+    const prepared = prepareCheckpointEvents(events, undefined);
+    for (let index = prepared.length - 1; index >= 0; index--) {
+      const event = prepared[index];
+      const summary = event.content?.trim();
+      if (!event.checkpoint && !event.isSubagentSummary && summary && !formatReviewPromptOverview(summary)) return {
+        summary,
+        trace: [...events.slice(0, index), ...events.slice(index + 1)],
+      };
+    }
   }
   return { summary: null, trace: events };
 };
 
-export const useThinkingLog = (liveDetails: LiveDetails, history: HistoryItem[]) => {
+export const useThinkingLog = (liveDetails: LiveDetails, history: HistoryItem[], liftRunSummary = false) => {
   const [lastThought, setLastThought] = useState<string | null>(null);
   const [eventsCollapsed, setEventsCollapsed] = useState<boolean>(true);
 
   // Raw wire payloads and redaction placeholders never reach the human-readable log.
+  const completed = history[history.length - 1]?.state?.toUpperCase() === 'COMPLETED';
   const { summary: extractedSummary, trace: thinkingLogEvents } = useMemo(() =>
-    splitRunSummary(readableThoughts(liveDetails.events.filter(e => e.type === 'thought'))), [liveDetails.events]);
+    splitRunSummary(readableThoughts(liveDetails.events.filter(e => e.type === 'thought')), liftRunSummary, completed),
+  [liveDetails.events, liftRunSummary, completed]);
 
   const executionStartTime = useMemo(() => {
     const starts = new Set(executionStarts(history));

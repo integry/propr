@@ -194,7 +194,7 @@ const TaskDetails: React.FC<TaskDetailsProps> = ({ taskId: taskIdProp, embedded 
     ? { ...rawTaskData, taskInfo: { ...rawTaskData.taskInfo, commandMode: 'review' as const } }
     : rawTaskData, [rawTaskData, commandMode]);
   const promptData = usePromptData();
-  const thinkingLog = useThinkingLog(taskData.liveDetails, taskData.history);
+  const thinkingLog = useThinkingLog(taskData.liveDetails, taskData.history, true);
 
   const handleDeleteTask = useCallback(async () => {
     const deletedTaskId = taskId;
@@ -417,7 +417,8 @@ const TaskDetails: React.FC<TaskDetailsProps> = ({ taskId: taskIdProp, embedded 
                   highlightedTodoId={highlightedTodoId}
                   streaming={derivedData.isTaskActive}
                   historyTruncated={taskData.liveDetails.historyTruncated}
-                  emptyMessage={getEmptyTraceMessage(derivedData.isTaskActive, derivedData.currentStatus, isAutomationReportTask(taskData.taskInfo))}
+                  summaryLifted={Boolean(thinkingLog.extractedSummary)}
+                  emptyMessage={getEmptyTraceMessage(derivedData.isTaskActive, derivedData.currentStatus, isAutomationReportTask(taskData.taskInfo), Boolean(thinkingLog.extractedSummary))}
                 />
               </div>
             </div>
