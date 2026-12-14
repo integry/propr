@@ -44,7 +44,7 @@ same kind to manage it.
 **Settings > Runners** lists every runner and offers, to administrators:
 
 - **Add remote runner**: creates the runner and shows the join command with a
-  one-time enrolment token (`propr runner join <url> --token <token> && propr runner install`)
+  one-time enrolment token (`propr runner join <url> --token <token> --no-connect && propr runner install`)
   and the same command over SSH. The token is shown once and expires
   (one hour by default).
 - **New join token** (a remote runner that has not joined yet): replaces the

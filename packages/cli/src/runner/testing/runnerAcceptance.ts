@@ -55,12 +55,10 @@ export function acceptanceSpec(image: string, runId: string, entrypoint: string,
 }
 
 /**
- * The lease of an ordinary acceptance run: the scenarios renew none, so it
- * outlasts every run and a slow pull, and only a drop's grace window applies.
+ * Allow for a slow pull and startup. The grace scenario replaces this lease
+ * only when the container is ready and the connection is about to drop.
  */
 export const ACCEPTANCE_LEASE_MS = 10 * 60_000;
-/** The grace scenario's lease: long enough to reach the drop, short enough that the grace window decides. */
-const GRACE_SCENARIO_LEASE_MS = 15_000;
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -122,12 +120,13 @@ export async function checkCapabilities(target: RunnerAcceptanceTarget, image: s
 export async function checkRunCompletesWithLiveOutput(target: RunnerAcceptanceTarget, image: string): Promise<{ runId: string; exitCode: number | null | undefined }> {
   const instance = await target.connect();
   const runId = acceptanceRunId("complete");
+  const resultPath = "/tmp/propr-acceptance-result.txt";
   const script = [
     "echo first-line",
     "sleep 3",
     "echo uploaded:$(cat /opt/propr/acceptance/input.txt)",
     "echo to-stderr >&2",
-    "echo collected > /propr-acceptance-result.txt",
+    `echo collected > ${resultPath} || exit 1`,
     "exit 7",
   ].join("; ");
   await instance.request<"start">({
@@ -145,7 +144,7 @@ export async function checkRunCompletesWithLiveOutput(target: RunnerAcceptanceTa
   assert.equal(exitCode, 7, "the run's own exit code is reported");
   assert.match(instance.output(runId), /uploaded:hello runner/);
   assert.match(instance.output(runId, "stderr"), /to-stderr/);
-  const { files } = await instance.request<"collect">({ op: "collect", runId, files: ["/propr-acceptance-result.txt"] });
+  const { files } = await instance.request<"collect">({ op: "collect", runId, files: [resultPath] });
   assert.equal(Buffer.from(files[0]?.contentBase64 ?? "", "base64").toString("utf8").trim(), "collected");
   assert.deepEqual(instance.violations, []);
 
@@ -246,21 +245,27 @@ export async function checkReplayFromAcknowledged(target: RunnerAcceptanceTarget
 export async function checkGraceExpiryRemovesRun(target: RunnerAcceptanceTarget, image: string): Promise<{ runId: string; removedAfterMs: number }> {
   const runId = acceptanceRunId("grace");
   const instance = await target.connect();
-  await instance.request<"start">({ op: "start", runId, spec: acceptanceSpec(image, runId, "sh", ["-c", "sleep 600"]), files: [], leaseMs: GRACE_SCENARIO_LEASE_MS });
+  await instance.request<"start">({ op: "start", runId, spec: acceptanceSpec(image, runId, "sh", ["-c", "sleep 600"]), files: [], leaseMs: ACCEPTANCE_LEASE_MS });
   assert.equal((await target.containers(runId)).length, 1);
+  // Start the short lease after startup. Both timestamps below come from the
+  // runner, so neither SSH clock skew nor a slow Docker removal can fake grace.
+  const leaseMs = Math.floor(target.graceMs / 2);
+  const renewed = await instance.request<"renew-lease">({ op: "renew-lease", runId, leaseMs });
   const droppedAt = Date.now();
   await target.drop();
 
   await poll(async () => (await target.containers(runId)).length === 0, target.graceMs + 2 * 60_000, "the runner to remove the run past its grace window", 1_000);
   const removedAfterMs = Date.now() - droppedAt;
-  const survived = Math.max(target.graceMs, GRACE_SCENARIO_LEASE_MS) - 2_000;
-  assert.ok(removedAfterMs >= survived, `the run survived its lease and the grace window (${removedAfterMs} ms)`);
 
   const next = await target.connect();
   const hello = await next.hello;
   await next.waitFor(() => next.reaped.some(report => report.runId === runId), 30_000, "the reap report");
   const report = next.reaped.find(entry => entry.runId === runId)!;
   assert.equal(report.reason, "lease-expired");
+  const renewedAt = renewed.leaseExpiresAt - leaseMs;
+  assert.ok(report.leaseExpiredAt >= renewedAt + target.graceMs,
+    "disconnect extended the renewed lease through the grace window");
+  assert.ok(report.reapedAt >= report.leaseExpiredAt, "the runner did not reap the run early");
   assert.equal(hello.runs.some(run => run.runId === runId), false, "the runner no longer holds the run");
   assert.deepEqual(await target.containers(runId), [], "the container is gone when the report arrives");
 

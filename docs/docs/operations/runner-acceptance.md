@@ -17,7 +17,9 @@ the runbook and the record. Each acceptance run lists:
 An outcome is filled in only by whoever performed the run, with the date, the
 ProPR commit, the host and the evidence (command output, task links,
 screenshots). A run not performed stays **Not performed**, with the reason.
-It is never reported as passed.
+It is never reported as passed. Redact one-time tokens from evidence,
+including the printed join and SSH commands. Use `--no-connect` for service
+installation so that enrolment exits instead of running in the foreground.
 
 ## Record at a glance
 
@@ -81,7 +83,8 @@ It passes when all nine tests pass:
 - the loopback forward returns `PING FROM THE RUN`;
 - reattach resumes with no gap or duplicate;
 - unacknowledged output is replayed from offset 0;
-- past the grace window the container is gone before the `lease-expired`
+- a short lease renewed immediately before disconnect is extended through
+  the grace window, the container is gone before the `lease-expired`
   report, and the run id is reused;
 - a restarted runner adopts the run;
 - nothing is left on the daemon.
@@ -95,13 +98,13 @@ The same scenarios, against a real `propr runner` on another machine over SSH:
 
 ```bash
 PROPR_RUNNER_LIVE_SSH=runner@build-box.internal \
-PROPR_RUNNER_LIVE_IMAGE=docker.io/propr/agent@sha256:<digest> \
+PROPR_RUNNER_LIVE_IMAGE='docker.io/propr/agent@sha256:<digest>' \
   npx tsx --test --test-reporter=spec test/remoteRunner.live.test.ts
 # On an Apple Silicon Mac:
 PROPR_RUNNER_LIVE_SSH=me@mac.local PROPR_RUNNER_LIVE_EXECUTION=emulated \
 PROPR_RUNNER_LIVE_COMMAND='PATH=/opt/homebrew/bin:/usr/local/bin:$PATH propr runner run' \
 PROPR_RUNNER_LIVE_DOCKER=/usr/local/bin/docker \
-PROPR_RUNNER_LIVE_IMAGE=docker.io/propr/agent@sha256:<digest> \
+PROPR_RUNNER_LIVE_IMAGE='docker.io/propr/agent@sha256:<digest>' \
   npx tsx --test --test-reporter=spec test/remoteRunner.live.test.ts
 ```
 
@@ -109,32 +112,34 @@ Each `[runner-live]` line it prints is the evidence to paste into A3, A4 or A7.
 
 ## A1. Local Docker plus a dial-out runner behind NAT
 
-**Setup.** The instance runs with local Docker (the built-in `docker`
-runner). The second machine is a Linux `amd64` host behind NAT with no
+**Setup.** Use an operator-defined local Docker runner
+(`{"id":"local-box","kind":"docker","settings":{},"enabled":true}` in
+`agent_runners`), not the read-only built-in `docker`. Allow at least two
+concurrent runs globally and on the agent. The second machine is a Linux `amd64` host behind NAT with no
 inbound ports, for example a home network or a cloud VM with no public
 inbound rule.
 
 ```bash
 # Workstation
-propr runner add nat-box
+propr runner add nat-box --id nat-box
 # On nat-box (behind NAT), using the printed command:
-propr runner join 'https://<instance>' --token 'prre_…' && propr runner install
+propr runner join 'https://<instance>' --token 'prre_…' --no-connect && propr runner install
 systemctl --user daemon-reload && systemctl --user enable --now propr-runner.service && loginctl enable-linger "$USER"
 propr runner status
 # Workstation: set the runner limit so the spill is observable
-propr runner limit docker 1
+propr runner limit local-box 1
 propr runner limit nat-box 1
 ```
 
-In the agent editor, set the agent's runners to `docker`, then `nat-box`.
+In the agent editor, set the agent's runners to `local-box`, then `nat-box`.
 Then set `PROPR_AGENT_RUNNER_SPILL_SECONDS=30` on the worker.
 
 **Checks.**
 
-1. Start one task. It runs on `docker`: the timeline shows
-   `agent.runner docker`.
-2. Start a second task while the first runs. It waits on `docker`, and after
-   30 s spills to `nat-box`. The timeline shows `spilled from docker after 30s`,
+1. Start one task. It runs on `local-box`: the timeline shows
+   `agent.runner local-box`.
+2. Start a second task while the first runs. It waits on `local-box`, and after
+   30 s spills to `nat-box`. The timeline shows `spilled from local-box after 30s`,
    and `propr admission` shows one run on each runner.
 3. The task on `nat-box` uses ProPR MCP. Its run reaches
    `http://127.0.0.1:39081/api/mcp` through the forward (no public MCP URL is
@@ -148,22 +153,27 @@ Then set `PROPR_AGENT_RUNNER_SPILL_SECONDS=30` on the worker.
 
 **Setup.** Deploy with `propr deploy fly` (Sprites runtime), then join a
 runner from any machine, using the runner port that does not wake the
-Machine:
+Machine. After deployment, add an operator definition
+`{"id":"sprite-pool","kind":"sprites","settings":{},"enabled":true}`
+to `agent_runners`. The built-in `sprites` limit is read-only. Allow two
+concurrent runs globally and on the agent and use the spill delay from A1.
 
 ```bash
 propr deploy fly            # follow the prompts; Sprites as the runtime
-propr runner add laptop
+propr runner limit sprite-pool 1
+propr runner add laptop --id laptop
 # On the runner machine:
-propr runner join 'https://<app>.fly.dev:8443' --token 'prre_…' && propr runner install
+propr runner join 'https://<app>.fly.dev:8443' --token 'prre_…' --no-connect && propr runner install
 ```
 
-Set the agent's runners to `sprites`, then `laptop`.
+Start the service using the printed commands. Set the agent's runners to
+`sprite-pool`, then `laptop`.
 
 **Checks.**
 
 1. A task runs on Sprites.
-2. With the Sprites pool full (`propr runner limit sprites 1` and two tasks),
-   the second task spills to `laptop` and completes.
+2. Start a second task while the first still occupies `sprite-pool`. After
+   the spill delay it runs on `laptop` and completes.
 3. When the Fly Machine stops for idle shutdown, the runner keeps retrying on
    port 8443 without waking it. When a request wakes the instance, the runner
    reconnects (`propr runner list` shows `connected`).
@@ -175,8 +185,8 @@ Set the agent's runners to `sprites`, then `laptop`.
 **Setup and checks.**
 
 ```bash
-propr runner add ssh-box --ssh runner@ssh-box.internal
-# Run the printed `ssh runner@ssh-box.internal 'PROPR_RUNNER_TOKEN=… propr runner join … && propr runner install'`
+propr runner add ssh-box --id ssh-box --ssh runner@ssh-box.internal
+# Run the printed `ssh runner@ssh-box.internal 'PROPR_RUNNER_TOKEN=… propr runner join … --no-connect && propr runner install'`
 ssh runner@ssh-box.internal 'systemctl --user daemon-reload && systemctl --user enable --now propr-runner.service && loginctl enable-linger $USER'
 ssh runner@ssh-box.internal 'ls -ld ~/.propr/runner && ls -l ~/.propr/runner'   # drwx------, runner-key.pem -rw-------
 propr runner list           # ssh-box: connected, ok
@@ -194,8 +204,11 @@ records its native evidence: the exact commit, the Mac model, the macOS and
 Docker Desktop versions, the emulation setting, and the command output.
 
 ```bash
+# Workstation:
+propr runner add mac-box --id mac-box
+# On the Mac:
 sw_vers; uname -m; docker version --format '{{.Server.Version}} {{.Server.Arch}}'
-propr runner join 'https://<instance>' --token 'prre_…' && propr runner install
+propr runner join 'https://<instance>' --token 'prre_…' --no-connect && propr runner install
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.propr.runner.plist
 launchctl kickstart -k gui/$(id -u)/dev.propr.runner
 launchctl print gui/$(id -u)/dev.propr.runner | grep -E 'state|pid'
@@ -229,11 +242,14 @@ Run these once per official provider plugin:
 complete each plugin README's smoke-test checklist.
 
 ```bash
+# A5: substitute an available server type, location and image digest.
 propr runner add cloud --provider hetzner-cloud/server --max-machines 2 --idle-seconds 120 \
-  --setting location=fsn1 --setting serverType=cx22 --setting agentImage=docker.io/propr/agent@sha256:<digest>
-# or
-propr runner add flyrun --provider fly-machines/machine --max-machines 2
+  --setting location=fsn1 --setting serverType=cx22 --setting 'agentImage=docker.io/propr/agent@sha256:<digest>'
 propr runner list --json | jq '.runners[] | select(.id=="cloud") | .machines'
+# A6: substitute the dedicated app and a digest Fly can pull.
+propr runner add flyrun --provider fly-machines/machine --max-machines 2 \
+  --setting app=propr-runners --setting 'image=registry.fly.io/propr-runners@sha256:<digest>'
+propr runner list --json | jq '.runners[] | select(.id=="flyrun") | .machines'
 ```
 
 **Checks.**

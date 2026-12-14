@@ -263,8 +263,8 @@ the exchange is built so that nothing reusable leaks:
   supervises its runs until their leases lapse, then exits 78 (0 under
   launchd).
 - **The token over SSH.** The SSH form of the join command passes the token in
-  the remote command's environment (`PROPR_RUNNER_TOKEN`), not on a process
-  list.
+  the runner's environment (`PROPR_RUNNER_TOKEN`). The SSH command itself
+  contains the token and may appear in process arguments or shell history.
 - **Bootstrap handoff.** A provisioned machine whose boot script is readable
   by others (cloud-init user data) never receives the token. It gets a
   one-time bootstrap code (`prbc_…`) that it redeems at

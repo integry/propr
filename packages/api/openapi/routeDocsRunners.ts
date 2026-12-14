@@ -167,7 +167,7 @@ const runnerJoin = () => z.object({
   token: z.string().describe('The one-time enrolment token. Shown only in this response.'),
   expiresAt: isoDateTime,
   instanceUrl: z.string(),
-  command: z.string().describe('`propr runner join <url> --token <token> && propr runner install`, run on the machine.'),
+  command: z.string().describe('`propr runner join <url> --token <token> --no-connect && propr runner install`, run on the machine.'),
   sshCommand: z.string().describe('The same over SSH, with the token in the remote command\'s environment.'),
 });
 

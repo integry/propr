@@ -208,7 +208,7 @@ Runners outside the instance (`propr runner`) and provider-backed runners. See [
 | Variable | Default | What it does |
 |---|---|---|
 | `PROPR_RUNNER_HOME` | `~/.propr/runner` | The runner's config directory: its key (`runner-key.pem`), its identity (`config.json`) and its status. Owner-only. `--config-dir` overrides it. |
-| `PROPR_RUNNER_URL` / `PROPR_RUNNER_TOKEN` | Unset | The instance URL and one-time enrolment token `propr runner join` reads when no argument gives them. The SSH form of the join command passes the token this way, so it never appears on a process list. |
+| `PROPR_RUNNER_URL` / `PROPR_RUNNER_TOKEN` | Unset | The instance URL and one-time enrolment token `propr runner join` reads when no argument gives them. The SSH form of the join command passes the token this way, but the SSH command itself contains the token and can appear in process arguments or shell history. |
 | `PROPR_RUNNER_EPHEMERAL` | Unset | `1` in a disposable agent image started by a job service: the image runs `propr runner run --ephemeral`, which joins with `PROPR_RUNNER_URL` and `PROPR_RUNNER_TOKEN`, runs one run as root and exits. |
 | `DOCKER_HOST` | Docker's default | Followed by the runner's Docker CLI, as for any Docker client. |
 

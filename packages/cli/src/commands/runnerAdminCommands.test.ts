@@ -74,8 +74,8 @@ function respond(request: IncomingMessage, body: unknown): { status: number; bod
         runner: runner({ id: "build-box", kind: "remote", connection: "pending" }),
         join: {
           token: "tok-123", expiresAt: "2026-12-13T13:00:00.000Z", instanceUrl: "https://propr.example",
-          command: "propr runner join https://propr.example --token tok-123 && propr runner install",
-          sshCommand: "ssh ci@build-box 'propr runner join https://propr.example --token tok-123 && propr runner install'",
+          command: "propr runner join https://propr.example --token tok-123 --no-connect && propr runner install",
+          sshCommand: "ssh ci@build-box 'propr runner join https://propr.example --token tok-123 --no-connect && propr runner install'",
         },
       },
     };
@@ -91,8 +91,8 @@ function respond(request: IncomingMessage, body: unknown): { status: number; bod
         runner: record, enrolment,
         join: {
           ...enrolment, instanceUrl: "https://propr.example",
-          command: "propr runner join https://propr.example --token tok-456 && propr runner install",
-          sshCommand: "ssh ci@build-box 'propr runner join https://propr.example --token tok-456 && propr runner install'",
+          command: "propr runner join https://propr.example --token tok-456 --no-connect && propr runner install",
+          sshCommand: "ssh ci@build-box 'propr runner join https://propr.example --token tok-456 --no-connect && propr runner install'",
         },
       },
     };
@@ -193,8 +193,8 @@ test("runner add prints the join command, the SSH command and the token's expiry
   ]);
   const text = out.join("\n");
   assert.match(text, /Runner build-box added\. Its one-time join token expires at 2026-12-13T13:00:00\.000Z\./);
-  assert.match(text, /^ {2}propr runner join https:\/\/propr\.example --token tok-123 && propr runner install$/m);
-  assert.match(text, /^ {2}ssh ci@build-box 'propr runner join https:\/\/propr\.example --token tok-123 && propr runner install'$/m);
+  assert.match(text, /^ {2}propr runner join https:\/\/propr\.example --token tok-123 --no-connect && propr runner install$/m);
+  assert.match(text, /^ {2}ssh ci@build-box 'propr runner join https:\/\/propr\.example --token tok-123 --no-connect && propr runner install'$/m);
   assert.match(text, /The token is shown only once/);
   assert.match(text, /if it is lost or expires before the machine joins, run 'propr runner token build-box'/, "points at a recovery that exists");
   assert.doesNotMatch(text, /add the runner again/, "adding it again fails: its id and name are taken");
@@ -210,15 +210,15 @@ test("runner token replaces a pending runner's join token and prints the join co
   ]);
   const text = out.join("\n");
   assert.match(text, /Runner build-box: new one-time join token, expires at 2026-12-13T14:00:00\.000Z\. The previous token no longer works\./);
-  assert.match(text, /^ {2}propr runner join https:\/\/propr\.example --token tok-456 && propr runner install$/m);
-  assert.match(text, /^ {2}ssh ci@build-box 'propr runner join https:\/\/propr\.example --token tok-456 && propr runner install'$/m);
+  assert.match(text, /^ {2}propr runner join https:\/\/propr\.example --token tok-456 --no-connect && propr runner install$/m);
+  assert.match(text, /^ {2}ssh ci@build-box 'propr runner join https:\/\/propr\.example --token tok-456 --no-connect && propr runner install'$/m);
 });
 
 test("runner token without a configured instance URL prints the bare token; an enrolled runner is refused with what to do", async () => {
   let result = await capture(() => runRunnerToken("no-url", {}, deps()));
   assert.equal(result.code, 0);
   assert.deepEqual(requests.map(r => r.body), [undefined, {}]);
-  assert.match(result.out.join("\n"), /^ {2}propr runner join <instance url> --token tok-456 && propr runner install$/m);
+  assert.match(result.out.join("\n"), /^ {2}propr runner join <instance url> --token tok-456 --no-connect && propr runner install$/m);
 
   result = await capture(() => runRunnerToken("mac-mini", {}, deps()));
   assert.equal(result.code, 1);

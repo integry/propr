@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Runners: agent runs on other machines.** A machine with Docker joins an
-  instance with `propr runner join <url> --token <token> && propr runner install`
+  instance with `propr runner join <url> --token <token> --no-connect && propr runner install`
   (a systemd unit on Linux, a launchd user agent on macOS). It dials out, so it
   works behind NAT with no inbound ports. Agents list runners in order of
   preference, and a run spills to the next runner after

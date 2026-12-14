@@ -19,8 +19,8 @@ const join = {
   token: 'prre_example.XXXX',
   expiresAt: new Date(Date.now() + 24 * 3600_000).toISOString(),
   instanceUrl: 'https://propr.example.com',
-  command: 'propr runner join https://propr.example.com --token prre_example.XXXX && propr runner install',
-  sshCommand: "ssh <user@host> 'propr runner join https://propr.example.com --token prre_example.XXXX && propr runner install'",
+  command: 'propr runner join https://propr.example.com --token prre_example.XXXX --no-connect && propr runner install',
+  sshCommand: "ssh <user@host> 'propr runner join https://propr.example.com --token prre_example.XXXX --no-connect && propr runner install'",
 };
 
 async function mockRunners(page: Page) {

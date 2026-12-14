@@ -50,13 +50,15 @@ pricing them, and keeping them healthy. For how runners work, see
    the runner:
 
    ```bash
-   propr runner join 'https://propr.example.com' --token 'prre_<id>.<secret>' && propr runner install
+   propr runner join 'https://propr.example.com' --token 'prre_<id>.<secret>' --no-connect && propr runner install
    ```
 
    `join` generates the runner's key, enrols, pins the instance's host key,
    pulls and probes the agent image, and checks whether it can enforce
    restricted networking. It prints, for example, `Restricted network
-   enforced through the egress proxy.` Finally it connects.
+   enforced through the egress proxy.` With `--no-connect` it then exits;
+   without that flag it stays connected in the foreground and the shell
+   never reaches `install` during normal operation.
    `install` writes a service definition and prints the commands that start
    it.
 3. Start the service with the printed commands (see below), then check:
@@ -125,11 +127,12 @@ When you can reach the machine over SSH, bootstrap it from your workstation.
   prints a ready-to-run command:
 
   ```bash
-  ssh user@host 'PROPR_RUNNER_TOKEN='\''prre_…'\'' propr runner join '\''https://propr.example.com'\'' && propr runner install'
+  ssh user@host 'PROPR_RUNNER_TOKEN='\''prre_…'\'' propr runner join '\''https://propr.example.com'\'' --no-connect && propr runner install'
   ```
 
-  The token travels in the remote command's environment, not on a process
-  list. Then run the printed service commands over the same SSH connection,
+  The runner reads the token from its environment, but the SSH command
+  itself contains it. Treat both printed commands as secrets: they can
+  appear in process arguments and shell history. Then run the printed service commands over the same SSH connection,
   for example `ssh user@host 'systemctl --user enable --now propr-runner.service && loginctl enable-linger $USER'`.
   The runner then dials out like any joined runner: SSH is only the bootstrap.
 - **macOS over SSH.** `launchctl bootstrap gui/<uid>` needs the user's GUI
@@ -165,6 +168,9 @@ Machines reach the instance at `PROPR_RUNNER_INSTANCE_URL`, or `API_PUBLIC_URL`
 when that is unset.
 
 ## Scaling limits
+
+The built-in `docker`, `sprites` and `fly-machines` entries are read-only.
+Use an operator-defined runner of the same kind for a custom limit.
 
 | Setting | Where | Effect |
 | --- | --- | --- |

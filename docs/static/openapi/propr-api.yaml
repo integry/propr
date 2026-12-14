@@ -12929,7 +12929,7 @@ components:
               type: string
             command:
               type: string
-              description: "`propr runner join <url> --token <token> && propr runner install`, run on the machine."
+              description: "`propr runner join <url> --token <token> --no-connect && propr runner install`, run on the machine."
             sshCommand:
               type: string
               description: The same over SSH, with the token in the remote command's environment.
@@ -20923,7 +20923,7 @@ components:
               type: string
             command:
               type: string
-              description: "`propr runner join <url> --token <token> && propr runner install`, run on the machine."
+              description: "`propr runner join <url> --token <token> --no-connect && propr runner install`, run on the machine."
             sshCommand:
               type: string
               description: The same over SSH, with the token in the remote command's environment.
