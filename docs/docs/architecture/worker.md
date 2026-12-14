@@ -56,6 +56,10 @@ first pickup, using its existing issue read before it creates a task or cleans
 up a withdrawal. It also checks after workflow and capacity admission. A new
 task stays unclaimed in local state until the label write is confirmed. A
 failure or user stop before that point must not remove the processing label.
+Closing an issue with multiple configured triggers does not grant a worker
+permission to clear every processing label. For example, an `AI` task leaves
+`build-processing` alone unless a local `build` task also owns that cleanup.
+This scope survives deferred closure cleanup.
 If the worker crashes between adding the label and recording the result,
 verify which instance is running before manually clearing an orphaned label.
 
